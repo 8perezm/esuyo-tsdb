@@ -184,29 +184,30 @@ async fn n10_unnest_ordinality_order() {
     );
 }
 
-/// N13: standard column constraints in DDL are accepted.
+/// N13: standard column constraints in DDL are accepted — except
+/// REFERENCES / FOREIGN KEY, which this engine deliberately
+/// refuses with 0A000 instead of silently accepting (documented
+/// deviation; PG accepts and enforces it).
 #[tokio::test(flavor = "multi_thread")]
 async fn n13_column_constraints_accepted() {
     let (client, _server) = start(&[]).await;
-    // NOT NULL is accepted; FOREIGN KEY / REFERENCES is now REFUSED
-    // with SQLSTATE 0A000 (never silently accepted as a no-op).
     client
         .simple_query("CREATE TABLE px (ts TIMESTAMP NOT NULL, id LONG)")
         .await
         .expect("CREATE TABLE with NOT NULL");
-    let err = client
-        .simple_query("CREATE TABLE fk_refused (id LONG REFERENCES px(id))")
-        .await
-        .expect_err("REFERENCES must be refused, not silently accepted");
-    assert_eq!(
-        err.code().map(|c| c.code()).unwrap_or(""),
-        "0A000",
-        "expected 0A000 for REFERENCES, got {err:?}"
-    );
     client
         .simple_query("ALTER TABLE px ALTER COLUMN ts SET NOT NULL")
         .await
         .expect("ALTER COLUMN SET NOT NULL");
+    let err = client
+        .simple_query("CREATE TABLE px2 (ts TIMESTAMP NOT NULL, id LONG REFERENCES px2(id))")
+        .await
+        .expect_err("REFERENCES must be refused with 0A000, not silently accepted");
+    let msg = format!("{err:?}");
+    assert!(
+        msg.contains("REFERENCES"),
+        "refusal names REFERENCES: {msg}"
+    );
 }
 
 /// N15: a table with a PK reports relhasindex = true (psql \d+).

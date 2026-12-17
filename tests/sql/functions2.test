@@ -211,25 +211,21 @@ CREATE TABLE sm (ts TIMESTAMP, tag SYMBOL, v DOUBLE, n LONG)
 statement ok
 INSERT INTO sm VALUES ('2026-12-11 10:00:00', 'a', 2.0, 2), ('2026-12-11 10:01:00', 'a', 4.0, 4), ('2026-12-11 10:02:00', 'a', 4.0, 4), ('2026-12-11 10:03:00', 'd', 5.0, 5), ('2026-12-11 10:04:00', 'd', 5.0, NULL), ('2026-12-11 10:05:00', 'd', 7.0, 9), ('2026-12-11 10:06:00', 'd', 9.0, 9), ('2026-12-11 10:07:00', 's', 42.0, 1)
 
-query R
+# PG has no round(float8, integer) (42883); stddev_pop over a DOUBLE
+# column is float8, so the two-argument ROUND errors.
+statement error
 SELECT ROUND(STDDEV_POP(v), 6) FROM sm WHERE tag = 'a'
-----
-0.942809
 
-query R
+statement error
 SELECT ROUND(VAR_POP(v), 9) FROM sm WHERE tag = 'd'
-----
-2.75
 
-query R
+# stddev over integers returns double in this engine (PG: numeric,
+# documented deviation), so the two-argument ROUND errors here.
+statement error
 SELECT ROUND(STDDEV_SAMP(n), 6) FROM sm WHERE tag = 'd'
-----
-2.309401
 
-query R
+statement error
 SELECT ROUND(VARIANCE(n), 6) FROM sm WHERE tag = 'd'
-----
-5.333333
 
 query R
 SELECT MEDIAN(v) FROM sm WHERE tag = 'd'
@@ -261,12 +257,8 @@ SELECT MEDIAN(v) FROM sm WHERE tag = 'missing'
 ----
 NULL
 
-query TR rowsort
+statement error
 SELECT tag, ROUND(STDDEV_POP(v), 6) FROM sm GROUP BY tag ORDER BY tag
-----
-a	0.942809
-d	1.658312
-s	0
 
 query B
 SELECT NULL IS DISTINCT FROM NULL

@@ -80,6 +80,7 @@ fn open_manual(root: &Path) -> (Arc<Engine>, Arc<ReplState>, NodeHandle) {
             Arc::clone(&engine),
             Arc::clone(&state),
             NodeConfig {
+                allow_insecure_loopback: false,
                 secret: Some(SECRET.to_vec()),
                 listen_addr: Some("127.0.0.1:0".into()),
                 follow_addr: None,
@@ -128,6 +129,7 @@ fn open_raft(
             Arc::clone(&engine),
             Arc::clone(&state),
             NodeConfig {
+                allow_insecure_loopback: false,
                 secret: Some(SECRET.to_vec()),
                 listen_addr: Some("127.0.0.1:0".into()),
                 follow_addr: None,

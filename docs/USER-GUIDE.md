@@ -3244,8 +3244,35 @@ CREATE TABLE trades (
   empty-state check per statement plus a cached boolean guard in the row
   pusher; no expression evaluation or locking. A before/after probe of
   COPY (5M rows) and single-row INSERT on a constraint-free table showed
-  no regression (differences were within measurement noise; the probe
-  is `tests/constraint_perf.rs`, ignored by default).
+  no regression (differences were within measurement noise; that probe
+  test lived on the constraints feature branch and is not present in
+  the current tree — see `docs/constraints4.md`).
+* **Explicit transactions check at statement time.** Inside
+  `BEGIN … COMMIT`, a duplicate PRIMARY KEY/UNIQUE (`23505`), a NULL
+  into a NOT NULL or PRIMARY KEY column (`23502`) and a CHECK
+  violation (`23514`) fail at the offending statement — as in
+  PostgreSQL — and the transaction block is aborted (`25P02` on
+  further statements) until `ROLLBACK`/`COMMIT` discards the staged
+  work. `COPY` inside an explicit transaction is all-or-nothing:
+  its rows are validated (NOT NULL / CHECK at the COPY statement,
+  UNIQUE against committed and staged rows) before anything is
+  staged, and a failed statement discards the whole block.
+* **Catalogue visibility.** `pg_attribute` lists the six system
+  columns (`attnum` −6…−1: `tableoid`, `cmax`, `xmax`, `cmin`,
+  `xmin`, `ctid`) before the user columns, as in PostgreSQL.
+  Every NOT NULL column — including PRIMARY KEY columns, matching
+  PostgreSQL 18 — has a named `pg_constraint` row with
+  `contype = 'n'` (e.g. `"trades_id_not_null"`), shown by
+  `psql \d+` under *Not-null constraints*.
+* **Deviations.** Two deliberate differences from PostgreSQL:
+  (1) storing NULL in the designated `TIMESTAMP` partition column
+  is rejected with `42804` (the column is the partition key and
+  cannot be null in this storage model), even where a plain
+  nullable TIMESTAMP column in PostgreSQL would accept it;
+  (2) retyping `LONG` to `TEXT` requires an explicit `USING`
+  expression (`42804` otherwise). `COPY` into a keyed
+  (PRIMARY KEY) table is refused with `0A000` — load such tables
+  with `INSERT` instead.
 
 ## Limits and differences from PostgreSQL
 

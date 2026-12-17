@@ -1,0 +1,11 @@
+--- src/sql/pg_compat.rs
++++ src/sql/pg_compat.rs
+@@ -8104,6 +8273,8 @@ fn build_virtual_defs(engine: &crate::Engine, users: &[UserInfo]) -> Vec<VDef> {
+     let mut attr_rows: Vec<Vec<Value>> = Vec::new();
+     for rel in &rels {
+         for (i, cdef) in rel.schema.iter().enumerate() {
++            let generated = expr_generated(engine, &rel.name, &cdef.name);
++            let has_expr_default = expr_column_default(engine, &rel.name, &cdef.name).is_some();
+             attr_rows.push(vec![
+                 lng(rel.oid),
+                 txt(&cdef.name),

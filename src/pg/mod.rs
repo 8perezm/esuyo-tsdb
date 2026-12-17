@@ -34,7 +34,7 @@ use futures::sink::{Sink, SinkExt};
 use futures::stream::StreamExt;
 use pgwire::api::auth::cleartext::CleartextPasswordAuthStartupHandler;
 use pgwire::api::auth::md5pass::{hash_md5_password, Md5PasswordAuthStartupHandler};
-use pgwire::api::auth::sasl::scram::{gen_salted_password, ScramAuth};
+use pgwire::api::auth::sasl::scram::{gen_salted_password, ScramAuth, ScramSecret};
 use pgwire::api::auth::sasl::SASLAuthStartupHandler;
 use pgwire::api::auth::{
     finish_authentication, protocol_negotiation, save_startup_parameters_to_metadata, AuthSource,
@@ -139,7 +139,17 @@ pub struct PgConfig {
     /// Maximum concurrent connections.
     pub max_connections: usize,
     /// Close connections idle for this many seconds (0 = disabled).
+    /// This is a whole-connection idle timeout and stays OFF by
+    /// default: application connection pools legitimately sit idle.
     pub idle_timeout_secs: u64,
+    /// Per-frame read deadline in seconds (B1): once a frame header
+    /// declares a body, the body must complete within this many
+    /// seconds or the connection is closed and its declared-frame
+    /// budget charge released. Unlike `idle_timeout_secs` this only
+    /// applies *mid-frame*, so idle pooled connections (no frame in
+    /// flight) are unaffected. Default 30 (`ESUYO_FRAME_READ_TIMEOUT_SECS`
+    /// overrides, 0 = off).
+    pub frame_read_timeout_secs: u64,
     /// Default per-statement timeout in milliseconds (0 = disabled),
     /// overridable per session with `SET statement_timeout`. The
     /// engine checks the deadline cooperatively at chunk granularity,
@@ -202,6 +212,7 @@ impl Debug for PgConfig {
             .field("auth", &self.auth)
             .field("max_connections", &self.max_connections)
             .field("idle_timeout_secs", &self.idle_timeout_secs)
+            .field("frame_read_timeout_secs", &self.frame_read_timeout_secs)
             .field("statement_timeout_ms", &self.statement_timeout_ms)
             .field("max_message_bytes", &self.max_message_bytes)
             .field("log_queries", &self.log_queries)
@@ -233,6 +244,7 @@ impl Default for PgConfig {
             auth: AuthMode::Scram,
             max_connections: 100,
             idle_timeout_secs: 0,
+            frame_read_timeout_secs: frame_read_timeout_secs_from_env(),
             statement_timeout_ms: 0,
             max_message_bytes: 16 * 1024 * 1024,
             log_queries: false,
@@ -328,6 +340,11 @@ struct ServerInner {
     /// Resolved operator directory for server-side COPY files. `None`
     /// when `--copy-dir` was not supplied.
     copy_dir: Option<copy_file::CopyDir>,
+    /// Failed-authentication backoff (M-4), keyed by source IP
+    /// (hard) and username (soft).
+    auth_throttle: Arc<crate::auth_throttle::AuthThrottle>,
+    /// Shared in-flight declared-frame budget (M-5).
+    frame_budget: Arc<FrameMemoryBudget>,
 }
 
 enum StartupKind {
@@ -358,17 +375,42 @@ impl ServerInner {
                     ));
                 }
             }
+            // Owner decision 2026-12-16: a weak *configured* password
+            // only warns at startup; it never refuses to start.
+            crate::sql::roles::warn_if_weak_configured_password(
+                config.password.as_deref(),
+                "server",
+            );
+            // R9-1: record the configured bootstrap identity and its
+            // verifiers on the engine so the synthesized/materialised
+            // bootstrap row carries them (a non-password ALTER ROLE
+            // on the virtual bootstrap must not strand this login).
+            // Verifiers only — no password policy is applied to the
+            // configured password (warn-only above, as before).
+            engine.set_bootstrap_user(&config.user);
+            if let Some(pw) = config.password.as_deref() {
+                if let Ok((verifier, md5_hex)) = crate::sql::roles::make_verifiers(pw, &config.user)
+                {
+                    engine.set_bootstrap_verifier(verifier, md5_hex);
+                }
+            }
         }
         let manager = Arc::new(ConnectionManager::new());
         let replication_state = config.replication.clone().or_else(|| engine.replication());
         let provider = EsuyoParamProvider {
             listen_port: config.listen.port(),
             replication: replication_state,
+            engine: Some(Arc::clone(&engine)),
         };
+        let scram_salt_secret = random_bytes(32).map_err(|e| {
+            std::io::Error::other(format!("scram salt secret generation failed: {e}"))
+        })?;
         let source = EsuyoAuthSource {
             user: config.user.clone(),
             password: config.password.clone(),
             mode: config.auth,
+            engine: Some(Arc::clone(&engine)),
+            scram_salt_secret,
         };
         let startup = match config.auth {
             AuthMode::Scram => {
@@ -409,6 +451,8 @@ impl ServerInner {
             manager,
             startup,
             copy_dir,
+            auth_throttle: Arc::new(crate::auth_throttle::AuthThrottle::from_env()),
+            frame_budget: Arc::new(FrameMemoryBudget::from_env()),
         }))
     }
 
@@ -456,6 +500,12 @@ impl ServerInner {
                 },
             ),
             "intervalstyle" => Some("postgres".to_string()),
+            "application_name" => Some(String::new()),
+            "lock_timeout" => Some("0".to_string()),
+            "idle_in_transaction_session_timeout" => Some("0".to_string()),
+            "extra_float_digits" => Some("1".to_string()),
+            "transaction_read_only" => Some("off".to_string()),
+            "default_transaction_deferrable" => Some("off".to_string()),
             "transaction_isolation" => Some("read committed".to_string()),
             "default_transaction_isolation" => Some("read committed".to_string()),
             "bytea_output" => Some("hex".to_string()),
@@ -554,6 +604,7 @@ fn invalid_input(msg: &str) -> std::io::Error {
 struct EsuyoParamProvider {
     listen_port: u16,
     replication: Option<Arc<crate::repl::ReplState>>,
+    engine: Option<Arc<Engine>>,
 }
 
 impl Debug for EsuyoParamProvider {
@@ -676,6 +727,11 @@ impl ServerParameterProvider for EsuyoParamProvider {
         provider.date_style = eff_ds.clone();
         provider.time_zone = eff_zone.clone();
         provider.scram_iterations = SCRAM_ITERATIONS;
+        if let Some(engine) = &self.engine {
+            if let Some(user) = client.metadata().get(pgwire::api::METADATA_USER) {
+                provider.is_superuser = engine.role_def(user).map(|d| d.superuser).unwrap_or(false);
+            }
+        }
         let mut params = provider.server_parameters(client)?;
         params.insert("timezone".to_string(), eff_zone);
         params.insert("intervalstyle".to_string(), eff_iv);
@@ -730,6 +786,50 @@ struct EsuyoAuthSource {
     user: String,
     password: Option<String>,
     mode: AuthMode,
+    engine: Option<Arc<Engine>>,
+    /// Per-server secret (generated once at startup) keying the
+    /// stable per-user SCRAM salts (M2-1): known and unknown users
+    /// alike get the same salt on every connection for the life of
+    /// this server process, so salt equality across connections
+    /// cannot distinguish them. It is not derived from the password,
+    /// so a disclosed salt enables no faster offline password check
+    /// than an ordinary SCRAM transcript already does.
+    scram_salt_secret: Vec<u8>,
+}
+
+impl EsuyoAuthSource {
+    /// Catalog role row for `user` (not the virtual bootstrap row).
+    fn catalog_role(&self, user: &str) -> Option<crate::sql::roles::RoleDef> {
+        let engine = self.engine.as_ref()?;
+        engine.roles_snapshot().roles.get(user).cloned()
+    }
+
+    /// Mock SCRAM credentials (stable salt + fake password) for a
+    /// user with no usable verifier: unknown, NOLOGIN, expired or
+    /// passwordless roles all take this path so the exchange is
+    /// indistinguishable from a wrong password (M-3/M2-1 + roles).
+    fn mock_scram_secret(&self, presented_user: &str) -> ScramSecret {
+        let password = self.password.clone().unwrap_or_default();
+        let secret = if password.is_empty() {
+            "esuyo-scram-mock-server-secret".to_string()
+        } else {
+            password.clone()
+        };
+        let (_, fake) = mock_scram_credentials(&secret, presented_user);
+        let salt = stable_scram_salt(
+            &self.scram_salt_secret,
+            b"esuyo-scram-mock-salt:v1:",
+            presented_user,
+        );
+        ScramSecret::SaltedPassword {
+            salted_password: gen_salted_password(
+                std::str::from_utf8(&fake).unwrap_or_default(),
+                &salt,
+                SCRAM_ITERATIONS,
+            ),
+            salt,
+        }
+    }
 }
 
 impl Debug for EsuyoAuthSource {
@@ -747,17 +847,156 @@ fn random_bytes(n: usize) -> PgWireResult<Vec<u8>> {
     crate::rng::fill_vec(n).map_err(|e| PgWireError::ApiError(Box::new(e)))
 }
 
+/// Deterministic mock credentials for an unknown user (M-3):
+/// PostgreSQL answers SCRAM for a nonexistent role exactly as for a
+/// real one - a salt derived deterministically from the username
+/// (keyed by a server-side secret) and a stored key derived from a
+/// fake password - so the message sequence *and* the PBKDF2 work are
+/// indistinguishable from a wrong password for a real user. Only the
+/// final proof check differs, which is the same `28P01` either way.
+fn mock_scram_credentials(server_secret: &str, user: &str) -> (Vec<u8>, Vec<u8>) {
+    use hmac::{Hmac, KeyInit, Mac};
+    use sha2::Sha256;
+    type HmacSha256 = Hmac<Sha256>;
+    let mut mac =
+        HmacSha256::new_from_slice(server_secret.as_bytes()).expect("hmac accepts any key length");
+    mac.update(b"esuyo-scram-mock-salt:v1:");
+    mac.update(user.as_bytes());
+    let mut salt = mac.finalize().into_bytes().to_vec();
+    salt.truncate(16);
+    let mut mac =
+        HmacSha256::new_from_slice(server_secret.as_bytes()).expect("hmac accepts any key length");
+    mac.update(b"esuyo-scram-mock-password:v1:");
+    mac.update(user.as_bytes());
+    let fake_password = hex_lower(&mac.finalize().into_bytes());
+    (salt, fake_password.into_bytes())
+}
+
+/// Stable per-user SCRAM salt (M2-1): HMAC of the username under
+/// the per-server `secret`, domain-separated by `domain`, truncated
+/// to 16 bytes. The same user gets the same salt on every
+/// connection for the life of the server — for the configured user
+/// (previously re-randomised per connection, which made it
+/// distinguishable from the deterministic mock salt of an unknown
+/// user) and for unknown users (PostgreSQL's mock-salt approach).
+/// The secret is generated at startup and independent of any
+/// password, so the salt itself is no password oracle.
+fn stable_scram_salt(secret: &[u8], domain: &[u8], user: &str) -> Vec<u8> {
+    use hmac::{Hmac, KeyInit, Mac};
+    use sha2::Sha256;
+    type HmacSha256 = Hmac<Sha256>;
+    let mut mac = HmacSha256::new_from_slice(secret).expect("hmac accepts any key length");
+    mac.update(domain);
+    mac.update(user.as_bytes());
+    let mut salt = mac.finalize().into_bytes().to_vec();
+    salt.truncate(16);
+    salt
+}
+
+fn hex_lower(bytes: &[u8]) -> String {
+    let mut s = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        s.push_str(&format!("{b:02x}"));
+    }
+    s
+}
+
 #[async_trait]
 impl AuthSource for EsuyoAuthSource {
     async fn get_password(&self, login: &LoginInfo) -> PgWireResult<Password> {
         let presented_user = login.user().unwrap_or_default().to_string();
-        if presented_user != self.user {
-            return Err(PgWireError::InvalidPassword(presented_user));
+        // Multi-user catalog roles authenticate against their stored
+        // verifiers (never plaintext). Unknown/NOLOGIN/expired/
+        // passwordless roles fall through to the mock-credentials
+        // path below, indistinguishable from a wrong password.
+        if let Some(def) = self.catalog_role(&presented_user) {
+            let engine = self.engine.as_ref().expect("catalog role implies engine");
+            if engine.role_can_login(&presented_user) {
+                match self.mode {
+                    AuthMode::Md5 => {
+                        if let Some(hex) = &def.md5_hex {
+                            let salt = random_bytes(4)?;
+                            return Ok(Password::new(
+                                Some(salt.clone()),
+                                crate::sql::roles::md5_wire_response(hex, &salt).into_bytes(),
+                            ));
+                        }
+                        // Passwordless: fall through to mock below.
+                    }
+                    AuthMode::Scram => {
+                        // Unused (get_scram_secret is overridden); kept
+                        // valid-shape for any fallback caller.
+                        let salt = random_bytes(16)?;
+                        return Ok(Password::new(Some(salt.clone()), vec![0u8; 32]));
+                    }
+                    AuthMode::Cleartext | AuthMode::Trust => {
+                        return Ok(Password::new(None, Vec::new()));
+                    }
+                }
+            }
         }
         let password = self.password.clone().unwrap_or_default();
+        if presented_user != self.user {
+            // Unknown user: never refuse early (that leaked existence
+            // via the missing SCRAM challenge and ~8x faster replies,
+            // M-3). Hand pgwire mock credentials of the same shape so
+            // the exchange runs the full course and fails identically.
+            return Ok(match self.mode {
+                AuthMode::Scram => {
+                    let secret = if password.is_empty() {
+                        "esuyo-scram-mock-server-secret".to_string()
+                    } else {
+                        password.clone()
+                    };
+                    let (_, fake) = mock_scram_credentials(&secret, &presented_user);
+                    // M2-1: mock salt stable per presented user under
+                    // the same per-server secret as the known user's
+                    // salt, so neither equality nor inequality across
+                    // connections distinguishes known from unknown.
+                    let salt = stable_scram_salt(
+                        &self.scram_salt_secret,
+                        b"esuyo-scram-mock-salt:v1:",
+                        &presented_user,
+                    );
+                    Password::new(
+                        Some(salt.clone()),
+                        gen_salted_password(
+                            std::str::from_utf8(&fake).unwrap_or_default(),
+                            &salt,
+                            SCRAM_ITERATIONS,
+                        ),
+                    )
+                }
+                AuthMode::Md5 => {
+                    let salt = random_bytes(4)?;
+                    let (_, fake) = mock_scram_credentials(&password, &presented_user);
+                    let fake_str = std::str::from_utf8(&fake).unwrap_or_default();
+                    Password::new(
+                        Some(salt.clone()),
+                        hash_md5_password(&presented_user, fake_str, &salt).into_bytes(),
+                    )
+                }
+                AuthMode::Cleartext => {
+                    let (_, fake) = mock_scram_credentials(&password, &presented_user);
+                    Password::new(None, fake)
+                }
+                AuthMode::Trust => {
+                    return Err(PgWireError::InvalidPassword(presented_user));
+                }
+            });
+        }
         Ok(match self.mode {
             AuthMode::Scram => {
-                let salt = random_bytes(16)?;
+                // M2-1: stable per-user salt (see
+                // `stable_scram_salt`), not re-randomised per
+                // connection; roles: SASLprep the configured
+                // password before deriving the salted password.
+                let salt = stable_scram_salt(
+                    &self.scram_salt_secret,
+                    b"esuyo-scram-known-salt:v1:",
+                    &self.user,
+                );
+                let password = crate::sql::roles::saslprep_password(&password);
                 Password::new(
                     Some(salt.clone()),
                     gen_salted_password(&password, &salt, SCRAM_ITERATIONS),
@@ -773,6 +1012,75 @@ impl AuthSource for EsuyoAuthSource {
             AuthMode::Cleartext => Password::new(None, password.into_bytes()),
             AuthMode::Trust => Password::new(None, Vec::new()),
         })
+    }
+
+    async fn verify_password(
+        &self,
+        login: &LoginInfo,
+        presented_password: &[u8],
+    ) -> PgWireResult<Option<()>> {
+        let presented_user = login.user().unwrap_or_default().to_string();
+        if self.catalog_role(&presented_user).is_some() {
+            let engine = self.engine.as_ref().expect("catalog role implies engine");
+            if engine.role_can_login(&presented_user)
+                && engine.verify_role_cleartext(&presented_user, presented_password)
+            {
+                return Ok(None);
+            }
+            return Err(PgWireError::InvalidPassword(presented_user));
+        }
+        if presented_user == self.user
+            && crate::sql::roles::cleartext_password_matches(
+                self.password.as_deref().unwrap_or_default(),
+                presented_password,
+            )
+        {
+            return Ok(None);
+        }
+        Err(PgWireError::InvalidPassword(presented_user))
+    }
+
+    async fn get_scram_secret(&self, login: &LoginInfo) -> PgWireResult<(ScramSecret, Option<()>)> {
+        let presented_user = login.user().unwrap_or_default().to_string();
+        if let Some(_def) = self.catalog_role(&presented_user) {
+            let engine = self.engine.as_ref().expect("catalog role implies engine");
+            if engine.role_can_login(&presented_user) {
+                if let Some(parts) = engine.role_scram_parts(&presented_user) {
+                    return Ok((
+                        ScramSecret::Verifier {
+                            salt: parts.salt,
+                            iterations: parts.iterations,
+                            stored_key: parts.stored_key,
+                            server_key: parts.server_key,
+                        },
+                        None,
+                    ));
+                }
+            }
+            // Same failure path for expired/passwordless catalog
+            // roles: stable mock salt + fake password (M2-1).
+            return Ok((self.mock_scram_secret(&presented_user), None));
+        }
+        if presented_user == self.user {
+            let password = self.password.clone().unwrap_or_default();
+            let password = crate::sql::roles::saslprep_password(&password);
+            // M2-1: stable per-user salt, not re-randomised.
+            let salt = stable_scram_salt(
+                &self.scram_salt_secret,
+                b"esuyo-scram-known-salt:v1:",
+                &self.user,
+            );
+            return Ok((
+                ScramSecret::SaltedPassword {
+                    salted_password: gen_salted_password(&password, &salt, SCRAM_ITERATIONS),
+                    salt,
+                },
+                None,
+            ));
+        }
+        // Unknown user: mock credentials (M-3/M2-1), never an early
+        // refusal or the recognisable constant dummy verifier.
+        Ok((self.mock_scram_secret(&presented_user), None))
     }
 }
 
@@ -811,6 +1119,37 @@ impl StartupHandler for TrustStartupHandler {
     }
 }
 
+/// Presented username stashed for the auth-throttle bookkeeping
+/// across pgwire's per-message startup rounds (M-4). Round 4: the
+/// username is only *remembered* at Startup - no slot is reserved
+/// and nothing sleeps before the credential check, so a correct
+/// password always takes the fast path. The delay is claimed only
+/// once the attempt has actually failed (see
+/// `AuthThrottle::claim_failure`).
+struct AuthAttemptUser(String);
+
+/// Round 6: the connection's `max_connections` permit, stored in the
+/// client extensions so the startup handler can release it before
+/// parking a verified failure (a parked failure holds no permit).
+struct PermitSlot(Arc<std::sync::Mutex<Option<tokio::sync::OwnedSemaphorePermit>>>);
+
+impl PermitSlot {
+    fn new(permit: Option<tokio::sync::OwnedSemaphorePermit>) -> Self {
+        PermitSlot(Arc::new(std::sync::Mutex::new(permit)))
+    }
+
+    fn release(&self) {
+        if let Ok(mut g) = self.0.lock() {
+            let _ = g.take();
+        }
+    }
+}
+
+/// Marker set when a budget-full verified failure has finished its
+/// horizon hold: handle_connection closes the socket without writing
+/// any PostgreSQL error frame.
+struct SilentAuthDrop;
+
 /// Dispatches startup handling to the concrete handler for the
 /// configured auth mode.
 struct EnumStartupHandler {
@@ -829,12 +1168,161 @@ impl StartupHandler for EnumStartupHandler {
         C::Error: Debug,
         PgWireError: From<<C as Sink<PgWireBackendMessage>>::Error>,
     {
-        match &self.inner.startup {
+        // Role login gate + per-role CONNECTION LIMIT, checked from
+        // the startup packet BEFORE the inner handler runs: after
+        // `finish_authentication` has sent AuthenticationOk +
+        // ReadyForQuery an error frame arrives too late (the client
+        // has already connected). Password modes enforce the login
+        // gate in the AuthSource; trust mode has no AuthSource check,
+        // so it is enforced here once roles exist.
+        let startup_user = match &message {
+            PgWireFrontendMessage::Startup(startup) => startup.parameters.get("user").cloned(),
+            _ => None,
+        };
+        if let Some(user) = &startup_user {
+            if matches!(self.inner.startup, StartupKind::Trust(_))
+                && self.inner.engine.has_roles()
+                && !self.inner.engine.role_can_login(user)
+            {
+                return Err(PgWireError::UserError(Box::new(err_info(
+                    "28000",
+                    format!("role \"{user}\" does not exist"),
+                ))));
+            }
+            // Atomically reserve a CONNECTION LIMIT slot (R5-4): the
+            // session is only counted once `session_state` registers
+            // it, which happens after ReadyForQuery is sent — two
+            // racing logins could otherwise both pass the check and
+            // exceed the limit. The reservation guard transfers the
+            // slot to the registered session (see `session_state`)
+            // or releases it on auth failure/disconnect.
+            if !self.inner.engine.reserve_role_connection(user) {
+                return Err(PgWireError::UserError(Box::new(err_info(
+                    "53300",
+                    "sorry, too many clients already".to_string(),
+                ))));
+            }
+            client
+                .session_extensions()
+                .insert::<RoleConnReservation>(RoleConnReservation {
+                    engine: Arc::clone(&self.inner.engine),
+                    user: user.clone(),
+                    released: AtomicBool::new(false),
+                });
+        }
+        // M-4: throttle repeated authentication failures. The delay
+        // is keyed to the source IP (hard) and the presented username
+        // (soft, capped low so an attacker cannot lock the legitimate
+        // user out from another address). Trust mode has no password
+        // to guess and is exempt.
+        //
+        // pgwire drives multi-round auth (SCRAM/MD5/cleartext) by
+        // calling `on_startup` once per message: the Startup round
+        // returns Ok with a challenge sent (state =
+        // AuthenticationInProgress), the password round returns the
+        // verdict. So: delay only on the Startup round, remember the
+        // presented username in session extensions for later rounds,
+        // count failures on Err, and count success only once the
+        // handler leaves the authentication states.
+        let throttle = &self.inner.auth_throttle;
+        let throttled = self.inner.config.auth != AuthMode::Trust && throttle.enabled();
+        let ip = client.socket_addr().ip();
+        let is_startup = matches!(message, PgWireFrontendMessage::Startup(_));
+        let presented_user = if is_startup {
+            match &message {
+                PgWireFrontendMessage::Startup(s) => {
+                    s.parameters.get("user").cloned().unwrap_or_default()
+                }
+                _ => String::new(),
+            }
+        } else {
+            client
+                .session_extensions()
+                .get::<AuthAttemptUser>()
+                .map(|u| u.0.clone())
+                .unwrap_or_default()
+        };
+        // Round 4: remember the presented username for the later
+        // (password) rounds, but do NOT reserve/sleep here - that
+        // pre-auth queue is what locked legitimate same-IP logins
+        // behind an attacker's burst (B3 regression). The
+        // credential check runs immediately; only a verified
+        // failure below claims a (capped, staggered) delay before
+        // its error is sent, and a correct password never waits.
+        if throttled && is_startup {
+            client
+                .session_extensions()
+                .insert::<AuthAttemptUser>(AuthAttemptUser(presented_user.clone()));
+        }
+        let result = match &self.inner.startup {
             StartupKind::Scram(h) => h.on_startup(client, message).await,
             StartupKind::Md5(h) => h.on_startup(client, message).await,
             StartupKind::Cleartext(h) => h.on_startup(client, message).await,
             StartupKind::Trust(h) => h.on_startup(client, message).await,
-        }?;
+        };
+        if throttled {
+            match &result {
+                Ok(()) => {
+                    if !matches!(
+                        client.state(),
+                        pgwire::api::PgWireConnectionState::AwaitingStartup
+                            | pgwire::api::PgWireConnectionState::AuthenticationInProgress
+                    ) {
+                        throttle.record_success(ip, &presented_user);
+                    }
+                }
+                Err(_) => {
+                    // The attempt actually failed: park its answer
+                    // until the GCRA/backoff slot. The max_connections
+                    // permit is released first so parked failures can
+                    // never exhaust the connection pool, and the parked
+                    // budget is tracked separately by the throttle.
+                    match throttle.claim_failure(ip, &presented_user) {
+                        crate::auth_throttle::FailureDecision::Delayed(wait, permit) => {
+                            if !wait.is_zero() {
+                                if let Some(slot) = client.session_extensions().get::<PermitSlot>()
+                                {
+                                    slot.release();
+                                }
+                                if let Some(res) =
+                                    client.session_extensions().get::<RoleConnReservation>()
+                                {
+                                    res.release();
+                                }
+                                tokio::time::sleep(wait).await;
+                            }
+                            drop(permit);
+                        }
+                        crate::auth_throttle::FailureDecision::DropAfter(wait) => {
+                            if let Some(slot) = client.session_extensions().get::<PermitSlot>() {
+                                slot.release();
+                            }
+                            if let Some(res) =
+                                client.session_extensions().get::<RoleConnReservation>()
+                            {
+                                res.release();
+                            }
+                            tokio::time::sleep(wait).await;
+                            client
+                                .session_extensions()
+                                .insert::<SilentAuthDrop>(SilentAuthDrop);
+                            return Err(PgWireError::ApiError(Box::new(std::io::Error::other(
+                                "parked authentication drop",
+                            ))));
+                        }
+                    }
+                }
+            }
+        }
+        result?;
+        if matches!(
+            client.state(),
+            pgwire::api::PgWireConnectionState::ReadyForQuery
+        ) {
+            // Create the session state now so the role identity is
+            // registered (and counted) for the connection's lifetime.
+            let _ = session_state(&*client, &self.inner.engine);
+        }
         register_pg_session(client);
         Ok(())
     }
@@ -845,6 +1333,32 @@ impl StartupHandler for EnumStartupHandler {
 /// intentionally never read: dropping it is the whole point.
 #[allow(dead_code)]
 struct PgSessionRegistration(crate::sql::sessions::SessionGuard);
+
+/// RAII CONNECTION LIMIT reservation for one in-flight login (R5-4):
+/// taken at startup before authentication, released exactly once —
+/// either when `session_state` registers the real session (the slot
+/// transfers to the session count) or when the connection's
+/// extensions are dropped (auth failure / disconnect). Dropping the
+/// guard is the release path; `release` is idempotent.
+struct RoleConnReservation {
+    engine: Arc<Engine>,
+    user: String,
+    released: AtomicBool,
+}
+
+impl RoleConnReservation {
+    fn release(&self) {
+        if !self.released.swap(true, Ordering::SeqCst) {
+            self.engine.release_role_connection(&self.user);
+        }
+    }
+}
+
+impl Drop for RoleConnReservation {
+    fn drop(&mut self) {
+        self.release();
+    }
+}
 
 /// Publish one pgwire connection in the shared session registry so SQL
 /// (`pg_stat_activity`, `pg_cancel_backend`) can see it. The guard is
@@ -892,6 +1406,9 @@ struct SessionState {
     /// callers that have no pgwire session). Also keys the engine's
     /// explicit-transaction staging buffer for this connection.
     seq_session_id: u64,
+    /// Authenticated role name for this connection (session identity
+    /// registered with the engine at session-state creation).
+    auth_user: String,
     /// Engine back-reference for the `Drop` rollback below: a
     /// connection that disappears mid-block must discard its staged
     /// rows (they were never landed, so this is a pure buffer drop).
@@ -1049,6 +1566,7 @@ impl Drop for SessionState {
         // were never landed, so nothing else is owed.
         if let Some(engine) = &self.engine {
             let _ = engine.explicit_tx_rollback(self.seq_session_id);
+            engine.clear_role_session(self.seq_session_id);
             // Connection close cleanup: subscriptions, pending
             // notifications and any held row locks die with the
             // session (the rollback above already released locks
@@ -1063,16 +1581,33 @@ fn session_state<C>(client: &C, engine: &Arc<Engine>) -> Arc<std::sync::Mutex<Se
 where
     C: ClientInfo,
 {
-    client.session_extensions().get_or_insert_with(|| {
+    let state = client.session_extensions().get_or_insert_with(|| {
         let mut state = SessionState::default();
         state.seq_session_id = NEXT_SEQUENCE_SESSION.fetch_add(1, Ordering::Relaxed);
         state.engine = Some(Arc::clone(engine));
+        let user = client
+            .metadata()
+            .get(pgwire::api::METADATA_USER)
+            .cloned()
+            .unwrap_or_else(|| engine.bootstrap_user());
+        state.auth_user = user.clone();
+        engine.register_role_session(state.seq_session_id, &user);
         // Startup timezone/styles (review tz3/T8): seed from the
         // startup packet metadata saved at connect time.
         let metadata = client.metadata().clone();
         seed_params_from_startup(&metadata, &mut state.params);
         std::sync::Mutex::new(state)
-    })
+    });
+    // R5-4: the registered session now counts against the CONNECTION
+    // LIMIT itself, so release the login reservation taken at
+    // startup (transfers the slot; no gap, no double count). Done
+    // AFTER `get_or_insert_with` returns: pgwire holds the
+    // extensions write lock while running the closure, so touching
+    // the extensions from inside it would deadlock.
+    if let Some(reservation) = client.session_extensions().get::<RoleConnReservation>() {
+        reservation.release();
+    }
+    state
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1080,6 +1615,9 @@ enum SessionCmd {
     Set(Vec<(String, String)>),
     /// `SET LOCAL ...`: transactional-scope only (review N21).
     SetLocal(Vec<(String, String)>),
+    /// `SET ROLE` / `SET SESSION AUTHORIZATION` / `RESET ROLE`: falls
+    /// through to the engine, which owns role-session identity.
+    RoleSet(String),
     Reset(Option<String>),
     Show(String),
     ShowAll,
@@ -1369,6 +1907,28 @@ fn classify(sql: &str) -> SessionCmd {
     let (word, rest) = first_word(s);
     match word.as_str() {
         "SET" => {
+            // `SET ROLE`, `SET [SESSION|LOCAL] ROLE`,
+            // `SET SESSION AUTHORIZATION`: engine-owned identity.
+            {
+                let (w1, a1) = first_word(rest.trim_start());
+                let (w1, a1) = if w1 == "SESSION" || w1 == "LOCAL" {
+                    first_word(a1.trim_start())
+                } else {
+                    (w1, a1)
+                };
+                if w1 == "ROLE" {
+                    return SessionCmd::RoleSet(sql.to_string());
+                }
+                if w1 == "SESSION" {
+                    let (w2, _) = first_word(a1.trim_start());
+                    if w2 == "AUTHORIZATION" {
+                        return SessionCmd::RoleSet(sql.to_string());
+                    }
+                }
+                if w1 == "AUTHORIZATION" {
+                    return SessionCmd::RoleSet(sql.to_string());
+                }
+            }
             // `SET TRANSACTION ISOLATION LEVEL <level>` and
             // `SET SESSION CHARACTERISTICS AS TRANSACTION
             // ISOLATION LEVEL <level>` (pgjdbc's
@@ -1449,6 +2009,8 @@ fn classify(sql: &str) -> SessionCmd {
             }
             if name.eq_ignore_ascii_case("ALL") || name.is_empty() {
                 SessionCmd::Reset(None)
+            } else if name.eq_ignore_ascii_case("ROLE") {
+                SessionCmd::RoleSet(sql.to_string())
             } else {
                 SessionCmd::Reset(Some(name.to_ascii_lowercase()))
             }
@@ -1747,10 +2309,15 @@ fn err_info(code: &str, message: String) -> ErrorInfo {
 fn map_engine_error(e: &EngineError) -> ErrorInfo {
     let code = match e {
         EngineError::Parse(_) => "42601",
+        // PostgreSQL raises 54001 (statement_too_complex) with the
+        // message "stack depth limit exceeded" for over-deep input.
+        EngineError::StackDepthExceeded(_) => "54001",
         EngineError::TableNotFound(_) => "42P01",
         EngineError::UnknownColumn(_) => "42703",
         EngineError::TableExists(_) => "42P07",
         EngineError::DivisionByZero => "22012",
+        EngineError::FloatDomain(msg) if msg.starts_with("cannot take logarithm") => "2201E",
+        EngineError::FloatDomain(_) => "2201F",
         EngineError::Overflow(_) => "22003",
         EngineError::Unsupported(_) => "0A000",
         EngineError::UndefinedFunction(_) => "42883",
@@ -1759,7 +2326,8 @@ fn map_engine_error(e: &EngineError) -> ErrorInfo {
         EngineError::TypeError(msg)
             if msg.starts_with("frame starting from following row")
                 || msg.starts_with("frame starting from current row")
-                || msg.starts_with("frame ending at preceding row") =>
+                || msg.starts_with("frame ending at preceding row")
+                || msg.starts_with("cannot copy window") =>
         {
             "42P20"
         }
@@ -1809,16 +2377,16 @@ fn map_engine_error(e: &EngineError) -> ErrorInfo {
         {
             "22008"
         }
-        EngineError::TypeError(msg)
-            if msg.starts_with("invalid timestamp literal")
-                || msg.starts_with("invalid input syntax for type timestamp")
-                || msg.starts_with("invalid input syntax for type date")
-                || msg.starts_with("invalid input syntax for type time") =>
-        {
-            // PostgreSQL reports malformed date/time literals as 22007
-            // (invalid_datetime_format).
+        EngineError::TypeError(msg) if msg.starts_with("invalid timestamp literal") => {
+            // PostgreSQL reports malformed timestamp literals as
+            // 22007 (invalid_datetime_format).
             "22007"
         }
+        // PostgreSQL: `cannot cast type X to Y` is 42846
+        // (cannot_coerce); float domain errors are 2201E/2201F.
+        EngineError::TypeError(msg) if msg.starts_with("cannot cast") => "42846",
+        EngineError::TypeError(msg) if msg.starts_with("cannot take logarithm") => "2201E",
+        EngineError::TypeError(msg) if msg.starts_with("cannot take square root") => "2201F",
         EngineError::TypeError(msg) => {
             if msg.contains("overflow") {
                 "22003"
@@ -1852,6 +2420,7 @@ fn map_engine_error(e: &EngineError) -> ErrorInfo {
         EngineError::PayloadTooLong => "54000",
         EngineError::LockNotAvailable(_) => "55P03",
         EngineError::DeadlockDetected(_) => "40P01",
+        EngineError::InExplicitTransaction(_) => "25001",
         // Schema-change / atomic-COPY mappings (design §6).
         EngineError::DuplicateColumn(_) => "42701",
         EngineError::DependentColumn(_) => "2BP01",
@@ -1867,6 +2436,10 @@ fn map_engine_error(e: &EngineError) -> ErrorInfo {
         EngineError::InvalidColumnReference(_) => "42P10",
         EngineError::ConflictTargetMismatch(_) => "42P10",
         EngineError::PkIndexLimit(_) => "53400",
+        EngineError::InvalidGrantOperation(_) => "0LP01",
+        EngineError::InvalidParameterValue(_) => "22023",
+        EngineError::PermissionDenied(_) => "42501",
+        EngineError::UndefinedRole(_) => "42704",
         EngineError::SeqUndefined(_) => "55000",
         EngineError::PartitionClosed(_) => "55000",
         EngineError::SchemaMismatch(_) => "55000",
@@ -1885,6 +2458,12 @@ fn map_engine_error(e: &EngineError) -> ErrorInfo {
         {
             "53100"
         }
+        // F3 (durability audit): corrupt on-disk data files are
+        // data_corrupted (XX001), a corrupt replication log is
+        // XX002 — both distinct from the generic internal XX000 so
+        // operators can tell media corruption from engine bugs.
+        EngineError::CorruptColumnFile(_) => "XX001",
+        EngineError::CorruptLog(_) => "XX002",
         _ => "XX000",
     };
     err_info(code, e.to_string())
@@ -1961,16 +2540,159 @@ fn field_format(format: Option<&Format>, idx: usize) -> FieldFormat {
     }
 }
 
-/// `jsonb` and PostgreSQL arrays have real binary wire encodings that this
-/// engine does not produce: the cells hold the *text-format* representation.
-/// Reporting such a field as binary would send text bytes under a binary
-/// format code, which clients (e.g. psycopg's jsonb/array loaders) cannot
-/// decode. Report and encode them as text instead so the client's text
-/// loader is used. `json`'s binary representation is its raw text bytes,
-/// so it is safe to leave as binary.
+/// PostgreSQL element OID for an array type OID this engine models
+/// (`1007` -> 23 for `_int4`, ...); `None` for non-encodable arrays.
+fn pg_array_elem_oid(array_oid: u32) -> Option<u32> {
+    Some(match array_oid {
+        1000 => 16,        // _bool
+        1005 => 21,        // _int2
+        1007 => 23,        // _int4
+        1009 => 25,        // _text
+        1015 => 1043,      // _varchar
+        1016 | 1020 => 20, // _int8 (1020 is the legacy alias)
+        1021 => 700,       // _float4
+        1022 => 701,       // _float8
+        1115 => 1114,      // _timestamp
+        1182 => 1082,      // _date
+        1183 => 1083,      // _time
+        1185 => 1184,      // _timestamptz
+        1187 => 1186,      // _interval
+        1231 => 1700,      // _numeric
+        2951 => 2950,      // _uuid
+        _ => return None,
+    })
+}
+
+/// Whether this engine can produce the real PostgreSQL binary wire
+/// encoding for arrays of this type (element types with a text ->
+/// binary element encoder below). `jsonb[]` (3807) is excluded: its
+/// binary form is PostgreSQL's internal jsonb representation.
+fn array_binary_encodable(array_oid: u32) -> bool {
+    pg_array_elem_oid(array_oid).is_some()
+}
+
+/// Encode one array element's text leaf in the element type's binary
+/// format (the bytes after the per-element length prefix).
+fn put_pg_binary_array_elem(
+    buf: &mut BytesMut,
+    array_oid: u32,
+    leaf: &str,
+    zone: crate::sql::tz::Zone,
+) {
+    match array_oid {
+        1000 => buf.put_u8(u8::from(
+            leaf.eq_ignore_ascii_case("t") || leaf.eq_ignore_ascii_case("true"),
+        )),
+        1005 => buf.put_i16(leaf.parse::<i64>().unwrap_or(0) as i16),
+        1007 => buf.put_i32(leaf.parse::<i64>().unwrap_or(0) as i32),
+        1016 | 1020 => buf.put_i64(leaf.parse::<i64>().unwrap_or(0)),
+        1021 => buf.put_f32(leaf.parse::<f32>().unwrap_or(0.0)),
+        1022 => buf.put_f64(leaf.parse::<f64>().unwrap_or(0.0)),
+        1009 | 1015 => buf.put_slice(leaf.as_bytes()),
+        1115 => {
+            let us = crate::sql::value::parse_timestamp_ns(leaf)
+                .map(|ns| ns.div_euclid(1_000).saturating_sub(PG_EPOCH_US))
+                .unwrap_or(0);
+            buf.put_i64(us);
+        }
+        1182 => {
+            let days = crate::sql::value::parse_date_ns(leaf)
+                .map(crate::sql::value::date_to_pg_days)
+                .unwrap_or(0);
+            buf.put_i32(days);
+        }
+        1183 => {
+            let us = crate::sql::value::parse_time_ns(leaf)
+                .map(|ns| ns.div_euclid(1_000))
+                .unwrap_or(0);
+            buf.put_i64(us);
+        }
+        1185 => {
+            let us = crate::sql::value::parse_timestamptz_ns(leaf, zone)
+                .map(|ns| ns.div_euclid(1_000).saturating_sub(PG_EPOCH_US))
+                .unwrap_or(0);
+            buf.put_i64(us);
+        }
+        1187 => {
+            let (us, days, months) = match crate::sql::tz::parse_interval_full(leaf) {
+                Some(v) => (v.ns.div_euclid(1_000), v.days as i32, v.months as i32),
+                None => (0, 0, 0),
+            };
+            buf.put_i64(us);
+            buf.put_i32(days);
+            buf.put_i32(months);
+        }
+        1231 => {
+            if let Ok(d) = crate::decimal::Decimal::parse(leaf) {
+                buf.put_slice(&d.to_pg_binary());
+            }
+        }
+        2951 => match crate::uuid::Uuid::parse(leaf) {
+            Ok(u) => buf.put_slice(u.as_bytes()),
+            Err(_) => buf.put_slice(&[0u8; 16]),
+        },
+        _ => buf.put_slice(leaf.as_bytes()),
+    }
+}
+
+/// Encode a PostgreSQL array-literal text value in the binary array
+/// wire format: dimension count, has-nulls flag, element type OID,
+/// per-dimension size and lower bound (1), then per element a length
+/// prefix (`-1` for NULL) and the element's binary representation.
+/// Falls back to the raw text bytes for unparseable input (defensive;
+/// the engine only ever stores canonical array-literal text here).
+fn put_pg_binary_array(buf: &mut BytesMut, array_oid: u32, text: &str, zone: crate::sql::tz::Zone) {
+    let Some(elem_oid) = pg_array_elem_oid(array_oid) else {
+        buf.put_slice(text.as_bytes());
+        return;
+    };
+    let Some(node) = crate::sql::array_value::parse_nested(text) else {
+        buf.put_slice(text.as_bytes());
+        return;
+    };
+    let shape = crate::sql::array_value::uniform_shape(&node).unwrap_or_default();
+    let leaves = crate::sql::array_value::leaves(&node);
+    if shape.is_empty() || shape.as_slice() == [0] {
+        buf.put_i32(0); // ndims
+        buf.put_i32(0); // has-nulls
+        buf.put_i32(elem_oid as i32);
+        return;
+    }
+    buf.put_i32(shape.len() as i32);
+    buf.put_i32(i32::from(leaves.iter().any(|l| l.is_none())));
+    buf.put_i32(elem_oid as i32);
+    for dim in &shape {
+        buf.put_i32(*dim as i32);
+        buf.put_i32(1); // lower bound
+    }
+    for leaf in leaves {
+        match leaf {
+            None => buf.put_i32(-1),
+            Some(s) => {
+                let mut elem = BytesMut::new();
+                put_pg_binary_array_elem(&mut elem, array_oid, &s, zone);
+                buf.put_i32(elem.len() as i32);
+                buf.put_slice(&elem);
+            }
+        }
+    }
+}
+
+/// `jsonb` has a real binary wire encoding this engine does not
+/// produce: the cells hold the *text-format* representation.
+/// Reporting such a field as binary would send text bytes under a
+/// binary format code, which clients (e.g. psycopg's jsonb loader)
+/// cannot decode. Report and encode it as text instead so the
+/// client's text loader is used. Arrays of encodable element types
+/// honour the client's requested format with the real binary array
+/// encoding (`put_pg_binary_array`, H6); `json`'s binary
+/// representation is its raw text bytes, so it is safe to leave as
+/// binary.
 fn field_format_for_type(ty: SqlType, format: Option<&Format>, idx: usize) -> FieldFormat {
     match ty {
-        SqlType::Jsonb | SqlType::Array(_) => FieldFormat::Text,
+        SqlType::Jsonb => FieldFormat::Text,
+        SqlType::Array(oid) if array_binary_encodable(oid) => field_format(format, idx),
+        SqlType::Array(_) => FieldFormat::Text,
         _ => field_format(format, idx),
     }
 }
@@ -2221,17 +2943,9 @@ fn put_timestamp_text(buf: &mut BytesMut, ns: i64, digits: usize) {
 /// follow `Value::to_text` semantics treat NaN as NULL before
 /// calling (see `encode_field` / `encode_field_from_column`).
 fn put_f64_text(buf: &mut BytesMut, v: f64) {
-    if v.is_infinite() {
-        buf.put_slice(if v > 0.0 { b"Infinity" } else { b"-Infinity" });
-    } else if v.is_nan() {
-        buf.put_slice(b"NaN");
-    } else if v == 0.0 {
-        // PG renders negative zero as `0`, matching `format_float`.
-        buf.put_u8(b'0');
-    } else {
-        use std::fmt::Write as _;
-        let _ = write!(BytesMutWriter(buf), "{v}");
-    }
+    // Single source of truth: PostgreSQL float8 text rendering
+    // (scientific thresholds, `NaN`/`Infinity` spellings, `-0` -> `0`).
+    let _ = crate::sql::value::write_float(v, &mut BytesMutWriter(buf));
 }
 
 /// Initial per-row buffer capacity: 4 bytes of length prefix plus a
@@ -2312,7 +3026,17 @@ fn encode_field(
                 Type::FLOAT4 => buf.put_f32(*v as f32),
                 _ => buf.put_f64(*v),
             },
-            Value::Text(s) => buf.put_slice(s.as_bytes()),
+            // Array-typed fields carry PG array-literal text; in
+            // binary format they must be re-encoded as real PG
+            // binary arrays, not sent as raw text bytes (H6).
+            Value::Text(s) => {
+                let oid = field.datatype().oid();
+                if array_binary_encodable(oid) {
+                    put_pg_binary_array(buf, oid, s, zone);
+                } else {
+                    buf.put_slice(s.as_bytes());
+                }
+            }
             Value::Timestamp(ns) | Value::TimestampTz(ns) => {
                 let us = ns.div_euclid(1_000).saturating_sub(PG_EPOCH_US);
                 buf.put_i64(us);
@@ -2334,13 +3058,13 @@ fn encode_field(
             Value::Uuid(u) => buf.put_slice(u.as_bytes()),
         }
     } else {
-        // Byte-identical to the old `value.to_text()` route (NaN float
-        // is NULL there), but with no per-cell String allocation.
+        // Byte-identical to the old `value.to_text()` route, but with
+        // no per-cell String allocation. A computed float NaN is a
+        // genuine value (`NaN` text / NaN bits), not NULL (H7).
         match value {
             Value::Null => is_null = true,
             Value::Bool(b) => buf.put_u8(if *b { b't' } else { b'f' }),
             Value::Long(v) => put_i64_text(buf, *v),
-            Value::Float(v) if v.is_nan() => is_null = true,
             Value::Float(v) => put_f64_text(buf, *v),
             Value::Text(s) => buf.put_slice(s.as_bytes()),
             Value::Timestamp(ns) => put_timestamp_text(buf, *ns, digits),
@@ -2579,7 +3303,17 @@ fn encode_field_from_column(
             },
             crate::ResultColumn::Text(_) | crate::ResultColumn::Symbol { .. } => {
                 match col.as_text_at(row_idx) {
-                    Some(Some(s)) => buf.put_slice(s.as_bytes()),
+                    Some(Some(s)) => {
+                        // Array-typed fields carry PG array-literal
+                        // text; binary format needs the real PG
+                        // binary array encoding (H6).
+                        let oid = field.datatype().oid();
+                        if array_binary_encodable(oid) {
+                            put_pg_binary_array(buf, oid, s, zone);
+                        } else {
+                            buf.put_slice(s.as_bytes());
+                        }
+                    }
                     _ => is_null = true,
                 }
             }
@@ -2618,8 +3352,8 @@ fn encode_field_from_column(
                 None => is_null = true,
             },
             crate::ResultColumn::Float(v) => match v.get(row_idx).copied().flatten() {
-                // Old route: Value::Float(NaN).to_text() is None (NULL).
-                Some(x) if x.is_nan() => is_null = true,
+                // Computed NaN is a genuine value (H7); storage NULLs
+                // already arrive as `None`.
                 Some(x) => put_f64_text(buf, x),
                 None => is_null = true,
             },
@@ -3227,9 +3961,10 @@ impl QueryParser for PgQueryParser {
             .iter()
             .map(|t| t.as_ref().map(|ty| ty.oid()).filter(|o| *o != 0))
             .collect();
-        // Session-level statements are accepted without engine prepare;
-        // everything else must at least parse.
-        if classify(sql) == SessionCmd::Other {
+        // Session-level statements and engine-owned role/privilege DDL
+        // are accepted without the sqlparser prepare pass (the engine's
+        // role interceptor executes them); everything else must parse.
+        if classify(sql) == SessionCmd::Other && !crate::sql::roles::is_role_statement_sql(sql) {
             if let Err(e) = self.inner.engine.parse_one(sql) {
                 return Err(PgWireError::UserError(Box::new(map_engine_error(&e))));
             }
@@ -3292,6 +4027,7 @@ impl QueryParser for PgQueryParser {
             ]),
             SessionCmd::Set(_)
             | SessionCmd::SetLocal(_)
+            | SessionCmd::RoleSet(_)
             | SessionCmd::Reset(_)
             | SessionCmd::Begin
             | SessionCmd::Commit
@@ -3316,6 +4052,12 @@ impl QueryParser for PgQueryParser {
                 format!("{word} is not supported by esuyo-tsdb"),
             )))),
             SessionCmd::Other => {
+                // Role/privilege/owner DDL is executed by the engine's
+                // role interceptor, not the planner: Describe reports
+                // NoData columns instead of failing in prepare_typed.
+                if crate::sql::roles::is_role_statement_sql(&stmt.sql) {
+                    return Ok(Vec::new());
+                }
                 let prepared = self
                     .inner
                     .engine
@@ -3656,6 +4398,278 @@ where
             }
         }
     }
+}
+
+/// PostgreSQL 18.7 GUC names settable at session level by a user or
+/// superuser, generated 2026-12-17 from `pg_settings WHERE context IN
+/// ('user','superuser') on the PG 18.7 oracle in ~/bench/tools/pgserver
+/// (scripts/review_limits7/pg_settings_dump.py), lower-cased and sorted;
+/// the same names (original case) are in tests/pg_user_settable.txt.
+/// Round-2 fix (review-limits-batch): the round-1 hand list missed 38
+/// of these (work_mem, jit, enable_*, ...) — a compatibility regression
+/// vs main/PG. Accepted-but-unimplemented names are stored for SHOW
+/// with no effect, exactly as on main.
+const PG_USER_SETTABLE_NAMES: &[&str] = &[
+    "allow_in_place_tablespaces",
+    "allow_system_table_mods",
+    "application_name",
+    "array_nulls",
+    "backend_flush_after",
+    "backslash_quote",
+    "backtrace_functions",
+    "bytea_output",
+    "check_function_bodies",
+    "client_connection_check_interval",
+    "client_encoding",
+    "client_min_messages",
+    "commit_delay",
+    "commit_siblings",
+    "composite_type_mismatch",
+    "compute_query_id",
+    "constraint_exclusion",
+    "cpu_index_tuple_cost",
+    "cpu_operator_cost",
+    "cpu_tuple_cost",
+    "createrole_self_grant",
+    "cursor_tuple_fraction",
+    "datestyle",
+    "deadlock_timeout",
+    "debug_discard_caches",
+    "debug_logical_replication_streaming",
+    "debug_parallel_query",
+    "debug_pretty_print",
+    "debug_print_parse",
+    "debug_print_plan",
+    "debug_print_rewritten",
+    "default_statistics_target",
+    "default_table_access_method",
+    "default_tablespace",
+    "default_text_search_config",
+    "default_toast_compression",
+    "default_transaction_deferrable",
+    "default_transaction_isolation",
+    "default_transaction_read_only",
+    "dynamic_library_path",
+    "effective_cache_size",
+    "effective_io_concurrency",
+    "enable_async_append",
+    "enable_bitmapscan",
+    "enable_distinct_reordering",
+    "enable_gathermerge",
+    "enable_group_by_reordering",
+    "enable_hashagg",
+    "enable_hashjoin",
+    "enable_incremental_sort",
+    "enable_indexonlyscan",
+    "enable_indexscan",
+    "enable_material",
+    "enable_memoize",
+    "enable_mergejoin",
+    "enable_nestloop",
+    "enable_parallel_append",
+    "enable_parallel_hash",
+    "enable_partition_pruning",
+    "enable_partitionwise_aggregate",
+    "enable_partitionwise_join",
+    "enable_presorted_aggregate",
+    "enable_self_join_elimination",
+    "enable_seqscan",
+    "enable_sort",
+    "enable_tidscan",
+    "escape_string_warning",
+    "event_triggers",
+    "exit_on_error",
+    "extension_control_path",
+    "extra_float_digits",
+    "file_copy_method",
+    "from_collapse_limit",
+    "geqo",
+    "geqo_effort",
+    "geqo_generations",
+    "geqo_pool_size",
+    "geqo_seed",
+    "geqo_selection_bias",
+    "geqo_threshold",
+    "gin_fuzzy_search_limit",
+    "gin_pending_list_limit",
+    "hash_mem_multiplier",
+    "icu_validation_level",
+    "idle_in_transaction_session_timeout",
+    "idle_session_timeout",
+    "ignore_checksum_failure",
+    "intervalstyle",
+    "io_combine_limit",
+    "jit",
+    "jit_above_cost",
+    "jit_dump_bitcode",
+    "jit_expressions",
+    "jit_inline_above_cost",
+    "jit_optimize_above_cost",
+    "jit_tuple_deforming",
+    "join_collapse_limit",
+    "lc_messages",
+    "lc_monetary",
+    "lc_numeric",
+    "lc_time",
+    "lo_compat_privileges",
+    "local_preload_libraries",
+    "lock_timeout",
+    "log_duration",
+    "log_error_verbosity",
+    "log_executor_stats",
+    "log_lock_failures",
+    "log_lock_waits",
+    "log_min_duration_sample",
+    "log_min_duration_statement",
+    "log_min_error_statement",
+    "log_min_messages",
+    "log_parameter_max_length",
+    "log_parameter_max_length_on_error",
+    "log_parser_stats",
+    "log_planner_stats",
+    "log_replication_commands",
+    "log_statement",
+    "log_statement_sample_rate",
+    "log_statement_stats",
+    "log_temp_files",
+    "log_transaction_sample_rate",
+    "logical_decoding_work_mem",
+    "maintenance_io_concurrency",
+    "maintenance_work_mem",
+    "max_parallel_maintenance_workers",
+    "max_parallel_workers",
+    "max_parallel_workers_per_gather",
+    "max_stack_depth",
+    "md5_password_warnings",
+    "min_parallel_index_scan_size",
+    "min_parallel_table_scan_size",
+    "output_plugin_libraries",
+    "parallel_leader_participation",
+    "parallel_setup_cost",
+    "parallel_tuple_cost",
+    "password_encryption",
+    "plan_cache_mode",
+    "quote_all_identifiers",
+    "random_page_cost",
+    "recursive_worktable_factor",
+    "restrict_nonsystem_relation_kind",
+    "row_security",
+    "scram_iterations",
+    "search_path",
+    "seq_page_cost",
+    "session_preload_libraries",
+    "session_replication_role",
+    "standard_conforming_strings",
+    "statement_timeout",
+    "stats_fetch_consistency",
+    "synchronize_seqscans",
+    "synchronous_commit",
+    "tcp_keepalives_count",
+    "tcp_keepalives_idle",
+    "tcp_keepalives_interval",
+    "tcp_user_timeout",
+    "temp_buffers",
+    "temp_file_limit",
+    "temp_tablespaces",
+    "timezone",
+    "timezone_abbreviations",
+    "trace_notify",
+    "trace_sort",
+    "track_activities",
+    "track_cost_delay_timing",
+    "track_counts",
+    "track_functions",
+    "track_io_timing",
+    "track_wal_io_timing",
+    "transaction_deferrable",
+    "transaction_isolation",
+    "transaction_read_only",
+    "transaction_timeout",
+    "transform_null_equals",
+    "update_process_title",
+    "vacuum_buffer_usage_limit",
+    "vacuum_cost_delay",
+    "vacuum_cost_limit",
+    "vacuum_cost_page_dirty",
+    "vacuum_cost_page_hit",
+    "vacuum_cost_page_miss",
+    "vacuum_failsafe_age",
+    "vacuum_freeze_min_age",
+    "vacuum_freeze_table_age",
+    "vacuum_max_eager_freeze_failure_rate",
+    "vacuum_multixact_failsafe_age",
+    "vacuum_multixact_freeze_min_age",
+    "vacuum_multixact_freeze_table_age",
+    "vacuum_truncate",
+    "wal_compression",
+    "wal_consistency_checking",
+    "wal_init_zero",
+    "wal_recycle",
+    "wal_sender_timeout",
+    "wal_skip_threshold",
+    "work_mem",
+    "xmlbinary",
+    "xmloption",
+    "zero_damaged_pages",
+];
+
+/// Whether a `SET` parameter name is recognised (limits-batch,
+/// review-wirefuzz2 L2-3; allowlist widened in round 2 per
+/// review-limits-batch): PostgreSQL rejects unknown names with
+/// `42704`, except custom variable classes (any name containing a
+/// dot, e.g. `myapp.x`, `esuyo.consistency`), which are stored
+/// verbatim. Accepted: every PG 18.7 user/superuser-settable GUC
+/// (`PG_USER_SETTABLE_NAMES`), the special-GUC/long-form names main
+/// accepted (`names` from SET NAMES, `role`, `session_authorization`,
+/// `authorization` from SET SESSION AUTHORIZATION), the names this
+/// server reports via SHOW (internal/postmaster context in PG), and
+/// exactly the three settable `esuyo_*` knobs — other `esuyo_*` names
+/// (read-only status values, startup-only knobs like
+/// `esuyo_repl_insecure_loopback`) are rejected like any unknown
+/// name. Names arrive lower-cased from `parse_set`.
+fn accepted_set_name(name: &str) -> bool {
+    if name.contains('.') {
+        return true;
+    }
+    if PG_USER_SETTABLE_NAMES.binary_search(&name).is_ok() {
+        return true;
+    }
+    matches!(
+        name,
+        "authorization"
+            | "esuyo_query_memory_limit"
+            | "esuyo_result_memory_limit"
+            | "esuyo_timestamp_precision"
+            | "in_hot_standby"
+            | "integer_datetimes"
+            | "is_superuser"
+            | "max_index_keys"
+            | "names"
+            | "port"
+            | "role"
+            | "server_encoding"
+            | "server_version"
+            | "server_version_num"
+            | "session_authorization"
+    )
+}
+
+/// Reject unrecognised `SET` names with PostgreSQL's `42704`
+/// (limits-batch, L2-3). Previously every name was silently
+/// stored, so `SHOW nosuchparam` happily returned the stored value
+/// and operators could believe a setting took effect when it did
+/// not (e.g. `SET esuyo_repl_insecure_loopback = on`).
+#[allow(clippy::result_large_err)]
+fn validate_set_names(pairs: &[(String, String)]) -> std::result::Result<(), ErrorInfo> {
+    for (name, _) in pairs {
+        if !accepted_set_name(name) {
+            return Err(err_info(
+                "42704",
+                format!("unrecognized configuration parameter \"{name}\""),
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// Validate `intervalstyle`/`datestyle` SET values (22023 on bogus
@@ -4006,6 +5020,22 @@ where
         },
         _ => return None,
     };
+    {
+        let sid = lock_session(session).seq_session_id;
+        let tables: Vec<String> = sel.table.iter().cloned().collect();
+        if !engine.session_may_select(sid, &tables) {
+            return None;
+        }
+        // Full plan-privilege check (column-level included): decline
+        // to the materialised path, which produces the canonical
+        // 42501 error.
+        if engine
+            .check_plan_privileges_for_session(sid, &plan)
+            .is_err()
+        {
+            return None;
+        }
+    }
 
     // The streaming arm must not bypass the preflight the normal SELECT
     // path runs before it touches any table. Currently that is the Raft
@@ -4566,7 +5596,9 @@ where
     }
     sessions.set_query(backend_pid, sql);
     let session_kind = match classify(sql) {
-        SessionCmd::Set(_) | SessionCmd::SetLocal(_) => Some(crate::ops::StatementKind::Set),
+        SessionCmd::Set(_) | SessionCmd::SetLocal(_) | SessionCmd::RoleSet(_) => {
+            Some(crate::ops::StatementKind::Set)
+        }
         SessionCmd::Reset(_) => Some(crate::ops::StatementKind::Reset),
         SessionCmd::Show(_) | SessionCmd::ShowAll => Some(crate::ops::StatementKind::Show),
         SessionCmd::Begin | SessionCmd::Savepoint(_) => Some(crate::ops::StatementKind::Begin),
@@ -4685,6 +5717,59 @@ impl Drop for StreamStatementRecorder {
     }
 }
 
+/// Log preview for one statement: first 500 chars, but truncated at
+/// the first standalone `PASSWORD` keyword so `CREATE/ALTER ROLE ...
+/// PASSWORD '<pw>'` literals never reach the log in plaintext.
+/// (A false positive — e.g. the word inside a string literal — only
+/// shortens the log line.)
+fn sql_preview_for_log(sql: &str) -> String {
+    let preview: String = sql.chars().take(500).collect();
+    let lower = preview.to_ascii_lowercase();
+    let bytes = lower.as_bytes();
+    let mut search_from = 0;
+    while let Some(rel) = lower[search_from..].find("password") {
+        let start = search_from + rel;
+        let end = start + "password".len();
+        let before_ok =
+            start == 0 || !(bytes[start - 1].is_ascii_alphanumeric() || bytes[start - 1] == b'_');
+        let after_ok =
+            end >= bytes.len() || !(bytes[end].is_ascii_alphanumeric() || bytes[end] == b'_');
+        if before_ok && after_ok {
+            return format!("{}<redacted>", &preview[..start]);
+        }
+        search_from = end;
+    }
+    preview
+}
+
+/// Whether `sql` is a `BACKUP TO '<dir>' …` statement (leading
+/// comments/whitespace ignored). BACKUP is a server-side directory
+/// operation, so the pg layer restricts it to the configured admin
+/// user before it ever reaches the engine.
+fn sql_is_backup(sql: &str) -> bool {
+    let mut s = sql.trim_start();
+    loop {
+        if let Some(rest) = s.strip_prefix("--") {
+            s = match rest.find('\n') {
+                Some(pos) => rest[pos + 1..].trim_start(),
+                None => return false,
+            };
+        } else if let Some(rest) = s.strip_prefix("/*") {
+            match rest.find("*/") {
+                Some(pos) => s = rest[pos + 2..].trim_start(),
+                None => return false,
+            }
+        } else {
+            break;
+        }
+    }
+    let word: String = s
+        .chars()
+        .take_while(|c| c.is_ascii_alphabetic() || *c == '_')
+        .collect();
+    word.eq_ignore_ascii_case("BACKUP")
+}
+
 /// Execute one statement (simple or extended) and produce a single
 /// `Response`. Session statements are answered here.
 async fn handle_sql_inner<C>(
@@ -4702,7 +5787,7 @@ where
     PgWireError: From<<C as Sink<PgWireBackendMessage>>::Error>,
 {
     if inner.config.log_queries {
-        let preview: String = sql.chars().take(500).collect();
+        let preview = sql_preview_for_log(sql);
         eprintln!(
             "[esuyo-pg] user={} db={} sql={preview}",
             client
@@ -4720,6 +5805,22 @@ where
             "54000",
             "statement exceeds the maximum message size".to_string(),
         )));
+    }
+    // BACKUP TO is superuser/admin-only: this single funnel serves
+    // both the simple and the extended protocol, so checking here
+    // authorizes every wire path. The library path remains available
+    // to embedders who own the process.
+    if sql_is_backup(sql) {
+        let client_user = client
+            .metadata()
+            .get(pgwire::api::METADATA_USER)
+            .map(String::as_str);
+        if client_user != Some(inner.config.user.as_str()) {
+            return Response::Error(Box::new(err_info(
+                "42501",
+                "permission denied: BACKUP requires the admin (superuser) account".to_string(),
+            )));
+        }
     }
     let cmd = classify(sql);
     let tx_status = client.transaction_status();
@@ -4746,6 +5847,11 @@ where
             )));
         }
         SessionCmd::Set(mut pairs) => {
+            // Reject unknown parameter names (42704), as PostgreSQL
+            // does (limits-batch, L2-3); custom dotted names pass.
+            if let Err(e) = validate_set_names(&pairs) {
+                return Response::Error(Box::new(e));
+            }
             // Validate the time zone eagerly (PostgreSQL rejects an
             // unknown zone at SET time with 22023). Accept the
             // `INTERVAL '5 hours'` form as a fixed offset, and store
@@ -4800,6 +5906,11 @@ where
             return Response::Execution(Tag::new("SET"));
         }
         SessionCmd::SetLocal(mut pairs) => {
+            // Unknown names are rejected (42704) even outside a
+            // transaction block, as PostgreSQL does (limits-batch).
+            if let Err(e) = validate_set_names(&pairs) {
+                return Response::Error(Box::new(e));
+            }
             // PostgreSQL SET LOCAL outside a transaction block is a
             // no-op with a 25001 warning; inside one it applies for
             // the block only and reverts at COMMIT/ROLLBACK alike
@@ -5228,6 +6339,17 @@ where
             return Response::Error(Box::new(err_info(code, msg)));
         }
         SessionCmd::CopyIn(spec) => {
+            {
+                let sid = lock_session(&session).seq_session_id;
+                if let Err(e) = inner.engine.check_copy_privilege(
+                    sid,
+                    &spec.table,
+                    spec.columns.as_deref(),
+                    true,
+                ) {
+                    return Response::Error(Box::new(map_engine_error(&e)));
+                }
+            }
             if spec.file_path.is_some() {
                 return copy_from_file_response(inner, &session, client, spec, started).await;
             }
@@ -5244,11 +6366,24 @@ where
             return resp;
         }
         SessionCmd::CopyOut(spec) => {
+            if spec.query.is_none() {
+                let sid = lock_session(&session).seq_session_id;
+                if let Err(e) = inner.engine.check_copy_privilege(
+                    sid,
+                    &spec.table,
+                    spec.columns.as_deref(),
+                    false,
+                ) {
+                    return Response::Error(Box::new(map_engine_error(&e)));
+                }
+            }
             if spec.file_path.is_some() {
                 return copy_to_file_response(inner, client, &session, spec, started).await;
             }
             return copy_out_response(inner, client, spec, started).await;
         }
+        // SET/RESET ROLE: engine-owned (try_role_statement).
+        SessionCmd::RoleSet(_) => {}
         SessionCmd::Other => {}
     }
 
@@ -5520,6 +6655,10 @@ fn start_copy_in(
         cancel_token,
         stage_session,
         stage_limit,
+        // Resolved on the session thread like `stage_limit`: the
+        // COPY data path has no statement guard, so the retained
+        // UNIQUE key set is bounded by this value (MED-1).
+        Some(resolve_query_memory_limit(inner, session)),
     ) {
         Ok(s) => s,
         Err(e) => return Response::Error(Box::new(map_engine_error(&e))),
@@ -5646,6 +6785,7 @@ where
         token.clone(),
         None,
         None,
+        Some(resolve_query_memory_limit(inner, session)),
     ) {
         Ok(s) => s,
         Err(e) => {
@@ -5868,6 +7008,13 @@ where
     if let Err(e) = crate::sql::ts_syntax::lock_cursor(&ts_cursor).finish() {
         arming.abort();
         return Response::Error(Box::new(map_engine_error(&e)));
+    }
+    {
+        let sid = lock_session(session).seq_session_id;
+        if let Err(e) = engine.check_plan_privileges_for_session(sid, &plan) {
+            arming.abort();
+            return Response::Error(Box::new(map_engine_error(&e)));
+        }
     }
     let dict = engine.symbol_snapshot();
     let now_ns = crate::sql::value::now_ns();
@@ -6158,6 +7305,7 @@ async fn subscription_response<C>(
     client: &mut C,
     spec: CopySpec,
     arming: QueryCancel,
+    sid: u64,
 ) -> Response
 where
     C: ClientInfo + Sink<PgWireBackendMessage> + Unpin + Send + Sync,
@@ -6169,7 +7317,7 @@ where
         lag_seq: inner.config.subscription_lag_seq,
         lag_secs: inner.config.subscription_lag_secs,
     };
-    match subscription::start_subscription(inner.engine.clone(), spec, arming, &limits) {
+    match subscription::start_subscription(inner.engine.clone(), spec, arming, &limits, sid) {
         Ok(Some((body, start_seq, ncols, format_code))) => {
             send_notice(
                 client,
@@ -6284,7 +7432,8 @@ where
 
     // Live subscription: a commit-following COPY-out (PUBSUB design).
     if spec.subscribe.is_some() {
-        return subscription_response(inner, client, spec, arming).await;
+        let sid = lock_session(&session).seq_session_id;
+        return subscription_response(inner, client, spec, arming, sid).await;
     }
     let tok = arming.token.clone();
     // One COPY TO statement. The streamed path hands this to the
@@ -6354,6 +7503,13 @@ where
     if let Err(e) = crate::sql::ts_syntax::lock_cursor(&ts_cursor).finish() {
         metrics.fail();
         return Response::Error(Box::new(map_engine_error(&e)));
+    }
+    {
+        let sid = lock_session(&session).seq_session_id;
+        if let Err(e) = engine.check_plan_privileges_for_session(sid, &plan) {
+            metrics.fail();
+            return Response::Error(Box::new(map_engine_error(&e)));
+        }
     }
     let dict = engine.symbol_snapshot();
     let now_ns = crate::sql::value::now_ns();
@@ -7065,6 +8221,12 @@ where
     let trailing = binds.saturating_sub(sets_len);
     let binds_sent = d.binds_sent;
     let timeout_ms = resolve_statement_timeout(inner, &session);
+    // Round-2 fix: the deferred-insert sub-paths below run the fast
+    // INSERT machinery on blocking threads; without installing the
+    // session limit as a `LimitOverride` they only ever saw the
+    // engine default, so a session `SET esuyo_query_memory_limit`
+    // (incl. bound-parameter payload charges) was invisible there.
+    let query_limit = resolve_query_memory_limit(inner, &session);
     // The statement deadline starts when the execute entered the
     // pipeline, not at flush: arm with the remaining budget
     // (ZERO once exhausted, which fails the batch before it
@@ -7116,6 +8278,7 @@ where
                 let engine = inner.engine.clone();
                 let tok = token.clone();
                 match run_engine_blocking_typed(engine, token.clone(), move |e| {
+                    let _limit = crate::sql::mem_budget::LimitOverride::new(query_limit);
                     e.execute_params_typed_cancel_in_session(
                         &sql_owned,
                         &set_owned,
@@ -7164,6 +8327,7 @@ where
             let sets_owned = d.sets.clone();
             let tok = token.clone();
             let handle = tokio::task::spawn_blocking(move || {
+                let _limit = crate::sql::mem_budget::LimitOverride::new(query_limit);
                 crate::sql::exec::try_execute_insert_many(
                     &engine,
                     &sql_owned,
@@ -7980,55 +9144,72 @@ async fn accept_loop(
     semaphore: Arc<Semaphore>,
     mut shutdown_rx: tokio::sync::oneshot::Receiver<()>,
 ) {
+    // Total accepted-socket ceiling: normal pre-auth + authenticated
+    // sessions (`max_connections`) plus parked/overflow-held sockets.
+    // Parked failures release their `max_connections` permit, so this
+    // is what bounds file descriptors. Beyond the ceiling a new TCP
+    // connection is closed immediately (never an auth answer).
+    let total_cap = inner.config.max_connections.max(1).saturating_add(
+        (inner.auth_throttle.parked_total_limit() as usize)
+            .saturating_mul(3)
+            .saturating_add(1024),
+    );
+    let total_sem = Arc::new(Semaphore::new(total_cap));
     loop {
         let accepted = tokio::select! {
             _ = &mut shutdown_rx => break,
             res = listener.accept() => res,
         };
         match accepted {
-            Ok((stream, _addr)) => match semaphore.clone().try_acquire_owned() {
-                Ok(permit) => {
-                    if inner.config.log_queries {
-                        eprintln!(
-                            "[esuyo-pg] connection acquired ({} permits left)",
-                            semaphore.available_permits()
-                        );
+            Ok((stream, _addr)) => {
+                let total_permit = match total_sem.clone().try_acquire_owned() {
+                    Ok(p) => p,
+                    Err(_) => continue,
+                };
+                match semaphore.clone().try_acquire_owned() {
+                    Ok(permit) => {
+                        if inner.config.log_queries {
+                            eprintln!(
+                                "[esuyo-pg] connection acquired ({} permits left)",
+                                semaphore.available_permits()
+                            );
+                        }
+                        let inner_clone = inner.clone();
+                        let conn_guard = inner.engine.metrics_registry().connection_guard();
+                        tokio::spawn(async move {
+                            let _total_permit = total_permit;
+                            let _conn_guard = conn_guard;
+                            handle_connection(stream, inner_clone, Some(permit)).await;
+                        });
                     }
-                    let inner_clone = inner.clone();
-                    let conn_guard = inner.engine.metrics_registry().connection_guard();
-                    tokio::spawn(async move {
-                        let _permit = permit;
-                        let _conn_guard = conn_guard;
-                        handle_connection(stream, inner_clone).await;
-                    });
-                }
-                Err(_) => {
-                    if inner.config.log_queries {
-                        eprintln!("[esuyo-pg] connection limit reached; rejecting");
-                    }
-                    tokio::spawn(async move {
-                        let mut stream = stream;
-                        let frame = too_many_connections_frame();
-                        let _ = stream.write_all(&frame).await;
-                        let _ = stream.shutdown().await;
-                        // Drain whatever the client already sent (usually
-                        // its startup packet) before dropping the socket:
-                        // closing with unread receive data triggers a TCP
-                        // RST that can discard the 53300 frame above before
-                        // the client reads it.
-                        let mut buf = [0u8; 1024];
-                        let _ = tokio::time::timeout(Duration::from_millis(500), async {
-                            loop {
-                                match stream.read(&mut buf).await {
-                                    Ok(0) | Err(_) => break,
-                                    Ok(_) => {}
+                    Err(_) => {
+                        if inner.config.log_queries {
+                            eprintln!("[esuyo-pg] connection limit reached; rejecting");
+                        }
+                        tokio::spawn(async move {
+                            let mut stream = stream;
+                            let frame = too_many_connections_frame();
+                            let _ = stream.write_all(&frame).await;
+                            let _ = stream.shutdown().await;
+                            // Drain whatever the client already sent (usually
+                            // its startup packet) before dropping the socket:
+                            // closing with unread receive data triggers a TCP
+                            // RST that can discard the 53300 frame above before
+                            // the client reads it.
+                            let mut buf = [0u8; 1024];
+                            let _ = tokio::time::timeout(Duration::from_millis(500), async {
+                                loop {
+                                    match stream.read(&mut buf).await {
+                                        Ok(0) | Err(_) => break,
+                                        Ok(_) => {}
+                                    }
                                 }
-                            }
-                        })
-                        .await;
-                    });
+                            })
+                            .await;
+                        });
+                    }
                 }
-            },
+            }
             Err(_) => {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
@@ -8047,6 +9228,122 @@ async fn accept_loop(
 struct LimitedFrameStream {
     inner: TcpStream,
     scanner: FrameScanner,
+}
+
+/// Process-wide (per-server) budget over the *declared* lengths of
+/// frames currently in flight (M-5). A client that declares a 64 MiB
+/// Bind/CopyData frame and then stalls pins pgwire's buffer growth
+/// for that connection; charging the declared length at header time
+/// bounds how many such stalls can exist at once, regardless of how
+/// many connections are open. The charge is released byte-by-byte as
+/// the body actually arrives (the buffer itself only ever holds
+/// bytes received). `max == 0` disables the budget.
+struct FrameMemoryBudget {
+    current: std::sync::atomic::AtomicUsize,
+    max: usize,
+}
+
+/// Default per-frame read deadline (B1): `ESUYO_FRAME_READ_TIMEOUT_SECS`,
+/// else 30 s. `0` disables. Shared knob name with the gateway and
+/// replication readers (each reads the same env var).
+fn frame_read_timeout_secs_from_env() -> u64 {
+    std::env::var("ESUYO_FRAME_READ_TIMEOUT_SECS")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .unwrap_or(30)
+}
+
+/// Bodies at or below this size may use the budget reserve (B1), so a
+/// small legitimate frame (e.g. `SELECT 1`) still gets through while
+/// large declared frames hold most of the budget.
+const SMALL_FRAME_RESERVE_BYTES: usize = 64 * 1024;
+
+/// Per-connection cap on one declared frame's budget charge (B1):
+/// at most a quarter of the total budget (at least 1 MiB when the
+/// budget allows it), so no single connection can take the whole
+/// budget with one declaration. With the default 256 MiB budget the
+/// cap is 64 MiB — exactly the largest regular data frame.
+fn per_connection_frame_cap(max_budget: usize) -> usize {
+    if max_budget == 0 {
+        usize::MAX
+    } else {
+        (max_budget / 4).max(max_budget.min(1024 * 1024))
+    }
+}
+
+impl FrameMemoryBudget {
+    fn new(max: usize) -> Self {
+        FrameMemoryBudget {
+            current: std::sync::atomic::AtomicUsize::new(0),
+            max,
+        }
+    }
+
+    /// Effective charge limit for a frame of `n` bytes (B1 reserve):
+    /// large frames may not consume the last 1/16 of the budget
+    /// (capped at 4 MiB); small frames may use the full budget. The
+    /// reserve guarantees headroom for small legitimate frames even
+    /// when stalled large frames hold the rest.
+    fn limit_for(&self, n: usize) -> usize {
+        if self.max == 0 {
+            return usize::MAX;
+        }
+        let reserve = (self.max / 16).min(4 * 1024 * 1024);
+        if n <= SMALL_FRAME_RESERVE_BYTES {
+            self.max
+        } else {
+            self.max - reserve
+        }
+    }
+
+    fn from_env() -> Self {
+        let max = std::env::var("ESUYO_FRAME_MEMORY_BUDGET_BYTES")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .unwrap_or(256 * 1024 * 1024);
+        FrameMemoryBudget::new(max)
+    }
+
+    fn try_charge(&self, n: usize) -> bool {
+        if self.max == 0 || n == 0 {
+            return true;
+        }
+        let limit = self.limit_for(n);
+        let mut cur = self.current.load(Ordering::SeqCst);
+        loop {
+            let next = match cur.checked_add(n) {
+                Some(v) => v,
+                None => return false,
+            };
+            if next > limit {
+                return false;
+            }
+            match self
+                .current
+                .compare_exchange(cur, next, Ordering::SeqCst, Ordering::SeqCst)
+            {
+                Ok(_) => return true,
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+
+    fn release(&self, n: usize) {
+        if n == 0 || self.max == 0 {
+            return;
+        }
+        let mut cur = self.current.load(Ordering::SeqCst);
+        loop {
+            let next = cur.saturating_sub(n);
+            match self
+                .current
+                .compare_exchange(cur, next, Ordering::SeqCst, Ordering::SeqCst)
+            {
+                Ok(_) => return,
+                Err(actual) => cur = actual,
+            }
+        }
+    }
 }
 
 /// Small-packet bound pgwire applies to message types other than
@@ -8073,11 +9370,53 @@ struct FrameScanner {
     header_len: usize,
     body_left: usize,
     overflow: bool,
+    /// Declared-but-not-yet-received bytes charged against the
+    /// shared `budget` for the frame currently in flight.
+    budget: Option<Arc<FrameMemoryBudget>>,
+    charged: usize,
+    /// Per-connection cap on one frame's charge (B1).
+    conn_cap: usize,
+    /// Per-frame read deadline (B1): a declared frame that does not
+    /// complete within this duration overflows the scanner (the
+    /// connection is then closed and the charge released). Zero
+    /// disables.
+    frame_timeout: Duration,
+    frame_deadline: Option<std::time::Instant>,
+}
+
+impl Drop for FrameScanner {
+    fn drop(&mut self) {
+        if let Some(b) = &self.budget {
+            b.release(self.charged);
+        }
+        self.charged = 0;
+    }
 }
 
 impl FrameScanner {
+    #[allow(dead_code)]
     fn new(max_message_bytes: usize) -> Self {
+        FrameScanner::with_budget(max_message_bytes, None)
+    }
+
+    fn with_budget(max_message_bytes: usize, budget: Option<Arc<FrameMemoryBudget>>) -> Self {
+        FrameScanner::with_budget_and_timeout(
+            max_message_bytes,
+            budget,
+            Duration::from_secs(frame_read_timeout_secs_from_env()),
+        )
+    }
+
+    fn with_budget_and_timeout(
+        max_message_bytes: usize,
+        budget: Option<Arc<FrameMemoryBudget>>,
+        frame_timeout: Duration,
+    ) -> Self {
         let max_statement = max_message_bytes.min(i32::MAX as usize);
+        let conn_cap = match &budget {
+            Some(b) => per_connection_frame_cap(b.max),
+            None => usize::MAX,
+        };
         FrameScanner {
             max_statement,
             max_data: max_statement.max(MIN_DATA_FRAME_LIMIT),
@@ -8087,7 +9426,28 @@ impl FrameScanner {
             header_len: 0,
             body_left: 0,
             overflow: false,
+            budget,
+            charged: 0,
+            conn_cap,
+            frame_timeout,
+            frame_deadline: None,
         }
+    }
+
+    /// B1: if a declared frame is still incomplete past its read
+    /// deadline, mark overflow (the connection closes, releasing
+    /// its budget charge). Returns true when expired. The PG
+    /// connection loop re-polls the stream on a 10 ms tick while
+    /// awaiting the next message, so a stalled frame is reaped
+    /// promptly even though no bytes arrive.
+    fn check_frame_deadline(&mut self) -> bool {
+        if let Some(d) = self.frame_deadline {
+            if std::time::Instant::now() >= d {
+                self.overflow = true;
+                return true;
+            }
+        }
+        false
     }
 
     /// The client is authenticated: from here on `Bind`/`CopyData` may
@@ -8103,6 +9463,14 @@ impl FrameScanner {
             if self.body_left > 0 {
                 let n = self.body_left.min(bytes.len());
                 self.body_left -= n;
+                let rel = n.min(self.charged);
+                self.charged -= rel;
+                if let Some(b) = &self.budget {
+                    b.release(rel);
+                }
+                if self.body_left == 0 {
+                    self.frame_deadline = None;
+                }
                 bytes = &bytes[n..];
                 continue;
             }
@@ -8142,7 +9510,43 @@ impl FrameScanner {
                 (i32::from_be_bytes([h[1], h[2], h[3], h[4]]), limit, 4)
             };
             match usize::try_from(len) {
-                Ok(len) if len >= seen && len <= limit => self.body_left = len - seen,
+                Ok(len) if len >= seen && len <= limit => {
+                    let body = len - seen;
+                    // Charge the declared body against the shared
+                    // in-flight budget (M-5): a stalled declaration
+                    // now counts immediately, so `max_connections`
+                    // stalled 64 MiB frames cannot all pin buffers.
+                    // The charge drains as bytes actually arrive.
+                    // B1: per-connection cap — one connection may
+                    // not charge more than conn_cap with a single
+                    // declaration, whatever the global budget allows.
+                    if body > self.conn_cap {
+                        self.overflow = true;
+                    }
+                    // Never charge when the cap already refused the
+                    // frame (the charge would leak: `charged` stays 0).
+                    let ok = !self.overflow
+                        && match &self.budget {
+                            Some(b) => b.try_charge(body),
+                            None => true,
+                        };
+                    if ok && !self.overflow {
+                        self.charged = body;
+                        self.body_left = body;
+                        // B1: arm the per-frame read deadline. It
+                        // starts at declaration and is NOT extended
+                        // by arriving bytes, so a slow-drip stall
+                        // is reaped too; idle time between frames
+                        // (no header yet) is never timed here.
+                        self.frame_deadline = if self.frame_timeout.is_zero() || body == 0 {
+                            None
+                        } else {
+                            Some(std::time::Instant::now() + self.frame_timeout)
+                        };
+                    } else {
+                        self.overflow = true;
+                    }
+                }
                 _ => self.overflow = true,
             }
         }
@@ -8150,10 +9554,41 @@ impl FrameScanner {
 }
 
 impl LimitedFrameStream {
+    #[allow(dead_code)]
     fn new(inner: TcpStream, max_message_bytes: usize) -> Self {
         LimitedFrameStream {
             inner,
             scanner: FrameScanner::new(max_message_bytes),
+        }
+    }
+
+    #[allow(dead_code)]
+    fn with_budget(
+        inner: TcpStream,
+        max_message_bytes: usize,
+        budget: Arc<FrameMemoryBudget>,
+    ) -> Self {
+        LimitedFrameStream::with_budget_and_timeout(
+            inner,
+            max_message_bytes,
+            budget,
+            Duration::from_secs(frame_read_timeout_secs_from_env()),
+        )
+    }
+
+    fn with_budget_and_timeout(
+        inner: TcpStream,
+        max_message_bytes: usize,
+        budget: Arc<FrameMemoryBudget>,
+        frame_timeout: Duration,
+    ) -> Self {
+        LimitedFrameStream {
+            inner,
+            scanner: FrameScanner::with_budget_and_timeout(
+                max_message_bytes,
+                Some(budget),
+                frame_timeout,
+            ),
         }
     }
 }
@@ -8165,6 +9600,8 @@ impl AsyncRead for LimitedFrameStream {
         buf: &mut tokio::io::ReadBuf<'_>,
     ) -> std::task::Poll<std::io::Result<()>> {
         let this = self.as_mut().get_mut();
+        // B1: reap a declared-but-stalled frame at its deadline.
+        this.scanner.check_frame_deadline();
         if this.scanner.overflow {
             return std::task::Poll::Ready(Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
@@ -8307,7 +9744,11 @@ async fn pump_pending_notifications(
     true
 }
 
-async fn handle_connection(tcp: TcpStream, inner: Arc<ServerInner>) {
+async fn handle_connection(
+    tcp: TcpStream,
+    inner: Arc<ServerInner>,
+    permit: Option<tokio::sync::OwnedSemaphorePermit>,
+) {
     let _ = tcp.set_nodelay(true);
     let peer_addr = match tcp.peer_addr() {
         Ok(addr) => addr,
@@ -8316,11 +9757,21 @@ async fn handle_connection(tcp: TcpStream, inner: Arc<ServerInner>) {
     // No TLS is offered (see module docs): wrap the socket in the
     // transport frame limiter and run the plaintext negotiation loop
     // ourselves (refuse SSL/GSS requests with 'N', then await Startup).
-    let limited = LimitedFrameStream::new(tcp, inner.config.max_message_bytes);
+    let limited = LimitedFrameStream::with_budget_and_timeout(
+        tcp,
+        inner.config.max_message_bytes,
+        Arc::clone(&inner.frame_budget),
+        Duration::from_secs(inner.config.frame_read_timeout_secs),
+    );
     let mut socket = Framed::new(
         limited,
         PgWireMessageServerCodec::new(DefaultClient::new(peer_addr, false)),
     );
+    socket
+        .codec()
+        .client_info
+        .session_extensions()
+        .insert::<PermitSlot>(PermitSlot::new(permit));
     // Push the write backpressure boundary out from tokio-util's
     // 8 KiB default (see WRITE_BACKPRESSURE_BYTES): large results
     // would otherwise flush the socket every ~85 rows. The buffer
@@ -8380,6 +9831,10 @@ async fn handle_connection(tcp: TcpStream, inner: Arc<ServerInner>) {
     // (simple Query or extended Sync): only then may pending
     // LISTEN notifications be inserted between messages.
     let mut notify_pump_ok = false;
+    // Startup-packet user for authentication error messages: pgwire's
+    // SCRAM failure path names the client-first `n=` user, which stock
+    // clients (psycopg/tokio-postgres) leave empty.
+    let mut auth_startup_user: Option<String> = None;
     loop {
         let awaiting_startup = matches!(
             socket.codec().client_info.state,
@@ -8464,6 +9919,11 @@ async fn handle_connection(tcp: TcpStream, inner: Arc<ServerInner>) {
         if matches!(msg, PgWireFrontendMessage::Terminate(_)) {
             break;
         }
+        if let PgWireFrontendMessage::Startup(ref startup) = msg {
+            if let Some(user) = startup.parameters.get("user") {
+                auth_startup_user = Some(user.clone());
+            }
+        }
         let is_cancel = matches!(msg, PgWireFrontendMessage::CancelRequest(_));
         let is_extended = match socket.codec().client_info.state {
             pgwire::api::PgWireConnectionState::CopyInProgress(b) => b,
@@ -8484,6 +9944,33 @@ async fn handle_connection(tcp: TcpStream, inner: Arc<ServerInner>) {
         )
         .await;
         if let Err(e) = result {
+            if socket
+                .codec()
+                .client_info
+                .session_extensions()
+                .get::<SilentAuthDrop>()
+                .is_some()
+            {
+                // Parked-budget-full verified failure: close with no
+                // answer after the horizon hold.
+                break;
+            }
+            let e = match e {
+                PgWireError::InvalidPassword(who) => {
+                    // Match PostgreSQL's message (lowercase, startup user)
+                    // instead of pgwire's Display text + empty SCRAM user.
+                    let name = match auth_startup_user.as_deref() {
+                        Some(u) if !u.is_empty() => u.to_string(),
+                        _ => who,
+                    };
+                    PgWireError::UserError(Box::new(ErrorInfo::new(
+                        "FATAL".to_string(),
+                        "28P01".to_string(),
+                        format!("password authentication failed for user \"{name}\""),
+                    )))
+                }
+                other => other,
+            };
             let fatal = e.is_fatal();
             if process_error(&mut socket, e, is_extended).await.is_err() {
                 break;
@@ -8523,6 +10010,85 @@ mod tests {
         assert!(!select_preflight(|| Err(crate::Error::ReadOnlyReplica(
             "apply state poisoned".into()
         ))));
+    }
+
+    #[test]
+    fn sql_preview_for_log_redacts_password_literals() {
+        // Role DDL must never put a plaintext password in the log.
+        let p = sql_preview_for_log("CREATE ROLE alice LOGIN PASSWORD 's3cret'");
+        assert!(!p.contains("s3cret"), "{p}");
+        assert!(p.contains("<redacted>"), "{p}");
+        let p = sql_preview_for_log("alter role bob password null");
+        assert!(!p.contains("null"), "{p}");
+        // No standalone PASSWORD keyword: preview is unchanged.
+        assert_eq!(
+            sql_preview_for_log("SELECT passwords FROM t"),
+            "SELECT passwords FROM t"
+        );
+        assert_eq!(sql_preview_for_log("SELECT a FROM t"), "SELECT a FROM t");
+    }
+
+    #[test]
+    fn stable_scram_salt_is_per_user_stable_and_domain_separated() {
+        // M2-1: known and unknown users must both be stable per user
+        // under one per-server secret (salt equality across
+        // connections reveals nothing), while different users,
+        // domains, or secrets give different salts.
+        let secret = [7u8; 32];
+        let a1 = stable_scram_salt(&secret, b"esuyo-scram-known-salt:v1:", "esuyo");
+        let a2 = stable_scram_salt(&secret, b"esuyo-scram-known-salt:v1:", "esuyo");
+        assert_eq!(a1, a2, "known-user salt must be stable across connections");
+        assert_eq!(a1.len(), 16);
+        let u1 = stable_scram_salt(&secret, b"esuyo-scram-mock-salt:v1:", "ghost");
+        let u2 = stable_scram_salt(&secret, b"esuyo-scram-mock-salt:v1:", "ghost");
+        assert_eq!(u1, u2, "unknown-user mock salt must be stable per user");
+        let other_user = stable_scram_salt(&secret, b"esuyo-scram-known-salt:v1:", "ghost");
+        assert_ne!(a1, other_user, "salt must depend on the user");
+        let other_domain = stable_scram_salt(&secret, b"esuyo-scram-mock-salt:v1:", "esuyo");
+        assert_ne!(a1, other_domain, "known/mock domains must differ");
+        let other_secret = stable_scram_salt(&[9u8; 32], b"esuyo-scram-known-salt:v1:", "esuyo");
+        assert_ne!(a1, other_secret, "salt must depend on the server secret");
+    }
+
+    #[test]
+    fn pg_user_settable_names_are_all_accepted_and_sorted() {
+        // Round-2 regression (review-limits-batch): every PG 18.7
+        // user/superuser-settable GUC must be accepted by SET
+        // validation (the round-1 hand list refused 38 of them).
+        // The table must stay sorted for the binary search, and
+        // the special-GUC/long-form names main accepted must pass.
+        assert!(
+            PG_USER_SETTABLE_NAMES.windows(2).all(|w| w[0] < w[1]),
+            "PG_USER_SETTABLE_NAMES must be strictly sorted"
+        );
+        for name in PG_USER_SETTABLE_NAMES {
+            assert!(
+                accepted_set_name(name),
+                "PG user-settable GUC {name} must be accepted"
+            );
+        }
+        for name in [
+            "authorization",
+            "names",
+            "role",
+            "session_authorization",
+            "esuyo_query_memory_limit",
+            "esuyo_result_memory_limit",
+            "esuyo_timestamp_precision",
+            "myapp.x",
+            "esuyo.consistency",
+        ] {
+            assert!(accepted_set_name(name), "{name} must be accepted");
+        }
+        for name in [
+            "nosuchparam_xyz",
+            "work_men",
+            "esuyo_xyz",
+            "esuyo_repl_insecure_loopback",
+            "date_style",
+        ] {
+            assert!(!accepted_set_name(name), "{name} must be rejected");
+        }
     }
 
     #[test]
@@ -8617,6 +10183,109 @@ mod tests {
             s.scan(&header);
             assert!(s.overflow, "{header:?}");
         }
+    }
+
+    #[test]
+    fn frame_memory_budget_bounds_declared_inflight_frames() {
+        // M-5 + B1: declared-but-stalled frames charge the shared
+        // budget at header time; large frames may not use the last
+        // 1/16 (the small-frame reserve), small frames may; charges
+        // drain as bytes arrive and release on drop.
+        let budget = Arc::new(FrameMemoryBudget::new(1024 * 1024));
+        let header = |tag: u8, len: i32| -> Vec<u8> {
+            let mut v = vec![tag];
+            v.extend_from_slice(&len.to_be_bytes());
+            v
+        };
+        let mk = || {
+            let mut s = FrameScanner::with_budget_and_timeout(
+                1024,
+                Some(Arc::clone(&budget)),
+                Duration::ZERO,
+            );
+            s.startup = false;
+            s.authenticated();
+            s
+        };
+        let mut s1 = mk();
+        // Declare a large Bind body (len includes the 4 length
+        // bytes): 960 KiB is the large-frame limit (1 MiB - 64 KiB
+        // reserve) and stalls there.
+        s1.scan(&header(b'B', 4 + 960 * 1024));
+        assert!(!s1.overflow);
+        assert_eq!(budget.current.load(Ordering::SeqCst), 960 * 1024);
+        // A small frame may still charge against the reserve, so a
+        // legitimate `SELECT 1` gets through (B1).
+        let mut s2 = mk();
+        s2.scan(&header(b'B', 100));
+        assert!(!s2.overflow, "small frame must fit in the reserve");
+        assert_eq!(budget.current.load(Ordering::SeqCst), 960 * 1024 + 96);
+        // Another large declaration overflows: the large limit is
+        // already passed by the small charge above.
+        let mut s3 = mk();
+        s3.scan(&header(b'B', 4 + 200 * 1024));
+        assert!(s3.overflow, "large over-limit declaration must overflow");
+        // Delivering the body releases the charge byte-by-byte.
+        s1.scan(&vec![0u8; 960 * 1024]);
+        assert_eq!(budget.current.load(Ordering::SeqCst), 96);
+        drop(s1);
+        drop(s2);
+        drop(s3);
+        assert_eq!(budget.current.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn frame_scanner_per_connection_cap_and_deadline() {
+        // B1: one connection cannot charge more than the
+        // per-connection cap with a single declaration, and a
+        // declared frame that stalls past the read deadline
+        // expires (overflow -> connection closed, charge freed).
+        let budget = Arc::new(FrameMemoryBudget::new(1024 * 1024));
+        let header = |tag: u8, len: i32| -> Vec<u8> {
+            let mut v = vec![tag];
+            v.extend_from_slice(&len.to_be_bytes());
+            v
+        };
+        let mk = |timeout: Duration| {
+            let mut s =
+                FrameScanner::with_budget_and_timeout(1024, Some(Arc::clone(&budget)), timeout);
+            s.startup = false;
+            s.authenticated();
+            s
+        };
+        // Cap isolation: a 16 MiB budget has a 4 MiB per-connection
+        // cap and room for an 8 MiB charge globally, so only the cap
+        // can refuse this declaration (and it must not charge).
+        let budget16 = Arc::new(FrameMemoryBudget::new(16 * 1024 * 1024));
+        let mut capped =
+            FrameScanner::with_budget_and_timeout(1024, Some(budget16.clone()), Duration::ZERO);
+        capped.startup = false;
+        capped.authenticated();
+        capped.scan(&header(b'B', 4 + 8 * 1024 * 1024));
+        assert!(capped.overflow, "over-cap declaration must overflow");
+        assert_eq!(budget16.current.load(Ordering::SeqCst), 0);
+        drop(capped);
+        assert_eq!(budget16.current.load(Ordering::SeqCst), 0);
+        // Deadline: declare, stall past the deadline, expire.
+        let mut slow = mk(Duration::from_millis(30));
+        slow.scan(&header(b'B', 4 + 1024));
+        assert!(!slow.overflow);
+        assert!(!slow.check_frame_deadline(), "not yet expired");
+        std::thread::sleep(Duration::from_millis(60));
+        assert!(slow.check_frame_deadline(), "stalled frame must expire");
+        assert!(slow.overflow);
+        drop(slow);
+        assert_eq!(budget.current.load(Ordering::SeqCst), 0);
+        // Completing the body in time clears the deadline; a zero
+        // timeout never expires.
+        let mut fast = mk(Duration::from_secs(60));
+        fast.scan(&header(b'B', 4 + 8));
+        fast.scan(&[0u8; 8]);
+        assert!(!fast.check_frame_deadline());
+        let mut never = mk(Duration::ZERO);
+        never.scan(&header(b'B', 4 + 8));
+        std::thread::sleep(Duration::from_millis(40));
+        assert!(!never.check_frame_deadline(), "0 disables the deadline");
     }
 
     #[tokio::test]
@@ -8971,6 +10640,18 @@ mod tests {
         assert_eq!(
             code_of(&EngineError::SchemaMismatch("extra column".to_string())),
             "55000"
+        );
+        // F3 (durability audit): corrupt data files are XX001,
+        // a corrupt replication log is XX002.
+        assert_eq!(
+            code_of(&EngineError::CorruptColumnFile(
+                "px checksum mismatch".to_string()
+            )),
+            "XX001"
+        );
+        assert_eq!(
+            code_of(&EngineError::CorruptLog("divergent Append".to_string())),
+            "XX002"
         );
         assert_eq!(
             code_of(&EngineError::TypeError(
@@ -10129,13 +11810,91 @@ mod tests {
         let fields = fields_from_result_set(&rs, Some(&Format::UnifiedBinary));
         assert_eq!(fields[0].format(), FieldFormat::Binary); // json binary == raw text
         assert_eq!(fields[1].format(), FieldFormat::Text); // jsonb
-        assert_eq!(fields[2].format(), FieldFormat::Text); // array
+        assert_eq!(fields[2].format(), FieldFormat::Binary); // array (H6)
         assert_eq!(fields[3].format(), FieldFormat::Binary); // control
                                                              // And text mode is unchanged for every field.
         let fields = fields_from_result_set(&rs, None);
         for field in &fields {
             assert_eq!(field.format(), FieldFormat::Text);
         }
+    }
+
+    #[test]
+    fn binary_array_encoding_matches_pg_layout() {
+        // H6: binary-format array results must be real PG binary
+        // arrays (ndims, has-nulls flag, element OID, dims+lower
+        // bounds, per-element length+bytes), not array-literal text
+        // bytes. Layout verified against PG 18.7 raw wire bytes.
+        fn encode(oid: u32, text: &str) -> Vec<u8> {
+            let rs = ResultSet {
+                column_names: vec!["a".to_string()],
+                columns: vec![crate::ResultColumn::Text(vec![Some(text.to_string())])],
+                column_types: vec![SqlType::Array(oid)],
+                column_oids: Vec::new(),
+            };
+            let fields = fields_from_result_set(&rs, Some(&Format::UnifiedBinary));
+            assert_eq!(fields[0].format(), FieldFormat::Binary, "oid {oid}");
+            let mut buf = BytesMut::new();
+            encode_field_from_column(
+                &mut buf,
+                &rs.columns[0],
+                0,
+                &fields[0],
+                6,
+                crate::sql::tz::Zone::utc(),
+            );
+            // Strip the per-field length prefix.
+            let _ = buf.split_to(4);
+            buf.to_vec()
+        }
+        fn hdr(out: &mut Vec<u8>, vals: &[i32]) {
+            for v in vals {
+                out.extend_from_slice(&v.to_be_bytes());
+            }
+        }
+        // int4[] {1,-2,NULL}
+        let mut exp = Vec::new();
+        hdr(&mut exp, &[1, 1, 23, 3, 1, 4, 1, 4, -2, -1]);
+        assert_eq!(encode(1007, "{1,-2,NULL}"), exp);
+        // int4[][] {{1,2},{3,4}}
+        let mut exp = Vec::new();
+        hdr(&mut exp, &[2, 0, 23, 2, 1, 2, 1]);
+        for v in [1, 2, 3, 4] {
+            hdr(&mut exp, &[4, v]);
+        }
+        assert_eq!(encode(1007, "{{1,2},{3,4}}"), exp);
+        // Empty int4[]: ndim 0 + element OID only.
+        let mut exp = Vec::new();
+        hdr(&mut exp, &[0, 0, 23]);
+        assert_eq!(encode(1007, "{}"), exp);
+        // text[] {"a,b",NULL,c}
+        let mut exp = Vec::new();
+        hdr(&mut exp, &[1, 1, 25, 3, 1, 3]);
+        exp.extend_from_slice(b"a,b");
+        hdr(&mut exp, &[-1, 1]);
+        exp.push(b'c');
+        assert_eq!(encode(1009, "{\"a,b\",NULL,c}"), exp);
+        // float8[] {1.5,Infinity}
+        let mut exp = Vec::new();
+        hdr(&mut exp, &[1, 0, 701, 2, 1, 8]);
+        exp.extend_from_slice(&1.5f64.to_be_bytes());
+        hdr(&mut exp, &[8]);
+        exp.extend_from_slice(&f64::INFINITY.to_be_bytes());
+        assert_eq!(encode(1022, "{1.5,Infinity}"), exp);
+        // bigint[] (1016)
+        let mut exp = Vec::new();
+        hdr(&mut exp, &[1, 0, 20, 1, 1, 8]);
+        exp.extend_from_slice(&(-5i64).to_be_bytes());
+        assert_eq!(encode(1016, "{-5}"), exp);
+        // jsonb[] (3807) has no binary encoder here: stays text.
+        let rs = ResultSet {
+            column_names: vec!["a".to_string()],
+            columns: vec![crate::ResultColumn::Text(vec![Some("{}".to_string())])],
+            column_types: vec![SqlType::Array(3807)],
+            column_oids: Vec::new(),
+        };
+        let fields = fields_from_result_set(&rs, Some(&Format::UnifiedBinary));
+        assert_eq!(fields[0].format(), FieldFormat::Text);
     }
 
     #[tokio::test]

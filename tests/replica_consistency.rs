@@ -1073,6 +1073,7 @@ impl ManualNode {
             self.eng(),
             self.st(),
             NodeConfig {
+                allow_insecure_loopback: false,
                 secret: Some(self.secret.clone()),
                 listen_addr: if listen {
                     Some("127.0.0.1:0".into())
@@ -1485,6 +1486,7 @@ impl RCluster {
                 node.eng(),
                 node.st(),
                 NodeConfig {
+                    allow_insecure_loopback: false,
                     secret: Some(RAFT_SECRET.to_vec()),
                     listen_addr: Some(raft_addr.clone()),
                     follow_addr: None,

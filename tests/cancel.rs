@@ -231,6 +231,10 @@ const FAMILY_QUERIES: &[(&str, &str)] = &[
         "SELECT sym, ts, AVG(px) OVER (PARTITION BY sym ORDER BY ts ROWS BETWEEN 99 PRECEDING AND CURRENT ROW) AS ma FROM trades",
     ),
     ("order-by", "SELECT sym, ts, px FROM trades ORDER BY px"),
+    (
+        "sample-by-ohlc",
+        "SELECT ts, first(px), max(px), min(px), last(px), count(*) FROM trades SAMPLE BY 1s",
+    ),
 ];
 
 fn cancelled_token() -> Arc<CancelToken> {
@@ -534,6 +538,64 @@ fn fast_window_path_mid_run_cancel_aborts_promptly() {
             "{sql}: thread finished {after_cancel:?} after cancel (want < 1s)"
         );
     }
+}
+
+/// The dense keyless OHLC `SAMPLE BY` kernel checks the token at the
+/// start, every `CHUNK_ROWS` rows per partition during its parallel
+/// scan, and every `CHUNK_ROWS` buckets while emitting rows. A
+/// pre-cancelled token, an expired short deadline, and a mid-run cancel
+/// from another thread must all abort with `Cancelled` promptly.
+const DENSE_SAMPLE_BY_SQL: &str =
+    "SELECT ts, first(px), max(px), min(px), last(px), count(*) FROM trades SAMPLE BY 1s";
+
+#[test]
+fn dense_sample_by_ohlc_cancel_aborts_promptly() {
+    let _guard = serial_guard();
+    let engine = shared_engine();
+
+    // Pre-cancelled.
+    let t0 = Instant::now();
+    let res = engine.execute_with_cancel(DENSE_SAMPLE_BY_SQL, cancelled_token());
+    assert!(
+        matches!(res, Err(Error::Cancelled("user request"))),
+        "dense sample-by pre-cancelled: {res:?}"
+    );
+    assert!(t0.elapsed() < Duration::from_secs(2));
+
+    // Short deadline lands during the multi-million-row scan.
+    let token = Arc::new(CancelToken::with_timeout(Duration::from_millis(1)));
+    let t0 = Instant::now();
+    let res = engine.execute_with_cancel(DENSE_SAMPLE_BY_SQL, token);
+    assert!(
+        matches!(res, Err(Error::Cancelled("statement timeout"))),
+        "dense sample-by deadline: {res:?}"
+    );
+    assert!(t0.elapsed() < Duration::from_secs(2));
+
+    // Mid-run cancel from another thread.
+    let _ = engine.execute(DENSE_SAMPLE_BY_SQL).expect("warmup");
+    let token = Arc::new(CancelToken::new());
+    let (tx, rx) = std::sync::mpsc::channel();
+    let eng = engine.clone();
+    let tok = token.clone();
+    std::thread::spawn(move || {
+        let _ = tx.send(eng.execute_with_cancel(DENSE_SAMPLE_BY_SQL, tok));
+    });
+    std::thread::sleep(Duration::from_millis(1));
+    let t_cancel = Instant::now();
+    token.cancel();
+    let res = rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("engine thread did not finish after cancel");
+    let after_cancel = t_cancel.elapsed();
+    assert!(
+        matches!(res, Err(Error::Cancelled("user request"))),
+        "dense sample-by mid-run: {res:?}"
+    );
+    assert!(
+        after_cancel < Duration::from_secs(1),
+        "dense sample-by thread finished {after_cancel:?} after cancel (want < 1s)"
+    );
 }
 
 /// `statement_timeout` must also abort the fast path promptly.

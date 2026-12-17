@@ -982,10 +982,15 @@ impl CopyInState {
         cancel_token: Arc<crate::CancelToken>,
         stage_session: Option<u64>,
         stage_limit: Option<u64>,
+        memory_limit: Option<u64>,
     ) -> Result<Self, crate::Error> {
         // Synchronous mode/role gate (design §3.4): a follower or
         // read-only engine fails here, before CopyInResponse.
-        let tx = CopyTxState::new(&engine, &handle)?;
+        // `memory_limit` is the handler-resolved per-statement
+        // query-memory limit (session SET folded over the server
+        // flag); it bounds the COPY's retained UNIQUE key set
+        // (MED-1) since the data path runs with no statement guard.
+        let tx = CopyTxState::new(&engine, &handle, memory_limit.or(stage_limit))?;
         let parser = match spec.format {
             CopyFormat::Text => CopyParser::Text(TextParser {
                 pending: Vec::new(),
@@ -1201,7 +1206,24 @@ impl CopyInState {
                     .into_iter()
                     .collect();
             let table = self.spec.table.clone();
-            match engine.explicit_tx_stage_with_limit(sid, &table, partitions, self.stage_limit) {
+            // Statement-time NOT NULL / CHECK validation (constraints4):
+            // PostgreSQL rejects a violating COPY row at the COPY
+            // statement, not only at COMMIT. The authoritative
+            // re-check at commit apply stays as the final guard.
+            // (UNIQUE/PK-against-committed is checked by
+            // `explicit_tx_stage_with_limit`; keyed tables refuse
+            // COPY outright before this point.)
+            let dict = engine.symbol_snapshot();
+            let validation = crate::sql::constraints::validate_partitions(
+                engine,
+                &self.handle,
+                &partitions,
+                &dict,
+                crate::sql::exec::wall_now_ns(),
+            );
+            match validation.and_then(|_| {
+                engine.explicit_tx_stage_with_limit(sid, &table, partitions, self.stage_limit)
+            }) {
                 Ok(_) => {
                     self.committed_rows = self.staged_rows;
                 }
@@ -1309,7 +1331,12 @@ fn check_header_fields(state: &CopyInState, fields: &[Option<String>]) -> Result
 /// error. PostgreSQL reports these with the physical line/column so a
 /// single bad row in a million-row file can be found; previously COPY
 /// reported only the bare conversion error at CopyDone.
-fn located_copy_err(state: &CopyInState, e: &ErrorInfo, column: Option<&str>) -> ErrorInfo {
+fn located_copy_err(
+    state: &CopyInState,
+    e: &ErrorInfo,
+    column: Option<&str>,
+    line_content: Option<&str>,
+) -> ErrorInfo {
     let where_ = if state.spec.format == CopyFormat::Binary {
         "row"
     } else {
@@ -1324,7 +1351,47 @@ fn located_copy_err(state: &CopyInState, e: &ErrorInfo, column: Option<&str>) ->
     if let Some(name) = column {
         out.column = Some(name.to_string());
     }
+    // PostgreSQL attaches the offending input line as CONTEXT
+    // (`COPY t, line 1, column ts: "3<TAB>2026-... "`). Without it a
+    // field-count error on text-format bytes sent to a CSV COPY
+    // reads as "missing data for column ts" with no hint that the
+    // row is tab-delimited (durability-audit incidental finding):
+    // the line content makes the actual format mismatch obvious.
+    let mut context = format!("COPY {}, {where_} {}", state.spec.table, state.line_no);
+    if let Some(name) = column {
+        context.push_str(&format!(", column {name}"));
+    }
+    if let Some(line) = line_content {
+        context.push_str(&format!(": \"{line}\""));
+    }
+    out.where_context = Some(context);
     out
+}
+
+/// Re-join parsed fields with the COPY delimiter for error CONTEXT
+/// (see [`located_copy_err`]); bounded so a huge field cannot make
+/// the error message unbounded.
+fn copy_line_context(state: &CopyInState, fields: &[RawScalar<'_>]) -> String {
+    const MAX_CONTEXT: usize = 512;
+    let delim = state.spec.delimiter.chars().next().unwrap_or('\t');
+    let mut joined = String::new();
+    for (i, field) in fields.iter().enumerate() {
+        if i > 0 {
+            joined.push(delim);
+        }
+        match field {
+            RawScalar::Null | RawScalar::Default => joined.push_str(&state.spec.null_str),
+            RawScalar::Text(s) => joined.push_str(s),
+            RawScalar::OwnedText(s) => joined.push_str(s),
+            other => joined.push_str(&format!("{other:?}")),
+        }
+        if joined.len() > MAX_CONTEXT {
+            joined.truncate(MAX_CONTEXT);
+            joined.push('…');
+            break;
+        }
+    }
+    joined
 }
 
 fn push_row_fields(state: &mut CopyInState, fields: &[RawScalar<'_>]) -> Result<(), ErrorInfo> {
@@ -1336,7 +1403,8 @@ fn push_row_fields(state: &mut CopyInState, fields: &[RawScalar<'_>]) -> Result<
         } else {
             ("extra data after last expected column".to_string(), None)
         };
-        return Err(located_copy_err(state, &data_err(msg), column));
+        let line = copy_line_context(state, fields);
+        return Err(located_copy_err(state, &data_err(msg), column, Some(&line)));
     }
     let started = copy_profile_enabled().then(std::time::Instant::now);
     let result = state.builder.push_row(fields);
@@ -1358,7 +1426,8 @@ fn push_row_fields(state: &mut CopyInState, fields: &[RawScalar<'_>]) -> Result<
                     .err()
                     .map(|_| def.name.clone())
             });
-        located_copy_err(state, &mapped, column.as_deref())
+        let line = copy_line_context(state, fields);
+        located_copy_err(state, &mapped, column.as_deref(), Some(&line))
     })
 }
 
@@ -2189,6 +2258,7 @@ impl BinaryParser {
                                     state,
                                     &e,
                                     Some(&state.target_defs[i].name),
+                                    None,
                                 ));
                             }
                         }
@@ -3231,6 +3301,7 @@ mod tests {
             Arc::new(crate::CancelToken::new()),
             None,
             None,
+            None,
         )
         .expect("copy state")
     }
@@ -3534,6 +3605,115 @@ mod tests {
         assert_eq!(rows[0][2], Some("3".into()));
         // Unquoted empty px is NULL (CSV default null string is empty).
         assert_eq!(rows[1][1], None);
+    }
+
+    /// Durability-audit incidental finding ("CSV COPY rejects
+    /// timestamp fields containing a space"): raw CSV rows with an
+    /// unquoted space-containing timestamp load fine — the audit
+    /// probe had sent psycopg `write_row` bytes, which are always
+    /// TEXT-format (tab-delimited), under `FORMAT csv`. Real
+    /// PostgreSQL rejects those bytes identically, but attaches the
+    /// offending line as CONTEXT; ours now does too, so the error
+    /// shows the tab-delimited line instead of a bare, misleading
+    /// "missing data for column".
+    #[test]
+    fn csv_space_timestamp_loads_and_count_error_carries_line_context() {
+        let engine = fuzz_engine();
+        // Raw CSV, unquoted space-containing timestamps, no column list.
+        let mut state = make_state(
+            engine.clone(),
+            "COPY fuzz_t FROM STDIN WITH (FORMAT csv)",
+            100,
+        );
+        state.feed(
+            &engine,
+            b"2026-12-12 10:00:00,C,1.5,7\n2026-12-12 10:00:01,D,2.5,8\n",
+        );
+        assert_eq!(state.finish(&engine), 2);
+        assert!(state.error.is_none(), "{:?}", state.error);
+        assert_eq!(row_count(&engine, "fuzz_t"), 2);
+        // Raw CSV with an explicit column list in a different order.
+        let mut listed = make_state(
+            engine.clone(),
+            "COPY fuzz_t (qty, px, sym, ts) FROM STDIN WITH (FORMAT csv)",
+            100,
+        );
+        listed.feed(&engine, b"9,3.5,E,2026-12-12 10:00:02\n");
+        assert_eq!(listed.finish(&engine), 1);
+        assert!(listed.error.is_none(), "{:?}", listed.error);
+        assert_eq!(row_count(&engine, "fuzz_t"), 3);
+
+        // The audit probe shape: TEXT-format (tab-delimited) bytes
+        // under FORMAT csv parse as one field, so the row is short.
+        // The error must carry the offending line as CONTEXT.
+        let mut bad = make_state(
+            engine.clone(),
+            "COPY fuzz_t FROM STDIN WITH (FORMAT csv)",
+            100,
+        );
+        bad.feed(&engine, b"2026-12-12 10:00:03\tC\t1.5\t7\n");
+        assert_eq!(bad.finish(&engine), 0);
+        let err = bad.error.as_ref().expect("count error");
+        assert!(
+            err.message.contains("missing data for column \"sym\""),
+            "{err:?}"
+        );
+        let context = err.where_context.as_deref().unwrap_or("");
+        assert!(
+            context.contains("COPY fuzz_t, line 1, column sym: "),
+            "context: {context:?}"
+        );
+        assert!(
+            context.contains("2026-12-12 10:00:03\tC\t1.5\t7"),
+            "context must show the tab-delimited line: {context:?}"
+        );
+        // The failed COPY landed nothing.
+        assert_eq!(row_count(&engine, "fuzz_t"), 3);
+    }
+
+    /// F2 (durability audit): a standalone COPY whose DEFERRED live
+    /// fsync fails has already published its rows and fsynced the
+    /// journal COMMIT + segments, so the outcome is decided
+    /// COMMITTED (a crash redoes the merge from the journal). The
+    /// copy must report success (committed-and-acked) with writes
+    /// banned until restart — previously it returned a client error
+    /// while the rows survived in-process and after restart.
+    #[test]
+    fn standalone_copy_deferred_sync_failure_reports_committed() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let engine = Arc::new(crate::Engine::open(dir.path()).expect("disk engine"));
+        engine
+            .execute("CREATE TABLE c_t (ts TIMESTAMP, sym SYMBOL, px DOUBLE, qty LONG)")
+            .expect("create");
+        // Seed one row so the COPY merges into an existing partition
+        // (Segment placement, deferred live sync) on this thread.
+        engine
+            .execute("INSERT INTO c_t VALUES ('2026-12-11 09:00:00', 'IBM', 0.5, 1)")
+            .expect("seed");
+        // Chunk size 1: rows land in segment files during feed
+        // (before the fault is armed); finish() then only commits.
+        let mut state = make_state(engine.clone(), "COPY c_t FROM STDIN", 1);
+        state.feed(
+            &engine,
+            b"2026-12-11 10:00:00\tAAPL\t1.5\t3\n2026-12-11 10:00:01\tMSFT\t2.5\t4\n",
+        );
+        assert!(state.error.is_none(), "{:?}", state.error);
+        crate::partition::set_deferred_sync_fault(true);
+        let committed = state.finish(&engine);
+        crate::partition::set_deferred_sync_fault(false);
+        assert!(
+            state.error.is_none(),
+            "deferred-sync failure must not error the client: {:?}",
+            state.error
+        );
+        assert_eq!(committed, 2, "COPY must ack as committed");
+        assert_eq!(row_count(&engine, "c_t"), 3, "rows visible exactly once");
+        // Writes are banned until a restart reconciles the journal.
+        let after = engine.execute("INSERT INTO c_t VALUES ('2026-12-11 11:00:00', 'GE', 9.5, 1)");
+        assert!(
+            after.is_err(),
+            "writes must be banned after deferred-sync failure"
+        );
     }
 
     #[test]

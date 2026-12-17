@@ -5,13 +5,28 @@
 //! when fully overlapping, and fails with [`crate::Error::LogGap`] when
 //! `start_row` is ahead of the store (a gap is never guessed across).
 
+// --- Lock order (must never be inverted) ------------------------------
+// `delete_guard -> commit_guard -> seal_publish_guard ->
+//  publish_write_gate -> table.writers`.
+//
+// Apply runs under the transport serialization (manual:
+// `repl_write_lock`; Raft: the state machine's serial apply) and
+// waits for in-flight background seal/vacuum publishes at the top of
+// `apply_log_record_inner_impl` BEFORE taking any table publish
+// guard. A background publish takes `commit_guard`, then
+// `seal_publish_guard`, `publish_write_gate` and `writers`; it never
+// takes the replication write lock or transport write gate, so
+// waiting here cannot deadlock. `prevalidate_batch_layouts` only
+// reads partition descriptors under that same serialization.
+// ----------------------------------------------------------------------
+
 use std::collections::HashMap;
 use std::ops::Range;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use super::record::{
-    row_count_of, slice_columns_tail, DeletePartitionCommit, LogRecord, RecordKind,
+    row_count_of, slice_columns_tail, DeletePartitionCommit, LogRecord, RecordKind, TxDmlCommit,
     UpdatePartitionCommit,
 };
 use super::state::Role;
@@ -194,6 +209,48 @@ fn collect_insert_targets(kind: &RecordKind, out: &mut Vec<(String, Date)>) -> b
     }
 }
 
+/// Collect the `(table, date)` partitions a `TxDmlCommit` touches
+/// (inserts, deletes and updates). Returns `true` only for a
+/// `TxDmlCommit` (or a `Batch` made solely of `TxDmlCommit`s plus
+/// layout-neutral `SeqAlloc`/`Noop` entries), so the caller can use
+/// the partition-scoped settle barrier for the touched partitions
+/// instead of the coarse root-wide `wait_all`. The commit's
+/// positions were fenced against the settled layout of exactly
+/// these partitions at build time (the leader settles them before
+/// taking commit guards), so waiting for all of them — not just
+/// vacuuming ones — is the targeted form of the old `wait_all`
+/// guarantee, and it avoids waiting on unrelated partitions whose
+/// publish needs a commit guard the manual-commit thread holds.
+fn collect_txdml_targets(kind: &RecordKind, out: &mut Vec<(String, Date)>) -> bool {
+    match kind {
+        RecordKind::TxDmlCommit(commit) => {
+            for t in &commit.tables {
+                for p in &t.inserts {
+                    out.push((t.table.clone(), p.date));
+                }
+                for p in &t.deletes {
+                    out.push((t.table.clone(), p.date));
+                }
+                for p in &t.updates {
+                    out.push((t.table.clone(), p.date));
+                }
+            }
+            true
+        }
+        RecordKind::SeqAlloc { .. } | RecordKind::Noop => true,
+        RecordKind::Batch { entries } => {
+            let mut inner: Vec<(String, Date)> = Vec::new();
+            if entries.iter().all(|e| collect_txdml_targets(e, &mut inner)) {
+                out.extend(inner);
+                true
+            } else {
+                false
+            }
+        }
+        _ => false,
+    }
+}
+
 /// Crash simulation: after a schema change's data is fsynced but before
 /// its epoch/applied marker is persisted. Both `persist_state` (via
 /// `commit_schema_epochs`) and `mark_synced` (via `checkpoint_applied`) are
@@ -216,6 +273,45 @@ fn epoch_marker_fault_armed() -> bool {
     #[cfg(not(any(test, feature = "fault-inject")))]
     {
         false
+    }
+}
+
+/// Test-only pause injected in the detached periodic checkpoint
+/// between sampling `applied_seq` and certifying that prefix, so a
+/// test can apply more records while the sync is (notionally)
+/// running and prove the watermark certifies only the sample.
+/// Keyed by data root: parallel tests use disjoint roots and can
+/// never consume each other's hook. Consumed (taken) by the first
+/// matching worker; 0 calls in normal builds.
+#[cfg(any(test, feature = "fault-inject"))]
+type CheckpointPauseHook = (std::path::PathBuf, Box<dyn FnOnce() + Send>);
+
+#[cfg(any(test, feature = "fault-inject"))]
+static CHECKPOINT_PAUSE_HOOK: std::sync::Mutex<Option<CheckpointPauseHook>> =
+    std::sync::Mutex::new(None);
+
+/// Install the checkpoint pause hook for `root` (test /
+/// fault-injection only).
+#[cfg(any(test, feature = "fault-inject"))]
+pub fn set_checkpoint_pause_hook(root: std::path::PathBuf, hook: Box<dyn FnOnce() + Send>) {
+    *CHECKPOINT_PAUSE_HOOK
+        .lock()
+        .expect("checkpoint pause hook lock") = Some((root, hook));
+}
+
+#[cfg(any(test, feature = "fault-inject"))]
+fn run_checkpoint_pause_hook(root: &std::path::Path) {
+    let hook = {
+        let mut slot = CHECKPOINT_PAUSE_HOOK
+            .lock()
+            .expect("checkpoint pause hook lock");
+        match slot.as_ref() {
+            Some((r, _)) if r.as_path() == root => slot.take().map(|(_, h)| h),
+            _ => None,
+        }
+    };
+    if let Some(hook) = hook {
+        hook();
     }
 }
 
@@ -277,6 +373,11 @@ fn record_table_names<'a>(kind: &'a RecordKind, out: &mut Vec<&'a str>) {
                 record_table_names(entry, out);
             }
         }
+        RecordKind::TxDmlCommit(commit) => {
+            for t in &commit.tables {
+                out.push(&t.table);
+            }
+        }
         RecordKind::Noop
         | RecordKind::TermStart { .. }
         | RecordKind::SeqAlloc { .. }
@@ -288,6 +389,7 @@ fn record_table_names<'a>(kind: &'a RecordKind, out: &mut Vec<&'a str>) {
         | RecordKind::DropView { .. }
         | RecordKind::CreateFunction { .. }
         | RecordKind::DropFunction { .. }
+        | RecordKind::RoleCatalog { .. }
         | RecordKind::CreateIndex { .. }
         | RecordKind::DropIndex { .. } => {}
         RecordKind::RaftMembership { .. } => {}
@@ -606,6 +708,19 @@ impl crate::Engine {
             if collect_insert_targets(&record.kind, &mut targets) {
                 crate::bg_seal::wait_pending_vacuum(root, &targets);
                 crate::bg_vacuum::wait_pending_vacuum(root, &targets);
+            } else if collect_txdml_targets(&record.kind, &mut targets) {
+                // Targeted settle (txdml3 deadlock fix): a manual-mode
+                // leader applies inline on the commit thread, which
+                // must not hold the table commit guard across this
+                // apply (a bg publish needs it) — the commit paths
+                // settle these partitions before taking commit guards
+                // and drop them before logging, so this wait on the
+                // apply thread can always complete. Followers/Raft
+                // apply on other threads and never held the guard.
+                targets.sort();
+                targets.dedup();
+                crate::bg_seal::wait_partitions_settled(root, &targets);
+                crate::bg_vacuum::wait_partitions_settled(root, &targets);
             } else {
                 crate::bg_seal::wait_all_settled(root);
                 crate::bg_vacuum::wait_all_settled(root);
@@ -703,6 +818,10 @@ impl crate::Engine {
                 kind => publishes.extend(self.apply_kind_locked(kind, record.term, record.seq)?),
             }
         }
+        let mut delete_markers: Vec<u64> = Vec::new();
+        if !stale_replay && !ghost_record {
+            collect_delete_marker_txids(&record.kind, &mut delete_markers);
+        }
         // Group by handle (a statement targets one table in
         // practice) and publish each group under one write hold.
         let mut groups: Vec<PublishGroup> = Vec::new();
@@ -734,6 +853,24 @@ impl crate::Engine {
                     RecordKind::DeleteCommit { table, .. }
                     | RecordKind::DeleteCommitMarker { table, .. }
                     | RecordKind::TxCommit { table, .. } => out.push(table.clone()),
+                    RecordKind::TxDmlCommit(commit) => {
+                        for t in &commit.tables {
+                            if !t.deletes.is_empty() {
+                                out.push(t.table.clone());
+                            }
+                            if !t.updates.is_empty() {
+                                updates.push((
+                                    t.table.clone(),
+                                    t.updates
+                                        .iter()
+                                        .flat_map(|u| {
+                                            u.patches.iter().map(|patch| patch.column.clone())
+                                        })
+                                        .collect(),
+                                ));
+                            }
+                        }
+                    }
                     RecordKind::UpdateCommit {
                         table, partitions, ..
                     } => updates.push((
@@ -743,6 +880,7 @@ impl crate::Engine {
                             .flat_map(|p| p.patches.iter().map(|patch| patch.column.clone()))
                             .collect(),
                     )),
+
                     RecordKind::Batch { entries } => {
                         for e in entries {
                             pk_rebuild_tables(e, out, updates);
@@ -859,10 +997,35 @@ impl crate::Engine {
                     RecordKind::DeleteCommit { .. }
                         | RecordKind::DeleteCommitMarker { .. }
                         | RecordKind::UpdateCommit { .. }
+                        | RecordKind::TxDmlCommit(_)
                 )
+                || !delete_markers.is_empty()
                 || vacuumed)
         {
             self.checkpoint_applied()?;
+        }
+        // Release each applied chunked-DELETE staging anchor only now
+        // that the checkpoint above has persisted the marker's synced/
+        // seal floors (keeping blocked_before pinned through the
+        // persist stops a concurrent checkpoint from writing an
+        // applied_seq ahead of those floors).
+        let mut unblocked_markers = false;
+        for txid in delete_markers {
+            if self.peek_delete_staging(txid).is_some() {
+                self.finish_delete_staging(txid);
+                unblocked_markers = true;
+            }
+        }
+        if unblocked_markers && !epoch_marker_fault_armed() {
+            // Persist the now-unblocked watermark (the checkpoint above
+            // ran with blocked_before still pinned, so its file holds
+            // applied_seq below the Begin). Without this the next boot
+            // re-iterates the settled records and runs an end-of-replay
+            // checkpoint, rewriting `.checksums` sidecars from whatever
+            // the column files contain (which would bless bit-rot).
+            if let Some(s) = &state {
+                s.persist_state()?;
+            }
         }
         Ok(())
     }
@@ -877,6 +1040,10 @@ impl crate::Engine {
             return Ok(());
         };
         if let Some(root) = self.root() {
+            // F3: refresh every partition's checksum sidecar BEFORE
+            // the sync + watermark below certify these bytes as the
+            // checkpointed state that recovery verifies against.
+            crate::partition::write_all_partition_checksums(root)?;
             sync_filesystem(root)?;
         }
         if epoch_marker_fault_armed() {
@@ -891,15 +1058,27 @@ impl crate::Engine {
     /// Throttled form of [`Self::checkpoint_applied`] for the leader
     /// write paths: at most one claim per interval (and only after
     /// enough applied progress — see
-    /// `ReplState::claim_checkpoint_due`), run under the repl write
-    /// lock so `applied_seq` is stable across the filesystem sync,
-    /// exactly like the apply-time checkpoints. Without it a
+    /// `ReplState::claim_checkpoint_due`). Without it a
     /// plain-INSERT workload never checkpoints at all and a restart
     /// replays the entire WAL from a stale watermark; with it the
     /// replay tail is bounded to roughly one interval of writes.
-    /// Best-effort: a failed sync is dropped here (the next claim
-    /// retries) because the statement has already applied durably
-    /// through the WAL.
+    ///
+    /// The checkpoint proper runs on a DETACHED thread
+    /// ([`Self::spawn_throttled_checkpoint`]), never on the writer's
+    /// thread and never under the repl write lock: its cost is
+    /// O(tree) — a sidecar CRC sweep over every partition plus a
+    /// sync of every file under the data root — and on a busy host
+    /// a single whole-filesystem `syncfs` was measured stalling a
+    /// writer for ~700 ms after a large COPY dirtied the page
+    /// cache. A periodic checkpoint is only a replay-tail bound
+    /// (the WAL owns durability), so it must never gate INSERTs.
+    /// The worker samples `applied_seq` BEFORE any sync work and
+    /// certifies only that prefix via `mark_synced_to` (the same
+    /// discipline as `bg_seal::checkpoint_after_vacuum`); a failed
+    /// step drops the checkpoint and the next claim retries.
+    /// Apply-time durability checkpoints ([`Self::checkpoint_applied`]
+    /// for schema epochs / delete+update commits / drops) stay
+    /// synchronous under the caller's locks.
     pub(crate) fn maybe_checkpoint_applied_locked(&self) {
         let Some(state) = self.replication() else {
             return;
@@ -907,12 +1086,13 @@ impl crate::Engine {
         if self.root().is_none() || !state.claim_checkpoint_due() {
             return;
         }
-        let _ = self.checkpoint_applied();
+        self.spawn_throttled_checkpoint(state);
     }
 
     /// [`Self::maybe_checkpoint_applied_locked`] for callers holding
-    /// no locks (pipeline finishers): claim first, then take the
-    /// write lock for the checkpoint proper.
+    /// no locks (pipeline finishers): claim first, then spawn the
+    /// asynchronous checkpoint proper (no write lock taken, no
+    /// checkpoint-in-flight post left claimed by a failed spawn).
     pub(crate) fn maybe_checkpoint_applied(&self) {
         let Some(state) = self.replication() else {
             return;
@@ -920,8 +1100,57 @@ impl crate::Engine {
         if self.root().is_none() || !state.claim_checkpoint_due() {
             return;
         }
-        let _lock = self.repl_write_lock().lock();
-        let _ = self.checkpoint_applied();
+        self.spawn_throttled_checkpoint(state);
+    }
+
+    /// Detached periodic-checkpoint worker: sample `applied_seq`,
+    /// refresh `.checksums` sidecars (best-effort per partition),
+    /// sync the data tree, then certify AT MOST the sampled seq.
+    /// Records applied after the sample are not certified by this
+    /// sync (their bytes reach disk before the next checkpoint);
+    /// records at/below the sample had their column buffers flushed
+    /// to the OS by apply before `applied_seq` advanced (each append
+    /// flushes its own partition), so the sync that follows covers
+    /// them. A failed step simply leaves the watermark lagging —
+    /// the next claim retries and the WAL still owns durability.
+    fn spawn_throttled_checkpoint(&self, state: Arc<crate::repl::ReplState>) {
+        if !state.try_claim_checkpoint_in_flight() {
+            return; // a checkpoint is already running; this claim lapses
+        }
+        let Some(root) = self.root().map(std::path::Path::to_path_buf) else {
+            state.clear_checkpoint_in_flight();
+            return;
+        };
+        let spawned = std::thread::Builder::new()
+            .name("esuyo-checkpoint".to_string())
+            .spawn(move || {
+                let _clear = CheckpointInFlightGuard(state);
+                let upto = _clear.0.applied_seq_now();
+                let _ = crate::partition::write_all_partition_checksums_best_effort(&root);
+                if epoch_marker_fault_armed() {
+                    // Test fault: a crash here must leave the marker
+                    // lagging (see `checkpoint_applied`).
+                    return;
+                }
+                // Test-only pause between sampling and certifying
+                // (see `set_checkpoint_pause_hook`): records applied
+                // while paused must NOT be certified by this worker.
+                // Placed after the epoch gate so a parked test worker
+                // is immune to the process-global fault flag.
+                #[cfg(any(test, feature = "fault-inject"))]
+                run_checkpoint_pause_hook(&root);
+                if sync_filesystem(&root).is_ok() {
+                    let _ = _clear.0.mark_synced_to(upto);
+                }
+            });
+        if spawned.is_err() {
+            // The guard never constructed: clear via a fresh claim
+            // on the state captured above is impossible (moved), so
+            // clear through the engine's own state handle.
+            if let Some(s) = self.replication() {
+                s.clear_checkpoint_in_flight();
+            }
+        }
     }
 
     /// Work out, before anything is replayed or re-applied, which
@@ -1034,6 +1263,10 @@ impl crate::Engine {
         record_seq: u64,
         publishes: &mut Vec<PublishTarget>,
     ) -> Result<()> {
+        // Validate every layout-fenced entry BEFORE any entry applies:
+        // a mismatch on a later entry must not leave an earlier entry's
+        // effects behind (leader rollback depends on zero side effects).
+        self.prevalidate_batch_layouts(entries, record_seq)?;
         let mut i = 0;
         while i < entries.len() {
             if let RecordKind::Append {
@@ -1295,6 +1528,7 @@ impl crate::Engine {
                     }
                     self.remove_table(name);
                 }
+                self.catalog_object_dropped_applied(name);
                 // Missing table: idempotent no-op.
             }
             RecordKind::CreateView { name, query } => {
@@ -1307,6 +1541,10 @@ impl crate::Engine {
             }
             RecordKind::DropView { name } => {
                 self.remove_view(name);
+                self.catalog_object_dropped_applied(name);
+            }
+            RecordKind::RoleCatalog { text } => {
+                self.apply_role_catalog_text(text)?;
             }
             RecordKind::CreateFunction { name, definition } => {
                 // Functions replicate as definition text (kind 29;
@@ -1347,6 +1585,7 @@ impl crate::Engine {
             }
             RecordKind::DropFunction { name, signature } => {
                 self.remove_user_function_by_signature_str(name, signature);
+                self.catalog_object_dropped_applied(&format!("func:{name}"));
             }
             RecordKind::CreateIndex { name, definition } => {
                 // Indexes replicate as definition text (kinds
@@ -1766,6 +2005,7 @@ impl crate::Engine {
                 crate::schema_alter::apply_rename_table_record(
                     self, *txid, *table_id, old_name, new_name, record_seq,
                 )?;
+                self.catalog_object_renamed_applied(old_name, new_name);
             }
             RecordKind::RepairPartitions {
                 txid,
@@ -1797,6 +2037,9 @@ impl crate::Engine {
                 partitions,
             } => {
                 self.apply_update_commit(*txid, table, *schema_version, partitions, record_seq)?;
+            }
+            RecordKind::TxDmlCommit(commit) => {
+                self.apply_tx_dml_commit(commit, record_seq)?;
             }
             RecordKind::DeleteBegin {
                 txid,
@@ -1868,14 +2111,288 @@ impl crate::Engine {
         Error::CorruptLog(reason.to_string())
     }
 
+    /// Rebuild an open chunked DELETE's in-memory staging from this
+    /// node's own WAL when replay starts at its `DeleteCommitMarker`
+    /// (the persisted `applied_seq` can run ahead of the synced/seal
+    /// floors that bound replay, skipping the `DeleteBegin`/`DeleteChunk`
+    /// records below the marker). Scans backwards for the matching
+    /// Begin, feeds every Chunk for the txid into a local staging copy,
+    /// verifies it against the marker's metadata/bitmap lengths, and
+    /// only then installs it. Missing or contradictory history returns
+    /// `Ok(false)` so the caller keeps its loud `LogGap`.
+    fn reconstruct_delete_staging_from_wal(
+        &self,
+        txid: u64,
+        table: &str,
+        schema_version: u64,
+        partitions: &[super::record::DeletePartitionMeta],
+        record_seq: u64,
+    ) -> Result<bool> {
+        use crate::sql::tx::{DeleteStaging, DeleteStagingPart};
+        let Some(state) = self.replication() else {
+            return Ok(false);
+        };
+        let Some(wal) = state.wal() else {
+            return Ok(false);
+        };
+        let first = wal.first_seq();
+        if record_seq <= first {
+            return Ok(false);
+        }
+        let entries_of = |kind: &RecordKind| -> Vec<RecordKind> {
+            match kind {
+                RecordKind::Batch { entries } => entries.clone(),
+                other => vec![other.clone()],
+            }
+        };
+        // Newest Begin below the marker must be the one that created it.
+        let mut begin_seq = None;
+        let mut begin_table = String::new();
+        let mut begin_schema = 0u64;
+        let mut begin_metas: Vec<super::record::DeletePartitionMeta> = Vec::new();
+        let mut seq = record_seq - 1;
+        while let Some(record) = wal.read_at(seq)? {
+            let mut found_begin = false;
+            for entry in entries_of(&record.kind) {
+                match entry {
+                    RecordKind::DeleteBegin {
+                        txid: t,
+                        table: tb,
+                        schema_version: sv,
+                        partitions: metas,
+                        ..
+                    } if t == txid => {
+                        begin_table = tb;
+                        begin_schema = sv;
+                        begin_metas = metas;
+                        begin_seq = Some(seq);
+                        found_begin = true;
+                    }
+                    RecordKind::DeleteAbort { txid: t }
+                    | RecordKind::DeleteCommitMarker { txid: t, .. }
+                        if t == txid =>
+                    {
+                        return Ok(false);
+                    }
+                    _ => {}
+                }
+            }
+            if found_begin {
+                break;
+            }
+            if seq == first {
+                break;
+            }
+            seq -= 1;
+        }
+        let Some(begin_seq) = begin_seq else {
+            return Ok(false);
+        };
+        if begin_table != table || begin_schema != schema_version {
+            return Ok(false);
+        }
+        let mut parts = std::collections::BTreeMap::new();
+        for p in &begin_metas {
+            parts.insert(
+                p.date,
+                DeleteStagingPart {
+                    layout: p.layout,
+                    snapshot_end: p.snapshot_end,
+                    deleted_count: p.deleted_count,
+                    bitmap_len: p.bitmap_len,
+                    received: Vec::with_capacity(p.bitmap_len.min(1 << 20) as usize),
+                },
+            );
+        }
+        let mut cursor = begin_seq;
+        while cursor < record_seq {
+            let Some(record) = wal.read_at(cursor)? else {
+                return Ok(false);
+            };
+            for entry in entries_of(&record.kind) {
+                match entry {
+                    RecordKind::DeleteBegin { txid: t, .. } if t == txid => {}
+                    RecordKind::DeleteChunk {
+                        txid: t,
+                        date,
+                        offset,
+                        bytes,
+                    } if t == txid => {
+                        let Some(part) = parts.get_mut(&date) else {
+                            return Ok(false);
+                        };
+                        let off = offset as usize;
+                        let Some(end) = off.checked_add(bytes.len()) else {
+                            return Ok(false);
+                        };
+                        if end > part.bitmap_len as usize {
+                            return Ok(false);
+                        }
+                        if off == part.received.len() {
+                            part.received.extend_from_slice(&bytes);
+                        } else if end <= part.received.len() && part.received[off..end] == bytes[..]
+                        {
+                            // Exact re-delivery: already staged.
+                        } else {
+                            return Ok(false);
+                        }
+                    }
+                    RecordKind::DeleteAbort { txid: t }
+                    | RecordKind::DeleteCommitMarker { txid: t, .. }
+                        if t == txid =>
+                    {
+                        return Ok(false);
+                    }
+                    _ => {}
+                }
+            }
+            cursor += 1;
+        }
+        if parts.len() != partitions.len() {
+            return Ok(false);
+        }
+        for p in partitions {
+            let Some(part) = parts.get(&p.date) else {
+                return Ok(false);
+            };
+            if part.layout != p.layout
+                || part.snapshot_end != p.snapshot_end
+                || part.deleted_count != p.deleted_count
+                || part.bitmap_len != p.bitmap_len
+                || part.received.len() as u64 != p.bitmap_len
+            {
+                return Ok(false);
+            }
+        }
+        let staging = DeleteStaging {
+            table: table.to_string(),
+            schema_version,
+            first_seq: begin_seq,
+            partitions: parts,
+        };
+        self.install_reconstructed_delete_staging(txid, staging);
+        Ok(true)
+    }
+
+    /// Prevalidate every layout-fenced entry of a `Batch` before any
+    /// entry applies. Mirrors the layout fence of
+    /// `apply_delete_commit` / `apply_update_commit`: positions
+    /// computed under a different partition layout are refused. Running
+    /// the check up front guarantees a mismatch leaves ZERO side
+    /// effects from earlier batch entries (for example an already
+    /// applied Append or a staged deletion), so the leader rollback can
+    /// truncate the record and report a retryable `SchemaChanged`
+    /// instead of poisoning the node.
+    ///
+    /// Missing tables, schema-version mismatches and in-memory handles
+    /// are skipped: the per-entry apply paths already treat those as
+    /// idempotent no-ops, and mem tables have no partition layouts.
+    /// `DeleteCommitMarker` is only checked while its staging exists
+    /// (duplicate markers are no-ops).
+    fn prevalidate_batch_layouts(&self, entries: &[RecordKind], record_seq: u64) -> Result<()> {
+        use crate::partition::current_layout_desc;
+        let Some(root) = self.root() else {
+            return Ok(());
+        };
+        let check_layout = |table: &str,
+                            schema_version: u64,
+                            date: Date,
+                            expected: &crate::partition::LayoutDesc,
+                            kind: &str|
+         -> Result<()> {
+            let Ok(handle) = self.lookup_table(table) else {
+                return Ok(());
+            };
+            if handle.is_in_memory() || handle.schema_version() != schema_version {
+                return Ok(());
+            }
+            let part_root = root.join(date.to_string()).join(table);
+            let live = current_layout_desc(&part_root)?;
+            if live != *expected {
+                let reason = format!(
+                    "{kind} layout mismatch on table {table:?} date {date}: \
+                     expected {expected:?}, found {live:?}; refusing to apply positions from a \
+                     different layout (snapshot resync required)"
+                );
+                return Err(self.layout_mismatch(record_seq, &reason));
+            }
+            Ok(())
+        };
+        for entry in entries {
+            match entry {
+                RecordKind::UpdateCommit {
+                    table,
+                    schema_version,
+                    partitions,
+                    ..
+                } => {
+                    for part in partitions {
+                        check_layout(
+                            table,
+                            *schema_version,
+                            part.date,
+                            &part.layout,
+                            "UpdateCommit",
+                        )?;
+                    }
+                }
+                RecordKind::DeleteCommit {
+                    table,
+                    schema_version,
+                    partitions,
+                    ..
+                } => {
+                    for part in partitions {
+                        check_layout(
+                            table,
+                            *schema_version,
+                            part.date,
+                            &part.layout,
+                            "DeleteCommit",
+                        )?;
+                    }
+                }
+                RecordKind::DeleteCommitMarker {
+                    txid,
+                    table,
+                    schema_version,
+                    partitions,
+                    ..
+                } => {
+                    let Some(staging) = self.peek_delete_staging(*txid) else {
+                        continue;
+                    };
+                    if staging.table != *table || staging.schema_version != *schema_version {
+                        continue;
+                    }
+                    for part in partitions {
+                        check_layout(
+                            table,
+                            *schema_version,
+                            part.date,
+                            &part.layout,
+                            "DeleteCommit",
+                        )?;
+                    }
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
     /// Apply one chunked `DeleteCommitMarker`: assemble each
     /// partition's bitmap from the staging fed by `DeleteBegin` /
     /// `DeleteChunk` records, then run the exact legacy
-    /// `DeleteCommit` publish for it. Staging is dropped (and the
-    /// blocked watermark released) only after a successful publish,
-    /// so a fence/error leaves the delete open for snapshot resync.
-    /// A marker for an already-resolved txid is a duplicate-delivery
-    /// no-op (staging was dropped by the first apply).
+    /// `DeleteCommit` publish for it. Staging is kept installed (and
+    /// the blocked watermark pinned at the Begin seq) until
+    /// `apply_log_record_inner_impl` finalizes it AFTER the marker's
+    /// checkpoint has persisted the synced/seal floors — releasing it
+    /// earlier let a concurrent checkpoint persist `applied_seq` past
+    /// the marker while those floors still stopped below it, so a
+    /// restart replayed the marker with no Begin staging. A marker for
+    /// an already-resolved txid is a duplicate-delivery no-op (staging
+    /// was dropped by the first apply).
     fn apply_delete_commit_marker(
         &self,
         txid: u64,
@@ -1884,7 +2401,20 @@ impl crate::Engine {
         partitions: &[super::record::DeletePartitionMeta],
         record_seq: u64,
     ) -> Result<()> {
-        // (The AFTER_LOG fault checkpoint fires inside apply_delete_commit.)
+        // A chunked DELETE whose staging was never rebuilt (the replay
+        // started at its marker because the persisted floors split the
+        // transaction) is reconstructed from its own WAL records below,
+        // so an already-persisted bad watermark still boots and applies
+        // the delete instead of wedging on "without a staged Begin".
+        if self.peek_delete_staging(txid).is_none() && !self.delete_is_resolved(txid) {
+            let _ = self.reconstruct_delete_staging_from_wal(
+                txid,
+                table,
+                schema_version,
+                partitions,
+                record_seq,
+            )?;
+        }
         let Some(staging) = self.peek_delete_staging(txid) else {
             if self.delete_is_resolved(txid) {
                 // Duplicate marker: advance the subscription watermark
@@ -1943,7 +2473,8 @@ impl crate::Engine {
             });
         }
         self.apply_delete_commit(txid, table, schema_version, &assembled, record_seq)?;
-        self.finish_delete_staging(txid);
+        // Staging/blocked-anchor release is deferred until after the
+        // marker checkpoint in apply_log_record_inner_impl.
         Ok(())
     }
 
@@ -2120,6 +2651,18 @@ impl crate::Engine {
             Vec::with_capacity(plans.len());
         let mut superseded: Vec<(std::path::PathBuf, u64)> = Vec::new();
         for (date, part_root, pointer, bitmap_bytes, previous) in plans {
+            // F7 ordering: the pointer being published indexes
+            // snapshot_end column rows, so sync the live column
+            // files before any bitmap/pointer byte can become
+            // durable — a durable pointer must always imply
+            // durable columns (recovery hard-refuses a live
+            // pointer whose snapshot_end is past the recovered
+            // physical rows, rather than resurrecting deletions,
+            // so publishing out of order bricks the next boot).
+            // Flush first: buffered appends still in userspace are
+            // invisible to a path fsync.
+            handle.flush_disk_date(date)?;
+            crate::partition::sync_live_partition(&part_root, handle.schema())?;
             if !bitmap_bytes.is_empty() {
                 write_deleted_bitmap(&part_root, txid, &bitmap_bytes)?;
             }
@@ -2243,7 +2786,9 @@ impl crate::Engine {
         let mut plans: Vec<UpdateApplyPlan> = Vec::with_capacity(partitions.len());
         for part in partitions {
             let part_root = root.join(part.date.to_string()).join(handle.name());
-            let live_layout = current_layout_desc(&part_root)?;
+            let live_layout = current_layout_desc(&part_root).map_err(|e| {
+                crate::error::with_ctx(e, format!("current_layout_desc({})", part_root.display()))
+            })?;
             if live_layout != part.layout {
                 let reason = format!(
                     "UpdateCommit layout mismatch on table {table:?} date {}: \
@@ -2253,14 +2798,18 @@ impl crate::Engine {
                 );
                 return Err(self.layout_mismatch(record_seq, &reason));
             }
-            let physical = handle.row_count_for_date(part.date)? as u64;
+            let physical = handle.row_count_for_date(part.date).map_err(|e| {
+                crate::error::with_ctx(e, format!("row_count_for_date({table:?},{})", part.date))
+            })? as u64;
             if part.snapshot_end > physical {
                 return Err(Error::CorruptLog(format!(
                     "UpdateCommit on {table:?} date {} snapshot_end {} > physical rows {}",
                     part.date, part.snapshot_end, physical
                 )));
             }
-            let previous = UpdatedPointer::read_from(&part_root)?;
+            let previous = UpdatedPointer::read_from(&part_root).map_err(|e| {
+                crate::error::with_ctx(e, format!("read .updated in {}", part_root.display()))
+            })?;
             if previous
                 .as_ref()
                 .is_some_and(|p| p.txid == txid && p.layout == part.layout)
@@ -2332,9 +2881,29 @@ impl crate::Engine {
             Vec::with_capacity(plans.len());
         let mut superseded: Vec<(std::path::PathBuf, u64)> = Vec::new();
         for (date, part_root, pointer, patches, previous) in plans {
+            // F7 ordering (see apply_delete_commit): flush writers
+            // (buffered appends live in userspace until flushed),
+            // then sync live columns before patch/pointer bytes
+            // become durable.
+            handle.flush_disk_date(date).map_err(|e| {
+                crate::error::with_ctx(e, format!("flush_disk_date({table:?},{date})"))
+            })?;
+            crate::partition::sync_live_partition(&part_root, handle.schema()).map_err(|e| {
+                crate::error::with_ctx(e, format!("sync_live_partition({})", part_root.display()))
+            })?;
             let bytes = encode_updated_patches(&patches);
-            write_updated_patch_file(&part_root, txid, &bytes)?;
-            pointer.write_atomic(&part_root)?;
+            write_updated_patch_file(&part_root, txid, &bytes).map_err(|e| {
+                crate::error::with_ctx(
+                    e,
+                    format!(
+                        "write_updated_patch_file({})",
+                        part_root.join(updated_patch_file_name(txid)).display()
+                    ),
+                )
+            })?;
+            pointer.write_atomic(&part_root).map_err(|e| {
+                crate::error::with_ctx(e, format!("write .updated in {}", part_root.display()))
+            })?;
             targets.push((
                 date,
                 Arc::new(UpdatedState::from_validated(&pointer, patches)),
@@ -2355,6 +2924,410 @@ impl crate::Engine {
             }
         } else if !partitions.is_empty() {
             handle.publish_updated_batch_at(&[], record_seq);
+        }
+        Ok(())
+    }
+
+    /// Apply one atomic explicit-transaction disk DML commit (kind
+    /// 38): inserts, tombstone successors, and update patch
+    /// successors for every table in the transaction are validated
+    /// first (layout fence, schema shape, physical bounds), then
+    /// written, then each table's effects publish together under one
+    /// publish-gate hold. Replay is idempotent: duplicate pointers
+    /// for the same txid skip, and inserts overlap-skip through
+    /// `apply_append`. Missing tables and stale schema versions are
+    /// poison-skipped exactly like the other commit kinds.
+    pub(crate) fn apply_tx_dml_commit(&self, commit: &TxDmlCommit, record_seq: u64) -> Result<()> {
+        use crate::partition::{
+            current_layout_desc, deleted_bitmap_file_name, encode_updated_patches,
+            live_generation_name, updated_patch_file_name, write_deleted_bitmap,
+            write_updated_patch_file, DeletedBitmap, DeletedPointer, DeletedState,
+            UpdatedColumnPatch, UpdatedPointer, UpdatedState,
+        };
+
+        let root = self.root().ok_or_else(|| {
+            Error::CorruptLog("TxDmlCommit on an engine without a data directory".into())
+        })?;
+
+        struct DelPlan {
+            date: Date,
+            part_root: std::path::PathBuf,
+            pointer: DeletedPointer,
+            bitmap_bytes: Vec<u8>,
+            previous: Option<DeletedPointer>,
+        }
+        struct UpdPlan {
+            date: Date,
+            part_root: std::path::PathBuf,
+            pointer: UpdatedPointer,
+            patches: Vec<UpdatedColumnPatch>,
+            previous: Option<UpdatedPointer>,
+        }
+        struct InsPlan {
+            date: Date,
+            start_row: u64,
+            columns: Vec<ColumnData>,
+        }
+        struct TablePlan {
+            name: String,
+            handle: Arc<TableHandle>,
+            deletes: Vec<DelPlan>,
+            updates: Vec<UpdPlan>,
+            inserts: Vec<InsPlan>,
+        }
+
+        // Phase 1: resolve and validate EVERY table and partition
+        // before writing any file, so a fence/shape error leaves the
+        // whole record unpublished and unapplied.
+        let mut plans: Vec<TablePlan> = Vec::with_capacity(commit.tables.len());
+        for t in &commit.tables {
+            let handle = match self.lookup_table(&t.table) {
+                Ok(h) => h,
+                Err(_) => continue,
+            };
+            if handle.schema_version() != t.schema_version {
+                continue;
+            }
+            if handle.is_in_memory() {
+                return Err(Error::CorruptLog(format!(
+                    "TxDmlCommit on in-memory table {:?}",
+                    t.table
+                )));
+            }
+            let schema = handle.schema().to_vec();
+
+            let mut deletes: Vec<DelPlan> = Vec::with_capacity(t.deletes.len());
+            let mut seen_del_dates = std::collections::HashSet::new();
+            for part in &t.deletes {
+                if !seen_del_dates.insert(part.date) {
+                    return Err(Error::CorruptLog(format!(
+                        "TxDmlCommit on {:?}: duplicate delete partition {}",
+                        t.table, part.date
+                    )));
+                }
+                let part_root = root.join(part.date.to_string()).join(handle.name());
+                let live_layout = current_layout_desc(&part_root)?;
+                if live_layout != part.layout {
+                    let reason = format!(
+                        "TxDmlCommit layout mismatch on table {:?} date {}: \
+                         expected {:?}, found {:?}; refusing to apply positions from a \
+                         different layout (snapshot resync required)",
+                        t.table, part.date, part.layout, live_layout
+                    );
+                    return Err(self.layout_mismatch(record_seq, &reason));
+                }
+                if part.deleted_count > part.snapshot_end {
+                    return Err(Error::CorruptLog(format!(
+                        "TxDmlCommit on {:?} date {} has deleted_count {} > snapshot_end {}",
+                        t.table, part.date, part.deleted_count, part.snapshot_end
+                    )));
+                }
+                let physical = handle.physical_row_count_for_date(part.date)? as u64;
+                if part.snapshot_end > physical {
+                    return Err(Error::CorruptLog(format!(
+                        "TxDmlCommit on {:?} date {} snapshot_end {} > physical rows {}",
+                        t.table, part.date, part.snapshot_end, physical
+                    )));
+                }
+                let previous = DeletedPointer::read_from(&part_root)?;
+                if previous
+                    .as_ref()
+                    .is_some_and(|p| p.txid == commit.txid && p.layout == part.layout)
+                {
+                    continue;
+                }
+                let gen_name = live_generation_name(&part_root);
+                let (pointer, bitmap_bytes) = if part.bitmap.is_empty() {
+                    (
+                        DeletedPointer::for_whole_partition(
+                            commit.txid,
+                            gen_name,
+                            part.layout,
+                            part.snapshot_end,
+                        ),
+                        Vec::new(),
+                    )
+                } else {
+                    let bm =
+                        DeletedBitmap::from_bytes(part.bitmap.clone(), part.snapshot_end as usize)
+                            .map_err(|e| {
+                                Error::CorruptLog(format!(
+                                    "TxDmlCommit bitmap on {:?} date {}: {e}",
+                                    t.table, part.date
+                                ))
+                            })?;
+                    (
+                        DeletedPointer::from_bitmap(commit.txid, gen_name, part.layout, &bm),
+                        part.bitmap.clone(),
+                    )
+                };
+                deletes.push(DelPlan {
+                    date: part.date,
+                    part_root,
+                    pointer,
+                    bitmap_bytes,
+                    previous,
+                });
+            }
+
+            let mut updates: Vec<UpdPlan> = Vec::with_capacity(t.updates.len());
+            let mut seen_upd_dates = std::collections::HashSet::new();
+            for part in &t.updates {
+                if !seen_upd_dates.insert(part.date) {
+                    return Err(Error::CorruptLog(format!(
+                        "TxDmlCommit on {:?}: duplicate update partition {}",
+                        t.table, part.date
+                    )));
+                }
+                let part_root = root.join(part.date.to_string()).join(handle.name());
+                let live_layout = current_layout_desc(&part_root)?;
+                if live_layout != part.layout {
+                    let reason = format!(
+                        "TxDmlCommit layout mismatch on table {:?} date {}: \
+                         expected {:?}, found {:?}; refusing to apply positions from a \
+                         different layout (snapshot resync required)",
+                        t.table, part.date, part.layout, live_layout
+                    );
+                    return Err(self.layout_mismatch(record_seq, &reason));
+                }
+                let physical = handle.physical_row_count_for_date(part.date)? as u64;
+                if part.snapshot_end > physical {
+                    return Err(Error::CorruptLog(format!(
+                        "TxDmlCommit on {:?} date {} snapshot_end {} > physical rows {}",
+                        t.table, part.date, part.snapshot_end, physical
+                    )));
+                }
+                let previous = UpdatedPointer::read_from(&part_root)?;
+                if previous
+                    .as_ref()
+                    .is_some_and(|p| p.txid == commit.txid && p.layout == part.layout)
+                {
+                    continue;
+                }
+                let gen_name = live_generation_name(&part_root);
+                let mut patches: Vec<UpdatedColumnPatch> = Vec::with_capacity(part.patches.len());
+                for patch in &part.patches {
+                    let Some(def) = schema.iter().find(|d| d.name == patch.column) else {
+                        return Err(Error::CorruptLog(format!(
+                            "TxDmlCommit on {:?}: unknown column {:?}",
+                            t.table, patch.column
+                        )));
+                    };
+                    if patch.values.len() != patch.positions.len() {
+                        return Err(Error::CorruptLog(format!(
+                            "TxDmlCommit on {:?} column {:?}: {} values vs {} positions",
+                            t.table,
+                            patch.column,
+                            patch.values.len(),
+                            patch.positions.len()
+                        )));
+                    }
+                    let symbol_ids = match &patch.values {
+                        ColumnData::SymbolStr(strings) => {
+                            let mut ids = Vec::with_capacity(strings.len());
+                            for s in strings {
+                                match s {
+                                    Some(text) => ids.push(match self.backend() {
+                                        Backend::Disk { db } => db.intern_symbol(text)?,
+                                        Backend::Mem { symbols } => symbols.intern(text)?,
+                                    }),
+                                    None => ids.push(SYMBOL_NULL),
+                                }
+                            }
+                            Some(ids)
+                        }
+                        _ => None,
+                    };
+                    let (width, cells) = crate::partition::patch_cells_from_values(
+                        def,
+                        &patch.values,
+                        symbol_ids.as_deref(),
+                    )
+                    .map_err(|e| {
+                        Error::CorruptLog(format!(
+                            "TxDmlCommit on {:?} date {}: {e}",
+                            t.table, part.date
+                        ))
+                    })?;
+                    patches.push(UpdatedColumnPatch::new(
+                        patch.column.clone(),
+                        width,
+                        patch.positions.clone(),
+                        cells,
+                    ));
+                }
+                let bytes = encode_updated_patches(&patches);
+                let pointer = UpdatedPointer::from_patches(
+                    commit.txid,
+                    gen_name,
+                    part.layout,
+                    part.snapshot_end,
+                    &patches,
+                    &bytes,
+                );
+                updates.push(UpdPlan {
+                    date: part.date,
+                    part_root,
+                    pointer,
+                    patches,
+                    previous,
+                });
+            }
+
+            let mut inserts: Vec<InsPlan> = Vec::with_capacity(t.inserts.len());
+            let mut seen_ins_dates = std::collections::HashSet::new();
+            for ins in &t.inserts {
+                if !seen_ins_dates.insert(ins.date) {
+                    return Err(Error::CorruptLog(format!(
+                        "TxDmlCommit on {:?}: duplicate insert partition {}",
+                        t.table, ins.date
+                    )));
+                }
+                if ins.columns.len() != schema.len() {
+                    return Err(Error::CorruptLog(format!(
+                        "TxDmlCommit insert on {:?} has {} columns, schema has {}",
+                        t.table,
+                        ins.columns.len(),
+                        schema.len()
+                    )));
+                }
+                let rows = ins.columns.first().map_or(0, ColumnData::len);
+                if rows == 0 {
+                    return Err(Error::CorruptLog(format!(
+                        "TxDmlCommit insert on {:?} date {} has zero rows",
+                        t.table, ins.date
+                    )));
+                }
+                if ins.columns.iter().any(|c| ColumnData::len(c) != rows) {
+                    return Err(Error::CorruptLog(format!(
+                        "TxDmlCommit insert on {:?} date {} has ragged columns",
+                        t.table, ins.date
+                    )));
+                }
+                for (def, col) in schema.iter().zip(ins.columns.iter()) {
+                    if col.column_type() != def.ty {
+                        return Err(Error::CorruptLog(format!(
+                            "TxDmlCommit insert on {:?} column {:?} type {:?} != schema {:?}",
+                            t.table,
+                            def.name,
+                            col.column_type(),
+                            def.ty
+                        )));
+                    }
+                    if matches!(col, ColumnData::Symbol(_)) {
+                        return Err(Error::CorruptLog(format!(
+                            "TxDmlCommit insert on {:?} carries raw symbol indexes",
+                            t.table
+                        )));
+                    }
+                }
+                let current = handle.physical_row_count_for_date(ins.date)? as u64;
+                if ins.start_row > current {
+                    return Err(Error::LogGap(format!(
+                        "TxDmlCommit insert on {:?} partition {} start_row={} ahead of current rows={}",
+                        t.table, ins.date, ins.start_row, current
+                    )));
+                }
+                inserts.push(InsPlan {
+                    date: ins.date,
+                    start_row: ins.start_row,
+                    columns: ins.columns.clone(),
+                });
+            }
+
+            plans.push(TablePlan {
+                name: t.table.clone(),
+                handle,
+                deletes,
+                updates,
+                inserts,
+            });
+        }
+
+        // Phase 2: write files and publish each table's combined
+        // effects under one publish-gate hold.
+        for plan in plans {
+            let mut visible: Vec<(Date, usize)> = Vec::new();
+            for ins in plan.inserts {
+                if let Some((_, date, rows)) = self.apply_append(
+                    &plan.name,
+                    ins.date,
+                    ins.start_row,
+                    &ins.columns,
+                    record_seq,
+                )? {
+                    match visible.iter_mut().find(|(d, _)| *d == date) {
+                        Some((_, existing)) => {
+                            if rows > *existing {
+                                *existing = rows;
+                            }
+                        }
+                        None => visible.push((date, rows)),
+                    }
+                }
+            }
+
+            let mut deleted_targets: Vec<(Date, Arc<DeletedState>)> = Vec::new();
+            let mut superseded_del: Vec<(std::path::PathBuf, u64)> = Vec::new();
+            for d in plan.deletes {
+                let DelPlan {
+                    date,
+                    part_root,
+                    pointer,
+                    bitmap_bytes,
+                    previous,
+                } = d;
+                if !bitmap_bytes.is_empty() {
+                    write_deleted_bitmap(&part_root, commit.txid, &bitmap_bytes)?;
+                }
+                pointer.write_atomic(&part_root)?;
+                deleted_targets.push((
+                    date,
+                    Arc::new(DeletedState::from_validated(&pointer, bitmap_bytes)),
+                ));
+                if let Some(prev) = previous {
+                    if prev.txid != commit.txid && prev.bitmap_len > 0 {
+                        superseded_del.push((part_root, prev.txid));
+                    }
+                }
+            }
+
+            let mut updated_targets: Vec<(Date, Arc<UpdatedState>)> = Vec::new();
+            let mut superseded_upd: Vec<(std::path::PathBuf, u64)> = Vec::new();
+            for u in plan.updates {
+                let UpdPlan {
+                    date,
+                    part_root,
+                    pointer,
+                    patches,
+                    previous,
+                } = u;
+                let bytes = encode_updated_patches(&patches);
+                write_updated_patch_file(&part_root, commit.txid, &bytes)?;
+                pointer.write_atomic(&part_root)?;
+                updated_targets.push((
+                    date,
+                    Arc::new(UpdatedState::from_validated(&pointer, patches)),
+                ));
+                if let Some(prev) = previous {
+                    if prev.txid != commit.txid {
+                        superseded_upd.push((part_root, prev.txid));
+                    }
+                }
+            }
+
+            plan.handle.publish_tx_dml_batch_at(
+                &visible,
+                &deleted_targets,
+                &updated_targets,
+                record_seq,
+            );
+            for (part_root, prev_txid) in superseded_del {
+                let _ = std::fs::remove_file(part_root.join(deleted_bitmap_file_name(prev_txid)));
+            }
+            for (part_root, prev_txid) in superseded_upd {
+                let _ = std::fs::remove_file(part_root.join(updated_patch_file_name(prev_txid)));
+            }
         }
         Ok(())
     }
@@ -2517,7 +3490,9 @@ impl crate::Engine {
         // Physical, not visible: earlier entries of this record may
         // already have landed rows in this partition that are not
         // published yet.
-        let current = replay_physical_count(&handle, date)?;
+        let current = replay_physical_count(&handle, date).map_err(|e| {
+            crate::error::with_ctx(e, format!("replay_physical_count({table:?},{date})"))
+        })?;
         if start_row > current {
             return Err(Error::LogGap(format!(
                 "Append to {table:?} partition {date} start_row={start_row} ahead of current rows={current}"
@@ -2531,14 +3506,14 @@ impl crate::Engine {
         // permanent NULL symbol. Legitimate idempotent replay —
         // including replay of a pre-seal Append after a seal has
         // physically reordered the partition — passes verification.
-        let fully_overlapping = start_row + n <= current;
-        let overlap: u64 = if fully_overlapping {
+        let mut fully_overlapping = start_row + n <= current;
+        let mut overlap: u64 = if fully_overlapping {
             n
         } else {
             current - start_row
         };
         if overlap > 0 {
-            self.verify_overlapping_prefix(
+            match self.verify_overlapping_prefix(
                 &handle,
                 table,
                 date,
@@ -2546,8 +3521,40 @@ impl crate::Engine {
                 current,
                 overlap as usize,
                 columns,
-            )?;
-            self.flush_replayed_symbols()?;
+            ) {
+                Ok(()) => self.flush_replayed_symbols()?,
+                Err(e) => {
+                    // F4 (durability audit): startup replay refusing
+                    // to boot on a torn column tail. The record is
+                    // power-loss durable in the WAL but its column
+                    // append lost a page to the crash, so the stored
+                    // overlap diverges. When — and only when — this
+                    // is an uncheckpointed record replayed at
+                    // startup (see `torn_tail_healable`), the WAL is
+                    // the authority for the tail: cut the partition
+                    // back to this record's start row and re-land
+                    // the whole record below. Divergence anywhere
+                    // else (live stream, checkpointed records,
+                    // sealed body) stays a loud CorruptLog.
+                    if !matches!(e, Error::CorruptLog(_))
+                        || !self.torn_tail_healable(&handle, date, start_row, record_seq)
+                    {
+                        return Err(crate::error::with_ctx(
+                            e,
+                            format!("verify_overlapping_prefix({table:?},{date})"),
+                        ));
+                    }
+                    handle.truncate_partition_date(date, start_row)?;
+                    replay_verify_invalidate(&handle, date);
+                    eprintln!(
+                        "[repl] healed torn Append tail on {table:?} at {date} \
+                         start_row={start_row} (record seq {record_seq}): truncated \
+                         partition to the record start and re-landing from the WAL"
+                    );
+                    fully_overlapping = false;
+                    overlap = 0;
+                }
+            }
         }
         if fully_overlapping {
             // Idempotent skip (verified): publish target is the
@@ -2582,14 +3589,25 @@ impl crate::Engine {
             if columns.is_empty() || n == 0 {
                 return Ok(None);
             }
-            handle.append_columns_data_borrowed(date, columns, mem_symbols.as_deref())?;
+            handle
+                .append_columns_data_borrowed(date, columns, mem_symbols.as_deref())
+                .map_err(|e| {
+                    crate::error::with_ctx(
+                        e,
+                        format!("append_columns_data_borrowed({table:?},{date})"),
+                    )
+                })?;
             replay_verify_invalidate(&handle, date);
         } else {
             let to_append = slice_columns_tail(columns, skip);
             if to_append.is_empty() || row_count_of(&to_append) == 0 {
                 return Ok(None);
             }
-            handle.append_columns_data(date, to_append, mem_symbols.as_deref())?;
+            handle
+                .append_columns_data(date, to_append, mem_symbols.as_deref())
+                .map_err(|e| {
+                    crate::error::with_ctx(e, format!("append_columns_data({table:?},{date})"))
+                })?;
             replay_verify_invalidate(&handle, date);
         }
         // Physical rows now end at start_row + n (the overlap prefix
@@ -2654,6 +3672,47 @@ impl crate::Engine {
         match self.backend() {
             Backend::Disk { db } => db.flush(),
             Backend::Mem { .. } => Ok(()),
+        }
+    }
+
+    /// F4 (durability audit) heal gate for a divergent overlapping
+    /// Append found during startup replay: the overlap may be
+    /// truncated away and re-landed from the WAL only when ALL of
+    /// these hold:
+    ///
+    /// * we are inside `replay_wal` on this thread (the
+    ///   [`ReplayVerifyGuard`] thread-local is installed) — a live
+    ///   stream never heals: divergence there is a divergent log
+    ///   and stays `CorruptLog`;
+    /// * the record is past the startup checkpoint floor
+    ///   ([`ReplState::replay_floor`]): at/below the floor the
+    ///   durable bytes are checkpointed state (F3 checksums guard
+    ///   them) and replay must never rewrite them from the log;
+    /// * the overlap does not reach into a sealed clustered body
+    ///   (no parted index, or the record starts at/after
+    ///   `body_rows` in the post-seal tail): the body's storage
+    ///   order is permuted, so truncating to `start_row` would cut
+    ///   the sealed generation.
+    fn torn_tail_healable(
+        &self,
+        handle: &Arc<TableHandle>,
+        date: Date,
+        start_row: u64,
+        record_seq: u64,
+    ) -> bool {
+        if !replay_verify_enabled() {
+            return false;
+        }
+        let Some(state) = self.replication() else {
+            return false;
+        };
+        if record_seq <= state.replay_floor() {
+            return false;
+        }
+        match self.sealed_parted_index(handle, date) {
+            Ok(None) => true,
+            Ok(Some((_, pi))) => start_row >= pi.body_rows() as u64,
+            Err(_) => false,
         }
     }
 
@@ -3147,6 +4206,87 @@ impl crate::Engine {
         })
     }
 
+    /// Append entry whose `LogGap` message matches the given apply error:
+    /// `(table, date, start_row)`. Batches are checked entry-by-entry.
+    fn append_target_matching(kind: &RecordKind, msg: &str) -> Option<(String, Date, u64)> {
+        if let RecordKind::Append {
+            table,
+            date,
+            start_row,
+            ..
+        } = kind
+        {
+            let needle = format!(
+                "Append to {table:?} partition {date} start_row={start_row} ahead of current rows="
+            );
+            if msg.contains(&needle) {
+                return Some((table.clone(), *date, *start_row));
+            }
+        }
+        None
+    }
+
+    /// Whether a record (or any entry of a Batch) creates `table`.
+    fn record_creates_table(kind: &RecordKind, table: &str) -> bool {
+        match kind {
+            RecordKind::CreateTable { name, .. } => name == table,
+            RecordKind::Batch { entries } => {
+                entries.iter().any(|e| Self::record_creates_table(e, table))
+            }
+            _ => false,
+        }
+    }
+
+    /// Decide whether a startup replay `LogGap` may be healed by
+    /// discarding and rebuilding one table generation from its CREATE
+    /// record in the WAL. Requires proof from the durable epoch map and
+    /// an actual `CreateTable` at that exact WAL seq (never guesses via
+    /// RENAME or a compacted-away CREATE).
+    fn startup_heal_candidate(
+        &self,
+        record: &LogRecord,
+        err: &Error,
+        state: &Arc<super::state::ReplState>,
+        wal: &Arc<super::log::Wal>,
+        applied: u64,
+        healed: &mut std::collections::HashSet<(String, u64)>,
+    ) -> Result<Option<(String, u64)>> {
+        let Error::LogGap(msg) = err else {
+            return Ok(None);
+        };
+        let target = match &record.kind {
+            RecordKind::Batch { entries } => entries
+                .iter()
+                .find_map(|e| Self::append_target_matching(e, msg)),
+            other => Self::append_target_matching(other, msg),
+        };
+        let Some((table, _date, _start_row)) = target else {
+            return Ok(None);
+        };
+        let Some((epoch_seq, id)) = state.name_epoch(&table) else {
+            return Ok(None);
+        };
+        if id == 0 || epoch_seq == 0 || epoch_seq < wal.first_seq() || epoch_seq >= record.seq {
+            return Ok(None);
+        }
+        let rewind_to = epoch_seq - 1;
+        if rewind_to >= applied {
+            return Ok(None);
+        }
+        if healed.contains(&(table.clone(), epoch_seq)) {
+            return Ok(None);
+        }
+        let creates = match wal.read_at(epoch_seq)? {
+            Some(rec) => Self::record_creates_table(&rec.kind, &table),
+            None => false,
+        };
+        if !creates {
+            return Ok(None);
+        }
+        healed.insert((table.clone(), epoch_seq));
+        Ok(Some((table, epoch_seq)))
+    }
+
     /// Replay WAL records with seq > applied_seq (startup recovery).
     /// Returns the number of records applied.
     pub fn replay_wal(&self) -> Result<usize> {
@@ -3203,48 +4343,104 @@ impl crate::Engine {
         // applies run outside the WAL lock exactly as before.
         const REPLAY_CHUNK: u64 = 512;
         let mut count = 0usize;
-        'replay: loop {
-            let next = applied + 1;
-            let last = wal.last_seq();
-            if next > last {
-                break;
-            }
-            let to = next.saturating_add(REPLAY_CHUNK - 1).min(last);
-            let frames = wal.read_range_raw(next, to)?;
-            if frames.is_empty() {
-                return Err(Error::LogGap(format!(
-                    "WAL replay missing seq {next} (first={}, last={last})",
-                    wal.first_seq(),
-                )));
-            }
-            for frame in &frames {
-                let record = match crate::repl::log::decode_frame_bytes(frame)? {
-                    Some(r) => r,
-                    None => {
-                        let missing = applied + 1;
-                        return Err(Error::LogGap(format!(
-                            "WAL replay missing seq {missing} (first={}, last={last})",
-                            wal.first_seq(),
-                        )));
-                    }
-                };
-                match self.apply_log_record_locked_from_wal(&record) {
-                    Ok(()) => {}
-                    Err(_) if state.needs_snapshot() => {
-                        // A layout mismatch fenced this node during replay.
-                        // Stop here (applied_seq stays below the offending
-                        // record); startup succeeds and the follower asks
-                        // the leader for a snapshot instead of failing on
-                        // every restart (design §8.4.5).
-                        break 'replay;
-                    }
-                    Err(e) => return Err(e),
-                }
-                applied = record.seq;
-                count += 1;
-                if count > 10_000_000 {
+        // Guard: heal a damaged table generation at most once per
+        // (table, CREATE epoch) during this replay, so a persistent
+        // gap fails loudly instead of looping.
+        let mut healed_generations: std::collections::HashSet<(String, u64)> = Default::default();
+        'restart: loop {
+            let mut restart = false;
+            'replay: loop {
+                let next = applied + 1;
+                let last = wal.last_seq();
+                if next > last {
                     break 'replay;
                 }
+                let to = next.saturating_add(REPLAY_CHUNK - 1).min(last);
+                let frames = wal.read_range_raw(next, to)?;
+                if frames.is_empty() {
+                    return Err(Error::LogGap(format!(
+                        "WAL replay missing seq {next} (first={}, last={last})",
+                        wal.first_seq(),
+                    )));
+                }
+                for frame in &frames {
+                    let record = match crate::repl::log::decode_frame_bytes(frame)? {
+                        Some(r) => r,
+                        None => {
+                            let missing = applied + 1;
+                            return Err(Error::LogGap(format!(
+                                "WAL replay missing seq {missing} (first={}, last={last})",
+                                wal.first_seq(),
+                            )));
+                        }
+                    };
+                    match self.apply_log_record_locked_from_wal(&record) {
+                        Ok(()) => {}
+                        Err(_) if state.needs_snapshot() => {
+                            // A layout mismatch fenced this node during replay.
+                            // Stop here (applied_seq stays below the offending
+                            // record); startup succeeds and the follower asks
+                            // the leader for a snapshot instead of failing on
+                            // every restart (design §8.4.5).
+                            break 'replay;
+                        }
+                        Err(e) => {
+                            // Startup recovery (F-R1): an Append that is
+                            // ahead of the partition's physical rows means
+                            // this table generation's on-disk state is
+                            // damaged (typically an interrupted DROP left a
+                            // half-deleted partition). If the durable epoch
+                            // map names a CREATE epoch for this table and
+                            // the WAL at that exact seq is a CreateTable for
+                            // it, discard the damaged generation and replay
+                            // it from the CREATE. Never guess and never run
+                            // on a live stream (this function is startup
+                            // replay only).
+                            if let Some((table, epoch_seq)) = self.startup_heal_candidate(
+                                &record,
+                                &e,
+                                &state,
+                                &wal,
+                                applied,
+                                &mut healed_generations,
+                            )? {
+                                let rewind_to = epoch_seq - 1;
+                                eprintln!(
+                                    "[repl] startup recovery: table {table:?} partition state \
+                                     is behind WAL (record seq {}); discarding damaged \
+                                     generation and replaying from CREATE at seq {epoch_seq}",
+                                    record.seq
+                                );
+                                if let Ok(handle) = self.lookup_table(&table) {
+                                    if !handle.is_in_memory() {
+                                        if let Some(root) = self.root() {
+                                            let root = root.to_path_buf();
+                                            handle.remove_disk_partitions(&root)?;
+                                        }
+                                    }
+                                    drop(handle);
+                                }
+                                self.remove_table(&table);
+                                replay_verify_clear_all();
+                                state.rewind_applied_for_recovery(rewind_to)?;
+                                self.clear_tx_registry();
+                                self.load_replay_scope()?;
+                                applied = rewind_to;
+                                restart = true;
+                                break 'replay;
+                            }
+                            return Err(e);
+                        }
+                    }
+                    applied = record.seq;
+                    count += 1;
+                    if count > 10_000_000 {
+                        break 'replay;
+                    }
+                }
+            }
+            if !restart {
+                break 'restart;
             }
         }
         // Design §2.4 step 4: on a node that takes writes, a tx still
@@ -3613,6 +4809,63 @@ impl crate::Engine {
                     ),
                 ),
             };
+        }
+        // Layout-fenced generated commits (leader rollback): a Batch /
+        // UpdateCommit / DeleteCommit(Marker) whose layout prevalidation
+        // failed raced a seal/vacuum publish before logging. The
+        // prevalidation runs before ANY batch entry applies, so nothing
+        // from this record touched disk or memory; drop any chunked
+        // DELETE staging named by the marker, truncate the WAL record,
+        // and report a retryable SchemaChanged — never poison the
+        // leader (and never retain an unrollback-able kind 22 whose
+        // replay at restart would fence).
+        let layout_fence = matches!(
+            &orig,
+            Error::CorruptLog(msg)
+                if msg.starts_with("UpdateCommit layout mismatch")
+                    || msg.starts_with("DeleteCommit layout mismatch")
+        );
+        if layout_fence {
+            let retry_msg = match &orig {
+                Error::CorruptLog(msg) => msg.clone(),
+                _ => "captured statement layout mismatch".to_string(),
+            };
+            match wal.truncate_after(record.seq - 1) {
+                Ok(()) => {
+                    match &record.kind {
+                        RecordKind::DeleteCommitMarker { txid, .. } => {
+                            if self.peek_delete_staging(*txid).is_some() {
+                                self.finish_delete_staging(*txid);
+                            }
+                        }
+                        RecordKind::Batch { entries } => {
+                            for entry in entries {
+                                if let RecordKind::DeleteCommitMarker { txid, .. } = entry {
+                                    if self.peek_delete_staging(*txid).is_some() {
+                                        self.finish_delete_staging(*txid);
+                                    }
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                    return Err(Error::SchemaChanged(format!(
+                        "{retry_msg}; retry the statement"
+                    )));
+                }
+                Err(rb) => {
+                    return poison(
+                        state,
+                        format!("apply failed ({orig}); wal rollback truncate failed ({rb})"),
+                        format!(
+                            "apply failed ({orig}); outcome unknown: WAL rollback truncate \
+                             failed ({rb}); record seq {} retained unshipped; node poisoned \
+                             until restart",
+                            record.seq
+                        ),
+                    );
+                }
+            }
         }
         if let RecordKind::CreateTable { name, .. } = &record.kind {
             // Single-table create: remove the half-created table,
@@ -4141,6 +5394,21 @@ impl crate::Engine {
     }
 }
 
+/// Every chunked-DELETE commit marker txid in `kind` (including Batch
+/// entries). Their staging anchors are finalized only after the record's
+/// checkpoint has persisted the post-marker synced/seal floors.
+fn collect_delete_marker_txids(kind: &RecordKind, out: &mut Vec<u64>) {
+    match kind {
+        RecordKind::DeleteCommitMarker { txid, .. } => out.push(*txid),
+        RecordKind::Batch { entries } => {
+            for entry in entries {
+                collect_delete_marker_txids(entry, out);
+            }
+        }
+        _ => {}
+    }
+}
+
 fn removes_a_table_name(kind: &RecordKind) -> bool {
     match kind {
         RecordKind::Batch { entries } => entries.iter().any(removes_a_table_name),
@@ -4157,19 +5425,97 @@ pub(crate) fn removed_table_name(kind: &RecordKind) -> Option<&str> {
     }
 }
 
-/// Write out every dirty page of the filesystem holding `root`.
+/// RAII clear of a state's detached-checkpoint in-flight mark at
+/// worker exit (see [`Engine::spawn_throttled_checkpoint`]).
+struct CheckpointInFlightGuard(Arc<crate::repl::ReplState>);
+
+impl Drop for CheckpointInFlightGuard {
+    fn drop(&mut self) {
+        self.0.clear_checkpoint_in_flight();
+    }
+}
+
+/// Make durable exactly the files under the data root `root` (then
+/// every directory, deepest first, so each directory entry is
+/// persisted after the file it names).
+///
+/// This replaces a whole-filesystem `syncfs(root)`: `syncfs`
+/// flushes EVERY dirty page on the filesystem holding the data
+/// dir — including unrelated processes' pages on a busy shared
+/// host — and a single call was measured stalling a writer for
+/// ~700 ms after a large COPY dirtied hundreds of MB of cache.
+/// Everything a checkpoint certifies lives under `root` (column
+/// files, generation dirs, `.repl_state`, the WAL tree — WAL
+/// durability itself is owned by `Wal`'s own fsyncs before ack),
+/// so syncing the tree covers it without the unrelated flush.
+/// Files/dirs that vanish mid-walk (concurrent GC/seal publish)
+/// are skipped; a missing `root` is an error, as `syncfs`'s open
+/// was. Non-regular entries (symlinks, fifos, sockets) are skipped.
 /// v1 targets Linux; elsewhere this does nothing.
 pub(crate) fn sync_filesystem(root: &std::path::Path) -> Result<()> {
-    #[cfg(target_os = "linux")]
+    #[cfg(unix)]
     {
-        use std::os::fd::AsRawFd;
-        let dir = std::fs::File::open(root)?;
-        // SAFETY: `dir` is an open descriptor for the whole call.
-        if unsafe { libc::syncfs(dir.as_raw_fd()) } != 0 {
-            return Err(std::io::Error::last_os_error().into());
+        use std::io::ErrorKind;
+
+        // A missing root is a genuine error (callers treat the
+        // checkpoint as failed); children vanishing mid-walk race
+        // with GC/seal publishes and are skipped below.
+        let root_meta = std::fs::symlink_metadata(root)?;
+        if !root_meta.is_dir() {
+            return Err(Error::Io(std::io::Error::new(
+                ErrorKind::NotADirectory,
+                format!("sync root {} is not a directory", root.display()),
+            )));
+        }
+        let mut dirs: Vec<std::path::PathBuf> = Vec::new();
+        let mut files: Vec<std::path::PathBuf> = Vec::new();
+        let mut stack: Vec<std::path::PathBuf> = vec![root.to_path_buf()];
+        while let Some(dir) = stack.pop() {
+            dirs.push(dir.clone());
+            let entries = match std::fs::read_dir(&dir) {
+                Ok(rd) => rd,
+                Err(e) if e.kind() == ErrorKind::NotFound => continue,
+                Err(e) => return Err(e.into()),
+            };
+            for entry in entries {
+                let entry = match entry {
+                    Ok(e) => e,
+                    Err(e) if e.kind() == ErrorKind::NotFound => continue,
+                    Err(e) => return Err(e.into()),
+                };
+                let ty = match entry.file_type() {
+                    Ok(t) => t,
+                    Err(e) if e.kind() == ErrorKind::NotFound => continue,
+                    Err(e) => return Err(e.into()),
+                };
+                if ty.is_dir() {
+                    stack.push(entry.path());
+                } else if ty.is_file() {
+                    files.push(entry.path());
+                }
+            }
+        }
+        // Files first (fdatasync via a read-only fd flushes data +
+        // the metadata needed to retrieve it), directories after,
+        // deepest first, so a persisted dentry never precedes the
+        // synced file it names within this call.
+        for path in &files {
+            match std::fs::OpenOptions::new().read(true).open(path) {
+                Ok(f) => f.sync_all()?,
+                Err(e) if e.kind() == ErrorKind::NotFound => {}
+                Err(e) => return Err(e.into()),
+            }
+        }
+        dirs.sort_by_key(|p| std::cmp::Reverse(p.components().count()));
+        for path in &dirs {
+            match std::fs::File::open(path) {
+                Ok(f) => f.sync_all()?,
+                Err(e) if e.kind() == ErrorKind::NotFound => {}
+                Err(e) => return Err(e.into()),
+            }
         }
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(unix))]
     let _ = root;
     Ok(())
 }
@@ -4441,6 +5787,21 @@ mod tests {
     use crate::repl::state::{ReplConfig, ReplMode, ReplState};
     use crate::{Engine, EngineOptions};
 
+    /// Serializes the checkpoint tests below that arm process-global
+    /// fault/hook state (`CHECKPOINT_PAUSE_HOOK`, the epoch-marker
+    /// fault, the deferred-sync fault): two of them failed once each
+    /// in the same gate run (`checkpoint_worker_certifies_only_sampled_prefix`
+    /// timing out waiting for its worker to park, and
+    /// `checkpointed_bit_rot_detected_by_verify_table_and_reopen`
+    /// failing at open) while a sibling checkpoint test held one of
+    /// those globals. The hook itself is root-keyed, but the fault
+    /// switches are plain statics, so the tests that arm any of them
+    /// (or checkpoint while another arms one) must not overlap.
+    /// `chunked_delete_marker_replay_survives_split_watermark` is in
+    /// the set for the same reason: with the epoch-marker fault armed
+    /// by a sibling, its marker checkpoint persists nothing.
+    static CHECKPOINT_TEST_SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     /// Regression test for the finisher/barrier deadlock that hung
     /// `backup_snapshot` under snapshot load (traced cycle: a
     /// chunked-DELETE shipper finished its first ticket, its
@@ -4585,5 +5946,1237 @@ mod tests {
             state.applied_seq() >= *seqs.last().expect("last seq"),
             "all tickets applied"
         );
+    }
+
+    /// F4 (durability audit): startup replay must not refuse to
+    /// boot when an uncheckpointed Append's column tail was torn
+    /// by a crash (WAL record durable, stored overlap diverged).
+    /// Replay truncates the partition back to the record's start
+    /// row and re-lands the record from the WAL, so the node boots
+    /// with the WAL's rows. The same divergence on a live stream
+    /// (`apply_log_record` outside `replay_wal`) stays a loud
+    /// `CorruptLog` — healing is startup-replay-only — and a
+    /// record at/below the checkpoint floor is never rewritten
+    /// from the log (checkpointed bytes are F3's checksums'
+    /// territory, not replay's).
+    #[test]
+    fn torn_append_tail_healed_by_startup_replay_only() {
+        use std::io::{Seek, SeekFrom, Write as _};
+        use std::path::Path;
+
+        use crate::{ColumnData, ColumnDef, ColumnType, Error, QueryResult};
+
+        let date = Date::new(2026, 12, 11).expect("date");
+        let schema = vec![
+            ColumnDef::new("ts", ColumnType::Timestamp).expect("c"),
+            ColumnDef::new("sym", ColumnType::Symbol).expect("c"),
+            ColumnDef::new("px", ColumnType::Float).expect("c"),
+        ];
+        let open = |root: &Path| -> (Arc<Engine>, Arc<ReplState>) {
+            let state = ReplState::new(
+                root.to_path_buf(),
+                ReplConfig {
+                    mode: ReplMode::Manual,
+                    node_id: "f4-torn-tail".to_string(),
+                    initial_role: Some(Role::Leader),
+                    ..Default::default()
+                },
+            )
+            .expect("repl state");
+            let _ = state.set_role(Role::Leader);
+            let engine = Arc::new(
+                Engine::open_with_options(
+                    root,
+                    EngineOptions {
+                        replication: Some(Arc::clone(&state)),
+                        ..Default::default()
+                    },
+                )
+                .expect("engine"),
+            );
+            (engine, state)
+        };
+        // Phase 1 (the pre-crash process): WAL-append Create+Append
+        // and apply both. `mark` checkpoints (raises the persisted
+        // replay floor past the Append) before the "crash" drop.
+        let build = |root: &Path, mark: bool| -> LogRecord {
+            let (engine, state) = open(root);
+            let wal = state.wal().expect("wal open");
+            let create = wal
+                .append_no_wait(
+                    RecordKind::CreateTable {
+                        name: "trades".to_string(),
+                        schema: schema.clone(),
+                        cluster_by: None,
+                        primary_key: Vec::new(),
+                    },
+                    1,
+                )
+                .expect("append create");
+            engine.apply_log_record(&create).expect("apply create");
+            let append = wal
+                .append_no_wait(
+                    RecordKind::Append {
+                        table: "trades".to_string(),
+                        date,
+                        start_row: 0,
+                        columns: vec![
+                            ColumnData::Timestamp(vec![
+                                1_765_440_000_000_000_000,
+                                1_765_440_000_000_000_001,
+                            ]),
+                            ColumnData::SymbolStr(vec![
+                                Some("AAPL".to_string()),
+                                Some("MSFT".to_string()),
+                            ]),
+                            ColumnData::Float(vec![1.5, 2.5]),
+                        ],
+                    },
+                    1,
+                )
+                .expect("append rows");
+            engine.apply_log_record(&append).expect("apply append");
+            if mark {
+                state.mark_synced().expect("mark synced");
+            }
+            append
+        };
+        // Simulate the torn tail: row 0 of `px` holds garbage bytes
+        // where the WAL says 1.5 (same length — a torn page, not a
+        // torn length).
+        let flip_px = |root: &Path| {
+            let px = root.join("2026.12.11").join("trades").join("px");
+            let mut f = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&px)
+                .expect("open px");
+            f.seek(SeekFrom::Start(0)).expect("seek px");
+            f.write_all(&999.0f64.to_le_bytes()).expect("flip px row 0");
+        };
+        let px_texts = |engine: &Engine| -> Vec<Option<String>> {
+            match engine
+                .execute("SELECT px FROM trades ORDER BY ts")
+                .expect("query px")
+            {
+                QueryResult::Rows(rs) => rs
+                    .to_text_rows()
+                    .into_iter()
+                    .map(|r| r.into_iter().next().flatten())
+                    .collect(),
+                other => panic!("expected rows, got {other:?}"),
+            }
+        };
+        let original = vec![Some("1.5".to_string()), Some("2.5".to_string())];
+
+        // Happy path: uncheckpointed torn tail healed at startup.
+        {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let _ = build(dir.path(), false);
+            flip_px(dir.path());
+            let (engine, state) = open(dir.path());
+            // Force the crash-before-any-checkpoint startup floors
+            // (a clean phase-1 drop may have persisted a checkpoint;
+            // the real F4 crash persisted none).
+            state.set_replay_scope(0, 0, std::collections::HashSet::new());
+            engine
+                .replay_wal()
+                .expect("startup replay must heal the torn tail, not refuse boot");
+            assert_eq!(
+                px_texts(&engine),
+                original,
+                "healed rows must come from the WAL record"
+            );
+        }
+
+        // Negative: the same divergence on a live stream is never
+        // healed — it stays a loud CorruptLog. The flip lands AFTER
+        // open (whose startup replay would legitimately heal), so
+        // the divergence is only ever seen by `apply_log_record`.
+        {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let append_rec = build(dir.path(), false);
+            let (engine, _state) = open(dir.path());
+            flip_px(dir.path());
+            let err = engine
+                .apply_log_record(&append_rec)
+                .expect_err("live-stream divergence must be refused");
+            // Refusal is the property: either the divergent-overlap
+            // comparison or F3's checksum verdict (its visible
+            // snapshot probe surfaces first on this path) — both
+            // loud, neither heals on a live stream.
+            assert!(
+                matches!(&err, Error::CorruptLog(m) if m.contains("divergent"))
+                    || matches!(&err, Error::CorruptColumnFile(m) if m.contains("checksum mismatch")),
+                "expected divergent-overlap/refusal error, got {err:?}"
+            );
+        }
+
+        // Negative: a checkpointed (at/below-floor) record's bytes
+        // are never rewritten by replay — the flipped row survives
+        // (detecting it is F3's checksum job, not F4 healing).
+        {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let append_rec = build(dir.path(), true);
+            flip_px(dir.path());
+            let (engine, state) = open(dir.path());
+            // Checkpointed at startup: replay floor covers the
+            // Append (seq 2 was applied + mark_synced in phase 1).
+            state.set_replay_scope(
+                append_rec.seq,
+                append_rec.seq,
+                std::collections::HashSet::new(),
+            );
+            engine
+                .replay_wal()
+                .expect("replay skips below-floor record");
+            let texts = px_texts(&engine);
+            assert_eq!(texts.len(), 2, "rows still served: {texts:?}");
+            assert_ne!(
+                texts[0],
+                Some("1.5".to_string()),
+                "below-floor bytes must NOT be healed from the WAL: {texts:?}"
+            );
+        }
+    }
+
+    /// F3 (durability audit): after a checkpoint writes the
+    /// `.checksums` sidecar, a flipped byte in a checkpointed raw
+    /// column file is detected instead of served silently:
+    /// `VERIFY TABLE` reports the mismatch, and after reopen the
+    /// partition is refused with `CorruptColumnFile` (SQLSTATE
+    /// XX001 at the pgwire layer) rather than serving wrong rows.
+    /// Before F3 the reopen served the corrupted double forever.
+    #[test]
+    fn checkpointed_bit_rot_detected_by_verify_table_and_reopen() {
+        let _serial = crate::lock(&CHECKPOINT_TEST_SERIAL);
+        use std::io::{Seek, SeekFrom, Write as _};
+        use std::path::Path;
+
+        use crate::{ColumnData, ColumnDef, ColumnType, Error, QueryResult};
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().to_path_buf();
+        let date = Date::new(2026, 12, 11).expect("date");
+        let schema = vec![
+            ColumnDef::new("ts", ColumnType::Timestamp).expect("c"),
+            ColumnDef::new("sym", ColumnType::Symbol).expect("c"),
+            ColumnDef::new("px", ColumnType::Float).expect("c"),
+        ];
+        let open = |root: &Path| -> (Arc<Engine>, Arc<ReplState>) {
+            let state = ReplState::new(
+                root.to_path_buf(),
+                ReplConfig {
+                    mode: ReplMode::Manual,
+                    node_id: "f3-bitrot".to_string(),
+                    initial_role: Some(Role::Leader),
+                    ..Default::default()
+                },
+            )
+            .expect("repl state");
+            let _ = state.set_role(Role::Leader);
+            let engine = Arc::new(
+                Engine::open_with_options(
+                    root,
+                    EngineOptions {
+                        replication: Some(Arc::clone(&state)),
+                        ..Default::default()
+                    },
+                )
+                .expect("engine"),
+            );
+            (engine, state)
+        };
+
+        // Phase 1: create + append via WAL, apply, checkpoint.
+        {
+            let (engine, state) = open(&root);
+            let wal = state.wal().expect("wal open");
+            let create = wal
+                .append_no_wait(
+                    RecordKind::CreateTable {
+                        name: "trades".to_string(),
+                        schema: schema.clone(),
+                        cluster_by: None,
+                        primary_key: Vec::new(),
+                    },
+                    1,
+                )
+                .expect("append create");
+            engine.apply_log_record(&create).expect("apply create");
+            let append = wal
+                .append_no_wait(
+                    RecordKind::Append {
+                        table: "trades".to_string(),
+                        date,
+                        start_row: 0,
+                        columns: vec![
+                            ColumnData::Timestamp(vec![
+                                1_765_440_000_000_000_000,
+                                1_765_440_000_000_000_001,
+                            ]),
+                            ColumnData::SymbolStr(vec![
+                                Some("AAPL".to_string()),
+                                Some("MSFT".to_string()),
+                            ]),
+                            ColumnData::Float(vec![1.5, 2.5]),
+                        ],
+                    },
+                    1,
+                )
+                .expect("append rows");
+            engine.apply_log_record(&append).expect("apply append");
+            engine.checkpoint_applied().expect("checkpoint");
+        }
+        let sidecar = root.join("2026.12.11").join("trades").join(".checksums");
+        assert!(sidecar.exists(), "checkpoint must write the sidecar");
+
+        // Bit rot lands while the server is down.
+        {
+            let px = root.join("2026.12.11").join("trades").join("px");
+            let mut f = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&px)
+                .expect("open px");
+            f.seek(SeekFrom::Start(0)).expect("seek px");
+            let mut byte = [0u8; 1];
+            use std::io::Read as _;
+            f.read_exact(&mut byte).expect("read px byte");
+            f.seek(SeekFrom::Start(0)).expect("seek px back");
+            f.write_all(&[byte[0] ^ 0xFF]).expect("flip px byte");
+        }
+
+        // Reopen: recovery refuses the partition; VERIFY TABLE
+        // reports the mismatch; SELECT surfaces CorruptColumnFile
+        // instead of the wrong double.
+        let (engine, _state) = open(&root);
+        match engine.execute("VERIFY TABLE trades").expect("verify table") {
+            QueryResult::Rows(rs) => {
+                let rows = rs.to_text_rows();
+                assert!(
+                    rows.iter().any(|r| r
+                        == &vec![
+                            Some("2026.12.11".to_string()),
+                            Some("px".to_string()),
+                            Some("mismatch".to_string()),
+                        ]),
+                    "VERIFY TABLE must report px mismatch, got {rows:?}"
+                );
+            }
+            other => panic!("VERIFY TABLE must return rows, got {other:?}"),
+        }
+        let err = engine
+            .execute("SELECT px FROM trades")
+            .expect_err("query on bit-rotted partition must fail");
+        assert!(
+            matches!(&err, Error::CorruptColumnFile(_)),
+            "expected CorruptColumnFile (XX001), got {err:?}"
+        );
+    }
+
+    /// F7 ordering (powerloss monotonic cuts): a tombstone/update
+    /// pointer must not become durable before the column bytes it
+    /// indexes. With the deferred-sync fault armed (the primitive
+    /// `sync_live_partition` fails), standalone DELETE/UPDATE must
+    /// fail BEFORE publishing any pointer. Previously they
+    /// published fsynced bitmaps/pointers while column tails could
+    /// still tear short of snapshot_end on power loss — the next
+    /// boot then hard-refused (`snapshot_end exceeds recovered
+    /// physical rows`) on a directory whose acked work was intact
+    /// in the WAL-less journal sense.
+    #[test]
+    fn delete_update_sync_columns_before_publishing_pointer() {
+        let _serial = crate::lock(&CHECKPOINT_TEST_SERIAL);
+        use crate::QueryResult;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let engine = Arc::new(Engine::open(dir.path()).expect("disk engine"));
+        engine
+            .execute("CREATE TABLE t (ts TIMESTAMP, sym SYMBOL, px DOUBLE)")
+            .expect("create");
+        engine
+            .execute(
+                "INSERT INTO t VALUES \
+                 ('2026-12-11 10:00:00','AAA',1.5), \
+                 ('2026-12-11 10:00:01','BBB',2.5), \
+                 ('2026-12-11 10:00:02','CCC',3.5)",
+            )
+            .expect("seed");
+        let part = dir.path().join("2026.12.11").join("t");
+        let syms = |engine: &Engine| -> Vec<String> {
+            match engine
+                .execute("SELECT sym FROM t ORDER BY ts")
+                .expect("select")
+            {
+                QueryResult::Rows(rs) => rs
+                    .to_text_rows()
+                    .into_iter()
+                    .map(|r| r[0].clone().expect("sym"))
+                    .collect(),
+                other => panic!("select must return rows, got {other:?}"),
+            }
+        };
+
+        crate::partition::set_deferred_sync_fault(true);
+        let res = engine.execute("DELETE FROM t WHERE sym = 'BBB'");
+        let ures = engine.execute("UPDATE t SET px = 9.5 WHERE sym = 'AAA'");
+        crate::partition::set_deferred_sync_fault(false);
+        assert!(
+            res.is_err(),
+            "DELETE must fail when pre-publish column sync fails: {res:?}"
+        );
+        assert!(
+            ures.is_err(),
+            "UPDATE must fail when pre-publish column sync fails: {ures:?}"
+        );
+        assert_eq!(syms(&engine), ["AAA", "BBB", "CCC"], "nothing published");
+        assert!(
+            !part.join(".deleted").exists(),
+            "tombstone pointer must not be published"
+        );
+        assert!(
+            !part.join(".updated").exists(),
+            "update pointer must not be published"
+        );
+
+        // Clean retry works once the fault clears.
+        engine
+            .execute("DELETE FROM t WHERE sym = 'BBB'")
+            .expect("delete after disarm");
+        assert_eq!(syms(&engine), ["AAA", "CCC"]);
+        engine
+            .execute("UPDATE t SET px = 9.5 WHERE sym = 'AAA'")
+            .expect("update after disarm");
+        match engine
+            .execute("SELECT px FROM t WHERE sym = 'AAA'")
+            .expect("px")
+        {
+            QueryResult::Rows(rs) => {
+                assert_eq!(rs.to_text_rows()[0][0].as_deref(), Some("9.5"));
+            }
+            other => panic!("select must return rows, got {other:?}"),
+        }
+    }
+
+    /// Perf fix (durability round 2): the throttled periodic
+    /// checkpoint must run OFF the writer path. Claiming it returns
+    /// immediately, and a detached worker then (a) refreshes the
+    /// `.checksums` sidecar and (b) advances the persisted
+    /// `synced_seq` watermark to at most the seq sampled at spawn.
+    /// Before the fix the claiming INSERT thread itself ran the
+    /// O(tree) checksum sweep + whole-filesystem `syncfs` under
+    /// the repl write lock.
+    #[test]
+    fn throttled_checkpoint_runs_detached_and_advances_watermark() {
+        let _serial = crate::lock(&CHECKPOINT_TEST_SERIAL);
+        use crate::{ColumnData, ColumnDef, ColumnType};
+        use std::path::Path;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().to_path_buf();
+        let date = Date::new(2026, 12, 11).expect("date");
+        let schema = vec![
+            ColumnDef::new("ts", ColumnType::Timestamp).expect("c"),
+            ColumnDef::new("sym", ColumnType::Symbol).expect("c"),
+            ColumnDef::new("px", ColumnType::Float).expect("c"),
+        ];
+        let state = ReplState::new(
+            root.clone(),
+            ReplConfig {
+                mode: ReplMode::Manual,
+                node_id: "async-ckpt".to_string(),
+                initial_role: Some(Role::Leader),
+                ..Default::default()
+            },
+        )
+        .expect("repl state");
+        let _ = state.set_role(Role::Leader);
+        let engine = Arc::new(
+            Engine::open_with_options(
+                &root,
+                EngineOptions {
+                    replication: Some(Arc::clone(&state)),
+                    ..Default::default()
+                },
+            )
+            .expect("engine"),
+        );
+        let wal = state.wal().expect("wal open");
+        let create = wal
+            .append_no_wait(
+                RecordKind::CreateTable {
+                    name: "trades".to_string(),
+                    schema: schema.clone(),
+                    cluster_by: None,
+                    primary_key: Vec::new(),
+                },
+                1,
+            )
+            .expect("append create");
+        engine.apply_log_record(&create).expect("apply create");
+        let append = wal
+            .append_no_wait(
+                RecordKind::Append {
+                    table: "trades".to_string(),
+                    date,
+                    start_row: 0,
+                    columns: vec![
+                        ColumnData::Timestamp(vec![1_765_440_000_000_000_000]),
+                        ColumnData::SymbolStr(vec![Some("AAPL".to_string())]),
+                        ColumnData::Float(vec![1.5]),
+                    ],
+                },
+                1,
+            )
+            .expect("append rows");
+        engine.apply_log_record(&append).expect("apply append");
+        // Push applied progress past the claim floor (1024) so the
+        // throttled checkpoint is due on the next writer call.
+        let mut last_seq = append.seq;
+        for _ in 0..1030 {
+            let r = wal
+                .append_no_wait(RecordKind::Noop, 1)
+                .expect("append noop");
+            engine.apply_log_record(&r).expect("apply noop");
+            last_seq = r.seq;
+        }
+        let sidecar: &Path = &root.join("2026.12.11").join("trades").join(".checksums");
+        assert!(!sidecar.exists(), "no checkpoint yet: no sidecar");
+
+        // The claim itself must not block on the checkpoint proper.
+        let t0 = std::time::Instant::now();
+        engine.maybe_checkpoint_applied_locked();
+        assert!(
+            t0.elapsed() < std::time::Duration::from_secs(5),
+            "throttled checkpoint claim blocked the writer: {:?}",
+            t0.elapsed()
+        );
+
+        // The detached worker refreshes the sidecar and certifies
+        // the sampled seq; poll briefly for both effects.
+        let state_path = root.join(".repl_state");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        let mut synced_ok = false;
+        while std::time::Instant::now() < deadline {
+            if sidecar.exists() {
+                if let Ok(text) = std::fs::read_to_string(&state_path) {
+                    if text.contains(&format!("synced_seq={last_seq}")) {
+                        synced_ok = true;
+                        break;
+                    }
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+        assert!(
+            sidecar.exists(),
+            "detached checkpoint must write the sidecar"
+        );
+        assert!(
+            synced_ok,
+            "detached checkpoint must advance synced_seq to {last_seq}; state file: {}",
+            std::fs::read_to_string(&state_path).unwrap_or_default()
+        );
+    }
+
+    /// Bounded checkpoint sync (perf fix): `sync_filesystem` syncs
+    /// exactly the data tree (nested files + directories) instead
+    /// of `syncfs`-ing the whole filesystem, errors on a missing
+    /// or non-directory root, and skips non-regular entries.
+    #[test]
+    fn sync_filesystem_syncs_bounded_tree() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().join("data");
+        std::fs::create_dir_all(root.join("2026.12.11").join("t").join("gen-000001"))
+            .expect("dirs");
+        std::fs::write(root.join("2026.12.11/t/gen-000001/px"), b"12345678").expect("file");
+        std::fs::write(root.join(".repl_state"), b"mode=manual\n").expect("state");
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(
+                root.join("2026.12.11/t/gen-000001/px"),
+                root.join("2026.12.11/t/link"),
+            )
+            .expect("symlink");
+        }
+        sync_filesystem(&root).expect("bounded tree sync");
+        assert!(
+            sync_filesystem(&root.join("missing")).is_err(),
+            "missing root must error (as syncfs's open did)"
+        );
+        assert!(
+            sync_filesystem(&root.join(".repl_state")).is_err(),
+            "non-directory root must error"
+        );
+    }
+
+    /// Merge safety (integ/safety1): the detached periodic
+    /// checkpoint must certify ONLY the `applied_seq` it sampled
+    /// before its sync work. A root-keyed pause hook parks the
+    /// worker after the sample; more records are applied while it
+    /// is parked (rows arriving during the sync); after release the
+    /// persisted `synced_seq` must equal the sample, never the
+    /// later applied seq — so a power cut cannot make `synced` run
+    /// ahead of the data this sync covered.
+    #[test]
+    fn checkpoint_worker_certifies_only_sampled_prefix() {
+        let _serial = crate::lock(&CHECKPOINT_TEST_SERIAL);
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().to_path_buf();
+        let state = ReplState::new(
+            root.clone(),
+            ReplConfig {
+                mode: ReplMode::Manual,
+                node_id: "ckpt-sampled-prefix".to_string(),
+                initial_role: Some(Role::Leader),
+                ..Default::default()
+            },
+        )
+        .expect("repl state");
+        let _ = state.set_role(Role::Leader);
+        let engine = Arc::new(
+            Engine::open_with_options(
+                &root,
+                EngineOptions {
+                    replication: Some(Arc::clone(&state)),
+                    ..Default::default()
+                },
+            )
+            .expect("engine"),
+        );
+        let wal = state.wal().expect("wal open");
+        // Push applied progress past the claim floor (1024 seqs).
+        let mut last_seq = 0;
+        for _ in 0..1030 {
+            let r = wal
+                .append_no_wait(RecordKind::Noop, 1)
+                .expect("append noop");
+            engine.apply_log_record(&r).expect("apply noop");
+            last_seq = r.seq;
+        }
+        // Park the detached worker between sampling and certifying.
+        let (sampled_tx, sampled_rx) = std::sync::mpsc::channel::<()>();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        set_checkpoint_pause_hook(
+            root.clone(),
+            Box::new(move || {
+                let _ = sampled_tx.send(());
+                let _ = release_rx.recv();
+            }),
+        );
+        engine.maybe_checkpoint_applied();
+        sampled_rx
+            .recv_timeout(Duration::from_secs(60))
+            .expect("checkpoint worker must sample then park at the hook");
+        // More rows arrive while the sync is notionally running.
+        let mut later_seq = last_seq;
+        for _ in 0..5 {
+            let r = wal
+                .append_no_wait(RecordKind::Noop, 1)
+                .expect("append noop during sync");
+            engine.apply_log_record(&r).expect("apply noop during sync");
+            later_seq = r.seq;
+        }
+        assert!(
+            state.applied_seq_now() >= later_seq && later_seq > last_seq,
+            "applied must have advanced past the sample: {} > {last_seq}",
+            state.applied_seq_now()
+        );
+        release_tx.send(()).expect("release checkpoint worker");
+        // The worker may now only certify the sampled prefix.
+        let synced = |state: &ReplState| -> u64 {
+            let txt = std::fs::read_to_string(state.state_path()).unwrap_or_default();
+            txt.lines()
+                .find_map(|l| l.strip_prefix("synced_seq="))
+                .and_then(|v| v.trim().parse().ok())
+                .unwrap_or(0)
+        };
+        let deadline = std::time::Instant::now() + Duration::from_secs(60);
+        let mut marked = synced(&state);
+        while marked != last_seq && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(25));
+            marked = synced(&state);
+        }
+        assert_eq!(
+            marked, last_seq,
+            "worker must certify only its sampled prefix ({last_seq}), \
+             not records applied during the sync (applied {later_seq})"
+        );
+        // No second claim was made: the watermark must not creep.
+        std::thread::sleep(Duration::from_millis(300));
+        assert_eq!(
+            synced(&state),
+            last_seq,
+            "synced must stay at the sampled prefix without a new checkpoint"
+        );
+    }
+
+    /// W3/syncfs regression (finance1, kept through the merge): a
+    /// claimed periodic checkpoint must not run the filesystem sync
+    /// on the writer thread. The merged worker runs detached,
+    /// refreshes sidecars best-effort, honours the epoch-marker
+    /// fault gate, and certifies exactly the prefix it sampled.
+    /// While the epoch-marker fault is armed the watermark must
+    /// not advance (the gate mirrors the synchronous checkpoint).
+    #[test]
+    fn periodic_checkpoint_marks_sampled_prefix_off_writer_thread() {
+        let _serial = crate::lock(&CHECKPOINT_TEST_SERIAL);
+        let dir = tempfile::tempdir().expect("tempdir");
+        let state = ReplState::new(
+            dir.path().to_path_buf(),
+            ReplConfig {
+                mode: ReplMode::Manual,
+                node_id: "ckpt-async-test".to_string(),
+                initial_role: Some(Role::Leader),
+                ..Default::default()
+            },
+        )
+        .expect("repl state");
+        let _ = state.set_role(Role::Leader);
+        let engine = Arc::new(
+            Engine::open_with_options(
+                dir.path(),
+                EngineOptions {
+                    replication: Some(Arc::clone(&state)),
+                    ..Default::default()
+                },
+            )
+            .expect("engine"),
+        );
+        let synced = |state: &ReplState| -> u64 {
+            let txt = std::fs::read_to_string(state.state_path()).unwrap_or_default();
+            txt.lines()
+                .find_map(|l| l.strip_prefix("synced_seq="))
+                .and_then(|v| v.trim().parse().ok())
+                .unwrap_or(0)
+        };
+        // Enough applied progress for a claim (1024 seqs), then arm
+        // the fault: the claimed checkpoint runs on its thread but
+        // must mark nothing.
+        state.set_applied_for_test(2048).expect("set applied");
+        set_epoch_marker_fault(true);
+        engine.maybe_checkpoint_applied();
+        // Wait for the gated worker to exit (its in-flight post is
+        // claimed synchronously by the spawn path) instead of
+        // sleeping with the process-global fault armed — parallel
+        // tests' checkpoints must not observe a long armed window.
+        let armed_deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while state.checkpoint_in_flight_for_test() && std::time::Instant::now() < armed_deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            !state.checkpoint_in_flight_for_test(),
+            "gated checkpoint worker must exit promptly"
+        );
+        let synced_while_armed = synced(&state);
+        set_epoch_marker_fault(false);
+        assert_eq!(synced_while_armed, 0, "armed fault must suppress marking");
+        // A fresh claim (more progress + interval elapsed) marks
+        // the sampled prefix from the detached thread.
+        state.set_applied_for_test(3072).expect("set applied");
+        std::thread::sleep(Duration::from_millis(2_100));
+        engine.maybe_checkpoint_applied();
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        let mut marked = synced(&state);
+        while marked == 0 && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(50));
+            marked = synced(&state);
+        }
+        assert_eq!(
+            marked, 3072,
+            "detached checkpoint must certify the sampled prefix"
+        );
+    }
+
+    /// F-R1 regression (cut427 shape): the durable epoch map and WAL
+    /// carry a table generation (CREATE at seq2, appends) whose persisted
+    /// watermark stops before a later Append, while an interrupted DROP
+    /// left only `.schema` on disk (column files gone). Startup replay
+    /// used to fail with `LogGap ... start_row=3 ahead of current
+    /// rows=0`; it must now discard the damaged generation, rewind to
+    /// the CREATE epoch and replay it from the WAL, booting with every
+    /// acknowledged row exactly once. A second restart is idempotent,
+    /// and an epoch that does NOT point at a CreateTable still refuses
+    /// loudly instead of guessing.
+    #[test]
+    fn startup_replay_rebuilds_partially_deleted_table_from_create() {
+        use std::path::Path;
+
+        use crate::{ColumnData, ColumnDef, ColumnType, Error, QueryResult};
+
+        let schema = vec![
+            ColumnDef::new("ts", ColumnType::Timestamp).expect("c"),
+            ColumnDef::new("id", ColumnType::Long).expect("c"),
+        ];
+        let date = Date::new(1970, 1, 1).expect("date");
+        let make_state = |root: &Path, node: &str| -> Arc<ReplState> {
+            let state = ReplState::new(
+                root.to_path_buf(),
+                ReplConfig {
+                    mode: ReplMode::Manual,
+                    node_id: node.to_string(),
+                    initial_role: Some(Role::Leader),
+                    ..Default::default()
+                },
+            )
+            .expect("repl state");
+            let _ = state.set_role(Role::Leader);
+            state
+        };
+        let open_engine = |root: &Path, state: &Arc<ReplState>| -> Result<Arc<Engine>> {
+            Engine::open_with_options(
+                root,
+                EngineOptions {
+                    replication: Some(Arc::clone(state)),
+                    ..Default::default()
+                },
+            )
+            .map(Arc::new)
+        };
+        let build_damaged = |root: &Path, node: &str| -> Arc<ReplState> {
+            let state = make_state(root, node);
+            let engine = open_engine(root, &state).expect("phase1 open");
+            let wal = state.wal().expect("wal");
+            let next = |kind: RecordKind| -> LogRecord {
+                wal.append_no_wait(kind, 1).expect("wal append")
+            };
+            let create_t = next(RecordKind::CreateTable {
+                name: "t".to_string(),
+                schema: schema.clone(),
+                cluster_by: None,
+                primary_key: Vec::new(),
+            });
+            engine.apply_log_record(&create_t).expect("apply create t");
+            let create_t2 = next(RecordKind::CreateTable {
+                name: "t2".to_string(),
+                schema: schema.clone(),
+                cluster_by: None,
+                primary_key: Vec::new(),
+            });
+            engine
+                .apply_log_record(&create_t2)
+                .expect("apply create t2");
+            let append0 = next(RecordKind::Append {
+                table: "t2".to_string(),
+                date,
+                start_row: 0,
+                columns: vec![
+                    ColumnData::Timestamp(vec![1, 2, 3]),
+                    ColumnData::Long(vec![1, 2, 3]),
+                ],
+            });
+            engine.apply_log_record(&append0).expect("apply t2 rows");
+            let append_t = next(RecordKind::Append {
+                table: "t".to_string(),
+                date,
+                start_row: 0,
+                columns: vec![ColumnData::Timestamp(vec![10]), ColumnData::Long(vec![10])],
+            });
+            engine.apply_log_record(&append_t).expect("apply t row");
+            // Persist applied=4 / synced=4, then log the 4th t2 row at
+            // seq5 WITHOUT applying it (the crash cut landed before it
+            // could be applied to a surviving partition).
+            state.mark_synced().expect("mark synced");
+            let _late = next(RecordKind::Append {
+                table: "t2".to_string(),
+                date,
+                start_row: 3,
+                columns: vec![ColumnData::Timestamp(vec![4]), ColumnData::Long(vec![4])],
+            });
+            drop(engine);
+            // Simulate the interrupted DROP: remove every file in t2's
+            // partition except `.schema`.
+            let t2_dir = root.join("1970.01.01").join("t2");
+            for entry in std::fs::read_dir(&t2_dir).expect("read t2 dir") {
+                let p = entry.expect("entry").path();
+                if p.file_name().and_then(|n| n.to_str()) == Some(".schema") {
+                    continue;
+                }
+                if p.is_dir() {
+                    let _ = std::fs::remove_dir_all(&p);
+                } else {
+                    std::fs::remove_file(&p).expect("remove t2 file");
+                }
+            }
+            assert!(t2_dir.join(".schema").is_file());
+            assert!(!t2_dir.join("ts").exists());
+            state
+        };
+        let ids = |engine: &Engine, table: &str| -> Vec<String> {
+            match engine
+                .execute(&format!("SELECT id FROM {table} ORDER BY id"))
+                .expect("query")
+            {
+                QueryResult::Rows(rs) => rs
+                    .to_text_rows()
+                    .into_iter()
+                    .map(|r| r.into_iter().next().flatten().unwrap_or_default())
+                    .collect(),
+                other => panic!("expected rows, got {other:?}"),
+            }
+        };
+
+        // Happy path.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().to_path_buf();
+        drop(build_damaged(&root, "fr1-heal"));
+        let state = make_state(&root, "fr1-heal");
+        let engine =
+            open_engine(&root, &state).expect("startup replay must heal the damaged generation");
+        assert_eq!(ids(&engine, "t2"), vec!["1", "2", "3", "4"]);
+        assert_eq!(ids(&engine, "t"), vec!["10"]);
+        assert!(state.applied_seq() >= 5);
+        drop(engine);
+        // Second restart: no duplicates / no re-replay loop.
+        let state = make_state(&root, "fr1-heal");
+        let engine = open_engine(&root, &state).expect("second restart");
+        assert_eq!(ids(&engine, "t2"), vec!["1", "2", "3", "4"]);
+        assert_eq!(ids(&engine, "t"), vec!["10"]);
+
+        // Negative: epoch map points at seq3 (an Append, not a
+        // CreateTable) -> refuse loudly instead of guessing a rebuild.
+        let dir2 = tempfile::tempdir().expect("tempdir");
+        let root2 = dir2.path().to_path_buf();
+        drop(build_damaged(&root2, "fr1-invalid-epoch"));
+        let state_path = root2.join(".repl_state");
+        let text = std::fs::read_to_string(&state_path).expect("read state");
+        let bad = text.replace("name_epoch=7432\t2\t", "name_epoch=7432\t3\t");
+        assert_ne!(bad, text, "expected t2 epoch line in state:\n{text}");
+        std::fs::write(&state_path, bad).expect("write bad state");
+        let state = make_state(&root2, "fr1-invalid-epoch");
+        let err = match open_engine(&root2, &state) {
+            Ok(_) => panic!("unproven epoch must refuse to boot"),
+            Err(e) => e,
+        };
+        assert!(
+            matches!(&err, Error::LogGap(m) if m.contains("ahead of current rows=0")),
+            "expected LogGap from replay, got {err:?}"
+        );
+    }
+
+    /// F-R1 kill -9 regression: a chunked DELETE's staging anchor must
+    /// stay pinned through the marker's checkpoint (so a concurrent
+    /// persist cannot record `applied_seq` past the marker while the
+    /// synced/seal floors still stop at the last chunk), AND a data
+    /// dir already left in that split state (`applied_seq=marker`,
+    /// `synced_seq=seal_synced_seq=last chunk`) must still boot by
+    /// rebuilding the staging from the WAL Begin/Chunks instead of
+    /// failing with "DeleteCommitMarker ... without a staged
+    /// DeleteBegin".
+    #[test]
+    fn chunked_delete_marker_replay_survives_split_watermark() {
+        // Serialized with the other checkpoint/fault tests: this
+        // test's marker checkpoint must persist synced/seal floors,
+        // but the process-global epoch-marker fault (armed briefly
+        // by `periodic_checkpoint_marks_sampled_prefix_off_writer_thread`)
+        // makes `checkpoint_applied` skip `mark_synced` and the
+        // unblocked persist entirely, leaving `.repl_state` at 0/0.
+        let _serial = crate::lock(&CHECKPOINT_TEST_SERIAL);
+        use std::path::Path;
+
+        use crate::QueryResult;
+
+        let make_state = |root: &Path, node: &str| -> Arc<ReplState> {
+            let state = ReplState::new(
+                root.to_path_buf(),
+                ReplConfig {
+                    mode: ReplMode::Manual,
+                    node_id: node.to_string(),
+                    initial_role: Some(Role::Leader),
+                    ..Default::default()
+                },
+            )
+            .expect("repl state");
+            let _ = state.set_role(Role::Leader);
+            state
+        };
+        let open_engine = |root: &Path, state: &Arc<ReplState>| -> Arc<Engine> {
+            Arc::new(
+                Engine::open_with_options(
+                    root,
+                    EngineOptions {
+                        replication: Some(Arc::clone(state)),
+                        ..Default::default()
+                    },
+                )
+                .expect("engine open"),
+            )
+        };
+        let ids = |engine: &Engine| -> Vec<String> {
+            match engine
+                .execute("SELECT id FROM t ORDER BY id")
+                .expect("select ids")
+            {
+                QueryResult::Rows(rs) => rs
+                    .to_text_rows()
+                    .into_iter()
+                    .map(|r| r.into_iter().next().flatten().unwrap_or_default())
+                    .collect(),
+                other => panic!("expected rows, got {other:?}"),
+            }
+        };
+        let state_field = |text: &str, key: &str| -> u64 {
+            text.lines()
+                .find_map(|l| l.strip_prefix(&format!("{key}=")))
+                .and_then(|v| v.trim().parse().ok())
+                .unwrap_or_else(|| panic!("missing {key} in state:\n{text}"))
+        };
+        let set_fields = |text: &str, fields: &[(&str, u64)]| -> String {
+            let mut out = String::new();
+            for line in text.lines() {
+                if let Some((k, _)) = line.split_once('=') {
+                    if let Some((_, v)) = fields.iter().find(|(key, _)| *key == k.trim()) {
+                        out.push_str(&format!("{k}={v}\n"));
+                        continue;
+                    }
+                }
+                out.push_str(line);
+                out.push('\n');
+            }
+            out
+        };
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().to_path_buf();
+        let state = make_state(&root, "split-watermark");
+        let engine = open_engine(&root, &state);
+        engine
+            .execute("CREATE TABLE t (id LONG, ts TIMESTAMP, sym SYMBOL, px DOUBLE)")
+            .expect("create");
+        engine
+            .execute(
+                "INSERT INTO t VALUES \
+                 (1,'2026-12-11 10:00:00','AAA',1.5), \
+                 (2,'2026-12-11 10:00:01','BBB',2.5), \
+                 (3,'2026-12-11 10:00:02','CCC',3.5)",
+            )
+            .expect("insert");
+        engine
+            .execute("DELETE FROM t WHERE id = 2")
+            .expect("chunked delete");
+        assert_eq!(ids(&engine), ["1", "3"]);
+        let state_path = root.join(".repl_state");
+        let wal = state.wal().expect("wal");
+        let marker_seq = state.applied_seq();
+        let marker_rec = wal
+            .read_at(marker_seq)
+            .expect("read marker")
+            .expect("marker record");
+        assert!(
+            matches!(marker_rec.kind, RecordKind::DeleteCommitMarker { .. }),
+            "last record must be the delete marker, got {:?}",
+            marker_rec.kind
+        );
+        let mut begin_seq = None;
+        let mut last_chunk = None;
+        for seq in 1..marker_seq {
+            if let Some(rec) = wal.read_at(seq).expect("read wal") {
+                match rec.kind {
+                    RecordKind::DeleteBegin { .. } => begin_seq = Some(seq),
+                    RecordKind::DeleteChunk { .. } => last_chunk = Some(seq),
+                    _ => {}
+                }
+            }
+        }
+        let begin_seq = begin_seq.expect("DeleteBegin in WAL");
+        let last_chunk = last_chunk.expect("DeleteChunk in WAL");
+        assert!(begin_seq < last_chunk && last_chunk < marker_seq);
+        let text = std::fs::read_to_string(&state_path).expect("read state");
+        let applied = state_field(&text, "applied_seq");
+        let synced = state_field(&text, "synced_seq");
+        let seal = state_field(&text, "seal_synced_seq");
+        assert_eq!(
+            synced, marker_seq,
+            "marker checkpoint must persist the data floor:\n{text}"
+        );
+        assert_eq!(
+            seal, marker_seq,
+            "marker checkpoint must persist seal floor:\n{text}"
+        );
+        assert_eq!(
+            applied, marker_seq,
+            "unblocked watermark must be persisted after the marker \
+             checkpoint so the next boot does not re-iterate settled \
+             records and rewrite `.checksums`:\n{text}"
+        );
+        drop(engine);
+        drop(state);
+
+        // Natural restart from that pinned state boots cleanly.
+        let state = make_state(&root, "split-watermark");
+        let engine = open_engine(&root, &state);
+        assert_eq!(ids(&engine), ["1", "3"]);
+        drop(engine);
+        drop(state);
+
+        // Legacy/bad split state (exact shape preserved from kill -9):
+        // applied_seq already past the marker while synced/seal floors
+        // stop at the last chunk, so replay starts AT the marker.
+        let text = std::fs::read_to_string(&state_path).expect("read state");
+        let bad = set_fields(
+            &text,
+            &[
+                ("applied_seq", marker_seq),
+                ("synced_seq", last_chunk),
+                ("seal_synced_seq", last_chunk),
+            ],
+        );
+        std::fs::write(&state_path, bad).expect("write split state");
+        let state = make_state(&root, "split-watermark");
+        let engine = open_engine(&root, &state);
+        assert_eq!(
+            ids(&engine),
+            ["1", "3"],
+            "replay at marker must rebuild staging from WAL and keep the delete"
+        );
+        drop(engine);
+        drop(state);
+        // Idempotent second restart.
+        let state = make_state(&root, "split-watermark");
+        let engine = open_engine(&root, &state);
+        assert_eq!(ids(&engine), ["1", "3"]);
+    }
+
+    #[test]
+    fn leader_layout_mismatch_rolls_back_wal_and_staging_without_poison() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().to_path_buf();
+        let state = ReplState::new(
+            root.clone(),
+            ReplConfig {
+                mode: ReplMode::Manual,
+                node_id: "leader-layout-rollback-test".to_string(),
+                initial_role: Some(Role::Leader),
+                ..Default::default()
+            },
+        )
+        .expect("repl state");
+        let _ = state.set_role(Role::Leader);
+        let engine = Arc::new(
+            Engine::open_with_options(
+                &root,
+                EngineOptions {
+                    replication: Some(Arc::clone(&state)),
+                    ..Default::default()
+                },
+            )
+            .expect("engine"),
+        );
+        engine
+            .execute("CREATE TABLE cap (ts TIMESTAMP, sym SYMBOL, px DOUBLE) CLUSTER BY (sym)")
+            .expect("create");
+        engine
+            .execute(
+                "INSERT INTO cap VALUES \
+                 ('2026-01-05 09:00:00', 'AAA', 1.0), \
+                 ('2026-01-05 10:00:00', 'BBB', 2.0)",
+            )
+            .expect("insert");
+        crate::bg_seal::wait_all_settled(&root);
+        crate::bg_vacuum::wait_all_settled(&root);
+
+        let handle = engine.lookup_table("cap").expect("handle");
+        let date = Date::new(2026, 1, 5).expect("date");
+        let live = handle.current_layout_desc_for_date(date).expect("layout");
+        let mut stale = live;
+        stale.epoch += 1;
+        let schema_version = handle.schema_version();
+        let physical = handle.physical_row_count_for_date(date).expect("rows") as u64;
+        let wal = state.wal().expect("wal");
+
+        let _lock = engine.repl_write_lock().lock();
+
+        let prev_seq = wal.last_seq();
+        let update = crate::repl::RecordKind::UpdateCommit {
+            txid: 601,
+            table: "cap".to_string(),
+            schema_version,
+            now_ns: 0,
+            partitions: vec![crate::repl::UpdatePartitionCommit {
+                date,
+                layout: stale,
+                snapshot_end: physical,
+                patches: vec![crate::repl::UpdateColumnPatch {
+                    column: "px".to_string(),
+                    positions: vec![1],
+                    values: crate::types::ColumnData::Float(vec![9.0]),
+                }],
+            }],
+        };
+        let err = engine
+            .log_and_apply_batch_locked(vec![crate::repl::RecordKind::Noop, update])
+            .expect_err("stale UpdateCommit must fail");
+        assert!(
+            matches!(err, Error::SchemaChanged(_)),
+            "expected SchemaChanged, got {err:?}"
+        );
+        assert!(
+            state.apply_poison().is_none(),
+            "leader poisoned: {:?}",
+            state.apply_poison()
+        );
+        assert_eq!(
+            wal.last_seq(),
+            prev_seq,
+            "failed UpdateCommit must be truncated"
+        );
+
+        let meta = crate::repl::DeletePartitionMeta {
+            date,
+            layout: stale,
+            snapshot_end: physical,
+            deleted_count: 0,
+            bitmap_len: 0,
+        };
+        engine
+            .log_and_apply_locked(crate::repl::RecordKind::DeleteBegin {
+                txid: 77,
+                table: "cap".to_string(),
+                schema_version,
+                now_ns: 0,
+                partitions: vec![meta.clone()],
+            })
+            .expect("DeleteBegin");
+        assert!(
+            engine.peek_delete_staging(77).is_some(),
+            "DeleteBegin must stage tx 77"
+        );
+        let seq_after_begin = wal.last_seq();
+        let marker = crate::repl::RecordKind::DeleteCommitMarker {
+            txid: 77,
+            table: "cap".to_string(),
+            schema_version,
+            now_ns: 0,
+            partitions: vec![meta],
+        };
+        let err = engine
+            .log_and_apply_batch_locked(vec![crate::repl::RecordKind::Noop, marker])
+            .expect_err("stale DeleteCommitMarker must fail");
+        assert!(
+            matches!(err, Error::SchemaChanged(_)),
+            "expected SchemaChanged, got {err:?}"
+        );
+        assert!(
+            engine.peek_delete_staging(77).is_none(),
+            "marker rollback must drop staging"
+        );
+        assert_eq!(
+            wal.last_seq(),
+            seq_after_begin,
+            "failed marker must be truncated"
+        );
+        assert!(
+            state.apply_poison().is_none(),
+            "leader poisoned after marker: {:?}",
+            state.apply_poison()
+        );
+
+        drop(_lock);
+
+        engine
+            .execute("INSERT INTO cap VALUES ('2026-01-05 11:00:00', 'CCC', 3.0)")
+            .expect("insert after rollback");
+        assert_eq!(handle.physical_row_count_for_date(date).expect("rows"), 3);
     }
 }

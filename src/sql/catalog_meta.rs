@@ -280,6 +280,21 @@ pub struct ConstraintStore {
     enforcement: RwLock<EnforcementState>,
 }
 
+impl Clone for ConstraintStore {
+    fn clone(&self) -> Self {
+        let guard = self.constraints.read().unwrap_or_else(|p| p.into_inner());
+        let enforcement = self
+            .enforcement
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        ConstraintStore {
+            constraints: RwLock::new(guard.clone()),
+            enforcement: RwLock::new(enforcement),
+        }
+    }
+}
+
 impl ConstraintStore {
     /// Replace this table's declared constraints. Called by the
     /// keyed-table branch at CREATE time (one small change there).

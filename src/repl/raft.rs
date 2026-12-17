@@ -590,7 +590,19 @@ impl RaftMetaFile {
             .path
             .with_extension(format!("tmp-{}-{n}", std::process::id()));
         {
-            let mut f = std::fs::File::create(&tmp)?;
+            let mut opts = std::fs::OpenOptions::new();
+            opts.create(true).write(true).truncate(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600);
+            }
+            let mut f = opts.open(&tmp)?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                f.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+            }
             f.write_all(&body)?;
             f.sync_all()?;
         }
@@ -1357,6 +1369,9 @@ impl RaftLogStorage<TypeConfig> for RaftLogStore {
                 Ok(())
             }
             Err(e) => {
+                eprintln!(
+                    "esuyo-server: raft log append failed (first log_id={first_log_id:?}): {e}"
+                );
                 let ioe = match &e {
                     Error::Io(ioe) => std::io::Error::new(
                         ioe.kind(),
@@ -1632,6 +1647,9 @@ impl RaftStateMachine<TypeConfig> for RaftSM {
                 Ok(o) => o,
                 Err(join_err) => {
                     let log_id = log_ids[0];
+                    eprintln!(
+                        "esuyo-server: raft sm apply task panicked at {log_id:?}: {join_err}"
+                    );
                     return Err(map_storage_err(
                         Error::Io(std::io::Error::other(format!(
                             "raft sm apply task panicked: {join_err}"
@@ -1642,7 +1660,16 @@ impl RaftStateMachine<TypeConfig> for RaftSM {
                 }
             };
             for (i, outcome) in outcomes.into_iter().enumerate() {
-                let seq = outcome?;
+                let seq = match outcome {
+                    Ok(s) => s,
+                    Err(e) => {
+                        eprintln!(
+                            "esuyo-server: raft sm apply failed at {:?}: {e}",
+                            log_ids[i]
+                        );
+                        return Err(e);
+                    }
+                };
                 let log_id = log_ids[i];
                 let _ = self.state.note_write(seq);
                 if let Some(m) = &memberships[i] {
@@ -1789,41 +1816,70 @@ impl RaftSnapshotBuilder<TypeConfig> for SnapshotBuilderImpl {
                 )
             })?
             .to_path_buf();
-        let nonce = net::random_nonce().map_err(|e| {
-            io_subject(
-                openraft::ErrorSubject::Snapshot(None),
-                openraft::ErrorVerb::Read,
-                format!("cannot generate snapshot nonce: {e}"),
-            )
-        })?;
-        let snap_dir = root.join(".snapshots").join(format!(
-            "raft-{}-{}",
-            std::process::id(),
-            hex_suffix(&nonce)
-        ));
-        let dir_clone = snap_dir.clone();
-        let built: Result<(crate::repl::snapshot::SnapshotManifest, Vec<u8>)> =
-            tokio::task::spawn_blocking(move || {
-                let manifest = create_snapshot(&engine, &state, &dir_clone)?;
-                let pkg = package_snapshot(&dir_clone, &manifest)?;
-                Ok((manifest, pkg))
-            })
-            .await
-            .map_err(|e| {
+        // Retry transient vanish races (io NotFound) instead of
+        // letting one failed snapshot build kill the Raft core:
+        // publishers outside the snapshot locks (lazy index
+        // sidecar tmp+rename) can unlink/rename a file between the
+        // snapshot walk and its copy. A fresh attempt re-walks the
+        // tree and succeeds; only a persistent NotFound (3 attempts)
+        // surfaces as a storage error. The failed attempt's
+        // snapshot dir is always cleaned up.
+        let mut attempt = 0u32;
+        let (manifest, pkg) = loop {
+            attempt += 1;
+            let nonce = net::random_nonce().map_err(|e| {
                 io_subject(
                     openraft::ErrorSubject::Snapshot(None),
-                    openraft::ErrorVerb::Write,
-                    format!("snapshot task failed: {e}"),
+                    openraft::ErrorVerb::Read,
+                    format!("cannot generate snapshot nonce: {e}"),
                 )
             })?;
-        let (manifest, pkg) = built.map_err(|e| {
-            map_storage_err(
-                e,
-                openraft::ErrorSubject::Snapshot(None),
-                openraft::ErrorVerb::Write,
-            )
-        })?;
-        let _ = std::fs::remove_dir_all(&snap_dir);
+            let snap_dir = root.join(".snapshots").join(format!(
+                "raft-{}-{}",
+                std::process::id(),
+                hex_suffix(&nonce)
+            ));
+            let dir_clone = snap_dir.clone();
+            let engine_retry = Arc::clone(&engine);
+            let state_retry = Arc::clone(&state);
+            let built: Result<(crate::repl::snapshot::SnapshotManifest, Vec<u8>)> =
+                tokio::task::spawn_blocking(move || {
+                    let manifest = create_snapshot(&engine_retry, &state_retry, &dir_clone)?;
+                    let pkg = package_snapshot(&dir_clone, &manifest)?;
+                    Ok((manifest, pkg))
+                })
+                .await
+                .map_err(|e| {
+                    io_subject(
+                        openraft::ErrorSubject::Snapshot(None),
+                        openraft::ErrorVerb::Write,
+                        format!("snapshot task failed: {e}"),
+                    )
+                })?;
+            match built {
+                Ok(pair) => {
+                    let _ = std::fs::remove_dir_all(&snap_dir);
+                    break pair;
+                }
+                Err(e) => {
+                    let _ = std::fs::remove_dir_all(&snap_dir);
+                    let transient =
+                        matches!(&e, Error::Io(io) if io.kind() == std::io::ErrorKind::NotFound);
+                    if transient && attempt < 3 {
+                        eprintln!(
+                            "esuyo-server: raft snapshot build hit transient NotFound (attempt {attempt}/3), retrying: {e}"
+                        );
+                        continue;
+                    }
+                    eprintln!("esuyo-server: raft snapshot build failed: {e}");
+                    return Err(map_storage_err(
+                        e,
+                        openraft::ErrorSubject::Snapshot(None),
+                        openraft::ErrorVerb::Write,
+                    ));
+                }
+            }
+        };
         let meta_snapshot = self.meta.snapshot();
         let seq = manifest.seq;
         let membership = scan_membership(&self.state, &meta_snapshot, seq);
@@ -3150,6 +3206,59 @@ fn clone_write_result(r: &Result<u64>) -> Result<u64> {
     }
 }
 
+/// Record the failed-stop exactly once: the first caller wins the
+/// reason slot and prints the single loud log line every later
+/// watcher tick / bridge reply would otherwise have to repeat.
+/// The stored reason always carries the underlying Fatal display
+/// (e.g. the StorageError naming the apply/log/snapshot operation
+/// and its io cause), never just a channel error.
+fn note_raft_failed_stop(
+    failed: &AtomicBool,
+    failed_reason: &RwLock<Option<String>>,
+    self_id: u64,
+    cause: &str,
+) {
+    if !failed.swap(true, Ordering::SeqCst) {
+        let reason = format!("raft fatal: {cause}");
+        match failed_reason.write() {
+            Ok(mut g) => *g = Some(reason.clone()),
+            Err(p) => *p.into_inner() = Some(reason.clone()),
+        }
+        eprintln!("esuyo-server: raft node {self_id} failed-stop: {reason}");
+    }
+}
+
+/// Best-effort recovery of the Fatal that stopped the Raft core,
+/// for the bridge paths where the raw oneshot only reports
+/// "channel closed". OpenRaft records the stopping error in the
+/// metrics `running_state`; poll briefly for it (the core may not
+/// have published it yet when the responder was dropped), mirroring
+/// OpenRaft's own bounded wait in `get_core_stopped_error_bounded`.
+/// A panicked core never sets `running_state`, so on timeout fall
+/// back to a generic cause — the panic message itself is printed
+/// to stderr by the panic hook.
+async fn core_fatal_cause(raft: &RaftHandle) -> String {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+    loop {
+        let cause = {
+            let m = raft.metrics();
+            let borrowed = m.borrow();
+            match &borrowed.running_state {
+                Err(f) => Some(format!("{f}")),
+                Ok(_) => None,
+            }
+        };
+        if let Some(c) = cause {
+            return c;
+        }
+        if tokio::time::Instant::now() >= deadline {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    "raft core stopped without a fatal detail in metrics (see node log for a panic)".to_string()
+}
+
 fn bridge_loop(
     raft: RaftHandle,
     mut rx: tokio::sync::mpsc::UnboundedReceiver<BridgeMsg>,
@@ -3295,6 +3404,7 @@ fn bridge_loop(
                                 let peers = peers.clone();
                                 let failed_c = Arc::clone(&failed);
                                 let failed_reason_c = Arc::clone(&failed_reason);
+                                let raft_c = raft.clone();
                                 let prof_reply = RaftProfileTimer::new();
                                 rt.spawn(async move {
                                     let res: Result<u64> =
@@ -3319,23 +3429,32 @@ fn bridge_loop(
                                             ))) => Err(Error::Repl(format!(
                                                 "membership write rejected: {e}"
                                             ))),
-                                            Ok(Err(f)) => Err(Error::OutcomeUnknown(format!(
-                                                "raft fatal on write ({f}); outcome unknown — re-read the linearizable count before retrying"
-                                            ))),
+                                            Ok(Err(_closed)) => {
+                                                // The raw oneshot only says
+                                                // "channel closed": the core
+                                                // dropped the responder because
+                                                // it stopped. Recover the real
+                                                // Fatal from metrics so the
+                                                // client (and failed_reason)
+                                                // name the cause, not the
+                                                // channel.
+                                                let cause = core_fatal_cause(&raft_c).await;
+                                                note_raft_failed_stop(
+                                                    &failed_c,
+                                                    &failed_reason_c,
+                                                    self_id,
+                                                    &cause,
+                                                );
+                                                Err(Error::OutcomeUnknown(format!(
+                                                    "raft fatal on write ({cause}); outcome unknown — re-read the linearizable count before retrying"
+                                                )))
+                                            }
                                             Err(_) => Err(Error::OutcomeUnknown(format!(
                                                 "write timed out after {:?}; outcome unknown — it may or may not have committed; re-read the linearizable count before retrying",
                                                 write_timeout
                                             ))),
                                         };
                                     prof_reply.record(RAFT_PROFILE_BRIDGE_REPLY_WAIT);
-                                    if let Err(Error::OutcomeUnknown(m)) = &res {
-                                        if m.contains("raft fatal") {
-                                            failed_c.store(true, Ordering::SeqCst);
-                                            if let Ok(mut g) = failed_reason_c.write() {
-                                                *g = Some(m.clone());
-                                            }
-                                        }
-                                    }
                                     let mut replies = replies.into_iter();
                                     if let Some(first) = replies.next() {
                                         for r in replies.by_ref() {
@@ -3346,17 +3465,11 @@ fn bridge_loop(
                                 });
                             }
                             Ok(Err(f)) => {
+                                let cause = format!("{f}");
+                                note_raft_failed_stop(&failed, &failed_reason, self_id, &cause);
                                 let res: Result<u64> = Err(Error::OutcomeUnknown(format!(
-                                    "raft fatal on write ({f}); outcome unknown — re-read the linearizable count before retrying"
+                                    "raft fatal on write ({cause}); outcome unknown — re-read the linearizable count before retrying"
                                 )));
-                                if let Err(Error::OutcomeUnknown(m)) = &res {
-                                    if m.contains("raft fatal") {
-                                        failed.store(true, Ordering::SeqCst);
-                                        if let Ok(mut g) = failed_reason.write() {
-                                            *g = Some(m.clone());
-                                        }
-                                    }
-                                }
                                 let mut replies = replies.into_iter();
                                 if let Some(first) = replies.next() {
                                     for r in replies.by_ref() {
@@ -3523,6 +3636,14 @@ fn abort_open_txs_on_leader(engine: &Arc<crate::Engine>, rt: &RaftRuntime, state
             return;
         }
         let mut all_ok = true;
+        // Log indices of submitted aborts; awaited AFTER the gate +
+        // barrier drop below (HIGH-1 lock order). The SM apply of
+        // TX_ABORT / DELETE_ABORT takes the table commit/delete
+        // guards, which a concurrent COPY commit or unique INSERT
+        // can hold while it waits for the write gate / submit lock -
+        // waiting for apply under the gate here would close that
+        // ABBA cycle.
+        let mut waits: Vec<u64> = Vec::new();
         {
             let _gate = rt.lock_write_gate();
             let barrier = match rt.pipeline_barrier_begin(state) {
@@ -3552,11 +3673,7 @@ fn abort_open_txs_on_leader(engine: &Arc<crate::Engine>, rt: &RaftRuntime, state
                     }
                 };
                 match rt.await_pipeline_reply(rx) {
-                    Ok(idx) => {
-                        if !state.wait_for_seq(idx + 1, Duration::from_secs(65)) {
-                            all_ok = false;
-                        }
-                    }
+                    Ok(idx) => waits.push(idx + 1),
                     Err(_) => all_ok = false,
                 }
             }
@@ -3579,15 +3696,16 @@ fn abort_open_txs_on_leader(engine: &Arc<crate::Engine>, rt: &RaftRuntime, state
                     }
                 };
                 match rt.await_pipeline_reply(rx) {
-                    Ok(idx) => {
-                        if !state.wait_for_seq(idx + 1, Duration::from_secs(65)) {
-                            all_ok = false;
-                        }
-                    }
+                    Ok(idx) => waits.push(idx + 1),
                     Err(_) => all_ok = false,
                 }
             }
             drop(barrier);
+        }
+        for target in waits {
+            if !state.wait_for_seq(target, Duration::from_secs(65)) {
+                all_ok = false;
+            }
         }
         if all_ok {
             return;
@@ -3636,12 +3754,7 @@ async fn watcher_loop(
         }
         let is_failed = failed.load(Ordering::SeqCst) || failed_now.is_some();
         if let Some(reason) = &failed_now {
-            if !failed.swap(true, Ordering::SeqCst) {
-                match failed_reason.write() {
-                    Ok(mut g) => *g = Some(reason.clone()),
-                    Err(p) => *p.into_inner() = Some(reason.clone()),
-                }
-            }
+            note_raft_failed_stop(&failed, &failed_reason, self_id, reason);
         }
         // Election counting: new term in which this node is leader.
         if matches!(m.state, openraft::ServerState::Leader)
@@ -3848,6 +3961,104 @@ fn preserve_damaged_log(wal_dir: &std::path::Path) -> Result<std::path::PathBuf>
 /// committed entries live on a quorum, and this node's copies
 /// beyond the leader's snapshot point are by construction the
 /// ones its quorum-backed log could not prove.
+/// Seed the Raft log base from a backup-restored tree (HIGH-7).
+///
+/// Recognises exactly the restored-backup shape: WAL empty,
+/// `applied_seq` equals a recorded snapshot base (`snap_base_seq`,
+/// written by `ops::restore_backup` / PITR seeding), and no Raft
+/// meta coverage yet (purged/snapshot/committed all absent — a
+/// genuinely new cluster member). Anything else is untouched:
+/// a node that already has log history or meta coverage keeps the
+/// normal startup paths (including damaged-log reconciliation).
+///
+/// On a match: the WAL floor is reset to the base seq (next append
+/// is `base_seq + 1` in WAL space = raft index `base_seq`), and
+/// the base LogId (raft index `base_seq - 1`) is recorded as
+/// purged + snapshot + snapshot_installed + committed. The node
+/// therefore reports the restored data as its applied prefix:
+/// election sees a longer log than empty peers, `applied_state`
+/// covers the base, and followers behind the base are healed by
+/// snapshot install instead of silently diverging.
+///
+/// Membership and vote are seeded too (when absent): without them
+/// the restored node can never bootstrap a *new* cluster. Openraft
+/// reports a node with any log id as "already initialized", so the
+/// smallest-id bootstrap node's `initialize()` call is skipped —
+/// and a node with no membership is a learner that neither
+/// campaigns nor counts votes, so no election ever happens (the
+/// round-3 review's `raft-new-cluster-from-backup` failure: the
+/// base was seeded, `membership` stayed null, and no leader was
+/// elected). The configured peer set is exactly what
+/// `initialize()` would have installed, so seeding it (at the base
+/// LogId, like a snapshot install persists membership) plus an
+/// uncommitted vote for this node in the backup term lets the
+/// normal election machinery take over: this node campaigns at
+/// `term + 1`, empty peers grant votes against its longer log,
+/// and snapshot install heals them to the base.
+fn seed_backup_log_base(
+    state: &ReplState,
+    meta_file: &RaftMetaFile,
+    raft_id: u64,
+    peers: &BTreeMap<u64, BasicNode>,
+) -> Result<()> {
+    let Some(wal) = state.wal() else {
+        return Ok(());
+    };
+    if wal.last_seq() != 0 {
+        return Ok(());
+    }
+    let Some((base_seq, base_term, _base_crc)) = state.snapshot_base() else {
+        return Ok(());
+    };
+    if base_seq == 0 || state.applied_seq() != base_seq {
+        return Ok(());
+    }
+    let meta = meta_file.snapshot();
+    if meta.purged.is_some() || meta.snapshot.is_some() || meta.committed.is_some() {
+        return Ok(());
+    }
+    let term = if base_term > 0 {
+        base_term
+    } else {
+        state.term()
+    };
+    wal.reset_to(base_seq)?;
+    let lid = make_log_id(term, raft_id, base_seq - 1);
+    // The configured peers are the initial voter set of the new
+    // cluster (the same set `initialize(peers_map)` installs on a
+    // pristine bootstrap node).
+    let membership_seed = if meta.membership.is_none() && !peers.is_empty() {
+        let voters: BTreeSet<u64> = peers.keys().copied().collect();
+        let membership = Membership::new(vec![voters], peers.clone());
+        Some(StoredMembership::new(Some(lid), membership))
+    } else {
+        None
+    };
+    let vote_seed = if meta.vote.is_none() && term > 0 {
+        Some(Vote::new(term, raft_id))
+    } else {
+        None
+    };
+    meta_file.update(|m| {
+        m.purged = Some(lid);
+        m.snapshot = Some(lid);
+        m.snapshot_installed = Some(lid);
+        m.committed = Some(lid);
+        m.term_leaders.insert(term, raft_id);
+        if let Some(sm) = membership_seed {
+            m.membership = Some(sm);
+        }
+        if let Some(v) = vote_seed {
+            m.vote = Some(v);
+        }
+    })?;
+    eprintln!(
+        "esuyo-server: raft: seeded log base at wal_seq {base_seq} (term {term}) \
+         from restored backup snapshot base; followers will converge via snapshot install"
+    );
+    Ok(())
+}
+
 fn reconcile_damaged_log_at_startup(state: &ReplState, meta_file: &RaftMetaFile) -> Result<()> {
     let Some(wal) = state.wal() else {
         return Ok(());
@@ -3956,6 +4167,20 @@ pub async fn start_raft_node(
     }
     engine.init_replication()?;
     let meta = RaftMetaFile::open(&state).map_err(Error::Io)?;
+    // HIGH-7: a data tree restored from an online backup carries a
+    // snapshot-equivalent log base (`applied_seq` = the backup's
+    // `wal_seq`, recorded as the snapshot base in `.repl_state`)
+    // but no WAL and no Raft meta. Seed it before damaged-log
+    // reconciliation (which would otherwise fence/reset it): reset
+    // the WAL floor to the base seq and record the base as
+    // purged/snapshot/committed, so this node's log state reports
+    // the restored prefix as already-applied history. It then wins
+    // election over empty peers, and followers that cannot match
+    // the base log id are healed by a snapshot install of the
+    // restored tree; new entries append at `wal_seq + 1` on every
+    // node. Works for same-id and fresh-id clusters alike (the
+    // base LogId's node id is this node's configured raft id).
+    seed_backup_log_base(&state, &meta, cfg.raft_id, &peers_map)?;
     // A single-voter cluster has nobody to heal from: resetting would
     // only discard its log and leave it unable to elect.
     if cfg.peers.len() > 1 {
@@ -4197,6 +4422,91 @@ mod tests {
             out.push('\n');
         }
         std::fs::write(&path, out).expect("rewrite .repl_state");
+    }
+
+    /// HIGH-7: a data tree restored from an online backup (seeded
+    /// `.repl_state` with `applied_seq == snap_base_seq`, empty WAL,
+    /// no Raft meta coverage) must be seeded at startup so a new
+    /// cluster bootstrapped from the backup converges instead of
+    /// splitting: the base LogId becomes purged/snapshot/committed
+    /// and the WAL floor moves to the base seq. A mismatched tree
+    /// (applied != snapshot base) is left untouched.
+    #[test]
+    fn seed_backup_log_base_seeds_restored_backup_tree() {
+        fn prepare(root: &Path, applied: u64, snap_base: u64) {
+            std::fs::create_dir_all(root).expect("root");
+            {
+                let (engine, state) = make_engine_and_state(root, 1);
+                engine.init_replication().expect("init replication");
+                state.wal().expect("wal").close().expect("wal close");
+            }
+            std::thread::sleep(Duration::from_millis(20));
+            // Simulate the plain-restore seeded `.repl_state`
+            // (ops::write_seeded_repl_state): applied == snapshot base,
+            // WAL empty.
+            let _ = std::fs::remove_dir_all(root.join("wal"));
+            set_persisted_applied_seq(root, applied);
+            let path = root.join(".repl_state");
+            let mut text = std::fs::read_to_string(&path).expect(".repl_state");
+            if !text.contains("snap_base_seq=") {
+                text.push_str(&format!(
+                    "snap_base_seq={snap_base}\nsnap_base_term=1\nsnap_base_crc=00000001\n"
+                ));
+                std::fs::write(&path, text).expect("rewrite .repl_state");
+            }
+        }
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().join("data");
+        prepare(&root, 10, 10);
+        let (_engine, state) = make_engine_and_state(&root, 1);
+        _engine.init_replication().expect("init replication");
+        assert_eq!(state.applied_seq(), 10, "seeded applied_seq loaded");
+        assert_eq!(state.snapshot_base(), Some((10, 1, Some(1))));
+        let meta = RaftMetaFile::open(&state).expect("meta open");
+        let peers: BTreeMap<u64, BasicNode> = BTreeMap::from([
+            (1, BasicNode::new("127.0.0.1:1")),
+            (2, BasicNode::new("127.0.0.1:2")),
+            (3, BasicNode::new("127.0.0.1:3")),
+        ]);
+        seed_backup_log_base(&state, &meta, 1, &peers).expect("seed backup log base");
+        let snap = meta.snapshot();
+        let lid = make_log_id(1, 1, 9);
+        assert_eq!(snap.purged, Some(lid), "base must be recorded purged");
+        assert_eq!(snap.snapshot, Some(lid), "base must be recorded snapshot");
+        assert_eq!(
+            snap.snapshot_installed,
+            Some(lid),
+            "base must be recorded snapshot_installed"
+        );
+        assert_eq!(snap.committed, Some(lid), "base must be recorded committed");
+        // Membership + vote must be seeded too: openraft treats any
+        // node with a log id as already initialized, so without a
+        // persisted membership the bootstrap `initialize()` is
+        // skipped and the node (a learner with no voters) can never
+        // campaign — the round-3 new-cluster deadlock.
+        let seeded = snap.membership.expect("membership must be seeded");
+        assert_eq!(seeded.log_id(), &Some(lid));
+        let voters: Vec<u64> = seeded.voter_ids().collect();
+        assert_eq!(voters, vec![1, 2, 3], "seeded membership voters = peers");
+        assert_eq!(
+            snap.vote,
+            Some(Vote::new(1, 1)),
+            "uncommitted vote in the backup term must be seeded"
+        );
+        let wal = state.wal().expect("wal attached");
+        assert_eq!(wal.next_seq(), 11, "WAL floor must move to the base seq");
+
+        // Negative: applied != snapshot base -> untouched.
+        let root2 = dir.path().join("data2");
+        prepare(&root2, 3, 10);
+        let (_engine2, state2) = make_engine_and_state(&root2, 1);
+        _engine2.init_replication().expect("init replication 2");
+        let meta2 = RaftMetaFile::open(&state2).expect("meta open 2");
+        seed_backup_log_base(&state2, &meta2, 1, &peers).expect("seed no-op");
+        let snap2 = meta2.snapshot();
+        assert_eq!(snap2.purged, None, "mismatched tree must not be seeded");
+        assert_eq!(snap2.committed, None);
     }
 
     /// Regression (killed-node restart): `purge()` destroys WAL

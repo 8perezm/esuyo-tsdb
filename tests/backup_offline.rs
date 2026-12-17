@@ -17,11 +17,13 @@
 
 use std::collections::BTreeMap;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use esuyo_tsdb::ops::{
-    backup_data_dir, restore_backup, verify_backup, BACKUP_DATA_DIR, BACKUP_MANIFEST_NAME,
+    backup_data_dir, backup_data_dir_allow_corrupt, crc32c, restore_backup,
+    restore_backup_allow_corrupt, verify_backup, verify_backup_deep, BACKUP_DATA_DIR,
+    BACKUP_MANIFEST_NAME,
 };
 use esuyo_tsdb::{Database, Engine, QueryResult};
 
@@ -413,4 +415,500 @@ fn offline_backup_preserves_serial_high_water() {
         *after.iter().max().expect("max after") > max_before,
         "restored tree reissued an id (max before {max_before})"
     );
+}
+
+/// Files named `name` anywhere under `root` (column files live in
+/// `<date>/t/` raw or in a sealed `<date>/t/gen-N/` generation).
+fn find_named_files(root: &Path, name: &str) -> Vec<std::path::PathBuf> {
+    fn walk(dir: &Path, name: &str, out: &mut Vec<std::path::PathBuf>) {
+        for entry in fs::read_dir(dir).expect("read_dir") {
+            let p = entry.expect("entry").path();
+            if p.is_dir() {
+                walk(&p, name, out);
+            } else if p.file_name().map(|n| n == name).unwrap_or(false) {
+                out.push(p);
+            }
+        }
+    }
+    let mut out = Vec::new();
+    walk(root, name, &mut out);
+    out.sort();
+    out
+}
+
+/// Build a stopped data dir holding one sealed partition (SEAL
+/// publishes a generation + `.checksums` sidecar), return its path.
+fn sealed_stopped_tree(tmp: &Path) -> std::path::PathBuf {
+    let data = tmp.join("data");
+    fs::create_dir_all(&data).expect("create data dir");
+    {
+        let engine = Engine::open(&data).expect("open");
+        ok(&engine, CREATE);
+        let mut rows = String::new();
+        for i in 0..20 {
+            if !rows.is_empty() {
+                rows.push_str(", ");
+            }
+            rows.push_str(&format!(
+                "('2026-12-11 10:{i:02}:00', 'S{}', {}.0, {i})",
+                i % 3,
+                i as f64
+            ));
+        }
+        ok(&engine, &format!("INSERT INTO t VALUES {rows}"));
+        ok(&engine, "SEAL TABLE t");
+    }
+    wait_data_dir_unlocked(&data);
+    assert!(
+        !find_named_files(&data, ".checksums").is_empty(),
+        "SEAL must publish a .checksums sidecar"
+    );
+    assert!(
+        !find_named_files(&data, "qty").is_empty(),
+        "sealed tree must hold qty column files"
+    );
+    data
+}
+
+/// Round-3 MED (reviewer repro): truncating a sealed `qty` column
+/// file to 16 zero bytes must refuse the offline backup (naming the
+/// file) instead of silently shipping damaged data as valid;
+/// `--allow-corrupt` ships a manifest-marked backup that plain
+/// verify reports, deep verify refuses, and restore refuses unless
+/// explicitly allowed.
+#[test]
+fn offline_backup_refuses_truncated_column_unless_allow_corrupt() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let data = sealed_stopped_tree(tmp.path());
+    for p in find_named_files(&data, "qty") {
+        fs::write(&p, [0u8; 16]).expect("truncate qty");
+    }
+
+    let dest = tmp.path().join("backup-corrupt");
+    let err = backup_data_dir(&data, &dest).expect_err("corrupt source must refuse backup");
+    let msg = err.to_string();
+    assert!(
+        msg.contains("qty") && msg.contains(".checksums"),
+        "refusal must name the file and sidecar: {msg}"
+    );
+    assert!(
+        !dest.exists(),
+        "refused backup must not create the destination"
+    );
+
+    // Allow-corrupt: backup ships, explicitly marked.
+    let marked = tmp.path().join("backup-marked");
+    let report = backup_data_dir_allow_corrupt(&data, &marked, true).expect("allow-corrupt backup");
+    assert!(
+        !report.source_corrupt_files.is_empty()
+            && report
+                .source_corrupt_files
+                .iter()
+                .any(|s| s.contains("qty")),
+        "report must list corrupt source files: {:?}",
+        report.source_corrupt_files
+    );
+    let manifest = fs::read_to_string(marked.join(BACKUP_MANIFEST_NAME)).expect("marked manifest");
+    assert!(
+        manifest.contains("source_corrupt\t") && manifest.contains("qty"),
+        "manifest must record source_corrupt lines:\n{manifest}"
+    );
+
+    // Plain verify sees through the manifest self-consistency and
+    // reports the marks; deep verify refuses outright.
+    let v = verify_backup(&marked).expect("plain verify of marked backup");
+    assert!(
+        !v.source_corrupt.is_empty(),
+        "verify report must carry source_corrupt marks"
+    );
+    let deep_err = verify_backup_deep(&marked).expect_err("deep verify must refuse marked backup");
+    assert!(
+        deep_err.to_string().contains("source_corrupt"),
+        "{deep_err}"
+    );
+
+    // Restore refuses the marked backup (target untouched) unless allowed.
+    let restored = tmp.path().join("restored-strict");
+    let rerr = restore_backup(&marked, &restored).expect_err("strict restore must refuse");
+    assert!(rerr.to_string().contains("source_corrupt"), "{rerr}");
+    assert!(!restored.exists());
+    restore_backup_allow_corrupt(&marked, &restored, true).expect("allow-corrupt restore");
+}
+
+/// Same-length bit damage (flip one byte of `qty`) is caught by the
+/// sidecar prefix CRC exactly like truncation.
+#[test]
+fn offline_backup_refuses_bit_flipped_column() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let data = sealed_stopped_tree(tmp.path());
+    let mut flipped = 0;
+    for p in find_named_files(&data, "qty") {
+        let mut bytes = fs::read(&p).expect("read qty");
+        if bytes.is_empty() {
+            continue; // epoch placeholder files carry no rows
+        }
+        bytes[0] ^= 0xFF;
+        fs::write(&p, &bytes).expect("flip qty byte");
+        flipped += 1;
+    }
+    assert!(flipped > 0, "must flip at least one non-empty qty file");
+    let dest = tmp.path().join("backup-bitflip");
+    let err = backup_data_dir(&data, &dest).expect_err("bit-flipped source must refuse backup");
+    assert!(
+        err.to_string().contains("qty"),
+        "refusal must name the flipped file: {err}"
+    );
+    assert!(!dest.exists());
+}
+
+/// Round-5 HIGH A (offline half): deleting a whole column file —
+/// sealed, raw keyed or open — must refuse the offline backup
+/// naming the file, and `--allow-corrupt` ships it only marked
+/// (plain verify reports the mark + missing column, deep verify
+/// and strict restore refuse). Zero-length truncation of a
+/// recorded column refuses identically.
+#[test]
+fn offline_backup_refuses_missing_and_zero_length_columns() {
+    // Sealed clustered `t.qty`: missing file.
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let data = sealed_stopped_tree(tmp.path());
+    let qtys: Vec<_> = find_named_files(&data, "qty")
+        .into_iter()
+        .filter(|p| fs::metadata(p).map(|m| m.len() > 0).unwrap_or(false))
+        .collect();
+    assert!(!qtys.is_empty());
+    for p in &qtys {
+        fs::remove_file(p).expect("delete sealed qty");
+    }
+    let dest = tmp.path().join("backup-missing-sealed");
+    let err = backup_data_dir(&data, &dest).expect_err("missing sealed column must refuse");
+    assert!(
+        err.to_string().contains("qty"),
+        "refusal must name file: {err}"
+    );
+    assert!(!dest.exists(), "refused backup must not create destination");
+
+    // allow-corrupt ships marked; verify/restore enforce it.
+    let marked = tmp.path().join("backup-missing-marked");
+    let report = backup_data_dir_allow_corrupt(&data, &marked, true).expect("allow-corrupt backup");
+    assert!(
+        report
+            .source_corrupt_files
+            .iter()
+            .any(|s| s.contains("qty")),
+        "marks must name qty: {:?}",
+        report.source_corrupt_files
+    );
+    let v = verify_backup(&marked).expect("plain verify of marked backup");
+    assert!(!v.source_corrupt.is_empty(), "verify must carry marks");
+    assert!(
+        v.missing_columns.iter().any(|s| s.contains("qty")),
+        "verify must report the missing column: {:?}",
+        v.missing_columns
+    );
+    assert!(
+        verify_backup_deep(&marked).is_err(),
+        "deep verify must refuse"
+    );
+    let restored = tmp.path().join("restored-strict");
+    assert!(
+        restore_backup(&marked, &restored).is_err(),
+        "strict restore must refuse"
+    );
+    assert!(!restored.exists());
+    restore_backup_allow_corrupt(&marked, &restored, true).expect("allow-corrupt restore");
+
+    // Sealed `t.qty`: zero-length file (recorded length > 0).
+    let tmp2 = tempfile::tempdir().expect("tempdir");
+    let data2 = sealed_stopped_tree(tmp2.path());
+    for p in find_named_files(&data2, "qty") {
+        fs::write(&p, []).expect("zero qty");
+    }
+    let dest2 = tmp2.path().join("backup-zero-sealed");
+    let err2 = backup_data_dir(&data2, &dest2).expect_err("zero-length sealed column must refuse");
+    assert!(
+        err2.to_string().contains("qty"),
+        "refusal must name file: {err2}"
+    );
+    assert!(!dest2.exists());
+}
+
+/// Build a stopped tree with one raw (unsealed) table `create` +
+/// `insert` rows, keyed or open plain. Returns the data dir.
+fn raw_stopped_tree(tmp: &Path, create: &str, insert: &str) -> PathBuf {
+    let data = tmp.join("data");
+    fs::create_dir_all(&data).expect("create data dir");
+    {
+        let engine = Engine::open(&data).expect("open");
+        ok(&engine, create);
+        ok(&engine, insert);
+    }
+    wait_data_dir_unlocked(&data);
+    data
+}
+
+fn nonempty_files(root: &Path, name: &str) -> Vec<PathBuf> {
+    find_named_files(root, name)
+        .into_iter()
+        .filter(|p| fs::metadata(p).map(|m| m.len() > 0).unwrap_or(false))
+        .collect()
+}
+
+/// Round-5 HIGH A: raw keyed and open partitions — missing and
+/// zero-length column files refuse the offline backup identically.
+#[test]
+fn offline_backup_refuses_missing_and_zero_columns_keyed_and_open() {
+    // Keyed `k(id PK, v)`: delete `v`.
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let data = raw_stopped_tree(
+        tmp.path(),
+        "CREATE TABLE k (id LONG PRIMARY KEY, v LONG)",
+        "INSERT INTO k VALUES (1, 10), (2, 20), (3, 30)",
+    );
+    let vs = nonempty_files(&data, "v");
+    assert!(!vs.is_empty(), "keyed tree must hold v files: {data:?}");
+    for p in &vs {
+        fs::remove_file(p).expect("delete keyed v");
+    }
+    let dest = tmp.path().join("backup-keyed-missing");
+    let err = backup_data_dir(&data, &dest).expect_err("missing keyed column must refuse");
+    assert!(
+        err.to_string().contains("k/v"),
+        "refusal must name k/v: {err}"
+    );
+    assert!(!dest.exists());
+
+    // Keyed: zero-length `v`.
+    let tmp2 = tempfile::tempdir().expect("tempdir");
+    let data2 = raw_stopped_tree(
+        tmp2.path(),
+        "CREATE TABLE k (id LONG PRIMARY KEY, v LONG)",
+        "INSERT INTO k VALUES (1, 10), (2, 20), (3, 30)",
+    );
+    for p in nonempty_files(&data2, "v") {
+        fs::write(&p, []).expect("zero keyed v");
+    }
+    let dest2 = tmp2.path().join("backup-keyed-zero");
+    let err2 = backup_data_dir(&data2, &dest2).expect_err("zero-length keyed column must refuse");
+    assert!(
+        err2.to_string().contains("k/v"),
+        "refusal must name k/v: {err2}"
+    );
+    assert!(!dest2.exists());
+
+    // Open (unsealed, unclustered) `o(id, v)`: delete `v`.
+    let tmp3 = tempfile::tempdir().expect("tempdir");
+    let data3 = raw_stopped_tree(
+        tmp3.path(),
+        "CREATE TABLE o (id LONG, v LONG)",
+        "INSERT INTO o VALUES (1, 10), (2, 20), (3, 30)",
+    );
+    let vs3 = nonempty_files(&data3, "v");
+    assert!(!vs3.is_empty(), "open tree must hold v files");
+    for p in &vs3 {
+        fs::remove_file(p).expect("delete open v");
+    }
+    let dest3 = tmp3.path().join("backup-open-missing");
+    let err3 = backup_data_dir(&data3, &dest3).expect_err("missing open column must refuse");
+    assert!(
+        err3.to_string().contains("o/v"),
+        "refusal must name o/v: {err3}"
+    );
+    assert!(!dest3.exists());
+
+    // Open: zero-length `v`.
+    let tmp4 = tempfile::tempdir().expect("tempdir");
+    let data4 = raw_stopped_tree(
+        tmp4.path(),
+        "CREATE TABLE o (id LONG, v LONG)",
+        "INSERT INTO o VALUES (1, 10), (2, 20), (3, 30)",
+    );
+    for p in nonempty_files(&data4, "v") {
+        fs::write(&p, []).expect("zero open v");
+    }
+    let dest4 = tmp4.path().join("backup-open-zero");
+    let err4 = backup_data_dir(&data4, &dest4).expect_err("zero-length open column must refuse");
+    assert!(
+        err4.to_string().contains("o/v"),
+        "refusal must name o/v: {err4}"
+    );
+    assert!(!dest4.exists());
+}
+
+/// Round-5 MED-2: prefix-only verification must be reported
+/// honestly. Extending a column past its recorded length (stale
+/// sidecar tail) and dropping a sidecar entry (stale sidecar
+/// missing a schema column) both ship — recorded bytes still
+/// verify — but coverage fields must show partial verification
+/// with verified bytes < total bytes, never full assurance.
+#[test]
+fn offline_backup_reports_partial_coverage_for_stale_sidecar() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let data = sealed_stopped_tree(tmp.path());
+    // Extend a sealed qty past its recorded length.
+    for p in nonempty_files(&data, "qty") {
+        let mut bytes = fs::read(&p).expect("read qty");
+        bytes.extend_from_slice(&[0xAB; 16]);
+        fs::write(&p, &bytes).expect("extend qty");
+    }
+    let dest = tmp.path().join("backup-extended");
+    let report = backup_data_dir(&data, &dest).expect("extended column backup ships");
+    assert!(
+        report.source_corrupt_files.is_empty(),
+        "recorded prefix still verifies: {:?}",
+        report.source_corrupt_files
+    );
+    assert!(
+        report.source_partially_verified_files >= 1,
+        "stale tail must count partially verified: {report:?}"
+    );
+    assert!(
+        report.source_verified_bytes < report.source_total_bytes,
+        "coverage must show verified < total: {report:?}"
+    );
+
+    // Drop the qty entry from the sidecar (valid trailer CRC): the
+    // file is present but uncovered — partially verified, not
+    // silently counted as verified, and not corrupt per se.
+    for sc in find_named_files(&data, ".checksums") {
+        let text = fs::read_to_string(&sc).expect("read sidecar");
+        let body_end = text.rfind("#end ").expect("trailer");
+        let body = &text[..body_end];
+        let kept: Vec<&str> = body
+            .lines()
+            .filter(|ln| !ln.split_whitespace().next().is_some_and(|n| n == "qty"))
+            .collect();
+        let mut new_body = kept.join("\n");
+        new_body.push('\n');
+        fs::write(
+            &sc,
+            format!("{new_body}#end {:08x}\n", crc32c(new_body.as_bytes())),
+        )
+        .expect("rewrite sidecar without qty");
+    }
+    let dest2 = tmp.path().join("backup-missing-entry");
+    let report2 = backup_data_dir(&data, &dest2).expect("missing-entry backup ships");
+    assert!(
+        report2.source_partially_verified_files >= 1,
+        "uncovered qty must count partially verified: {report2:?}"
+    );
+    assert!(
+        report2.source_verified_bytes < report2.source_total_bytes,
+        "coverage must show verified < total: {report2:?}"
+    );
+}
+
+/// Round-5 LOW-1 (offline half, pinned): a symlinked column file
+/// refuses the offline backup (the online half is covered in
+/// `backup_online.rs`).
+#[cfg(unix)]
+#[test]
+fn offline_backup_refuses_symlinked_column() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let data = sealed_stopped_tree(tmp.path());
+    for p in nonempty_files(&data, "qty") {
+        let orig = p.with_extension("orig");
+        fs::rename(&p, &orig).expect("rename qty aside");
+        std::os::unix::fs::symlink(&orig, &p).expect("symlink qty");
+    }
+    let dest = tmp.path().join("backup-symlink");
+    let err = backup_data_dir(&data, &dest).expect_err("symlinked column must refuse");
+    assert!(
+        err.to_string().contains("symlink"),
+        "refusal must say symlink: {err}"
+    );
+    assert!(!dest.exists());
+}
+
+/// STEP 4 (txdml3): orphan `.checksums-<pid>-<n>.tmp` staging files
+/// left by a crash mid-write are (a) never shipped by the offline
+/// backup and (b) swept at the next engine open when the writer pid
+/// is dead — while a fresh temp of a live writer (this process)
+/// survives the sweep.
+#[test]
+fn orphan_checksums_temps_skipped_by_offline_backup_and_swept_at_open() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let data = tmp.path().join("data");
+    {
+        let engine = Engine::open(&data).expect("open");
+        ok(&engine, CREATE);
+        ok(
+            &engine,
+            "INSERT INTO t VALUES ('2026-12-11 10:00:00', 'AAA', 1.0, 1), \
+             ('2026-12-11 10:00:01', 'BBB', 2.0, 2)",
+        );
+    }
+    wait_data_dir_unlocked(&data);
+    // A genuinely dead pid: spawn a short-lived child, reap it, and
+    // plant its orphans (1000 of them, per the STEP 4 repro shape).
+    let dead_pid = {
+        let exe = std::env::current_exe().expect("current exe");
+        let mut child = std::process::Command::new(exe)
+            .args(["--exact", "no_such_test_anywhere", "--nocapture"])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("spawn short-lived child");
+        let pid = child.id();
+        let _ = child.wait();
+        pid
+    };
+    let part_dir = data.join("2026.12.11").join("t");
+    assert!(
+        part_dir.is_dir(),
+        "partition dir missing: {}",
+        part_dir.display()
+    );
+    let mut planted: Vec<PathBuf> = Vec::new();
+    for n in 0..1000 {
+        let p = part_dir.join(format!(".checksums-{dead_pid}-{n}.tmp"));
+        fs::write(&p, b"orphan").expect("plant orphan");
+        planted.push(p);
+    }
+    let own_pid = std::process::id();
+    let own_fresh = part_dir.join(format!(".checksums-{own_pid}-7.tmp"));
+    fs::write(&own_fresh, b"live writer").expect("plant own-pid temp");
+    let legacy_fresh = part_dir.join(".checksums.tmp");
+    fs::write(&legacy_fresh, b"legacy").expect("plant legacy temp");
+    let keep = part_dir.join("keep.me");
+    fs::write(&keep, b"keep").expect("plant keep file");
+
+    // (a) Offline backup ships none of the staging temps.
+    let dest = tmp.path().join("backup-orphans");
+    backup_data_dir(&data, &dest).expect("offline backup over orphan temps");
+    let shipped = tree_map(&dest.join(BACKUP_DATA_DIR));
+    assert!(
+        shipped.keys().all(|rel| !rel
+            .rsplit('/')
+            .next()
+            .is_some_and(|name| { name.starts_with(".checksums") && name.ends_with(".tmp") })),
+        "offline backup shipped a staging temp: {:?}",
+        shipped
+            .keys()
+            .filter(|k| k.contains(".checksums"))
+            .collect::<Vec<_>>()
+    );
+    assert!(
+        shipped.keys().any(|rel| rel.ends_with("keep.me")),
+        "keep.me lost"
+    );
+    let manifest = fs::read_to_string(dest.join(BACKUP_MANIFEST_NAME)).expect("manifest");
+    assert!(
+        !manifest.contains(".checksums-") && !manifest.contains(".checksums.tmp"),
+        "manifest names a staging temp"
+    );
+
+    // (b) The next engine open sweeps the dead-pid orphans only.
+    {
+        let _engine = Engine::open(&data).expect("reopen");
+    }
+    for p in &planted {
+        assert!(!p.exists(), "dead-pid orphan not swept: {}", p.display());
+    }
+    assert!(own_fresh.exists(), "fresh own-pid temp wrongly swept");
+    assert!(
+        legacy_fresh.exists(),
+        "fresh legacy temp wrongly swept (age rule)"
+    );
+    assert!(keep.exists(), "unrelated file swept");
 }

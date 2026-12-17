@@ -38,6 +38,7 @@ use super::value::{
 
 /// A planned statement.
 #[derive(Debug, Clone)]
+#[allow(private_interfaces)]
 pub enum LogicalPlan {
     /// `CREATE TABLE`.
     Create {
@@ -90,8 +91,15 @@ pub enum LogicalPlan {
     CreateView {
         /// View name (normalized).
         name: String,
-        /// Defining query SQL text.
+        /// Defining query SQL text (the decorrelated form; the
+        /// explicit column list below is encoded into the stored
+        /// text as a leading `--esuyo-view-cols:...` comment line by
+        /// execution, so it survives the stored-SQL and
+        /// replication-record shapes unchanged).
         query_sql: String,
+        /// Explicit `CREATE VIEW name (c1, c2, ...)` column names
+        /// (normalized), empty when no list was given.
+        columns: Vec<String>,
         /// `OR REPLACE` was given.
         or_replace: bool,
     },
@@ -190,6 +198,20 @@ pub enum LogicalPlan {
         /// `VACUUM FULL`: takes ACCESS EXCLUSIVE locks on the
         /// targets (review N6); plain `VACUUM` does not.
         full: bool,
+    },
+    /// `BACKUP TO '<dir>' [INCREMENTAL FROM '<parent>'] [RATE LIMIT <mb/s>]`:
+    /// a node-local, superuser/admin-only online backup. It is
+    /// deliberately NOT logged/replicated (like reading local files)
+    /// and works on followers; authorization happens in the pg layer.
+    Backup {
+        /// Server-side destination directory.
+        dest: String,
+        /// Previous backup directory for an incremental backup.
+        incremental_from: Option<String>,
+        /// Copy-rate ceiling in MiB/s (0 = unlimited).
+        rate_limit_mb_s: u64,
+        /// Ship a corrupt source marked `source_corrupt` (`ALLOW CORRUPT`).
+        allow_corrupt: bool,
     },
     /// `DROP TABLE`.
     Drop {
@@ -463,6 +485,59 @@ pub enum QueryPlan {
     /// `left INTERSECT [ALL] right` / `left EXCEPT [ALL] right` with
     /// ordering/limit over the whole result.
     SetOp(Box<SetOpPlan>),
+    /// A query-shape `VALUES (...)` list: one flat node holding every
+    /// row (H2-1). Folding rows into a left-deep `Union` chain made
+    /// planning, evaluation and `Box` drop recurse once per row, so
+    /// ~30k rows overflowed a worker stack and aborted the server.
+    Values(Box<ValuesPlan>),
+}
+
+/// Maximum rows in one query-shape `VALUES` list (H2-1). The flat
+/// [`ValuesPlan`] node makes planning/evaluation/drop iterative, so
+/// this is a defensive bound against unbounded statement memory,
+/// not a stack-depth limit: 1,000,000 rows are accepted (PostgreSQL
+/// imposes no small limit here). Larger lists fail with SQLSTATE
+/// `54001` via [`Error::StackDepthExceeded`].
+pub const MAX_VALUES_ROWS: usize = 1_000_000;
+
+/// A planned query-shape `VALUES`: every cell in flat row-major
+/// vectors — no per-row plan nodes, no recursion, and (B2) no
+/// per-row `Vec<Expr>` either. Literal cells (the overwhelmingly
+/// common case, e.g. `(1),(2),...`) are stored directly as
+/// [`Value`]s in `values`; a non-literal cell keeps a placeholder
+/// `Value::Null` there and its planned expression in the parallel
+/// `exprs` slot. Per-cell plan storage is therefore
+/// `size_of::<Value>() + size_of::<Option<Box<Expr>>>()` (~40 B)
+/// instead of a heap `Vec` per row plus a full-size `Expr`
+/// (~100+ B) per cell.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ValuesPlan {
+    /// Number of columns per row.
+    pub width: usize,
+    /// Flat row-major cell values (`rows * width` entries); literal
+    /// cells hold their value here.
+    pub values: Vec<Value>,
+    /// Flat row-major planned expressions, parallel to `values`:
+    /// `Some` only for non-literal cells.
+    pub exprs: Vec<Option<Box<Expr>>>,
+    /// Unified output types (one per column).
+    pub output_types: Vec<SqlType>,
+    /// Output column names (`column1`, `column2`, ... unless renamed
+    /// by a table-function fixup).
+    pub output_names: Vec<String>,
+    /// `ORDER BY` over the whole list (columns index the output).
+    pub order_by: Vec<OrderItem>,
+    /// `LIMIT` (`None` = unlimited).
+    pub limit: Option<usize>,
+    /// `OFFSET` rows.
+    pub offset: usize,
+}
+
+impl ValuesPlan {
+    /// Number of rows (`values.len() / width`).
+    pub fn row_count(&self) -> usize {
+        self.values.len().checked_div(self.width).unwrap_or(0)
+    }
 }
 
 /// Which set operation a [`SetOpPlan`] applies.
@@ -532,6 +607,7 @@ impl QueryPlan {
             QueryPlan::Select(sel) => sel.output_names(),
             QueryPlan::Union(u) => u.left.output_names(),
             QueryPlan::SetOp(s) => s.left.output_names(),
+            QueryPlan::Values(v) => v.output_names.clone(),
         }
     }
 
@@ -541,6 +617,7 @@ impl QueryPlan {
             QueryPlan::Select(sel) => sel.output_types(),
             QueryPlan::Union(u) => u.output_types.clone(),
             QueryPlan::SetOp(s) => s.output_types.clone(),
+            QueryPlan::Values(v) => v.output_types.clone(),
         }
     }
 
@@ -553,6 +630,7 @@ impl QueryPlan {
             .map(|(name, ty)| CombinedColumn {
                 qualifier: String::new(),
                 underlying: None,
+                physical_name: name.clone(),
                 name,
                 ty,
             })
@@ -574,6 +652,15 @@ pub struct CombinedColumn {
     pub underlying: Option<String>,
     /// Column name.
     pub name: String,
+    /// Physical column name in the underlying relation (`underlying`
+    /// table/view), before FROM-clause alias renames
+    /// (`apply_column_aliases` never touches this; only
+    /// relation-defining renames — a view's own column list, a CTE
+    /// definition's column list — update it). The privilege collector
+    /// attributes column grants by this name, so renaming an
+    /// ungranted column to a granted alias cannot smuggle it past
+    /// the check (review R6-1).
+    pub physical_name: String,
     /// Column type.
     pub ty: SqlType,
 }
@@ -647,6 +734,11 @@ pub enum SourcePlan {
         qualifier: String,
         /// Optional column-alias renames from `alias(c1, c2, ...)`.
         column_aliases: Vec<String>,
+        /// Set when this derived source is a stored view expansion:
+        /// the view's normalized name. The privilege checker uses it
+        /// to require SELECT on the view itself and evaluate the
+        /// defining query with the view owner's rights (R4-6).
+        view: Option<String>,
     },
     /// A reference to an earlier CTE in the same `WITH` clause.
     CteRef {
@@ -715,14 +807,23 @@ pub struct InsertPlan {
 }
 
 /// A planned `INSERT … ON CONFLICT …` action. The conflict target
-/// was validated at plan time against the target's PRIMARY KEY;
-/// `DO UPDATE` expressions are planned over the combined scope
+/// was validated at plan time against the target's PRIMARY KEY or
+/// any UNIQUE secondary index (PostgreSQL inference); `DO UPDATE`
+/// expressions are planned over the combined scope
 /// (target columns `0..n`, `EXCLUDED` columns `n..2n`) and rewritten
 /// per conflicting row at execution (`super::keyed::substitute_excluded`).
 #[derive(Debug, Clone)]
 pub struct OnConflictPlan {
     /// What to do with a conflicting proposed row.
     pub action: OnConflictActionPlan,
+    /// Whether a conflict target (`(cols)` or `ON CONSTRAINT`) was
+    /// explicitly given. Without one, `DO NOTHING` catches conflicts
+    /// on ANY unique index (PostgreSQL semantics).
+    pub has_target: bool,
+    /// Schema indexes of the matched arbiter unique index (PRIMARY
+    /// KEY or UNIQUE secondary), in index-column order. Empty when
+    /// no target was given.
+    pub arbiter_indexes: Vec<usize>,
 }
 
 /// The `DO NOTHING` / `DO UPDATE` half of an `ON CONFLICT` clause.
@@ -905,16 +1006,36 @@ pub enum FrameBound {
     RangeFollowing(i64),
 }
 
-/// An explicit window frame (only `ROWS` offsets and the
-/// unbounded/current `RANGE` forms are supported).
+/// Frame exclusion (`EXCLUDE CURRENT ROW` / `GROUP` / `TIES`):
+/// rows removed from the frame before aggregation. sqlparser has no
+/// `EXCLUDE` field, so the pre-parse rewrite encodes it as a wrapper
+/// function the planner unwraps (M4).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WindowExclude {
+    /// No exclusion clause.
+    None,
+    /// `EXCLUDE CURRENT ROW`.
+    CurrentRow,
+    /// `EXCLUDE GROUP`: the current row's peer group.
+    Group,
+    /// `EXCLUDE TIES`: the current row's peers (current row kept).
+    Ties,
+}
+
+/// An explicit window frame (`ROWS`/`RANGE`/`GROUPS` units, plus the
+/// `EXCLUDE` clause).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct WindowFrame {
-    /// `true` for `ROWS`, `false` for `RANGE`.
+    /// `true` for `ROWS`, `false` for `RANGE`/`GROUPS`.
     pub rows: bool,
+    /// `true` for `GROUPS` (bounds count peer groups, not rows).
+    pub groups: bool,
     /// Frame start bound.
     pub start: FrameBound,
     /// Frame end bound.
     pub end: FrameBound,
+    /// Frame exclusion clause.
+    pub exclude: WindowExclude,
 }
 
 /// One `ORDER BY` key inside a window `OVER`.
@@ -1025,8 +1146,78 @@ impl SelectPlan {
 
     /// Output column types.
     pub fn output_types(&self) -> Vec<SqlType> {
-        self.projection.iter().map(|p| p.expr.ty()).collect()
+        // W1: under `SAMPLE BY ... FILL(LINEAR)`, integral-result
+        // aggregates projected directly (count, integer sums/min/max)
+        // interpolate in float and therefore report `float8`. The
+        // executor converts those aggregate columns to `Float` in
+        // `apply_sample_fill`; keeping the plan type in shape here is
+        // what makes the wire OID agree. Compound expressions over an
+        // aggregate keep the ordinary type (and the executor keeps
+        // integer interpolation for them), so scalar evaluation sees
+        // the value kind its planned type expects.
+        let linear_float = sample_linear_float_agg_flags(self);
+        self.projection
+            .iter()
+            .map(|p| {
+                if let Expr::Aggregate { id, .. } = &p.expr {
+                    if linear_float.get(*id).copied().unwrap_or(false) {
+                        return SqlType::Float;
+                    }
+                }
+                p.expr.ty()
+            })
+            .collect()
     }
+}
+
+/// Whether an aggregate's result is integral-valued (so LINEAR fill
+/// must interpolate it in float rather than rounding to an integer:
+/// a straight line between counts 1 and 2 passes through 1.5, and
+/// rounding it half-away made mirror gaps disagree). True numerics
+/// (a numeric-typed argument, `avg` results) keep exact decimal
+/// interpolation; float results are already float.
+pub(crate) fn linear_float_agg(def: &AggregateDef) -> bool {
+    let arg_ty = def.arg.as_ref().map(|a| a.ty());
+    match def.func {
+        AggFunc::Count => true,
+        AggFunc::Sum => matches!(arg_ty, Some(SqlType::Short | SqlType::Int | SqlType::Long)),
+        AggFunc::Min | AggFunc::Max => matches!(arg_ty, Some(t) if t.is_integer()),
+        _ => false,
+    }
+}
+
+/// Per-aggregate flags for W1: `true` for aggregates whose column the
+/// executor converts to `float8` under `FILL(LINEAR)`. Only direct
+/// projections participate; if any projection/`ORDER BY` item is a
+/// compound expression over an aggregate, every flag is cleared so
+/// those expressions keep evaluating against integer/numeric values
+/// exactly as their planned types require.
+pub(crate) fn sample_linear_float_agg_flags(plan: &SelectPlan) -> Vec<bool> {
+    let mut flags = vec![false; plan.aggregates.len()];
+    if !matches!(
+        plan.sample_by.as_ref().map(|s| &s.fill),
+        Some(FillSpec::Linear)
+    ) {
+        return flags;
+    }
+    let compound = plan
+        .projection
+        .iter()
+        .map(|p| &p.expr)
+        .chain(plan.order_by.iter().map(|o| &o.expr))
+        .any(|e| e.contains_aggregate() && !matches!(e, Expr::Aggregate { .. }));
+    if compound {
+        return flags;
+    }
+    for id in plan.projection.iter().filter_map(|p| match &p.expr {
+        Expr::Aggregate { id, .. } => Some(*id),
+        _ => None,
+    }) {
+        if plan.aggregates.get(id).is_some_and(linear_float_agg) {
+            flags[id] = true;
+        }
+    }
+    flags
 }
 
 // ---------------------------------------------------------------------------
@@ -1113,6 +1304,7 @@ fn columns_from_schema(
             qualifier: qualifier.to_string(),
             underlying: underlying.clone(),
             name: c.name.clone(),
+            physical_name: c.name.clone(),
             ty: SqlType::from_column_def(c),
         })
         .collect()
@@ -1213,6 +1405,53 @@ fn find_column(schema: &[ColumnDef], ident: &sast::Ident) -> Option<usize> {
     None
 }
 
+/// PostgreSQL cast-matrix restrictions that the type-erased runtime
+/// cannot see (integer widths and TIME/DATE both travel as `Long` /
+/// midnight `Timestamp` scalars): explicit `CAST`/`::` pairs with no
+/// PostgreSQL cast are refused here with a `cannot cast type ...`
+/// error (wire 42846, M3). Internal planner-inserted casts bypass
+/// this check.
+fn validate_explicit_cast(from: SqlType, target: SqlType, is_literal: bool) -> Result<()> {
+    let bad = || type_error(format!("cannot cast type {from} to {target}"));
+    match target {
+        SqlType::Bool => match from {
+            SqlType::Bool | SqlType::Int | SqlType::Text | SqlType::Symbol | SqlType::Null => {
+                Ok(())
+            }
+            // Integer literals are int4-typed in PG cast contexts.
+            SqlType::Short | SqlType::Long if is_literal => Ok(()),
+            _ => bad(),
+        },
+        _ if from == SqlType::Bool => match target {
+            // PG: bool casts to int4 (1/0) and to text, but NOT to
+            // int2/int8/float/real/numeric (42846; oracle-verified).
+            SqlType::Bool | SqlType::Int | SqlType::Text | SqlType::Symbol | SqlType::Null => {
+                Ok(())
+            }
+            _ => bad(),
+        },
+        SqlType::Interval => match from {
+            SqlType::Time | SqlType::Interval | SqlType::Text | SqlType::Symbol | SqlType::Null => {
+                Ok(())
+            }
+            _ => bad(),
+        },
+        _ => {
+            if (from == SqlType::Time
+                && matches!(
+                    target,
+                    SqlType::Timestamp | SqlType::TimestampTz | SqlType::Date
+                ))
+                || (from == SqlType::Date && target == SqlType::Time)
+            {
+                bad()
+            } else {
+                Ok(())
+            }
+        }
+    }
+}
+
 /// Map a `sqlparser` data type to a [`SqlType`] via its canonical printed
 /// form (robust across payload shapes; also covers `Custom` names such as
 /// `LONG` or `SYMBOL`, which arrive as user type names).
@@ -1271,6 +1510,12 @@ fn sql_type_from_printed(printed_up: &str, dt: &str) -> Result<SqlType> {
     // Schema-qualified type names (`pg_catalog.oid`, `pg_catalog.regclass`)
     // resolve by their final component.
     let head = head.rsplit('.').next().unwrap_or(head).trim();
+    // Quoted internal type names (`"char"` in pg_dump catalog queries)
+    // resolve by their unquoted spelling.
+    let head = head
+        .strip_prefix('"')
+        .and_then(|h| h.strip_suffix('"'))
+        .unwrap_or(head);
     Ok(match head {
         "BOOL" | "BOOLEAN" => SqlType::Bool,
         "SMALLINT" | "INT2" | "SMALLSERIAL" | "SERIAL2" => SqlType::Short,
@@ -2808,11 +3053,12 @@ fn plan_truncate(tr: &sast::Truncate) -> Result<LogicalPlan> {
     })
 }
 
-/// Plan `CREATE [OR REPLACE] VIEW <name> AS <query>`. The defining
-/// query is validated by planning it now (PostgreSQL validates view
-/// definitions at CREATE) and stored as SQL text for plan-time
-/// expansion. Materialized/secure views and explicit column lists
-/// are unsupported.
+/// Plan `CREATE [OR REPLACE] VIEW <name> [(<col>[, ...])] AS <query>`.
+/// The defining query is validated by planning it now (PostgreSQL
+/// validates view definitions at CREATE) and stored as SQL text for
+/// plan-time expansion. Materialized/secure views are unsupported;
+/// explicit column lists rename the view's output columns
+/// positionally (R5-3).
 fn plan_create_view(
     engine: &crate::Engine,
     cv: &sast::CreateView,
@@ -2827,16 +3073,42 @@ fn plan_create_view(
     if cv.to.is_some() || cv.params.is_some() || !cv.cluster_by.is_empty() {
         return unsupported("CREATE VIEW ... TO / algorithm params / CLUSTER BY");
     }
-    if !cv.columns.is_empty() {
-        return unsupported("CREATE VIEW with an explicit column list");
+    // R5-3: an explicit column list names the view's output columns.
+    let mut columns: Vec<String> = Vec::with_capacity(cv.columns.len());
+    for c in &cv.columns {
+        if c.data_type.is_some() || c.options.is_some() {
+            return unsupported("CREATE VIEW column types/options");
+        }
+        columns.push(norm_ident(&c.name));
     }
     let name = object_name_last(&cv.name)?;
+    // R5-3: `tvf::rewrite` does not descend into CREATE VIEW, so run
+    // the decorrelation/TVF rewrite over the defining query here;
+    // the rewritten (decorrelated) text is what gets stored.
+    let mut stmt = sast::Statement::Query(cv.query.clone());
+    super::tvf::rewrite(engine, &mut stmt)?;
+    let sast::Statement::Query(query) = stmt else {
+        return unsupported("CREATE VIEW query rewrite");
+    };
     // Validate now: replan the parsed query (expansion included, so
     // views over views validate transitively).
-    plan_query(engine, &cv.query, ctx)?;
+    let planned = plan_query(engine, &query, ctx)?;
+    if !columns.is_empty() {
+        let width = planned.output_columns().len();
+        if columns.len() != width {
+            return type_error(format!(
+                "CREATE VIEW {name} has {} column names for {width} view columns",
+                columns.len()
+            ));
+        }
+    }
+    // The column list is carried in `columns`; execution encodes it
+    // into the stored SQL header (see `execute_create_view`).
+    let query_sql = query.to_string();
     Ok(LogicalPlan::CreateView {
         name,
-        query_sql: cv.query.to_string(),
+        query_sql,
+        columns,
         or_replace: cv.or_replace,
     })
 }
@@ -2974,6 +3246,10 @@ fn udf_param_columns(params: &[super::udf::UdfParam]) -> Vec<CombinedColumn> {
                 .name
                 .clone()
                 .unwrap_or_else(|| super::udf::synthetic_param_name(i)),
+            physical_name: p
+                .name
+                .clone()
+                .unwrap_or_else(|| super::udf::synthetic_param_name(i)),
             ty: p.ty,
         })
         .collect()
@@ -3034,15 +3310,29 @@ fn rewrite_scalar_placeholders(
 /// builtin arm lands here too; the registry-enumeration test in
 /// this module's tests refuses CREATE for every name.
 pub(crate) const BUILTIN_FUNCTION_NAMES: &[&str] = &[
+    "__esuyo_win_exclude_current_row",
+    "__esuyo_win_exclude_group",
+    "__esuyo_win_exclude_ties",
+    "__array_append_op",
+    "__array_cat_op",
+    "__array_prepend_op",
+    "__json_contains",
+    "__json_exists",
+    "__json_exists_all",
+    "__json_exists_any",
     "__json_get",
+    "__json_get_path",
+    "__json_get_path_text",
     "__json_get_text",
     "abs",
     "acos",
+    "acldefault",
     "array_append",
     "array_cat",
     "array_length",
     "array_position",
     "array_prepend",
+    "array_remove",
     "array_to_string",
     "array_upper",
     "ascii",
@@ -3068,6 +3358,7 @@ pub(crate) const BUILTIN_FUNCTION_NAMES: &[&str] = &[
     "current_date",
     "current_schema",
     "current_setting",
+    "current_role",
     "current_timestamp",
     "current_user",
     "date",
@@ -3237,6 +3528,7 @@ pub(crate) const BUILTIN_FUNCTION_NAMES: &[&str] = &[
     "second",
     "seconds",
     "session_user",
+    "set_config",
     "setval",
     "shobj_description",
     "sign",
@@ -3251,6 +3543,7 @@ pub(crate) const BUILTIN_FUNCTION_NAMES: &[&str] = &[
     "strpos",
     "substr",
     "substring",
+    "tableoid",
     "tan",
     "time_bucket",
     "timeofday",
@@ -3302,6 +3595,7 @@ fn is_builtin_function_name(name: &str) -> bool {
         name,
         "abs"
             | "acos"
+            | "acldefault"
             | "array_length"
             | "array_to_string"
             | "array_upper"
@@ -3327,6 +3621,7 @@ fn is_builtin_function_name(name: &str) -> bool {
             | "current_date"
             | "current_schema"
             | "current_setting"
+            | "current_role"
             | "current_timestamp"
             | "current_user"
             | "date"
@@ -3480,6 +3775,7 @@ fn is_builtin_function_name(name: &str) -> bool {
             | "second"
             | "seconds"
             | "session_user"
+            | "set_config"
             | "setval"
             | "shobj_description"
             | "sign"
@@ -3492,6 +3788,7 @@ fn is_builtin_function_name(name: &str) -> bool {
             | "strpos"
             | "substr"
             | "substring"
+            | "tableoid"
             | "tan"
             | "time_bucket"
             | "timeofday"
@@ -3513,12 +3810,25 @@ fn is_builtin_function_name(name: &str) -> bool {
             // Review N3 additions: names dispatched by
             // `plan_scalar_function` / the scalar evaluators that
             // the original hand-written list missed.
+            | "__esuyo_win_exclude_current_row"
+            | "__esuyo_win_exclude_group"
+            | "__esuyo_win_exclude_ties"
+            | "__array_append_op"
+            | "__array_cat_op"
+            | "__array_prepend_op"
+            | "__json_contains"
+            | "__json_exists"
+            | "__json_exists_all"
+            | "__json_exists_any"
             | "__json_get"
+            | "__json_get_path"
+            | "__json_get_path_text"
             | "__json_get_text"
             | "array_append"
             | "array_cat"
             | "array_position"
             | "array_prepend"
+            | "array_remove"
             | "cardinality"
             | "decode"
             | "encode"
@@ -3813,6 +4123,10 @@ fn fixup_table_function_outputs(
         match plan {
             QueryPlan::Union(u) => fixup_table_function_outputs(&mut u.left, declared, signature),
             QueryPlan::SetOp(s) => fixup_table_function_outputs(&mut s.left, declared, signature),
+            QueryPlan::Values(v) => {
+                v.output_names = declared.iter().map(|(n, _)| n.clone()).collect();
+                Ok(())
+            }
             QueryPlan::Select(_) => unreachable!(),
         }?;
         return Ok(());
@@ -4143,12 +4457,8 @@ fn alter_storage_ty(dt: &sast::DataType) -> Result<(ColumnType, i32)> {
     Ok((storage_ty, typmod))
 }
 
-/// Convert one ADD COLUMN column definition: `DEFAULT`, `NOT NULL` /
-/// `NULL` and column `CHECK` are supported (design §4.4);
-/// `GENERATED ... STORED` on ADD COLUMN is refused explicitly (the
-/// backfill of existing rows is not implemented — CREATE supports
-/// it); FOREIGN KEY / REFERENCES are refused with 0A000 rather than
-/// silently accepted.
+/// Convert one ADD COLUMN column definition: only a `DEFAULT` option
+/// is supported (design §4.4); everything else is Unsupported.
 fn alter_add_column(def: &sast::ColumnDef, if_not_exists: bool) -> Result<RawAlterAction> {
     // Serial pseudo-types expand only in CREATE (design §10.7). ACCEPTING
     // them here would silently create a plain INTEGER column with no
@@ -4452,7 +4762,7 @@ fn implicit_retype_ok(from: ColumnType, to: ColumnType) -> bool {
 /// [`CheckDef`]: the expression must plan over the schema and be
 /// boolean-typed. Unnamed constraints get PostgreSQL's default
 /// name (`{table}_{col}_check` for a column check, `{table}_check`
-/// for a table check), suffixed `_1`, `_2`, … on collision; an
+/// for a table check), suffixed `_1`, `_2`, ÔÇª on collision; an
 /// explicit name that is already taken is an error.
 fn plan_check_def(
     engine: &crate::Engine,
@@ -5947,6 +6257,32 @@ fn plan_insert(
             // `VALUES (...)` has its own shape; everything else is a query.
             match extract_values(source_ast) {
                 Some(rows) => {
+                    // Limits-batch: charge INSERT...VALUES literal rows
+                    // like query-shape VALUES (`plan_values_query`):
+                    // the parser AST coexists with the planned rows, so
+                    // charge the same measured cost model (AST per
+                    // row/atom plus flat plan storage) BEFORE
+                    // allocating `planned_rows`. Previously this path
+                    // charged nothing (`parse_one`'s pre-parse estimate
+                    // refuses only when the estimate alone exceeds the
+                    // limit; the planned materialisation sailed past
+                    // smaller budgets). `charge` is a no-op without a
+                    // statement guard, as elsewhere.
+                    let cell_count: u64 = rows
+                        .iter()
+                        .fold(0u64, |acc, r| acc.saturating_add(r.len() as u64));
+                    let flat_per_cell = (std::mem::size_of::<Value>()
+                        + std::mem::size_of::<Option<Box<Expr>>>())
+                        as u64;
+                    let ast_charge = cell_count
+                        .saturating_mul(super::pg_compat::VALUES_AST_BYTES_PER_ATOM)
+                        .saturating_add(
+                            (rows.len() as u64)
+                                .saturating_mul(super::pg_compat::VALUES_AST_BYTES_PER_ROW),
+                        );
+                    super::mem_budget::charge(
+                        ast_charge.saturating_add(cell_count.saturating_mul(flat_per_cell)),
+                    )?;
                     let mut planned_rows = Vec::with_capacity(rows.len());
                     for row in rows {
                         let mut planned = Vec::with_capacity(row.len());
@@ -5983,6 +6319,7 @@ fn plan_insert(
                     qualifier: qualifier.clone(),
                     underlying: underlying.clone(),
                     name: def.name.clone(),
+                    physical_name: def.name.clone(),
                     ty: SqlType::from_column_def(def),
                 })
                 .collect();
@@ -6009,16 +6346,17 @@ fn plan_insert(
 }
 
 /// Plan an `INSERT … ON CONFLICT` clause against the target's
-/// PRIMARY KEY. Target validation mirrors PostgreSQL inference:
-/// the conflict target (columns as a set, or the constraint name
-/// `{table}_pkey`) must match the table's PRIMARY KEY exactly —
-/// anything else is [`Error::ConflictTargetMismatch`] (42P10), and
-/// ON CONFLICT on an unkeyed table likewise. `DO UPDATE`
-/// assignments/WHERE are planned over the combined scope
-/// target++EXCLUDED; unqualified references name the target row
-/// (PG rule), which the AST rewrite below arranges by qualifying
-/// bare column identifiers with the target qualifier before
-/// planning (the combined resolver would otherwise call them
+/// PRIMARY KEY or any UNIQUE secondary index. Target validation
+/// mirrors PostgreSQL inference: the conflict target (columns as a
+/// set, or the constraint name `{table}_pkey`) must match a unique
+/// index exactly — anything else is
+/// [`Error::ConflictTargetMismatch`] (42P10). Without a target,
+/// `DO NOTHING` catches conflicts on ANY unique index (PG
+/// semantics). `DO UPDATE` assignments/WHERE are planned over the
+/// combined scope target++EXCLUDED; unqualified references name the
+/// target row (PG rule), which the AST rewrite below arranges by
+/// qualifying bare column identifiers with the target qualifier
+/// before planning (the combined resolver would otherwise call them
 /// ambiguous).
 fn plan_on_conflict(
     engine: &crate::Engine,
@@ -6038,42 +6376,78 @@ fn plan_on_conflict(
     let schema = handle.schema().to_vec();
     let pk_names: Vec<String> = handle.primary_key().to_vec();
     let pk_constraint = super::keyed::pk_constraint_name(handle.name());
-    // Validate the conflict target (when given) against the PK.
+    // UNIQUE secondary indexes on the target (arbiter candidates
+    // alongside the PRIMARY KEY, per PostgreSQL inference).
+    let unique_defs: Vec<super::indexes::IndexDef> = engine
+        .indexes_for_table(table)
+        .iter()
+        .filter(|i| i.def.unique)
+        .map(|i| i.def.clone())
+        .collect();
+    let sets_equal_ci = |a: &[String], b: &[String]| -> bool {
+        if a.len() != b.len() {
+            return false;
+        }
+        let mut x: Vec<String> = a.iter().map(|s| s.to_ascii_lowercase()).collect();
+        let mut y: Vec<String> = b.iter().map(|s| s.to_ascii_lowercase()).collect();
+        x.sort();
+        y.sort();
+        x == y
+    };
+    let indexes_of = |cols: &[String]| -> Vec<usize> {
+        cols.iter()
+            .filter_map(|c| schema.iter().position(|s| s.name.eq_ignore_ascii_case(c)))
+            .collect()
+    };
+    // Validate the conflict target (when given) against the PK and
+    // every UNIQUE secondary index — PostgreSQL arbiter inference.
+    let mut has_target = false;
+    let mut arbiter_indexes: Vec<usize> = Vec::new();
     match &oc.conflict_target {
         None => {
             if matches!(oc.action, sast::OnConflictAction::DoUpdate(_)) {
                 return unsupported("ON CONFLICT DO UPDATE requires a conflict target");
             }
-            if pk_names.is_empty() {
-                // `ON CONFLICT DO NOTHING` without a target on an
-                // unkeyed table is a no-op in PG (nothing can
-                // conflict); accept it as plain DO NOTHING.
-            }
+            // `ON CONFLICT DO NOTHING` without a target catches
+            // conflicts on ANY unique index (PG semantics); on a
+            // table with none it is a plain INSERT.
         }
         Some(sast::ConflictTarget::Columns { columns, predicate }) => {
             if predicate.is_some() {
                 return unsupported("ON CONFLICT with a partial-index predicate");
             }
+            has_target = true;
             let wanted: Vec<String> = columns.iter().map(norm_ident).collect();
-            let mut sorted_wanted = wanted.clone();
-            sorted_wanted.sort();
-            let mut sorted_pk = pk_names.clone();
-            sorted_pk.sort();
-            if sorted_wanted != sorted_pk || pk_names.is_empty() {
-                return Err(Error::ConflictTargetMismatch(format!(
-                    "ON CONFLICT ({}) has no matching unique index on table {table:?} (PRIMARY KEY is {})",
-                    wanted.join(", "),
-                    if pk_names.is_empty() {
-                        "absent".to_string()
-                    } else {
-                        pk_names.join(", ")
-                    }
-                )));
+            let matched: Option<Vec<String>> =
+                if !pk_names.is_empty() && sets_equal_ci(&wanted, &pk_names) {
+                    Some(pk_names.clone())
+                } else {
+                    unique_defs
+                        .iter()
+                        .find(|d| sets_equal_ci(&wanted, &d.columns))
+                        .map(|d| d.columns.clone())
+                };
+            match matched {
+                Some(cols) => arbiter_indexes = indexes_of(&cols),
+                None => {
+                    return Err(Error::ConflictTargetMismatch(format!(
+                        "ON CONFLICT ({}) has no matching unique index on table {table:?} (PRIMARY KEY is {})",
+                        wanted.join(", "),
+                        if pk_names.is_empty() {
+                            "absent".to_string()
+                        } else {
+                            pk_names.join(", ")
+                        }
+                    )));
+                }
             }
         }
         Some(sast::ConflictTarget::OnConstraint(name)) => {
             let cname = object_name_last(name)?;
-            if pk_names.is_empty() || cname != pk_constraint {
+            has_target = true;
+            if !pk_names.is_empty() && cname.eq_ignore_ascii_case(&pk_constraint) {
+                arbiter_indexes = indexes_of(&pk_names);
+            } else {
                 return Err(Error::ConflictTargetMismatch(format!(
                     "constraint {cname:?} does not exist (PRIMARY KEY constraint is {pk_constraint:?})"
                 )));
@@ -6089,6 +6463,7 @@ fn plan_on_conflict(
         qualifier: "excluded".to_string(),
         underlying: None,
         name: def.name.clone(),
+        physical_name: def.name.clone(),
         ty: SqlType::from_column_def(def),
     }));
     let target_names: Vec<String> = schema.iter().map(|c| c.name.clone()).collect();
@@ -6098,11 +6473,13 @@ fn plan_on_conflict(
     match &oc.action {
         sast::OnConflictAction::DoNothing => Ok(OnConflictPlan {
             action: OnConflictActionPlan::DoNothing,
+            has_target,
+            arbiter_indexes,
         }),
         sast::OnConflictAction::DoUpdate(du) => {
-            if pk_names.is_empty() {
+            if arbiter_indexes.is_empty() {
                 return Err(Error::ConflictTargetMismatch(
-                    "ON CONFLICT DO UPDATE requires a PRIMARY KEY on the target table".into(),
+                    "ON CONFLICT DO UPDATE requires a matching unique index as arbiter".into(),
                 ));
             }
             if du.assignments.is_empty() {
@@ -6220,6 +6597,8 @@ fn plan_on_conflict(
                     assignments,
                     where_expr,
                 },
+                has_target,
+                arbiter_indexes,
             })
         }
     }
@@ -7438,7 +7817,7 @@ fn attach_lock_specs(qp: &mut QueryPlan, specs: Vec<super::locks::LockSpec>) -> 
             sel.locks = specs;
             Ok(())
         }
-        QueryPlan::Union(_) | QueryPlan::SetOp(_) => {
+        QueryPlan::Union(_) | QueryPlan::SetOp(_) | QueryPlan::Values(_) => {
             // PostgreSQL's exact refusal (verified on PG 18):
             // "FOR UPDATE is not allowed with UNION/INTERSECT/EXCEPT".
             let clause = match specs.first().map(|s| s.mode) {
@@ -7540,10 +7919,14 @@ fn plan_query_body(
 
 /// Plan a `VALUES` query body (standalone, parenthesized, or as a
 /// set-operation operand — psql's describe queries use
-/// `... UNION ALL VALUES (<oid>)`). Each row becomes a FROM-less
-/// select projecting its planned constant expressions; multiple
-/// rows fold into `UNION ALL` with per-column type unification,
-/// mirroring the set-operation rules.
+/// `... UNION ALL VALUES (<oid>)`) into ONE flat [`ValuesPlan`]
+/// holding every row's planned constant expressions (H2-1). The
+/// previous left-deep `UNION` fold recursed once per row in
+/// planning, evaluation and `Box` drop, so ~30k rows overflowed a
+/// worker stack and aborted the whole server; the H-1 token scanner
+/// counts UNION keywords, of which a VALUES list has none. Per-column
+/// types are unified across rows exactly as the set-operation rules
+/// did. Lists over [`MAX_VALUES_ROWS`] fail with `54001`.
 fn plan_values_query(
     engine: &crate::Engine,
     values: &sast::Values,
@@ -7552,25 +7935,65 @@ fn plan_values_query(
     if values.rows.is_empty() {
         return type_error("VALUES list is empty");
     }
+    if values.rows.len() > MAX_VALUES_ROWS {
+        return Err(Error::StackDepthExceeded(format!(
+            "VALUES list has {} rows, exceeding the maximum of {} rows",
+            values.rows.len(),
+            MAX_VALUES_ROWS
+        )));
+    }
     let width = values.rows[0].len();
     if width == 0 {
         return type_error("VALUES row is empty");
     }
+    // B2: charge the plan's row storage against the per-query memory
+    // budget BEFORE allocating it, so a statement over
+    // `esuyo_query_memory_limit` fails with the existing `53200`
+    // error instead of growing without bound. Round 4: the charge
+    // now also covers the parser AST that coexists with this plan
+    // (~3.3 GB for 1M narrow rows - the dominant allocation, using
+    // the same measured cost model as the pre-parse refusal in
+    // `pg_compat::check_values_row_cap`, so both agree); heap text
+    // payloads and non-literal expr trees are charged
+    // incrementally in the loop below. No guard installed (describe
+    // planning) => `charge` is a no-op, as elsewhere.
+    let cell_count = (values.rows.len() as u64).saturating_mul(width as u64);
+    let flat_per_cell =
+        (std::mem::size_of::<Value>() + std::mem::size_of::<Option<Box<Expr>>>()) as u64;
+    let ast_charge = cell_count
+        .saturating_mul(super::pg_compat::VALUES_AST_BYTES_PER_ATOM)
+        .saturating_add(
+            (values.rows.len() as u64).saturating_mul(super::pg_compat::VALUES_AST_BYTES_PER_ROW),
+        );
+    super::mem_budget::charge(ast_charge.saturating_add(cell_count.saturating_mul(flat_per_cell)))?;
     let mut out_types: Option<Vec<SqlType>> = None;
-    let mut folded: Option<QueryPlan> = None;
+    let mut flat_values: Vec<Value> = Vec::with_capacity(values.rows.len() * width);
+    let mut flat_exprs: Vec<Option<Box<Expr>>> = Vec::with_capacity(values.rows.len() * width);
     for row in &values.rows {
         if row.len() != width {
             return type_error("VALUES lists must all be the same length");
         }
-        let mut projection: Vec<ProjectionItem> = Vec::with_capacity(width);
-        for (i, e) in row.iter().enumerate() {
+        let mut row_types: Vec<SqlType> = Vec::with_capacity(width);
+        for e in row.iter() {
             let planned = plan_value_expr(engine, e, ctx)?;
-            projection.push(ProjectionItem {
-                expr: planned,
-                name: format!("column{}", i + 1),
-            });
+            row_types.push(planned.ty());
+            match planned {
+                // Literal fast path (B2): store the value directly,
+                // no boxed/full Expr retained per cell.
+                Expr::Literal(v) => {
+                    if let Value::Text(s) = &v {
+                        super::mem_budget::charge(s.len() as u64)?;
+                    }
+                    flat_values.push(v);
+                    flat_exprs.push(None);
+                }
+                other => {
+                    super::mem_budget::charge(128)?;
+                    flat_values.push(Value::Null);
+                    flat_exprs.push(Some(Box::new(other)));
+                }
+            }
         }
-        let row_types: Vec<SqlType> = projection.iter().map(|p| p.expr.ty()).collect();
         out_types = Some(match out_types {
             None => row_types,
             Some(prev) => {
@@ -7581,44 +8004,17 @@ fn plan_values_query(
                 unified
             }
         });
-        let select = SelectPlan {
-            table: None,
-            schema: Vec::new(),
-            source: None,
-            columns: Vec::new(),
-            projection,
-            where_expr: None,
-            group_by: Vec::new(),
-            grouping_sets: Vec::new(),
-            having: None,
-            aggregates: Vec::new(),
-            distinct: false,
-            distinct_on: Vec::new(),
-            order_by: Vec::new(),
-            limit: None,
-            offset: 0,
-            referenced_columns: std::collections::BTreeSet::new(),
-            is_aggregate: false,
-            sample_by: None,
-            latest_on: None,
-            windows: Vec::new(),
-            locks: Vec::new(),
-        };
-        let qp = QueryPlan::Select(Box::new(select));
-        folded = Some(match folded {
-            None => qp,
-            Some(left) => QueryPlan::Union(Box::new(UnionPlan {
-                left: Box::new(left),
-                right: Box::new(qp),
-                all: true,
-                output_types: out_types.clone().unwrap_or_default(),
-                order_by: Vec::new(),
-                limit: None,
-                offset: 0,
-            })),
-        });
     }
-    Ok(folded.expect("VALUES rows verified non-empty"))
+    Ok(QueryPlan::Values(Box::new(ValuesPlan {
+        width,
+        values: flat_values,
+        exprs: flat_exprs,
+        output_types: out_types.expect("VALUES rows verified non-empty"),
+        output_names: (1..=width).map(|i| format!("column{i}")).collect(),
+        order_by: Vec::new(),
+        limit: None,
+        offset: 0,
+    })))
 }
 
 fn plan_set_operand(
@@ -7714,6 +8110,7 @@ fn apply_outer_order_limit(
                     .map(|(name, ty)| CombinedColumn {
                         qualifier: String::new(),
                         underlying: None,
+                        physical_name: name.clone(),
                         name,
                         ty,
                     })
@@ -7776,6 +8173,7 @@ fn apply_outer_order_limit(
                     .map(|(name, ty)| CombinedColumn {
                         qualifier: String::new(),
                         underlying: None,
+                        physical_name: name.clone(),
                         name,
                         ty,
                     })
@@ -7826,6 +8224,69 @@ fn apply_outer_order_limit(
                 setop.offset = offset;
             }
             Ok(QueryPlan::SetOp(setop))
+        }
+        QueryPlan::Values(mut values) => {
+            if let Some(order_by) = order_by {
+                let names = values.output_names.clone();
+                let tys = values.output_types.clone();
+                let columns: Vec<CombinedColumn> = names
+                    .iter()
+                    .cloned()
+                    .zip(tys.iter().copied())
+                    .map(|(name, ty)| CombinedColumn {
+                        qualifier: String::new(),
+                        underlying: None,
+                        physical_name: name.clone(),
+                        name,
+                        ty,
+                    })
+                    .collect();
+                let mut aliases: HashMap<String, Expr> = HashMap::new();
+                for (idx, col) in columns.iter().enumerate() {
+                    aliases
+                        .entry(col.name.clone())
+                        .or_insert_with(|| Expr::Column {
+                            idx,
+                            name: col.name.clone(),
+                            ty: col.ty,
+                        });
+                }
+                let projection: Vec<ProjectionItem> = columns
+                    .iter()
+                    .enumerate()
+                    .map(|(idx, col)| ProjectionItem {
+                        expr: Expr::Column {
+                            idx,
+                            name: col.name.clone(),
+                            ty: col.ty,
+                        },
+                        name: col.name.clone(),
+                    })
+                    .collect();
+                let mut dummy_aggs: Vec<AggregateDef> = Vec::new();
+                let mut dummy_windows: Vec<WindowDef> = Vec::new();
+                values.order_by = plan_order_by_with(
+                    engine,
+                    ctx,
+                    &columns,
+                    &projection,
+                    &aliases,
+                    &mut dummy_aggs,
+                    &mut dummy_windows,
+                    false,
+                    order_by,
+                    &[],
+                )?;
+                if !dummy_aggs.is_empty() || !dummy_windows.is_empty() {
+                    return unsupported("aggregate/window functions in VALUES ORDER BY");
+                }
+            }
+            if let Some(limit_clause) = limit_clause {
+                let (limit, offset) = parse_limit_clause(limit_clause)?;
+                values.limit = limit;
+                values.offset = offset;
+            }
+            Ok(QueryPlan::Values(values))
         }
     }
 }
@@ -8337,6 +8798,7 @@ fn distinct_on_rewrite(mut plan: SelectPlan) -> Result<QueryPlan> {
             query: Box::new(qp),
             qualifier: String::new(),
             column_aliases: Vec::new(),
+            view: None,
         })),
         columns: inner_columns,
         projection,
@@ -8486,6 +8948,7 @@ fn rollup_rewrite(mut plan: SelectPlan) -> Result<QueryPlan> {
             query: Box::new(folded),
             qualifier: String::new(),
             column_aliases: Vec::new(),
+            view: None,
         })),
         columns: inner_columns,
         projection,
@@ -8509,7 +8972,10 @@ fn rollup_rewrite(mut plan: SelectPlan) -> Result<QueryPlan> {
     Ok(QueryPlan::Select(Box::new(outer)))
 }
 
-/// Apply `alias(c1, c2, ...)` column renames positionally.
+/// Apply `alias(c1, c2, ...)` column renames positionally. These are
+/// FROM-clause renames: they change the output `name` only, never
+/// `physical_name` (the privilege collector needs the physical name
+/// — review R6-1).
 fn apply_column_aliases(cols: &mut [CombinedColumn], aliases: &[String]) -> Result<()> {
     if aliases.len() > cols.len() {
         return type_error(format!(
@@ -8520,6 +8986,18 @@ fn apply_column_aliases(cols: &mut [CombinedColumn], aliases: &[String]) -> Resu
     }
     for (col, alias) in cols.iter_mut().zip(aliases.iter()) {
         col.name = alias.clone();
+    }
+    Ok(())
+}
+
+/// Relation-defining renames (a view's own column list
+/// `CREATE VIEW v(x, y) AS …`, a CTE definition's column list):
+/// these names *are* the relation's columns for privilege purposes,
+/// so they update `physical_name` as well as `name` (review R6-1).
+fn apply_relation_column_aliases(cols: &mut [CombinedColumn], aliases: &[String]) -> Result<()> {
+    apply_column_aliases(cols, aliases)?;
+    for (col, alias) in cols.iter_mut().zip(aliases.iter()) {
+        col.physical_name = alias.clone();
     }
     Ok(())
 }
@@ -8775,6 +9253,11 @@ fn plan_udf_table_factor(
             )));
         }
     };
+    {
+        // N7: EXECUTE privilege on the resolved overload.
+        let ident = engine.session_identity_for(None);
+        engine.check_function_execute(&ident, &cand.name, &cand.signature_types())?;
+    }
     let declared = cand.output_columns();
     let mut query = super::udf::parse_query_body(&cand.body_sql)?;
     let names: Vec<Option<String>> = cand.params.iter().map(|p| p.name.clone()).collect();
@@ -8807,6 +9290,7 @@ fn plan_udf_table_factor(
             query: Box::new(planned),
             qualifier,
             column_aliases: col_aliases,
+            view: None,
         },
         cols,
     )))
@@ -8866,6 +9350,7 @@ fn plan_scalar_udf_factor(
             query: Box::new(planned),
             qualifier,
             column_aliases: col_aliases,
+            view: None,
         },
         cols,
     )))
@@ -8951,7 +9436,7 @@ fn plan_table_factor(
             if let Some((body, cte_cols)) = ctx.lookup_cte(&table) {
                 let mut cols = body.output_columns();
                 if !cte_cols.is_empty() {
-                    apply_column_aliases(&mut cols, cte_cols)?;
+                    apply_relation_column_aliases(&mut cols, cte_cols)?;
                 }
                 let qualifier = alias_name.clone().unwrap_or_else(|| table.clone());
                 for col in &mut cols {
@@ -8997,6 +9482,20 @@ fn plan_table_factor(
                         )));
                     }
                 };
+                // R5-3: decorrelation/TVF rewrites never ran over the
+                // stored text (views created before the CREATE-time
+                // rewrite, or replicated verbatim), so apply them at
+                // expansion too. Idempotent on already-rewritten text.
+                let mut stmt = sast::Statement::Query(view_query_ast);
+                super::tvf::rewrite(engine, &mut stmt)?;
+                let view_query_ast = match stmt {
+                    sast::Statement::Query(q) => q,
+                    _ => {
+                        return Err(Error::TypeError(format!(
+                            "view {table:?} definition is not a query"
+                        )));
+                    }
+                };
                 let mut inner_ctx = ctx.clone();
                 inner_ctx.view_depth = ctx.view_depth + 1;
                 inner_ctx.ctes.clear();
@@ -9008,12 +9507,19 @@ fn plan_table_factor(
                     col.qualifier = qualifier.clone();
                     col.underlying = Some(table.clone());
                 }
+                // R5-3: the view's own column list renames first;
+                // use-site `AS alias(c1, ...)` renames on top of it.
+                let view_cols = engine.view_columns(&table);
+                if !view_cols.is_empty() {
+                    apply_relation_column_aliases(&mut cols, &view_cols)?;
+                }
                 apply_column_aliases(&mut cols, &col_aliases)?;
                 return Ok((
                     SourcePlan::Derived {
                         query: Box::new(query),
                         qualifier,
                         column_aliases: col_aliases,
+                        view: Some(table.clone()),
                     },
                     cols,
                 ));
@@ -9068,6 +9574,7 @@ fn plan_table_factor(
                     query: Box::new(query),
                     qualifier,
                     column_aliases: col_aliases,
+                    view: None,
                 },
                 cols,
             ))
@@ -9113,6 +9620,7 @@ fn plan_table_factor(
                     query: Box::new(qp),
                     qualifier,
                     column_aliases: col_aliases,
+                    view: None,
                 },
                 cols,
             ))
@@ -9154,6 +9662,7 @@ fn plan_table_factor(
                     query: Box::new(qp),
                     qualifier,
                     column_aliases: col_aliases,
+                    view: None,
                 },
                 cols,
             ))
@@ -9595,9 +10104,9 @@ fn plan_table_with_joins(
     ctx: &PlanCtx,
 ) -> Result<(SourcePlan, Vec<CombinedColumn>)> {
     if twj.joins.len() > MAX_JOIN_CHAIN {
-        return unsupported(format!(
+        return Err(Error::StackDepthExceeded(format!(
             "JOIN chain exceeds the maximum of {MAX_JOIN_CHAIN} joins"
-        ));
+        )));
     }
     let (mut source, mut cols) = plan_table_factor(engine, &twj.relation, ctx)?;
     for join in &twj.joins {
@@ -9830,9 +10339,9 @@ fn plan_from_clause(
     // clause (see `MAX_JOIN_CHAIN`).
     let relations: usize = from.iter().map(|item| item.joins.len() + 1).sum();
     if relations > MAX_JOIN_CHAIN + 1 {
-        return unsupported(format!(
+        return Err(Error::StackDepthExceeded(format!(
             "JOIN chain exceeds the maximum of {MAX_JOIN_CHAIN} joins"
-        ));
+        )));
     }
     // Legacy fast path: one plain base table, no joins, not a CTE.
     // A table-function call (`name(args)`, registered or not) and a
@@ -10623,6 +11132,7 @@ fn plan_select_inner(
             .map(|(name, ty)| CombinedColumn {
                 qualifier: String::new(),
                 underlying: None,
+                physical_name: name.clone(),
                 name,
                 ty,
             })
@@ -10659,6 +11169,7 @@ fn plan_select_inner(
                 query: Box::new(QueryPlan::Select(Box::new(plan))),
                 qualifier: String::new(),
                 column_aliases: Vec::new(),
+                view: None,
             })),
             columns: inner_columns,
             projection,
@@ -11049,11 +11560,15 @@ fn parse_range_bound_ast(bound: &sast::WindowFrameBound, order_ty: SqlType) -> R
 /// (PostgreSQL rules: exactly one ORDER BY key; an interval offset
 /// for a timestamp key, a matching numeric offset for an
 /// integer/float key) are supported.
-fn parse_window_frame(f: &sast::WindowFrame, order_tys: &[SqlType]) -> Result<WindowFrame> {
-    let rows = match f.units {
-        sast::WindowFrameUnits::Rows => true,
-        sast::WindowFrameUnits::Range => false,
-        other => return unsupported(format!("window frame units {other} (only ROWS/RANGE)")),
+fn parse_window_frame(
+    f: &sast::WindowFrame,
+    order_tys: &[SqlType],
+    exclude: WindowExclude,
+) -> Result<WindowFrame> {
+    let (rows, groups) = match f.units {
+        sast::WindowFrameUnits::Rows => (true, false),
+        sast::WindowFrameUnits::Range => (false, false),
+        sast::WindowFrameUnits::Groups => (false, true),
     };
     let has_range_offset = |b: &sast::WindowFrameBound| {
         matches!(
@@ -11062,6 +11577,7 @@ fn parse_window_frame(f: &sast::WindowFrame, order_tys: &[SqlType]) -> Result<Wi
         )
     };
     let (start, end) = if !rows
+        && !groups
         && (has_range_offset(&f.start_bound) || f.end_bound.as_ref().is_some_and(has_range_offset))
     {
         if order_tys.len() != 1 {
@@ -11111,7 +11627,7 @@ fn parse_window_frame(f: &sast::WindowFrame, order_tys: &[SqlType]) -> Result<Wi
     if start == FrameBound::CurrentRow && is_preceding(end) {
         return type_error("frame ending at preceding row cannot start with current row");
     }
-    if !rows {
+    if !rows && !groups {
         for b in [start, end] {
             if matches!(b, FrameBound::Preceding(_) | FrameBound::Following(_)) {
                 return unsupported(
@@ -11120,7 +11636,13 @@ fn parse_window_frame(f: &sast::WindowFrame, order_tys: &[SqlType]) -> Result<Wi
             }
         }
     }
-    Ok(WindowFrame { rows, start, end })
+    Ok(WindowFrame {
+        rows,
+        groups,
+        start,
+        end,
+        exclude,
+    })
 }
 
 /// Window size for a moving aggregate given without an explicit second
@@ -11441,6 +11963,9 @@ fn is_textish(ty: SqlType) -> bool {
 /// PostgreSQL array type OID for the element type of `array_agg`.
 fn array_oid_for(ty: SqlType) -> u32 {
     match ty {
+        // PG array type OIDs depend only on the scalar element type,
+        // not the dimension count (`int[][]` is still 1007).
+        SqlType::Array(oid) => oid,
         SqlType::Bool => 1000,        // _bool
         SqlType::Short => 1005,       // _int2
         SqlType::Int => 1007,         // _int4
@@ -11456,6 +11981,124 @@ fn array_oid_for(ty: SqlType) -> u32 {
         SqlType::Uuid => 2951,        // _uuid
         _ => 1009,                    // _text (text/symbol/null/unknown)
     }
+}
+
+/// Element type contributed by an array-typed operand (its scalar
+/// element type); non-array types contribute themselves.
+fn array_elem_of(ty: SqlType) -> SqlType {
+    match ty {
+        SqlType::Array(oid) => SqlType::from_array_oid(oid).unwrap_or(SqlType::Text),
+        other => other,
+    }
+}
+
+/// Element type contributed by a function argument expected to hold
+/// an array: array-typed arguments contribute their element type,
+/// text/NULL arguments contribute `Null` (unknown; an untyped literal
+/// resolves against the other operand at runtime).
+fn array_arg_elem_of(ty: SqlType) -> SqlType {
+    match ty {
+        SqlType::Array(oid) => SqlType::from_array_oid(oid).unwrap_or(SqlType::Text),
+        SqlType::Text | SqlType::Symbol | SqlType::Null => SqlType::Null,
+        other => other,
+    }
+}
+
+/// Result array type for `array_cat`/`array_append`/`array_prepend`
+/// and the `||` array operator: the unified element type mapped to
+/// its array OID (all-unknown elements fall back to `text[]`).
+fn array_result_ty(elem_tys: &[SqlType]) -> Result<SqlType> {
+    let elem = unify_types(elem_tys)?;
+    let elem = if elem == SqlType::Null {
+        SqlType::Text
+    } else {
+        elem
+    };
+    Ok(SqlType::Array(array_oid_for(elem)))
+}
+
+/// Plan `lhs || rhs` as an array operation when either operand is
+/// array-typed (H5). PostgreSQL overloads: `anyarray || anyarray`
+/// (concatenate), `anyarray || anyelement` (append) and
+/// `anyelement || anyarray` (prepend). A bare untyped text/NULL
+/// literal beside an array is resolved by PostgreSQL as an *array*
+/// operand (so `ARRAY['a'] || 'b'` is a malformed-array-literal
+/// error and `ARRAY[1] || NULL` concatenates a NULL array), while a
+/// typed text/NULL (`'b'::text`, `text_col`, `NULL::int`) is an
+/// element. Returns `None` for the plain text-concatenation path.
+fn plan_array_concat_op(left: Expr, right: Expr) -> Result<Option<Expr>> {
+    let bare_literal = |e: &Expr| {
+        matches!(
+            e,
+            Expr::Literal(Value::Text(_)) | Expr::Literal(Value::Null)
+        )
+    };
+    let left_ty = left.ty();
+    let right_ty = right.ty();
+    if !matches!(left_ty, SqlType::Array(_)) && !matches!(right_ty, SqlType::Array(_)) {
+        return Ok(None);
+    }
+    let left_is_array = matches!(left_ty, SqlType::Array(_)) || bare_literal(&left);
+    let right_is_array = matches!(right_ty, SqlType::Array(_)) || bare_literal(&right);
+    let side_elem = |e: &Expr, is_array: bool| -> SqlType {
+        if is_array {
+            match e.ty() {
+                SqlType::Array(_) => array_elem_of(e.ty()),
+                _ => SqlType::Null, // bare literal: resolved at runtime
+            }
+        } else {
+            e.ty()
+        }
+    };
+    let elem_tys = [
+        side_elem(&left, left_is_array),
+        side_elem(&right, right_is_array),
+    ];
+    let ty = array_result_ty(&elem_tys).map_err(|_| {
+        Error::TypeError(format!("operator does not exist: {left_ty} || {right_ty}"))
+    })?;
+    let (name, args) = match (left_is_array, right_is_array) {
+        (true, true) => ("__array_cat_op", vec![left, right]),
+        (true, false) => ("__array_append_op", vec![left, right]),
+        (false, true) => ("__array_prepend_op", vec![left, right]),
+        (false, false) => return Ok(None),
+    };
+    Ok(Some(Expr::Function {
+        name: name.to_string(),
+        args,
+        ty,
+    }))
+}
+
+/// Map an internal window-EXCLUDE wrapper function name (inserted by
+/// the pre-parse rewrite, since sqlparser has no `EXCLUDE` frame
+/// field) to its exclusion mode.
+fn window_exclude_wrapper(name: &str) -> Option<WindowExclude> {
+    Some(match name {
+        "__esuyo_win_exclude_current_row" => WindowExclude::CurrentRow,
+        "__esuyo_win_exclude_group" => WindowExclude::Group,
+        "__esuyo_win_exclude_ties" => WindowExclude::Ties,
+        _ => return None,
+    })
+}
+
+/// Decode a named-window definition name rewritten by the
+/// pre-parse EXCLUDE pass (`w__esuyo_exclude_ties`): returns the
+/// base (normalised) name and the exclusion it encodes. Names
+/// without the suffix decode to [`WindowExclude::None`].
+fn window_name_exclude_suffix(norm_name: &str) -> (String, WindowExclude) {
+    for (suffix, mode) in [
+        ("__esuyo_exclude_current_row", WindowExclude::CurrentRow),
+        ("__esuyo_exclude_group", WindowExclude::Group),
+        ("__esuyo_exclude_ties", WindowExclude::Ties),
+    ] {
+        if let Some(base) = norm_name.strip_suffix(suffix) {
+            if !base.is_empty() {
+                return (base.to_string(), mode);
+            }
+        }
+    }
+    (norm_name.to_string(), WindowExclude::None)
 }
 
 fn is_timestampish(ty: SqlType) -> bool {
@@ -11688,6 +12331,19 @@ fn is_numeric_constant(expr: &Expr) -> bool {
 /// Evaluate a numeric constant expression as a float8 expression. Only
 /// called on nodes accepted by [`is_numeric_constant`].
 fn fold_numeric_constant_to_float(expr: Expr) -> Expr {
+    // F5: a numeric constant expression that evaluates to zero has
+    // no sign (PostgreSQL numeric zero is unsigned), so folding it
+    // through float arithmetic must not manufacture -0.0 — e.g.
+    // `0.1::float8 * -0.0` is `0` in PG, not `-0`. Genuine float8
+    // -0 (parsed text, unary minus on a float8 operand) is
+    // unaffected: it never reaches this numeric fold.
+    if matches!(expr, Expr::Unary { .. } | Expr::Binary { .. }) {
+        if let Some(d) = const_decimal(&expr) {
+            if d.is_zero() {
+                return Expr::Literal(Value::Float(0.0));
+            }
+        }
+    }
     match expr {
         Expr::Literal(Value::Numeric(d)) => Expr::Literal(Value::Float(d.to_f64())),
         Expr::Unary { op, expr, .. } => Expr::Unary {
@@ -12139,9 +12795,15 @@ fn unify_types(tys: &[SqlType]) -> Result<SqlType> {
         } else if ty == SqlType::Null || ty == acc {
             // keep acc
         } else if acc.is_numeric() && ty.is_numeric() {
-            if matches!(acc, SqlType::Numeric(_)) && matches!(ty, SqlType::Numeric(_)) {
+            if (matches!(acc, SqlType::Numeric(_)) && matches!(ty, SqlType::Numeric(_)))
+                || (matches!(acc, SqlType::Numeric(_)) && ty.is_integer())
+                || (matches!(ty, SqlType::Numeric(_)) && acc.is_integer())
+            {
                 // PG: CASE/coalesce over numerics yields an
-                // unconstrained numeric (typmods do not combine).
+                // unconstrained numeric (typmods do not combine;
+                // mixing a typmodded numeric with an integer type
+                // also drops the typmod, e.g.
+                // `coalesce(numeric(18,4), 0)` -> numeric, text `0`).
                 acc = SqlType::Numeric(NUMERIC_UNCONSTRAINED);
             } else {
                 // Widest numeric type wins (PG type resolution for
@@ -12659,6 +13321,10 @@ impl<'a> ExprPlanner<'a> {
                 let _ = kind; // CAST and TRY_CAST share semantics here.
                 let target = sql_type_from_data_type(data_type)?;
                 let inner = self.plan(expr, allow_agg)?;
+                // Untyped literals resolve to int4 in a bool cast
+                // context in PG, so width checks skip literals.
+                let is_literal = matches!(inner, Expr::Literal(_));
+                validate_explicit_cast(inner.ty(), target, is_literal)?;
                 Ok(Expr::Cast {
                     expr: Box::new(inner),
                     target,
@@ -12939,6 +13605,47 @@ impl<'a> ExprPlanner<'a> {
                 compare_op,
                 right,
             } => self.plan_any_all(left, compare_op.clone(), right, true, allow_agg),
+            AstExpr::CompoundFieldAccess { root, access_chain } => {
+                // Array subscript `arr[1]` (1-based) on an
+                // array-text value: catalog key vectors
+                // (`conkey[1]`, `indkey[1]`, `indoption[i]`) reach
+                // here through the pg_compat catalog-rewrite
+                // exemption (constraints4 F7/F8). Lower to the
+                // internal `__array_subscript` scalar; every other
+                // field-access shape keeps the Unsupported error.
+                if access_chain.len() == 1 {
+                    if let sast::AccessExpr::Subscript(sast::Subscript::Index { index }) =
+                        &access_chain[0]
+                    {
+                        let base = self.plan(root, allow_agg)?;
+                        // Only catalog key-vector columns execute
+                        // for real; every other subscript keeps the
+                        // Unsupported error (ordinary `x[1]` queries).
+                        let is_key_vector = matches!(
+                            &base,
+                            Expr::Column { name, .. }
+                                if matches!(
+                                    name.to_ascii_lowercase().as_str(),
+                                    "conkey"
+                                        | "indkey"
+                                        | "indoption"
+                                        | "indclass"
+                                        | "indcollation"
+                                )
+                        );
+                        if !is_key_vector {
+                            return unsupported("field access / subscript expression");
+                        }
+                        let idx = self.plan(index, allow_agg)?;
+                        return Ok(Expr::Function {
+                            name: "__array_subscript".to_string(),
+                            args: vec![base, idx],
+                            ty: SqlType::Long,
+                        });
+                    }
+                }
+                unsupported("field access / subscript expression")
+            }
             other => unsupported(format!("expression: {other}")),
         }
     }
@@ -13432,6 +14139,52 @@ impl<'a> ExprPlanner<'a> {
             if let Some((ci, neg)) = like_spec {
                 return self.plan_like(ci, neg, false, None, left_ast, right_ast, allow_agg);
             }
+            // jsonb existence (`?`/`?|`/`?&`, rewritten by the
+            // pre-parse rewrite to OPERATOR(pg_catalog.?) /
+            // sentinels @@@ (any) and @@@@ (all) that sqlparser
+            // tokenises), containment (`@>`/`<@`) and path
+            // (`#>`/`#>>`) operators.
+            let json_op = match op_key {
+                "?" => Some("__json_exists"),
+                "?|" | "@@@" => Some("__json_exists_any"),
+                "?&" | "@@@@" => Some("__json_exists_all"),
+                "@>" => Some("__json_contains"),
+                "<@" => Some("__json_contains"),
+                "#>" => Some("__json_get_path"),
+                "#>>" => Some("__json_get_path_text"),
+                _ => None,
+            };
+            if let Some(fname) = json_op {
+                let left = self.plan(left_ast, allow_agg)?;
+                // PostgreSQL defines these operators only for jsonb;
+                // the plain `json` type has no such operators (42883).
+                if left.ty() == SqlType::Json {
+                    let display = match op_key {
+                        "@@@" => "?|",
+                        "@@@@" => "?&",
+                        other => other,
+                    };
+                    return Err(Error::TypeError(format!(
+                        "operator does not exist: {display} json"
+                    )));
+                }
+                let right = self.plan(right_ast, allow_agg)?;
+                let swap = op_key == "<@";
+                let ty = match fname {
+                    "__json_get_path" => SqlType::Json,
+                    "__json_get_path_text" => SqlType::Text,
+                    _ => SqlType::Bool,
+                };
+                return Ok(Expr::Function {
+                    name: fname.to_string(),
+                    args: if swap {
+                        vec![right, left]
+                    } else {
+                        vec![left, right]
+                    },
+                    ty,
+                });
+            }
         }
         let mapped = match op {
             B::Plus => BinaryOp::Plus,
@@ -13549,6 +14302,13 @@ impl<'a> ExprPlanner<'a> {
         } else {
             (left, right)
         };
+        // H5: `||` with an array operand is array concatenation /
+        // append / prepend in PostgreSQL, not text concatenation.
+        if mapped == BinaryOp::StringConcat {
+            if let Some(array_expr) = plan_array_concat_op(left.clone(), right.clone())? {
+                return Ok(array_expr);
+            }
+        }
         // N5: the general `fold_float_constants` pass (applied by
         // `plan` after this node is built) folds constant numeric
         // operands of float/real operators to float8.
@@ -13701,11 +14461,11 @@ impl<'a> ExprPlanner<'a> {
         let arg = self.plan(expr_ast, allow_agg)?;
         require_numeric(arg.ty(), name)?;
         let ty = match arg.ty() {
-            SqlType::Float | SqlType::Real => arg.ty(),
             // N5: decimal literals are numeric; PG's floor/ceil(numeric)
             // return numeric and the runtime keeps the exact value.
             SqlType::Numeric(_) => SqlType::Numeric(NUMERIC_UNCONSTRAINED),
-            _ => SqlType::Long,
+            // PG: floor/ceil(int|real|float) return float8.
+            _ => SqlType::Float,
         };
         Ok(Expr::Function {
             name: name.to_string(),
@@ -13795,8 +14555,22 @@ impl<'a> ExprPlanner<'a> {
         }
         let (arg_asts, duplicate_treatment, agg_order) = match &f.args {
             sast::FunctionArguments::None => (Vec::new(), None, Vec::new()),
-            sast::FunctionArguments::Subquery(_) => {
-                return unsupported("function arguments as subqueries")
+            sast::FunctionArguments::Subquery(subq) => {
+                // R8-2: an ARRAY(subquery) over user tables is not
+                // evaluated by this planner, but it must still be
+                // privilege-checked first so an unauthorized caller
+                // gets PostgreSQL's 42501 (via the collector on the
+                // subquery plan) instead of a generic Unsupported —
+                // and never a silently-erased success. Catalog-only
+                // ARRAY subqueries were already degraded to NULL by
+                // pg_compat rewrite and never reach here.
+                if name.eq_ignore_ascii_case("array") {
+                    if let Ok(qp) = self.plan_subquery(subq) {
+                        let ident = super::roles::current_identity();
+                        self.engine.check_query_select(&ident, &qp)?;
+                    }
+                }
+                return unsupported("function arguments as subqueries");
             }
             sast::FunctionArguments::List(list) => {
                 // `array_agg(x ORDER BY y)` / `string_agg(x, d ORDER BY y)`:
@@ -13866,7 +14640,78 @@ impl<'a> ExprPlanner<'a> {
             if !agg_order.is_empty() {
                 return unsupported("inline ORDER BY with OVER");
             }
-            return self.plan_window(&name, &arg_asts, distinct, over, filter_expr);
+            // Window `EXCLUDE` clause: sqlparser cannot tokenise it
+            // inside OVER (...), so the pre-parse rewrite wraps the
+            // call as `__esuyo_win_exclude_<mode>(fn(args)) OVER (...)`;
+            // unwrap here and thread the exclusion into the frame.
+            if let Some(exclude) = window_exclude_wrapper(&name) {
+                let inner_expr = match arg_asts.first() {
+                    Some(sast::FunctionArg::Unnamed(sast::FunctionArgExpr::Expr(e))) => e,
+                    _ => {
+                        return type_error(
+                            "window EXCLUDE wrapper expects one function call argument",
+                        )
+                    }
+                };
+                let sast::Expr::Function(inner) = inner_expr else {
+                    return type_error("window EXCLUDE wrapper expects one function call argument");
+                };
+                if inner.over.is_some() || !inner.within_group.is_empty() {
+                    return unsupported("nested OVER / WITHIN GROUP in EXCLUDE wrapper");
+                }
+                let inner_name = object_name_last(&inner.name)?;
+                let (inner_args, inner_distinct, inner_order) = match &inner.args {
+                    sast::FunctionArguments::None => (Vec::new(), false, false),
+                    sast::FunctionArguments::Subquery(_) => {
+                        return unsupported("function arguments as subqueries")
+                    }
+                    sast::FunctionArguments::List(list) => (
+                        list.args.clone(),
+                        matches!(
+                            list.duplicate_treatment,
+                            Some(sast::DuplicateTreatment::Distinct)
+                        ),
+                        !list.clauses.is_empty(),
+                    ),
+                };
+                if inner_order {
+                    return unsupported("inline ORDER BY with OVER");
+                }
+                let inner_filter: Option<Expr> = match &inner.filter {
+                    Some(ast) => {
+                        let saved_allow_window = self.allow_window;
+                        self.allow_window = false;
+                        let planned = self.plan(ast, false);
+                        self.allow_window = saved_allow_window;
+                        let planned = planned?;
+                        match planned.ty() {
+                            SqlType::Bool | SqlType::Null => Some(planned),
+                            other => {
+                                return type_error(format!(
+                                    "FILTER clause must be boolean, got {other}"
+                                ))
+                            }
+                        }
+                    }
+                    None => None,
+                };
+                return self.plan_window(
+                    &inner_name,
+                    &inner_args,
+                    inner_distinct,
+                    over,
+                    inner_filter,
+                    exclude,
+                );
+            }
+            return self.plan_window(
+                &name,
+                &arg_asts,
+                distinct,
+                over,
+                filter_expr,
+                WindowExclude::None,
+            );
         }
 
         if let Some(agg) = AggFunc::from_name(&name) {
@@ -14142,6 +14987,13 @@ impl<'a> ExprPlanner<'a> {
                 )));
             }
         };
+        // N7: EXECUTE privilege on the resolved overload (default
+        // PUBLIC EXECUTE until the function ACL is managed).
+        {
+            let ident = self.engine.session_identity_for(None);
+            self.engine
+                .check_function_execute(&ident, &cand.name, &cand.signature_types())?;
+        }
         // Coerce arguments to the declared parameter types
         // (text literals are parsed at plan time, as elsewhere).
         for (expr, p) in planned_args.iter_mut().zip(cand.params.iter()) {
@@ -14266,17 +15118,22 @@ impl<'a> ExprPlanner<'a> {
     /// does not already specify that clause (overriding one is an
     /// error, never a silent replacement). Circular definitions and
     /// unknown names are errors.
-    fn resolve_window_spec(&self, spec: &sast::WindowSpec) -> Result<sast::WindowSpec> {
-        self.resolve_window_spec_inner(spec, &mut Vec::new())
+    fn resolve_window_spec(
+        &self,
+        spec: &sast::WindowSpec,
+        is_copy: bool,
+    ) -> Result<(sast::WindowSpec, WindowExclude)> {
+        self.resolve_window_spec_inner(spec, &mut Vec::new(), is_copy)
     }
 
     fn resolve_window_spec_inner(
         &self,
         spec: &sast::WindowSpec,
         seen: &mut Vec<String>,
-    ) -> Result<sast::WindowSpec> {
+        is_copy: bool,
+    ) -> Result<(sast::WindowSpec, WindowExclude)> {
         let Some(name_ident) = &spec.window_name else {
-            return Ok(spec.clone());
+            return Ok((spec.clone(), WindowExclude::None));
         };
         let name = norm_ident(name_ident);
         if seen.contains(&name) {
@@ -14293,6 +15150,10 @@ impl<'a> ExprPlanner<'a> {
                     "window {name:?} does not exist (no WINDOW definition with that name)"
                 ))
             })?;
+        // The definition's (pre-parse rewritten) name may encode an
+        // EXCLUDE clause (`w__esuyo_exclude_ties`); it propagates
+        // through chained definitions exactly like the frame does.
+        let (_, def_exclude) = window_name_exclude_suffix(&norm_ident(&def.0));
         seen.push(name.clone());
         let base_raw = match &def.1 {
             sast::NamedWindowExpr::NamedWindow(id) => sast::WindowSpec {
@@ -14303,7 +15164,25 @@ impl<'a> ExprPlanner<'a> {
             },
             sast::NamedWindowExpr::WindowSpec(s) => s.clone(),
         };
-        let base = self.resolve_window_spec_inner(&base_raw, seen)?;
+        let (base, base_exclude) = self.resolve_window_spec_inner(&base_raw, seen, true)?;
+        // PostgreSQL refuses to *copy* a window definition that
+        // carries a frame clause (`OVER (w)`, `w2 AS (w ...)`):
+        // `cannot copy window "w" because it has a frame clause`
+        // (42P20). A bare `OVER w` reference is not a copy and
+        // keeps the frame (including its EXCLUDE).
+        if is_copy && base.window_frame.is_some() {
+            // Strip any encoded EXCLUDE suffix so the message
+            // names the window as the user wrote it.
+            let (disp_name, _) = window_name_exclude_suffix(&name);
+            return type_error(format!(
+                "cannot copy window {disp_name:?} because it has a frame clause"
+            ));
+        }
+        let exclude = if def_exclude != WindowExclude::None {
+            def_exclude
+        } else {
+            base_exclude
+        };
         let partition_by = if !spec.partition_by.is_empty() {
             if !base.partition_by.is_empty() {
                 return type_error(format!(
@@ -14334,12 +15213,15 @@ impl<'a> ExprPlanner<'a> {
         } else {
             base.window_frame
         };
-        Ok(sast::WindowSpec {
-            window_name: None,
-            partition_by,
-            order_by,
-            window_frame,
-        })
+        Ok((
+            sast::WindowSpec {
+                window_name: None,
+                partition_by,
+                order_by,
+                window_frame,
+            },
+            exclude,
+        ))
     }
 
     fn plan_window(
@@ -14349,6 +15231,7 @@ impl<'a> ExprPlanner<'a> {
         distinct: bool,
         over: &sast::WindowType,
         filter: Option<Expr>,
+        exclude: WindowExclude,
     ) -> Result<Expr> {
         let raw_spec = match over {
             sast::WindowType::WindowSpec(spec) => spec.clone(),
@@ -14359,12 +15242,33 @@ impl<'a> ExprPlanner<'a> {
                 window_frame: None,
             },
         };
-        let spec = self.resolve_window_spec(&raw_spec)?;
+        // PostgreSQL: EXCLUDE is part of the frame clause, so it
+        // requires an explicit frame in the same inline window
+        // definition (`OVER (ORDER BY x EXCLUDE GROUP)` and
+        // `OVER (w EXCLUDE GROUP)` are syntax errors).
+        if exclude != WindowExclude::None && raw_spec.window_frame.is_none() {
+            return type_error("EXCLUDE requires an explicit window frame");
+        }
+        // `OVER (w ...)` copies the named window; bare `OVER w`
+        // merely references it (see `resolve_window_spec_inner`).
+        let is_copy = matches!(over, sast::WindowType::WindowSpec(_));
+        let (spec, named_exclude) = self.resolve_window_spec(&raw_spec, is_copy)?;
+        // An exclusion encoded in a named definition applies when
+        // the inline form carries none (inline wins; both present
+        // with separate frames already errored in resolution).
+        let exclude = if exclude != WindowExclude::None {
+            exclude
+        } else {
+            named_exclude
+        };
+        if exclude != WindowExclude::None && spec.window_frame.is_none() {
+            return type_error("EXCLUDE requires an explicit window frame");
+        }
         // Arguments, partition/order keys and defaults may not contain
         // aggregates or nested windows.
         let saved_allow_window = self.allow_window;
         self.allow_window = false;
-        let planned = self.plan_window_inner(name, arg_asts, distinct, &spec, filter);
+        let planned = self.plan_window_inner(name, arg_asts, distinct, &spec, filter, exclude);
         self.allow_window = saved_allow_window;
         planned
     }
@@ -14376,6 +15280,7 @@ impl<'a> ExprPlanner<'a> {
         distinct: bool,
         spec: &sast::WindowSpec,
         filter: Option<Expr>,
+        exclude: WindowExclude,
     ) -> Result<Expr> {
         // FILTER is folded into the value argument of the aggregate
         // window functions (sum/avg/min/max/count and the moving
@@ -14421,11 +15326,14 @@ impl<'a> ExprPlanner<'a> {
                 nulls_first: item.options.nulls_first,
             });
         }
+        // `exclude` is threaded into the frame by `parse_window_frame`;
+        // `plan_window` already rejected EXCLUDE without an explicit
+        // frame in the inline definition.
         let frame = match &spec.window_frame {
             None => None,
             Some(f) => {
                 let order_tys: Vec<SqlType> = order_by.iter().map(|o| o.expr.ty()).collect();
-                Some(parse_window_frame(f, &order_tys)?)
+                Some(parse_window_frame(f, &order_tys, exclude)?)
             }
         };
 
@@ -15511,6 +16419,18 @@ impl<'a> ExprPlanner<'a> {
                 arity((2, 2))?;
                 SqlType::Text
             }
+            "__json_exists" | "__json_exists_any" | "__json_exists_all" | "__json_contains" => {
+                arity((2, 2))?;
+                SqlType::Bool
+            }
+            "__json_get_path" => {
+                arity((2, 2))?;
+                SqlType::Json
+            }
+            "__json_get_path_text" => {
+                arity((2, 2))?;
+                SqlType::Text
+            }
             "grouping" | "grouping_id" => {
                 if !allow_agg {
                     return type_error(format!(
@@ -15576,21 +16496,34 @@ impl<'a> ExprPlanner<'a> {
                 if arg_tys.len() == 2 && !arg_tys[1].is_integer() && arg_tys[1] != SqlType::Null {
                     return type_error("round digits must be a long");
                 }
+                // PG has no round(float8|real, integer) (42883): the
+                // two-argument form exists only for numeric, and
+                // integer arguments resolve to it, returning
+                // unconstrained numeric (ties away from zero).
+                if arg_tys.len() == 2 && matches!(arg_tys[0], SqlType::Float | SqlType::Real) {
+                    return Err(Error::UndefinedFunction(format!(
+                        "function round({}, integer) does not exist",
+                        arg_tys[0]
+                    )));
+                }
                 // PG `round(numeric)` returns unconstrained numeric:
                 // keeping the argument typmod made near-max values
                 // overflow the precision check spuriously.
                 match arg_tys[0] {
                     SqlType::Numeric(_) => SqlType::Numeric(NUMERIC_UNCONSTRAINED),
-                    other => other,
+                    SqlType::Float | SqlType::Real => SqlType::Float,
+                    _ if arg_tys.len() == 2 => SqlType::Numeric(NUMERIC_UNCONSTRAINED),
+                    // PG: one-argument round(int) returns float8.
+                    _ => SqlType::Float,
                 }
             }
             "floor" | "ceil" | "ceiling" => {
                 arity((1, 1))?;
                 require_numeric(arg_tys[0], name)?;
                 match arg_tys[0] {
-                    SqlType::Float | SqlType::Real => arg_tys[0],
                     SqlType::Numeric(_) => SqlType::Numeric(NUMERIC_UNCONSTRAINED),
-                    _ => SqlType::Long,
+                    // PG: floor/ceil(int|real) return float8.
+                    _ => SqlType::Float,
                 }
             }
             "sqrt" | "ln" | "exp" => {
@@ -15618,7 +16551,7 @@ impl<'a> ExprPlanner<'a> {
                 }
                 arg_tys[0]
             }
-            "lower" | "upper" | "length" => {
+            "lower" | "upper" | "initcap" | "length" => {
                 arity((1, 1))?;
                 if !is_textish(arg_tys[0]) {
                     return type_error(format!(
@@ -15709,15 +16642,22 @@ impl<'a> ExprPlanner<'a> {
             }
             "greatest" | "least" => {
                 arity((1, usize::MAX))?;
-                unify_types(&arg_tys)?
+                // PostgreSQL returns the winning argument converted
+                // to the common type WITHOUT applying a numeric
+                // typmod: the winner keeps its own scale
+                // (least(1::smallint, 0.0000::numeric(18,4)) = 0.0000).
+                match unify_types(&arg_tys)? {
+                    SqlType::Numeric(_) => SqlType::Numeric(NUMERIC_UNCONSTRAINED),
+                    other => other,
+                }
             }
             "sign" | "signum" => {
                 arity((1, 1))?;
                 require_numeric(arg_tys[0], name)?;
                 match arg_tys[0] {
-                    SqlType::Float | SqlType::Real => arg_tys[0],
                     SqlType::Numeric(_) => SqlType::Numeric(NUMERIC_UNCONSTRAINED),
-                    _ => SqlType::Long,
+                    // PG: sign(int|real|float) returns float8.
+                    _ => SqlType::Float,
                 }
             }
             "trunc" => {
@@ -15726,10 +16666,21 @@ impl<'a> ExprPlanner<'a> {
                 if arg_tys.len() == 2 && !arg_tys[1].is_integer() && arg_tys[1] != SqlType::Null {
                     return type_error("trunc digits must be a long");
                 }
+                // PG has no trunc(float8|real, integer) (42883): the
+                // two-argument form exists only for numeric, and
+                // integer arguments resolve to it.
+                if arg_tys.len() == 2 && matches!(arg_tys[0], SqlType::Float | SqlType::Real) {
+                    return Err(Error::UndefinedFunction(format!(
+                        "function trunc({}, integer) does not exist",
+                        arg_tys[0]
+                    )));
+                }
                 match arg_tys[0] {
-                    SqlType::Float | SqlType::Real => arg_tys[0],
                     SqlType::Numeric(_) => SqlType::Numeric(NUMERIC_UNCONSTRAINED),
-                    _ => SqlType::Long,
+                    SqlType::Float | SqlType::Real => SqlType::Float,
+                    _ if arg_tys.len() == 2 => SqlType::Numeric(NUMERIC_UNCONSTRAINED),
+                    // PG: one-argument trunc(int) returns float8.
+                    _ => SqlType::Float,
                 }
             }
             "log10" => {
@@ -15941,7 +16892,7 @@ impl<'a> ExprPlanner<'a> {
             }
             "array_upper" | "array_length" => {
                 arity((2, 2))?;
-                SqlType::Long
+                SqlType::Int
             }
             "generate_subscripts" => {
                 // SRF used by SQLAlchemy reflection in a SELECT target list;
@@ -15951,7 +16902,7 @@ impl<'a> ExprPlanner<'a> {
             }
             "cardinality" => {
                 arity((1, 1))?;
-                SqlType::Long
+                SqlType::Int
             }
             "string_to_array" => {
                 arity((2, 3))?;
@@ -15959,19 +16910,74 @@ impl<'a> ExprPlanner<'a> {
             }
             "array_position" => {
                 arity((2, 3))?;
-                SqlType::Long
+                SqlType::Int
             }
             "array_cat" => {
-                arity((2, usize::MAX))?;
-                SqlType::Array(1009)
-            }
-            "array_append" | "array_prepend" => {
+                // PostgreSQL `array_cat(anyarray, anyarray)` takes
+                // exactly two arguments; the result element type is
+                // the unified element type of both operands (H5).
                 arity((2, 2))?;
-                SqlType::Array(1009)
+                array_result_ty(&[
+                    array_arg_elem_of(arg_tys[0]),
+                    array_arg_elem_of(arg_tys[1]),
+                ])?
+            }
+            "array_append" => {
+                arity((2, 2))?;
+                array_result_ty(&[array_arg_elem_of(arg_tys[0]), arg_tys[1]])?
+            }
+            "array_prepend" => {
+                arity((2, 2))?;
+                array_result_ty(&[arg_tys[0], array_arg_elem_of(arg_tys[1])])?
+            }
+            "array_remove" => {
+                arity((2, 2))?;
+                array_result_ty(&[array_arg_elem_of(arg_tys[0])])?
+            }
+            // Internal window-EXCLUDE wrappers (planned directly by
+            // `plan_function` when they carry OVER; a bare call is
+            // meaningless).
+            "__esuyo_win_exclude_current_row" | "__esuyo_win_exclude_group"
+            | "__esuyo_win_exclude_ties" => {
+                return type_error(
+                    "window EXCLUDE wrapper is only valid on a call with OVER",
+                );
+            }
+            // Internal `||` array operators (planned directly by
+            // `plan_binary`; arms here keep direct calls typed).
+            "__array_cat_op" => {
+                arity((2, 2))?;
+                array_result_ty(&[
+                    array_arg_elem_of(arg_tys[0]),
+                    array_arg_elem_of(arg_tys[1]),
+                ])?
+            }
+            "__array_append_op" => {
+                arity((2, 2))?;
+                array_result_ty(&[array_arg_elem_of(arg_tys[0]), arg_tys[1]])?
+            }
+            "__array_prepend_op" => {
+                arity((2, 2))?;
+                array_result_ty(&[arg_tys[0], array_arg_elem_of(arg_tys[1])])?
             }
             "current_setting" => {
                 arity((1, 2))?;
                 SqlType::Text
+            }
+            "set_config" => {
+                arity((3, 3))?;
+                SqlType::Text
+            }
+            "acldefault" => {
+                arity((2, 2))?;
+                SqlType::Text
+            }
+            "tableoid" => {
+                // Internal scalar backing the `alias.tableoid`
+                // substitution in pg_compat (identity over the
+                // substituted oid literal).
+                arity((1, 1))?;
+                SqlType::Long
             }
             "pg_get_userbyid" => {
                 arity((1, 1))?;
@@ -16096,7 +17102,7 @@ impl<'a> ExprPlanner<'a> {
                 arity((1, 1))?;
                 SqlType::Bool
             }
-            "current_user" | "session_user" | "user" => {
+            "current_user" | "current_role" | "session_user" | "user" => {
                 arity((0, 1))?;
                 SqlType::Text
             }

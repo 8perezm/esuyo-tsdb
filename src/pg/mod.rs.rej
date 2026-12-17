@@ -1,0 +1,19 @@
+--- src/pg/mod.rs
++++ src/pg/mod.rs
+@@ -1809,6 +1809,16 @@ fn map_engine_error(e: &EngineError) -> ErrorInfo {
+         {
+             "22008"
+         }
++        EngineError::TypeError(msg)
++            if msg.starts_with("invalid timestamp literal")
++                || msg.starts_with("invalid input syntax for type timestamp")
++                || msg.starts_with("invalid input syntax for type date")
++                || msg.starts_with("invalid input syntax for type time") =>
++        {
++            // PostgreSQL reports malformed date/time literals as 22007
++            // (invalid_datetime_format).
++            "22007"
++        }
+         EngineError::TypeError(msg) => {
+             if msg.contains("overflow") {
+                 "22003"

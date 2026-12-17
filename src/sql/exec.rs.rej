@@ -1,0 +1,122 @@
+--- src/sql/exec.rs
++++ src/sql/exec.rs
+@@ -1610,6 +1638,12 @@ fn repl_create(
+             cluster_by: cluster_by.map(str::to_string),
+             primary_key: pk_ids.clone(),
+         });
++        if !enforcement.is_empty() {
++            entries.push(crate::repl::RecordKind::SetTableConstraints {
++                table: name.to_string(),
++                payload: enforcement.to_text(),
++            });
++        }
+         check_token(cancel)?;
+         rt.propose_blocking(entries)?;
+         return Ok(QueryResult::Command {
+@@ -1648,6 +1682,12 @@ fn repl_create(
+         cluster_by: cluster_by.map(str::to_string),
+         primary_key: pk_ids,
+     });
++    if !enforcement.is_empty() {
++        entries.push(crate::repl::RecordKind::SetTableConstraints {
++            table: name.to_string(),
++            payload: enforcement.to_text(),
++        });
++    }
+     let rec = engine.log_and_apply_batch_locked(entries)?;
+     engine.wait_ack_mode(rec.seq)?;
+     Ok(QueryResult::Command {
+@@ -7660,8 +7864,10 @@ fn execute_alter(
+     let handle = engine.lookup_table(&plan.table)?;
+     // DELETE md ┬º22.2: ALTER preserves row order/count, so committed
+     // tombstones are carried into the rewritten generation by the
+-    // publish path (schema_alter.rs) ÔÇö no refusal needed here.
++    // publish path (schema_alter.rs) - no refusal needed here.
+     check_alter_version(engine, &plan.table, plan.expected_version)?;
++    let old_enforcement = handle.enforcement();
++    let enforcement_changed = plan.enforcement != old_enforcement;
+     let txid = crate::schema_alter::next_alter_txid();
+     let final_cluster_by = plan
+         .final_cluster_by
+@@ -7809,7 +8072,19 @@ fn execute_alter(
+             &plan.table,
+             plan.expected_version,
+         ) {
+-            crate::schema_alter::delete_alter_journal(&journal);
++            let restored = if enforcement_changed {
++                super::constraints::publish_enforcement(
++                    engine,
++                    &plan.table,
++                    old_enforcement.clone(),
++                )
++                .is_ok()
++            } else {
++                true
++            };
++            if restored {
++                crate::schema_alter::delete_alter_journal(&journal);
++            }
+         }
+         return Err(e);
+     }
+@@ -10093,6 +10527,25 @@ impl PartitionedColumns {
+                     }
+                 }
+             }
++            let target_pos = self.target_map[idx];
++            // A missing cell means a trailing column of a no-column-list
++            // INSERT with fewer values than columns: treat it exactly
++            // like an explicit DEFAULT (F2).
++            let cell = target_pos.and_then(|pos| row.get(pos));
++            let explicit_default = matches!(cell, Some(RawScalar::Default));
++            // GENERATED ALWAYS AS (...) STORED columns are computed by
++            // the post-pass below. An explicit non-DEFAULT value is
++            // refused with 428C9 (DEFAULT is allowed and recomputed).
++            if self.has_generated && self.generated.get(idx).is_some_and(|g| g.is_some()) {
++                if cell.is_some() && !explicit_default {
++                    push_result = Err(Error::GeneratedColumn(format!(
++                        "cannot insert a non-DEFAULT value into generated column \"{}\"",
++                        def.name
++                    )));
++                    break;
++                }
++                continue;
++            }
+             // Omission fill (design ┬º4.1): an untargeted column takes
+             // its schema default when it has one, else the NULL
+             // sentinel ÔÇö the single point covering VALUES column
+@@ -10102,18 +10555,27 @@ impl PartitionedColumns {
+             // (design ┬º10.3). An explicit NULL into a serial column is
+             // rejected at ingest (decision D9, SQLSTATE 23502).
+             let is_serial = matches!(def.default, Some(ColumnDefault::NextVal(_)));
+-            let target_pos = self.target_map[idx];
+-            let explicit_default = target_pos
+-                .and_then(|pos| row.get(pos))
+-                .is_some_and(|v| matches!(v, RawScalar::Default));
+-            let (default_owned, use_row) = if target_pos.is_some() && !explicit_default {
++            let (default_owned, use_row) = if cell.is_some() && !explicit_default {
+                 (None, true)
+             } else {
+                 // Untargeted column or explicit `DEFAULT`: one shared
+                 // resolver so a serial default allocates a fresh id in
+-                // both cases (design ┬º10.3).
++                // both cases (design ┬º10.3). Volatile expression
++                // defaults are evaluated per row here.
+                 match resolve_default_scalar(&self.schema, self.sequences.as_ref(), idx) {
+-                    Ok(d) => (d, false),
++                    Ok(Some(d)) => (Some(d), false),
++                    Ok(None) => match eval_row_default_for(
++                        &self.expr_defaults,
++                        self.eval_dict.as_ref(),
++                        idx,
++                        self.eval_now_ns,
++                    ) {
++                        Ok(d) => (d, false),
++                        Err(e) => {
++                            push_result = Err(e);
++                            break;
++                        }
++                    },
+                     Err(e) => {
+                         push_result = Err(e);
+                         break;

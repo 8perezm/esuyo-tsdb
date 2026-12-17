@@ -330,6 +330,7 @@ async fn start_leader_only(
         Arc::clone(&leader),
         Arc::clone(&leader_state),
         NodeConfig {
+            allow_insecure_loopback: secret.is_none(),
             secret,
             listen_addr: Some("127.0.0.1:0".to_string()),
             follow_addr: None,
@@ -353,6 +354,7 @@ async fn start_replica_following(
         Arc::clone(&replica),
         Arc::clone(&replica_state),
         NodeConfig {
+            allow_insecure_loopback: secret.is_none(),
             secret,
             listen_addr: Some("127.0.0.1:0".to_string()),
             follow_addr: Some(follow),

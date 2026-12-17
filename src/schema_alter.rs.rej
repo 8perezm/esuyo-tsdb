@@ -1,0 +1,72 @@
+--- src/schema_alter.rs
++++ src/schema_alter.rs
+@@ -1891,9 +1930,10 @@ fn append_converted_range(
+     start: usize,
+     count: usize,
+     using_plans: &HashMap<u32, crate::sql::expr::Expr>,
++    fill_plans: &HashMap<u32, crate::sql::expr::Expr>,
+ ) -> Result<()> {
+     // Zero-row vacuous materialisation: with no rows to convert,
+-    // no value bytes are produced ÔÇö in particular a fixed-tier
++    // no value bytes are produced - in particular a fixed-tier
+     // NUMERIC target (whose materialisation is otherwise
+     // unsupported) needs no NULL-sentinel bytes for an empty range.
+     if count == 0 {
+@@ -4713,23 +4945,42 @@ pub(crate) fn delete_alter_journal(path: &Path) {
+     }
+ }
+ 
+-/// Parse the first framed (len+CRC) record of a journal file we
+-/// wrote (single-record journals): torn/bad frames decode as
+-/// absent, mirroring the COPY journal rule (┬º2.2).
+-fn parse_alter_journal(bytes: &[u8]) -> Option<RecordKind> {
+-    if bytes.len() < 8 {
+-        return None;
+-    }
+-    let len = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as usize;
+-    let crc = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]);
+-    if len > 1 << 26 || 8 + len > bytes.len() || len == 0 {
+-        return None;
++/// Parse every framed (len+CRC) record of a journal file we wrote.
++/// A torn/bad frame anywhere decodes the whole journal as absent
++/// (the statement never committed its marker), mirroring the COPY
++/// journal rule (┬º2.2).
++fn parse_alter_journal(bytes: &[u8]) -> Option<Vec<RecordKind>> {
++    let mut out = Vec::new();
++    let mut pos = 0usize;
++    while pos < bytes.len() {
++        if pos + 8 > bytes.len() {
++            return None;
++        }
++        let len = u32::from_le_bytes([bytes[pos], bytes[pos + 1], bytes[pos + 2], bytes[pos + 3]])
++            as usize;
++        let crc = u32::from_le_bytes([
++            bytes[pos + 4],
++            bytes[pos + 5],
++            bytes[pos + 6],
++            bytes[pos + 7],
++        ]);
++        pos += 8;
++        if len == 0 || len > 1 << 26 || pos + len > bytes.len() {
++            return None;
++        }
++        let payload = &bytes[pos..pos + len];
++        if crate::repl::log::crc32c(payload) != crc {
++            return None;
++        }
++        let record = decode_payload(payload[0], &payload[1..]).ok()?;
++        out.push(record);
++        pos += len;
+     }
+-    let payload = &bytes[8..8 + len];
+-    if crate::repl::log::crc32c(payload) != crc {
+-        return None;
++    if out.is_empty() {
++        None
++    } else {
++        Some(out)
+     }
+-    decode_payload(payload[0], &payload[1..]).ok()
+ }
+ 
+ /// Delete stray `.alter-tmp-<txid>` build dirs (all of them: a

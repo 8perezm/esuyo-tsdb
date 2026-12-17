@@ -270,6 +270,158 @@ fn constraints_survive_reopen() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// constraints4 (F6): `set_config(name, value, is_local)` installs the
+/// setting (pg_dump calls it before dumping) and returns the value;
+/// `current_setting(name)` then reads it back, per PostgreSQL.
+#[test]
+fn set_config_roundtrip_through_current_setting() {
+    let e = Engine::in_memory();
+    assert_eq!(
+        first(&e, "SELECT set_config('probe.answer', '42', false)"),
+        "42"
+    );
+    assert_eq!(first(&e, "SELECT current_setting('probe.answer')"), "42");
+    assert_eq!(
+        first(&e, "SELECT set_config('probe.answer', '7', false)"),
+        "7"
+    );
+    assert_eq!(first(&e, "SELECT current_setting('probe.answer')"), "7");
+}
+
+/// constraints4: constraints are enforced for granted roles exactly
+/// as for the bootstrap user, and an unprivileged role is refused
+/// with 42501 *before* any constraint check (PostgreSQL checks
+/// privileges first), even for a row that would also violate CHECK.
+#[test]
+fn constraints_enforced_for_roles_and_privilege_checked_first() {
+    let e = Engine::in_memory();
+    run(
+        &e,
+        "CREATE TABLE t (ts TIMESTAMP, id LONG PRIMARY KEY, nn LONG NOT NULL, \
+         v LONG CHECK (v > 0))",
+    );
+    run(&e, "CREATE ROLE writer LOGIN PASSWORD 'Str0ng!Passw0rd'");
+    run(&e, "CREATE ROLE reader LOGIN PASSWORD 'Str0ng!Passw0rd'");
+    run(&e, "GRANT INSERT, SELECT, UPDATE ON t TO writer");
+    run(&e, "GRANT SELECT ON t TO reader");
+    let (w, r) = (9101u64, 9102u64);
+    // Granted role: valid row lands; violations are constraint errors.
+    e.execute_as_user(
+        "INSERT INTO t VALUES ('2026-12-11 10:00:00', 1, 1, 1)",
+        w,
+        "writer",
+    )
+    .unwrap();
+    assert!(
+        matches!(
+            e.execute_as_user(
+                "INSERT INTO t VALUES ('2026-12-11 10:00:01', 1, 1, 1)",
+                w,
+                "writer"
+            ),
+            Err(Error::UniqueViolation(_))
+        ),
+        "duplicate PK for granted role"
+    );
+    assert!(
+        matches!(
+            e.execute_as_user(
+                "INSERT INTO t VALUES ('2026-12-11 10:00:01', 2, NULL, 1)",
+                w,
+                "writer"
+            ),
+            Err(Error::NotNull(_))
+        ),
+        "NULL into NOT NULL for granted role"
+    );
+    assert!(
+        matches!(
+            e.execute_as_user(
+                "INSERT INTO t VALUES ('2026-12-11 10:00:01', 2, 1, -1)",
+                w,
+                "writer"
+            ),
+            Err(Error::CheckViolation(_))
+        ),
+        "CHECK violation for granted role"
+    );
+    // Unprivileged role: permission refused first (42501), even for a
+    // row that would also violate CHECK.
+    assert!(
+        matches!(
+            e.execute_as_user(
+                "INSERT INTO t VALUES ('2026-12-11 10:00:01', 2, 1, 1)",
+                r,
+                "reader"
+            ),
+            Err(Error::PermissionDenied(_))
+        ),
+        "valid row refused for unprivileged role"
+    );
+    assert!(
+        matches!(
+            e.execute_as_user(
+                "INSERT INTO t VALUES ('2026-12-11 10:00:01', 2, 1, -1)",
+                r,
+                "reader"
+            ),
+            Err(Error::PermissionDenied(_))
+        ),
+        "violating row still refused with 42501 first"
+    );
+    assert_eq!(first(&e, "SELECT COUNT(*) FROM t"), "1");
+}
+
+/// constraints4: a backup taken with `backup_data_dir` and restored
+/// with `restore_backup` carries the table's enforcement with it —
+/// PK, NOT NULL and CHECK all reject on the restored engine.
+#[test]
+fn constraints_survive_backup_restore() {
+    use esuyo_tsdb::ops::{backup_data_dir, restore_backup};
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let src = tmp.path().join("src");
+    {
+        let e = Engine::open(&src).expect("open src");
+        run(
+            &e,
+            "CREATE TABLE bc (id LONG PRIMARY KEY, nn LONG NOT NULL, v LONG CHECK (v > 0))",
+        );
+        run(&e, "INSERT INTO bc VALUES (1, 1, 1)");
+        assert!(matches!(
+            e.execute("INSERT INTO bc VALUES (1, 2, 2)"),
+            Err(Error::UniqueViolation(_))
+        ));
+    }
+    let backup = tmp.path().join("backup");
+    backup_data_dir(&src, &backup).expect("backup");
+    let restored = tmp.path().join("restored");
+    restore_backup(&backup, &restored).expect("restore");
+    let e = Engine::open(&restored).expect("open restored");
+    assert!(
+        matches!(
+            e.execute("INSERT INTO bc VALUES (1, 2, 2)"),
+            Err(Error::UniqueViolation(_))
+        ),
+        "PK enforced after restore"
+    );
+    assert!(
+        matches!(
+            e.execute("INSERT INTO bc VALUES (2, NULL, 2)"),
+            Err(Error::NotNull(_))
+        ),
+        "NOT NULL enforced after restore"
+    );
+    assert!(
+        matches!(
+            e.execute("INSERT INTO bc VALUES (2, 2, -1)"),
+            Err(Error::CheckViolation(_))
+        ),
+        "CHECK enforced after restore"
+    );
+    run(&e, "INSERT INTO bc VALUES (2, 2, 2)");
+    assert_eq!(first(&e, "SELECT COUNT(*) FROM bc"), "2");
+}
+
 // ---------------------------------------------------------------------------
 // Review regression tests (H2/H3/H4/H5/H6/H7/H8/H9/H10/H11)
 // ---------------------------------------------------------------------------
@@ -1154,6 +1306,13 @@ mod wire {
             .unwrap_or_else(|| format!("{err:?}"))
     }
 
+    async fn ok(client: &Client, sql: &str) {
+        client
+            .simple_query(sql)
+            .await
+            .unwrap_or_else(|e| panic!("{sql}: {e}"));
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn sqlstates_match_postgresql() {
         let (client, _server) =
@@ -1172,6 +1331,216 @@ mod wire {
         assert!(code(&client, "CREATE TABLE f (id LONG REFERENCES t(id))")
             .await
             .contains("0A000"));
+    }
+
+    /// constraints4: inside an explicit transaction, PRIMARY KEY /
+    /// UNIQUE / NOT NULL / CHECK violations are detected at the
+    /// STATEMENT (23505/23502/23514, like PostgreSQL), the block
+    /// enters the failed state (25P02 for further commands), and
+    /// COMMIT discards it. A DELETE frees its key for re-insert in
+    /// the same block. Negative control: the in-block duplicate in
+    /// case (f) proves detection moved from COMMIT to the statement.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn explicit_tx_constraint_errors_at_statement() {
+        let (client, server) = start(&[
+            "CREATE TABLE t (ts TIMESTAMP, id LONG PRIMARY KEY, nn LONG NOT NULL, \
+             v LONG CHECK (v > 0), email SYMBOL)",
+            "CREATE UNIQUE INDEX uq_t_email ON t (email)",
+        ])
+        .await;
+        let observer = connect_client(server.local_addr().port()).await;
+        ok(
+            &client,
+            "INSERT INTO t VALUES ('2026-12-11 10:00:00', 1, 1, 1, 'a@x')",
+        )
+        .await;
+        async fn count(c: &Client) -> Option<String> {
+            simple_rows(c, "SELECT COUNT(*) FROM t").await[0][0].clone()
+        }
+        assert_eq!(count(&observer).await.as_deref(), Some("1"));
+
+        // (a) Duplicate PRIMARY KEY vs a committed row: 23505 at the
+        // INSERT statement, block failed (25P02), COMMIT discards.
+        ok(&client, "BEGIN").await;
+        assert_eq!(
+            code(
+                &client,
+                "INSERT INTO t VALUES ('2026-12-11 10:00:01', 1, 1, 1, 'b@x')"
+            )
+            .await,
+            "23505",
+            "duplicate committed PK at statement"
+        );
+        assert_eq!(
+            code(
+                &client,
+                "INSERT INTO t VALUES ('2026-12-11 10:00:01', 5, 1, 1, 'b@x')"
+            )
+            .await,
+            "25P02",
+            "failed block refuses further commands"
+        );
+        ok(&client, "COMMIT").await;
+        assert_eq!(count(&observer).await.as_deref(), Some("1"));
+
+        // (b) Duplicate UNIQUE index key vs a committed row: 23505.
+        ok(&client, "BEGIN").await;
+        assert_eq!(
+            code(
+                &client,
+                "INSERT INTO t VALUES ('2026-12-11 10:00:01', 2, 1, 1, 'a@x')"
+            )
+            .await,
+            "23505",
+            "duplicate UNIQUE key at statement"
+        );
+        ok(&client, "COMMIT").await;
+
+        // (c) CHECK violation: 23514 at the statement.
+        ok(&client, "BEGIN").await;
+        assert_eq!(
+            code(
+                &client,
+                "INSERT INTO t VALUES ('2026-12-11 10:00:01', 2, 1, -1, 'b@x')"
+            )
+            .await,
+            "23514",
+            "CHECK violation at statement"
+        );
+        ok(&client, "COMMIT").await;
+
+        // (d) NULL into NOT NULL: 23502 at the statement.
+        ok(&client, "BEGIN").await;
+        assert_eq!(
+            code(
+                &client,
+                "INSERT INTO t VALUES ('2026-12-11 10:00:01', 2, NULL, 1, 'b@x')"
+            )
+            .await,
+            "23502",
+            "NULL into NOT NULL at statement"
+        );
+        ok(&client, "COMMIT").await;
+
+        // (e) NULL primary key: 23502 at the statement.
+        ok(&client, "BEGIN").await;
+        assert_eq!(
+            code(
+                &client,
+                "INSERT INTO t VALUES ('2026-12-11 10:00:01', NULL, 1, 1, 'b@x')"
+            )
+            .await,
+            "23502",
+            "NULL PK at statement"
+        );
+        ok(&client, "COMMIT").await;
+        assert_eq!(count(&observer).await.as_deref(), Some("1"));
+
+        // (f) Duplicate PRIMARY KEY introduced inside the same
+        // block: the SECOND insert fails at its statement, and
+        // COMMIT discards the first (valid) insert too.
+        ok(&client, "BEGIN").await;
+        ok(
+            &client,
+            "INSERT INTO t VALUES ('2026-12-11 10:00:01', 9, 1, 1, 'n@x')",
+        )
+        .await;
+        assert_eq!(
+            code(
+                &client,
+                "INSERT INTO t VALUES ('2026-12-11 10:00:02', 9, 1, 1, 'n2@x')"
+            )
+            .await,
+            "23505",
+            "duplicate in-block PK at statement"
+        );
+        ok(&client, "COMMIT").await;
+        assert_eq!(count(&observer).await.as_deref(), Some("1"));
+
+        // (g) DELETE frees the key (and the UNIQUE value) for
+        // re-insert inside the same block; the block commits.
+        ok(&client, "BEGIN").await;
+        ok(&client, "DELETE FROM t WHERE id = 1").await;
+        ok(
+            &client,
+            "INSERT INTO t VALUES ('2026-12-11 10:00:03', 1, 1, 7, 'a@x')",
+        )
+        .await;
+        ok(&client, "COMMIT").await;
+        assert_eq!(
+            simple_rows(&observer, "SELECT v FROM t WHERE id = 1").await,
+            vec![vec![Some("7".into())]],
+            "same-block DELETE + re-INSERT committed"
+        );
+    }
+
+    /// constraints4: COPY inside an explicit transaction is
+    /// all-or-nothing with the block: a violating COPY row rejects
+    /// the COPY (23514), and COMMIT of the failed block discards
+    /// the rows staged by an earlier good COPY in the same block.
+    /// Positive control: a good COPY + COMMIT lands atomically.
+    /// COPY into a PRIMARY KEY (keyed) table is refused outright
+    /// (0A000, pre-existing main contract) so zero rows can land
+    /// unenforced there either.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn copy_in_explicit_tx_is_all_or_nothing() {
+        let (client, server) = start(&[
+            "CREATE TABLE t (ts TIMESTAMP, nn LONG NOT NULL, v LONG CHECK (v > 0))",
+            "CREATE TABLE kt (id LONG PRIMARY KEY, ts TIMESTAMP)",
+        ])
+        .await;
+        let observer = connect_client(server.local_addr().port()).await;
+        async fn count(c: &Client, table: &str) -> Option<String> {
+            simple_rows(c, &format!("SELECT COUNT(*) FROM {table}")).await[0][0].clone()
+        }
+        let good = b"2026-12-11 10:00:00\t1\t5\n2026-12-11 10:00:01\t2\t6\n";
+
+        ok(&client, "BEGIN").await;
+        copy_in(&client, "COPY t (ts, nn, v) FROM STDIN", good)
+            .await
+            .expect("good COPY staged in tx");
+        let err = copy_in(
+            &client,
+            "COPY t (ts, nn, v) FROM STDIN",
+            b"2026-12-11 10:00:02\t3\t-1\n",
+        )
+        .await
+        .expect_err("violating COPY row must reject the COPY");
+        assert_eq!(
+            err.code().map(|c| c.code().to_string()).unwrap_or_default(),
+            "23514",
+            "{err}"
+        );
+        // COMMIT of the failed block discards everything staged.
+        let _ = client.simple_query("COMMIT").await;
+        assert_eq!(
+            count(&observer, "t").await.as_deref(),
+            Some("0"),
+            "failed block discarded the earlier good COPY too"
+        );
+
+        // Positive control.
+        ok(&client, "BEGIN").await;
+        copy_in(&client, "COPY t (ts, nn, v) FROM STDIN", good)
+            .await
+            .expect("good COPY staged in tx");
+        ok(&client, "COMMIT").await;
+        assert_eq!(count(&observer, "t").await.as_deref(), Some("2"));
+
+        // Keyed-table COPY is refused (0A000) and lands nothing.
+        let err = copy_in(
+            &client,
+            "COPY kt (id, ts) FROM STDIN",
+            b"1\t2026-12-11 10:00:00\n",
+        )
+        .await
+        .expect_err("COPY into keyed table must be refused");
+        assert_eq!(
+            err.code().map(|c| c.code().to_string()).unwrap_or_default(),
+            "0A000",
+            "{err}"
+        );
+        assert_eq!(count(&observer, "kt").await.as_deref(), Some("0"));
     }
 
     async fn copy_in(
