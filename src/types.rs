@@ -38,6 +38,12 @@ pub const TIMESTAMP_NULL: i64 = i64::MIN;
 pub const SYMBOL_NULL: u32 = u32::MAX;
 /// Null sentinel for `Float` columns (q's `0n`).
 pub const FLOAT_NULL: f64 = f64::NAN;
+/// Bit pattern of [`FLOAT_NULL`] (canonical quiet NaN). Executor
+/// relation columns (`RelCol::Float`) use exactly this pattern for
+/// NULL and an escaped payload for a *computed* NaN, so only the
+/// canonical pattern reads as NULL there (see
+/// `docs/design/FLOAT-NULL-VS-NAN.md`).
+pub const FLOAT_NULL_BITS: u64 = 0x7ff8_0000_0000_0000;
 /// Null sentinel for `Short` columns (`i16::MIN`).
 pub const SHORT_NULL: i16 = i16::MIN;
 /// Null sentinel for `Int` columns (`i32::MIN`).

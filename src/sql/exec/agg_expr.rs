@@ -16,7 +16,7 @@
 //! unchanged generic path on the same data.
 
 use super::super::compensated::CompensatedSum;
-use super::super::expr::{AggFunc, BinaryOp, ChunkView, Expr, UnaryOp, Vector};
+use super::super::expr::{cmp_f64_const_hit, AggFunc, BinaryOp, ChunkView, Expr, UnaryOp, Vector};
 use super::super::plan::AggregateDef;
 use super::super::value::{date_add_days, date_diff_days, SqlType, Value};
 use super::{
@@ -60,7 +60,9 @@ enum Leaf<'a> {
 fn leaf_at(leaf: Leaf<'_>, i: usize) -> Option<Val> {
     match leaf {
         Leaf::F64(s) => match s.get(i) {
-            Some(v) if !v.is_nan() => Some(Val::Float(*v)),
+            // Only the canonical quiet-NaN bits are the NULL sentinel;
+            // an escaped-payload NaN is a genuine computed value.
+            Some(v) if v.to_bits() != crate::types::FLOAT_NULL_BITS => Some(Val::Float(*v)),
             _ => None,
         },
         Leaf::Real(s) => match s.get(i) {
@@ -297,14 +299,11 @@ impl Node<'_> {
                     )
                     || arg.can_error()
             }
-            Node::Binary {
-                left, right, ty, ..
-            } => match ty {
-                // Float/Real arithmetic itself is infallible (NaN -> NULL),
-                // but a nested checked integer/decimal child can still fail.
-                SqlType::Float | SqlType::Real => left.can_error() || right.can_error(),
-                _ => true,
-            },
+            // Every binary arithmetic node can fail: checked
+            // integer/decimal ops directly, and float/real ops via
+            // division-by-zero (22012) and finite-input overflow to
+            // ±Inf (22003) under PostgreSQL semantics.
+            Node::Binary { .. } => true,
         }
     }
 
@@ -359,15 +358,12 @@ fn unary(op: UnaryOp, v: Val, ty: SqlType) -> Result<Option<Val>> {
                 }
             }
             Val::Float(f) => {
-                let f = if ty == SqlType::Real {
+                // Computed NaN stays a genuine value (H7).
+                Val::Float(if ty == SqlType::Real {
                     f64::from((-f) as f32)
                 } else {
                     -f
-                };
-                if f.is_nan() {
-                    return Ok(None);
-                }
-                Val::Float(f)
+                })
             }
             Val::Dec(d) => Val::Dec(d.negated()),
             Val::Timestamp(_) => return Err(Error::TypeError("cannot negate a timestamp".into())),
@@ -551,18 +547,29 @@ fn binary(
             .ok_or_else(|| Error::TypeError("expected a numeric operand".into()))?;
         let b = as_f64(b, right_ty)
             .ok_or_else(|| Error::TypeError("expected a numeric operand".into()))?;
+        if matches!(op, BinaryOp::Divide | BinaryOp::Modulo) {
+            crate::sql::expr::check_float_divisor(a, b)?;
+        }
         let out =
             arith(op, a, b).ok_or_else(|| Error::TypeError("non-arithmetic operator".into()))?;
-        return Ok((!out.is_nan()).then(|| Val::Float(f64::from(out as f32))));
+        let out32 = out as f32;
+        if a.is_finite() && b.is_finite() && out32.is_infinite() {
+            return Err(Error::Overflow("value out of range: overflow".into()));
+        }
+        return Ok(Some(Val::Float(f64::from(out32))));
     }
     if ty == SqlType::Float {
         let a = as_f64(a, left_ty)
             .ok_or_else(|| Error::TypeError("expected a numeric operand".into()))?;
         let b = as_f64(b, right_ty)
             .ok_or_else(|| Error::TypeError("expected a numeric operand".into()))?;
+        if matches!(op, BinaryOp::Divide | BinaryOp::Modulo) {
+            crate::sql::expr::check_float_divisor(a, b)?;
+        }
         let out =
             arith(op, a, b).ok_or_else(|| Error::TypeError("non-arithmetic operator".into()))?;
-        return Ok((!out.is_nan()).then_some(Val::Float(out)));
+        let out = crate::sql::expr::check_float_overflow(out, a, b)?;
+        return Ok(Some(Val::Float(out)));
     }
     // Integer arithmetic.
     let a = as_i64(a).ok_or_else(|| Error::TypeError("expected a long operand".into()))?;
@@ -602,11 +609,14 @@ fn minmax_loop_f(
         };
         match acc_at(accs, gid_at(gids, i) * stride + di)? {
             Acc::MinMaxF(best, is_max) => {
+                // PG ordering: NaN is the greatest float, so a computed
+                // NaN wins MAX and never wins MIN over a finite best.
                 if best.is_none()
                     || (if *is_max {
-                        v > best.unwrap()
+                        crate::sql::expr::cmp_f64_pg(v, best.unwrap())
+                            == std::cmp::Ordering::Greater
                     } else {
-                        v < best.unwrap()
+                        crate::sql::expr::cmp_f64_pg(v, best.unwrap()) == std::cmp::Ordering::Less
                     })
                 {
                     *best = Some(v);
@@ -723,11 +733,9 @@ fn count_loop(
 /// mismatch against the identity-CAST differential tests, so this must stay
 /// in lockstep with that kernel.
 ///
-/// Every row is evaluated (even when the mask rejects it) because the
-/// generic path materialises the whole expression vector before the kernel
-/// applies the mask: a checked sub-expression (integer overflow, division
-/// by zero) on a filtered-out row still fails on the generic path, so the
-/// fast path must fail too.
+/// Rows the mask rejects are not evaluated: a checked sub-expression
+/// (integer overflow, division by zero) on a filtered-out row must not
+/// fail the query (review F-5-1; the generic path defers identically).
 #[allow(clippy::too_many_arguments)]
 fn sum_float_expr(
     compiled: &Compiled<'_>,
@@ -740,7 +748,9 @@ fn sum_float_expr(
 ) -> Result<()> {
     let val = |i: usize| -> Result<Option<f64>> {
         match compiled.eval(i)? {
-            Some(v) => Ok(as_f64(v, compiled.ty).filter(|v| !v.is_nan())),
+            // Storage NaNs already became None in the loaders; a
+            // computed NaN is a genuine sum input (H7).
+            Some(v) => Ok(as_f64(v, compiled.ty)),
             None => Ok(None),
         }
     };
@@ -798,25 +808,33 @@ fn sum_float_expr(
 
     if gids.is_none() && !mask.is_all() {
         // Filtered ungrouped: local accumulator, +0.0 for rejected rows,
-        // exactly like the generic filtered slice/opt kernels.
+        // exactly like the generic filtered slice/opt kernels. Rejected
+        // rows are not evaluated at all, so a division by zero (or
+        // overflow) in a filtered-out row does not fail the query —
+        // PostgreSQL only evaluates rows that reach the aggregate
+        // (review F-5-1).
         let mut sum = CompensatedSum::default();
         let mut count: u64 = 0;
         for i in 0..len {
+            if !mask.test(i) {
+                sum.push(0.0);
+                continue;
+            }
             let v = val(i)?;
-            let valid = mask.test(i) && v.is_some();
+            let valid = v.is_some();
             sum.push(if valid { v.unwrap_or(0.0) } else { 0.0 });
             count += u64::from(valid);
         }
         return store(accs, di, sum, count);
     }
 
-    // Grouped: row order into the group's accumulator. Evaluate first so
-    // filtered-out rows still propagate expression errors.
+    // Grouped: row order into the group's accumulator. Only rows the
+    // mask keeps are evaluated (see above).
     for i in 0..len {
-        let v = val(i)?;
         if !kept(mask, i) {
             continue;
         }
+        let v = val(i)?;
         if let Some(v) = v {
             let mut one = CompensatedSum::default();
             one.push(v);
@@ -844,7 +862,7 @@ enum FGet<'a> {
 fn fget_at(g: FGet<'_>, i: usize) -> Option<f64> {
     match g {
         FGet::F64(s) => match s.get(i) {
-            Some(v) if !v.is_nan() => Some(*v),
+            Some(v) if v.to_bits() != crate::types::FLOAT_NULL_BITS => Some(*v),
             _ => None,
         },
         FGet::Real(s) => match s.get(i) {
@@ -908,7 +926,7 @@ fn sum_f64_pair_unrolled<A, B, FOP, POST>(
 where
     A: Fn(usize) -> Option<f64>,
     B: Fn(usize) -> Option<f64>,
-    FOP: Fn(f64, f64) -> f64,
+    FOP: Fn(f64, f64) -> Result<f64>,
     POST: Fn(f64) -> Option<f64>,
 {
     if gids.is_none() && mask.is_all() {
@@ -924,25 +942,25 @@ where
         let mut i = 0usize;
         while i + 4 <= len {
             if let (Some(a), Some(b)) = (ga(i), gb(i)) {
-                if let Some(v) = post(fop(a, b)) {
+                if let Some(v) = post(fop(a, b)?) {
                     s0.push(v);
                     n0 += 1;
                 }
             }
             if let (Some(a), Some(b)) = (ga(i + 1), gb(i + 1)) {
-                if let Some(v) = post(fop(a, b)) {
+                if let Some(v) = post(fop(a, b)?) {
                     s1.push(v);
                     n1 += 1;
                 }
             }
             if let (Some(a), Some(b)) = (ga(i + 2), gb(i + 2)) {
-                if let Some(v) = post(fop(a, b)) {
+                if let Some(v) = post(fop(a, b)?) {
                     s2.push(v);
                     n2 += 1;
                 }
             }
             if let (Some(a), Some(b)) = (ga(i + 3), gb(i + 3)) {
-                if let Some(v) = post(fop(a, b)) {
+                if let Some(v) = post(fop(a, b)?) {
                     s3.push(v);
                     n3 += 1;
                 }
@@ -951,7 +969,7 @@ where
         }
         while i < len {
             if let (Some(a), Some(b)) = (ga(i), gb(i)) {
-                if let Some(v) = post(fop(a, b)) {
+                if let Some(v) = post(fop(a, b)?) {
                     s0.push(v);
                     n0 += 1;
                 }
@@ -977,7 +995,7 @@ where
         let (Some(a), Some(b)) = (ga(i), gb(i)) else {
             continue;
         };
-        let Some(v) = post(fop(a, b)) else {
+        let Some(v) = post(fop(a, b)?) else {
             continue;
         };
         match acc_at(accs, gid_at(gids, i) * stride + di)? {
@@ -1006,12 +1024,12 @@ fn sum_f64_long_mul_slice(
     len: usize,
 ) -> Result<()> {
     #[inline(always)]
-    fn prod(p: f64, q: i64) -> Option<f64> {
-        if p.is_nan() || q == LONG_NULL {
-            return None;
+    fn prod(p: f64, q: i64) -> Result<Option<f64>> {
+        if p.to_bits() == crate::types::FLOAT_NULL_BITS || q == LONG_NULL {
+            return Ok(None);
         }
-        let v = p * (q as f64);
-        (!v.is_nan()).then_some(v)
+        let v = crate::sql::expr::check_float_overflow(p * (q as f64), p, q as f64)?;
+        Ok(Some(v))
     }
     let (mut s0, mut s1, mut s2, mut s3) = (
         CompensatedSum::default(),
@@ -1024,25 +1042,25 @@ fn sum_f64_long_mul_slice(
     let (xc, xr) = xs[..lim].as_chunks::<4>();
     let (yc, _) = ys[..lim].as_chunks::<4>();
     for (x, y) in xc.iter().zip(yc.iter()) {
-        if let Some(v) = prod(x[0], y[0]) {
+        if let Some(v) = prod(x[0], y[0])? {
             s0.push(v);
             n0 += 1;
         }
-        if let Some(v) = prod(x[1], y[1]) {
+        if let Some(v) = prod(x[1], y[1])? {
             s1.push(v);
             n1 += 1;
         }
-        if let Some(v) = prod(x[2], y[2]) {
+        if let Some(v) = prod(x[2], y[2])? {
             s2.push(v);
             n2 += 1;
         }
-        if let Some(v) = prod(x[3], y[3]) {
+        if let Some(v) = prod(x[3], y[3])? {
             s3.push(v);
             n3 += 1;
         }
     }
     for (&p, &q) in xr.iter().zip(ys[lim - xr.len()..lim].iter()) {
-        if let Some(v) = prod(p, q) {
+        if let Some(v) = prod(p, q)? {
             s0.push(v);
             n0 += 1;
         }
@@ -1101,11 +1119,8 @@ fn sum_f64_pair_dispatch(
                     BinaryOp::Plus => Some(sum_f64_pair_unrolled(
                         ga,
                         gb,
-                        |x, y| x + y,
-                        |v| {
-                            let v = f64::from(v as f32);
-                            (!v.is_nan()).then_some(v)
-                        },
+                        |x, y| crate::sql::expr::check_float_overflow(x + y, x, y),
+                        |v| Some(f64::from(v as f32)),
                         accs,
                         di,
                         stride,
@@ -1116,11 +1131,8 @@ fn sum_f64_pair_dispatch(
                     BinaryOp::Minus => Some(sum_f64_pair_unrolled(
                         ga,
                         gb,
-                        |x, y| x - y,
-                        |v| {
-                            let v = f64::from(v as f32);
-                            (!v.is_nan()).then_some(v)
-                        },
+                        |x, y| crate::sql::expr::check_float_overflow(x - y, x, y),
+                        |v| Some(f64::from(v as f32)),
                         accs,
                         di,
                         stride,
@@ -1131,11 +1143,8 @@ fn sum_f64_pair_dispatch(
                     BinaryOp::Multiply => Some(sum_f64_pair_unrolled(
                         ga,
                         gb,
-                        |x, y| x * y,
-                        |v| {
-                            let v = f64::from(v as f32);
-                            (!v.is_nan()).then_some(v)
-                        },
+                        |x, y| crate::sql::expr::check_float_overflow(x * y, x, y),
+                        |v| Some(f64::from(v as f32)),
                         accs,
                         di,
                         stride,
@@ -1146,11 +1155,11 @@ fn sum_f64_pair_dispatch(
                     BinaryOp::Divide => Some(sum_f64_pair_unrolled(
                         ga,
                         gb,
-                        |x, y| x / y,
-                        |v| {
-                            let v = f64::from(v as f32);
-                            (!v.is_nan()).then_some(v)
+                        |x, y| {
+                            crate::sql::expr::check_float_divisor(x, y)?;
+                            crate::sql::expr::check_float_overflow(x / y, x, y)
                         },
+                        |v| Some(f64::from(v as f32)),
                         accs,
                         di,
                         stride,
@@ -1161,11 +1170,11 @@ fn sum_f64_pair_dispatch(
                     BinaryOp::Modulo => Some(sum_f64_pair_unrolled(
                         ga,
                         gb,
-                        |x, y| x % y,
-                        |v| {
-                            let v = f64::from(v as f32);
-                            (!v.is_nan()).then_some(v)
+                        |x, y| {
+                            crate::sql::expr::check_float_divisor(x, y)?;
+                            Ok(x % y)
                         },
+                        |v| Some(f64::from(v as f32)),
                         accs,
                         di,
                         stride,
@@ -1176,12 +1185,12 @@ fn sum_f64_pair_dispatch(
                     _ => None,
                 }
             } else {
-                let keep = |v: f64| (!v.is_nan()).then_some(v);
+                let keep = |v: f64| Some(v);
                 match op {
                     BinaryOp::Plus => Some(sum_f64_pair_unrolled(
                         ga,
                         gb,
-                        |x, y| x + y,
+                        |x, y| crate::sql::expr::check_float_overflow(x + y, x, y),
                         keep,
                         accs,
                         di,
@@ -1193,7 +1202,7 @@ fn sum_f64_pair_dispatch(
                     BinaryOp::Minus => Some(sum_f64_pair_unrolled(
                         ga,
                         gb,
-                        |x, y| x - y,
+                        |x, y| crate::sql::expr::check_float_overflow(x - y, x, y),
                         keep,
                         accs,
                         di,
@@ -1205,7 +1214,7 @@ fn sum_f64_pair_dispatch(
                     BinaryOp::Multiply => Some(sum_f64_pair_unrolled(
                         ga,
                         gb,
-                        |x, y| x * y,
+                        |x, y| crate::sql::expr::check_float_overflow(x * y, x, y),
                         keep,
                         accs,
                         di,
@@ -1217,7 +1226,10 @@ fn sum_f64_pair_dispatch(
                     BinaryOp::Divide => Some(sum_f64_pair_unrolled(
                         ga,
                         gb,
-                        |x, y| x / y,
+                        |x, y| {
+                            crate::sql::expr::check_float_divisor(x, y)?;
+                            crate::sql::expr::check_float_overflow(x / y, x, y)
+                        },
                         keep,
                         accs,
                         di,
@@ -1229,7 +1241,10 @@ fn sum_f64_pair_dispatch(
                     BinaryOp::Modulo => Some(sum_f64_pair_unrolled(
                         ga,
                         gb,
-                        |x, y| x % y,
+                        |x, y| {
+                            crate::sql::expr::check_float_divisor(x, y)?;
+                            Ok(x % y)
+                        },
                         keep,
                         accs,
                         di,
@@ -1327,15 +1342,9 @@ impl ArithPred<'_> {
         let (Ok(Some(Val::Float(f))), Some(rhs)) = (self.expr.eval(self.base + i), self.rhs) else {
             return false;
         };
-        match self.op {
-            BinaryOp::Eq => f == rhs,
-            BinaryOp::NotEq => f != rhs,
-            BinaryOp::Lt => f < rhs,
-            BinaryOp::LtEq => f <= rhs,
-            BinaryOp::Gt => f > rhs,
-            BinaryOp::GtEq => f >= rhs,
-            _ => false,
-        }
+        // PostgreSQL float ordering, branch-free form: identical to
+        // `cmp_f64_pg` semantics for every f/rhs pair.
+        cmp_f64_const_hit(f, rhs, self.op)
     }
 
     /// Rebase row indices by `start` so `rebase(start).test(j)` equals
@@ -1381,12 +1390,20 @@ pub(crate) fn pred_compile<'a>(
     if rhs.is_none() || !matches!(e, Expr::Binary { .. } | Expr::Unary { .. }) || !pred_safe(e) {
         return Ok(None);
     }
-    Ok(compile(e, chunk)?.map(|expr| ArithPred {
-        expr,
-        op,
-        rhs,
-        base: 0,
-    }))
+    // The fused `test()` is infallible (errors become "row excluded"),
+    // so only expressions whose evaluation cannot error may fuse:
+    // float binary arithmetic can now raise division-by-zero/overflow
+    // (22012/22003), which the generic mask path propagates as a query
+    // error. Declining here keeps both paths identical.
+    match compile(e, chunk)? {
+        Some(expr) if expr.can_error() => Ok(None),
+        compiled => Ok(compiled.map(|expr| ArithPred {
+            expr,
+            op,
+            rhs,
+            base: 0,
+        })),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1404,16 +1421,10 @@ pub(crate) fn apply(
     mask: &MaskPred<'_>,
     len: usize,
 ) -> Result<()> {
-    // The generic path materialises the expression vector over the whole
-    // chunk before the kernel applies the mask, so an error (overflow,
-    // division by zero) on a filtered-out row still fails there. Pre-evaluate
-    // rejected rows for error-capable expressions to match that behaviour;
-    // infallible float pair shapes skip this pass entirely.
-    if !mask.is_all() && compiled.can_error() {
-        for i in 0..len {
-            let _ = compiled.eval(i)?;
-        }
-    }
+    // Errors (division by zero, overflow) are raised only for rows the
+    // mask keeps: every kernel below checks the mask before evaluating
+    // a row, matching PostgreSQL (review F-5-1). The generic path now
+    // defers identically via `eval_expr_for_rows`.
 
     // Fast path: one binary arithmetic op over two typed leaves, float sum.
     if matches!(def.func, AggFunc::Sum | AggFunc::Avg)

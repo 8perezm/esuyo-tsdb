@@ -1,0 +1,28 @@
+=== mode extended ===
+SELECT 1        stmt=ok                                                           prep=ok
+CREATE TABLE jg_t (a bigint) stmt=ok                                                           prep=err 42P07 ERROR: table already exists: "jg_t"
+DROP TABLE jg_t stmt=ok                                                           prep=err 42P01 ERROR: table not found: "jg_t"
+CREATE SEQ      stmt=err 0A000 ERROR: unsupported SQL: statement starting CREATE SEQUENCE jg_seq prep=err 0A000 ERROR: unsupported SQL: statement starting CREATE SEQUENCE jg_seq
+GRANT           stmt=err 0A000 ERROR: unsupported SQL: statement starting GRANT SELECT ON jg_pt TO jg_r prep=err 0A000 ERROR: unsupported SQL: statement starting GRANT SELECT ON jg_pt TO jg_r
+CREATE ROLE     stmt=err 42601 ERROR: parse error: sql parser error: Expected: end of statement, found: LOGIN at Line: 1, Column: 18 prep=err 42601 ERROR: parse error: sql parser error: Expected: end of statement, found: LOGIN at Line: 1, Column: 18
+ALTER ROLE      stmt=err 42601 ERROR: parse error: sql parser error: ALTER ROLE is only support for PostgreSqlDialect, MsSqlDialect prep=err 42601 ERROR: parse error: sql parser error: ALTER ROLE is only support for PostgreSqlDialect, MsSqlDialect
+DROP ROLE       stmt=err 0A000 ERROR: unsupported SQL: DROP of non-table/view objects prep=err 0A000 ERROR: unsupported SQL: DROP of non-table/view objects
+ALTER DEFAULT   stmt=err 0A000 ERROR: unsupported SQL: statement starting ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT SELECT ON TABLES TO jg_r prep=err 0A000 ERROR: unsupported SQL: statement starting ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT SELECT ON TABLES TO jg_r
+SET             stmt=ok                                                           prep=ok
+SHOW            stmt=ok                                                           prep=ok
+LISTEN          stmt=ok                                                           prep=ok
+EXPLAIN         stmt=ok                                                           prep=ok
+=== mode simple ===
+SELECT 1        stmt=ok                                                           prep=ok
+CREATE TABLE jg_t (a bigint) stmt=ok                                                           prep=err 42P07 ERROR: table already exists: "jg_t"
+DROP TABLE jg_t stmt=ok                                                           prep=err 42P01 ERROR: table not found: "jg_t"
+CREATE SEQ      stmt=ok                                                           prep=ok
+GRANT           stmt=ok                                                           prep=ok
+CREATE ROLE     stmt=err 42710 ERROR: role "jg_r" already exists                  prep=err 42710 ERROR: role "jg_r" already exists
+ALTER ROLE      stmt=ok                                                           prep=ok
+DROP ROLE       stmt=err 2BP01 ERROR: dependent column: role "jg_r" cannot be dropped because it holds table privileges; revoke them first prep=err 2BP01 ERROR: dependent column: role "jg_r" cannot be dropped because it holds table privileges; revoke them first
+ALTER DEFAULT   stmt=ok                                                           prep=ok
+SET             stmt=ok                                                           prep=ok
+SHOW            stmt=ok                                                           prep=ok
+LISTEN          stmt=ok                                                           prep=ok
+EXPLAIN         stmt=ok                                                           prep=ok

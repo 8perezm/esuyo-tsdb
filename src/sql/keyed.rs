@@ -53,7 +53,8 @@ pub(crate) fn write_primary_key_file(root: &Path, table: &str, ids: &[u32]) -> R
     let path = primary_key_path(root, table);
     if ids.is_empty() {
         let _ = std::fs::remove_file(&path);
-        crate::partition::sync_dir_best_effort(root);
+        // F5: strict — a lost unlink resurrects a stale primary key.
+        crate::partition::sync_dir(root)?;
         return Ok(());
     }
     use std::io::Write as _;
@@ -75,7 +76,7 @@ pub(crate) fn write_primary_key_file(root: &Path, table: &str, ids: &[u32]) -> R
         f.sync_all()?;
     }
     std::fs::rename(&tmp, &path)?;
-    crate::partition::sync_dir_best_effort(root);
+    crate::partition::sync_dir(root)?;
     Ok(())
 }
 
@@ -842,13 +843,6 @@ impl PkIndex {
         }
     }
 
-    pub(crate) fn clear(&self) {
-        let mut inner = self.inner.lock();
-        inner.set.clear();
-        inner.bytes = 0;
-        inner.overflowed = false;
-    }
-
     /// Degrade to scan enforcement (empty set, overflow flag set) —
     /// used when a rebuild scan itself fails.
     pub(crate) fn mark_overflowed(&self) {
@@ -1234,7 +1228,7 @@ mod tests {
         idx.replace(over);
         assert!(idx.is_overflowed());
         assert_eq!(idx.len(), 0);
-        idx.clear();
+        idx.replace(Default::default());
         assert!(!idx.is_overflowed());
     }
 

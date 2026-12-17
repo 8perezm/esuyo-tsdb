@@ -1,0 +1,17 @@
+{
+ "lim1_held_race": {
+  "ok": 0,
+  "toomany": 0,
+  "bad": 50,
+  "alive": 0
+ },
+ "lim1_badpw": {
+  "ok": 0,
+  "toomany": 0,
+  "bad": 50,
+  "alive": 0
+ },
+ "lim1_after": "login-ok",
+ "lim2_after_slam": "login-ok",
+ "lim2_third": "refused:?"
+}

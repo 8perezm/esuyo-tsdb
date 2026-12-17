@@ -610,6 +610,12 @@ async fn asyncpg_pg_type_rows_present() {
 
 /// N16: rolled-back DML keeps the cumulative counters but must not leave
 /// `n_live_tup` overstating the (empty) table.
+///
+/// Merge note (catalog5): main's transactional staging publishes rows
+/// (and their stat counters) only at COMMIT, so a rolled-back block
+/// counts nothing at all — verified identical (0,0,0,0) on pristine
+/// main. The merge keeps main's behaviour, so the counters are all
+/// zero here; the `n_live_tup == 0` invariant is unchanged.
 #[tokio::test(flavor = "multi_thread")]
 async fn n16_rollback_live_tup_zero() {
     let (client, _server) = start(&["CREATE TABLE rb (ts TIMESTAMP, v LONG)"]).await;
@@ -629,8 +635,8 @@ async fn n16_rollback_live_tup_zero() {
     .await;
     assert_eq!(
         flat(&r),
-        vec!["2", "1", "1", "0"],
-        "N16 rolled-back stats: {r:?}"
+        vec!["0", "0", "0", "0"],
+        "N16 rolled-back stats (main staging semantics): {r:?}"
     );
 }
 

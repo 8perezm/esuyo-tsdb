@@ -408,6 +408,7 @@ pub(crate) fn write_permuted_var_column(
     out_path: &Path,
     crc: &mut crate::partition::Crc32cStream,
     patch: Option<&crate::partition::UpdatedColumnPatch>,
+    crc_rows: usize,
 ) -> Result<()> {
     let offsets_path = storage.join(&def.name);
     let blob_path = PathBuf::from(crate::types::var_blob_file_name(
@@ -465,11 +466,21 @@ pub(crate) fn write_permuted_var_column(
     }
 
     // Body-content CRC segment (see `partition::body_content_crc`):
-    // segment length, then offsets bytes, then blob bytes.
-    let seg_len = (out_offsets.len() + out_blob.len()) as u64;
+    // segment length, then offsets bytes, then blob bytes. When a
+    // vacuum publishes only the old-body survivor prefix while tail
+    // rows follow it in `perm`, hash only that prefix so the
+    // descriptor matches the published `body_rows`.
+    let crc_rows = crc_rows.min(perm.len());
+    let entry_bytes = (crc_rows + 1) * 8;
+    let blob_len = u64::from_le_bytes(
+        out_offsets[crc_rows * 8..crc_rows * 8 + 8]
+            .try_into()
+            .expect("offset entry"),
+    ) as usize;
+    let seg_len = (entry_bytes + blob_len) as u64;
     crc.update(&seg_len.to_le_bytes());
-    crc.update(&out_offsets);
-    crc.update(&out_blob);
+    crc.update(&out_offsets[..entry_bytes]);
+    crc.update(&out_blob[..blob_len]);
 
     // Blob first: offsets become readable only once their records are
     // durable in the new generation.
@@ -493,6 +504,7 @@ pub(crate) fn write_permuted_column(
     out_path: &Path,
     crc: &mut crate::partition::Crc32cStream,
     patch: Option<&crate::partition::UpdatedColumnPatch>,
+    crc_rows: usize,
 ) -> Result<()> {
     write_permuted_column_inner(
         storage,
@@ -501,6 +513,7 @@ pub(crate) fn write_permuted_column(
         out_path,
         crc,
         patch,
+        crc_rows,
         1 << 20,
         Duration::ZERO,
     )
@@ -521,10 +534,13 @@ pub(crate) fn write_permuted_column_throttled(
     out_path: &Path,
     crc: &mut crate::partition::Crc32cStream,
     patch: Option<&crate::partition::UpdatedColumnPatch>,
+    crc_rows: usize,
     chunk_rows: usize,
     pause: Duration,
 ) -> Result<()> {
-    write_permuted_column_inner(storage, def, perm, out_path, crc, patch, chunk_rows, pause)
+    write_permuted_column_inner(
+        storage, def, perm, out_path, crc, patch, crc_rows, chunk_rows, pause,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -535,14 +551,19 @@ fn write_permuted_column_inner(
     out_path: &Path,
     crc: &mut crate::partition::Crc32cStream,
     patch: Option<&crate::partition::UpdatedColumnPatch>,
+    crc_rows: usize,
     chunk_rows: usize,
     pause: Duration,
 ) -> Result<()> {
     let chunk_rows = chunk_rows.max(1);
     let width = def.require_fixed_width()?;
     // Body-content CRC segment header (see
-    // `partition::body_content_crc`); row bytes hash as written below.
-    crc.update(&((perm.len() * width) as u64).to_le_bytes());
+    // `partition::body_content_crc`); row bytes hash as written
+    // below. Only the first `crc_rows` output rows enter the CRC:
+    // vacuum rewrites tail rows after the published body prefix.
+    let crc_rows = crc_rows.min(perm.len());
+    crc.update(&((crc_rows * width) as u64).to_le_bytes());
+    let mut crc_left = crc_rows;
     let mmap = map_column(storage, &def.name, width)?;
     let file = std::fs::File::create(out_path)?;
     let mut writer = std::io::BufWriter::with_capacity(1 << 20, file.try_clone()?);
@@ -566,7 +587,11 @@ fn write_permuted_column_inner(
                         None => buf.extend_from_slice(&zero_row),
                     }
                 }
-                crc.update(&buf);
+                let take = crc_left.min(chunk.len());
+                if take > 0 {
+                    crc.update(&buf[..take * width]);
+                    crc_left -= take;
+                }
                 writer.write_all(&buf)?;
                 if !pause.is_zero() && (i + 1) * chunk_rows < perm.len() {
                     std::thread::sleep(pause);
@@ -579,7 +604,11 @@ fn write_permuted_column_inner(
             let mut remaining = perm.len();
             while remaining > 0 {
                 let n = remaining.min(chunk_rows);
-                crc.update(&buf[..n * width]);
+                let take = crc_left.min(n);
+                if take > 0 {
+                    crc.update(&buf[..take * width]);
+                    crc_left -= take;
+                }
                 writer.write_all(&buf[..n * width])?;
                 remaining -= n;
                 if !pause.is_zero() && remaining > 0 {
@@ -608,6 +637,10 @@ fn atomic_write_current(root: &Path, generation: &str) -> Result<()> {
         f.write_all(b"\n")?;
         f.sync_all()?;
     }
+    // F3: certify the generation's bytes in its checksum sidecar
+    // before the flip publishes it (best-effort; checkpoints
+    // rewrite every sidecar).
+    crate::partition::write_generation_checksums_best_effort(root, generation);
     std::fs::rename(&tmp, root.join(CURRENT_FILE))?;
     fsync_dir(root)?;
     Ok(())
@@ -873,6 +906,7 @@ pub fn seal_partition_dir(
                 &tmp_dir.join(&def.name),
                 &mut body_crc_stream,
                 patch,
+                perm.len(),
             )?;
         } else {
             write_permuted_column(
@@ -882,6 +916,7 @@ pub fn seal_partition_dir(
                 &tmp_dir.join(&def.name),
                 &mut body_crc_stream,
                 patch,
+                perm.len(),
             )?;
         }
     }
@@ -974,6 +1009,10 @@ pub fn seal_partition_dir(
     // descriptor, never wrong rows).
     desc.write_atomic(root)?;
     fault_checkpoint(5)?;
+    // GC any overlay pointer/artifact whose layout binding went stale
+    // across the flip (including one published after this seal loaded
+    // its inputs, so `deleted`/`updated` above are `None`).
+    crate::partition::gc_inert_overlay_artifacts(root, true);
 
     // Best-effort cleanup of the superseded generation. On Windows
     // files still mmap'd by live readers resist deletion; they are
@@ -1125,6 +1164,7 @@ pub(crate) fn build_sealed_generation(
                 &tmp_dir.join(&def.name),
                 &mut body_crc_stream,
                 patch,
+                perm.len(),
             )?;
         } else {
             write_permuted_column(
@@ -1134,6 +1174,7 @@ pub(crate) fn build_sealed_generation(
                 &tmp_dir.join(&def.name),
                 &mut body_crc_stream,
                 patch,
+                perm.len(),
             )?;
         }
     }
@@ -1518,6 +1559,10 @@ pub(crate) fn publish_built_generation(
     if honor_fault {
         fault_checkpoint(5)?;
     }
+    // GC any overlay pointer/artifact whose layout binding went stale
+    // across the flip (including one published after the build loaded
+    // its inputs, so `built.deleted`/`built.updated` are `None`).
+    crate::partition::gc_inert_overlay_artifacts(root, true);
 
     let storage = &built.source_storage;
     if *storage != gen_dir {
@@ -1951,5 +1996,51 @@ mod tests {
             6 * 8,
             "var-numeric offsets hold rows+1 entries"
         );
+    }
+
+    #[test]
+    fn write_permuted_var_column_hashes_only_prefix_rows() {
+        let def = ColumnDef::new("n", ColumnType::Numeric).unwrap();
+        let root = tempfile::tempdir().expect("tempdir");
+        let src = root.path().join("src");
+        let out = root.path().join("out");
+        std::fs::create_dir_all(&src).expect("mkdir src");
+        std::fs::create_dir_all(&out).expect("mkdir out");
+        // Row payload sizes: old rows 0..5 are 2,0,3,1,2 bytes.
+        let offsets: Vec<u64> = vec![0, 2, 2, 5, 6, 8];
+        let blob: Vec<u8> = (0..8u8).collect();
+        write_col(
+            &src,
+            "n",
+            &offsets
+                .iter()
+                .flat_map(|o| o.to_le_bytes())
+                .collect::<Vec<_>>(),
+        );
+        write_col(&src, &crate::types::var_blob_file_name("n"), &blob);
+        let perm = [4u32, 1, 2, 0, 3];
+        let crc_rows = 3usize;
+        let mut crc = crate::partition::Crc32cStream::new();
+        write_permuted_var_column(&src, &def, &perm, &out.join("n"), &mut crc, None, crc_rows)
+            .expect("write permuted var column");
+        assert_eq!(
+            crc.finish(),
+            crate::partition::body_content_crc(&out, std::slice::from_ref(&def), crc_rows as u64)
+                .expect("body crc")
+        );
+        let out_offsets: Vec<u64> = std::fs::read(out.join("n"))
+            .expect("offsets")
+            .as_chunks::<8>()
+            .0
+            .iter()
+            .map(|c| u64::from_le_bytes(*c))
+            .collect();
+        // All five permuted rows are written even though only the first
+        // three enter the body-content CRC.
+        assert_eq!(out_offsets, vec![0, 2, 2, 5, 7, 8]);
+        let out_blob = PathBuf::from(crate::types::var_blob_file_name(
+            &out.join("n").to_string_lossy(),
+        ));
+        assert_eq!(std::fs::read(out_blob).expect("blob").len(), 8);
     }
 }

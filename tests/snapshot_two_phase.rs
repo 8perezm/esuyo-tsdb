@@ -978,3 +978,60 @@ fn failed_phase2_vanish_snapshot_leaves_leader_usable() {
     assert_eq!(count(&leader, "other"), 1);
     let _ = root;
 }
+
+// ---------------------------------------------------------------------
+// Regression (fix-raft-fatal): transient index-sidecar staging files
+// (`<index>.sidx.tmp` / `<col>.gidx.tmp` / `<col>.parted.tmp`) are
+// written by lazy/background index builders via tmp+rename OUTSIDE
+// the snapshot locks. A snapshot that listed one and then tried to
+// capture-read it after the rename hit ENOENT inside
+// `create_snapshot`, which OpenRaft surfaces as a fatal core error
+// (`raft fatal on write (channel closed)`, permanent failed-stop
+// until restart). Staging files must be excluded from the plan, and
+// the snapshot must succeed and install exactly.
+// ---------------------------------------------------------------------
+
+#[test]
+fn snapshot_excludes_transient_sidecar_staging_files() {
+    let base = tempfile::tempdir().expect("tempdir");
+    let (leader, lstate) = repl_engine(
+        &base.path().join("leader"),
+        ReplMode::Manual,
+        Role::Leader,
+        "lead",
+    );
+    seed_t(&leader, 20, 20);
+    let root = base.path().join("leader");
+
+    // Simulate lazy index builders mid-publish in a live partition
+    // dir: unpublished staging bytes that a racing snapshot must
+    // neither capture nor choke on.
+    let part_dir = root.join("2026.12.11/t");
+    std::fs::create_dir_all(&part_dir).expect("partition dir");
+    let staging = ["ix_7_401.sidx.tmp", "sym.gidx.tmp", "qty.parted.tmp"];
+    for name in staging {
+        std::fs::write(part_dir.join(name), b"half-published staging junk").expect("staging file");
+    }
+    let expected_rows = t_rows(&leader);
+    let snap_dir = base.path().join("snap");
+
+    let manifest =
+        create_snapshot(&leader, &lstate, &snap_dir).expect("snapshot with staging files");
+    for name in staging {
+        let rel = format!("2026.12.11/t/{name}");
+        assert!(
+            !manifest.entries.iter().any(|e| e.path == rel),
+            "transient staging file {rel} must not enter the snapshot"
+        );
+    }
+
+    let (follower, fstate) = repl_engine(
+        &base.path().join("follower"),
+        ReplMode::Manual,
+        Role::Replica,
+        "follower",
+    );
+    install_snapshot(&follower, &fstate, &snap_dir, &manifest, false)
+        .expect("install after staging-file snapshot");
+    assert_eq!(t_rows(&follower), expected_rows);
+}

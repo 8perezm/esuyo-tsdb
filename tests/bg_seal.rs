@@ -269,7 +269,11 @@ fn tombstone_fence_late_row_tail_merges_byte_identical_to_sync_seal() {
     // in-generation `.layout` descriptor marker is likewise
     // excluded: it records the publish's own epoch (1 vs 2 under
     // the twins' different publish counts) while describing the
-    // identical body bytes compared here.)
+    // identical body bytes compared here. `.checksums` is excluded
+    // for the same reason: it records column lengths/CRCs as of
+    // THIS publish (twin A's sidecar covers the merged tail, twin
+    // B's predates its post-seal append and verifies as a prefix);
+    // its correctness is covered by the F3 sidecar unit tests.)
     let gen_files = |root: &Path| -> Vec<(String, Vec<u8>)> {
         let part = root.join("2026.12.10").join("t");
         let current = std::fs::read_to_string(part.join("CURRENT"))
@@ -280,7 +284,7 @@ fn tombstone_fence_late_row_tail_merges_byte_identical_to_sync_seal() {
         let mut names: Vec<String> = std::fs::read_dir(&gen)
             .expect("gen dir")
             .map(|e| e.expect("entry").file_name().to_string_lossy().into_owned())
-            .filter(|n| n != ".layout")
+            .filter(|n| n != ".layout" && n != ".checksums")
             .collect();
         names.sort();
         names

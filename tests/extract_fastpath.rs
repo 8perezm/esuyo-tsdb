@@ -155,6 +155,38 @@ fn extract_group_by_hour_matches_hand_computed_counts() {
     );
 }
 
+/// P2 regression: exact-numeric EXTRACT keys (`dow`, `month/day`
+/// pairs) group through the typed aggregate path (numeric keys no
+/// longer force the generic path), with the same hand-computed
+/// counts as the generic grouping produced.
+#[test]
+fn extract_group_by_dow_and_month_day_match_hand_computed_counts() {
+    let engine = Engine::in_memory();
+    seed(&engine);
+    // 2026-01-10 is a Saturday (dow 6); 2026-12-31 is a Thursday (4).
+    let got = text_rows(
+        &engine,
+        "SELECT extract(dow from ts) AS d, count(*) FROM t \
+         WHERE ts IS NOT NULL GROUP BY d ORDER BY d",
+    );
+    assert_eq!(
+        got,
+        vec![row(&[Some("4"), Some("1")]), row(&[Some("6"), Some("4")]),]
+    );
+    let got = text_rows(
+        &engine,
+        "SELECT extract(month from ts) AS m, extract(day from ts) AS dy, count(*) \
+         FROM t WHERE ts IS NOT NULL GROUP BY m, dy ORDER BY m, dy",
+    );
+    assert_eq!(
+        got,
+        vec![
+            row(&[Some("1"), Some("10"), Some("4")]),
+            row(&[Some("12"), Some("31"), Some("1")]),
+        ]
+    );
+}
+
 #[test]
 fn extract_invalid_field_errors_only_on_non_null_rows() {
     let engine = Engine::in_memory();

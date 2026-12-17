@@ -1,0 +1,424 @@
+{
+  "pg_version": "postgres (PostgreSQL) 18.7 (Ubuntu 18.7-0ubuntu0.26.04.1)",
+  "status": "passed",
+  "pg_vs_esuyo": {
+    "upd_vs_upd_unconditional": {
+      "pg": {
+        "scenario": "upd_vs_upd_unconditional",
+        "a": [
+          "ok",
+          1,
+          null
+        ],
+        "b_blocked_before_a_commit": true,
+        "b_result_before_commit": null,
+        "b_result_after_commit": [
+          "ok",
+          1,
+          null
+        ],
+        "final_v_id1": 2,
+        "final_v_id2": 0
+      },
+      "esuyo": {
+        "scenario": "upd_vs_upd_unconditional",
+        "a": [
+          "ok",
+          1,
+          null
+        ],
+        "b_blocked_before_a_commit": true,
+        "b_result_before_commit": null,
+        "b_result_after_commit": [
+          "ok",
+          1,
+          null
+        ],
+        "final_v_id1": 2,
+        "final_v_id2": 0
+      }
+    },
+    "upd_pred_vs_upd": {
+      "pg": {
+        "scenario": "upd_pred_vs_upd",
+        "a": [
+          "ok",
+          1,
+          null
+        ],
+        "b_blocked_before_a_commit": true,
+        "b_result_before_commit": null,
+        "b_result_after_commit": [
+          "ok",
+          0,
+          null
+        ],
+        "final_v_id1": 1,
+        "final_v_id2": 0
+      },
+      "esuyo": {
+        "scenario": "upd_pred_vs_upd",
+        "a": [
+          "ok",
+          1,
+          null
+        ],
+        "b_blocked_before_a_commit": true,
+        "b_result_before_commit": null,
+        "b_result_after_commit": [
+          "ok",
+          0,
+          null
+        ],
+        "final_v_id1": 1,
+        "final_v_id2": 0
+      }
+    },
+    "upd_vs_delete": {
+      "pg": {
+        "scenario": "upd_vs_delete",
+        "a": [
+          "ok",
+          1,
+          null
+        ],
+        "b_blocked_before_a_commit": true,
+        "b_result_before_commit": null,
+        "b_result_after_commit": [
+          "ok",
+          1,
+          null
+        ],
+        "final_v_id1": null,
+        "final_v_id2": 0
+      },
+      "esuyo": {
+        "scenario": "upd_vs_delete",
+        "a": [
+          "ok",
+          1,
+          null
+        ],
+        "b_blocked_before_a_commit": true,
+        "b_result_before_commit": null,
+        "b_result_after_commit": [
+          "ok",
+          1,
+          null
+        ],
+        "final_v_id1": null,
+        "final_v_id2": 0
+      }
+    },
+    "four_way_pg": {
+      "four_way_update_same_row": {
+        "update0": [
+          "ok",
+          1,
+          null
+        ],
+        "updates_completed_before_any_commit": [
+          0
+        ],
+        "commit0": [
+          "ok",
+          -1,
+          null
+        ],
+        "update1": [
+          "ok",
+          1,
+          null
+        ],
+        "update2": [
+          "ok",
+          1,
+          null
+        ],
+        "commit1": [
+          "ok",
+          -1,
+          null
+        ],
+        "commit2": [
+          "ok",
+          -1,
+          null
+        ],
+        "update3": [
+          "ok",
+          1,
+          null
+        ],
+        "commit3": [
+          "ok",
+          -1,
+          null
+        ],
+        "updates_completed_total": [
+          0,
+          1,
+          2,
+          3
+        ]
+      },
+      "final_v": 4
+    },
+    "four_way_esuyo": {
+      "four_way_update_same_row": {
+        "update0": [
+          "ok",
+          1,
+          null
+        ],
+        "updates_completed_before_any_commit": [
+          0
+        ],
+        "commit0": [
+          "ok",
+          -1,
+          null
+        ],
+        "update2": [
+          "ok",
+          1,
+          null
+        ],
+        "commit2": [
+          "ok",
+          -1,
+          null
+        ],
+        "update1": [
+          "ok",
+          1,
+          null
+        ],
+        "commit1": [
+          "ok",
+          -1,
+          null
+        ],
+        "update3": [
+          "ok",
+          1,
+          null
+        ],
+        "commit3": [
+          "ok",
+          -1,
+          null
+        ],
+        "updates_completed_total": [
+          0,
+          1,
+          2,
+          3
+        ]
+      },
+      "final_v": 4
+    }
+  },
+  "part2_races": {
+    "insert_while_tx_open": [
+      "done",
+      0.002,
+      [
+        "ok",
+        1,
+        null
+      ]
+    ],
+    "seal_while_tx_open": [
+      "done",
+      0.001,
+      [
+        "err",
+        "42601"
+      ]
+    ],
+    "vacuum_while_tx_open": [
+      "done",
+      0.005,
+      [
+        "ok",
+        -1,
+        null
+      ]
+    ],
+    "copy_while_tx_open": [
+      "done",
+      0.002,
+      [
+        "err",
+        "0A000"
+      ]
+    ],
+    "alter_add_column_while_tx_open": [
+      "done",
+      0.037,
+      [
+        "ok",
+        -1,
+        null
+      ]
+    ],
+    "tx_commit_after_races": [
+      "err",
+      "40001"
+    ],
+    "own_row_after_commit": [
+      "done",
+      0.005,
+      [
+        "ok",
+        1,
+        [
+          [
+            1,
+            0
+          ]
+        ]
+      ]
+    ],
+    "drop_scratch_while_tx_open": [
+      "done",
+      0.001,
+      [
+        "ok",
+        -1,
+        null
+      ]
+    ],
+    "tx2_commit": [
+      "ok",
+      -1,
+      null
+    ]
+  },
+  "part3_load": {
+    "workers": 16,
+    "seconds": 1200,
+    "txs_completed": 41767,
+    "watchdog_tripped": false,
+    "worker_errors_sample": [
+      [
+        "40001",
+        "40001",
+        "40001",
+        "40001",
+        "40001"
+      ],
+      [
+        "40001",
+        "40001",
+        "40001",
+        "40001",
+        "40001"
+      ],
+      [
+        "40001",
+        "40001",
+        "40001",
+        "40001",
+        "40001"
+      ],
+      [
+        "40001",
+        "40001",
+        "40001",
+        "40001",
+        "40001"
+      ],
+      [
+        "40001",
+        "40001",
+        "40001",
+        "40001",
+        "40001"
+      ],
+      [
+        "40001",
+        "40001",
+        "40001",
+        "40001",
+        "40001"
+      ],
+      [
+        "40001",
+        "40001",
+        "40001",
+        "40001",
+        "40001"
+      ],
+      [
+        "40001",
+        "40001",
+        "40001",
+        "40001",
+        "40001"
+      ],
+      [
+        "40001",
+        "40001",
+        "40001",
+        "40001",
+        "40001"
+      ],
+      [
+        "40001",
+        "40001",
+        "40001",
+        "40001",
+        "40001"
+      ],
+      [
+        "40001",
+        "40001",
+        "40001",
+        "40001",
+        "40001"
+      ],
+      [
+        "40001",
+        "40001",
+        "40001",
+        "40001",
+        "40001"
+      ],
+      [
+        "40001",
+        "40001",
+        "40001",
+        "40001",
+        "40001"
+      ],
+      [
+        "40001",
+        "40001",
+        "40001",
+        "40001",
+        "40001"
+      ],
+      [
+        "40001",
+        "40001",
+        "40001",
+        "40001",
+        "40001"
+      ],
+      [
+        "40001",
+        "40001",
+        "40001",
+        "40001",
+        "40001"
+      ]
+    ],
+    "model_rows": 19440,
+    "db_rows": 19440,
+    "mismatches": [],
+    "model_match": true
+  },
+  "elapsed_sec": 1225.6
+}

@@ -813,7 +813,12 @@ impl ExtAggState {
                 }
                 let nf = *n as f64;
                 let mean = *s1 / nf;
-                let m2 = (*s2 / nf - mean * mean).max(0.0);
+                let m2_raw = *s2 / nf - mean * mean;
+                let m2 = if m2_raw.is_finite() {
+                    m2_raw.max(0.0)
+                } else {
+                    m2_raw
+                };
                 if m2 == 0.0 || !m2.is_finite() {
                     return Ok(Value::Null);
                 }
@@ -870,8 +875,18 @@ impl ExtAggState {
                 let nf = *n as f64;
                 // Centered sums are invariant to the shift used during
                 // accumulation.
-                let cxx = (*sxx - *sx * *sx / nf).max(0.0);
-                let cyy = (*syy - *sy * *sy / nf).max(0.0);
+                let cxx_raw = *sxx - *sx * *sx / nf;
+                let cxx = if cxx_raw.is_finite() {
+                    cxx_raw.max(0.0)
+                } else {
+                    cxx_raw
+                };
+                let cyy_raw = *syy - *sy * *sy / nf;
+                let cyy = if cyy_raw.is_finite() {
+                    cyy_raw.max(0.0)
+                } else {
+                    cyy_raw
+                };
                 let cxy = *sxy - *sx * *sy / nf;
                 Ok(match func {
                     ExtAggFunc::RegrCount => Value::Long(*n as i64),
@@ -993,11 +1008,8 @@ fn tie_price(sorted: &[(i64, &Value)], dict: &SymSnapshot) -> Value {
 }
 
 fn float_value(f: f64) -> Value {
-    if f.is_nan() || f.is_infinite() {
-        Value::Null
-    } else {
-        Value::Float(f)
-    }
+    // Computed results carry genuine NaN/±Inf (PostgreSQL semantics).
+    Value::Float(f)
 }
 
 fn as_f64(v: &Value) -> Result<f64> {

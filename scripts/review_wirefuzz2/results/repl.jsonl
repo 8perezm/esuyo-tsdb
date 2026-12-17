@@ -1,0 +1,26 @@
+{"phase": "repl", "case": "secret-server-good-secret", "ok": true, "detail": "handshake OK"}
+{"phase": "repl", "case": "secret-server-wrong-secret", "ok": true, "detail": "refused/exc PermissionError('handshake refused: authentication failed: client proof mismatch (wrong cluster secret or unauthenticated/old-format peer refused)')"}
+{"phase": "repl", "case": "secret-server-nosecret-peer", "ok": true, "detail": "refused/exc PermissionError('handshake refused: authentication failed: client proof mismatch (wrong cluster secret or unauthenticated/old-format peer refused)')"}
+{"phase": "repl", "case": "secret-server-good-again", "ok": true, "detail": "handshake OK"}
+{"phase": "repl", "case": "insecure-server-nosecret-peer", "ok": true, "detail": "handshake OK"}
+{"phase": "repl-insecure", "case": "admin-status", "ok": true, "detail": "type=13 text='role=leader\\nterm=1\\nnode_id=node-1698581-18f1a539ac5a75bb\\napplied_seq=0\\nclient_acked_floor=0\\nlast_write_seq=0\\nwal_first_seq=1\\nwal_last_seq=0\\nleader=\\nack_mode=local\\nreplica_count=0\\nserves_replicas=true\\nneeds_snapshot=false\\npipeline_in_flight=0'"}
+{"phase": "repl-insecure", "case": "admin-promote", "ok": true, "detail": "type=13 text='error: admin operation \"promote\" requires a cluster secret; refusing in no-secret loopback mode'"}
+{"phase": "repl-insecure", "case": "admin-demote", "ok": true, "detail": "type=13 text='error: admin operation \"demote\" requires a cluster secret; refusing in no-secret loopback mode'"}
+{"phase": "repl-insecure", "case": "admin-compact", "ok": true, "detail": "type=13 text='error: admin operation \"compact\" requires a cluster secret; refusing in no-secret loopback mode'"}
+{"phase": "repl-insecure", "case": "admin-add-node", "ok": true, "detail": "type=13 text='error: admin operation \"add-node\" requires a cluster secret; refusing in no-secret loopback mode'"}
+{"phase": "repl-insecure", "case": "admin-remove-node", "ok": true, "detail": "type=13 text='error: admin operation \"remove-node\" requires a cluster secret; refusing in no-secret loopback mode'"}
+{"phase": "repl-insecure", "case": "admin-bogusop", "ok": true, "detail": "type=13 text='error: unknown admin operation \"bogusop\"'"}
+{"phase": "repl-secret", "case": "admin-status", "ok": true, "detail": "type=13 text='role=leader\\nterm=1\\nnode_id=node-1698360-18f1a536a6e90140\\napplied_seq=0\\nclient_acked_floor=0\\nlast_write_seq=0\\nwal_first_seq=1\\nwal_last_seq=0\\nleader=\\nack_mode=local\\nreplica_count=0\\nserves_replicas=true\\nneeds_snapshot=false\\npipeline_in_flight=0'"}
+{"phase": "repl-forged", "case": "unknown-type-99-validmac", "ok": true, "detail": "sent server-alive=True"}
+{"phase": "repl-forged", "case": "empty-admin-validmac", "ok": true, "detail": "sent-empty server-alive=True"}
+{"phase": "repl-forged", "case": "manifest-hugecount-validmac", "ok": true, "detail": "sent-count-4b server-alive=True"}
+{"phase": "repl-forged", "case": "raft-append-garbage-validmac", "ok": true, "detail": "sent server-alive=True"}
+{"phase": "repl-forged", "case": "raft-append-deepjson-validmac", "ok": true, "detail": "sent-1mb-brackets server-alive=True"}
+{"phase": "repl-forged", "case": "subscribe-maxseq-validmac", "ok": true, "detail": "sent server-alive=True"}
+{"phase": "repl-forged", "case": "wrong-seq-validmac", "ok": true, "detail": "sent seq=5 server-alive=True"}
+{"phase": "repl-forged", "case": "bad-mac", "ok": true, "detail": "sent badmac server-alive=True"}
+{"phase": "repl-forged", "case": "heartbeat-declares-10mib-stall", "ok": true, "detail": "after-1.5s recv=b'' (empty=closed by cap check) server-alive=True"}
+{"phase": "repl-forged", "case": "entries-declares-256mib-1mib-sent-stall", "ok": true, "detail": "before=['VmSize:\\t 2025232 kB', 'VmRSS:\\t   22100 kB'] during=['VmSize:\\t 2025232 kB', 'VmRSS:\\t   23136 kB'] (1MiB sent of 256MiB declared) server-alive=True"}
+{"phase": "repl-throttle", "case": "wrong-proof-handshake-times", "ok": true, "detail": "times_s=[0.0, 0.0, 0.0, 0.0, 0.0, 1.002, 2.0, 2.001]"}
+{"phase": "repl-throttle", "case": "correct-after-wrongproofs-sameip", "ok": true, "detail": "elapsed=2.001s"}
+{"phase": "repl-throttle", "case": "correct-immediately-after", "ok": true, "detail": "elapsed=0.000s"}

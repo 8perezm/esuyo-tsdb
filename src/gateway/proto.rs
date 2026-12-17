@@ -61,7 +61,122 @@ fn protocol(msg: impl Into<String>) -> GwError {
 /// (zero bytes read), `Err(Closed)` = EOF mid-frame,
 /// `Err(Protocol)` = absurd length. Reading the tag byte separately
 /// is what distinguishes a clean close from a truncated frame.
+/// Process-wide in-flight declared frame bytes (M-5): a peer that
+/// declares a 64 MiB frame and stalls must not multiply that by the
+/// connection count. Charged by declared length at header time,
+/// released when the read finishes (successfully or not). Sized by
+/// `ESUYO_FRAME_MEMORY_BUDGET_BYTES` (default 256 MiB, 0 = off).
+static FRAME_INFLIGHT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+fn frame_memory_budget() -> usize {
+    static BUDGET: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *BUDGET.get_or_init(|| {
+        std::env::var("ESUYO_FRAME_MEMORY_BUDGET_BYTES")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .unwrap_or(256 * 1024 * 1024)
+    })
+}
+
+/// Per-frame read deadline (B1): once a header declares a body, the
+/// body must complete within this long or the read fails and the
+/// caller closes the connection. Time between frames is NOT timed
+/// (idle pooled connections stay open). `ESUYO_FRAME_READ_TIMEOUT_SECS`,
+/// default 30 s, 0 = off. Same knob as the PG and replication readers.
+pub fn frame_read_timeout() -> std::time::Duration {
+    static TIMEOUT: std::sync::OnceLock<std::time::Duration> = std::sync::OnceLock::new();
+    *TIMEOUT.get_or_init(|| std::time::Duration::from_secs(frame_read_timeout_secs_from_env()))
+}
+
+/// Uncached env lookup for the default above. Binaries that layer a
+/// CLI flag over the env var must use this for their default: calling
+/// [`frame_read_timeout`] during argument parsing would cache the
+/// env-derived value in the `OnceLock` before the CLI value is
+/// published back into the env var, silently discarding the flag.
+pub fn frame_read_timeout_secs_from_env() -> u64 {
+    std::env::var("ESUYO_FRAME_READ_TIMEOUT_SECS")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .unwrap_or(30)
+}
+
+/// Small frames may use the full budget; large frames may not use
+/// the last 1/16 (B1 reserve, matching the PG port).
+fn frame_budget_limit(max: usize, n: usize) -> usize {
+    if max == 0 {
+        return usize::MAX;
+    }
+    let reserve = (max / 16).min(4 * 1024 * 1024);
+    if n <= 64 * 1024 {
+        max
+    } else {
+        max - reserve
+    }
+}
+
+/// Per-connection cap (B1): reads on one connection are sequential,
+/// so capping a single frame's charge at a quarter of the budget
+/// (at least 1 MiB) caps the connection's in-flight charge.
+fn per_connection_frame_cap(max: usize) -> usize {
+    if max == 0 {
+        usize::MAX
+    } else {
+        (max / 4).max(max.min(1024 * 1024))
+    }
+}
+
+struct InflightCharge(usize);
+
+impl InflightCharge {
+    fn new(n: usize) -> Option<Self> {
+        let max = frame_memory_budget();
+        if max == 0 || n == 0 {
+            return Some(InflightCharge(0));
+        }
+        if n > per_connection_frame_cap(max) {
+            return None;
+        }
+        let limit = frame_budget_limit(max, n);
+        use std::sync::atomic::Ordering;
+        let mut cur = FRAME_INFLIGHT.load(Ordering::SeqCst);
+        loop {
+            let next = cur.checked_add(n)?;
+            if next > limit {
+                return None;
+            }
+            match FRAME_INFLIGHT.compare_exchange(cur, next, Ordering::SeqCst, Ordering::SeqCst) {
+                Ok(_) => return Some(InflightCharge(n)),
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+}
+
+impl Drop for InflightCharge {
+    fn drop(&mut self) {
+        if self.0 > 0 {
+            FRAME_INFLIGHT.fetch_sub(self.0, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+}
+
 pub async fn read_frame<R>(reader: &mut R, max_len: usize) -> GwResult<Option<(u8, Vec<u8>)>>
+where
+    R: tokio::io::AsyncRead + Unpin,
+{
+    read_frame_with_timeout(reader, max_len, frame_read_timeout()).await
+}
+
+/// [`read_frame`] with an explicit per-frame read deadline (B1):
+/// the deadline starts once the length header is in and is not
+/// extended by arriving chunks, so a declared-but-stalled (or
+/// slow-dripping) frame fails instead of holding its budget charge
+/// and connection task forever. `timeout == 0` disables.
+pub async fn read_frame_with_timeout<R>(
+    reader: &mut R,
+    max_len: usize,
+    timeout: std::time::Duration,
+) -> GwResult<Option<(u8, Vec<u8>)>>
 where
     R: tokio::io::AsyncRead + Unpin,
 {
@@ -85,14 +200,48 @@ where
             "frame length {len} outside 4..={max_len}"
         )));
     }
-    let mut payload = vec![0u8; (len - 4) as usize];
-    reader.read_exact(&mut payload).await.map_err(|e| {
-        if e.kind() == std::io::ErrorKind::UnexpectedEof {
-            GwError::Closed
-        } else {
-            GwError::Io(e)
-        }
+    let payload_len = (len - 4) as usize;
+    // M-5: never pre-allocate the declared length. The initial
+    // reservation is capped at 64 KiB and the buffer grows only as
+    // bytes actually arrive, so a declared-but-stalled 64 MiB frame
+    // pins one small chunk, not 64 MiB. The declared length is
+    // charged against the process-wide in-flight budget instead
+    // (see `InflightCharge`).
+    let _charge = InflightCharge::new(payload_len).ok_or_else(|| {
+        protocol(format!(
+            "frame length {len} exceeds the in-flight frame memory budget"
+        ))
     })?;
+    let mut payload = Vec::with_capacity(payload_len.min(64 * 1024));
+    let mut chunk = [0u8; 8192];
+    let mut remaining = payload_len;
+    // B1: fixed deadline from declaration; arriving chunks do not
+    // extend it.
+    let deadline = (!timeout.is_zero()).then(|| tokio::time::Instant::now() + timeout);
+    while remaining > 0 {
+        let want = remaining.min(chunk.len());
+        let read = reader.read_exact(&mut chunk[..want]);
+        let res = match deadline {
+            Some(d) => match tokio::time::timeout_at(d, read).await {
+                Ok(r) => r,
+                Err(_) => {
+                    return Err(protocol(format!(
+                        "frame body read timed out after {timeout:?} (declared {payload_len} bytes)"
+                    )))
+                }
+            },
+            None => read.await,
+        };
+        res.map_err(|e| {
+            if e.kind() == std::io::ErrorKind::UnexpectedEof {
+                GwError::Closed
+            } else {
+                GwError::Io(e)
+            }
+        })?;
+        payload.extend_from_slice(&chunk[..want]);
+        remaining -= want;
+    }
     Ok(Some((first[0], payload)))
 }
 
@@ -519,6 +668,11 @@ pub fn md5_password_response(user: &str, password: &str, salt: &[u8; 4]) -> Stri
 
 pub struct ScramServerState {
     salted_password: Vec<u8>,
+    /// Verifier-mode key material (stored verbatim SCRAM verifier):
+    /// when present, proof verification and the server signature use
+    /// these directly and `salted_password` is unused.
+    stored_key: Option<Vec<u8>>,
+    server_key: Option<Vec<u8>>,
     server_nonce: String,
     client_first_bare: String,
     gs2_header: String,
@@ -572,7 +726,8 @@ pub fn scram_server_first(
     let server_nonce_part = base64_encode(&random_bytes(18)?);
     let full_nonce = format!("{client_nonce}{server_nonce_part}");
     let mut salted = vec![0u8; 32];
-    pbkdf2_sha256(password.as_bytes(), &salt, SCRAM_ITERATIONS, &mut salted);
+    let normalized = crate::sql::roles::saslprep_password(password);
+    pbkdf2_sha256(normalized.as_bytes(), &salt, SCRAM_ITERATIONS, &mut salted);
     let first = format!(
         "r={full_nonce},s={},i={SCRAM_ITERATIONS}",
         base64_encode(&salt)
@@ -581,6 +736,36 @@ pub fn scram_server_first(
         first,
         ScramServerState {
             salted_password: salted,
+            stored_key: None,
+            server_key: None,
+            server_nonce: full_nonce,
+            client_first_bare: client_first_bare.to_string(),
+            gs2_header: gs2_header.to_string(),
+        },
+    ))
+}
+
+/// Verifier-mode variant of [`scram_server_first`]: the gateway holds
+/// only the stored SCRAM verifier (salt/iterations/stored key/server
+/// key fetched from the leader's role catalog), never the password.
+pub fn scram_server_first_verifier(
+    salt: &[u8],
+    iterations: usize,
+    stored_key: &[u8],
+    server_key: &[u8],
+    client_nonce: &str,
+    client_first_bare: &str,
+    gs2_header: &str,
+) -> GwResult<(String, ScramServerState)> {
+    let server_nonce_part = base64_encode(&random_bytes(18)?);
+    let full_nonce = format!("{client_nonce}{server_nonce_part}");
+    let first = format!("r={full_nonce},s={},i={iterations}", base64_encode(salt));
+    Ok((
+        first,
+        ScramServerState {
+            salted_password: Vec::new(),
+            stored_key: Some(stored_key.to_vec()),
+            server_key: Some(server_key.to_vec()),
             server_nonce: full_nonce,
             client_first_bare: client_first_bare.to_string(),
             gs2_header: gs2_header.to_string(),
@@ -610,23 +795,37 @@ pub fn scram_verify_client_final2(
     if proof.len() != 32 {
         return None;
     }
-    let client_key = hmac_sha256(&state.salted_password, &[b"Client Key"]);
-    let stored_key = sha256(&client_key);
+    let derived_stored_key;
+    let stored_key: &[u8] = match &state.stored_key {
+        Some(k) => k.as_slice(),
+        None => {
+            let client_key = hmac_sha256(&state.salted_password, &[b"Client Key"]);
+            derived_stored_key = sha256(&client_key);
+            &derived_stored_key
+        }
+    };
     let auth_message = format!(
         "{},{},{}",
         state.client_first_bare, server_first, without_proof
     );
-    let client_signature = hmac_sha256(&stored_key, &[auth_message.as_bytes()]);
+    let client_signature = hmac_sha256(stored_key, &[auth_message.as_bytes()]);
     let recovered_client_key: Vec<u8> = proof
         .iter()
         .zip(client_signature.iter())
         .map(|(p, s)| p ^ s)
         .collect();
-    if !crate::rng::constant_time_eq(&sha256(&recovered_client_key), &stored_key) {
+    if !crate::rng::constant_time_eq(&sha256(&recovered_client_key), stored_key) {
         return None;
     }
-    let server_key = hmac_sha256(&state.salted_password, &[b"Server Key"]);
-    let server_signature = hmac_sha256(&server_key, &[auth_message.as_bytes()]);
+    let derived_server_key;
+    let server_key: &[u8] = match &state.server_key {
+        Some(k) => k.as_slice(),
+        None => {
+            derived_server_key = hmac_sha256(&state.salted_password, &[b"Server Key"]);
+            &derived_server_key
+        }
+    };
+    let server_signature = hmac_sha256(server_key, &[auth_message.as_bytes()]);
     Some(format!("v={}", base64_encode(&server_signature)))
 }
 
@@ -689,7 +888,8 @@ pub fn scram_client_final(
         )));
     }
     let mut salted = vec![0u8; 32];
-    pbkdf2_sha256(password.as_bytes(), &salt, iterations, &mut salted);
+    let normalized = crate::sql::roles::saslprep_password(password);
+    pbkdf2_sha256(normalized.as_bytes(), &salt, iterations, &mut salted);
     let client_key = hmac_sha256(&salted, &[b"Client Key"]);
     let stored_key = sha256(&client_key);
     let without_proof = format!("c={},r={}", base64_encode(b"n,,"), full_nonce);
@@ -720,6 +920,67 @@ pub fn scram_verify_server_final(state: &ScramClientState, data: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn declared_huge_frame_stalls_without_preallocating() {
+        // M-5: a header declaring a 64 MiB frame followed by a stall
+        // must pend on the stream (chunked growth), not sit on a
+        // 64 MiB pre-allocated buffer; closing the writer errors it.
+        use tokio::io::AsyncWriteExt;
+        let (mut client, mut server) = tokio::io::duplex(64 * 1024);
+        let mut head = vec![b'Q'];
+        head.extend_from_slice(&(64 * 1024 * 1024 + 4i32).to_be_bytes());
+        client.write_all(&head).await.expect("head");
+        client.write_all(&[1u8; 100]).await.expect("partial");
+        client.flush().await.expect("flush");
+        let read_task =
+            tokio::spawn(async move { read_frame(&mut server, 128 * 1024 * 1024).await });
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        assert!(!read_task.is_finished(), "stalled frame must pend");
+        drop(client);
+        let joined = tokio::time::timeout(std::time::Duration::from_secs(5), read_task)
+            .await
+            .expect("reader ends on EOF")
+            .expect("join");
+        assert!(matches!(joined, Err(GwError::Closed)), "{joined:?}");
+    }
+
+    #[tokio::test]
+    async fn stalled_frame_body_times_out_and_cap_refuses_huge_charge() {
+        // B1: a header declaring a large body followed by a stall
+        // must fail at the per-frame deadline (releasing the budget
+        // charge), not pend forever; and a single frame larger than
+        // the per-connection cap (budget/4) is refused outright.
+        use tokio::io::AsyncWriteExt;
+        let (mut client, mut server) = tokio::io::duplex(64 * 1024);
+        let mut head = vec![b'B'];
+        head.extend_from_slice(&(1024 * 1024 + 4i32).to_be_bytes());
+        client.write_all(&head).await.expect("head");
+        client.flush().await.expect("flush");
+        let joined = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            read_frame_with_timeout(
+                &mut server,
+                128 * 1024 * 1024,
+                std::time::Duration::from_millis(50),
+            ),
+        )
+        .await
+        .expect("reader must finish at the deadline");
+        match joined {
+            Err(GwError::Protocol(m)) => {
+                assert!(m.contains("timed out"), "unexpected error: {m}")
+            }
+            other => panic!("expected Protocol timeout, got {other:?}"),
+        }
+        drop(client);
+        drop(server);
+        // Cap: budget default 256 MiB -> cap 64 MiB; a 65 MiB charge
+        // is refused regardless of concurrent charges.
+        assert!(InflightCharge::new(65 * 1024 * 1024).is_none());
+        let ok = InflightCharge::new(1024).expect("small charge fits");
+        drop(ok);
+    }
 
     #[test]
     fn base64_roundtrip() {

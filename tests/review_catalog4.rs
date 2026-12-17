@@ -178,8 +178,9 @@ async fn r7_pg_type_rows_and_regtype_text() {
     assert_eq!(r[2][1].as_deref(), Some("_oid"));
     let int4_input: i64 = r[0][2].as_deref().unwrap().parse().unwrap();
     assert!(int4_input > 0, "scalar typinput nonzero: {r:?}");
-    assert_eq!(r[1][2].as_deref(), Some("-1"));
-    assert_eq!(r[2][2].as_deref(), Some("-1"));
+    // Array types carry the real array_in/array_out OIDs (750/751).
+    assert_eq!(r[1][2].as_deref(), Some("750"));
+    assert_eq!(r[2][2].as_deref(), Some("750"));
     // The regproc literal rewrite matches the array sentinel.
     let r = rows(
         &client,
@@ -1060,6 +1061,100 @@ async fn r11_declare_params_reused_by_fetch() {
     );
     client.simple_query("CLOSE pc").await.expect("close");
     client.simple_query("COMMIT").await.expect("commit");
+}
+
+/// R4 follow-up: `pg_typeof(indkey)` is `int2vector` in PG, not text.
+#[tokio::test(flavor = "multi_thread")]
+async fn r4_pg_typeof_indkey_is_int2vector() {
+    let (client, _server) =
+        start(&["CREATE TABLE r4pk (ts TIMESTAMPTZ, a LONG, b TEXT, PRIMARY KEY (a, b))"]).await;
+    let got = r11_first_col(
+        &client,
+        "SELECT pg_typeof(indkey)::text FROM pg_index WHERE indrelid='r4pk'::regclass",
+    )
+    .await;
+    assert_eq!(got, vec!["int2vector".to_string()], "{got:?}");
+}
+
+/// R7 follow-up: `pg_type.typinput`/`typoutput` carry the real PG
+/// input/output function OIDs, and `'boolin'::regproc` /
+/// `'pg_catalog.array_in'::regproc` literals resolve to them.
+#[tokio::test(flavor = "multi_thread")]
+async fn r7_typinput_real_pg_oids() {
+    let (client, _server) = start(&[]).await;
+    let got = rows(
+        &client,
+        "SELECT typinput, typoutput FROM pg_type WHERE typname='bool'",
+    )
+    .await;
+    assert_eq!(
+        flat(&got),
+        vec!["1242".to_string(), "1243".to_string()],
+        "{got:?}"
+    );
+    let got = rows(
+        &client,
+        "SELECT typinput, typoutput FROM pg_type WHERE typname='_text'",
+    )
+    .await;
+    assert_eq!(
+        flat(&got),
+        vec!["750".to_string(), "751".to_string()],
+        "{got:?}"
+    );
+    let got = r11_first_col(
+        &client,
+        "SELECT count(*) FROM pg_type WHERE typname='bool' AND typinput='boolin'::regproc",
+    )
+    .await;
+    assert_eq!(got, vec!["1".to_string()], "bare regproc compare: {got:?}");
+    let got = r11_first_col(
+        &client,
+        "SELECT count(*) FROM pg_type WHERE typname='_text' AND typinput='pg_catalog.array_in'::regproc",
+    )
+    .await;
+    assert_eq!(
+        got,
+        vec!["1".to_string()],
+        "schema-qualified regproc compare: {got:?}"
+    );
+    // Negative control: a wrong pairing must not match.
+    let got = r11_first_col(
+        &client,
+        "SELECT count(*) FROM pg_type WHERE typname='bool' AND typinput='int4in'::regproc",
+    )
+    .await;
+    assert_eq!(
+        got,
+        vec!["0".to_string()],
+        "wrong regproc must miss: {got:?}"
+    );
+}
+
+/// M4 follow-up: `information_schema.check_constraints` and `.triggers`
+/// exist (empty, correct columns) and `parameters.parameter_name` is
+/// selectable, instead of 42P01/42703.
+#[tokio::test(flavor = "multi_thread")]
+async fn m4_information_schema_stubs_exist() {
+    let (client, _server) = start(&[]).await;
+    for sql in [
+        "SELECT constraint_catalog, constraint_schema, constraint_name, check_clause FROM information_schema.check_constraints",
+        "SELECT trigger_catalog, trigger_schema, trigger_name, event_manipulation, event_object_table, action_timing FROM information_schema.triggers",
+        "SELECT parameter_name, is_result FROM information_schema.parameters",
+        "SELECT count(*) FROM information_schema.check_constraints",
+        "SELECT count(*) FROM information_schema.triggers",
+    ] {
+        let got = rows(&client, sql).await;
+        let _ = got;
+    }
+    let got = r11_first_col(
+        &client,
+        "SELECT count(*) FROM information_schema.check_constraints",
+    )
+    .await;
+    assert_eq!(got, vec!["0".to_string()], "{got:?}");
+    let got = r11_first_col(&client, "SELECT count(*) FROM information_schema.triggers").await;
+    assert_eq!(got, vec!["0".to_string()], "{got:?}");
 }
 
 /// PostgreSQL refuses DECLARE outside a transaction block (NoActiveSqlTransaction).

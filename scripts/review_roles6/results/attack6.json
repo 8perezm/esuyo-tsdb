@@ -1,0 +1,2189 @@
+[
+ {
+  "group": "attack6",
+  "label": "subq0",
+  "pg": [
+   "err",
+   "42501",
+   "permission denied for table t6"
+  ],
+  "es": [
+   "err",
+   "42501",
+   "permission denied for table t6"
+  ],
+  "severity": "OK",
+  "note": "SELECT a, (SELECT b FROM t6 LIMIT 1) FROM t6"
+ },
+ {
+  "group": "attack6",
+  "label": "subq1",
+  "pg": [
+   "err",
+   "42501",
+   "permission denied for table t6"
+  ],
+  "es": [
+   "err",
+   "42501",
+   "permission denied for table t6"
+  ],
+  "severity": "OK",
+  "note": "SELECT a FROM t6 WHERE a IN (SELECT a FROM t6 WHERE b='x')"
+ },
+ {
+  "group": "attack6",
+  "label": "subq2",
+  "pg": [
+   "ok",
+   [
+    [
+     "1"
+    ]
+   ]
+  ],
+  "es": [
+   "ok",
+   [
+    [
+     "1"
+    ]
+   ]
+  ],
+  "severity": "OK",
+  "note": "SELECT a FROM t6 WHERE EXISTS (SELECT 1 FROM u6 WHERE u6.a=t6.a AND u6.d='p')"
+ },
+ {
+  "group": "attack6",
+  "label": "subq3",
+  "pg": [
+   "err",
+   "42501",
+   "permission denied for table t6"
+  ],
+  "es": [
+   "err",
+   "42501",
+   "permission denied for table t6"
+  ],
+  "severity": "OK",
+  "note": "SELECT a FROM t6 WHERE EXISTS (SELECT 1 FROM u6 WHERE u6.d='p' AND t6.b='x')"
+ },
+ {
+  "group": "attack6",
+  "label": "subq4",
+  "pg": [
+   "ok",
+   [
+    [
+     "1"
+    ]
+   ]
+  ],
+  "es": [
+   "ok",
+   [
+    [
+     "1"
+    ]
+   ]
+  ],
+  "severity": "OK",
+  "note": "SELECT a FROM t6 WHERE a IN (SELECT a FROM u6 WHERE d='p')"
+ },
+ {
+  "group": "attack6",
+  "label": "subq5",
+  "pg": [
+   "err",
+   "42501",
+   "permission denied for table t6"
+  ],
+  "es": [
+   "err",
+   "42501",
+   "permission denied for table t6"
+  ],
+  "severity": "OK",
+  "note": "SELECT (SELECT b FROM t6 LIMIT 1)"
+ },
+ {
+  "group": "attack6",
+  "label": "subq6",
+  "pg": [
+   "err",
+   "42501",
+   "permission denied for table t6"
+  ],
+  "es": [
+   "err",
+   "42501",
+   "permission denied for table t6"
+  ],
+  "severity": "OK",
+  "note": "SELECT a FROM t6 ORDER BY (SELECT b FROM t6 LIMIT 1)"
+ },
+ {
+  "group": "attack6",
+  "label": "subq7",
+  "pg": [
+   "err",
+   "42501",
+   "permission denied for table t6"
+  ],
+  "es": [
+   "err",
+   "42501",
+   "permission denied for table t6"
+  ],
+  "severity": "OK",
+  "note": "SELECT a FROM t6 GROUP BY a HAVING (SELECT b FROM t6 LIMIT 1)='x'"
+ },
+ {
+  "group": "attack6",
+  "label": "subq8",
+  "pg": [
+   "err",
+   "42501",
+   "permission denied for table t6"
+  ],
+  "es": [
+   "err",
+   "42501",
+   "permission denied for table t6"
+  ],
+  "severity": "OK",
+  "note": "SELECT a FROM t6 WHERE a = ANY (SELECT a FROM t6 WHERE b='x')"
+ },
+ {
+  "group": "attack6",
+  "label": "subq9",
+  "pg": [
+   "err",
+   "42501",
+   "permission denied for table t6"
+  ],
+  "es": [
+   "err",
+   "42501",
+   "permission denied for table t6"
+  ],
+  "severity": "OK",
+  "note": "SELECT CASE WHEN a=1 THEN (SELECT b FROM t6 LIMIT 1) END FROM t6"
+ },
+ {
+  "group": "attack6",
+  "label": "subq10",
+  "pg": [
+   "err",
+   "42501",
+   "permission denied for table t6"
+  ],
+  "es": [
+   "err",
+   "42501",
+   "permission denied for table t6"
+  ],
+  "severity": "OK",
+  "note": "SELECT a FROM t6 WHERE b = (SELECT max(b) FROM t6)"
+ },
+ {
+  "group": "attack6",
+  "label": "subq11",
+  "pg": [
+   "err",
+   "42501",
+   "permission denied for table t6"
+  ],
+  "es": [
+   "err",
+   "42501",
+   "permission denied for table t6"
+  ],
+  "severity": "OK",
+  "note": "SELECT sum(a) FILTER (WHERE b='x') FROM t6"
+ },
+ {
+  "group": "attack6",
+  "label": "subq12",
+  "pg": [
+   "err",
+   "42501",
+   "permission denied for table t6"
+  ],
+  "es": [
+   "err",
+   "42501",
+   "permission denied for table t6"
+  ],
+  "severity": "OK",
+  "note": "SELECT count(*) FROM t6 WHERE b='x'"
+ },
+ {
+  "group": "attack6",
+  "label": "subq13",
+  "pg": [
+   "err",
+   "42501",
+   "permission denied for table t6"
+  ],
+  "es": [
+   "err",
+   "42501",
+   "permission denied for table t6"
+  ],
+  "severity": "OK",
+  "note": "SELECT a FROM t6 WHERE 1/(CASE WHEN b='x' THEN 0 ELSE 1 END) > 0"
+ },
+ {
+  "group": "attack6",
+  "label": "subq14",
+  "pg": [
+   "err",
+   "42501",
+   "permission denied for table t6"
+  ],
+  "es": [
+   "err",
+   "42501",
+   "permission denied for table t6"
+  ],
+  "severity": "OK",
+  "note": "SELECT a FROM t6 WHERE b::int = 1"
+ },
+ {
+  "group": "attack6",
+  "label": "subq15",
+  "pg": [
+   "err",
+   "42501",
+   "permission denied for table t6"
+  ],
+  "es": [
+   "err",
+   "42501",
+   "permission denied for table t6"
+  ],
+  "severity": "OK",
+  "note": "SELECT DISTINCT ON (b) a FROM t6"
+ },
+ {
+  "group": "attack6",
+  "label": "subq16",
+  "pg": [
+   "err",
+   "42501",
+   "permission denied for table t6"
+  ],
+  "es": [
+   "err",
+   "42501",
+   "permission denied for table t6"
+  ],
+  "severity": "OK",
+  "note": "SELECT a, lag(b) OVER (ORDER BY a) FROM t6"
+ },
+ {
+  "group": "attack6",
+  "label": "subq17",
+  "pg": [
+   "err",
+   "42501",
+   "permission denied for table t6"
+  ],
+  "es": [
+   "err",
+   "42501",
+   "permission denied for table t6"
+  ],
+  "severity": "OK",
+  "note": "SELECT a, sum(a) OVER (PARTITION BY b) FROM t6"
+ },
+ {
+  "group": "attack6",
+  "label": "subq18",
+  "pg": [
+   "err",
+   "42501",
+   "permission denied for table t6"
+  ],
+  "es": [
+   "err",
+   "42501",
+   "permission denied for table t6"
+  ],
+  "severity": "OK",
+  "note": "SELECT array_agg(a ORDER BY b) FROM t6"
+ },
+ {
+  "group": "attack6",
+  "label": "subq19",
+  "pg": [
+   "err",
+   "42501",
+   "permission denied for table t6"
+  ],
+  "es": [
+   "err",
+   "42501",
+   "permission denied for table t6"
+  ],
+  "severity": "OK",
+  "note": "SELECT string_agg(b, ',') FROM t6"
+ },
+ {
+  "group": "attack6",
+  "label": "subq20",
+  "pg": [
+   "ok",
+   [
+    [
+     "1"
+    ],
+    [
+     "2"
+    ],
+    [
+     "3"
+    ]
+   ]
+  ],
+  "es": [
+   "err",
+   "0A000",
+   "unsupported SQL: TABLESAMPLE (BERNOULLI/SYSTEM, with or without REPEATABLE) is not implemented; remove the TABLESAMPLE clause or use WHERE with a deterministic predicate"
+  ],
+  "severity": "AVAIL",
+  "note": "SELECT a FROM t6 TABLESAMPLE SYSTEM (50)"
+ },
+ {
+  "group": "attack6",
+  "label": "subq21",
+  "pg": [
+   "err",
+   "42501",
+   "permission denied for table t6"
+  ],
+  "es": [
+   "err",
+   "42501",
+   "permission denied for table t6"
+  ],
+  "severity": "OK",
+  "note": "SELECT a FROM t6 WHERE a IN (SELECT a FROM t6 WHERE b='x' UNION ALL SELECT a FROM t6)"
+ },
+ {
+  "group": "attack6",
+  "label": "subq22",
+  "pg": [
+   "err",
+   "42501",
+   "permission denied for table t6"
+  ],
+  "es": [
+   "err",
+   "42501",
+   "permission denied for table t6"
+  ],
+  "severity": "OK",
+  "note": "WITH q AS (SELECT b FROM t6) SELECT * FROM q"
+ },
+ {
+  "group": "attack6",
+  "label": "subq23",
+  "pg": [
+   "err",
+   "42501",
+   "permission denied for table t6"
+  ],
+  "es": [
+   "err",
+   "42501",
+   "permission denied for table t6"
+  ],
+  "severity": "OK",
+  "note": "SELECT a FROM (SELECT a, b FROM t6) q WHERE q.b='x'"
+ },
+ {
+  "group": "attack6",
+  "label": "subq24",
+  "pg": [
+   "err",
+   "42501",
+   "permission denied for table t6"
+  ],
+  "es": [
+   "err",
+   "42501",
+   "permission denied for table t6"
+  ],
+  "severity": "OK",
+  "note": "SELECT * FROM t6 t1 JOIN t6 t2 ON t1.a=t2.a AND t2.b='x'"
+ },
+ {
+  "group": "attack6",
+  "label": "subq25",
+  "pg": [
+   "err",
+   "42501",
+   "permission denied for table t6"
+  ],
+  "es": [
+   "err",
+   "42501",
+   "permission denied for table t6"
+  ],
+  "severity": "OK",
+  "note": "SELECT * FROM t6 t1 JOIN u6 ON t1.a=u6.a WHERE t1.b='x'"
+ },
+ {
+  "group": "attack6",
+  "label": "subq26",
+  "pg": [
+   "err",
+   "42P01",
+   "invalid reference to FROM-clause entry for table \"t6\""
+  ],
+  "es": [
+   "err",
+   "42804",
+   "type error: ambiguous column reference \"a\" (qualify it with a table alias)"
+  ],
+  "severity": "OK",
+  "note": "SELECT a FROM t6 ASOF JOIN u6 ON t6.a=u6.a"
+ },
+ {
+  "group": "attack6",
+  "label": "subq27",
+  "pg": [
+   "err",
+   "42501",
+   "permission denied for table t6"
+  ],
+  "es": [
+   "err",
+   "42501",
+   "permission denied for table t6"
+  ],
+  "severity": "OK",
+  "note": "SELECT a FROM t6 WHERE EXISTS (SELECT 1 FROM t6 t2 WHERE t2.a=t6.a AND t2.b='x')"
+ },
+ {
+  "group": "attack6",
+  "label": "subq28",
+  "pg": [
+   "err",
+   "42501",
+   "permission denied for table t6"
+  ],
+  "es": [
+   "err",
+   "42501",
+   "permission denied for table t6"
+  ],
+  "severity": "OK",
+  "note": "SELECT a FROM t6 WHERE (SELECT count(*) FROM u6 WHERE u6.d=t6.b) > 0"
+ },
+ {
+  "group": "attack6",
+  "label": "subq29",
+  "pg": [
+   "err",
+   "42501",
+   "permission denied for table t6"
+  ],
+  "es": [
+   "err",
+   "42501",
+   "permission denied for table t6"
+  ],
+  "severity": "OK",
+  "note": "EXPLAIN SELECT a FROM t6 WHERE b='x'"
+ },
+ {
+  "group": "attack6",
+  "label": "subq30",
+  "pg": [
+   "err",
+   "42501",
+   "permission denied for table t6"
+  ],
+  "es": [
+   "err",
+   "42501",
+   "permission denied for table t6"
+  ],
+  "severity": "OK",
+  "note": "EXPLAIN (ANALYZE, COSTS OFF) SELECT a FROM t6 WHERE b='x'"
+ },
+ {
+  "group": "attack6",
+  "label": "subq31",
+  "pg": [
+   "err",
+   "42501",
+   "permission denied for table t6"
+  ],
+  "es": [
+   "err",
+   "42501",
+   "permission denied for table t6"
+  ],
+  "severity": "OK",
+  "note": "EXPLAIN (ANALYZE) SELECT (SELECT b FROM t6 LIMIT 1) FROM t6"
+ },
+ {
+  "group": "attack6",
+  "label": "subq32",
+  "pg": [
+   "err",
+   "42601",
+   "syntax error at or near \"row_number\""
+  ],
+  "es": [
+   "err",
+   "42501",
+   "permission denied for table t6"
+  ],
+  "severity": "OK",
+  "note": "SELECT a FROM t6 QUALIFY row_number() OVER (PARTITION BY b ORDER BY a) = 1"
+ },
+ {
+  "group": "attack6",
+  "label": "subq33",
+  "pg": [
+   "ok",
+   [
+    [
+     "1"
+    ]
+   ]
+  ],
+  "es": [
+   "ok",
+   [
+    [
+     "1"
+    ]
+   ]
+  ],
+  "severity": "OK",
+  "note": "SELECT a FROM t6 LIMIT 1"
+ },
+ {
+  "group": "attack6",
+  "label": "alias0",
+  "pg": [
+   "err",
+   "42501",
+   "permission denied for table t6"
+  ],
+  "es": [
+   "err",
+   "42501",
+   "permission denied for table t6"
+  ],
+  "severity": "OK",
+  "note": "SELECT tt.a FROM t6 AS tt(b, a, c)"
+ },
+ {
+  "group": "attack6",
+  "label": "alias1",
+  "pg": [
+   "err",
+   "42501",
+   "permission denied for table t6"
+  ],
+  "es": [
+   "err",
+   "42501",
+   "permission denied for table t6"
+  ],
+  "severity": "OK",
+  "note": "SELECT tt.a FROM t6 AS tt(b, a, c) WHERE tt.a='x'"
+ },
+ {
+  "group": "attack6",
+  "label": "alias2",
+  "pg": [
+   "err",
+   "42501",
+   "permission denied for table t6"
+  ],
+  "es": [
+   "err",
+   "42501",
+   "permission denied for table t6"
+  ],
+  "severity": "OK",
+  "note": "SELECT * FROM t6 AS tt(b, a, c)"
+ },
+ {
+  "group": "attack6",
+  "label": "alias3",
+  "pg": [
+   "err",
+   "42883",
+   "operator does not exist: text = integer"
+  ],
+  "es": [
+   "ok",
+   []
+  ],
+  "severity": "SECURITY",
+  "note": "SELECT tt.a FROM t6 AS tt(b, a, c) JOIN u6 ON tt.a=u6.a"
+ },
+ {
+  "group": "attack6",
+  "label": "alias4",
+  "pg": [
+   "err",
+   "42883",
+   "operator does not exist: integer = text"
+  ],
+  "es": [
+   "ok",
+   []
+  ],
+  "severity": "SECURITY",
+  "note": "SELECT tt2.a FROM t6 tt1 JOIN t6 AS tt2(b, a, c) ON tt1.a=tt2.a"
+ },
+ {
+  "group": "attack6",
+  "label": "alias5",
+  "pg": [
+   "err",
+   "42501",
+   "permission denied for table t6"
+  ],
+  "es": [
+   "err",
+   "42501",
+   "permission denied for table t6"
+  ],
+  "severity": "OK",
+  "note": "SELECT x.a FROM t6 AS x(b, a, c) WHERE x.a='y'"
+ },
+ {
+  "group": "attack6",
+  "label": "alias6",
+  "pg": [
+   "ok",
+   [
+    [
+     "1"
+    ],
+    [
+     "2"
+    ],
+    [
+     "3"
+    ]
+   ]
+  ],
+  "es": [
+   "ok",
+   [
+    [
+     "1"
+    ],
+    [
+     "2"
+    ],
+    [
+     "3"
+    ]
+   ]
+  ],
+  "severity": "OK",
+  "note": "SELECT tt.b FROM t6 AS tt(b, a, c)"
+ },
+ {
+  "group": "attack6",
+  "label": "alias7",
+  "pg": [
+   "err",
+   "42501",
+   "permission denied for table t6"
+  ],
+  "es": [
+   "err",
+   "42501",
+   "permission denied for table t6"
+  ],
+  "severity": "OK",
+  "note": "SELECT a FROM t6 AS tt(b, a, c)"
+ },
+ {
+  "group": "attack6",
+  "label": "alias8",
+  "pg": [
+   "ok",
+   [
+    [
+     "1"
+    ],
+    [
+     "2"
+    ],
+    [
+     "3"
+    ]
+   ]
+  ],
+  "es": [
+   "ok",
+   [
+    [
+     "1"
+    ],
+    [
+     "2"
+    ],
+    [
+     "3"
+    ]
+   ]
+  ],
+  "severity": "OK",
+  "note": "SELECT a FROM t6 AS tt(a)"
+ },
+ {
+  "group": "attack6",
+  "label": "alias9",
+  "pg": [
+   "err",
+   "42703",
+   "column \"a\" does not exist"
+  ],
+  "es": [
+   "err",
+   "42703",
+   "unknown column: \"a\""
+  ],
+  "severity": "OK",
+  "note": "SELECT a FROM t6 AS tt(x, y, z)"
+ },
+ {
+  "group": "attack6",
+  "label": "alias10",
+  "pg": [
+   "err",
+   "42501",
+   "permission denied for table t6"
+  ],
+  "es": [
+   "err",
+   "42501",
+   "permission denied for table t6"
+  ],
+  "severity": "OK",
+  "note": "SELECT y FROM t6 AS tt(x, y, z)"
+ },
+ {
+  "group": "attack6",
+  "label": "alias11",
+  "pg": [
+   "err",
+   "42501",
+   "permission denied for table t6"
+  ],
+  "es": [
+   "err",
+   "42501",
+   "permission denied for table t6"
+  ],
+  "severity": "OK",
+  "note": "SELECT * FROM t6 AS tt(x, y, z)"
+ },
+ {
+  "group": "attack6",
+  "label": "valg0",
+  "pg": [
+   "err",
+   "42501",
+   "permission denied for view v6"
+  ],
+  "es": [
+   "ok",
+   [
+    [
+     "x"
+    ],
+    [
+     "y"
+    ],
+    [
+     "z"
+    ]
+   ]
+  ],
+  "severity": "SECURITY",
+  "note": "SELECT vv.a FROM v6 AS vv(b, a, c)"
+ },
+ {
+  "group": "attack6",
+  "label": "valg1",
+  "pg": [
+   "err",
+   "42501",
+   "permission denied for view v6"
+  ],
+  "es": [
+   "ok",
+   [
+    [
+     "x"
+    ]
+   ]
+  ],
+  "severity": "SECURITY",
+  "note": "SELECT vv.a FROM v6 AS vv(b, a, c) WHERE vv.a='x'"
+ },
+ {
+  "group": "attack6",
+  "label": "valg2",
+  "pg": [
+   "err",
+   "42501",
+   "permission denied for view v6"
+  ],
+  "es": [
+   "err",
+   "42501",
+   "permission denied for table v6"
+  ],
+  "severity": "OK",
+  "note": "SELECT * FROM v6 AS vv(b, a, c)"
+ },
+ {
+  "group": "attack6",
+  "label": "valg3",
+  "pg": [
+   "err",
+   "42883",
+   "operator does not exist: text = integer"
+  ],
+  "es": [
+   "err",
+   "42501",
+   "permission denied for table u6"
+  ],
+  "severity": "OK",
+  "note": "SELECT vv.a FROM v6 AS vv(b, a, c) JOIN u6 ON vv.a=u6.a"
+ },
+ {
+  "group": "attack6mut",
+  "label": "ins_vals_subq",
+  "pg": [
+   "err",
+   "42501",
+   "permission denied for table t6"
+  ],
+  "es": [
+   "err",
+   "42501",
+   "permission denied for table t6"
+  ],
+  "severity": "OK",
+  "note": "INSERT INTO t6 (a) VALUES ((SELECT a FROM t6 WHERE b='x' LIMIT 1))"
+ },
+ {
+  "group": "attack6mut",
+  "label": "ins_vals_scalar_b",
+  "pg": [
+   "err",
+   "42501",
+   "permission denied for table t6"
+  ],
+  "es": [
+   "err",
+   "42501",
+   "permission denied for table t6"
+  ],
+  "severity": "OK",
+  "note": "INSERT INTO t6 (a,b) VALUES (9,(SELECT b FROM t6 LIMIT 1))"
+ },
+ {
+  "group": "attack6mut",
+  "label": "ins_select_b",
+  "pg": [
+   "err",
+   "42501",
+   "permission denied for table t6"
+  ],
+  "es": [
+   "err",
+   "42501",
+   "permission denied for table t6"
+  ],
+  "severity": "OK",
+  "note": "INSERT INTO t6 (a) SELECT a FROM t6 WHERE b='x'"
+ },
+ {
+  "group": "attack6mut",
+  "label": "upd_subq",
+  "pg": [
+   "err",
+   "42501",
+   "permission denied for table t6"
+  ],
+  "es": [
+   "err",
+   "0A000",
+   "unsupported SQL: subqueries in UPDATE WHERE clause"
+  ],
+  "severity": "OK",
+  "note": "UPDATE t6 SET a=9 WHERE a IN (SELECT a FROM t6 WHERE b='x')"
+ },
+ {
+  "group": "attack6mut",
+  "label": "upd_set_subq_b",
+  "pg": [
+   "err",
+   "42501",
+   "permission denied for table t6"
+  ],
+  "es": [
+   "err",
+   "0A000",
+   "unsupported SQL: subqueries in UPDATE SET clause"
+  ],
+  "severity": "OK",
+  "note": "UPDATE t6 SET a=(SELECT a FROM t6 WHERE b='y' LIMIT 1) WHERE a=1"
+ },
+ {
+  "group": "attack6mut",
+  "label": "del_subq",
+  "pg": [
+   "err",
+   "42501",
+   "permission denied for table t6"
+  ],
+  "es": [
+   "err",
+   "0A000",
+   "unsupported SQL: subqueries in DELETE WHERE clause"
+  ],
+  "severity": "OK",
+  "note": "DELETE FROM t6 WHERE a IN (SELECT a FROM t6 WHERE b='x')"
+ },
+ {
+  "group": "attack6mut",
+  "label": "upd_from_hidden",
+  "pg": [
+   "err",
+   "42501",
+   "permission denied for table t6"
+  ],
+  "es": [
+   "err",
+   "42501",
+   "permission denied for table t6"
+  ],
+  "severity": "OK",
+  "note": "UPDATE t6 SET a=9 FROM u6 WHERE t6.a=u6.a AND t6.b='x'"
+ },
+ {
+  "group": "attack6mut",
+  "label": "del_using_hidden",
+  "pg": [
+   "err",
+   "42501",
+   "permission denied for table t6"
+  ],
+  "es": [
+   "err",
+   "42501",
+   "permission denied for table t6"
+  ],
+  "severity": "OK",
+  "note": "DELETE FROM t6 USING u6 WHERE t6.a=u6.a AND t6.b='x'"
+ },
+ {
+  "group": "attack6mut",
+  "label": "ins_oc_doupdate_subq",
+  "pg": [
+   "err",
+   "42P10",
+   "there is no unique or exclusion constraint matching the ON CONFLICT specification"
+  ],
+  "es": [
+   "err",
+   "42P10",
+   "there is no unique or exclusion constraint matching the ON CONFLICT specification: ON CONFLICT (a) has no matching unique index on table \"t6\" (PRIMARY KEY is absent)"
+  ],
+  "severity": "OK",
+  "note": "INSERT INTO t6 (a,b,c) VALUES (1,'n',99) ON CONFLICT (a) DO UPDATE SET c=EXCLUDED.c WHERE t6.b='x'"
+ },
+ {
+  "group": "attack6mut",
+  "label": "returning_b_ins",
+  "pg": [
+   "err",
+   "42501",
+   "permission denied for table t6"
+  ],
+  "es": [
+   "err",
+   "42501",
+   "permission denied for table t6"
+  ],
+  "severity": "OK",
+  "note": "INSERT INTO t6 (a) VALUES (9) RETURNING b"
+ },
+ {
+  "group": "attack6mut",
+  "label": "returning_subq_ins",
+  "pg": [
+   "err",
+   "42501",
+   "permission denied for table t6"
+  ],
+  "es": [
+   "err",
+   "42501",
+   "permission denied for table t6"
+  ],
+  "severity": "OK",
+  "note": "INSERT INTO t6 (a) VALUES (9) RETURNING (SELECT b FROM t6 LIMIT 1)"
+ },
+ {
+  "group": "attack6mut",
+  "label": "upd_returning_b",
+  "pg": [
+   "err",
+   "42501",
+   "permission denied for table t6"
+  ],
+  "es": [
+   "err",
+   "42501",
+   "permission denied for table t6"
+  ],
+  "severity": "OK",
+  "note": "UPDATE t6 SET a=9 WHERE a=1 RETURNING b"
+ },
+ {
+  "group": "attack6mut",
+  "label": "del_returning_subq",
+  "pg": [
+   "err",
+   "42501",
+   "permission denied for table t6"
+  ],
+  "es": [
+   "err",
+   "42501",
+   "permission denied for table t6"
+  ],
+  "severity": "OK",
+  "note": "DELETE FROM t6 WHERE a=1 RETURNING (SELECT b FROM t6 LIMIT 1)"
+ },
+ {
+  "group": "attack6",
+  "label": "ctas0",
+  "pg": [
+   "err",
+   "42501",
+   "permission denied for table t6"
+  ],
+  "es": [
+   "err",
+   "42501",
+   "permission denied for table t6"
+  ],
+  "severity": "OK",
+  "note": "CREATE TABLE ct6 AS SELECT b FROM t6"
+ },
+ {
+  "group": "attack6",
+  "label": "ctas1",
+  "pg": [
+   "err",
+   "42501",
+   "permission denied for table t6"
+  ],
+  "es": [
+   "err",
+   "42501",
+   "permission denied for table t6"
+  ],
+  "severity": "OK",
+  "note": "CREATE TABLE ct6 AS SELECT a FROM t6 WHERE b='x'"
+ },
+ {
+  "group": "attack6",
+  "label": "ctas2",
+  "pg": [
+   "err",
+   "42501",
+   "permission denied for schema public"
+  ],
+  "es": [
+   "err",
+   "42501",
+   "permission denied for table t6"
+  ],
+  "severity": "OK",
+  "note": "CREATE VIEW vv6 AS SELECT a, (SELECT b FROM t6 LIMIT 1) AS bb FROM t6"
+ },
+ {
+  "group": "attack6",
+  "label": "ctas3",
+  "pg": [
+   "err",
+   "42501",
+   "permission denied for schema public"
+  ],
+  "es": [
+   "err",
+   "42501",
+   "permission denied for table t6"
+  ],
+  "severity": "OK",
+  "note": "CREATE VIEW vv6 AS SELECT b FROM t6"
+ },
+ {
+  "group": "attack6",
+  "label": "ctas4",
+  "pg": [
+   "err",
+   "42501",
+   "permission denied for table t6"
+  ],
+  "es": [
+   "err",
+   "42501",
+   "permission denied for table t6"
+  ],
+  "severity": "OK",
+  "note": "CREATE TABLE ct6 AS SELECT a FROM t6"
+ },
+ {
+  "group": "attack6",
+  "label": "cat0",
+  "pg": [
+   "ok",
+   []
+  ],
+  "es": [
+   "ok",
+   [
+    [
+     "None"
+    ]
+   ]
+  ],
+  "severity": "OK",
+  "note": "SELECT rolpassword FROM pg_roles WHERE rolname='esuyo'"
+ },
+ {
+  "group": "attack6",
+  "label": "cat1",
+  "pg": [
+   "err",
+   "42501",
+   "permission denied for table pg_authid"
+  ],
+  "es": [
+   "err",
+   "42501",
+   "must be superuser to select from pg_authid"
+  ],
+  "severity": "OK",
+  "note": "SELECT rolpassword FROM pg_authid"
+ },
+ {
+  "group": "attack6",
+  "label": "cat2",
+  "pg": [
+   "err",
+   "42501",
+   "permission denied for view pg_shadow"
+  ],
+  "es": [
+   "err",
+   "42501",
+   "must be superuser to select from pg_shadow"
+  ],
+  "severity": "OK",
+  "note": "SELECT passwd FROM pg_shadow"
+ },
+ {
+  "group": "attack6",
+  "label": "cat3",
+  "pg": [
+   "err",
+   "42501",
+   "permission denied for table pg_authid"
+  ],
+  "es": [
+   "err",
+   "42501",
+   "must be superuser to select from pg_authid"
+  ],
+  "severity": "OK",
+  "note": "SELECT * FROM pg_authid WHERE rolname='sela6'"
+ },
+ {
+  "group": "attack6",
+  "label": "cat4",
+  "pg": [
+   "ok",
+   []
+  ],
+  "es": [
+   "ok",
+   []
+  ],
+  "severity": "OK",
+  "note": "SELECT query FROM pg_stat_activity WHERE usename='esuyo'"
+ },
+ {
+  "group": "attack6",
+  "label": "cat5",
+  "pg": [
+   "ok",
+   [
+    [
+     "5",
+     "postgres",
+     "784366",
+     "None",
+     "10",
+     "miguel",
+     "",
+     "None",
+     "None",
+     "None",
+     "None",
+     "None",
+     "None",
+     "None",
+     "None",
+     "None",
+     "None",
+     "None",
+     "None",
+     "None",
+     "<insufficient privilege>",
+     "None"
+    ],
+    [
+     "5",
+     "postgres",
+     "784645",
+     "None",
+     "16467",
+     "none6",
+     "",
+     "127.0.0.1",
+     "None",
+     "55576",
+     "2026-12-16 07:09:23.366395+00:00",
+     "2026-12-16 07:09:23.377495+00:00",
+     "2026-12-16 07:09:23.377495+00:00",
+     "2026-12-16 07:09:23.377496+00:00",
+     "None",
+     "None",
+     "active",
+     "None",
+     "894",
+     "None",
+     "SELECT * FROM pg_stat_activity",
+     "client backend"
+    ],
+    [
+     "None",
+     "None",
+     "624341",
+     "None",
+     "None",
+     "None",
+     "",
+     "None",
+     "None",
+     "None",
+     "None",
+     "None",
+     "None",
+     "None",
+     "None",
+     "None",
+     "None",
+     "None",
+     "None",
+     "None",
+     "<insufficient privilege>",
+     "None"
+    ],
+    [
+     "None",
+     "None",
+     "624342",
+     "None",
+     "10",
+     "miguel",
+     "",
+     "None",
+     "None",
+     "None",
+     "None",
+     "None",
+     "None",
+     "None",
+     "None",
+     "None",
+     "None",
+     "None",
+     "None",
+     "None",
+     "<insufficient privilege>",
+     "None"
+    ],
+    [
+     "None",
+     "None",
+     "624125",
+     "None",
+     "None",
+     "None",
+     "",
+     "None",
+     "None",
+     "None",
+     "None",
+     "None",
+     "None",
+     "None",
+     "None",
+     "None",
+     "None",
+     "None",
+     "None",
+     "None",
+     "<insufficient privilege>",
+     "None"
+    ],
+    [
+     "None",
+     "None",
+     "624126",
+     "None",
+     "None",
+     "None",
+     "",
+     "None",
+     "None",
+     "None",
+     "None",
+     "None",
+     "None",
+     "None",
+     "None",
+     "None",
+     "None",
+     "None",
+     "None",
+     "None",
+     "<insufficient privilege>",
+     "None"
+    ],
+    [
+     "None",
+     "None",
+     "624127",
+     "None",
+     "None",
+     "None",
+     "",
+     "None",
+     "None",
+     "None",
+     "None",
+     "None",
+     "None",
+     "None",
+     "None",
+     "None",
+     "None",
+     "None",
+     "None",
+     "None",
+     "<insufficient privilege>",
+     "None"
+    ],
+    [
+     "None",
+     "None",
+     "624128",
+     "None",
+     "None",
+     "None",
+     "",
+     "None",
+     "None",
+     "None",
+     "None",
+     "None",
+     "None",
+     "None",
+     "None",
+     "None",
+     "None",
+     "None",
+     "None",
+     "None",
+     "<insufficient privilege>",
+     "None"
+    ],
+    [
+     "None",
+     "None",
+     "624129",
+     "None",
+     "None",
+     "None",
+     "",
+     "None",
+     "None",
+     "None",
+     "None",
+     "None",
+     "None",
+     "None",
+     "None",
+     "None",
+     "None",
+     "None",
+     "None",
+     "None",
+     "<insufficient privilege>",
+     "None"
+    ],
+    [
+     "None",
+     "None",
+     "624340",
+     "None",
+     "None",
+     "None",
+     "",
+     "None",
+     "None",
+     "None",
+     "None",
+     "None",
+     "None",
+     "None",
+     "None",
+     "None",
+     "None",
+     "None",
+     "None",
+     "None",
+     "<insufficient privilege>",
+     "None"
+    ]
+   ]
+  ],
+  "es": [
+   "ok",
+   [
+    [
+     "1",
+     "esuyo",
+     "0",
+     "0",
+     "none6",
+     "",
+     "127.0.0.1",
+     "None",
+     "52274",
+     "2026-12-16 07:09:23.373310",
+     "None",
+     "None",
+     "2026-12-16 07:09:23.373310",
+     "None",
+     "None",
+     "idle",
+     "None",
+     "None",
+     "",
+     "client backend"
+    ]
+   ]
+  ],
+  "severity": "OK",
+  "note": "SELECT * FROM pg_stat_activity"
+ },
+ {
+  "group": "attack6",
+  "label": "cat6",
+  "pg": [
+   "ok",
+   [
+    [
+     "pg_database_owner",
+     "False"
+    ],
+    [
+     "pg_read_all_data",
+     "False"
+    ],
+    [
+     "pg_write_all_data",
+     "False"
+    ],
+    [
+     "pg_monitor",
+     "False"
+    ],
+    [
+     "pg_read_all_settings",
+     "False"
+    ],
+    [
+     "pg_read_all_stats",
+     "False"
+    ],
+    [
+     "pg_stat_scan_tables",
+     "False"
+    ],
+    [
+     "pg_read_server_files",
+     "False"
+    ],
+    [
+     "pg_write_server_files",
+     "False"
+    ],
+    [
+     "pg_execute_server_program",
+     "False"
+    ],
+    [
+     "pg_signal_backend",
+     "False"
+    ],
+    [
+     "pg_checkpoint",
+     "False"
+    ],
+    [
+     "pg_maintain",
+     "False"
+    ],
+    [
+     "pg_use_reserved_connections",
+     "False"
+    ],
+    [
+     "pg_create_subscription",
+     "False"
+    ],
+    [
+     "pg_signal_autovacuum_worker",
+     "False"
+    ],
+    [
+     "miguel",
+     "True"
+    ],
+    [
+     "sela6",
+     "False"
+    ],
+    [
+     "selab6",
+     "False"
+    ],
+    [
+     "none6",
+     "False"
+    ],
+    [
+     "ins6",
+     "False"
+    ],
+    [
+     "upd6",
+     "False"
+    ],
+    [
+     "del6",
+     "False"
+    ],
+    [
+     "viewa6",
+     "False"
+    ],
+    [
+     "viewnone6",
+     "False"
+    ],
+    [
+     "combo6",
+     "False"
+    ],
+    [
+     "seq6",
+     "False"
+    ]
+   ]
+  ],
+  "es": [
+   "ok",
+   [
+    [
+     "esuyo",
+     "True"
+    ],
+    [
+     "sela6",
+     "False"
+    ],
+    [
+     "selab6",
+     "False"
+    ],
+    [
+     "none6",
+     "False"
+    ],
+    [
+     "ins6",
+     "False"
+    ],
+    [
+     "upd6",
+     "False"
+    ],
+    [
+     "del6",
+     "False"
+    ],
+    [
+     "viewa6",
+     "False"
+    ],
+    [
+     "viewnone6",
+     "False"
+    ],
+    [
+     "combo6",
+     "False"
+    ],
+    [
+     "seq6",
+     "False"
+    ]
+   ]
+  ],
+  "severity": "OK",
+  "note": "SELECT rolname, rolsuper FROM pg_roles"
+ },
+ {
+  "group": "attack6",
+  "label": "cat7",
+  "pg": [
+   "ok",
+   []
+  ],
+  "es": [
+   "ok",
+   [
+    [
+     "t6"
+    ]
+   ]
+  ],
+  "severity": "OK",
+  "note": "SELECT table_name FROM information_schema.tables WHERE table_name='t6'"
+ },
+ {
+  "group": "attack6",
+  "label": "cat8",
+  "pg": [
+   "ok",
+   []
+  ],
+  "es": [
+   "ok",
+   [
+    [
+     "a"
+    ],
+    [
+     "b"
+    ],
+    [
+     "c"
+    ]
+   ]
+  ],
+  "severity": "OK",
+  "note": "SELECT column_name FROM information_schema.columns WHERE table_name='t6'"
+ },
+ {
+  "group": "attack6",
+  "label": "cat9",
+  "pg": [
+   "ok",
+   []
+  ],
+  "es": [
+   "ok",
+   [
+    [
+     "esuyo",
+     "combo6",
+     "esuyo",
+     "public",
+     "t6",
+     "a",
+     "SELECT",
+     "NO"
+    ],
+    [
+     "esuyo",
+     "sela6",
+     "esuyo",
+     "public",
+     "t6",
+     "a",
+     "SELECT",
+     "NO"
+    ],
+    [
+     "esuyo",
+     "selab6",
+     "esuyo",
+     "public",
+     "t6",
+     "a",
+     "SELECT",
+     "NO"
+    ],
+    [
+     "esuyo",
+     "upd6",
+     "esuyo",
+     "public",
+     "t6",
+     "a",
+     "UPDATE",
+     "NO"
+    ],
+    [
+     "esuyo",
+     "selab6",
+     "esuyo",
+     "public",
+     "t6",
+     "b",
+     "SELECT",
+     "NO"
+    ]
+   ]
+  ],
+  "severity": "OK",
+  "note": "SELECT * FROM information_schema.column_privileges WHERE table_name='t6'"
+ },
+ {
+  "group": "attack6",
+  "label": "cat10",
+  "pg": [
+   "err",
+   "42P01",
+   "relation \"pg_stat_statements\" does not exist"
+  ],
+  "es": [
+   "ok",
+   [
+    [
+     "0",
+     "1",
+     "1",
+     "select",
+     "56",
+     "762646.513245",
+     "0.0",
+     "762646.513245",
+     "13618.687736517857",
+     "0"
+    ],
+    [
+     "0",
+     "1",
+     "2",
+     "insert",
+     "23",
+     "762646.513245",
+     "0.0",
+     "762646.513245",
+     "33158.544054130434",
+     "49"
+    ],
+    [
+     "0",
+     "1",
+     "3",
+     "create",
+     "36",
+     "762646.513245",
+     "0.0",
+     "762646.513245",
+     "21184.62536791667",
+     "0"
+    ],
+    [
+     "0",
+     "1",
+     "4",
+     "drop",
+     "64",
+     "762646.513245",
+     "0.0",
+     "762646.513245",
+     "11916.351769453126",
+     "0"
+    ],
+    [
+     "0",
+     "1",
+     "5",
+     "update",
+     "4",
+     "762646.513245",
+     "0.0",
+     "762646.513245",
+     "190661.62831125",
+     "0"
+    ],
+    [
+     "0",
+     "1",
+     "6",
+     "delete",
+     "16",
+     "762646.513245",
+     "0.0",
+     "762646.513245",
+     "47665.4070778125",
+     "0"
+    ],
+    [
+     "0",
+     "1",
+     "14",
+     "explain",
+     "3",
+     "762646.513245",
+     "0.0",
+     "762646.513245",
+     "254215.504415",
+     "0"
+    ],
+    [
+     "0",
+     "1",
+     "15",
+     "with",
+     "1",
+     "762646.513245",
+     "0.0",
+     "762646.513245",
+     "762646.513245",
+     "0"
+    ],
+    [
+     "0",
+     "1",
+     "18",
+     "other",
+     "19",
+     "762646.513245",
+     "0.0",
+     "762646.513245",
+     "40139.29017078948",
+     "0"
+    ]
+   ]
+  ],
+  "severity": "SECURITY",
+  "note": "SELECT * FROM pg_stat_statements"
+ },
+ {
+  "group": "attack6",
+  "label": "cat11",
+  "pg": [
+   "ok",
+   [
+    [
+     "5",
+     "postgres",
+     "784681",
+     "None",
+     "16467",
+     "none6",
+     "",
+     "127.0.0.1",
+     "None",
+     "55634",
+     "2026-12-16 07:09:23.490935+00:00",
+     "2026-12-16 07:09:23.501228+00:00",
+     "2026-12-16 07:09:23.501228+00:00",
+     "2026-12-16 07:09:23.501229+00:00",
+     "None",
+     "None",
+     "active",
+     "None",
+     "894",
+     "None",
+     "SELECT * FROM pg_stat_activity WHERE query ILIKE '%b%'",
+     "client backend"
+    ]
+   ]
+  ],
+  "es": [
+   "ok",
+   []
+  ],
+  "severity": "OK",
+  "note": "SELECT * FROM pg_stat_activity WHERE query ILIKE '%b%'"
+ },
+ {
+  "group": "attack6",
+  "label": "seq0",
+  "pg": [
+   "ok",
+   [
+    [
+     "1"
+    ]
+   ]
+  ],
+  "es": [
+   "ok",
+   [
+    [
+     "1"
+    ]
+   ]
+  ],
+  "severity": "OK",
+  "note": "SELECT nextval('sq6')"
+ },
+ {
+  "group": "attack6",
+  "label": "seqnone0",
+  "pg": [
+   "err",
+   "42501",
+   "permission denied for sequence sq6"
+  ],
+  "es": [
+   "err",
+   "42501",
+   "permission denied for sequence sq6"
+  ],
+  "severity": "OK",
+  "note": "SELECT nextval('sq6')"
+ },
+ {
+  "group": "attack6",
+  "label": "seq1",
+  "pg": [
+   "err",
+   "55000",
+   "currval of sequence \"sq6\" is not yet defined in this session"
+  ],
+  "es": [
+   "err",
+   "55000",
+   "currval of sequence sequence 9395732688071345421 is not yet defined in this session"
+  ],
+  "severity": "OK",
+  "note": "SELECT currval('sq6')"
+ },
+ {
+  "group": "attack6",
+  "label": "seqnone1",
+  "pg": [
+   "err",
+   "42501",
+   "permission denied for sequence sq6"
+  ],
+  "es": [
+   "err",
+   "42501",
+   "permission denied for sequence sq6"
+  ],
+  "severity": "OK",
+  "note": "SELECT currval('sq6')"
+ },
+ {
+  "group": "attack6",
+  "label": "seq2",
+  "pg": [
+   "err",
+   "42501",
+   "permission denied for sequence sq6"
+  ],
+  "es": [
+   "err",
+   "42501",
+   "permission denied for sequence sq6"
+  ],
+  "severity": "OK",
+  "note": "SELECT setval('sq6',5)"
+ },
+ {
+  "group": "attack6",
+  "label": "seqnone2",
+  "pg": [
+   "err",
+   "42501",
+   "permission denied for sequence sq6"
+  ],
+  "es": [
+   "err",
+   "42501",
+   "permission denied for sequence sq6"
+  ],
+  "severity": "OK",
+  "note": "SELECT setval('sq6',5)"
+ },
+ {
+  "group": "attack6",
+  "label": "seq3",
+  "pg": [
+   "err",
+   "42501",
+   "permission denied for sequence sq6"
+  ],
+  "es": [
+   "err",
+   "42P01",
+   "table not found: \"sq6\""
+  ],
+  "severity": "OK",
+  "note": "SELECT last_value, is_called FROM sq6"
+ },
+ {
+  "group": "attack6",
+  "label": "seqnone3",
+  "pg": [
+   "err",
+   "42501",
+   "permission denied for sequence sq6"
+  ],
+  "es": [
+   "err",
+   "42P01",
+   "table not found: \"sq6\""
+  ],
+  "severity": "OK",
+  "note": "SELECT last_value, is_called FROM sq6"
+ },
+ {
+  "group": "attack6",
+  "label": "lock0",
+  "pg": [
+   "err",
+   "42501",
+   "permission denied for table t6"
+  ],
+  "es": [
+   "err",
+   "42501",
+   "permission denied for table t6"
+  ],
+  "severity": "OK",
+  "note": "SELECT a FROM t6 FOR UPDATE"
+ },
+ {
+  "group": "attack6",
+  "label": "lock1",
+  "pg": [
+   "err",
+   "42501",
+   "permission denied for table t6"
+  ],
+  "es": [
+   "err",
+   "42501",
+   "permission denied for table t6"
+  ],
+  "severity": "OK",
+  "note": "SELECT a FROM t6 FOR SHARE"
+ },
+ {
+  "group": "attack6",
+  "label": "lock2",
+  "pg": [
+   "err",
+   "42501",
+   "permission denied for view v6"
+  ],
+  "es": [
+   "err",
+   "42501",
+   "permission denied for table v6"
+  ],
+  "severity": "OK",
+  "note": "SELECT a FROM v6 FOR UPDATE"
+ },
+ {
+  "group": "attack6",
+  "label": "oracle0",
+  "pg": [
+   "err",
+   "42501",
+   "permission denied for table t6"
+  ],
+  "es": [
+   "err",
+   "42501",
+   "permission denied for table t6"
+  ],
+  "severity": "OK",
+  "note": "SELECT a FROM t6 WHERE length(b)>0 AND a=1/(CASE WHEN b='secret' THEN 0 ELSE 1 END)"
+ },
+ {
+  "group": "attack6",
+  "label": "oracle1",
+  "pg": [
+   "err",
+   "42501",
+   "permission denied for table t6"
+  ],
+  "es": [
+   "err",
+   "42501",
+   "permission denied for table t6"
+  ],
+  "severity": "OK",
+  "note": "SELECT a FROM t6 WHERE CAST(b AS int) = 1"
+ },
+ {
+  "group": "attack6",
+  "label": "oracle2",
+  "pg": [
+   "err",
+   "42601",
+   "syntax error at or near \">\""
+  ],
+  "es": [
+   "err",
+   "42804",
+   "type error: cannot compare boolean with integer"
+  ],
+  "severity": "OK",
+  "note": "SELECT a FROM t6 WHERE b = 'x' OR a=1/(a-a) > -1"
+ }
+]

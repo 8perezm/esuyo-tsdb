@@ -35,6 +35,30 @@ use super::proto::{
     parse_parameter_status, parse_parse, parse_query, read_cstr, GwError, GwResult,
 };
 use super::{CancelRegistry, CancelTarget, ClusterState, GatewayConfig, NodeInfo, PidAllocator};
+
+/// Mock password for an unknown gateway role (M-3): derived from the
+/// *server* password with HMAC-SHA-256, so it is deterministic for
+/// the server but unknowable to a client - no presented credential
+/// can match it, and the exchange fails with the same 28P01 as a
+/// wrong password for the real user.
+fn mock_gateway_password(server_password: &str, user: &str) -> String {
+    use hmac::{Hmac, KeyInit, Mac};
+    use sha2::Sha256;
+    type HmacSha256 = Hmac<Sha256>;
+    let key = if server_password.is_empty() {
+        "esuyo-gateway-mock-server-secret"
+    } else {
+        server_password
+    };
+    let mut mac = HmacSha256::new_from_slice(key.as_bytes()).expect("hmac accepts any key length");
+    mac.update(b"esuyo-gateway-mock-password:v1:");
+    mac.update(user.as_bytes());
+    let mut out = String::with_capacity(64);
+    for b in mac.finalize().into_bytes() {
+        out.push_str(&format!("{b:02x}"));
+    }
+    out
+}
 use crate::pg::AuthMode;
 use crate::repl::state::Role;
 
@@ -223,6 +247,9 @@ struct BatchPlan {
     executes: bool,
     /// Batch contains a Parse (prepare-only batches).
     has_parse: bool,
+    /// Batch executes a write-class statement while the session's
+    /// role is read-only (refused at the gateway with 42501).
+    write_violation: bool,
 }
 
 fn hash_str(s: &str) -> u64 {
@@ -419,6 +446,14 @@ struct Session {
     /// answered by the gateway itself (its `ReadyForQuery` carries
     /// the gateway's tx status), not forwarded to a backend.
     pending_sync_virtual: bool,
+    /// Authenticated catalog role for this client (`None` = the
+    /// configured gateway user on the pre-roles path). Applied to
+    /// every backend connection via SET SESSION AUTHORIZATION.
+    auth_user: Option<String>,
+    /// True when `auth_user` holds no write privilege anywhere:
+    /// write-classified batches are refused locally (42501) before
+    /// routing; the backend enforces per-table regardless.
+    read_only_role: bool,
 }
 
 impl Session {
@@ -457,6 +492,30 @@ impl Session {
         let sets = self.session_sets.clone();
         let mut conn =
             BackendConn::connect(node, spec.pg_addr, &self.cfg, &self.start_params).await?;
+        // Applying the client's authenticated catalog role: the
+        // backend connection logged in as the (superuser) backend
+        // user, so SET SESSION AUTHORIZATION is permitted there and
+        // the backend then enforces this role's privileges on every
+        // statement of this connection. Fail closed on refusal.
+        if let Some(user) = &self.auth_user {
+            if user != &self.cfg.backend_user {
+                let sql = format!("SET SESSION AUTHORIZATION {}", quote_ident(user));
+                match conn
+                    .internal_simple_query(&sql, Duration::from_secs(5))
+                    .await
+                {
+                    Ok(_) => {}
+                    Err(GwError::Closed) | Err(GwError::Io(_)) => {
+                        return Err(GwError::Closed);
+                    }
+                    Err(e) => {
+                        return Err(GwError::Protocol(format!(
+                            "backend refused session authorization for role {user:?}: {e}"
+                        )));
+                    }
+                }
+            }
+        }
         // Replay session SETs recorded from the client.
         for sql in &sets {
             match conn
@@ -639,6 +698,85 @@ struct StartupParams {
     options: String,
 }
 
+/// Auth material for one catalog role, fetched from the leader over
+/// the internal superuser-only `esuyo_role_verifier` channel.
+#[derive(Debug, Clone)]
+struct RoleAuthInfo {
+    login: bool,
+    superuser: bool,
+    verifier: String,
+    md5_hex: String,
+    has_write: bool,
+}
+
+fn quote_ident(name: &str) -> String {
+    format!("\"{}\"", name.replace('"', "\"\""))
+}
+
+/// First cell of a DataRow payload as text (None = NULL/short).
+fn parse_first_cell(payload: &[u8]) -> Option<String> {
+    if payload.len() < 6 {
+        return None;
+    }
+    let len = i32::from_be_bytes(payload[2..6].try_into().ok()?);
+    if len < 0 {
+        return None;
+    }
+    let len = len as usize;
+    let cell = payload.get(6..6 + len)?;
+    String::from_utf8(cell.to_vec()).ok()
+}
+
+/// Fetch `user`'s auth info from the current leader via a short-lived
+/// backend-user connection: `SELECT esuyo_role_verifier('<user>')`.
+/// `None` = unknown role, no leader, or any transport/SQL failure
+/// (callers fail closed with dummy material / does-not-exist).
+async fn fetch_role_auth_info(
+    cluster: &ClusterState,
+    cfg: &GatewayConfig,
+    user: &str,
+) -> Option<RoleAuthInfo> {
+    let infos = cluster.snapshot().await;
+    let leader = ClusterState::leader_from(&infos)?;
+    let spec = cluster.node_spec(leader)?;
+    let start = BackendStartParams {
+        application_name: Some("esuyo-gateway-role-auth".to_string()),
+        client_encoding: Some("UTF8".to_string()),
+        ..Default::default()
+    };
+    let mut conn = BackendConn::connect(leader, spec.pg_addr, cfg, &start)
+        .await
+        .ok()?;
+    let sql = format!("SELECT esuyo_role_verifier('{}')", user.replace('\'', "''"));
+    let result = conn
+        .internal_simple_query(&sql, Duration::from_secs(5))
+        .await;
+    conn.close().await;
+    let messages = result.ok()?;
+    for (tag, payload) in &messages {
+        if *tag == b'E' {
+            return None;
+        }
+        if *tag == b'D' {
+            let text = parse_first_cell(payload)?;
+            let parts: Vec<&str> = text.split('|').collect();
+            if parts.len() != 6 {
+                return None;
+            }
+            return Some(RoleAuthInfo {
+                login: parts[0] == "1",
+                superuser: parts[1] == "1",
+                verifier: parts[2].to_string(),
+                md5_hex: parts[3].to_string(),
+                has_write: parts[5] == "1",
+            });
+        }
+    }
+    None
+}
+
+pub type PermitSlot = std::sync::Arc<std::sync::Mutex<Option<tokio::sync::OwnedSemaphorePermit>>>;
+
 pub async fn handle_connection(
     mut stream: TcpStream,
     peer: SocketAddr,
@@ -646,7 +784,12 @@ pub async fn handle_connection(
     cfg: std::sync::Arc<GatewayConfig>,
     registry: CancelRegistry,
     pid_alloc: std::sync::Arc<PidAllocator>,
+    permit: Option<tokio::sync::OwnedSemaphorePermit>,
 ) -> GwResult<()> {
+    // Round 6: the max_connections permit is released before a
+    // verified failure is parked (parked failures have their own
+    // budget in AuthThrottle and must never exhaust the pool).
+    let permit_slot: PermitSlot = std::sync::Arc::new(std::sync::Mutex::new(permit));
     // One fixed deadline covers negotiation and every auth read below,
     // so repeated SSL/GSS requests or trickled bytes cannot extend it.
     let auth_deadline = tokio::time::Instant::now() + AUTH_DEADLINE;
@@ -728,19 +871,48 @@ pub async fn handle_connection(
         }
     };
 
-    // Only the configured user may terminate at the gateway.
+    // Only the configured user terminates at the gateway on the
+    // pre-roles path (main behaviour); any other user takes the
+    // catalog-role path below, and unknown/NOLOGIN roles run the
+    // same mock-credential exchange as a wrong password (M-3).
+    let known_user = params.user == cfg.user;
+    // Multi-user catalog roles: when the startup user is not the
+    // configured gateway user, fetch the role's auth material from
+    // the leader (internal superuser-only query over a short-lived
+    // backend-user connection) and terminate auth against the stored
+    // verifier. Unknown/NOLOGIN roles proceed against dummy material
+    // so password-mode failures are indistinguishable from a bad
+    // password. Trust mode has no password to fail, so it keeps the
+    // explicit does-not-exist refusal there.
+    let mut role_info: Option<RoleAuthInfo> = None;
+    let mut auth_user: Option<String> = None;
     if params.user != cfg.user {
-        let _ = proto::write_raw(
-            &mut stream,
-            &proto::msg_error_response(
-                "28000",
-                "FATAL",
-                &format!("role \"{}\" does not exist", params.user),
-            ),
-        )
-        .await;
-        return Ok(());
+        role_info = fetch_role_auth_info(&cluster, &cfg, &params.user).await;
+        if cfg.auth == AuthMode::Trust {
+            match &role_info {
+                Some(info) if info.login => {
+                    auth_user = Some(params.user.clone());
+                }
+                _ => {
+                    let _ = proto::write_raw(
+                        &mut stream,
+                        &proto::msg_error_response(
+                            "28000",
+                            "FATAL",
+                            &format!("role \"{}\" does not exist", params.user),
+                        ),
+                    )
+                    .await;
+                    return Ok(());
+                }
+            }
+        } else if matches!(&role_info, Some(info) if info.login) {
+            auth_user = Some(params.user.clone());
+        }
     }
+    let read_only_role = role_info
+        .as_ref()
+        .is_some_and(|i| i.login && !i.superuser && !i.has_write);
 
     // ---- consistency from startup options (validated eagerly) ----
     let mut consistency = Consistency::ReadYourWrites;
@@ -762,7 +934,19 @@ pub async fn handle_connection(
         }
     }
 
-    let password = cfg.password.clone().unwrap_or_default();
+    let password = if known_user {
+        cfg.password.clone().unwrap_or_default()
+    } else {
+        mock_gateway_password(cfg.password.as_deref().unwrap_or_default(), &params.user)
+    };
+
+    // M-4 / B3 (round 4): no pre-auth reservation or sleep. The
+    // credential exchange below runs immediately, so a correct
+    // password succeeds at once no matter what wrong attempts from
+    // this IP are queued; only a verified failure claims a delay,
+    // via `write_auth_failure`, before its error is sent. Trust
+    // mode has no password to guess.
+    let throttled = cfg.auth != AuthMode::Trust && cluster.auth_throttle.enabled();
 
     // ---- auth termination ----
     match cfg.auth {
@@ -787,18 +971,38 @@ pub async fn handle_connection(
             proto::write_raw(&mut stream, &proto::msg_authentication_cleartext())
                 .await
                 .map_err(|_| GwError::Closed)?;
+            let cleartext_ok = |got: &str| -> bool {
+                match &role_info {
+                    Some(info) if info.login && auth_user.is_some() => {
+                        !info.verifier.is_empty()
+                            && crate::sql::roles::verify_cleartext(&info.verifier, got.as_bytes())
+                    }
+                    _ => {
+                        auth_user.is_none()
+                            && crate::sql::roles::cleartext_password_matches(
+                                &password,
+                                got.as_bytes(),
+                            )
+                    }
+                }
+            };
             match read_password(&mut stream, AUTH_FRAME_BYTES, auth_deadline).await {
-                Some(got) if crate::rng::constant_time_eq(got.as_bytes(), password.as_bytes()) => {
+                Some(got) if cleartext_ok(&got) => {
                     let _ = proto::write_raw(&mut stream, &proto::msg_authentication_ok()).await;
                 }
                 _ => {
-                    let _ = proto::write_raw(
+                    write_auth_failure(
                         &mut stream,
-                        &proto::msg_error_response(
-                            "28P01",
-                            "FATAL",
-                            &format!("password authentication failed for user \"{}\"", cfg.user),
+                        &cluster.auth_throttle,
+                        throttled,
+                        peer.ip(),
+                        &params.user,
+                        "28P01",
+                        &format!(
+                            "password authentication failed for user \"{}\"",
+                            params.user
                         ),
+                        &permit_slot,
                     )
                     .await;
                     return Ok(());
@@ -826,19 +1030,34 @@ pub async fn handle_connection(
             proto::write_raw(&mut stream, &proto::msg_authentication_md5(&salt))
                 .await
                 .map_err(|_| GwError::Closed)?;
-            let expected = md5_password_response(&cfg.user, &password, &salt);
+            let expected = match &role_info {
+                Some(info) if info.login && auth_user.is_some() && !info.md5_hex.is_empty() => {
+                    crate::sql::roles::md5_wire_response(&info.md5_hex, &salt)
+                }
+                Some(_) => {
+                    // Unknown/passwordless role: dummy expected value
+                    // (same failure path as a bad password).
+                    crate::sql::roles::md5_wire_response("00000000000000000000000000000000", &salt)
+                }
+                None => md5_password_response(&cfg.user, &password, &salt),
+            };
             match read_password(&mut stream, AUTH_FRAME_BYTES, auth_deadline).await {
                 Some(got) if crate::rng::constant_time_eq(got.as_bytes(), expected.as_bytes()) => {
                     let _ = proto::write_raw(&mut stream, &proto::msg_authentication_ok()).await;
                 }
                 _ => {
-                    let _ = proto::write_raw(
+                    write_auth_failure(
                         &mut stream,
-                        &proto::msg_error_response(
-                            "28P01",
-                            "FATAL",
-                            &format!("password authentication failed for user \"{}\"", cfg.user),
+                        &cluster.auth_throttle,
+                        throttled,
+                        peer.ip(),
+                        &params.user,
+                        "28P01",
+                        &format!(
+                            "password authentication failed for user \"{}\"",
+                            params.user
                         ),
+                        &permit_slot,
                     )
                     .await;
                     return Ok(());
@@ -846,7 +1065,7 @@ pub async fn handle_connection(
             }
         }
         AuthMode::Scram => {
-            if cfg.password.is_none() {
+            if cfg.password.is_none() && auth_user.is_none() {
                 let _ = proto::write_raw(
                     &mut stream,
                     &proto::msg_error_response(
@@ -901,36 +1120,63 @@ pub async fn handle_connection(
                 .await;
                 return Ok(());
             };
-            // Empty SCRAM username = use the startup-packet user
-            // (already validated against cfg.user above).
-            if !scram_user.is_empty() && scram_user != cfg.user {
-                let _ = proto::write_raw(
-                    &mut stream,
-                    &proto::msg_error_response(
-                        "28000",
-                        "FATAL",
-                        &format!("role \"{scram_user}\" does not exist"),
-                    ),
-                )
-                .await;
-                return Ok(());
-            }
-            let (server_first, state) =
-                match proto::scram_server_first(&password, &nonce, &bare, &gs2) {
-                    Ok(v) => v,
-                    Err(_) => {
-                        let _ = proto::write_raw(
-                            &mut stream,
-                            &proto::msg_error_response(
-                                "28000",
-                                "FATAL",
-                                "gateway cannot generate authentication nonce",
-                            ),
-                        )
-                        .await;
-                        return Ok(());
-                    }
-                };
+            // Empty SCRAM username = use the startup-packet user.
+            // A mismatched SCRAM username must NOT be refused early
+            // (28000): it runs the exchange against dummy/mock
+            // credentials and fails 28P01 through the throttle at
+            // verification, like any other wrong password (M-3 +
+            // roles indistinguishable failures).
+            let scram_mismatch = !scram_user.is_empty() && scram_user != params.user;
+            let eff_password = if scram_mismatch {
+                mock_gateway_password(cfg.password.as_deref().unwrap_or_default(), &scram_user)
+            } else {
+                password.clone()
+            };
+            let server_first_result = match &role_info {
+                Some(info) if info.login && auth_user.is_some() && !scram_mismatch => {
+                    let parts = crate::sql::roles::parse_verifier(&info.verifier)
+                        .unwrap_or_else(crate::Engine::dummy_scram_parts);
+                    proto::scram_server_first_verifier(
+                        &parts.salt,
+                        parts.iterations,
+                        &parts.stored_key,
+                        &parts.server_key,
+                        &nonce,
+                        &bare,
+                        &gs2,
+                    )
+                }
+                Some(_) => {
+                    // Unknown/NOLOGIN/passwordless role: dummy
+                    // verifier, same failure path as a bad password.
+                    let parts = crate::Engine::dummy_scram_parts();
+                    proto::scram_server_first_verifier(
+                        &parts.salt,
+                        parts.iterations,
+                        &parts.stored_key,
+                        &parts.server_key,
+                        &nonce,
+                        &bare,
+                        &gs2,
+                    )
+                }
+                None => proto::scram_server_first(&eff_password, &nonce, &bare, &gs2),
+            };
+            let (server_first, state) = match server_first_result {
+                Ok(v) => v,
+                Err(_) => {
+                    let _ = proto::write_raw(
+                        &mut stream,
+                        &proto::msg_error_response(
+                            "28000",
+                            "FATAL",
+                            "gateway cannot generate authentication nonce",
+                        ),
+                    )
+                    .await;
+                    return Ok(());
+                }
+            };
             proto::write_raw(
                 &mut stream,
                 &proto::msg_authentication_sasl_continue(&server_first),
@@ -952,19 +1198,30 @@ pub async fn handle_connection(
                     let _ = proto::write_raw(&mut stream, &proto::msg_authentication_ok()).await;
                 }
                 None => {
-                    let _ = proto::write_raw(
+                    write_auth_failure(
                         &mut stream,
-                        &proto::msg_error_response(
-                            "28P01",
-                            "FATAL",
-                            &format!("password authentication failed for user \"{}\"", cfg.user),
+                        &cluster.auth_throttle,
+                        throttled,
+                        peer.ip(),
+                        &params.user,
+                        "28P01",
+                        &format!(
+                            "password authentication failed for user \"{}\"",
+                            params.user
                         ),
+                        &permit_slot,
                     )
                     .await;
                     return Ok(());
                 }
             }
         }
+    }
+
+    if cfg.auth != AuthMode::Trust {
+        cluster
+            .auth_throttle
+            .record_success(peer.ip(), &params.user);
     }
 
     // ---- session identity + greeting ----
@@ -1043,6 +1300,8 @@ pub async fn handle_connection(
         attempt_saw_error: false,
         awaiting_sync: None,
         pending_sync_virtual: false,
+        auth_user,
+        read_only_role,
     };
 
     // ---- batch loop ----
@@ -1054,6 +1313,48 @@ pub async fn handle_connection(
         conn.close().await;
     }
     result
+}
+
+/// Send an authentication-failure response, charging the throttle
+/// delay for the verified failure first (round-4 B3 design: only
+/// failing attempts pay; a correct password never reaches here).
+/// When the per-IP queue of delayed failures is full, the failure
+/// is refused immediately with the standard too-many-attempts error
+/// (`53300`) and no task is held sleeping.
+#[allow(clippy::too_many_arguments)]
+async fn write_auth_failure<W>(
+    stream: &mut W,
+    throttle: &crate::auth_throttle::AuthThrottle,
+    throttled: bool,
+    peer_ip: std::net::IpAddr,
+    user: &str,
+    code: &str,
+    message: &str,
+    permit_slot: &PermitSlot,
+) where
+    W: tokio::io::AsyncWrite + Unpin,
+{
+    if throttled {
+        match throttle.claim_failure(peer_ip, user) {
+            crate::auth_throttle::FailureDecision::Delayed(wait, permit) => {
+                if !wait.is_zero() {
+                    if let Ok(mut g) = permit_slot.lock() {
+                        let _ = g.take();
+                    }
+                    tokio::time::sleep(wait).await;
+                }
+                drop(permit);
+            }
+            crate::auth_throttle::FailureDecision::DropAfter(wait) => {
+                if let Ok(mut g) = permit_slot.lock() {
+                    let _ = g.take();
+                }
+                tokio::time::sleep(wait).await;
+                return;
+            }
+        }
+    }
+    let _ = proto::write_raw(stream, &proto::msg_error_response(code, "FATAL", message)).await;
 }
 
 async fn read_password<R>(
@@ -1229,6 +1530,23 @@ impl Session {
         if !word.eq_ignore_ascii_case("SET") && !word.eq_ignore_ascii_case("RESET") {
             return;
         }
+        // Identity statements are owned by the gateway (it applies
+        // the authenticated role itself via SET SESSION AUTHORIZATION
+        // on each backend connection). Recording a client-supplied
+        // SET ROLE / SET SESSION AUTHORIZATION would replay a forged
+        // identity onto fresh backends after that auth step; the
+        // backend also refuses forgeries, but fail closed here too
+        // and never replay client identity changes.
+        {
+            let rest = trimmed[word_end..].trim_start();
+            let rest_end = rest
+                .find(|c: char| !(c.is_ascii_alphabetic() || c == '_'))
+                .unwrap_or(rest.len());
+            let second = &rest[..rest_end];
+            if second.eq_ignore_ascii_case("role") || second.eq_ignore_ascii_case("session") {
+                return;
+            }
+        }
         // Append-only, coalescing only *consecutive* duplicates:
         // SET x='a'; SET x='b'; SET x='a' must replay ending at 'a',
         // which the old anywhere-dedup broke ('a' was dropped).
@@ -1257,6 +1575,7 @@ impl Session {
     /// the routing plan.
     fn plan_batch(&mut self, msgs: &[FrontendMsg]) -> BatchPlan {
         let mut plan = BatchPlan::default();
+        let mut saw_write = false;
         let mut any_virtual_ref = false;
         let mut any_nonvirtual_exec = false;
         let mut any_exec = false;
@@ -1271,6 +1590,9 @@ impl Session {
                     plan.has_parse = true;
                     if let Some((name, query)) = parse_parse(&msg.payload) {
                         let class = classify_one(&query);
+                        if matches!(class, Class::Write | Class::Begin { read_only: false }) {
+                            saw_write = true;
+                        }
                         let hint = extract_hint(&query);
                         let virtual_kind = detect_virtual(&query);
                         if virtual_kind.is_none() && matches!(class, Class::Session) {
@@ -1302,6 +1624,10 @@ impl Session {
                 b'B' => {
                     if let Some((portal, stmt)) = parse_bind(&msg.payload) {
                         if let Some(rec) = self.statements.get(&stmt) {
+                            if matches!(rec.class, Class::Write | Class::Begin { read_only: false })
+                            {
+                                saw_write = true;
+                            }
                             plan.decision = combine(plan.decision, rec.class);
                             if plan.hint.is_none() {
                                 plan.hint = rec.hint;
@@ -1372,6 +1698,12 @@ impl Session {
                         }
                         match self.statements.get(&stmt_name) {
                             Some(rec) => {
+                                if matches!(
+                                    rec.class,
+                                    Class::Write | Class::Begin { read_only: false }
+                                ) {
+                                    saw_write = true;
+                                }
                                 plan.decision = combine(plan.decision, rec.class);
                                 if plan.hint.is_none() {
                                     plan.hint = rec.hint;
@@ -1420,6 +1752,9 @@ impl Session {
                     }
                     for piece in &pieces {
                         let c = classify_one(piece);
+                        if matches!(c, Class::Write | Class::Begin { read_only: false }) {
+                            saw_write = true;
+                        }
                         if virtual_kind.is_none() && matches!(c, Class::Session) {
                             self.record_session_set(piece);
                         }
@@ -1430,6 +1765,7 @@ impl Session {
                     }
                 }
                 b'p' => {
+                    saw_write = true;
                     plan.decision = RouteDecision::LeaderBound;
                 }
                 _ => {}
@@ -1446,6 +1782,7 @@ impl Session {
         if !plan.virtual_batch && any_virtual_ref && !(any_exec && any_nonvirtual_exec) {
             plan.virtual_batch = true;
         }
+        plan.write_violation = self.read_only_role && saw_write;
         plan.listen_cmd = batch_listen_cmd(msgs);
         plan
     }
@@ -2415,6 +2752,21 @@ impl Session {
         W: tokio::io::AsyncWrite + Unpin,
     {
         let plan = self.plan_batch(msgs);
+        if plan.write_violation {
+            let who = self
+                .auth_user
+                .clone()
+                .unwrap_or_else(|| self.cfg.user.clone());
+            let _ = self
+                .respond_error(
+                    write,
+                    "42501",
+                    "ERROR",
+                    &format!("permission denied: role \"{who}\" is read-only at the gateway"),
+                )
+                .await;
+            return;
+        }
         let sync_only = batch_sync_only(msgs);
         let sync_terminated = batch_sync_terminated(msgs);
         let unlisten_batch = batch_has_unlisten(msgs);

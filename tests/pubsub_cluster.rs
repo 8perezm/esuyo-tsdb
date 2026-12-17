@@ -292,6 +292,7 @@ impl RaftCluster {
                 Arc::clone(&node.engine),
                 Arc::clone(&node.state),
                 NodeConfig {
+                    allow_insecure_loopback: false,
                     secret: Some(secret.clone()),
                     listen_addr: Some(raft_addr.clone()),
                     follow_addr: None,
@@ -647,6 +648,7 @@ impl ManualCluster {
             Arc::clone(&leader.engine),
             Arc::clone(&leader.state),
             NodeConfig {
+                allow_insecure_loopback: false,
                 secret: Some(secret.clone()),
                 listen_addr: Some("127.0.0.1:0".into()),
                 follow_addr: None,
@@ -666,6 +668,7 @@ impl ManualCluster {
             Arc::clone(&replica.engine),
             Arc::clone(&replica.state),
             NodeConfig {
+                allow_insecure_loopback: false,
                 secret: Some(secret.clone()),
                 listen_addr: Some("127.0.0.1:0".into()),
                 follow_addr: Some(proxy.addr.to_string()),

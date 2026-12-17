@@ -2371,13 +2371,10 @@ pub fn age_interval(a_ns: i64, b_ns: i64) -> PgInterval {
         ady -= 1;
     }
     if ady < ld {
-        // Borrow one month: days in the month preceding `hi`'s.
-        let (py, pm) = if amo <= 1 {
-            (hy - 1, 12)
-        } else {
-            (hy, amo - 1)
-        };
-        ady += days_in_month(py, pm);
+        // Borrow one month: PostgreSQL borrows the length of the
+        // *earlier* date's month (`timestamp_age` in PG's timestamp.c),
+        // which keeps the day component non-negative at month ends.
+        ady += days_in_month(ly, lmo);
         amo -= 1;
     }
     if amo < lmo {
