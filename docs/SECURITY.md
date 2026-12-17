@@ -16,6 +16,128 @@ password modes other than `trust` therefore travel in the clear unless an
 operator supplies encryption outside this project. This is a known,
 accepted limitation, not a finding to be fixed in v1.
 
+## Roles and privileges: threat model and boundaries
+
+Multi-user roles (`docs/USER-GUIDE.md`, "Users, roles and
+privileges") add SQL-level identities on top of the above. Reviewed
+with this pass:
+
+- **Who is checked.** Every wire session is registered under its
+  authenticated role; enforcement applies to those sessions once the
+  catalog is non-empty, at plan level before execution (all statement
+  shapes, `COPY`, views checked via their own ACL with the defining
+  query evaluated as the view owner, SQL UDFs invoked with caller
+  rights) on leaders and replicas alike. The bootstrap `--user` remains a virtual superuser,
+  and unregistered embedded `Engine::execute` callers run as that
+  superuser — library embedding is trusted code, not a boundary.
+  Denials are `42501` with PostgreSQL wording; superusers bypass.
+- **Passwords.** Role passwords must be at least 12 characters with
+  at least one letter, one digit and one symbol (enforced on
+  `CREATE ROLE`/`ALTER ROLE ... PASSWORD` with `22023` stating the
+  rule; `PASSWORD NULL` = no password login; a pre-supplied
+  `SCRAM-SHA-256$...` verifier is accepted unchanged, without an MD5
+  inner hash). A weak *configured* server/gateway/backend password
+  only logs a startup warning — startup never refuses over it. Only
+  SCRAM-SHA-256 verifiers (plus the MD5 inner
+  hash MD5 login needs) are ever stored — in `<data-dir>/.roles`,
+  in WAL kind 31 records, snapshots and backups. Plaintext is never
+  persisted, and the `--log-queries` preview now truncates at the
+  `PASSWORD` keyword so role DDL cannot log it. Treat the data
+  directory and its backups as secret material: a captured verifier
+  permits offline dictionary attacks, and the stored MD5 inner hash
+  is directly usable for MD5 login (pass-the-hash, as in PostgreSQL).
+  Superuser sessions can read verifiers via `pg_authid` /
+  `esuyo_role_verifier`; non-superusers see `NULL`s and are refused
+  (`pg_shadow` is superuser-only with `42501`; `pg_roles.rolpassword`
+  shows `********` to non-superusers). Newly written `.roles`,
+  `.roles.tmp`, `.repl_state` and Raft state files are created mode
+  `0600`, and directories created by the roles/replication writers are
+  `0700`; operators upgrading an existing data directory should
+  restrict any pre-existing `.roles`/data directory themselves
+  (`chmod 600 .roles`, `chmod 700 <data-dir>`). Backups/snapshots copy
+  those files and must be protected like the data directory.
+- **Role/grant hardening (round 2).** `ALTER TABLE ... OWNER TO` also
+  requires membership in the new owner (`42501 must be able to SET
+  ROLE`); `GRANTED BY` accepts only the current user (`0A000`);
+  `SELECT ... FOR UPDATE/SHARE` requires UPDATE; a user table is never
+  treated as a system catalog just because its name starts with `pg_`
+  (only the exact virtual catalog names are exempt, and a real table or
+  view with such a name shadows/gets normal privilege checks);
+  column-level INSERT grants are honoured for explicit target column
+  lists; and `GRANT/REVOKE EXECUTE ON FUNCTION` is supported (functions
+  default to PUBLIC EXECUTE until their ACL is first managed).
+- **Live subscriptions and password normalisation (round 3).**
+  Long-lived `COPY ... WITH (SUBSCRIBE)` streams revalidate their
+  session's `SELECT`/`COPY` privilege whenever the role catalog changes
+  and before every flushed batch; a `REVOKE` terminates the feed with
+  `42501` instead of delivering further rows. Passwords use RFC 4013
+  SASLprep (NFC normalisation) for SCRAM verifiers, cleartext wire /
+  gateway / bootstrap verification and gateway SCRAM, matching
+  PostgreSQL; MD5 wire compatibility still hashes the raw password
+  bytes as PostgreSQL does. Authentication failures keep SQLSTATE
+  `28P01` with PostgreSQL's lowercase message naming the startup-packet
+  user (no empty username).
+- **Role DDL inside an explicit transaction (round 10).** The role
+  catalog commits immediately, so `CREATE`/`ALTER`/`DROP ROLE`,
+  `CREATE`/`DROP SEQUENCE`, `ALTER DEFAULT PRIVILEGES`, `GRANT`,
+  `REVOKE` and `ALTER … OWNER TO` inside `BEGIN … COMMIT` run at once
+  after publishing any staged rows, queue a WARNING that they are not
+  covered by the block, and are listed in the `ROLLBACK` recap — never
+  silently rolled back and never refused (`docs/design/TRANSACTIONS.md`
+  §1.5, `docs/roles10.md`). Only superusers/object owners can issue
+  these statements, so this is a loud compatibility divergence from
+  PostgreSQL (which rolls them back), not a privilege escalation.
+  `SET`/`RESET ROLE` remain session-local and transactional as before.
+- **No existence leak.** Unknown role, `NOLOGIN` role, expired
+  `VALID UNTIL` and wrong password all fail with the same `28P01`
+  message, against dummy verifier material where no real verifier
+  exists, with constant-time comparisons throughout. (In `--auth
+  trust` mode there is no password to fail, so unknown roles get the
+  explicit `28000` does-not-exist instead.) `CONNECTION LIMIT` is
+  checked against live sessions at login (`53300`).
+- **Gateway.** Role authentication is terminated at the gateway
+  against verifiers fetched from the leader over a short-lived
+  backend-user (bootstrap superuser) connection using the internal
+  superuser-only `esuyo_role_verifier` query; unknown roles authenticate
+  against dummy material. The backend connection then runs as the
+  client role (`SET SESSION AUTHORIZATION`) and re-enforces every
+  grant at the engine, so gateway compromise of the read-only
+  shortcut cannot widen a role's rights — but the gateway's backend
+  credential can read all verifiers, so protect it like a superuser
+  password. Read-only roles (no write privilege anywhere, including
+  via `PUBLIC`/defaults) are refused writes at the gateway (`42501`)
+  before routing.
+- **Lifecycle.** Dropping a role terminates its live sessions
+  (their next statement is refused); password changes do not kill
+  existing sessions. A role that owns objects or holds privileges
+  cannot be dropped (`2BP01`), and the last superuser cannot be
+  dropped or demoted.
+
+**Not protected / accepted limitations:**
+
+- No TLS (above): session traffic is plaintext; `--auth cleartext`
+  and `--auth md5` expose password-equivalent material on the wire.
+  Use SCRAM and/or an encrypted transport outside this project.
+- No row-level security, column masking or per-schema `CREATE`
+  privilege: any authenticated login role may create objects (and
+  consume disk) as their owner. Authenticated users are trusted not
+  to abuse storage; there are no quotas.
+- Views run with the view owner's rights (PostgreSQL-style): the
+  caller needs `SELECT` on the view itself, while the defining query is
+  checked as the owner, so a privileged view owner can expose data to
+  roles granted the view; do not grant `SELECT` on a view unless the
+  owner's base-table access is intended. Nested views apply the rule
+  per level. Materialized views and `security_invoker` are not
+  supported (refused). SQL functions are invoked with caller rights.
+- Column-level grants are enforced best-effort from plan-referenced
+  columns, tracked per privilege, and DML predicates require `SELECT`
+  on the columns they read; derived-table/CTE attribution can degrade.
+  Use table-level grants for hard guarantees.
+- Replication admin operations remain shared-secret authorised
+  (M3): SQL roles do not govern the replication/admin protocol, and
+  the cluster secret — which can also read the role catalog via
+  WAL/snapshots — stays an admin credential.
+
 ## Findings by severity
 
 ### High
@@ -60,7 +182,8 @@ on the replication listener accepts `status`, `promote`, `demote`,
 completed the HMAC handshake. That secret is shared with every replica,
 so any replica (or any process that can read the secret file) can change
 cluster membership or force a snapshot. This is a design boundary, not a
-bug: there is no separate admin credential and no role model in v1.
+bug: there is no separate admin credential, and the SQL role model
+(see "Roles and privileges" above) does not govern this protocol.
 *Left as-is* — fixing it needs a second secret/role and a protocol change,
 which is out of scope for this pass. Operators should treat the cluster
 secret as an admin credential and restrict read access to its file.
@@ -133,6 +256,7 @@ documented semantics are honest about the limitation.
 | --- | --- | --- |
 | `src/pg/mod.rs` | `FrameScanner` enforces `SMALL_PACKET_LIMIT` for all frame types until auth completes | `frame_scanner_limits_statements_but_not_bulk_data`, `oversized_bulk_frame_before_auth_is_rejected` |
 | `src/gateway/session.rs` | Auth-phase frame reads use `AUTH_FRAME_BYTES` (64 KiB) instead of the 64 MiB post-auth limit | `auth_frame_reads_use_the_small_auth_bound` |
+| `src/pg/mod.rs` | `--log-queries` preview truncates at the `PASSWORD` keyword so role DDL passwords cannot reach the log | `sql_preview_for_log_redacts_password_literals` |
 
 ## Residual risks / not finished
 
@@ -154,7 +278,7 @@ documented semantics are honest about the limitation.
 | M-2 256 MiB pre-MAC allocation on a declared frame length | Per-type frame caps checked from the header before the body (1 MiB control frames, 16 MiB snapshot manifest, 256 MiB only for bulk types); body streamed in 8 KiB chunks with incremental HMAC, growing only as bytes arrive | `secure_frame_small_type_cap_rejected_from_header`, `secure_frame_declared_huge_body_is_not_preallocated` |
 | M-3 auth oracles (unknown user vs wrong password) | PG: unknown user gets deterministic mock SCRAM credentials (HMAC under the server secret) / fake MD5 / fake cleartext password — same message sequence and `28P01` text as a wrong password. Gateway: unknown role runs the full exchange against an HMAC-derived mock password and fails with the same `28P01` | `tests/auth_hardening.rs` (`scram_unknown_user_runs_full_mock_challenge`, `gateway_unknown_role_gets_wrong_password_error`) |
 | M-4 no auth throttling | Shared `src/auth_throttle.rs`: verify-first throttling: only verified failures pay a delay - per-IP hard backoff (doubling, 30 s cap) + per-(IP, username) soft backoff (2 s cap) after 5 failures (round 6 replaces the round-4 8-per-IP immediate refusal with parked budgets / `DropAfter`, see next row); success removes the pair counter and *halves* the per-IP counter (F3: a valid low-privilege account on the same IP cannot zero the backoff against another account); correct logins never wait (docs/design/AUTH-THROTTLE.md); wired into PG, gateway and replication handshakes. Tunable via `ESUYO_AUTH_THROTTLE=off`, `ESUYO_AUTH_THROTTLE_THRESHOLD`, `ESUYO_AUTH_THROTTLE_BASE_MS`, `ESUYO_AUTH_THROTTLE_MAX_MS`, `ESUYO_AUTH_THROTTLE_USER_MAX_MS` | `tests/auth_hardening.rs` (`pg_auth_failures_are_throttled_after_threshold`), unit tests in `src/auth_throttle.rs` |
-| M-4b early-disconnect guessing (accepted residual risk) | Because a correct password is never delayed, a wrong guess is recognised by the absence of an immediate success and the attacker can drop the connection at once: about 3,000 verified guesses per second per username on PG cleartext with 64 connections (SCRAM 300 to 965/s, gateway 548 to 1,400/s), independent of the number of source addresses; the 20 answers/s limit bounds answers, not guesses. Accepted by the owner (2026-12-16). Mitigation: password policy for roles (at least 12 characters, letters, at least one digit and one symbol; not yet enforced: the roles branch is unmerged, tracked in ROADMAP-V1 job 7); a random 12-character password is out of reach, a short or common one is not | accepted | docs/review-wirefuzz7.md, docs/design/AUTH-THROTTLE.md |
+| M-4b early-disconnect guessing (accepted residual risk) | Because a correct password is never delayed, a wrong guess is recognised by the absence of an immediate success and the attacker can drop the connection at once: about 3,000 verified guesses per second per username on PG cleartext with 64 connections (SCRAM 300 to 965/s, gateway 548 to 1,400/s), independent of the number of source addresses; the 20 answers/s limit bounds answers, not guesses. Accepted by the owner (2026-12-16). Mitigation: password policy for roles (at least 12 characters, letters, at least one digit and one symbol; enforced on CREATE/ALTER ROLE PASSWORD since roles round 7, `22023` on violation; configured gateway/server passwords only warn at startup); a random 12-character password is out of reach, a short or common one is not | accepted | docs/review-wirefuzz7.md, docs/design/AUTH-THROTTLE.md |
 | Round-5 F1/F2: distributed brute force + unbounded tracking maps | Global per-username layer on the failure side only: exponential backoff (2 s cap) after 10 failures within a 10 min idle window, plus a GCRA rate of 20 failure responses/s per username across all source IPs (burst 10), so guesses spread over many addresses gain nothing; keyed by the *presented* username, so unknown and known users behave identically (no enumeration oracle). Success halves (does not zero) the global counter and rate debt. Each tracking map hard-capped at 50,000 entries, evicting oldest idle in batches (TTL prune retained). (The 64-sleeping-failure immediate-`53300` refusal was superseded in round 6 by parked sockets / `DropAfter`, see next row.) | Unit tests in `src/auth_throttle.rs` (`global_backoff_starts_after_threshold_across_ips`, `global_counter_decays_after_idle_window`, `success_halves_with_rounding_up_not_truncation`, `success_halves_gcra_debt_toward_now`, `hard_caps_bound_all_maps_and_evict_oldest_idle`); reviewer probes in round 6 |
 | Round-6 F2 (parked failure sockets, no refusal leak, GCRA/backoff bunching, replication key, env bounds) | Delayed failures release the normal `max_connections` permit before sleeping (`PermitSlot`) and use separate parked budgets: 64 per IP, 600 per username, 4096 total, horizon 30 s (`ESUYO_AUTH_THROTTLE_PARKED_PER_IP/_PARKED_PER_USER/_PARKED_TOTAL/_PARK_HORIZON_MS`). A full parked budget returns `DropAfter(horizon)` (hold socket, close with **no answer**) - never an immediate `53300` after the credential check. Accept loops cap total sockets at `max_connections + 3*parked_total + 1024`; `from_env` raises soft `RLIMIT_NOFILE` toward `min(hard, 131072)`. GCRA answer slots now schedule at `max(now + backoff_floor, prev_slot + interval)` so backoff > interval cannot bunch answers at the 2 s cap. Success halves (rounds up, `div_ceil(2)`) per-IP/global counters and GCRA debt. Replication global key is the source address (`repl-src:<ip>`), `node_id` only the pair dimension, so rotating node IDs cannot bypass. Every env knob is range-checked before conversion (malformed/out-of-range logged, default kept). Accept loop still rejects excess pre-auth sockets at `max_connections` with `53300` (connection-capacity response, not a post-check guess oracle). | New/updated unit tests in `src/auth_throttle.rs` (`gcra_slots_space_answers_and_clamp_to_horizon`, `gcra_slots_stay_spaced_when_backoff_exceeds_interval`, `budget_full_never_answers_immediately`, `global_parked_total_budget_drops_after_horizon`, `success_halves_with_rounding_up_not_truncation`, `success_halves_gcra_debt_toward_now`, `replication_scoped_key_is_source_address_not_node_id`, `env_values_are_bounded_before_cast`, `disabled_throttle_never_delays`, `per_ip_and_pair_backoff_adds_never_under_slot`, `global_counter_decays_after_idle_window`, `hard_caps_bound_all_maps_and_evict_oldest_idle`); reviewer `wf6.py` probes + custom `measure.py` (answer rate with 1/10/100/1000 IPs on PG cleartext/SCRAM, gateway SCRAM, replication; idle decay; no oracle; 10k parked sockets; 20-IP lockout correct logins; 4000 flood correct-login latency) |
 | M-5 post-auth declared-length pre-allocation | Gateway and PG frame readers never reserve more than 64 KiB up front and grow as bytes arrive; PG charges declared frame sizes against a per-connection/global in-flight budget (`ESUYO_FRAME_MEMORY_BUDGET_BYTES`, default 256 MiB total, `0` = off); gateway frames are charged against the same process-wide budget | `declared_huge_frame_stalls_without_preallocating` (`src/gateway/proto.rs`), `frame_memory_budget_bounds_declared_inflight_frames` (`src/pg/mod.rs`) |

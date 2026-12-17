@@ -593,6 +593,16 @@ pub async fn start(config: GatewayConfig) -> std::io::Result<GatewayHandle> {
             "a non-empty backend password is required when backend authentication is not trust (use --backend-password-file or ESUYO_BACKEND_PASSWORD)",
         ));
     }
+    // Owner decision 2026-12-16: weak *configured* passwords only
+    // warn at startup; they never refuse to start.
+    crate::sql::roles::warn_if_weak_configured_password(
+        config.password.as_deref(),
+        "gateway client",
+    );
+    crate::sql::roles::warn_if_weak_configured_password(
+        config.backend_password.as_deref(),
+        "gateway backend",
+    );
     if config.nodes.is_empty() {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,

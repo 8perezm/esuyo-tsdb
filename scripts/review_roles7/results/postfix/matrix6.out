@@ -1,0 +1,28 @@
+summary {'OK': 399, 'AVAIL': 1} total 400
+probes 400
+summary {'OK': 790, 'AVAIL': 10} total 800
+probes 800
+summary {'OK': 1187, 'AVAIL': 13} total 1200
+probes 1200
+summary {'OK': 1587, 'AVAIL': 13} total 1600
+probes 1600
+summary {'OK': 1983, 'AVAIL': 17} total 2000
+probes 2000
+summary {'OK': 2379, 'AVAIL': 21} total 2400
+probes 2400
+SECURITY matrix6 more6:2755 ES=('ok', [('x',), ('y',), ('z',)])
+SECURITY matrix6 more6:2756 ES=('ok', [('x',), ('y',), ('z',)])
+after reads 2760
+summary {'OK': 2767, 'AVAIL': 31, 'SECURITY': 2} total 2800
+probes 2800
+after mut 3000
+SECURITY matrix6cat sela6:3046 ES=('ok', 'ALTER ROLE')
+SECURITY matrix6cat selab6:3055 ES=('ok', 'CREATE TABLE AS 3')
+SECURITY matrix6cat selab6:3056 ES=('ok', 'CREATE TABLE AS 1')
+summary {'OK': 3164, 'AVAIL': 31, 'SECURITY': 5} total 3200
+probes 3200
+SECURITY matrix6cat more6:3216 ES=('ok', 'CREATE TABLE AS 3')
+SECURITY matrix6cat more6:3217 ES=('ok', 'CREATE TABLE AS 1')
+SECURITY matrix6cat more6:3218 ES=('ok', 'CREATE VIEW')
+after cat 3230
+summary {'OK': 3190, 'AVAIL': 32, 'SECURITY': 8, 'INFO': 1} total 3231

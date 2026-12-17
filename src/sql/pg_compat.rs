@@ -436,6 +436,9 @@ impl crate::Engine {
         token: Option<std::sync::Arc<crate::sql::CancelToken>>,
     ) -> Result<QueryResult> {
         super::cancel::check_token(token.as_deref())?;
+        if let Some(r) = self.try_role_statement(sql, token.as_deref()) {
+            return r;
+        }
         // Phase 7b fast INSERT for prepared/extended executes:
         // literal+placeholder templates append directly. Parameter
         // count mismatches and other shapes fall back to the AST
@@ -1323,8 +1326,9 @@ pub(crate) fn rewrite_statement(engine: &crate::Engine, stmt: &mut sast::Stateme
     let mut alias_map: std::collections::HashMap<String, String> = std::collections::HashMap::new();
     collect_table_aliases_stmt(stmt, &mut alias_map);
     let catalog_only = statement_is_catalog_only(stmt);
+    let tainted_ctes = tainted_cte_names(engine, stmt);
     walk_statement_mut(stmt, &mut |expr: &mut sast::Expr| {
-        rewrite_expr(engine, expr, &alias_map, catalog_only);
+        rewrite_expr(engine, expr, &alias_map, catalog_only, &tainted_ctes);
         Ok(())
     })?;
     // Table-valued functions, SELECT-list SRFs, correlated-subquery
@@ -4109,6 +4113,7 @@ fn rewrite_expr(
     expr: &mut sast::Expr,
     alias_map: &std::collections::HashMap<String, String>,
     catalog_only: bool,
+    tainted_ctes: &std::collections::HashSet<String>,
 ) {
     // `alias.tableoid`: PostgreSQL exposes every relation's own oid as
     // the system column `tableoid`, but our virtual catalogs have no
@@ -4222,8 +4227,40 @@ fn rewrite_expr(
         if func_last_name(f).eq_ignore_ascii_case("array")
             && matches!(f.args, sast::FunctionArguments::Subquery(_))
         {
-            *expr = sast::Expr::Value(sast::Value::Null.into());
-            return;
+            // R6-2: only degrade catalog-only subqueries. A subquery
+            // over user tables must reach the planner (which either
+            // privilege-checks it or refuses it) — erasing it to NULL
+            // here silently bypassed the column-privilege collector.
+            // R8-2: the old text-only gate also erased subqueries over
+            // CTEs (`WITH q AS (SELECT b FROM t) SELECT
+            // ARRAY(SELECT b FROM q)`): `q` is neither virtual nor an
+            // existing table, so it slipped through. The gate is now
+            // AST-based (every FROM relation of the subquery itself
+            // must be virtual/catalog or absent, recursing through
+            // derived tables and the subquery's own CTEs), refs to
+            // tainted statement CTEs (directly or transitively over
+            // user tables) disqualify, and a text scan catches user
+            // tables named only inside nested expressions (EXISTS /
+            // scalar subqueries in WHERE). Non-degraded subqueries
+            // reach the planner and its privilege collector.
+            let catalog_only = match &f.args {
+                sast::FunctionArguments::Subquery(q) => {
+                    query_is_catalog_only_or_no_from(q)
+                        && super::roles::extract_from_tables(&q.to_string())
+                            .iter()
+                            .all(|t| {
+                                let tl = t.to_ascii_lowercase();
+                                !tainted_ctes.contains(&tl)
+                                    && (is_virtual_name(&tl)
+                                        || (!engine.table_exists(t) && !engine.view_exists(t)))
+                            })
+                }
+                _ => false,
+            };
+            if catalog_only {
+                *expr = sast::Expr::Value(sast::Value::Null.into());
+                return;
+            }
         }
     }
     // pgjdbc getTypeInfo shape:
@@ -4512,7 +4549,9 @@ fn rewrite_expr(
         if ident.quote_style.is_none() {
             let lower = ident.value.to_ascii_lowercase();
             let fname = match lower.as_str() {
-                "current_user" | "session_user" | "user" => Some("current_user"),
+                "current_user" => Some("current_user"),
+                "current_role" => Some("current_role"),
+                "session_user" | "user" => Some("session_user"),
                 "current_schema" => Some("current_schema"),
                 "current_catalog" => Some("current_database"),
                 _ => None,
@@ -7182,6 +7221,12 @@ const VIRTUAL_NAMES: &[&str] = &[
     // Internal: key-ordinal rows backing LATERAL unnest(indkey/conkey)
     // reflection queries (appended last so all other oids stay stable).
     "_key_columns",
+    // information_schema privilege views (appended after _key_columns
+    // so all earlier oids stay stable).
+    "role_table_grants",
+    "table_privileges",
+    "role_column_grants",
+    "column_privileges",
     // Secondary-index statistics (appended after `_key_columns` so
     // every oid above stays stable).
     "pg_stat_user_indexes",
@@ -7257,6 +7302,164 @@ fn tf_is_catalog_only(tf: &sast::TableFactor) -> bool {
             table_with_joins, ..
         } => twj_is_catalog_only(table_with_joins),
         _ => false,
+    }
+}
+
+/// `query_is_catalog_only`, plus subqueries with no FROM relations at
+/// all (`ARRAY(SELECT 1)`, `ARRAY(SELECT 'x' WHERE ...)`) count as
+/// catalog-only: they name no relation, so erasing them cannot hide
+/// a user-table read (nested expression subqueries naming user
+/// tables are caught separately by the caller's text scan).
+fn query_is_catalog_only_or_no_from(q: &sast::Query) -> bool {
+    if query_is_catalog_only(q) {
+        return true;
+    }
+    if let Some(with) = &q.with {
+        if !with
+            .cte_tables
+            .iter()
+            .all(|c| query_is_catalog_only_or_no_from(&c.query))
+        {
+            return false;
+        }
+    }
+    set_expr_is_catalog_only_or_no_from(&q.body)
+}
+
+fn set_expr_is_catalog_only_or_no_from(body: &sast::SetExpr) -> bool {
+    match body {
+        sast::SetExpr::Select(sel) => {
+            sel.from.is_empty() || sel.from.iter().all(twj_is_catalog_only)
+        }
+        sast::SetExpr::Values(_) => true,
+        sast::SetExpr::Query(q) => query_is_catalog_only_or_no_from(q),
+        sast::SetExpr::SetOperation { left, right, .. } => {
+            set_expr_is_catalog_only_or_no_from(left) && set_expr_is_catalog_only_or_no_from(right)
+        }
+        _ => false,
+    }
+}
+
+/// Names (lowercased) of CTEs defined anywhere in the statement whose
+/// bodies reach a user table — directly or transitively through other
+/// CTEs. Only structural WITH clauses are collected (see
+/// collect_cte_defs_query for why expressions are not walked). Recursive
+/// CTEs reference themselves in FROM, so they never qualify as
+/// catalog-only and are always tainted (conservative). Used by the
+/// ARRAY-subquery gate (R8-2) so a subquery over (or shadowing a
+/// virtual name with) a tainted CTE is never erased to NULL.
+fn tainted_cte_names(
+    engine: &crate::Engine,
+    stmt: &sast::Statement,
+) -> std::collections::HashSet<String> {
+    let mut defs: Vec<(String, sast::Query)> = Vec::new();
+    match stmt {
+        sast::Statement::Query(q) => collect_cte_defs_query(q, &mut defs),
+        sast::Statement::Insert(ins) => {
+            if let Some(src) = &ins.source {
+                collect_cte_defs_query(src, &mut defs);
+            }
+        }
+        _ => {}
+    }
+    let mut tainted: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for (name, body) in &defs {
+        let text_user_table = super::roles::extract_from_tables(&body.to_string())
+            .iter()
+            .any(|t| {
+                !is_virtual_name(&t.to_ascii_lowercase())
+                    && (engine.table_exists(t) || engine.view_exists(t))
+            });
+        if text_user_table || !query_is_catalog_only_or_no_from(body) {
+            tainted.insert(name.clone());
+        }
+    }
+    // Transitive: a CTE over a tainted CTE is tainted.
+    loop {
+        let mut changed = false;
+        for (name, body) in &defs {
+            if tainted.contains(name) {
+                continue;
+            }
+            if super::roles::extract_from_tables(&body.to_string())
+                .iter()
+                .any(|t| tainted.contains(&t.to_ascii_lowercase()))
+            {
+                tainted.insert(name.clone());
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    tainted
+}
+
+fn collect_cte_defs_query(q: &sast::Query, out: &mut Vec<(String, sast::Query)>) {
+    if let Some(with) = &q.with {
+        for cte in &with.cte_tables {
+            let name = cte
+                .alias
+                .name
+                .to_string()
+                .to_ascii_lowercase()
+                .trim_matches('"')
+                .to_string();
+            out.push((name, (*cte.query).clone()));
+            collect_cte_defs_query(&cte.query, out);
+        }
+    }
+    collect_cte_defs_set_expr(&q.body, out);
+    // R9 speed fix: deliberately NO walk over this query's
+    // expressions. The R8 version called walk_query_read over every
+    // expression of every statement just to find WITH clauses inside
+    // expression subqueries — a second full AST walk per statement
+    // (measured +31.6% on multi-row INSERT ... VALUES, scaling with
+    // the number of value expressions). CTEs defined inside an
+    // expression subquery cannot be referenced from outside it, and
+    // inside it the ARRAY gate's own checks apply: the subquery-local
+    // AST check (query_is_catalog_only_or_no_from recurses into the
+    // subquery's own WITH bodies) plus the gate's text scan over the
+    // subquery. Taint is therefore collected only from structural
+    // WITH clauses (query/CTE bodies, set-operation arms, FROM
+    // derived tables), which is exactly the set of CTE names an
+    // ARRAY subquery in this statement can reference by name. For
+    // statements without WITH (plain INSERT ... VALUES, simple
+    // SELECT/UPDATE/DELETE) this costs one structural pass over the
+    // FROM tree and collects nothing — no expression visits at all.
+}
+
+fn collect_cte_defs_set_expr(body: &sast::SetExpr, out: &mut Vec<(String, sast::Query)>) {
+    match body {
+        sast::SetExpr::Select(sel) => {
+            for tfj in &sel.from {
+                collect_cte_defs_twj(tfj, out);
+            }
+        }
+        sast::SetExpr::Query(q) => collect_cte_defs_query(q, out),
+        sast::SetExpr::SetOperation { left, right, .. } => {
+            collect_cte_defs_set_expr(left, out);
+            collect_cte_defs_set_expr(right, out);
+        }
+        _ => {}
+    }
+}
+
+fn collect_cte_defs_twj(tfj: &sast::TableWithJoins, out: &mut Vec<(String, sast::Query)>) {
+    collect_cte_defs_tf(&tfj.relation, out);
+    for j in &tfj.joins {
+        collect_cte_defs_tf(&j.relation, out);
+    }
+}
+
+fn collect_cte_defs_tf(tf: &sast::TableFactor, out: &mut Vec<(String, sast::Query)>) {
+    match tf {
+        sast::TableFactor::Derived { subquery, .. } => collect_cte_defs_query(subquery, out),
+        sast::TableFactor::NestedJoin {
+            table_with_joins, ..
+        } => collect_cte_defs_twj(table_with_joins, out),
+        _ => {}
     }
 }
 
@@ -7742,6 +7945,25 @@ fn compat_view_schema(name: &str) -> Option<Vec<ColumnDef>> {
             ("update_rule", text),
             ("delete_rule", text),
         ]),
+        "role_table_grants" | "table_privileges" => s(&[
+            ("grantor", text),
+            ("grantee", text),
+            ("table_catalog", text),
+            ("table_schema", text),
+            ("table_name", text),
+            ("privilege_type", text),
+            ("is_grantable", text),
+        ]),
+        "role_column_grants" | "column_privileges" => s(&[
+            ("grantor", text),
+            ("grantee", text),
+            ("table_catalog", text),
+            ("table_schema", text),
+            ("table_name", text),
+            ("column_name", text),
+            ("privilege_type", text),
+            ("is_grantable", text),
+        ]),
         "views" => s(&[
             ("table_catalog", text),
             ("table_schema", text),
@@ -8079,6 +8301,150 @@ fn build_compat_views(engine: &crate::Engine, users: &[UserInfo]) -> Vec<VDef> {
         compat_view_schema("referential_constraints").expect("schema"),
         rc_rows,
     ));
+
+    // --- role_table_grants / table_privileges / column grants ---
+    // Rows come from the role catalog; owners implicitly hold every
+    // privilege (as in PostgreSQL's information_schema views).
+    {
+        use super::roles;
+        let catalog = engine.roles_snapshot();
+        let bootstrap = engine.bootstrap_user();
+        let display_grantee = |g: &str| -> String {
+            if g == roles::PUBLIC_GRANTEE {
+                "PUBLIC".to_string()
+            } else {
+                g.to_string()
+            }
+        };
+        let bit_names: [u8; 7] = [
+            roles::PRIV_SELECT,
+            roles::PRIV_INSERT,
+            roles::PRIV_UPDATE,
+            roles::PRIV_DELETE,
+            roles::PRIV_TRUNCATE,
+            roles::PRIV_REFERENCES,
+            roles::PRIV_TRIGGER,
+        ];
+        let mut rt_rows: Vec<Vec<Value>> = Vec::new();
+        let mut tp_rows: Vec<Vec<Value>> = Vec::new();
+        let push_table_priv = |grantor: &str,
+                               grantee: &str,
+                               table: &str,
+                               bits: u8,
+                               grantable: bool,
+                               rt: &mut Vec<Vec<Value>>,
+                               tp: &mut Vec<Vec<Value>>| {
+            for bit in bit_names {
+                if bits & bit != 0 {
+                    let row = vec![
+                        txt(grantor),
+                        txt(&display_grantee(grantee)),
+                        txt("esuyo"),
+                        txt("public"),
+                        txt(table),
+                        txt(roles::priv_name(bit)),
+                        txt(if grantable { "YES" } else { "NO" }),
+                    ];
+                    rt.push(row.clone());
+                    tp.push(row);
+                }
+            }
+        };
+        for (table, owner) in &catalog.owners {
+            if table.starts_with("func:") {
+                continue;
+            }
+            push_table_priv(
+                owner,
+                owner,
+                table,
+                roles::PRIV_ALL,
+                true,
+                &mut rt_rows,
+                &mut tp_rows,
+            );
+        }
+        // Objects created before roles existed have no owners entry;
+        // their implicit owner is the bootstrap user (as in
+        // snapshot_has_table_priv), so they still get owner rows.
+        for table in user_table_names(engine)
+            .into_iter()
+            .chain(engine.view_names())
+        {
+            if !catalog.owners.contains_key(&table) {
+                push_table_priv(
+                    &bootstrap,
+                    &bootstrap,
+                    &table,
+                    roles::PRIV_ALL,
+                    true,
+                    &mut rt_rows,
+                    &mut tp_rows,
+                );
+            }
+        }
+        for ((table, grantee), (bits, grant_option)) in &catalog.table_grants {
+            let grantor = catalog
+                .owners
+                .get(table)
+                .map(|o| o.as_str())
+                .unwrap_or(bootstrap.as_str());
+            push_table_priv(
+                grantor,
+                grantee,
+                table,
+                *bits,
+                *grant_option,
+                &mut rt_rows,
+                &mut tp_rows,
+            );
+        }
+        defs.push((
+            "role_table_grants".into(),
+            compat_view_schema("role_table_grants").expect("schema"),
+            rt_rows,
+        ));
+        defs.push((
+            "table_privileges".into(),
+            compat_view_schema("table_privileges").expect("schema"),
+            tp_rows,
+        ));
+        let mut rcg_rows: Vec<Vec<Value>> = Vec::new();
+        let mut cp_rows: Vec<Vec<Value>> = Vec::new();
+        for ((table, column, grantee), (bits, grant_option)) in &catalog.column_grants {
+            let grantor = catalog
+                .owners
+                .get(table)
+                .map(|o| o.as_str())
+                .unwrap_or(bootstrap.as_str());
+            for bit in bit_names {
+                if bits & bit != 0 {
+                    let row = vec![
+                        txt(grantor),
+                        txt(&display_grantee(grantee)),
+                        txt("esuyo"),
+                        txt("public"),
+                        txt(table),
+                        txt(column),
+                        txt(roles::priv_name(bit)),
+                        txt(if *grant_option { "YES" } else { "NO" }),
+                    ];
+                    rcg_rows.push(row.clone());
+                    cp_rows.push(row);
+                }
+            }
+        }
+        defs.push((
+            "role_column_grants".into(),
+            compat_view_schema("role_column_grants").expect("schema"),
+            rcg_rows,
+        ));
+        defs.push((
+            "column_privileges".into(),
+            compat_view_schema("column_privileges").expect("schema"),
+            cp_rows,
+        ));
+    }
 
     // --- views: CREATE VIEW definitions from the engine ---
     defs.push((
@@ -8428,6 +8794,7 @@ fn view_output_columns(engine: &crate::Engine, name: &str) -> Vec<(String, SqlTy
 
 fn build_virtual_defs(engine: &crate::Engine, users: &[UserInfo]) -> Vec<VDef> {
     use super::catalog_meta::ConstraintKind;
+    use super::roles;
     let mut defs: Vec<VDef> = Vec::new();
     // Constraints shared by pg_class / pg_index / pg_constraint so their
     // synthetic oids agree across every reflection join.
@@ -8621,6 +8988,11 @@ fn build_virtual_defs(engine: &crate::Engine, users: &[UserInfo]) -> Vec<VDef> {
         });
     }
 
+    // Role catalog for pg_class.relacl / relowner and
+    // pg_attribute.attacl (psql \dp / \z read these).
+    let role_catalog = engine.roles_snapshot();
+    let bootstrap_user = engine.bootstrap_user();
+
     // --- pg_class ---
     defs.push((
         "pg_class".into(),
@@ -8661,13 +9033,56 @@ fn build_virtual_defs(engine: &crate::Engine, users: &[UserInfo]) -> Vec<VDef> {
         ],
         rels.iter()
             .map(|r| {
+                let owner_name: &str = role_catalog
+                    .owners
+                    .get(&r.name)
+                    .map(|o| o.as_str())
+                    .unwrap_or(bootstrap_user.as_str());
+                let relowner_oid = engine
+                    .role_def(owner_name)
+                    .map(|d| d.oid as i64)
+                    .unwrap_or(10);
+                // aclitem[] text for user tables/views: owner first
+                // (implicit all privileges), then explicit grants;
+                // PUBLIC displays as the empty grantee. Anything else
+                // (virtuals, sequences, indexes) keeps NULL (= the
+                // default ACL) as before.
+                let relacl_value = if r.namespace == NS_PUBLIC && (r.kind == "r" || r.kind == "v") {
+                    let mut items: Vec<String> = vec![format!(
+                        "{owner_name}={}/{}",
+                        roles::acl_privilege_letters(roles::PRIV_ALL, false),
+                        owner_name
+                    )];
+                    for ((table, grantee), (bits, go)) in &role_catalog.table_grants {
+                        if table == &r.name && *bits != 0 {
+                            let g = if grantee == roles::PUBLIC_GRANTEE {
+                                ""
+                            } else {
+                                grantee.as_str()
+                            };
+                            items.push(format!(
+                                "{}={}/{}",
+                                g,
+                                roles::acl_privilege_letters(*bits, *go),
+                                owner_name
+                            ));
+                        }
+                    }
+                    let elems: Vec<String> = items
+                        .iter()
+                        .map(|i| format!("\"{}\"", i.replace('\\', "\\\\").replace('"', "\\\"")))
+                        .collect();
+                    txt(&format!("{{{}}}", elems.join(",")))
+                } else {
+                    nul()
+                };
                 vec![
                     lng(r.oid),
                     txt(&r.name),
                     lng(r.namespace),
                     lng(0),
                     lng(0),
-                    lng(10),
+                    lng(relowner_oid),
                     lng(2),
                     lng(r.oid),
                     lng(0),
@@ -8693,7 +9108,7 @@ fn build_virtual_defs(engine: &crate::Engine, users: &[UserInfo]) -> Vec<VDef> {
                     txt("d"),
                     boolean(false),
                     lng(0),
-                    nul(),
+                    relacl_value,
                     nul(),
                 ]
             })
@@ -8704,6 +9119,42 @@ fn build_virtual_defs(engine: &crate::Engine, users: &[UserInfo]) -> Vec<VDef> {
     let mut attr_rows: Vec<Vec<Value>> = Vec::new();
     for rel in &rels {
         for (i, cdef) in rel.schema.iter().enumerate() {
+            // attacl: explicit column grants only (NULL = default,
+            // owner-implicit), as aclitem[] text for psql \dp.
+            let attacl_value = {
+                let mut items: Vec<String> = Vec::new();
+                if rel.namespace == NS_PUBLIC && (rel.kind == "r" || rel.kind == "v") {
+                    let owner_name: &str = role_catalog
+                        .owners
+                        .get(&rel.name)
+                        .map(|o| o.as_str())
+                        .unwrap_or(bootstrap_user.as_str());
+                    for ((table, column, grantee), (bits, go)) in &role_catalog.column_grants {
+                        if table == &rel.name && column == &cdef.name && *bits != 0 {
+                            let g = if grantee == roles::PUBLIC_GRANTEE {
+                                ""
+                            } else {
+                                grantee.as_str()
+                            };
+                            items.push(format!(
+                                "{}={}/{}",
+                                g,
+                                roles::acl_privilege_letters(*bits, *go),
+                                owner_name
+                            ));
+                        }
+                    }
+                }
+                if items.is_empty() {
+                    nul()
+                } else {
+                    let elems: Vec<String> = items
+                        .iter()
+                        .map(|i| format!("\"{}\"", i.replace('\\', "\\\\").replace('"', "\\\"")))
+                        .collect();
+                    txt(&format!("{{{}}}", elems.join(",")))
+                }
+            };
             attr_rows.push(vec![
                 lng(rel.oid),
                 txt(&cdef.name),
@@ -8726,7 +9177,7 @@ fn build_virtual_defs(engine: &crate::Engine, users: &[UserInfo]) -> Vec<VDef> {
                 lng(0),
                 lng(0),
                 lng(-1),
-                nul(),
+                attacl_value,
                 nul(),
                 nul(),
                 match &cdef.default {
@@ -8910,70 +9361,172 @@ fn build_virtual_defs(engine: &crate::Engine, users: &[UserInfo]) -> Vec<VDef> {
         ]],
     ));
 
-    // --- pg_roles / pg_user ---
-    let rolename = "esuyo";
-    defs.push((
-        "pg_roles".into(),
-        vec![
-            col("oid", ColumnType::Long),
-            col("rolname", ColumnType::Symbol),
-            col("rolsuper", ColumnType::Bool),
-            col("rolinherit", ColumnType::Bool),
-            col("rolcreaterole", ColumnType::Bool),
-            col("rolcreatedb", ColumnType::Bool),
-            col("rolcanlogin", ColumnType::Bool),
-            col("rolreplication", ColumnType::Bool),
-            col("rolconnlimit", ColumnType::Long),
-            col("rolpassword", ColumnType::Symbol),
-            col("rolvaliduntil", ColumnType::Timestamp),
-            col("rolbypassrls", ColumnType::Bool),
-            col("rolconfig", ColumnType::Symbol),
-        ],
-        vec![vec![
-            lng(10),
-            txt(rolename),
-            boolean(true),
-            boolean(true),
-            boolean(false),
-            boolean(false),
-            boolean(true),
-            boolean(false),
-            lng(-1),
-            nul(),
-            nul(),
-            boolean(false),
-            nul(),
-        ]],
-    ));
-    defs.push((
-        "pg_user".into(),
-        vec![
-            col("oid", ColumnType::Long),
-            col("usename", ColumnType::Symbol),
-            col("usesysid", ColumnType::Long),
-            col("usecreatedb", ColumnType::Bool),
-            col("usesuper", ColumnType::Bool),
-            col("userepl", ColumnType::Bool),
-            col("usepassword", ColumnType::Symbol),
-            col("usebypassrls", ColumnType::Bool),
-            col("passwd", ColumnType::Symbol),
-            col("valuntil", ColumnType::Timestamp),
-            col("useconfig", ColumnType::Symbol),
-        ],
-        vec![vec![
-            lng(10),
-            txt(rolename),
-            lng(10),
-            boolean(false),
-            boolean(true),
-            boolean(false),
-            nul(),
-            boolean(false),
-            nul(),
-            nul(),
-            nul(),
-        ]],
-    ));
+    // --- pg_roles / pg_user / pg_authid / pg_auth_members ---
+    // Real rows from the role catalog (plus the virtual bootstrap
+    // superuser when it has no catalog row). Password verifiers are
+    // masked (NULL) unless the calling identity is superuser.
+    {
+        let role_defs = engine.all_role_defs();
+        let ident = super::roles::current_identity();
+        let show_passwords = ident.superuser;
+        let valid_until = |d: &super::roles::RoleDef| match d.valid_until_ns {
+            Some(ns) => Value::Timestamp(ns),
+            None => nul(),
+        };
+        let mut pg_roles_rows: Vec<Vec<Value>> = Vec::new();
+        let mut pg_user_rows: Vec<Vec<Value>> = Vec::new();
+        let mut pg_authid_rows: Vec<Vec<Value>> = Vec::new();
+        for d in &role_defs {
+            let password = if show_passwords {
+                d.pg_verifier().map(|v| txt(&v)).unwrap_or_else(nul)
+            } else {
+                nul()
+            };
+            // N6 parity: non-superusers see the PostgreSQL mask
+            // (`********`) in pg_roles.rolpassword when a verifier
+            // exists, not NULL. pg_user.usepassword stays NULL.
+            let roles_password = if show_passwords {
+                d.pg_verifier().map(|v| txt(&v)).unwrap_or_else(nul)
+            } else if d.pg_verifier().is_some() {
+                txt("********")
+            } else {
+                nul()
+            };
+            pg_roles_rows.push(vec![
+                lng(d.oid as i64),
+                txt(&d.name),
+                boolean(d.superuser),
+                boolean(d.inherit),
+                boolean(d.createrole),
+                boolean(d.createdb),
+                boolean(d.login),
+                boolean(false),
+                lng(d.connlimit),
+                roles_password,
+                valid_until(d),
+                boolean(false),
+                nul(),
+            ]);
+            pg_user_rows.push(vec![
+                lng(d.oid as i64),
+                txt(&d.name),
+                lng(d.oid as i64),
+                boolean(d.createdb),
+                boolean(d.superuser),
+                boolean(false),
+                nul(),
+                boolean(false),
+                nul(),
+                valid_until(d),
+                nul(),
+            ]);
+            pg_authid_rows.push(vec![
+                lng(d.oid as i64),
+                txt(&d.name),
+                boolean(d.superuser),
+                boolean(d.inherit),
+                boolean(d.createrole),
+                boolean(d.createdb),
+                boolean(d.login),
+                boolean(false),
+                boolean(false),
+                lng(d.connlimit),
+                password,
+                valid_until(d),
+            ]);
+        }
+        defs.push((
+            "pg_roles".into(),
+            vec![
+                col("oid", ColumnType::Long),
+                col("rolname", ColumnType::Symbol),
+                col("rolsuper", ColumnType::Bool),
+                col("rolinherit", ColumnType::Bool),
+                col("rolcreaterole", ColumnType::Bool),
+                col("rolcreatedb", ColumnType::Bool),
+                col("rolcanlogin", ColumnType::Bool),
+                col("rolreplication", ColumnType::Bool),
+                col("rolconnlimit", ColumnType::Long),
+                col("rolpassword", ColumnType::Symbol),
+                col("rolvaliduntil", ColumnType::Timestamp),
+                col("rolbypassrls", ColumnType::Bool),
+                col("rolconfig", ColumnType::Symbol),
+            ],
+            pg_roles_rows,
+        ));
+        defs.push((
+            "pg_user".into(),
+            vec![
+                col("oid", ColumnType::Long),
+                col("usename", ColumnType::Symbol),
+                col("usesysid", ColumnType::Long),
+                col("usecreatedb", ColumnType::Bool),
+                col("usesuper", ColumnType::Bool),
+                col("userepl", ColumnType::Bool),
+                col("usepassword", ColumnType::Symbol),
+                col("usebypassrls", ColumnType::Bool),
+                col("passwd", ColumnType::Symbol),
+                col("valuntil", ColumnType::Timestamp),
+                col("useconfig", ColumnType::Symbol),
+            ],
+            pg_user_rows,
+        ));
+        defs.push((
+            "pg_authid".into(),
+            vec![
+                col("oid", ColumnType::Long),
+                col("rolname", ColumnType::Symbol),
+                col("rolsuper", ColumnType::Bool),
+                col("rolinherit", ColumnType::Bool),
+                col("rolcreaterole", ColumnType::Bool),
+                col("rolcreatedb", ColumnType::Bool),
+                col("rolcanlogin", ColumnType::Bool),
+                col("rolreplication", ColumnType::Bool),
+                col("rolbypassrls", ColumnType::Bool),
+                col("rolconnlimit", ColumnType::Long),
+                col("rolpassword", ColumnType::Symbol),
+                col("rolvaliduntil", ColumnType::Timestamp),
+            ],
+            pg_authid_rows,
+        ));
+        let catalog = engine.roles_snapshot();
+        let oid_of = |name: &str| -> i64 {
+            role_defs
+                .iter()
+                .find(|d| d.name == name)
+                .map(|d| d.oid as i64)
+                .unwrap_or(0)
+        };
+        let mut member_rows: Vec<Vec<Value>> = Vec::new();
+        let mut next_oid: i64 = 900_000;
+        for (member, granted) in &catalog.memberships {
+            for (role, admin) in granted {
+                member_rows.push(vec![
+                    lng(next_oid),
+                    lng(oid_of(role)),
+                    lng(oid_of(member)),
+                    lng(oid_of(&engine.bootstrap_user())),
+                    boolean(*admin),
+                    boolean(true),
+                    boolean(true),
+                ]);
+                next_oid += 1;
+            }
+        }
+        defs.push((
+            "pg_auth_members".into(),
+            vec![
+                col("oid", ColumnType::Long),
+                col("roleid", ColumnType::Long),
+                col("member", ColumnType::Long),
+                col("grantor", ColumnType::Long),
+                col("admin_option", ColumnType::Bool),
+                col("inherit_option", ColumnType::Bool),
+                col("set_option", ColumnType::Bool),
+            ],
+            member_rows,
+        ));
+    }
 
     // --- pg_settings ---
     let settings: [(&str, &str, &str); 15] = [

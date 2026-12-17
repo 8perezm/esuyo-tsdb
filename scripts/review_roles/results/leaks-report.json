@@ -1,0 +1,217 @@
+[
+ {
+  "group": "copyquery",
+  "label": "copy_table",
+  "pg": [
+   "err",
+   "42501",
+   "permission denied for table t"
+  ],
+  "es": [
+   "err",
+   "42501",
+   "permission denied for table t"
+  ],
+  "severity": "OK",
+  "note": ""
+ },
+ {
+  "group": "copyquery",
+  "label": "copy_query",
+  "pg": [
+   "err",
+   "42501",
+   "permission denied for table t"
+  ],
+  "es": [
+   "ok",
+   ""
+  ],
+  "severity": "SECURITY",
+  "note": "ES allowed, PG denied (42501)"
+ },
+ {
+  "group": "copyquery",
+  "label": "copy_query_join",
+  "pg": [
+   "err",
+   "42702",
+   "column reference \"a\" is ambiguous"
+  ],
+  "es": [
+   "err",
+   "42804",
+   "type error: ambiguous column reference \"a\" (qualify it with a table alias)"
+  ],
+  "severity": "OK",
+  "note": ""
+ },
+ {
+  "group": "viewobf",
+  "label": "plain",
+  "pg": [
+   "ok",
+   "CREATE VIEW"
+  ],
+  "es": [
+   "err",
+   "42501",
+   "permission denied for table t"
+  ],
+  "severity": "AVAIL",
+  "note": "ES denied (42501), PG allowed"
+ },
+ {
+  "group": "viewobf",
+  "label": "qualified",
+  "pg": [
+   "ok",
+   "CREATE VIEW"
+  ],
+  "es": [
+   "err",
+   "42501",
+   "permission denied for table t"
+  ],
+  "severity": "AVAIL",
+  "note": "ES denied (42501), PG allowed"
+ },
+ {
+  "group": "viewobf",
+  "label": "quoted",
+  "pg": [
+   "ok",
+   "CREATE VIEW"
+  ],
+  "es": [
+   "err",
+   "42501",
+   "permission denied for table t"
+  ],
+  "severity": "AVAIL",
+  "note": "ES denied (42501), PG allowed"
+ },
+ {
+  "group": "viewobf",
+  "label": "alias",
+  "pg": [
+   "ok",
+   "CREATE VIEW"
+  ],
+  "es": [
+   "err",
+   "42501",
+   "permission denied for table t"
+  ],
+  "severity": "AVAIL",
+  "note": "ES denied (42501), PG allowed"
+ },
+ {
+  "group": "viewobf",
+  "label": "derived",
+  "pg": [
+   "ok",
+   "CREATE VIEW"
+  ],
+  "es": [
+   "err",
+   "42501",
+   "permission denied for table t"
+  ],
+  "severity": "AVAIL",
+  "note": "ES denied (42501), PG allowed"
+ },
+ {
+  "group": "viewobf",
+  "label": "scalar_sub",
+  "pg": [
+   "ok",
+   "CREATE VIEW"
+  ],
+  "es": [
+   "err",
+   "42501",
+   "permission denied for table t"
+  ],
+  "severity": "AVAIL",
+  "note": "ES denied (42501), PG allowed"
+ },
+ {
+  "group": "viewobf",
+  "label": "cte",
+  "pg": [
+   "ok",
+   "CREATE VIEW"
+  ],
+  "es": [
+   "err",
+   "42501",
+   "permission denied for table t"
+  ],
+  "severity": "AVAIL",
+  "note": "ES denied (42501), PG allowed"
+ },
+ {
+  "group": "viewobf",
+  "label": "union",
+  "pg": [
+   "ok",
+   "CREATE VIEW"
+  ],
+  "es": [
+   "err",
+   "42501",
+   "permission denied for table t"
+  ],
+  "severity": "AVAIL",
+  "note": "ES denied (42501), PG allowed"
+ },
+ {
+  "group": "udfbody",
+  "label": "tv_call",
+  "pg": [
+   "err",
+   "42501",
+   "permission denied for table t"
+  ],
+  "es": [
+   "err",
+   "42501",
+   "permission denied for table t"
+  ],
+  "severity": "OK",
+  "note": ""
+ },
+ {
+  "group": "udfbody",
+  "label": "tv_in_from",
+  "pg": [
+   "err",
+   "42501",
+   "permission denied for table t"
+  ],
+  "es": [
+   "err",
+   "42501",
+   "permission denied for table t"
+  ],
+  "severity": "OK",
+  "note": ""
+ },
+ {
+  "group": "prepsetrole",
+  "label": "execute_after_setrole",
+  "pg": [
+   "err",
+   "42501",
+   "permission denied for table t"
+  ],
+  "es": [
+   "err",
+   "42501",
+   "permission denied for table t"
+  ],
+  "severity": "OK",
+  "note": ""
+ }
+]

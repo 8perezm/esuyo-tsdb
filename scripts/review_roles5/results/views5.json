@@ -1,0 +1,378 @@
+[
+ {
+  "group": "core",
+  "label": "reader_select_view_only",
+  "pg": [
+   "ok",
+   "rows:3"
+  ],
+  "es": [
+   "ok",
+   "rows:3"
+  ],
+  "severity": "OK",
+  "note": ""
+ },
+ {
+  "group": "core",
+  "label": "noaccess_select_view",
+  "pg": [
+   "err",
+   "42501",
+   "permission denied for view r5_v"
+  ],
+  "es": [
+   "err",
+   "42501",
+   "permission denied for table r5_v"
+  ],
+  "severity": "OK",
+  "note": ""
+ },
+ {
+  "group": "core",
+  "label": "owner_base_but_no_view",
+  "pg": [
+   "err",
+   "42501",
+   "permission denied for view r5_v"
+  ],
+  "es": [
+   "err",
+   "42501",
+   "permission denied for table r5_v"
+  ],
+  "severity": "OK",
+  "note": ""
+ },
+ {
+  "group": "core",
+  "label": "reader_direct_base",
+  "pg": [
+   "err",
+   "42501",
+   "permission denied for table r5_base"
+  ],
+  "es": [
+   "err",
+   "42501",
+   "permission denied for table r5_base"
+  ],
+  "severity": "OK",
+  "note": ""
+ },
+ {
+  "group": "setup",
+  "label": "PG:owner_create_v2",
+  "pg": [],
+  "es": [],
+  "severity": "INFO",
+  "note": "('ok', 'CREATE VIEW')"
+ },
+ {
+  "group": "setup",
+  "label": "PG:admin_create_v3",
+  "pg": [],
+  "es": [],
+  "severity": "INFO",
+  "note": "('ok', 'CREATE VIEW')"
+ },
+ {
+  "group": "setup",
+  "label": "ES:owner_create_v2",
+  "pg": [],
+  "es": [],
+  "severity": "INFO",
+  "note": "('ok', 'CREATE VIEW')"
+ },
+ {
+  "group": "setup",
+  "label": "ES:admin_create_v3",
+  "pg": [],
+  "es": [],
+  "severity": "INFO",
+  "note": "('ok', 'CREATE VIEW')"
+ },
+ {
+  "group": "chain",
+  "label": "chain_works",
+  "pg": [
+   "ok",
+   "rows:2"
+  ],
+  "es": [
+   "ok",
+   "rows:2"
+  ],
+  "severity": "OK",
+  "note": ""
+ },
+ {
+  "group": "chain",
+  "label": "chain_after_inner_owner_base_revoke",
+  "pg": [
+   "err",
+   "42501",
+   "permission denied for table r5_base"
+  ],
+  "es": [
+   "err",
+   "42501",
+   "permission denied for table r5_base"
+  ],
+  "severity": "OK",
+  "note": ""
+ },
+ {
+  "group": "chain",
+  "label": "chain_after_mid_view_revoke",
+  "pg": [
+   "ok",
+   "rows:2"
+  ],
+  "es": [
+   "ok",
+   "rows:2"
+  ],
+  "severity": "OK",
+  "note": ""
+ },
+ {
+  "group": "setup",
+  "label": "PG:owner_create_vow",
+  "pg": [],
+  "es": [],
+  "severity": "INFO",
+  "note": "('ok', 'CREATE VIEW')"
+ },
+ {
+  "group": "setup",
+  "label": "ES:owner_create_vow",
+  "pg": [],
+  "es": [],
+  "severity": "INFO",
+  "note": "('ok', 'CREATE VIEW')"
+ },
+ {
+  "group": "owner",
+  "label": "owner_view_works",
+  "pg": [
+   "ok",
+   "rows:3"
+  ],
+  "es": [
+   "ok",
+   "rows:3"
+  ],
+  "severity": "OK",
+  "note": ""
+ },
+ {
+  "group": "owner",
+  "label": "owner_view_after_base_revoke",
+  "pg": [
+   "err",
+   "42501",
+   "permission denied for table r5_base"
+  ],
+  "es": [
+   "err",
+   "42501",
+   "permission denied for table r5_base"
+  ],
+  "severity": "OK",
+  "note": ""
+ },
+ {
+  "group": "alterowner",
+  "label": "reader_cannot_alter_owner",
+  "pg": [
+   "err",
+   "42501",
+   "must be owner of view r5_v"
+  ],
+  "es": [
+   "err",
+   "0A000",
+   "unsupported SQL: statement starting ALTER VIEW r5_v OWNER TO r5_noaccess"
+  ],
+  "severity": "MSG",
+  "note": "PG 42501 vs ES 0A000"
+ },
+ {
+  "group": "alterowner",
+  "label": "admin_alter_owner_to_noaccess",
+  "pg": [
+   "ok",
+   "ALTER VIEW"
+  ],
+  "es": [
+   "err",
+   "0A000",
+   "unsupported SQL: statement starting ALTER VIEW r5_v OWNER TO r5_noaccess"
+  ],
+  "severity": "AVAIL",
+  "note": "ES denied (0A000), PG allowed"
+ },
+ {
+  "group": "alterowner",
+  "label": "read_after_owner_has_no_base",
+  "pg": [
+   "err",
+   "42501",
+   "permission denied for table r5_base"
+  ],
+  "es": [
+   "ok",
+   "rows:3"
+  ],
+  "severity": "SECURITY",
+  "note": "ES allowed, PG denied (42501)"
+ },
+ {
+  "group": "complex",
+  "label": "r5_vsub",
+  "pg": [
+   "ok",
+   "rows:3"
+  ],
+  "es": [
+   "ok",
+   "rows:3"
+  ],
+  "severity": "OK",
+  "note": ""
+ },
+ {
+  "group": "complex",
+  "label": "r5_vcte",
+  "pg": [
+   "ok",
+   "rows:3"
+  ],
+  "es": [
+   "ok",
+   "rows:3"
+  ],
+  "severity": "OK",
+  "note": ""
+ },
+ {
+  "group": "complex",
+  "label": "r5_vwin",
+  "pg": [
+   "ok",
+   "rows:3"
+  ],
+  "es": [
+   "ok",
+   "rows:3"
+  ],
+  "severity": "OK",
+  "note": ""
+ },
+ {
+  "group": "complex",
+  "label": "r5_vjoin",
+  "pg": [
+   "ok",
+   "rows:3"
+  ],
+  "es": [
+   "ok",
+   "rows:3"
+  ],
+  "severity": "OK",
+  "note": ""
+ },
+ {
+  "group": "complex",
+  "label": "r5_vset",
+  "pg": [
+   "ok",
+   "rows:4"
+  ],
+  "es": [
+   "ok",
+   "rows:4"
+  ],
+  "severity": "OK",
+  "note": ""
+ },
+ {
+  "group": "complex",
+  "label": "ES:create:r5_vcorr",
+  "pg": [],
+  "es": [],
+  "severity": "INFO",
+  "note": "('err', '0A000', 'unsupported SQL: correlated subqueries')"
+ },
+ {
+  "group": "complex",
+  "label": "r5_vcorr",
+  "pg": [
+   "ok",
+   "rows:3"
+  ],
+  "es": [
+   "err",
+   "42P01",
+   "table not found: \"r5_vcorr\""
+  ],
+  "severity": "AVAIL",
+  "note": "ES denied (42P01), PG allowed"
+ },
+ {
+  "group": "cols",
+  "label": "ES:create",
+  "pg": [],
+  "es": [],
+  "severity": "INFO",
+  "note": "('err', '0A000', 'unsupported SQL: CREATE VIEW with an explicit column list')"
+ },
+ {
+  "group": "cols",
+  "label": "view_column_list_read",
+  "pg": [
+   "ok",
+   "rows:4"
+  ],
+  "es": [
+   "err",
+   "42P01",
+   "table not found: \"r5_vc\""
+  ],
+  "severity": "AVAIL",
+  "note": "ES denied (42P01), PG allowed"
+ },
+ {
+  "group": "explain",
+  "label": "explain_view",
+  "pg": [
+   "ok",
+   "rows:2"
+  ],
+  "es": [
+   "ok",
+   "rows:3"
+  ],
+  "severity": "OK",
+  "note": ""
+ },
+ {
+  "group": "forupdate",
+  "label": "view_for_update",
+  "pg": [
+   "err",
+   "42501",
+   "permission denied for view r5_v"
+  ],
+  "es": [
+   "err",
+   "42501",
+   "permission denied for table r5_base"
+  ],
+  "severity": "OK",
+  "note": ""
+ }
+]

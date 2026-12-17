@@ -37,6 +37,7 @@ use super::value::{
 
 /// A planned statement.
 #[derive(Debug, Clone)]
+#[allow(private_interfaces)]
 pub enum LogicalPlan {
     /// `CREATE TABLE`.
     Create {
@@ -86,8 +87,15 @@ pub enum LogicalPlan {
     CreateView {
         /// View name (normalized).
         name: String,
-        /// Defining query SQL text.
+        /// Defining query SQL text (the decorrelated form; the
+        /// explicit column list below is encoded into the stored
+        /// text as a leading `--esuyo-view-cols:...` comment line by
+        /// execution, so it survives the stored-SQL and
+        /// replication-record shapes unchanged).
         query_sql: String,
+        /// Explicit `CREATE VIEW name (c1, c2, ...)` column names
+        /// (normalized), empty when no list was given.
+        columns: Vec<String>,
         /// `OR REPLACE` was given.
         or_replace: bool,
     },
@@ -586,6 +594,7 @@ impl QueryPlan {
             .map(|(name, ty)| CombinedColumn {
                 qualifier: String::new(),
                 underlying: None,
+                physical_name: name.clone(),
                 name,
                 ty,
             })
@@ -607,6 +616,15 @@ pub struct CombinedColumn {
     pub underlying: Option<String>,
     /// Column name.
     pub name: String,
+    /// Physical column name in the underlying relation (`underlying`
+    /// table/view), before FROM-clause alias renames
+    /// (`apply_column_aliases` never touches this; only
+    /// relation-defining renames — a view's own column list, a CTE
+    /// definition's column list — update it). The privilege collector
+    /// attributes column grants by this name, so renaming an
+    /// ungranted column to a granted alias cannot smuggle it past
+    /// the check (review R6-1).
+    pub physical_name: String,
     /// Column type.
     pub ty: SqlType,
 }
@@ -680,6 +698,11 @@ pub enum SourcePlan {
         qualifier: String,
         /// Optional column-alias renames from `alias(c1, c2, ...)`.
         column_aliases: Vec<String>,
+        /// Set when this derived source is a stored view expansion:
+        /// the view's normalized name. The privilege checker uses it
+        /// to require SELECT on the view itself and evaluate the
+        /// defining query with the view owner's rights (R4-6).
+        view: Option<String>,
     },
     /// A reference to an earlier CTE in the same `WITH` clause.
     CteRef {
@@ -1245,6 +1268,7 @@ fn columns_from_schema(
             qualifier: qualifier.to_string(),
             underlying: underlying.clone(),
             name: c.name.clone(),
+            physical_name: c.name.clone(),
             ty: SqlType::from_column_def(c),
         })
         .collect()
@@ -2809,11 +2833,12 @@ fn plan_truncate(tr: &sast::Truncate) -> Result<LogicalPlan> {
     })
 }
 
-/// Plan `CREATE [OR REPLACE] VIEW <name> AS <query>`. The defining
-/// query is validated by planning it now (PostgreSQL validates view
-/// definitions at CREATE) and stored as SQL text for plan-time
-/// expansion. Materialized/secure views and explicit column lists
-/// are unsupported.
+/// Plan `CREATE [OR REPLACE] VIEW <name> [(<col>[, ...])] AS <query>`.
+/// The defining query is validated by planning it now (PostgreSQL
+/// validates view definitions at CREATE) and stored as SQL text for
+/// plan-time expansion. Materialized/secure views are unsupported;
+/// explicit column lists rename the view's output columns
+/// positionally (R5-3).
 fn plan_create_view(
     engine: &crate::Engine,
     cv: &sast::CreateView,
@@ -2828,16 +2853,42 @@ fn plan_create_view(
     if cv.to.is_some() || cv.params.is_some() || !cv.cluster_by.is_empty() {
         return unsupported("CREATE VIEW ... TO / algorithm params / CLUSTER BY");
     }
-    if !cv.columns.is_empty() {
-        return unsupported("CREATE VIEW with an explicit column list");
+    // R5-3: an explicit column list names the view's output columns.
+    let mut columns: Vec<String> = Vec::with_capacity(cv.columns.len());
+    for c in &cv.columns {
+        if c.data_type.is_some() || c.options.is_some() {
+            return unsupported("CREATE VIEW column types/options");
+        }
+        columns.push(norm_ident(&c.name));
     }
     let name = object_name_last(&cv.name)?;
+    // R5-3: `tvf::rewrite` does not descend into CREATE VIEW, so run
+    // the decorrelation/TVF rewrite over the defining query here;
+    // the rewritten (decorrelated) text is what gets stored.
+    let mut stmt = sast::Statement::Query(cv.query.clone());
+    super::tvf::rewrite(engine, &mut stmt)?;
+    let sast::Statement::Query(query) = stmt else {
+        return unsupported("CREATE VIEW query rewrite");
+    };
     // Validate now: replan the parsed query (expansion included, so
     // views over views validate transitively).
-    plan_query(engine, &cv.query, ctx)?;
+    let planned = plan_query(engine, &query, ctx)?;
+    if !columns.is_empty() {
+        let width = planned.output_columns().len();
+        if columns.len() != width {
+            return type_error(format!(
+                "CREATE VIEW {name} has {} column names for {width} view columns",
+                columns.len()
+            ));
+        }
+    }
+    // The column list is carried in `columns`; execution encodes it
+    // into the stored SQL header (see `execute_create_view`).
+    let query_sql = query.to_string();
     Ok(LogicalPlan::CreateView {
         name,
-        query_sql: cv.query.to_string(),
+        query_sql,
+        columns,
         or_replace: cv.or_replace,
     })
 }
@@ -2975,6 +3026,10 @@ fn udf_param_columns(params: &[super::udf::UdfParam]) -> Vec<CombinedColumn> {
                 .name
                 .clone()
                 .unwrap_or_else(|| super::udf::synthetic_param_name(i)),
+            physical_name: p
+                .name
+                .clone()
+                .unwrap_or_else(|| super::udf::synthetic_param_name(i)),
             ty: p.ty,
         })
         .collect()
@@ -3081,6 +3136,7 @@ pub(crate) const BUILTIN_FUNCTION_NAMES: &[&str] = &[
     "current_date",
     "current_schema",
     "current_setting",
+    "current_role",
     "current_timestamp",
     "current_user",
     "date",
@@ -3340,6 +3396,7 @@ fn is_builtin_function_name(name: &str) -> bool {
             | "current_date"
             | "current_schema"
             | "current_setting"
+            | "current_role"
             | "current_timestamp"
             | "current_user"
             | "date"
@@ -5270,6 +5327,7 @@ fn plan_insert(
                     qualifier: qualifier.clone(),
                     underlying: underlying.clone(),
                     name: def.name.clone(),
+                    physical_name: def.name.clone(),
                     ty: SqlType::from_column_def(def),
                 })
                 .collect();
@@ -5413,6 +5471,7 @@ fn plan_on_conflict(
         qualifier: "excluded".to_string(),
         underlying: None,
         name: def.name.clone(),
+        physical_name: def.name.clone(),
         ty: SqlType::from_column_def(def),
     }));
     let target_names: Vec<String> = schema.iter().map(|c| c.name.clone()).collect();
@@ -7059,6 +7118,7 @@ fn apply_outer_order_limit(
                     .map(|(name, ty)| CombinedColumn {
                         qualifier: String::new(),
                         underlying: None,
+                        physical_name: name.clone(),
                         name,
                         ty,
                     })
@@ -7121,6 +7181,7 @@ fn apply_outer_order_limit(
                     .map(|(name, ty)| CombinedColumn {
                         qualifier: String::new(),
                         underlying: None,
+                        physical_name: name.clone(),
                         name,
                         ty,
                     })
@@ -7183,6 +7244,7 @@ fn apply_outer_order_limit(
                     .map(|(name, ty)| CombinedColumn {
                         qualifier: String::new(),
                         underlying: None,
+                        physical_name: name.clone(),
                         name,
                         ty,
                     })
@@ -7744,6 +7806,7 @@ fn distinct_on_rewrite(mut plan: SelectPlan) -> Result<QueryPlan> {
             query: Box::new(qp),
             qualifier: String::new(),
             column_aliases: Vec::new(),
+            view: None,
         })),
         columns: inner_columns,
         projection,
@@ -7893,6 +7956,7 @@ fn rollup_rewrite(mut plan: SelectPlan) -> Result<QueryPlan> {
             query: Box::new(folded),
             qualifier: String::new(),
             column_aliases: Vec::new(),
+            view: None,
         })),
         columns: inner_columns,
         projection,
@@ -7916,7 +7980,10 @@ fn rollup_rewrite(mut plan: SelectPlan) -> Result<QueryPlan> {
     Ok(QueryPlan::Select(Box::new(outer)))
 }
 
-/// Apply `alias(c1, c2, ...)` column renames positionally.
+/// Apply `alias(c1, c2, ...)` column renames positionally. These are
+/// FROM-clause renames: they change the output `name` only, never
+/// `physical_name` (the privilege collector needs the physical name
+/// — review R6-1).
 fn apply_column_aliases(cols: &mut [CombinedColumn], aliases: &[String]) -> Result<()> {
     if aliases.len() > cols.len() {
         return type_error(format!(
@@ -7927,6 +7994,18 @@ fn apply_column_aliases(cols: &mut [CombinedColumn], aliases: &[String]) -> Resu
     }
     for (col, alias) in cols.iter_mut().zip(aliases.iter()) {
         col.name = alias.clone();
+    }
+    Ok(())
+}
+
+/// Relation-defining renames (a view's own column list
+/// `CREATE VIEW v(x, y) AS …`, a CTE definition's column list):
+/// these names *are* the relation's columns for privilege purposes,
+/// so they update `physical_name` as well as `name` (review R6-1).
+fn apply_relation_column_aliases(cols: &mut [CombinedColumn], aliases: &[String]) -> Result<()> {
+    apply_column_aliases(cols, aliases)?;
+    for (col, alias) in cols.iter_mut().zip(aliases.iter()) {
+        col.physical_name = alias.clone();
     }
     Ok(())
 }
@@ -8182,6 +8261,11 @@ fn plan_udf_table_factor(
             )));
         }
     };
+    {
+        // N7: EXECUTE privilege on the resolved overload.
+        let ident = engine.session_identity_for(None);
+        engine.check_function_execute(&ident, &cand.name, &cand.signature_types())?;
+    }
     let declared = cand.output_columns();
     let mut query = super::udf::parse_query_body(&cand.body_sql)?;
     let names: Vec<Option<String>> = cand.params.iter().map(|p| p.name.clone()).collect();
@@ -8214,6 +8298,7 @@ fn plan_udf_table_factor(
             query: Box::new(planned),
             qualifier,
             column_aliases: col_aliases,
+            view: None,
         },
         cols,
     )))
@@ -8273,6 +8358,7 @@ fn plan_scalar_udf_factor(
             query: Box::new(planned),
             qualifier,
             column_aliases: col_aliases,
+            view: None,
         },
         cols,
     )))
@@ -8358,7 +8444,7 @@ fn plan_table_factor(
             if let Some((body, cte_cols)) = ctx.lookup_cte(&table) {
                 let mut cols = body.output_columns();
                 if !cte_cols.is_empty() {
-                    apply_column_aliases(&mut cols, cte_cols)?;
+                    apply_relation_column_aliases(&mut cols, cte_cols)?;
                 }
                 let qualifier = alias_name.clone().unwrap_or_else(|| table.clone());
                 for col in &mut cols {
@@ -8404,6 +8490,20 @@ fn plan_table_factor(
                         )));
                     }
                 };
+                // R5-3: decorrelation/TVF rewrites never ran over the
+                // stored text (views created before the CREATE-time
+                // rewrite, or replicated verbatim), so apply them at
+                // expansion too. Idempotent on already-rewritten text.
+                let mut stmt = sast::Statement::Query(view_query_ast);
+                super::tvf::rewrite(engine, &mut stmt)?;
+                let view_query_ast = match stmt {
+                    sast::Statement::Query(q) => q,
+                    _ => {
+                        return Err(Error::TypeError(format!(
+                            "view {table:?} definition is not a query"
+                        )));
+                    }
+                };
                 let mut inner_ctx = ctx.clone();
                 inner_ctx.view_depth = ctx.view_depth + 1;
                 inner_ctx.ctes.clear();
@@ -8415,12 +8515,19 @@ fn plan_table_factor(
                     col.qualifier = qualifier.clone();
                     col.underlying = Some(table.clone());
                 }
+                // R5-3: the view's own column list renames first;
+                // use-site `AS alias(c1, ...)` renames on top of it.
+                let view_cols = engine.view_columns(&table);
+                if !view_cols.is_empty() {
+                    apply_relation_column_aliases(&mut cols, &view_cols)?;
+                }
                 apply_column_aliases(&mut cols, &col_aliases)?;
                 return Ok((
                     SourcePlan::Derived {
                         query: Box::new(query),
                         qualifier,
                         column_aliases: col_aliases,
+                        view: Some(table.clone()),
                     },
                     cols,
                 ));
@@ -8475,6 +8582,7 @@ fn plan_table_factor(
                     query: Box::new(query),
                     qualifier,
                     column_aliases: col_aliases,
+                    view: None,
                 },
                 cols,
             ))
@@ -8520,6 +8628,7 @@ fn plan_table_factor(
                     query: Box::new(qp),
                     qualifier,
                     column_aliases: col_aliases,
+                    view: None,
                 },
                 cols,
             ))
@@ -8561,6 +8670,7 @@ fn plan_table_factor(
                     query: Box::new(qp),
                     qualifier,
                     column_aliases: col_aliases,
+                    view: None,
                 },
                 cols,
             ))
@@ -10030,6 +10140,7 @@ fn plan_select_inner(
             .map(|(name, ty)| CombinedColumn {
                 qualifier: String::new(),
                 underlying: None,
+                physical_name: name.clone(),
                 name,
                 ty,
             })
@@ -10066,6 +10177,7 @@ fn plan_select_inner(
                 query: Box::new(QueryPlan::Select(Box::new(plan))),
                 qualifier: String::new(),
                 column_aliases: Vec::new(),
+                view: None,
             })),
             columns: inner_columns,
             projection,
@@ -13410,8 +13522,22 @@ impl<'a> ExprPlanner<'a> {
         }
         let (arg_asts, duplicate_treatment, agg_order) = match &f.args {
             sast::FunctionArguments::None => (Vec::new(), None, Vec::new()),
-            sast::FunctionArguments::Subquery(_) => {
-                return unsupported("function arguments as subqueries")
+            sast::FunctionArguments::Subquery(subq) => {
+                // R8-2: an ARRAY(subquery) over user tables is not
+                // evaluated by this planner, but it must still be
+                // privilege-checked first so an unauthorized caller
+                // gets PostgreSQL's 42501 (via the collector on the
+                // subquery plan) instead of a generic Unsupported —
+                // and never a silently-erased success. Catalog-only
+                // ARRAY subqueries were already degraded to NULL by
+                // pg_compat rewrite and never reach here.
+                if name.eq_ignore_ascii_case("array") {
+                    if let Ok(qp) = self.plan_subquery(subq) {
+                        let ident = super::roles::current_identity();
+                        self.engine.check_query_select(&ident, &qp)?;
+                    }
+                }
+                return unsupported("function arguments as subqueries");
             }
             sast::FunctionArguments::List(list) => {
                 // `array_agg(x ORDER BY y)` / `string_agg(x, d ORDER BY y)`:
@@ -13828,6 +13954,13 @@ impl<'a> ExprPlanner<'a> {
                 )));
             }
         };
+        // N7: EXECUTE privilege on the resolved overload (default
+        // PUBLIC EXECUTE until the function ACL is managed).
+        {
+            let ident = self.engine.session_identity_for(None);
+            self.engine
+                .check_function_execute(&ident, &cand.name, &cand.signature_types())?;
+        }
         // Coerce arguments to the declared parameter types
         // (text literals are parsed at plan time, as elsewhere).
         for (expr, p) in planned_args.iter_mut().zip(cand.params.iter()) {
@@ -15917,7 +16050,7 @@ impl<'a> ExprPlanner<'a> {
                 arity((1, 1))?;
                 SqlType::Bool
             }
-            "current_user" | "session_user" | "user" => {
+            "current_user" | "current_role" | "session_user" | "user" => {
                 arity((0, 1))?;
                 SqlType::Text
             }

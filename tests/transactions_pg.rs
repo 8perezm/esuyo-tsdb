@@ -797,6 +797,106 @@ async fn rollback_undoes_dml_and_lists_ddl_effects() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn role_ddl_in_block_warns_and_survives_rollback() {
+    // R10 F2: catalog-mutating role DDL inside a block runs
+    // immediately after publishing staged rows, queues a WARNING
+    // ("not covered by this transaction") and is listed in the
+    // ROLLBACK recap — it is NOT silently rolled back and NOT
+    // refused. Rows staged AFTER the DDL still roll back.
+    let engine = in_memory_engine();
+    let (addr, server) = start_server(engine.clone()).await;
+    let mut raw = raw_connect(addr).await;
+    let observer = connect(addr).await;
+
+    // Block 1: staged INSERT, CREATE ROLE, ROLLBACK.
+    assert!(!has_error(&raw_simple(&mut raw, "BEGIN").await));
+    assert!(!has_error(
+        &raw_simple(
+            &mut raw,
+            "INSERT INTO trades VALUES ('2026-12-11 10:00:00', 'AAA', 1.0, 1)",
+        )
+        .await
+    ));
+    let msgs = raw_simple(
+        &mut raw,
+        "CREATE ROLE txrole LOGIN PASSWORD 'Txrole!Passw0rd1'",
+    )
+    .await;
+    assert!(!has_error(&msgs), "create role in block: {msgs:?}");
+    assert!(
+        notices_of(&msgs)
+            .iter()
+            .any(|n| n.contains("CREATE ROLE") && n.contains("not covered")),
+        "CREATE ROLE warning: {:?}",
+        notices_of(&msgs)
+    );
+    let msgs = raw_simple(&mut raw, "ROLLBACK").await;
+    assert_eq!(tag_of(&msgs).as_deref(), Some("ROLLBACK"));
+    assert!(
+        notices_of(&msgs)
+            .iter()
+            .any(|n| n.contains("remain applied") && n.contains("CREATE ROLE")),
+        "rollback recap must list CREATE ROLE: {:?}",
+        notices_of(&msgs)
+    );
+    let def = engine
+        .role_def("txrole")
+        .expect("role created in block must survive ROLLBACK");
+    assert!(def.login);
+    assert_eq!(
+        count(&observer, "trades").await,
+        1,
+        "staged row published before the DDL remains"
+    );
+
+    // Block 2: ALTER ROLE, then a staged INSERT after it, ROLLBACK:
+    // connlimit persists, the later staged row is discarded.
+    assert!(!has_error(&raw_simple(&mut raw, "BEGIN").await));
+    let msgs = raw_simple(&mut raw, "ALTER ROLE txrole CONNECTION LIMIT 9").await;
+    assert!(!has_error(&msgs), "alter role in block: {msgs:?}");
+    assert!(
+        notices_of(&msgs)
+            .iter()
+            .any(|n| n.contains("ALTER ROLE") && n.contains("not covered")),
+        "ALTER ROLE warning: {:?}",
+        notices_of(&msgs)
+    );
+    assert!(!has_error(
+        &raw_simple(
+            &mut raw,
+            "INSERT INTO trades VALUES ('2026-12-11 10:00:02', 'BBB', 2.0, 2)",
+        )
+        .await
+    ));
+    let msgs = raw_simple(&mut raw, "ROLLBACK").await;
+    assert_eq!(tag_of(&msgs).as_deref(), Some("ROLLBACK"));
+    assert_eq!(engine.role_def("txrole").unwrap().connlimit, 9);
+    assert_eq!(
+        count(&observer, "trades").await,
+        1,
+        "row staged after the DDL must roll back"
+    );
+
+    // Block 3: GRANT in tx survives ROLLBACK; txrole can read.
+    assert!(!has_error(&raw_simple(&mut raw, "BEGIN").await));
+    let msgs = raw_simple(&mut raw, "GRANT SELECT ON trades TO txrole").await;
+    assert!(!has_error(&msgs), "grant in block: {msgs:?}");
+    assert!(
+        notices_of(&msgs)
+            .iter()
+            .any(|n| n.contains("GRANT") && n.contains("not covered")),
+        "GRANT warning: {:?}",
+        notices_of(&msgs)
+    );
+    let msgs = raw_simple(&mut raw, "ROLLBACK").await;
+    assert_eq!(tag_of(&msgs).as_deref(), Some("ROLLBACK"));
+    engine
+        .execute_as_user("SELECT sym FROM trades", 7710, "txrole")
+        .expect("grant issued in block must survive ROLLBACK");
+    server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn multi_table_block_commits_and_rolls_back_atomically() {
     // Review requirement 3: several tables in one block, atomic
     // all-or-nothing at COMMIT (and nothing at ROLLBACK).

@@ -276,7 +276,7 @@ async fn scram_unknown_user_runs_full_mock_challenge() {
     );
     assert_eq!(code, "28P01");
     assert_eq!(
-        message, "Password authentication failed for user \"ghost_user\"",
+        message, "password authentication failed for user \"ghost_user\"",
         "unknown-user error text must match PG's wrong-password text"
     );
 
@@ -305,7 +305,7 @@ async fn scram_unknown_user_runs_full_mock_challenge() {
     assert_eq!(code_real, "28P01");
     assert_eq!(
         message_real,
-        "Password authentication failed for user \"esuyo\""
+        "password authentication failed for user \"esuyo\""
     );
     // M2-1 salt oracle (limits-batch): the KNOWN user's salt must
     // also be stable across connections. Pre-fix it was re-randomised

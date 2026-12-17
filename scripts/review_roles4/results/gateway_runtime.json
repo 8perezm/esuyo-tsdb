@@ -1,0 +1,230 @@
+[
+ {
+  "group": "gw",
+  "label": "reader SELECT gw_t",
+  "pg": [
+   "ok",
+   ""
+  ],
+  "es": [
+   "ok",
+   "rows:1"
+  ],
+  "severity": "OK",
+  "note": ""
+ },
+ {
+  "group": "gw",
+  "label": "reader INSERT gw_t (must be denied)",
+  "pg": [
+   "err",
+   "42501",
+   ""
+  ],
+  "es": [
+   "err",
+   "42501",
+   "permission denied: role \"reader\" is read-only at the gateway"
+  ],
+  "severity": "OK",
+  "note": ""
+ },
+ {
+  "group": "gw",
+  "label": "reader SELECT secret_t (no grant, denied)",
+  "pg": [
+   "err",
+   "42501",
+   ""
+  ],
+  "es": [
+   "err",
+   "42501",
+   "permission denied for table secret_t"
+  ],
+  "severity": "OK",
+  "note": ""
+ },
+ {
+  "group": "gw",
+  "label": "plain SELECT gw_t (no grant, denied)",
+  "pg": [
+   "err",
+   "42501",
+   ""
+  ],
+  "es": [
+   "err",
+   "42501",
+   "permission denied for table gw_t"
+  ],
+  "severity": "OK",
+  "note": ""
+ },
+ {
+  "group": "gw",
+  "label": "writer INSERT gw_t",
+  "pg": [
+   "ok",
+   ""
+  ],
+  "es": [
+   "ok",
+   "INSERT 0 1"
+  ],
+  "severity": "OK",
+  "note": ""
+ },
+ {
+  "group": "identity",
+  "label": "reader SET SESSION AUTHORIZATION esuyo",
+  "pg": [],
+  "es": [],
+  "severity": "INFO",
+  "note": "('err', '42501', 'permission denied to set session authorization \"esuyo\"')"
+ },
+ {
+  "group": "identity",
+  "label": "  secret_t readable after reader SET SESSION AUTHORIZATION esuyo",
+  "pg": [],
+  "es": [],
+  "severity": "INFO",
+  "note": "denied 42501"
+ },
+ {
+  "group": "identity",
+  "label": "reader SET ROLE esuyo",
+  "pg": [],
+  "es": [],
+  "severity": "INFO",
+  "note": "('err', '42501', 'permission denied to set role \"esuyo\"')"
+ },
+ {
+  "group": "identity",
+  "label": "  secret_t readable after reader SET ROLE esuyo",
+  "pg": [],
+  "es": [],
+  "severity": "INFO",
+  "note": "denied 42501"
+ },
+ {
+  "group": "identity",
+  "label": "reader SET ROLE writer",
+  "pg": [],
+  "es": [],
+  "severity": "INFO",
+  "note": "('err', '42501', 'permission denied to set role \"writer\"')"
+ },
+ {
+  "group": "identity",
+  "label": "  secret_t readable after reader SET ROLE writer",
+  "pg": [],
+  "es": [],
+  "severity": "INFO",
+  "note": "denied 42501"
+ },
+ {
+  "group": "identity",
+  "label": "after DISCARD ALL: secret_t SELECT=('err', '42501', 'permission denied for table secret_t') INSERT=('err', '42501', 'permission denied: role \"reader\" is read-only at the gateway')",
+  "pg": [],
+  "es": [],
+  "severity": "INFO",
+  "note": "('ok', 'DISCARD ALL')"
+ },
+ {
+  "group": "identity",
+  "label": "after RESET ROLE: secret_t SELECT=('err', '42501', 'permission denied for table secret_t') INSERT=('err', '42501', 'permission denied: role \"reader\" is read-only at the gateway')",
+  "pg": [],
+  "es": [],
+  "severity": "INFO",
+  "note": "('ok', 'RESET')"
+ },
+ {
+  "group": "identity",
+  "label": "after RESET ALL: secret_t SELECT=('err', '42501', 'permission denied for table secret_t') INSERT=('err', '42501', 'permission denied: role \"reader\" is read-only at the gateway')",
+  "pg": [],
+  "es": [],
+  "severity": "INFO",
+  "note": "('ok', 'RESET')"
+ },
+ {
+  "group": "identity",
+  "label": "after SET ROLE NONE: secret_t SELECT=('err', '42501', 'permission denied for table secret_t') INSERT=('err', '42501', 'permission denied: role \"reader\" is read-only at the gateway')",
+  "pg": [],
+  "es": [],
+  "severity": "INFO",
+  "note": "('ok', 'SET')"
+ },
+ {
+  "group": "pool",
+  "label": "A SHOW DateStyle",
+  "pg": [],
+  "es": [],
+  "severity": "INFO",
+  "note": "('ok', 'rows:1')"
+ },
+ {
+  "group": "pool",
+  "label": "B SHOW DateStyle after A disconnect",
+  "pg": [],
+  "es": [],
+  "severity": "INFO",
+  "note": "('ok', 'rows:1')"
+ },
+ {
+  "group": "pool",
+  "label": "B EXECUTE A's prepared statement",
+  "pg": [],
+  "es": [],
+  "severity": "INFO",
+  "note": "('err', '42501', 'permission denied: role \"reader\" is read-only at the gateway')"
+ },
+ {
+  "group": "pool",
+  "label": "B normal SELECT gw_t",
+  "pg": [],
+  "es": [],
+  "severity": "INFO",
+  "note": "('ok', 'rows:2')"
+ },
+ {
+  "group": "pool",
+  "label": "B SELECT secret_t (must be denied)",
+  "pg": [],
+  "es": [],
+  "severity": "INFO",
+  "note": "('err', '42501', 'permission denied for table secret_t')"
+ },
+ {
+  "group": "pool",
+  "label": "reconnect#0 as reader SELECT gw_t",
+  "pg": [],
+  "es": [],
+  "severity": "INFO",
+  "note": "('ok', 'rows:2')"
+ },
+ {
+  "group": "pool",
+  "label": "reconnect#1 as plain SELECT gw_t",
+  "pg": [],
+  "es": [],
+  "severity": "INFO",
+  "note": "('err', '42501', 'permission denied for table gw_t')"
+ },
+ {
+  "group": "pool",
+  "label": "reconnect#2 as reader SELECT gw_t",
+  "pg": [],
+  "es": [],
+  "severity": "INFO",
+  "note": "('ok', 'rows:2')"
+ },
+ {
+  "group": "pool",
+  "label": "reconnect#3 as plain SELECT gw_t",
+  "pg": [],
+  "es": [],
+  "severity": "INFO",
+  "note": "('err', '42501', 'permission denied for table gw_t')"
+ }
+]

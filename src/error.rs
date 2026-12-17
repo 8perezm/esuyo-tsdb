@@ -275,6 +275,38 @@ pub enum Error {
     #[error("savepoint {0:?} does not exist")]
     InvalidSavepoint(String),
 
+    /// Permission denied for the effective role (multi-user access
+    /// control, see `sql::roles`). The payload is the full
+    /// PostgreSQL-worded message (e.g. `permission denied for table
+    /// "t"`). Surfaced over the wire as SQLSTATE `42501`
+    /// (`insufficient_privilege`).
+    #[error("{0}")]
+    PermissionDenied(String),
+
+    /// A named role does not exist. Surfaced over the wire as
+    /// SQLSTATE `42704` (`undefined_object`), PostgreSQL's code for
+    /// `role "x" does not exist`.
+    #[error("role {0:?} does not exist")]
+    UndefinedRole(String),
+
+    /// A role/object being created already exists. Surfaced over the
+    /// wire as SQLSTATE `42710` (`duplicate_object`).
+    #[error("{0}")]
+    DuplicateObject(String),
+    /// An invalid grant operation: a role-membership grant that would
+    /// create a cycle or a self-membership. Surfaced over PostgreSQL
+    /// as SQLSTATE `0LP01` (`invalid_grant_operation`), as in
+    /// PostgreSQL 18.
+    #[error("{0}")]
+    InvalidGrantOperation(String),
+
+    /// A parameter value is invalid in context (e.g. `SET ROLE` /
+    /// `SET SESSION AUTHORIZATION` naming a role that does not
+    /// exist). Surfaced over PostgreSQL as SQLSTATE `22023`
+    /// (`invalid_parameter_value`), as in PostgreSQL.
+    #[error("{0}")]
+    InvalidParameterValue(String),
+
     /// A `NOTIFY`/`pg_notify` payload exceeded PostgreSQL's 8000-byte
     /// limit (`payload string too long`). Surfaced over PostgreSQL
     /// as SQLSTATE `54000` (program_limit_exceeded), as in PostgreSQL.
