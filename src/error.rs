@@ -131,9 +131,19 @@ pub enum Error {
     #[error("operator does not exist: {0}")]
     UndefinedFunction(String),
 
-    /// Integer division (or modulo) by zero. Float division follows IEEE-754.
+    /// Division (or modulo) by zero, integer and float alike
+    /// (PostgreSQL raises `22012` for float division by zero too,
+    /// except `NaN / 0` which yields NaN).
     #[error("division by zero")]
     DivisionByZero,
+
+    /// A float mathematical function was called outside its domain
+    /// (`sqrt` of a negative, `ln`/`log` of a non-positive,
+    /// `power` domain violations). The message is the PostgreSQL
+    /// wording; the wire code is `2201F` (sqrt/power) or `2201E`
+    /// (log/ln, identified by the message prefix).
+    #[error("{0}")]
+    FloatDomain(String),
 
     /// An integer arithmetic or aggregate result overflowed `i64`.
     #[error("integer overflow: {0}")]

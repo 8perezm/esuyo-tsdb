@@ -672,13 +672,31 @@ fn replay_end_checkpoint_does_not_synced_past_queued_seal_record() {
         engine
             .execute("CREATE TABLE tb (ts TIMESTAMP, sym SYMBOL, px DOUBLE) CLUSTER BY (sym)")
             .expect("create tb");
-        engine
-            .execute(
-                "INSERT INTO tb VALUES \
-                 ('2026-12-11 10:00:00', 'AAPL', 1.0), ('2026-12-11 10:00:01', 'MSFT', 2.0)",
-            )
-            .expect("insert tb");
         let wal = state.wal().expect("wal");
+        // Phase-1 rows are WAL-appended directly (not via INSERT):
+        // an INSERT into this past-dated partition would log an
+        // auto-seal record and schedule an auto-seal job on the
+        // global bg-seal worker, and that job races the phase-2
+        // reopen's pause — whichever seal reaches publish first
+        // consumes the one-shot pause, and the other publishes
+        // `gen-000001` before the "still unpublished" assert
+        // (~10–20% flake either way the pause is armed). With only
+        // the manual seal record below in the log, the single job
+        // the reopen schedules is the one that parks at the pause.
+        wal.append(
+            RecordKind::Append {
+                table: "tb".to_string(),
+                date: d11(),
+                start_row: 0,
+                columns: vec![
+                    ColumnData::Timestamp(vec![ts(0), ts(1)]),
+                    ColumnData::SymbolStr(vec![Some("AAPL".to_string()), Some("MSFT".to_string())]),
+                    ColumnData::Float(vec![1.0, 2.0]),
+                ],
+            },
+            1,
+        )
+        .expect("append head record");
         let seal = wal
             .append(
                 RecordKind::SealPartition {

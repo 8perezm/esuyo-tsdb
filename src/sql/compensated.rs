@@ -38,6 +38,19 @@ pub(crate) struct CompensatedSum {
     corr2: f64,
     /// Binary scale exponent applied to all three tiers on output.
     exp: i32,
+    /// Signed count of `+Infinity` inputs (H4). Kept separate from
+    /// the finite tiers so frame subtraction can remove an infinity
+    /// again and recover the finite remainder; plain `sum += x`
+    /// semantics poisoned every later prefix with NaN. `i32` (not
+    /// `i64`) keeps the accumulator at 40 bytes so prefix vectors
+    /// and per-row `total()` copies stay cache-cheap; counts above
+    /// `i32::MAX` rows saturate, which is indistinguishable from
+    /// the true count for every `total()` decision.
+    pos_inf: i32,
+    /// Signed count of `-Infinity` inputs.
+    neg_inf: i32,
+    /// Signed count of NaN inputs.
+    nan: i32,
 }
 
 impl CompensatedSum {
@@ -90,16 +103,40 @@ impl CompensatedSum {
         }
     }
 
-    /// Compensated add of one value.
+    /// Compensated add of one value. Non-finite inputs are counted
+    /// separately (never folded into the finite tiers), so a later
+    /// [`remove`](Self::remove) or prefix [`diff`](Self::diff) can
+    /// bring the finite remainder back exactly (H4) while
+    /// [`total`](Self::total) still follows PostgreSQL: any NaN, or
+    /// both infinities present, yields NaN; a surviving single
+    /// infinity yields that infinity.
     #[inline(always)]
     pub(crate) fn push(&mut self, x: f64) {
-        // Once a genuine infinity (or NaN from +/-Inf mixing) has been
-        // seen, keep the engine's usual propagation: later finite values
-        // cannot bring it back, exactly like plain `sum += x`.
-        if !self.sum.is_finite() || !x.is_finite() {
-            self.sum += x;
+        // One mask test classifies finite vs non-finite (exponent all
+        // ones); the finite case — the overwhelmingly common one in
+        // sliding-window kernels — takes the straight-line path with
+        // a single predictable branch instead of the previous
+        // `is_nan` + two infinity comparisons (the round-2 review
+        // measured the counter tracking at 15-21% on the window
+        // workload, so the hot path must not pay per-value for the
+        // counters at all).
+        if x.to_bits() & 0x7ff0_0000_0000_0000 != 0x7ff0_0000_0000_0000 {
+            self.push_finite(x);
             return;
         }
+        if x.is_nan() {
+            self.nan = self.nan.saturating_add(1);
+        } else if x > 0.0 {
+            self.pos_inf = self.pos_inf.saturating_add(1);
+        } else {
+            self.neg_inf = self.neg_inf.saturating_add(1);
+        }
+    }
+
+    /// Compensated add of a value the caller has already verified
+    /// finite (no classification work at all).
+    #[inline(always)]
+    pub(crate) fn push_finite(&mut self, x: f64) {
         // The overwhelmingly common case keeps the original straight-line
         // Neumaier recurrence: no scaling and no residual rescaling work.
         // The overflow branch is cold and handled by `add_scaled`.
@@ -117,15 +154,51 @@ impl CompensatedSum {
         self.add_scaled(v);
     }
 
+    /// Compensated removal of one previously pushed value (the
+    /// sliding-frame counterpart of [`push`](Self::push); unlike
+    /// `push(-x)` it also un-counts a non-finite input). Finite
+    /// values are removed by pushing their negation.
+    #[inline(always)]
+    pub(crate) fn remove(&mut self, x: f64) {
+        // Finite case first with the same single mask test as
+        // `push`: it goes straight to `push_finite(-x)` without
+        // re-classifying the negated value (the old body paid
+        // three comparisons in `remove` plus three more in the
+        // nested `push` for every leaving row).
+        if x.to_bits() & 0x7ff0_0000_0000_0000 != 0x7ff0_0000_0000_0000 {
+            self.push_finite(-x);
+        } else if x.is_nan() {
+            self.nan = self.nan.saturating_sub(1);
+        } else if x > 0.0 {
+            self.pos_inf = self.pos_inf.saturating_sub(1);
+        } else {
+            self.neg_inf = self.neg_inf.saturating_sub(1);
+        }
+    }
+
     /// Merge another partial accumulator with sign `+1` (merge) or `-1`
     /// (frame subtraction). Exponents are aligned to the larger one so
     /// components are only ever scaled *down*, never into overflow.
+    /// Non-finite counters combine with the same sign, so a prefix
+    /// difference cancels the infinities of the subtracted prefix.
     #[inline]
     fn combine(&mut self, other: Self, sign: f64) {
-        if !self.sum.is_finite() || !other.sum.is_finite() {
-            self.sum += sign * (other.sum + other.corr + other.corr2);
-            return;
-        }
+        let (pos, neg, nan) = if sign < 0.0 {
+            (
+                self.pos_inf.saturating_sub(other.pos_inf),
+                self.neg_inf.saturating_sub(other.neg_inf),
+                self.nan.saturating_sub(other.nan),
+            )
+        } else {
+            (
+                self.pos_inf.saturating_add(other.pos_inf),
+                self.neg_inf.saturating_add(other.neg_inf),
+                self.nan.saturating_add(other.nan),
+            )
+        };
+        self.pos_inf = pos;
+        self.neg_inf = neg;
+        self.nan = nan;
         let target = self.exp.max(other.exp);
         if self.exp < target {
             let shift = self.exp - target;
@@ -164,9 +237,54 @@ impl CompensatedSum {
         out.total()
     }
 
-    /// Reconstruct the real (unscaled) total.
-    #[inline]
-    pub(crate) fn total(self) -> f64 {
+    /// Rebuild an accumulator from its tier state (the sliding
+    /// window fast lane in `exec` keeps the tiers in locals and
+    /// re-enters this type on the first non-finite/overflow row).
+    #[inline(always)]
+    pub(crate) fn from_parts(
+        sum: f64,
+        corr: f64,
+        corr2: f64,
+        exp: i32,
+        pos_inf: i32,
+        neg_inf: i32,
+        nan: i32,
+    ) -> Self {
+        Self {
+            sum,
+            corr,
+            corr2,
+            exp,
+            pos_inf,
+            neg_inf,
+            nan,
+        }
+    }
+
+    /// Reconstruct the real (unscaled) total. Non-finite counters
+    /// dominate exactly like PostgreSQL's serial `float8` sum for
+    /// the values actually present in this accumulator.
+    #[inline(always)]
+    pub(crate) fn total(&self) -> f64 {
+        // Fast path: no non-finite input has ever been counted
+        // (one combined test instead of three counter branches on
+        // every window row).
+        if self.pos_inf | self.neg_inf | self.nan == 0 {
+            if !self.sum.is_finite() {
+                return self.sum;
+            }
+            let s = (self.sum + self.corr) + self.corr2;
+            return Self::scale(s, self.exp);
+        }
+        if self.nan > 0 || (self.pos_inf > 0 && self.neg_inf > 0) {
+            return f64::NAN;
+        }
+        if self.pos_inf > 0 {
+            return f64::INFINITY;
+        }
+        if self.neg_inf > 0 {
+            return f64::NEG_INFINITY;
+        }
         if !self.sum.is_finite() {
             return self.sum;
         }
@@ -274,5 +392,72 @@ mod tests {
         assert!(inf.is_infinite());
         let nan = acc(&[f64::INFINITY, f64::NEG_INFINITY]).total();
         assert!(nan.is_nan());
+    }
+
+    #[test]
+    fn push_finite_and_remove_match_push() {
+        // The finite fast path (single exponent-mask test) must be
+        // bit-identical to the classifying `push`, including the
+        // scaled-overflow regime, and `remove` of a finite value
+        // must match `push(-x)`.
+        let xs = [1e308, 1e308, -1e308, 0.1, -0.0, 1e-300, 42.0];
+        let mut a = CompensatedSum::default();
+        let mut b = CompensatedSum::default();
+        for &x in &xs {
+            a.push(x);
+            b.push_finite(x);
+        }
+        assert_eq!(a.total(), b.total());
+        a.remove(42.0);
+        b.push(-42.0);
+        assert_eq!(a.total(), b.total());
+        // Non-finite classification via the mask: -Inf counts as
+        // negative infinity, NaN payloads as NaN.
+        let mut c = acc(&[f64::NEG_INFINITY, 1.0]);
+        assert_eq!(c.total(), f64::NEG_INFINITY);
+        c.remove(f64::NEG_INFINITY);
+        assert_eq!(c.total(), 1.0);
+        let mut d = CompensatedSum::default();
+        d.push(f64::from_bits(0x7ff8_0000_0000_0001));
+        assert!(d.total().is_nan());
+        d.remove(f64::from_bits(0xfff8_0000_0000_0000));
+        assert_eq!(d.total(), 0.0, "any NaN payload un-counts NaN");
+    }
+
+    #[test]
+    fn nonfinite_counters_recover_after_removal() {
+        // H4: removing a counted infinity/NaN restores the finite
+        // remainder exactly, instead of leaving a NaN-poisoned tier set.
+        let mut s = acc(&[f64::INFINITY, 1.0, 2.0]);
+        assert!(s.total().is_infinite());
+        s.remove(f64::INFINITY);
+        assert_eq!(s.total(), 3.0);
+
+        let mut s = acc(&[f64::INFINITY, f64::NEG_INFINITY, 5.0]);
+        assert!(s.total().is_nan());
+        s.remove(f64::INFINITY);
+        s.remove(f64::NEG_INFINITY);
+        assert_eq!(s.total(), 5.0);
+
+        let mut s = acc(&[f64::NAN, 7.0]);
+        assert!(s.total().is_nan());
+        s.remove(f64::NAN);
+        assert_eq!(s.total(), 7.0);
+    }
+
+    #[test]
+    fn prefix_diff_with_infinity_recovers_suffix() {
+        // H4: suffix frame after an infinity-containing prefix is
+        // finite (prefix subtraction cancels the counters).
+        let prefix = acc(&[f64::INFINITY]);
+        let full = acc(&[f64::INFINITY, 0.1, 0.3]);
+        let suffix = CompensatedSum::diff(full, prefix);
+        assert!(
+            (suffix - 0.4).abs() < 1e-15,
+            "suffix sum must recover 0.4, got {suffix}"
+        );
+        // And a suffix that still contains the infinity stays infinite.
+        let full2 = acc(&[1.0, f64::INFINITY]);
+        assert!(CompensatedSum::diff(full2, acc(&[1.0])).is_infinite());
     }
 }
