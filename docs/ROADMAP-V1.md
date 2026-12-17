@@ -100,7 +100,7 @@ CURRENT state in one or two sentences, not a log of dated updates.
 | H | Raft torn-WAL recovery: 8 to 9 of 30 power cuts do not converge; the heal fixed phantom rows but one node resumed as leader with the shortest log and was removed. Single node is proven (542 cuts, 0 failures). Cluster mode only. | open (job 8) | `docs/merge-safety1.md`, `docs/durability-perf.md` section 4 | Open |
 | M | Differential fuzz: 7 high wrong answers fixed and merged on round 7; mismatches fell from about 2,400 to 700 in class A. Open residuals: computed NaN in windows, date overflow, Unicode upper/lower, real widening, float text, `sum(float)` overflow, `WINDOW` `EXCLUDE`, fractional frame offsets; generator gaps (`FILL`, `WINDOW JOIN`, `LATEST ON`, binary clients). | `fix/fuzz-sql6` merged | `docs/fuzz-sql.md` section 8 | Open |
 | M | Constraints round 3 fixed INSERT without a column list on generated columns, `ALTER TYPE` of a generated expression and `DROP COLUMN` that empties the table. Open: F6 to F10, timestamp NULL refused (deliberate), `catalog_reports_constraints_defaults_and_generated_columns` flake, clean back-to-back suite, speed. | `fix/constraints3` | `docs/review-constraints3.md` | Fixed on fix/constraints3 (In review) |
-| H | Roles round 6 fixed the column-alias privilege hole, `ARRAY(SELECT ...)` privilege skip, public `pg_stat_statements` and `ALTER ROLE SET/RESET`; 94-probe attack 0 findings, suite 2,208. Fixes written by the reviewer need one more independent look. Open: public-schema object creation, 100-round race, 300 kill -9 during role DDL, Raft failover, SCRAM wire spoofing, speed; code notes in 8.6. | `fix/roles6` | `docs/review-roles6.md` | Fixed on fix/roles6 (In review) |
+| H | Roles round 6 fixed the column-alias privilege hole, `ARRAY(SELECT ...)` privilege skip, public `pg_stat_statements` and `ALTER ROLE SET/RESET`; 94-probe attack 0 findings, suite 2,208. Fixes written by the reviewer need one more independent look. Open: public-schema object creation, 100-round race, 300 kill -9 during role DDL, Raft failover, SCRAM wire spoofing, speed; code notes in 8.6. | `fix/roles6` | `docs/review-roles6.md` | Fixed on fix/roles7 (round 7 done 2026-12-17: merged with main, password policy, reviewer fixes proven; waiting for independent review, DeepSeek from 10:00 UTC) |
 | M | Open from round 3: four stalled frames starve the frame budget with the default idle timeout off. Fixed on main: 1M-row `VALUES` pre-allocation (1 MiB budget) and replication handshake parallel bypass. | `fix/wirefuzz3` | `docs/review-wirefuzz3.md` | Open |
 | H | A computed NaN inside a window result (about 625 cases in 750 seeds) is stored as NULL; owner rule: computed NaN must stay NaN. Stored NaN to NULL is the documented stored-value choice. | open, design decision | review-fuzz-sql2 | Open |
 | M | Open residuals: typed window `STDDEV_SAMP`/`mdev` and last-ulp expression differences from PostgreSQL (row below), fractional frame offsets; the window +7% is pre-existing and accepted (`docs/review-fuzz-sql6.md` section 4). Fixed on main: inline `EXCLUDE NO OTHERS`, `SAMPLE BY` on `timestamptz`, signed zero, PG-model variance. | `fix/fuzz-sql3` (merged) | review-fuzz-sql2 F1 F3 F4 F5 | Open |
@@ -150,7 +150,7 @@ Rows written before 2026-12-16 08:00 may say a fix round is "running": all of th
 
 | Sev | Branch | Problem | Status |
 |---|---|---|---|
-| H | roles | A role with `SELECT` on one column could read other columns through a subquery in the select list (seven variants; PostgreSQL 42501); fixed on `fix/roles4`, re-attacked in round 6. | Fixed on fix/roles6 (In review) |
+| H | roles | A role with `SELECT` on one column could read other columns through a subquery in the select list (seven variants; PostgreSQL 42501); fixed on `fix/roles4`, re-attacked in round 6. | Fixed on fix/roles7 (round 7 done 2026-12-17: merged with main, password policy, reviewer fixes proven; waiting for independent review, DeepSeek from 10:00 UTC) |
 | M | roles | Open: SQL `PREPARE`/`EXECUTE`, materialized views and cursors with privileges; 100-round race, 300 kill tests and Raft failover during role DDL not rerun. Round-6 fixes (global lock, OWNER TO, view column lists, racing logins) on the branch. | Open |
 | H | tiering | `ADD COLUMN` on a moved partition leaves a stale schema and the server refuses to restart; explicit transactions are not covered by the move guard, so a move can poison log replay. | Open |
 | M | tiering | Writer fence held for the whole copy, so inserts stall for the whole move; rate limiter floor and raw permission error need fixing. | Open |
@@ -169,7 +169,7 @@ Rows written before 2026-12-16 08:00 may say a fix round is "running": all of th
 
 All items below have Status `Owner decision` unless noted.
 
-- Accept the `stringprep` dependency (roles) - still open.
+- Accept the `stringprep` dependency (roles) - still open: `fix/roles7` references it directly (`dep:stringprep`, RFC 4013 SASLprep of role passwords); it is already in `Cargo.lock` through `pgwire`, so it adds no new crate to the build.
 - `tokio-postgres` as an optional runtime dependency: DECIDED 2026-12-16
   (allowed, stays default-on); removed from this roadmap and logged in
   `ROADMAP-V1-CLOSED.md`.
