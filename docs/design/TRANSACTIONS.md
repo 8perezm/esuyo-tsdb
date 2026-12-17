@@ -234,6 +234,21 @@ multi-effect schema commit marker); transactional DML on both in-memory
 and disk tables is covered by the shadow table / disk overlay and the
 single `TxDmlCommit` marker.
 
+**Role catalog DDL (round 10).** Catalog-mutating role DDL —
+`CREATE`/`ALTER`/`DROP ROLE` (and `USER`), `CREATE`/`DROP SEQUENCE`,
+`ALTER DEFAULT PRIVILEGES`, `GRANT`, `REVOKE`, and `ALTER … OWNER TO` —
+lives in the role catalog, which commits immediately and cannot stage.
+Inside an explicit block these statements therefore follow the same
+publish-first rule as table DDL above: staged rows are published first,
+a WARNING states the DDL “was applied immediately and is not covered by
+this transaction”, and the effect is recorded for the `ROLLBACK` /
+failed-`COMMIT` recap. They are **not** silently rolled back and **not**
+refused (PostgreSQL rolls them back; esuyo warns loudly instead — see
+`docs/roles10.md` and `role_ddl_in_block_warns_and_survives_rollback`).
+Rows staged *after* the DDL still roll back normally; a savepoint
+rollback never unpublishes the DDL. `SET`/`RESET ROLE` are session-local
+state, not catalog DDL, and keep their existing handling.
+
 **Driver experience (autocommit off).** Python drivers (psycopg and
 friends) open a block implicitly on first statement. The ordinary
 script — create two tables, insert into both, select them back,

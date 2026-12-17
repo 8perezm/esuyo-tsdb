@@ -49,6 +49,7 @@ pub(crate) mod pivot;
 pub(crate) mod plan;
 pub(crate) mod query_shapes;
 pub(crate) mod report_funcs;
+pub mod roles;
 pub(crate) mod scalar_extra;
 pub(crate) mod seq_functions;
 pub(crate) mod sequences;
@@ -306,6 +307,51 @@ pub struct Engine {
     pub(crate) explicit_txs:
         std::sync::Mutex<std::collections::HashMap<u64, explicit_tx::ExplicitTxState>>,
     pub(crate) explicit_tx_any_active: std::sync::atomic::AtomicBool,
+    /// Multi-user role catalog (`.roles`, WAL kind 33); see `roles`.
+    pub(crate) roles: std::sync::RwLock<std::sync::Arc<roles::RoleCatalog>>,
+    /// Serializes the brief snapshot-check + in-memory install step
+    /// of a role-catalog mutation (R5-4): held only for the version
+    /// compare and `Arc` swap, never across `.roles` fsync or
+    /// WAL/Raft proposal waits (those are coordinated by
+    /// `roles_commit_state`). The optimistic retry loop in
+    /// `mutate_catalog` keeps concurrent CREATE ROLE / GRANT /
+    /// REVOKE / ALTER ROLE from losing each other's updates (the
+    /// R4-3 guarantee), without queueing every committer behind the
+    /// previous one's commit I/O.
+    pub(crate) roles_write_lock: parking_lot::Mutex<()>,
+    /// R5-4 group-commit persist + ordered-proposal state (see
+    /// `roles::RolesCommitState`), guarded by `roles_commit_lock`
+    /// with `roles_commit_cond` for waiters.
+    pub(crate) roles_commit_lock: std::sync::Mutex<roles::RolesCommitState>,
+    /// Condition variable signalled whenever a persist completes or
+    /// a proposal turn advances.
+    pub(crate) roles_commit_cond: std::sync::Condvar,
+    /// Monotone ticket source for replicated proposal ordering;
+    /// assigned atomically with each in-memory catalog install.
+    pub(crate) roles_ticket: std::sync::atomic::AtomicU64,
+    /// Serializes physical `.roles` file writes (fixed tmp path) for
+    /// the synchronous apply-path persist; held only around the
+    /// write+rename+fsync itself, never around snapshot/mutate.
+    pub(crate) roles_file_lock: parking_lot::Mutex<()>,
+    /// Registered wire-session identities keyed by pgwire session id.
+    pub(crate) role_sessions: std::sync::Mutex<std::collections::HashMap<u64, roles::SessionRole>>,
+    /// In-flight login reservations per user (R5-4 follow-up): a
+    /// startup that passed the CONNECTION LIMIT check but whose
+    /// session is not registered yet still counts against the limit,
+    /// so two racing logins cannot both slip under it.
+    pub(crate) role_conn_reservations: std::sync::Mutex<std::collections::HashMap<String, usize>>,
+    /// Sessions terminated because their role was dropped.
+    pub(crate) terminated_role_sessions: std::sync::Mutex<std::collections::HashSet<u64>>,
+    /// Bootstrap single `--user` identity (virtual superuser, oid 10).
+    pub(crate) bootstrap_user: std::sync::RwLock<Option<String>>,
+    /// Verifiers (SCRAM, MD5-hex) for the *configured* bootstrap
+    /// password, set by the wire server at startup (R9-1). The
+    /// synthesized virtual bootstrap row carries them so that
+    /// materialising the row (any non-password ALTER ROLE on the
+    /// bootstrap) never strands the configured login. Node-local
+    /// only; never persisted on its own — the materialised catalog
+    /// row carries the same verifiers once written.
+    pub(crate) bootstrap_verifier: std::sync::RwLock<Option<(String, String)>>,
     /// `LISTEN`/`NOTIFY` subscription hub (`sql::notify`): node-local,
     /// never logged or replicated.
     pub(crate) notify_hub: Arc<notify::NotifyHub>,
@@ -348,6 +394,17 @@ impl Engine {
             sequences,
             explicit_txs: std::sync::Mutex::new(std::collections::HashMap::new()),
             explicit_tx_any_active: std::sync::atomic::AtomicBool::new(false),
+            roles: std::sync::RwLock::new(Arc::new(roles::RoleCatalog::default())),
+            roles_write_lock: parking_lot::Mutex::new(()),
+            roles_commit_lock: std::sync::Mutex::new(roles::RolesCommitState::default()),
+            roles_commit_cond: std::sync::Condvar::new(),
+            roles_ticket: std::sync::atomic::AtomicU64::new(0),
+            roles_file_lock: parking_lot::Mutex::new(()),
+            role_sessions: std::sync::Mutex::new(std::collections::HashMap::new()),
+            role_conn_reservations: std::sync::Mutex::new(std::collections::HashMap::new()),
+            terminated_role_sessions: std::sync::Mutex::new(std::collections::HashSet::new()),
+            bootstrap_user: std::sync::RwLock::new(None),
+            bootstrap_verifier: std::sync::RwLock::new(None),
             notify_hub: Arc::new(notify::NotifyHub::default()),
             row_locks: Arc::new(locks::LockManager::default()),
         }
@@ -401,9 +458,21 @@ impl Engine {
             sequences,
             explicit_txs: std::sync::Mutex::new(std::collections::HashMap::new()),
             explicit_tx_any_active: std::sync::atomic::AtomicBool::new(false),
+            roles: std::sync::RwLock::new(Arc::new(roles::RoleCatalog::default())),
+            roles_write_lock: parking_lot::Mutex::new(()),
+            roles_commit_lock: std::sync::Mutex::new(roles::RolesCommitState::default()),
+            roles_commit_cond: std::sync::Condvar::new(),
+            roles_ticket: std::sync::atomic::AtomicU64::new(0),
+            roles_file_lock: parking_lot::Mutex::new(()),
+            role_sessions: std::sync::Mutex::new(std::collections::HashMap::new()),
+            role_conn_reservations: std::sync::Mutex::new(std::collections::HashMap::new()),
+            terminated_role_sessions: std::sync::Mutex::new(std::collections::HashSet::new()),
+            bootstrap_user: std::sync::RwLock::new(None),
+            bootstrap_verifier: std::sync::RwLock::new(None),
             notify_hub: Arc::new(notify::NotifyHub::default()),
             row_locks: Arc::new(locks::LockManager::default()),
         };
+        engine.load_roles();
         // Load durable sequence high-water before WAL replay: replay's
         // max-set observations can only advance it, never reuse a value.
         engine.sequences.load()?;
@@ -578,13 +647,116 @@ impl Engine {
         out
     }
 
+    /// Leading-comment marker carrying a view's explicit column list
+    /// (R5-3) inside its stored SQL text, so the list survives the
+    /// `.views/<name>.sql` files and the `CreateView` replication
+    /// record without a format change.
+    const VIEW_COLS_PREFIX: &'static str = "--esuyo-view-cols:";
+
+    /// Percent-escape one column name for the view-cols header
+    /// (`%`, `,`, CR and LF are the structural characters).
+    fn view_cols_escape(name: &str) -> String {
+        let mut out = String::with_capacity(name.len());
+        for ch in name.chars() {
+            match ch {
+                '%' => out.push_str("%25"),
+                ',' => out.push_str("%2C"),
+                '\r' => out.push_str("%0D"),
+                '\n' => out.push_str("%0A"),
+                _ => out.push(ch),
+            }
+        }
+        out
+    }
+
+    /// Inverse of [`Self::view_cols_escape`]; unknown escapes pass
+    /// through literally.
+    fn view_cols_unescape(text: &str) -> String {
+        let mut out = String::with_capacity(text.len());
+        let mut chars = text.chars();
+        while let Some(ch) = chars.next() {
+            if ch == '%' {
+                let a = chars.next();
+                let b = chars.next();
+                match (a, b) {
+                    (Some('2'), Some('5')) => out.push('%'),
+                    (Some('2'), Some('C')) => out.push(','),
+                    (Some('0'), Some('D')) => out.push('\r'),
+                    (Some('0'), Some('A')) => out.push('\n'),
+                    _ => {
+                        out.push('%');
+                        if let Some(x) = a {
+                            out.push(x);
+                        }
+                        if let Some(x) = b {
+                            out.push(x);
+                        }
+                    }
+                }
+            } else {
+                out.push(ch);
+            }
+        }
+        out
+    }
+
+    /// Split stored view SQL into its explicit column list (empty
+    /// when the header is absent) and the defining query text.
+    fn split_view_columns(stored: &str) -> (Vec<String>, &str) {
+        let Some(rest) = stored.strip_prefix(Self::VIEW_COLS_PREFIX) else {
+            return (Vec::new(), stored);
+        };
+        let Some(nl) = rest.find('\n') else {
+            return (Vec::new(), stored);
+        };
+        let header = &rest[..nl];
+        let cols = if header.is_empty() {
+            Vec::new()
+        } else {
+            header
+                .split(',')
+                .map(Self::view_cols_unescape)
+                .collect::<Vec<String>>()
+        };
+        (cols, &rest[nl + 1..])
+    }
+
+    /// Encode `columns` (when non-empty) as a leading
+    /// `--esuyo-view-cols:...` comment line over `query_sql` (R5-3).
+    pub(crate) fn encode_view_columns_sql(columns: &[String], query_sql: &str) -> String {
+        if columns.is_empty() {
+            return query_sql.to_string();
+        }
+        let header = columns
+            .iter()
+            .map(|c| Self::view_cols_escape(c))
+            .collect::<Vec<String>>()
+            .join(",");
+        format!("{}{header}\n{query_sql}", Self::VIEW_COLS_PREFIX)
+    }
+
+    /// The explicit column list of view `name` (normalized), empty
+    /// when the view was created without one (or does not exist).
+    pub(crate) fn view_columns(&self, name: &str) -> Vec<String> {
+        let raw = {
+            let views = self.views.read().unwrap_or_else(|p| p.into_inner());
+            views.get(name).cloned()
+        };
+        match raw {
+            Some(stored) => Self::split_view_columns(&stored).0,
+            None => Vec::new(),
+        }
+    }
+
     /// The defining query SQL for view `name` (normalized), if any.
+    /// The explicit-column-list header (R5-3), when present, is
+    /// stripped: callers get the bare defining query.
     pub(crate) fn view_query(&self, name: &str) -> Option<String> {
-        self.views
-            .read()
-            .unwrap_or_else(|p| p.into_inner())
-            .get(name)
-            .cloned()
+        let raw = {
+            let views = self.views.read().unwrap_or_else(|p| p.into_inner());
+            views.get(name).cloned()
+        }?;
+        Some(Self::split_view_columns(&raw).1.to_string())
     }
 
     /// Whether a view named `name` (normalized) exists.
@@ -1150,6 +1322,7 @@ impl Engine {
         self.load_views();
         // Same for user-defined functions (`.functions/`).
         self.load_functions();
+        self.load_roles();
         // Same for secondary indexes (`.indexes/`).
         self.load_indexes();
         Ok(())
@@ -1241,6 +1414,21 @@ impl Engine {
     /// then share one currval namespace, which is documented in the user
     /// guide). The guard is restored even when the statement fails.
     pub fn execute_in_session(&self, sql: &str, session_id: u64) -> Result<QueryResult> {
+        let _session = sequences::enter_session(session_id);
+        self.execute(sql)
+    }
+
+    /// Execute `sql` as a registered role session (`user` becomes the
+    /// session identity for `session_id`); used by the wire frontend,
+    /// the gateway tests, and embedded multi-user callers. Privilege
+    /// enforcement applies exactly as for a wire login as `user`.
+    /// Re-registering with the *same* user preserves a prior
+    /// `SET ROLE` on this session (as a real connection would);
+    /// a different `user` starts a fresh session identity.
+    pub fn execute_as_user(&self, sql: &str, session_id: u64, user: &str) -> Result<QueryResult> {
+        if self.role_session_user(session_id).as_deref() != Some(user) {
+            self.register_role_session(session_id, user);
+        }
         let _session = sequences::enter_session(session_id);
         self.execute(sql)
     }
@@ -1342,6 +1530,17 @@ impl Engine {
         sql: &str,
         token: Option<Arc<CancelToken>>,
     ) -> Result<(QueryResult, ExecStats)> {
+        let prev_identity = self.begin_statement_identity()?;
+        let outcome = self.execute_with_stats_inner_impl(sql, token);
+        roles::clear_identity_snapshot(prev_identity);
+        outcome
+    }
+
+    fn execute_with_stats_inner_impl(
+        &self,
+        sql: &str,
+        token: Option<Arc<CancelToken>>,
+    ) -> Result<(QueryResult, ExecStats)> {
         cancel::check_token(token.as_deref())?;
         #[cfg(any(test, feature = "fault-inject"))]
         if STALE_HANDLE_ONCE.swap(false, std::sync::atomic::Ordering::SeqCst) {
@@ -1366,6 +1565,9 @@ impl Engine {
         }
         if let Some(r) = self.try_pg_get_serial_sequence(sql)? {
             return Ok((r, ExecStats::default()));
+        }
+        if let Some(r) = self.try_role_statement(sql, token.as_deref()) {
+            return Ok((r?, ExecStats::default()));
         }
         // Phase 7b fast INSERT: literal VALUES templates bypass
         // sqlparser/planner and append straight into typed columns.
@@ -2015,11 +2217,14 @@ impl Engine {
         dict_override: Option<Arc<SymSnapshot>>,
     ) -> Result<(QueryResult, ExecStats)> {
         let _budget = mem_budget::QueryGuard::enter(self.options.query_memory_limit_bytes);
+        let prev_identity = self.begin_statement_identity()?;
         // Scalar evaluation (`pg_notify(...)`) has no engine
         // handle; install this engine's notify hub for the
         // statement (see `notify::enter_hub`).
         let _hub = notify::enter_hub(&self.notify_hub);
-        self.execute_parsed_inner(stmt, extras, token, dict_override)
+        let outcome = self.execute_parsed_inner(stmt, extras, token, dict_override);
+        roles::clear_identity_snapshot(prev_identity);
+        outcome
     }
 
     fn execute_parsed_inner(
@@ -2105,6 +2310,7 @@ impl Engine {
                 table: seal.table,
                 date: seal.date,
             };
+            self.check_plan_privileges(&plan)?;
             let result = exec::execute_plan(self, &plan, &dict, now_ns, &mut stats)?;
             return Ok((result, stats));
         }
@@ -2113,6 +2319,7 @@ impl Engine {
                 table: compress.table,
                 date: compress.date,
             };
+            self.check_plan_privileges(&plan)?;
             let result = exec::execute_plan(self, &plan, &dict, now_ns, &mut stats)?;
             return Ok((result, stats));
         }
@@ -2122,6 +2329,7 @@ impl Engine {
                 date: vacuum.date,
                 full: vacuum.full,
             };
+            self.check_plan_privileges(&plan)?;
             let result = exec::execute_plan(self, &plan, &dict, now_ns, &mut stats)?;
             return Ok((result, stats));
         }
@@ -2141,6 +2349,7 @@ impl Engine {
         // ALTER execution lands in task B5).
         if let Some(alter) = extras.alter.take() {
             let plan = plan::plan_alter_spec(self, alter)?;
+            self.check_plan_privileges(&plan)?;
             let result = exec::execute_plan(self, &plan, &dict, now_ns, &mut stats)?;
             return Ok((result, stats));
         }
@@ -2148,6 +2357,7 @@ impl Engine {
             std::sync::Arc::new(std::sync::Mutex::new(ts_syntax::TsCursor::new(extras)));
         let plan = plan::plan_statement(self, stmt, std::sync::Arc::clone(&ts_cursor))?;
         ts_syntax::lock_cursor(&ts_cursor).finish()?;
+        self.check_plan_privileges(&plan)?;
         // Explicit transaction blocks (docs/design/TRANSACTIONS.md):
         // when the calling session is inside BEGIN, INSERT stages
         // invisibly instead of appending (INSERT ... SELECT stages

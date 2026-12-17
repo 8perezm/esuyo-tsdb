@@ -34,7 +34,7 @@ use futures::sink::{Sink, SinkExt};
 use futures::stream::StreamExt;
 use pgwire::api::auth::cleartext::CleartextPasswordAuthStartupHandler;
 use pgwire::api::auth::md5pass::{hash_md5_password, Md5PasswordAuthStartupHandler};
-use pgwire::api::auth::sasl::scram::{gen_salted_password, ScramAuth};
+use pgwire::api::auth::sasl::scram::{gen_salted_password, ScramAuth, ScramSecret};
 use pgwire::api::auth::sasl::SASLAuthStartupHandler;
 use pgwire::api::auth::{
     finish_authentication, protocol_negotiation, save_startup_parameters_to_metadata, AuthSource,
@@ -375,12 +375,32 @@ impl ServerInner {
                     ));
                 }
             }
+            // Owner decision 2026-12-16: a weak *configured* password
+            // only warns at startup; it never refuses to start.
+            crate::sql::roles::warn_if_weak_configured_password(
+                config.password.as_deref(),
+                "server",
+            );
+            // R9-1: record the configured bootstrap identity and its
+            // verifiers on the engine so the synthesized/materialised
+            // bootstrap row carries them (a non-password ALTER ROLE
+            // on the virtual bootstrap must not strand this login).
+            // Verifiers only — no password policy is applied to the
+            // configured password (warn-only above, as before).
+            engine.set_bootstrap_user(&config.user);
+            if let Some(pw) = config.password.as_deref() {
+                if let Ok((verifier, md5_hex)) = crate::sql::roles::make_verifiers(pw, &config.user)
+                {
+                    engine.set_bootstrap_verifier(verifier, md5_hex);
+                }
+            }
         }
         let manager = Arc::new(ConnectionManager::new());
         let replication_state = config.replication.clone().or_else(|| engine.replication());
         let provider = EsuyoParamProvider {
             listen_port: config.listen.port(),
             replication: replication_state,
+            engine: Some(Arc::clone(&engine)),
         };
         let scram_salt_secret = random_bytes(32).map_err(|e| {
             std::io::Error::other(format!("scram salt secret generation failed: {e}"))
@@ -389,6 +409,7 @@ impl ServerInner {
             user: config.user.clone(),
             password: config.password.clone(),
             mode: config.auth,
+            engine: Some(Arc::clone(&engine)),
             scram_salt_secret,
         };
         let startup = match config.auth {
@@ -583,6 +604,7 @@ fn invalid_input(msg: &str) -> std::io::Error {
 struct EsuyoParamProvider {
     listen_port: u16,
     replication: Option<Arc<crate::repl::ReplState>>,
+    engine: Option<Arc<Engine>>,
 }
 
 impl Debug for EsuyoParamProvider {
@@ -705,6 +727,11 @@ impl ServerParameterProvider for EsuyoParamProvider {
         provider.date_style = eff_ds.clone();
         provider.time_zone = eff_zone.clone();
         provider.scram_iterations = SCRAM_ITERATIONS;
+        if let Some(engine) = &self.engine {
+            if let Some(user) = client.metadata().get(pgwire::api::METADATA_USER) {
+                provider.is_superuser = engine.role_def(user).map(|d| d.superuser).unwrap_or(false);
+            }
+        }
         let mut params = provider.server_parameters(client)?;
         params.insert("timezone".to_string(), eff_zone);
         params.insert("intervalstyle".to_string(), eff_iv);
@@ -759,6 +786,7 @@ struct EsuyoAuthSource {
     user: String,
     password: Option<String>,
     mode: AuthMode,
+    engine: Option<Arc<Engine>>,
     /// Per-server secret (generated once at startup) keying the
     /// stable per-user SCRAM salts (M2-1): known and unknown users
     /// alike get the same salt on every connection for the life of
@@ -767,6 +795,41 @@ struct EsuyoAuthSource {
     /// so a disclosed salt enables no faster offline password check
     /// than an ordinary SCRAM transcript already does.
     scram_salt_secret: Vec<u8>,
+}
+
+impl EsuyoAuthSource {
+    /// Catalog role row for `user` (not the virtual bootstrap row).
+    fn catalog_role(&self, user: &str) -> Option<crate::sql::roles::RoleDef> {
+        let engine = self.engine.as_ref()?;
+        engine.roles_snapshot().roles.get(user).cloned()
+    }
+
+    /// Mock SCRAM credentials (stable salt + fake password) for a
+    /// user with no usable verifier: unknown, NOLOGIN, expired or
+    /// passwordless roles all take this path so the exchange is
+    /// indistinguishable from a wrong password (M-3/M2-1 + roles).
+    fn mock_scram_secret(&self, presented_user: &str) -> ScramSecret {
+        let password = self.password.clone().unwrap_or_default();
+        let secret = if password.is_empty() {
+            "esuyo-scram-mock-server-secret".to_string()
+        } else {
+            password.clone()
+        };
+        let (_, fake) = mock_scram_credentials(&secret, presented_user);
+        let salt = stable_scram_salt(
+            &self.scram_salt_secret,
+            b"esuyo-scram-mock-salt:v1:",
+            presented_user,
+        );
+        ScramSecret::SaltedPassword {
+            salted_password: gen_salted_password(
+                std::str::from_utf8(&fake).unwrap_or_default(),
+                &salt,
+                SCRAM_ITERATIONS,
+            ),
+            salt,
+        }
+    }
 }
 
 impl Debug for EsuyoAuthSource {
@@ -842,6 +905,36 @@ fn hex_lower(bytes: &[u8]) -> String {
 impl AuthSource for EsuyoAuthSource {
     async fn get_password(&self, login: &LoginInfo) -> PgWireResult<Password> {
         let presented_user = login.user().unwrap_or_default().to_string();
+        // Multi-user catalog roles authenticate against their stored
+        // verifiers (never plaintext). Unknown/NOLOGIN/expired/
+        // passwordless roles fall through to the mock-credentials
+        // path below, indistinguishable from a wrong password.
+        if let Some(def) = self.catalog_role(&presented_user) {
+            let engine = self.engine.as_ref().expect("catalog role implies engine");
+            if engine.role_can_login(&presented_user) {
+                match self.mode {
+                    AuthMode::Md5 => {
+                        if let Some(hex) = &def.md5_hex {
+                            let salt = random_bytes(4)?;
+                            return Ok(Password::new(
+                                Some(salt.clone()),
+                                crate::sql::roles::md5_wire_response(hex, &salt).into_bytes(),
+                            ));
+                        }
+                        // Passwordless: fall through to mock below.
+                    }
+                    AuthMode::Scram => {
+                        // Unused (get_scram_secret is overridden); kept
+                        // valid-shape for any fallback caller.
+                        let salt = random_bytes(16)?;
+                        return Ok(Password::new(Some(salt.clone()), vec![0u8; 32]));
+                    }
+                    AuthMode::Cleartext | AuthMode::Trust => {
+                        return Ok(Password::new(None, Vec::new()));
+                    }
+                }
+            }
+        }
         let password = self.password.clone().unwrap_or_default();
         if presented_user != self.user {
             // Unknown user: never refuse early (that leaked existence
@@ -896,12 +989,14 @@ impl AuthSource for EsuyoAuthSource {
             AuthMode::Scram => {
                 // M2-1: stable per-user salt (see
                 // `stable_scram_salt`), not re-randomised per
-                // connection.
+                // connection; roles: SASLprep the configured
+                // password before deriving the salted password.
                 let salt = stable_scram_salt(
                     &self.scram_salt_secret,
                     b"esuyo-scram-known-salt:v1:",
                     &self.user,
                 );
+                let password = crate::sql::roles::saslprep_password(&password);
                 Password::new(
                     Some(salt.clone()),
                     gen_salted_password(&password, &salt, SCRAM_ITERATIONS),
@@ -917,6 +1012,75 @@ impl AuthSource for EsuyoAuthSource {
             AuthMode::Cleartext => Password::new(None, password.into_bytes()),
             AuthMode::Trust => Password::new(None, Vec::new()),
         })
+    }
+
+    async fn verify_password(
+        &self,
+        login: &LoginInfo,
+        presented_password: &[u8],
+    ) -> PgWireResult<Option<()>> {
+        let presented_user = login.user().unwrap_or_default().to_string();
+        if self.catalog_role(&presented_user).is_some() {
+            let engine = self.engine.as_ref().expect("catalog role implies engine");
+            if engine.role_can_login(&presented_user)
+                && engine.verify_role_cleartext(&presented_user, presented_password)
+            {
+                return Ok(None);
+            }
+            return Err(PgWireError::InvalidPassword(presented_user));
+        }
+        if presented_user == self.user
+            && crate::sql::roles::cleartext_password_matches(
+                self.password.as_deref().unwrap_or_default(),
+                presented_password,
+            )
+        {
+            return Ok(None);
+        }
+        Err(PgWireError::InvalidPassword(presented_user))
+    }
+
+    async fn get_scram_secret(&self, login: &LoginInfo) -> PgWireResult<(ScramSecret, Option<()>)> {
+        let presented_user = login.user().unwrap_or_default().to_string();
+        if let Some(_def) = self.catalog_role(&presented_user) {
+            let engine = self.engine.as_ref().expect("catalog role implies engine");
+            if engine.role_can_login(&presented_user) {
+                if let Some(parts) = engine.role_scram_parts(&presented_user) {
+                    return Ok((
+                        ScramSecret::Verifier {
+                            salt: parts.salt,
+                            iterations: parts.iterations,
+                            stored_key: parts.stored_key,
+                            server_key: parts.server_key,
+                        },
+                        None,
+                    ));
+                }
+            }
+            // Same failure path for expired/passwordless catalog
+            // roles: stable mock salt + fake password (M2-1).
+            return Ok((self.mock_scram_secret(&presented_user), None));
+        }
+        if presented_user == self.user {
+            let password = self.password.clone().unwrap_or_default();
+            let password = crate::sql::roles::saslprep_password(&password);
+            // M2-1: stable per-user salt, not re-randomised.
+            let salt = stable_scram_salt(
+                &self.scram_salt_secret,
+                b"esuyo-scram-known-salt:v1:",
+                &self.user,
+            );
+            return Ok((
+                ScramSecret::SaltedPassword {
+                    salted_password: gen_salted_password(&password, &salt, SCRAM_ITERATIONS),
+                    salt,
+                },
+                None,
+            ));
+        }
+        // Unknown user: mock credentials (M-3/M2-1), never an early
+        // refusal or the recognisable constant dummy verifier.
+        Ok((self.mock_scram_secret(&presented_user), None))
     }
 }
 
@@ -1004,6 +1168,48 @@ impl StartupHandler for EnumStartupHandler {
         C::Error: Debug,
         PgWireError: From<<C as Sink<PgWireBackendMessage>>::Error>,
     {
+        // Role login gate + per-role CONNECTION LIMIT, checked from
+        // the startup packet BEFORE the inner handler runs: after
+        // `finish_authentication` has sent AuthenticationOk +
+        // ReadyForQuery an error frame arrives too late (the client
+        // has already connected). Password modes enforce the login
+        // gate in the AuthSource; trust mode has no AuthSource check,
+        // so it is enforced here once roles exist.
+        let startup_user = match &message {
+            PgWireFrontendMessage::Startup(startup) => startup.parameters.get("user").cloned(),
+            _ => None,
+        };
+        if let Some(user) = &startup_user {
+            if matches!(self.inner.startup, StartupKind::Trust(_))
+                && self.inner.engine.has_roles()
+                && !self.inner.engine.role_can_login(user)
+            {
+                return Err(PgWireError::UserError(Box::new(err_info(
+                    "28000",
+                    format!("role \"{user}\" does not exist"),
+                ))));
+            }
+            // Atomically reserve a CONNECTION LIMIT slot (R5-4): the
+            // session is only counted once `session_state` registers
+            // it, which happens after ReadyForQuery is sent — two
+            // racing logins could otherwise both pass the check and
+            // exceed the limit. The reservation guard transfers the
+            // slot to the registered session (see `session_state`)
+            // or releases it on auth failure/disconnect.
+            if !self.inner.engine.reserve_role_connection(user) {
+                return Err(PgWireError::UserError(Box::new(err_info(
+                    "53300",
+                    "sorry, too many clients already".to_string(),
+                ))));
+            }
+            client
+                .session_extensions()
+                .insert::<RoleConnReservation>(RoleConnReservation {
+                    engine: Arc::clone(&self.inner.engine),
+                    user: user.clone(),
+                    released: AtomicBool::new(false),
+                });
+        }
         // M-4: throttle repeated authentication failures. The delay
         // is keyed to the source IP (hard) and the presented username
         // (soft, capped low so an attacker cannot lock the legitimate
@@ -1078,6 +1284,11 @@ impl StartupHandler for EnumStartupHandler {
                                 {
                                     slot.release();
                                 }
+                                if let Some(res) =
+                                    client.session_extensions().get::<RoleConnReservation>()
+                                {
+                                    res.release();
+                                }
                                 tokio::time::sleep(wait).await;
                             }
                             drop(permit);
@@ -1085,6 +1296,11 @@ impl StartupHandler for EnumStartupHandler {
                         crate::auth_throttle::FailureDecision::DropAfter(wait) => {
                             if let Some(slot) = client.session_extensions().get::<PermitSlot>() {
                                 slot.release();
+                            }
+                            if let Some(res) =
+                                client.session_extensions().get::<RoleConnReservation>()
+                            {
+                                res.release();
                             }
                             tokio::time::sleep(wait).await;
                             client
@@ -1099,6 +1315,14 @@ impl StartupHandler for EnumStartupHandler {
             }
         }
         result?;
+        if matches!(
+            client.state(),
+            pgwire::api::PgWireConnectionState::ReadyForQuery
+        ) {
+            // Create the session state now so the role identity is
+            // registered (and counted) for the connection's lifetime.
+            let _ = session_state(&*client, &self.inner.engine);
+        }
         register_pg_session(client);
         Ok(())
     }
@@ -1109,6 +1333,32 @@ impl StartupHandler for EnumStartupHandler {
 /// intentionally never read: dropping it is the whole point.
 #[allow(dead_code)]
 struct PgSessionRegistration(crate::sql::sessions::SessionGuard);
+
+/// RAII CONNECTION LIMIT reservation for one in-flight login (R5-4):
+/// taken at startup before authentication, released exactly once —
+/// either when `session_state` registers the real session (the slot
+/// transfers to the session count) or when the connection's
+/// extensions are dropped (auth failure / disconnect). Dropping the
+/// guard is the release path; `release` is idempotent.
+struct RoleConnReservation {
+    engine: Arc<Engine>,
+    user: String,
+    released: AtomicBool,
+}
+
+impl RoleConnReservation {
+    fn release(&self) {
+        if !self.released.swap(true, Ordering::SeqCst) {
+            self.engine.release_role_connection(&self.user);
+        }
+    }
+}
+
+impl Drop for RoleConnReservation {
+    fn drop(&mut self) {
+        self.release();
+    }
+}
 
 /// Publish one pgwire connection in the shared session registry so SQL
 /// (`pg_stat_activity`, `pg_cancel_backend`) can see it. The guard is
@@ -1156,6 +1406,9 @@ struct SessionState {
     /// callers that have no pgwire session). Also keys the engine's
     /// explicit-transaction staging buffer for this connection.
     seq_session_id: u64,
+    /// Authenticated role name for this connection (session identity
+    /// registered with the engine at session-state creation).
+    auth_user: String,
     /// Engine back-reference for the `Drop` rollback below: a
     /// connection that disappears mid-block must discard its staged
     /// rows (they were never landed, so this is a pure buffer drop).
@@ -1313,6 +1566,7 @@ impl Drop for SessionState {
         // were never landed, so nothing else is owed.
         if let Some(engine) = &self.engine {
             let _ = engine.explicit_tx_rollback(self.seq_session_id);
+            engine.clear_role_session(self.seq_session_id);
             // Connection close cleanup: subscriptions, pending
             // notifications and any held row locks die with the
             // session (the rollback above already released locks
@@ -1327,16 +1581,33 @@ fn session_state<C>(client: &C, engine: &Arc<Engine>) -> Arc<std::sync::Mutex<Se
 where
     C: ClientInfo,
 {
-    client.session_extensions().get_or_insert_with(|| {
+    let state = client.session_extensions().get_or_insert_with(|| {
         let mut state = SessionState::default();
         state.seq_session_id = NEXT_SEQUENCE_SESSION.fetch_add(1, Ordering::Relaxed);
         state.engine = Some(Arc::clone(engine));
+        let user = client
+            .metadata()
+            .get(pgwire::api::METADATA_USER)
+            .cloned()
+            .unwrap_or_else(|| engine.bootstrap_user());
+        state.auth_user = user.clone();
+        engine.register_role_session(state.seq_session_id, &user);
         // Startup timezone/styles (review tz3/T8): seed from the
         // startup packet metadata saved at connect time.
         let metadata = client.metadata().clone();
         seed_params_from_startup(&metadata, &mut state.params);
         std::sync::Mutex::new(state)
-    })
+    });
+    // R5-4: the registered session now counts against the CONNECTION
+    // LIMIT itself, so release the login reservation taken at
+    // startup (transfers the slot; no gap, no double count). Done
+    // AFTER `get_or_insert_with` returns: pgwire holds the
+    // extensions write lock while running the closure, so touching
+    // the extensions from inside it would deadlock.
+    if let Some(reservation) = client.session_extensions().get::<RoleConnReservation>() {
+        reservation.release();
+    }
+    state
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1344,6 +1615,9 @@ enum SessionCmd {
     Set(Vec<(String, String)>),
     /// `SET LOCAL ...`: transactional-scope only (review N21).
     SetLocal(Vec<(String, String)>),
+    /// `SET ROLE` / `SET SESSION AUTHORIZATION` / `RESET ROLE`: falls
+    /// through to the engine, which owns role-session identity.
+    RoleSet(String),
     Reset(Option<String>),
     Show(String),
     ShowAll,
@@ -1633,6 +1907,28 @@ fn classify(sql: &str) -> SessionCmd {
     let (word, rest) = first_word(s);
     match word.as_str() {
         "SET" => {
+            // `SET ROLE`, `SET [SESSION|LOCAL] ROLE`,
+            // `SET SESSION AUTHORIZATION`: engine-owned identity.
+            {
+                let (w1, a1) = first_word(rest.trim_start());
+                let (w1, a1) = if w1 == "SESSION" || w1 == "LOCAL" {
+                    first_word(a1.trim_start())
+                } else {
+                    (w1, a1)
+                };
+                if w1 == "ROLE" {
+                    return SessionCmd::RoleSet(sql.to_string());
+                }
+                if w1 == "SESSION" {
+                    let (w2, _) = first_word(a1.trim_start());
+                    if w2 == "AUTHORIZATION" {
+                        return SessionCmd::RoleSet(sql.to_string());
+                    }
+                }
+                if w1 == "AUTHORIZATION" {
+                    return SessionCmd::RoleSet(sql.to_string());
+                }
+            }
             // `SET TRANSACTION ISOLATION LEVEL <level>` and
             // `SET SESSION CHARACTERISTICS AS TRANSACTION
             // ISOLATION LEVEL <level>` (pgjdbc's
@@ -1713,6 +2009,8 @@ fn classify(sql: &str) -> SessionCmd {
             }
             if name.eq_ignore_ascii_case("ALL") || name.is_empty() {
                 SessionCmd::Reset(None)
+            } else if name.eq_ignore_ascii_case("ROLE") {
+                SessionCmd::RoleSet(sql.to_string())
             } else {
                 SessionCmd::Reset(Some(name.to_ascii_lowercase()))
             }
@@ -2125,6 +2423,11 @@ fn map_engine_error(e: &EngineError) -> ErrorInfo {
         EngineError::UniqueViolation(_) => "23505",
         EngineError::ConflictTargetMismatch(_) => "42P10",
         EngineError::PkIndexLimit(_) => "53400",
+        EngineError::InvalidGrantOperation(_) => "0LP01",
+        EngineError::InvalidParameterValue(_) => "22023",
+        EngineError::PermissionDenied(_) => "42501",
+        EngineError::UndefinedRole(_) => "42704",
+        EngineError::DuplicateObject(_) => "42710",
         EngineError::SeqUndefined(_) => "55000",
         EngineError::PartitionClosed(_) => "55000",
         EngineError::SchemaMismatch(_) => "55000",
@@ -3646,9 +3949,10 @@ impl QueryParser for PgQueryParser {
             .iter()
             .map(|t| t.as_ref().map(|ty| ty.oid()).filter(|o| *o != 0))
             .collect();
-        // Session-level statements are accepted without engine prepare;
-        // everything else must at least parse.
-        if classify(sql) == SessionCmd::Other {
+        // Session-level statements and engine-owned role/privilege DDL
+        // are accepted without the sqlparser prepare pass (the engine's
+        // role interceptor executes them); everything else must parse.
+        if classify(sql) == SessionCmd::Other && !crate::sql::roles::is_role_statement_sql(sql) {
             if let Err(e) = self.inner.engine.parse_one(sql) {
                 return Err(PgWireError::UserError(Box::new(map_engine_error(&e))));
             }
@@ -3711,6 +4015,7 @@ impl QueryParser for PgQueryParser {
             ]),
             SessionCmd::Set(_)
             | SessionCmd::SetLocal(_)
+            | SessionCmd::RoleSet(_)
             | SessionCmd::Reset(_)
             | SessionCmd::Begin
             | SessionCmd::Commit
@@ -3735,6 +4040,12 @@ impl QueryParser for PgQueryParser {
                 format!("{word} is not supported by esuyo-tsdb"),
             )))),
             SessionCmd::Other => {
+                // Role/privilege/owner DDL is executed by the engine's
+                // role interceptor, not the planner: Describe reports
+                // NoData columns instead of failing in prepare_typed.
+                if crate::sql::roles::is_role_statement_sql(&stmt.sql) {
+                    return Ok(Vec::new());
+                }
                 let prepared = self
                     .inner
                     .engine
@@ -4697,6 +5008,22 @@ where
         },
         _ => return None,
     };
+    {
+        let sid = lock_session(session).seq_session_id;
+        let tables: Vec<String> = sel.table.iter().cloned().collect();
+        if !engine.session_may_select(sid, &tables) {
+            return None;
+        }
+        // Full plan-privilege check (column-level included): decline
+        // to the materialised path, which produces the canonical
+        // 42501 error.
+        if engine
+            .check_plan_privileges_for_session(sid, &plan)
+            .is_err()
+        {
+            return None;
+        }
+    }
 
     // The streaming arm must not bypass the preflight the normal SELECT
     // path runs before it touches any table. Currently that is the Raft
@@ -5257,7 +5584,9 @@ where
     }
     sessions.set_query(backend_pid, sql);
     let session_kind = match classify(sql) {
-        SessionCmd::Set(_) | SessionCmd::SetLocal(_) => Some(crate::ops::StatementKind::Set),
+        SessionCmd::Set(_) | SessionCmd::SetLocal(_) | SessionCmd::RoleSet(_) => {
+            Some(crate::ops::StatementKind::Set)
+        }
         SessionCmd::Reset(_) => Some(crate::ops::StatementKind::Reset),
         SessionCmd::Show(_) | SessionCmd::ShowAll => Some(crate::ops::StatementKind::Show),
         SessionCmd::Begin | SessionCmd::Savepoint(_) => Some(crate::ops::StatementKind::Begin),
@@ -5376,6 +5705,31 @@ impl Drop for StreamStatementRecorder {
     }
 }
 
+/// Log preview for one statement: first 500 chars, but truncated at
+/// the first standalone `PASSWORD` keyword so `CREATE/ALTER ROLE ...
+/// PASSWORD '<pw>'` literals never reach the log in plaintext.
+/// (A false positive — e.g. the word inside a string literal — only
+/// shortens the log line.)
+fn sql_preview_for_log(sql: &str) -> String {
+    let preview: String = sql.chars().take(500).collect();
+    let lower = preview.to_ascii_lowercase();
+    let bytes = lower.as_bytes();
+    let mut search_from = 0;
+    while let Some(rel) = lower[search_from..].find("password") {
+        let start = search_from + rel;
+        let end = start + "password".len();
+        let before_ok =
+            start == 0 || !(bytes[start - 1].is_ascii_alphanumeric() || bytes[start - 1] == b'_');
+        let after_ok =
+            end >= bytes.len() || !(bytes[end].is_ascii_alphanumeric() || bytes[end] == b'_');
+        if before_ok && after_ok {
+            return format!("{}<redacted>", &preview[..start]);
+        }
+        search_from = end;
+    }
+    preview
+}
+
 /// Whether `sql` is a `BACKUP TO '<dir>' …` statement (leading
 /// comments/whitespace ignored). BACKUP is a server-side directory
 /// operation, so the pg layer restricts it to the configured admin
@@ -5421,7 +5775,7 @@ where
     PgWireError: From<<C as Sink<PgWireBackendMessage>>::Error>,
 {
     if inner.config.log_queries {
-        let preview: String = sql.chars().take(500).collect();
+        let preview = sql_preview_for_log(sql);
         eprintln!(
             "[esuyo-pg] user={} db={} sql={preview}",
             client
@@ -5973,6 +6327,17 @@ where
             return Response::Error(Box::new(err_info(code, msg)));
         }
         SessionCmd::CopyIn(spec) => {
+            {
+                let sid = lock_session(&session).seq_session_id;
+                if let Err(e) = inner.engine.check_copy_privilege(
+                    sid,
+                    &spec.table,
+                    spec.columns.as_deref(),
+                    true,
+                ) {
+                    return Response::Error(Box::new(map_engine_error(&e)));
+                }
+            }
             if spec.file_path.is_some() {
                 return copy_from_file_response(inner, &session, client, spec, started).await;
             }
@@ -5989,11 +6354,24 @@ where
             return resp;
         }
         SessionCmd::CopyOut(spec) => {
+            if spec.query.is_none() {
+                let sid = lock_session(&session).seq_session_id;
+                if let Err(e) = inner.engine.check_copy_privilege(
+                    sid,
+                    &spec.table,
+                    spec.columns.as_deref(),
+                    false,
+                ) {
+                    return Response::Error(Box::new(map_engine_error(&e)));
+                }
+            }
             if spec.file_path.is_some() {
                 return copy_to_file_response(inner, client, &session, spec, started).await;
             }
             return copy_out_response(inner, client, spec, started).await;
         }
+        // SET/RESET ROLE: engine-owned (try_role_statement).
+        SessionCmd::RoleSet(_) => {}
         SessionCmd::Other => {}
     }
 
@@ -6589,6 +6967,13 @@ where
         arming.abort();
         return Response::Error(Box::new(map_engine_error(&e)));
     }
+    {
+        let sid = lock_session(session).seq_session_id;
+        if let Err(e) = engine.check_plan_privileges_for_session(sid, &plan) {
+            arming.abort();
+            return Response::Error(Box::new(map_engine_error(&e)));
+        }
+    }
     let dict = engine.symbol_snapshot();
     let now_ns = crate::sql::value::now_ns();
 
@@ -6878,6 +7263,7 @@ async fn subscription_response<C>(
     client: &mut C,
     spec: CopySpec,
     arming: QueryCancel,
+    sid: u64,
 ) -> Response
 where
     C: ClientInfo + Sink<PgWireBackendMessage> + Unpin + Send + Sync,
@@ -6889,7 +7275,7 @@ where
         lag_seq: inner.config.subscription_lag_seq,
         lag_secs: inner.config.subscription_lag_secs,
     };
-    match subscription::start_subscription(inner.engine.clone(), spec, arming, &limits) {
+    match subscription::start_subscription(inner.engine.clone(), spec, arming, &limits, sid) {
         Ok(Some((body, start_seq, ncols, format_code))) => {
             send_notice(
                 client,
@@ -7004,7 +7390,8 @@ where
 
     // Live subscription: a commit-following COPY-out (PUBSUB design).
     if spec.subscribe.is_some() {
-        return subscription_response(inner, client, spec, arming).await;
+        let sid = lock_session(&session).seq_session_id;
+        return subscription_response(inner, client, spec, arming, sid).await;
     }
     let tok = arming.token.clone();
     // One COPY TO statement. The streamed path hands this to the
@@ -7074,6 +7461,13 @@ where
     if let Err(e) = crate::sql::ts_syntax::lock_cursor(&ts_cursor).finish() {
         metrics.fail();
         return Response::Error(Box::new(map_engine_error(&e)));
+    }
+    {
+        let sid = lock_session(&session).seq_session_id;
+        if let Err(e) = engine.check_plan_privileges_for_session(sid, &plan) {
+            metrics.fail();
+            return Response::Error(Box::new(map_engine_error(&e)));
+        }
     }
     let dict = engine.symbol_snapshot();
     let now_ns = crate::sql::value::now_ns();
@@ -9395,6 +9789,10 @@ async fn handle_connection(
     // (simple Query or extended Sync): only then may pending
     // LISTEN notifications be inserted between messages.
     let mut notify_pump_ok = false;
+    // Startup-packet user for authentication error messages: pgwire's
+    // SCRAM failure path names the client-first `n=` user, which stock
+    // clients (psycopg/tokio-postgres) leave empty.
+    let mut auth_startup_user: Option<String> = None;
     loop {
         let awaiting_startup = matches!(
             socket.codec().client_info.state,
@@ -9479,6 +9877,11 @@ async fn handle_connection(
         if matches!(msg, PgWireFrontendMessage::Terminate(_)) {
             break;
         }
+        if let PgWireFrontendMessage::Startup(ref startup) = msg {
+            if let Some(user) = startup.parameters.get("user") {
+                auth_startup_user = Some(user.clone());
+            }
+        }
         let is_cancel = matches!(msg, PgWireFrontendMessage::CancelRequest(_));
         let is_extended = match socket.codec().client_info.state {
             pgwire::api::PgWireConnectionState::CopyInProgress(b) => b,
@@ -9510,6 +9913,22 @@ async fn handle_connection(
                 // answer after the horizon hold.
                 break;
             }
+            let e = match e {
+                PgWireError::InvalidPassword(who) => {
+                    // Match PostgreSQL's message (lowercase, startup user)
+                    // instead of pgwire's Display text + empty SCRAM user.
+                    let name = match auth_startup_user.as_deref() {
+                        Some(u) if !u.is_empty() => u.to_string(),
+                        _ => who,
+                    };
+                    PgWireError::UserError(Box::new(ErrorInfo::new(
+                        "FATAL".to_string(),
+                        "28P01".to_string(),
+                        format!("password authentication failed for user \"{name}\""),
+                    )))
+                }
+                other => other,
+            };
             let fatal = e.is_fatal();
             if process_error(&mut socket, e, is_extended).await.is_err() {
                 break;
@@ -9549,6 +9968,22 @@ mod tests {
         assert!(!select_preflight(|| Err(crate::Error::ReadOnlyReplica(
             "apply state poisoned".into()
         ))));
+    }
+
+    #[test]
+    fn sql_preview_for_log_redacts_password_literals() {
+        // Role DDL must never put a plaintext password in the log.
+        let p = sql_preview_for_log("CREATE ROLE alice LOGIN PASSWORD 's3cret'");
+        assert!(!p.contains("s3cret"), "{p}");
+        assert!(p.contains("<redacted>"), "{p}");
+        let p = sql_preview_for_log("alter role bob password null");
+        assert!(!p.contains("null"), "{p}");
+        // No standalone PASSWORD keyword: preview is unchanged.
+        assert_eq!(
+            sql_preview_for_log("SELECT passwords FROM t"),
+            "SELECT passwords FROM t"
+        );
+        assert_eq!(sql_preview_for_log("SELECT a FROM t"), "SELECT a FROM t");
     }
 
     #[test]

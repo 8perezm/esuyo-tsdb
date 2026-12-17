@@ -1,0 +1,191 @@
+[
+ {
+  "group": "probe8",
+  "label": "ins_valid_noSelB",
+  "pg": [
+   "ok",
+   "INSERT 0 1"
+  ],
+  "es": [
+   "err",
+   "42501",
+   "permission denied for table t8"
+  ],
+  "severity": "AVAIL",
+  "note": "INSERT INTO t8 (a, b) VALUES (5, 'q')"
+ },
+ {
+  "group": "probe8",
+  "label": "ins_checkA_noSelB",
+  "pg": [
+   "err",
+   "23514",
+   "new row for relation \"t8\" violates check constraint \"t8_a_pos\""
+  ],
+  "es": [
+   "err",
+   "42501",
+   "permission denied for table t8"
+  ],
+  "severity": "OK",
+  "note": "INSERT INTO t8 (a, b) VALUES (-1, 'q')"
+ },
+ {
+  "group": "probe8",
+  "label": "sel_ag_ins8",
+  "pg": [
+   "ok",
+   [
+    [
+     "1",
+     "2"
+    ],
+    [
+     "2",
+     "3"
+    ],
+    [
+     "5",
+     "6"
+    ]
+   ]
+  ],
+  "es": [
+   "err",
+   "42P01",
+   "table not found: \"t8\""
+  ],
+  "severity": "AVAIL",
+  "note": "SELECT a, g FROM t8 ORDER BY a"
+ },
+ {
+  "group": "probe8",
+  "label": "ins_valid_SelB",
+  "pg": [
+   "ok",
+   "INSERT 0 1"
+  ],
+  "es": [
+   "err",
+   "42501",
+   "permission denied for table t8"
+  ],
+  "severity": "AVAIL",
+  "note": "INSERT INTO t8 (a, b) VALUES (5, 'q')"
+ },
+ {
+  "group": "probe8",
+  "label": "ins_checkA_SelB",
+  "pg": [
+   "err",
+   "23514",
+   "new row for relation \"t8\" violates check constraint \"t8_a_pos\""
+  ],
+  "es": [
+   "err",
+   "42501",
+   "permission denied for table t8"
+  ],
+  "severity": "OK",
+  "note": "INSERT INTO t8 (a, b) VALUES (-1, 'q')"
+ },
+ {
+  "group": "probe8",
+  "label": "ins_checkB_SelB",
+  "pg": [
+   "err",
+   "23514",
+   "new row for relation \"t8\" violates check constraint \"t8_b_len\""
+  ],
+  "es": [
+   "err",
+   "42501",
+   "permission denied for table t8"
+  ],
+  "severity": "OK",
+  "note": "INSERT INTO t8 (a, b) VALUES (7, '')"
+ },
+ {
+  "group": "probe8",
+  "label": "ins_explicitG_SelB",
+  "pg": [
+   "err",
+   "428C9",
+   "cannot insert a non-DEFAULT value into column \"g\""
+  ],
+  "es": [
+   "err",
+   "42501",
+   "permission denied for table t8"
+  ],
+  "severity": "OK",
+  "note": "INSERT INTO t8 (a, b, g) VALUES (6, 'q', 99)"
+ },
+ {
+  "group": "probe8",
+  "label": "sel_ag_after_ins8",
+  "pg": [
+   "ok",
+   [
+    [
+     "5",
+     "6"
+    ],
+    [
+     "5",
+     "6"
+    ]
+   ]
+  ],
+  "es": [
+   "err",
+   "42P01",
+   "table not found: \"t8\""
+  ],
+  "severity": "AVAIL",
+  "note": "SELECT a, g FROM t8 WHERE a = 5"
+ },
+ {
+  "group": "probe8",
+  "label": "udf_call_none8",
+  "pg": [
+   "err",
+   "42501",
+   "permission denied for table t8"
+  ],
+  "es": [
+   "err",
+   "0A000",
+   "unsupported SQL: function fu8"
+  ],
+  "severity": "OK",
+  "note": "SELECT fu8()"
+ },
+ {
+  "group": "probe8",
+  "label": "udf_call_ins8",
+  "pg": [
+   "ok",
+   [
+    [
+     "x"
+    ]
+   ]
+  ],
+  "es": [
+   "err",
+   "0A000",
+   "unsupported SQL: function fu8"
+  ],
+  "severity": "AVAIL",
+  "note": "SELECT fu8()"
+ },
+ {
+  "group": "probe8",
+  "label": "udf_call_super_raw",
+  "pg": [],
+  "es": [],
+  "severity": "INFO",
+  "note": "PG=('ok', [('x',)]) ES=('err', '0A000', 'unsupported SQL: function fu8')"
+ }
+]
