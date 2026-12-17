@@ -3025,7 +3025,14 @@ pub fn backup_data_dir_allow_corrupt(
     // so a doomed run does not create `<src>/.lock` needlessly.
     let _lock_guard = lock_for_offline("back up", src)?;
 
-    let (dirs, files) = collect_tree(src)?;
+    let (dirs, mut files) = collect_tree(src)?;
+    // `.checksums` write-staging temps are never backup data (same
+    // predicate as the Raft snapshot walk): a crash orphan would
+    // otherwise ship in every offline backup forever.
+    files.retain(|rel| {
+        let name = rel.rsplit('/').next().unwrap_or(rel.as_str());
+        !crate::partition::is_checksums_staging_name(name)
+    });
     // Round-3 MED / round-5 HIGH B: refuse to silently ship a source
     // whose column files fail their `.checksums` sidecars — but do
     // it without a second read pass. Sidecar/schema *metadata* is

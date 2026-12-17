@@ -26,7 +26,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use super::record::{
-    row_count_of, slice_columns_tail, DeletePartitionCommit, LogRecord, RecordKind,
+    row_count_of, slice_columns_tail, DeletePartitionCommit, LogRecord, RecordKind, TxDmlCommit,
     UpdatePartitionCommit,
 };
 use super::state::Role;
@@ -209,6 +209,48 @@ fn collect_insert_targets(kind: &RecordKind, out: &mut Vec<(String, Date)>) -> b
     }
 }
 
+/// Collect the `(table, date)` partitions a `TxDmlCommit` touches
+/// (inserts, deletes and updates). Returns `true` only for a
+/// `TxDmlCommit` (or a `Batch` made solely of `TxDmlCommit`s plus
+/// layout-neutral `SeqAlloc`/`Noop` entries), so the caller can use
+/// the partition-scoped settle barrier for the touched partitions
+/// instead of the coarse root-wide `wait_all`. The commit's
+/// positions were fenced against the settled layout of exactly
+/// these partitions at build time (the leader settles them before
+/// taking commit guards), so waiting for all of them — not just
+/// vacuuming ones — is the targeted form of the old `wait_all`
+/// guarantee, and it avoids waiting on unrelated partitions whose
+/// publish needs a commit guard the manual-commit thread holds.
+fn collect_txdml_targets(kind: &RecordKind, out: &mut Vec<(String, Date)>) -> bool {
+    match kind {
+        RecordKind::TxDmlCommit(commit) => {
+            for t in &commit.tables {
+                for p in &t.inserts {
+                    out.push((t.table.clone(), p.date));
+                }
+                for p in &t.deletes {
+                    out.push((t.table.clone(), p.date));
+                }
+                for p in &t.updates {
+                    out.push((t.table.clone(), p.date));
+                }
+            }
+            true
+        }
+        RecordKind::SeqAlloc { .. } | RecordKind::Noop => true,
+        RecordKind::Batch { entries } => {
+            let mut inner: Vec<(String, Date)> = Vec::new();
+            if entries.iter().all(|e| collect_txdml_targets(e, &mut inner)) {
+                out.extend(inner);
+                true
+            } else {
+                false
+            }
+        }
+        _ => false,
+    }
+}
+
 /// Crash simulation: after a schema change's data is fsynced but before
 /// its epoch/applied marker is persisted. Both `persist_state` (via
 /// `commit_schema_epochs`) and `mark_synced` (via `checkpoint_applied`) are
@@ -328,6 +370,11 @@ fn record_table_names<'a>(kind: &'a RecordKind, out: &mut Vec<&'a str>) {
         RecordKind::Batch { entries } => {
             for entry in entries {
                 record_table_names(entry, out);
+            }
+        }
+        RecordKind::TxDmlCommit(commit) => {
+            for t in &commit.tables {
+                out.push(&t.table);
             }
         }
         RecordKind::Noop
@@ -660,6 +707,19 @@ impl crate::Engine {
             if collect_insert_targets(&record.kind, &mut targets) {
                 crate::bg_seal::wait_pending_vacuum(root, &targets);
                 crate::bg_vacuum::wait_pending_vacuum(root, &targets);
+            } else if collect_txdml_targets(&record.kind, &mut targets) {
+                // Targeted settle (txdml3 deadlock fix): a manual-mode
+                // leader applies inline on the commit thread, which
+                // must not hold the table commit guard across this
+                // apply (a bg publish needs it) — the commit paths
+                // settle these partitions before taking commit guards
+                // and drop them before logging, so this wait on the
+                // apply thread can always complete. Followers/Raft
+                // apply on other threads and never held the guard.
+                targets.sort();
+                targets.dedup();
+                crate::bg_seal::wait_partitions_settled(root, &targets);
+                crate::bg_vacuum::wait_partitions_settled(root, &targets);
             } else {
                 crate::bg_seal::wait_all_settled(root);
                 crate::bg_vacuum::wait_all_settled(root);
@@ -792,6 +852,24 @@ impl crate::Engine {
                     RecordKind::DeleteCommit { table, .. }
                     | RecordKind::DeleteCommitMarker { table, .. }
                     | RecordKind::TxCommit { table, .. } => out.push(table.clone()),
+                    RecordKind::TxDmlCommit(commit) => {
+                        for t in &commit.tables {
+                            if !t.deletes.is_empty() {
+                                out.push(t.table.clone());
+                            }
+                            if !t.updates.is_empty() {
+                                updates.push((
+                                    t.table.clone(),
+                                    t.updates
+                                        .iter()
+                                        .flat_map(|u| {
+                                            u.patches.iter().map(|patch| patch.column.clone())
+                                        })
+                                        .collect(),
+                                ));
+                            }
+                        }
+                    }
                     RecordKind::UpdateCommit {
                         table, partitions, ..
                     } => updates.push((
@@ -801,6 +879,7 @@ impl crate::Engine {
                             .flat_map(|p| p.patches.iter().map(|patch| patch.column.clone()))
                             .collect(),
                     )),
+
                     RecordKind::Batch { entries } => {
                         for e in entries {
                             pk_rebuild_tables(e, out, updates);
@@ -917,6 +996,7 @@ impl crate::Engine {
                     RecordKind::DeleteCommit { .. }
                         | RecordKind::DeleteCommitMarker { .. }
                         | RecordKind::UpdateCommit { .. }
+                        | RecordKind::TxDmlCommit(_)
                 )
                 || !delete_markers.is_empty()
                 || vacuumed)
@@ -1942,6 +2022,9 @@ impl crate::Engine {
             } => {
                 self.apply_update_commit(*txid, table, *schema_version, partitions, record_seq)?;
             }
+            RecordKind::TxDmlCommit(commit) => {
+                self.apply_tx_dml_commit(commit, record_seq)?;
+            }
             RecordKind::DeleteBegin {
                 txid,
                 table,
@@ -2825,6 +2908,410 @@ impl crate::Engine {
             }
         } else if !partitions.is_empty() {
             handle.publish_updated_batch_at(&[], record_seq);
+        }
+        Ok(())
+    }
+
+    /// Apply one atomic explicit-transaction disk DML commit (kind
+    /// 38): inserts, tombstone successors, and update patch
+    /// successors for every table in the transaction are validated
+    /// first (layout fence, schema shape, physical bounds), then
+    /// written, then each table's effects publish together under one
+    /// publish-gate hold. Replay is idempotent: duplicate pointers
+    /// for the same txid skip, and inserts overlap-skip through
+    /// `apply_append`. Missing tables and stale schema versions are
+    /// poison-skipped exactly like the other commit kinds.
+    pub(crate) fn apply_tx_dml_commit(&self, commit: &TxDmlCommit, record_seq: u64) -> Result<()> {
+        use crate::partition::{
+            current_layout_desc, deleted_bitmap_file_name, encode_updated_patches,
+            live_generation_name, updated_patch_file_name, write_deleted_bitmap,
+            write_updated_patch_file, DeletedBitmap, DeletedPointer, DeletedState,
+            UpdatedColumnPatch, UpdatedPointer, UpdatedState,
+        };
+
+        let root = self.root().ok_or_else(|| {
+            Error::CorruptLog("TxDmlCommit on an engine without a data directory".into())
+        })?;
+
+        struct DelPlan {
+            date: Date,
+            part_root: std::path::PathBuf,
+            pointer: DeletedPointer,
+            bitmap_bytes: Vec<u8>,
+            previous: Option<DeletedPointer>,
+        }
+        struct UpdPlan {
+            date: Date,
+            part_root: std::path::PathBuf,
+            pointer: UpdatedPointer,
+            patches: Vec<UpdatedColumnPatch>,
+            previous: Option<UpdatedPointer>,
+        }
+        struct InsPlan {
+            date: Date,
+            start_row: u64,
+            columns: Vec<ColumnData>,
+        }
+        struct TablePlan {
+            name: String,
+            handle: Arc<TableHandle>,
+            deletes: Vec<DelPlan>,
+            updates: Vec<UpdPlan>,
+            inserts: Vec<InsPlan>,
+        }
+
+        // Phase 1: resolve and validate EVERY table and partition
+        // before writing any file, so a fence/shape error leaves the
+        // whole record unpublished and unapplied.
+        let mut plans: Vec<TablePlan> = Vec::with_capacity(commit.tables.len());
+        for t in &commit.tables {
+            let handle = match self.lookup_table(&t.table) {
+                Ok(h) => h,
+                Err(_) => continue,
+            };
+            if handle.schema_version() != t.schema_version {
+                continue;
+            }
+            if handle.is_in_memory() {
+                return Err(Error::CorruptLog(format!(
+                    "TxDmlCommit on in-memory table {:?}",
+                    t.table
+                )));
+            }
+            let schema = handle.schema().to_vec();
+
+            let mut deletes: Vec<DelPlan> = Vec::with_capacity(t.deletes.len());
+            let mut seen_del_dates = std::collections::HashSet::new();
+            for part in &t.deletes {
+                if !seen_del_dates.insert(part.date) {
+                    return Err(Error::CorruptLog(format!(
+                        "TxDmlCommit on {:?}: duplicate delete partition {}",
+                        t.table, part.date
+                    )));
+                }
+                let part_root = root.join(part.date.to_string()).join(handle.name());
+                let live_layout = current_layout_desc(&part_root)?;
+                if live_layout != part.layout {
+                    let reason = format!(
+                        "TxDmlCommit layout mismatch on table {:?} date {}: \
+                         expected {:?}, found {:?}; refusing to apply positions from a \
+                         different layout (snapshot resync required)",
+                        t.table, part.date, part.layout, live_layout
+                    );
+                    return Err(self.layout_mismatch(record_seq, &reason));
+                }
+                if part.deleted_count > part.snapshot_end {
+                    return Err(Error::CorruptLog(format!(
+                        "TxDmlCommit on {:?} date {} has deleted_count {} > snapshot_end {}",
+                        t.table, part.date, part.deleted_count, part.snapshot_end
+                    )));
+                }
+                let physical = handle.physical_row_count_for_date(part.date)? as u64;
+                if part.snapshot_end > physical {
+                    return Err(Error::CorruptLog(format!(
+                        "TxDmlCommit on {:?} date {} snapshot_end {} > physical rows {}",
+                        t.table, part.date, part.snapshot_end, physical
+                    )));
+                }
+                let previous = DeletedPointer::read_from(&part_root)?;
+                if previous
+                    .as_ref()
+                    .is_some_and(|p| p.txid == commit.txid && p.layout == part.layout)
+                {
+                    continue;
+                }
+                let gen_name = live_generation_name(&part_root);
+                let (pointer, bitmap_bytes) = if part.bitmap.is_empty() {
+                    (
+                        DeletedPointer::for_whole_partition(
+                            commit.txid,
+                            gen_name,
+                            part.layout,
+                            part.snapshot_end,
+                        ),
+                        Vec::new(),
+                    )
+                } else {
+                    let bm =
+                        DeletedBitmap::from_bytes(part.bitmap.clone(), part.snapshot_end as usize)
+                            .map_err(|e| {
+                                Error::CorruptLog(format!(
+                                    "TxDmlCommit bitmap on {:?} date {}: {e}",
+                                    t.table, part.date
+                                ))
+                            })?;
+                    (
+                        DeletedPointer::from_bitmap(commit.txid, gen_name, part.layout, &bm),
+                        part.bitmap.clone(),
+                    )
+                };
+                deletes.push(DelPlan {
+                    date: part.date,
+                    part_root,
+                    pointer,
+                    bitmap_bytes,
+                    previous,
+                });
+            }
+
+            let mut updates: Vec<UpdPlan> = Vec::with_capacity(t.updates.len());
+            let mut seen_upd_dates = std::collections::HashSet::new();
+            for part in &t.updates {
+                if !seen_upd_dates.insert(part.date) {
+                    return Err(Error::CorruptLog(format!(
+                        "TxDmlCommit on {:?}: duplicate update partition {}",
+                        t.table, part.date
+                    )));
+                }
+                let part_root = root.join(part.date.to_string()).join(handle.name());
+                let live_layout = current_layout_desc(&part_root)?;
+                if live_layout != part.layout {
+                    let reason = format!(
+                        "TxDmlCommit layout mismatch on table {:?} date {}: \
+                         expected {:?}, found {:?}; refusing to apply positions from a \
+                         different layout (snapshot resync required)",
+                        t.table, part.date, part.layout, live_layout
+                    );
+                    return Err(self.layout_mismatch(record_seq, &reason));
+                }
+                let physical = handle.physical_row_count_for_date(part.date)? as u64;
+                if part.snapshot_end > physical {
+                    return Err(Error::CorruptLog(format!(
+                        "TxDmlCommit on {:?} date {} snapshot_end {} > physical rows {}",
+                        t.table, part.date, part.snapshot_end, physical
+                    )));
+                }
+                let previous = UpdatedPointer::read_from(&part_root)?;
+                if previous
+                    .as_ref()
+                    .is_some_and(|p| p.txid == commit.txid && p.layout == part.layout)
+                {
+                    continue;
+                }
+                let gen_name = live_generation_name(&part_root);
+                let mut patches: Vec<UpdatedColumnPatch> = Vec::with_capacity(part.patches.len());
+                for patch in &part.patches {
+                    let Some(def) = schema.iter().find(|d| d.name == patch.column) else {
+                        return Err(Error::CorruptLog(format!(
+                            "TxDmlCommit on {:?}: unknown column {:?}",
+                            t.table, patch.column
+                        )));
+                    };
+                    if patch.values.len() != patch.positions.len() {
+                        return Err(Error::CorruptLog(format!(
+                            "TxDmlCommit on {:?} column {:?}: {} values vs {} positions",
+                            t.table,
+                            patch.column,
+                            patch.values.len(),
+                            patch.positions.len()
+                        )));
+                    }
+                    let symbol_ids = match &patch.values {
+                        ColumnData::SymbolStr(strings) => {
+                            let mut ids = Vec::with_capacity(strings.len());
+                            for s in strings {
+                                match s {
+                                    Some(text) => ids.push(match self.backend() {
+                                        Backend::Disk { db } => db.intern_symbol(text)?,
+                                        Backend::Mem { symbols } => symbols.intern(text)?,
+                                    }),
+                                    None => ids.push(SYMBOL_NULL),
+                                }
+                            }
+                            Some(ids)
+                        }
+                        _ => None,
+                    };
+                    let (width, cells) = crate::partition::patch_cells_from_values(
+                        def,
+                        &patch.values,
+                        symbol_ids.as_deref(),
+                    )
+                    .map_err(|e| {
+                        Error::CorruptLog(format!(
+                            "TxDmlCommit on {:?} date {}: {e}",
+                            t.table, part.date
+                        ))
+                    })?;
+                    patches.push(UpdatedColumnPatch::new(
+                        patch.column.clone(),
+                        width,
+                        patch.positions.clone(),
+                        cells,
+                    ));
+                }
+                let bytes = encode_updated_patches(&patches);
+                let pointer = UpdatedPointer::from_patches(
+                    commit.txid,
+                    gen_name,
+                    part.layout,
+                    part.snapshot_end,
+                    &patches,
+                    &bytes,
+                );
+                updates.push(UpdPlan {
+                    date: part.date,
+                    part_root,
+                    pointer,
+                    patches,
+                    previous,
+                });
+            }
+
+            let mut inserts: Vec<InsPlan> = Vec::with_capacity(t.inserts.len());
+            let mut seen_ins_dates = std::collections::HashSet::new();
+            for ins in &t.inserts {
+                if !seen_ins_dates.insert(ins.date) {
+                    return Err(Error::CorruptLog(format!(
+                        "TxDmlCommit on {:?}: duplicate insert partition {}",
+                        t.table, ins.date
+                    )));
+                }
+                if ins.columns.len() != schema.len() {
+                    return Err(Error::CorruptLog(format!(
+                        "TxDmlCommit insert on {:?} has {} columns, schema has {}",
+                        t.table,
+                        ins.columns.len(),
+                        schema.len()
+                    )));
+                }
+                let rows = ins.columns.first().map_or(0, ColumnData::len);
+                if rows == 0 {
+                    return Err(Error::CorruptLog(format!(
+                        "TxDmlCommit insert on {:?} date {} has zero rows",
+                        t.table, ins.date
+                    )));
+                }
+                if ins.columns.iter().any(|c| ColumnData::len(c) != rows) {
+                    return Err(Error::CorruptLog(format!(
+                        "TxDmlCommit insert on {:?} date {} has ragged columns",
+                        t.table, ins.date
+                    )));
+                }
+                for (def, col) in schema.iter().zip(ins.columns.iter()) {
+                    if col.column_type() != def.ty {
+                        return Err(Error::CorruptLog(format!(
+                            "TxDmlCommit insert on {:?} column {:?} type {:?} != schema {:?}",
+                            t.table,
+                            def.name,
+                            col.column_type(),
+                            def.ty
+                        )));
+                    }
+                    if matches!(col, ColumnData::Symbol(_)) {
+                        return Err(Error::CorruptLog(format!(
+                            "TxDmlCommit insert on {:?} carries raw symbol indexes",
+                            t.table
+                        )));
+                    }
+                }
+                let current = handle.physical_row_count_for_date(ins.date)? as u64;
+                if ins.start_row > current {
+                    return Err(Error::LogGap(format!(
+                        "TxDmlCommit insert on {:?} partition {} start_row={} ahead of current rows={}",
+                        t.table, ins.date, ins.start_row, current
+                    )));
+                }
+                inserts.push(InsPlan {
+                    date: ins.date,
+                    start_row: ins.start_row,
+                    columns: ins.columns.clone(),
+                });
+            }
+
+            plans.push(TablePlan {
+                name: t.table.clone(),
+                handle,
+                deletes,
+                updates,
+                inserts,
+            });
+        }
+
+        // Phase 2: write files and publish each table's combined
+        // effects under one publish-gate hold.
+        for plan in plans {
+            let mut visible: Vec<(Date, usize)> = Vec::new();
+            for ins in plan.inserts {
+                if let Some((_, date, rows)) = self.apply_append(
+                    &plan.name,
+                    ins.date,
+                    ins.start_row,
+                    &ins.columns,
+                    record_seq,
+                )? {
+                    match visible.iter_mut().find(|(d, _)| *d == date) {
+                        Some((_, existing)) => {
+                            if rows > *existing {
+                                *existing = rows;
+                            }
+                        }
+                        None => visible.push((date, rows)),
+                    }
+                }
+            }
+
+            let mut deleted_targets: Vec<(Date, Arc<DeletedState>)> = Vec::new();
+            let mut superseded_del: Vec<(std::path::PathBuf, u64)> = Vec::new();
+            for d in plan.deletes {
+                let DelPlan {
+                    date,
+                    part_root,
+                    pointer,
+                    bitmap_bytes,
+                    previous,
+                } = d;
+                if !bitmap_bytes.is_empty() {
+                    write_deleted_bitmap(&part_root, commit.txid, &bitmap_bytes)?;
+                }
+                pointer.write_atomic(&part_root)?;
+                deleted_targets.push((
+                    date,
+                    Arc::new(DeletedState::from_validated(&pointer, bitmap_bytes)),
+                ));
+                if let Some(prev) = previous {
+                    if prev.txid != commit.txid && prev.bitmap_len > 0 {
+                        superseded_del.push((part_root, prev.txid));
+                    }
+                }
+            }
+
+            let mut updated_targets: Vec<(Date, Arc<UpdatedState>)> = Vec::new();
+            let mut superseded_upd: Vec<(std::path::PathBuf, u64)> = Vec::new();
+            for u in plan.updates {
+                let UpdPlan {
+                    date,
+                    part_root,
+                    pointer,
+                    patches,
+                    previous,
+                } = u;
+                let bytes = encode_updated_patches(&patches);
+                write_updated_patch_file(&part_root, commit.txid, &bytes)?;
+                pointer.write_atomic(&part_root)?;
+                updated_targets.push((
+                    date,
+                    Arc::new(UpdatedState::from_validated(&pointer, patches)),
+                ));
+                if let Some(prev) = previous {
+                    if prev.txid != commit.txid {
+                        superseded_upd.push((part_root, prev.txid));
+                    }
+                }
+            }
+
+            plan.handle.publish_tx_dml_batch_at(
+                &visible,
+                &deleted_targets,
+                &updated_targets,
+                record_seq,
+            );
+            for (part_root, prev_txid) in superseded_del {
+                let _ = std::fs::remove_file(part_root.join(deleted_bitmap_file_name(prev_txid)));
+            }
+            for (part_root, prev_txid) in superseded_upd {
+                let _ = std::fs::remove_file(part_root.join(updated_patch_file_name(prev_txid)));
+            }
         }
         Ok(())
     }

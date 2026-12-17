@@ -819,3 +819,96 @@ fn offline_backup_refuses_symlinked_column() {
     );
     assert!(!dest.exists());
 }
+
+/// STEP 4 (txdml3): orphan `.checksums-<pid>-<n>.tmp` staging files
+/// left by a crash mid-write are (a) never shipped by the offline
+/// backup and (b) swept at the next engine open when the writer pid
+/// is dead — while a fresh temp of a live writer (this process)
+/// survives the sweep.
+#[test]
+fn orphan_checksums_temps_skipped_by_offline_backup_and_swept_at_open() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let data = tmp.path().join("data");
+    {
+        let engine = Engine::open(&data).expect("open");
+        ok(&engine, CREATE);
+        ok(
+            &engine,
+            "INSERT INTO t VALUES ('2026-12-11 10:00:00', 'AAA', 1.0, 1), \
+             ('2026-12-11 10:00:01', 'BBB', 2.0, 2)",
+        );
+    }
+    wait_data_dir_unlocked(&data);
+    // A genuinely dead pid: spawn a short-lived child, reap it, and
+    // plant its orphans (1000 of them, per the STEP 4 repro shape).
+    let dead_pid = {
+        let exe = std::env::current_exe().expect("current exe");
+        let mut child = std::process::Command::new(exe)
+            .args(["--exact", "no_such_test_anywhere", "--nocapture"])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("spawn short-lived child");
+        let pid = child.id();
+        let _ = child.wait();
+        pid
+    };
+    let part_dir = data.join("2026.12.11").join("t");
+    assert!(
+        part_dir.is_dir(),
+        "partition dir missing: {}",
+        part_dir.display()
+    );
+    let mut planted: Vec<PathBuf> = Vec::new();
+    for n in 0..1000 {
+        let p = part_dir.join(format!(".checksums-{dead_pid}-{n}.tmp"));
+        fs::write(&p, b"orphan").expect("plant orphan");
+        planted.push(p);
+    }
+    let own_pid = std::process::id();
+    let own_fresh = part_dir.join(format!(".checksums-{own_pid}-7.tmp"));
+    fs::write(&own_fresh, b"live writer").expect("plant own-pid temp");
+    let legacy_fresh = part_dir.join(".checksums.tmp");
+    fs::write(&legacy_fresh, b"legacy").expect("plant legacy temp");
+    let keep = part_dir.join("keep.me");
+    fs::write(&keep, b"keep").expect("plant keep file");
+
+    // (a) Offline backup ships none of the staging temps.
+    let dest = tmp.path().join("backup-orphans");
+    backup_data_dir(&data, &dest).expect("offline backup over orphan temps");
+    let shipped = tree_map(&dest.join(BACKUP_DATA_DIR));
+    assert!(
+        shipped.keys().all(|rel| !rel
+            .rsplit('/')
+            .next()
+            .is_some_and(|name| { name.starts_with(".checksums") && name.ends_with(".tmp") })),
+        "offline backup shipped a staging temp: {:?}",
+        shipped
+            .keys()
+            .filter(|k| k.contains(".checksums"))
+            .collect::<Vec<_>>()
+    );
+    assert!(
+        shipped.keys().any(|rel| rel.ends_with("keep.me")),
+        "keep.me lost"
+    );
+    let manifest = fs::read_to_string(dest.join(BACKUP_MANIFEST_NAME)).expect("manifest");
+    assert!(
+        !manifest.contains(".checksums-") && !manifest.contains(".checksums.tmp"),
+        "manifest names a staging temp"
+    );
+
+    // (b) The next engine open sweeps the dead-pid orphans only.
+    {
+        let _engine = Engine::open(&data).expect("reopen");
+    }
+    for p in &planted {
+        assert!(!p.exists(), "dead-pid orphan not swept: {}", p.display());
+    }
+    assert!(own_fresh.exists(), "fresh own-pid temp wrongly swept");
+    assert!(
+        legacy_fresh.exists(),
+        "fresh legacy temp wrongly swept (age rule)"
+    );
+    assert!(keep.exists(), "unrelated file swept");
+}

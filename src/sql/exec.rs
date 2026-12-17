@@ -919,12 +919,24 @@ pub fn execute_plan<'a>(
     // behind it — DDL racing a writer statement is reconciled
     // by the storage layer's optimistic publish checks (schema
     // generation), not by lock blocking (see `LockMode`).
-    let writer_table: Option<&str> = match plan {
+    // (Merge: this branch keeps the plural `writer_tables` so a
+    // multi-table TRUNCATE locks every target; main's singular
+    // `writer_table` is the same set for UPDATE/DELETE.)
+    let writer_tables: Vec<&str> = match plan {
         LogicalPlan::Update { table, .. }
         | LogicalPlan::Delete { table, .. }
         | LogicalPlan::UpdateFrom { table, .. }
-        | LogicalPlan::DeleteUsing { table, .. } => Some(table.as_str()),
-        _ => None,
+        | LogicalPlan::DeleteUsing { table, .. } => vec![table.as_str()],
+        // (Merge: TRUNCATE is deliberately NOT a WriterUpdate target,
+        // as on main. It takes the ACCESS EXCLUSIVE ddl lock below,
+        // which does not wait behind a held WriterUpdate; racing
+        // writers/blocks are instead invalidated by the layout
+        // generation bump in execute_truncate and, for staged disk
+        // deletes, by base-txid/layout revalidation at COMMIT.
+        // Taking WriterUpdate here would block a TRUNCATE behind an
+        // open block's writer lock until block end — a deadlock for
+        // sequential clients and the opposite of main's N2 design.)
+        _ => Vec::new(),
     };
     let writer_sid = super::sequences::current_session_id();
     let writer_in_tx = writer_sid != 0 && engine.explicit_tx_is_active(writer_sid);
@@ -934,12 +946,37 @@ pub fn execute_plan<'a>(
     // retryable SchemaChanged (40001) instead of returning a
     // downstream schema/lookup error or "ok", and an explicit block
     // records the touch so COMMIT re-validates it.
-    let touch_table: Option<&str> = writer_table.or(match plan {
+    // (Merge: TRUNCATE is excluded from touch tracking — inside an
+    // explicit block it is staged in the disk overlay and validated
+    // by layout/base-txid checks at COMMIT, and execute_truncate
+    // itself bumps the layout generation, so recording a
+    // pre-truncate touch would spuriously fail its own COMMIT.)
+    let touch_table: Option<&str> = match plan {
+        LogicalPlan::Update { table, .. }
+        | LogicalPlan::Delete { table, .. }
+        | LogicalPlan::UpdateFrom { table, .. }
+        | LogicalPlan::DeleteUsing { table, .. } => Some(table.as_str()),
         LogicalPlan::Insert(ins) => Some(ins.table.as_str()),
         _ => None,
-    });
-    let touched_handle: Option<Arc<TableHandle>> = if writer_in_tx || writer_table.is_some() {
-        touch_table.and_then(|t| engine.lookup_table(t).ok())
+    };
+    let touched_handle: Option<Arc<TableHandle>> = if writer_in_tx || !writer_tables.is_empty() {
+        // Merge: resolve the REAL catalog handle, bypassing this
+        // session's in-memory shadow view — touch identity/generation
+        // must describe the catalog table. If the statement resolved
+        // to a private shadow (in-memory table inside a block), skip
+        // touch tracking entirely: the shadow commit precheck
+        // (base handle + rewrite generation + row counts) already
+        // fails COMMIT with 40001 if the real table changed under
+        // the block, and recording the real generation here would
+        // spuriously fail same-session publish-first ALTERs, which
+        // are ordered statements in the block, not races.
+        touch_table.and_then(|t| {
+            let real = engine.lookup_table_real(t).ok()?;
+            match engine.lookup_table(t) {
+                Ok(view) if Arc::ptr_eq(&view, &real) => Some(real),
+                _ => None,
+            }
+        })
     } else {
         None
     };
@@ -947,15 +984,17 @@ pub fn execute_plan<'a>(
         .as_ref()
         .map(|h| h.layout_generation())
         .unwrap_or(0);
-    let mut writer_new = false;
-    if let Some(table) = writer_table {
+    let mut writer_new: Vec<&str> = Vec::new();
+    for table in &writer_tables {
         if let super::locks::AcquireOutcome::Granted { preexisting } = engine.acquire_current_lock(
             table,
             super::locks::LockMode::WriterUpdate,
             super::locks::LockWait::Wait,
             stats.cancel_token(),
         )? {
-            writer_new = !preexisting;
+            if !preexisting {
+                writer_new.push(table);
+            }
         }
     }
     // DDL side (review N6): `DROP TABLE` / `TRUNCATE` / `ALTER
@@ -1360,7 +1399,7 @@ pub fn execute_plan<'a>(
             handle.is_retired()
                 || handle.layout_generation() != touched_layout_generation
                 || !engine
-                    .lookup_table(table)
+                    .lookup_table_real(table)
                     .is_ok_and(|cur| Arc::ptr_eq(&cur, handle))
         }
         _ => false,
@@ -1387,8 +1426,11 @@ pub fn execute_plan<'a>(
             );
         }
     }
-    if writer_new && !writer_in_tx {
-        if let Some(table) = writer_table {
+    // (Merge: release every newly acquired writer lock — the plural
+    // form covers multi-table TRUNCATE; main's singular release is
+    // the one-table case of this loop.)
+    if !writer_new.is_empty() && !writer_in_tx {
+        for table in &writer_new {
             engine
                 .lock_manager()
                 .release(super::locks::current_lock_key(), table);
@@ -1605,7 +1647,7 @@ pub(crate) fn reject_serial_in_raft(engine: &crate::Engine, schema: &[ColumnDef]
 /// as the holder releases; sleeping between `try_lock` polls instead
 /// quantised every contended wakeup to 1 ms (4-connection INSERT
 /// fell from ~99k to ~73k rows/s).
-fn lock_repl_write_cancellable<'a>(
+pub(crate) fn lock_repl_write_cancellable<'a>(
     engine: &'a crate::Engine,
     cancel: Option<&CancelToken>,
 ) -> Result<parking_lot::MutexGuard<'a, ()>> {
@@ -4246,6 +4288,55 @@ fn empty_column_data(ct: ColumnType) -> ColumnData {
     }
 }
 
+/// Empty column with the same variant as `col` (staged insert columns
+/// use e.g. `SymbolStr`/`NumericVar` variants that differ from
+/// `empty_column_data`'s defaults).
+fn empty_like_column_data(col: &ColumnData) -> ColumnData {
+    match col {
+        ColumnData::Bool(_) => ColumnData::Bool(Vec::new()),
+        ColumnData::Short(_) => ColumnData::Short(Vec::new()),
+        ColumnData::Int(_) => ColumnData::Int(Vec::new()),
+        ColumnData::Long(_) => ColumnData::Long(Vec::new()),
+        ColumnData::Real(_) => ColumnData::Real(Vec::new()),
+        ColumnData::Float(_) => ColumnData::Float(Vec::new()),
+        ColumnData::Symbol(_) => ColumnData::Symbol(Vec::new()),
+        ColumnData::SymbolStr(_) => ColumnData::SymbolStr(Vec::new()),
+        ColumnData::Timestamp(_) => ColumnData::Timestamp(Vec::new()),
+        ColumnData::Numeric8(_) => ColumnData::Numeric8(Vec::new()),
+        ColumnData::Numeric16(_) => ColumnData::Numeric16(Vec::new()),
+        ColumnData::NumericVar(_) => ColumnData::NumericVar(Vec::new()),
+        ColumnData::Uuid(_) => ColumnData::Uuid(Vec::new()),
+    }
+}
+
+/// Keep only `keep` row positions in a staged-insert column vector.
+fn filter_column_data_rows(col: &ColumnData, keep: &[usize]) -> ColumnData {
+    macro_rules! filt {
+        ($v:expr) => {
+            keep.iter()
+                .filter_map(|&p| $v.get(p).cloned())
+                .collect::<Vec<_>>()
+        };
+    }
+    match col {
+        ColumnData::Bool(v) => {
+            ColumnData::Bool(keep.iter().filter_map(|&p| v.get(p).copied()).collect())
+        }
+        ColumnData::Short(v) => ColumnData::Short(filt!(v)),
+        ColumnData::Int(v) => ColumnData::Int(filt!(v)),
+        ColumnData::Long(v) => ColumnData::Long(filt!(v)),
+        ColumnData::Real(v) => ColumnData::Real(filt!(v)),
+        ColumnData::Float(v) => ColumnData::Float(filt!(v)),
+        ColumnData::Symbol(v) => ColumnData::Symbol(filt!(v)),
+        ColumnData::SymbolStr(v) => ColumnData::SymbolStr(filt!(v)),
+        ColumnData::Timestamp(v) => ColumnData::Timestamp(filt!(v)),
+        ColumnData::Numeric8(v) => ColumnData::Numeric8(filt!(v)),
+        ColumnData::Numeric16(v) => ColumnData::Numeric16(filt!(v)),
+        ColumnData::NumericVar(v) => ColumnData::NumericVar(filt!(v)),
+        ColumnData::Uuid(v) => ColumnData::Uuid(filt!(v)),
+    }
+}
+
 /// Gather the values at `positions` from one column slice into an owned
 /// column, preserving the schema's null sentinels/types. `None` yields
 /// an empty column of the schema type (the row count keeps alignment).
@@ -4597,6 +4688,215 @@ where
     eval(&chunk, &phys)
 }
 
+struct StagedDeleteScan {
+    matched: Vec<usize>,
+    replacement: Vec<ColumnData>,
+    captured: Option<Vec<ColumnData>>,
+}
+
+struct StagedUpdateScan {
+    matched: Vec<u32>,
+    new_values: BTreeMap<usize, BTreeMap<u32, Value>>,
+    old_columns: Vec<ColumnData>,
+    replacement: Vec<ColumnData>,
+    captured: Option<Vec<ColumnData>>,
+}
+
+/// Scan one staged-insert partition for an in-block UPDATE on a disk
+/// table, evaluate SET assignments over its Mem rows, and build both the
+/// rewritten staged column image and (when RETURNING is present) the
+/// captured post-update row values.
+#[allow(clippy::too_many_arguments)]
+fn scan_staged_update_partition(
+    engine: &crate::Engine,
+    handle: &TableHandle,
+    schema: &[ColumnDef],
+    cols: &[ColumnData],
+    assignments: &[(usize, Expr)],
+    where_expr: Option<&Expr>,
+    referenced_cols: &BTreeSet<usize>,
+    capture_cols: &BTreeSet<usize>,
+    dict: &SymSnapshot,
+    now_ns: i64,
+    cancel: Option<&CancelToken>,
+) -> Result<Option<StagedUpdateScan>> {
+    let n = cols.first().map_or(0, ColumnData::len);
+    if n == 0 {
+        return Ok(None);
+    }
+    let mem_cols = engine.staged_columns_to_mem(handle, cols.to_vec())?;
+    let source = PartitionSource::Mem {
+        columns: &mem_cols,
+        row_count: n,
+    };
+    let mut matched: Vec<u32> = Vec::new();
+    let mut new_values: BTreeMap<usize, BTreeMap<u32, Value>> = BTreeMap::new();
+    let mut start = 0usize;
+    while start < n {
+        check_token(cancel)?;
+        let end = (start + CHUNK_ROWS).min(n);
+        let mut slices: Vec<Option<ChunkCol<'_>>> = (0..schema.len()).map(|_| None).collect();
+        for &idx in referenced_cols {
+            let slice = source.column_slice(schema, idx)?;
+            slices[idx] = Some(ChunkCol::Storage(sub_slice(slice, start..end)));
+        }
+        let chunk = ChunkView {
+            slices,
+            len: end - start,
+            deleted: None,
+            base_row: start,
+            dict,
+            now_ns,
+        };
+        let tri = match where_expr {
+            None => vec![1i8; end - start],
+            Some(expr) => eval_tri(expr, &chunk)?,
+        };
+        let matched_local: Vec<usize> = tri
+            .iter()
+            .enumerate()
+            .filter(|(_, t)| **t == 1)
+            .map(|(i, _)| i)
+            .collect();
+        if matched_local.is_empty() {
+            start = end;
+            continue;
+        }
+        let per_assignment =
+            eval_update_assignments(engine, schema, assignments, &chunk, &matched_local, dict)?;
+        let phys_matched: Vec<u32> = matched_local.iter().map(|&i| (start + i) as u32).collect();
+        for ((col_idx, _), values) in assignments.iter().zip(per_assignment.iter()) {
+            let map = new_values.entry(*col_idx).or_default();
+            for (&pos, v) in phys_matched.iter().zip(values.iter()) {
+                map.insert(pos, v.clone());
+            }
+        }
+        matched.extend(phys_matched);
+        start = end;
+    }
+    if matched.is_empty() {
+        return Ok(None);
+    }
+    let mut replacement = cols.to_vec();
+    for (&col_idx, map) in &new_values {
+        let def = &schema[col_idx];
+        let slice = source.column_slice(schema, col_idx)?;
+        let mut new_col = empty_like_column_data(&cols[col_idx]);
+        for row in 0..n {
+            let v = match map.get(&(row as u32)) {
+                Some(v) => v.clone(),
+                None => slice_value_at(slice, row, dict, def),
+            };
+            push_typed(&mut new_col, def, &RawScalar::from_value(&v))?;
+        }
+        replacement[col_idx] = new_col;
+    }
+    let captured = if capture_cols.is_empty() {
+        None
+    } else {
+        let mut captured: Vec<ColumnData> = schema.iter().map(empty_column_for_def).collect();
+        for &idx in capture_cols {
+            let def = &schema[idx];
+            let slice = source.column_slice(schema, idx)?;
+            for &pos in &matched {
+                let p = pos as usize;
+                let v = match new_values.get(&idx).and_then(|m| m.get(&pos)) {
+                    Some(v) => v.clone(),
+                    None => slice_value_at(slice, p, dict, def),
+                };
+                push_typed(&mut captured[idx], def, &RawScalar::from_value(&v))?;
+            }
+        }
+        Some(captured)
+    };
+    Ok(Some(StagedUpdateScan {
+        matched,
+        new_values,
+        old_columns: cols.to_vec(),
+        replacement,
+        captured,
+    }))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn scan_staged_delete_partition(
+    engine: &crate::Engine,
+    handle: &TableHandle,
+    schema: &[ColumnDef],
+    cols: &[ColumnData],
+    where_expr: Option<&Expr>,
+    referenced_cols: &BTreeSet<usize>,
+    capture_cols: &BTreeSet<usize>,
+    dict: &SymSnapshot,
+    now_ns: i64,
+    cancel: Option<&CancelToken>,
+) -> Result<Option<StagedDeleteScan>> {
+    let n = cols.first().map_or(0, ColumnData::len);
+    if n == 0 {
+        return Ok(None);
+    }
+    let mem_cols = engine.staged_columns_to_mem(handle, cols.to_vec())?;
+    let source = PartitionSource::Mem {
+        columns: &mem_cols,
+        row_count: n,
+    };
+    let mut matched = Vec::new();
+    let mut start = 0usize;
+    while start < n {
+        check_token(cancel)?;
+        let end = (start + CHUNK_ROWS).min(n);
+        let mut slices: Vec<Option<ChunkCol<'_>>> = (0..schema.len()).map(|_| None).collect();
+        for &idx in referenced_cols {
+            let slice = source.column_slice(schema, idx)?;
+            slices[idx] = Some(ChunkCol::Storage(sub_slice(slice, start..end)));
+        }
+        let chunk = ChunkView {
+            slices,
+            len: end - start,
+            deleted: None,
+            base_row: start,
+            dict,
+            now_ns,
+        };
+        let tri = match where_expr {
+            None => vec![1i8; end - start],
+            Some(expr) => eval_tri(expr, &chunk)?,
+        };
+        for (i, t) in tri.iter().enumerate() {
+            if *t == 1 {
+                matched.push(start + i);
+            }
+        }
+        start = end;
+    }
+    if matched.is_empty() {
+        return Ok(None);
+    }
+    let keep: Vec<usize> = (0..n)
+        .filter(|p| matched.binary_search(p).is_err())
+        .collect();
+    let replacement = cols
+        .iter()
+        .map(|col| filter_column_data_rows(col, &keep))
+        .collect();
+    let captured = if capture_cols.is_empty() {
+        None
+    } else {
+        let mut captured: Vec<ColumnData> =
+            schema.iter().map(|d| empty_column_data(d.ty)).collect();
+        for &idx in capture_cols {
+            let slice = source.column_slice(schema, idx)?;
+            captured[idx] = gather_column(Some(slice), &matched, schema[idx].ty);
+        }
+        Some(captured)
+    };
+    Ok(Some(StagedDeleteScan {
+        matched,
+        replacement,
+        captured,
+    }))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn execute_delete(
     engine: &crate::Engine,
@@ -4668,12 +4968,22 @@ fn execute_delete(
     if pruning.unknown_symbol {
         return delete_zero_result(engine, schema, returning, now_ns);
     }
+    let explicit_tx_active_early = engine.explicit_tx_is_active_current();
+    let staged_tx_partitions: Vec<(Date, Vec<ColumnData>)> = if explicit_tx_active_early {
+        engine
+            .explicit_tx_staged_columns_current(handle.name())
+            .into_iter()
+            .filter(|(d, _)| date_in_pruning(*d, &pruning))
+            .collect()
+    } else {
+        Vec::new()
+    };
     let dates: Vec<Date> = handle
         .list_dates()?
         .into_iter()
         .filter(|d| date_in_pruning(*d, &pruning))
         .collect();
-    if dates.is_empty() {
+    if dates.is_empty() && staged_tx_partitions.is_empty() {
         return delete_zero_result(engine, schema, returning, now_ns);
     }
 
@@ -4937,6 +5247,36 @@ fn execute_delete(
         total_newly += newly;
     }
 
+    // In-block DELETE must also see and act on rows this session staged
+    // with INSERT (staged inserts are not in the disk partition files
+    // yet). Their deletion removes/changes the staged buffer itself, not
+    // the disk tombstone overlay.
+    let mut staged_tx_changes: Vec<(Date, Option<Vec<ColumnData>>)> = Vec::new();
+    let mut staged_returning: Vec<Vec<ColumnData>> = Vec::new();
+    for (date, cols) in &staged_tx_partitions {
+        check_token(cancel)?;
+        let Some(scan) = scan_staged_delete_partition(
+            engine,
+            &handle,
+            schema,
+            cols,
+            where_expr,
+            referenced_cols,
+            &capture_cols,
+            dict,
+            now_ns,
+            cancel,
+        )?
+        else {
+            continue;
+        };
+        total_newly += scan.matched.len() as u64;
+        staged_tx_changes.push((*date, Some(scan.replacement)));
+        if let Some(c) = scan.captured {
+            staged_returning.push(c);
+        }
+    }
+
     // Memory bound (RETURNING only): reject an oversized result BEFORE the
     // commit marker, so the statement deletes nothing and writes no files.
     check_delete_returning_limit(returning, total_newly)?;
@@ -4994,6 +5334,11 @@ fn execute_delete(
                 );
             }
         }
+        for extra in &staged_returning {
+            for (idx, src) in extra.iter().enumerate() {
+                extend_column_data(&mut captured[idx], src);
+            }
+        }
         let returned = returning_result(
             engine,
             schema,
@@ -5006,6 +5351,35 @@ fn execute_delete(
         // statement. The captured rows are exactly the ones the bitmaps
         // will delete, so we can return them after a successful commit.
         delete_returning_rows = Some(returned);
+    }
+
+    // Explicit transaction block: stage the absolute tombstone
+    // successors in the session's disk overlay; nothing is written to
+    // the partition files, journal, or WAL until COMMIT publishes the
+    // whole block atomically.
+    if engine.explicit_tx_is_active_current() {
+        let sid = super::sequences::current_session_id();
+        let items: Vec<crate::sql::explicit_tx::DiskDeleteStage> = staged
+            .iter()
+            .map(|s| crate::sql::explicit_tx::DiskDeleteStage {
+                date: s.date,
+                state: Arc::new(s.state.clone()),
+                gen_name: s.pointer.gen_name.clone(),
+                layout: s.pointer.layout,
+                base_txid: s.prev_txid,
+                base_had_bitmap: s.prev_had_bitmap,
+            })
+            .collect();
+        if !items.is_empty() {
+            engine.explicit_tx_stage_disk_deletes(
+                sid,
+                &handle.name().to_ascii_lowercase(),
+                schema_version,
+                items,
+            )?;
+        }
+        engine.explicit_tx_replace_staged_partitions_current(handle.name(), staged_tx_changes)?;
+        return Ok(delete_final_result(delete_returning_rows, total_newly));
     }
 
     // Replicated commit plumbing (§7/§8): a single WAL `DeleteCommit`
@@ -6179,7 +6553,7 @@ fn raw_scalar_to_value(v: RawScalar<'_>) -> Value {
 
 /// Old-row value at `idx` of a storage slice as a [`Value`] (RETURNING
 /// capture; symbol ids resolve through `dict`).
-fn slice_value_at(
+pub(crate) fn slice_value_at(
     slice: ColumnSlice<'_>,
     idx: usize,
     dict: &SymSnapshot,
@@ -6795,6 +7169,7 @@ fn scan_update_partition(
     designated: Option<usize>,
     pruning: &Pruning,
     conjuncts: &[Expr],
+    explicit_tx_active: bool,
 ) -> Result<Option<UpdatePartitionScan>> {
     use crate::partition::{current_layout_desc, live_generation_name};
 
@@ -6814,8 +7189,11 @@ fn scan_update_partition(
     // for the WAL record (built from the decoded `Value` merge);
     // standalone commits merge predecessor patch bytes verbatim in
     // `successor_patches_standalone` below, so the predecessor is
-    // never decoded to `Value`s.
-    let replicated = engine.replication().is_some();
+    // never decoded to `Value`s. Explicit transactions always build
+    // the typed successor over the overlay predecessor so a second
+    // UPDATE in the same block merges cleanly and COMMIT can ship
+    // portable values.
+    let replicated = engine.replication().is_some() || explicit_tx_active;
     // Successor merge map seeded from the predecessor overlay
     // (replicated path only).
     let mut merged: BTreeMap<usize, BTreeMap<u32, Value>> = match (&prev_updated, replicated) {
@@ -7080,12 +7458,22 @@ fn execute_update(
     if pruning.unknown_symbol {
         return update_zero_result(engine, schema, returning, now_ns);
     }
+    let explicit_tx_active = engine.explicit_tx_is_active_current();
+    let staged_tx_partitions: Vec<(Date, Vec<ColumnData>)> = if explicit_tx_active {
+        engine
+            .explicit_tx_staged_columns_current(handle.name())
+            .into_iter()
+            .filter(|(d, _)| date_in_pruning(*d, &pruning))
+            .collect()
+    } else {
+        Vec::new()
+    };
     let dates: Vec<Date> = handle
         .list_dates()?
         .into_iter()
         .filter(|d| date_in_pruning(*d, &pruning))
         .collect();
-    if dates.is_empty() {
+    if dates.is_empty() && staged_tx_partitions.is_empty() {
         return update_zero_result(engine, schema, returning, now_ns);
     }
     if let Some(root) = engine.root() {
@@ -7138,6 +7526,8 @@ fn execute_update(
     let seq_sensitive = assignments.iter().any(|(_, e)| expr_uses_sequence(e))
         || where_expr.is_some_and(expr_uses_sequence);
     let parallel_parts = !mutation_legacy_scan() && !seq_sensitive && parts.len() > 1;
+    // The session thread-local does not propagate into the parallel scan
+    // pool; `explicit_tx_active` was resolved on this thread above.
     let scan_part = |(date, snap): &(Date, super::catalog::DiskSnapshot)| {
         scan_update_partition(
             engine,
@@ -7155,6 +7545,7 @@ fn execute_update(
             designated,
             &pruning,
             &conjuncts,
+            explicit_tx_active,
         )
     };
     let scans: Vec<Result<Option<UpdatePartitionScan>>> = if parallel_parts {
@@ -7193,6 +7584,34 @@ fn execute_update(
             prev_txid: scan.prev_txid,
         });
         matched_by_date.push((scan.date, scan.matched, scan.new_values));
+    }
+
+    // In-block UPDATE also acts on rows this session staged with INSERT
+    // (staged rows are not in the disk partition files yet). Rewriting
+    // them mutates the session's staged buffer, not the disk overlay.
+    let mut staged_tx_changes: Vec<(Date, Option<Vec<ColumnData>>)> = Vec::new();
+    let mut staged_tx_updates: Vec<(Date, StagedUpdateScan)> = Vec::new();
+    for (date, cols) in &staged_tx_partitions {
+        check_token(cancel)?;
+        let Some(scan) = scan_staged_update_partition(
+            engine,
+            &handle,
+            schema,
+            cols,
+            assignments,
+            where_expr,
+            referenced_cols,
+            &capture_cols,
+            dict,
+            now_ns,
+            cancel,
+        )?
+        else {
+            continue;
+        };
+        total_matched += scan.matched.len() as u64;
+        staged_tx_changes.push((*date, Some(scan.replacement.clone())));
+        staged_tx_updates.push((*date, scan));
     }
 
     check_update_returning_limit(returning, total_matched)?;
@@ -7234,6 +7653,34 @@ fn execute_update(
                 for (slot, &idx) in col_idxs.iter().enumerate() {
                     let old_v = slice_value_at(slices[slot], pos as usize, dict, &schema[idx]);
                     let new_v = new_values
+                        .get(&idx)
+                        .and_then(|m| m.get(&pos))
+                        .cloned()
+                        .unwrap_or_else(|| old_v.clone());
+                    old.push(old_v);
+                    new.push(new_v);
+                }
+                pairs.push((old, new));
+            }
+        }
+        for (_, scan) in &staged_tx_updates {
+            let mem_cols = engine.staged_columns_to_mem(&handle, scan.old_columns.clone())?;
+            let row_count = mem_cols.first().map_or(0, |c| c.len());
+            let source = PartitionSource::Mem {
+                columns: &mem_cols,
+                row_count,
+            };
+            let mut slices: Vec<ColumnSlice<'_>> = Vec::with_capacity(col_idxs.len());
+            for &idx in &col_idxs {
+                slices.push(source.column_slice(schema, idx)?);
+            }
+            for &pos in &scan.matched {
+                let mut old: Vec<Value> = Vec::with_capacity(col_idxs.len());
+                let mut new: Vec<Value> = Vec::with_capacity(col_idxs.len());
+                for (slot, &idx) in col_idxs.iter().enumerate() {
+                    let old_v = slice_value_at(slices[slot], pos as usize, dict, &schema[idx]);
+                    let new_v = scan
+                        .new_values
                         .get(&idx)
                         .and_then(|m| m.get(&pos))
                         .cloned()
@@ -7290,6 +7737,13 @@ fn execute_update(
                 }
             }
         }
+        for (_, scan) in &staged_tx_updates {
+            if let Some(caps) = &scan.captured {
+                for &idx in &capture_cols {
+                    extend_column_data(&mut captured[idx], &caps[idx]);
+                }
+            }
+        }
         update_returning_rows = Some(returning_result(
             engine,
             schema,
@@ -7298,6 +7752,78 @@ fn execute_update(
             total_matched as usize,
             now_ns,
         )?);
+    }
+
+    // Explicit transaction block: encode the absolute successor
+    // patches into a synthetic UpdatedState and stage them in the
+    // session overlay; no file, journal, or WAL write happens until
+    // COMMIT.
+    if engine.explicit_tx_is_active_current() {
+        let sid = super::sequences::current_session_id();
+        let mut items = Vec::with_capacity(staged.len());
+        for s in &staged {
+            let mut patches: Vec<UpdatedColumnPatch> = if s.successor_patches.is_empty() {
+                Vec::with_capacity(s.successor.len())
+            } else {
+                s.successor_patches.clone()
+            };
+            if s.successor_patches.is_empty() {
+                for (col_idx, positions, values) in &s.successor {
+                    let def = &schema[*col_idx];
+                    let symbol_ids = intern_successor_symbols(engine, def, values)?;
+                    let (width, cells) = crate::partition::patch_cells_from_values(
+                        def,
+                        values,
+                        symbol_ids.as_deref(),
+                    )?;
+                    patches.push(UpdatedColumnPatch::new(
+                        def.name.clone(),
+                        width,
+                        positions.clone(),
+                        cells,
+                    ));
+                }
+            }
+            let bytes = encode_updated_patches(&patches);
+            let pointer = UpdatedPointer::from_patches(
+                txid,
+                s.gen_name.clone(),
+                s.layout,
+                s.snapshot_end as u64,
+                &patches,
+                &bytes,
+            );
+            let state = UpdatedState::from_validated(&pointer, patches);
+            let typed = s
+                .successor
+                .iter()
+                .map(|(col_idx, positions, values)| {
+                    (
+                        schema[*col_idx].name.clone(),
+                        positions.clone(),
+                        values.clone(),
+                    )
+                })
+                .collect();
+            items.push(crate::sql::explicit_tx::DiskUpdateStage {
+                date: s.date,
+                state: Arc::new(state),
+                gen_name: s.gen_name.clone(),
+                layout: s.layout,
+                base_txid: s.prev_txid,
+                typed,
+            });
+        }
+        if !items.is_empty() {
+            engine.explicit_tx_stage_disk_updates(
+                sid,
+                &handle.name().to_ascii_lowercase(),
+                schema_version,
+                items,
+            )?;
+        }
+        engine.explicit_tx_replace_staged_partitions_current(handle.name(), staged_tx_changes)?;
+        return Ok(update_final_result(update_returning_rows, total_matched));
     }
 
     // Replicated: one UpdateCommit is the marker; apply owns the files.
@@ -11569,7 +12095,17 @@ fn copy_commit_pause_checkpoint() {}
 fn manual_abort_tx(engine: &crate::Engine, table: &str, txid: u64) {
     let handle = engine.lookup_table(table).ok();
     let _delete = handle.as_ref().and_then(|h| h.delete_guard(None).ok());
+    // Take the commit guard only to keep the delete -> commit ->
+    // barrier/repl global order against concurrent writers, then
+    // DROP it before `log_and_apply` (txdml3 deadlock fix): the
+    // TxAbort apply settles bg work in
+    // `apply_log_record_inner_impl` while a publish needs this
+    // guard — holding it across wedges abort against publish.
+    // Apply (`tx_discard_registered`) re-takes it itself; the
+    // delete guard held here excludes the writers that could race
+    // that re-take.
     let _commit = handle.as_ref().map(|h| h.commit_guard());
+    drop(_commit);
     let _ = engine.log_and_apply(RecordKind::TxAbort { txid });
 }
 
@@ -12811,7 +13347,6 @@ impl CopyTxState {
         // repl write lock this path holds. Locks are reentrant for
         // the same-thread apply below.
         let _delete = handle.delete_guard(cancel)?;
-        let _commit = handle.commit_guard();
         // Barrier first: no INSERT record may sit
         // appended-but-unapplied ahead of the commit marker (its
         // Segment starts allocate against the visible counts here).
@@ -12829,13 +13364,35 @@ impl CopyTxState {
         if !state.is_write_allowed() {
             return Err(state.read_only_error());
         }
+        // Targeted settle BEFORE the commit guard (txdml3 deadlock
+        // fix): a bg-seal/vacuum publish for a touched partition
+        // needs the commit guard to settle, and the inline apply
+        // below settles in `apply_log_record_inner_impl` — holding
+        // the guard across that wait (the old order) wedges commit
+        // against publish. Settling the touched partitions here
+        // (delete+barrier+repl held, commit free) lets publishes
+        // finish; verify + `commit_parts` then run under the guard,
+        // which drops before log+apply (apply re-takes it itself;
+        // the delete guard still excludes interleaving writers).
+        if let Some(root) = engine.root() {
+            let targets: Vec<(String, Date)> = self
+                .tracks
+                .keys()
+                .map(|d| (handle.name().to_string(), *d))
+                .collect();
+            crate::bg_seal::wait_partitions_settled(root, &targets);
+            crate::bg_vacuum::wait_partitions_settled(root, &targets);
+        }
+        let _commit = handle.commit_guard();
         self.verify_unique_prepared(engine, handle, &prepared, cancel)?;
         drop(prepared);
+        let partitions = self.commit_parts(handle)?;
+        drop(_commit);
         let rec = engine.log_and_apply_batch_locked(vec![RecordKind::TxCommit {
             txid: self.txid,
             table: self.table.clone(),
             schema_version: self.schema_version,
-            partitions: self.commit_parts(handle)?,
+            partitions,
         }])?;
         if timing {
             eprintln!(
@@ -13413,13 +13970,31 @@ fn commit_txs_group_manual(
     let mut _commit_guards = Vec::with_capacity(txs.len());
     for &idx in &order {
         _delete_guards.push(txs[idx].1.delete_guard(cancel)?);
-        _commit_guards.push(txs[idx].1.commit_guard());
     }
     let _barrier = state.pipeline_barrier_begin_cancellable(&|| check_token(cancel))?;
     let _lock = lock_repl_write_cancellable(engine, cancel)?;
     check_token(cancel)?;
     if !state.is_write_allowed() {
         return Err(state.read_only_error());
+    }
+    // Targeted settle BEFORE the commit guards + drop them before
+    // log+apply (txdml3 deadlock fix, same as `commit_manual`): a
+    // bg publish needs a commit guard to settle, and the inline
+    // apply settles — holding the guards across it wedges.
+    if let Some(root) = engine.root() {
+        let mut targets: Vec<(String, Date)> = Vec::new();
+        for (tx, handle) in txs.iter() {
+            for d in tx.tracks.keys() {
+                targets.push((handle.name().to_string(), *d));
+            }
+        }
+        targets.sort();
+        targets.dedup();
+        crate::bg_seal::wait_partitions_settled(root, &targets);
+        crate::bg_vacuum::wait_partitions_settled(root, &targets);
+    }
+    for &idx in &order {
+        _commit_guards.push(txs[idx].1.commit_guard());
     }
     for (tx, handle) in txs.iter() {
         CopyTxState::precheck_tx_group(tx, handle, engine, cancel)?;
@@ -13433,11 +14008,12 @@ fn commit_txs_group_manual(
             partitions: tx.commit_parts(handle)?,
         });
     }
+    drop(_commit_guards);
     let rec = engine.log_and_apply_batch_locked(entries)?;
     let ack = engine.wait_ack_mode(rec.seq);
-    // Decision logged + applied: release the table guards (they
-    // borrow `txs`) before taking the outcomes out mutably.
-    drop(_commit_guards);
+    // Decision logged + applied: release the delete guards (they
+    // borrow `txs`) before taking the outcomes out mutably. (Commit
+    // guards already dropped before log+apply above.)
     drop(_delete_guards);
     let mut outcomes: Vec<Option<TxOutcome>> = Vec::with_capacity(txs.len());
     for (tx, _) in txs.iter_mut() {

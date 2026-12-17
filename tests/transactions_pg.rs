@@ -279,6 +279,125 @@ fn in_memory_engine() -> Arc<Engine> {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn update_delete_transactional_commit_rollback_and_savepoint() {
+    let (addr, server) = start_server(in_memory_engine()).await;
+    let writer = connect(addr).await;
+    let observer = connect(addr).await;
+
+    exec_ok(
+        &observer,
+        "INSERT INTO trades VALUES \
+         ('2026-12-11 10:00:00', 'AAA', 1.0, 1), \
+         ('2026-12-11 10:00:01', 'BBB', 2.0, 2), \
+         ('2026-12-11 10:00:02', 'CCC', 3.0, 3)",
+    )
+    .await;
+
+    // UPDATE and DELETE remain invisible outside until COMMIT, and a
+    // savepoint restores both the in-memory shadow rows and updates.
+    exec_ok(&writer, "BEGIN").await;
+    exec_ok(&writer, "SAVEPOINT sp1").await;
+    exec_ok(&writer, "UPDATE trades SET px = 9.9 WHERE sym = 'AAA'").await;
+    exec_ok(&writer, "DELETE FROM trades WHERE sym = 'BBB'").await;
+    assert_eq!(
+        count(&observer, "trades").await,
+        3,
+        "UPDATE/DELETE leaked before COMMIT"
+    );
+    let own = simple_rows(&writer, "SELECT sym, px FROM trades ORDER BY sym").await;
+    assert_eq!(own.len(), 2, "own delete not visible: {own:?}");
+    assert_eq!(own[0][0].as_deref(), Some("AAA"));
+    assert_eq!(own[0][1].as_deref(), Some("9.9"));
+    assert_eq!(own[1][0].as_deref(), Some("CCC"));
+    assert_eq!(own[1][1].as_deref(), Some("3"));
+
+    exec_ok(&writer, "ROLLBACK TO SAVEPOINT sp1").await;
+    let restored = simple_rows(&writer, "SELECT sym, px FROM trades ORDER BY sym").await;
+    assert_eq!(
+        restored.len(),
+        3,
+        "savepoint did not restore shadow: {restored:?}"
+    );
+    assert_eq!(restored[0][1].as_deref(), Some("1"), "AAA px not restored");
+    assert_eq!(restored[1][0].as_deref(), Some("BBB"));
+
+    // Re-apply without the UPDATE and commit: observer sees only the
+    // DELETE take effect.
+    exec_ok(&writer, "DELETE FROM trades WHERE sym = 'BBB'").await;
+    exec_ok(&writer, "COMMIT").await;
+    let after = simple_rows(&observer, "SELECT sym, px FROM trades ORDER BY sym").await;
+    assert_eq!(after.len(), 2, "committed delete wrong rows: {after:?}");
+    assert_eq!(after[0][0].as_deref(), Some("AAA"));
+    assert_eq!(after[0][1].as_deref(), Some("1"));
+    assert_eq!(after[1][0].as_deref(), Some("CCC"));
+
+    // ROLLBACK of a standalone UPDATE leaves the live value intact.
+    exec_ok(&writer, "BEGIN").await;
+    exec_ok(&writer, "UPDATE trades SET px = 7.7 WHERE sym = 'CCC'").await;
+    exec_ok(&writer, "ROLLBACK").await;
+    let rows = simple_rows(&observer, "SELECT px FROM trades WHERE sym = 'CCC'").await;
+    assert_eq!(rows[0][0].as_deref(), Some("3"), "UPDATE survived ROLLBACK");
+    server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn concurrent_dml_isolation_and_commit_conflict_40001() {
+    let (addr, server) = start_server(in_memory_engine()).await;
+    let writer = connect(addr).await;
+    let other = connect(addr).await;
+    let observer = connect(addr).await;
+
+    exec_ok(
+        &observer,
+        "INSERT INTO trades VALUES \
+         ('2026-12-11 10:00:00', 'AAA', 1.0, 1), \
+         ('2026-12-11 10:00:01', 'BBB', 2.0, 2)",
+    )
+    .await;
+
+    exec_ok(&writer, "BEGIN").await;
+    exec_ok(&writer, "UPDATE trades SET px = 9.9 WHERE sym = 'AAA'").await;
+    // INSERTs keep flowing while an UPDATE block is open; the other
+    // session's committed row stays invisible to the block's snapshot
+    // and the block's shadow stays invisible to everyone else.
+    exec_ok(
+        &other,
+        "INSERT INTO trades VALUES ('2026-12-11 10:00:02', 'CCC', 3.0, 3)",
+    )
+    .await;
+    let own = simple_rows(&writer, "SELECT sym, px FROM trades ORDER BY sym").await;
+    assert_eq!(
+        own.len(),
+        2,
+        "concurrent INSERT leaked into snapshot: {own:?}"
+    );
+    assert_eq!(own[0][1].as_deref(), Some("9.9"), "own update lost");
+    let seen = simple_rows(&observer, "SELECT sym, px FROM trades ORDER BY sym").await;
+    assert_eq!(
+        seen.len(),
+        3,
+        "observer missing concurrent INSERT: {seen:?}"
+    );
+    assert_eq!(seen[0][1].as_deref(), Some("1"), "writer shadow leaked");
+    assert_eq!(seen[2][1].as_deref(), Some("3"));
+
+    // Optimistic commit detects the concurrent change on the table and
+    // fails the whole block with 40001 instead of clobbering it.
+    let code = exec_err_code(&writer, "COMMIT").await;
+    assert_eq!(code, "40001", "concurrent DML commit conflict");
+    exec_ok(&writer, "ROLLBACK").await;
+    let after = simple_rows(&observer, "SELECT sym, px FROM trades ORDER BY sym").await;
+    assert_eq!(after.len(), 3, "conflict changed committed rows: {after:?}");
+    assert_eq!(after[0][1].as_deref(), Some("1"), "aborted update applied");
+    assert_eq!(
+        after[2][0].as_deref(),
+        Some("CCC"),
+        "concurrent committed INSERT lost"
+    );
+    server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn staged_invisible_until_commit_atomic_across_partitions() {
     let (addr, server) = start_server(in_memory_engine()).await;
     let writer = connect(addr).await;
@@ -436,10 +555,9 @@ async fn commit_after_error_discards_everything_and_tags_rollback() {
         "failed COMMIT published staged rows"
     );
 
-    // Variant 2: an UPDATE ran inside the (later failed) block. The
-    // UPDATE published the staged row first and applied at once;
-    // the failed COMMIT discards rows staged after it and warns
-    // exactly what remains applied.
+    // Variant 2: UPDATE inside the (later failed) block is
+    // transactional too: a failed COMMIT discards both the INSERT and
+    // the UPDATE, with no remaining-applied recap warning.
     assert!(!has_error(&raw_simple(&mut raw, "BEGIN").await));
     assert!(!has_error(
         &raw_simple(
@@ -451,8 +569,8 @@ async fn commit_after_error_discards_everything_and_tags_rollback() {
     let msgs = raw_simple(&mut raw, "UPDATE trades SET px = 9.9 WHERE sym = 'CCC'").await;
     assert!(!has_error(&msgs), "update: {msgs:?}");
     assert!(
-        notices_of(&msgs).iter().any(|n| n.contains("not covered")),
-        "UPDATE warning expected: {:?}",
+        !notices_of(&msgs).iter().any(|n| n.contains("not covered")),
+        "transactional UPDATE must not warn: {:?}",
         notices_of(&msgs)
     );
     assert!(!has_error(
@@ -474,19 +592,18 @@ async fn commit_after_error_discards_everything_and_tags_rollback() {
         Some("ROLLBACK"),
         "failed COMMIT must tag ROLLBACK: {msgs:?}"
     );
-    let notices = notices_of(&msgs);
     assert!(
-        notices
+        !notices_of(&msgs)
             .iter()
-            .any(|n| n.contains("remain applied") && n.contains("UPDATE")),
-        "failed COMMIT must list what remains applied: {notices:?}"
+            .any(|n| n.contains("remain applied")),
+        "failed COMMIT must not list transactional DML as applied: {:?}",
+        notices_of(&msgs)
     );
-    // Only the UPDATE's effects remain: CCC @ 9.9. DDD (staged
-    // after the UPDATE) was discarded with the failed block.
-    let rows = simple_rows(&observer, "SELECT sym, px FROM trades ORDER BY sym").await;
-    assert_eq!(rows.len(), 1, "rows after failed COMMIT: {rows:?}");
-    assert_eq!(rows[0][0].as_deref(), Some("CCC"));
-    assert_eq!(rows[0][1].as_deref(), Some("9.9"));
+    assert_eq!(
+        count(&observer, "trades").await,
+        0,
+        "failed COMMIT published transactional INSERT/UPDATE"
+    );
     server.shutdown().await;
 }
 
@@ -541,11 +658,10 @@ async fn savepoints_rollback_release_and_unknown_names() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn dml_and_ddl_inside_block_execute_in_order_with_warnings() {
-    // Review requirement 2: UPDATE/DELETE/DDL/INSERT...SELECT inside
-    // a block keep working. They run immediately (after publishing
-    // staged rows first, preserving statement order) with a WARNING
-    // that they are not covered by the transaction.
+async fn dml_is_transactional_and_ddl_executes_in_order_with_warnings() {
+    // UPDATE/DELETE/INSERT/INSERT...SELECT stay transactional inside
+    // a block (private shadow, read-your-own-writes, invisible
+    // outside). DDL still runs immediately with a WARNING.
     let (addr, server) = start_server(in_memory_engine()).await;
     let mut raw = raw_connect(addr).await;
     let observer = connect(addr).await;
@@ -558,31 +674,24 @@ async fn dml_and_ddl_inside_block_execute_in_order_with_warnings() {
         )
         .await
     ));
-    // UPDATE after a staged INSERT must see the staged row: the row
-    // is published first (visible to the observer from here on),
-    // then updated. A WARNING says UPDATE is not covered.
+    // UPDATE sees the session's own staged INSERT and stays invisible
+    // to the observer.
     let msgs = raw_simple(&mut raw, "UPDATE trades SET px = 9.9 WHERE sym = 'AAA'").await;
     assert!(!has_error(&msgs), "update in block: {msgs:?}");
-    let notices = notices_of(&msgs);
     assert!(
-        notices
-            .iter()
-            .any(|n| n.contains("UPDATE") && n.contains("not covered")),
-        "UPDATE warning: {notices:?}"
-    );
-    assert!(
-        notices.iter().any(|n| n.contains("published first")),
-        "publish-first warning: {notices:?}"
+        !notices_of(&msgs).iter().any(|n| n.contains("not covered")),
+        "transactional UPDATE must not warn: {:?}",
+        notices_of(&msgs)
     );
     assert_eq!(
         count(&observer, "trades").await,
-        1,
-        "staged row published before dependent UPDATE"
+        0,
+        "UPDATE leaked staged/updated rows"
     );
     let rows = data_rows(&raw_simple(&mut raw, "SELECT px FROM trades").await);
     assert_eq!(rows[0][0].as_deref(), Some("9.9"), "own UPDATE visible");
 
-    // INSERT ... SELECT stages transactionally: invisible outside.
+    // INSERT ... SELECT is transactional too: invisible outside.
     let msgs = raw_simple(&mut raw, "INSERT INTO other SELECT * FROM trades").await;
     assert!(!has_error(&msgs), "insert-select in block: {msgs:?}");
     assert_eq!(count(&observer, "other").await, 0, "insert-select leaked");
@@ -593,25 +702,20 @@ async fn dml_and_ddl_inside_block_execute_in_order_with_warnings() {
         "own insert-select visible"
     );
 
-    // DELETE after staged inserts: pending rows publish first (the
-    // observer sees them), then the DELETE applies immediately.
+    // DELETE sees all of the above and is invisible outside.
     let msgs = raw_simple(&mut raw, "DELETE FROM trades WHERE sym = 'AAA'").await;
     assert!(!has_error(&msgs), "delete in block: {msgs:?}");
     assert!(
-        notices_of(&msgs)
-            .iter()
-            .any(|n| n.contains("DELETE") && n.contains("not covered")),
-        "DELETE warning: {:?}",
+        !notices_of(&msgs).iter().any(|n| n.contains("not covered")),
+        "transactional DELETE must not warn: {:?}",
         notices_of(&msgs)
     );
-    assert_eq!(
-        count(&observer, "other").await,
-        1,
-        "staged insert-select published before DELETE"
-    );
-    assert_eq!(count(&observer, "trades").await, 0, "delete applied");
+    assert_eq!(count(&observer, "trades").await, 0);
+    assert_eq!(count(&observer, "other").await, 0);
+    let rows = data_rows(&raw_simple(&mut raw, "SELECT COUNT(*) FROM trades").await);
+    assert_eq!(rows[0][0].as_deref(), Some("0"), "own DELETE visible");
 
-    // DDL runs immediately too, with its own warning.
+    // DDL runs immediately, with its own warning.
     let msgs = raw_simple(&mut raw, "CREATE TABLE nope (ts TIMESTAMP)").await;
     assert!(!has_error(&msgs), "create in block: {msgs:?}");
     assert!(
@@ -631,10 +735,9 @@ async fn dml_and_ddl_inside_block_execute_in_order_with_warnings() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn rollback_lists_non_transactional_effects() {
-    // A ROLLBACK after an in-block UPDATE warns exactly which
-    // changes remain applied (and the staged rows after the UPDATE
-    // really are discarded).
+async fn rollback_undoes_dml_and_lists_ddl_effects() {
+    // A ROLLBACK undoes INSERT/UPDATE/DELETE with no recap warning;
+    // DDL still runs immediately and is listed as remaining applied.
     let (addr, server) = start_server(in_memory_engine()).await;
     let mut raw = raw_connect(addr).await;
     let observer = connect(addr).await;
@@ -663,18 +766,33 @@ async fn rollback_lists_non_transactional_effects() {
         Some("ROLLBACK"),
         "rollback: {msgs:?}"
     );
-    let notices = notices_of(&msgs);
     assert!(
-        notices
+        !notices_of(&msgs)
             .iter()
-            .any(|n| n.contains("remain applied") && n.contains("UPDATE")),
-        "rollback recap warning: {notices:?}"
+            .any(|n| n.contains("remain applied")),
+        "rollback must not list transactional DML as applied: {:?}",
+        notices_of(&msgs)
     );
-    // AAA @ 9.9 remains (UPDATE was immediate); BBB was discarded.
-    let rows = simple_rows(&observer, "SELECT sym, px FROM trades").await;
-    assert_eq!(rows.len(), 1, "rows after rollback: {rows:?}");
-    assert_eq!(rows[0][0].as_deref(), Some("AAA"));
-    assert_eq!(rows[0][1].as_deref(), Some("9.9"));
+    assert_eq!(
+        count(&observer, "trades").await,
+        0,
+        "ROLLBACK left DML applied"
+    );
+
+    // DDL remains publish-first with the recap warning.
+    assert!(!has_error(&raw_simple(&mut raw, "BEGIN").await));
+    let msgs = raw_simple(&mut raw, "CREATE TABLE kept (ts TIMESTAMP)").await;
+    assert!(!has_error(&msgs), "create in block: {msgs:?}");
+    let msgs = raw_simple(&mut raw, "ROLLBACK").await;
+    assert_eq!(tag_of(&msgs).as_deref(), Some("ROLLBACK"));
+    assert!(
+        notices_of(&msgs)
+            .iter()
+            .any(|n| n.contains("remain applied") && n.contains("CREATE TABLE")),
+        "rollback DDL recap warning: {:?}",
+        notices_of(&msgs)
+    );
+    assert_eq!(count(&observer, "kept").await, 0, "DDL table survived");
     server.shutdown().await;
 }
 
@@ -1832,5 +1950,1055 @@ async fn session_memory_limit_bounds_copy_and_insert_select_staging() {
         40,
         "control COPY lost rows"
     );
+    server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn disk_tx_dml_overlay_commit_rollback_savepoint_and_reopen() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path().to_path_buf();
+    {
+        let engine = Arc::new(Engine::open(&root).expect("open disk engine"));
+        let (addr, server) = start_server(engine).await;
+        let writer = connect(addr).await;
+        let observer = connect(addr).await;
+
+        exec_ok(&observer, CREATE_TRADES).await;
+        exec_ok(
+            &observer,
+            "INSERT INTO trades VALUES \
+             ('2026-12-11 10:00:00', 'AAA', 1.0, 1), \
+             ('2026-12-11 10:00:01', 'BBB', 2.0, 2), \
+             ('2026-12-12 10:00:00', 'CCC', 3.0, 3)",
+        )
+        .await;
+
+        // Savepoint rollback restores the disk tombstone/update overlay.
+        exec_ok(&writer, "BEGIN").await;
+        exec_ok(&writer, "SAVEPOINT sp1").await;
+        exec_ok(&writer, "UPDATE trades SET px = 9.9 WHERE sym = 'AAA'").await;
+        exec_ok(&writer, "DELETE FROM trades WHERE sym = 'BBB'").await;
+        let own = simple_rows(&writer, "SELECT sym, px FROM trades ORDER BY sym").await;
+        assert_eq!(own.len(), 2, "own overlay view: {own:?}");
+        assert_eq!(own[0][1].as_deref(), Some("9.9"));
+        assert_eq!(own[1][0].as_deref(), Some("CCC"));
+        assert_eq!(count(&observer, "trades").await, 3, "disk overlay leaked");
+        exec_ok(&writer, "ROLLBACK TO SAVEPOINT sp1").await;
+        let restored = simple_rows(&writer, "SELECT sym, px FROM trades ORDER BY sym").await;
+        assert_eq!(
+            restored.len(),
+            3,
+            "savepoint did not restore disk overlay: {restored:?}"
+        );
+        assert_eq!(restored[0][1].as_deref(), Some("1"), "AAA px not restored");
+
+        // Stage all three DML kinds and COMMIT as one atomic decision.
+        exec_ok(&writer, "UPDATE trades SET px = 9.9 WHERE sym = 'AAA'").await;
+        exec_ok(&writer, "DELETE FROM trades WHERE sym = 'BBB'").await;
+        exec_ok(
+            &writer,
+            "INSERT INTO trades VALUES ('2026-12-12 10:00:01', 'DDD', 4.0, 4)",
+        )
+        .await;
+        let own = simple_rows(&writer, "SELECT sym, px FROM trades ORDER BY sym").await;
+        assert_eq!(own.len(), 3, "own committed view: {own:?}");
+        assert_eq!(own[0][0].as_deref(), Some("AAA"));
+        assert_eq!(own[0][1].as_deref(), Some("9.9"));
+        assert_eq!(own[1][0].as_deref(), Some("CCC"));
+        assert_eq!(own[2][0].as_deref(), Some("DDD"));
+        assert_eq!(
+            count(&observer, "trades").await,
+            3,
+            "disk DML leaked before COMMIT"
+        );
+        writer
+            .simple_query("COMMIT")
+            .await
+            .unwrap_or_else(|e| panic!("COMMIT failed: {e:?}"));
+        let after = simple_rows(&observer, "SELECT sym, px FROM trades ORDER BY sym").await;
+        assert_eq!(after.len(), 3, "committed disk view: {after:?}");
+        assert_eq!(after[0][1].as_deref(), Some("9.9"));
+        assert_eq!(after[1][0].as_deref(), Some("CCC"));
+        assert_eq!(after[2][0].as_deref(), Some("DDD"));
+
+        // ROLLBACK of a standalone disk UPDATE leaves the value intact.
+        exec_ok(&writer, "BEGIN").await;
+        exec_ok(&writer, "UPDATE trades SET px = 7.7 WHERE sym = 'CCC'").await;
+        exec_ok(&writer, "ROLLBACK").await;
+        let rows = simple_rows(&observer, "SELECT px FROM trades WHERE sym = 'CCC'").await;
+        assert_eq!(
+            rows[0][0].as_deref(),
+            Some("3"),
+            "disk UPDATE survived ROLLBACK"
+        );
+
+        server.shutdown().await;
+    }
+    // Reopen the data directory: committed effects are durable.
+    let engine = Engine::open(&root).expect("reopen disk engine");
+    let n = match engine
+        .execute("SELECT COUNT(*) FROM trades")
+        .expect("count")
+    {
+        esuyo_tsdb::QueryResult::Rows(rs) => match &rs.rows()[0][0] {
+            esuyo_tsdb::Value::Long(v) => *v,
+            other => panic!("unexpected count value {other:?}"),
+        },
+        other => panic!("unexpected count result {other:?}"),
+    };
+    assert_eq!(n, 3, "committed disk transaction lost across reopen");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn disk_tx_dml_multi_statement_and_keyed_constraints() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path().to_path_buf();
+    let engine = Arc::new(Engine::open(&root).expect("open disk engine"));
+    let (addr, server) = start_server(engine).await;
+    let writer = connect(addr).await;
+    let observer = connect(addr).await;
+
+    exec_ok(
+        &observer,
+        "CREATE TABLE kv (id LONG PRIMARY KEY, v LONG, ts TIMESTAMP)",
+    )
+    .await;
+    exec_ok(
+        &observer,
+        "INSERT INTO kv VALUES \
+         (1, 1, '2026-12-11 10:00:00'), \
+         (2, 2, '2026-12-11 10:00:01'), \
+         (3, 3, '2026-12-12 10:00:00'), \
+         (4, 4, '2026-12-13 10:00:00')",
+    )
+    .await;
+
+    // Repeated UPDATE/DELETE in one block accumulate in the overlay
+    // and read each other's staged effects.
+    exec_ok(&writer, "BEGIN").await;
+    exec_ok(&writer, "UPDATE kv SET v = 10 WHERE id = 1").await;
+    exec_ok(&writer, "UPDATE kv SET v = v + 5 WHERE id = 1").await;
+    exec_ok(&writer, "DELETE FROM kv WHERE id = 2").await;
+    exec_ok(&writer, "UPDATE kv SET v = 30 WHERE id = 2").await;
+    let own = simple_rows(&writer, "SELECT id, v FROM kv ORDER BY id").await;
+    assert_eq!(
+        own.iter()
+            .map(|r| (r[0].clone().unwrap(), r[1].clone().unwrap()))
+            .collect::<Vec<_>>(),
+        vec![
+            ("1".into(), "15".into()),
+            ("3".into(), "3".into()),
+            ("4".into(), "4".into())
+        ],
+        "multi-statement overlay view"
+    );
+    assert_eq!(count(&observer, "kv").await, 4, "overlay leaked mid-tx");
+    exec_ok(&writer, "COMMIT").await;
+    let after = simple_rows(&observer, "SELECT id, v FROM kv ORDER BY id").await;
+    assert_eq!(
+        after
+            .iter()
+            .map(|r| (r[0].clone().unwrap(), r[1].clone().unwrap()))
+            .collect::<Vec<_>>(),
+        vec![
+            ("1".into(), "15".into()),
+            ("3".into(), "3".into()),
+            ("4".into(), "4".into())
+        ],
+        "multi-statement committed view"
+    );
+
+    // Duplicate primary key against committed rows fails at COMMIT
+    // and discards the whole transaction (including other changes).
+    exec_ok(&writer, "BEGIN").await;
+    exec_ok(&writer, "UPDATE kv SET v = 99 WHERE id = 3").await;
+    exec_ok(
+        &writer,
+        "INSERT INTO kv VALUES (1, 20, '2026-12-14 10:00:00')",
+    )
+    .await;
+    let code = exec_err_code(&writer, "COMMIT").await;
+    assert_eq!(code, "23505", "duplicate committed PK at COMMIT");
+    exec_ok(&writer, "ROLLBACK").await;
+    let rows = simple_rows(&observer, "SELECT id, v FROM kv WHERE id = 3").await;
+    assert_eq!(
+        rows[0][1].as_deref(),
+        Some("3"),
+        "failed COMMIT leaked update"
+    );
+
+    // Duplicate keys introduced inside the same block also fail.
+    exec_ok(&writer, "BEGIN").await;
+    exec_ok(
+        &writer,
+        "INSERT INTO kv VALUES (5, 5, '2026-12-14 10:00:00'), \
+         (5, 6, '2026-12-14 10:00:01')",
+    )
+    .await;
+    let code = exec_err_code(&writer, "COMMIT").await;
+    assert_eq!(code, "23505", "duplicate in-block PK at COMMIT");
+    exec_ok(&writer, "ROLLBACK").await;
+    assert_eq!(count(&observer, "kv").await, 3, "duplicate insert leaked");
+
+    // A null primary key is rejected at COMMIT.
+    exec_ok(&writer, "BEGIN").await;
+    exec_ok(
+        &writer,
+        "INSERT INTO kv VALUES (NULL, 7, '2026-12-14 10:00:00')",
+    )
+    .await;
+    let code = exec_err_code(&writer, "COMMIT").await;
+    assert_eq!(code, "23502", "null PK at COMMIT");
+    exec_ok(&writer, "ROLLBACK").await;
+
+    // DELETEs free keys: reinserting deleted ids succeeds.
+    exec_ok(&writer, "BEGIN").await;
+    exec_ok(&writer, "DELETE FROM kv WHERE id = 3").await;
+    exec_ok(&writer, "COMMIT").await;
+    exec_ok(&writer, "BEGIN").await;
+    exec_ok(
+        &writer,
+        "INSERT INTO kv VALUES \
+         (2, 200, '2026-12-15 10:00:00'), \
+         (3, 300, '2026-12-15 10:00:01')",
+    )
+    .await;
+    exec_ok(&writer, "COMMIT").await;
+    let rows = simple_rows(&observer, "SELECT id, v FROM kv ORDER BY id").await;
+    assert_eq!(
+        rows.iter()
+            .map(|r| (r[0].clone().unwrap(), r[1].clone().unwrap()))
+            .collect::<Vec<_>>(),
+        vec![
+            ("1".into(), "15".into()),
+            ("2".into(), "200".into()),
+            ("3".into(), "300".into()),
+            ("4".into(), "4".into())
+        ],
+        "freed keys after DELETE"
+    );
+
+    // DELETE then re-INSERT of the same PRIMARY KEY in ONE transaction
+    // must see the freed key at commit-time validation.
+    exec_ok(&writer, "BEGIN").await;
+    exec_ok(&writer, "DELETE FROM kv WHERE id = 4").await;
+    exec_ok(
+        &writer,
+        "INSERT INTO kv VALUES (4, 44, '2026-12-16 09:00:00')",
+    )
+    .await;
+    exec_ok(&writer, "COMMIT").await;
+    let rows = simple_rows(&observer, "SELECT id, v FROM kv WHERE id = 4").await;
+    assert_eq!(
+        rows,
+        vec![vec![Some("4".into()), Some("44".into())]],
+        "same-transaction DELETE + re-INSERT of PK"
+    );
+
+    // UNIQUE secondary index: same-tx DELETE + INSERT of the freed
+    // value commits, and a staged duplicate against a live row fails
+    // at COMMIT with 23505.
+    exec_ok(
+        &observer,
+        "CREATE TABLE uq_users (id LONG, email SYMBOL, ts TIMESTAMP)",
+    )
+    .await;
+    exec_ok(
+        &observer,
+        "INSERT INTO uq_users VALUES \
+         (1, 'a@x', '2026-12-11 10:00:00'), \
+         (2, 'b@x', '2026-12-11 10:00:01')",
+    )
+    .await;
+    exec_ok(
+        &observer,
+        "CREATE UNIQUE INDEX uq_users_email ON uq_users (email)",
+    )
+    .await;
+    exec_ok(&writer, "BEGIN").await;
+    exec_ok(&writer, "DELETE FROM uq_users WHERE email = 'a@x'").await;
+    exec_ok(
+        &writer,
+        "INSERT INTO uq_users VALUES (3, 'a@x', '2026-12-12 10:00:00')",
+    )
+    .await;
+    exec_ok(&writer, "COMMIT").await;
+    let rows = simple_rows(&observer, "SELECT id, email FROM uq_users ORDER BY id").await;
+    assert_eq!(
+        rows,
+        vec![
+            vec![Some("2".into()), Some("b@x".into())],
+            vec![Some("3".into()), Some("a@x".into())]
+        ],
+        "same-transaction UNIQUE DELETE + re-INSERT"
+    );
+    exec_ok(&writer, "BEGIN").await;
+    exec_ok(
+        &writer,
+        "INSERT INTO uq_users VALUES (4, 'b@x', '2026-12-12 10:00:01')",
+    )
+    .await;
+    let code = exec_err_code(&writer, "COMMIT").await;
+    assert_eq!(code, "23505", "duplicate UNIQUE index key at COMMIT");
+    exec_ok(&writer, "ROLLBACK").await;
+    assert_eq!(
+        count(&observer, "uq_users").await,
+        2,
+        "duplicate UNIQUE insert leaked"
+    );
+
+    server.shutdown().await;
+
+    // The PK index is rebuilt on reopen; duplicates are still rejected.
+    let engine = Engine::open(&root).expect("reopen disk engine");
+    let dup = engine
+        .execute("INSERT INTO kv VALUES (1, 111, '2026-12-16 10:00:00')")
+        .expect_err("duplicate key after reopen");
+    assert!(
+        dup.to_string().contains("duplicate key") || dup.to_string().contains("unique"),
+        "expected PK violation after reopen, got {dup:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn disk_tx_dml_staged_insert_update_delete_returning_and_savepoint() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path().to_path_buf();
+    let engine = Arc::new(Engine::open(&root).expect("open disk engine"));
+    let (addr, server) = start_server(engine).await;
+    let writer = connect(addr).await;
+    let observer = connect(addr).await;
+
+    exec_ok(&observer, CREATE_TRADES).await;
+    exec_ok(
+        &observer,
+        "INSERT INTO trades VALUES ('2026-12-11 10:00:00', 'AAA', 1.0, 1)",
+    )
+    .await;
+
+    // In-block INSERT rows are visible to later UPDATE / DELETE /
+    // RETURNING statements in the same transaction.
+    exec_ok(&writer, "BEGIN").await;
+    exec_ok(
+        &writer,
+        "INSERT INTO trades VALUES \
+         ('2026-12-11 10:00:01', 'EEE', 5.0, 5), \
+         ('2026-12-12 10:00:01', 'FFF', 6.0, 6)",
+    )
+    .await;
+    let updated = simple_rows(
+        &writer,
+        "UPDATE trades SET px = 9.9 WHERE sym = 'EEE' RETURNING sym, px",
+    )
+    .await;
+    assert_eq!(
+        updated,
+        vec![vec![Some("EEE".into()), Some("9.9".into())]],
+        "UPDATE RETURNING of staged row"
+    );
+    let deleted = simple_rows(
+        &writer,
+        "DELETE FROM trades WHERE sym = 'FFF' RETURNING sym",
+    )
+    .await;
+    assert_eq!(
+        deleted,
+        vec![vec![Some("FFF".into())]],
+        "DELETE RETURNING of staged row"
+    );
+    let own = simple_rows(&writer, "SELECT sym, px FROM trades ORDER BY sym").await;
+    assert_eq!(own.len(), 2, "own staged-row view: {own:?}");
+    assert_eq!(own[0][0].as_deref(), Some("AAA"));
+    assert_eq!(own[1][0].as_deref(), Some("EEE"));
+    assert_eq!(own[1][1].as_deref(), Some("9.9"));
+    assert_eq!(count(&observer, "trades").await, 1, "staged rows leaked");
+
+    // Savepoint rollback restores the staged insert buffer itself after
+    // an in-block UPDATE rewrote it.
+    exec_ok(&writer, "SAVEPOINT sp_stage").await;
+    exec_ok(&writer, "UPDATE trades SET px = 7.7 WHERE sym = 'EEE'").await;
+    let mid = simple_rows(&writer, "SELECT px FROM trades WHERE sym = 'EEE'").await;
+    assert_eq!(mid[0][0].as_deref(), Some("7.7"));
+    exec_ok(&writer, "ROLLBACK TO SAVEPOINT sp_stage").await;
+    let restored = simple_rows(&writer, "SELECT px FROM trades WHERE sym = 'EEE'").await;
+    assert_eq!(
+        restored[0][0].as_deref(),
+        Some("9.9"),
+        "staged row not restored"
+    );
+
+    exec_ok(&writer, "COMMIT").await;
+    let after = simple_rows(&observer, "SELECT sym, px FROM trades ORDER BY sym").await;
+    assert_eq!(after.len(), 2, "committed staged-row view: {after:?}");
+    assert_eq!(after[0][0].as_deref(), Some("AAA"));
+    assert_eq!(after[1][0].as_deref(), Some("EEE"));
+    assert_eq!(after[1][1].as_deref(), Some("9.9"));
+    assert_eq!(count(&observer, "trades").await, 2);
+
+    // All-staged transaction on an empty table also works (no disk
+    // partitions exist when UPDATE/DELETE scan the staged insert buffer).
+    exec_ok(
+        &observer,
+        "CREATE TABLE staged_only (ts TIMESTAMP, sym SYMBOL, v LONG)",
+    )
+    .await;
+    exec_ok(&writer, "BEGIN").await;
+    exec_ok(
+        &writer,
+        "INSERT INTO staged_only VALUES \
+         ('2026-12-11 10:00:00', 'X', 1), \
+         ('2026-12-11 10:00:01', 'Y', 2)",
+    )
+    .await;
+    exec_ok(&writer, "UPDATE staged_only SET v = 10 WHERE sym = 'X'").await;
+    exec_ok(&writer, "DELETE FROM staged_only WHERE sym = 'Y'").await;
+    let own = simple_rows(&writer, "SELECT sym, v FROM staged_only").await;
+    assert_eq!(
+        own,
+        vec![vec![Some("X".into()), Some("10".into())]],
+        "empty-table staged mutation view"
+    );
+    exec_ok(&writer, "COMMIT").await;
+    let after = simple_rows(&observer, "SELECT sym, v FROM staged_only").await;
+    assert_eq!(
+        after,
+        vec![vec![Some("X".into()), Some("10".into())]],
+        "empty-table staged mutation after COMMIT"
+    );
+
+    // A staged INSERT followed by DELETE of the same row commits no row.
+    exec_ok(&writer, "BEGIN").await;
+    exec_ok(
+        &writer,
+        "INSERT INTO staged_only VALUES ('2026-12-12 10:00:00', 'Z', 9)",
+    )
+    .await;
+    exec_ok(&writer, "DELETE FROM staged_only WHERE sym = 'Z'").await;
+    exec_ok(&writer, "COMMIT").await;
+    assert_eq!(count(&observer, "staged_only").await, 1);
+
+    server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn disk_tx_dml_staged_insert_mutations_commit_and_rollback() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path().to_path_buf();
+    let engine = Arc::new(Engine::open(&root).expect("open disk engine"));
+    let (addr, server) = start_server(engine).await;
+    let writer = connect(addr).await;
+    let observer = connect(addr).await;
+
+    exec_ok(&observer, CREATE_TRADES).await;
+    exec_ok(
+        &observer,
+        "INSERT INTO trades VALUES ('2026-12-11 10:00:00', 'AAA', 1.0, 1)",
+    )
+    .await;
+
+    exec_ok(&writer, "BEGIN").await;
+    // Stage inserts in two partitions, then UPDATE/DELETE them inside
+    // the same block. Staged rows are not disk rows yet, so these paths
+    // mutate the session staging buffer rather than the disk overlay.
+    exec_ok(
+        &writer,
+        "INSERT INTO trades VALUES \
+         ('2026-12-11 10:05:00', 'EEE', 5.0, 5), \
+         ('2026-12-12 10:05:00', 'FFF', 6.0, 6)",
+    )
+    .await;
+    let updated = simple_rows(
+        &writer,
+        "UPDATE trades SET px = 55.0 WHERE sym = 'EEE' RETURNING sym, px",
+    )
+    .await;
+    assert_eq!(
+        updated,
+        vec![vec![Some("EEE".into()), Some("55".into())]],
+        "UPDATE RETURNING on staged insert"
+    );
+    let deleted = simple_rows(
+        &writer,
+        "DELETE FROM trades WHERE sym = 'FFF' RETURNING sym",
+    )
+    .await;
+    assert_eq!(
+        deleted,
+        vec![vec![Some("FFF".into())]],
+        "DELETE RETURNING on staged insert"
+    );
+    let own = simple_rows(&writer, "SELECT sym FROM trades ORDER BY sym").await;
+    assert_eq!(
+        own,
+        vec![vec![Some("AAA".into())], vec![Some("EEE".into())]],
+        "session view after staged mutation"
+    );
+    assert_eq!(
+        count(&observer, "trades").await,
+        1,
+        "staged rows leaked pre-COMMIT"
+    );
+
+    // Savepoint restores the mutated staged insert column image.
+    exec_ok(&writer, "SAVEPOINT sp_staged").await;
+    exec_ok(&writer, "UPDATE trades SET px = 77.0 WHERE sym = 'EEE'").await;
+    let row = simple_rows(&writer, "SELECT px FROM trades WHERE sym = 'EEE'").await;
+    assert_eq!(
+        row,
+        vec![vec![Some("77".into())]],
+        "staged UPDATE after savepoint"
+    );
+    exec_ok(&writer, "ROLLBACK TO SAVEPOINT sp_staged").await;
+    let row = simple_rows(&writer, "SELECT px FROM trades WHERE sym = 'EEE'").await;
+    assert_eq!(
+        row,
+        vec![vec![Some("55".into())]],
+        "savepoint restored staged insert"
+    );
+
+    exec_ok(&writer, "COMMIT").await;
+    let after = simple_rows(&observer, "SELECT sym, px FROM trades ORDER BY sym").await;
+    assert_eq!(
+        after,
+        vec![
+            vec![Some("AAA".into()), Some("1".into())],
+            vec![Some("EEE".into()), Some("55".into())]
+        ],
+        "committed staged insert mutations"
+    );
+
+    // A rolled-back block discards staged insert mutations too.
+    exec_ok(&writer, "BEGIN").await;
+    exec_ok(
+        &writer,
+        "INSERT INTO trades VALUES ('2026-12-11 10:06:00', 'GGG', 7.0, 7)",
+    )
+    .await;
+    exec_ok(&writer, "UPDATE trades SET px = 88.0 WHERE sym = 'GGG'").await;
+    exec_ok(&writer, "ROLLBACK").await;
+    let rows = simple_rows(&observer, "SELECT px FROM trades WHERE sym = 'GGG'").await;
+    assert!(
+        rows.is_empty(),
+        "rolled-back staged insert leaked: {rows:?}"
+    );
+
+    server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn disk_tx_dml_update_from_delete_using_and_staged_inserts() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path().to_path_buf();
+    let engine = Arc::new(Engine::open(&root).expect("open disk engine"));
+    let (addr, server) = start_server(engine).await;
+    let writer = connect(addr).await;
+    let observer = connect(addr).await;
+
+    exec_ok(&observer, "CREATE TABLE t (id LONG PRIMARY KEY, v LONG)").await;
+    exec_ok(&observer, "CREATE TABLE s (id LONG PRIMARY KEY, nv LONG)").await;
+    exec_ok(&observer, "INSERT INTO t VALUES (1, 10), (2, 20), (3, 30)").await;
+    exec_ok(&observer, "INSERT INTO s VALUES (1, 100), (2, 200)").await;
+
+    // UPDATE ... FROM / DELETE ... USING see committed disk rows,
+    // staged INSERT rows, and earlier overlay changes in this session.
+    exec_ok(&writer, "BEGIN").await;
+    exec_ok(&writer, "INSERT INTO t VALUES (4, 40)").await;
+    exec_ok(&writer, "INSERT INTO s VALUES (4, 400)").await;
+    exec_ok(&writer, "UPDATE t SET v = s.nv FROM s WHERE s.id = t.id").await;
+    let own = simple_rows(&writer, "SELECT id, v FROM t ORDER BY id").await;
+    assert_eq!(
+        own,
+        vec![
+            vec![Some("1".into()), Some("100".into())],
+            vec![Some("2".into()), Some("200".into())],
+            vec![Some("3".into()), Some("30".into())],
+            vec![Some("4".into()), Some("400".into())],
+        ],
+        "UPDATE ... FROM own view"
+    );
+    exec_ok(
+        &writer,
+        "DELETE FROM t USING s WHERE s.id = t.id AND t.id = 4",
+    )
+    .await;
+    let own = simple_rows(&writer, "SELECT id, v FROM t ORDER BY id").await;
+    assert_eq!(
+        own,
+        vec![
+            vec![Some("1".into()), Some("100".into())],
+            vec![Some("2".into()), Some("200".into())],
+            vec![Some("3".into()), Some("30".into())],
+        ],
+        "DELETE ... USING own view (staged insert deleted)"
+    );
+    assert_eq!(
+        simple_rows(&observer, "SELECT id, v FROM t ORDER BY id").await,
+        vec![
+            vec![Some("1".into()), Some("10".into())],
+            vec![Some("2".into()), Some("20".into())],
+            vec![Some("3".into()), Some("30".into())],
+        ],
+        "UPDATE FROM/DELETE USING leaked before COMMIT"
+    );
+    assert_eq!(count(&observer, "s").await, 2, "staged s row leaked");
+
+    exec_ok(&writer, "COMMIT").await;
+    assert_eq!(
+        simple_rows(&observer, "SELECT id, v FROM t ORDER BY id").await,
+        vec![
+            vec![Some("1".into()), Some("100".into())],
+            vec![Some("2".into()), Some("200".into())],
+            vec![Some("3".into()), Some("30".into())],
+        ],
+        "committed UPDATE ... FROM / DELETE ... USING"
+    );
+    assert_eq!(count(&observer, "s").await, 3, "committed staged s row");
+
+    // Rollback of USING statements leaves committed rows intact.
+    // s holds ids {1, 2, 4}, so DELETE ... USING removes t ids 1 and
+    // 2 and leaves t id 3.
+    exec_ok(&writer, "BEGIN").await;
+    exec_ok(&writer, "DELETE FROM t USING s WHERE s.id = t.id").await;
+    exec_ok(&writer, "UPDATE t SET v = s.nv FROM s WHERE s.id = t.id").await;
+    let own = simple_rows(&writer, "SELECT id, v FROM t ORDER BY id").await;
+    assert_eq!(
+        own,
+        vec![vec![Some("3".into()), Some("30".into())]],
+        "DELETE ... USING own view"
+    );
+    assert_eq!(
+        simple_rows(&observer, "SELECT id FROM t ORDER BY id")
+            .await
+            .len(),
+        3,
+        "DELETE ... USING leaked before rollback"
+    );
+    exec_ok(&writer, "ROLLBACK").await;
+    assert_eq!(
+        simple_rows(&observer, "SELECT id, v FROM t ORDER BY id").await,
+        vec![
+            vec![Some("1".into()), Some("100".into())],
+            vec![Some("2".into()), Some("200".into())],
+            vec![Some("3".into()), Some("30".into())],
+        ],
+        "rolled back UPDATE ... FROM / DELETE ... USING"
+    );
+
+    server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn disk_tx_dml_multi_table_commit_is_atomic() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path().to_path_buf();
+    {
+        let engine = Arc::new(Engine::open(&root).expect("open disk engine"));
+        let (addr, server) = start_server(engine).await;
+        let writer = connect(addr).await;
+        let observer = connect(addr).await;
+
+        exec_ok(&observer, CREATE_TRADES).await;
+        exec_ok(
+            &observer,
+            "CREATE TABLE trades2 (ts TIMESTAMP, sym SYMBOL, px DOUBLE, qty LONG)",
+        )
+        .await;
+        exec_ok(
+            &observer,
+            "INSERT INTO trades VALUES \
+             ('2026-12-11 10:00:00', 'AAA', 1.0, 1), \
+             ('2026-12-11 10:00:01', 'BBB', 2.0, 2)",
+        )
+        .await;
+        exec_ok(
+            &observer,
+            "INSERT INTO trades2 VALUES \
+             ('2026-12-11 10:00:00', 'XXX', 10.0, 10), \
+             ('2026-12-11 10:00:01', 'YYY', 20.0, 20)",
+        )
+        .await;
+
+        exec_ok(&writer, "BEGIN").await;
+        exec_ok(&writer, "UPDATE trades SET px = 9.0 WHERE sym = 'AAA'").await;
+        exec_ok(&writer, "DELETE FROM trades WHERE sym = 'BBB'").await;
+        exec_ok(
+            &writer,
+            "INSERT INTO trades VALUES ('2026-12-12 10:00:00', 'CCC', 3.0, 3)",
+        )
+        .await;
+        exec_ok(&writer, "DELETE FROM trades2 WHERE sym = 'XXX'").await;
+        exec_ok(&writer, "UPDATE trades2 SET px = 22.0 WHERE sym = 'YYY'").await;
+        exec_ok(
+            &writer,
+            "INSERT INTO trades2 VALUES ('2026-12-12 10:00:00', 'ZZZ', 30.0, 30)",
+        )
+        .await;
+        assert_eq!(count(&observer, "trades").await, 2, "trades leaked");
+        assert_eq!(count(&observer, "trades2").await, 2, "trades2 leaked");
+
+        exec_ok(&writer, "COMMIT").await;
+        assert_eq!(
+            simple_rows(&observer, "SELECT sym, px FROM trades ORDER BY sym").await,
+            vec![
+                vec![Some("AAA".into()), Some("9".into())],
+                vec![Some("CCC".into()), Some("3".into())],
+            ],
+            "committed multi-table trades"
+        );
+        assert_eq!(
+            simple_rows(&observer, "SELECT sym, px FROM trades2 ORDER BY sym").await,
+            vec![
+                vec![Some("YYY".into()), Some("22".into())],
+                vec![Some("ZZZ".into()), Some("30".into())],
+            ],
+            "committed multi-table trades2"
+        );
+
+        // Rollback across two tables changes neither.
+        exec_ok(&writer, "BEGIN").await;
+        exec_ok(&writer, "UPDATE trades SET px = 99.0").await;
+        exec_ok(&writer, "DELETE FROM trades2").await;
+        exec_ok(&writer, "ROLLBACK").await;
+        assert_eq!(count(&observer, "trades").await, 2, "rollback trades");
+        assert_eq!(count(&observer, "trades2").await, 2, "rollback trades2");
+        assert_eq!(
+            simple_rows(&observer, "SELECT px FROM trades WHERE sym = 'AAA'").await,
+            vec![vec![Some("9".into())]],
+            "rollback multi-table value"
+        );
+
+        server.shutdown().await;
+    }
+    // Reopen: both tables keep the committed transaction.
+    let engine = Engine::open(&root).expect("reopen disk engine");
+    let n = match engine
+        .execute("SELECT COUNT(*) FROM trades")
+        .expect("count trades")
+    {
+        esuyo_tsdb::QueryResult::Rows(rs) => match &rs.rows()[0][0] {
+            esuyo_tsdb::Value::Long(v) => *v,
+            other => panic!("unexpected count value {other:?}"),
+        },
+        other => panic!("unexpected count result {other:?}"),
+    };
+    assert_eq!(n, 2, "trades count across reopen");
+    let n2 = match engine
+        .execute("SELECT COUNT(*) FROM trades2")
+        .expect("count trades2")
+    {
+        esuyo_tsdb::QueryResult::Rows(rs) => match &rs.rows()[0][0] {
+            esuyo_tsdb::Value::Long(v) => *v,
+            other => panic!("unexpected count value {other:?}"),
+        },
+        other => panic!("unexpected count result {other:?}"),
+    };
+    assert_eq!(n2, 2, "trades2 count across reopen");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn disk_tx_dml_clustered_sealed_compressed_partitions() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path().to_path_buf();
+    {
+        let engine = Arc::new(Engine::open(&root).expect("open disk engine"));
+        let (addr, server) = start_server(engine).await;
+        let writer = connect(addr).await;
+        let observer = connect(addr).await;
+
+        exec_ok(
+            &observer,
+            "CREATE TABLE cl (ts TIMESTAMP, sym SYMBOL, px DOUBLE, qty LONG) CLUSTER BY (sym)",
+        )
+        .await;
+        exec_ok(
+            &observer,
+            "INSERT INTO cl VALUES \
+             ('2026-12-11 10:00:00', 'AAA', 1.0, 1), \
+             ('2026-12-11 10:00:01', 'BBB', 2.0, 2), \
+             ('2026-12-12 10:00:00', 'CCC', 3.0, 3), \
+             ('2026-12-12 10:00:01', 'DDD', 4.0, 4)",
+        )
+        .await;
+        exec_ok(&observer, "SEAL TABLE cl FOR DATE '2026-12-11'").await;
+        exec_ok(&observer, "COMPRESS TABLE cl FOR DATE '2026-12-11'").await;
+
+        exec_ok(&writer, "BEGIN").await;
+        exec_ok(&writer, "UPDATE cl SET px = 9.0 WHERE sym = 'AAA'").await;
+        exec_ok(&writer, "DELETE FROM cl WHERE sym = 'BBB'").await;
+        exec_ok(&writer, "UPDATE cl SET px = 8.0 WHERE sym = 'CCC'").await;
+        exec_ok(&writer, "DELETE FROM cl WHERE sym = 'DDD'").await;
+        exec_ok(
+            &writer,
+            "INSERT INTO cl VALUES ('2026-12-12 10:00:02', 'EEE', 5.0, 5)",
+        )
+        .await;
+        let own = simple_rows(&writer, "SELECT sym, px FROM cl ORDER BY sym").await;
+        assert_eq!(
+            own,
+            vec![
+                vec![Some("AAA".into()), Some("9".into())],
+                vec![Some("CCC".into()), Some("8".into())],
+                vec![Some("EEE".into()), Some("5".into())],
+            ],
+            "own view over clustered/sealed/compressed partitions"
+        );
+        assert_eq!(count(&observer, "cl").await, 4, "cluster overlay leaked");
+
+        exec_ok(&writer, "COMMIT").await;
+        assert_eq!(
+            simple_rows(&observer, "SELECT sym, px FROM cl ORDER BY sym").await,
+            vec![
+                vec![Some("AAA".into()), Some("9".into())],
+                vec![Some("CCC".into()), Some("8".into())],
+                vec![Some("EEE".into()), Some("5".into())],
+            ],
+            "committed changes over sealed/compressed partitions"
+        );
+
+        // Rollback over the same partition shapes.
+        exec_ok(&writer, "BEGIN").await;
+        exec_ok(&writer, "DELETE FROM cl WHERE sym = 'AAA'").await;
+        exec_ok(&writer, "UPDATE cl SET px = 7.0 WHERE sym = 'CCC'").await;
+        exec_ok(&writer, "ROLLBACK").await;
+        assert_eq!(
+            simple_rows(&observer, "SELECT sym, px FROM cl ORDER BY sym").await,
+            vec![
+                vec![Some("AAA".into()), Some("9".into())],
+                vec![Some("CCC".into()), Some("8".into())],
+                vec![Some("EEE".into()), Some("5".into())],
+            ],
+            "rollback over sealed/compressed partitions"
+        );
+
+        server.shutdown().await;
+    }
+    let engine = Engine::open(&root).expect("reopen disk engine");
+    let n = match engine.execute("SELECT COUNT(*) FROM cl").expect("count cl") {
+        esuyo_tsdb::QueryResult::Rows(rs) => match &rs.rows()[0][0] {
+            esuyo_tsdb::Value::Long(v) => *v,
+            other => panic!("unexpected count value {other:?}"),
+        },
+        other => panic!("unexpected count result {other:?}"),
+    };
+    assert_eq!(
+        n, 3,
+        "clustered/sealed/compressed committed rows across reopen"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn disk_tx_dml_second_writer_waits_and_inserts_flow() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path().to_path_buf();
+    let engine = Arc::new(Engine::open(&root).expect("open disk engine"));
+    let (addr, server) = start_server(engine).await;
+    let writer1 = connect(addr).await;
+    let observer = connect(addr).await;
+    let inserter = connect(addr).await;
+
+    exec_ok(&observer, CREATE_TRADES).await;
+    exec_ok(
+        &observer,
+        "INSERT INTO trades VALUES \
+         ('2026-12-11 10:00:00', 'AAA', 1.0, 1), \
+         ('2026-12-11 10:00:01', 'BBB', 2.0, 2)",
+    )
+    .await;
+
+    // Writer 1 stages an UPDATE and holds the table write lock to the
+    // end of its transaction.
+    exec_ok(&writer1, "BEGIN").await;
+    exec_ok(&writer1, "UPDATE trades SET px = 9.0 WHERE sym = 'AAA'").await;
+
+    // Writer 2's UPDATE must wait for writer 1's transaction to finish.
+    let writer2 = connect(addr).await;
+    let (done_tx, mut done_rx) = tokio::sync::oneshot::channel::<Result<(), String>>();
+    let w2 = tokio::spawn(async move {
+        let res = async {
+            writer2
+                .simple_query("BEGIN")
+                .await
+                .map_err(|e| e.to_string())?;
+            writer2
+                .simple_query("UPDATE trades SET px = 8.0 WHERE sym = 'BBB'")
+                .await
+                .map_err(|e| e.to_string())?;
+            writer2
+                .simple_query("COMMIT")
+                .await
+                .map_err(|e| e.to_string())?;
+            Ok::<(), String>(())
+        }
+        .await;
+        let _ = done_tx.send(res);
+    });
+    let early = tokio::time::timeout(Duration::from_millis(300), &mut done_rx).await;
+    assert!(
+        early.is_err(),
+        "second writer did not wait for the open UPDATE transaction"
+    );
+
+    // INSERT-only traffic keeps flowing while both writers wait.
+    tokio::time::timeout(
+        Duration::from_secs(3),
+        exec_ok(
+            &inserter,
+            "INSERT INTO trades VALUES ('2026-12-11 10:00:02', 'CCC', 3.0, 3)",
+        ),
+    )
+    .await
+    .expect("INSERT-only transaction must not block behind an open UPDATE");
+
+    exec_ok(&writer1, "COMMIT").await;
+    let res = tokio::time::timeout(Duration::from_secs(5), done_rx)
+        .await
+        .expect("second writer did not finish after first committed")
+        .expect("writer2 channel");
+    res.expect("writer2 statements");
+    w2.await.expect("writer2 task");
+    assert_eq!(
+        simple_rows(&observer, "SELECT sym, px FROM trades ORDER BY sym").await,
+        vec![
+            vec![Some("AAA".into()), Some("9".into())],
+            vec![Some("BBB".into()), Some("8".into())],
+            vec![Some("CCC".into()), Some("3".into())],
+        ],
+        "second writer must recheck committed state after waiting"
+    );
+
+    // Now the first writer rolls back; the waiting writer proceeds and
+    // sees the rolled-back value.
+    exec_ok(&writer1, "BEGIN").await;
+    exec_ok(&writer1, "UPDATE trades SET px = 77.0 WHERE sym = 'AAA'").await;
+    let writer3 = connect(addr).await;
+    let (done_tx3, mut done_rx3) = tokio::sync::oneshot::channel::<Result<(), String>>();
+    let w3 = tokio::spawn(async move {
+        let res = async {
+            writer3
+                .simple_query("BEGIN")
+                .await
+                .map_err(|e| e.to_string())?;
+            writer3
+                .simple_query("UPDATE trades SET px = 6.0 WHERE sym = 'AAA'")
+                .await
+                .map_err(|e| e.to_string())?;
+            writer3
+                .simple_query("COMMIT")
+                .await
+                .map_err(|e| e.to_string())?;
+            Ok::<(), String>(())
+        }
+        .await;
+        let _ = done_tx3.send(res);
+    });
+    let early = tokio::time::timeout(Duration::from_millis(300), &mut done_rx3).await;
+    assert!(
+        early.is_err(),
+        "second writer did not wait for the open UPDATE transaction (rollback)"
+    );
+    exec_ok(&writer1, "ROLLBACK").await;
+    let res3 = tokio::time::timeout(Duration::from_secs(5), done_rx3)
+        .await
+        .expect("second writer did not finish after first rolled back")
+        .expect("writer3 channel");
+    res3.expect("writer3 statements");
+    w3.await.expect("writer3 task");
+    assert_eq!(
+        simple_rows(&observer, "SELECT px FROM trades WHERE sym = 'AAA'").await,
+        vec![vec![Some("6".into())]],
+        "second writer must recheck rolled-back state"
+    );
+
+    server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn disk_tx_dml_truncate_commit_rollback_preserves_pk_index() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path().to_path_buf();
+    let engine = Arc::new(Engine::open(&root).expect("open disk engine"));
+    let (addr, server) = start_server(engine).await;
+    let writer = connect(addr).await;
+    let observer = connect(addr).await;
+
+    exec_ok(
+        &observer,
+        "CREATE TABLE kv (id LONG PRIMARY KEY, v LONG, ts TIMESTAMP)",
+    )
+    .await;
+    exec_ok(
+        &observer,
+        "INSERT INTO kv VALUES \
+         (1, 1, '2026-12-11 10:00:00'), \
+         (2, 2, '2026-12-11 10:00:01'), \
+         (3, 3, '2026-12-12 10:00:00')",
+    )
+    .await;
+
+    // TRUNCATE inside a block is staged: own reads see an empty table,
+    // other sessions still see the committed rows, and ROLLBACK restores
+    // them without corrupting the keyed PK index.
+    exec_ok(&writer, "BEGIN").await;
+    exec_ok(&writer, "TRUNCATE TABLE kv").await;
+    assert_eq!(count(&writer, "kv").await, 0, "own staged TRUNCATE view");
+    assert_eq!(count(&observer, "kv").await, 3, "staged TRUNCATE leaked");
+    exec_ok(&writer, "ROLLBACK").await;
+    assert_eq!(
+        count(&observer, "kv").await,
+        3,
+        "TRUNCATE rollback lost rows"
+    );
+    assert_eq!(
+        exec_err_code(
+            &observer,
+            "INSERT INTO kv VALUES (1, 99, '2026-12-13 10:00:00')"
+        )
+        .await,
+        "23505",
+        "PK index lost restored key after TRUNCATE rollback"
+    );
+    assert_eq!(
+        simple_rows(&observer, "SELECT id, v FROM kv ORDER BY id").await,
+        vec![
+            vec![Some("1".into()), Some("1".into())],
+            vec![Some("2".into()), Some("2".into())],
+            vec![Some("3".into()), Some("3".into())],
+        ],
+        "rows after TRUNCATE rollback"
+    );
+
+    // COMMIT replaces the table atomically; reusing a truncated key in the
+    // same block is allowed, and a later duplicate is rejected.
+    exec_ok(&writer, "BEGIN").await;
+    exec_ok(&writer, "TRUNCATE TABLE kv").await;
+    exec_ok(
+        &writer,
+        "INSERT INTO kv VALUES (1, 111, '2026-12-14 10:00:00')",
+    )
+    .await;
+    assert_eq!(count(&writer, "kv").await, 1, "own TRUNCATE+INSERT view");
+    assert_eq!(count(&observer, "kv").await, 3, "TRUNCATE commit leaked");
+    exec_ok(&writer, "COMMIT").await;
+    assert_eq!(
+        simple_rows(&observer, "SELECT id, v FROM kv ORDER BY id").await,
+        vec![vec![Some("1".into()), Some("111".into())]],
+        "committed TRUNCATE+INSERT view"
+    );
+    assert_eq!(
+        exec_err_code(
+            &observer,
+            "INSERT INTO kv VALUES (1, 112, '2026-12-15 10:00:00')"
+        )
+        .await,
+        "23505",
+        "duplicate PK after TRUNCATE commit"
+    );
+    exec_ok(
+        &observer,
+        "INSERT INTO kv VALUES (2, 222, '2026-12-15 10:00:01')",
+    )
+    .await;
+    assert_eq!(count(&observer, "kv").await, 2, "freed key reuse");
+
     server.shutdown().await;
 }

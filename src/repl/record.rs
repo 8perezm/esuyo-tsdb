@@ -139,6 +139,13 @@ pub const KIND_CREATE_INDEX: u8 = 31;
 /// DROP INDEX (kind 32): payload `[name]`. Same older-binary
 /// behaviour as `KIND_CREATE_INDEX`.
 pub const KIND_DROP_INDEX: u8 = 32;
+/// One explicit-transaction disk-DML commit (kind 38): every staged
+/// tombstone successor, update patch successor and typed insert for
+/// the whole transaction in ONE record. Apply validates every table
+/// and partition first, writes all files, then publishes every table
+/// under one gate hold — all-or-nothing on leader, followers and WAL
+/// replay. Older binaries reject this kind as `CorruptLog` and fence.
+pub const KIND_TX_DML_COMMIT: u8 = 38;
 
 /// Hard cap on one `DeleteChunk` payload's bitmap bytes. Senders use
 /// 32 KiB slices; the cap bounds single-frame memory and keeps a forged
@@ -289,6 +296,47 @@ pub struct UpdatePartitionCommit {
     pub layout: LayoutDesc,
     pub snapshot_end: u64,
     pub patches: Vec<UpdateColumnPatch>,
+}
+
+/// One partition's successor tombstone bitmap in a transactional
+/// DML commit. Same shape as [`DeletePartitionCommit`].
+#[derive(Debug, Clone)]
+pub struct TxDmlDeletePartition {
+    pub date: Date,
+    pub layout: LayoutDesc,
+    pub snapshot_end: u64,
+    pub deleted_count: u64,
+    pub bitmap: Vec<u8>,
+}
+
+/// Staged rows for one partition landed by a transactional DML
+/// commit, at the leader-assigned physical `start_row`.
+#[derive(Debug, Clone)]
+pub struct TxDmlInsertPartition {
+    pub date: Date,
+    pub start_row: u64,
+    pub columns: Vec<ColumnData>,
+}
+
+/// All disk effects of one explicit transaction on one table:
+/// staged inserts plus sparse tombstone/update successors.
+#[derive(Debug, Clone)]
+pub struct TxDmlTableCommit {
+    pub table: String,
+    pub schema_version: u64,
+    pub deletes: Vec<TxDmlDeletePartition>,
+    pub updates: Vec<UpdatePartitionCommit>,
+    pub inserts: Vec<TxDmlInsertPartition>,
+}
+
+/// One atomic explicit-transaction DML commit (kind 38): every
+/// table's inserts, deletes, and updates commit and become visible
+/// as a single unit across WAL replication and crash recovery.
+#[derive(Debug, Clone)]
+pub struct TxDmlCommit {
+    pub txid: u64,
+    pub now_ns: i64,
+    pub tables: Vec<TxDmlTableCommit>,
 }
 
 /// One replayable schema-change operation inside an `ALTER_TABLE`
@@ -614,6 +662,9 @@ pub enum RecordKind {
     DropIndex {
         name: String,
     },
+    /// Atomic explicit-transaction DML commit (kind 38): all staged
+    /// inserts, deletes, and updates for every table in one block.
+    TxDmlCommit(TxDmlCommit),
 }
 
 #[derive(Debug, Clone)]
@@ -667,6 +718,7 @@ pub fn kind_byte_of(kind: &RecordKind) -> u8 {
         RecordKind::RoleCatalog { .. } => KIND_ROLE_CATALOG,
         RecordKind::CreateIndex { .. } => KIND_CREATE_INDEX,
         RecordKind::DropIndex { .. } => KIND_DROP_INDEX,
+        RecordKind::TxDmlCommit(_) => KIND_TX_DML_COMMIT,
     }
 }
 
@@ -1753,6 +1805,93 @@ pub fn encode_payload(kind: &RecordKind) -> Result<Vec<u8>> {
             check_name(name)?;
             w_str(&mut out, name);
         }
+        RecordKind::TxDmlCommit(commit) => {
+            if commit.tables.is_empty() || commit.tables.len() > 100_000 {
+                return Err(corrupt(format!(
+                    "TxDmlCommit table count {} out of range",
+                    commit.tables.len()
+                )));
+            }
+            w_u64(&mut out, commit.txid);
+            w_i64(&mut out, commit.now_ns);
+            w_u32(&mut out, commit.tables.len() as u32);
+            for t in &commit.tables {
+                check_name(&t.table)?;
+                if t.deletes.is_empty() && t.updates.is_empty() && t.inserts.is_empty() {
+                    return Err(corrupt(format!(
+                        "TxDmlCommit table {:?} has no effects",
+                        t.table
+                    )));
+                }
+                w_str(&mut out, &t.table);
+                w_u64(&mut out, t.schema_version);
+                w_u32(&mut out, t.deletes.len() as u32);
+                for d in &t.deletes {
+                    if d.deleted_count > d.snapshot_end {
+                        return Err(corrupt("TxDmlCommit deleted_count > snapshot_end"));
+                    }
+                    if d.bitmap.is_empty() && d.deleted_count != d.snapshot_end {
+                        return Err(corrupt(
+                            "TxDmlCommit whole-partition delete must delete snapshot_end rows",
+                        ));
+                    }
+                    if !d.bitmap.is_empty()
+                        && d.bitmap.len() as u64 != d.snapshot_end.div_ceil(8).max(1)
+                    {
+                        return Err(corrupt("TxDmlCommit bitmap length mismatch"));
+                    }
+                    w_str(&mut out, &d.date.to_string());
+                    w_layout_desc(&mut out, &d.layout);
+                    w_u64(&mut out, d.snapshot_end);
+                    w_u64(&mut out, d.deleted_count);
+                    w_u32(&mut out, d.bitmap.len() as u32);
+                    out.extend_from_slice(&d.bitmap);
+                }
+                w_u32(&mut out, t.updates.len() as u32);
+                for u in &t.updates {
+                    w_str(&mut out, &u.date.to_string());
+                    w_layout_desc(&mut out, &u.layout);
+                    w_u64(&mut out, u.snapshot_end);
+                    if u.patches.is_empty() || u.patches.len() > 10_000 {
+                        return Err(corrupt(format!(
+                            "TxDmlCommit update patch count {} out of range",
+                            u.patches.len()
+                        )));
+                    }
+                    w_u32(&mut out, u.patches.len() as u32);
+                    for patch in &u.patches {
+                        check_name(&patch.column)?;
+                        if patch.values.len() != patch.positions.len() {
+                            return Err(corrupt(format!(
+                                "TxDmlCommit patch for {:?}: {} values vs {} positions",
+                                patch.column,
+                                patch.values.len(),
+                                patch.positions.len()
+                            )));
+                        }
+                        w_str(&mut out, &patch.column);
+                        w_u32(&mut out, patch.positions.len() as u32);
+                        for &pos in &patch.positions {
+                            w_u32(&mut out, pos);
+                        }
+                        encode_columns(&mut out, std::slice::from_ref(&patch.values))?;
+                    }
+                }
+                w_u32(&mut out, t.inserts.len() as u32);
+                for ins in &t.inserts {
+                    let rows = ins.columns.first().map_or(0, ColumnData::len);
+                    if ins.columns.is_empty() || rows == 0 {
+                        return Err(corrupt("TxDmlCommit insert has no rows"));
+                    }
+                    if ins.columns.iter().any(|c| ColumnData::len(c) != rows) {
+                        return Err(corrupt("TxDmlCommit insert column length mismatch"));
+                    }
+                    w_str(&mut out, &ins.date.to_string());
+                    w_u64(&mut out, ins.start_row);
+                    encode_columns(&mut out, &ins.columns)?;
+                }
+            }
+        }
         RecordKind::SeqAlloc { seq_id, high_water } => {
             w_u64(&mut out, *seq_id);
             w_i64(&mut out, *high_water);
@@ -2711,6 +2850,182 @@ pub fn decode_payload(kind_byte: u8, payload: &[u8]) -> Result<RecordKind> {
                 now_ns,
                 partitions,
             }
+        }
+        KIND_TX_DML_COMMIT => {
+            let txid = r.u64()?;
+            let now_ns = r.u64()? as i64;
+            let table_count = r.u32()? as usize;
+            if table_count == 0 || table_count > 10_000 {
+                return Err(corrupt(format!(
+                    "TxDmlCommit table count {table_count} out of range"
+                )));
+            }
+            let mut tables = Vec::with_capacity(table_count);
+            for _ in 0..table_count {
+                let table = r.string()?;
+                check_name(&table)?;
+                let schema_version = r.u64()?;
+                let del_count = r.u32()? as usize;
+                if del_count > 100_000 {
+                    return Err(corrupt(format!(
+                        "TxDmlCommit delete count {del_count} out of range"
+                    )));
+                }
+                let mut deletes = Vec::with_capacity(del_count);
+                for _ in 0..del_count {
+                    let date = parse_date(&mut r, "TxDmlCommit")?;
+                    let layout = r_layout_desc(&mut r)?;
+                    let snapshot_end = r.u64()?;
+                    let deleted_count = r.u64()?;
+                    if deleted_count > snapshot_end {
+                        return Err(corrupt("TxDmlCommit deleted_count > snapshot_end"));
+                    }
+                    let bitmap_len = r.u32()? as usize;
+                    let max_bitmap = snapshot_end
+                        .checked_add(7)
+                        .map_or(usize::MAX, |v| (v / 8) as usize)
+                        .max(1);
+                    if bitmap_len > max_bitmap || bitmap_len > 16 * 1024 * 1024 {
+                        return Err(corrupt(format!(
+                            "TxDmlCommit bitmap len {bitmap_len} out of range"
+                        )));
+                    }
+                    let bitmap = r.take(bitmap_len)?.to_vec();
+                    if bitmap.is_empty() {
+                        if deleted_count != snapshot_end {
+                            return Err(corrupt(
+                                "TxDmlCommit whole-mode deleted_count != snapshot_end",
+                            ));
+                        }
+                    } else {
+                        let expected = snapshot_end.div_ceil(8) as usize;
+                        if bitmap.len() != expected {
+                            return Err(corrupt(format!(
+                                "TxDmlCommit bitmap len {} != expected {expected}",
+                                bitmap.len()
+                            )));
+                        }
+                    }
+                    deletes.push(TxDmlDeletePartition {
+                        date,
+                        layout,
+                        snapshot_end,
+                        deleted_count,
+                        bitmap,
+                    });
+                }
+                let upd_count = r.u32()? as usize;
+                if upd_count > 100_000 {
+                    return Err(corrupt(format!(
+                        "TxDmlCommit update count {upd_count} out of range"
+                    )));
+                }
+                let mut updates = Vec::with_capacity(upd_count);
+                for _ in 0..upd_count {
+                    let date = parse_date(&mut r, "TxDmlCommit")?;
+                    let layout = r_layout_desc(&mut r)?;
+                    let snapshot_end = r.u64()?;
+                    let patch_count = r.u32()? as usize;
+                    if patch_count == 0 || patch_count > 10_000 {
+                        return Err(corrupt(format!(
+                            "TxDmlCommit patch count {patch_count} out of range"
+                        )));
+                    }
+                    let mut patches = Vec::with_capacity(patch_count);
+                    for _ in 0..patch_count {
+                        let column = r.string()?;
+                        check_name(&column)?;
+                        let n = r.u32()? as usize;
+                        if n.checked_mul(4).is_none_or(|need| need > r.remaining())
+                            || n > 16_777_216
+                        {
+                            return Err(corrupt(format!(
+                                "TxDmlCommit patch positions {n} out of range"
+                            )));
+                        }
+                        let mut positions = Vec::with_capacity(n);
+                        for _ in 0..n {
+                            positions.push(r.u32()?);
+                        }
+                        for w in positions.windows(2) {
+                            if w[0] >= w[1] {
+                                return Err(corrupt(
+                                    "TxDmlCommit positions not strictly increasing",
+                                ));
+                            }
+                        }
+                        if let Some(&last) = positions.last() {
+                            if (last as u64) >= snapshot_end {
+                                return Err(corrupt("TxDmlCommit position >= snapshot_end"));
+                            }
+                        }
+                        let cols = decode_columns(&mut r)?;
+                        if cols.len() != 1 {
+                            return Err(corrupt(format!(
+                                "TxDmlCommit patch column block has {} columns, expected 1",
+                                cols.len()
+                            )));
+                        }
+                        let values = cols.into_iter().next().unwrap();
+                        if values.len() != positions.len() {
+                            return Err(corrupt(format!(
+                                "TxDmlCommit patch for {column:?}: {} values vs {} positions",
+                                values.len(),
+                                positions.len()
+                            )));
+                        }
+                        patches.push(UpdateColumnPatch {
+                            column,
+                            positions,
+                            values,
+                        });
+                    }
+                    updates.push(UpdatePartitionCommit {
+                        date,
+                        layout,
+                        snapshot_end,
+                        patches,
+                    });
+                }
+                let ins_count = r.u32()? as usize;
+                if ins_count > 100_000 {
+                    return Err(corrupt(format!(
+                        "TxDmlCommit insert count {ins_count} out of range"
+                    )));
+                }
+                let mut inserts = Vec::with_capacity(ins_count);
+                for _ in 0..ins_count {
+                    let date = parse_date(&mut r, "TxDmlCommit")?;
+                    let start_row = r.u64()?;
+                    let columns = decode_columns(&mut r)?;
+                    let rows = columns.first().map_or(0, ColumnData::len);
+                    if columns.is_empty() || rows == 0 {
+                        return Err(corrupt("TxDmlCommit insert has no rows"));
+                    }
+                    inserts.push(TxDmlInsertPartition {
+                        date,
+                        start_row,
+                        columns,
+                    });
+                }
+                if deletes.is_empty() && updates.is_empty() && inserts.is_empty() {
+                    return Err(corrupt(format!(
+                        "TxDmlCommit table {table:?} has no effects"
+                    )));
+                }
+                tables.push(TxDmlTableCommit {
+                    table,
+                    schema_version,
+                    deletes,
+                    updates,
+                    inserts,
+                });
+            }
+            RecordKind::TxDmlCommit(TxDmlCommit {
+                txid,
+                now_ns,
+                tables,
+            })
         }
         KIND_CREATE_VIEW => {
             let name = r.string()?;
@@ -3735,13 +4050,268 @@ mod tests {
         assert!(decode_payload(KIND_UPDATE_COMMIT, &payload[..payload.len() - 2]).is_err());
     }
 
+    #[test]
+    fn tx_dml_commit_kind38_roundtrips_and_rejects_forged_shapes() {
+        assert_eq!(KIND_TX_DML_COMMIT, 38);
+        let date = Date::parse("2026.12.11").expect("date");
+        let layout = LayoutDesc {
+            epoch: 3,
+            body_rows: 40,
+            parted_crc: 0x1111,
+            body_crc: 0x2222,
+            codec_crc: 0x3333,
+        };
+        let kind = RecordKind::TxDmlCommit(TxDmlCommit {
+            txid: 91,
+            now_ns: 1234,
+            tables: vec![TxDmlTableCommit {
+                table: "trades".to_string(),
+                schema_version: 2,
+                deletes: vec![
+                    TxDmlDeletePartition {
+                        date,
+                        layout,
+                        snapshot_end: 40,
+                        deleted_count: 40,
+                        bitmap: vec![],
+                    },
+                    TxDmlDeletePartition {
+                        date,
+                        layout,
+                        snapshot_end: 9,
+                        deleted_count: 2,
+                        bitmap: vec![0b1010_0000, 0],
+                    },
+                ],
+                updates: vec![UpdatePartitionCommit {
+                    date,
+                    layout,
+                    snapshot_end: 40,
+                    patches: vec![
+                        UpdateColumnPatch {
+                            column: "px".to_string(),
+                            positions: vec![1, 7],
+                            values: ColumnData::Long(vec![10, 20]),
+                        },
+                        UpdateColumnPatch {
+                            column: "sym".to_string(),
+                            positions: vec![3],
+                            values: ColumnData::SymbolStr(vec![Some("ZZ".to_string())]),
+                        },
+                    ],
+                }],
+                inserts: vec![TxDmlInsertPartition {
+                    date,
+                    start_row: 40,
+                    columns: vec![
+                        ColumnData::Long(vec![1, 2]),
+                        ColumnData::SymbolStr(vec![
+                            Some("AAA".to_string()),
+                            Some("BBB".to_string()),
+                        ]),
+                    ],
+                }],
+            }],
+        });
+        assert_eq!(kind_byte_of(&kind), KIND_TX_DML_COMMIT);
+        let payload = encode_payload(&kind).expect("encode");
+        let decoded = decode_payload(KIND_TX_DML_COMMIT, &payload).expect("decode");
+        assert_eq!(format!("{decoded:?}"), format!("{kind:?}"));
+        for cut in [0, 1, payload.len() / 2, payload.len() - 1] {
+            assert!(
+                decode_payload(KIND_TX_DML_COMMIT, &payload[..cut]).is_err(),
+                "truncated payload cut {cut} must fail"
+            );
+        }
+
+        // Encoder validation rejects malformed commits before they can
+        // reach the WAL.
+        let mk = |table: TxDmlTableCommit| {
+            RecordKind::TxDmlCommit(TxDmlCommit {
+                txid: 1,
+                now_ns: 0,
+                tables: vec![table],
+            })
+        };
+        let base = |deletes: Vec<TxDmlDeletePartition>,
+                    updates: Vec<UpdatePartitionCommit>,
+                    inserts: Vec<TxDmlInsertPartition>| TxDmlTableCommit {
+            table: "t".to_string(),
+            schema_version: 1,
+            deletes,
+            updates,
+            inserts,
+        };
+        assert!(
+            encode_payload(&RecordKind::TxDmlCommit(TxDmlCommit {
+                txid: 1,
+                now_ns: 0,
+                tables: vec![],
+            }))
+            .is_err(),
+            "empty table list must fail"
+        );
+        assert!(
+            encode_payload(&mk(base(vec![], vec![], vec![]))).is_err(),
+            "table with no effects must fail"
+        );
+        assert!(
+            encode_payload(&mk(base(
+                vec![TxDmlDeletePartition {
+                    date,
+                    layout,
+                    snapshot_end: 4,
+                    deleted_count: 5,
+                    bitmap: vec![],
+                }],
+                vec![],
+                vec![],
+            )))
+            .is_err(),
+            "deleted_count > snapshot_end must fail"
+        );
+        assert!(
+            encode_payload(&mk(base(
+                vec![TxDmlDeletePartition {
+                    date,
+                    layout,
+                    snapshot_end: 4,
+                    deleted_count: 1,
+                    bitmap: vec![],
+                }],
+                vec![],
+                vec![],
+            )))
+            .is_err(),
+            "whole-partition delete with partial count must fail"
+        );
+        assert!(
+            encode_payload(&mk(base(
+                vec![TxDmlDeletePartition {
+                    date,
+                    layout,
+                    snapshot_end: 9,
+                    deleted_count: 1,
+                    bitmap: vec![0],
+                }],
+                vec![],
+                vec![],
+            )))
+            .is_err(),
+            "bitmap shorter than snapshot_end requires must fail"
+        );
+        assert!(
+            encode_payload(&mk(base(
+                vec![],
+                vec![UpdatePartitionCommit {
+                    date,
+                    layout,
+                    snapshot_end: 8,
+                    patches: vec![UpdateColumnPatch {
+                        column: "v".to_string(),
+                        positions: vec![0, 1],
+                        values: ColumnData::Long(vec![1]),
+                    }],
+                }],
+                vec![],
+            )))
+            .is_err(),
+            "patch values/positions length mismatch must fail"
+        );
+        assert!(
+            encode_payload(&mk(base(
+                vec![],
+                vec![],
+                vec![TxDmlInsertPartition {
+                    date,
+                    start_row: 0,
+                    columns: vec![],
+                }],
+            )))
+            .is_err(),
+            "insert with no columns must fail"
+        );
+        assert!(
+            encode_payload(&mk(base(
+                vec![],
+                vec![],
+                vec![TxDmlInsertPartition {
+                    date,
+                    start_row: 0,
+                    columns: vec![ColumnData::Long(vec![1, 2]), ColumnData::Long(vec![1])],
+                }],
+            )))
+            .is_err(),
+            "insert column length mismatch must fail"
+        );
+
+        // Decoder validation rejects forged shapes that encode_payload
+        // would never emit.
+        let mut forged_positions = Vec::new();
+        w_u64(&mut forged_positions, 5);
+        w_i64(&mut forged_positions, 0);
+        w_u32(&mut forged_positions, 1);
+        w_str(&mut forged_positions, "t");
+        w_u64(&mut forged_positions, 1);
+        w_u32(&mut forged_positions, 0); // deletes
+        w_u32(&mut forged_positions, 1); // updates
+        w_str(&mut forged_positions, "2026.12.11");
+        w_layout_desc(&mut forged_positions, &layout);
+        w_u64(&mut forged_positions, 8);
+        w_u32(&mut forged_positions, 1); // patch count
+        w_str(&mut forged_positions, "v");
+        w_u32(&mut forged_positions, 2); // positions
+        w_u32(&mut forged_positions, 2);
+        w_u32(&mut forged_positions, 2); // duplicate, not strictly increasing
+        encode_columns(&mut forged_positions, &[ColumnData::Long(vec![1, 2])])
+            .expect("encode columns");
+        w_u32(&mut forged_positions, 0); // inserts
+        assert!(
+            decode_payload(KIND_TX_DML_COMMIT, &forged_positions).is_err(),
+            "non-increasing patch positions must fail decode"
+        );
+
+        let mut forged_empty_table = Vec::new();
+        w_u64(&mut forged_empty_table, 5);
+        w_i64(&mut forged_empty_table, 0);
+        w_u32(&mut forged_empty_table, 1);
+        w_str(&mut forged_empty_table, "t");
+        w_u64(&mut forged_empty_table, 1);
+        w_u32(&mut forged_empty_table, 0);
+        w_u32(&mut forged_empty_table, 0);
+        w_u32(&mut forged_empty_table, 0);
+        assert!(
+            decode_payload(KIND_TX_DML_COMMIT, &forged_empty_table).is_err(),
+            "empty-effects table must fail decode"
+        );
+
+        let mut forged_whole_delete = Vec::new();
+        w_u64(&mut forged_whole_delete, 5);
+        w_i64(&mut forged_whole_delete, 0);
+        w_u32(&mut forged_whole_delete, 1);
+        w_str(&mut forged_whole_delete, "t");
+        w_u64(&mut forged_whole_delete, 1);
+        w_u32(&mut forged_whole_delete, 1); // one delete
+        w_str(&mut forged_whole_delete, "2026.12.11");
+        w_layout_desc(&mut forged_whole_delete, &layout);
+        w_u64(&mut forged_whole_delete, 8); // snapshot_end
+        w_u64(&mut forged_whole_delete, 3); // deleted_count != snapshot_end
+        w_u32(&mut forged_whole_delete, 0); // empty bitmap = whole mode
+        w_u32(&mut forged_whole_delete, 0);
+        w_u32(&mut forged_whole_delete, 0);
+        assert!(
+            decode_payload(KIND_TX_DML_COMMIT, &forged_whole_delete).is_err(),
+            "whole delete count mismatch must fail decode"
+        );
+    }
+
     /// Regression guard for the kind-21/22 collision hit when the
     /// chunked-DELETE protocol merged into integration (VACUUM=21,
     /// UPDATE=22 were already taken): no two record kinds may ever
     /// share a wire number. Fails loudly if a future kind reuses one.
     #[test]
     fn record_kind_numbers_are_unique() {
-        let kinds: [(&str, u8); 26] = [
+        let kinds: [(&str, u8); 27] = [
             ("NOOP", KIND_NOOP),
             ("TERM_START", KIND_TERM_START),
             ("CREATE_TABLE", KIND_CREATE_TABLE),
@@ -3768,6 +4338,7 @@ mod tests {
             ("DELETE_CHUNK", KIND_DELETE_CHUNK),
             ("DELETE_COMMIT_MARKER", KIND_DELETE_COMMIT_MARKER),
             ("DELETE_ABORT", KIND_DELETE_ABORT),
+            ("TX_DML_COMMIT", KIND_TX_DML_COMMIT),
         ];
         let mut sorted: Vec<(&str, u8)> = kinds.to_vec();
         sorted.sort_by_key(|(_, v)| *v);
@@ -3785,5 +4356,6 @@ mod tests {
         assert_eq!(KIND_DELETE_CHUNK, 24);
         assert_eq!(KIND_DELETE_COMMIT_MARKER, 25);
         assert_eq!(KIND_DELETE_ABORT, 26);
+        assert_eq!(KIND_TX_DML_COMMIT, 38);
     }
 }

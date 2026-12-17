@@ -208,6 +208,23 @@ pub(crate) fn has_null_component(row: &[Value], idxs: &[usize]) -> bool {
         .any(|&i| matches!(row.get(i), Some(Value::Null) | None))
 }
 
+/// Canonical equality keys of `rows` over `idxs`, skipping
+/// NULL-component rows (NULLS DISTINCT). Restored for the
+/// explicit-transaction disk-DML commit validation
+/// (`explicit_tx.rs`), which compares effective disk rows against
+/// staged inserts in one internal equality set; main removed the
+/// helper when its other callers migrated to ordered keys.
+pub(crate) fn canonical_keys(rows: &[Vec<Value>], idxs: &[usize]) -> Vec<Vec<u8>> {
+    let mut out = Vec::with_capacity(rows.len());
+    for row in rows {
+        if has_null_component(row, idxs) {
+            continue;
+        }
+        out.push(super::keyed::encode_key(row, idxs));
+    }
+    out
+}
+
 /// Validate that the live data of `def.table` satisfies the unique
 /// index (CREATE UNIQUE INDEX over existing data). NULL-component
 /// rows are exempt. Sort-based: one ordered encoding per live row,

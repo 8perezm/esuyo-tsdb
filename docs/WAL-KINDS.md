@@ -9,4 +9,5 @@ Every feature that adds a WAL record kind must take the next free number here, a
 | 33 | Role catalog snapshot | feat/roles (not on main) |
 | 34 / 35 / 36 | Materialized view publish / drop / rename | feat/matviews (not on main) |
 | 37 | Set table constraints | feat/constraints (not on main) |
-| 38+ | free | |
+| 38 | Explicit-transaction disk DML commit (`TxDmlCommit`) | feat-txdml |
+| 39+ | free | |

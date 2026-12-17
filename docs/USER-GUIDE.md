@@ -192,29 +192,55 @@ SELECT sym, COUNT(*), SUM(qty) FROM trades GROUP BY sym ORDER BY sym;
 ```
 
 Outside an explicit block, statements autocommit. Inside
-`BEGIN` … `COMMIT`, `INSERT` and `COPY FROM` are **staged**: other
-sessions cannot see the rows until `COMMIT`, at which point they
-appear all at once (across day partitions, across several tables in
-one block, replicas and Raft); `ROLLBACK`, a dropped connection, or
-a crash before `COMMIT` discards them. Your own session *can* read
-its staged rows back — selects, aggregates and joins see committed
-plus staged data — while other sessions see nothing until `COMMIT`.
-`COMMIT` of a failed block discards everything staged and answers
-with the `ROLLBACK` tag, exactly like PostgreSQL. `SAVEPOINT` /
-`ROLLBACK TO` / `RELEASE` undo to the savepoint correctly (unknown
-names are error `3B001`), and after an error the block is in the
-PostgreSQL failed state — statements are rejected with `25P02`
-until `ROLLBACK` or `ROLLBACK TO SAVEPOINT`. `INSERT … SELECT`
-stages transactionally like a plain `INSERT`. `UPDATE`, `DELETE`
-and DDL cannot stage, so inside a block they run immediately (after
-publishing any staged rows first, preserving statement order) with
-a `WARNING` that they are not covered by the transaction; a later
-`ROLLBACK` repeats a warning listing exactly what remains applied.
-The one refused shape is `COPY … TO` / `SUBSCRIBE` by the owning
-session while rows are staged (`0A000`) — commit first. Staged data
-is bounded by the query memory limit (`53200` when exceeded,
-nothing staged). Full semantics, including what autocommit-off
-drivers experience, are in
+`BEGIN` … `COMMIT`, `INSERT`, `INSERT … SELECT`, `COPY FROM`,
+`UPDATE`, `DELETE`, `UPDATE … FROM`, `DELETE … USING` and `TRUNCATE`
+are **transactional on both in-memory and disk tables**: changes are
+staged per session and other sessions cannot see them until `COMMIT`,
+at which point they appear all at once (across day partitions, across
+several tables in one block, replicas and Raft). `ROLLBACK`, a dropped
+connection, or a crash before `COMMIT` discards them. Your own session
+*can* read its staged changes back — selects, aggregates, joins and
+write targets see committed plus staged/overlay data — while other
+sessions see nothing until `COMMIT`. `COMMIT` of a failed block
+discards everything staged and answers with the `ROLLBACK` tag, exactly
+like PostgreSQL. `SAVEPOINT` / `ROLLBACK TO` / `RELEASE` undo to the
+savepoint correctly (unknown names are error `3B001`), and after an
+error the block is in the PostgreSQL failed state — statements are
+rejected with `25P02` until `ROLLBACK` or `ROLLBACK TO SAVEPOINT`.
+In-memory tables use a private per-session shadow (a concurrent
+committed change makes `COMMIT` fail `40001` rather than clobber it);
+disk tables use a sparse per-session overlay of tombstones, update
+patches and staged inserts, published as one atomic `TxDmlCommit` WAL
+record (kind 38) or standalone `.tx/txdml-<txid>` journal. Disk
+`UPDATE`/`DELETE` take table-granularity locks held to block end
+(a second writer waits and rechecks; INSERT-only transactions keep
+flowing), and commit-time validation returns `40001` / `23505` on
+conflicts. Three behaviours differ from PostgreSQL and are worth
+knowing: (1) **unique/PK enforcement is deferred to `COMMIT`** for
+staged inserts — a duplicate-key `INSERT` inside a block succeeds as a
+statement and the whole block then fails `COMMIT` with `23505`
+(PostgreSQL raises `23505` at the `INSERT` itself and puts the block
+in the failed state); (2) a staged `TRUNCATE` does not lock other
+readers out — they keep seeing the committed rows until `COMMIT`
+(PostgreSQL's `AccessExclusive` lock makes them wait), though the
+visibility result is the same; (3) `UPDATE` of a primary-key column
+is rejected by the planner. The isolation level actually provided is
+**read committed** (that is what `SHOW transaction_isolation`
+reports; `SET TRANSACTION ISOLATION LEVEL …` is remembered for
+`SHOW` but does not change semantics — in-memory shadow tables are
+the one snapshot-isolated exception, see the design note).
+**DDL** (`CREATE`/`DROP`/`ALTER`/`RENAME TABLE`, `SEAL`,
+`COMPRESS`, `VACUUM`, …) still runs immediately inside a block (after
+publishing any staged rows first, preserving statement order) with a
+`WARNING` that it is not covered by the transaction; a later `ROLLBACK`
+repeats a warning listing exactly what remains applied. The one refused
+shape is `COPY … TO` / `SUBSCRIBE` by the owning session while rows are
+staged/shadowed (`0A000`) — commit first. `COPY FROM` into a keyed
+table remains refused (`0A000`; use `INSERT … ON CONFLICT`), and
+`INSERT … ON CONFLICT` on a keyed disk table inside a block is
+refused/publish-first. Staged and shadow data is bounded by the query
+memory limit (`53200` when exceeded, nothing staged/statement restored).
+Full semantics, including what autocommit-off drivers experience, are in
 [`docs/design/TRANSACTIONS.md`](design/TRANSACTIONS.md). See also
 [Limits](#limits-and-differences-from-postgresql).
 
@@ -2302,15 +2328,17 @@ without a name work normally.
 With the default `autocommit=False`, psycopg drives a real
 `BEGIN` … `COMMIT` and the ordinary script just works: create
 tables, insert into several of them, select them back (you see your
-own staged rows), delete, update, then `commit()` — your batch is
-invisible to everyone else until then, and `rollback()` genuinely
-discards everything still staged. Two behaviours to know about:
-`UPDATE`/`DELETE`/DDL inside the block run immediately (not covered
-by the transaction — a `WARNING` notice says so, and a later
-`rollback()` repeats a warning listing what remains applied; check
-`conn.pgconn.notices` / your notice handler), and `commit()` of a
-failed block discards all staged rows and reports `ROLLBACK`, as in
-PostgreSQL. See [`docs/design/TRANSACTIONS.md`](design/TRANSACTIONS.md).
+own staged rows), delete, update, truncate, then `commit()` — both
+in-memory table DML and disk-table DML (including UPDATE/DELETE/
+TRUNCATE) are transactional and invisible to everyone else until then,
+and `rollback()` genuinely discards all shadow/overlay changes and
+still-staged rows. Behaviours to know about: DDL inside the block
+still runs immediately (not covered by the transaction — a `WARNING`
+notice says so, and a later `rollback()` repeats a warning listing
+what remains applied; check `conn.pgconn.notices` / your notice
+handler), and `commit()` of a failed block discards all changes and
+reports `ROLLBACK`, as in PostgreSQL. See
+[`docs/design/TRANSACTIONS.md`](design/TRANSACTIONS.md).
 
 ## LISTEN/NOTIFY and SELECT locking clauses
 
@@ -3518,19 +3546,25 @@ each verified against the code/tests on this branch:
   are best-effort for complex shapes, and any login role may create
   objects it then owns (no schema `CREATE` privilege). `--auth trust`
   is refused on non-loopback listen addresses.
-- **Explicit transactions stage `INSERT`/`COPY FROM` (and
-  `INSERT … SELECT`)** (see
-  [`docs/design/TRANSACTIONS.md`](design/TRANSACTIONS.md)): rows are
-  invisible to other sessions until `COMMIT` — atomically, across
+- **Explicit transactions stage DML on in-memory and disk tables**
+  (`INSERT`/`INSERT … SELECT`/`COPY FROM`/`UPDATE`/`DELETE`/`UPDATE …
+  FROM`/`DELETE … USING`/`TRUNCATE`; see
+  [`docs/design/TRANSACTIONS.md`](design/TRANSACTIONS.md)): changes
+  are invisible to other sessions until `COMMIT` — atomically, across
   day partitions and across several tables in one block —
   `ROLLBACK`/disconnect/crash discard them, savepoints undo
   correctly, and a failed block rejects statements with `25P02`
   until rollback; `COMMIT` of a failed block discards everything
-  (tag `ROLLBACK`). Your own session reads its staged rows back.
-  `UPDATE`/`DELETE`/DDL inside a block run immediately with a
-  `WARNING` (staged rows publish first; `ROLLBACK` lists what
-  remains applied), and `COPY TO`/`SUBSCRIBE` by the owning session
-  while rows are staged is refused (`0A000`). `BEGIN READ ONLY`
+  (tag `ROLLBACK`). Your own session reads its staged changes back.
+  Disk DML commits through the atomic `TxDmlCommit` WAL record
+  (kind 38), replicated/Raft-applied and recovered from its standalone
+  journal; old binaries refuse kind 38. DDL (`CREATE`/`DROP`/`ALTER`/
+  `RENAME TABLE`, `SEAL`, `COMPRESS`, `VACUUM`, …) inside a block
+  still runs immediately with a `WARNING` (staged rows publish first;
+  `ROLLBACK` lists what remains applied) — transactional DDL is Phase 2
+  and not yet implemented. `COPY TO`/`SUBSCRIBE` by the owning session
+  while rows are staged is refused (`0A000`), and `COPY FROM` into
+  keyed tables remains unsupported (`0A000`). `BEGIN READ ONLY`
   pinning exists at the gateway, but the engine does not enforce
   read-only.
 - **Unsupported SQL:** `MERGE`, correlated

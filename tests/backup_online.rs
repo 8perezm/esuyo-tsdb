@@ -1742,3 +1742,277 @@ fn online_backups_under_delete_update_seal_drop_churn_succeed() {
         h.join().expect("churn writer");
     }
 }
+
+/// txdml3 deadlock regression: an explicit-transaction COMMIT (and
+/// the statement kinds that can run inside the block) must not wedge
+/// against a background seal publish that is parked just before
+/// publishing. The publish needs the table commit guard; the old
+/// manual-repl commit held that guard across the inline apply's
+/// root-wide settle wait, so commit and publish deadlocked whenever
+/// a seal was pending at COMMIT time (the merge hang in
+/// `high4_backup_inside_explicit_tx_refused`).
+///
+/// Setup per kind: a date-roll INSERT schedules a bg seal of the
+/// 2026-12-11 partition on the leader; the fault hook parks its
+/// worker at pause point 3 (before publish). The scenario then runs
+/// BEGIN / staged INSERT / KIND / COMMIT on a pgwire session. The
+/// pause is released ~1 s in; the scenario must finish well within
+/// the 60 s deadline (pre-fix it hangs forever).
+#[cfg(feature = "fault-inject")]
+async fn txdml3_scenario(
+    client: tokio_postgres::Client,
+    kind: String,
+    dest: PathBuf,
+) -> Result<(), String> {
+    let kind = kind.as_str();
+    client
+        .simple_query("BEGIN")
+        .await
+        .map_err(|e| format!("BEGIN: {e}"))?;
+    client
+        .simple_query(
+            "INSERT INTO t (ts, sym, px, qty) VALUES ('2026-12-11 12:00:00', 'Y', 991.0, 991)",
+        )
+        .await
+        .map_err(|e| format!("staged INSERT: {e}"))?;
+    // KIND runs inside the block; its own result is deliberately not
+    // asserted here (several kinds are refused in a block, like
+    // BACKUP) — the regression is that nothing may hang.
+    match kind {
+        "commit-only" | "wait-marker" => {}
+        "backup" => {
+            let _ = client
+                .simple_query(&format!("BACKUP TO '{}'", dest_sql(&dest)))
+                .await;
+        }
+        "copy" => {
+            let payload: &[u8] = b"2026-12-11 12:30:00\tZ\t1.5\t992\n";
+            if let Ok(stmt) = client.prepare("COPY t FROM STDIN").await {
+                if let Ok(sink) = client.copy_in(&stmt).await {
+                    use futures::SinkExt as _;
+                    tokio::pin!(sink);
+                    let _ = sink
+                        .as_mut()
+                        .send(bytes::Bytes::copy_from_slice(payload))
+                        .await;
+                    let _ = sink.as_mut().finish().await;
+                }
+            }
+        }
+        "truncate" => {
+            let _ = client.simple_query("TRUNCATE TABLE t").await;
+            let _ = client.simple_query(
+                "INSERT INTO t (ts, sym, px, qty) VALUES ('2026-12-11 12:45:00', 'W', 993.0, 993)",
+            ).await;
+        }
+        "seal" => {
+            let _ = client
+                .simple_query("SEAL TABLE t FOR DATE '2026-12-11'")
+                .await;
+        }
+        "compress" => {
+            let _ = client
+                .simple_query("COMPRESS TABLE t FOR DATE '2026-12-11'")
+                .await;
+        }
+        "vacuum" => {
+            let _ = client
+                .simple_query("VACUUM TABLE t FOR DATE '2026-12-11'")
+                .await;
+        }
+        "alter" => {
+            let _ = client
+                .simple_query("ALTER TABLE t ADD COLUMN extra LONG DEFAULT 0")
+                .await;
+        }
+        "create-index" => {
+            let _ = client.simple_query("CREATE INDEX idx_kind ON t (px)").await;
+        }
+        "drop-index" => {
+            let _ = client.simple_query("DROP INDEX idx_pre").await;
+        }
+        "checkpoint" => {
+            let _ = client.simple_query("CHECKPOINT").await;
+        }
+        "wait-for-seq" => {
+            let _ = client
+                .simple_query("SELECT esuyo_wait_for_seq(1, 1000)")
+                .await;
+        }
+        other => return Err(format!("unknown kind {other}")),
+    }
+    // A refused KIND (e.g. BACKUP, SQLSTATE 25001) aborts the block:
+    // COMMIT then succeeds while discarding the staged row
+    // (25P02 semantics, as in high4). Verify the marker landed; if
+    // not, fall through to the clean re-stage + commit below.
+    let marker_qty: i64 = if kind == "truncate" { 993 } else { 991 };
+    let landed = client.simple_query("COMMIT").await.is_ok()
+        && client
+            .query("SELECT qty FROM t WHERE qty = $1", &[&marker_qty])
+            .await
+            .is_ok_and(|rows| !rows.is_empty());
+    if landed {
+        return Ok(());
+    }
+    {
+        // The block was aborted (e.g. refused KIND): roll back
+        // and commit a clean staged insert so the completion
+        // assertion below can check visibility.
+        let _ = client.simple_query("ROLLBACK").await;
+        client
+            .simple_query("BEGIN")
+            .await
+            .map_err(|e| format!("re-BEGIN: {e}"))?;
+        // Fresh partition date for the clean re-stage: the KIND
+        // may have legitimately changed the layout of the
+        // 2026-12-11 partition (e.g. COMPRESS), which rightly
+        // fences a re-audited insert into it — irrelevant to the
+        // no-hang regression this test pins.
+        client
+            .simple_query(
+                "INSERT INTO t (ts, sym, px, qty) VALUES ('2026-12-13 12:00:00', 'Y', 991.0, 991)",
+            )
+            .await
+            .map_err(|e| format!("re-staged INSERT: {e}"))?;
+        if kind == "truncate" {
+            let _ = client.simple_query("TRUNCATE TABLE t").await;
+            let _ = client.simple_query(
+                    "INSERT INTO t (ts, sym, px, qty) VALUES ('2026-12-13 12:45:00', 'W', 993.0, 993)",
+                ).await;
+        }
+        client
+            .simple_query("COMMIT")
+            .await
+            .map_err(|e| match e.as_db_error() {
+                Some(db) => format!("clean COMMIT: {} {}", db.code().code(), db.message()),
+                None => format!("clean COMMIT: {e}"),
+            })?;
+        Ok(())
+    }
+}
+
+#[cfg(feature = "fault-inject")]
+async fn txdml3_one_kind(replicated: bool, kind: &str) {
+    use esuyo_tsdb::bg_seal;
+    use esuyo_tsdb::pg::{start as pg_start, AuthMode, PgConfig};
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let data = tmp.path().join("data");
+    let leader: Arc<Engine> = if replicated {
+        repl_leader(&data).0
+    } else {
+        Arc::new(Engine::open(&data).expect("standalone engine"))
+    };
+    ok(&leader, CREATE_T);
+    insert_rows(&leader, 1, 2);
+    if kind == "drop-index" {
+        ok(&leader, "CREATE INDEX idx_pre ON t (qty)");
+    }
+    // Warm-up date roll BEFORE arming the pause: settles every
+    // auto-seal job the setup inserts scheduled (including the
+    // epoch partition), so the trigger roll below is the only job
+    // in flight when the hook arms.
+    ok(
+        &leader,
+        "INSERT INTO t (ts, sym, px, qty) VALUES ('2026-12-12 10:00:00', 'N', 9.0, 900)",
+    );
+    bg_seal::wait_all_settled(&data);
+    esuyo_tsdb::bg_vacuum::wait_all_settled(&data);
+    // Park the next bg-seal publish (point 3) for this data root.
+    bg_seal::set_pause_for_root(3, Some(&data));
+    // Trigger date roll: schedules the bg seal of the 2026-12-12
+    // partition (leader auto-seal preflight in manual repl mode,
+    // standalone auto-seal otherwise) and returns without waiting
+    // for publish — the worker parks at publish holding no locks.
+    ok(
+        &leader,
+        "INSERT INTO t (ts, sym, px, qty) VALUES ('2026-12-13 10:00:00', 'M', 9.5, 901)",
+    );
+    let parked = tokio::task::spawn_blocking(|| bg_seal::wait_pause(3, Duration::from_secs(15)))
+        .await
+        .expect("wait_pause task");
+    assert!(parked, "bg seal never parked at publish for kind {kind}");
+    let _pg = pg_start(
+        Arc::clone(&leader),
+        PgConfig {
+            listen: "127.0.0.1:0".parse().expect("listen"),
+            auth: AuthMode::Trust,
+            ..Default::default()
+        },
+    )
+    .await
+    .expect("pg start");
+    let addr = _pg.local_addr();
+    let mut cfg = tokio_postgres::Config::new();
+    cfg.host("127.0.0.1")
+        .port(addr.port())
+        .user("esuyo")
+        .dbname("esuyo");
+    let (client, connection) = cfg.connect(tokio_postgres::NoTls).await.expect("connect");
+    tokio::spawn(async move {
+        let _ = connection.await;
+    });
+    let dest = tmp.path().join(format!("txdml3-backup-{kind}"));
+    let scenario = tokio::spawn(txdml3_scenario(client, kind.to_string(), dest));
+    // Let the scenario reach its blocking point, then release the
+    // parked publish. Pre-fix the commit thread held the commit
+    // guard the publish needs: releasing changed nothing and the
+    // scenario hung past the deadline.
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    bg_seal::release_pause();
+    let outcome = tokio::time::timeout(Duration::from_secs(60), scenario).await;
+    let outcome = outcome
+        .unwrap_or_else(|_| panic!("kind {kind} scenario hung >60s (txdml3 deadlock)"))
+        .expect("scenario task panicked");
+    outcome.unwrap_or_else(|e| panic!("kind {kind} scenario failed: {e}"));
+    // The staged row (or the truncate replacement) must be visible.
+    let marker = if kind == "truncate" { "993" } else { "991" };
+    let visible = (0..100).any(|_| {
+        let rows = t_rows(&leader);
+        let found = rows.iter().any(|r| r[4].as_deref() == Some(marker));
+        if !found {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        found
+    });
+    assert!(
+        visible,
+        "kind {kind}: committed marker row {marker} not visible"
+    );
+    if kind == "truncate" {
+        let rows = t_rows(&leader);
+        assert!(
+            rows.iter().all(|r| r[4].as_deref() == Some("993")),
+            "kind truncate: table not replaced atomically: {rows:?}"
+        );
+    }
+}
+
+#[cfg(feature = "fault-inject")]
+#[tokio::test(flavor = "multi_thread")]
+async fn txdml3_commit_with_pending_seal_manual_leader_all_kinds() {
+    for kind in [
+        "commit-only",
+        "backup",
+        "seal",
+        "compress",
+        "vacuum",
+        "alter",
+        "create-index",
+        "drop-index",
+        "truncate",
+        "copy",
+        "checkpoint",
+        "wait-for-seq",
+    ] {
+        txdml3_one_kind(true, kind).await;
+    }
+}
+
+#[cfg(feature = "fault-inject")]
+#[tokio::test(flavor = "multi_thread")]
+async fn txdml3_commit_with_pending_seal_standalone() {
+    for kind in ["commit-only", "backup", "truncate"] {
+        txdml3_one_kind(false, kind).await;
+    }
+}

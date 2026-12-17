@@ -790,7 +790,11 @@ pub fn create_snapshot_opts(
                 // fixed `.checksums.tmp` from older binaries in a
                 // rolling upgrade.
                 || (fname.starts_with(".checksums") && fname.ends_with(".tmp"))
-                || fname.ends_with(".parted.tmp"))
+                || fname.ends_with(".parted.tmp")
+                // Index definition publishes (`.sql.tmp`) are renamed
+                // into place the same way; the follower rebuilds the
+                // derived sidecars from `.indexes/<name>.sql`.
+                || fname.ends_with(".sql.tmp"))
         {
             continue;
         }

@@ -3737,9 +3737,11 @@ pub(crate) fn write_partition_checksums(storage: &Path, schema: &[ColumnDef]) ->
     // unique suffix (still ending `.tmp`, so snapshot capture keeps
     // its vanish-tolerance for in-flight staging) makes every
     // writer's temp private; the rename race is gone at the source.
-    // A crash mid-write leaves at most one small orphan temp, swept
-    // by the next writer... (never swept live: deleting temps here
-    // would recreate the race for in-flight writers).
+    // A crash mid-write leaves at most one small orphan temp per
+    // crashed writer; `sweep_orphan_checksums_temps` removes them at
+    // engine open (dead pid or older than an hour — never swept live
+    // here: deleting temps here would recreate the race for
+    // in-flight writers).
     static CHECKSUMS_TMP_COUNTER: AtomicUsize = AtomicUsize::new(0);
     let tmp = storage.join(format!(
         ".checksums-{}-{}.tmp",
@@ -3763,6 +3765,101 @@ pub(crate) fn write_partition_checksums(storage: &Path, schema: &[ColumnDef]) ->
     }
     sync_dir(storage)?;
     Ok(())
+}
+
+/// Parse a `.checksums-<pid>-<n>.tmp` staging name, returning the
+/// writer pid. The legacy fixed `.checksums.tmp` returns `None`
+/// here but is still staging (see [`is_checksums_staging_name`]).
+fn checksums_staging_pid(name: &str) -> Option<u32> {
+    let rest = name.strip_prefix(".checksums-")?.strip_suffix(".tmp")?;
+    let (pid, n) = rest.split_once('-')?;
+    if n.is_empty() || !n.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    pid.parse::<u32>().ok()
+}
+
+/// Whether `name` is a `.checksums` write-staging temp (per-writer
+/// `.checksums-<pid>-<n>.tmp` or the legacy fixed `.checksums.tmp`).
+/// Such files are never snapshot/backup data.
+pub(crate) fn is_checksums_staging_name(name: &str) -> bool {
+    name == ".checksums.tmp" || checksums_staging_pid(name).is_some()
+}
+
+/// Whether `pid` names a live process (unix `kill(pid, 0)`; EPERM
+/// means alive but not ours to signal). Non-unix platforms cannot
+/// probe, so only the age rule below applies there.
+fn pid_alive(pid: u32) -> bool {
+    #[cfg(unix)]
+    {
+        if pid == 0 {
+            return true;
+        }
+        // SAFETY: kill with signal 0 only probes existence.
+        let rc = unsafe { libc::kill(pid as libc::pid_t, 0) };
+        if rc == 0 {
+            return true;
+        }
+        std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = pid;
+        true
+    }
+}
+
+/// Sweep orphan `.checksums` staging temps under `root` (recursive,
+/// bounded depth). A temp is removed only when its writer pid is
+/// dead (and not ours) or it is older than one hour; fresh temps of
+/// live writers — including this process — always survive. Called
+/// at disk-engine open, after the root lock is held and only when
+/// not read-only, so no live writer in another process can be the
+/// lock holder. Best-effort: every error is ignored.
+pub(crate) fn sweep_orphan_checksums_temps(root: &Path) {
+    fn walk(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {
+        if depth > 6 {
+            return;
+        }
+        let Ok(entries) = fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Ok(ft) = entry.file_type() else { continue };
+            if ft.is_dir() {
+                walk(&path, depth + 1, out);
+            } else if ft.is_file() {
+                if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
+                    if is_checksums_staging_name(name) {
+                        out.push(path);
+                    }
+                }
+            }
+        }
+    }
+    let mut candidates = Vec::new();
+    walk(root, 0, &mut candidates);
+    let ours = std::process::id();
+    for path in candidates {
+        let name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or_default()
+            .to_string();
+        let dead_writer = match checksums_staging_pid(&name) {
+            Some(pid) => pid != ours && !pid_alive(pid),
+            None => false, // legacy fixed name: age rule only
+        };
+        let stale = fs::metadata(&path)
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| t.elapsed().ok())
+            .is_some_and(|age| age > std::time::Duration::from_secs(3600));
+        if dead_writer || stale {
+            let _ = fs::remove_file(&path);
+        }
+    }
 }
 
 /// Refresh the sidecar of every partition under `root`
@@ -4561,6 +4658,29 @@ pub(crate) fn journal_append_record(file: &mut File, payload: &[u8]) -> Result<(
     frame.extend_from_slice(payload);
     file.write_all(&frame)?;
     Ok(())
+}
+
+/// Read the first complete framed journal record's payload (the
+/// standalone `TxDmlCommit` journal uses one self-contained frame).
+/// Torn/bad or CRC-mismatched frames return `None`.
+pub(crate) fn journal_first_payload(bytes: &[u8]) -> Option<&[u8]> {
+    if bytes.len() < 8 {
+        return None;
+    }
+    let len = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as usize;
+    let crc = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]);
+    if len > JOURNAL_FRAME_MAX {
+        return None;
+    }
+    let end = 8usize.checked_add(len)?;
+    if end > bytes.len() {
+        return None;
+    }
+    let payload = &bytes[8..end];
+    if crc32c_fast(payload) != crc {
+        return None;
+    }
+    Some(payload)
 }
 
 /// Parse framed journal bytes, stopping at the first torn/bad frame

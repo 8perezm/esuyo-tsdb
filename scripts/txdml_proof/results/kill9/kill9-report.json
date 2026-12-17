@@ -1,0 +1,24 @@
+{
+  "binary": "/home/miguel/bench/wt-feat-txdml2-srv/target/debug/esuyo-server",
+  "cycles_per_phase": 200,
+  "phases": {
+    "A_before_commit": {
+      "cycles": 200,
+      "advanced": 0,
+      "rolled_back": 200
+    },
+    "B_during_commit": {
+      "cycles": 200,
+      "advanced": 180,
+      "rolled_back": 20
+    },
+    "C_after_commit": {
+      "cycles": 200,
+      "advanced": 200,
+      "rolled_back": 0
+    }
+  },
+  "status": "passed",
+  "final_generation": 380,
+  "elapsed_sec": 127.6
+}
