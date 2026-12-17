@@ -77,6 +77,17 @@ with this pass:
   bytes as PostgreSQL does. Authentication failures keep SQLSTATE
   `28P01` with PostgreSQL's lowercase message naming the startup-packet
   user (no empty username).
+- **Role DDL inside an explicit transaction (round 10).** The role
+  catalog commits immediately, so `CREATE`/`ALTER`/`DROP ROLE`,
+  `CREATE`/`DROP SEQUENCE`, `ALTER DEFAULT PRIVILEGES`, `GRANT`,
+  `REVOKE` and `ALTER … OWNER TO` inside `BEGIN … COMMIT` run at once
+  after publishing any staged rows, queue a WARNING that they are not
+  covered by the block, and are listed in the `ROLLBACK` recap — never
+  silently rolled back and never refused (`docs/design/TRANSACTIONS.md`
+  §1.5, `docs/roles10.md`). Only superusers/object owners can issue
+  these statements, so this is a loud compatibility divergence from
+  PostgreSQL (which rolls them back), not a privilege escalation.
+  `SET`/`RESET ROLE` remain session-local and transactional as before.
 - **No existence leak.** Unknown role, `NOLOGIN` role, expired
   `VALID UNTIL` and wrong password all fail with the same `28P01`
   message, against dummy verifier material where no real verifier

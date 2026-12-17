@@ -16196,7 +16196,9 @@ pub(crate) fn try_fast_insert(
     if params.len() != parsed.param_count {
         return None;
     }
-    {
+    // R10 speed fix: no roles configured => enforcement inactive;
+    // don't build an identity snapshot only to gate on it.
+    if engine.enforcement_possible() {
         let ident = engine.session_identity_for(None);
         if engine.enforcement_active(&ident) {
             // N8: explicit target column lists use column-level INSERT
@@ -16265,7 +16267,8 @@ pub(crate) fn try_execute_insert_many(
     if param_sets.iter().any(|s| s.len() != parsed.param_count) {
         return None;
     }
-    {
+    // R10 speed fix: see try_fast_insert.
+    if engine.enforcement_possible() {
         let ident = engine.session_identity_for(None);
         if engine.enforcement_active(&ident) {
             // N8: explicit target column lists use column-level INSERT

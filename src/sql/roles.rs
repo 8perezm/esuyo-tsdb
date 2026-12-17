@@ -1769,6 +1769,12 @@ pub fn enter_identity(snap: IdentitySnapshot) -> Option<Arc<IdentitySnapshot>> {
     IDENTITY.with(|c| c.borrow_mut().replace(Arc::new(snap)))
 }
 
+/// Install an existing snapshot Arc (nested statement entry reusing
+/// the outer statement's snapshot; R10 speed fix).
+pub(crate) fn enter_identity_arc(snap: Arc<IdentitySnapshot>) -> Option<Arc<IdentitySnapshot>> {
+    IDENTITY.with(|c| c.borrow_mut().replace(snap))
+}
+
 pub fn clear_identity_snapshot(prev: Option<Arc<IdentitySnapshot>>) {
     IDENTITY.with(|c| *c.borrow_mut() = prev);
 }
@@ -3106,11 +3112,11 @@ impl crate::Engine {
             }
             None => IdentitySnapshot {
                 session_user: bootstrap.clone(),
-                current_user: bootstrap,
+                current_user: bootstrap.clone(),
                 effective: BTreeSet::new(),
                 superuser: true,
                 catalog: cat,
-                bootstrap_user: self.bootstrap_user_name(),
+                bootstrap_user: bootstrap,
                 registered: false,
             },
         }
@@ -3119,6 +3125,16 @@ impl crate::Engine {
     /// Whether wire-session enforcement applies: roles exist (or the
     /// session is explicitly registered) and the caller is not on the
     /// unregistered embedded path.
+    /// Cheap pre-check: enforcement can only bite when the catalog
+    /// holds at least one role (R10 speed fix). Callers that would
+    /// build an identity snapshot only to gate on
+    /// `enforcement_active` must check this FIRST — an empty catalog
+    /// makes enforcement inactive for every identity, and the
+    /// superuser/no-roles hot path then costs one Arc load.
+    pub(crate) fn enforcement_possible(&self) -> bool {
+        !self.roles_snapshot_arc().roles.is_empty()
+    }
+
     pub(crate) fn enforcement_active(&self, ident: &IdentitySnapshot) -> bool {
         // Enforcement bites only for registered wire sessions once
         // roles exist. Unregistered embedded callers keep
@@ -3147,6 +3163,15 @@ impl crate::Engine {
     /// (also refuses terminated sessions). Call at statement entry.
     pub(crate) fn begin_statement_identity(&self) -> Result<Option<Arc<IdentitySnapshot>>> {
         self.check_not_terminated()?;
+        // R10 speed fix: nested statement entry (simple-query path
+        // wraps execute_parsed, which also begins) reuses the outer
+        // statement's snapshot instead of rebuilding it — same
+        // statement-entry snapshot semantics, one build per
+        // statement. Catalog mutations cannot interleave inside a
+        // single statement execution on this thread.
+        if let Some(cur) = identity_snapshot() {
+            return Ok(enter_identity_arc(cur));
+        }
         let ident = self.session_identity_for(None);
         Ok(enter_identity(ident))
     }
@@ -3862,6 +3887,35 @@ impl crate::Engine {
             }
             return None;
         }
+        // R10 (F2): catalog-mutating role DDL inside an explicit
+        // transaction block cannot stage (the role catalog commits
+        // immediately), so — exactly like non-transactional
+        // statements in explicit_tx — publish any staged rows
+        // first, queue a WARNING that the DDL is not covered by
+        // the block, and record the effect for the ROLLBACK recap.
+        // SET/RESET ROLE are session-local state and keep their
+        // existing (transactional-session) handling. As with the
+        // ALTER TABLE extras path, publish happens before dispatch
+        // runs its own permission checks.
+        let ddl_what = match (first.as_str(), second.as_str()) {
+            ("create", "role" | "user") => Some("CREATE ROLE"),
+            ("create", "sequence") => Some("CREATE SEQUENCE"),
+            ("alter", "role" | "user") => Some("ALTER ROLE"),
+            ("alter", "default") => Some("ALTER DEFAULT PRIVILEGES"),
+            ("drop", "role" | "user") => Some("DROP ROLE"),
+            ("drop", "sequence") => Some("DROP SEQUENCE"),
+            ("grant", _) => Some("GRANT"),
+            ("revoke", _) => Some("REVOKE"),
+            _ => None,
+        };
+        if let Some(what) = ddl_what {
+            if self.explicit_tx_is_active_current() {
+                let sid = crate::sql::sequences::current_session_id();
+                if let Err(e) = self.explicit_tx_non_tx_statement(sid, what, cancel) {
+                    return Some(Err(e));
+                }
+            }
+        }
         let toks = lex(sql);
         let ident = self.session_identity_for(None);
         Some(self.dispatch_role_statement(&toks, &ident, cancel))
@@ -3966,6 +4020,18 @@ impl crate::Engine {
                 "unexpected trailing tokens in ALTER {} OWNER TO",
                 kind.to_ascii_uppercase()
             ))));
+        }
+        // R10 (F2): ownership lives in the role catalog, which
+        // commits immediately — same publish-first + WARNING +
+        // ROLLBACK-recap treatment as role DDL (see
+        // try_role_statement). Only genuine OWNER TO forms reach
+        // here; other ALTER forms returned None above.
+        if self.explicit_tx_is_active_current() {
+            let sid = crate::sql::sequences::current_session_id();
+            let what = format!("ALTER {} OWNER TO", kind.to_ascii_uppercase());
+            if let Err(e) = self.explicit_tx_non_tx_statement(sid, &what, cancel) {
+                return Some(Err(e));
+            }
         }
         let tag = format!("ALTER {}", kind.to_ascii_uppercase());
         let exists = match kind {
@@ -7071,6 +7137,17 @@ impl crate::Engine {
     /// caller), UDF bodies (inlined at plan time, so their tables
     /// are checked as the caller) — funnels through here.
     pub(crate) fn check_plan_privileges(&self, plan: &LogicalPlan) -> Result<()> {
+        // R10 speed fix: with no roles configured enforcement is
+        // inactive for every identity — return before building any
+        // snapshot. Otherwise reuse the statement-entry snapshot
+        // installed by begin_statement_identity instead of
+        // rebuilding the same identity a second time.
+        if !self.enforcement_possible() {
+            return Ok(());
+        }
+        if let Some(ident) = identity_snapshot() {
+            return self.check_plan_privileges_for(&ident, plan);
+        }
         let ident = self.session_identity_for(None);
         self.check_plan_privileges_for(&ident, plan)
     }
@@ -7079,6 +7156,12 @@ impl crate::Engine {
     /// subscription frontends plan + execute outside the engine's
     /// thread-local session, previously bypassing S1 checks).
     pub fn check_plan_privileges_for_session(&self, sid: u64, plan: &LogicalPlan) -> Result<()> {
+        // R10 speed fix: empty catalog => enforcement inactive for
+        // every identity; skip the snapshot build (explicit-session
+        // callers cannot reuse the thread-local snapshot).
+        if !self.enforcement_possible() {
+            return Ok(());
+        }
         let ident = self.identity_for_session(sid);
         self.check_plan_privileges_for(&ident, plan)
     }
