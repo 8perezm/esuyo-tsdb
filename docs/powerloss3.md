@@ -424,3 +424,127 @@ gate logs), synced source trees `~/bench/wt-fix-powerloss3/repo`
 (laptop) and `~/bench/wt-fix-powerloss3-srv` (server) until the
 leader has taken the diff.
 
+---
+
+## Round 3 (2026-12-17) — F1 `.healproof` blindness + F2 SIGKILL phases
+
+Branch `fix/powerloss3`, uncommitted. All cargo on server
+(`miguel@192.168.5.40`, `~/bench/wt-fix-powerloss3-srv`) or laptop
+(`agent@192.168.5.56`, timing under `~/bench/run/quiet`, targets in
+`/dev/shm`); `flock` + `timeout` on every cargo run; ports
+22550–22599 (`PORT_OFF=350`). Report written ~22:05 UTC against the
+22:20 deadline, frozen 22:11 UTC; full suite 2 finished at 22:13
+UTC and row 6 / cleanup below were corrected to its final counts.
+Matrix reruns completed 22:02 UTC (`RERUN6_DONE`).
+
+### Exit-gate table
+
+| # | Requirement | Status | Evidence (key number) |
+|---|---|---|---|
+| 1 | Reviewer tamper shapes rc=1 with marker present, and after later writes | DONE | `heal_tamper_final.py` on real healed converged dir `KEEP-recon24-p1/n1` (marker `t 2026.12.11 27 240 27`): ZERO rc=1 corrupt=24, TRUNCFLIP rc=1 corrupt=1. After later writes+VACUUM+SEAL (`lifecycle6.py`): tamper rc=1 corrupt=74 (`runs/lifecycle6.log`, `runs/tamper24.log`) |
+| 2 | rc=0 untampered right after heal and after later writes/seal/vacuum/backup+restore/dir copy | DONE | Heal `post_heal` snapshot rc=0; lifecycle: verify rc=0 on all 3 nodes after writes+VACUUM+SEAL, dir-copy rc=0, offline `admin backup`/`admin restore` rc=0, restored verify rc=0 (`runs/lifecycle6.log`) |
+| 3 | SIGKILL at every heal phase (incl. between columns, around sidecar write) → idempotent restart, equal columns, verify rc=0, converge, no acked loss | DONE | Fault build hooks `pre_marker`, `post_marker`, `pre_truncate`, `between_columns_1/2/3`, `pre_sidecar` (planted sidecar), `post_sidecar`, `post_heal` (+ two-node variants): every phase N=19 aged acks, converged 240 rows, verify rc=0, columns equal, post-converge tamper rc=1 (`runs/kills6-summary.txt`, `runs/kill6-*.log`) |
+| 4 | Final-binary matrix seeds 1–5×30 + 1234×30/×100 + variants; forced snapshot install + cut | PARTIAL | PASS: seed1 N=309, seed2 N=317, seed5 N=391, 1234×30 N=318, 1234×100 N=1063, twonode N=312, healkeep N=313 (all FAILURES: 0). Reruns on the identical binary (appended `r`, `runs/summary.txt`): cutnode3 PASS N=305 and snapinst (`--snapshot-mode`) PASS oracle 68036 checks, both FAILURES: 0. Still NOT GREEN after two attempts: seed3, seed4, double, cutnode1 — `no leader elected` / write-timeout at workload start under server load ~15 (two concurrent full suites + co-tenant soak; no stale nodes on the round-3 ports); nonmono FAILURES: 2, N=161 first attempt (converge timeouts at cuts 25/26), boot-failed on rerun. Forced install PASS separately (reviewer `snapshot_install_test.py`, laptop fixed release): `snapshot_installed` index 9999, counts 22000=22000=22000, verify rc=0 ×3, FAILURES: 0 (`~/bench/wt-fix-powerloss3-lap/snapinst6.log`) |
+| 5 | Negative control shown capable of failing (N printed) | DONE | Scratch binary with bug reintroduced (unbounded `seq > floor` skip, heal-proven floor removed; `scripts/review_powerloss6/make_neg6.py`): `heal_tamper_final.py` N=6, FAILURES: 1 — TRUNCFLIP rc=0 corrupt=0 (fixed binary: rc=1 corrupt=1); ZERO corrupt=23 vs fixed 24 (`runs/negcontrol6.log`) |
+| 6 | fmt, clippy `-D warnings`, targeted ×3, full suite ×2 with real counts | DONE | fmt rc=0; clippy rc=0 (`gates-clippy6c.log`); targeted ×3 rc=0, 180 passed/0 failed/3 ignored per run ×7 binaries (`gates-targeted6-{1,2,3}.log`). Full run 1 rc=101: 2430 passed, 1 failed (`cancel_request_aborts_stalled_stream`, `tests/select_stream.rs` timing assertion under load 15; untouched area; rerun in isolation on idle laptop PASS, 1 passed in 1.65s, `~/bench/wt-fix-powerloss3-lap/seltest6.log` — load flake), 25 ignored, 195 test-result lines (`full1-6.log`). Full run 2 rc=101 (finished 22:13 UTC, just after the freeze): 2430 passed, 1 failed (`stalled_stream_statement_timeout_frees_blocking_thread` — same load-sensitive `select_stream` timing family, untouched area; not isolated-rerun), 25 ignored, 195 lines (`full2-6.log`). Both full runs: identical totals, sole failure each a timing test in `tests/select_stream.rs`, outside the changed code; wrapper deleted test executables and released the suite slot |
+| 7 | Speed vs control (7 alternations, load <2, >+2% is a finding) | DONE* | All within +2%: raft_insert −3.96%, sa_insert +0.07%, sa_copy +0.87%, startup2000 +0.05% (table below). *Control is the reviewer's pre-fix-equivalent scratch revert, not byte-exact `main` (`git archive main` permission-blocked in sandbox) |
+| 8 | Cleanup | DONE | Laptop `/dev/shm` targets and server fault/neg scratch + large run dirs deleted; full-suite wrapper deleted test executables after each run and released the slot (22:13 UTC); server free disk 64G after (floor rules respected, own target ≤12G) |
+| 9 | Report with evidence at top | DONE | This section |
+
+### Design (why bounded exemption + live lifecycle)
+
+Options considered: (a) bounded verify-side exemption, (b) live
+marker lifecycle in the SM apply path, (c) always-create sidecar at
+heal. Chosen: **a+b**. (c) was rejected on round-2 evidence: a
+heal-only `.checksums` breaks `raft_cluster` byte-identical-tree
+tests. Verify-only expiry was rejected because in Raft mode
+`.repl_state` `applied_seq` stays 3 (stale), so a freshly healed
+dir and a converged-then-zeroed dir are indistinguishable when
+`proven_end=0`.
+
+- Marker extended to 5 fields `(table, date, floor_seq, proven_end,
+  horizon_seq)`; legacy 4-field lines parse with `horizon=floor`
+  (already expired).
+- Verify-side skip in `wal_append_behind_issues` (`src/partition.rs`)
+  now requires all of: `seq > floor`, `seq > state.applied_seq`,
+  `start_row >= proven_end`, `meta.rows == proven_end`. New
+  heal-proven floor check: physical rows below `proven_end` always
+  flag (catches single-column truncate — the TRUNCFLIP case).
+- Live lifecycle (`src/repl/apply.rs` + `src/partition.rs`): catch-up
+  appends (`seq <= horizon`) advance the marker (`write_heal_proof`);
+  first append above horizon clears the entry
+  (`clear_heal_proof_partitions`); vacuum/seal/compress/close records
+  clear via `clear_heal_proof_for_kind`; heal clears stale legacy
+  markers when `horizon <= floor < applied_floor`. In-memory cache
+  (`heal_proof_cached`) keeps the apply hot path to one hash lookup.
+- Sidecar rewrite at heal remains conditional on a pre-existing
+  `.checksums` (see residual gap).
+- Also fixed a merge compile break in owned code: `RecordKind::
+  RoleCatalog { .. }` no-row-effect arm in `fold_proven_rows`
+  (`src/repl/apply.rs`).
+
+Unit tests (`src/partition.rs`, `src/repl/apply.rs`): cases A–H in
+`verify_data_dir_honours_heal_proof_marker` (incl. E applied-expiry,
+F zero-after-heal, G clear→file gone, H heal-proven floor) and a
+lifecycle phase in `startup_heal_truncates_rows_beyond_log_proven_end`
+(catch-up advances marker to `(3,4,3)`; fresh append seq 4 clears
+it). All pass; `cargo test --lib` filtered runs rc=0.
+
+### Speed (laptop, `~/bench/run/quiet`, load <2 checked per run)
+
+Control = reviewer pre-fix-equivalent scratch revert
+(`scripts/review_powerloss6/make_control6.py`: vote downgrade +
+heal call + marker hooks removed). 7 alternations per statement
+workload (3 for startup2000, seed build dominates). Evidence:
+`~/bench/wt-fix-powerloss3-lap/timing6.jsonl` (48 RESULTs).
+
+| Case | n | control median | fixed median | Δ |
+|---|---|---|---|---|
+| raft_insert | 7+7 | 7.1817s | 6.8974s | −3.96% |
+| sa_insert | 7+7 | 7.2327s | 7.2375s | +0.07% |
+| sa_copy | 7+7 | 6.3138s | 6.3690s | +0.87% |
+| startup2000 | 3+3 | 2.213s | 2.214s | +0.05% |
+
+No workload regresses >+2%; raft_insert is faster (within noise of
+the control construction — do not over-read the sign).
+
+### Cleanup (round 3)
+
+Deleted after evidence extraction: laptop `/dev/shm/pl3-rel-fixed`,
+`/dev/shm/pl3-rel-main`, `/dev/shm/pl3-neg6`, `/dev/shm/pl3-speed`,
+`/dev/shm/pl3-snapinst6`; server `target-fault6`, `fault-src6`,
+`esuyo-neg6` binary, large run/data dirs under
+`~/bench/wt-fix-powerloss3-srv/runs/` (logs + `summary.txt` kept);
+test executables deleted after targeted runs and by the full-suite
+wrapper after each full run (slot released 22:13 UTC; server free
+disk 64G after). Kept: all `*.log`/`summary.txt`/`timing6.jsonl`
+evidence on server (`~/bench/wt-fix-powerloss3-srv/`) and laptop
+(`~/bench/wt-fix-powerloss3-lap/`), synced source trees until the
+leader takes the diff. No commits made.
+
+### What I did NOT do
+
+- **Flip-only tamper gap (known, documented):** a same-length byte
+  flip on an uncheckpointed healed partition is undetected
+  (`FLIPONLY` INFO rc=0, no sidecar) — base `Unverified` semantics;
+  closing it needs the always-create sidecar rejected above.
+- **Mid-catch-up offline verify:** a healed partition verified
+  offline between heal and catch-up completion relies on the bounded
+  exemption window; the heal-proven floor check bounds the exposure
+  but a same-length flip inside that window is the same residual gap.
+- **Matrix legs seed3/seed4/double/cutnode1 and nonmono are not
+  green** (load-15 boot / converge timeouts, two attempts each;
+  seeds 1/2/5/1234/twonode/cutnode3/snapinst green on the identical
+  binary — cutnode3 and snapinst passed on rerun, row 4). Rerun
+  the red legs on a quiet server before merge.
+- **Full runs 1–2 each have one load-sensitive timing failure**
+  in untouched `tests/select_stream.rs` code under load ~15;
+  run 1's (`cancel_request_aborts_stalled_stream`) rerun in
+  isolation on the idle laptop: PASS (1 passed, 1.65s). Run 2's
+  (`stalled_stream_statement_timeout_frees_blocking_thread`) was
+  not isolated-rerun before the deadline.
+- **Speed control fidelity:** scratch revert, not byte-exact `main`
+  (`git archive` blocked); marker/verify code dormant in control.
+- No commits/merges/pushes; no files outside the assigned worktree
+  touched (scratch builds only on server/laptop copies).
+

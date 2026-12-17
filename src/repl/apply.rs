@@ -369,6 +369,7 @@ fn fold_proven_rows(
         | RecordKind::CreateFunction { .. }
         | RecordKind::DropFunction { .. }
         | RecordKind::CreateIndex { .. }
+        | RecordKind::RoleCatalog { .. }
         | RecordKind::DropIndex { .. } => {}
     }
 }
@@ -1231,6 +1232,10 @@ impl crate::Engine {
                 s.persist_state()?;
             }
         }
+        // Round-3 heal-marker lifecycle: rewrite records
+        // (vacuum/seal/compress/close) expire the partition's
+        // heal provenance — full checks from now on.
+        self.clear_heal_proof_for_kind(&record.kind);
         Ok(())
     }
 
@@ -3521,6 +3526,98 @@ impl crate::Engine {
         Ok(())
     }
 
+    /// Round-3 heal-marker lifecycle, append side: this Append
+    /// just landed (or was verified as already landed) ending at
+    /// `end_row`. If its partition carries a heal marker and this
+    /// record is above the marker floor:
+    /// * `seq <= horizon` (SM catch-up re-apply of an append the
+    ///   heal cut): ADVANCE the marker to `(seq, end_row)` so the
+    ///   offline cross-check's bounded exemption keeps tracking
+    ///   the true proven end mid-catch-up — and, once catch-up
+    ///   completes, a later column tamper moves the physical
+    ///   count off the advanced `proven_end` and fails loudly.
+    /// * `seq > horizon` (a genuinely new write): CLEAR the
+    ///   entry — from here the partition verifies with FULL
+    ///   checks. This is what makes post-heal tampering
+    ///   detectable even when `proven_end == 0` (there the
+    ///   freshly-healed and the converged-then-zeroed column
+    ///   files are byte-identical, so only the marker's lifetime
+    ///   can distinguish them).
+    ///   Best-effort: failures are logged; the next startup heal
+    ///   re-derives provenance. The unmarked common case is one
+    ///   cached hash lookup.
+    fn advance_heal_proof(&self, table: &str, date: Date, seq: u64, end_row: u64) {
+        let Some(root) = self.root() else { return };
+        let date_s = date.to_string();
+        let Some((floor, _end, horizon)) =
+            crate::partition::heal_proof_cached(root, table, &date_s)
+        else {
+            return;
+        };
+        if seq <= floor {
+            return;
+        }
+        if seq <= horizon {
+            if let Err(e) = crate::partition::write_heal_proof(
+                root,
+                &[(table.to_string(), date_s, seq, end_row, horizon)],
+            ) {
+                eprintln!(
+                    "[repl] heal-proof advance for {table:?} {date} failed ({e}); \
+                     marker remains at floor {floor}"
+                );
+            }
+        } else if let Err(e) =
+            crate::partition::clear_heal_proof_partitions(root, &[(table.to_string(), date_s)])
+        {
+            eprintln!(
+                "[repl] heal-proof expiry for {table:?} {date} failed ({e}); \
+                 marker remains at floor {floor}"
+            );
+        }
+    }
+
+    /// Round-3 heal-marker lifecycle, rewrite side: a
+    /// vacuum/seal/compress/close record rewrites the partition
+    /// wholesale, so any heal provenance for it expires here and
+    /// the partition verifies with full checks from now on.
+    /// Recurses into batches. Best-effort (logged).
+    fn clear_heal_proof_for_kind(&self, kind: &RecordKind) {
+        let Some(root) = self.root() else { return };
+        let mut keys: Vec<(String, String)> = Vec::new();
+        fn collect(kind: &RecordKind, keys: &mut Vec<(String, String)>) {
+            match kind {
+                RecordKind::Batch { entries } => {
+                    for e in entries {
+                        collect(e, keys);
+                    }
+                }
+                RecordKind::VacuumPartition { table, date, .. }
+                | RecordKind::CompressPartition { table, date, .. }
+                | RecordKind::SealPartition { table, date, .. }
+                | RecordKind::ClosePartition { table, date } => {
+                    keys.push((table.clone(), date.to_string()));
+                }
+                _ => {}
+            }
+        }
+        collect(kind, &mut keys);
+        if keys.is_empty() {
+            return;
+        }
+        keys.sort();
+        keys.dedup();
+        let live: Vec<(String, String)> = keys
+            .into_iter()
+            .filter(|(t, d)| crate::partition::heal_proof_cached(root, t, d).is_some())
+            .collect();
+        if !live.is_empty() {
+            if let Err(e) = crate::partition::clear_heal_proof_partitions(root, &live) {
+                eprintln!("[repl] heal-proof clear on rewrite record failed ({e})");
+            }
+        }
+    }
+
     /// Positionally apply one Append. Returns the publish target
     /// `(handle, date, visible_rows)` for the caller to publish
     /// after the whole record applied (see
@@ -3774,6 +3871,7 @@ impl crate::Engine {
                     .collect();
                 handle.pk_index().insert_keys(&keys);
             }
+            self.advance_heal_proof(table, date, record_seq, start_row + n);
             return Ok(Some((Arc::clone(&handle), date, (start_row + n) as usize)));
         }
         let skip = overlap as usize;
@@ -3826,6 +3924,7 @@ impl crate::Engine {
                 .collect();
             handle.pk_index().insert_keys(&keys);
         }
+        self.advance_heal_proof(table, date, record_seq, start_row + n);
         Ok(Some((handle, date, (start_row + n) as usize)))
     }
 
@@ -4845,10 +4944,14 @@ impl crate::Engine {
             plan.push((table, date, proven_rows, physical));
         }
         let mut marker_ok = true;
-        let marker_entries: Vec<(String, String, u64, u64)> = plan
+        // Horizon = last seq in the surviving WAL at heal time:
+        // SM re-apply advances the marker up to it; the first
+        // applied append above it clears the entry (round-3
+        // bounded lifecycle — see `HealProofEntry`).
+        let marker_entries: Vec<(String, String, u64, u64, u64)> = plan
             .iter()
             .filter(|(_, _, proven_rows, physical)| physical > proven_rows)
-            .map(|(t, d, p, _)| (t.clone(), d.to_string(), applied_floor, *p))
+            .map(|(t, d, p, _)| (t.clone(), d.to_string(), applied_floor, *p, last))
             .collect();
         if !marker_entries.is_empty() {
             if let Some(r) = &root {
@@ -4897,6 +5000,7 @@ impl crate::Engine {
                 );
             }
         };
+        let mut stale_clears: Vec<(String, String)> = Vec::new();
         for (table, date, proven_rows, physical) in plan {
             let handle = match self.lookup_table(&table) {
                 Ok(h) => h,
@@ -4905,6 +5009,19 @@ impl crate::Engine {
             if physical <= proven_rows {
                 if pre_marker.contains_key(&(table.clone(), date.to_string())) {
                     rewrite_sidecar(&table, date, &handle);
+                }
+                // Legacy/expired marker (round-3): horizon already
+                // at/below its floor (no catch-up appends remain
+                // for it to track) yet the applied floor has since
+                // moved past it — expire it now so this partition
+                // verifies with full checks. New-format markers
+                // with horizon > floor keep the advance path.
+                if let Some((mfloor, _mend, mhorizon)) =
+                    pre_marker.get(&(table.clone(), date.to_string()))
+                {
+                    if *mhorizon <= *mfloor && applied_floor > *mfloor {
+                        stale_clears.push((table.clone(), date.to_string()));
+                    }
                 }
                 continue;
             }
@@ -4945,6 +5062,16 @@ impl crate::Engine {
                     "[repl] startup heal: table {table:?} partition {date}: \
                      truncation to {proven_rows} rows failed ({e}); skipping"
                 ),
+            }
+        }
+        if !stale_clears.is_empty() {
+            if let Some(r) = &root {
+                if let Err(e) = crate::partition::clear_heal_proof_partitions(r, &stale_clears) {
+                    eprintln!(
+                        "[repl] startup heal: stale heal-marker expiry failed ({e}); \
+                         will retry next startup"
+                    );
+                }
             }
         }
         Ok(())
@@ -6769,7 +6896,7 @@ mod tests {
             let proof = crate::partition::read_heal_proof(dir.path());
             assert_eq!(
                 proof.get(&("trades".to_string(), "2026.12.11".to_string())),
-                Some(&(2, 2)),
+                Some(&(2, 2, 2)),
                 "heal marker must record (floor=2, proven_end=2): {proof:?}"
             );
             let storage = crate::partition::resolve_storage_dir(
@@ -6836,7 +6963,7 @@ mod tests {
                 .expect("pre-cut sidecar");
             crate::partition::write_heal_proof(
                 dir.path(),
-                &[("trades".to_string(), "2026.12.11".to_string(), 2, 2)],
+                &[("trades".to_string(), "2026.12.11".to_string(), 2, 2, 2)],
             )
             .expect("marker");
             for col in ["ts", "px"] {
@@ -6875,7 +7002,7 @@ mod tests {
                 .expect("pre-cut sidecar");
             crate::partition::write_heal_proof(
                 dir.path(),
-                &[("trades".to_string(), "2026.12.11".to_string(), 2, 2)],
+                &[("trades".to_string(), "2026.12.11".to_string(), 2, 2, 2)],
             )
             .expect("marker");
             let f = std::fs::OpenOptions::new()
@@ -6901,6 +7028,43 @@ mod tests {
                     .iter()
                     .all(|(_, s)| *s == crate::ColumnChecksumStatus::Ok),
                 "between-columns heal must refresh the sidecar: {report:?}"
+            );
+        }
+
+        // Round-3 marker lifecycle: heal with the second Append
+        // still in the surviving WAL (keep_seq=3, horizon=3,
+        // floor=2). Catch-up apply of seq 3 ADVANCES the marker
+        // to (3, 4, 3); the first fresh append (seq 4 > horizon)
+        // CLEARS it — full checks from then on.
+        {
+            let dir = tempfile::tempdir().expect("tempdir");
+            build(dir.path(), false, 3);
+            let (engine, state) = open(dir.path());
+            state.force_set_applied_persisted(2).expect("floor");
+            engine.heal_excess_rows_beyond_log(0).expect("heal");
+            assert_eq!(rows(&engine).len(), 2, "heal cuts to proven 2");
+            let proof = crate::partition::read_heal_proof(dir.path());
+            assert_eq!(
+                proof.get(&("trades".to_string(), "2026.12.11".to_string())),
+                Some(&(2, 2, 3)),
+                "marker must record (floor=2, proven=2, horizon=3): {proof:?}"
+            );
+            let catchup = crate::repl::LogRecord::new(3, 1, append(2, 12));
+            engine.apply_log_record(&catchup).expect("catch-up apply");
+            assert_eq!(rows(&engine).len(), 4);
+            let proof = crate::partition::read_heal_proof(dir.path());
+            assert_eq!(
+                proof.get(&("trades".to_string(), "2026.12.11".to_string())),
+                Some(&(3, 4, 3)),
+                "catch-up append must advance the marker: {proof:?}"
+            );
+            let fresh = crate::repl::LogRecord::new(4, 1, append(4, 14));
+            engine.apply_log_record(&fresh).expect("fresh apply");
+            assert_eq!(rows(&engine).len(), 6);
+            let proof = crate::partition::read_heal_proof(dir.path());
+            assert!(
+                proof.is_empty(),
+                "first post-horizon append must clear the marker: {proof:?}"
             );
         }
 
