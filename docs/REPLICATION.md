@@ -247,9 +247,16 @@ ride `admin_command`) is authenticated:
 `[len u32 LE][seq u64 LE][type u8][payload][mac 32]`, where the MAC
 is HMAC-SHA256 under a per-connection, per-direction key (below)
 over `seq || len || type || payload`, compared in constant time.
-`len ≤ 256 MiB` (`MAX_FRAME` in `src/repl/net.rs`), checked *before*
-allocating the frame buffer (and, for secure frames, a
-minimum-length check first); handshake frames, read from peers that
+`len ≤ 256 MiB` (`MAX_FRAME` in `src/repl/net.rs`) is the absolute
+bound, checked from the header *before* allocating anything; the
+receiver additionally caps each frame by message type (control
+frames - heartbeat/ack/admin/vote/subscribe/error - at 1 MiB, the
+snapshot manifest at 16 MiB; only Entries / SnapshotFile / Raft
+AppendEntries / Raft InstallSnapshot may approach 256 MiB). The
+body is then streamed in 8 KiB chunks with an incremental MAC and
+the buffer grows only as bytes actually arrive, so a peer that
+declares a huge frame and stalls cannot pin a declared-length
+allocation before MAC verification. Handshake frames, read from peers that
 have not authenticated yet, are capped at 64 KiB
 (`MAX_HANDSHAKE_FRAME`). Sequence numbers start at 0 per direction
 and increase by exactly one per frame. `PROTO_VERSION = 5`. All multi-byte integers in payloads
@@ -311,12 +318,20 @@ connection. That covers snapshot manifests/files and Raft
 AppendEntries/Vote/InstallSnapshot RPCs exactly like ordinary
 Entries — there is no unauthenticated post-handshake path.
 
-With no secret configured anywhere the server still accepts only
-loopback peers and refuses to start a non-loopback listener, and
-the same framing/sequence checks run over keys derived from the
-(public) transcript alone: that detects accidental corruption, it
-is *not* authentication, and it is loopback-only by construction.
-A node **with** a secret never accepts it: its proof checks fail
+With no secret configured the server **refuses to enable the
+replication/Raft listener (or a follower dial-out) at all** unless
+the operator passes the explicit `--repl-insecure-loopback` flag
+(`NodeConfig::allow_insecure_loopback` in-process), which starts
+the listener on loopback only and logs a startup WARNING: in that
+mode the handshake proof is public knowledge (session keys derive
+from the transcript alone), so *any local process* can read the
+replication stream - the checks detect accidental corruption,
+they are *not* authentication. Even in that mode the mutating
+admin operations (`promote`, `demote`, `compact`, `add-node`,
+`remove-node`) are refused without a secret; only `status` stays
+available for local diagnostics. A non-loopback bind without a
+secret is refused regardless of the flag. A node
+**with** a secret never accepts no-secret peers: its proof checks fail
 for a no-secret peer on either side. Wrong secrets, wrong
 protocol versions and garbage frames are rejected with an `Error`
 frame (or connection close) — never a panic. The MITM attacks
@@ -542,8 +557,10 @@ Over SQL (engine and PostgreSQL wire):
   after each write; also visible via `SHOW esuyo_last_write_seq`.
 
 Admin commands run over the replication listener (mutually
-HMAC-authenticated handshake plus per-frame MACs when a cluster
-secret is configured; loopback-only without one). After
+HMAC-authenticated handshake plus per-frame MACs under the cluster
+secret; without a secret the listener does not start unless
+`--repl-insecure-loopback` is passed, and the mutating operations
+below then stay refused). After
 `cargo build --release --bin esuyo-server`:
 
 ```sh
@@ -567,6 +584,7 @@ unknown admin operation). In Raft mode `compact` instead maps to the
 --repl-listen <addr|off>             (default 127.0.0.1:5433 for leader/replica)
 --follow <addr>                      (implies replica)
 --cluster-secret-file <path>
+--repl-insecure-loopback            (allow no-secret repl/Raft listener, loopback only; WARNING logged)
 --node-id <id>
 --wal-sync <always|batch|none>       (default batch)
 --wal-dir <path>                     (default <data-dir>/wal)

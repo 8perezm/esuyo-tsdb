@@ -30,15 +30,29 @@ const FALLBACK_QUERY_MEMORY_LIMIT_BYTES: u64 = 1024 * 1024 * 1024;
 /// Process-wide budget when the machine's memory size cannot be read.
 const FALLBACK_TOTAL_MEMORY_LIMIT_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 
-/// Default per-query budget: half of the memory available to this process.
+/// Hard ceiling for either default budget (round 4, B2): the old
+/// defaults (half / three quarters of RAM) let a handful of
+/// concurrent materialising queries pin tens of GB before `53200`
+/// fired - and the charges understated real RSS (the parser AST was
+/// not charged at all). Both defaults are now capped at 4 GiB.
+const MAX_DEFAULT_LIMIT_BYTES: u64 = 4 * 1024 * 1024 * 1024;
+
+/// Default per-query budget: an eighth of the memory available to
+/// this process, capped at 4 GiB.
 pub fn default_query_limit() -> u64 {
-    available_memory().map_or(FALLBACK_QUERY_MEMORY_LIMIT_BYTES, |m| m / 2)
+    available_memory().map_or(FALLBACK_QUERY_MEMORY_LIMIT_BYTES, |m| {
+        (m / 8).min(MAX_DEFAULT_LIMIT_BYTES)
+    })
 }
 
-/// Default budget across all active queries: three quarters of the memory
-/// available to this process.
+/// Default budget across all active queries: a quarter of the memory
+/// available to this process, capped at 4 GiB (so on a large host
+/// the process-wide budget, not a single query, is what stops two
+/// concurrent ~4 GiB queries from coexisting).
 pub fn default_total_limit() -> u64 {
-    available_memory().map_or(FALLBACK_TOTAL_MEMORY_LIMIT_BYTES, |m| m / 4 * 3)
+    available_memory().map_or(FALLBACK_TOTAL_MEMORY_LIMIT_BYTES, |m| {
+        (m / 4).min(MAX_DEFAULT_LIMIT_BYTES)
+    })
 }
 
 /// Physical memory, or the container's cgroup v2 limit when that is lower.
@@ -130,6 +144,34 @@ thread_local! {
 /// as with the decoded-column cache, the last engine opened wins.
 pub(crate) fn set_total_limit(bytes: u64) {
     GLOBAL.limit.store(bytes, Ordering::Relaxed);
+}
+
+/// A reservation of `bytes` against the process-wide total alone,
+/// released on drop. Used by the pre-parse VALUES/AST cost check
+/// (`Engine::parse_one`): the estimate is reserved for the duration
+/// of the parse itself, so a second concurrent oversized parse is
+/// refused (53200, total limit) *before* it builds its AST - while
+/// the first query's real charges take over against the total in
+/// planning/execution. `bytes == 0` and a disabled total limit
+/// (`0`) make this a no-op reservation.
+pub(crate) struct GlobalReservation {
+    bytes: u64,
+}
+
+impl GlobalReservation {
+    pub(crate) fn try_reserve(bytes: u64) -> Result<Self> {
+        GLOBAL.reserve(bytes)?;
+        Ok(GlobalReservation { bytes })
+    }
+}
+
+impl Drop for GlobalReservation {
+    fn drop(&mut self) {
+        if self.bytes > 0 {
+            GLOBAL.release(self.bytes);
+            self.bytes = 0;
+        }
+    }
 }
 
 /// Parse a byte limit: a bare integer is bytes; suffixes `kb`/`mb`/`gb`
@@ -334,6 +376,16 @@ mod tests {
         TEST_GLOBAL.used.store(0, Ordering::Relaxed);
         TEST_GLOBAL.limit.store(0, Ordering::Relaxed);
         guard
+    }
+
+    #[test]
+    fn default_limits_are_capped_at_4gib() {
+        // Round 4 (B2): defaults are min(RAM/8, 4 GiB) per query and
+        // min(RAM/4, 4 GiB) in total - never the old RAM/2 / 3RAM/4.
+        assert!(default_query_limit() <= 4 * 1024 * 1024 * 1024);
+        assert!(default_total_limit() <= 4 * 1024 * 1024 * 1024);
+        assert!(default_query_limit() > 0);
+        assert!(default_total_limit() >= default_query_limit());
     }
 
     #[test]
