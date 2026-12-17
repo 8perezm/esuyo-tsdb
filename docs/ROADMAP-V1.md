@@ -214,7 +214,7 @@ because it is the one that decides cluster safety. Batches that touch
 
 ## 8. Open bugs and findings
 
-Open: 59 (H 12, M 37, L 10) - Fixed on branch: 33 - Closed so far: 52 (see ROADMAP-V1-CLOSED.md)
+Open: 61 (H 12, M 37, L 12) - Fixed on branch: 33 - Closed so far: 52 (see ROADMAP-V1-CLOSED.md)
 
 Everything known and not yet fixed, so nothing is forgotten. Severity: H =
 wrong answer, data loss, crash or security hole; M = wrong behaviour with a
@@ -269,6 +269,8 @@ CURRENT state in one or two sentences, not a log of dated updates.
 | M | Two flaky lib tests at the network-branch integration gate (`chunked_delete_marker_replay_survives_split_watermark`, `checkpoint_worker_certifies_only_sampled_prefix`): a sibling armed a process-global epoch-marker fault. Fixed on `fix/flaky-tests2` with a serial lock; 0/200 failures; review GO. | `fix/flaky-tests2` | `docs/review-flaky-tests2.md` | Fixed on fix/flaky-tests2 (Reviewed GO) |
 | M | Guarded division still raises `22012` for rows the result discards: a division inside `JOIN ... ON`, an outer filter over a subquery/CTE, and `LIMIT` discarding a zero divisor in the same chunk. Pre-existing vs main, not introduced by round 7; owner accepted as a follow-up at the GO merge. | `fix/fuzz-sql6` (merged) | `docs/review-fuzz-sql6.md` F-6-1, F-6-2 | Open |
 | M | cluster batch A | Raft chaos (seed 61) fails about 1 run in 3 on plain main: after a leader kill the resumed gateway ingest sees one client error at several steps. Needs a look at writes in flight during a leader change and at the harness expectation. | e2e gate 2026-12-17 | Open |
+| L | `tests/select_stream.rs` `stalled_stream_statement_timeout_frees_blocking_thread` and `cancel_request_aborts_stalled_stream` fail under CPU load (19 of 30 runs on plain `main` at 8 burners; pass at normal load): the test assumes the loopback buffer fills so the stream stalls; a fast CPU lets the whole stream complete before the 200 ms timeout. Make the test independent of buffer size (larger result or a smaller socket buffer). | next flaky-tests batch | `docs/review-flaky-tests2.md` (branch `review/flaky-tests2`) | Open |
+| L | `repl::apply::tests::throttled_checkpoint_runs_detached_and_advances_watermark` failed 1 of 20 on `fix/flaky-tests2` at load 24 on its unchanged 15 s deadline; `tests/ops.rs` metrics-port test fails only under artificial load. | next flaky-tests batch | `docs/review-flaky-tests2.md` | Open |
 | M | Three branches changed the same periodic-checkpoint code in `src/repl/apply.rs` (`fix/finance1`, `fix/tiering2`, `fix/durability`; 2, 1 and 7 conflict hunks). finance1 and durability merged in `eac19b1`; `fix/tiering2` still unmerged and must rerun the checkpoint unit tests and insert A/B. | open | queue | Open |
 | M | Finance fixes still open: `count(DISTINCT)` typed kernel, `first()/last()/corr() OVER`, window inside aggregate, `TABLESAMPLE`, on-disk size of the `syncfs` stall, second full gate. | `fix/finance1` (merged) | finance fix report | Open |
 | M | Open: SCRAM salt oracle (known user's salt varies per connection, unknown user's is deterministic, two connections tell them apart, `docs/review-wirefuzz2.md` M2-1) and four stalled 64 MiB frames holding the 256 MiB budget with idle timeout off by default (M2-2). Fixed on main: parallel-burst and empty-user throttle bypass. | `fix/wirefuzz2` | H2 review M2-1 to M2-3 | Open |
