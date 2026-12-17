@@ -1997,6 +1997,69 @@ fn lex(sql: &str) -> Vec<Tok> {
     out
 }
 
+/// First two `Word` tokens of `sql` (lowercased), scanning only the
+/// statement prefix (whitespace/comments skipped, mirroring `lex`).
+/// Empty string when the token is absent or not a word. This is the
+/// R9 speed fix for the role-statement classifiers: they previously
+/// ran `lex` over the ENTIRE statement text on every statement —
+/// for a 1000-row `INSERT ... VALUES` that is thousands of token
+/// allocations before the fast-insert path even runs (measured
+/// +15-18% on multi-row INSERT). Role/grant statements themselves
+/// still lex in full inside the dispatch paths.
+fn first_two_words(sql: &str) -> (String, String) {
+    fn scan_word(bytes: &[u8], i: &mut usize) -> String {
+        // Skip whitespace and comments (same shapes as `lex`).
+        loop {
+            while *i < bytes.len() && matches!(bytes[*i], b' ' | b'\t' | b'\n' | b'\r') {
+                *i += 1;
+            }
+            if bytes.get(*i) == Some(&b'-') && bytes.get(*i + 1) == Some(&b'-') {
+                while *i < bytes.len() && bytes[*i] != b'\n' {
+                    *i += 1;
+                }
+                continue;
+            }
+            if bytes.get(*i) == Some(&b'/') && bytes.get(*i + 1) == Some(&b'*') {
+                *i += 2;
+                while *i + 1 < bytes.len() && !(bytes[*i] == b'*' && bytes[*i + 1] == b'/') {
+                    *i += 1;
+                }
+                *i = (*i + 2).min(bytes.len());
+                continue;
+            }
+            break;
+        }
+        let start = *i;
+        while *i < bytes.len()
+            && (bytes[*i].is_ascii_alphanumeric()
+                || bytes[*i] == b'_'
+                || bytes[*i] == b'$'
+                || bytes[*i] >= 0x80)
+        {
+            *i += 1;
+        }
+        if *i == start {
+            // Not a word start (quote, paren, operator, ...): mirror
+            // `lex` reporting a non-Word token by returning empty.
+            // Consume one byte so a second call still progresses.
+            *i = (*i + 1).min(bytes.len());
+            return String::new();
+        }
+        // SAFETY of slicing: word bytes are ASCII or >=0x80 (UTF-8
+        // continuation); the slice is a whole &str span of `sql`.
+        String::from_utf8_lossy(&bytes[start..*i]).to_ascii_lowercase()
+    }
+    let bytes = sql.as_bytes();
+    let mut i = 0usize;
+    let first = scan_word(bytes, &mut i);
+    let second = if first.is_empty() {
+        String::new()
+    } else {
+        scan_word(bytes, &mut i)
+    };
+    (first, second)
+}
+
 fn utf8_len(b: u8) -> usize {
     if b < 0x80 {
         1
@@ -2112,16 +2175,15 @@ impl<'a> Cursor<'a> {
 /// parser. Also used by the pgwire extended-protocol parse/describe
 /// hooks so prepared role/grant DDL works (R4-4).
 pub(crate) fn is_role_statement_sql(sql: &str) -> bool {
-    let toks = lex(sql);
-    let first = match toks.first() {
-        Some(Tok::Word(w)) => w.as_str(),
-        _ => return false,
-    };
-    let second = match toks.get(1) {
-        Some(Tok::Word(w)) => w.as_str(),
-        Some(Tok::Ident(_)) => "",
-        _ => "",
-    };
+    // R9 speed fix: prefix scan only (see try_role_statement); the
+    // ALTER TABLE ... OWNER check below still lexes in full, but
+    // only for ALTER TABLE statements.
+    let (first_owned, second_owned) = first_two_words(sql);
+    let first = first_owned.as_str();
+    let second = second_owned.as_str();
+    if first.is_empty() {
+        return false;
+    }
     if (first == "create" && (second == "role" || second == "user" || second == "sequence"))
         || (first == "alter" && (second == "role" || second == "user"))
         || (first == "drop" && (second == "role" || second == "user" || second == "sequence"))
@@ -2135,6 +2197,7 @@ pub(crate) fn is_role_statement_sql(sql: &str) -> bool {
     }
     // ALTER TABLE [IF EXISTS] <table> OWNER TO <role>
     if first == "alter" && second == "table" {
+        let toks = lex(sql);
         let mut cur = Cursor::new(&toks);
         cur.eat_word("alter");
         cur.eat_word("table");
@@ -2236,6 +2299,41 @@ impl crate::Engine {
             .unwrap_or_else(|p| p.into_inner()) = Some(name.to_string());
     }
 
+    /// Record the verifiers for the configured bootstrap password
+    /// (R9-1), set by the wire server at startup. The synthesized
+    /// virtual bootstrap row carries them, so materialising that row
+    /// via a non-password ALTER ROLE keeps the configured login
+    /// working (PostgreSQL parity). No password policy is applied to
+    /// the configured password here — it was already accepted (with
+    /// at most a startup warning) by the server front-end.
+    pub fn set_bootstrap_verifier(&self, verifier: String, md5_hex: String) {
+        *self
+            .bootstrap_verifier
+            .write()
+            .unwrap_or_else(|p| p.into_inner()) = Some((verifier, md5_hex));
+    }
+
+    fn bootstrap_verifier_pair(&self) -> Option<(String, String)> {
+        self.bootstrap_verifier
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+    }
+
+    /// The synthesized virtual bootstrap row: oid 10, LOGIN,
+    /// SUPERUSER, carrying the configured bootstrap verifiers when
+    /// the wire server supplied them (R9-1).
+    fn synth_bootstrap_def(&self, name: &str) -> RoleDef {
+        let mut r = RoleDef::new(10, name);
+        r.login = true;
+        r.superuser = true;
+        if let Some((verifier, md5_hex)) = self.bootstrap_verifier_pair() {
+            r.verifier = Some(verifier);
+            r.md5_hex = Some(md5_hex);
+        }
+        r
+    }
+
     /// Snapshot of the role catalog (cloned; catalogs are small).
     pub fn roles_snapshot(&self) -> RoleCatalog {
         (**self.roles.read().unwrap_or_else(|p| p.into_inner())).clone()
@@ -2270,10 +2368,7 @@ impl crate::Engine {
             return Some(r.clone());
         }
         if name == self.bootstrap_user_name() {
-            let mut r = RoleDef::new(10, name);
-            r.login = true;
-            r.superuser = true;
-            return Some(r);
+            return Some(self.synth_bootstrap_def(name));
         }
         None
     }
@@ -2289,10 +2384,7 @@ impl crate::Engine {
         let mut out: Vec<RoleDef> = cat.roles.values().cloned().collect();
         let bootstrap = self.bootstrap_user_name();
         if !cat.roles.contains_key(&bootstrap) {
-            let mut r = RoleDef::new(10, &bootstrap);
-            r.login = true;
-            r.superuser = true;
-            out.push(r);
+            out.push(self.synth_bootstrap_def(&bootstrap));
         }
         out.sort_by_key(|r| r.oid);
         out
@@ -3684,9 +3776,11 @@ impl crate::Engine {
             return Ok(r.clone());
         }
         if name == self.bootstrap_user_name() {
-            let mut r = RoleDef::new(10, name);
-            r.login = true;
-            r.superuser = true;
+            // R9-1: the materialised row carries the configured
+            // bootstrap verifiers (when the wire server supplied
+            // them), so a non-password ALTER ROLE on the virtual
+            // bootstrap does not strand the configured login.
+            let r = self.synth_bootstrap_def(name);
             cat.roles.insert(name.to_string(), r.clone());
             return Ok(r);
         }
@@ -3723,17 +3817,17 @@ impl crate::Engine {
         sql: &str,
         cancel: Option<&crate::sql::cancel::CancelToken>,
     ) -> Option<Result<QueryResult>> {
-        let toks = lex(sql);
-        let first = match toks.first() {
-            Some(Tok::Word(w)) => w.as_str(),
-            _ => return None,
-        };
-        let second = match toks.get(1) {
-            Some(Tok::Word(w)) => w.as_str(),
-            Some(Tok::Ident(_)) => "",
-            _ => "",
-        };
-        let ident = self.session_identity_for(None);
+        // R9 speed fix: decide from the first two words only. The
+        // previous version lexed the whole statement (and built an
+        // identity snapshot) for EVERY statement, including plain
+        // INSERT ... VALUES with thousands of literal tokens, before
+        // the fast-insert path ran — an O(statement-text) tax on
+        // every superuser statement. Full lex + identity are now
+        // paid only by actual role/grant/owner statements.
+        let (first, second) = first_two_words(sql);
+        if first.is_empty() {
+            return None;
+        }
         let is_role_stmt = (first == "create"
             && (second == "role" || second == "user" || second == "sequence"))
             || (first == "alter" && (second == "role" || second == "user"))
@@ -3745,21 +3839,31 @@ impl crate::Engine {
             || (first == "alter" && second == "default");
         // Internal gateway channel: SELECT esuyo_role_verifier('x')
         if !is_role_stmt {
-            if let Some(res) = self.try_internal_role_query(&toks, &ident) {
-                return Some(res);
+            if first == "select" && second == "esuyo_role_verifier" {
+                let toks = lex(sql);
+                let ident = self.session_identity_for(None);
+                if let Some(res) = self.try_internal_role_query(&toks, &ident) {
+                    return Some(res);
+                }
             }
             // ALTER TABLE|VIEW|SEQUENCE|FUNCTION ... OWNER TO (also
             // handled here so the planner never sees the unsupported
             // form). R5-2: ALTER VIEW OWNER TO was missing, which
             // made the view owner-rights model untestable via the
             // supported path.
-            if first == "alter" && matches!(second, "table" | "view" | "sequence" | "function") {
-                if let Some(res) = self.try_alter_object_owner(second, &toks, &ident, cancel) {
+            if first == "alter"
+                && matches!(second.as_str(), "table" | "view" | "sequence" | "function")
+            {
+                let toks = lex(sql);
+                let ident = self.session_identity_for(None);
+                if let Some(res) = self.try_alter_object_owner(&second, &toks, &ident, cancel) {
                     return Some(res);
                 }
             }
             return None;
         }
+        let toks = lex(sql);
+        let ident = self.session_identity_for(None);
         Some(self.dispatch_role_statement(&toks, &ident, cancel))
     }
 
@@ -5253,7 +5357,7 @@ impl crate::Engine {
             }
         }
         let executor = ident.current_user.clone();
-        let (cat, base, ticket) = self.mutate_catalog(|cat, _eng| {
+        let (cat, base, ticket) = self.mutate_catalog(|cat, eng| {
             for m in &members {
                 for r in &roles {
                     if revoke {
@@ -5304,11 +5408,16 @@ impl crate::Engine {
                         }
                     }
                     // Materialize the member row if it was the
-                    // virtual bootstrap role.
+                    // virtual bootstrap role (with the configured
+                    // verifiers when known — R9-1).
                     if !cat.roles.contains_key(m) {
-                        let mut def = RoleDef::new(10, m);
-                        def.login = true;
-                        def.superuser = m == &ident.bootstrap_user;
+                        let def = if m == &ident.bootstrap_user {
+                            eng.synth_bootstrap_def(m)
+                        } else {
+                            let mut def = RoleDef::new(10, m);
+                            def.login = true;
+                            def
+                        };
                         cat.roles.insert(m.clone(), def);
                     }
                 }

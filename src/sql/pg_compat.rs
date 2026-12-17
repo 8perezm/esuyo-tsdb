@@ -7341,8 +7341,9 @@ fn set_expr_is_catalog_only_or_no_from(body: &sast::SetExpr) -> bool {
 }
 
 /// Names (lowercased) of CTEs defined anywhere in the statement whose
-/// bodies reach a user table — directly, transitively through other
-/// CTEs, or only inside a nested expression subquery. Recursive
+/// bodies reach a user table — directly or transitively through other
+/// CTEs. Only structural WITH clauses are collected (see
+/// collect_cte_defs_query for why expressions are not walked). Recursive
 /// CTEs reference themselves in FROM, so they never qualify as
 /// catalog-only and are always tainted (conservative). Used by the
 /// ARRAY-subquery gate (R8-2) so a subquery over (or shadowing a
@@ -7410,21 +7411,23 @@ fn collect_cte_defs_query(q: &sast::Query, out: &mut Vec<(String, sast::Query)>)
         }
     }
     collect_cte_defs_set_expr(&q.body, out);
-    // WITH clauses inside expression subqueries (ARRAY / EXISTS /
-    // scalar) reachable from this query's expressions.
-    let _ = walk_query_read(q, &mut |e| {
-        match e {
-            sast::Expr::Subquery(sub) => collect_cte_defs_query(sub, out),
-            sast::Expr::Exists { subquery: sub, .. } => collect_cte_defs_query(sub, out),
-            sast::Expr::Function(f) => {
-                if let sast::FunctionArguments::Subquery(sub) = &f.args {
-                    collect_cte_defs_query(sub, out);
-                }
-            }
-            _ => {}
-        }
-        Ok(())
-    });
+    // R9 speed fix: deliberately NO walk over this query's
+    // expressions. The R8 version called walk_query_read over every
+    // expression of every statement just to find WITH clauses inside
+    // expression subqueries — a second full AST walk per statement
+    // (measured +31.6% on multi-row INSERT ... VALUES, scaling with
+    // the number of value expressions). CTEs defined inside an
+    // expression subquery cannot be referenced from outside it, and
+    // inside it the ARRAY gate's own checks apply: the subquery-local
+    // AST check (query_is_catalog_only_or_no_from recurses into the
+    // subquery's own WITH bodies) plus the gate's text scan over the
+    // subquery. Taint is therefore collected only from structural
+    // WITH clauses (query/CTE bodies, set-operation arms, FROM
+    // derived tables), which is exactly the set of CTE names an
+    // ARRAY subquery in this statement can reference by name. For
+    // statements without WITH (plain INSERT ... VALUES, simple
+    // SELECT/UPDATE/DELETE) this costs one structural pass over the
+    // FROM tree and collects nothing — no expression visits at all.
 }
 
 fn collect_cte_defs_set_expr(body: &sast::SetExpr, out: &mut Vec<(String, sast::Query)>) {

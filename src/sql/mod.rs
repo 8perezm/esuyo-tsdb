@@ -344,6 +344,14 @@ pub struct Engine {
     pub(crate) terminated_role_sessions: std::sync::Mutex<std::collections::HashSet<u64>>,
     /// Bootstrap single `--user` identity (virtual superuser, oid 10).
     pub(crate) bootstrap_user: std::sync::RwLock<Option<String>>,
+    /// Verifiers (SCRAM, MD5-hex) for the *configured* bootstrap
+    /// password, set by the wire server at startup (R9-1). The
+    /// synthesized virtual bootstrap row carries them so that
+    /// materialising the row (any non-password ALTER ROLE on the
+    /// bootstrap) never strands the configured login. Node-local
+    /// only; never persisted on its own — the materialised catalog
+    /// row carries the same verifiers once written.
+    pub(crate) bootstrap_verifier: std::sync::RwLock<Option<(String, String)>>,
     /// `LISTEN`/`NOTIFY` subscription hub (`sql::notify`): node-local,
     /// never logged or replicated.
     pub(crate) notify_hub: Arc<notify::NotifyHub>,
@@ -396,6 +404,7 @@ impl Engine {
             role_conn_reservations: std::sync::Mutex::new(std::collections::HashMap::new()),
             terminated_role_sessions: std::sync::Mutex::new(std::collections::HashSet::new()),
             bootstrap_user: std::sync::RwLock::new(None),
+            bootstrap_verifier: std::sync::RwLock::new(None),
             notify_hub: Arc::new(notify::NotifyHub::default()),
             row_locks: Arc::new(locks::LockManager::default()),
         }
@@ -453,6 +462,7 @@ impl Engine {
             role_conn_reservations: std::sync::Mutex::new(std::collections::HashMap::new()),
             terminated_role_sessions: std::sync::Mutex::new(std::collections::HashSet::new()),
             bootstrap_user: std::sync::RwLock::new(None),
+            bootstrap_verifier: std::sync::RwLock::new(None),
             notify_hub: Arc::new(notify::NotifyHub::default()),
             row_locks: Arc::new(locks::LockManager::default()),
         };

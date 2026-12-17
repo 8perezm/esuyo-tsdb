@@ -381,6 +381,19 @@ impl ServerInner {
                 config.password.as_deref(),
                 "server",
             );
+            // R9-1: record the configured bootstrap identity and its
+            // verifiers on the engine so the synthesized/materialised
+            // bootstrap row carries them (a non-password ALTER ROLE
+            // on the virtual bootstrap must not strand this login).
+            // Verifiers only — no password policy is applied to the
+            // configured password (warn-only above, as before).
+            engine.set_bootstrap_user(&config.user);
+            if let Some(pw) = config.password.as_deref() {
+                if let Ok((verifier, md5_hex)) = crate::sql::roles::make_verifiers(pw, &config.user)
+                {
+                    engine.set_bootstrap_verifier(verifier, md5_hex);
+                }
+            }
         }
         let manager = Arc::new(ConnectionManager::new());
         let replication_state = config.replication.clone().or_else(|| engine.replication());

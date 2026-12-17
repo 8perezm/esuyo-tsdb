@@ -526,6 +526,118 @@ async fn wire_auth_per_role() {
     }
 }
 
+/// R9-1: a non-password ALTER ROLE on the virtual bootstrap
+/// superuser materialises its catalog row; the row must carry the
+/// configured bootstrap credential so the configured password keeps
+/// working (PostgreSQL parity), in every password auth mode. The
+/// configured password here is deliberately weak (`bootpw`): the
+/// password policy must NOT be applied to it at materialisation.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn wire_alter_bootstrap_keeps_configured_password() {
+    for auth in [AuthMode::Scram, AuthMode::Md5, AuthMode::Cleartext] {
+        let engine = Arc::new(seeded());
+        let server: ServerHandle = pg_start(engine.clone(), pg_config(auth))
+            .await
+            .expect("pg start");
+        let addr = server.local_addr();
+
+        // login with the configured password BEFORE any ALTER
+        let boot = connect_as(addr, "esuyo", "bootpw")
+            .await
+            .unwrap_or_else(|e| panic!("{auth:?} bootstrap login before ALTER: {e}"));
+        boot.simple_query("SELECT 1")
+            .await
+            .expect("bootstrap select");
+        // materialising ALTERs, each done by the bootstrap itself
+        for sql in [
+            "ALTER ROLE esuyo CONNECTION LIMIT 7",
+            "ALTER ROLE esuyo VALID UNTIL 'infinity'",
+            "ALTER ROLE esuyo SET statement_timeout = '1s'",
+        ] {
+            boot.simple_query(sql)
+                .await
+                .unwrap_or_else(|e| panic!("{auth:?} {sql}: {e}"));
+        }
+        drop(boot);
+
+        // AFTER materialisation the configured password must still
+        // work (pre-fix this failed with 28P01: empty verifier).
+        let boot = connect_as(addr, "esuyo", "bootpw")
+            .await
+            .unwrap_or_else(|e| panic!("{auth:?} bootstrap login after ALTERs: {e}"));
+        boot.simple_query("SELECT 1")
+            .await
+            .expect("bootstrap select after ALTERs");
+        boot.simple_query("INSERT INTO t VALUES (9, 'z', 9.5)")
+            .await
+            .expect("bootstrap still superuser/writer after ALTERs");
+        drop(boot);
+
+        // edge: a wrong password is still refused after materialisation
+        let err = connect_as(addr, "esuyo", "wrongpw").await.unwrap_err();
+        assert_eq!(
+            err.code().map(|c| c.code()),
+            Some("28P01"),
+            "{auth:?}: {err}"
+        );
+        drop(server);
+    }
+}
+
+/// R9-1 engine level: once the wire server has recorded the
+/// configured bootstrap verifiers, the synthesized virtual row and
+/// the row materialised by a non-password ALTER both carry them.
+#[test]
+fn r9_materialized_bootstrap_carries_configured_verifier() {
+    let e = seeded();
+    let (verifier, md5_hex) = esuyo_tsdb::sql::roles::make_verifiers("bootpw", "esuyo").unwrap();
+    e.set_bootstrap_verifier(verifier, md5_hex);
+    // virtual row already carries the configured credential
+    assert!(
+        e.verify_role_cleartext("esuyo", b"bootpw"),
+        "virtual bootstrap row must verify the configured password"
+    );
+    e.execute("ALTER ROLE esuyo CONNECTION LIMIT 7").unwrap();
+    assert!(
+        e.verify_role_cleartext("esuyo", b"bootpw"),
+        "materialised bootstrap row must keep the configured password"
+    );
+    assert!(!e.verify_role_cleartext("esuyo", b"wrongpw"));
+    let def = e.role_def("esuyo").unwrap();
+    assert!(def.verifier.is_some() && def.md5_hex.is_some(), "{def:?}");
+    assert_eq!(def.connlimit, 7);
+    // an explicit PASSWORD change still replaces the credential
+    e.execute("ALTER ROLE esuyo PASSWORD 'Newboot!Passw0rd1'")
+        .unwrap();
+    assert!(!e.verify_role_cleartext("esuyo", b"bootpw"));
+    assert!(e.verify_role_cleartext("esuyo", b"Newboot!Passw0rd1"));
+}
+
+/// R9 speed fix regression: the role-statement classifier now scans
+/// only the first two words (no full lex), so comment-prefixed role
+/// DDL must still dispatch, and a long literal VALUES statement must
+/// still insert (and not be mistaken for role DDL).
+#[test]
+fn r9_role_prefix_scan_handles_comments_and_long_values() {
+    let e = seeded();
+    e.execute("-- leading comment\nCREATE ROLE r9c LOGIN PASSWORD 'Str0ng!Passw0rd'")
+        .unwrap();
+    e.execute("/* block */ ALTER ROLE r9c CONNECTION LIMIT 3")
+        .unwrap();
+    assert_eq!(e.role_def("r9c").unwrap().connlimit, 3);
+    // long multi-row VALUES (thousands of literal tokens) inserts fine
+    let mut vals = String::from("INSERT INTO t VALUES ");
+    for i in 0..2000 {
+        if i > 0 {
+            vals.push(',');
+        }
+        vals.push_str(&format!("({i}, 'x', 1.5)"));
+    }
+    e.execute(&vals).unwrap();
+    // comment-prefixed non-role statement still executes normally
+    e.execute("-- hi\nSELECT a FROM t").unwrap();
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn wire_trust_requires_login_role() {
     let engine = Arc::new(seeded());
@@ -880,6 +992,39 @@ async fn gateway_role_smoke() {
             assert_eq!(err.code().map(|c| c.code()), Some("28P01"), "{err}");
         }
     }
+
+    // R9-1 via the gateway: a non-password ALTER ROLE on the
+    // bootstrap must not strand the configured gateway password.
+    // (The backend here is Trust, so ServerInner did not record the
+    // verifier; record the gateway-configured one explicitly, as a
+    // SCRAM PG start does for its configured password.)
+    let (boot_verifier, boot_md5) =
+        esuyo_tsdb::sql::roles::make_verifiers("gwbootpw", "esuyo").unwrap();
+    engine.set_bootstrap_verifier(boot_verifier, boot_md5);
+    let boot = connect_as(gw_addr, "esuyo", "gwbootpw")
+        .await
+        .expect("gateway bootstrap login before ALTER");
+    for sql in [
+        "ALTER ROLE esuyo CONNECTION LIMIT 7",
+        "ALTER ROLE esuyo VALID UNTIL 'infinity'",
+        "ALTER ROLE esuyo SET statement_timeout = '1s'",
+    ] {
+        boot.simple_query(sql)
+            .await
+            .unwrap_or_else(|e| panic!("gateway {sql}: {e}"));
+    }
+    drop(boot);
+    assert!(
+        engine.verify_role_cleartext("esuyo", b"gwbootpw"),
+        "materialised bootstrap row must keep the configured password"
+    );
+    let boot = connect_as(gw_addr, "esuyo", "gwbootpw")
+        .await
+        .expect("gateway bootstrap login after ALTERs");
+    boot.simple_query("SELECT 1")
+        .await
+        .expect("gateway bootstrap select after ALTERs");
+    drop(boot);
 
     drop(gw);
     drop(pg);
