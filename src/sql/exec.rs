@@ -2389,6 +2389,20 @@ fn compress_entries(
     table_name: &str,
     dates: &[crate::types::Date],
 ) -> Result<Vec<crate::repl::RecordKind>> {
+    // Settle in-flight background vacuums before capturing any
+    // source descriptor: followers settle seal+vacuum at the apply
+    // barrier before applying CompressPartition, so a vacuum still
+    // publishing here would make the recorded descriptor name the
+    // pre-vacuum layout while followers apply against the
+    // post-vacuum one (layout fence). Seals are settled by the
+    // caller before planning; the closes logged since then apply
+    // synchronously and schedule no new seal, but settle vacuums
+    // late enough to cover any job an earlier apply scheduled.
+    if let Some(root) = engine.root() {
+        let targets: Vec<(String, crate::types::Date)> =
+            dates.iter().map(|d| (table_name.to_string(), *d)).collect();
+        crate::bg_vacuum::wait_partitions_settled(root, &targets);
+    }
     let handle = engine.lookup_table(table)?;
     let mut entries = Vec::new();
     for d in dates {
@@ -7656,14 +7670,48 @@ fn execute_update(
                 }
             }
         }
-        update_returning_rows = Some(returning_result(
-            engine,
-            schema,
-            returning,
-            &captured,
-            total_matched as usize,
-            now_ns,
-        )?);
+        // Replicated explicit-tx RETURNING: intern the captured
+        // strings into the block's detached arena and resolve
+        // through its merged snapshot (the live dictionary must not
+        // gain execution-time ids; see `explicit_tx_dict_ids`).
+        update_returning_rows = Some(
+            if engine.explicit_tx_is_active_current() && engine.replication().is_some() {
+                let sid = super::sequences::current_session_id();
+                for col in &captured {
+                    if matches!(col, ColumnData::SymbolStr(_)) {
+                        let _ = engine.explicit_tx_dict_ids(sid, col)?;
+                    }
+                }
+                match engine.explicit_tx_staged_snapshot(sid) {
+                    Some(snap) => returning_result_in(
+                        engine,
+                        schema,
+                        returning,
+                        &captured,
+                        total_matched as usize,
+                        now_ns,
+                        &snap,
+                    )?,
+                    None => returning_result(
+                        engine,
+                        schema,
+                        returning,
+                        &captured,
+                        total_matched as usize,
+                        now_ns,
+                    )?,
+                }
+            } else {
+                returning_result(
+                    engine,
+                    schema,
+                    returning,
+                    &captured,
+                    total_matched as usize,
+                    now_ns,
+                )?
+            },
+        );
     }
 
     // Explicit transaction block: encode the absolute successor
@@ -7682,7 +7730,20 @@ fn execute_update(
             if s.successor_patches.is_empty() {
                 for (col_idx, positions, values) in &s.successor {
                     let def = &schema[*col_idx];
-                    let symbol_ids = intern_successor_symbols(engine, def, values)?;
+                    // Replicated blocks: encode cells with detached
+                    // tx-dictionary ids (frozen base + tx arena), never
+                    // live ids assigned at execution time — the commit
+                    // record ships typed strings and apply interns
+                    // them in log order on every node, so live
+                    // interning here would diverge node dictionaries.
+                    let symbol_ids = if engine.replication().is_some() {
+                        match engine.explicit_tx_dict_ids(sid, values)? {
+                            Some(ids) => Some(ids),
+                            None => intern_successor_symbols(engine, def, values)?,
+                        }
+                    } else {
+                        intern_successor_symbols(engine, def, values)?
+                    };
                     let (width, cells) = crate::partition::patch_cells_from_values(
                         def,
                         values,
@@ -13547,6 +13608,11 @@ pub(crate) struct BuiltInsert {
     /// holds the materialised proposed rows and the statement runs
     /// through `execute_insert_on_conflict` instead of a plain append.
     pub(crate) upsert: bool,
+    /// Replicated staged INSERT with RETURNING: detached-overlay
+    /// snapshot resolving the capture's not-yet-interned strings
+    /// (the live dictionary stays untouched until COMMIT applies in
+    /// log order on every node). `None` on every other path.
+    pub(crate) returning_snapshot: Option<Arc<SymSnapshot>>,
 }
 
 fn execute_insert<'a>(
@@ -14158,14 +14224,34 @@ pub(crate) fn build_insert_partitions(
         Vec::new()
     };
     let partitions = builder.take_partitions();
+    let mut returning_snapshot = None;
     if staged && capture_returning {
         // The rows will not be appended (hence not interned) until
         // COMMIT, but RETURNING must resolve their symbols now.
-        // Interning is append-only and harmless if the block later
-        // rolls back (the ids simply stay unused, as with a failed
-        // autocommit INSERT that got partway through apply).
-        for (def, col) in schema.iter().zip(returning_cols.iter()) {
-            let _ = intern_successor_symbols(engine, def, col)?;
+        if engine.replication().is_some() {
+            // Replicated: never intern at execution time (the ids
+            // would precede the commit record's log position while
+            // followers intern at apply — dictionary divergence).
+            // Resolve the capture through a detached overlay
+            // snapshot instead; the strings enter the live
+            // dictionary in log order when the commit applies.
+            let mut strings: Vec<String> = Vec::new();
+            for col in &returning_cols {
+                if let ColumnData::SymbolStr(values) = col {
+                    for v in values.iter().flatten() {
+                        strings.push(v.clone());
+                    }
+                }
+            }
+            returning_snapshot = Some(engine.symbol_snapshot_with_overlay(&strings));
+        } else {
+            // Standalone: interning is append-only and harmless if
+            // the block later rolls back (the ids simply stay
+            // unused, as with a failed autocommit INSERT that got
+            // partway through apply).
+            for (def, col) in schema.iter().zip(returning_cols.iter()) {
+                let _ = intern_successor_symbols(engine, def, col)?;
+            }
         }
     }
     Ok(BuiltInsert {
@@ -14176,6 +14262,7 @@ pub(crate) fn build_insert_partitions(
         capture_returning,
         returning_cols,
         upsert: upsert_mode,
+        returning_snapshot,
     })
 }
 
@@ -14755,6 +14842,33 @@ pub(crate) fn returning_result(
     now_ns: i64,
 ) -> Result<ResultSet> {
     let fresh = engine.symbol_snapshot();
+    returning_result_in(
+        engine,
+        schema,
+        returning,
+        returning_cols,
+        total,
+        now_ns,
+        &fresh,
+    )
+}
+
+/// [`returning_result`] resolving symbol strings through a caller
+/// supplied snapshot instead of a fresh one. The replicated staged
+/// INSERT path passes its detached-overlay snapshot so RETURNING
+/// resolves not-yet-interned strings without touching the live
+/// dictionary (execution-time interning would diverge node
+/// dictionaries ahead of the commit's log position).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn returning_result_in(
+    _engine: &crate::Engine,
+    schema: &[ColumnDef],
+    returning: &[ProjectionItem],
+    returning_cols: &[ColumnData],
+    total: usize,
+    now_ns: i64,
+    fresh: &SymSnapshot,
+) -> Result<ResultSet> {
     // Resolve symbol strings first (owned storage), then borrow.
     let mut symbol_ids: Vec<Vec<u32>> = Vec::new();
     for col in returning_cols {
@@ -14802,7 +14916,7 @@ pub(crate) fn returning_result(
         len: total,
         deleted: None,
         base_row: 0,
-        dict: fresh.as_ref(),
+        dict: fresh,
         now_ns,
     };
     let mut columns = Vec::with_capacity(returning.len());
@@ -14814,7 +14928,7 @@ pub(crate) fn returning_result(
             &vector,
             item.expr.ty(),
             total,
-            &fresh,
+            fresh,
         ));
         column_names.push(item.name.clone());
         column_types.push(item.expr.ty());

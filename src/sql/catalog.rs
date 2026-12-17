@@ -75,6 +75,12 @@ impl MemSymbols {
             self.shared.len(),
         ))
     }
+
+    /// O(1) snapshot ingredients (shared arena + length watermark),
+    /// mirroring `Database::symbol_snapshot_parts`.
+    pub fn parts(&self) -> (Arc<crate::symbol::SharedSymbols>, usize) {
+        (Arc::clone(&self.shared), self.shared.len())
+    }
 }
 
 impl Default for MemSymbols {
@@ -5374,6 +5380,49 @@ impl crate::Engine {
                 Arc::new(SymSnapshot::from_shared(shared, len))
             }
         }
+    }
+
+    /// O(1) snapshot ingredients for one query: the shared append-only
+    /// arena plus the current length watermark.
+    pub(crate) fn symbol_snapshot_parts(
+        &self,
+    ) -> (std::sync::Arc<crate::symbol::SharedSymbols>, usize) {
+        match self.backend() {
+            Backend::Mem { symbols } => symbols.parts(),
+            Backend::Disk { db } => db.symbol_snapshot_parts(),
+        }
+    }
+
+    /// Snapshot plus a detached overlay carrying the `extra` strings
+    /// that do not yet resolve in the live dictionary. The overlay is
+    /// node-local and never interned into the live dictionary, so a
+    /// replicated leader can resolve execution-time strings (staged
+    /// explicit-transaction rows, staged RETURNING captures) without
+    /// assigning them live dictionary ids ahead of their log position
+    /// — followers intern in log order at apply, and any leader-side
+    /// early interning would make the two dictionaries diverge (the
+    /// COMPRESS layout-CRC fail-stop). Strings already in the live
+    /// dictionary keep their database ids; overlay-only strings get
+    /// `base_len + overlay_index` ids, meaningful only inside the
+    /// returned snapshot.
+    pub(crate) fn symbol_snapshot_with_overlay(
+        &self,
+        extra: &[String],
+    ) -> std::sync::Arc<SymSnapshot> {
+        let (shared, len) = self.symbol_snapshot_parts();
+        let mut overlay_strings: Vec<String> = Vec::new();
+        let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
+        for s in extra {
+            if shared.resolve_within(s, len).is_none() && seen.insert(s.as_str()) {
+                overlay_strings.push(s.clone());
+            }
+        }
+        if overlay_strings.is_empty() {
+            return std::sync::Arc::new(SymSnapshot::from_shared(shared, len));
+        }
+        let overlay =
+            std::sync::Arc::new(crate::symbol::SharedSymbols::from_list(&overlay_strings));
+        std::sync::Arc::new(SymSnapshot::merged(shared, len, overlay))
     }
 
     pub(crate) fn mem_symbols(&self) -> Option<Arc<MemSymbols>> {
