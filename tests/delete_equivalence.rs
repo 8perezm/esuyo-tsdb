@@ -437,7 +437,15 @@ impl Drop for PauseGuard {
 #[cfg(feature = "fault-inject")]
 fn wait_for_pause() -> PauseGuard {
     use esuyo_tsdb::delete_pause_reached;
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    // The serial guard above already blocks (no busy-spin, no fixed
+    // deadline) while a sibling pause test holds the hook. The only
+    // remaining fixed deadline was this wait for the DELETE thread to
+    // reach its snapshot pause: under full-suite load (20+ runnable
+    // threads on 4 cores) a spawned thread can be starved past 30 s,
+    // failing `mem_insert_during_scan_survives` spuriously even
+    // though nothing is wrong. 120 s keeps the wait bounded and loud
+    // without racing the scheduler; the assertions are unchanged.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
     while !delete_pause_reached() {
         assert!(
             std::time::Instant::now() < deadline,

@@ -2118,6 +2118,35 @@ mod server_tests {
         ok(&leader, "CREATE TABLE t (a LONG, v LONG)");
         ok(&leader, "INSERT INTO t VALUES (1, 10), (2, 20)");
         ok(&leader, "CREATE UNIQUE INDEX uq_t_a ON t (a)");
+        // Determinism (test-only; the product fix for the underlying
+        // race — background index builds renaming `.sidx.tmp` during
+        // a snapshot copy — lives on fix/raft-fatal / fix/backup4 and
+        // is deliberately not duplicated here): CREATE INDEX only
+        // registers the definition; the sidecar build runs on a
+        // background thread and writes `<name>.sidx.tmp` before
+        // renaming it into place. Snapshotting while that build is
+        // in flight lets the snapshot walk list a temp file that
+        // vanishes before the capture read ("create snapshot:
+        // NotFound", ~1 in 5 runs). Wait for the build to report
+        // ready, then for every index temp file to be gone, before
+        // taking the snapshot. The assertions below are unchanged.
+        wait_index_ready(&leader, "SELECT v FROM t WHERE a = 1", "uq_t_a");
+        {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+            loop {
+                let has_tmp = find_file(&leader_root, ".sidx.tmp").is_some()
+                    || find_file(&leader_root, ".gidx.tmp").is_some()
+                    || find_file(&leader_root, ".sql.tmp").is_some();
+                if !has_tmp {
+                    break;
+                }
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "background index build temp files never settled under {leader_root:?}"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+        }
         let _manifest = esuyo_tsdb::repl::snapshot::create_snapshot(&leader, &lstate, &snap_dir)
             .expect("create snapshot");
         let def_file = find_file(&snap_dir, "uq_t_a.sql")
