@@ -121,7 +121,7 @@ Nothing reaches `main` without all of these on the final merged tree:
 - Monitors for: a worker leaving the active list (a watcher script, `watch-workers.sh`, polls the
   active sessions every 45 s and prints one line when a registered worker finishes or never started;
   workers are detached background processes, so without it nothing triggers the leader and finished
-  workers sat idle up to 30 minutes), server disk below 27 GB, laptop RAM disk above 90%.
+  workers sat idle up to 30 minutes). Monitor tools expire after 5 to 30 minutes whatever the settings, so the watcher runs as a background shell task that EXITS on the first event (the harness notifies the leader when a background task exits); the leader re-arms it after every event and at every check, server disk below 27 GB, laptop RAM disk above 90%.
 - **After every launch** read the head of the worker's output file within a minute and check that
   the session is active. A leader refills to 6 live workers at every check.
 - A worker that ends its turn with a run still pending is resumed with a short
