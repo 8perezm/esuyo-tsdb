@@ -640,12 +640,14 @@ async fn deeply_nested_sql_is_rejected_not_crashed() {
     let (addr, handle) = start_server(engine_with_table(), AuthMode::Trust, None).await;
     // The engine checks *textual* nesting depth iteratively before the
     // parser builds an AST (whose recursive drop could abort the
-    // process). Both a moderate and an extreme depth must get 42601.
+    // process). Both a moderate and an extreme depth must be rejected
+    // cleanly: 42601 from the parser's own recursion limit, or 54001
+    // (statement_too_complex) from the shape validator's depth bound.
     for depth in [1_000usize, 20_000] {
         let sql = format!("SELECT {}1{}", "(".repeat(depth), ")".repeat(depth));
         let mut stream = raw_connect(addr).await;
         let msgs = send_collect(&mut stream, &frame(b'Q', &cstr(&sql))).await;
-        assert_error_codes(&msgs, &["42601"]);
+        assert_error_codes(&msgs, &["42601", "54001"]);
         drop(stream);
         assert_alive(addr).await;
         eprintln!("nesting depth {depth} rejected");
