@@ -373,6 +373,12 @@ impl Engine {
         if options.replication.is_some() {
             db.set_auto_seal_allowed(false);
         }
+        // Orphan `.checksums` staging sweep (STEP 4): the root lock
+        // is held here (Database::open took it) and a read-only open
+        // shares another process's lock, so only sweep as the writer.
+        if !db.is_read_only() {
+            crate::partition::sweep_orphan_checksums_temps(&root_buf);
+        }
         let sequences = Arc::new(sequences::SequenceAllocator::new(Some(root_buf.clone())));
         let engine = Engine {
             catalog: RwLock::new(BTreeMap::new()),

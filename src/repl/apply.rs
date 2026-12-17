@@ -209,6 +209,48 @@ fn collect_insert_targets(kind: &RecordKind, out: &mut Vec<(String, Date)>) -> b
     }
 }
 
+/// Collect the `(table, date)` partitions a `TxDmlCommit` touches
+/// (inserts, deletes and updates). Returns `true` only for a
+/// `TxDmlCommit` (or a `Batch` made solely of `TxDmlCommit`s plus
+/// layout-neutral `SeqAlloc`/`Noop` entries), so the caller can use
+/// the partition-scoped settle barrier for the touched partitions
+/// instead of the coarse root-wide `wait_all`. The commit's
+/// positions were fenced against the settled layout of exactly
+/// these partitions at build time (the leader settles them before
+/// taking commit guards), so waiting for all of them — not just
+/// vacuuming ones — is the targeted form of the old `wait_all`
+/// guarantee, and it avoids waiting on unrelated partitions whose
+/// publish needs a commit guard the manual-commit thread holds.
+fn collect_txdml_targets(kind: &RecordKind, out: &mut Vec<(String, Date)>) -> bool {
+    match kind {
+        RecordKind::TxDmlCommit(commit) => {
+            for t in &commit.tables {
+                for p in &t.inserts {
+                    out.push((t.table.clone(), p.date));
+                }
+                for p in &t.deletes {
+                    out.push((t.table.clone(), p.date));
+                }
+                for p in &t.updates {
+                    out.push((t.table.clone(), p.date));
+                }
+            }
+            true
+        }
+        RecordKind::SeqAlloc { .. } | RecordKind::Noop => true,
+        RecordKind::Batch { entries } => {
+            let mut inner: Vec<(String, Date)> = Vec::new();
+            if entries.iter().all(|e| collect_txdml_targets(e, &mut inner)) {
+                out.extend(inner);
+                true
+            } else {
+                false
+            }
+        }
+        _ => false,
+    }
+}
+
 /// Crash simulation: after a schema change's data is fsynced but before
 /// its epoch/applied marker is persisted. Both `persist_state` (via
 /// `commit_schema_epochs`) and `mark_synced` (via `checkpoint_applied`) are
@@ -664,6 +706,19 @@ impl crate::Engine {
             if collect_insert_targets(&record.kind, &mut targets) {
                 crate::bg_seal::wait_pending_vacuum(root, &targets);
                 crate::bg_vacuum::wait_pending_vacuum(root, &targets);
+            } else if collect_txdml_targets(&record.kind, &mut targets) {
+                // Targeted settle (txdml3 deadlock fix): a manual-mode
+                // leader applies inline on the commit thread, which
+                // must not hold the table commit guard across this
+                // apply (a bg publish needs it) — the commit paths
+                // settle these partitions before taking commit guards
+                // and drop them before logging, so this wait on the
+                // apply thread can always complete. Followers/Raft
+                // apply on other threads and never held the guard.
+                targets.sort();
+                targets.dedup();
+                crate::bg_seal::wait_partitions_settled(root, &targets);
+                crate::bg_vacuum::wait_partitions_settled(root, &targets);
             } else {
                 crate::bg_seal::wait_all_settled(root);
                 crate::bg_vacuum::wait_all_settled(root);

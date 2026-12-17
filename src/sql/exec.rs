@@ -11987,7 +11987,17 @@ fn copy_commit_pause_checkpoint() {}
 fn manual_abort_tx(engine: &crate::Engine, table: &str, txid: u64) {
     let handle = engine.lookup_table(table).ok();
     let _delete = handle.as_ref().and_then(|h| h.delete_guard(None).ok());
+    // Take the commit guard only to keep the delete -> commit ->
+    // barrier/repl global order against concurrent writers, then
+    // DROP it before `log_and_apply` (txdml3 deadlock fix): the
+    // TxAbort apply settles bg work in
+    // `apply_log_record_inner_impl` while a publish needs this
+    // guard — holding it across wedges abort against publish.
+    // Apply (`tx_discard_registered`) re-takes it itself; the
+    // delete guard held here excludes the writers that could race
+    // that re-take.
     let _commit = handle.as_ref().map(|h| h.commit_guard());
+    drop(_commit);
     let _ = engine.log_and_apply(RecordKind::TxAbort { txid });
 }
 
@@ -13229,7 +13239,6 @@ impl CopyTxState {
         // repl write lock this path holds. Locks are reentrant for
         // the same-thread apply below.
         let _delete = handle.delete_guard(cancel)?;
-        let _commit = handle.commit_guard();
         // Barrier first: no INSERT record may sit
         // appended-but-unapplied ahead of the commit marker (its
         // Segment starts allocate against the visible counts here).
@@ -13247,13 +13256,35 @@ impl CopyTxState {
         if !state.is_write_allowed() {
             return Err(state.read_only_error());
         }
+        // Targeted settle BEFORE the commit guard (txdml3 deadlock
+        // fix): a bg-seal/vacuum publish for a touched partition
+        // needs the commit guard to settle, and the inline apply
+        // below settles in `apply_log_record_inner_impl` — holding
+        // the guard across that wait (the old order) wedges commit
+        // against publish. Settling the touched partitions here
+        // (delete+barrier+repl held, commit free) lets publishes
+        // finish; verify + `commit_parts` then run under the guard,
+        // which drops before log+apply (apply re-takes it itself;
+        // the delete guard still excludes interleaving writers).
+        if let Some(root) = engine.root() {
+            let targets: Vec<(String, Date)> = self
+                .tracks
+                .keys()
+                .map(|d| (handle.name().to_string(), *d))
+                .collect();
+            crate::bg_seal::wait_partitions_settled(root, &targets);
+            crate::bg_vacuum::wait_partitions_settled(root, &targets);
+        }
+        let _commit = handle.commit_guard();
         self.verify_unique_prepared(engine, handle, &prepared, cancel)?;
         drop(prepared);
+        let partitions = self.commit_parts(handle)?;
+        drop(_commit);
         let rec = engine.log_and_apply_batch_locked(vec![RecordKind::TxCommit {
             txid: self.txid,
             table: self.table.clone(),
             schema_version: self.schema_version,
-            partitions: self.commit_parts(handle)?,
+            partitions,
         }])?;
         if timing {
             eprintln!(
@@ -13831,13 +13862,31 @@ fn commit_txs_group_manual(
     let mut _commit_guards = Vec::with_capacity(txs.len());
     for &idx in &order {
         _delete_guards.push(txs[idx].1.delete_guard(cancel)?);
-        _commit_guards.push(txs[idx].1.commit_guard());
     }
     let _barrier = state.pipeline_barrier_begin_cancellable(&|| check_token(cancel))?;
     let _lock = lock_repl_write_cancellable(engine, cancel)?;
     check_token(cancel)?;
     if !state.is_write_allowed() {
         return Err(state.read_only_error());
+    }
+    // Targeted settle BEFORE the commit guards + drop them before
+    // log+apply (txdml3 deadlock fix, same as `commit_manual`): a
+    // bg publish needs a commit guard to settle, and the inline
+    // apply settles — holding the guards across it wedges.
+    if let Some(root) = engine.root() {
+        let mut targets: Vec<(String, Date)> = Vec::new();
+        for (tx, handle) in txs.iter() {
+            for d in tx.tracks.keys() {
+                targets.push((handle.name().to_string(), *d));
+            }
+        }
+        targets.sort();
+        targets.dedup();
+        crate::bg_seal::wait_partitions_settled(root, &targets);
+        crate::bg_vacuum::wait_partitions_settled(root, &targets);
+    }
+    for &idx in &order {
+        _commit_guards.push(txs[idx].1.commit_guard());
     }
     for (tx, handle) in txs.iter() {
         CopyTxState::precheck_tx_group(tx, handle, engine, cancel)?;
@@ -13851,11 +13900,12 @@ fn commit_txs_group_manual(
             partitions: tx.commit_parts(handle)?,
         });
     }
+    drop(_commit_guards);
     let rec = engine.log_and_apply_batch_locked(entries)?;
     let ack = engine.wait_ack_mode(rec.seq);
-    // Decision logged + applied: release the table guards (they
-    // borrow `txs`) before taking the outcomes out mutably.
-    drop(_commit_guards);
+    // Decision logged + applied: release the delete guards (they
+    // borrow `txs`) before taking the outcomes out mutably. (Commit
+    // guards already dropped before log+apply above.)
     drop(_delete_guards);
     let mut outcomes: Vec<Option<TxOutcome>> = Vec::with_capacity(txs.len());
     for (tx, _) in txs.iter_mut() {

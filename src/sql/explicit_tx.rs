@@ -1913,6 +1913,41 @@ impl crate::Engine {
             return Ok(0);
         }
         let mode = crate::sql::exec::copy_tx_mode(self)?;
+        // Partitions this commit touches (insert/delete/update
+        // dates per table): the replicated arms settle background
+        // seal/vacuum work on exactly these BEFORE taking any
+        // commit guard (txdml3 deadlock fix — a bg publish needs
+        // the commit guard, so settling under it wedges against
+        // the settle wait in apply).
+        let mut settle_targets: Vec<(String, crate::types::Date)> = Vec::new();
+        {
+            let mut staged_by_key: BTreeMap<String, &StagedTable> = BTreeMap::new();
+            for (k, v) in tables {
+                staged_by_key.insert(k.to_ascii_lowercase(), v);
+            }
+            let mut disk_by_key: BTreeMap<String, &DiskTableOverlay> = BTreeMap::new();
+            for (k, v) in disk {
+                disk_by_key.insert(k.to_ascii_lowercase(), v);
+            }
+            for (key, handle) in &handles {
+                let name = handle.name().to_string();
+                if let Some(s) = staged_by_key.get(key) {
+                    for date in s.partitions.keys() {
+                        settle_targets.push((name.clone(), *date));
+                    }
+                }
+                if let Some(o) = disk_by_key.get(key) {
+                    for date in o.deleted.keys() {
+                        settle_targets.push((name.clone(), *date));
+                    }
+                    for date in o.updated.keys() {
+                        settle_targets.push((name.clone(), *date));
+                    }
+                }
+            }
+        }
+        settle_targets.sort();
+        settle_targets.dedup();
         match mode {
             crate::sql::exec::CopyTxMode::Standalone => {
                 // Same guard order as the Raft group commit
@@ -1955,13 +1990,27 @@ impl crate::Engine {
                     .ok_or_else(|| Error::Repl("replication not configured".into()))?;
                 // Guard order (docs/design/RAFT-COMMIT-GUARDS.md):
                 // delete guards (sorted) -> pipeline barrier ->
-                // commit guards (sorted) -> repl write lock ->
-                // precheck/submit. Manual apply runs inline on
+                // repl write lock -> targeted bg settle -> commit
+                // guards (sorted) -> precheck/submit -> DROP commit
+                // guards -> log+apply. Manual apply runs inline on
                 // this thread under the repl lock; the delete
                 // guards keep the commit-time PK/UNIQUE
                 // revalidation atomic against concurrent
                 // check-then-append writers, and stay held across
                 // the ack wait (apply never takes them).
+                //
+                // txdml3 deadlock fix: the commit guards must NOT
+                // be held across the inline apply's settle wait —
+                // a bg-seal/vacuum publish needs the commit guard
+                // to signal done, so holding it here wedged the
+                // commit against the publish forever (the merge's
+                // FOLLOW-UP hang in high4). Settling the touched
+                // partitions BEFORE taking the guards frees the
+                // publish, and dropping the guards before
+                // `log_and_apply_locked` lets apply's own targeted
+                // settle (apply.rs) complete; the delete guards +
+                // repl write lock still exclude every writer that
+                // could interleave a layout change.
                 let _delete_guards: Vec<_> = handles
                     .iter()
                     .map(|(_, h)| h.delete_guard(cancel))
@@ -1969,20 +2018,28 @@ impl crate::Engine {
                 let _barrier = state.pipeline_barrier_begin_cancellable(&|| {
                     crate::sql::cancel::check_token(cancel)
                 })?;
-                let _commit_guards: Vec<_> =
-                    handles.iter().map(|(_, h)| h.commit_guard()).collect();
                 let _lock = crate::sql::exec::lock_repl_write_cancellable(self, cancel)?;
                 if !state.is_write_allowed() {
                     return Err(state.read_only_error());
                 }
+                if let Some(root) = self.root() {
+                    crate::bg_seal::wait_partitions_settled(root, &settle_targets);
+                    crate::bg_vacuum::wait_partitions_settled(root, &settle_targets);
+                }
+                let mut _commit_guards: Vec<_> =
+                    handles.iter().map(|(_, h)| h.commit_guard()).collect();
                 let (commit, rows) = self.build_tx_dml_commit(&handles, tables, disk)?;
                 if commit.tables.is_empty() {
                     return Ok(0);
                 }
                 crate::sql::cancel::check_token(cancel)?;
+                // Serialization point passed (record built under
+                // guards + repl lock): release the commit guards so
+                // the inline apply's settle and any racing publish
+                // can take them; delete guards stay held.
+                drop(_commit_guards);
                 let rec =
                     self.log_and_apply_locked(crate::repl::RecordKind::TxDmlCommit(commit))?;
-                drop(_commit_guards);
                 self.wait_ack_mode(rec.seq)?;
                 Ok(rows)
             }
@@ -2017,6 +2074,16 @@ impl crate::Engine {
                     }
                     let _gate = rt.lock_write_gate();
                     let _barrier = rt.pipeline_barrier_begin(&state)?;
+                    // Targeted settle before commit guards (txdml3
+                    // deadlock fix, same as the Manual arm): no bg
+                    // publish for a touched partition may be in
+                    // flight when the layout fences below are
+                    // captured, and the publish needs the commit
+                    // guard, so settle first while it is free.
+                    if let Some(root) = self.root() {
+                        crate::bg_seal::wait_partitions_settled(root, &settle_targets);
+                        crate::bg_vacuum::wait_partitions_settled(root, &settle_targets);
+                    }
                     let mut _commit_guards = Vec::with_capacity(handles.len());
                     for (_, h) in &handles {
                         _commit_guards.push(h.commit_guard());
