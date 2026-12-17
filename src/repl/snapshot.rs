@@ -1,5 +1,11 @@
 //! Snapshot creation, transfer bookkeeping and installation.
 //!
+//! Not gated behind the `server` feature (round-5 INFO): the
+//! module is pure filesystem/engine work with no tokio/pg
+//! dependencies, and `ops::backup_online` (compiled in every
+//! feature combination) builds on it. Gating it broke
+//! `--no-default-features` builds with 6 E0433 errors.
+//!
 //! A snapshot is a point-in-time copy of the data files (everything under
 //! the root except `wal/`, `.repl_state` and stray temp dirs) plus a
 //! manifest of `(path, len, crc32c)` entries at a given applied seq.
@@ -117,6 +123,16 @@ pub struct SnapshotManifest {
     /// snapshot's. `None` for v1 manifests and when the creator's
     /// WAL no longer retained the base record.
     pub base_record_crc: Option<u32>,
+    /// Column files required by visible partitions but absent from
+    /// the live tree at capture (round-5 HIGH A), recorded only
+    /// when the copy was taken with `allow_missing_columns`
+    /// (online backup `ALLOW CORRUPT`): the online-backup layer
+    /// turns these into manifest `source_corrupt` marks. Empty for
+    /// every strict snapshot (a missing required file fails the
+    /// capture instead) and never serialized into the manifest
+    /// text — it is in-memory bookkeeping between
+    /// `create_snapshot_opts` and its caller.
+    pub missing_columns: Vec<String>,
 }
 
 /// One catalog table carried in the manifest (§5.4 `table` lines).
@@ -258,10 +274,23 @@ fn walk_files(root: &Path) -> Result<Vec<PathBuf>> {
         for entry in rd {
             let entry = entry?;
             let path = entry.path();
-            if path.is_dir() {
-                visit(&path, out, false)?;
-            } else if path.is_file() {
-                out.push(path);
+            // Use the dir-entry file type (does not follow links):
+            // a symlinked directory must not be recursed into, and a
+            // symlinked *file* is pushed as a candidate so the copy
+            // plan can refuse it explicitly (round-5 LOW-1: online
+            // backups must agree with offline, which refuses
+            // symlinks) instead of silently following it.
+            match entry.file_type() {
+                Ok(ft) if ft.is_dir() => visit(&path, out, false)?,
+                Ok(ft) if ft.is_file() || ft.is_symlink() => out.push(path),
+                Ok(_) => {}
+                Err(_) => {
+                    if path.is_dir() {
+                        visit(&path, out, false)?;
+                    } else if path.is_file() {
+                        out.push(path);
+                    }
+                }
             }
         }
         Ok(())
@@ -323,6 +352,13 @@ pub struct SnapshotCopyOptions {
     /// snapshots keep the default (`false`): the follower replays
     /// the log after install and redo-truncates staging.
     pub exclude_open_tx_staging: bool,
+    /// Online-backup `ALLOW CORRUPT` mode: a column file required
+    /// by a visible partition but missing from the live tree at
+    /// capture is recorded in [`SnapshotManifest::missing_columns`]
+    /// instead of failing the snapshot (round-5 HIGH A). Strict
+    /// snapshots (replication, plain online backup) leave this
+    /// false and fail loud.
+    pub allow_missing_columns: bool,
 }
 
 pub fn create_snapshot(
@@ -410,6 +446,15 @@ pub fn create_snapshot_opts(
     // tx's tail), and only the visible prefix may be copied, or the
     // follower would expose uncommitted rows it can never truncate.
     let mut trunc_limits: HashMap<String, u64> = HashMap::new();
+    // Column files that MUST be present in the capture walk because
+    // the partition publishes visible rows (round-5 HIGH A): a file
+    // deleted from the live tree before the backup starts is absent
+    // from the walk, and without this check the staged tree (and
+    // the backup shipped from it) silently lacks a whole column
+    // while its `.schema`/sidecar still list it. Checked against
+    // the finished plan below, still under the capture locks, so
+    // post-cut generation flips/DROPs cannot false-trigger it.
+    let mut required_files: HashSet<String> = HashSet::new();
     // Storage dirs whose generation is compressed (immutable while
     // the seal-publish guard above is held): their files are copied
     // in phase 2 capped at their captured lengths.
@@ -490,6 +535,9 @@ pub fn create_snapshot_opts(
                             offsets_rel.clone(),
                             visible.saturating_add(1).saturating_mul(8),
                         );
+                        if visible > 0 {
+                            required_files.insert(offsets_rel.clone());
+                        }
                         let blob_rel = crate::types::var_blob_file_name(&offsets_rel);
                         let blob_limit = if visible == 0 && !root.join(&offsets_rel).exists() {
                             0
@@ -500,8 +548,14 @@ pub fn create_snapshot_opts(
                                 visible,
                             )?
                         };
+                        if visible > 0 && blob_limit > 0 {
+                            required_files.insert(blob_rel.clone());
+                        }
                         trunc_limits.insert(blob_rel, blob_limit);
                     } else {
+                        if visible > 0 {
+                            required_files.insert(offsets_rel.clone());
+                        }
                         trunc_limits
                             .insert(offsets_rel, visible * def.require_fixed_width()? as u64);
                     }
@@ -665,6 +719,20 @@ pub fn create_snapshot_opts(
                 continue;
             }
         }
+        // Symlinked source file (round-5 LOW-1): refuse, matching
+        // offline backup (`collect_tree` refuses symlinks). The
+        // walk does not follow links, so a symlinked column file
+        // arrives here as a candidate; copying it would silently
+        // ship the target's bytes under the link's name.
+        if fs::symlink_metadata(&file)
+            .map(|m| m.file_type().is_symlink())
+            .unwrap_or(false)
+        {
+            return Err(Error::CorruptLog(format!(
+                "symlink {} is not supported in a snapshot/backup source",
+                file.display()
+            )));
+        }
         let fname = file
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
@@ -731,6 +799,42 @@ pub fn create_snapshot_opts(
             vanish_ok,
         });
     }
+    // Round-5 HIGH A capture check: every column file required by a
+    // partition with visible rows must be in the plan. A file
+    // missing here was absent from the live tree at capture (e.g.
+    // deleted externally before the backup) — shipping the staged
+    // tree without it would produce a backup missing a whole
+    // column. Still under the capture locks (seal-publish guard +
+    // catalog read + snapshot gate), so generation flips and DROPs
+    // queued behind the copy cannot false-trigger this.
+    let capture_missing: Vec<String> = {
+        let planned: HashSet<&str> = plan.iter().map(|i| i.rel_s.as_str()).collect();
+        // Round-5 HIGH A: a required file present but zero-length in
+        // the live tree (truncated externally) is missing in effect —
+        // visible rows cannot live in a 0-byte column file. Required
+        // `~var` blobs are only listed when their expected prefix is
+        // non-empty, so this cannot false-trigger on empty values.
+        let mut missing: Vec<String> = required_files
+            .iter()
+            .filter(|rel_s| {
+                !planned.contains(rel_s.as_str())
+                    || fs::metadata(root.join(rel_s.as_str()))
+                        .map(|m| m.len() == 0)
+                        .unwrap_or(false)
+            })
+            .cloned()
+            .collect();
+        missing.sort();
+        if !missing.is_empty() && !copy_opts.allow_missing_columns {
+            return Err(Error::CorruptLog(format!(
+                "snapshot capture: column file(s) missing from the live tree ({}): \
+                 partition publishes visible rows but the file is absent; \
+                 refusing to ship a snapshot missing a column",
+                missing.join(", ")
+            )));
+        }
+        missing
+    };
     // Phase 1 complete: the manifest seq, visible limits, file list
     // and captured bytes all describe the same instant. Release the
     // barrier and repl write lock so INSERTs resume; `_gate`
@@ -780,7 +884,7 @@ pub fn create_snapshot_opts(
                     }
                     Err(e) => return Err(e.into()),
                 };
-                let mut buf = Vec::new();
+                let mut buf = Vec::with_capacity(limit.min(64 * 1024 * 1024) as usize);
                 // Read in slices and yield between them while an
                 // INSERT stream is flowing (same signal as the gentle
                 // DELETE scan): an unpaced copy of a large tree would
@@ -803,7 +907,11 @@ pub fn create_snapshot_opts(
                 buf
             }
         };
-        let crc = crc32c(&bytes);
+        // Hardware-accelerated CRC32C (SSE4.2 where available;
+        // bit-identical values — round-5 HIGH B: the byte-at-a-time
+        // software loop over every copied file dominated online
+        // backup time on multi-GiB trees).
+        let crc = crate::partition::crc32c_fast(&bytes);
         let dest = dest_dir.join(&item.rel);
         if let Some(parent) = dest.parent() {
             fs::create_dir_all(parent)?;
@@ -857,6 +965,7 @@ pub fn create_snapshot_opts(
         open_tx: open_tx_section,
         tables: tables_section,
         base_record_crc,
+        missing_columns: capture_missing,
     };
     write_manifest_file(dest_dir, &manifest)?;
     Ok(manifest)
@@ -1084,6 +1193,7 @@ pub fn parse_manifest(text: &str) -> Result<SnapshotManifest> {
         open_tx,
         tables,
         base_record_crc,
+        missing_columns: Vec::new(),
     })
 }
 
@@ -1636,6 +1746,7 @@ mod tests {
             open_tx: Vec::new(),
             tables: Vec::new(),
             base_record_crc: None,
+            missing_columns: Vec::new(),
         };
         assert!(verify_dir_against_manifest(&inside, &manifest).is_err());
         std::fs::write(inside.join("a.txt"), outside_bytes).expect("write inside");
@@ -1651,6 +1762,7 @@ mod tests {
             open_tx: Vec::new(),
             tables: Vec::new(),
             base_record_crc: None,
+            missing_columns: Vec::new(),
         };
         verify_dir_against_manifest(&inside, &ok).expect("valid manifest verifies");
     }
@@ -1699,6 +1811,7 @@ mod tests {
                 ],
             }],
             base_record_crc: Some(0x1234_5678),
+            missing_columns: Vec::new(),
             tables: vec![
                 SnapshotTable {
                     name: "trades".to_string(),

@@ -822,6 +822,7 @@ fn crc32c_update(mut crc: u32, data: &[u8]) -> u32 {
 
 /// Streaming CRC32C hasher (same values as [`crc32c_fast`] over the
 /// concatenation of all `update` inputs, in order).
+#[derive(Debug, Clone)]
 pub(crate) struct Crc32cStream {
     state: u32,
 }

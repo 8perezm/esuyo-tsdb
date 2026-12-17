@@ -2639,6 +2639,7 @@ fn execute_backup(
         "term".to_string(),
         "files".to_string(),
         "bytes".to_string(),
+        "source_corrupt".to_string(),
     ];
     let types = [
         super::value::SqlType::Text,
@@ -2646,7 +2647,21 @@ fn execute_backup(
         super::value::SqlType::Long,
         super::value::SqlType::Long,
         super::value::SqlType::Long,
+        super::value::SqlType::Text,
     ];
+    // Round-5 LOW-2: an ALLOW CORRUPT backup's SQL result must
+    // carry a visible corrupt marker, not just the manifest mark.
+    // Empty when the source verified clean; otherwise
+    // `source_corrupt:<count>` followed by the offending files.
+    let corrupt_marker = if report.source_corrupt_files.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "source_corrupt:{}:{}",
+            report.source_corrupt_files.len(),
+            report.source_corrupt_files.join("; ")
+        )
+    };
     let row = vec![
         super::value::Value::Text(report.dest.to_string_lossy().into_owned()),
         report
@@ -2659,6 +2674,7 @@ fn execute_backup(
             .unwrap_or(super::value::Value::Null),
         super::value::Value::Long(report.files as i64),
         super::value::Value::Long(report.bytes as i64),
+        super::value::Value::Text(corrupt_marker),
     ];
     Ok(QueryResult::Rows(ResultSet::from_rows(
         names,

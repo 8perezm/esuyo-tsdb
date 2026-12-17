@@ -144,9 +144,16 @@ server built with `--no-default-features --features server` excludes
 the client stack and still builds/runs everything else — that one
 command then fails with a clear "built without the pg-client
 feature" error (offline backup/restore/verify and server-side SQL
-`BACKUP TO` are unaffected). A bare `--no-default-features` build
-(no `server` feature) is not a supported configuration: the library
-frontends are part of the `server` feature.
+`BACKUP TO` are unaffected).
+
+Feature sets verified to compile (round-5): the default set
+(`server,pg-client`), `--no-default-features --features server`
+(server without the wire client), `--no-default-features
+--features pg-client` (library only; the client dependency is
+unused without `server`, since the only wire-client call site is
+the server binary), and bare `--no-default-features` (library
+only, no frontends). The shipped `esuyo-server`/`esuyo-gateway`
+binaries require the `server` feature in all cases.
 
 ### Online backup (running server)
 
@@ -185,7 +192,11 @@ copied whole, and append-only column files are copied truncated to
 exactly their published visible row counts. Writers keep running
 during the copy phase; the result is the state at exactly the
 recorded `wal_seq`/term in the manifest — never a torn mix. The
-statement returns one row `(dest, wal_seq, term, files, bytes)`.
+statement returns one row `(dest, wal_seq, term, files, bytes,
+source_corrupt)`: the last column is empty for a clean source and
+carries a visible `source_corrupt:<count>:<files>` marker on an
+`ALLOW CORRUPT` backup (the `admin backup --online` success line
+prints the same marker).
 `--rate-limit-mb-s` throttles the copy (MiB/s, server-side). Progress
 is reported by the library API (`OnlineBackupOptions::progress`),
 not streamed over the wire. A backup killed mid-run has no manifest
@@ -212,17 +223,39 @@ backed up silently and even pass `verify --deep`.
   bytes are written**, naming every offending file, e.g.
   `backup refused: 1 source column file(s) failed their .checksums
   sidecar check (2026.12.11/t/qty (shorter than recorded …))`.
-- **Online** checks the staged snapshot bytes with the same rules. A
-  staged file shorter than recorded is re-checked against the live
-  source file (append-only prefixes are immutable, so post-cut
+- **Online** checks the staged snapshot bytes with the same rules,
+  and the snapshot capture itself refuses (naming the file) when a
+  column file required by a partition with visible rows is absent
+  from the live tree at the cut. A staged file shorter than
+  recorded is re-checked against the live source file *in the same
+  generation* (append-only prefixes are immutable, so post-cut
   growth to the recorded length proves a race, while a live file
-  still short/mismatching is corruption); a live file replaced
-  mid-backup (generation GC) is unverified, never corrupt, so
-  concurrent VACUUM/compaction cannot false-refuse a healthy backup.
+  still missing/short/mismatching in that generation is
+  corruption — a column file deleted from the live tree is never
+  silently shipped absent). A live file whose generation was
+  *replaced* after the cut (seal/vacuum flipped `CURRENT`, or the
+  table was dropped) is unverified, never corrupt, so concurrent
+  VACUUM/compaction/DROP of other tables cannot false-refuse a
+  healthy backup. Plain `verify` and `restore` additionally scan
+  the backup's effective file set: a schema-listed column file
+  missing from the backup (e.g. taken before this fix) refuses
+  both, even with no `source_corrupt` mark.
 - Partitions with **no sidecar** (never checkpointed/sealed, pre-F3
   trees) ship as *unverified* — counted in the offline summary
   (`source_unverified_partitions=N`) and the server's online-backup
-  source-check log line — never refused for absence alone.
+  source-check log line — never refused for absence alone. A
+  schema-listed column file missing from a partition that carries
+  data (any non-empty column or recorded entry) **is** refused.
+- Verification is prefix-scoped, and the reports say so: a file
+  whose recorded prefix matched but which extends past the
+  recorded checkpoint length (stale sidecar tail / post-cut
+  appends), or which has no sidecar entry at all, counts as
+  **partially verified** (`source_partially_verified_files=N`),
+  with `source_verified_bytes` (bytes actually CRC-verified)
+  against `source_total_bytes` (column bytes examined) in the
+  offline summary, the online source-check log line, and
+  `BackupReport`. `source_verified_files` alone never means the
+  whole file was covered.
 
 To ship a backup of a known-damaged source anyway, pass
 `--allow-corrupt` (offline/online CLI, SQL `BACKUP TO … ALLOW

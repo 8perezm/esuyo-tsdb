@@ -792,7 +792,7 @@ async fn run_online_backup_cli(
     incremental_from: Option<&str>,
     rate_limit_mb_s: u64,
     allow_corrupt: bool,
-) -> Result<(String, Option<i64>, Option<i64>, i64, i64), String> {
+) -> Result<(String, Option<i64>, Option<i64>, i64, i64, String), String> {
     let (host, port_s) = addr
         .rsplit_once(':')
         .ok_or_else(|| format!("--addr expects host:port, got {addr}"))?;
@@ -833,20 +833,46 @@ async fn run_online_backup_cli(
     if allow_corrupt {
         sql.push_str(" ALLOW CORRUPT");
     }
-    let rows = client
-        .query(&sql, &[])
-        .await
-        .map_err(|e| format!("online backup failed: {e}"))?;
+    let rows = client.query(&sql, &[]).await.map_err(|e| {
+        // Round-5 MED-1: `Display` for a Db-kind error prints only
+        // "db error"; surface the server's full message/detail/hint
+        // and SQLSTATE so operators can tell a corrupt source from
+        // a permission or I/O failure (psycopg sees all of it).
+        if let Some(db) = e.as_db_error() {
+            let mut s = format!(
+                "online backup failed (sqlstate {}): {}",
+                db.code().code(),
+                db.message()
+            );
+            if let Some(detail) = db.detail() {
+                s.push_str(&format!(" detail: {detail}"));
+            }
+            if let Some(hint) = db.hint() {
+                s.push_str(&format!(" hint: {hint}"));
+            }
+            s
+        } else {
+            format!("online backup failed: {e}")
+        }
+    })?;
     let row = rows
         .into_iter()
         .next()
         .ok_or_else(|| "online backup: server returned no result row".to_string())?;
+    // Sixth column (round-5 LOW-2): source_corrupt marker, empty
+    // for a clean source. Older servers return five columns.
+    let corrupt_marker: String = if row.len() > 5 {
+        row.get::<_, Option<String>>(5).unwrap_or_default()
+    } else {
+        String::new()
+    };
     Ok((
         row.get::<_, String>(0),
         row.get::<_, Option<i64>>(1),
         row.get::<_, Option<i64>>(2),
         row.get::<_, i64>(3),
         row.get::<_, i64>(4),
+        corrupt_marker,
     ))
 }
 
@@ -864,7 +890,7 @@ async fn run_online_backup_cli(
     _incremental_from: Option<&str>,
     _rate_limit_mb_s: u64,
     _allow_corrupt: bool,
-) -> Result<(String, Option<i64>, Option<i64>, i64, i64), String> {
+) -> Result<(String, Option<i64>, Option<i64>, i64, i64, String), String> {
     Err(
         "admin backup --online: this binary was built without the pg-client feature \
          (tokio-postgres); rebuild with --features pg-client to back up from a running server"
@@ -1022,18 +1048,36 @@ async fn run_offline_backup_restore(argv: &[String]) -> ExitCode {
                 )
                 .await
                 {
-                    Ok((dest, wal_seq, term, files, bytes)) => {
+                    Ok((dest, wal_seq, term, files, bytes, corrupt_marker)) => {
                         let show = |v: Option<i64>| {
                             v.map(|n| n.to_string()).unwrap_or_else(|| "-".to_string())
                         };
-                        println!(
-                            "BACKUP-ONLINE dest={} wal_seq={} term={} files={} bytes={}",
-                            dest,
-                            show(wal_seq),
-                            show(term),
-                            files,
-                            bytes
-                        );
+                        if corrupt_marker.is_empty() {
+                            println!(
+                                "BACKUP-ONLINE dest={} wal_seq={} term={} files={} bytes={}",
+                                dest,
+                                show(wal_seq),
+                                show(term),
+                                files,
+                                bytes
+                            );
+                        } else {
+                            // Round-5 LOW-2: the primary success line
+                            // itself must carry the corrupt marker.
+                            println!(
+                                "BACKUP-ONLINE dest={} wal_seq={} term={} files={} bytes={} {}",
+                                dest,
+                                show(wal_seq),
+                                show(term),
+                                files,
+                                bytes,
+                                corrupt_marker
+                            );
+                            eprintln!(
+                                "esuyo-server admin backup: source_corrupt {}",
+                                corrupt_marker
+                            );
+                        }
                         ExitCode::SUCCESS
                     }
                     Err(e) => {
@@ -1059,23 +1103,31 @@ async fn run_offline_backup_restore(argv: &[String]) -> ExitCode {
                     if r.source_corrupt_files.is_empty() {
                         println!(
                             "BACKUP files={} bytes={} dest={} source_verified_files={} \
-                             source_unverified_partitions={}",
+                             source_partially_verified_files={} source_unverified_partitions={} \
+                             source_verified_bytes={} source_total_bytes={}",
                             r.files,
                             r.bytes,
                             r.dest.display(),
                             r.source_verified_files,
-                            r.source_unverified_partitions
+                            r.source_partially_verified_files,
+                            r.source_unverified_partitions,
+                            r.source_verified_bytes,
+                            r.source_total_bytes
                         );
                     } else {
                         println!(
                             "BACKUP files={} bytes={} dest={} source_verified_files={} \
-                             source_unverified_partitions={} source_corrupt_files={}",
+                             source_partially_verified_files={} source_unverified_partitions={} \
+                             source_corrupt_files={} source_verified_bytes={} source_total_bytes={}",
                             r.files,
                             r.bytes,
                             r.dest.display(),
                             r.source_verified_files,
+                            r.source_partially_verified_files,
                             r.source_unverified_partitions,
-                            r.source_corrupt_files.len()
+                            r.source_corrupt_files.len(),
+                            r.source_verified_bytes,
+                            r.source_total_bytes
                         );
                         for s in &r.source_corrupt_files {
                             eprintln!("esuyo-server admin backup: source_corrupt {s}");
@@ -1177,6 +1229,12 @@ async fn run_offline_backup_restore(argv: &[String]) -> ExitCode {
                     if !r.source_corrupt.is_empty() {
                         for s in &r.source_corrupt {
                             println!("VERIFY-SOURCE-CORRUPT {s}");
+                        }
+                        return ExitCode::from(1);
+                    }
+                    if !r.missing_columns.is_empty() {
+                        for s in &r.missing_columns {
+                            println!("VERIFY-MISSING-COLUMN {s}");
                         }
                         return ExitCode::from(1);
                     }

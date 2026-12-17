@@ -10,7 +10,6 @@ pub mod state;
 pub mod net;
 #[cfg(feature = "server")]
 pub mod raft;
-#[cfg(feature = "server")]
 pub mod snapshot;
 
 pub use log::{Wal, WalConfig, WalSync};

@@ -506,7 +506,16 @@ fn sql_backup_to_statement_and_refusals() {
         Ok(QueryResult::Rows(rs)) => {
             let rows = rs.to_text_rows();
             assert_eq!(rows.len(), 1);
-            assert_eq!(rows[0].len(), 5, "dest/wal_seq/term/files/bytes");
+            assert_eq!(
+                rows[0].len(),
+                6,
+                "dest/wal_seq/term/files/bytes/source_corrupt"
+            );
+            assert!(
+                rows[0][5].as_deref() == Some(""),
+                "clean backup carries an empty corrupt marker: {:?}",
+                rows[0][5]
+            );
             assert!(rows[0][1].is_some(), "wal_seq reported");
         }
         other => panic!("BACKUP TO failed: {other:?}"),
@@ -521,6 +530,19 @@ fn sql_backup_to_statement_and_refusals() {
     assert!(leader.execute("BACKUP").is_err());
     assert!(leader.execute("BACKUP TO").is_err());
     assert!(leader.execute("BACKUP TO 42").is_err());
+    // Round-5 LOW-3: `ALLOW` without `CORRUPT` is a syntax error,
+    // not a query alias — and creates no destination.
+    let allow_dest = tmp.path().join("allow-alone");
+    assert!(
+        leader
+            .execute(&format!("BACKUP TO '{}' ALLOW", allow_dest.display()))
+            .is_err(),
+        "BACKUP ... ALLOW alone must be a syntax error"
+    );
+    assert!(
+        !allow_dest.exists(),
+        "syntax error must create no destination"
+    );
 
     // An engine without replication state (in-memory) refuses clearly.
     let mem = Engine::in_memory();
@@ -1396,4 +1418,280 @@ fn online_backup_open_partition_without_sidecar_ships_unverified() {
     );
     let v = verify_backup(&backup).expect("verify open backup");
     assert!(v.source_corrupt.is_empty());
+}
+
+/// Live column files of `table` under `root` (raw or in a sealed
+/// generation), filtered to paths containing `/<table>/`.
+fn table_column_files(root: &Path, table: &str, name: &str) -> Vec<PathBuf> {
+    let needle = format!("/{table}/");
+    find_named_files_online(root, name)
+        .into_iter()
+        .filter(|p| p.to_string_lossy().replace('\\', "/").contains(&needle))
+        .collect()
+}
+
+/// Round-5 HIGH A (online half): deleting a whole column file from
+/// the LIVE tree — sealed clustered, raw keyed, or open — must
+/// refuse the online backup naming the file (never rc=0 with the
+/// column silently absent), leaving no destination. Zero-length
+/// truncation refuses identically. `ALLOW CORRUPT` (SQL) ships the
+/// backup marked, with the corrupt marker in the SQL result row.
+#[test]
+fn online_backup_refuses_missing_and_zero_length_live_columns() {
+    // Sealed clustered t.qty: deleted live.
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let data = tmp.path().join("data");
+    let (leader, _state) = repl_leader(&data);
+    ok(&leader, CREATE_T);
+    insert_rows(&leader, 1, 10);
+    ok(&leader, "SEAL TABLE t");
+    let qtys: Vec<_> = table_column_files(&data, "t", "qty")
+        .into_iter()
+        .filter(|p| fs::metadata(p).map(|m| m.len() > 0).unwrap_or(false))
+        .collect();
+    assert!(!qtys.is_empty(), "sealed tree must hold qty files");
+    for p in &qtys {
+        fs::remove_file(p).expect("delete live sealed qty");
+    }
+    let dest = tmp.path().join("backup-missing-sealed");
+    let err = backup_online(&leader, &dest, &opts_default())
+        .expect_err("missing live sealed column must refuse online backup");
+    assert!(
+        err.to_string().contains("qty"),
+        "refusal must name qty: {err}"
+    );
+    assert!(!dest.exists(), "refused backup must leave no destination");
+
+    // SQL ALLOW CORRUPT ships it marked, marker in the result row.
+    let marked = tmp.path().join("backup-missing-marked");
+    let rows = match leader.execute(&format!("BACKUP TO '{}' ALLOW CORRUPT", marked.display())) {
+        Ok(QueryResult::Rows(rs)) => rs.to_text_rows(),
+        other => panic!("ALLOW CORRUPT backup of missing column failed: {other:?}"),
+    };
+    assert_eq!(
+        rows[0].len(),
+        6,
+        "dest/wal_seq/term/files/bytes/source_corrupt"
+    );
+    let marker = rows[0][5].clone().unwrap_or_default();
+    assert!(
+        marker.contains("source_corrupt") && marker.contains("qty"),
+        "SQL result must carry the corrupt marker: {marker:?}"
+    );
+    let manifest = fs::read_to_string(marked.join(BACKUP_MANIFEST_NAME)).expect("marked manifest");
+    assert!(
+        manifest.contains("source_corrupt\t") && manifest.contains("qty"),
+        "manifest must mark the missing column:\n{manifest}"
+    );
+    let v = verify_backup(&marked).expect("plain verify of marked backup");
+    assert!(!v.source_corrupt.is_empty(), "verify must carry marks");
+    assert!(
+        verify_backup_deep(&marked).is_err(),
+        "deep verify must refuse the marked backup"
+    );
+    let restored = tmp.path().join("restored-strict");
+    assert!(
+        restore_backup(&marked, &restored).is_err(),
+        "strict restore must refuse"
+    );
+    assert!(!restored.exists());
+
+    // Raw keyed k.v: deleted live.
+    let tmp2 = tempfile::tempdir().expect("tempdir");
+    let data2 = tmp2.path().join("data");
+    let (leader2, _s2) = repl_leader(&data2);
+    ok(&leader2, "CREATE TABLE k (id LONG PRIMARY KEY, v LONG)");
+    ok(&leader2, "INSERT INTO k VALUES (1, 10), (2, 20), (3, 30)");
+    let vs = table_column_files(&data2, "k", "v")
+        .into_iter()
+        .filter(|p| fs::metadata(p).map(|m| m.len() > 0).unwrap_or(false))
+        .collect::<Vec<_>>();
+    assert!(!vs.is_empty(), "keyed tree must hold v files");
+    for p in &vs {
+        fs::remove_file(p).expect("delete live keyed v");
+    }
+    let dest2 = tmp2.path().join("backup-missing-keyed");
+    let err2 = backup_online(&leader2, &dest2, &opts_default())
+        .expect_err("missing live keyed column must refuse online backup");
+    assert!(
+        err2.to_string().contains("k/v"),
+        "refusal must name k/v: {err2}"
+    );
+    assert!(!dest2.exists());
+
+    // Open o.v: deleted live.
+    let tmp3 = tempfile::tempdir().expect("tempdir");
+    let data3 = tmp3.path().join("data");
+    let (leader3, _s3) = repl_leader(&data3);
+    ok(&leader3, "CREATE TABLE o (id LONG, v LONG)");
+    ok(&leader3, "INSERT INTO o VALUES (1, 10), (2, 20), (3, 30)");
+    let vs3 = table_column_files(&data3, "o", "v")
+        .into_iter()
+        .filter(|p| fs::metadata(p).map(|m| m.len() > 0).unwrap_or(false))
+        .collect::<Vec<_>>();
+    assert!(!vs3.is_empty(), "open tree must hold v files");
+    for p in &vs3 {
+        fs::remove_file(p).expect("delete live open v");
+    }
+    let dest3 = tmp3.path().join("backup-missing-open");
+    let err3 = backup_online(&leader3, &dest3, &opts_default())
+        .expect_err("missing live open column must refuse online backup");
+    assert!(
+        err3.to_string().contains("o/v"),
+        "refusal must name o/v: {err3}"
+    );
+    assert!(!dest3.exists());
+
+    // Sealed t.qty: zero-length live.
+    let tmp4 = tempfile::tempdir().expect("tempdir");
+    let data4 = tmp4.path().join("data");
+    let (leader4, _s4) = repl_leader(&data4);
+    ok(&leader4, CREATE_T);
+    insert_rows(&leader4, 1, 10);
+    ok(&leader4, "SEAL TABLE t");
+    for p in table_column_files(&data4, "t", "qty") {
+        fs::write(&p, []).expect("zero live sealed qty");
+    }
+    let dest4 = tmp4.path().join("backup-zero-sealed");
+    let err4 = backup_online(&leader4, &dest4, &opts_default())
+        .expect_err("zero-length live sealed column must refuse");
+    assert!(
+        err4.to_string().contains("qty"),
+        "refusal must name qty: {err4}"
+    );
+    assert!(!dest4.exists());
+
+    // Keyed k.v: zero-length live.
+    let tmp5 = tempfile::tempdir().expect("tempdir");
+    let data5 = tmp5.path().join("data");
+    let (leader5, _s5) = repl_leader(&data5);
+    ok(&leader5, "CREATE TABLE k (id LONG PRIMARY KEY, v LONG)");
+    ok(&leader5, "INSERT INTO k VALUES (1, 10), (2, 20), (3, 30)");
+    for p in table_column_files(&data5, "k", "v") {
+        fs::write(&p, []).expect("zero live keyed v");
+    }
+    let dest5 = tmp5.path().join("backup-zero-keyed");
+    let err5 = backup_online(&leader5, &dest5, &opts_default())
+        .expect_err("zero-length live keyed column must refuse");
+    assert!(
+        err5.to_string().contains("k/v"),
+        "refusal must name k/v: {err5}"
+    );
+    assert!(!dest5.exists());
+}
+
+/// Round-5 LOW-1 (online half): a symlinked live column file must
+/// refuse the online backup, agreeing with offline.
+#[cfg(unix)]
+#[test]
+fn online_backup_refuses_symlinked_live_column() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let data = tmp.path().join("data");
+    let (leader, _state) = repl_leader(&data);
+    ok(&leader, CREATE_T);
+    insert_rows(&leader, 1, 10);
+    ok(&leader, "SEAL TABLE t");
+    let qtys: Vec<_> = table_column_files(&data, "t", "qty")
+        .into_iter()
+        .filter(|p| fs::metadata(p).map(|m| m.len() > 0).unwrap_or(false))
+        .collect();
+    assert!(!qtys.is_empty());
+    for p in &qtys {
+        let orig = p.with_extension("orig");
+        fs::rename(p, &orig).expect("rename qty aside");
+        std::os::unix::fs::symlink(&orig, p).expect("symlink qty");
+    }
+    let dest = tmp.path().join("backup-symlink");
+    let err = backup_online(&leader, &dest, &opts_default())
+        .expect_err("symlinked live column must refuse online backup");
+    assert!(
+        err.to_string().contains("symlink"),
+        "refusal must say symlink: {err}"
+    );
+    assert!(!dest.exists());
+}
+
+/// Round-5 HIGH A guard: the missing-column refusal must NOT
+/// false-refuse healthy backups while other tables churn through
+/// DELETE + UPDATE + SEAL + DROP/CREATE. The snapshot cut holds
+/// the seal-publish and catalog guards, and generation flips or
+/// DROPs queued behind a copy must never leak into its verdicts.
+#[test]
+fn online_backups_under_delete_update_seal_drop_churn_succeed() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let data = tmp.path().join("data");
+    let (leader, _state) = repl_leader(&data);
+    ok(&leader, CREATE_T);
+    insert_rows(&leader, 1, 20);
+    ok(&leader, "SEAL TABLE t");
+    ok(&leader, "CREATE TABLE u (id LONG, v LONG)");
+    ok(
+        &leader,
+        "CREATE TABLE w (id LONG, sym SYMBOL, v LONG) CLUSTER BY (sym)",
+    );
+    for i in 0..20 {
+        ok(
+            &leader,
+            &format!("INSERT INTO w VALUES ({i}, 'S{}', {i})", i % 3),
+        );
+    }
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let mut handles = Vec::new();
+    // Writer churn on t/u/w: inserts, updates, deletes.
+    for tid in 0..2u64 {
+        let engine = Arc::clone(&leader);
+        let stop = Arc::clone(&stop);
+        handles.push(std::thread::spawn(move || {
+            let mut i = 0u64;
+            while !stop.load(Ordering::Relaxed) {
+                let n = 100_000 + tid * 1_000_000 + i;
+                let _ = engine.execute(&format!(
+                    "INSERT INTO t (ts, sym, px, qty) VALUES ('2026-12-11 10:{:02}:{:02}', 'C{tid}', {n}.0, {n})",
+                    (i / 60) % 60,
+                    i % 60,
+                ));
+                let _ = engine.execute("UPDATE t SET qty = qty + 1 WHERE sym = 'C0'");
+                let _ = engine.execute(&format!("DELETE FROM t WHERE qty = {n}"));
+                let _ = engine.execute(&format!("INSERT INTO u VALUES ({n}, {n})"));
+                let _ = engine.execute(&format!("DELETE FROM u WHERE id = {n}"));
+                let _ = engine.execute(&format!(
+                    "INSERT INTO w VALUES ({n}, 'S{}', {n})",
+                    n % 3
+                ));
+                let _ = engine.execute(&format!("DELETE FROM w WHERE id = {}", n.wrapping_sub(5)));
+                i += 1;
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }));
+    }
+    // Seal churn on w + scratch-table CREATE/DROP churn.
+    {
+        let engine = Arc::clone(&leader);
+        let stop = Arc::clone(&stop);
+        handles.push(std::thread::spawn(move || {
+            let mut i = 0u64;
+            while !stop.load(Ordering::Relaxed) {
+                let _ = engine.execute("SEAL TABLE w");
+                let _ = engine.execute("CREATE TABLE scratch (id LONG, v LONG)");
+                let _ = engine.execute(&format!("INSERT INTO scratch VALUES ({i}, {i})"));
+                let _ = engine.execute("DROP TABLE scratch");
+                i += 1;
+                std::thread::sleep(Duration::from_millis(3));
+            }
+        }));
+    }
+    std::thread::sleep(Duration::from_millis(30));
+    for round in 0..20 {
+        let dest = tmp.path().join(format!("churn-backup-{round}"));
+        backup_online(&leader, &dest, &opts_default())
+            .unwrap_or_else(|e| panic!("churn backup round {round} false-refused: {e}"));
+        verify_backup(&dest)
+            .unwrap_or_else(|e| panic!("churn backup round {round} failed verify: {e}"));
+        fs::remove_dir_all(&dest).expect("remove churn backup");
+    }
+    stop.store(true, Ordering::Relaxed);
+    for h in handles {
+        h.join().expect("churn writer");
+    }
 }

@@ -2444,9 +2444,17 @@ pub fn preparse(sql: &str) -> Result<Preparsed> {
                             }
                             continue;
                         }
-                        if is_word(sql, toks.get(j), "ALLOW")
-                            && is_word(sql, toks.get(j + 1), "CORRUPT")
-                        {
+                        if is_word(sql, toks.get(j), "ALLOW") {
+                            // Round-5 LOW-3: `ALLOW` alone used to
+                            // fall out of the clause loop and be
+                            // re-parsed as a query alias
+                            // (`SELECT 1 ALLOW`), silently accepting
+                            // the junk word. It is a syntax error.
+                            if !is_word(sql, toks.get(j + 1), "CORRUPT") {
+                                return Err(Error::Parse(
+                                    "BACKUP ... ALLOW must be followed by CORRUPT".to_string(),
+                                ));
+                            }
                             allow_corrupt = true;
                             j += 2;
                             continue;

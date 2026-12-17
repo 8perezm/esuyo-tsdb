@@ -585,6 +585,7 @@ fn parse_snapshot_manifest(body: &[u8]) -> Result<SnapshotManifest> {
         open_tx,
         tables,
         base_record_crc,
+        missing_columns: Vec::new(),
     })
 }
 
