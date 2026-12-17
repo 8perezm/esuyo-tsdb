@@ -1011,8 +1011,19 @@ async fn set_show_reset_and_discard() {
     let rows = client.query("SHOW timezone", &[]).await.expect("show tz2");
     assert_eq!(rows[0].get::<_, String>(0), "UTC");
     client.batch_execute("DISCARD ALL").await.expect("discard");
-    let err = client.query("SHOW application_name", &[]).await;
-    assert!(err.is_err(), "application_name forgotten after DISCARD ALL");
+    // Limits-batch: application_name now has a registered default
+    // (""), as in PostgreSQL, so DISCARD ALL restores the empty
+    // default instead of making SHOW fail. The session value
+    // ('myapp') is still forgotten.
+    let rows = client
+        .query("SHOW application_name", &[])
+        .await
+        .expect("show app after discard");
+    assert_eq!(
+        rows[0].get::<_, String>(0),
+        "",
+        "application_name forgotten after DISCARD ALL"
+    );
 
     // SHOW ALL lists known settings.
     let rows = client.query("SHOW ALL", &[]).await.expect("show all");

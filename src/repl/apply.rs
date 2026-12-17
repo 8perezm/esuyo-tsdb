@@ -5275,6 +5275,21 @@ mod tests {
     use crate::repl::state::{ReplConfig, ReplMode, ReplState};
     use crate::{Engine, EngineOptions};
 
+    /// Serializes the checkpoint tests below that arm process-global
+    /// fault/hook state (`CHECKPOINT_PAUSE_HOOK`, the epoch-marker
+    /// fault, the deferred-sync fault): two of them failed once each
+    /// in the same gate run (`checkpoint_worker_certifies_only_sampled_prefix`
+    /// timing out waiting for its worker to park, and
+    /// `checkpointed_bit_rot_detected_by_verify_table_and_reopen`
+    /// failing at open) while a sibling checkpoint test held one of
+    /// those globals. The hook itself is root-keyed, but the fault
+    /// switches are plain statics, so the tests that arm any of them
+    /// (or checkpoint while another arms one) must not overlap.
+    /// `chunked_delete_marker_replay_survives_split_watermark` is in
+    /// the set for the same reason: with the epoch-marker fault armed
+    /// by a sibling, its marker checkpoint persists nothing.
+    static CHECKPOINT_TEST_SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     /// Regression test for the finisher/barrier deadlock that hung
     /// `backup_snapshot` under snapshot load (traced cycle: a
     /// chunked-DELETE shipper finished its first ticket, its
@@ -5622,6 +5637,7 @@ mod tests {
     /// Before F3 the reopen served the corrupted double forever.
     #[test]
     fn checkpointed_bit_rot_detected_by_verify_table_and_reopen() {
+        let _serial = crate::lock(&CHECKPOINT_TEST_SERIAL);
         use std::io::{Seek, SeekFrom, Write as _};
         use std::path::Path;
 
@@ -5759,6 +5775,7 @@ mod tests {
     /// in the WAL-less journal sense.
     #[test]
     fn delete_update_sync_columns_before_publishing_pointer() {
+        let _serial = crate::lock(&CHECKPOINT_TEST_SERIAL);
         use crate::QueryResult;
 
         let dir = tempfile::tempdir().expect("tempdir");
@@ -5840,6 +5857,7 @@ mod tests {
     /// the repl write lock.
     #[test]
     fn throttled_checkpoint_runs_detached_and_advances_watermark() {
+        let _serial = crate::lock(&CHECKPOINT_TEST_SERIAL);
         use crate::{ColumnData, ColumnDef, ColumnType};
         use std::path::Path;
 
@@ -5991,6 +6009,7 @@ mod tests {
     /// ahead of the data this sync covered.
     #[test]
     fn checkpoint_worker_certifies_only_sampled_prefix() {
+        let _serial = crate::lock(&CHECKPOINT_TEST_SERIAL);
         let dir = tempfile::tempdir().expect("tempdir");
         let root = dir.path().to_path_buf();
         let state = ReplState::new(
@@ -6036,7 +6055,7 @@ mod tests {
         );
         engine.maybe_checkpoint_applied();
         sampled_rx
-            .recv_timeout(Duration::from_secs(10))
+            .recv_timeout(Duration::from_secs(60))
             .expect("checkpoint worker must sample then park at the hook");
         // More rows arrive while the sync is notionally running.
         let mut later_seq = last_seq;
@@ -6061,7 +6080,7 @@ mod tests {
                 .and_then(|v| v.trim().parse().ok())
                 .unwrap_or(0)
         };
-        let deadline = std::time::Instant::now() + Duration::from_secs(15);
+        let deadline = std::time::Instant::now() + Duration::from_secs(60);
         let mut marked = synced(&state);
         while marked != last_seq && std::time::Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(25));
@@ -6090,6 +6109,7 @@ mod tests {
     /// not advance (the gate mirrors the synchronous checkpoint).
     #[test]
     fn periodic_checkpoint_marks_sampled_prefix_off_writer_thread() {
+        let _serial = crate::lock(&CHECKPOINT_TEST_SERIAL);
         let dir = tempfile::tempdir().expect("tempdir");
         let state = ReplState::new(
             dir.path().to_path_buf(),
@@ -6334,6 +6354,13 @@ mod tests {
     /// DeleteBegin".
     #[test]
     fn chunked_delete_marker_replay_survives_split_watermark() {
+        // Serialized with the other checkpoint/fault tests: this
+        // test's marker checkpoint must persist synced/seal floors,
+        // but the process-global epoch-marker fault (armed briefly
+        // by `periodic_checkpoint_marks_sampled_prefix_off_writer_thread`)
+        // makes `checkpoint_applied` skip `mark_synced` and the
+        // unblocked persist entirely, leaving `.repl_state` at 0/0.
+        let _serial = crate::lock(&CHECKPOINT_TEST_SERIAL);
         use std::path::Path;
 
         use crate::QueryResult;

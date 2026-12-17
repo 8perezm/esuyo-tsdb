@@ -1550,6 +1550,21 @@ async fn execute_admin(engine: &crate::Engine, state: &ReplState, op: &str, arg:
             }
             None => "error: wal not open".to_string(),
         },
+        // Limits-batch (review-wirefuzz2 L2-5): the CLI help lists
+        // `snapshot`/`add-node`/`remove-node`, but they are raft-mode
+        // operations (the help says so). In manual mode they used to
+        // fall into "unknown admin operation", which reads as a
+        // server bug; answer with the raft-mode requirement instead.
+        // Implementing manual-mode snapshot here would need a dest
+        // directory and install semantics that manual replication
+        // does not have (followers catch up via `package_snapshot`
+        // on subscribe), so it stays raft-only.
+        "snapshot" => {
+            "error: snapshot requires raft mode (in manual mode, use compact)".to_string()
+        }
+        "add-node" | "remove-node" => {
+            format!("error: {op} requires raft mode (cluster membership is raft-managed)")
+        }
         other => format!("error: unknown admin operation {other:?}"),
     }
 }

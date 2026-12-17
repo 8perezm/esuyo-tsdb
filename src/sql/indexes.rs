@@ -220,6 +220,18 @@ pub(crate) fn validate_existing_unique(engine: &crate::Engine, def: &IndexDef) -
         .iter()
         .filter_map(|row| ordered_key_of(row, &idxs))
         .collect();
+    // Limits-batch: charge the materialised key set like
+    // `existing_ordered_keys` does. The inner scan's own charge only
+    // covers the scanned rows; the encoded `Vec<Vec<u8>>` retained
+    // for the sort/duplicate check was previously uncharged, so a
+    // `CREATE UNIQUE INDEX` over a large table retained megabytes
+    // past a small per-query budget. A no-op without a statement
+    // guard (background builds, library callers outside `execute`).
+    let bytes: u64 = keys
+        .iter()
+        .map(|k| k.len() as u64 + UNIQUE_KEY_OVERHEAD_BYTES)
+        .sum();
+    super::mem_budget::charge(bytes)?;
     keys.sort();
     if keys.windows(2).any(|w| w[0] == w[1]) {
         return Err(unique_violation_index(def));

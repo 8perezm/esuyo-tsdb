@@ -479,6 +479,12 @@ impl ServerInner {
                 },
             ),
             "intervalstyle" => Some("postgres".to_string()),
+            "application_name" => Some(String::new()),
+            "lock_timeout" => Some("0".to_string()),
+            "idle_in_transaction_session_timeout" => Some("0".to_string()),
+            "extra_float_digits" => Some("1".to_string()),
+            "transaction_read_only" => Some("off".to_string()),
+            "default_transaction_deferrable" => Some("off".to_string()),
             "transaction_isolation" => Some("read committed".to_string()),
             "default_transaction_isolation" => Some("read committed".to_string()),
             "bytea_output" => Some("hex".to_string()),
@@ -4071,6 +4077,278 @@ where
     }
 }
 
+/// PostgreSQL 18.7 GUC names settable at session level by a user or
+/// superuser, generated 2026-12-17 from `pg_settings WHERE context IN
+/// ('user','superuser') on the PG 18.7 oracle in ~/bench/tools/pgserver
+/// (scripts/review_limits7/pg_settings_dump.py), lower-cased and sorted;
+/// the same names (original case) are in tests/pg_user_settable.txt.
+/// Round-2 fix (review-limits-batch): the round-1 hand list missed 38
+/// of these (work_mem, jit, enable_*, ...) — a compatibility regression
+/// vs main/PG. Accepted-but-unimplemented names are stored for SHOW
+/// with no effect, exactly as on main.
+const PG_USER_SETTABLE_NAMES: &[&str] = &[
+    "allow_in_place_tablespaces",
+    "allow_system_table_mods",
+    "application_name",
+    "array_nulls",
+    "backend_flush_after",
+    "backslash_quote",
+    "backtrace_functions",
+    "bytea_output",
+    "check_function_bodies",
+    "client_connection_check_interval",
+    "client_encoding",
+    "client_min_messages",
+    "commit_delay",
+    "commit_siblings",
+    "composite_type_mismatch",
+    "compute_query_id",
+    "constraint_exclusion",
+    "cpu_index_tuple_cost",
+    "cpu_operator_cost",
+    "cpu_tuple_cost",
+    "createrole_self_grant",
+    "cursor_tuple_fraction",
+    "datestyle",
+    "deadlock_timeout",
+    "debug_discard_caches",
+    "debug_logical_replication_streaming",
+    "debug_parallel_query",
+    "debug_pretty_print",
+    "debug_print_parse",
+    "debug_print_plan",
+    "debug_print_rewritten",
+    "default_statistics_target",
+    "default_table_access_method",
+    "default_tablespace",
+    "default_text_search_config",
+    "default_toast_compression",
+    "default_transaction_deferrable",
+    "default_transaction_isolation",
+    "default_transaction_read_only",
+    "dynamic_library_path",
+    "effective_cache_size",
+    "effective_io_concurrency",
+    "enable_async_append",
+    "enable_bitmapscan",
+    "enable_distinct_reordering",
+    "enable_gathermerge",
+    "enable_group_by_reordering",
+    "enable_hashagg",
+    "enable_hashjoin",
+    "enable_incremental_sort",
+    "enable_indexonlyscan",
+    "enable_indexscan",
+    "enable_material",
+    "enable_memoize",
+    "enable_mergejoin",
+    "enable_nestloop",
+    "enable_parallel_append",
+    "enable_parallel_hash",
+    "enable_partition_pruning",
+    "enable_partitionwise_aggregate",
+    "enable_partitionwise_join",
+    "enable_presorted_aggregate",
+    "enable_self_join_elimination",
+    "enable_seqscan",
+    "enable_sort",
+    "enable_tidscan",
+    "escape_string_warning",
+    "event_triggers",
+    "exit_on_error",
+    "extension_control_path",
+    "extra_float_digits",
+    "file_copy_method",
+    "from_collapse_limit",
+    "geqo",
+    "geqo_effort",
+    "geqo_generations",
+    "geqo_pool_size",
+    "geqo_seed",
+    "geqo_selection_bias",
+    "geqo_threshold",
+    "gin_fuzzy_search_limit",
+    "gin_pending_list_limit",
+    "hash_mem_multiplier",
+    "icu_validation_level",
+    "idle_in_transaction_session_timeout",
+    "idle_session_timeout",
+    "ignore_checksum_failure",
+    "intervalstyle",
+    "io_combine_limit",
+    "jit",
+    "jit_above_cost",
+    "jit_dump_bitcode",
+    "jit_expressions",
+    "jit_inline_above_cost",
+    "jit_optimize_above_cost",
+    "jit_tuple_deforming",
+    "join_collapse_limit",
+    "lc_messages",
+    "lc_monetary",
+    "lc_numeric",
+    "lc_time",
+    "lo_compat_privileges",
+    "local_preload_libraries",
+    "lock_timeout",
+    "log_duration",
+    "log_error_verbosity",
+    "log_executor_stats",
+    "log_lock_failures",
+    "log_lock_waits",
+    "log_min_duration_sample",
+    "log_min_duration_statement",
+    "log_min_error_statement",
+    "log_min_messages",
+    "log_parameter_max_length",
+    "log_parameter_max_length_on_error",
+    "log_parser_stats",
+    "log_planner_stats",
+    "log_replication_commands",
+    "log_statement",
+    "log_statement_sample_rate",
+    "log_statement_stats",
+    "log_temp_files",
+    "log_transaction_sample_rate",
+    "logical_decoding_work_mem",
+    "maintenance_io_concurrency",
+    "maintenance_work_mem",
+    "max_parallel_maintenance_workers",
+    "max_parallel_workers",
+    "max_parallel_workers_per_gather",
+    "max_stack_depth",
+    "md5_password_warnings",
+    "min_parallel_index_scan_size",
+    "min_parallel_table_scan_size",
+    "output_plugin_libraries",
+    "parallel_leader_participation",
+    "parallel_setup_cost",
+    "parallel_tuple_cost",
+    "password_encryption",
+    "plan_cache_mode",
+    "quote_all_identifiers",
+    "random_page_cost",
+    "recursive_worktable_factor",
+    "restrict_nonsystem_relation_kind",
+    "row_security",
+    "scram_iterations",
+    "search_path",
+    "seq_page_cost",
+    "session_preload_libraries",
+    "session_replication_role",
+    "standard_conforming_strings",
+    "statement_timeout",
+    "stats_fetch_consistency",
+    "synchronize_seqscans",
+    "synchronous_commit",
+    "tcp_keepalives_count",
+    "tcp_keepalives_idle",
+    "tcp_keepalives_interval",
+    "tcp_user_timeout",
+    "temp_buffers",
+    "temp_file_limit",
+    "temp_tablespaces",
+    "timezone",
+    "timezone_abbreviations",
+    "trace_notify",
+    "trace_sort",
+    "track_activities",
+    "track_cost_delay_timing",
+    "track_counts",
+    "track_functions",
+    "track_io_timing",
+    "track_wal_io_timing",
+    "transaction_deferrable",
+    "transaction_isolation",
+    "transaction_read_only",
+    "transaction_timeout",
+    "transform_null_equals",
+    "update_process_title",
+    "vacuum_buffer_usage_limit",
+    "vacuum_cost_delay",
+    "vacuum_cost_limit",
+    "vacuum_cost_page_dirty",
+    "vacuum_cost_page_hit",
+    "vacuum_cost_page_miss",
+    "vacuum_failsafe_age",
+    "vacuum_freeze_min_age",
+    "vacuum_freeze_table_age",
+    "vacuum_max_eager_freeze_failure_rate",
+    "vacuum_multixact_failsafe_age",
+    "vacuum_multixact_freeze_min_age",
+    "vacuum_multixact_freeze_table_age",
+    "vacuum_truncate",
+    "wal_compression",
+    "wal_consistency_checking",
+    "wal_init_zero",
+    "wal_recycle",
+    "wal_sender_timeout",
+    "wal_skip_threshold",
+    "work_mem",
+    "xmlbinary",
+    "xmloption",
+    "zero_damaged_pages",
+];
+
+/// Whether a `SET` parameter name is recognised (limits-batch,
+/// review-wirefuzz2 L2-3; allowlist widened in round 2 per
+/// review-limits-batch): PostgreSQL rejects unknown names with
+/// `42704`, except custom variable classes (any name containing a
+/// dot, e.g. `myapp.x`, `esuyo.consistency`), which are stored
+/// verbatim. Accepted: every PG 18.7 user/superuser-settable GUC
+/// (`PG_USER_SETTABLE_NAMES`), the special-GUC/long-form names main
+/// accepted (`names` from SET NAMES, `role`, `session_authorization`,
+/// `authorization` from SET SESSION AUTHORIZATION), the names this
+/// server reports via SHOW (internal/postmaster context in PG), and
+/// exactly the three settable `esuyo_*` knobs — other `esuyo_*` names
+/// (read-only status values, startup-only knobs like
+/// `esuyo_repl_insecure_loopback`) are rejected like any unknown
+/// name. Names arrive lower-cased from `parse_set`.
+fn accepted_set_name(name: &str) -> bool {
+    if name.contains('.') {
+        return true;
+    }
+    if PG_USER_SETTABLE_NAMES.binary_search(&name).is_ok() {
+        return true;
+    }
+    matches!(
+        name,
+        "authorization"
+            | "esuyo_query_memory_limit"
+            | "esuyo_result_memory_limit"
+            | "esuyo_timestamp_precision"
+            | "in_hot_standby"
+            | "integer_datetimes"
+            | "is_superuser"
+            | "max_index_keys"
+            | "names"
+            | "port"
+            | "role"
+            | "server_encoding"
+            | "server_version"
+            | "server_version_num"
+            | "session_authorization"
+    )
+}
+
+/// Reject unrecognised `SET` names with PostgreSQL's `42704`
+/// (limits-batch, L2-3). Previously every name was silently
+/// stored, so `SHOW nosuchparam` happily returned the stored value
+/// and operators could believe a setting took effect when it did
+/// not (e.g. `SET esuyo_repl_insecure_loopback = on`).
+#[allow(clippy::result_large_err)]
+fn validate_set_names(pairs: &[(String, String)]) -> std::result::Result<(), ErrorInfo> {
+    for (name, _) in pairs {
+        if !accepted_set_name(name) {
+            return Err(err_info(
+                "42704",
+                format!("unrecognized configuration parameter \"{name}\""),
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Validate `intervalstyle`/`datestyle` SET values (22023 on bogus
 /// values, review tz3/T4); canonicalises in place.
 #[allow(clippy::result_large_err)]
@@ -5203,6 +5481,11 @@ where
             )));
         }
         SessionCmd::Set(mut pairs) => {
+            // Reject unknown parameter names (42704), as PostgreSQL
+            // does (limits-batch, L2-3); custom dotted names pass.
+            if let Err(e) = validate_set_names(&pairs) {
+                return Response::Error(Box::new(e));
+            }
             // Validate the time zone eagerly (PostgreSQL rejects an
             // unknown zone at SET time with 22023). Accept the
             // `INTERVAL '5 hours'` form as a fixed offset, and store
@@ -5257,6 +5540,11 @@ where
             return Response::Execution(Tag::new("SET"));
         }
         SessionCmd::SetLocal(mut pairs) => {
+            // Unknown names are rejected (42704) even outside a
+            // transaction block, as PostgreSQL does (limits-batch).
+            if let Err(e) = validate_set_names(&pairs) {
+                return Response::Error(Box::new(e));
+            }
             // PostgreSQL SET LOCAL outside a transaction block is a
             // no-op with a 25001 warning; inside one it applies for
             // the block only and reverts at COMMIT/ROLLBACK alike
@@ -7497,6 +7785,12 @@ where
     let trailing = binds.saturating_sub(sets_len);
     let binds_sent = d.binds_sent;
     let timeout_ms = resolve_statement_timeout(inner, &session);
+    // Round-2 fix: the deferred-insert sub-paths below run the fast
+    // INSERT machinery on blocking threads; without installing the
+    // session limit as a `LimitOverride` they only ever saw the
+    // engine default, so a session `SET esuyo_query_memory_limit`
+    // (incl. bound-parameter payload charges) was invisible there.
+    let query_limit = resolve_query_memory_limit(inner, &session);
     // The statement deadline starts when the execute entered the
     // pipeline, not at flush: arm with the remaining budget
     // (ZERO once exhausted, which fails the batch before it
@@ -7548,6 +7842,7 @@ where
                 let engine = inner.engine.clone();
                 let tok = token.clone();
                 match run_engine_blocking_typed(engine, token.clone(), move |e| {
+                    let _limit = crate::sql::mem_budget::LimitOverride::new(query_limit);
                     e.execute_params_typed_cancel_in_session(
                         &sql_owned,
                         &set_owned,
@@ -7596,6 +7891,7 @@ where
             let sets_owned = d.sets.clone();
             let tok = token.clone();
             let handle = tokio::task::spawn_blocking(move || {
+                let _limit = crate::sql::mem_budget::LimitOverride::new(query_limit);
                 crate::sql::exec::try_execute_insert_many(
                     &engine,
                     &sql_owned,
@@ -9275,6 +9571,47 @@ mod tests {
         assert_ne!(a1, other_domain, "known/mock domains must differ");
         let other_secret = stable_scram_salt(&[9u8; 32], b"esuyo-scram-known-salt:v1:", "esuyo");
         assert_ne!(a1, other_secret, "salt must depend on the server secret");
+    }
+
+    #[test]
+    fn pg_user_settable_names_are_all_accepted_and_sorted() {
+        // Round-2 regression (review-limits-batch): every PG 18.7
+        // user/superuser-settable GUC must be accepted by SET
+        // validation (the round-1 hand list refused 38 of them).
+        // The table must stay sorted for the binary search, and
+        // the special-GUC/long-form names main accepted must pass.
+        assert!(
+            PG_USER_SETTABLE_NAMES.windows(2).all(|w| w[0] < w[1]),
+            "PG_USER_SETTABLE_NAMES must be strictly sorted"
+        );
+        for name in PG_USER_SETTABLE_NAMES {
+            assert!(
+                accepted_set_name(name),
+                "PG user-settable GUC {name} must be accepted"
+            );
+        }
+        for name in [
+            "authorization",
+            "names",
+            "role",
+            "session_authorization",
+            "esuyo_query_memory_limit",
+            "esuyo_result_memory_limit",
+            "esuyo_timestamp_precision",
+            "myapp.x",
+            "esuyo.consistency",
+        ] {
+            assert!(accepted_set_name(name), "{name} must be accepted");
+        }
+        for name in [
+            "nosuchparam_xyz",
+            "work_men",
+            "esuyo_xyz",
+            "esuyo_repl_insecure_loopback",
+            "date_style",
+        ] {
+            assert!(!accepted_set_name(name), "{name} must be rejected");
+        }
     }
 
     #[test]
