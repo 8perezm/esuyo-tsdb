@@ -37,19 +37,21 @@ Options:
   --auth <mode>            scram|md5|cleartext|trust (default scram; trust is loopback-only)
   --max-connections <n>    Maximum concurrent connections (default 100)
   --idle-timeout-secs <n>  Close connections idle this long; 0 disables (default 0)
+  --frame-read-timeout-secs <n>  Per-frame read deadline in seconds: a declared frame body must complete within n seconds or the connection closes (mid-frame only; idle pooled connections unaffected); 0 disables (default 30, env ESUYO_FRAME_READ_TIMEOUT_SECS). Applies to PG + replication ports
   --statement-timeout-ms <n> Per-statement timeout in ms (cooperative; SQLSTATE 57014), overridable per session via SET statement_timeout; 0 disables (default 0)
   --max-message-bytes <n>  Maximum query message size in bytes (default 16777216)
   --copy-chunk-rows <n>    Rows per invisible chunk during COPY FROM STDIN (default 100000; the whole COPY is atomic — a failed COPY lands zero rows)
   --copy-dir <dir>         Enable server-side COPY FROM/TO '<path>' under <dir> (Linux only). Paths are confined to this directory: symlinks, escapes, devices and FIFOs are refused. Must not be, contain, or be inside the data dir. Without this flag both statements are refused
   --copy-file-max-bytes <n>  Hard size limit for one server-side COPY file (default 1073741824)
   --result-memory-limit-bytes <n>  Per-query result-memory guard for shapes that must materialise: REJECTS an oversized result with SQLSTATE 53200 after building it (does not bound memory). Default 0 = off; overridable per session via SET esuyo_result_memory_limit
-  --query-memory-limit-bytes <n>  Per-statement materialisation budget (bytes, 0 = off, default half of physical memory). Oversized sorts/GROUP BY/windows/joins fail with SQLSTATE 53200 while building, leaving the server and concurrent INSERTs unaffected. Env ESUYO_QUERY_MEMORY_LIMIT_BYTES; per session SET esuyo_query_memory_limit
-  --total-memory-limit-bytes <n>  Process-wide budget across all active statements (bytes, 0 = off, default three quarters of physical memory). Env ESUYO_TOTAL_MEMORY_LIMIT_BYTES
+  --query-memory-limit-bytes <n>  Per-statement materialisation budget (bytes, 0 = off, default min(1/8 of physical memory, 4 GiB)). Oversized sorts/GROUP BY/windows/joins fail with SQLSTATE 53200 while building, leaving the server and concurrent INSERTs unaffected. Env ESUYO_QUERY_MEMORY_LIMIT_BYTES; per session SET esuyo_query_memory_limit
+  --total-memory-limit-bytes <n>  Process-wide budget across all active statements (bytes, 0 = off, default min(1/4 of physical memory, 4 GiB)). Env ESUYO_TOTAL_MEMORY_LIMIT_BYTES
   --log-queries            Log every query to stderr (useful for capturing real-client SQL, e.g. psql -E output)
   --role <leader|replica|standalone>  Node role (default standalone; persisted in <data-dir>/.repl_state)
   --repl-listen <addr|off> Replication listen address (default 127.0.0.1:5433 for leader/replica)
   --follow <addr>          Follow the leader at repl address host:port (implies replica)
-  --cluster-secret-file <path>  Cluster secret file for replication HMAC auth
+  --cluster-secret-file <path>  Cluster secret file for replication HMAC auth (required unless --repl-insecure-loopback)
+  --repl-insecure-loopback  Allow replication/Raft listener WITHOUT a cluster secret, loopback only: any local process can then read the replication stream, and mutating admin ops (promote/demote/compact/add-node/remove-node) still require a secret. The server refuses to start replication without a secret unless this flag is given, and prints a WARNING when it is used
   --node-id <id>           Node identity persisted in .repl_state
   --wal-sync <always|batch|none>  WAL fsync policy (default batch)
   --wal-dir <path>         WAL directory override (default <data-dir>/wal)
@@ -94,6 +96,11 @@ the data-dir lock; see docs/OPERATIONS.md):
        the data-dir lock for the whole run and refuse a locked
        directory. Restore verifies the backup (sizes + CRC32C
        manifest) before touching the target; verify is read-only.
+  esuyo-server admin verify-data <data-dir>
+       Verifies every partition's column files against their
+       .checksums sidecars (read-only; exit 1 on any mismatch or
+       malformed sidecar). Partitions without a sidecar report
+       unverified.
 ";
 
 struct Args {
@@ -104,6 +111,7 @@ struct Args {
     auth: AuthMode,
     max_connections: usize,
     idle_timeout_secs: u64,
+    frame_read_timeout_secs: u64,
     statement_timeout_ms: u64,
     max_message_bytes: usize,
     copy_chunk_rows: usize,
@@ -136,6 +144,7 @@ struct Args {
     raft_write_timeout_ms: Option<u64>,
     metrics_listen: Option<SocketAddr>,
     metrics_allow_non_loopback: bool,
+    repl_insecure_loopback: bool,
 }
 
 /// Parse `--raft-peer <id>=<pg>@<raft>` (or `<id>=<raft>`): returns
@@ -223,6 +232,7 @@ fn parse_args(argv: &[String]) -> Result<Args, String> {
         auth: AuthMode::Scram,
         max_connections: 100,
         idle_timeout_secs: 0,
+        frame_read_timeout_secs: PgConfig::default().frame_read_timeout_secs,
         statement_timeout_ms: 0,
         max_message_bytes: 16 * 1024 * 1024,
         copy_chunk_rows: 100_000,
@@ -255,6 +265,7 @@ fn parse_args(argv: &[String]) -> Result<Args, String> {
         raft_write_timeout_ms: None,
         metrics_listen: None,
         metrics_allow_non_loopback: false,
+        repl_insecure_loopback: false,
     };
     let mut i = 1;
     while i < argv.len() {
@@ -270,6 +281,7 @@ fn parse_args(argv: &[String]) -> Result<Args, String> {
             "-h" | "--help" => args.help = true,
             "--log-queries" => args.log_queries = true,
             "--metrics-allow-non-loopback" => args.metrics_allow_non_loopback = true,
+            "--repl-insecure-loopback" => args.repl_insecure_loopback = true,
             "--metrics-listen" => {
                 let v = take_value(&mut i)?;
                 args.metrics_listen = parse_metrics_listen(&v)?;
@@ -299,6 +311,12 @@ fn parse_args(argv: &[String]) -> Result<Args, String> {
                 args.idle_timeout_secs = v
                     .parse()
                     .map_err(|_| format!("--idle-timeout-secs expects a number, got {v}"))?;
+            }
+            "--frame-read-timeout-secs" => {
+                let v = take_value(&mut i)?;
+                args.frame_read_timeout_secs = v
+                    .parse()
+                    .map_err(|_| format!("--frame-read-timeout-secs expects a number, got {v}"))?;
             }
             "--statement-timeout-ms" => {
                 let v = take_value(&mut i)?;
@@ -458,6 +476,11 @@ fn parse_args(argv: &[String]) -> Result<Args, String> {
                         "--idle-timeout-secs" => {
                             args.idle_timeout_secs = value.parse().map_err(|_| {
                                 format!("--idle-timeout-secs expects a number, got {value}")
+                            })?;
+                        }
+                        "--frame-read-timeout-secs" => {
+                            args.frame_read_timeout_secs = value.parse().map_err(|_| {
+                                format!("--frame-read-timeout-secs expects a number, got {value}")
                             })?;
                         }
                         "--statement-timeout-ms" => {
@@ -826,6 +849,118 @@ fn run_offline_backup_restore(argv: &[String]) -> ExitCode {
     }
 }
 
+/// Offline data verification (F3, durability audit):
+/// `esuyo-server admin verify-data <data-dir>` checks every
+/// partition's column files against their `.checksums` sidecars.
+/// Pure read (no lock, no recovery): exit 1 on any checksum
+/// mismatch or malformed sidecar, 0 otherwise (partitions without
+/// a sidecar report unverified).
+fn run_offline_verify_data(argv: &[String]) -> ExitCode {
+    let mut positional: Vec<String> = Vec::new();
+    for tok in &argv[3..] {
+        if tok == "-h" || tok == "--help" {
+            print!("{USAGE}");
+            return ExitCode::SUCCESS;
+        } else if tok.starts_with('-') {
+            eprintln!("esuyo-server admin verify-data: unknown option {tok}\n{USAGE}");
+            return ExitCode::from(2);
+        } else {
+            positional.push(tok.clone());
+        }
+    }
+    if positional.len() != 1 {
+        eprintln!("esuyo-server admin verify-data: expected admin verify-data <data-dir>\n{USAGE}");
+        return ExitCode::from(2);
+    }
+    let root = std::path::Path::new(&positional[0]);
+    match esuyo_tsdb::verify_data_dir(root) {
+        Ok(reports) => {
+            let mut corrupt = 0usize;
+            for (part_root, report) in &reports {
+                match &report.sidecar {
+                    esuyo_tsdb::ChecksumsSidecarState::Corrupt(detail) => {
+                        corrupt += 1;
+                        println!("PARTITION {} SIDECAR-CORRUPT {detail}", part_root.display());
+                    }
+                    esuyo_tsdb::ChecksumsSidecarState::Absent => {
+                        println!("PARTITION {} NO-SIDECAR unverified", part_root.display());
+                    }
+                    esuyo_tsdb::ChecksumsSidecarState::Present => {}
+                }
+                let present = matches!(&report.sidecar, esuyo_tsdb::ChecksumsSidecarState::Present);
+                for (column, status) in &report.columns {
+                    match status {
+                        esuyo_tsdb::ColumnChecksumStatus::Mismatch {
+                            recorded_len,
+                            recorded_crc,
+                            computed_crc,
+                        } => {
+                            corrupt += 1;
+                            println!(
+                                "COLUMN {}/{} MISMATCH len={} \
+                                 recorded_crc={recorded_crc:#010x} \
+                                 computed_crc={computed_crc:#010x}",
+                                part_root.display(),
+                                column,
+                                recorded_len
+                            );
+                        }
+                        esuyo_tsdb::ColumnChecksumStatus::MissingFile { recorded_len } => {
+                            corrupt += 1;
+                            println!(
+                                "COLUMN {}/{} missing-file recorded_len={recorded_len}",
+                                part_root.display(),
+                                column
+                            );
+                        }
+                        esuyo_tsdb::ColumnChecksumStatus::ShorterThanRecorded {
+                            recorded_len,
+                            actual_len,
+                        } => {
+                            corrupt += 1;
+                            println!(
+                                "COLUMN {}/{} shorter-than-recorded recorded_len={recorded_len} \
+                                 actual_len={actual_len}",
+                                part_root.display(),
+                                column
+                            );
+                        }
+                        other => {
+                            if present {
+                                println!(
+                                    "COLUMN {}/{} {}",
+                                    part_root.display(),
+                                    column,
+                                    other.label()
+                                );
+                            }
+                        }
+                    }
+                }
+                for issue in &report.wal_issues {
+                    corrupt += 1;
+                    println!("WAL {} {issue}", part_root.display());
+                }
+            }
+            println!(
+                "VERIFY-DATA partitions={} corrupt={} root={}",
+                reports.len(),
+                corrupt,
+                root.display()
+            );
+            if corrupt > 0 {
+                ExitCode::from(1)
+            } else {
+                ExitCode::SUCCESS
+            }
+        }
+        Err(e) => {
+            eprintln!("esuyo-server admin verify-data: {e}");
+            ExitCode::from(1)
+        }
+    }
+}
+
 struct AdminArgs {
     addr: String,
     op: String,
@@ -934,8 +1069,14 @@ fn main() -> ExitCode {
     // set here: measured caps cost too much throughput under parallel scans
     // and 32-client INSERTs (see docs/OPERATIONS.md §5). Operators who need
     // to trade throughput for lower RSS can still set MALLOC_ARENA_MAX.
+    // Defence in depth (H-1): statement shapes are depth-bounded
+    // before parsing, but planner/evaluator recursion over a
+    // bounded tree still needs headroom. Tokio's default worker
+    // stack (2 MiB) overflowed on a 1000-leg UNION ALL; give every
+    // worker (and blocking) thread an explicit 64 MiB stack.
     match tokio::runtime::Builder::new_multi_thread()
         .enable_all()
+        .thread_stack_size(64 * 1024 * 1024)
         .build()
     {
         Ok(runtime) => runtime.block_on(run()),
@@ -961,6 +1102,11 @@ async fn run() -> ExitCode {
         )
     {
         return run_offline_backup_restore(&argv);
+    }
+    if argv.get(1).map(|s| s.as_str()) == Some("admin")
+        && argv.get(2).map(|s| s.as_str()) == Some("verify-data")
+    {
+        return run_offline_verify_data(&argv);
     }
     if argv.get(1).map(|s| s.as_str()) == Some("admin") {
         let admin = match parse_admin(&argv) {
@@ -1010,6 +1156,14 @@ async fn run() -> ExitCode {
         print!("{USAGE}");
         return ExitCode::SUCCESS;
     }
+    // The replication readers share the PG port's frame-read knob
+    // through the env var (read once, lazily, by `repl::net`); publish
+    // the parsed CLI value (already env-derived by default) before
+    // any listener starts.
+    std::env::set_var(
+        "ESUYO_FRAME_READ_TIMEOUT_SECS",
+        args.frame_read_timeout_secs.to_string(),
+    );
     let data_dir = match &args.data_dir {
         Some(d) => d.clone(),
         None => {
@@ -1285,6 +1439,7 @@ async fn run() -> ExitCode {
     if let Some(state) = &repl_state {
         if listen_addr.is_some() || follow_addr.is_some() {
             let ncfg = NodeConfig {
+                allow_insecure_loopback: args.repl_insecure_loopback,
                 secret: secret.clone(),
                 listen_addr: listen_addr.clone(),
                 follow_addr: follow_addr.clone(),
@@ -1377,6 +1532,7 @@ async fn run() -> ExitCode {
         auth: args.auth,
         max_connections: args.max_connections,
         idle_timeout_secs: args.idle_timeout_secs,
+        frame_read_timeout_secs: args.frame_read_timeout_secs,
         statement_timeout_ms: args.statement_timeout_ms,
         max_message_bytes: args.max_message_bytes,
         copy_chunk_rows: args.copy_chunk_rows,

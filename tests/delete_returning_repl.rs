@@ -39,6 +39,7 @@ async fn serve(engine: Arc<Engine>, state: Arc<ReplState>, follow: Option<String
         engine,
         state,
         NodeConfig {
+            allow_insecure_loopback: false,
             secret: Some(b"delete-returning-secret".to_vec()),
             listen_addr: Some("127.0.0.1:0".to_string()),
             follow_addr: follow,

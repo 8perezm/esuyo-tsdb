@@ -8,6 +8,12 @@ on one data directory: `.repl_state` records `mode=manual|raft`, a Raft
 directory opened manually (or a manual directory with data opened as
 Raft) is refused at startup.
 
+A cluster secret is required: without `--cluster-secret-file` the
+Raft/replication listener refuses to start unless the explicit
+`--repl-insecure-loopback` flag is passed (loopback bind only, startup
+WARNING; see `docs/REPLICATION.md`). All run examples below pass a
+secret file.
+
 Library, transport, storage, safety properties, failure behaviour,
 exact run commands, membership operations, observability and known
 gaps are documented below. Test harnesses:

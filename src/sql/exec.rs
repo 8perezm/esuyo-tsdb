@@ -19,6 +19,27 @@
 //! exotic multi-key grouping) fall back to the generic per-row
 //! accumulator path, which shares the same merge/finalize pipeline.
 
+// --- Lock order (must never be inverted) ------------------------------
+// `delete_guard -> commit_guard -> seal_publish_guard ->
+//  publish_write_gate -> table.writers`.
+//
+// Background seal/vacuum publishes take `commit_guard`,
+// `seal_publish_guard`, `publish_write_gate` and `writers`, never
+// `delete_guard`, the replication write lock/gate, or the pipeline
+// barriers. Leader commit paths that must wait for in-flight
+// layout publishes to settle (`bg_seal::wait_all_settled` /
+// `bg_vacuum::wait_all_settled`) therefore never hold
+// `commit_guard` while waiting (an upsert releases/reacquires it
+// around inner calls and drops it before the append/flush). After
+// settling, the layout recheck + log write run under the transport
+// serialization (manual: pipeline barrier + repl write lock; Raft:
+// write gate + pipeline barrier + applied-through-log), so no new
+// seal/vacuum can be logged and applied between the recheck and the
+// record becoming durable. `commit_update_replicated`,
+// `commit_delete_chunked` and `flush_record_capture` follow this
+// discipline — keep new leader paths on it.
+// ----------------------------------------------------------------------
+
 use std::collections::hash_map::Entry as MapEntry;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::hash::{BuildHasherDefault, Hasher};
@@ -75,10 +96,10 @@ pub(crate) fn note_bars_fastpath_hit() {
 }
 
 use super::plan::{
-    AggregateDef, AlterPlan, CombinedColumn, FrameBound, InsertPlan, InsertSource, JoinType,
-    LogicalPlan, OnConflictActionPlan, OrderItem, ProjectionItem, QueryPlan, SamplePlan,
-    SelectPlan, SetOpKind, SetOpPlan, SourcePlan, UnionPlan, WindowDef, WindowFrame, WindowFunc,
-    WindowJoinPlan,
+    sample_linear_float_agg_flags, AggregateDef, AlterPlan, CombinedColumn, FrameBound, InsertPlan,
+    InsertSource, JoinType, LogicalPlan, OnConflictActionPlan, OrderItem, ProjectionItem,
+    QueryPlan, SamplePlan, SelectPlan, SetOpKind, SetOpPlan, SourcePlan, UnionPlan, ValuesPlan,
+    WindowDef, WindowFrame, WindowFunc, WindowJoinPlan,
 };
 use super::sequences::SequenceAllocator;
 use super::ts_syntax::FillSpec;
@@ -1120,26 +1141,16 @@ pub fn execute_plan<'a>(
             source_table,
             where_expr,
             returning,
-        } => {
-            let result = execute_delete_using(
-                engine,
-                table,
-                source_table,
-                where_expr.as_ref(),
-                returning,
-                dict,
-                now_ns,
-                stats,
-            );
-            // Standalone deletes maintain the PRIMARY KEY index by
-            // rebuild (replicated deletes rebuild in apply).
-            if result.is_ok() && !repl_wal_ready(engine).unwrap_or(false) {
-                if let Ok(h) = engine.lookup_table(table) {
-                    super::keyed::rebuild_pk_index(engine, &h);
-                }
-            }
-            result
-        }
+        } => execute_delete_using(
+            engine,
+            table,
+            source_table,
+            where_expr.as_ref(),
+            returning,
+            dict,
+            now_ns,
+            stats,
+        ),
         LogicalPlan::Seal { table, date } => {
             if repl_wal_ready(engine)? {
                 repl_seal(engine, table, *date, stats.cancel_token())
@@ -1195,19 +1206,13 @@ pub fn execute_plan<'a>(
                 dict,
                 now_ns,
                 stats,
+                true,
             );
             // Auto-vacuum sweep trigger (DELETE design §9.6): a
             // successful DELETE may have pushed partitions over the
             // waste thresholds. Best-effort — never fails the DELETE.
             if result.is_ok() {
                 run_auto_vacuum_sweep_table(engine, table);
-                // Standalone deletes maintain the PRIMARY KEY index
-                // by rebuild (replicated deletes rebuild in apply).
-                if !repl_wal_ready(engine).unwrap_or(false) {
-                    if let Ok(h) = engine.lookup_table(table) {
-                        super::keyed::rebuild_pk_index(engine, &h);
-                    }
-                }
             }
             result
         }
@@ -2053,6 +2058,22 @@ fn raft_post_append_auto_seal(
     let _barrier = rt.pipeline_barrier_begin(&state)?;
     rt.wait_applied_through_log(&state)?;
     raft_seal_targets_now(engine, handle, newest, &[], cancel)
+}
+
+/// Wait for every in-flight background partition-shape publish
+/// (seal and vacuum) on this engine's data root to settle.
+///
+/// Must be called WITHOUT holding `commit_guard` (a publish needs
+/// that guard) and BEFORE revalidating a statement's layout-dependent
+/// plan under the transport write gate / repl write lock. Once all
+/// pending publishes have settled, newly logged layout records
+/// cannot apply while the caller holds the same gate/lock, so the
+/// recheck that follows remains valid through the log write.
+fn wait_layout_settled(engine: &crate::Engine) {
+    if let Some(root) = engine.root() {
+        crate::bg_seal::wait_all_settled(root);
+        crate::bg_vacuum::wait_all_settled(root);
+    }
 }
 
 /// Wait for the background builds that `SealPartition` apply scheduled.
@@ -2902,6 +2923,67 @@ fn delete_pause_after_snapshot(cancel: Option<&CancelToken>, table: &str) {
 #[cfg(not(any(test, feature = "fault-inject")))]
 fn delete_pause_after_snapshot(_cancel: Option<&CancelToken>, _table: &str) {}
 
+// Deterministic pause point for the unit regression proving the
+// standalone DELETE rebuilds the PRIMARY KEY index while still
+// holding the delete lock (before the rebuild scan swaps its set in).
+#[cfg(test)]
+static DELETE_PK_PAUSE_ARMED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+#[cfg(test)]
+static DELETE_PK_PAUSE_REACHED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+#[cfg(test)]
+static DELETE_PK_PAUSE_RELEASE: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+#[cfg(test)]
+static DELETE_PK_PAUSE_TABLE: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+#[cfg(test)]
+fn arm_delete_pk_pause_for(table: &str) {
+    DELETE_PK_PAUSE_RELEASE.store(false, std::sync::atomic::Ordering::SeqCst);
+    DELETE_PK_PAUSE_REACHED.store(false, std::sync::atomic::Ordering::SeqCst);
+    *crate::lock(&DELETE_PK_PAUSE_TABLE) = Some(table.to_string());
+    DELETE_PK_PAUSE_ARMED.store(true, std::sync::atomic::Ordering::SeqCst);
+}
+
+#[cfg(test)]
+fn delete_pk_pause_reached() -> bool {
+    DELETE_PK_PAUSE_REACHED.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+#[cfg(test)]
+fn release_delete_pk_pause() {
+    DELETE_PK_PAUSE_RELEASE.store(true, std::sync::atomic::Ordering::SeqCst);
+}
+
+#[cfg(test)]
+fn delete_pause_before_pk_rebuild(table: &str) {
+    if !DELETE_PK_PAUSE_ARMED.load(std::sync::atomic::Ordering::SeqCst) {
+        return;
+    }
+    {
+        let armed_for = crate::lock(&DELETE_PK_PAUSE_TABLE);
+        if armed_for.as_deref() != Some(table) {
+            return;
+        }
+    }
+    if !DELETE_PK_PAUSE_ARMED.swap(false, std::sync::atomic::Ordering::SeqCst) {
+        return;
+    }
+    DELETE_PK_PAUSE_REACHED.store(true, std::sync::atomic::Ordering::SeqCst);
+    let started = std::time::Instant::now();
+    while !DELETE_PK_PAUSE_RELEASE.load(std::sync::atomic::Ordering::SeqCst) {
+        if started.elapsed() > std::time::Duration::from_secs(60) {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    DELETE_PK_PAUSE_REACHED.store(false, std::sync::atomic::Ordering::SeqCst);
+}
+
+#[cfg(not(test))]
+fn delete_pause_before_pk_rebuild(_table: &str) {}
+
 // UPDATE deterministic pause point (mirrors the DELETE pause above):
 // snapshot + holds in place, scan not started.
 #[cfg(any(test, feature = "fault-inject"))]
@@ -3166,6 +3248,396 @@ pub(crate) fn batch_fault_after_log() -> Result<()> {
     })
 }
 
+/// Whether `values` is a wire-valid representation for a column of
+/// `def` shape (mirrors the apply path's variant acceptance).
+/// `allow_raw_symbol` is true for UPDATE patch columns (apply accepts
+/// raw dictionary indexes there); Append records only carry
+/// `SymbolStr` (raw indexes are node-local and rejected).
+fn column_data_variant_matches_def(
+    def: &ColumnDef,
+    values: &ColumnData,
+    allow_raw_symbol: bool,
+) -> bool {
+    if def.is_variable_numeric() {
+        return matches!(values, ColumnData::NumericVar(_));
+    }
+    match (def.ty, values) {
+        (ColumnType::Bool, ColumnData::Bool(_))
+        | (ColumnType::Short, ColumnData::Short(_))
+        | (ColumnType::Int, ColumnData::Int(_))
+        | (ColumnType::Long, ColumnData::Long(_))
+        | (ColumnType::Real, ColumnData::Real(_))
+        | (ColumnType::Float, ColumnData::Float(_))
+        | (ColumnType::Timestamp, ColumnData::Timestamp(_))
+        | (ColumnType::Numeric, ColumnData::Numeric8(_) | ColumnData::Numeric16(_))
+        | (ColumnType::Uuid, ColumnData::Uuid(_)) => true,
+        (ColumnType::Symbol, ColumnData::SymbolStr(_)) => true,
+        (ColumnType::Symbol, ColumnData::Symbol(_)) => allow_raw_symbol,
+        _ => false,
+    }
+}
+
+/// Validate one captured UPDATE patch against the live schema and its
+/// partition's `snapshot_end`/layout contract.
+fn validate_captured_update_patch(
+    table: &str,
+    date: Date,
+    schema: &[ColumnDef],
+    patch: &crate::repl::record::UpdateColumnPatch,
+    snapshot_end: u64,
+) -> Result<()> {
+    let Some(def) = schema.iter().find(|d| d.name == patch.column) else {
+        return Err(Error::SchemaChanged(format!(
+            "captured UPDATE on table {table:?} date {date} names unknown column {:?} \
+             (schema changed); retry the statement",
+            patch.column
+        )));
+    };
+    if patch.values.len() != patch.positions.len() {
+        return Err(Error::SchemaChanged(format!(
+            "captured UPDATE on table {table:?} column {:?} has {} values vs {} positions; \
+             retry the statement",
+            patch.column,
+            patch.values.len(),
+            patch.positions.len()
+        )));
+    }
+    if !column_data_variant_matches_def(def, &patch.values, true) {
+        return Err(Error::SchemaChanged(format!(
+            "captured UPDATE on table {table:?} column {:?} value variant does not match \
+             the live schema; retry the statement",
+            patch.column
+        )));
+    }
+    let mut prev: Option<u32> = None;
+    for &pos in &patch.positions {
+        if u64::from(pos) >= snapshot_end {
+            return Err(Error::SchemaChanged(format!(
+                "captured UPDATE on table {table:?} column {:?} position {pos} is outside \
+                 snapshot_end {snapshot_end}; retry the statement",
+                patch.column
+            )));
+        }
+        if prev.is_some_and(|p| pos <= p) {
+            return Err(Error::SchemaChanged(format!(
+                "captured UPDATE on table {table:?} column {:?} positions are not \
+                 strictly increasing; retry the statement",
+                patch.column
+            )));
+        }
+        prev = Some(pos);
+    }
+    Ok(())
+}
+
+/// Revalidate the records buffered by a statement under capture before
+/// they are logged/applied as one `Batch` frame.
+///
+/// The captured plan (layout descriptors, `snapshot_end`s, reserved
+/// `start_row`s and auto-seal epochs) was computed while other threads
+/// could still publish a background seal/vacuum. Callers invoke this
+/// after `wait_layout_settled` under the transport's write gate/repl
+/// write lock, so any mismatch here means a layout event raced the
+/// plan before the settle: abort pre-log with a retryable
+/// `SchemaChanged` (the capture undo restores local-only successor
+/// overlays) instead of logging positions computed under a stale
+/// layout — which would fence or poison the node at apply.
+fn validate_captured_records(
+    engine: &crate::Engine,
+    entries: &[crate::repl::record::RecordKind],
+    undo: &[super::keyed::CaptureUndo],
+) -> Result<()> {
+    use crate::partition::{current_layout_desc, LayoutDesc, UpdatedPointer};
+    use crate::repl::record::RecordKind;
+
+    // Expected predecessor txid per `(table, date)` before the first
+    // captured update published its local-only successor overlay.
+    // `CaptureUndo::Updated.prev` has the shape returned by
+    // `TableHandle::updated_entry`: `None` means the map had no entry
+    // (mem tables / unseeded) and the check is skipped; `Some(entry)`
+    // yields `entry.map(|st| st.txid)`.
+    let mut expected_prev: HashMap<(String, Date), Option<u64>> = HashMap::new();
+    for undo in undo {
+        match undo {
+            super::keyed::CaptureUndo::Updated { handle, date, prev } => {
+                let Some(entry) = prev else { continue };
+                expected_prev
+                    .entry((handle.name().to_string(), *date))
+                    .or_insert_with(|| entry.as_ref().map(|st| st.txid));
+            }
+        }
+    }
+    let root = engine_disk_root(engine);
+
+    // Captured SealPartition + Append targeting the same partition
+    // cannot apply together: the seal is ordered first (it was pushed
+    // during the append preflight), yet the Append's `start_row` was
+    // reserved against the pre-seal layout/count.
+    let mut sealed_targets: HashSet<(String, Date)> = HashSet::new();
+    for entry in entries {
+        if let RecordKind::SealPartition { table, date, .. } = entry {
+            sealed_targets.insert((table.clone(), *date));
+        }
+    }
+    for entry in entries {
+        if let RecordKind::Append { table, date, .. } = entry {
+            if sealed_targets.contains(&(table.clone(), *date)) {
+                return Err(Error::SchemaChanged(format!(
+                    "captured statement holds a SealPartition and an Append for table \
+                     {table:?} date {date}; retry the statement"
+                )));
+            }
+        }
+    }
+
+    // UpdateCommit schema-version consistency within one captured batch.
+    let mut update_versions: HashMap<String, u64> = HashMap::new();
+    for entry in entries {
+        if let RecordKind::UpdateCommit {
+            table,
+            schema_version,
+            ..
+        } = entry
+        {
+            update_versions
+                .entry(table.clone())
+                .and_modify(|v| {
+                    if *v != *schema_version {
+                        *v = u64::MAX;
+                    }
+                })
+                .or_insert(*schema_version);
+        }
+    }
+
+    let mut prev_checked: HashSet<(String, Date)> = HashSet::new();
+    let mut appends_seen: HashMap<(String, Date), u64> = HashMap::new();
+    for entry in entries {
+        match entry {
+            RecordKind::UpdateCommit {
+                table,
+                schema_version,
+                partitions,
+                ..
+            } => {
+                if update_versions.get(table).copied() == Some(u64::MAX) {
+                    return Err(Error::SchemaChanged(format!(
+                        "captured statement mixes UpdateCommit schema versions for table \
+                         {table:?}; retry the statement"
+                    )));
+                }
+                let Ok(handle) = engine.lookup_table(table) else {
+                    return Err(Error::SchemaChanged(format!(
+                        "table {table:?} disappeared during captured statement; \
+                         retry the statement"
+                    )));
+                };
+                if handle.is_retired() {
+                    return Err(Error::SchemaChanged(format!(
+                        "table {table:?} changed during captured statement; retry the statement"
+                    )));
+                }
+                if handle.schema_version() != *schema_version {
+                    return Err(Error::SchemaChanged(format!(
+                        "table {table:?} is at schema version {} (captured UPDATE planned \
+                         against {schema_version}); retry the statement",
+                        handle.schema_version()
+                    )));
+                }
+                let schema = handle.schema().to_vec();
+                for part in partitions {
+                    if handle.is_in_memory() {
+                        if part.layout != LayoutDesc::default() {
+                            return Err(Error::SchemaChanged(format!(
+                                "captured UPDATE on table {table:?} date {} carries a disk \
+                                 layout for an in-memory table; retry the statement",
+                                part.date
+                            )));
+                        }
+                        let physical = handle.row_count_for_date(part.date)? as u64;
+                        if part.snapshot_end > physical {
+                            return Err(Error::SchemaChanged(format!(
+                                "captured UPDATE on table {table:?} date {} snapshot_end {} \
+                                 > rows {physical}; retry the statement",
+                                part.date, part.snapshot_end
+                            )));
+                        }
+                    } else {
+                        let Some(root) = &root else {
+                            return Err(Error::SchemaChanged(format!(
+                                "table {table:?} lost its data root during captured statement; \
+                                 retry the statement"
+                            )));
+                        };
+                        let part_root = root.join(part.date.to_string()).join(table);
+                        let live_layout = current_layout_desc(&part_root).map_err(|e| {
+                            Error::SchemaChanged(format!(
+                                "table {table:?} partition {} layout unreadable during \
+                                 captured statement ({e}); retry the statement",
+                                part.date
+                            ))
+                        })?;
+                        if live_layout != part.layout {
+                            return Err(Error::SchemaChanged(format!(
+                                "table {table:?} partition {} changed layout during captured \
+                                 UPDATE (seal/ALTER/VACUUM raced the statement); retry the \
+                                 statement",
+                                part.date
+                            )));
+                        }
+                        let physical = handle.row_count_for_date(part.date)? as u64;
+                        if part.snapshot_end > physical {
+                            return Err(Error::SchemaChanged(format!(
+                                "captured UPDATE on table {table:?} date {} snapshot_end {} \
+                                 > visible rows {physical}; retry the statement",
+                                part.date, part.snapshot_end
+                            )));
+                        }
+                        if prev_checked.insert((table.clone(), part.date)) {
+                            if let Some(expected) = expected_prev.get(&(table.clone(), part.date)) {
+                                let current = UpdatedPointer::read_from(&part_root)
+                                    .map_err(|e| {
+                                        Error::SchemaChanged(format!(
+                                            "table {table:?} partition {} `.updated` \
+                                             unreadable during captured statement ({e}); \
+                                             retry the statement",
+                                            part.date
+                                        ))
+                                    })?
+                                    .map(|p| p.txid);
+                                if current != *expected {
+                                    return Err(Error::SchemaChanged(format!(
+                                        "table {table:?} partition {} changed during captured \
+                                         UPDATE (predecessor txid moved); retry the statement",
+                                        part.date
+                                    )));
+                                }
+                            }
+                        }
+                    }
+                    for patch in &part.patches {
+                        validate_captured_update_patch(
+                            table,
+                            part.date,
+                            &schema,
+                            patch,
+                            part.snapshot_end,
+                        )?;
+                    }
+                }
+            }
+            RecordKind::Append {
+                table,
+                date,
+                start_row,
+                columns,
+            } => {
+                let Ok(handle) = engine.lookup_table(table) else {
+                    return Err(Error::SchemaChanged(format!(
+                        "table {table:?} disappeared during captured statement; \
+                         retry the statement"
+                    )));
+                };
+                if handle.is_retired() {
+                    return Err(Error::SchemaChanged(format!(
+                        "table {table:?} changed during captured statement; retry the statement"
+                    )));
+                }
+                let schema = handle.schema();
+                if columns.len() != schema.len() {
+                    return Err(Error::SchemaChanged(format!(
+                        "captured Append to table {table:?} has {} columns, schema has {}; \
+                         retry the statement",
+                        columns.len(),
+                        schema.len()
+                    )));
+                }
+                let rows = columns.first().map_or(0usize, ColumnData::len) as u64;
+                for (def, col) in schema.iter().zip(columns.iter()) {
+                    if col.len() as u64 != rows {
+                        return Err(Error::SchemaChanged(format!(
+                            "captured Append to table {table:?} column {:?} has {} rows, \
+                             expected {rows}; retry the statement",
+                            def.name,
+                            col.len()
+                        )));
+                    }
+                    if matches!(col, ColumnData::Symbol(_)) {
+                        return Err(Error::SchemaChanged(format!(
+                            "captured Append to table {table:?} carries raw symbol indexes; \
+                             retry the statement"
+                        )));
+                    }
+                    if col.column_type() != def.ty
+                        || !column_data_variant_matches_def(def, col, false)
+                    {
+                        return Err(Error::SchemaChanged(format!(
+                            "captured Append to table {table:?} column {:?} type does not \
+                             match schema; retry the statement",
+                            def.name
+                        )));
+                    }
+                }
+                if handle.is_closed(*date) {
+                    return Err(Error::SchemaChanged(format!(
+                        "captured Append to table {table:?} partition {date} is closed; \
+                         retry the statement"
+                    )));
+                }
+                let key = (table.clone(), *date);
+                let physical = handle.physical_row_count_for_date(*date)? as u64;
+                let prior = appends_seen.get(&key).copied().unwrap_or(0);
+                let expected = physical + prior;
+                if *start_row != expected {
+                    return Err(Error::SchemaChanged(format!(
+                        "captured Append to table {table:?} partition {date} start_row \
+                         {start_row} != expected physical start {expected}; retry the statement"
+                    )));
+                }
+                appends_seen.insert(key, prior + rows);
+            }
+            RecordKind::SealPartition {
+                table,
+                date,
+                expected_epoch,
+                ..
+            } => {
+                let Ok(handle) = engine.lookup_table(table) else {
+                    return Err(Error::SchemaChanged(format!(
+                        "table {table:?} disappeared during captured statement; \
+                         retry the statement"
+                    )));
+                };
+                if handle.is_retired() {
+                    return Err(Error::SchemaChanged(format!(
+                        "table {table:?} changed during captured statement; retry the statement"
+                    )));
+                }
+                if let Some(expected) = expected_epoch {
+                    let live_epoch = handle
+                        .current_layout_desc_for_date(*date)
+                        .map_err(|e| {
+                            Error::SchemaChanged(format!(
+                                "table {table:?} partition {date} layout unreadable during \
+                                 captured statement ({e}); retry the statement"
+                            ))
+                        })?
+                        .epoch;
+                    if live_epoch < *expected && live_epoch + 1 != *expected {
+                        return Err(Error::SchemaChanged(format!(
+                            "table {table:?} partition {date} layout epoch {live_epoch} \
+                             cannot accept captured SealPartition expected epoch {expected}; \
+                             retry the statement"
+                        )));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
 /// Flush the thread-local record capture (see
 /// `keyed::capture_begin`) as ONE atomic `Batch` frame (manual WAL)
 /// or one Raft entry. Caller must have begun capture and pushed the
@@ -3198,7 +3670,9 @@ fn flush_record_capture(engine: &crate::Engine, cancel: Option<&CancelToken>) ->
             let _gate = rt.lock_write_gate();
             let _barrier = rt.pipeline_barrier_begin(&state)?;
             rt.wait_applied_through_log(&state)?;
+            wait_layout_settled(engine);
             check_token(cancel)?;
+            validate_captured_records(engine, &entries, &undo)?;
             rt.propose_blocking(entries)?;
             committed = true;
             batch_fault_after_log()?;
@@ -3209,7 +3683,9 @@ fn flush_record_capture(engine: &crate::Engine, cancel: Option<&CancelToken>) ->
             .ok_or_else(|| Error::Repl("replication not configured".into()))?;
         let _barrier = state.pipeline_barrier_begin_cancellable(&|| check_token(cancel))?;
         let _lock = lock_repl_write_cancellable(engine, cancel)?;
+        wait_layout_settled(engine);
         check_token(cancel)?;
+        validate_captured_records(engine, &entries, &undo)?;
         let rec = engine.log_and_apply_batch_locked(entries)?;
         committed = true;
         engine.wait_ack_mode(rec.seq)?;
@@ -4233,6 +4709,7 @@ fn execute_delete(
     dict: &Arc<SymSnapshot>,
     now_ns: i64,
     stats: &mut ExecStats,
+    maintain_pk_index: bool,
 ) -> Result<QueryResult> {
     use crate::partition::{
         current_layout_desc, deleted_bitmap_file_name, live_generation_name, write_deleted_bitmap,
@@ -4272,6 +4749,7 @@ fn execute_delete(
             dict,
             now_ns,
             stats,
+            maintain_pk_index,
         );
     }
     // Own the token so `stats` can be updated with pruning counters
@@ -4738,6 +5216,22 @@ fn execute_delete(
             }
         }
     }
+    // F7 ordering: sync live column files before the journal
+    // marker below can become durable — a durable tombstone
+    // pointer must imply durable columns up to snapshot_end
+    // (recovery hard-refuses snapshot_end past physical rows).
+    for s in &staged {
+        // Flush writer buffers first (userspace bytes are
+        // invisible to a path fsync), then sync the files.
+        if let Err(e) = handle.flush_disk_date(s.date) {
+            cleanup_delete_bitmaps(&staged, txid);
+            return Err(e);
+        }
+        if let Err(e) = crate::partition::sync_live_partition(&s.part_root, schema) {
+            cleanup_delete_bitmaps(&staged, txid);
+            return Err(e);
+        }
+    }
     delete_fault_checkpoint(DELETE_FAULT_AFTER_STAGING)?;
 
     let root = engine_disk_root(engine)
@@ -4884,6 +5378,17 @@ fn execute_delete(
         }
     }
 
+    // Standalone DELETE maintains the PRIMARY KEY index by rebuilding
+    // from the post-commit live rows. Keep the rebuild under the
+    // statement's delete lock (still held here): keyed appends take
+    // that same guard across their PK check and append, so a rebuild
+    // running after the guard drops could replace the index with a
+    // scan snapshot that missed a concurrent append's newly inserted
+    // key, letting a later INSERT duplicate that key.
+    if maintain_pk_index {
+        delete_pause_before_pk_rebuild(table);
+        super::keyed::rebuild_pk_index(engine, &handle);
+    }
     Ok(delete_final_result(delete_returning_rows, total_newly))
 }
 
@@ -4910,6 +5415,7 @@ fn execute_delete_mem(
     dict: &Arc<SymSnapshot>,
     now_ns: i64,
     stats: &ExecStats,
+    maintain_pk_index: bool,
 ) -> Result<QueryResult> {
     use crate::partition::DeletedBitmap;
     use crate::sql::catalog::MemColumn;
@@ -5113,6 +5619,12 @@ fn execute_delete_mem(
     if mem.publish_delete(schema, Some(gen), 0, &changes, verify)? {
         #[cfg(feature = "server")]
         handle.publish_live_kind(crate::sql::subscription::TickKind::Delete, Vec::new());
+        // Maintain the PK index under the delete lock (still held), for
+        // the same reason as the disk standalone path above.
+        if maintain_pk_index {
+            delete_pause_before_pk_rebuild(table);
+            super::keyed::rebuild_pk_index(engine, handle);
+        }
         Ok(delete_final_result(delete_returning_rows, total_newly))
     } else {
         Err(Error::SchemaChanged(format!(
@@ -5531,6 +6043,7 @@ where
             let _gate = rt.lock_write_gate();
             let _barrier = rt.pipeline_barrier_begin(&state)?;
             rt.wait_applied_through_log(&state)?;
+            wait_layout_settled(engine);
             match recheck() {
                 Ok(()) => match check_token(cancel) {
                     Ok(()) => {
@@ -5575,6 +6088,7 @@ where
     let marker_record = {
         let _barrier = state.pipeline_barrier_begin_cancellable(&|| check_token(cancel))?;
         let _lock = lock_repl_write_cancellable(engine, cancel)?;
+        wait_layout_settled(engine);
         let precheck = (|| -> Result<()> {
             recheck()?;
             check_token(cancel)?;
@@ -7149,6 +7663,12 @@ fn execute_update(
             let _ = std::fs::remove_file(s.part_root.join(updated_patch_staging_name(txid)));
         }
     };
+    // F7 ordering (see the DELETE twin): sync live column files
+    // before patch/pointer files become durable.
+    for s in &staged {
+        handle.flush_disk_date(s.date)?;
+        crate::partition::sync_live_partition(&s.part_root, schema)?;
+    }
     for s in &staged {
         // Byte-merged successor patches (the normal standalone
         // path); the typed successor is only a defensive fallback.
@@ -7888,6 +8408,7 @@ fn commit_update_replicated(
         let _gate = rt.lock_write_gate();
         let _barrier = rt.pipeline_barrier_begin(&state)?;
         rt.wait_applied_through_log(&state)?;
+        wait_layout_settled(engine);
         recheck()?;
         check_token(cancel)?;
         update_fault_checkpoint(UPDATE_FAULT_BEFORE_LOG)?;
@@ -7907,6 +8428,7 @@ fn commit_update_replicated(
         .ok_or_else(|| Error::Repl("replication not configured".into()))?;
     let _barrier = state.pipeline_barrier_begin_cancellable(&|| check_token(cancel))?;
     let _lock = lock_repl_write_cancellable(engine, cancel)?;
+    wait_layout_settled(engine);
     recheck()?;
     check_token(cancel)?;
     update_fault_checkpoint(UPDATE_FAULT_BEFORE_LOG)?;
@@ -8086,11 +8608,17 @@ fn execute_alter(
             &plan.table,
             plan.expected_version,
         ) {
-            crate::schema_alter::delete_alter_journal(&journal);
+            if let Err(je) = crate::schema_alter::delete_alter_journal(&journal) {
+                engine.ban_writes(format!(
+                    "failed ALTER rollback: journal delete failed: {je}"
+                ));
+            }
         }
         return Err(e);
     }
-    crate::schema_alter::delete_alter_journal(&journal);
+    if let Err(je) = crate::schema_alter::delete_alter_journal(&journal) {
+        engine.ban_writes(format!("ALTER journal delete failed: {je}"));
+    }
     Ok(alter_command())
 }
 
@@ -8257,7 +8785,11 @@ fn execute_rename(
             ) {
                 // As for ALTER: a reported failure must not replay.
                 if crate::schema_alter::rename_fully_undone(&root, new_name) {
-                    crate::schema_alter::delete_alter_journal(&journal);
+                    if let Err(je) = crate::schema_alter::delete_alter_journal(&journal) {
+                        engine.ban_writes(format!(
+                            "failed RENAME rollback: journal delete failed: {je}"
+                        ));
+                    }
                 }
                 return Err(e);
             }
@@ -8265,7 +8797,9 @@ fn execute_rename(
         _ => unreachable!("rename kind by construction"),
     }
     engine.record_direct_schema_epochs(&kind)?;
-    crate::schema_alter::delete_alter_journal(&journal);
+    if let Err(je) = crate::schema_alter::delete_alter_journal(&journal) {
+        engine.ban_writes(format!("RENAME journal delete failed: {je}"));
+    }
     Ok(alter_command())
 }
 
@@ -8681,28 +9215,21 @@ fn execute_truncate(
             dict,
             now_ns,
             stats,
+            true,
         )?;
         if let QueryResult::Command { rows_affected, .. } = result {
             total += rows_affected;
         }
-        // The keyed index must forget every key TRUNCATE removed.
-        // (Replicated applies rebuild it too; on the leader this
-        // clear is exact because the delete just committed.)
-        // Inside an explicit block the deletes are staged, not
-        // committed: leave the live index intact so other sessions
-        // still see the committed rows and a ROLLBACK restores them;
-        // COMMIT rebuilds the index after publishing the tombstones.
-        // (Merge note: main's unconditional clear+bump becomes a
-        // conditional clear plus an unconditional bump — the bump
-        // still invalidates other writers'/blocks' captured layout
-        // generations (also bumped pre-delete above), while the
-        // conditional clear preserves the staged-delete index.
-        // The pre-delete bump already fires for staged deletes too;
-        // this second bump keeps main's post-replacement signal so
-        // a writer racing the delete machinery is still caught.)
-        if !(engine.explicit_tx_is_active_current() && !handle.is_in_memory()) {
-            handle.pk_index().clear();
-        }
+        // The keyed index was rebuilt from the post-delete rows under
+        // the delete lock inside execute_delete (standalone) or by the
+        // delete apply path (replicated); no post-return clear is
+        // needed and clearing here would race concurrent keyed appends.
+        // In-place content replacement (review round 2 N2): an
+        // explicit block that wrote this table before the TRUNCATE
+        // must not COMMIT silently against the truncated state, so the
+        // layout generation is bumped again now that the contents have
+        // really been replaced (merge of fix/owndata2 with main: main's
+        // post-delete bump kept, main's pk_index().clear() dropped).
         handle.bump_layout_generation();
         if restart_identity {
             for def in &schema {
@@ -9084,6 +9611,12 @@ fn execute_create_index(
         super::indexes::validate_existing_unique(engine, def)?;
     }
     if repl_wal_ready(engine)? {
+        // The apply of CreateIndex is non-append and therefore waits
+        // for background seals to settle; the seal worker's publish
+        // needs this commit guard, so holding it across the log apply
+        // (or Raft proposal) would deadlock (seal publish <-> settle
+        // wait). The delete guard stays held, fencing writers.
+        drop(_commit_guard);
         let state = engine
             .replication()
             .ok_or_else(|| Error::Repl("replication not configured".into()))?;
@@ -9421,12 +9954,21 @@ fn execute_delete_using(
             dict,
             now_ns,
             stats,
+            false,
         );
         _commit_guard = Some(handle.commit_guard());
         let result = result?;
         let (affected, rows) = rows_affected_and_rows(result)?;
         total += affected;
         returning_rows.extend(rows);
+    }
+    // Rebuild once for the whole statement while the delete guard is
+    // still held (inner execute_delete calls above skipped their own
+    // rebuild): a concurrent keyed append can then neither interleave
+    // with the scan nor have its key lost when the rebuilt set is
+    // swapped in. Replicated deletes rebuild in apply instead.
+    if !repl_wal_ready(engine).unwrap_or(false) {
+        super::keyed::rebuild_pk_index(engine, &handle);
     }
     if returning.is_empty() {
         Ok(QueryResult::Command {
@@ -10428,24 +10970,28 @@ pub(crate) fn append_partitioned(
     }
     // PRIMARY KEY enforcement (keyed tables only; unkeyed tables pay
     // one empty-vec check and take no new locks — inserts stay at
-    // full speed). The table's delete+commit locks are held across
-    // the check and the whole append below (lock order always
-    // delete -> commit, matching UPDATE/DELETE) so no concurrent
-    // writer can slip a duplicate key between the check and the
-    // append. The check consults the in-memory live-key index
-    // (O(batch), independent of table size); only an overflowed
-    // index (bound exceeded at rebuild) falls back to scanning the
-    // live keys through the SELECT executor. NULL keys are 23502,
-    // duplicates 23505, bound overflow 53400 — all before anything
-    // is logged. On success the batch keys join the index (the
-    // replicated apply path maintains it too; insertion is
-    // idempotent per key).
+    // full speed). The table's delete lock is held across the check
+    // and the whole append below (lock order always delete ->
+    // commit, matching UPDATE/DELETE) so no concurrent SQL writer
+    // can slip a duplicate key between the check and the append.
+    // The commit guard is NOT held here: the replicated/standalone
+    // paths below may log and apply a SealPartition record or wait
+    // for a background seal to settle, and the seal worker's
+    // publish needs that same commit guard (seal publish <-> settle
+    // wait deadlock). Standalone whole-statement serialization
+    // takes the guard at the append itself; DELETE/UPDATE/keyed
+    // writers are already serialized by the delete lock. The check
+    // consults the in-memory live-key index (O(batch), independent
+    // of table size); only an overflowed index (bound exceeded at
+    // rebuild) falls back to scanning the live keys through the
+    // SELECT executor. NULL keys are 23502, duplicates 23505, bound
+    // overflow 53400 — all before anything is logged. On success
+    // the batch keys join the index (the replicated apply path
+    // maintains it too; insertion is idempotent per key).
     let mut _pk_delete_guard: Option<parking_lot::ReentrantMutexGuard<'_, ()>> = None;
-    let mut _pk_commit_guard: Option<parking_lot::ReentrantMutexGuard<'_, ()>> = None;
     let mut pk_new_keys: Vec<Vec<u8>> = Vec::new();
     if handle.is_keyed() {
         _pk_delete_guard = Some(handle.delete_guard(cancel)?);
-        _pk_commit_guard = Some(handle.commit_guard());
         check_token(cancel)?;
         let pk_names = handle.primary_key().to_vec();
         let pk_indexes = handle.primary_key_indexes();
@@ -10485,11 +11031,13 @@ pub(crate) fn append_partitioned(
     // when absent — lock order delete -> commit) and stay held
     // across the check and the append below, so no concurrent
     // writer can slip a duplicate key between check and append.
-    // Scan-based (v1): live keys are scanned through the SELECT
-    // executor once per unique index; each proposed
-    // non-NULL-component key is compared against them and against
-    // the rest of its batch. Duplicates are 23505 before anything
-    // is logged, so the statement is atomic.
+    // Batch keys are encoded once (order-preserving form, straight
+    // from the typed columns), sorted, and merge-checked against
+    // the rest of the batch and the built index runs; while an
+    // index is still building the check falls back to a sorted
+    // merge against live keys scanned through the SELECT executor.
+    // Duplicates are 23505 before anything is logged, so the
+    // statement is atomic.
     let unique_index_defs: Vec<super::indexes::IndexDef> = engine
         .indexes_for_table(handle.name())
         .iter()
@@ -10500,46 +11048,53 @@ pub(crate) fn append_partitioned(
         if _pk_delete_guard.is_none() {
             _pk_delete_guard = Some(handle.delete_guard(cancel)?);
         }
-        if _pk_commit_guard.is_none() {
-            _pk_commit_guard = Some(handle.commit_guard());
-        }
         check_token(cancel)?;
         let schema = handle.schema();
         let symbols = engine.symbol_snapshot();
-        let mut proposed_rows: Vec<Vec<Value>> = Vec::new();
-        for (_, columns) in &partitions {
-            proposed_rows.extend(super::keyed::column_data_rows(schema, columns, &symbols)?);
-        }
         for def in &unique_index_defs {
             let Some(idxs) = def.column_indexes(schema) else {
                 continue; // inert definition (dropped column) — see USER-GUIDE
             };
-            let batch_keys = super::indexes::canonical_keys(&proposed_rows, &idxs);
+            // One ordered encoding per proposed row, straight from
+            // the typed column vectors (no Value materialisation, no
+            // second canonical encoding, no hash set): sort the
+            // batch and merge it against the index runs. Intra-batch
+            // duplicates are adjacent after the sort.
+            let mut batch_keys: Vec<Vec<u8>> = Vec::new();
+            for (_, columns) in &partitions {
+                batch_keys.extend(super::indexes::ordered_keys_of_columns(
+                    schema, columns, &idxs, &symbols,
+                )?);
+            }
             if batch_keys.is_empty() {
                 continue;
             }
-            let mut seen: std::collections::HashSet<Vec<u8>> =
-                std::collections::HashSet::with_capacity(batch_keys.len());
-            for key in &batch_keys {
-                if !seen.insert(key.clone()) {
-                    return Err(super::indexes::unique_violation_index(def));
-                }
+            batch_keys.sort();
+            if batch_keys.windows(2).any(|w| w[0] == w[1]) {
+                return Err(super::indexes::unique_violation_index(def));
             }
-            // Index-accelerated membership (O(batch log n)) when the
-            // index is built; scan fallback while it builds. Runs
-            // under the delete+commit guards taken above, so check
-            // + append are atomic w.r.t. other writers here.
-            let ordered_keys: Vec<Vec<u8>> = proposed_rows
-                .iter()
-                .filter_map(|r| super::indexes::ordered_key_of(r, &idxs))
-                .collect();
-            match super::indexes::index_contains_any(engine, handle, def, &ordered_keys) {
+            // Charge the materialised batch keys to the statement
+            // budget (MED-1): key bytes plus per-key overhead.
+            crate::sql::mem_budget::charge(
+                batch_keys
+                    .iter()
+                    .map(|k| k.len() as u64 + super::indexes::UNIQUE_KEY_OVERHEAD_BYTES)
+                    .sum(),
+            )?;
+            // Index-accelerated membership (sort-merge/gallop) when
+            // the index is built; scan fallback (sorted merge
+            // against live ordered keys) while it builds. Runs under
+            // the delete+commit guards taken above, so check +
+            // append are atomic w.r.t. other writers here.
+            match super::indexes::index_contains_any(engine, handle, def, &batch_keys, cancel) {
                 Some(true) => return Err(super::indexes::unique_violation_index(def)),
                 Some(false) => {}
                 None => {
+                    check_token(cancel)?;
                     let existing =
-                        super::indexes::existing_canonical_keys(engine, handle.name(), def)?;
-                    if seen.intersection(&existing).next().is_some() {
+                        super::indexes::existing_ordered_keys(engine, handle.name(), def)?;
+                    if super::indexes::sorted_sets_intersect_cancel(&batch_keys, &existing, cancel)?
+                    {
                         return Err(super::indexes::unique_violation_index(def));
                     }
                 }
@@ -11076,16 +11631,23 @@ pub(crate) struct CopyTxState {
     landed_rows: u64,
     /// UNIQUE index definitions captured at `new` (COPY into a
     /// unique-indexed table is enforced here, since TxChunk apply
-    /// bypasses `append_partitioned`): `unique_seen[i]` accumulates
-    /// the canonical keys landed so far for `unique_defs[i]`, so
-    /// duplicates within the transaction fail at `land` and
-    /// duplicates against committed data fail at commit.
+    /// bypasses `append_partitioned`): `unique_seen[i]` holds the
+    /// order-encoded keys landed so far for `unique_defs[i]` (one
+    /// hash insert per landed key, no per-chunk sort), so duplicates
+    /// within the transaction fail at `land` and duplicates against
+    /// committed data fail at commit after one sort of the set.
     unique_defs: Vec<super::indexes::IndexDef>,
     unique_seen: Vec<std::collections::HashSet<Vec<u8>>>,
-    /// Order-encoded landed keys (parallel to `unique_seen`) for
-    /// the index-accelerated commit check; empty per def until the
-    /// first `land` accumulates.
-    unique_seen_ordered: Vec<std::collections::HashSet<Vec<u8>>>,
+    /// Per-COPY query-memory limit captured at `new` (the COPY data
+    /// path runs with no statement guard installed across its
+    /// spawn_blocking chunks, so the limit is resolved by the wire
+    /// layer / `explicit_tx` and carried here; `0` = disabled).
+    unique_limit: u64,
+    /// Cumulative estimated bytes retained by `unique_seen` across
+    /// all `land` calls, charged against `unique_limit` as keys
+    /// land (MED-1) so an oversized UNIQUE COPY fails with 53200
+    /// while streaming instead of growing without bound.
+    unique_bytes: u64,
     /// Standalone-mode live-row retention for the commit tick (no WAL
     /// to re-read rows from). Unused in WAL modes.
     #[cfg(feature = "server")]
@@ -11121,9 +11683,23 @@ fn raft_abort_tx(engine: &crate::Engine, txid: u64) -> Result<()> {
     let rt = engine
         .raft_runtime()
         .ok_or_else(|| Error::Repl("raft runtime missing".into()))?;
-    let _gate = rt.lock_write_gate();
-    let _barrier = rt.pipeline_barrier_begin(&state)?;
-    raft_propose_one(&rt, &state, vec![RecordKind::TxAbort { txid }])?;
+    let idx = {
+        let _gate = rt.lock_write_gate();
+        let _barrier = rt.pipeline_barrier_begin(&state)?;
+        let rx = rt.pipeline_submit(vec![RecordKind::TxAbort { txid }])?;
+        rt.await_pipeline_reply(rx)?
+    };
+    // Log-assigned: release the write gate + barrier BEFORE waiting
+    // for SM apply (same rule as `commit_raft`). The SM apply of
+    // TX_ABORT (`tx_discard_registered`) takes the table commit
+    // guard, which a concurrent COPY commit / unique INSERT can hold
+    // while waiting for the write gate or barrier submit lock.
+    if !state.wait_for_seq(idx + 1, std::time::Duration::from_secs(65)) {
+        return Err(Error::OutcomeUnknown(format!(
+            "raft TX_ABORT entry {idx} committed but not yet applied on this leader; \
+             outcome unknown - re-read the row count before retrying"
+        )));
+    }
     Ok(())
 }
 
@@ -11197,8 +11773,126 @@ struct CopyLandWork {
     rows: usize,
 }
 
+/// Sort landed unique-key references with periodic cancellation
+/// checks (LOW-4): the plain `sort_unstable` is formally
+/// uninterruptible, so the comparator samples the token every
+/// 8192 comparisons and, once cancelled, short-circuits the rest
+/// of the sort (returning `Equal`) before the caller surfaces the
+/// cancellation error. With no token this is the library sort.
+fn sort_unique_key_refs(sorted: &mut Vec<&Vec<u8>>, cancel: Option<&CancelToken>) -> Result<()> {
+    if cancel.is_none() {
+        sorted.sort_unstable();
+        return Ok(());
+    }
+    let aborted = std::cell::Cell::new(false);
+    let counter = std::cell::Cell::new(0u32);
+    sorted.sort_unstable_by(|a, b| {
+        if aborted.get() {
+            return std::cmp::Ordering::Equal;
+        }
+        let c = counter.get() + 1;
+        counter.set(c);
+        if c.is_multiple_of(8192) && check_token(cancel).is_err() {
+            aborted.set(true);
+            return std::cmp::Ordering::Equal;
+        }
+        a.cmp(b)
+    });
+    if aborted.get() {
+        check_token(cancel)?;
+    }
+    Ok(())
+}
+
+/// Fault-inject barrier for the concurrent-COPY UNIQUE race
+/// regression test (review HIGH-1): when armed, the FIRST COPY
+/// commit to reach [`copy_commit_pause_checkpoint`] blocks until
+/// released, letting the test land a competing writer in the exact
+/// window between commits deterministically. Test-only; compiled
+/// out of production builds.
+#[cfg(any(test, feature = "fault-inject"))]
+static COPY_COMMIT_PAUSE_STATE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+#[cfg(any(test, feature = "fault-inject"))]
+static COPY_COMMIT_PAUSE_RELEASE: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(any(test, feature = "fault-inject"))]
+#[allow(dead_code)] // test-only surface; unused in fault-inject lib builds
+pub(crate) fn fault_copy_commit_pause_arm() {
+    COPY_COMMIT_PAUSE_RELEASE.store(false, std::sync::atomic::Ordering::SeqCst);
+    COPY_COMMIT_PAUSE_STATE.store(1, std::sync::atomic::Ordering::SeqCst);
+}
+
+#[cfg(any(test, feature = "fault-inject"))]
+#[allow(dead_code)] // test-only surface; unused in fault-inject lib builds
+pub(crate) fn fault_copy_commit_pause_wait_reached(timeout: std::time::Duration) -> bool {
+    let start = std::time::Instant::now();
+    while start.elapsed() < timeout {
+        if COPY_COMMIT_PAUSE_STATE.load(std::sync::atomic::Ordering::SeqCst) == 2 {
+            return true;
+        }
+        std::thread::yield_now();
+    }
+    false
+}
+
+#[cfg(any(test, feature = "fault-inject"))]
+#[allow(dead_code)] // test-only surface; unused in fault-inject lib builds
+pub(crate) fn fault_copy_commit_pause_release() {
+    COPY_COMMIT_PAUSE_RELEASE.store(true, std::sync::atomic::Ordering::SeqCst);
+}
+
+#[cfg(any(test, feature = "fault-inject"))]
+fn copy_commit_pause_checkpoint() {
+    use std::sync::atomic::Ordering;
+    if COPY_COMMIT_PAUSE_STATE
+        .compare_exchange(1, 2, Ordering::SeqCst, Ordering::SeqCst)
+        .is_ok()
+    {
+        let start = std::time::Instant::now();
+        while !COPY_COMMIT_PAUSE_RELEASE.load(Ordering::SeqCst) {
+            if start.elapsed() > std::time::Duration::from_secs(120) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        COPY_COMMIT_PAUSE_STATE.store(0, Ordering::SeqCst);
+    }
+}
+
+#[cfg(not(any(test, feature = "fault-inject")))]
+fn copy_commit_pause_checkpoint() {}
+
+/// Best-effort manual-mode COPY abort: log+apply `TX_ABORT` in the
+/// global lock order (HIGH-1): the table's delete -> commit guards
+/// FIRST, then the pipeline barrier + repl write lock that
+/// `log_and_apply` takes. `apply_tx_abort` -> `tx_discard_registered`
+/// re-locks the table's commit guard (reentrant on this thread) to
+/// discard landed bytes, so taking barrier/repl first ABBA-deadlocks
+/// against a concurrent COPY commit or unique INSERT holding
+/// delete+commit while waiting for the submit lock / repl write lock.
+/// The handle is resolved by table name exactly as
+/// `tx_discard_registered` resolves it, so the guards are the ones
+/// apply takes (a missing table needs none).
+fn manual_abort_tx(engine: &crate::Engine, table: &str, txid: u64) {
+    let handle = engine.lookup_table(table).ok();
+    let _delete = handle.as_ref().and_then(|h| h.delete_guard(None).ok());
+    let _commit = handle.as_ref().map(|h| h.commit_guard());
+    let _ = engine.log_and_apply(RecordKind::TxAbort { txid });
+}
+
 impl CopyTxState {
-    pub(crate) fn new(engine: &crate::Engine, handle: &TableHandle) -> Result<Self> {
+    /// `memory_limit`: the resolved per-statement query-memory
+    /// limit for this COPY when the caller runs outside a statement
+    /// guard (pgwire COPY, where the handler resolves the session
+    /// limit and passes it in); `None` captures the installing
+    /// guard's limit, else the engine default (explicit-tx commit
+    /// land, library callers).
+    pub(crate) fn new(
+        engine: &crate::Engine,
+        handle: &TableHandle,
+        memory_limit: Option<u64>,
+    ) -> Result<Self> {
         engine.check_writes_allowed()?;
         // COPY lands through TxChunk apply, which bypasses the
         // `append_partitioned` key-enforcement seam; refuse loudly
@@ -11217,8 +11911,12 @@ impl CopyTxState {
             .collect();
         let unique_seen: Vec<std::collections::HashSet<Vec<u8>>> =
             vec![std::collections::HashSet::new(); unique_defs.len()];
-        let unique_seen_ordered: Vec<std::collections::HashSet<Vec<u8>>> =
-            vec![std::collections::HashSet::new(); unique_defs.len()];
+        let unique_limit = match memory_limit {
+            Some(l) => l,
+            None => crate::sql::mem_budget::current_limit().unwrap_or_else(|| {
+                crate::sql::mem_budget::effective_limit(engine.options.query_memory_limit_bytes)
+            }),
+        };
         let state = CopyTxState {
             txid: crate::Engine::new_tx_id(),
             mode: copy_tx_mode(engine)?,
@@ -11232,7 +11930,8 @@ impl CopyTxState {
             landed_rows: 0,
             unique_defs,
             unique_seen,
-            unique_seen_ordered,
+            unique_limit,
+            unique_bytes: 0,
             #[cfg(feature = "server")]
             live_retention: LiveCopyRetention::default(),
         };
@@ -11388,25 +12087,49 @@ impl CopyTxState {
         // UNIQUE accumulation (before the transaction begins, so a
         // failure leaves no BEGIN behind): duplicates within the
         // landed rows fail here; duplicates against committed
-        // data fail at commit (`check_unique_vs_existing`).
+        // data fail at commit (`check_unique_vs_existing`). One
+        // ordered encoding per key and one hash insert, no per-chunk
+        // sort or merge.
         if !self.unique_defs.is_empty() {
             let schema = handle.schema();
             let symbols = engine.symbol_snapshot();
             for (_, columns) in &partitions {
-                let rows = super::keyed::column_data_rows(schema, columns, &symbols)?;
                 for (di, def) in self.unique_defs.iter().enumerate() {
                     let Some(idxs) = def.column_indexes(schema) else {
                         continue;
                     };
-                    for row in &rows {
-                        if super::indexes::has_null_component(row, &idxs) {
-                            continue;
-                        }
-                        if !self.unique_seen[di].insert(super::keyed::encode_key(row, &idxs)) {
+                    let keys =
+                        super::indexes::ordered_keys_of_columns(schema, columns, &idxs, &symbols)?;
+                    if keys.is_empty() {
+                        continue;
+                    }
+                    // Charge the retained key set incrementally
+                    // (MED-1): projected accumulated bytes (key
+                    // bytes + per-key ownership overhead) against
+                    // this COPY's captured limit, with the same
+                    // 53200 error shape as `mem_budget::charge`.
+                    // The charge also lands on an installed
+                    // statement guard/total budget when one exists
+                    // (explicit-tx commit land).
+                    let added: u64 = keys
+                        .iter()
+                        .map(|k| k.len() as u64 + super::indexes::UNIQUE_KEY_OVERHEAD_BYTES)
+                        .sum();
+                    let projected = self.unique_bytes.saturating_add(added);
+                    if self.unique_limit > 0 && projected > self.unique_limit {
+                        return Err(Error::ResultTooLarge(format!(
+                            "query requires at least {projected} bytes of memory, exceeding \
+                             the per-query limit of {} bytes",
+                            self.unique_limit
+                        )));
+                    }
+                    crate::sql::mem_budget::charge(added)?;
+                    self.unique_bytes = projected;
+                    let seen = &mut self.unique_seen[di];
+                    seen.reserve(keys.len());
+                    for key in keys {
+                        if !seen.insert(key) {
                             return Err(super::indexes::unique_violation_index(def));
-                        }
-                        if let Some(k) = super::indexes::ordered_key_of(row, &idxs) {
-                            self.unique_seen_ordered[di].insert(k);
                         }
                     }
                 }
@@ -11864,7 +12587,9 @@ impl CopyTxState {
                     .open(&path)?;
                 file.sync_all()?;
             }
-            crate::partition::sync_dir_best_effort(&part_root);
+            // F5: strict — segment entries must be durable before
+            // the journal COMMIT that makes them the redo source.
+            crate::partition::sync_dir(&part_root)?;
         }
         Ok(())
     }
@@ -11904,10 +12629,14 @@ impl CopyTxState {
             engine.tx_frontend_unregister(self.txid);
             return Ok(());
         }
-        // UNIQUE pre-marker check (single-transaction commit;
-        // group commits check in `precheck_tx_group`): landed keys
-        // against committed data, before any decision record.
-        self.check_unique_vs_existing(engine, handle)?;
+        // UNIQUE verification against committed data runs inside
+        // each mode's commit, AFTER its serialization point (table
+        // commit guard / repl write lock / Raft gate+barrier) and
+        // before its decision record — check + publish are atomic
+        // w.r.t. every other writer (HIGH-1). Only the landed-key
+        // sort is prepared beforehand, outside the serialization;
+        // parse/convert/land are never serialized. Group commits
+        // verify in `precheck_tx_group` under their guards.
         let result = match self.mode {
             CopyTxMode::Standalone => self.commit_standalone(engine, handle, cancel),
             CopyTxMode::Manual => self.commit_manual(engine, handle, cancel),
@@ -11921,37 +12650,132 @@ impl CopyTxState {
         result
     }
 
-    /// UNIQUE check of this transaction's landed keys against the
-    /// committed live keys of every unique-indexed column set.
-    /// Runs before the commit decision point (single `commit` and
-    /// group `precheck_tx_group` paths), so a violation discards
-    /// the whole transaction unpublished.
-    fn check_unique_vs_existing(&self, engine: &crate::Engine, handle: &TableHandle) -> Result<()> {
+    /// Prepare the landed unique keys for verification: per unique
+    /// definition, the landed key set as sorted references (one
+    /// sort, outside any commit serialization), or `None` when the
+    /// sort is unnecessary at prepare time (no landed key, inert
+    /// definition, or the table currently has no committed rows —
+    /// the common COPY into a fresh UNIQUE-indexed table).
+    /// [`Self::verify_unique_prepared`] re-derives emptiness under
+    /// the caller's commit serialization, so a concurrent writer
+    /// filling the table between prepare and verify is still
+    /// checked (sorting then, inside the guard — the rare race
+    /// path only).
+    fn prepare_unique_sorted(
+        &self,
+        handle: &TableHandle,
+        cancel: Option<&CancelToken>,
+    ) -> Result<Vec<Option<Vec<&Vec<u8>>>>> {
+        let mut prepared: Vec<Option<Vec<&Vec<u8>>>> = Vec::with_capacity(self.unique_defs.len());
+        if self.unique_defs.is_empty() {
+            return Ok(prepared);
+        }
+        check_token(cancel)?;
+        let schema = handle.schema();
+        let table_empty = handle.list_dates_with_rows()?.is_empty();
+        for (di, def) in self.unique_defs.iter().enumerate() {
+            let seen = &self.unique_seen[di];
+            if seen.is_empty() || def.column_indexes(schema).is_none() || table_empty {
+                prepared.push(None);
+                continue;
+            }
+            let mut sorted: Vec<&Vec<u8>> = seen.iter().collect();
+            sort_unique_key_refs(&mut sorted, cancel)?;
+            prepared.push(Some(sorted));
+        }
+        Ok(prepared)
+    }
+
+    /// Verify this transaction's landed keys against the committed
+    /// live keys. MUST be called under the mode's commit
+    /// serialization (table commit guard / repl write lock / Raft
+    /// gate+barrier) so check + publish are atomic w.r.t. INSERT,
+    /// COPY, UPSERT and UPDATE writers — there is no re-check
+    /// window between this and the decision record/publish that
+    /// follows under the same hold. A violation discards the whole
+    /// transaction unpublished.
+    fn verify_unique_prepared(
+        &self,
+        engine: &crate::Engine,
+        handle: &TableHandle,
+        prepared: &[Option<Vec<&Vec<u8>>>],
+        cancel: Option<&CancelToken>,
+    ) -> Result<()> {
         if self.unique_defs.is_empty() {
             return Ok(());
         }
+        check_token(cancel)?;
         let schema = handle.schema();
+        // Re-derived here, under the caller's guard: the prepare
+        // time emptiness answer is stale by the time we verify.
+        let table_empty = handle.list_dates_with_rows()?.is_empty();
         for (di, def) in self.unique_defs.iter().enumerate() {
             let seen = &self.unique_seen[di];
             if seen.is_empty() || def.column_indexes(schema).is_none() {
                 continue;
             }
-            // Index-accelerated membership when built (commit runs
-            // under the table's commit guard at both call sites, so
-            // check + publish are atomic w.r.t. other writers);
-            // scan fallback while building.
-            let ordered: Vec<Vec<u8>> = self.unique_seen_ordered[di].iter().cloned().collect();
-            match super::indexes::index_contains_any(engine, handle, def, &ordered) {
+            // Sorted references: prepared outside the guard in the
+            // common case; sorted here only when the table was
+            // empty at prepare but a concurrent writer filled it
+            // before the guard was taken.
+            let mut fallback: Vec<&Vec<u8>>;
+            let sorted: &[&Vec<u8>] = match prepared.get(di).and_then(Option::as_ref) {
+                Some(s) => s,
+                None => {
+                    if table_empty {
+                        continue;
+                    }
+                    fallback = seen.iter().collect();
+                    sort_unique_key_refs(&mut fallback, cancel)?;
+                    &fallback
+                }
+            };
+            check_token(cancel)?;
+            // Index-accelerated membership when built; scan
+            // fallback while building (sorted merge against live
+            // ordered keys).
+            match super::indexes::index_contains_any(engine, handle, def, sorted, cancel) {
                 Some(true) => return Err(super::indexes::unique_violation_index(def)),
                 Some(false) => continue,
                 None => {}
             }
-            let existing = super::indexes::existing_canonical_keys(engine, handle.name(), def)?;
-            if seen.intersection(&existing).next().is_some() {
+            check_token(cancel)?;
+            let existing = super::indexes::existing_ordered_keys(engine, handle.name(), def)?;
+            // The scan materialisation is charged to a statement
+            // guard inside `existing_ordered_keys`; on the COPY
+            // path (no guard installed) enforce this COPY's
+            // captured limit against the same estimate (MED-1).
+            let existing_bytes: u64 = existing
+                .iter()
+                .map(|k| k.len() as u64 + super::indexes::UNIQUE_KEY_OVERHEAD_BYTES)
+                .sum();
+            let projected = self.unique_bytes.saturating_add(existing_bytes);
+            if self.unique_limit > 0 && projected > self.unique_limit {
+                return Err(Error::ResultTooLarge(format!(
+                    "query requires at least {projected} bytes of memory, exceeding \
+                     the per-query limit of {} bytes",
+                    self.unique_limit
+                )));
+            }
+            if super::indexes::sorted_sets_intersect_cancel(sorted, &existing, cancel)? {
                 return Err(super::indexes::unique_violation_index(def));
             }
         }
         Ok(())
+    }
+
+    /// UNIQUE check of this transaction's landed keys against the
+    /// committed live keys (group-commit precheck; the single
+    /// commit paths call prepare/verify directly around their
+    /// serialization point). Caller holds the mode's guards.
+    fn check_unique_vs_existing(
+        &self,
+        engine: &crate::Engine,
+        handle: &TableHandle,
+        cancel: Option<&CancelToken>,
+    ) -> Result<()> {
+        let prepared = self.prepare_unique_sorted(handle, cancel)?;
+        self.verify_unique_prepared(engine, handle, &prepared, cancel)
     }
 
     /// Precheck a group commit before its single decision point:
@@ -11963,8 +12787,9 @@ impl CopyTxState {
         tx: &CopyTxState,
         handle: &TableHandle,
         engine: &crate::Engine,
+        cancel: Option<&CancelToken>,
     ) -> Result<()> {
-        tx.check_unique_vs_existing(engine, handle)?;
+        tx.check_unique_vs_existing(engine, handle, cancel)?;
         if handle.schema_version() != tx.schema_version {
             return Err(Error::SchemaChanged(format!(
                 "table {:?} changed schema since the transaction staged \
@@ -12000,6 +12825,11 @@ impl CopyTxState {
         // pause below is only allocation + journal + merge +
         // publish — live-file fsyncs are deferred past unlock.
         self.fsync_segment_files(engine, handle)?;
+        copy_commit_pause_checkpoint();
+        // Prepare the landed-key sort OUTSIDE the commit guard so
+        // the serialized window is only membership + publish
+        // (HIGH-1; parse/convert/land were never serialized).
+        let prepared = self.prepare_unique_sorted(handle, cancel)?;
         if timing {
             eprintln!(
                 "[commit-timing] standalone tx {} pre-lock (flush+segment fsync) {:?}",
@@ -12008,15 +12838,31 @@ impl CopyTxState {
             );
         }
         check_token(cancel)?;
-        // Hold the (reentrant) commit lock across allocation,
-        // journal COMMIT, merge and publish: standalone INSERTs
-        // take the same lock for their whole statement, so none
-        // can move `visible` between allocation and publish (an
-        // INSERT publishing over unmerged-but-allocated rows would
-        // hide them). INSERTs wait out only this window — never
-        // streaming, which held no token at all.
+        // Hold the (reentrant) commit lock across verification,
+        // allocation, journal COMMIT, merge and publish: standalone
+        // INSERTs take the same lock for their whole statement, so
+        // none can move `visible` between allocation and publish
+        // (an INSERT publishing over unmerged-but-allocated rows
+        // would hide them), and no writer (INSERT/COPY/UPSERT/
+        // UPDATE) can land a duplicate unique key between the
+        // verification below and the publish (HIGH-1). INSERTs
+        // wait out only this window — never streaming, which held
+        // no token at all.
         let t_lock_wait = std::time::Instant::now();
+        // Global lock order (HIGH-1 deadlock fix, review-perf4): the
+        // table delete -> commit guards ALWAYS come before any
+        // pipeline barrier / repl write lock / Raft gate. INSERT
+        // takes delete -> commit first and holds them across its
+        // unique check and its pipeline submit/finish, while the
+        // TxCommit apply below needs the commit guard
+        // (`apply_tx_commit_inner`): taking barrier/repl first and
+        // commit second (the old order) is an ABBA cycle against a
+        // concurrent unique INSERT (COPY holds barrier+repl, wants
+        // commit; INSERT holds commit, wants barrier/submit/repl).
+        let _delete = handle.delete_guard(cancel)?;
         let _commit = handle.commit_guard();
+        self.verify_unique_prepared(engine, handle, &prepared, cancel)?;
+        drop(prepared);
         if timing {
             eprintln!(
                 "[commit-timing] standalone tx {} commit-lock wait {:?}, total so far {:?}",
@@ -12170,14 +13016,32 @@ impl CopyTxState {
         // segments + journal stay on disk until this completes, so
         // a crash here redoes the merge from the journal at restart.
         // Failure bans writes (journal retained for recovery redo).
+        //
+        // F2 (durability audit): the rows are already PUBLISHED
+        // (visible above, under the commit lock) and the journal
+        // COMMIT + segments were fsynced before publish, so the
+        // outcome is already decided COMMITTED — a crash redoes
+        // the merge from the journal and the rows are present.
+        // Returning Err here told the client the COPY failed while
+        // the rows survived in-process and after restart
+        // (outcome-unknown without the error kind). Deterministic
+        // fix: ban writes (nothing new is acked until a restart
+        // reconciles from the journal), KEEP the journal, and
+        // report success — committed and acked, or redo-committed
+        // after any crash, never absent-after-ack.
         let t_sync = std::time::Instant::now();
+        let mut deferred_failed = false;
         if let Err(e) = engine.tx_finish_deferred_sync(handle, self.txid, &parts) {
             engine.ban_writes(format!(
                 "deferred live fsync for tx {} failed: {e}",
                 self.txid
             ));
-            self.resolved = true;
-            return Err(e);
+            eprintln!(
+                "[repl] standalone COPY tx {} committed; deferred live fsync failed ({e}); \
+                 journal retained for recovery redo, writes banned until restart",
+                self.txid
+            );
+            deferred_failed = true;
         }
         if timing {
             eprintln!(
@@ -12187,8 +13051,20 @@ impl CopyTxState {
                 t_all.elapsed()
             );
         }
-        if let Some(journal) = self.journal.take() {
-            let _ = journal.discard();
+        if !deferred_failed {
+            if let Some(journal) = self.journal.take() {
+                // Discard failure after a successful commit sync:
+                // a resurrected journal redoes this same committed
+                // merge idempotently at restart, so the outcome
+                // stays COMMITTED (acked Ok); ban writes because
+                // the on-disk journal state is uncertain.
+                if let Err(je) = journal.discard() {
+                    engine.ban_writes(format!(
+                        "COPY tx {} journal discard failed after commit: {je}",
+                        self.txid
+                    ));
+                }
+            }
         }
         // Standalone multi-date COPY: seal the older partition(s)
         // this transaction created (best-effort local seal, exactly
@@ -12227,7 +13103,23 @@ impl CopyTxState {
         let state = engine
             .replication()
             .ok_or_else(|| Error::Repl("replication not configured".into()))?;
+        copy_commit_pause_checkpoint();
+        // Landed-key sort prepared before the barrier (outside the
+        // serialization); membership verification runs under the
+        // repl write lock below, before the TxCommit record
+        // (HIGH-1).
+        let prepared = self.prepare_unique_sorted(handle, cancel)?;
         let t_lock_wait = std::time::Instant::now();
+        // Global lock order (HIGH-1 deadlock fix): table delete ->
+        // commit guards FIRST (the INSERT guard order), only then
+        // the pipeline barrier + repl write lock. The old order
+        // (barrier -> repl -> verify -> TxCommit apply wants the
+        // commit guard) wedges against a concurrent unique INSERT
+        // holding delete+commit while waiting for the submit lock /
+        // repl write lock this path holds. Locks are reentrant for
+        // the same-thread apply below.
+        let _delete = handle.delete_guard(cancel)?;
+        let _commit = handle.commit_guard();
         // Barrier first: no INSERT record may sit
         // appended-but-unapplied ahead of the commit marker (its
         // Segment starts allocate against the visible counts here).
@@ -12245,6 +13137,8 @@ impl CopyTxState {
         if !state.is_write_allowed() {
             return Err(state.read_only_error());
         }
+        self.verify_unique_prepared(engine, handle, &prepared, cancel)?;
+        drop(prepared);
         let rec = engine.log_and_apply_batch_locked(vec![RecordKind::TxCommit {
             txid: self.txid,
             table: self.table.clone(),
@@ -12310,11 +13204,36 @@ impl CopyTxState {
             // applied log with no INSERT able to interleave
             // between allocation and merge. INSERTs wait only for
             // this short window — streaming held nothing.
+            copy_commit_pause_checkpoint();
+            // Landed-key sort prepared before the write gate;
+            // membership verification under gate+barrier, before
+            // the TxCommit proposal (HIGH-1).
+            let prepared = self.prepare_unique_sorted(handle, cancel)?;
             let timing = crate::sql::tx::commit_timing_enabled();
             let t_gate = std::time::Instant::now();
+            // Global lock order (HIGH-1 deadlock fix): table
+            // delete guard FIRST (the INSERT guard order), then
+            // the write gate + pipeline barrier, and only THEN
+            // the commit guard. The barrier's
+            // `wait_applied_through_log` waits for the SM apply of
+            // earlier entries, and SM apply of `TxAbort` /
+            // `TxCommit` (and background seal/vacuum publishes)
+            // takes the table commit guard - holding it across
+            // that wait deadlocks apply <-> proposer. The commit
+            // guard is still held across the unique precheck,
+            // segment-start allocation, and log submit, then
+            // dropped before awaiting this entry's reply (whose
+            // SM apply needs it too). Submit-before-drop makes log
+            // order the serialization point; the delete guard
+            // stays held across the reply wait (apply never takes
+            // it) so a concurrent INSERT/COPY cannot pass its
+            // unique check against pre-apply state and append
+            // duplicates after this commit applies.
+            let _delete = handle.delete_guard(cancel)?;
             let _gate = rt.lock_write_gate();
             let t_barrier = std::time::Instant::now();
             let _barrier = rt.pipeline_barrier_begin(&state)?;
+            let _commit = handle.commit_guard();
             if timing {
                 eprintln!(
                     "[commit-timing] raft tx {} gate wait {:?}, barrier {:?} (INSERTs pause from gate)",
@@ -12323,17 +13242,43 @@ impl CopyTxState {
                     t_barrier.elapsed()
                 );
             }
+            self.verify_unique_prepared(engine, handle, &prepared, cancel)?;
+            drop(prepared);
             let t_prop = std::time::Instant::now();
-            raft_propose_one(
-                &rt,
-                &state,
-                vec![RecordKind::TxCommit {
-                    txid: self.txid,
-                    table: self.table.clone(),
-                    schema_version: self.schema_version,
-                    partitions: self.commit_parts(handle)?,
-                }],
-            )?;
+            let rx = rt.pipeline_submit(vec![RecordKind::TxCommit {
+                txid: self.txid,
+                table: self.table.clone(),
+                schema_version: self.schema_version,
+                partitions: self.commit_parts(handle)?,
+            }])?;
+            // The leader's SM apply of TxCommit
+            // (`apply_tx_commit_inner`) takes this table's commit
+            // guard to produce the bridge's write confirmation.
+            // Release the table guards immediately AFTER the log
+            // submit but BEFORE awaiting the reply — the previous
+            // code dropped them after the reply, so the apply could
+            // never acquire the guard and every Raft COPY commit
+            // timed out after 10s (E40001 outcome unknown).
+            // Log order is the serialization point; gate + barrier
+            // still hold off new writers until the apply wait ends.
+            drop(_commit);
+            let idx = rt.await_pipeline_reply(rx)?;
+            // Keep the delete guard held across the reply wait so a
+            // concurrent INSERT/COPY cannot pass its unique check
+            // against pre-apply state and then append duplicates after
+            // this commit applies. The apply path does not take the
+            // delete guard (only the commit guard dropped above).
+            drop(_delete);
+            // Release gate+barrier BEFORE waiting for SM apply,
+            // then wait off-lock.
+            drop(_barrier);
+            drop(_gate);
+            if !state.wait_for_seq(idx + 1, std::time::Duration::from_secs(65)) {
+                return Err(Error::OutcomeUnknown(format!(
+                    "raft entry {idx} committed but not yet applied on this leader; \
+                     outcome unknown — re-read the row count before retrying"
+                )));
+            }
             if timing {
                 eprintln!(
                     "[commit-timing] raft tx {} proposal+apply {:?}",
@@ -12344,24 +13289,19 @@ impl CopyTxState {
             let outcome = engine.take_tx_outcome(self.txid);
             self.resolved = true;
             Self::map_outcome(outcome)?;
-            // Post-commit seal round, still under the write gate +
-            // pipeline barrier that serialised the commit: a
-            // multi-date COPY created its own older partition(s) —
+            // Post-commit seal round (takes gate + barrier itself):
+            // a multi-date COPY created its own older partition(s) —
             // seal them now that their rows are live, through the
-            // log, before the gate releases. The transaction
-            // already committed, so a seal failure is
-            // outcome-unknown.
+            // log. The transaction already committed, so a seal
+            // failure is outcome-unknown.
             let touched: Vec<Date> = self.tracks.keys().copied().collect();
-            if spans_multiple_dates(&touched) {
-                let newest = *touched.iter().max().expect("non-empty touched");
-                raft_seal_targets_now(engine, handle, newest, &[], cancel).map_err(|e| {
-                    Error::OutcomeUnknown(format!(
-                        "COPY tx {} committed but the multi-date auto-seal of \
-                         older partitions failed: {e}",
-                        self.txid
-                    ))
-                })?;
-            }
+            raft_post_append_auto_seal(engine, handle, &touched, cancel).map_err(|e| {
+                Error::OutcomeUnknown(format!(
+                    "COPY tx {} committed but the multi-date auto-seal of \
+                     older partitions failed: {e}",
+                    self.txid
+                ))
+            })?;
             Ok(())
         }
         #[cfg(not(feature = "server"))]
@@ -12387,7 +13327,7 @@ impl CopyTxState {
                     let _ = engine.tx_abort_local(self.txid);
                 }
                 CopyTxMode::Manual => {
-                    let _ = engine.log_and_apply(RecordKind::TxAbort { txid: self.txid });
+                    manual_abort_tx(engine, &self.table, self.txid);
                 }
                 CopyTxMode::Raft => {
                     #[cfg(feature = "server")]
@@ -12430,15 +13370,19 @@ impl CopyTxState {
                     let engine = Arc::clone(engine);
                     let txid = self.txid;
                     let mode = self.mode;
+                    let table = self.table.clone();
                     let _ = std::thread::spawn(move || match mode {
                         CopyTxMode::Manual => {
-                            let _ = engine.log_and_apply(RecordKind::TxAbort { txid });
+                            manual_abort_tx(&engine, &table, txid);
                         }
                         #[cfg(feature = "server")]
                         CopyTxMode::Raft => {
+                            let _ = &table;
                             let _ = raft_abort_tx(&engine, txid);
                         }
-                        _ => {}
+                        _ => {
+                            let _ = &table;
+                        }
                     });
                 }
             }
@@ -12555,11 +13499,15 @@ fn commit_txs_group_standalone(
     let mut order: Vec<usize> = (0..txs.len()).collect();
     order.sort_by(|&a, &b| txs[a].0.table.cmp(&txs[b].0.table));
     let mut _guards = Vec::with_capacity(handles.len());
+    let mut _delete_guards = Vec::with_capacity(handles.len());
     for &idx in &order {
+        // Global lock order (HIGH-1 deadlock fix): delete -> commit
+        // per table, tables in name order, before any other lock.
+        _delete_guards.push(handles[idx].delete_guard(cancel)?);
         _guards.push(handles[idx].commit_guard());
     }
     for (tx, handle) in txs.iter() {
-        CopyTxState::precheck_tx_group(tx, handle, engine)?;
+        CopyTxState::precheck_tx_group(tx, handle, engine, cancel)?;
     }
     // Allocate segment starts (persisted before journal COMMITs).
     let mut all_parts: Vec<Vec<TxPartitionCommit>> = Vec::with_capacity(txs.len());
@@ -12634,12 +13582,20 @@ fn commit_txs_group_standalone(
                 // discipline (delete this journal COMMIT, abort
                 // the rest) rather than leave a redoable record.
                 if let Some(journal) = tx.journal.take() {
-                    let _ = journal.discard();
+                    if let Err(je) = journal.discard() {
+                        engine.ban_writes(format!(
+                            "failed tx group rollback: journal discard failed: {je}"
+                        ));
+                    }
                 }
                 let _ = engine.tx_abort_local(tx.txid);
                 for (tx2, _) in txs.iter_mut().skip(idx + 1) {
                     if let Some(journal) = tx2.journal.take() {
-                        let _ = journal.discard();
+                        if let Err(je) = journal.discard() {
+                            engine.ban_writes(format!(
+                                "failed tx group rollback: journal discard failed: {je}"
+                            ));
+                        }
                     }
                     let _ = engine.tx_abort_local(tx2.txid);
                 }
@@ -12687,21 +13643,42 @@ fn commit_txs_group_standalone(
     drop(_guards);
     // Deferred live fsyncs after unlock; journals + group files
     // stay on disk until every sync completes (crash redo).
+    // F2 (durability audit): rows were already published under the
+    // commit guards and every journal COMMIT was fsynced before
+    // publish, so the group outcome is decided COMMITTED; a
+    // deferred-sync failure keeps journals + group files for
+    // recovery redo, bans writes, and still reports success
+    // (committed-and-acked, redo-committed after any crash —
+    // never error-to-client yet present after restart).
+    let mut deferred_failed = false;
     for (idx, (tx, handle)) in txs.iter_mut().enumerate() {
         if let Err(e) = engine.tx_finish_deferred_sync(handle, tx.txid, &all_parts[idx]) {
             engine.ban_writes(format!(
                 "deferred live fsync for tx {} failed: {e}",
                 tx.txid
             ));
-            for (tx2, _) in txs.iter_mut() {
-                engine.tx_frontend_unregister(tx2.txid);
-            }
-            return Err(e);
+            eprintln!(
+                "[repl] standalone tx group committed; deferred live fsync for tx {} failed ({e}); \
+                 journals retained for recovery redo, writes banned until restart",
+                tx.txid
+            );
+            deferred_failed = true;
+            break;
         }
+    }
+    if deferred_failed {
+        for (tx2, _) in txs.iter_mut() {
+            engine.tx_frontend_unregister(tx2.txid);
+        }
+        return Ok(());
     }
     for (tx, _) in txs.iter_mut() {
         if let Some(journal) = tx.journal.take() {
-            let _ = journal.discard();
+            if let Err(je) = journal.discard() {
+                engine.ban_writes(format!(
+                    "tx group journal discard failed after commit: {je}"
+                ));
+            }
         }
     }
     if let Some(root) = root {
@@ -12735,6 +13712,17 @@ fn commit_txs_group_manual(
     let state = engine
         .replication()
         .ok_or_else(|| Error::Repl("replication not configured".into()))?;
+    // Global lock order (HIGH-1 deadlock fix): per-table
+    // delete -> commit guards (name order) BEFORE barrier + repl
+    // write lock, matching the INSERT guard order.
+    let mut order: Vec<usize> = (0..txs.len()).collect();
+    order.sort_by(|&a, &b| txs[a].0.table.cmp(&txs[b].0.table));
+    let mut _delete_guards = Vec::with_capacity(txs.len());
+    let mut _commit_guards = Vec::with_capacity(txs.len());
+    for &idx in &order {
+        _delete_guards.push(txs[idx].1.delete_guard(cancel)?);
+        _commit_guards.push(txs[idx].1.commit_guard());
+    }
     let _barrier = state.pipeline_barrier_begin_cancellable(&|| check_token(cancel))?;
     let _lock = lock_repl_write_cancellable(engine, cancel)?;
     check_token(cancel)?;
@@ -12742,7 +13730,7 @@ fn commit_txs_group_manual(
         return Err(state.read_only_error());
     }
     for (tx, handle) in txs.iter() {
-        CopyTxState::precheck_tx_group(tx, handle, engine)?;
+        CopyTxState::precheck_tx_group(tx, handle, engine, cancel)?;
     }
     let mut entries: Vec<RecordKind> = Vec::with_capacity(txs.len());
     for (tx, handle) in txs.iter() {
@@ -12755,6 +13743,10 @@ fn commit_txs_group_manual(
     }
     let rec = engine.log_and_apply_batch_locked(entries)?;
     let ack = engine.wait_ack_mode(rec.seq);
+    // Decision logged + applied: release the table guards (they
+    // borrow `txs`) before taking the outcomes out mutably.
+    drop(_commit_guards);
+    drop(_delete_guards);
     let mut outcomes: Vec<Option<TxOutcome>> = Vec::with_capacity(txs.len());
     for (tx, _) in txs.iter_mut() {
         tx.resolved = true;
@@ -12796,10 +13788,35 @@ fn commit_txs_group_raft(
             .raft_runtime()
             .ok_or_else(|| Error::Repl("raft runtime missing".into()))?;
         rt.ensure_leader_for_write()?;
+        // Global lock order (HIGH-1 deadlock fix): per-table
+        // delete guards (name order) before gate + barrier, then
+        // per-table commit guards (name order) AFTER the barrier's
+        // apply wait. The barrier's `wait_applied_through_log`
+        // waits for the SM apply of earlier entries, and SM apply
+        // of `TxAbort` / `TxCommit` (and background seal/vacuum
+        // publishes) takes the table commit guard - holding it
+        // across that wait deadlocks apply <-> proposer. The
+        // commit guards are held across precheck + log submit and
+        // dropped right after submit, before awaiting the reply
+        // (SM TxCommit apply needs them). Delete guards stay held
+        // across the reply wait (apply never takes them) so no
+        // concurrent INSERT/COPY can pass its unique check against
+        // pre-apply state and then append duplicates after this
+        // commit applies.
+        let mut order: Vec<usize> = (0..txs.len()).collect();
+        order.sort_by(|&a, &b| txs[a].0.table.cmp(&txs[b].0.table));
+        let mut _delete_guards = Vec::with_capacity(txs.len());
+        let mut _commit_guards = Vec::with_capacity(txs.len());
+        for &idx in &order {
+            _delete_guards.push(txs[idx].1.delete_guard(cancel)?);
+        }
         let _gate = rt.lock_write_gate();
         let _barrier = rt.pipeline_barrier_begin(&state)?;
+        for &idx in &order {
+            _commit_guards.push(txs[idx].1.commit_guard());
+        }
         for (tx, handle) in txs.iter() {
-            CopyTxState::precheck_tx_group(tx, handle, engine)?;
+            CopyTxState::precheck_tx_group(tx, handle, engine, cancel)?;
         }
         let mut entries: Vec<RecordKind> = Vec::with_capacity(txs.len());
         for (tx, handle) in txs.iter() {
@@ -12810,7 +13827,25 @@ fn commit_txs_group_raft(
                 partitions: tx.commit_parts(handle)?,
             });
         }
-        raft_propose_one(&rt, &state, entries)?;
+        let rx = rt.pipeline_submit(entries)?;
+        // Same guard-order fix as `commit_raft`: the SM apply of the
+        // batched TxCommits needs these commit guards to produce the
+        // bridge reply, so drop them right after log submit and
+        // before awaiting confirmation. The delete guards stay held
+        // across the reply wait so no concurrent INSERT/COPY can pass
+        // its unique check against pre-apply state and then append
+        // duplicates after this commit applies.
+        drop(_commit_guards);
+        let idx = rt.await_pipeline_reply(rx)?;
+        drop(_delete_guards);
+        drop(_barrier);
+        drop(_gate);
+        if !state.wait_for_seq(idx + 1, std::time::Duration::from_secs(65)) {
+            return Err(Error::OutcomeUnknown(format!(
+                "raft entry {idx} committed but not yet applied on this leader; \
+                 outcome unknown — re-read the row count before retrying"
+            )));
+        }
         let mut outcomes: Vec<Option<TxOutcome>> = Vec::with_capacity(txs.len());
         for (tx, _) in txs.iter_mut() {
             tx.resolved = true;
@@ -12822,16 +13857,13 @@ fn commit_txs_group_raft(
         }
         for (tx, handle) in txs.iter() {
             let touched: Vec<Date> = tx.tracks.keys().copied().collect();
-            if spans_multiple_dates(&touched) {
-                let newest = *touched.iter().max().expect("non-empty touched");
-                raft_seal_targets_now(engine, handle, newest, &[], cancel).map_err(|e| {
-                    Error::OutcomeUnknown(format!(
-                        "COPY tx {} committed but the multi-date auto-seal of \
-                         older partitions failed: {e}",
-                        tx.txid
-                    ))
-                })?;
-            }
+            raft_post_append_auto_seal(engine, handle, &touched, cancel).map_err(|e| {
+                Error::OutcomeUnknown(format!(
+                    "COPY tx {} committed but the multi-date auto-seal of \
+                     older partitions failed: {e}",
+                    tx.txid
+                ))
+            })?;
         }
         Ok(())
     }
@@ -12870,7 +13902,17 @@ pub(crate) fn build_insert_partitions(
     // stays a plain INSERT.
     let want_returning = !insert.returning.is_empty();
     let capture_returning = want_returning;
-    let upsert_mode = insert.on_conflict.is_some() && handle.is_keyed();
+    // ON CONFLICT runs the conflict-aware path on keyed tables
+    // (PRIMARY KEY arbiter) and on any table with a UNIQUE
+    // secondary index (secondary arbiter, or no-target DO NOTHING
+    // catching conflicts on ANY unique index — PG semantics,
+    // MED-2). No-target DO NOTHING on a table with no unique index
+    // at all stays a plain INSERT (nothing can conflict).
+    let has_unique_secondary = engine
+        .indexes_for_table(handle.name())
+        .iter()
+        .any(|i| i.def.unique);
+    let upsert_mode = insert.on_conflict.is_some() && (handle.is_keyed() || has_unique_secondary);
     if want_returning || upsert_mode {
         builder.enable_returning_capture();
     }
@@ -13066,75 +14108,278 @@ fn execute_insert_on_conflict(
     let mut actions: Vec<Action> = Vec::with_capacity(proposed_rows.len());
     let mut batch_seen: std::collections::HashSet<Vec<u8>> = std::collections::HashSet::new();
     let mut any_update = false;
-    // Phase 1: classify every proposed row and (for DO UPDATE
-    // conflicts) pre-evaluate assignments/WHERE against the stored
-    // row. Nothing has mutated yet, so any error here — NULL key (above),
-    // within-batch duplicate, evaluation failure — aborts the whole
-    // statement cleanly.
-    for (i, proposed) in proposed_rows.iter().enumerate() {
-        check_token(cancel)?;
-        let key = super::keyed::encode_key(proposed, &pk_indexes);
-        let dup_in_batch = batch_seen.contains(&key);
-        match &oc.action {
-            OnConflictActionPlan::DoNothing => {
-                if dup_in_batch || is_conflict(&key) {
-                    actions.push(Action::Skipped);
-                } else {
-                    batch_seen.insert(key);
+    // ── Constraint set + arbiter (MED-2) ───────────────────────
+    // The fast path below (keyed table, PRIMARY KEY arbiter or
+    // no-target, no UNIQUE secondary index) keeps its O(1)
+    // pk-index classification. Everything else — a secondary
+    // unique arbiter, no-target DO NOTHING on a table with
+    // secondary uniques, any ON CONFLICT on an unkeyed table —
+    // classifies against a one-time snapshot of the live rows,
+    // with PostgreSQL precedence (verified on PG 18.7): an
+    // arbiter-index hit decides the row (skip for DO NOTHING,
+    // update that row for DO UPDATE) WITHOUT consulting the other
+    // unique indexes; only on the insert path do other-index
+    // conflicts raise 23505.
+    let secondary_defs: Vec<super::indexes::IndexDef> = engine
+        .indexes_for_table(handle.name())
+        .iter()
+        .filter(|i| i.def.unique)
+        .map(|i| i.def.clone())
+        .collect();
+    let set_eq = |a: &[usize], b: &[usize]| -> bool {
+        if a.len() != b.len() {
+            return false;
+        }
+        let mut x = a.to_vec();
+        let mut y = b.to_vec();
+        x.sort_unstable();
+        y.sort_unstable();
+        x == y
+    };
+    let arbiter_is_pk =
+        oc.has_target && !pk_indexes.is_empty() && set_eq(&oc.arbiter_indexes, &pk_indexes);
+    let use_scan_path =
+        !(handle.is_keyed() && secondary_defs.is_empty() && (!oc.has_target || arbiter_is_pk));
+    struct ScanConstraint {
+        indexes: Vec<usize>,
+        def: Option<super::indexes::IndexDef>,
+    }
+    let mut scan_constraints: Vec<ScanConstraint> = Vec::new();
+    if handle.is_keyed() {
+        scan_constraints.push(ScanConstraint {
+            indexes: pk_indexes.clone(),
+            def: None,
+        });
+    }
+    for def in &secondary_defs {
+        if let Some(idxs) = def.column_indexes(schema) {
+            scan_constraints.push(ScanConstraint {
+                indexes: idxs,
+                def: Some(def.clone()),
+            });
+        }
+    }
+    let arbiter_constraint: Option<usize> = if oc.has_target {
+        scan_constraints
+            .iter()
+            .position(|c| set_eq(&c.indexes, &oc.arbiter_indexes))
+    } else {
+        None
+    };
+    let constraint_violation = |ci: usize| -> Error {
+        match &scan_constraints[ci].def {
+            Some(def) => super::indexes::unique_violation_index(def),
+            None => super::keyed::unique_violation(handle.name(), &pk_names),
+        }
+    };
+    if use_scan_path {
+        // Phase 1 (scan classification): snapshot live rows once,
+        // index them by every unique constraint, then classify
+        // each proposed row (PG precedence above). Pre-evaluate
+        // DO UPDATE assignments/WHERE against the snapshot row,
+        // exactly as the fast path does against its lookup.
+        let all_cols: Vec<String> = schema.iter().map(|c| c.name.clone()).collect();
+        let existing_rows = super::keyed::scan_rows(engine, handle.name(), &all_cols)?;
+        let mut existing_maps: Vec<std::collections::HashMap<Vec<u8>, usize>> =
+            Vec::with_capacity(scan_constraints.len());
+        for c in &scan_constraints {
+            let mut m: std::collections::HashMap<Vec<u8>, usize> = Default::default();
+            for (ri, row) in existing_rows.iter().enumerate() {
+                if let Some(k) = super::indexes::ordered_key_of(row, &c.indexes) {
+                    m.entry(k).or_insert(ri);
+                }
+            }
+            existing_maps.push(m);
+        }
+        let mut batch_inserted: Vec<std::collections::HashSet<Vec<u8>>> = scan_constraints
+            .iter()
+            .map(|_| std::collections::HashSet::new())
+            .collect();
+        let mut batch_arbiter_seen: std::collections::HashSet<Vec<u8>> =
+            std::collections::HashSet::new();
+        for (i, proposed) in proposed_rows.iter().enumerate() {
+            check_token(cancel)?;
+            let keys: Vec<Option<Vec<u8>>> = scan_constraints
+                .iter()
+                .map(|c| super::indexes::ordered_key_of(proposed, &c.indexes))
+                .collect();
+            match &oc.action {
+                OnConflictActionPlan::DoNothing => {
+                    let mut skip = false;
+                    if let Some(ai) = arbiter_constraint {
+                        if let Some(k) = &keys[ai] {
+                            if existing_maps[ai].contains_key(k) || batch_inserted[ai].contains(k) {
+                                skip = true;
+                            }
+                        }
+                        if !skip {
+                            for ci in 0..scan_constraints.len() {
+                                if ci == ai {
+                                    continue;
+                                }
+                                if let Some(k) = &keys[ci] {
+                                    if existing_maps[ci].contains_key(k)
+                                        || batch_inserted[ci].contains(k)
+                                    {
+                                        return Err(constraint_violation(ci));
+                                    }
+                                }
+                            }
+                        }
+                    } else {
+                        for (ci, k) in keys.iter().enumerate() {
+                            if let Some(k) = k {
+                                if existing_maps[ci].contains_key(k)
+                                    || batch_inserted[ci].contains(k)
+                                {
+                                    skip = true;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    if skip {
+                        actions.push(Action::Skipped);
+                    } else {
+                        for (ci, k) in keys.iter().enumerate() {
+                            if let Some(k) = k {
+                                batch_inserted[ci].insert(k.clone());
+                            }
+                        }
+                        actions.push(Action::Inserted(i));
+                    }
+                }
+                OnConflictActionPlan::DoUpdate {
+                    assignments,
+                    where_expr,
+                } => {
+                    let ai = arbiter_constraint.expect("DO UPDATE requires an arbiter");
+                    let arbiter_key = keys[ai].clone();
+                    if let Some(k) = &arbiter_key {
+                        if !batch_arbiter_seen.insert(k.clone()) {
+                            // Same arbiter key twice in one statement
+                            // (fast-path parity): unique-violation shape.
+                            return Err(constraint_violation(ai));
+                        }
+                    }
+                    let arbiter_existing = arbiter_key
+                        .as_ref()
+                        .and_then(|k| existing_maps[ai].get(k).copied());
+                    if let Some(er) = arbiter_existing {
+                        any_update = true;
+                        let existing_row = &existing_rows[er];
+                        let chunk = ChunkView {
+                            slices: Vec::new(),
+                            len: 1,
+                            deleted: None,
+                            base_row: 0,
+                            dict: dict.as_ref(),
+                            now_ns,
+                        };
+                        for (_, e) in assignments {
+                            let sub = super::keyed::substitute_excluded(e, n, proposed);
+                            let sub = super::keyed::substitute_excluded(&sub, 0, existing_row);
+                            eval_expr(&sub, &chunk)?;
+                        }
+                        if let Some(w) = where_expr {
+                            let sub = super::keyed::substitute_excluded(w, n, proposed);
+                            let sub = super::keyed::substitute_excluded(&sub, 0, existing_row);
+                            eval_bool_literal_expr(&sub, dict, now_ns)?;
+                        }
+                        actions.push(Action::Update(i));
+                        continue;
+                    }
+                    for ci in 0..scan_constraints.len() {
+                        if ci == ai {
+                            continue;
+                        }
+                        if let Some(k) = &keys[ci] {
+                            if existing_maps[ci].contains_key(k) || batch_inserted[ci].contains(k) {
+                                return Err(constraint_violation(ci));
+                            }
+                        }
+                    }
+                    for (ci, k) in keys.iter().enumerate() {
+                        if let Some(k) = k {
+                            batch_inserted[ci].insert(k.clone());
+                        }
+                    }
                     actions.push(Action::Inserted(i));
                 }
             }
-            OnConflictActionPlan::DoUpdate {
-                assignments,
-                where_expr,
-            } => {
-                if dup_in_batch {
-                    // PostgreSQL: "ON CONFLICT DO UPDATE command
-                    // cannot affect row a second time" (21000); this
-                    // engine surfaces the unique-violation shape.
-                    return Err(super::keyed::unique_violation(handle.name(), &pk_names));
-                }
-                batch_seen.insert(key.clone());
-                if !is_conflict(&key) {
-                    actions.push(Action::Inserted(i));
-                    continue;
-                }
-                any_update = true;
-                // Fetch the stored row for pre-evaluation (the apply
-                // phase re-evaluates through `execute_update`).
-                let sql = super::keyed::pk_lookup_sql(schema, &pk_indexes, &insert.table, proposed);
-                let existing_row: Vec<Value> = match engine.execute(&sql)? {
-                    QueryResult::Rows(rs) => rs.rows().into_iter().next().ok_or_else(|| {
-                        Error::TypeError(format!(
-                            "internal: ON CONFLICT row vanished for {:?} during pre-evaluation",
-                            handle.name()
-                        ))
-                    })?,
-                    other => {
-                        return Err(Error::TypeError(format!(
-                            "internal: ON CONFLICT pre-evaluation scan returned {other:?}"
-                        )))
+        }
+    } else {
+        // Phase 1: classify every proposed row and (for DO UPDATE
+        // conflicts) pre-evaluate assignments/WHERE against the stored
+        // row. Nothing has mutated yet, so any error here — NULL key (above),
+        // within-batch duplicate, evaluation failure — aborts the whole
+        // statement cleanly.
+        for (i, proposed) in proposed_rows.iter().enumerate() {
+            check_token(cancel)?;
+            let key = super::keyed::encode_key(proposed, &pk_indexes);
+            let dup_in_batch = batch_seen.contains(&key);
+            match &oc.action {
+                OnConflictActionPlan::DoNothing => {
+                    if dup_in_batch || is_conflict(&key) {
+                        actions.push(Action::Skipped);
+                    } else {
+                        batch_seen.insert(key);
+                        actions.push(Action::Inserted(i));
                     }
-                };
-                let chunk = ChunkView {
-                    slices: Vec::new(),
-                    len: 1,
-                    deleted: None,
-                    base_row: 0,
-                    dict: dict.as_ref(),
-                    now_ns,
-                };
-                for (_, e) in assignments {
-                    let sub = super::keyed::substitute_excluded(e, n, proposed);
-                    let sub = super::keyed::substitute_excluded(&sub, 0, &existing_row);
-                    eval_expr(&sub, &chunk)?;
                 }
-                if let Some(w) = where_expr {
-                    let sub = super::keyed::substitute_excluded(w, n, proposed);
-                    let sub = super::keyed::substitute_excluded(&sub, 0, &existing_row);
-                    eval_bool_literal_expr(&sub, dict, now_ns)?;
+                OnConflictActionPlan::DoUpdate {
+                    assignments,
+                    where_expr,
+                } => {
+                    if dup_in_batch {
+                        // PostgreSQL: "ON CONFLICT DO UPDATE command
+                        // cannot affect row a second time" (21000); this
+                        // engine surfaces the unique-violation shape.
+                        return Err(super::keyed::unique_violation(handle.name(), &pk_names));
+                    }
+                    batch_seen.insert(key.clone());
+                    if !is_conflict(&key) {
+                        actions.push(Action::Inserted(i));
+                        continue;
+                    }
+                    any_update = true;
+                    // Fetch the stored row for pre-evaluation (the apply
+                    // phase re-evaluates through `execute_update`).
+                    let sql =
+                        super::keyed::pk_lookup_sql(schema, &pk_indexes, &insert.table, proposed);
+                    let existing_row: Vec<Value> = match engine.execute(&sql)? {
+                        QueryResult::Rows(rs) => rs.rows().into_iter().next().ok_or_else(|| {
+                            Error::TypeError(format!(
+                                "internal: ON CONFLICT row vanished for {:?} during pre-evaluation",
+                                handle.name()
+                            ))
+                        })?,
+                        other => {
+                            return Err(Error::TypeError(format!(
+                                "internal: ON CONFLICT pre-evaluation scan returned {other:?}"
+                            )))
+                        }
+                    };
+                    let chunk = ChunkView {
+                        slices: Vec::new(),
+                        len: 1,
+                        deleted: None,
+                        base_row: 0,
+                        dict: dict.as_ref(),
+                        now_ns,
+                    };
+                    for (_, e) in assignments {
+                        let sub = super::keyed::substitute_excluded(e, n, proposed);
+                        let sub = super::keyed::substitute_excluded(&sub, 0, &existing_row);
+                        eval_expr(&sub, &chunk)?;
+                    }
+                    if let Some(w) = where_expr {
+                        let sub = super::keyed::substitute_excluded(w, n, proposed);
+                        let sub = super::keyed::substitute_excluded(&sub, 0, &existing_row);
+                        eval_bool_literal_expr(&sub, dict, now_ns)?;
+                    }
+                    actions.push(Action::Update(i));
                 }
-                actions.push(Action::Update(i));
             }
         }
     }
@@ -13169,12 +14414,19 @@ fn execute_insert_on_conflict(
                     .iter()
                     .map(|(idx, e)| (*idx, super::keyed::substitute_excluded(e, n, proposed)))
                     .collect();
-                // Key columns of the conflicting stored row equal the
-                // proposed row's by definition of the conflict.
-                let pk_where = super::keyed::pk_equality_where(schema, &pk_indexes, proposed)
+                // Arbiter-key columns of the conflicting stored row
+                // equal the proposed row's by definition of the
+                // conflict (PRIMARY KEY on the fast path, the
+                // matched unique index on the scan path — MED-2).
+                let where_indexes: &[usize] = if use_scan_path {
+                    &oc.arbiter_indexes
+                } else {
+                    &pk_indexes
+                };
+                let pk_where = super::keyed::pk_equality_where(schema, where_indexes, proposed)
                     .ok_or_else(|| {
                         Error::TypeError(
-                            "internal: cannot build PRIMARY KEY equality for ON CONFLICT".into(),
+                            "internal: cannot build ON CONFLICT arbiter equality".into(),
                         )
                     });
                 // Release the commit guard around execute_update
@@ -13242,6 +14494,15 @@ fn execute_insert_on_conflict(
         .collect();
     let mut inserted_returning_rows: Vec<Vec<Value>> = Vec::new();
     let mut inserted_count: u64 = 0;
+    // Release the commit guard before the append / capture flush:
+    // append_partitioned may log and apply auto-seal records (whose
+    // apply waits for background seals to settle) and the capture
+    // flush applies UpdateCommit/Append records (same settle wait);
+    // the seal worker's publish needs this guard, so holding it
+    // across those waits deadlocks. delete_guard stays held,
+    // fencing same-table writers; a seal landing in the gap surfaces
+    // as a retryable SchemaChanged from the statement's layout check.
+    _commit_guard = None;
     if !inserted_idxs.is_empty() {
         let append_step = (|| -> Result<()> {
             let full_indexes: Vec<usize> = (0..n).collect();
@@ -20645,11 +21906,8 @@ fn apply_kernel(
     dict: &SymSnapshot,
 ) -> Result<()> {
     match def.func {
-        AggFunc::WAvg | AggFunc::VWap | AggFunc::WeightedSum => match (arg, extra, accs.get(di)) {
-            (Some(a), Some(b), Some(Acc::WFloat { .. })) => {
-                kern_wfloat(a, b, accs, di, stride, gids, mask, len)
-            }
-            (Some(a), Some(b), Some(Acc::WNum { .. })) => kern_wnum(
+        AggFunc::WAvg | AggFunc::VWap | AggFunc::WeightedSum => match (arg, extra) {
+            (Some(a), Some(b)) if matches!(def.ty, SqlType::Numeric(_)) => kern_wnum(
                 |i| match (wnum_dec(a, i), wnum_dec(b, i)) {
                     (Some(Ok(w)), Some(Ok(v))) => Some(Ok((w, v))),
                     (Some(Err(e)), _) | (_, Some(Err(e))) => Some(Err(e)),
@@ -20662,6 +21920,7 @@ fn apply_kernel(
                 mask,
                 len,
             ),
+            (Some(a), Some(b)) => kern_wfloat(a, b, accs, di, stride, gids, mask, len),
             _ => Err(internal_err("weighted aggregate argument shape changed")),
         },
         AggFunc::Count if def.star => kern_count_star(accs, di, stride, gids, mask, len),
@@ -21142,6 +22401,16 @@ enum KeyCol<'a> {
     F(F64Col<'a>),
     B(BoolCol<'a>),
     Text(&'a [Option<String>]),
+    /// Fixed-tier numeric coefficients at the column scale
+    /// (`NUMERIC8_NULL` / `NUMERIC16_NULL` are NULL). The scale is
+    /// constant per vector, so the coefficient alone is an exact
+    /// within-chunk group identity.
+    Num8(&'a [i64], i32),
+    Num16(&'a [i128], i32),
+    /// Materialised exact decimals (`None` is NULL); scales may
+    /// vary row to row, so grouping keys on the value-normalised
+    /// `(coeff, scale)` pair (see `num_gid_key`).
+    NumDec(&'a [Option<Decimal>]),
     Any(&'a Vector<'a>),
 }
 
@@ -21150,6 +22419,10 @@ fn key_col<'a>(v: &'a Vector<'a>) -> KeyCol<'a> {
         Vector::SymbolSlice(s) => KeyCol::Sym(s),
         Vector::TextVec(s) => KeyCol::Text(s),
         Vector::TextSlice(s) => KeyCol::Text(s),
+        Vector::Numeric8Slice { coeff, scale } => KeyCol::Num8(coeff, *scale),
+        Vector::Numeric16Slice { coeff, scale } => KeyCol::Num16(coeff, *scale),
+        Vector::NumericVec(s) => KeyCol::NumDec(s),
+        Vector::NumericOptSlice(s) => KeyCol::NumDec(s),
         _ => {
             if let Some(c) = i64_col(v) {
                 KeyCol::I(c)
@@ -21187,6 +22460,15 @@ impl KeyCol<'_> {
                 Some(b) => Some((u64::from(b), false)),
                 None => Some((0, true)),
             },
+            // 8-byte-tier coefficients pack losslessly (the column
+            // scale is fixed); 16-byte coefficients and materialised
+            // decimals decline and use their dedicated single-key /
+            // canonical-text paths in `compute_gids`.
+            KeyCol::Num8(s, _) => match s.get(i) {
+                Some(&v) if v != NUMERIC8_NULL => Some((v as u64, false)),
+                _ => Some((0, true)),
+            },
+            KeyCol::Num16(..) | KeyCol::NumDec(_) => None,
             KeyCol::Text(_) => None,
             KeyCol::Any(v) => match v.get_scalar(i, dict) {
                 ScalarRef::Null => Some((0, true)),
@@ -21231,13 +22513,67 @@ impl KeyCol<'_> {
             KeyCol::B(c) => c
                 .get(i)
                 .map_or_else(|| "n".to_string(), |b| format!("b:{b}")),
+            KeyCol::Num8(s, scale) => match s.get(i) {
+                Some(&v) if v != NUMERIC8_NULL => {
+                    format!("d:{}", Decimal::from_coeff8(v, *scale).canonical_key())
+                }
+                _ => "n".to_string(),
+            },
+            KeyCol::Num16(s, scale) => match s.get(i) {
+                Some(&v) if v != NUMERIC16_NULL => {
+                    format!("d:{}", Decimal::from_coeff16(v, *scale).canonical_key())
+                }
+                _ => "n".to_string(),
+            },
+            KeyCol::NumDec(s) => match s.get(i) {
+                Some(Some(d)) => format!("d:{}", d.canonical_key()),
+                _ => "n".to_string(),
+            },
             KeyCol::Text(t) => t
                 .get(i)
                 .and_then(|o| o.as_ref())
                 .map_or_else(|| "n".to_string(), |s| format!("t:{s}")),
-            KeyCol::Any(v) => format!("v:{:?}", v.get_value(i, dict)),
+            // Exact numerics key by value, not representation: the
+            // `Debug` form would split `1.0` from `1.00` into two
+            // groups. Everything else keeps the Debug rendering.
+            KeyCol::Any(v) => match v.get_value(i, dict) {
+                Value::Numeric(d) => format!("d:{}", d.canonical_key()),
+                value => format!("v:{value:?}"),
+            },
         }
     }
+}
+
+/// Within-chunk identity of a materialised exact-decimal group
+/// key: the value-normalised `(coeff, scale)` for tier values that
+/// fit i128 (trailing decimal zeros stripped, so `1.0`, `1.00` and
+/// `1e2`-style spellings of one value share a key), falling back to
+/// the canonical string for `Big`/special values. Cross-chunk
+/// merging still goes through [`KeyVal::Numeric`] canonical keys.
+#[derive(Clone, PartialEq, Eq, Hash)]
+enum NumGidKey {
+    I(i128, i32),
+    S(String),
+}
+
+fn num_gid_key(d: &Decimal) -> NumGidKey {
+    if d.is_special() {
+        return NumGidKey::S(d.canonical_key());
+    }
+    if d.is_zero() {
+        return NumGidKey::I(0, 0);
+    }
+    let mut coeff = match d {
+        Decimal::Small { coeff, .. } => i128::from(*coeff),
+        Decimal::Wide { coeff, .. } => *coeff,
+        _ => return NumGidKey::S(d.canonical_key()),
+    };
+    let mut scale = d.scale();
+    while coeff % 10 == 0 {
+        coeff /= 10;
+        scale -= 1;
+    }
+    NumGidKey::I(coeff, scale)
 }
 
 struct GidResult {
@@ -21439,6 +22775,84 @@ fn compute_gids(
                     &mut gids,
                     &mut reps,
                 )?;
+            }
+            KeyCol::Num8(s, _) => {
+                gid_pass_single_words(
+                    s.iter().map(|&v| {
+                        if v != NUMERIC8_NULL {
+                            (v as u64, false)
+                        } else {
+                            (0, true)
+                        }
+                    }),
+                    mask,
+                    len,
+                    &mut gids,
+                    &mut reps,
+                )?;
+            }
+            KeyCol::Num16(s, _) => {
+                // The column scale is fixed, so the i128 coefficient
+                // itself is the exact group identity.
+                let mut map: FxHashMap<i128, u32> = fx_map_with_capacity(len.clamp(16, 8192));
+                let mut null_gid: Option<u32> = None;
+                for i in 0..len {
+                    if !kept(mask, i) {
+                        continue;
+                    }
+                    match s.get(i) {
+                        Some(&v) if v != NUMERIC16_NULL => match map.entry(v) {
+                            MapEntry::Occupied(e) => gids[i] = *e.get(),
+                            MapEntry::Vacant(e) => {
+                                let gid = next_gid(reps.len())?;
+                                e.insert(gid);
+                                reps.push(i);
+                                gids[i] = gid;
+                            }
+                        },
+                        _ => match null_gid {
+                            Some(gid) => gids[i] = gid,
+                            None => {
+                                let gid = next_gid(reps.len())?;
+                                null_gid = Some(gid);
+                                reps.push(i);
+                                gids[i] = gid;
+                            }
+                        },
+                    }
+                }
+            }
+            KeyCol::NumDec(s) => {
+                let mut map: FxHashMap<NumGidKey, u32> = fx_map_with_capacity(len.clamp(16, 8192));
+                let mut null_gid: Option<u32> = None;
+                for i in 0..len {
+                    if !kept(mask, i) {
+                        continue;
+                    }
+                    match s.get(i) {
+                        Some(Some(d)) => {
+                            let key = num_gid_key(d);
+                            match map.entry(key) {
+                                MapEntry::Occupied(e) => gids[i] = *e.get(),
+                                MapEntry::Vacant(e) => {
+                                    let gid = next_gid(reps.len())?;
+                                    e.insert(gid);
+                                    reps.push(i);
+                                    gids[i] = gid;
+                                }
+                            }
+                        }
+                        _ => match null_gid {
+                            Some(gid) => gids[i] = gid,
+                            None => {
+                                let gid = next_gid(reps.len())?;
+                                null_gid = Some(gid);
+                                reps.push(i);
+                                gids[i] = gid;
+                            }
+                        },
+                    }
+                }
             }
             _ => {
                 // A non-packable single key (text/exact numeric from a
@@ -21692,14 +23106,12 @@ fn agg_mode(plan: &SelectPlan) -> AggMode {
     if plan.aggregates.iter().any(|d| !numeric_typed_ok_or_expr(d)) {
         return AggMode::Generic;
     }
-    // Numeric group keys have no packed-word representation (F16
-    // coefficients exceed u64, cross-scale keys need canonical
-    // decimals); the generic path keys them by canonical string.
-    if plan
-        .group_by
-        .iter()
-        .any(|e| matches!(e.ty(), SqlType::Numeric(_) | SqlType::Uuid))
-    {
+    // Numeric group keys run the typed path: `compute_gids` keys them
+    // by exact fixed-tier coefficients (Num8 packed word, Num16
+    // coefficient) or by value-normalised materialised decimals, and
+    // cross-chunk merging canonicalises through `KeyVal`. UUID keys
+    // still decline (no packed-word representation).
+    if plan.group_by.iter().any(|e| e.ty() == SqlType::Uuid) {
         return AggMode::Generic;
     }
     if plan.group_by.len() > 4 {
@@ -26664,6 +28076,7 @@ pub fn execute_query(
         }
         QueryPlan::Union(union) => execute_union(engine, union, dict, now_ns, stats),
         QueryPlan::SetOp(setop) => execute_setop(engine, setop, dict, now_ns, stats),
+        QueryPlan::Values(values) => execute_values(engine, values, dict, now_ns, stats),
     }
 }
 
@@ -28856,6 +30269,26 @@ fn compute_window_column_fast(
             perm_cache.key = Some(part_col_idx);
             perm_cache.perm = perm.clone();
             perm_cache.segments = segments.clone();
+            // Invariant the window already-ordered skips rely on
+            // for their FAST path (LOW-3): within a partition
+            // segment, rows are row-id ascending (stable counting
+            // sort / identity / (key,row) total-order sort above).
+            // The skips check the tiebreak themselves regardless;
+            // this assertion makes a future perm source that is
+            // merely key-sorted fail loudly in debug builds.
+            #[cfg(debug_assertions)]
+            if let Some(col) = &part_col {
+                for &(gs, ge) in &segments {
+                    for p in gs + 1..ge {
+                        if col.packed(perm[p - 1] as usize) == col.packed(perm[p] as usize) {
+                            debug_assert!(
+                                perm[p - 1] < perm[p],
+                                "window perm segment is not row-id ascending within its partition"
+                            );
+                        }
+                    }
+                }
+            }
             (perm, segments)
         };
 
@@ -28885,6 +30318,39 @@ fn compute_window_column_fast(
                     if m <= 1 {
                         return Some(());
                     }
+                    let oriented = |row: usize| -> (u8, u64) {
+                        match ocol.packed(row) {
+                            None => (if nulls_first_eff { 0u8 } else { 1u8 }, 0u64),
+                            Some(p) => (
+                                if nulls_first_eff { 1u8 } else { 0u8 },
+                                if *desc { !p } else { p },
+                            ),
+                        }
+                    };
+                    // The counting-sort permutation already groups
+                    // rows by partition key in storage order; when
+                    // storage order within the segment is nondecreasing
+                    // in the order key (the common clustered/time-ordered
+                    // case, Q17/Q18), the sort is a no-op - verify with
+                    // one adjacent-pair scan instead of allocating keys
+                    // and sorting every row again.
+                    let mut already = true;
+                    let mut prev = oriented(seg[0] as usize);
+                    for pos in 1..m {
+                        if pos & (CHUNK_ROWS - 1) == 0 && cancel.is_some_and(|t| t.is_cancelled()) {
+                            return None;
+                        }
+                        let row = seg[pos] as usize;
+                        let cur = oriented(row);
+                        if cur < prev || (cur == prev && seg[pos] < seg[pos - 1]) {
+                            already = false;
+                            break;
+                        }
+                        prev = cur;
+                    }
+                    if already {
+                        return Some(());
+                    }
                     // Packed order key in one u128: rank bits (NULL
                     // placement), oriented key bits, then the row id
                     // (the stable tiebreaker), so one tuple sort
@@ -28894,13 +30360,7 @@ fn compute_window_column_fast(
                         if pos & (CHUNK_ROWS - 1) == 0 && cancel.is_some_and(|t| t.is_cancelled()) {
                             return None;
                         }
-                        let (rank, bits) = match ocol.packed(row as usize) {
-                            None => (if nulls_first_eff { 0u8 } else { 1u8 }, 0u64),
-                            Some(p) => (
-                                if nulls_first_eff { 1u8 } else { 0u8 },
-                                if *desc { !p } else { p },
-                            ),
-                        };
+                        let (rank, bits) = oriented(row as usize);
                         let key = ((rank as u128) << 96) | ((bits as u128) << 32) | u128::from(row);
                         keys.push((key, row));
                     }
@@ -29105,16 +30565,39 @@ fn compute_window_column_fast(
                         ),
                     }
                 };
+                // Mirror the parallel branch's check exactly,
+                // INCLUDING the row-id tiebreak (LOW-3): equal
+                // oriented keys must also be row-id ascending or
+                // the sort is not a no-op. (Every perm segment is
+                // row-id-ascending within equal keys by
+                // construction today — stable counting sort,
+                // identity, or (key,row) total-order sort — but
+                // the skip must not silently depend on it: the
+                // debug assertion below guards the invariant and
+                // this check keeps the skip sound regardless.)
                 let mut already = true;
+                let mut prev = oriented(perm[gs] as usize);
                 for p in 1..m {
                     if cancelled_at(gs + p) {
                         return None;
                     }
-                    if oriented(perm[gs + p] as usize) < oriented(perm[gs + p - 1] as usize) {
+                    let cur = oriented(perm[gs + p] as usize);
+                    if cur < prev || (cur == prev && perm[gs + p] < perm[gs + p - 1]) {
                         already = false;
                         break;
                     }
+                    prev = cur;
                 }
+                debug_assert!(
+                    !already
+                        || (1..m).all(|p| {
+                            let a = oriented(perm[gs + p - 1] as usize);
+                            let b = oriented(perm[gs + p] as usize);
+                            a < b || (a == b && perm[gs + p - 1] < perm[gs + p])
+                        }),
+                    "sequential window skip: segment marked already-ordered but \
+                     order/tiebreak scan disagrees"
+                );
                 if !already {
                     let seg = perm.get_mut(gs..ge)?;
                     if cancel.is_some() {
@@ -31044,10 +32527,11 @@ fn div_round_i128(num: i128, den: i128) -> i128 {
 /// Apply `FILL` semantics to synthetic SAMPLE BY rows
 /// (`[bucket, keys..., aggregates...]`).
 fn apply_sample_fill(
-    rows: Vec<Vec<Value>>,
+    mut rows: Vec<Vec<Value>>,
     sample: &SamplePlan,
     aggregates: &[AggregateDef],
     dict: &SymSnapshot,
+    linear_float: &[bool],
 ) -> Result<Vec<Vec<Value>>> {
     if matches!(sample.fill, FillSpec::None) || rows.is_empty() {
         return Ok(rows);
@@ -31068,6 +32552,27 @@ fn apply_sample_fill(
     };
     let nkeys = sample.key_cols.len();
     let agg_off = 1 + nkeys;
+    // W1: integral-result aggregate columns interpolate in float
+    // under LINEAR (see `sample_linear_float_agg_flags`). Converting
+    // the observed values up front makes the anchors, the synthetic
+    // gap rows and the observed rows agree on `float8` instead of
+    // rounding a fractional interpolation back to an integer.
+    if matches!(sample.fill, FillSpec::Linear) && linear_float.iter().any(|f| *f) {
+        for row in &mut rows {
+            for (j, flag) in linear_float.iter().enumerate() {
+                if !flag {
+                    continue;
+                }
+                if let Some(v) = row.get_mut(agg_off + j) {
+                    match v {
+                        Value::Long(x) => *v = Value::Float(*x as f64),
+                        Value::Numeric(d) => *v = Value::Float(d.to_f64()),
+                        _ => {}
+                    }
+                }
+            }
+        }
+    }
     let mut group_order: Vec<Vec<KeyVal>> = Vec::new();
     let mut groups: HashMap<Vec<KeyVal>, Vec<Vec<Value>>> = HashMap::new();
     for row in rows {
@@ -31408,6 +32913,19 @@ fn sample_synthetic_parts(
     }
     out_plan.sample_by = None;
     out_plan.windows = Vec::new();
+    // W1: the synthetic output plan reports float8 for the columns
+    // the executor floats under LINEAR, so result construction uses
+    // the same types the wire layer derives from the original plan.
+    let linear_flags = sample_linear_float_agg_flags(plan);
+    if linear_flags.iter().any(|f| *f) {
+        for item in &mut out_plan.projection {
+            if let Expr::Aggregate { id, ty } = &mut item.expr {
+                if linear_flags.get(*id).copied().unwrap_or(false) {
+                    *ty = SqlType::Float;
+                }
+            }
+        }
+    }
     (ts_name, bucket_expr, group_by, out_plan)
 }
 
@@ -31597,7 +33115,8 @@ fn finish_sample_by(
         }
         observed
     };
-    let rows = apply_sample_fill(observed, sample, &plan.aggregates, dict_ref)?;
+    let linear_float = sample_linear_float_agg_flags(plan);
+    let rows = apply_sample_fill(observed, sample, &plan.aggregates, dict_ref, &linear_float)?;
     let mut filled_rows = rows;
     // Direct resolvers, computed once: when every projection /
     // ORDER BY item resolves to a group key or aggregate slot,
@@ -31850,6 +33369,45 @@ fn parted_direct_agg(
     }
     fn sub<'a, T>(v: &'a [T], range: &std::ops::Range<usize>) -> &'a [T] {
         v.get(range.start..range.end).unwrap_or(&[])
+    }
+    // Variable-tier numeric has no zero-copy RunView: decode the run
+    // and drive the shared exact-Decimal accumulator so COUNT/SUM
+    // (the shapes the direct kernel admits) match the generic path.
+    if let Some(ColumnSlice::NumericVar { offsets, blob }) = slice {
+        let len = offsets.len().saturating_sub(1);
+        let vals: Vec<Option<Decimal>> = (range.start.min(len)..range.end.min(len))
+            .map(|i| var_decimal_at(offsets, blob, i))
+            .collect();
+        return match def.func {
+            AggFunc::First | AggFunc::Last => {
+                let pick = if def.func == AggFunc::First {
+                    vals.iter().find(|v| v.is_some())
+                } else {
+                    vals.iter().rev().find(|v| v.is_some())
+                };
+                Ok(pick
+                    .and_then(|v| v.clone())
+                    .map_or(Value::Null, Value::Numeric))
+            }
+            _ => {
+                let mut acc = match (def.func, def.ty) {
+                    (AggFunc::Sum, _) => Acc::SumNum(NumSumState::new(0)),
+                    (AggFunc::Avg, _) => Acc::AvgNum(NumSumState::new(0)),
+                    (AggFunc::Min | AggFunc::Max, _) => Acc::MinMaxNum {
+                        scale: 0,
+                        locked: false,
+                        best: None,
+                        is_max: def.func == AggFunc::Max,
+                    },
+                    _ => fresh_acc(def),
+                };
+                let arg = ArgCol::NumDec(&vals);
+                for i in 0..vals.len() {
+                    fused_acc_update(&mut acc, def, Some(&arg), i)?;
+                }
+                finalize_acc(&acc, def)
+            }
+        };
     }
     let view = match slice {
         None => RunView::None,
@@ -34065,6 +35623,472 @@ fn sample_by_materialized_rows(
     Ok((rs.rows(), group_by, out_plan))
 }
 
+/// Typed column kinds supported by the dense keyless SAMPLE BY kernel.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum NkColKind {
+    F64,
+    F32,
+    I64,
+    I32,
+    I16,
+    Timestamp,
+}
+
+/// Aggregate plans the dense keyless kernel evaluates directly on typed
+/// slices. Only order-insensitive / order-preserving aggregates are
+/// listed: Count, First, Last, Min, Max. Float SUM/AVG are declined so
+/// the compensated-sum accumulation order stays on the generic path.
+#[derive(Clone, Copy)]
+enum NkAggPlan {
+    CountStar,
+    CountArg(usize, NkColKind),
+    First(usize, NkColKind),
+    Last(usize, NkColKind),
+    Min(usize, NkColKind),
+    Max(usize, NkColKind),
+}
+
+impl NkAggPlan {
+    fn arg(self) -> Option<(usize, NkColKind)> {
+        match self {
+            NkAggPlan::CountStar => None,
+            NkAggPlan::CountArg(i, k)
+            | NkAggPlan::First(i, k)
+            | NkAggPlan::Last(i, k)
+            | NkAggPlan::Min(i, k)
+            | NkAggPlan::Max(i, k) => Some((i, k)),
+        }
+    }
+}
+
+enum NkAcc {
+    /// Counters (CountStar / CountArg).
+    C(Vec<u64>),
+    /// Float First/Last/Min/Max; `f64::NAN` marks "no non-NULL value"
+    /// (stored NaN values are NULL and never enter the array).
+    F(Vec<f64>),
+    /// Integer/timestamp First/Last/Min/Max; `i64::MIN` is the unset
+    /// marker (NULL sentinels were skipped before insertion).
+    I(Vec<i64>),
+}
+
+enum NkCol<'a> {
+    F64(&'a [f64]),
+    F32(&'a [f32]),
+    I64(&'a [i64]),
+    I32(&'a [i32]),
+    I16(&'a [i16]),
+    Timestamp(&'a [i64]),
+}
+
+fn nk_col<'a>(slice: ColumnSlice<'a>, kind: NkColKind) -> Option<NkCol<'a>> {
+    match (slice, kind) {
+        (ColumnSlice::Float(v), NkColKind::F64) => Some(NkCol::F64(v)),
+        (ColumnSlice::Real(v), NkColKind::F32) => Some(NkCol::F32(v)),
+        (ColumnSlice::Long(v), NkColKind::I64) => Some(NkCol::I64(v)),
+        (ColumnSlice::Int(v), NkColKind::I32) => Some(NkCol::I32(v)),
+        (ColumnSlice::Short(v), NkColKind::I16) => Some(NkCol::I16(v)),
+        (ColumnSlice::Timestamp(v), NkColKind::Timestamp) => Some(NkCol::Timestamp(v)),
+        _ => None,
+    }
+}
+
+#[inline]
+fn nk_present(col: &NkCol<'_>, i: usize) -> bool {
+    match col {
+        NkCol::F64(v) => v.get(i).is_some_and(|x| !x.is_nan()),
+        NkCol::F32(v) => v.get(i).is_some_and(|x| !x.is_nan()),
+        NkCol::I64(v) | NkCol::Timestamp(v) => v.get(i).is_some_and(|&x| x != i64::MIN),
+        NkCol::I32(v) => v.get(i).is_some_and(|&x| x != i32::MIN),
+        NkCol::I16(v) => v.get(i).is_some_and(|&x| x != i16::MIN),
+    }
+}
+
+#[inline]
+fn nk_f(col: &NkCol<'_>, i: usize) -> Option<f64> {
+    match col {
+        NkCol::F64(v) => v.get(i).copied().filter(|x| !x.is_nan()),
+        NkCol::F32(v) => v.get(i).copied().filter(|x| !x.is_nan()).map(f64::from),
+        _ => None,
+    }
+}
+
+#[inline]
+fn nk_i(col: &NkCol<'_>, i: usize) -> Option<i64> {
+    match col {
+        NkCol::I64(v) | NkCol::Timestamp(v) => v.get(i).copied().filter(|&x| x != i64::MIN),
+        NkCol::I32(v) => v.get(i).copied().filter(|&x| x != i32::MIN).map(i64::from),
+        NkCol::I16(v) => v.get(i).copied().filter(|&x| x != i16::MIN).map(i64::from),
+        _ => None,
+    }
+}
+
+fn nk_plan(plan: &SelectPlan, schema: &[ColumnDef]) -> Option<Vec<NkAggPlan>> {
+    let kind_of = |idx: usize| -> Option<NkColKind> {
+        Some(match schema.get(idx)?.ty {
+            ColumnType::Float => NkColKind::F64,
+            ColumnType::Real => NkColKind::F32,
+            ColumnType::Long => NkColKind::I64,
+            ColumnType::Int => NkColKind::I32,
+            ColumnType::Short => NkColKind::I16,
+            ColumnType::Timestamp => NkColKind::Timestamp,
+            _ => return None,
+        })
+    };
+    let mut out = Vec::with_capacity(plan.aggregates.len());
+    for def in &plan.aggregates {
+        if def.distinct || !def.extra_args.is_empty() || !def.order_by.is_empty() {
+            return None;
+        }
+        let argv = match &def.arg {
+            None => None,
+            Some(Expr::Column { idx, .. }) => Some((*idx, kind_of(*idx)?)),
+            Some(_) => return None,
+        };
+        let p = match def.func {
+            AggFunc::Count => {
+                if def.star {
+                    if def.arg.is_some() {
+                        return None;
+                    }
+                    NkAggPlan::CountStar
+                } else {
+                    let (i, k) = argv?;
+                    NkAggPlan::CountArg(i, k)
+                }
+            }
+            AggFunc::First => {
+                let (i, k) = argv?;
+                NkAggPlan::First(i, k)
+            }
+            AggFunc::Last => {
+                let (i, k) = argv?;
+                NkAggPlan::Last(i, k)
+            }
+            AggFunc::Min => {
+                let (i, k) = argv?;
+                NkAggPlan::Min(i, k)
+            }
+            AggFunc::Max => {
+                let (i, k) = argv?;
+                NkAggPlan::Max(i, k)
+            }
+            _ => return None,
+        };
+        out.push(p);
+    }
+    if out.is_empty() {
+        return None;
+    }
+    Some(out)
+}
+
+fn nk_finalize(plan: NkAggPlan, acc: &NkAcc, idx: usize) -> Value {
+    match (plan, acc) {
+        (NkAggPlan::CountStar, NkAcc::C(c)) | (NkAggPlan::CountArg(..), NkAcc::C(c)) => {
+            Value::Long(i64::try_from(c[idx]).unwrap_or(i64::MAX))
+        }
+        (_, NkAcc::F(a)) => {
+            let x = a[idx];
+            if x.is_nan() {
+                Value::Null
+            } else {
+                Value::Float(x)
+            }
+        }
+        (p, NkAcc::I(a)) => {
+            let x = a[idx];
+            if x == i64::MIN {
+                Value::Null
+            } else if matches!(p.arg(), Some((_, NkColKind::Timestamp))) {
+                Value::Timestamp(x)
+            } else {
+                Value::Long(x)
+            }
+        }
+        _ => Value::Null,
+    }
+}
+
+/// Dense, partition-parallel keyless SAMPLE BY fast path.
+///
+/// Every scanned day partition owns a disjoint range of bucket labels
+/// (the interval divides a day), so each partition can bucket its rows
+/// independently into dense slot arrays and emit rows in bucket order;
+/// no cross-partition merge is needed and the result is identical to
+/// the serial BTreeMap/AggState kernel for the supported aggregate
+/// set (Count/First/Last/Min/Max over plain numeric/timestamp
+/// columns, no WHERE). Rows are visited in the same storage order
+/// within each partition as the serial SAMPLE BY kernel, so
+/// First/Last and equal-key Min/Max are bit-identical to it.
+/// NOTE (LOW-2): First/Last here follow scan visit (storage)
+/// order, not timestamp order — identical to the pre-existing
+/// plain SAMPLE BY path, but a differently-shaped query forced
+/// onto another kernel (e.g. a WHERE tautology) may visit rows in
+/// a different order and thus answer First/Last from the other
+/// end when storage order differs from timestamp order. See
+/// USER-GUIDE, "SAMPLE BY ... first()/last() visit order".
+/// Cancellation is checked every
+/// `CHUNK_ROWS` rows in each partition. Returns `None` for anything
+/// outside the covered shape so the serial kernel keeps ownership.
+fn try_sample_by_nokey_dense_rows(
+    plan: &SelectPlan,
+    schema: &[ColumnDef],
+    sources: &[PartitionSource<'_>],
+    dates: &[Date],
+    sample: &SamplePlan,
+    cancel: Option<&CancelToken>,
+) -> Option<Result<Vec<Vec<Value>>>> {
+    if plan.where_expr.is_some() || sources.len() != dates.len() || sources.is_empty() {
+        return None;
+    }
+    let interval = sample.interval_ns;
+    if interval <= 0 || crate::sql::value::NS_PER_DAY % interval != 0 {
+        return None;
+    }
+    let plans = nk_plan(plan, schema)?;
+    let nb_u64 = crate::sql::value::NS_PER_DAY / interval;
+    if nb_u64 <= 0 || nb_u64 > 4_000_000 {
+        return None;
+    }
+    let nb = nb_u64 as usize;
+    let slots = nb.checked_add(1)?;
+    if slots.checked_mul(plans.len())? > 32_000_000 {
+        return None;
+    }
+    for date in dates {
+        if day_start_ns(*date).rem_euclid(interval) != 0 {
+            return None;
+        }
+    }
+    if let Err(e) = check_token(cancel) {
+        return Some(Err(e));
+    }
+    // Charge the dense slot arrays to the statement budget
+    // (MED-1): per partition, `slots` present bytes plus one
+    // 8-byte slot per accumulator (count u64 / f64 / i64 lanes).
+    // Captured here because rayon workers carry no thread-local
+    // guard; an over-limit charge fails the statement with 53200
+    // instead of silently allocating past the configured bound.
+    let mem = crate::sql::mem_budget::current();
+    let per_part_bytes: u64 =
+        (slots as u64).saturating_mul(1u64.saturating_add(8u64.saturating_mul(plans.len() as u64)));
+    let per_part: Vec<Result<Option<Vec<Vec<Value>>>>> = dates
+        .par_iter()
+        .zip(sources.par_iter())
+        .map(|(date, source)| -> Result<Option<Vec<Vec<Value>>>> {
+            check_token(cancel)?;
+            if let Some(m) = &mem {
+                m.charge(per_part_bytes)?;
+            }
+            let date = *date;
+            let nrows = source.row_count();
+            let ts_all: &[i64] = match source.column_slice(schema, sample.ts_idx) {
+                Ok(ColumnSlice::Timestamp(v)) => v,
+                _ => return Ok(None),
+            };
+            if ts_all.len() < nrows {
+                return Ok(None);
+            }
+            let mut cols: Vec<Option<NkCol<'_>>> = Vec::with_capacity(plans.len());
+            for p in &plans {
+                if let Some((idx, kind)) = p.arg() {
+                    let slice = match source.column_slice(schema, idx) {
+                        Ok(s) => s,
+                        Err(_) => return Ok(None),
+                    };
+                    if slice.len() < nrows {
+                        return Ok(None);
+                    }
+                    let col = match nk_col(slice, kind) {
+                        Some(c) => c,
+                        None => return Ok(None),
+                    };
+                    cols.push(Some(col));
+                } else {
+                    cols.push(None);
+                }
+            }
+            let day_start = day_start_ns(date);
+            let mut present = vec![0u8; slots];
+            let mut accs: Vec<NkAcc> = plans
+                .iter()
+                .map(|p| match p {
+                    NkAggPlan::CountStar | NkAggPlan::CountArg(..) => NkAcc::C(vec![0; slots]),
+                    NkAggPlan::First(_, k)
+                    | NkAggPlan::Last(_, k)
+                    | NkAggPlan::Min(_, k)
+                    | NkAggPlan::Max(_, k) => match k {
+                        NkColKind::F64 | NkColKind::F32 => NkAcc::F(vec![f64::NAN; slots]),
+                        _ => NkAcc::I(vec![i64::MIN; slots]),
+                    },
+                })
+                .collect();
+            for (i, &ts) in ts_all.iter().take(nrows).enumerate() {
+                if i & (CHUNK_ROWS - 1) == 0 {
+                    check_token(cancel)?;
+                }
+                // NULL timestamps all share the i64::MIN bucket across
+                // partitions; leave that rare shape to the serial
+                // kernel which merges it globally.
+                if ts == i64::MIN {
+                    return Ok(None);
+                }
+                let delta = match ts.checked_sub(day_start) {
+                    Some(d) => d,
+                    None => return Ok(None),
+                };
+                if !(0..crate::sql::value::NS_PER_DAY).contains(&delta) {
+                    return Ok(None);
+                }
+                let bidx = (delta / interval) as usize;
+                present[bidx] = 1;
+                for (pi, acc) in accs.iter_mut().enumerate() {
+                    match (plans[pi], acc) {
+                        (NkAggPlan::CountStar, NkAcc::C(c)) => c[bidx] += 1,
+                        (NkAggPlan::CountArg(_, _), NkAcc::C(c)) => {
+                            let Some(col) = cols[pi].as_ref() else {
+                                return Ok(None);
+                            };
+                            if nk_present(col, i) {
+                                c[bidx] += 1;
+                            }
+                        }
+                        (NkAggPlan::First(_, _), NkAcc::F(a)) => {
+                            if a[bidx].is_nan() {
+                                let Some(col) = cols[pi].as_ref() else {
+                                    return Ok(None);
+                                };
+                                if let Some(x) = nk_f(col, i) {
+                                    a[bidx] = x;
+                                }
+                            }
+                        }
+                        (NkAggPlan::First(_, _), NkAcc::I(a)) => {
+                            if a[bidx] == i64::MIN {
+                                let Some(col) = cols[pi].as_ref() else {
+                                    return Ok(None);
+                                };
+                                if let Some(x) = nk_i(col, i) {
+                                    a[bidx] = x;
+                                }
+                            }
+                        }
+                        (NkAggPlan::Last(_, _), NkAcc::F(a)) => {
+                            let Some(col) = cols[pi].as_ref() else {
+                                return Ok(None);
+                            };
+                            if let Some(x) = nk_f(col, i) {
+                                a[bidx] = x;
+                            }
+                        }
+                        (NkAggPlan::Last(_, _), NkAcc::I(a)) => {
+                            let Some(col) = cols[pi].as_ref() else {
+                                return Ok(None);
+                            };
+                            if let Some(x) = nk_i(col, i) {
+                                a[bidx] = x;
+                            }
+                        }
+                        (NkAggPlan::Min(_, _), NkAcc::F(a)) => {
+                            let Some(col) = cols[pi].as_ref() else {
+                                return Ok(None);
+                            };
+                            if let Some(x) = nk_f(col, i) {
+                                let cur = a[bidx];
+                                if cur.is_nan() || x < cur {
+                                    a[bidx] = x;
+                                }
+                            }
+                        }
+                        (NkAggPlan::Min(_, _), NkAcc::I(a)) => {
+                            let Some(col) = cols[pi].as_ref() else {
+                                return Ok(None);
+                            };
+                            if let Some(x) = nk_i(col, i) {
+                                let cur = a[bidx];
+                                if cur == i64::MIN || x < cur {
+                                    a[bidx] = x;
+                                }
+                            }
+                        }
+                        (NkAggPlan::Max(_, _), NkAcc::F(a)) => {
+                            let Some(col) = cols[pi].as_ref() else {
+                                return Ok(None);
+                            };
+                            if let Some(x) = nk_f(col, i) {
+                                let cur = a[bidx];
+                                if cur.is_nan() || x > cur {
+                                    a[bidx] = x;
+                                }
+                            }
+                        }
+                        (NkAggPlan::Max(_, _), NkAcc::I(a)) => {
+                            let Some(col) = cols[pi].as_ref() else {
+                                return Ok(None);
+                            };
+                            if let Some(x) = nk_i(col, i) {
+                                let cur = a[bidx];
+                                if cur == i64::MIN || x > cur {
+                                    a[bidx] = x;
+                                }
+                            }
+                        }
+                        _ => return Ok(None),
+                    }
+                }
+            }
+            let mut count = 0usize;
+            for &p in present.iter() {
+                count += usize::from(p != 0);
+            }
+            // Charge the materialised output rows (bucket + one
+            // Value per aggregate, with Vec overhead) like other
+            // retained result structures (MED-1).
+            if let Some(m) = &mem {
+                m.charge(
+                    (count as u64)
+                        .saturating_mul((plans.len() as u64).saturating_add(1))
+                        .saturating_mul(48),
+                )?;
+            }
+            let mut rows: Vec<Vec<Value>> = Vec::with_capacity(count);
+            if present[nb] != 0 {
+                let mut row = Vec::with_capacity(1 + plans.len());
+                row.push(Value::Null);
+                for (pi, acc) in accs.iter().enumerate() {
+                    row.push(nk_finalize(plans[pi], acc, nb));
+                }
+                rows.push(row);
+            }
+            for (bidx, &p) in present.iter().enumerate().take(nb) {
+                if bidx & (CHUNK_ROWS - 1) == 0 {
+                    check_token(cancel)?;
+                }
+                if p == 0 {
+                    continue;
+                }
+                let mut row = Vec::with_capacity(1 + plans.len());
+                row.push(Value::Timestamp(day_start + (bidx as i64) * interval));
+                for (pi, acc) in accs.iter().enumerate() {
+                    row.push(nk_finalize(plans[pi], acc, bidx));
+                }
+                rows.push(row);
+            }
+            Ok(Some(rows))
+        })
+        .collect();
+    let mut out: Vec<Vec<Value>> = Vec::new();
+    for res in per_part {
+        match res {
+            Err(e) => return Some(Err(e)),
+            Ok(None) => return None,
+            Ok(Some(rows)) => out.extend(rows),
+        }
+    }
+    Some(Ok(out))
+}
+
 /// Keyless bucket kernel for clustered (symbol-partitioned) tables.
 ///
 /// `try_sample_by_parted` needs a single symbol key and
@@ -34195,6 +36219,15 @@ fn try_sample_by_parted_nokey(
         return None;
     }
 
+    let dense_rows = try_sample_by_nokey_dense_rows(
+        plan,
+        &schema,
+        &sources,
+        &scanned_dates,
+        sample,
+        stats.cancel_token(),
+    );
+
     let run = || -> Result<Vec<Vec<Value>>> {
         let mut grouped: std::collections::BTreeMap<i64, Vec<AggState>> =
             std::collections::BTreeMap::new();
@@ -34262,9 +36295,13 @@ fn try_sample_by_parted_nokey(
         Ok(rows)
     };
 
-    let rows_out = match run() {
-        Ok(r) => r,
-        Err(e) => return Some(Err(e)),
+    let rows_out = match dense_rows {
+        Some(Ok(rows)) => rows,
+        Some(Err(e)) => return Some(Err(e)),
+        None => match run() {
+            Ok(r) => r,
+            Err(e) => return Some(Err(e)),
+        },
     };
     stats.partitions_total += all_dates.len();
     stats.partitions_scanned += sources.len();
@@ -36993,6 +39030,9 @@ enum JoinKey {
     S(u32),
     /// Resolved text (cross-dictionary symbol/text joins).
     T(String),
+    /// Canonical exact decimal (`Decimal::canonical_key`), so NUMERIC
+    /// equality is by value (`1.5 == 1.50`) and never through `f64`.
+    N(String),
     /// UUID/GUID (16 bytes; hashed to a word for join probing).
     Uuid(crate::uuid::Uuid),
 }
@@ -37138,6 +39178,14 @@ fn extract_col_keys(
                         .map(|o| o.as_ref().map(|s| JoinKey::T(s.clone())))
                         .collect(),
                 ),
+                // `key_mode_for_cols` maps NUMERIC pairs to `KeyMode::Str`;
+                // hash by canonical decimal value so the materialised
+                // join never drops every row or compares through `f64`.
+                (RelCol::Numeric(v), KeyMode::Str) => Some(
+                    v.iter()
+                        .map(|o| o.as_ref().map(|d| JoinKey::N(d.canonical_key())))
+                        .collect(),
+                ),
                 (RelCol::Uuid(v), KeyMode::Uuid) => Some(
                     v.iter()
                         .map(|o| (*o).and_then(|u| (!u.is_null()).then_some(JoinKey::Uuid(u))))
@@ -37179,6 +39227,15 @@ fn extract_col_keys(
                     (idx != SYMBOL_NULL).then_some(JoinKey::S(idx))
                 }
                 (KeyMode::Uuid, super::expr::ScalarRef::Uuid(u)) => Some(JoinKey::Uuid(u)),
+                (KeyMode::Str, super::expr::ScalarRef::Numeric8(c, scale)) => {
+                    Some(JoinKey::N(Decimal::from_coeff8(c, scale).canonical_key()))
+                }
+                (KeyMode::Str, super::expr::ScalarRef::Numeric16(c, scale)) => {
+                    Some(JoinKey::N(Decimal::from_coeff16(c, scale).canonical_key()))
+                }
+                (KeyMode::Str, super::expr::ScalarRef::Decimal(d)) => {
+                    Some(JoinKey::N(d.canonical_key()))
+                }
                 (KeyMode::Str, super::expr::ScalarRef::Text(s)) => Some(JoinKey::T(s.to_string())),
                 (KeyMode::Str, super::expr::ScalarRef::Symbol(idx)) => {
                     if idx == SYMBOL_NULL {
@@ -37774,6 +39831,14 @@ struct StreamKey {
 }
 
 fn stream_key_mode(probe_ty: SqlType, build_col: &RelCol) -> Option<KeyMode> {
+    // F3 guard: only the modes listed here can reach the streaming
+    // probe path. NUMERIC keys (`SqlType::Numeric(_)` probe side or
+    // `RelCol::Numeric(_)` build side) match no arm and return None,
+    // so the join falls back to the fully materialised executor
+    // (which handles NUMERIC equality with exact decimals). Keeping
+    // this refusal here — and having no numeric `KeyMode` variant — is
+    // what makes `probe_col_for`'s lack of a `ColumnSlice::Numeric*`
+    // arm unreachable rather than a silent row drop.
     Some(match (probe_ty, build_col) {
         (SqlType::Symbol, RelCol::Symbol(_)) => KeyMode::SymRaw,
         (SqlType::Symbol | SqlType::Text, RelCol::Text(_)) => KeyMode::Str,
@@ -38495,6 +40560,13 @@ impl ProbeCol<'_> {
 }
 
 fn probe_col_for<'a>(chunk: &ChunkView<'a>, leaf: usize, mode: KeyMode) -> ProbeCol<'a> {
+    // Numeric probe slices never reach here: `stream_key_mode` maps
+    // only Symbol/Text/Bool/Float/Long/Timestamp/Uuid columns to a
+    // `KeyMode`, and `KeyMode` has no numeric variant (F3 guard —
+    // NUMERIC-key joins use the materialised fallback). Do not add a
+    // numeric `KeyMode` without also handling `ColumnSlice::Numeric*`
+    // here (a mismatch would silently return `ProbeCol::None` and drop
+    // every probe row).
     let slice = match chunk.slices.get(leaf).and_then(|s| s.as_ref()) {
         Some(ChunkCol::Storage(s)) => s,
         _ => return ProbeCol::None,
@@ -38952,6 +41024,9 @@ fn push_slice_at(col: &mut RelCol, slice: &ColumnSlice<'_>, pos: usize) {
                 .get(pos)
                 .and_then(|&x| (x != NUMERIC16_NULL).then(|| Decimal::from_coeff16(x, *scale))),
         ),
+        (RelCol::Numeric(out), ColumnSlice::NumericVar { offsets, blob }) => {
+            out.push(var_decimal_at(offsets, blob, pos))
+        }
         (RelCol::Uuid(out), ColumnSlice::Uuid(v)) => out.push(
             v.get(pos)
                 .copied()
@@ -44135,6 +46210,9 @@ fn push_asof_right_value(g: &mut GatheredCol, slice: Option<&ColumnSlice<'_>>, p
                 Some(ColumnSlice::Numeric16 { coeff, scale }) => coeff
                     .get(pos)
                     .and_then(|&x| (x != NUMERIC16_NULL).then(|| Decimal::from_coeff16(x, *scale))),
+                Some(ColumnSlice::NumericVar { offsets, blob }) => {
+                    var_decimal_at(offsets, blob, pos)
+                }
                 _ => None,
             };
             out.push(v);
@@ -44881,6 +46959,117 @@ fn execute_select_complex(
 
 /// Execute `left UNION [ALL] right` with whole-result
 /// `ORDER BY`/`LIMIT` (planned over the unified output columns).
+/// Execute a flat query-shape `VALUES` list (H2-1): rows are
+/// evaluated one at a time in a plain loop — no recursion over the
+/// row count anywhere (planning, evaluation, or drop of the plan,
+/// whose rows live in one `Vec`). Each cell is a constant
+/// expression (no columns): literals short-circuit, everything else
+/// goes through the same subquery rewrite + chunk evaluation a
+/// FROM-less `SELECT` uses, over a single empty row.
+fn execute_values(
+    engine: &crate::Engine,
+    values: &ValuesPlan,
+    dict: &Arc<SymSnapshot>,
+    now_ns: i64,
+    stats: &mut ExecStats,
+) -> Result<ResultSet> {
+    let dict_ref: &SymSnapshot = dict.as_ref();
+    let names = values.output_names.clone();
+    let types = values.output_types.clone();
+    let empty = Relation {
+        cols: Vec::new(),
+        len: 1,
+    };
+    // B2: charge the materialised result rows against the same
+    // per-query budget (the plan charge in `plan_values_query`
+    // already counts the plan; plan + result coexist here, so both
+    // count toward the peak, conservatively).
+    let row_count = values.row_count();
+    let result_bytes = (row_count as u64).saturating_mul(
+        std::mem::size_of::<Vec<Value>>() as u64
+            + (values.width as u64).saturating_mul(std::mem::size_of::<Value>() as u64),
+    );
+    crate::sql::mem_budget::charge(result_bytes)?;
+    let mut rows: Vec<Vec<Value>> = Vec::with_capacity(row_count);
+    for ri in 0..row_count {
+        if ri & 0x3FFF == 0 {
+            stats.check_cancel()?;
+        }
+        let base = ri * values.width;
+        let mut out_row: Vec<Value> = Vec::with_capacity(values.width);
+        for ci in 0..values.width {
+            let idx = base + ci;
+            let value = match &values.exprs[idx] {
+                // Literal fast path (B2): the value is already flat.
+                None => values.values[idx].clone(),
+                Some(expr) => match &**expr {
+                    Expr::Literal(v) => v.clone(),
+                    _ => {
+                        let rewritten = rewrite_expr(engine, expr, dict, now_ns, stats)?;
+                        if let Expr::Literal(v) = &rewritten {
+                            v.clone()
+                        } else {
+                            let chunk = relation_chunk(&empty, 0..1, dict_ref, now_ns);
+                            eval_expr(&rewritten, &chunk)?.get_value(0, dict_ref)
+                        }
+                    }
+                },
+            };
+            out_row.push(value);
+        }
+        rows.push(out_row);
+    }
+
+    // B2 fast tail: no ORDER BY — apply OFFSET/LIMIT directly and
+    // move rows into columns, instead of materialising an empty
+    // key Vec per row, an `Entry` per row, and a clone pass.
+    if values.order_by.is_empty() {
+        let start = values.offset.min(rows.len());
+        let take = match values.limit {
+            Some(l) => l,
+            None => rows.len().saturating_sub(start),
+        };
+        let sliced: Vec<Vec<Value>> = rows.into_iter().skip(start).take(take).collect();
+        return ResultSet::from_owned_rows(names, &types, sliced);
+    }
+
+    // ORDER BY keys over the unified output (same tail as UNION).
+    let keys_per_row: Vec<Vec<Value>> = {
+        let rel = relation_from_rows(&rows, &types);
+        let mut all: Vec<Vec<Value>> = Vec::with_capacity(rows.len());
+        let mut start = 0;
+        while start < rel.len {
+            stats.check_cancel()?;
+            let end = (start + CHUNK_ROWS).min(rel.len);
+            let chunk = relation_chunk(&rel, start..end, dict_ref, now_ns);
+            let mut vecs: Vec<Vector<'_>> = Vec::with_capacity(values.order_by.len());
+            for item in &values.order_by {
+                vecs.push(eval_expr(&item.expr, &chunk)?);
+            }
+            for i in 0..chunk.len {
+                all.push(vecs.iter().map(|v| v.get_value(i, dict_ref)).collect());
+            }
+            start = end;
+        }
+        all
+    };
+
+    let mut entries: Vec<Entry> = rows
+        .into_iter()
+        .zip(keys_per_row)
+        .map(|(vals, keys)| Entry { values: vals, keys })
+        .collect();
+    sort_entries(
+        &mut entries,
+        &values.order_by,
+        dict_ref,
+        stats.cancel_token(),
+    )?;
+    let entries = apply_offset_limit(entries, values.offset, values.limit);
+    let out_rows: Vec<Vec<Value>> = entries.into_iter().map(|e| e.values).collect();
+    ResultSet::from_owned_rows(names, &types, out_rows)
+}
+
 fn execute_union(
     engine: &crate::Engine,
     union: &UnionPlan,
@@ -48063,6 +50252,101 @@ mod tests {
         );
     }
 
+    /// Regression: standalone DELETE rebuilt the PRIMARY KEY index in
+    /// the LogicalPlan caller after the delete lock had been released.
+    /// A keyed INSERT that slipped into that gap could append and index
+    /// its key before the rebuild scan's stale snapshot replaced the
+    /// index, losing the key and allowing a later duplicate INSERT.
+    /// The rebuild must run while the delete lock is still held.
+    #[test]
+    fn delete_pk_index_rebuilds_under_delete_lock() {
+        let _serial = crate::lock(&DELETE_PAUSE_SERIAL);
+        let dir = tempfile::tempdir().expect("tempdir");
+        let engines: [(&str, Arc<crate::Engine>); 2] = [
+            ("mem", Arc::new(crate::Engine::in_memory())),
+            (
+                "disk",
+                Arc::new(crate::Engine::open(dir.path()).expect("open disk engine")),
+            ),
+        ];
+        for (label, engine) in engines {
+            tomb_ok(
+                &engine,
+                "CREATE TABLE pk_rebuild_t (ts TIMESTAMP, sym SYMBOL, k LONG, v LONG, \
+                 PRIMARY KEY (k)) CLUSTER BY (sym)",
+            );
+            tomb_ok(
+                &engine,
+                "INSERT INTO pk_rebuild_t VALUES \
+                 ('2026-12-11 10:00:00', 'A', 1, 10), \
+                 ('2026-12-11 10:00:01', 'B', 2, 20)",
+            );
+            super::arm_delete_pk_pause_for("pk_rebuild_t");
+            let del_engine = engine.clone();
+            let del = std::thread::spawn(move || {
+                del_engine.execute("DELETE FROM pk_rebuild_t WHERE k = 1")
+            });
+            let deadline = std::time::Instant::now() + Duration::from_secs(15);
+            while !super::delete_pk_pause_reached() {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "{label}: DELETE never reached the pre-rebuild pause"
+                );
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            let (tx, rx) = std::sync::mpsc::channel();
+            let ins_engine = engine.clone();
+            let ins = std::thread::spawn(move || {
+                let r = ins_engine
+                    .execute("INSERT INTO pk_rebuild_t VALUES ('2026-12-11 10:00:02', 'C', 3, 30)");
+                let _ = tx.send(());
+                r
+            });
+            let blocked = rx.recv_timeout(Duration::from_millis(300)).is_err();
+            super::release_delete_pk_pause();
+            del.join().expect("delete thread").expect("DELETE succeeds");
+            rx.recv_timeout(Duration::from_secs(15))
+                .expect("INSERT hung behind DELETE");
+            ins.join()
+                .expect("insert thread")
+                .expect("INSERT succeeds once DELETE releases");
+            assert!(
+                blocked,
+                "{label}: keyed INSERT must wait while DELETE holds the delete lock \
+                 across its PK-index rebuild"
+            );
+            assert_eq!(
+                tomb_scan_nums(&engine, "SELECT k FROM pk_rebuild_t ORDER BY k"),
+                vec![2, 3]
+            );
+
+            // The concurrent insert's key must be in the rebuilt index:
+            // a duplicate is rejected.
+            let dup = engine
+                .execute("INSERT INTO pk_rebuild_t VALUES ('2026-12-11 10:00:03', 'C', 3, 31)");
+            assert!(
+                dup.is_err(),
+                "{label}: PRIMARY KEY index lost the concurrent insert key: {dup:?}"
+            );
+            // The deleted key must have been removed from the index:
+            // re-inserting it succeeds and a second copy is rejected.
+            tomb_ok(
+                &engine,
+                "INSERT INTO pk_rebuild_t VALUES ('2026-12-11 10:00:04', 'A', 1, 11)",
+            );
+            let dup1 = engine
+                .execute("INSERT INTO pk_rebuild_t VALUES ('2026-12-11 10:00:05', 'A', 1, 12)");
+            assert!(
+                dup1.is_err(),
+                "{label}: reinserted key must be present in the rebuilt index: {dup1:?}"
+            );
+            assert_eq!(
+                tomb_scan_nums(&engine, "SELECT k FROM pk_rebuild_t ORDER BY k"),
+                vec![1, 2, 3]
+            );
+        }
+    }
+
     #[test]
     fn delete_cancel_mid_scan_deletes_zero() {
         let _serial = crate::lock(&DELETE_PAUSE_SERIAL);
@@ -48687,5 +50971,793 @@ mod tests {
             );
             assert_eq!(stream_rows, mat_rows, "{name}: streamed row count differs");
         }
+    }
+
+    // ── perf4 (review-perf3) regression tests ───────────────────
+
+    /// Serializes the COPY-commit race tests: the fault-inject
+    /// pause state is process-global, so the deterministic test
+    /// and the concurrent stress test must not run (and commit)
+    /// at the same time in one test binary.
+    static COPY_COMMIT_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn copytx_test_engine() -> (crate::Engine, Arc<TableHandle>) {
+        let engine = crate::Engine::in_memory();
+        engine
+            .execute("CREATE TABLE ct (ts TIMESTAMP, k LONG, v LONG)")
+            .expect("create ct");
+        engine
+            .execute("CREATE UNIQUE INDEX uq_ct_k ON ct (k)")
+            .expect("unique index");
+        let handle = engine.lookup_table("ct").expect("ct handle");
+        (engine, handle)
+    }
+
+    /// Landed COPY tx for `keys` on its own day partition
+    /// (`day_offset` days after 2024-01-01 UTC): two concurrently
+    /// OPEN txs cannot both place InPlace on the same partition
+    /// (the substrate's in-place token rejects the second land),
+    /// while the UNIQUE check under test is cross-partition.
+    fn copytx_test_make(
+        engine: &crate::Engine,
+        handle: &TableHandle,
+        keys: &[i64],
+        vbase: i64,
+        day_offset: i64,
+    ) -> CopyTxState {
+        let mut tx = CopyTxState::new(engine, handle, None).expect("copy tx");
+        let targets = [0usize, 1, 2];
+        let mut builder = PartitionedColumns::new_with_sequences(
+            handle.schema().to_vec(),
+            &targets,
+            handle.designated_ts_index(),
+            None,
+        );
+        // 2024-01-01T00:00:00Z in ns; one row per second of `k`.
+        let day_ns = (1_704_067_200 + day_offset * 86_400) * 1_000_000_000;
+        for &k in keys {
+            builder
+                .push_row(&[
+                    RawScalar::Timestamp(day_ns + k * 1_000_000_000),
+                    RawScalar::Long(k),
+                    RawScalar::Long(vbase + k),
+                ])
+                .expect("push row");
+        }
+        tx.land(engine, handle, builder.take_partitions(), None)
+            .expect("land");
+        tx
+    }
+
+    fn copytx_test_count(engine: &crate::Engine) -> i64 {
+        match engine.execute("SELECT count(*) FROM ct").expect("count") {
+            QueryResult::Rows(rs) => match &rs.rows()[0][0] {
+                Value::Long(n) => *n,
+                other => panic!("count cell: {other:?}"),
+            },
+            other => panic!("count result: {other:?}"),
+        }
+    }
+
+    /// HIGH-1 regression (review-perf3): two COPYs landing the same
+    /// UNIQUE keys must not both publish. The fault-inject barrier
+    /// pauses the first committer after its flush/fsync — exactly
+    /// the old check→publish window — while the competing COPY
+    /// publishes fully. On release, the paused committer must
+    /// re-verify under the commit guard, observe the duplicate,
+    /// and fail with a unique violation: exactly one copy's rows
+    /// are live. (Pre-fix code checked BEFORE the flush and never
+    /// re-checked, so this interleaving landed both copies.)
+    #[test]
+    fn copy_commit_race_paused_first_committer_loses_under_guard() {
+        let _lock = COPY_COMMIT_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let (engine, handle) = copytx_test_engine();
+        let engine = Arc::new(engine);
+        let keys: Vec<i64> = (0..500).collect();
+        let tx_a = copytx_test_make(&engine, &handle, &keys, 0, 0);
+        let mut tx_b = copytx_test_make(&engine, &handle, &keys, 100_000, 1);
+
+        fault_copy_commit_pause_arm();
+        let engine_a = Arc::clone(&engine);
+        let handle_a = Arc::clone(&handle);
+        let first = std::thread::spawn(move || {
+            let mut tx_a = tx_a;
+            let result = tx_a.commit(&engine_a, &handle_a, None);
+            if result.is_err() {
+                tx_a.abort(&engine_a, &handle_a);
+            }
+            result
+        });
+        assert!(
+            fault_copy_commit_pause_wait_reached(Duration::from_secs(30)),
+            "first committer never reached the pause checkpoint"
+        );
+        // Competing COPY publishes completely inside the window.
+        // Release BEFORE asserting on its result so a failure here
+        // can never leave the first committer parked at the barrier.
+        let b_result = tx_b.commit(&engine, &handle, None);
+        fault_copy_commit_pause_release();
+        b_result.expect("competing copy publishes first");
+        match first.join().expect("join first committer") {
+            Err(Error::UniqueViolation(_)) => {}
+            other => panic!("paused committer must lose with UniqueViolation, got {other:?}"),
+        }
+        assert_eq!(copytx_test_count(&engine), keys.len() as i64);
+        // The winner's rows are the live ones (vbase 100_000).
+        match engine
+            .execute("SELECT v FROM ct WHERE k = 7")
+            .expect("winner row")
+        {
+            QueryResult::Rows(rs) => assert_eq!(rs.rows()[0][0], Value::Long(100_007)),
+            other => panic!("winner row: {other:?}"),
+        }
+    }
+
+    /// HIGH-1 stress: many rounds of barrier-started concurrent
+    /// COPYs of the same key set into a fresh UNIQUE table. Exactly
+    /// one committer wins per round; the rest fail with
+    /// UniqueViolation and the table holds exactly one copy.
+    #[test]
+    fn concurrent_copy_commits_same_unique_keys_one_winner() {
+        let _lock = COPY_COMMIT_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        const WORKERS: usize = 8;
+        for round in 0..200 {
+            let (engine, handle) = copytx_test_engine();
+            let keys: Vec<i64> = (0..64).collect();
+            let barrier = std::sync::Barrier::new(WORKERS);
+            // Transactions are landed on the main thread first: a
+            // panic inside a worker before `barrier.wait()` would
+            // otherwise deadlock the round forever.
+            let txs: Vec<CopyTxState> = (0..WORKERS)
+                .map(|w| copytx_test_make(&engine, &handle, &keys, (w as i64) * 10_000, w as i64))
+                .collect();
+            let results: Vec<Result<()>> = std::thread::scope(|scope| {
+                let mut joins = Vec::with_capacity(WORKERS);
+                for tx in txs {
+                    let engine = &engine;
+                    let handle = &handle;
+                    let barrier = &barrier;
+                    joins.push(scope.spawn(move || {
+                        let mut tx = tx;
+                        barrier.wait();
+                        let result = tx.commit(engine, handle, None);
+                        if result.is_err() {
+                            tx.abort(engine, handle);
+                        }
+                        result
+                    }));
+                }
+                joins
+                    .into_iter()
+                    .map(|j| j.join().expect("worker join"))
+                    .collect()
+            });
+            let winners = results.iter().filter(|r| r.is_ok()).count();
+            assert_eq!(winners, 1, "round {round}: results {results:?}");
+            for r in &results {
+                if let Err(e) = r {
+                    assert!(
+                        matches!(e, Error::UniqueViolation(_)),
+                        "round {round}: loser error {e:?}"
+                    );
+                }
+            }
+            assert_eq!(
+                copytx_test_count(&engine),
+                keys.len() as i64,
+                "round {round}"
+            );
+        }
+    }
+
+    /// HIGH-1 deadlock regression (review-perf4): concurrent COPY
+    /// commits vs multi-row INSERTs into a UNIQUE-indexed table must
+    /// all terminate (the pre-fix ABBA — COPY held pipeline
+    /// barrier/repl write lock wanting the table commit guard that
+    /// INSERT held while waiting for the submit/repl locks — wedged
+    /// with every writer futex-idle). Every worker result is awaited
+    /// with a timeout, so a deadlock fails the test instead of
+    /// hanging the suite; contents must hold exactly one copy of
+    /// the key set. 40 rounds.
+    #[test]
+    fn concurrent_copy_vs_insert_unique_no_deadlock() {
+        let _lock = COPY_COMMIT_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        const ROUNDS: usize = 40;
+        const N: i64 = 64;
+        for round in 0..ROUNDS {
+            let (engine, handle) = copytx_test_engine();
+            let engine = Arc::new(engine);
+            let keys: Vec<i64> = (0..N).collect();
+            let txs: Vec<CopyTxState> = (0..2)
+                .map(|w| copytx_test_make(&engine, &handle, &keys, w * 10_000, w))
+                .collect();
+            let (tx, rx) = std::sync::mpsc::channel::<&'static str>();
+            let barrier = Arc::new(std::sync::Barrier::new(4));
+            let mut joins = Vec::new();
+            for mut ctx in txs {
+                let (engine, handle, barrier, tx) = (
+                    Arc::clone(&engine),
+                    Arc::clone(&handle),
+                    Arc::clone(&barrier),
+                    tx.clone(),
+                );
+                joins.push(std::thread::spawn(move || {
+                    barrier.wait();
+                    let r = ctx.commit(&engine, &handle, None);
+                    if r.is_err() {
+                        ctx.abort(&engine, &handle);
+                    }
+                    tx.send(if r.is_ok() { "copy-ok" } else { "copy-err" })
+                        .expect("send result");
+                }));
+            }
+            for w in 0..2i64 {
+                let keys = keys.clone();
+                let (engine, barrier, tx) = (Arc::clone(&engine), Arc::clone(&barrier), tx.clone());
+                joins.push(std::thread::spawn(move || {
+                    barrier.wait();
+                    let mut ok = true;
+                    for chunk in keys.chunks(16) {
+                        let vals: Vec<String> = chunk
+                            .iter()
+                            .map(|&k| {
+                                format!(
+                                    "('2024-01-{:02} 00:{:02}:{:02}', {}, {})",
+                                    10 + w,
+                                    (k / 60) % 60,
+                                    k % 60,
+                                    k,
+                                    100_000 + w * 10_000 + k
+                                )
+                            })
+                            .collect();
+                        if engine
+                            .execute(&format!("INSERT INTO ct VALUES {}", vals.join(", ")))
+                            .is_err()
+                        {
+                            ok = false;
+                            break;
+                        }
+                    }
+                    tx.send(if ok { "insert-ok" } else { "insert-err" })
+                        .expect("send result");
+                }));
+            }
+            drop(tx);
+            for _ in 0..4 {
+                rx.recv_timeout(Duration::from_secs(30))
+                    .unwrap_or_else(|e| {
+                        panic!("round {round}: worker never finished ({e}) — deadlock");
+                    });
+            }
+            for j in joins {
+                j.join().expect("worker join");
+            }
+            assert_eq!(
+                copytx_test_count(&engine),
+                N,
+                "round {round}: exactly one copy of the key set must be live"
+            );
+            match engine.execute("SELECT k FROM ct").expect("keys") {
+                QueryResult::Rows(rs) => {
+                    let mut seen: Vec<Value> = Vec::new();
+                    for row in rs.rows() {
+                        assert!(!seen.contains(&row[0]), "round {round}: duplicate key");
+                        seen.push(row[0].clone());
+                    }
+                }
+                other => panic!("round {round}: unexpected result {other:?}"),
+            }
+        }
+    }
+
+    /// HIGH-1 deadlock regression (review-perf5, Manual/local-WAL
+    /// path): a COPY abort must take the table delete -> commit
+    /// guards before the pipeline barrier + repl write lock
+    /// (`manual_abort_tx`), the same order COPY commits and unique
+    /// INSERTs use. Run barrier-started concurrent COPY commits,
+    /// a landed COPY abort, and multi-row INSERTs against a local
+    /// WAL leader (CopyTxMode::Manual). Every worker result is
+    /// awaited with a timeout so an old-order ABBA fails the test
+    /// instead of wedging the suite; the aborted COPY's disjoint
+    /// keys never become visible and the table holds exactly one
+    /// copy of the contested key set.
+    #[test]
+    fn concurrent_manual_copy_abort_vs_insert_no_deadlock() {
+        let _lock = COPY_COMMIT_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        const ROUNDS: usize = 8;
+        const N: i64 = 32;
+        for round in 0..ROUNDS {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let rcfg = crate::repl::ReplConfig {
+                node_id: format!("leader-manual-copy-{round}"),
+                initial_role: Some(crate::repl::state::Role::Leader),
+                ack_mode: crate::repl::AckMode::Local,
+                ..Default::default()
+            };
+            let state = crate::repl::state::ReplState::new(dir.path().to_path_buf(), rcfg)
+                .expect("repl state");
+            let _ = state.set_role(crate::repl::state::Role::Leader);
+            let engine = Arc::new(
+                crate::Engine::open_with_options(
+                    dir.path(),
+                    crate::EngineOptions {
+                        replication: Some(state),
+                        ..crate::EngineOptions::default()
+                    },
+                )
+                .expect("manual engine"),
+            );
+            engine
+                .execute("CREATE TABLE ct (ts TIMESTAMP, k LONG, v LONG)")
+                .expect("create ct");
+            engine
+                .execute("CREATE UNIQUE INDEX uq_ct_k ON ct (k)")
+                .expect("unique index");
+            let handle = engine.lookup_table("ct").expect("ct handle");
+            assert!(
+                matches!(copy_tx_mode(&engine), Ok(CopyTxMode::Manual)),
+                "round {round}: test engine must use manual COPY mode"
+            );
+            let keys: Vec<i64> = (0..N).collect();
+            let txs: Vec<CopyTxState> = (0..2)
+                .map(|w| copytx_test_make(&engine, &handle, &keys, w * 10_000, w))
+                .collect();
+            let abort_keys: Vec<i64> = (1000..1000 + N).collect();
+            let mut abort_tx = copytx_test_make(&engine, &handle, &abort_keys, 500_000, 3);
+            let (tx, rx) = std::sync::mpsc::channel::<&'static str>();
+            let barrier = Arc::new(std::sync::Barrier::new(5));
+            let mut joins = Vec::new();
+            for mut ctx in txs {
+                let (engine, handle, barrier, tx) = (
+                    Arc::clone(&engine),
+                    Arc::clone(&handle),
+                    Arc::clone(&barrier),
+                    tx.clone(),
+                );
+                joins.push(std::thread::spawn(move || {
+                    barrier.wait();
+                    let r = ctx.commit(&engine, &handle, None);
+                    if r.is_err() {
+                        ctx.abort(&engine, &handle);
+                    }
+                    tx.send(if r.is_ok() { "copy-ok" } else { "copy-err" })
+                        .expect("send result");
+                }));
+            }
+            {
+                let (engine, handle, barrier, tx) = (
+                    Arc::clone(&engine),
+                    Arc::clone(&handle),
+                    Arc::clone(&barrier),
+                    tx.clone(),
+                );
+                joins.push(std::thread::spawn(move || {
+                    barrier.wait();
+                    abort_tx.abort(&engine, &handle);
+                    tx.send("abort-ok").expect("send result");
+                }));
+            }
+            for w in 0..2i64 {
+                let keys = keys.clone();
+                let (engine, barrier, tx) = (Arc::clone(&engine), Arc::clone(&barrier), tx.clone());
+                joins.push(std::thread::spawn(move || {
+                    barrier.wait();
+                    let mut ok = true;
+                    for chunk in keys.chunks(16) {
+                        let vals: Vec<String> = chunk
+                            .iter()
+                            .map(|&k| {
+                                format!(
+                                    "('2024-01-{:02} 00:{:02}:{:02}', {}, {})",
+                                    10 + w,
+                                    (k / 60) % 60,
+                                    k % 60,
+                                    k,
+                                    100_000 + w * 10_000 + k
+                                )
+                            })
+                            .collect();
+                        if engine
+                            .execute(&format!("INSERT INTO ct VALUES {}", vals.join(", ")))
+                            .is_err()
+                        {
+                            ok = false;
+                            break;
+                        }
+                    }
+                    tx.send(if ok { "insert-ok" } else { "insert-err" })
+                        .expect("send result");
+                }));
+            }
+            drop(tx);
+            for _ in 0..5 {
+                rx.recv_timeout(Duration::from_secs(45))
+                    .unwrap_or_else(|e| {
+                        panic!("round {round}: worker never finished ({e}) - deadlock");
+                    });
+            }
+            for j in joins {
+                j.join().expect("worker join");
+            }
+            assert_eq!(
+                copytx_test_count(&engine),
+                N,
+                "round {round}: exactly one copy of the contested key set must be live"
+            );
+            // The aborted COPY's disjoint keys never became visible.
+            match engine
+                .execute("SELECT count(*) FROM ct WHERE k >= 1000")
+                .expect("aborted keys count")
+            {
+                QueryResult::Rows(rs) => match &rs.rows()[0][0] {
+                    Value::Long(0) => {}
+                    other => panic!("round {round}: aborted COPY keys visible: {other:?}"),
+                },
+                other => panic!("round {round}: unexpected result {other:?}"),
+            }
+        }
+    }
+
+    /// MED-1 regression (review-perf3): the COPY's retained UNIQUE
+    /// key set is charged against the COPY's captured per-statement
+    /// memory limit at `land` time. A land that would retain more
+    /// than the limit fails with the 53200 `ResultTooLarge` shape
+    /// instead of accumulating unbounded owned keys; a small land
+    /// under the limit still succeeds.
+    #[test]
+    fn copy_land_unique_keys_charged_to_captured_limit() {
+        let engine = crate::Engine::in_memory();
+        engine
+            .execute("CREATE TABLE ctt (k TEXT, v LONG)")
+            .expect("create ctt");
+        engine
+            .execute("CREATE UNIQUE INDEX uq_ctt_k ON ctt (k)")
+            .expect("unique index");
+        let handle = engine.lookup_table("ctt").expect("ctt handle");
+        let targets = [0usize, 1];
+
+        // Under the limit: lands fine.
+        let mut tx = CopyTxState::new(&engine, &handle, Some(1 << 20)).expect("copy tx");
+        let mut builder = PartitionedColumns::new_with_sequences(
+            handle.schema().to_vec(),
+            &targets,
+            handle.designated_ts_index(),
+            None,
+        );
+        for i in 0..10i64 {
+            let row = [
+                RawScalar::OwnedText(format!("key-{i:04}")),
+                RawScalar::Long(i),
+            ];
+            builder.push_row(&row).expect("push small");
+        }
+        tx.land(&engine, &handle, builder.take_partitions(), None)
+            .expect("small land under limit");
+        tx.abort(&engine, &handle);
+
+        // Over the limit: retained keys (~200 B each + overhead)
+        // blow a 1 KiB budget long before all 50 land.
+        let keys: Vec<String> = (0..50)
+            .map(|i| format!("{}-{i}", "x".repeat(200)))
+            .collect();
+        let mut tx = CopyTxState::new(&engine, &handle, Some(1024)).expect("copy tx");
+        let mut builder = PartitionedColumns::new_with_sequences(
+            handle.schema().to_vec(),
+            &targets,
+            handle.designated_ts_index(),
+            None,
+        );
+        for (i, k) in keys.iter().enumerate() {
+            builder
+                .push_row(&[RawScalar::Text(k), RawScalar::Long(i as i64)])
+                .expect("push large");
+        }
+        match tx.land(&engine, &handle, builder.take_partitions(), None) {
+            Err(Error::ResultTooLarge(msg)) => {
+                assert!(msg.contains("per-query limit"), "unexpected message: {msg}");
+            }
+            other => panic!("expected ResultTooLarge from land charge, got {other:?}"),
+        }
+        tx.abort(&engine, &handle);
+    }
+
+    fn assert_schema_changed(res: Result<()>, what: &str) {
+        match res {
+            Err(Error::SchemaChanged(_)) => {}
+            other => panic!("{what}: expected SchemaChanged, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn captured_records_validation_accepts_live_and_rejects_stale_or_bad() {
+        use crate::partition::LayoutDesc;
+        use crate::repl::record::{RecordKind, UpdateColumnPatch, UpdatePartitionCommit};
+        use crate::types::ColumnData;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().to_path_buf();
+        let engine = repl_test_engine(&root);
+        engine
+            .execute("CREATE TABLE cap (ts TIMESTAMP, sym SYMBOL, px DOUBLE) CLUSTER BY (sym)")
+            .expect("create");
+        engine
+            .execute(
+                "INSERT INTO cap VALUES \
+                 ('2026-01-05 09:00:00', 'AAA', 1.0), \
+                 ('2026-01-05 10:00:00', 'BBB', 2.0)",
+            )
+            .expect("insert");
+        crate::bg_seal::wait_all_settled(&root);
+        crate::bg_vacuum::wait_all_settled(&root);
+        let handle = engine.lookup_table("cap").expect("cap handle");
+        let date = crate::types::Date::new(2026, 1, 5).expect("date");
+        let live = handle.current_layout_desc_for_date(date).expect("layout");
+        let physical = handle.physical_row_count_for_date(date).expect("rows") as u64;
+        let schema_version = handle.schema_version();
+        let patch = UpdateColumnPatch {
+            column: "px".to_string(),
+            positions: vec![1],
+            values: ColumnData::Float(vec![9.0]),
+        };
+        let commit = |layout: LayoutDesc, patches: Vec<UpdateColumnPatch>, snapshot_end: u64| {
+            RecordKind::UpdateCommit {
+                txid: 501,
+                table: "cap".to_string(),
+                schema_version,
+                now_ns: 0,
+                partitions: vec![UpdatePartitionCommit {
+                    date,
+                    layout,
+                    snapshot_end,
+                    patches,
+                }],
+            }
+        };
+
+        validate_captured_records(&engine, &[commit(live, vec![patch.clone()], physical)], &[])
+            .expect("live UpdateCommit accepted");
+
+        let mut stale = live;
+        stale.epoch += 1;
+        assert_schema_changed(
+            validate_captured_records(
+                &engine,
+                &[commit(stale, vec![patch.clone()], physical)],
+                &[],
+            ),
+            "stale layout",
+        );
+        assert_schema_changed(
+            validate_captured_records(
+                &engine,
+                &[commit(
+                    live,
+                    vec![UpdateColumnPatch {
+                        column: "px".to_string(),
+                        positions: vec![physical as u32],
+                        values: ColumnData::Float(vec![9.0]),
+                    }],
+                    physical,
+                )],
+                &[],
+            ),
+            "position outside snapshot_end",
+        );
+        assert_schema_changed(
+            validate_captured_records(
+                &engine,
+                &[commit(
+                    live,
+                    vec![UpdateColumnPatch {
+                        column: "px".to_string(),
+                        positions: vec![1, 0],
+                        values: ColumnData::Float(vec![9.0, 8.0]),
+                    }],
+                    physical,
+                )],
+                &[],
+            ),
+            "unsorted positions",
+        );
+        assert_schema_changed(
+            validate_captured_records(
+                &engine,
+                &[commit(
+                    live,
+                    vec![UpdateColumnPatch {
+                        column: "px".to_string(),
+                        positions: vec![0],
+                        values: ColumnData::Long(vec![5]),
+                    }],
+                    physical,
+                )],
+                &[],
+            ),
+            "wrong patch variant",
+        );
+        assert_schema_changed(
+            validate_captured_records(
+                &engine,
+                &[commit(
+                    live,
+                    vec![UpdateColumnPatch {
+                        column: "nope".to_string(),
+                        positions: vec![0],
+                        values: ColumnData::Float(vec![5.0]),
+                    }],
+                    physical,
+                )],
+                &[],
+            ),
+            "unknown patch column",
+        );
+
+        let ts = crate::sql::value::parse_timestamp_ns("2026-01-05 11:00:00").expect("ts");
+        let append_cols = || {
+            vec![
+                ColumnData::Timestamp(vec![ts]),
+                ColumnData::SymbolStr(vec![Some("CCC".to_string())]),
+                ColumnData::Float(vec![3.0]),
+            ]
+        };
+        let append = |start_row: u64, columns: Vec<ColumnData>| RecordKind::Append {
+            table: "cap".to_string(),
+            date,
+            start_row,
+            columns,
+        };
+        validate_captured_records(&engine, &[append(physical, append_cols())], &[])
+            .expect("live Append accepted");
+        assert_schema_changed(
+            validate_captured_records(&engine, &[append(physical + 1, append_cols())], &[]),
+            "Append stale start_row",
+        );
+        let mut bad_type = append_cols();
+        bad_type[2] = ColumnData::Long(vec![3]);
+        assert_schema_changed(
+            validate_captured_records(&engine, &[append(physical, bad_type)], &[]),
+            "Append wrong column type",
+        );
+        let mut raw_sym = append_cols();
+        raw_sym[1] = ColumnData::Symbol(vec![0]);
+        assert_schema_changed(
+            validate_captured_records(&engine, &[append(physical, raw_sym)], &[]),
+            "Append raw symbol indexes",
+        );
+
+        let seal = RecordKind::SealPartition {
+            table: "cap".to_string(),
+            date,
+            target_rows: Some(physical),
+            expected_epoch: Some(live.epoch + 1),
+        };
+        validate_captured_records(&engine, std::slice::from_ref(&seal), &[])
+            .expect("live SealPartition expected epoch accepted");
+        assert_schema_changed(
+            validate_captured_records(&engine, &[seal, append(physical, append_cols())], &[]),
+            "SealPartition + Append same partition",
+        );
+        assert_schema_changed(
+            validate_captured_records(
+                &engine,
+                &[RecordKind::SealPartition {
+                    table: "cap".to_string(),
+                    date,
+                    target_rows: Some(physical),
+                    expected_epoch: Some(live.epoch + 2),
+                }],
+                &[],
+            ),
+            "SealPartition stale expected epoch",
+        );
+
+        let part_root = root.join(date.to_string()).join("cap");
+        std::fs::write(part_root.join(".closed"), b"1").expect("write closed marker");
+        assert_schema_changed(
+            validate_captured_records(&engine, &[append(physical, append_cols())], &[]),
+            "Append to closed partition",
+        );
+    }
+
+    #[test]
+    fn flush_capture_restores_undo_and_aborts_on_stale_layout() {
+        use crate::partition::UpdatedState;
+        use crate::repl::record::{RecordKind, UpdateColumnPatch, UpdatePartitionCommit};
+        use crate::types::ColumnData;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().to_path_buf();
+        let engine = repl_test_engine(&root);
+        engine
+            .execute("CREATE TABLE cap (ts TIMESTAMP, sym SYMBOL, px DOUBLE) CLUSTER BY (sym)")
+            .expect("create");
+        engine
+            .execute(
+                "INSERT INTO cap VALUES \
+                 ('2026-01-05 09:00:00', 'AAA', 1.0), \
+                 ('2026-01-05 10:00:00', 'BBB', 2.0)",
+            )
+            .expect("insert");
+        crate::bg_seal::wait_all_settled(&root);
+        crate::bg_vacuum::wait_all_settled(&root);
+        let handle = engine.lookup_table("cap").expect("cap handle");
+        let date = crate::types::Date::new(2026, 1, 5).expect("date");
+        let live = handle.current_layout_desc_for_date(date).expect("layout");
+        let physical = handle.physical_row_count_for_date(date).expect("rows") as u64;
+        let schema_version = handle.schema_version();
+        let mut stale = live;
+        stale.epoch += 1;
+
+        let state = engine.replication().expect("replication");
+        let wal = state.wal().expect("wal");
+        let seq_before = wal.last_seq();
+        let prev = handle.updated_entry(date);
+        let fake = Arc::new(UpdatedState {
+            txid: 999,
+            gen_name: "gen-000000".to_string(),
+            layout: live,
+            snapshot_end: physical as usize,
+            file_len: 0,
+            file_crc32c: 0,
+            patches: Vec::new(),
+        });
+
+        crate::sql::keyed::capture_begin();
+        crate::sql::keyed::capture_push(RecordKind::UpdateCommit {
+            txid: 502,
+            table: "cap".to_string(),
+            schema_version,
+            now_ns: 0,
+            partitions: vec![UpdatePartitionCommit {
+                date,
+                layout: stale,
+                snapshot_end: physical,
+                patches: vec![UpdateColumnPatch {
+                    column: "px".to_string(),
+                    positions: vec![0],
+                    values: ColumnData::Float(vec![7.0]),
+                }],
+            }],
+        });
+        crate::sql::keyed::capture_note_undo(crate::sql::keyed::CaptureUndo::Updated {
+            handle: Arc::clone(&handle),
+            date,
+            prev: prev.clone(),
+        });
+        handle.publish_updated_batch(&[(date, Arc::clone(&fake))]);
+        assert_eq!(
+            handle.updated_entry(date).flatten().map(|st| st.txid),
+            Some(999),
+            "captured successor overlay published locally"
+        );
+
+        let err = flush_record_capture(&engine, None).expect_err("stale layout must abort");
+        assert!(
+            matches!(err, Error::SchemaChanged(_)),
+            "expected SchemaChanged, got {err:?}"
+        );
+        assert_eq!(
+            handle.updated_entry(date),
+            prev,
+            "undo must restore the overlay map"
+        );
+        assert!(
+            state.apply_poison().is_none(),
+            "leader must not be poisoned"
+        );
+        assert_eq!(wal.last_seq(), seq_before, "aborted flush must log nothing");
+        assert!(
+            !crate::sql::keyed::capture_active(),
+            "capture frame consumed"
+        );
     }
 }

@@ -223,3 +223,67 @@ on keyed disk tables inside an explicit transaction (rejected,
 publish-first WARNING path) remain open limits from this branch's
 first run, as does the node-local (non-replicated) in-memory shadow
 commit; none of these were introduced by the merge.
+
+## Second merge (2026-12-17): `main@16bbde2` into `feat/txdml2`
+
+`main` had moved on (perf8 Raft commit-guard ordering, durability/
+safety rounds, backup, fuzz fixes, network hardening, DELETE
+tombstones, depth limits, auth throttling). The merge produced
+exactly two content conflicts; everything else auto-merged and was
+verified by `cargo check`, clippy and two full suites plus the
+`scripts/txdml_proof/` runs. WAL kind 38 (`TxDmlCommit`) is still
+free on main (`docs/WAL-KINDS.md` ends at 38+ free), and
+`DISK_FORMAT_VERSION` stays at **2**: this branch neither bumps nor
+consumes a version number, and adds no new on-disk structure beyond
+the kind-38 record / `.tx/txdml-<txid>` journal from the first
+implementation. (Two unmerged branches want version 3; that
+allocation is untouched.)
+
+1. **`src/sql/exec.rs` — TRUNCATE pk-index clear.** Main now rebuilds
+   the keyed PK index inside `execute_delete` under the delete lock
+   (standalone) or in the delete apply path (replicated), and dropped
+   the post-return `pk_index().clear()` because clearing after the
+   rebuild races concurrent keyed appends. Txdml's conditional clear
+   (skip while a disk delete is staged in an explicit block) is
+   subsumed: the staged path returns from `execute_delete` before the
+   rebuild, so the live index is untouched while staged, and COMMIT
+   rebuilds it. Resolution: take main's side (no clear); the
+   unconditional post-delete layout-generation bump is kept (it is
+   outside the conflict). Covered by
+   `disk_tx_dml_truncate_commit_rollback_preserves_pk_index` and
+   main's `delete_pk_index_rebuilds_under_delete_lock`.
+
+2. **`tests/transactions_repl.rs` — additive test conflict.** Both
+   branches appended a Raft test at EOF (`raft_cluster_applies_disk_tx_dml_atomically`
+   here, `raft_concurrent_multitable_tx_abort_does_not_deadlock` on
+   main). Resolution: keep **both** tests verbatim (spliced in full);
+   both pass.
+
+3. **`src/sql/explicit_tx.rs` — Raft/manual/standalone `TxDmlCommit`
+   guard order brought up to `docs/design/RAFT-COMMIT-GUARDS.md`**
+   (auto-merge had kept the pre-perf8 shape: write gate → barrier →
+   `propose_blocking`, with no table guards, so the commit-time
+   PK/UNIQUE revalidation raced concurrent check-then-append
+   writers). `commit_disk_tx_dml` now follows, in all three modes:
+   per-table **delete guards (sorted by table name) → write gate /
+   pipeline barrier → per-table commit guards (sorted) →
+   precheck (`build_tx_dml_commit`) + submit → drop commit guards →
+   await reply → drop delete guards, barrier, gate** (Raft uses
+   `pipeline_submit` + `await_pipeline_reply` + `wait_for_seq`
+   instead of `propose_blocking`, mirroring `commit_txs_group_raft`;
+   manual/standalone apply inline on the same thread). This is the
+   order the guard document mandates for explicit-transaction DML.
+
+4. **`src/sql/indexes.rs` — `canonical_keys` restored.** The one
+   compile break from auto-merge: main removed `canonical_keys`
+   (its callers migrated to ordered keys), but the txdml commit-time
+   unique validation still uses it for its internal equality set
+   over effective disk rows + staged inserts. Restored verbatim
+   (skip NULL-component rows, `keyed::encode_key`) with a comment
+   saying why it is back.
+
+Known interactions are unchanged from the list above; the
+2026-12-17 proofs (`scripts/txdml_proof/`) additionally documented
+deferred unique enforcement inside a block and the staged-TRUNCATE
+reader-lock difference — see `docs/design/TRANSACTIONS.md` §3
+items 7–10.

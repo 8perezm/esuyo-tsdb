@@ -35,6 +35,7 @@ use super::log::{decode_frame_bytes, encode_frame_bytes};
 use super::snapshot::{create_snapshot, SnapshotManifest, SnapshotReceiver};
 use super::state::{ReplState, Role};
 use crate::error::{Error, Result};
+use crate::LogRecord;
 
 /// Replication protocol version. v2 (mutual authentication +
 /// per-frame MAC/sequence) replaced v1 (client proof only, CRC-only
@@ -114,6 +115,23 @@ const MAX_REPL_CONNECTIONS: usize = 256;
 const FIRST_FRAME_TIMEOUT: Duration = Duration::from_secs(30);
 /// Bound for handshake-phase writes (Challenge/Welcome/errors).
 const HANDSHAKE_WRITE_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Per-frame read deadline for secure frames (B1): once a frame
+/// header declares a body, the body must complete within this long
+/// or the connection is closed. Time BETWEEN frames is not timed
+/// here (long-lived Subscribe/Raft sessions stay open across their
+/// own recv timeouts). `ESUYO_FRAME_READ_TIMEOUT_SECS` (the same
+/// knob as the PG/gateway readers), default 30 s, 0 = off.
+fn frame_read_timeout() -> Duration {
+    static TIMEOUT: std::sync::OnceLock<Duration> = std::sync::OnceLock::new();
+    *TIMEOUT.get_or_init(|| {
+        let secs = std::env::var("ESUYO_FRAME_READ_TIMEOUT_SECS")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or(30);
+        Duration::from_secs(secs)
+    })
+}
 
 // ---------------------------------------------------------------------
 // Encoding helpers
@@ -383,15 +401,46 @@ where
     Ok(())
 }
 
+/// Per-type frame caps (M-2): control frames are small; only the
+/// bulk-data types may approach [`MAX_FRAME`]. The type byte is read
+/// before the body, so an oversized declaration for a small type is
+/// refused before a single payload byte is buffered.
+const MAX_SMALL_FRAME: usize = 1024 * 1024;
+const MAX_MANIFEST_FRAME: usize = 16 * 1024 * 1024;
+
+fn frame_type_cap(ty: u8) -> usize {
+    match ty {
+        MSG_ENTRIES | MSG_SNAPSHOT_FILE | MSG_RAFT_APPEND_REQ | MSG_RAFT_SNAPSHOT_REQ => MAX_FRAME,
+        MSG_SNAPSHOT_MANIFEST => MAX_MANIFEST_FRAME,
+        _ => MAX_SMALL_FRAME,
+    }
+}
+
 /// Read and authenticate one secure frame. The length bound is
 /// checked before allocating the payload buffer; the sequence
 /// number and MAC are verified (constant-time) *before* the payload
-/// is handed to any parser, and any mismatch is an error — callers
-/// close the connection. The returned payload `Vec` is the read
-/// buffer truncated past the MAC: no second copy of the payload.
+/// is handed to any parser, and any mismatch is an error - callers
+/// close the connection. The body is streamed in chunks with an
+/// incremental MAC (M-2): memory grows only with bytes received.
 pub(crate) async fn read_secure_frame<R>(
     r: &mut R,
     rx: &mut RxState,
+) -> Result<Option<(u8, Vec<u8>)>>
+where
+    R: tokio::io::AsyncRead + Unpin + Send,
+{
+    read_secure_frame_with_timeout(r, rx, frame_read_timeout()).await
+}
+
+/// [`read_secure_frame`] with an explicit per-frame read deadline
+/// (B1): the deadline starts once the header (len/seq/type) is in
+/// and is not extended by arriving chunks, so a declared-but-
+/// stalled bulk frame fails instead of pinning the connection task
+/// forever. `timeout == 0` disables.
+pub(crate) async fn read_secure_frame_with_timeout<R>(
+    r: &mut R,
+    rx: &mut RxState,
+    timeout: Duration,
 ) -> Result<Option<(u8, Vec<u8>)>>
 where
     R: tokio::io::AsyncRead + Unpin + Send,
@@ -424,11 +473,66 @@ where
             rx.seq
         )));
     }
+    // M-2: the type byte is known before the body, so cap the frame
+    // by message type *before* reading any payload: control frames
+    // (heartbeat/ack/admin/vote/subscribe/errors) are small; only
+    // entries and snapshot chunks may be large.
+    let cap = frame_type_cap(ty);
+    if len > cap {
+        return Err(Error::Repl(format!(
+            "replication frame type {ty} length {len} exceeds its \
+             {cap}-byte cap; closing connection"
+        )));
+    }
     let payload_len = len - SECURE_FRAME_OVERHEAD;
-    let mut buf = vec![0u8; payload_len + FRAME_MAC_LEN];
-    r.read_exact(&mut buf).await.map_err(Error::Io)?;
-    let expected_mac = frame_mac(&rx.key, seq, len as u32, ty, &buf[..payload_len]);
-    if !crate::rng::constant_time_eq(&expected_mac, &buf[payload_len..]) {
+    // Stream the body in chunks, feeding the MAC incrementally and
+    // growing the buffer only as bytes actually arrive: a peer that
+    // declares a huge frame and stalls pins one 8 KiB chunk, not the
+    // declared length (the old code allocated `payload_len + 32`
+    // before verifying anything).
+    use hmac::{Hmac, KeyInit, Mac};
+    use sha2::Sha256;
+    type HmacSha256 = Hmac<Sha256>;
+    let mut mac = HmacSha256::new_from_slice(&rx.key).expect("hmac accepts any key length");
+    mac.update(&seq.to_le_bytes());
+    mac.update(&(len as u32).to_le_bytes());
+    mac.update(&[ty]);
+    let mut buf: Vec<u8> = Vec::new();
+    let mut chunk = [0u8; 8192];
+    let mut remaining = payload_len;
+    // B1: fixed deadline from declaration; arriving chunks do not
+    // extend it. Covers the MAC trailer too.
+    let deadline = (!timeout.is_zero()).then(|| tokio::time::Instant::now() + timeout);
+    let timed_out = || {
+        Error::Repl(format!(
+            "timed out reading replication frame body after {timeout:?} \
+             (declared {payload_len} payload bytes); closing connection"
+        ))
+    };
+    while remaining > 0 {
+        let want = remaining.min(chunk.len());
+        let read = r.read_exact(&mut chunk[..want]);
+        match deadline {
+            Some(d) => tokio::time::timeout_at(d, read)
+                .await
+                .map_err(|_| timed_out())?
+                .map_err(Error::Io)?,
+            None => read.await.map_err(Error::Io)?,
+        };
+        mac.update(&chunk[..want]);
+        buf.extend_from_slice(&chunk[..want]);
+        remaining -= want;
+    }
+    let mut mac_buf = [0u8; FRAME_MAC_LEN];
+    match deadline {
+        Some(d) => tokio::time::timeout_at(d, r.read_exact(&mut mac_buf))
+            .await
+            .map_err(|_| timed_out())?
+            .map_err(Error::Io)?,
+        None => r.read_exact(&mut mac_buf).await.map_err(Error::Io)?,
+    };
+    let expected_mac = mac.finalize().into_bytes();
+    if !crate::rng::constant_time_eq(&expected_mac, &mac_buf) {
         return Err(Error::Repl(
             "replication frame authentication failed (MAC mismatch); \
              closing connection"
@@ -438,7 +542,6 @@ where
     rx.seq = seq.checked_add(1).ok_or_else(|| {
         Error::Repl("replication frame sequence exhausted; closing connection".into())
     })?;
-    buf.truncate(payload_len);
     Ok(Some((ty, buf)))
 }
 
@@ -618,6 +721,15 @@ pub struct NodeConfig {
     pub listen_addr: Option<String>,
     /// Leader `host:port` to follow (follower loop runs while role=Replica).
     pub follow_addr: Option<String>,
+    /// Explicit opt-in to the no-secret loopback mode (M-1): without
+    /// a cluster secret, any local process can complete the
+    /// handshake, so the listener/follower refuses to start unless
+    /// this is set (loopback bind only - a non-loopback bind without
+    /// a secret is refused regardless). Even in this mode the
+    /// mutating admin operations require a secret (see
+    /// `handle_conn`). The binary surfaces this as
+    /// `--repl-insecure-loopback` and logs a startup WARNING.
+    pub allow_insecure_loopback: bool,
 }
 
 pub struct NodeHandle {
@@ -676,6 +788,33 @@ pub async fn start_node(
     let conns: Arc<std::sync::Mutex<Vec<tokio::task::JoinHandle<()>>>> =
         Arc::new(std::sync::Mutex::new(Vec::new()));
     let mut repl_addr = None;
+    // M-1: without a cluster secret the handshake proof is public
+    // knowledge (session keys are derivable from the transcript), so
+    // any local process gets replication read + admin. Refuse to
+    // start a listener (or a follower dialing out) in that mode
+    // unless the operator explicitly opted in for loopback via
+    // `allow_insecure_loopback` (`--repl-insecure-loopback`).
+    if (config.listen_addr.is_some() || config.follow_addr.is_some())
+        && config.secret.is_none()
+        && !config.allow_insecure_loopback
+    {
+        return Err(Error::Repl(
+            "refusing to enable replication without a cluster secret: pass \
+             --cluster-secret-file, or explicitly opt in to unauthenticated \
+             loopback mode with --repl-insecure-loopback (any local process \
+             then gets replication read access; mutating admin ops still \
+             require a secret)"
+                .into(),
+        ));
+    }
+    if config.secret.is_none() && config.allow_insecure_loopback {
+        eprintln!(
+            "[repl] WARNING: replication without a cluster secret \
+             (--repl-insecure-loopback): any local process can read the \
+             replication stream; mutating admin operations (promote, \
+             demote, compact, add-node, remove-node) refuse without a secret"
+        );
+    }
     if let Some(addr) = &config.listen_addr {
         state.set_serves_replicas();
         let bind: std::net::SocketAddr = addr
@@ -729,9 +868,22 @@ async fn serve_listener(
     conn_registry: Arc<std::sync::Mutex<Vec<tokio::task::JoinHandle<()>>>>,
 ) {
     let semaphore = Arc::new(tokio::sync::Semaphore::new(MAX_REPL_CONNECTIONS));
+    // M-4: failed handshake proofs are throttled by source address;
+    // the unauthenticated node id is only an additional pair dimension.
+    let auth_throttle = Arc::new(crate::auth_throttle::AuthThrottle::from_env());
+    let total_cap = MAX_REPL_CONNECTIONS.saturating_add(
+        (auth_throttle.parked_total_limit() as usize)
+            .saturating_mul(3)
+            .saturating_add(1024),
+    );
+    let total_sem = Arc::new(tokio::sync::Semaphore::new(total_cap));
     loop {
         match listener.accept().await {
             Ok((stream, peer)) => {
+                let total_permit = match Arc::clone(&total_sem).try_acquire_owned() {
+                    Ok(p) => p,
+                    Err(_) => continue,
+                };
                 // Bound concurrent connection tasks (including
                 // long-lived Subscribe sessions) before spawning.
                 let permit = match Arc::clone(&semaphore).try_acquire_owned() {
@@ -744,9 +896,10 @@ async fn serve_listener(
                 let eng = Arc::clone(&engine);
                 let st = Arc::clone(&state);
                 let sec = secret.clone();
+                let throttle = Arc::clone(&auth_throttle);
                 let handle = tokio::spawn(async move {
-                    let _permit = permit;
-                    let _ = handle_conn(stream, peer, eng, st, sec).await;
+                    let _total_permit = total_permit;
+                    let _ = handle_conn(stream, peer, eng, st, sec, throttle, permit).await;
                 });
                 // Tracked so NodeHandle::shutdown drops the socket
                 // (see NodeHandle::conns); finished handles pruned.
@@ -783,12 +936,16 @@ fn log_version_refusal(message: &str) {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn do_handshake_server(
     read: &mut tokio::net::tcp::OwnedReadHalf,
     write: &mut tokio::net::tcp::OwnedWriteHalf,
     state: &ReplState,
     secret: &Option<Vec<u8>>,
     peer_is_loopback: bool,
+    auth_throttle: &crate::auth_throttle::AuthThrottle,
+    peer_ip: std::net::IpAddr,
+    permit: &mut Option<tokio::sync::OwnedSemaphorePermit>,
 ) -> Result<HelloInfo> {
     let nonce_server = random_nonce()?;
     let term_server = state.term();
@@ -838,15 +995,46 @@ async fn do_handshake_server(
         &node_server,
         &node_id,
     );
+    // Round 6: the global throttle key is the SOURCE ADDRESS, never
+    // the unauthenticated attacker-chosen node id (rotating the id
+    // cannot buy a fresh global counter). The node id remains only
+    // an additional soft pair dimension. Verify first; only a
+    // verified mismatch parks (or, with the parked budget full, is
+    // held until the horizon and closed with no answer).
     match secret {
         Some(sec) => {
             let expected = hmac256(sec, &[CLIENT_PROOF_LABEL, &transcript]);
             if !crate::rng::constant_time_eq(&expected, &proof) {
-                let msg = "authentication failed: client proof mismatch \
-                           (wrong cluster secret or unauthenticated/old-format peer refused)";
-                let _ = write_plain_frame_timeout(write, MSG_ERROR, &handshake_error(msg)).await;
+                let global_key = format!("repl-src:{peer_ip}");
+                if auth_throttle.enabled() {
+                    match auth_throttle.claim_failure_scoped(peer_ip, &node_id, &global_key) {
+                        crate::auth_throttle::FailureDecision::Delayed(wait, failure) => {
+                            if !wait.is_zero() {
+                                let _ = permit.take();
+                                tokio::time::sleep(wait).await;
+                            }
+                            drop(failure);
+                            let msg = "authentication failed: client proof mismatch \
+                                       (wrong cluster secret or unauthenticated/old-format peer refused)";
+                            let _ =
+                                write_plain_frame_timeout(write, MSG_ERROR, &handshake_error(msg))
+                                    .await;
+                        }
+                        crate::auth_throttle::FailureDecision::DropAfter(wait) => {
+                            let _ = permit.take();
+                            tokio::time::sleep(wait).await;
+                            // No answer after the horizon hold.
+                        }
+                    }
+                } else {
+                    let msg = "authentication failed: client proof mismatch \
+                               (wrong cluster secret or unauthenticated/old-format peer refused)";
+                    let _ =
+                        write_plain_frame_timeout(write, MSG_ERROR, &handshake_error(msg)).await;
+                }
                 return Err(Error::Repl("replication authentication failed".into()));
             }
+            auth_throttle.record_success_scoped(peer_ip, &node_id, &format!("repl-src:{peer_ip}"));
         }
         None => {
             if !peer_is_loopback {
@@ -894,7 +1082,10 @@ async fn handle_conn(
     engine: Arc<crate::Engine>,
     state: Arc<ReplState>,
     secret: Option<Vec<u8>>,
+    auth_throttle: Arc<crate::auth_throttle::AuthThrottle>,
+    permit: tokio::sync::OwnedSemaphorePermit,
 ) -> Result<()> {
+    let mut permit = Some(permit);
     let (mut read, mut write) = stream.into_split();
     let hello = do_handshake_server(
         &mut read,
@@ -902,6 +1093,9 @@ async fn handle_conn(
         &state,
         &secret,
         peer.ip().is_loopback(),
+        &auth_throttle,
+        peer.ip(),
+        &mut permit,
     )
     .await?;
     let HelloInfo {
@@ -977,7 +1171,23 @@ async fn handle_conn(
         let mut r = Reader::new(&body);
         let op = r.string()?;
         let arg = r.string()?;
-        let reply = execute_admin(&engine, &state, &op, &arg).await;
+        // M-1: in no-secret loopback mode the handshake proves
+        // nothing, so mutating admin operations refuse outright;
+        // only a secret-knowing peer (or a local operator calling
+        // `execute_admin` in-process) may run them. Read-only
+        // status stays available for local diagnostics.
+        let reply = if secret.is_none()
+            && matches!(
+                op.as_str(),
+                "promote" | "demote" | "compact" | "add-node" | "remove-node"
+            ) {
+            format!(
+                "error: admin operation {op:?} requires a cluster secret; \
+                 refusing in no-secret loopback mode"
+            )
+        } else {
+            execute_admin(&engine, &state, &op, &arg).await
+        };
         let mut payload = Vec::new();
         w_str(&mut payload, &reply);
         write_secure_frame(&mut write, &mut tx, MSG_ADMIN_RESPONSE, &payload).await?;
@@ -1830,6 +2040,33 @@ async fn follower_session(
                 let mut r = Reader::new(&body);
                 let count = r.u32().unwrap_or(0);
                 let mut diverged = false;
+                // F1 (durability audit): append the whole frame
+                // first, wait for ONE group-commit fsync wave
+                // (`wait_synced_through`), and only then apply and
+                // ack. Previously this path applied and acked
+                // straight off `append_at` under `WalSync::Batch`,
+                // so a replica ack rested on page-cache bytes and
+                // kept flowing after a sticky WAL sync failure —
+                // `--ack-mode replicas=N` client-acks were not
+                // power-loss durable on the replica copy. Holding
+                // the wait until here keeps one fsync per frame
+                // (the leader ships up to 128 records per frame),
+                // not one per record.
+                //
+                // Hold the repl write lock across the overlap
+                // re-checks, `append_at`, the sync wait, and apply:
+                // a concurrent manual `promote` also takes it for
+                // its whole truncate-tail + TermStart-append +
+                // apply sequence. Without the lock spanning
+                // append_at, promote could truncate this record's
+                // seq and reuse it for TermStart between our WAL
+                // append and our apply — the stale record would
+                // then apply ghost rows the new leader's log does
+                // not contain (promote's truncation narrowed that
+                // race to append-vs-apply; this closes it).
+                let _repl_lock = engine.repl_write_lock().lock();
+                let mut to_apply: Vec<LogRecord> = Vec::new();
+                let mut appended_through: u64 = 0;
                 for _ in 0..count {
                     let frame_bytes = match r.bytes() {
                         Ok(b) => b,
@@ -1849,19 +2086,6 @@ async fn follower_session(
                             return Err(refuse_undecodable_record(state, &e));
                         }
                     };
-                    // Hold the repl write lock across the overlap
-                    // re-check, `append_at`, and apply: a concurrent
-                    // manual `promote` also takes it for its whole
-                    // truncate-tail + TermStart-append + apply
-                    // sequence. Without the lock spanning append_at,
-                    // promote could truncate this record's seq and
-                    // reuse it for TermStart between our WAL append
-                    // and our apply — the stale record would then
-                    // apply ghost rows the new leader's log does not
-                    // contain (promote's truncation narrowed that
-                    // race to append-vs-apply; this closes it).
-                    // The lock drops at every continue/break below.
-                    let _repl_lock = engine.repl_write_lock().lock();
                     // Divergence: overlapping seq whose record differs
                     // from ours at the same seq (see
                     // `overlap_record_diverged`).
@@ -1882,7 +2106,9 @@ async fn follower_session(
                     }
                     if let Some(wal) = state.wal() {
                         match wal.append_at(&record) {
-                            Ok(_) => {}
+                            Ok(_) => {
+                                appended_through = appended_through.max(record.seq);
+                            }
                             Err(Error::LogGap(_)) => {
                                 // Out of order: will resubscribe below.
                                 continue;
@@ -1899,7 +2125,24 @@ async fn follower_session(
                     } else {
                         return Err(Error::Repl("follower WAL not open".into()));
                     }
-                    match engine.apply_log_record_locked(&record) {
+                    to_apply.push(record);
+                }
+                // Durable before apply/ack: one fsync wave covers
+                // the frame. On failure (including a sticky
+                // `sync_error` from an earlier wave) the session
+                // ends WITHOUT an ack for this frame — the leader
+                // treats the replica as not acked and the client
+                // write is not acked on this copy. Appended-but-
+                // unapplied records stay in the WAL; the resend
+                // after reconnect finds them as duplicates
+                // (`append_at` Ok(false)), re-waits, and applies.
+                if appended_through > 0 {
+                    if let Some(wal) = state.wal() {
+                        wal.wait_synced_through(appended_through)?;
+                    }
+                }
+                for record in &to_apply {
+                    match engine.apply_log_record_locked(record) {
                         Ok(()) => {}
                         Err(Error::LogGap(_)) => {
                             // Store position moved (e.g. torn recovery needed
@@ -1948,6 +2191,7 @@ async fn follower_session(
                         let _ = state.set_term(record.term);
                     }
                 }
+                drop(_repl_lock);
                 // Our ack tells the leader it may client-ack up to
                 // here: raise the cross-term acked floor before
                 // sending (see `ReplState::note_own_ack`).
@@ -2274,6 +2518,7 @@ mod tests {
             engine,
             state,
             NodeConfig {
+                allow_insecure_loopback: true,
                 secret: None,
                 listen_addr: Some("127.0.0.1:0".to_string()),
                 follow_addr: None,
@@ -2511,6 +2756,151 @@ mod tests {
         bytes.extend_from_slice(&[0u8; 5]);
         let mut reader = std::io::Cursor::new(bytes);
         assert!(read_secure_frame(&mut reader, &mut rx).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn secure_frame_small_type_cap_rejected_from_header() {
+        // M-2: a heartbeat declaring more than the small-type cap is
+        // refused from the header alone - no body is read/buffered.
+        let len = (MAX_SMALL_FRAME + 1) as u32;
+        let mut bytes = Vec::new();
+        w_u32(&mut bytes, len);
+        bytes.extend_from_slice(&0u64.to_le_bytes()); // seq 0
+        bytes.push(MSG_HEARTBEAT);
+        let mut rx = RxState::new(key(13));
+        let mut reader = std::io::Cursor::new(bytes);
+        let err = read_secure_frame(&mut reader, &mut rx)
+            .await
+            .expect_err("oversized heartbeat");
+        assert!(err.to_string().contains("cap"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn secure_frame_declared_huge_body_is_not_preallocated() {
+        // M-2: declaring a 256 MiB entries frame and stalling must
+        // not complete the read (no declared-length allocation is
+        // waiting on the body; the reader streams in chunks).
+        use tokio::io::AsyncWriteExt;
+        let (mut client, mut server) = tokio::io::duplex(64 * 1024);
+        let mut head = Vec::new();
+        w_u32(&mut head, MAX_FRAME as u32);
+        head.extend_from_slice(&0u64.to_le_bytes());
+        head.push(MSG_ENTRIES);
+        client.write_all(&head).await.expect("write head");
+        client
+            .write_all(&[7u8; 100])
+            .await
+            .expect("write partial body");
+        client.flush().await.expect("flush");
+        let mut rx = RxState::new(key(13));
+        let read_task = tokio::spawn(async move { read_secure_frame(&mut server, &mut rx).await });
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(
+            !read_task.is_finished(),
+            "stalled declared-huge frame must pend on the stream, \
+             not on a huge pre-allocated buffer that fills instantly"
+        );
+        drop(client);
+        let joined = tokio::time::timeout(Duration::from_secs(5), read_task)
+            .await
+            .expect("reader must end on EOF")
+            .expect("join");
+        assert!(joined.is_err(), "truncated huge frame must error");
+    }
+
+    #[tokio::test]
+    async fn secure_frame_stalled_body_times_out() {
+        // B1: a header declaring a bulk frame whose body stalls
+        // must fail at the per-frame read deadline, not pend
+        // forever on the connection task.
+        use tokio::io::AsyncWriteExt;
+        let (mut client, mut server) = tokio::io::duplex(64 * 1024);
+        let mut head = Vec::new();
+        w_u32(&mut head, MAX_FRAME as u32);
+        head.extend_from_slice(&0u64.to_le_bytes());
+        head.push(MSG_ENTRIES);
+        client.write_all(&head).await.expect("write head");
+        client.flush().await.expect("flush");
+        let mut rx = RxState::new(key(13));
+        let joined = tokio::time::timeout(
+            Duration::from_secs(5),
+            read_secure_frame_with_timeout(&mut server, &mut rx, Duration::from_millis(50)),
+        )
+        .await
+        .expect("reader must finish at the deadline");
+        let err = joined.expect_err("stalled body must time out");
+        assert!(err.to_string().contains("timed out"), "{err}");
+        drop(client);
+    }
+
+    #[tokio::test]
+    async fn start_node_refuses_no_secret_without_opt_in() {
+        // M-1: enabling the replication listener with no secret and
+        // no explicit insecure-loopback opt-in is refused.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().to_path_buf();
+        let state = ReplState::new(root.clone(), crate::repl::state::ReplConfig::default())
+            .expect("repl state");
+        let opts = crate::EngineOptions {
+            replication: Some(state.clone()),
+            ..Default::default()
+        };
+        let engine = Arc::new(
+            crate::Engine::open_with_options(root.to_str().expect("root utf8"), opts)
+                .expect("engine"),
+        );
+        let err = match start_node(
+            Arc::clone(&engine),
+            Arc::clone(&state),
+            NodeConfig {
+                allow_insecure_loopback: false,
+                secret: None,
+                listen_addr: Some("127.0.0.1:0".to_string()),
+                follow_addr: None,
+            },
+        )
+        .await
+        {
+            Ok(_) => panic!("no-secret listener without opt-in must refuse"),
+            Err(e) => e,
+        };
+        assert!(
+            err.to_string().contains("refusing to enable replication"),
+            "{err}"
+        );
+
+        // With the explicit opt-in it starts, but mutating admin ops
+        // still require a secret; status remains available.
+        let handle = start_node(
+            engine,
+            state,
+            NodeConfig {
+                allow_insecure_loopback: true,
+                secret: None,
+                listen_addr: Some("127.0.0.1:0".to_string()),
+                follow_addr: None,
+            },
+        )
+        .await
+        .expect("insecure-loopback opt-in starts");
+        let addr = handle.repl_addr().expect("repl addr").to_string();
+        for op in ["promote", "demote", "compact", "add-node", "remove-node"] {
+            let reply = admin_command(&addr, &None, "test-node", op, "1")
+                .await
+                .expect("admin reply");
+            assert!(
+                reply.contains("requires a cluster secret"),
+                "{op} must refuse without a secret, got: {reply}"
+            );
+        }
+        let status = admin_command(&addr, &None, "test-node", "status", "")
+            .await
+            .expect("status reply");
+        assert!(
+            !status.contains("requires a cluster secret"),
+            "status stays available in loopback mode: {status}"
+        );
+        handle.shutdown();
     }
 
     #[test]

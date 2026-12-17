@@ -3523,6 +3523,14 @@ fn abort_open_txs_on_leader(engine: &Arc<crate::Engine>, rt: &RaftRuntime, state
             return;
         }
         let mut all_ok = true;
+        // Log indices of submitted aborts; awaited AFTER the gate +
+        // barrier drop below (HIGH-1 lock order). The SM apply of
+        // TX_ABORT / DELETE_ABORT takes the table commit/delete
+        // guards, which a concurrent COPY commit or unique INSERT
+        // can hold while it waits for the write gate / submit lock -
+        // waiting for apply under the gate here would close that
+        // ABBA cycle.
+        let mut waits: Vec<u64> = Vec::new();
         {
             let _gate = rt.lock_write_gate();
             let barrier = match rt.pipeline_barrier_begin(state) {
@@ -3552,11 +3560,7 @@ fn abort_open_txs_on_leader(engine: &Arc<crate::Engine>, rt: &RaftRuntime, state
                     }
                 };
                 match rt.await_pipeline_reply(rx) {
-                    Ok(idx) => {
-                        if !state.wait_for_seq(idx + 1, Duration::from_secs(65)) {
-                            all_ok = false;
-                        }
-                    }
+                    Ok(idx) => waits.push(idx + 1),
                     Err(_) => all_ok = false,
                 }
             }
@@ -3579,15 +3583,16 @@ fn abort_open_txs_on_leader(engine: &Arc<crate::Engine>, rt: &RaftRuntime, state
                     }
                 };
                 match rt.await_pipeline_reply(rx) {
-                    Ok(idx) => {
-                        if !state.wait_for_seq(idx + 1, Duration::from_secs(65)) {
-                            all_ok = false;
-                        }
-                    }
+                    Ok(idx) => waits.push(idx + 1),
                     Err(_) => all_ok = false,
                 }
             }
             drop(barrier);
+        }
+        for target in waits {
+            if !state.wait_for_seq(target, Duration::from_secs(65)) {
+                all_ok = false;
+            }
         }
         if all_ok {
             return;

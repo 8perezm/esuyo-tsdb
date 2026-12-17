@@ -1907,13 +1907,25 @@ impl crate::Engine {
         if tables.is_empty() && disk.is_empty() {
             return Ok(0);
         }
-        let handles = self.resolve_tx_dml_handles(tables, disk)?;
+        let mut handles = self.resolve_tx_dml_handles(tables, disk)?;
+        handles.sort_by(|a, b| a.0.cmp(&b.0));
         if handles.is_empty() {
             return Ok(0);
         }
         let mode = crate::sql::exec::copy_tx_mode(self)?;
         match mode {
             crate::sql::exec::CopyTxMode::Standalone => {
+                // Same guard order as the Raft group commit
+                // (docs/design/RAFT-COMMIT-GUARDS.md): per-table
+                // delete guards first (serializes the commit-time
+                // PK/UNIQUE revalidation in build_tx_dml_commit
+                // against concurrent INSERT/COPY check-then-append),
+                // then commit guards. Apply is inline on this
+                // thread, so both stay held across it.
+                let _delete_guards: Vec<_> = handles
+                    .iter()
+                    .map(|(_, h)| h.delete_guard(cancel))
+                    .collect::<Result<Vec<_>>>()?;
                 let _guards: Vec<_> = handles.iter().map(|(_, h)| h.commit_guard()).collect();
                 let (commit, rows) = self.build_tx_dml_commit(&handles, tables, disk)?;
                 if commit.tables.is_empty() {
@@ -1941,9 +1953,24 @@ impl crate::Engine {
                 let state = self
                     .replication()
                     .ok_or_else(|| Error::Repl("replication not configured".into()))?;
+                // Guard order (docs/design/RAFT-COMMIT-GUARDS.md):
+                // delete guards (sorted) -> pipeline barrier ->
+                // commit guards (sorted) -> repl write lock ->
+                // precheck/submit. Manual apply runs inline on
+                // this thread under the repl lock; the delete
+                // guards keep the commit-time PK/UNIQUE
+                // revalidation atomic against concurrent
+                // check-then-append writers, and stay held across
+                // the ack wait (apply never takes them).
+                let _delete_guards: Vec<_> = handles
+                    .iter()
+                    .map(|(_, h)| h.delete_guard(cancel))
+                    .collect::<Result<Vec<_>>>()?;
                 let _barrier = state.pipeline_barrier_begin_cancellable(&|| {
                     crate::sql::cancel::check_token(cancel)
                 })?;
+                let _commit_guards: Vec<_> =
+                    handles.iter().map(|(_, h)| h.commit_guard()).collect();
                 let _lock = crate::sql::exec::lock_repl_write_cancellable(self, cancel)?;
                 if !state.is_write_allowed() {
                     return Err(state.read_only_error());
@@ -1955,6 +1982,7 @@ impl crate::Engine {
                 crate::sql::cancel::check_token(cancel)?;
                 let rec =
                     self.log_and_apply_locked(crate::repl::RecordKind::TxDmlCommit(commit))?;
+                drop(_commit_guards);
                 self.wait_ack_mode(rec.seq)?;
                 Ok(rows)
             }
@@ -1968,15 +1996,49 @@ impl crate::Engine {
                         .raft_runtime()
                         .ok_or_else(|| Error::Repl("raft runtime missing".into()))?;
                     rt.ensure_leader_for_write()?;
+                    // Guard order (docs/design/RAFT-COMMIT-GUARDS.md,
+                    // mirrored from commit_txs_group_raft): per-table
+                    // delete guards (sorted by table name) -> write
+                    // gate -> pipeline barrier -> per-table commit
+                    // guards (sorted) -> precheck/submit -> drop
+                    // commit guards -> await reply -> drop the rest.
+                    // The barrier's apply wait runs with no commit
+                    // guard held (an earlier TxAbort/TxCommit apply
+                    // needing one cannot deadlock against this
+                    // proposer); the delete guards stay held across
+                    // the reply wait so no concurrent INSERT/COPY
+                    // can pass its unique check against pre-apply
+                    // state and append duplicates after this commit
+                    // applies; the commit guards drop right after
+                    // log submit so the SM apply can take them.
+                    let mut _delete_guards = Vec::with_capacity(handles.len());
+                    for (_, h) in &handles {
+                        _delete_guards.push(h.delete_guard(cancel)?);
+                    }
                     let _gate = rt.lock_write_gate();
                     let _barrier = rt.pipeline_barrier_begin(&state)?;
-                    rt.wait_applied_through_log(&state)?;
+                    let mut _commit_guards = Vec::with_capacity(handles.len());
+                    for (_, h) in &handles {
+                        _commit_guards.push(h.commit_guard());
+                    }
                     let (commit, rows) = self.build_tx_dml_commit(&handles, tables, disk)?;
                     if commit.tables.is_empty() {
                         return Ok(0);
                     }
                     crate::sql::cancel::check_token(cancel)?;
-                    rt.propose_blocking(vec![crate::repl::RecordKind::TxDmlCommit(commit)])?;
+                    let rx =
+                        rt.pipeline_submit(vec![crate::repl::RecordKind::TxDmlCommit(commit)])?;
+                    drop(_commit_guards);
+                    let idx = rt.await_pipeline_reply(rx)?;
+                    drop(_delete_guards);
+                    drop(_barrier);
+                    drop(_gate);
+                    if !state.wait_for_seq(idx + 1, std::time::Duration::from_secs(65)) {
+                        return Err(Error::OutcomeUnknown(format!(
+                            "raft entry {idx} committed but not yet applied on this leader; \
+                             outcome unknown — re-read the row count before retrying"
+                        )));
+                    }
                     Ok(rows)
                 }
                 #[cfg(not(feature = "server"))]
@@ -2262,7 +2324,7 @@ impl crate::Engine {
         }
         let mut txs: Vec<(CopyTxState, Arc<TableHandle>)> = Vec::with_capacity(per_table.len());
         for (_name, handle, _parts) in &per_table {
-            txs.push((CopyTxState::new(self, handle)?, Arc::clone(handle)));
+            txs.push((CopyTxState::new(self, handle, None)?, Arc::clone(handle)));
         }
         // Land every table invisibly first; any land failure aborts
         // all of them and publishes nothing.

@@ -397,6 +397,35 @@ replicated and recovered as above.
 6. **COPY into keyed tables** is still refused (`0A000`,
    pre-existing limitation); use `INSERT … ON CONFLICT`. COPY TO by a
    session with staged/overlay changes is refused (§1.2).
+7. **Unique enforcement is deferred to `COMMIT` inside a block**
+   (found by the 2026-12-17 differential proof, `scripts/txdml_proof/`):
+   a staged `INSERT` duplicating a PK or a UNIQUE-index key succeeds
+   as a statement and the whole block fails `COMMIT` with `23505`
+   (nothing published). PostgreSQL raises `23505` at the `INSERT` and
+   the block enters the failed state, from which `ROLLBACK TO
+   SAVEPOINT` can resume the outer transaction; here the block is
+   lost instead. Final committed contents agree in both. Known
+   deviation from the PostgreSQL 18 behaviour the owner asked for;
+   statement-time checking against the effective overlay is the fix
+   when it is scheduled.
+8. **Staged `TRUNCATE` does not exclude readers.** PostgreSQL takes
+   an `AccessExclusive` lock, so concurrent readers block until the
+   block ends; esuyo readers keep seeing the committed rows (correct
+   visibility, no lock wait). Writers are still serialized by the
+   table-granularity locks / commit-time generation checks.
+9. **Same-session `UPDATE`-then-`TRUNCATE` of one table in a block**
+   fails `COMMIT` with retryable `40001` (the `UPDATE`'s recorded
+   touch sees the truncate's layout-generation bump), where
+   PostgreSQL commits the truncated state. Prefer
+   truncate-then-write, or split the block. (First recorded in
+   `docs/merge-txdml.md`.)
+10. **Isolation level selection is cosmetic.** The level actually
+    provided is read committed (§1.2, with the snapshot-isolated
+    shadow exception). `SET TRANSACTION ISOLATION LEVEL …` is
+    remembered so `SHOW transaction_isolation` reports it back, but
+    `SERIALIZABLE` / `REPEATABLE READ` do not change execution:
+    no serialization-failure (`40001`) detection beyond the
+    optimistic shadow/touch checks above is promised for them.
 
 ## 4. Crash matrix
 
@@ -468,3 +497,15 @@ replicated and recovered as above.
   commit/rollback, duplicate PK, follower catch-up, leader failover),
   `copy_truncate.py` (COPY/TRUNCATE differential incl. keyed PK index),
   `perf_ab.py` (autocommit + INSERT-only tx A/B, <2% regression gate).
+- Second-round proofs in `scripts/txdml_proof/` (2026-12-17, against
+  merged main): `diff2.py` (2000 fresh-seed scenarios over keyed +
+  unkeyed + unique-index tables incl. in-tx TRUNCATE vs PostgreSQL
+  18.7 — 0 unexplained differences; deviations in §3 items 7–9),
+  `kill9_proof.py` (200 cycles × staged/during-commit/after-commit),
+  `raft_proof.py` (30 rounds: commit-through-leader identity, leader
+  kill during COMMIT, follower restart catch-up, lagging follower
+  under live tx load), `concurrency_proof.py` (same-row race
+  classification vs PostgreSQL — wait + re-evaluate matches; races
+  vs INSERT/COPY/SEAL/VACUUM/ALTER/DROP; 16-session mixed load with
+  watchdog). Result JSONs are copied to
+  `scripts/txdml_proof/results/`.

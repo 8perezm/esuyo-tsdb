@@ -427,6 +427,59 @@ pub enum QueryPlan {
     /// `left INTERSECT [ALL] right` / `left EXCEPT [ALL] right` with
     /// ordering/limit over the whole result.
     SetOp(Box<SetOpPlan>),
+    /// A query-shape `VALUES (...)` list: one flat node holding every
+    /// row (H2-1). Folding rows into a left-deep `Union` chain made
+    /// planning, evaluation and `Box` drop recurse once per row, so
+    /// ~30k rows overflowed a worker stack and aborted the server.
+    Values(Box<ValuesPlan>),
+}
+
+/// Maximum rows in one query-shape `VALUES` list (H2-1). The flat
+/// [`ValuesPlan`] node makes planning/evaluation/drop iterative, so
+/// this is a defensive bound against unbounded statement memory,
+/// not a stack-depth limit: 1,000,000 rows are accepted (PostgreSQL
+/// imposes no small limit here). Larger lists fail with SQLSTATE
+/// `54001` via [`Error::StackDepthExceeded`].
+pub const MAX_VALUES_ROWS: usize = 1_000_000;
+
+/// A planned query-shape `VALUES`: every cell in flat row-major
+/// vectors — no per-row plan nodes, no recursion, and (B2) no
+/// per-row `Vec<Expr>` either. Literal cells (the overwhelmingly
+/// common case, e.g. `(1),(2),...`) are stored directly as
+/// [`Value`]s in `values`; a non-literal cell keeps a placeholder
+/// `Value::Null` there and its planned expression in the parallel
+/// `exprs` slot. Per-cell plan storage is therefore
+/// `size_of::<Value>() + size_of::<Option<Box<Expr>>>()` (~40 B)
+/// instead of a heap `Vec` per row plus a full-size `Expr`
+/// (~100+ B) per cell.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ValuesPlan {
+    /// Number of columns per row.
+    pub width: usize,
+    /// Flat row-major cell values (`rows * width` entries); literal
+    /// cells hold their value here.
+    pub values: Vec<Value>,
+    /// Flat row-major planned expressions, parallel to `values`:
+    /// `Some` only for non-literal cells.
+    pub exprs: Vec<Option<Box<Expr>>>,
+    /// Unified output types (one per column).
+    pub output_types: Vec<SqlType>,
+    /// Output column names (`column1`, `column2`, ... unless renamed
+    /// by a table-function fixup).
+    pub output_names: Vec<String>,
+    /// `ORDER BY` over the whole list (columns index the output).
+    pub order_by: Vec<OrderItem>,
+    /// `LIMIT` (`None` = unlimited).
+    pub limit: Option<usize>,
+    /// `OFFSET` rows.
+    pub offset: usize,
+}
+
+impl ValuesPlan {
+    /// Number of rows (`values.len() / width`).
+    pub fn row_count(&self) -> usize {
+        self.values.len().checked_div(self.width).unwrap_or(0)
+    }
 }
 
 /// Which set operation a [`SetOpPlan`] applies.
@@ -496,6 +549,7 @@ impl QueryPlan {
             QueryPlan::Select(sel) => sel.output_names(),
             QueryPlan::Union(u) => u.left.output_names(),
             QueryPlan::SetOp(s) => s.left.output_names(),
+            QueryPlan::Values(v) => v.output_names.clone(),
         }
     }
 
@@ -505,6 +559,7 @@ impl QueryPlan {
             QueryPlan::Select(sel) => sel.output_types(),
             QueryPlan::Union(u) => u.output_types.clone(),
             QueryPlan::SetOp(s) => s.output_types.clone(),
+            QueryPlan::Values(v) => v.output_types.clone(),
         }
     }
 
@@ -679,14 +734,23 @@ pub struct InsertPlan {
 }
 
 /// A planned `INSERT … ON CONFLICT …` action. The conflict target
-/// was validated at plan time against the target's PRIMARY KEY;
-/// `DO UPDATE` expressions are planned over the combined scope
+/// was validated at plan time against the target's PRIMARY KEY or
+/// any UNIQUE secondary index (PostgreSQL inference); `DO UPDATE`
+/// expressions are planned over the combined scope
 /// (target columns `0..n`, `EXCLUDED` columns `n..2n`) and rewritten
 /// per conflicting row at execution (`super::keyed::substitute_excluded`).
 #[derive(Debug, Clone)]
 pub struct OnConflictPlan {
     /// What to do with a conflicting proposed row.
     pub action: OnConflictActionPlan,
+    /// Whether a conflict target (`(cols)` or `ON CONSTRAINT`) was
+    /// explicitly given. Without one, `DO NOTHING` catches conflicts
+    /// on ANY unique index (PostgreSQL semantics).
+    pub has_target: bool,
+    /// Schema indexes of the matched arbiter unique index (PRIMARY
+    /// KEY or UNIQUE secondary), in index-column order. Empty when
+    /// no target was given.
+    pub arbiter_indexes: Vec<usize>,
 }
 
 /// The `DO NOTHING` / `DO UPDATE` half of an `ON CONFLICT` clause.
@@ -989,8 +1053,78 @@ impl SelectPlan {
 
     /// Output column types.
     pub fn output_types(&self) -> Vec<SqlType> {
-        self.projection.iter().map(|p| p.expr.ty()).collect()
+        // W1: under `SAMPLE BY ... FILL(LINEAR)`, integral-result
+        // aggregates projected directly (count, integer sums/min/max)
+        // interpolate in float and therefore report `float8`. The
+        // executor converts those aggregate columns to `Float` in
+        // `apply_sample_fill`; keeping the plan type in shape here is
+        // what makes the wire OID agree. Compound expressions over an
+        // aggregate keep the ordinary type (and the executor keeps
+        // integer interpolation for them), so scalar evaluation sees
+        // the value kind its planned type expects.
+        let linear_float = sample_linear_float_agg_flags(self);
+        self.projection
+            .iter()
+            .map(|p| {
+                if let Expr::Aggregate { id, .. } = &p.expr {
+                    if linear_float.get(*id).copied().unwrap_or(false) {
+                        return SqlType::Float;
+                    }
+                }
+                p.expr.ty()
+            })
+            .collect()
     }
+}
+
+/// Whether an aggregate's result is integral-valued (so LINEAR fill
+/// must interpolate it in float rather than rounding to an integer:
+/// a straight line between counts 1 and 2 passes through 1.5, and
+/// rounding it half-away made mirror gaps disagree). True numerics
+/// (a numeric-typed argument, `avg` results) keep exact decimal
+/// interpolation; float results are already float.
+pub(crate) fn linear_float_agg(def: &AggregateDef) -> bool {
+    let arg_ty = def.arg.as_ref().map(|a| a.ty());
+    match def.func {
+        AggFunc::Count => true,
+        AggFunc::Sum => matches!(arg_ty, Some(SqlType::Short | SqlType::Int | SqlType::Long)),
+        AggFunc::Min | AggFunc::Max => matches!(arg_ty, Some(t) if t.is_integer()),
+        _ => false,
+    }
+}
+
+/// Per-aggregate flags for W1: `true` for aggregates whose column the
+/// executor converts to `float8` under `FILL(LINEAR)`. Only direct
+/// projections participate; if any projection/`ORDER BY` item is a
+/// compound expression over an aggregate, every flag is cleared so
+/// those expressions keep evaluating against integer/numeric values
+/// exactly as their planned types require.
+pub(crate) fn sample_linear_float_agg_flags(plan: &SelectPlan) -> Vec<bool> {
+    let mut flags = vec![false; plan.aggregates.len()];
+    if !matches!(
+        plan.sample_by.as_ref().map(|s| &s.fill),
+        Some(FillSpec::Linear)
+    ) {
+        return flags;
+    }
+    let compound = plan
+        .projection
+        .iter()
+        .map(|p| &p.expr)
+        .chain(plan.order_by.iter().map(|o| &o.expr))
+        .any(|e| e.contains_aggregate() && !matches!(e, Expr::Aggregate { .. }));
+    if compound {
+        return flags;
+    }
+    for id in plan.projection.iter().filter_map(|p| match &p.expr {
+        Expr::Aggregate { id, .. } => Some(*id),
+        _ => None,
+    }) {
+        if plan.aggregates.get(id).is_some_and(linear_float_agg) {
+            flags[id] = true;
+        }
+    }
+    flags
 }
 
 // ---------------------------------------------------------------------------
@@ -3599,6 +3733,10 @@ fn fixup_table_function_outputs(
         match plan {
             QueryPlan::Union(u) => fixup_table_function_outputs(&mut u.left, declared, signature),
             QueryPlan::SetOp(s) => fixup_table_function_outputs(&mut s.left, declared, signature),
+            QueryPlan::Values(v) => {
+                v.output_names = declared.iter().map(|(n, _)| n.clone()).collect();
+                Ok(())
+            }
             QueryPlan::Select(_) => unreachable!(),
         }?;
         return Ok(());
@@ -5027,16 +5165,17 @@ fn plan_insert(
 }
 
 /// Plan an `INSERT … ON CONFLICT` clause against the target's
-/// PRIMARY KEY. Target validation mirrors PostgreSQL inference:
-/// the conflict target (columns as a set, or the constraint name
-/// `{table}_pkey`) must match the table's PRIMARY KEY exactly —
-/// anything else is [`Error::ConflictTargetMismatch`] (42P10), and
-/// ON CONFLICT on an unkeyed table likewise. `DO UPDATE`
-/// assignments/WHERE are planned over the combined scope
-/// target++EXCLUDED; unqualified references name the target row
-/// (PG rule), which the AST rewrite below arranges by qualifying
-/// bare column identifiers with the target qualifier before
-/// planning (the combined resolver would otherwise call them
+/// PRIMARY KEY or any UNIQUE secondary index. Target validation
+/// mirrors PostgreSQL inference: the conflict target (columns as a
+/// set, or the constraint name `{table}_pkey`) must match a unique
+/// index exactly — anything else is
+/// [`Error::ConflictTargetMismatch`] (42P10). Without a target,
+/// `DO NOTHING` catches conflicts on ANY unique index (PG
+/// semantics). `DO UPDATE` assignments/WHERE are planned over the
+/// combined scope target++EXCLUDED; unqualified references name the
+/// target row (PG rule), which the AST rewrite below arranges by
+/// qualifying bare column identifiers with the target qualifier
+/// before planning (the combined resolver would otherwise call them
 /// ambiguous).
 fn plan_on_conflict(
     engine: &crate::Engine,
@@ -5056,42 +5195,78 @@ fn plan_on_conflict(
     let schema = handle.schema().to_vec();
     let pk_names: Vec<String> = handle.primary_key().to_vec();
     let pk_constraint = super::keyed::pk_constraint_name(handle.name());
-    // Validate the conflict target (when given) against the PK.
+    // UNIQUE secondary indexes on the target (arbiter candidates
+    // alongside the PRIMARY KEY, per PostgreSQL inference).
+    let unique_defs: Vec<super::indexes::IndexDef> = engine
+        .indexes_for_table(table)
+        .iter()
+        .filter(|i| i.def.unique)
+        .map(|i| i.def.clone())
+        .collect();
+    let sets_equal_ci = |a: &[String], b: &[String]| -> bool {
+        if a.len() != b.len() {
+            return false;
+        }
+        let mut x: Vec<String> = a.iter().map(|s| s.to_ascii_lowercase()).collect();
+        let mut y: Vec<String> = b.iter().map(|s| s.to_ascii_lowercase()).collect();
+        x.sort();
+        y.sort();
+        x == y
+    };
+    let indexes_of = |cols: &[String]| -> Vec<usize> {
+        cols.iter()
+            .filter_map(|c| schema.iter().position(|s| s.name.eq_ignore_ascii_case(c)))
+            .collect()
+    };
+    // Validate the conflict target (when given) against the PK and
+    // every UNIQUE secondary index — PostgreSQL arbiter inference.
+    let mut has_target = false;
+    let mut arbiter_indexes: Vec<usize> = Vec::new();
     match &oc.conflict_target {
         None => {
             if matches!(oc.action, sast::OnConflictAction::DoUpdate(_)) {
                 return unsupported("ON CONFLICT DO UPDATE requires a conflict target");
             }
-            if pk_names.is_empty() {
-                // `ON CONFLICT DO NOTHING` without a target on an
-                // unkeyed table is a no-op in PG (nothing can
-                // conflict); accept it as plain DO NOTHING.
-            }
+            // `ON CONFLICT DO NOTHING` without a target catches
+            // conflicts on ANY unique index (PG semantics); on a
+            // table with none it is a plain INSERT.
         }
         Some(sast::ConflictTarget::Columns { columns, predicate }) => {
             if predicate.is_some() {
                 return unsupported("ON CONFLICT with a partial-index predicate");
             }
+            has_target = true;
             let wanted: Vec<String> = columns.iter().map(norm_ident).collect();
-            let mut sorted_wanted = wanted.clone();
-            sorted_wanted.sort();
-            let mut sorted_pk = pk_names.clone();
-            sorted_pk.sort();
-            if sorted_wanted != sorted_pk || pk_names.is_empty() {
-                return Err(Error::ConflictTargetMismatch(format!(
-                    "ON CONFLICT ({}) has no matching unique index on table {table:?} (PRIMARY KEY is {})",
-                    wanted.join(", "),
-                    if pk_names.is_empty() {
-                        "absent".to_string()
-                    } else {
-                        pk_names.join(", ")
-                    }
-                )));
+            let matched: Option<Vec<String>> =
+                if !pk_names.is_empty() && sets_equal_ci(&wanted, &pk_names) {
+                    Some(pk_names.clone())
+                } else {
+                    unique_defs
+                        .iter()
+                        .find(|d| sets_equal_ci(&wanted, &d.columns))
+                        .map(|d| d.columns.clone())
+                };
+            match matched {
+                Some(cols) => arbiter_indexes = indexes_of(&cols),
+                None => {
+                    return Err(Error::ConflictTargetMismatch(format!(
+                        "ON CONFLICT ({}) has no matching unique index on table {table:?} (PRIMARY KEY is {})",
+                        wanted.join(", "),
+                        if pk_names.is_empty() {
+                            "absent".to_string()
+                        } else {
+                            pk_names.join(", ")
+                        }
+                    )));
+                }
             }
         }
         Some(sast::ConflictTarget::OnConstraint(name)) => {
             let cname = object_name_last(name)?;
-            if pk_names.is_empty() || cname != pk_constraint {
+            has_target = true;
+            if !pk_names.is_empty() && cname.eq_ignore_ascii_case(&pk_constraint) {
+                arbiter_indexes = indexes_of(&pk_names);
+            } else {
                 return Err(Error::ConflictTargetMismatch(format!(
                     "constraint {cname:?} does not exist (PRIMARY KEY constraint is {pk_constraint:?})"
                 )));
@@ -5116,11 +5291,13 @@ fn plan_on_conflict(
     match &oc.action {
         sast::OnConflictAction::DoNothing => Ok(OnConflictPlan {
             action: OnConflictActionPlan::DoNothing,
+            has_target,
+            arbiter_indexes,
         }),
         sast::OnConflictAction::DoUpdate(du) => {
-            if pk_names.is_empty() {
+            if arbiter_indexes.is_empty() {
                 return Err(Error::ConflictTargetMismatch(
-                    "ON CONFLICT DO UPDATE requires a PRIMARY KEY on the target table".into(),
+                    "ON CONFLICT DO UPDATE requires a matching unique index as arbiter".into(),
                 ));
             }
             if du.assignments.is_empty() {
@@ -5238,6 +5415,8 @@ fn plan_on_conflict(
                     assignments,
                     where_expr,
                 },
+                has_target,
+                arbiter_indexes,
             })
         }
     }
@@ -6456,7 +6635,7 @@ fn attach_lock_specs(qp: &mut QueryPlan, specs: Vec<super::locks::LockSpec>) -> 
             sel.locks = specs;
             Ok(())
         }
-        QueryPlan::Union(_) | QueryPlan::SetOp(_) => {
+        QueryPlan::Union(_) | QueryPlan::SetOp(_) | QueryPlan::Values(_) => {
             // PostgreSQL's exact refusal (verified on PG 18):
             // "FOR UPDATE is not allowed with UNION/INTERSECT/EXCEPT".
             let clause = match specs.first().map(|s| s.mode) {
@@ -6558,10 +6737,14 @@ fn plan_query_body(
 
 /// Plan a `VALUES` query body (standalone, parenthesized, or as a
 /// set-operation operand — psql's describe queries use
-/// `... UNION ALL VALUES (<oid>)`). Each row becomes a FROM-less
-/// select projecting its planned constant expressions; multiple
-/// rows fold into `UNION ALL` with per-column type unification,
-/// mirroring the set-operation rules.
+/// `... UNION ALL VALUES (<oid>)`) into ONE flat [`ValuesPlan`]
+/// holding every row's planned constant expressions (H2-1). The
+/// previous left-deep `UNION` fold recursed once per row in
+/// planning, evaluation and `Box` drop, so ~30k rows overflowed a
+/// worker stack and aborted the whole server; the H-1 token scanner
+/// counts UNION keywords, of which a VALUES list has none. Per-column
+/// types are unified across rows exactly as the set-operation rules
+/// did. Lists over [`MAX_VALUES_ROWS`] fail with `54001`.
 fn plan_values_query(
     engine: &crate::Engine,
     values: &sast::Values,
@@ -6570,25 +6753,65 @@ fn plan_values_query(
     if values.rows.is_empty() {
         return type_error("VALUES list is empty");
     }
+    if values.rows.len() > MAX_VALUES_ROWS {
+        return Err(Error::StackDepthExceeded(format!(
+            "VALUES list has {} rows, exceeding the maximum of {} rows",
+            values.rows.len(),
+            MAX_VALUES_ROWS
+        )));
+    }
     let width = values.rows[0].len();
     if width == 0 {
         return type_error("VALUES row is empty");
     }
+    // B2: charge the plan's row storage against the per-query memory
+    // budget BEFORE allocating it, so a statement over
+    // `esuyo_query_memory_limit` fails with the existing `53200`
+    // error instead of growing without bound. Round 4: the charge
+    // now also covers the parser AST that coexists with this plan
+    // (~3.3 GB for 1M narrow rows - the dominant allocation, using
+    // the same measured cost model as the pre-parse refusal in
+    // `pg_compat::check_values_row_cap`, so both agree); heap text
+    // payloads and non-literal expr trees are charged
+    // incrementally in the loop below. No guard installed (describe
+    // planning) => `charge` is a no-op, as elsewhere.
+    let cell_count = (values.rows.len() as u64).saturating_mul(width as u64);
+    let flat_per_cell =
+        (std::mem::size_of::<Value>() + std::mem::size_of::<Option<Box<Expr>>>()) as u64;
+    let ast_charge = cell_count
+        .saturating_mul(super::pg_compat::VALUES_AST_BYTES_PER_ATOM)
+        .saturating_add(
+            (values.rows.len() as u64).saturating_mul(super::pg_compat::VALUES_AST_BYTES_PER_ROW),
+        );
+    super::mem_budget::charge(ast_charge.saturating_add(cell_count.saturating_mul(flat_per_cell)))?;
     let mut out_types: Option<Vec<SqlType>> = None;
-    let mut folded: Option<QueryPlan> = None;
+    let mut flat_values: Vec<Value> = Vec::with_capacity(values.rows.len() * width);
+    let mut flat_exprs: Vec<Option<Box<Expr>>> = Vec::with_capacity(values.rows.len() * width);
     for row in &values.rows {
         if row.len() != width {
             return type_error("VALUES lists must all be the same length");
         }
-        let mut projection: Vec<ProjectionItem> = Vec::with_capacity(width);
-        for (i, e) in row.iter().enumerate() {
+        let mut row_types: Vec<SqlType> = Vec::with_capacity(width);
+        for e in row.iter() {
             let planned = plan_value_expr(engine, e, ctx)?;
-            projection.push(ProjectionItem {
-                expr: planned,
-                name: format!("column{}", i + 1),
-            });
+            row_types.push(planned.ty());
+            match planned {
+                // Literal fast path (B2): store the value directly,
+                // no boxed/full Expr retained per cell.
+                Expr::Literal(v) => {
+                    if let Value::Text(s) = &v {
+                        super::mem_budget::charge(s.len() as u64)?;
+                    }
+                    flat_values.push(v);
+                    flat_exprs.push(None);
+                }
+                other => {
+                    super::mem_budget::charge(128)?;
+                    flat_values.push(Value::Null);
+                    flat_exprs.push(Some(Box::new(other)));
+                }
+            }
         }
-        let row_types: Vec<SqlType> = projection.iter().map(|p| p.expr.ty()).collect();
         out_types = Some(match out_types {
             None => row_types,
             Some(prev) => {
@@ -6599,44 +6822,17 @@ fn plan_values_query(
                 unified
             }
         });
-        let select = SelectPlan {
-            table: None,
-            schema: Vec::new(),
-            source: None,
-            columns: Vec::new(),
-            projection,
-            where_expr: None,
-            group_by: Vec::new(),
-            grouping_sets: Vec::new(),
-            having: None,
-            aggregates: Vec::new(),
-            distinct: false,
-            distinct_on: Vec::new(),
-            order_by: Vec::new(),
-            limit: None,
-            offset: 0,
-            referenced_columns: std::collections::BTreeSet::new(),
-            is_aggregate: false,
-            sample_by: None,
-            latest_on: None,
-            windows: Vec::new(),
-            locks: Vec::new(),
-        };
-        let qp = QueryPlan::Select(Box::new(select));
-        folded = Some(match folded {
-            None => qp,
-            Some(left) => QueryPlan::Union(Box::new(UnionPlan {
-                left: Box::new(left),
-                right: Box::new(qp),
-                all: true,
-                output_types: out_types.clone().unwrap_or_default(),
-                order_by: Vec::new(),
-                limit: None,
-                offset: 0,
-            })),
-        });
     }
-    Ok(folded.expect("VALUES rows verified non-empty"))
+    Ok(QueryPlan::Values(Box::new(ValuesPlan {
+        width,
+        values: flat_values,
+        exprs: flat_exprs,
+        output_types: out_types.expect("VALUES rows verified non-empty"),
+        output_names: (1..=width).map(|i| format!("column{i}")).collect(),
+        order_by: Vec::new(),
+        limit: None,
+        offset: 0,
+    })))
 }
 
 fn plan_set_operand(
@@ -6844,6 +7040,68 @@ fn apply_outer_order_limit(
                 setop.offset = offset;
             }
             Ok(QueryPlan::SetOp(setop))
+        }
+        QueryPlan::Values(mut values) => {
+            if let Some(order_by) = order_by {
+                let names = values.output_names.clone();
+                let tys = values.output_types.clone();
+                let columns: Vec<CombinedColumn> = names
+                    .iter()
+                    .cloned()
+                    .zip(tys.iter().copied())
+                    .map(|(name, ty)| CombinedColumn {
+                        qualifier: String::new(),
+                        underlying: None,
+                        name,
+                        ty,
+                    })
+                    .collect();
+                let mut aliases: HashMap<String, Expr> = HashMap::new();
+                for (idx, col) in columns.iter().enumerate() {
+                    aliases
+                        .entry(col.name.clone())
+                        .or_insert_with(|| Expr::Column {
+                            idx,
+                            name: col.name.clone(),
+                            ty: col.ty,
+                        });
+                }
+                let projection: Vec<ProjectionItem> = columns
+                    .iter()
+                    .enumerate()
+                    .map(|(idx, col)| ProjectionItem {
+                        expr: Expr::Column {
+                            idx,
+                            name: col.name.clone(),
+                            ty: col.ty,
+                        },
+                        name: col.name.clone(),
+                    })
+                    .collect();
+                let mut dummy_aggs: Vec<AggregateDef> = Vec::new();
+                let mut dummy_windows: Vec<WindowDef> = Vec::new();
+                values.order_by = plan_order_by_with(
+                    engine,
+                    ctx,
+                    &columns,
+                    &projection,
+                    &aliases,
+                    &mut dummy_aggs,
+                    &mut dummy_windows,
+                    false,
+                    order_by,
+                    &[],
+                )?;
+                if !dummy_aggs.is_empty() || !dummy_windows.is_empty() {
+                    return unsupported("aggregate/window functions in VALUES ORDER BY");
+                }
+            }
+            if let Some(limit_clause) = limit_clause {
+                let (limit, offset) = parse_limit_clause(limit_clause)?;
+                values.limit = limit;
+                values.offset = offset;
+            }
+            Ok(QueryPlan::Values(values))
         }
     }
 }
@@ -8613,9 +8871,9 @@ fn plan_table_with_joins(
     ctx: &PlanCtx,
 ) -> Result<(SourcePlan, Vec<CombinedColumn>)> {
     if twj.joins.len() > MAX_JOIN_CHAIN {
-        return unsupported(format!(
+        return Err(Error::StackDepthExceeded(format!(
             "JOIN chain exceeds the maximum of {MAX_JOIN_CHAIN} joins"
-        ));
+        )));
     }
     let (mut source, mut cols) = plan_table_factor(engine, &twj.relation, ctx)?;
     for join in &twj.joins {
@@ -8848,9 +9106,9 @@ fn plan_from_clause(
     // clause (see `MAX_JOIN_CHAIN`).
     let relations: usize = from.iter().map(|item| item.joins.len() + 1).sum();
     if relations > MAX_JOIN_CHAIN + 1 {
-        return unsupported(format!(
+        return Err(Error::StackDepthExceeded(format!(
             "JOIN chain exceeds the maximum of {MAX_JOIN_CHAIN} joins"
-        ));
+        )));
     }
     // Legacy fast path: one plain base table, no joins, not a CTE.
     // A table-function call (`name(args)`, registered or not) and a

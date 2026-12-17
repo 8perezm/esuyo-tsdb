@@ -1750,7 +1750,7 @@ impl DiskTable {
             // file lengths (Phase 7e flake).
             let table = self.lock();
             let mut p = table.partition(date)?;
-            let rc_physical = p.live_row_count()?;
+            let rc_physical = p.scan_row_count(physical_only)?;
             p.pin_snapshot_state();
             drop(table);
             let rc = watermark(rc_physical)?;
@@ -1803,12 +1803,16 @@ impl DiskTable {
                 // `storage_dir` check: a seal flips CURRENT to a new
                 // generation under the same row count — the template
                 // must be refreshed when the live generation moved.
-                if closed_current
+                // F3: visible snapshots never reuse a template whose
+                // sidecar verdict failed — closed shortcut included.
+                if (closed_current
                     || (entry.generation == gen
                         && crate::partition::resolve_storage_dir(entry.template.path())
                             == entry.template.storage_dir()
-                        && entry.template.live_row_count().ok() == Some(entry.row_count)
-                        && entry.template.is_closed() == entry.closed)
+                        && entry.template.scan_row_count(physical_only).ok()
+                            == Some(entry.row_count)
+                        && entry.template.is_closed() == entry.closed))
+                    && (physical_only || entry.template.live_row_count().is_ok())
                 {
                     entry.last_used = used;
                     let rc = watermark(entry.row_count)?;
@@ -1848,7 +1852,10 @@ impl DiskTable {
         let (mut fresh, rc) = {
             let table = self.lock();
             let fresh = table.partition(date)?;
-            let rc = fresh.row_count()?;
+            // F3: scan_row_count so a memoized sidecar bit-rot
+            // verdict refuses visible snapshots here too (physical
+            // snapshots keep pure metadata counts for replay).
+            let rc = fresh.scan_row_count(physical_only)?;
             // Pin under the table lock so a SEAL cannot remove a column
             // file before the scan opens it, and cannot change `.attrs`
             // out from under this generation's row order.
@@ -3672,18 +3679,25 @@ impl TableHandle {
                 let _commit = self.commit_guard();
                 let visible_before = disk.ensure_visible_entry(date)?;
                 let columns = build_disk_columns(&self.schema, rows)?;
-                let appended = {
+                let (appended, first_for_date) = {
                     let mut table = disk.lock();
+                    let first_for_date = !table.has_writer(date);
                     let appended = table.append(date, Batch::new(columns))?;
                     table.flush_partition_buffers_and_symbols(date)?;
-                    appended
+                    (appended, first_for_date)
                 };
                 self.publish_visible(date, visible_before + appended);
                 // The append may have triggered a Table-level
                 // auto-seal of older partitions (below the
                 // catalog): reconcile any watermark a
-                // vacuum-filtering seal left above physical.
-                self.reconcile_auto_sealed_visible(date);
+                // vacuum-filtering seal left above physical. Only
+                // a first-for-date append can trigger that seal
+                // (`append_inner` gates on the same test), so the
+                // sweep over every older partition runs at most
+                // once per writer open instead of per INSERT.
+                if first_for_date {
+                    self.reconcile_auto_sealed_visible(date);
+                }
                 appended
             }
             TableKind::Mem(mem) => {
@@ -3802,18 +3816,24 @@ impl TableHandle {
                 // partition landed (`append_partitioned` standalone,
                 // `apply_log_record_inner` in replication).
                 disk.ensure_visible_entry(date)?;
-                let appended = {
+                let (appended, first_for_date) = {
                     let mut table = disk.lock();
+                    let first_for_date = !table.has_writer(date);
                     let a = table.append(date, Batch::new(columns))?;
                     table.flush_partition_buffers_and_symbols(date)?;
-                    a
+                    (a, first_for_date)
                 };
                 // `Table::append` may have auto-sealed older
                 // partitions below the catalog; a vacuum-filtering
                 // seal leaves `visible > physical` stale there.
                 // Unpublished statement tails have physical >=
-                // visible, so reconcile is a no-op for them.
-                self.reconcile_auto_sealed_visible(date);
+                // visible, so reconcile is a no-op for them. Only a
+                // first-for-date append can trigger the seal, so
+                // skip the sweep on every subsequent append (the
+                // single-row INSERT hot path under load).
+                if first_for_date {
+                    self.reconcile_auto_sealed_visible(date);
+                }
                 appended
             }
             TableKind::Mem(mem) => {
@@ -3856,13 +3876,16 @@ impl TableHandle {
         let appended = match &self.kind {
             TableKind::Disk(disk) => {
                 disk.ensure_visible_entry(date)?;
-                let appended = {
+                let (appended, first_for_date) = {
                     let mut table = disk.lock();
+                    let first_for_date = !table.has_writer(date);
                     let a = table.append_borrowed(date, columns)?;
                     table.flush_partition_buffers_and_symbols(date)?;
-                    a
+                    (a, first_for_date)
                 };
-                self.reconcile_auto_sealed_visible(date);
+                if first_for_date {
+                    self.reconcile_auto_sealed_visible(date);
+                }
                 appended
             }
             TableKind::Mem(mem) => {
@@ -4091,11 +4114,39 @@ impl TableHandle {
                 // Drop open writers too: their buffered files would
                 // also block deletion, and a lingering writer must
                 // never recreate the partition after the DROP.
+                // Write a durable root marker BEFORE removing anything:
+                // a crash mid-`remove_dir_all` leaves the marker behind,
+                // and the next writable open finishes the deletion
+                // (`complete_pending_drops`) before discovering tables.
+                // Without this, a partially deleted partition can be
+                // discovered from its surviving `.schema` and WAL replay
+                // fails on the missing rows.
+                let marker = crate::database::drop_marker_path(root, &self.name);
+                let marker_tmp = {
+                    let mut tmp = marker.clone().into_os_string();
+                    tmp.push(".tmp");
+                    std::path::PathBuf::from(tmp)
+                };
+                {
+                    use std::io::Write as _;
+                    let mut f = std::fs::OpenOptions::new()
+                        .create(true)
+                        .write(true)
+                        .truncate(true)
+                        .open(&marker_tmp)?;
+                    f.write_all(self.name.as_bytes())?;
+                    f.sync_all()?;
+                }
+                std::fs::rename(&marker_tmp, &marker)?;
+                crate::partition::sync_dir(root)?;
+
                 self.drop_disk_writers();
                 disk.clear_cache();
                 let dates = self.list_dates()?;
+                let mut touched_date_dirs: Vec<std::path::PathBuf> = Vec::new();
                 for date in dates {
-                    let dir = root.join(date.to_string()).join(&self.name);
+                    let date_dir = root.join(date.to_string());
+                    let dir = date_dir.join(&self.name);
                     if dir.exists() {
                         std::fs::remove_dir_all(&dir).map_err(|e| {
                             Error::Io(std::io::Error::new(
@@ -4107,19 +4158,47 @@ impl TableHandle {
                                 ),
                             ))
                         })?;
+                        touched_date_dirs.push(date_dir);
                     }
+                }
+                // Journal every partition-directory unlink in its PARENT
+                // date directory (the old code fsynced only the root,
+                // leaving the date dir's entry removals pending on power
+                // loss — a surviving `.schema` beside missing columns).
+                touched_date_dirs.sort();
+                touched_date_dirs.dedup();
+                for date_dir in &touched_date_dirs {
+                    crate::partition::sync_dir(date_dir)?;
                 }
                 // The CLUSTER BY config file must not survive the
                 // DROP: a later CREATE of the same name without
                 // CLUSTER BY would otherwise resurrect the stale
                 // cluster setting on reopen.
-                let _ = std::fs::remove_file(root.join(format!("{}.cluster", self.name)));
-                let _ = std::fs::remove_file(root.join(format!("{}.cluster.tmp", self.name)));
-                // Same for the PRIMARY KEY config: a later unkeyed
-                // CREATE of the same name must not resurrect a key.
-                let _ = std::fs::remove_file(root.join(format!("{}.primarykey", self.name)));
-                let _ = std::fs::remove_file(root.join(format!("{}.primarykey.tmp", self.name)));
-                crate::partition::sync_dir_best_effort(root);
+                for path in [
+                    root.join(format!("{}.cluster", self.name)),
+                    root.join(format!("{}.cluster.tmp", self.name)),
+                    // Same for the PRIMARY KEY config: a later unkeyed
+                    // CREATE of the same name must not resurrect a key.
+                    root.join(format!("{}.primarykey", self.name)),
+                    root.join(format!("{}.primarykey.tmp", self.name)),
+                ] {
+                    match std::fs::remove_file(&path) {
+                        Ok(()) => {}
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                        Err(e) => return Err(Error::Io(e)),
+                    }
+                }
+                // F5: strict — these removals decide that a later
+                // same-name CREATE cannot resurrect stale config.
+                crate::partition::sync_dir(root)?;
+                // Marker last: only after every destructive change is
+                // durable does the root stop saying "drop pending".
+                match std::fs::remove_file(&marker) {
+                    Ok(()) => {}
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(e) => return Err(Error::Io(e)),
+                }
+                crate::partition::sync_dir(root)?;
                 Ok(())
             }
         }
@@ -5200,11 +5279,34 @@ impl crate::Engine {
                                 Ok(partition) => {
                                     let physical = partition.physical_min_row_count();
                                     visible.insert(date, physical);
-                                    let state = crate::partition::load_deleted_state(
+                                    // F7 deferral twin: recovery may have
+                                    // deferred this pointer to WAL replay
+                                    // (snapshot_end past physical rows
+                                    // after a crash mid-DROP). Don't
+                                    // re-raise it here — skipping the seed
+                                    // leaves the lazy load to fence loudly
+                                    // on access if replay never resolves it.
+                                    match crate::partition::load_deleted_state(
                                         partition.path(),
                                         physical as u64,
-                                    )?;
-                                    deleted.insert(date, state);
+                                    ) {
+                                        Ok(state) => {
+                                            deleted.insert(date, state);
+                                        }
+                                        Err(e)
+                                            if crate::partition::deleted_pointer_deferred(
+                                                partition.path(),
+                                                physical as u64,
+                                            ) =>
+                                        {
+                                            eprintln!(
+                                                "warning: deferring tombstone validation for \
+                                                 partition {date} of table {name:?} to WAL \
+                                                 replay: {e}"
+                                            );
+                                        }
+                                        Err(e) => return Err(e),
+                                    }
                                 }
                                 Err(e) => {
                                     eprintln!(
