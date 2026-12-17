@@ -1388,15 +1388,27 @@ impl RaftLogStorage<TypeConfig> for RaftLogStore {
         // Keep raft indexes < log_id.index == wal seqs <= log_id.index
         // (wal seq = raft index + 1), i.e. truncate_after(log_id.index)
         // in wal-seq terms; log_id.index == 0 clears the whole log.
-        wal.truncate_after(log_id.index).map_err(|e| {
-            map_storage_err(
-                e,
+        // Blocking WAL fs work runs on a blocking thread: running it
+        // inline parks an async worker (the Raft core task) for the
+        // full unlink/fsync duration (wedge3 audit).
+        let joined = tokio::task::spawn_blocking(move || wal.truncate_after(log_id.index)).await;
+        match joined {
+            Ok(r) => r.map_err(|e| {
+                map_storage_err(
+                    e,
+                    openraft::ErrorSubject::Log(log_id),
+                    openraft::ErrorVerb::Delete,
+                )
+            }),
+            Err(e) => Err(map_storage_err(
+                Error::Io(std::io::Error::other(format!("truncate task failed: {e}"))),
                 openraft::ErrorSubject::Log(log_id),
                 openraft::ErrorVerb::Delete,
-            )
-        })
+            )),
+        }
     }
 
+    #[allow(clippy::result_large_err)] // spawn_blocking closure returns StorageError
     async fn purge(&mut self, log_id: LogId<u64>) -> std::result::Result<(), StorageError<u64>> {
         // Blocked applied_seq clamp (design §5.2): never purge at or
         // past the earliest seq of a still-open TX — restart replay
@@ -1437,33 +1449,51 @@ impl RaftLogStorage<TypeConfig> for RaftLogStore {
         // persisting at least the target watermark never claims
         // entries the state machine does not hold; the clamp in
         // `applied_state` covers state already damaged this way.
-        self.state
-            .set_applied_persisted(log_id.index.saturating_add(1))
-            .map_err(|e| {
-                map_storage_err(
-                    e,
+        // Blocking side effects (state fsync, meta fsync, WAL
+        // compaction unlinks) on a blocking thread, in the same
+        // order: inline they park the Raft core's async worker for
+        // the full fsync duration (wedge3 audit).
+        let state = Arc::clone(&self.state);
+        let meta = Arc::clone(&self.meta);
+        let joined = tokio::task::spawn_blocking(move || {
+            state
+                .set_applied_persisted(log_id.index.saturating_add(1))
+                .map_err(|e| {
+                    map_storage_err(
+                        e,
+                        openraft::ErrorSubject::Log(log_id),
+                        openraft::ErrorVerb::Write,
+                    )
+                })?;
+            let lid = log_id;
+            meta.update(|m| m.purged = Some(lid)).map_err(|e| {
+                StorageError::from_io_error(
                     openraft::ErrorSubject::Log(log_id),
                     openraft::ErrorVerb::Write,
+                    e,
                 )
             })?;
-        let lid = log_id;
-        self.meta.update(|m| m.purged = Some(lid)).map_err(|e| {
-            StorageError::from_io_error(
+            // Purge raft indexes <= log_id.index == wal seqs <= index+1:
+            // compact_before deletes wal seqs < index+2.
+            wal.compact_before(log_id.index.saturating_add(2))
+                .map_err(|e| {
+                    map_storage_err(
+                        e,
+                        openraft::ErrorSubject::Log(log_id),
+                        openraft::ErrorVerb::Delete,
+                    )
+                })
+        })
+        .await;
+        match joined {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(e)) => Err(e),
+            Err(e) => Err(map_storage_err(
+                Error::Io(std::io::Error::other(format!("purge task failed: {e}"))),
                 openraft::ErrorSubject::Log(log_id),
-                openraft::ErrorVerb::Write,
-                e,
-            )
-        })?;
-        // Purge raft indexes <= log_id.index == wal seqs <= index+1:
-        // compact_before deletes wal seqs < index+2.
-        wal.compact_before(log_id.index.saturating_add(2))
-            .map_err(|e| {
-                map_storage_err(
-                    e,
-                    openraft::ErrorSubject::Log(log_id),
-                    openraft::ErrorVerb::Delete,
-                )
-            })
+                openraft::ErrorVerb::Delete,
+            )),
+        }
     }
 }
 
@@ -1731,13 +1761,25 @@ impl RaftStateMachine<TypeConfig> for RaftSM {
             })?;
         let engine = Arc::clone(&self.engine);
         let state = Arc::clone(&self.state);
-        let install_res: Result<()> = (move || {
-            let receiver = SnapshotReceiver::new(engine, state, manifest.clone(), false)?;
+        // Blocking install (file writes + root swap + barrier/lock
+        // waits) on a blocking thread, mirroring build_snapshot:
+        // inline it parked a tokio worker for the whole install
+        // (wedge3 audit — the SM-apply comment even claimed this path
+        // already ran on a blocking thread; it did not).
+        let joined = tokio::task::spawn_blocking(move || {
+            let receiver = SnapshotReceiver::new(engine, state, manifest, false)?;
             for (path, data) in &files {
                 receiver.receive_file(path, data)?;
             }
             receiver.finish()
-        })();
+        })
+        .await;
+        let install_res: Result<()> = match joined {
+            Ok(r) => r,
+            Err(e) => Err(Error::Io(std::io::Error::other(format!(
+                "install_snapshot task failed: {e}"
+            )))),
+        };
         install_res.map_err(|e| {
             map_storage_err(
                 e,

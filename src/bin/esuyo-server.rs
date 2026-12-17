@@ -1484,6 +1484,10 @@ fn main() -> ExitCode {
     unsafe {
         libc::signal(libc::SIGXFSZ, libc::SIG_IGN);
     }
+    // Wedge watchdog (wedge3): ticks once a second; if apply progress
+    // stops while table guards are held it logs `runtime stalled`
+    // with the stuck guard holders named.  No-op cost when healthy.
+    esuyo_tsdb::rt_watchdog::spawn_watchdog();
     // glibc arena limits (MALLOC_ARENA_MAX / mallopt) are deliberately not
     // set here: measured caps cost too much throughput under parallel scans
     // and 32-client INSERTs (see docs/OPERATIONS.md §5). Operators who need

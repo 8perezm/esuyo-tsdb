@@ -81,6 +81,7 @@ pub mod pg;
 pub mod repl;
 #[cfg(feature = "server")]
 pub(crate) mod rng;
+pub mod rt_watchdog;
 pub(crate) mod schema_alter;
 pub mod sql;
 mod symbol;

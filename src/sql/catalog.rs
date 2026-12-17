@@ -2201,6 +2201,31 @@ impl Drop for PublishWriteGuard<'_> {
     }
 }
 
+/// RAII wrapper around a per-table commit/delete guard that registers
+/// the holder with the runtime watchdog (`crate::rt_watchdog`) for its
+/// whole lifetime and unregisters on drop.  Guards are used purely as
+/// RAII tokens at every call site (held, option-wrapped, vec-collected,
+/// explicitly dropped — never inspected), so the wrapper is a drop-in
+/// replacement for the raw `parking_lot` guard while making the holder
+/// of a wedged guard identifiable by kind, table, thread and site.
+pub(crate) struct TrackedGuard<'a> {
+    inner: parking_lot::ReentrantMutexGuard<'a, ()>,
+    id: u64,
+}
+
+impl<'a> std::ops::Deref for TrackedGuard<'a> {
+    type Target = parking_lot::ReentrantMutexGuard<'a, ()>;
+    fn deref(&self) -> &Self::Target {
+        &self.inner
+    }
+}
+
+impl Drop for TrackedGuard<'_> {
+    fn drop(&mut self) {
+        crate::rt_watchdog::unregister_guard(self.id);
+    }
+}
+
 impl TableHandle {
     /// Table name (as created; lookups are case-insensitive).
     pub fn name(&self) -> &str {
@@ -2874,8 +2899,15 @@ impl TableHandle {
 
     /// Statement-writer serialization lock for this table (see the
     /// `commit_lock` field docs).
-    pub(crate) fn commit_guard(&self) -> parking_lot::ReentrantMutexGuard<'_, ()> {
-        self.commit_lock.lock()
+    #[track_caller]
+    pub(crate) fn commit_guard(&self) -> TrackedGuard<'_> {
+        let inner = self.commit_lock.lock();
+        let id = crate::rt_watchdog::register_guard(
+            "commit",
+            self.name(),
+            std::panic::Location::caller(),
+        );
+        TrackedGuard { inner, id }
     }
 
     /// Owned handle to the commit lock, for builders that must hold
@@ -2887,18 +2919,24 @@ impl TableHandle {
     /// The per-table DELETE lock (design §6.1), acquired
     /// cancellably: a statement cancelled while queued behind
     /// another DELETE errors before touching any state.
+    #[track_caller]
     pub(crate) fn delete_guard(
         &self,
         cancel: Option<&super::cancel::CancelToken>,
-    ) -> Result<parking_lot::ReentrantMutexGuard<'_, ()>> {
+    ) -> Result<TrackedGuard<'_>> {
         // `ReentrantMutex` has no timed try-lock in parking_lot 0.12;
         // spin on `try_lock` (immediate success for the owning
         // thread, which is what keyed upserts' nested UPDATEs need)
         // with the same cancellation cadence as before.
         loop {
-            if let Some(guard) = self.delete_lock.try_lock() {
+            if let Some(inner) = self.delete_lock.try_lock() {
                 super::cancel::check_token(cancel)?;
-                return Ok(guard);
+                let id = crate::rt_watchdog::register_guard(
+                    "delete",
+                    self.name(),
+                    std::panic::Location::caller(),
+                );
+                return Ok(TrackedGuard { inner, id });
             }
             super::cancel::check_token(cancel)?;
             std::thread::sleep(std::time::Duration::from_millis(1));
