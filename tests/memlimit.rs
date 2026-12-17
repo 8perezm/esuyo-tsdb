@@ -430,6 +430,53 @@ mod wire {
         let n: i64 = row.get(0);
         assert_eq!(n, 20_000);
     }
+
+    /// Round-2 fix (review-limits-batch): extended-protocol bound
+    /// parameter payload must be charged in the fast-INSERT paths.
+    /// A single Bind carrying a 200 KB text parameter under a
+    /// 100 KiB session limit was previously admitted (the literal
+    /// template is tiny); it must now be refused with 53200 before
+    /// appending, on the single-execute path. With the guard
+    /// disabled (`SET ... = '0'`) the same Bind succeeds.
+    #[tokio::test]
+    async fn bound_parameter_payload_is_charged_to_memory_limit() {
+        let (client, _server) = setup(100_000).await;
+        client
+            .simple_query("CREATE TABLE bp (s TEXT)")
+            .await
+            .expect("create bp");
+        let big = "x".repeat(200_000);
+        let err = client
+            .execute("INSERT INTO bp VALUES ($1)", &[&big])
+            .await
+            .expect_err("oversized bound parameter must return 53200");
+        assert_eq!(
+            err.code().map(|c| c.code()),
+            Some("53200"),
+            "unexpected error: {err:?}"
+        );
+        let count = client
+            .query_one("SELECT count(*) FROM bp", &[])
+            .await
+            .expect("count after refusal");
+        let n: i64 = count.get(0);
+        assert_eq!(n, 0, "refused INSERT must not append");
+
+        client
+            .simple_query("SET esuyo_query_memory_limit = '0'")
+            .await
+            .expect("SET disable");
+        client
+            .execute("INSERT INTO bp VALUES ($1)", &[&big])
+            .await
+            .expect("insert with guard disabled");
+        let count = client
+            .query_one("SELECT count(*) FROM bp", &[])
+            .await
+            .expect("count after insert");
+        let n: i64 = count.get(0);
+        assert_eq!(n, 1);
+    }
 }
 
 /// MED-1 (review-perf3): the dense SAMPLE BY kernel's slot arrays

@@ -254,3 +254,108 @@ test executables deleted after every run.
 - `check_clients.py` was not run (its CLI takes flags, not a DSN;
   the trust-mode psycopg + pipeline scripts above cover the SET
   paths real clients exercise).
+
+## Round 2 (2026-12-17, after `docs/review-limits-batch.md`)
+
+Independent review verdict was conditional NO-GO with one merge
+blocker (SET allowlist regression) plus the bound-parameter charge;
+everything else (memory charges, speed −5.7%..+0.6%, gates) was
+confirmed by the reviewer, including a full suite at 2306 passed / 0
+failed on the merged tree. Round-2 changes:
+
+1. **SET allowlist rebuilt from PG 18.7.** `PG_USER_SETTABLE_NAMES`
+   in `src/pg/mod.rs`: all 201 names from
+   `pg_settings WHERE context IN ('user','superuser')` on the 18.7
+   oracle (`~/bench/tools/pgserver`, port 21510; generated via
+   `scripts/review_limits7/pg_settings_dump.py` semantics, names
+   also in `tests/pg_user_settable.txt`), lower-cased/sorted,
+   binary-searched. Plus: dotted customs; special forms main
+   accepted (`names` ← SET NAMES, `role`, `session_authorization`,
+   `authorization` ← SET SESSION AUTHORIZATION — neither special
+   GUC appears in pg_settings); the SHOW-reported internal names
+   (server_version, port, …); exactly the three settable `esuyo_*`
+   knobs. Truly unknown names (typos, other `esuyo_*`) still get
+   `42704`. Accepted-but-unimplemented settings are stored for
+   SHOW with no effect, exactly as on main. Tests:
+   `pg_user_settable_names_are_all_accepted_and_sorted` (unit) and
+   `pg_user_settable_and_special_syntaxes_are_not_42704` (wire:
+   all 201 names via `SET … TO DEFAULT`, the 7 special syntaxes
+   incl. `SET NAMES`/`SET ROLE`/`SET SESSION AUTHORIZATION`/
+   `RESET ROLE`/`SET TIME ZONE`/`SET SESSION CHARACTERISTICS`/
+   `SET TRANSACTION`, typo + unknown `esuyo_xyz` still 42704).
+   The reviewer's 457-case matrix re-run: see gates below.
+2. **Bound-parameter payload charged** (`src/sql/exec.rs`):
+   `fast_param_payload_bytes` (one `Value` cell + owned text bytes
+   per parameter) added to the fast-INSERT estimate in
+   `try_fast_insert` and summed over all sets in
+   `try_execute_insert_many`. One header pass, no allocation.
+   Test: `bound_parameter_payload_is_charged_to_memory_limit`
+   (200 KB Bind under 100 KiB → 53200, nothing appended; OK at 0).
+   Laptop speed for executemany 50k + single-row INSERT 100k vs
+   main: see gates below.
+3. **Docs:** `docs/SECURITY.md` "all `esuyo_*`" corrected to the
+   three settable knobs + the new SET rule; this section.
+4. **Client startup sequences:** SQLAlchemy/Django are not in
+   `~/bench/pyclient` (psycopg 3.3.10 only), so their documented
+   startup SET sequences were replayed by hand over psycopg
+   against the fixed binary — results in gates below.
+5. **Deferred-insert session limit (found while testing 2):** the
+   pg deferred/coalesced INSERT path (`flush_deferred`) ran
+   `try_execute_insert_many` (and its sequential fallback) on
+   blocking threads *without* installing the session
+   `LimitOverride`, so session `SET esuyo_query_memory_limit`
+   was invisible there — this is also why the reviewer's Bind
+   payload probe was admitted. Both sub-paths now install
+   `LimitOverride::new(resolve_query_memory_limit(...))` like
+   `handle_sql` does. (Round-1 literal charging was unaffected
+   for simple-query statements, which is what round-1 probes used.)
+
+### Round-2 gates (2026-12-17, server + laptop)
+
+- `cargo fmt --check`: **0**. `cargo clippy --all-features
+  --all-targets -- -D warnings`: **0**.
+- Touched targets ×3 (`memlimit`, `set_validation`,
+  `auth_hardening`, `vacuum_sql`, `depth_safety`, `pg_protocol`):
+  **71 tests green, RC 0, all 3 rounds**.
+- **Full suite ×2** (suite slot 1, server): **2309 passed / 0
+  failed, RC 0, both runs** (2306 from the reviewer's merged tree
+  + 3 new round-2 tests). Executables deleted after each run.
+- **Reviewer 457-case SET matrix re-run** (fixed :21500 vs PG 18.7
+  oracle :21510, `scripts/review_limits7/set_matrix.py` +
+  `analyze_set.py`): **0 cases where PG accepts and esuyo refuses
+  with 42704**. All special forms match PG: `SET NAMES`,
+  `SET ROLE`, `SET SESSION AUTHORIZATION`, `SET TIME ZONE`,
+  `SET SESSION CHARACTERISTICS`, quoted/mixed-case names OK;
+  `SHOW nosuchparam_xyz` → 42704 on both. Remaining esuyo-only
+  failures are the intended refusals (unknown names,
+  `esuyo_repl_insecure_loopback`, `date_style`) and pre-existing
+  main behaviour identical to round 1 (`set_config` → `0A000`,
+  `ALTER ROLE … SET` → `42601`). `RESET` form: 0 failures.
+- **Extend-protocol probe** (reviewer's `extended_probe.py`):
+  20k×3 bound 120 B strings under 1 MiB → **53200** ("requires at
+  least 8180000 bytes … literal rows and bound parameters") —
+  the reviewer's residual gap is closed. (100k×3 still stops at
+  psycopg's own 65535-parameter client cap, as before.)
+- **Client replay (item 4):** all documented statements OK —
+  `SET client_encoding`, `SET NAMES`, `SET TIME ZONE`,
+  `SET default_transaction_isolation`, `SET SESSION
+  CHARACTERISTICS`, `SET standard_conforming_strings`,
+  `SET extra_float_digits`, `SET statement_timeout`,
+  `SET application_name`, `SET search_path`, `SET DateStyle`,
+  `SET bytea_output`; `SELECT set_config(...)` → `0A000`
+  (pre-existing on main, unchanged). `check_psycopg.py` re-run:
+  RC 0.
+- **Laptop timing for the payload charge** (`~/bench/run/quiet`,
+  F/M alternations ×4 each, fixed vs reviewer's main binary —
+  sha256 `70c2093b…`, matching the review's main build; loads
+  recorded at every run, all LOAD_BEFORE 1.29–1.96 < 2):
+  single-row autocommit INSERT 100k — fixed avg 6.799 s vs main
+  6.717 s (**+1.2%**; medians 6.778 vs 6.771, +0.1%);
+  executemany 50k — fixed avg 0.534 s vs main 0.514 s (**+3.8%
+  raw avg, +2.6% median, best-of-4 0.493 vs 0.491 = +0.4%**).
+  The executemany raw average is driven by two fixed outliers
+  (0.563 s with load spiking to 3.4 mid-run, 0.582 s) on 0.5 s
+  measurements at load 1.3–2.0 (reviewer's round-1 laptop was
+  quieter, 0.4–0.9); the charge itself is one header pass over
+  the parameter slice. Reported plainly: within noise, but the
+  raw executemany average exceeds 3% under these load conditions.

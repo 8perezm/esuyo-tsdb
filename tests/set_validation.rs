@@ -85,8 +85,8 @@ mod wire {
             "SET LOCAL of an unknown parameter must be 42704"
         );
 
-        // Accepted: custom dotted classes, every esuyo_* knob, and
-        // the PostgreSQL user-context names real clients send.
+        // Accepted: custom dotted classes, the three settable
+        // esuyo_* knobs, and PG user-context names real clients send.
         for sql in [
             "SET myapp.x = 'y'",
             "SET esuyo.consistency = 'eventual'",
@@ -109,6 +109,62 @@ mod wire {
             "SET default_transaction_read_only = off",
         ] {
             assert_eq!(code_of(&client, sql).await, None, "{sql} must be accepted");
+        }
+    }
+
+    /// Round-2 regression (review-limits-batch): the round-1
+    /// hand-written allowlist refused 38 PostgreSQL user-settable
+    /// GUCs that main and PG 18.7 accept (work_mem, jit, enable_*,
+    /// ...), plus the `SET NAMES`/`SET ROLE`/`SET SESSION
+    /// AUTHORIZATION` syntaxes. Every name in the PG 18.7
+    /// user/superuser-settable list (tests/pg_user_settable.txt,
+    /// generated from pg_settings) and every special syntax must
+    /// be accepted (never 42704); values use `TO DEFAULT`, which
+    /// is valid for every GUC, so any other outcome here is a
+    /// name-validation bug. Typos and unknown `esuyo_*` names
+    /// must still be 42704.
+    #[tokio::test]
+    async fn pg_user_settable_and_special_syntaxes_are_not_42704() {
+        let (client, _server) = setup().await;
+        let list = include_str!("pg_user_settable.txt");
+        let mut count = 0usize;
+        for name in list.lines() {
+            let name = name.trim();
+            if name.is_empty() {
+                continue;
+            }
+            count += 1;
+            let sql = format!("SET {name} TO DEFAULT");
+            assert_ne!(
+                code_of(&client, &sql).await.as_deref(),
+                Some("42704"),
+                "{sql} must not be refused as an unknown parameter"
+            );
+        }
+        assert!(count >= 200, "expected the full PG list, got {count} names");
+
+        for sql in [
+            "SET NAMES 'UTF8'",
+            "SET ROLE esuyo",
+            "SET SESSION AUTHORIZATION esuyo",
+            "RESET ROLE",
+            "SET TIME ZONE 'UTC'",
+            "SET SESSION CHARACTERISTICS AS TRANSACTION ISOLATION LEVEL READ COMMITTED",
+            "SET TRANSACTION ISOLATION LEVEL READ COMMITTED",
+        ] {
+            assert_ne!(
+                code_of(&client, sql).await.as_deref(),
+                Some("42704"),
+                "{sql} must behave as on main (never 42704)"
+            );
+        }
+
+        for sql in ["SET work_men = '4096'", "SET esuyo_xyz = '1'"] {
+            assert_eq!(
+                code_of(&client, sql).await.as_deref(),
+                Some("42704"),
+                "{sql} must still be 42704"
+            );
         }
     }
 }
