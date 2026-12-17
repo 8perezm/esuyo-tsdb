@@ -168,6 +168,211 @@ fn replay_verify_clear_all() {
     });
 }
 
+/// Fold one record kind into the APPLIED-proven physical row end
+/// per `(table, partition)` for
+/// [`Engine::heal_excess_rows_beyond_log`].
+///
+/// The proof is bounded by `applied_floor` — the WAL seq the state
+/// machine has provably applied (persisted `applied_seq` raised to
+/// purge/snapshot coverage; exactly the watermark the Raft SM
+/// reports at startup). Entries above the floor are NOT proven:
+/// they may be truncated away by the next leader, and if they
+/// commit instead the SM re-applies them and re-lands their rows,
+/// so cutting physical rows back to the floor proof is safe in
+/// both directions. Concretely, for an `Append`/`TxDmlCommit`
+/// insert at absolute `start_row` with `n` rows:
+///
+/// * seq <= floor: proven end becomes `start_row + n` (absolute —
+///   both reserve against the leader's physical count, so the
+///   value is exact regardless of any purged prefix);
+/// * the FIRST append seen for a partition with seq > floor:
+///   proven end is its `start_row` (everything the applied prefix
+///   contributed to this partition ends exactly there);
+/// * later appends with seq > floor: proof unchanged.
+///
+/// Kinds that rewrite physical rows in ways this fold cannot model
+/// exactly poison their partition(s) to `None` (unknown: never
+/// truncated): vacuum and compression (whole-partition rewrites),
+/// ALTER and repair (whole-table rewrites), and chunked explicit
+/// transactions (staging lands/tail-truncates physical rows on
+/// commit/abort). A later append at seq <= floor re-establishes
+/// an absolute proof after a poison; one above the floor cannot
+/// (the rewrite's output end is unknown). Tombstone deletes and
+/// sparse updates leave the physical end untouched, so they keep
+/// any existing proof. Every other kind has no physical-row
+/// effect.
+///
+/// `created_after_coverage` collects tables whose `CreateTable`
+/// sits in the scanned WAL above the coverage seq: every row they
+/// hold must come from appends in this scan, so a partition of
+/// such a table with no append proof at all (the cut took every
+/// append frame, cut-54 shape) is proven to 0 rows by the caller.
+fn fold_proven_rows(
+    kind: &RecordKind,
+    seq: u64,
+    applied_floor: u64,
+    coverage_seq: u64,
+    proven: &mut HashMap<(String, Date), Option<u64>>,
+    tx_tables: &mut HashMap<u64, String>,
+    created_after_coverage: &mut std::collections::HashSet<String>,
+) {
+    fn note_append(
+        proven: &mut HashMap<(String, Date), Option<u64>>,
+        table: &str,
+        date: Date,
+        start_row: u64,
+        n: u64,
+        seq: u64,
+        applied_floor: u64,
+    ) {
+        use std::collections::hash_map::Entry;
+        let end = start_row.saturating_add(n);
+        match proven.entry((table.to_string(), date)) {
+            Entry::Vacant(e) => {
+                e.insert(Some(if seq <= applied_floor { end } else { start_row }));
+            }
+            Entry::Occupied(mut e) => {
+                if seq <= applied_floor {
+                    e.insert(Some(end));
+                }
+            }
+        }
+    }
+    fn poison_table(proven: &mut HashMap<(String, Date), Option<u64>>, table: &str) {
+        for ((t, _), proof) in proven.iter_mut() {
+            if t == table {
+                *proof = None;
+            }
+        }
+    }
+    fn poison_all(proven: &mut HashMap<(String, Date), Option<u64>>) {
+        for proof in proven.values_mut() {
+            *proof = None;
+        }
+    }
+    match kind {
+        RecordKind::Append {
+            table,
+            date,
+            start_row,
+            columns,
+        } => {
+            note_append(
+                proven,
+                table,
+                *date,
+                *start_row,
+                row_count_of(columns) as u64,
+                seq,
+                applied_floor,
+            );
+        }
+        RecordKind::Batch { entries } => {
+            for entry in entries {
+                fold_proven_rows(
+                    entry,
+                    seq,
+                    applied_floor,
+                    coverage_seq,
+                    proven,
+                    tx_tables,
+                    created_after_coverage,
+                );
+            }
+        }
+        RecordKind::TxDmlCommit(commit) => {
+            // Inserts carry absolute placements; the same record's
+            // tombstone deletes / sparse updates never move the
+            // physical end, so the insert proof stands.
+            for table in &commit.tables {
+                for ins in &table.inserts {
+                    note_append(
+                        proven,
+                        &table.table,
+                        ins.date,
+                        ins.start_row,
+                        row_count_of(&ins.columns) as u64,
+                        seq,
+                        applied_floor,
+                    );
+                }
+            }
+        }
+        RecordKind::CreateTable { name, .. } => {
+            proven.retain(|(t, _), _| t != name);
+            if seq > coverage_seq {
+                created_after_coverage.insert(name.clone());
+            }
+        }
+        RecordKind::DropTable { name } => {
+            proven.retain(|(t, _), _| t != name);
+            created_after_coverage.remove(name);
+        }
+        RecordKind::RenameTable {
+            old_name, new_name, ..
+        } => {
+            let moved: Vec<((String, Date), Option<u64>)> = proven
+                .iter()
+                .filter(|((t, _), _)| t == old_name)
+                .map(|((_, d), p)| ((new_name.clone(), *d), *p))
+                .collect();
+            proven.retain(|(t, _), _| t != old_name);
+            proven.extend(moved);
+            if created_after_coverage.remove(old_name) {
+                created_after_coverage.insert(new_name.clone());
+            }
+            for t in tx_tables.values_mut() {
+                if t == old_name {
+                    *t = new_name.clone();
+                }
+            }
+        }
+        RecordKind::AlterTable { table, .. } | RecordKind::RepairPartitions { table, .. } => {
+            poison_table(proven, table);
+        }
+        RecordKind::VacuumPartition { table, date, .. }
+        | RecordKind::CompressPartition { table, date, .. } => {
+            proven.insert((table.clone(), *date), None);
+        }
+        RecordKind::TxBegin { txid, table, .. } => {
+            tx_tables.insert(*txid, table.clone());
+        }
+        RecordKind::TxChunk { txid, .. } | RecordKind::TxAbort { txid } => {
+            match tx_tables.get(txid) {
+                Some(table) => poison_table(proven, &table.clone()),
+                None => poison_all(proven),
+            }
+        }
+        RecordKind::TxCommit { table, .. } => {
+            poison_table(proven, table);
+        }
+        // No physical-row effect (or none this fold must model):
+        // Noop/TermStart/RaftMembership/SeqAlloc/SeqSetVal, views,
+        // functions, indexes, close/seal (reorder only), and the
+        // delete staging/tombstone family plus sparse updates
+        // (physical end unchanged — see fn doc).
+        RecordKind::Noop
+        | RecordKind::TermStart { .. }
+        | RecordKind::ClosePartition { .. }
+        | RecordKind::SealPartition { .. }
+        | RecordKind::RaftMembership { .. }
+        | RecordKind::DeleteCommit { .. }
+        | RecordKind::UpdateCommit { .. }
+        | RecordKind::DeleteBegin { .. }
+        | RecordKind::DeleteChunk { .. }
+        | RecordKind::DeleteCommitMarker { .. }
+        | RecordKind::DeleteAbort { .. }
+        | RecordKind::SeqAlloc { .. }
+        | RecordKind::SeqSetVal { .. }
+        | RecordKind::CreateView { .. }
+        | RecordKind::DropView { .. }
+        | RecordKind::CreateFunction { .. }
+        | RecordKind::DropFunction { .. }
+        | RecordKind::CreateIndex { .. }
+        | RecordKind::DropIndex { .. } => {}
+    }
+}
+
 /// Whether a record kind only appends/stages (never rewrites live
 /// partition files), recursively for batches. Mirrors the
 /// snapshot-gate exemption in `apply_log_record_inner_impl`.
@@ -3533,10 +3738,19 @@ impl crate::Engine {
             }
         }
         if fully_overlapping {
-            // Idempotent skip (verified): publish target is the
-            // current physical count — monotonic publish makes this
-            // a no-op when already visible, and heals a watermark
-            // left behind by a crash between append and publish.
+            // Idempotent skip (verified): publish target is this
+            // record's proven end (`start_row + n`), NOT the physical
+            // count. Physical rows beyond the proven end can be
+            // surplus from a torn-ahead column tail (entries this
+            // node's log does not hold — raft_powerloss cuts 28/54/
+            // 59): publishing `current` would make those unproven
+            // rows visible and permanently divergent. Monotonic
+            // publish makes a smaller target a no-op when already
+            // visible, heals a watermark left behind by a crash
+            // between append and publish (the re-applied record's
+            // own end is exactly the landed end when there is no
+            // surplus), and later records raise the watermark to
+            // their own proven ends.
             // A keyed table's index still learns these keys
             // (idempotent re-insert; covers replay after a crash
             // that lost the in-memory index increment).
@@ -3552,7 +3766,7 @@ impl crate::Engine {
                     .collect();
                 handle.pk_index().insert_keys(&keys);
             }
-            return Ok(Some((Arc::clone(&handle), date, current as usize)));
+            return Ok(Some((Arc::clone(&handle), date, (start_row + n) as usize)));
         }
         let skip = overlap as usize;
         let mem_symbols = self.mem_symbols();
@@ -4434,6 +4648,218 @@ impl crate::Engine {
             self.checkpoint_applied()?;
         }
         Ok(count)
+    }
+
+    /// Startup heal for the Raft power-loss class where column files
+    /// are AHEAD of the surviving log (raft_powerloss cut 28 shape):
+    /// a follower live-applied entries whose WAL frames were then
+    /// lost to the cut, so its column files hold rows from log
+    /// entries no surviving log contains. Torn-append recovery only
+    /// equalizes column lengths (to the minimum), the visible
+    /// watermark is seeded from those physical lengths, and
+    /// positional re-apply published the surplus — so the node
+    /// served rows no leader could prove, permanently divergent
+    /// contents on an otherwise-converged Raft log.
+    ///
+    /// Fix: scan the surviving local WAL once and fold the
+    /// APPLIED-proven physical end each `(table, partition)` is
+    /// proven to have at the startup applied floor (persisted
+    /// `applied_seq` raised to purge/snapshot coverage — the same
+    /// watermark the Raft SM reports; `Append`/`TxDmlCommit`
+    /// inserts carry absolute `start_row`s, so the proof needs no
+    /// knowledge of the purged prefix). Any partition whose
+    /// physical rows exceed its applied-proven end is truncated
+    /// back to that end. Rows above the floor belong to entries
+    /// that are either uncommitted on this log (the next leader
+    /// may truncate them) or committed-but-not-yet-applied here
+    /// (the SM re-applies them after startup and re-lands their
+    /// rows) — cutting them is safe in both directions, and it
+    /// stops the visible watermark (seeded from physical files at
+    /// open) from ever exceeding what the applied log proves.
+    /// Partitions of a table created above coverage with no
+    /// append in the surviving log at all are proven to 0.
+    ///
+    /// Conservative by construction: a partition is truncated only
+    /// on exact proof. Record kinds that rewrite physical rows in
+    /// ways the fold cannot model exactly (vacuum, compression,
+    /// ALTER, repair, chunked explicit transactions) mark their
+    /// partition "unknown" and are skipped; tombstone deletes and
+    /// sparse updates never move the physical end and leave the
+    /// proof intact. A cut never reaches into a sealed clustered
+    /// body. Truncation is a no-op when physical <= proven, and a
+    /// scan failure abandons the heal (no truncation) rather than
+    /// guessing — SM apply remains the authority and fails loudly
+    /// on its own. Startup-only: the live stream never heals.
+    pub fn heal_excess_rows_beyond_log(&self, coverage_seq: u64) -> Result<()> {
+        let Some(state) = self.replication() else {
+            return Ok(());
+        };
+        let Some(wal) = state.wal() else {
+            return Ok(());
+        };
+        if state.needs_snapshot() {
+            // Fenced: the tree will be replaced wholesale by a
+            // snapshot install; truncating towards the local log
+            // would fight the coming replacement.
+            return Ok(());
+        }
+        let _lock = self.repl_write_lock().lock();
+        // Proven-applied floor: the exact watermark the Raft SM
+        // reports at startup (persisted `applied_seq` raised to
+        // purge/snapshot coverage). Rows from entries above it are
+        // cut here and re-landed by SM re-apply iff they commit.
+        let applied_floor = state.applied_seq().max(coverage_seq);
+        // (table, date) -> proven physical end (`Some`), or unknown
+        // (`None`): present-but-unknown partitions are never cut.
+        let mut proven: HashMap<(String, Date), Option<u64>> = HashMap::new();
+        let mut tx_tables: HashMap<u64, String> = HashMap::new();
+        let mut created_after_coverage: std::collections::HashSet<String> =
+            std::collections::HashSet::new();
+        let first = wal.first_seq();
+        let last = wal.last_seq();
+        if last == 0 || last < first {
+            return Ok(());
+        }
+        const SCAN_CHUNK: u64 = 512;
+        let mut seq = first;
+        let mut scan_complete = true;
+        while seq <= last {
+            let to = seq.saturating_add(SCAN_CHUNK - 1).min(last);
+            let frames = match wal.read_range_raw(seq, to) {
+                Ok(f) => f,
+                Err(e) => {
+                    eprintln!(
+                        "[repl] startup heal: WAL scan failed at seq {seq} ({e}); \
+                         abandoning excess-row heal (no truncation)"
+                    );
+                    scan_complete = false;
+                    break;
+                }
+            };
+            if frames.is_empty() {
+                eprintln!(
+                    "[repl] startup heal: WAL scan missing seq {seq}; \
+                     abandoning excess-row heal (no truncation)"
+                );
+                scan_complete = false;
+                break;
+            }
+            for frame in &frames {
+                match crate::repl::log::decode_frame_bytes(frame) {
+                    Ok(Some(record)) => fold_proven_rows(
+                        &record.kind,
+                        record.seq,
+                        applied_floor,
+                        coverage_seq,
+                        &mut proven,
+                        &mut tx_tables,
+                        &mut created_after_coverage,
+                    ),
+                    Ok(None) => {
+                        scan_complete = false;
+                        eprintln!(
+                            "[repl] startup heal: undecodable WAL frame in scan; \
+                             abandoning excess-row heal (no truncation)"
+                        );
+                        break;
+                    }
+                    Err(e) => {
+                        scan_complete = false;
+                        eprintln!(
+                            "[repl] startup heal: WAL frame decode failed ({e}); \
+                             abandoning excess-row heal (no truncation)"
+                        );
+                        break;
+                    }
+                }
+            }
+            if !scan_complete {
+                break;
+            }
+            seq = to.saturating_add(1);
+        }
+        if !scan_complete {
+            return Ok(());
+        }
+        // Zero-proof partitions: a table created above coverage
+        // holds rows only from appends in this scan, so any of its
+        // physical partitions with no append proof is proven to 0
+        // rows (the cut took every append frame — its surplus must
+        // not survive as visible rows).
+        for table in &created_after_coverage {
+            let handle = match self.lookup_table(table) {
+                Ok(h) => h,
+                Err(_) => continue,
+            };
+            if let Ok(dates) = handle.list_dates() {
+                for date in dates {
+                    proven.entry((table.clone(), date)).or_insert(Some(0));
+                }
+            }
+        }
+        let mut targets: Vec<((String, Date), u64)> = proven
+            .into_iter()
+            .filter_map(|(key, proof)| proof.map(|end| (key, end)))
+            .collect();
+        targets.sort();
+        for ((table, date), proven_rows) in targets {
+            let handle = match self.lookup_table(&table) {
+                Ok(h) => h,
+                Err(e) => {
+                    eprintln!(
+                        "[repl] startup heal: table {table:?} partition {date}: \
+                         lookup failed ({e}); skipping excess-row truncation"
+                    );
+                    continue;
+                }
+            };
+            let physical = match handle.physical_row_count_for_date(date) {
+                Ok(n) => n as u64,
+                Err(e) => {
+                    eprintln!(
+                        "[repl] startup heal: table {table:?} partition {date}: \
+                         physical row count failed ({e}); skipping"
+                    );
+                    continue;
+                }
+            };
+            if physical <= proven_rows {
+                continue;
+            }
+            match self.sealed_parted_index(&handle, date) {
+                Ok(Some((_, pi))) if (proven_rows as usize) < pi.body_rows() => {
+                    eprintln!(
+                        "[repl] startup heal: table {table:?} partition {date}: \
+                         {physical} physical rows exceed log-proven {proven_rows} but the \
+                         cut reaches into the sealed body ({} rows); skipping",
+                        pi.body_rows()
+                    );
+                    continue;
+                }
+                Ok(_) => {}
+                Err(e) => {
+                    eprintln!(
+                        "[repl] startup heal: table {table:?} partition {date}: \
+                         sealed-body probe failed ({e}); skipping"
+                    );
+                    continue;
+                }
+            }
+            match handle.truncate_partition_date(date, proven_rows) {
+                Ok(actual) => eprintln!(
+                    "[repl] startup heal: table {table:?} partition {date}: truncated \
+                     {physical} physical rows to the log-proven {proven_rows} \
+                     ({actual} rows remain; surplus rows belonged to entries absent \
+                     from the surviving log and will re-land iff the leader \
+                     replicates them)"
+                ),
+                Err(e) => eprintln!(
+                    "[repl] startup heal: table {table:?} partition {date}: \
+                     truncation to {proven_rows} rows failed ({e}); skipping"
+                ),
+            }
+        }
+        Ok(())
     }
 
     /// Log and apply one record as leader. Assumes the repl write lock is
@@ -6113,6 +6539,405 @@ mod tests {
                 "below-floor bytes must NOT be healed from the WAL: {texts:?}"
             );
         }
+    }
+
+    /// Regression (raft_powerloss cut 28): column files ahead of
+    /// the surviving WAL must be cut back to the log-proven end at
+    /// startup. Phase 1 applies Create + two Appends (4 physical
+    /// rows); the "power cut" is simulated by truncating the WAL
+    /// back to seq 2, so only the first Append (2 rows) is proven.
+    /// `heal_excess_rows_beyond_log` must truncate the partition to
+    /// 2 rows. Negative: a VACUUM record after the Appends poisons
+    /// the proof (whole-partition rewrite the fold cannot model),
+    /// so the same surplus is left untouched.
+    #[test]
+    fn startup_heal_truncates_rows_beyond_log_proven_end() {
+        use std::path::Path;
+
+        use crate::{ColumnData, ColumnDef, ColumnType, QueryResult};
+
+        let date = Date::new(2026, 12, 11).expect("date");
+        let schema = vec![
+            ColumnDef::new("ts", ColumnType::Timestamp).expect("c"),
+            ColumnDef::new("px", ColumnType::Float).expect("c"),
+        ];
+        let open = |root: &Path| -> (Arc<Engine>, Arc<ReplState>) {
+            let state = ReplState::new(
+                root.to_path_buf(),
+                ReplConfig {
+                    mode: ReplMode::Manual,
+                    node_id: "excess-heal".to_string(),
+                    initial_role: Some(Role::Leader),
+                    ..Default::default()
+                },
+            )
+            .expect("repl state");
+            let _ = state.set_role(Role::Leader);
+            let engine = Arc::new(
+                Engine::open_with_options(
+                    root,
+                    EngineOptions {
+                        replication: Some(Arc::clone(&state)),
+                        ..Default::default()
+                    },
+                )
+                .expect("engine"),
+            );
+            (engine, state)
+        };
+        let rows = |engine: &Engine| -> Vec<Option<String>> {
+            match engine
+                .execute("SELECT px FROM trades ORDER BY ts")
+                .expect("query")
+            {
+                QueryResult::Rows(rs) => rs
+                    .to_text_rows()
+                    .into_iter()
+                    .map(|r| r.into_iter().next().flatten())
+                    .collect(),
+                other => panic!("expected rows, got {other:?}"),
+            }
+        };
+        let append = |start_row: u64, base: i64| RecordKind::Append {
+            table: "trades".to_string(),
+            date,
+            start_row,
+            columns: vec![
+                ColumnData::Timestamp(vec![base, base + 1]),
+                ColumnData::Float(vec![base as f64, (base + 1) as f64]),
+            ],
+        };
+        // Phase 1: Create + Append(0..2) + Append(2..4), all applied.
+        // Optionally append a VACUUM record (never applied — the
+        // fold only reads it) to poison the proof.
+        let build = |root: &Path, vacuum_after: bool, keep_seq: u64| {
+            let (engine, state) = open(root);
+            let wal = state.wal().expect("wal open");
+            let create = wal
+                .append_no_wait(
+                    RecordKind::CreateTable {
+                        name: "trades".to_string(),
+                        schema: schema.clone(),
+                        cluster_by: None,
+                        primary_key: Vec::new(),
+                    },
+                    1,
+                )
+                .expect("append create");
+            engine.apply_log_record(&create).expect("apply create");
+            for rec in [
+                wal.append_no_wait(append(0, 10), 1).expect("append 1"),
+                wal.append_no_wait(append(2, 12), 1).expect("append 2"),
+            ] {
+                engine.apply_log_record(&rec).expect("apply append");
+            }
+            if vacuum_after {
+                wal.append_no_wait(
+                    // Descriptors equal to the live (unsealed,
+                    // epoch-0) layout: replay treats this record as
+                    // an already-published no-op instead of fencing.
+                    RecordKind::VacuumPartition {
+                        table: "trades".to_string(),
+                        date,
+                        source_desc: crate::partition::LayoutDesc::default(),
+                        expected_desc: crate::partition::LayoutDesc::default(),
+                    },
+                    1,
+                )
+                .expect("append vacuum");
+            }
+            // The cut: WAL tail beyond `keep_seq` is lost, the
+            // column files keep all 4 applied rows.
+            wal.truncate_after(keep_seq).expect("truncate wal tail");
+            drop(wal);
+            drop(engine);
+        };
+
+        // Happy path: unproven surplus rows (2) are cut at startup.
+        {
+            let dir = tempfile::tempdir().expect("tempdir");
+            build(dir.path(), false, 2);
+            let (engine, state) = open(dir.path());
+            // Deterministic applied floor: applied through seq 2
+            // (the surviving Append), coverage 0.
+            state.force_set_applied_persisted(2).expect("floor");
+            engine.heal_excess_rows_beyond_log(0).expect("heal");
+            assert_eq!(
+                rows(&engine),
+                vec![Some("10".to_string()), Some("11".to_string())],
+                "only the log-proven rows may remain"
+            );
+            // Idempotent: a second heal is a no-op.
+            engine.heal_excess_rows_beyond_log(0).expect("heal again");
+            assert_eq!(rows(&engine).len(), 2);
+        }
+
+        // Zero-proof (cut-54 shape): the cut keeps only the CREATE
+        // (seq 1) — no Append survives, so the table created above
+        // coverage is proven to 0 rows and every surplus row goes.
+        {
+            let dir = tempfile::tempdir().expect("tempdir");
+            build(dir.path(), false, 1);
+            let (engine, state) = open(dir.path());
+            state.force_set_applied_persisted(1).expect("floor");
+            engine.heal_excess_rows_beyond_log(0).expect("heal");
+            assert_eq!(
+                rows(&engine).len(),
+                0,
+                "no surviving Append may keep surplus rows visible"
+            );
+        }
+
+        // Negative: VACUUM after the Appends poisons the proof, so
+        // the surplus rows are left untouched (never guessed).
+        {
+            let dir = tempfile::tempdir().expect("tempdir");
+            // Keep seqs 1..=4 (Create, both Appends, VACUUM): the
+            // proof is poisoned, so no truncation may happen.
+            build(dir.path(), true, 4);
+            let (engine, state) = open(dir.path());
+            state.force_set_applied_persisted(2).expect("floor");
+            engine.heal_excess_rows_beyond_log(0).expect("heal");
+            assert_eq!(rows(&engine).len(), 4, "unknown proof must never truncate");
+        }
+    }
+
+    /// `fold_proven_rows`: appends at/below the applied floor set
+    /// absolute ends; tombstone deletes keep the proof; rewrites
+    /// poison it and only a later at-or-below-floor append
+    /// re-establishes it; appends above the floor never extend
+    /// the proof (the first one for a partition proves only its
+    /// `start_row`); chunked txs poison only their table (or
+    /// everything when the txid is unknown); a post-coverage
+    /// CREATE is tracked for the zero-proof rule.
+    #[test]
+    fn fold_proven_rows_absolute_ends_poison_and_reestablish() {
+        use crate::repl::record::{TxDmlCommit, TxDmlTableCommit, TxPurpose};
+
+        const FLOOR: u64 = 10;
+        let date = Date::new(2026, 12, 11).expect("date");
+        let key = ("trades".to_string(), date);
+        let mut proven: HashMap<(String, Date), Option<u64>> = HashMap::new();
+        let mut tx_tables: HashMap<u64, String> = HashMap::new();
+        let mut created: std::collections::HashSet<String> = Default::default();
+        let app = |start_row: u64, n: usize| RecordKind::Append {
+            table: "trades".to_string(),
+            date,
+            start_row,
+            columns: vec![ColumnData::Long(vec![0; n])],
+        };
+
+        fold_proven_rows(
+            &app(0, 2),
+            1,
+            FLOOR,
+            0,
+            &mut proven,
+            &mut tx_tables,
+            &mut created,
+        );
+        assert_eq!(proven.get(&key), Some(&Some(2)));
+        fold_proven_rows(
+            &app(2, 3),
+            2,
+            FLOOR,
+            0,
+            &mut proven,
+            &mut tx_tables,
+            &mut created,
+        );
+        assert_eq!(proven.get(&key), Some(&Some(5)));
+
+        // Tombstone delete: physical end unchanged, proof kept.
+        fold_proven_rows(
+            &RecordKind::DeleteCommit {
+                txid: 1,
+                table: "trades".to_string(),
+                schema_version: 1,
+                now_ns: 0,
+                partitions: vec![],
+            },
+            3,
+            FLOOR,
+            0,
+            &mut proven,
+            &mut tx_tables,
+            &mut created,
+        );
+        assert_eq!(proven.get(&key), Some(&Some(5)));
+
+        // Vacuum poisons; a later at-or-below-floor Append
+        // re-establishes the absolute end.
+        fold_proven_rows(
+            &RecordKind::VacuumPartition {
+                table: "trades".to_string(),
+                date,
+                source_desc: crate::partition::LayoutDesc {
+                    epoch: 0,
+                    body_rows: 5,
+                    parted_crc: 0,
+                    body_crc: 0,
+                    codec_crc: 0,
+                },
+                expected_desc: crate::partition::LayoutDesc {
+                    epoch: 1,
+                    body_rows: 4,
+                    parted_crc: 0,
+                    body_crc: 0,
+                    codec_crc: 0,
+                },
+            },
+            4,
+            FLOOR,
+            0,
+            &mut proven,
+            &mut tx_tables,
+            &mut created,
+        );
+        assert_eq!(proven.get(&key), Some(&None));
+        fold_proven_rows(
+            &app(5, 1),
+            5,
+            FLOOR,
+            0,
+            &mut proven,
+            &mut tx_tables,
+            &mut created,
+        );
+        assert_eq!(proven.get(&key), Some(&Some(6)));
+
+        // TxDmlCommit insert proof is absolute too.
+        fold_proven_rows(
+            &RecordKind::TxDmlCommit(TxDmlCommit {
+                txid: 2,
+                now_ns: 0,
+                tables: vec![TxDmlTableCommit {
+                    table: "trades".to_string(),
+                    schema_version: 1,
+                    deletes: vec![],
+                    updates: vec![],
+                    inserts: vec![crate::repl::record::TxDmlInsertPartition {
+                        date,
+                        start_row: 6,
+                        columns: vec![ColumnData::Long(vec![0; 4])],
+                    }],
+                }],
+            }),
+            6,
+            FLOOR,
+            0,
+            &mut proven,
+            &mut tx_tables,
+            &mut created,
+        );
+        assert_eq!(proven.get(&key), Some(&Some(10)));
+
+        // An append above the floor never extends the proof.
+        fold_proven_rows(
+            &app(10, 2),
+            11,
+            FLOOR,
+            0,
+            &mut proven,
+            &mut tx_tables,
+            &mut created,
+        );
+        assert_eq!(proven.get(&key), Some(&Some(10)));
+
+        // Known-txid chunk poisons only its table; a Batch append
+        // above the floor inside the poisoned window does NOT
+        // re-establish the proof.
+        fold_proven_rows(
+            &RecordKind::TxBegin {
+                txid: 7,
+                table: "trades".to_string(),
+                schema_version: 1,
+                purpose: TxPurpose::Copy,
+            },
+            12,
+            FLOOR,
+            0,
+            &mut proven,
+            &mut tx_tables,
+            &mut created,
+        );
+        fold_proven_rows(
+            &RecordKind::TxChunk {
+                txid: 7,
+                chunk_seq: 0,
+                partitions: vec![],
+            },
+            13,
+            FLOOR,
+            0,
+            &mut proven,
+            &mut tx_tables,
+            &mut created,
+        );
+        assert_eq!(proven.get(&key), Some(&None));
+        fold_proven_rows(
+            &RecordKind::Batch {
+                entries: vec![app(10, 2)],
+            },
+            14,
+            FLOOR,
+            0,
+            &mut proven,
+            &mut tx_tables,
+            &mut created,
+        );
+        assert_eq!(proven.get(&key), Some(&None));
+
+        // Unknown-txid abort poisons everything (conservative).
+        fold_proven_rows(
+            &RecordKind::TxAbort { txid: 999 },
+            15,
+            FLOOR,
+            0,
+            &mut proven,
+            &mut tx_tables,
+            &mut created,
+        );
+        assert_eq!(proven.get(&key), Some(&None));
+
+        // First append for a partition above the floor proves
+        // only its start_row (the applied prefix ends there), and
+        // a CREATE above coverage is tracked for zero-proof.
+        let mut proven2: HashMap<(String, Date), Option<u64>> = HashMap::new();
+        let mut tx2: HashMap<u64, String> = HashMap::new();
+        let mut created2: std::collections::HashSet<String> = Default::default();
+        fold_proven_rows(
+            &app(30, 5),
+            20,
+            FLOOR,
+            0,
+            &mut proven2,
+            &mut tx2,
+            &mut created2,
+        );
+        assert_eq!(proven2.get(&key), Some(&Some(30)));
+        fold_proven_rows(
+            &RecordKind::CreateTable {
+                name: "newt".to_string(),
+                schema: vec![],
+                cluster_by: None,
+                primary_key: vec![],
+            },
+            21,
+            FLOOR,
+            0,
+            &mut proven2,
+            &mut tx2,
+            &mut created2,
+        );
+        assert!(
+            created2.contains("newt"),
+            "post-coverage CREATE must be tracked for zero-proof"
+        );
+        assert!(
+            proven2.keys().all(|(t, _)| t != "newt"),
+            "no append proof may exist for the just-created table"
+        );
     }
 
     /// F3 (durability audit): after a checkpoint writes the

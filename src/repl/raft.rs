@@ -4047,6 +4047,53 @@ fn seed_backup_log_base(
     Ok(())
 }
 
+/// Never resume leadership from a persisted committed self-vote.
+///
+/// Openraft's `Engine::startup` ("Previously it is a leader. restore
+/// it as leader at once") resumes this node as leader whenever the
+/// persisted vote is committed and names this node — without an
+/// election and without comparing logs. That is only safe while the
+/// local WAL is known to still hold every entry the vote covers. A
+/// power cut can tear the WAL tail away (the meta file and the log
+/// tail are different files with different fsync frontiers): the
+/// vote survives, the tail does not, and the restarted node resumes
+/// as leader with the shortest log in the cluster. Its commit index
+/// then freezes at its own tail, followers holding longer (and
+/// already-committed) logs can never be caught up by it, and the
+/// first new write it appends truncates those committed entries —
+/// the raft_powerloss non-convergence (cuts where the old leader's
+/// surviving WAL is a strict prefix of a follower's).
+///
+/// Downgrading the persisted committed self-vote to an uncommitted
+/// vote for the same (term, node) keeps the never-vote-twice
+/// invariant (the voted-for leader in that term does not change),
+/// but `is_leader` is now false, so the node boots as a follower and
+/// leadership is decided by a fresh election at term+1, where the
+/// election restriction (a voter grants only to a candidate whose
+/// log is at least as up-to-date) guarantees the longest surviving
+/// log wins. The cost is one election timeout per restart.
+fn downgrade_resumed_leader_vote(
+    meta_file: &RaftMetaFile,
+    raft_id: u64,
+) -> std::result::Result<(), std::io::Error> {
+    let meta = meta_file.snapshot();
+    let Some(vote) = meta.vote else {
+        return Ok(());
+    };
+    if !vote.is_committed() || vote.leader_id().node_id != raft_id {
+        return Ok(());
+    }
+    let term = vote.leader_id().term;
+    eprintln!(
+        "esuyo-server: raft: node {raft_id} held a committed self-vote at term {term}; \
+         downgrading it to uncommitted so leadership is re-decided by election \
+         (a torn WAL tail must never resume as leader with a short log)"
+    );
+    meta_file.update(|m| {
+        m.vote = Some(Vote::new(term, raft_id));
+    })
+}
+
 fn reconcile_damaged_log_at_startup(state: &ReplState, meta_file: &RaftMetaFile) -> Result<()> {
     let Some(wal) = state.wal() else {
         return Ok(());
@@ -4173,6 +4220,15 @@ pub async fn start_raft_node(
     // only discard its log and leave it unable to elect.
     if cfg.peers.len() > 1 {
         reconcile_damaged_log_at_startup(&state, &meta)?;
+        // Never resume leadership from a persisted committed
+        // self-vote: after a torn WAL tail the surviving vote would
+        // make openraft restore this node as leader at once, with
+        // the shortest log in the cluster, freezing commit at its
+        // tail (see `downgrade_resumed_leader_vote`). A fresh
+        // election at term+1 lets the longest surviving log win.
+        // Skipped for a single-voter cluster, which has nobody else
+        // to lead and must simply re-elect itself.
+        downgrade_resumed_leader_vote(&meta, cfg.raft_id).map_err(Error::Io)?;
     }
     // Make the recovered log durable before Raft counts it: a killed
     // process can leave appended frames only in the page cache, and a
@@ -4187,6 +4243,24 @@ pub async fn start_raft_node(
     // setter advances past the open txs until re-apply rebuilds
     // the registry (see `Engine::recover_open_txs_from_wal`).
     engine.recover_open_txs_from_wal()?;
+    // Cut physical rows no surviving log entry proves (raft
+    // power-loss class: a follower live-applied entries whose WAL
+    // frames the cut then lost, leaving column rows beyond the
+    // log-proven end that positional re-apply would publish as
+    // divergent contents). Multi-peer only, like the reconcile and
+    // vote downgrade above: a single-voter cluster has no leader
+    // to re-replicate entries it truncates here.
+    if cfg.peers.len() > 1 {
+        // Coverage (WAL seq) bounds the applied-proven floor the
+        // heal truncates towards: the same purge/snapshot coverage
+        // `applied_state` clamps to.
+        let coverage_seq = purged_log_id_of(&state, &meta.snapshot())
+            .ok()
+            .flatten()
+            .map(|l| l.index.saturating_add(1))
+            .unwrap_or(0);
+        engine.heal_excess_rows_beyond_log(coverage_seq)?;
+    }
     // Effective timing floors. Floor the heartbeat at 150ms (the
     // production default): openraft derives the AppendEntries RPC
     // TTL from the heartbeat interval, and a very small heartbeat
@@ -4738,6 +4812,75 @@ mod tests {
         );
         assert_eq!(wal.last_seq(), 0, "wal reset to empty");
         assert_eq!(persisted_applied_seq(&root), 0, "applied zeroed on disk");
+    }
+
+    /// Regression (raft_powerloss torn-WAL non-convergence): a
+    /// persisted committed self-vote makes openraft resume this
+    /// node as leader at startup without an election, even when a
+    /// torn WAL tail left it with the shortest log in the cluster.
+    /// Downgrading it to an uncommitted vote for the same
+    /// (term, node) preserves never-vote-twice while forcing a
+    /// fresh election where log restriction applies. Votes for
+    /// other nodes, already-uncommitted votes, and the None case
+    /// must be left untouched; the downgrade must persist.
+    #[test]
+    fn committed_self_vote_is_downgraded_at_startup() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().join("data");
+        std::fs::create_dir_all(&root).expect("root");
+        let (_engine, state) = make_engine_and_state(&root, 1);
+        _engine.init_replication().expect("init replication");
+        let meta = RaftMetaFile::open(&state).expect("meta open");
+
+        // None: no-op.
+        downgrade_resumed_leader_vote(&meta, 1).expect("downgrade none");
+        assert_eq!(meta.snapshot().vote, None);
+
+        // Committed self-vote: downgraded in place, same term/node,
+        // and the downgrade is durable across a meta reopen (the
+        // vote is what openraft reads at Engine::startup).
+        meta.update(|m| m.vote = Some(Vote::new_committed(3, 1)))
+            .expect("persist committed self-vote");
+        downgrade_resumed_leader_vote(&meta, 1).expect("downgrade committed self");
+        let after = meta.snapshot();
+        assert_eq!(
+            after.vote,
+            Some(Vote::new(3, 1)),
+            "committed self-vote must become an uncommitted vote for the same term/node"
+        );
+        assert!(
+            !after.vote.expect("vote present").is_committed(),
+            "downgraded vote must not resume leadership"
+        );
+        let reopened = RaftMetaFile::open(&state).expect("meta reopen");
+        assert_eq!(
+            reopened.snapshot().vote,
+            Some(Vote::new(3, 1)),
+            "downgrade must be persisted before the raft core starts"
+        );
+
+        // Already-uncommitted self-vote: untouched.
+        downgrade_resumed_leader_vote(&meta, 1).expect("downgrade uncommitted self");
+        assert_eq!(meta.snapshot().vote, Some(Vote::new(3, 1)));
+
+        // Committed vote for another node (we are its follower):
+        // untouched — this node is not the resumed leader.
+        meta.update(|m| m.vote = Some(Vote::new_committed(4, 2)))
+            .expect("persist committed peer vote");
+        downgrade_resumed_leader_vote(&meta, 1).expect("downgrade committed peer");
+        assert_eq!(
+            meta.snapshot().vote,
+            Some(Vote::new_committed(4, 2)),
+            "a committed vote for another node must not be downgraded"
+        );
+
+        // Same committed self-vote, different configured id
+        // (renumbered node): untouched, since that vote does not
+        // name this node as leader.
+        meta.update(|m| m.vote = Some(Vote::new_committed(5, 9)))
+            .expect("persist committed foreign self vote");
+        downgrade_resumed_leader_vote(&meta, 1).expect("downgrade foreign vote");
+        assert_eq!(meta.snapshot().vote, Some(Vote::new_committed(5, 9)));
     }
 
     #[test]
