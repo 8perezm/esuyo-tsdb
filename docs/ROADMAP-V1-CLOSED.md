@@ -6,7 +6,7 @@ accepted or decided it, or when it was proven not a bug. One line per closed
 item: date closed, short title, severity, evidence. No open finding is moved
 here. Process notes that are now rules are logged the same way.
 
-## Closed findings (73)
+## Closed findings (81)
 
 | Date closed | Short title | Sev | Evidence |
 |---|---|---|---|
@@ -83,6 +83,14 @@ here. Process notes that are now rules are logged the same way.
 | 2026-12-17 | Online backup round 2 had no re-review and gate runs | ? | `docs/review-backup5.md`, `docs/review-backup6.md` (clippy, targeted x3, suite 2,346/0) |
 | 2026-12-17 | Transactional DML merged with main without re-running proofs or independent review | M | `1983d3b`; reviews `docs/review-txdml3.md`, `docs/review-txdml5.md` (GO), proofs in `scripts/txdml_proof`, 40.7-min stress + 20-min Raft stress, suite 2,364/1 (known flake), e2e clean |
 | 2026-12-17 | Merge hang: txdml commit held the table commit guard across the apply's root-wide settle wait (deadlock with bg-seal publish) | H | `1983d3b`; `tests/backup_online.rs` `txdml3_*` per-kind matrix tests, `high4_backup_inside_explicit_tx_refused` 0.12 s; `docs/txdml3-merge.md`, `docs/review-txdml5.md` (pre-fix tree hangs, fix passes) |
+| 2026-12-17 | CRITICAL R8-1: a `CREATEROLE` role could `ALTER`/`DROP ROLE` the virtual bootstrap superuser (missing catalog row counted as administrable) | H | `de40a24`; fixed round 8, `docs/review-roles8.md`, probes rerun in `docs/review-roles10.md` (R8-1 1 OK/6 INFO) |
+| 2026-12-17 | R9-1: benign `ALTER ROLE esuyo CONNECTION LIMIT` materialised the bootstrap superuser with an empty verifier | M | `de40a24`; `docs/review-roles9.md`, `docs/review-roles10.md` (28 OK/6 INFO) |
+| 2026-12-17 | Roles speed: per-statement `lex()`/`tainted_cte_names` cost (multi-row INSERT +8 to +18%); tx DELETE +4.7% | H | `de40a24`; `docs/review-roles10.md`: multi-row INSERT at parity, tx DELETE +1.7%, tx UPDATE ~+2.7% (borderline LOW), main/main control, load < 2 |
+| 2026-12-17 | Column-alias privilege hole, `ARRAY(SELECT ...)` privilege skip, public `pg_stat_statements`, `ALTER ROLE SET/RESET` (roles rounds 4-7) | H | `de40a24`; `docs/review-roles7.md` to `review-roles10.md`; 268-attempt empty-catalog/catalog-churn probe 0 blockers |
+| 2026-12-17 | Column-privileged role could read other columns through a select-list subquery (seven variants) | H | `de40a24`; `tests/roles.rs`; `docs/review-roles10.md` security probes |
+| 2026-12-17 | Role DDL inside an explicit transaction not rolled back by `ROLLBACK` | M | `de40a24`; publish-first with WARNING and ROLLBACK recap (documented deviation), `tests/transactions_pg.rs` `role_ddl_in_block_warns_and_survives_rollback`; psql, psycopg (24 cases), tokio-postgres checked |
+| 2026-12-17 | Roles merged to `main` (rounds 7-10, password policy, four independent reviews) | M | `de40a24`; suite 2,427/0 (195 binaries), fmt and clippy clean, e2e clean |
+| 2026-12-17 | Owner decision: dependencies are the leader's call; `stringprep` accepted as a direct dependency (already in `Cargo.lock` via `pgwire`) | - | owner message 2026-12-17 |
 
 ## Finished job history (moved from the ROADMAP-V1 job table)
 
