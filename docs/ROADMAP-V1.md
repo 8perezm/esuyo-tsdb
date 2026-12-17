@@ -163,6 +163,7 @@ Rows written before 2026-12-16 08:00 may say a fix round is "running": all of th
 | M | online backup | Open: concurrent backups to one destination can delete a successful one; plain verify trusts CRC32C alone; restored backups report `applied_seq=0`. Round 5 fixed missing-column refusal, coverage accounting, symlink refusal and source-corrupt markers. | Open |
 | M | transactional DML | Phase 1 (UPDATE, DELETE, TRUNCATE in explicit transactions, WAL kind 38) is on `main` (`1983d3b`). Open: phase 2 DDL inside transactions, keyed `COPY`, `ON CONFLICT` on keyed disk tables, shadow-commit replication. | Open |
 | ? | version gate | Needs independent review. | Fixed on feat/version-gate (In review) |
+| M | testing | `update_replication::follower_matches_after_update_restart_and_catchup` fails deterministically on dev-03 (6 cores, 2/2 runs, found by the tz7 suite timing run) and passes on dev-02 (20 cores). Slow-CPU race or timing assumption; triage whether it hides a real replication race. | `tests/update_replication.rs` | tz7 report (`docs/tz7.md`) | Open |
 
 ### 8.3 Decisions waiting for the owner 
 
