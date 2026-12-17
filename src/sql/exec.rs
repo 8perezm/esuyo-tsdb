@@ -2494,8 +2494,11 @@ fn repl_compress(
         // cluster-wide failed-stop on the CRC fence.  Mirrors
         // `vacuum_entries`, which settles both workers before capture.
         if let Some(root) = engine.root() {
-            let targets: Vec<(String, Date)> =
-                plan.to_compress.iter().map(|d| (tname.clone(), *d)).collect();
+            let targets: Vec<(String, Date)> = plan
+                .to_compress
+                .iter()
+                .map(|d| (tname.clone(), *d))
+                .collect();
             crate::bg_vacuum::wait_partitions_settled(&root, &targets);
         }
         let entries = compress_entries(engine, table, &tname, &plan.to_compress)?;
@@ -2545,8 +2548,11 @@ fn repl_compress(
     // Same bg-vacuum settle before descriptor capture as the Raft
     // path above (wedge3 round-2 COMPRESS fix).
     if let Some(root) = engine.root() {
-        let targets: Vec<(String, Date)> =
-            plan.to_compress.iter().map(|d| (tname.clone(), *d)).collect();
+        let targets: Vec<(String, Date)> = plan
+            .to_compress
+            .iter()
+            .map(|d| (tname.clone(), *d))
+            .collect();
         crate::bg_vacuum::wait_partitions_settled(&root, &targets);
     }
     let entries = compress_entries(engine, table, &tname, &plan.to_compress)?;
