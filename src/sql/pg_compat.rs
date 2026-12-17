@@ -4392,7 +4392,10 @@ where
 /// A chain such as `1+1+...` is not flattened: the planner and evaluator
 /// recurse once per link. Debug builds have much larger frames (96 links
 /// overflowed a 2 MiB thread stack); release builds were measured to
-/// handle 255 links and 1000 set-operation legs on the same stack.
+/// handle 255 links on the same stack. (Set-operation legs were
+/// once allowed to 1024 in release; a 1000-leg UNION ALL aborted a
+/// tokio worker on its 2 MiB stack - review-wirefuzz H-1 - so the
+/// leg bound below is now the same in every profile.)
 pub(crate) const MAX_EXPR_DEPTH: usize = if cfg!(debug_assertions) { 64 } else { 256 };
 /// Absolute nesting limit (counting every AND/OR link), bounding
 /// the recursive mut-walker / clone / drop recursions over the AST.
@@ -4400,7 +4403,7 @@ pub(crate) const MAX_EXPR_RAW_DEPTH: usize = 1024;
 /// Maximum number of set-operation legs (`UNION`/`EXCEPT`/`INTERSECT`)
 /// in one chain: sqlparser builds them left-deep and the planner recurses
 /// once per leg, so a longer chain is refused before the AST exists.
-pub(crate) const MAX_SET_LEGS: usize = if cfg!(debug_assertions) { 128 } else { 1024 };
+pub(crate) const MAX_SET_LEGS: usize = 128;
 
 pub(crate) fn walk_expr_read<F>(expr: &sast::Expr, f: &mut F) -> Result<()>
 where
@@ -4419,12 +4422,12 @@ where
             Frame::Exit(e) => f(e)?,
             Frame::Enter(e, raw, eff) => {
                 if raw > MAX_EXPR_RAW_DEPTH {
-                    return Err(Error::Parse(format!(
+                    return Err(Error::StackDepthExceeded(format!(
                         "expression nesting exceeds the maximum raw depth of {MAX_EXPR_RAW_DEPTH}"
                     )));
                 }
                 if eff > MAX_EXPR_DEPTH {
-                    return Err(Error::Parse(format!(
+                    return Err(Error::StackDepthExceeded(format!(
                         "expression nesting exceeds the maximum depth of {MAX_EXPR_DEPTH}"
                     )));
                 }
@@ -4561,7 +4564,7 @@ impl ShapeFrame {
 }
 
 fn shape_depth_err() -> Error {
-    Error::Parse(format!(
+    Error::StackDepthExceeded(format!(
         "expression nesting exceeds the maximum raw depth of {MAX_EXPR_RAW_DEPTH}"
     ))
 }
@@ -4769,7 +4772,7 @@ fn shape_set_op(frames: &mut [ShapeFrame]) -> Result<()> {
         Some(prev) => {
             let c = prev.max(core) + 1;
             if c > MAX_SET_LEGS {
-                return Err(Error::Parse(format!(
+                return Err(Error::StackDepthExceeded(format!(
                     "expression nesting exceeds the maximum raw depth \
                      ({MAX_SET_LEGS} UNION/EXCEPT/INTERSECT legs)"
                 )));
@@ -5535,12 +5538,133 @@ fn shape_tokens(sql: &str) -> Vec<ShapeTok<'_>> {
     toks
 }
 
+/// Measured parser-AST cost model for query-shape `VALUES` lists
+/// (round 4, B2). A 1M-row single-column list peaks at ~3.3 GB RSS
+/// (review-wirefuzz4 matrix: 100k rows ~330 MB, 1M rows ~3.3 GB),
+/// i.e. ~3.3 kB per row/cell for narrow literal rows - the
+/// `Vec<Vec<Expr>>` sqlparser AST, which the old flat-plan charge
+/// (~40 B/cell) missed entirely. The estimate is
+/// `rows * VALUES_AST_BYTES_PER_ROW + atoms_in_rows *
+/// VALUES_AST_BYTES_PER_ATOM + atom_text_bytes`, deliberately a
+/// little conservative (a 1M x 1 list estimates ~3.6 GB against a
+/// measured ~3.3 GB peak). The same constants drive the real
+/// charge in `plan_values_query`, so the pre-parse refusal and the
+/// planning charge agree.
+pub(crate) const VALUES_AST_BYTES_PER_ROW: u64 = 512;
+pub(crate) const VALUES_AST_BYTES_PER_ATOM: u64 = 3_072;
+
+/// B2 (round 3): refuse an over-cap `VALUES` list from the token
+/// stream, BEFORE the parser allocates the row AST. One
+/// `VALUES` list may hold at most
+/// [`super::plan::MAX_VALUES_ROWS`] rows; the row count is the
+/// number of parenthesised groups at the list's own nesting level
+/// (commas/expressions inside a row do not count, nested lists
+/// inside a row expression are left to the planner's own cap check
+/// as a backstop). String literals/comments/quoted identifiers are
+/// single `Atom` tokens in this stream and never match. This runs
+/// over the already-tokenised shape stream, so it adds no second
+/// tokenisation pass; lists over the cap previously allocated
+/// ~1.4-3.4 GB of parser/planner rows before the planner refused
+/// them with the same `54001` error.
+///
+/// Round 4: also returns the estimated parser-AST bytes summed
+/// over every `VALUES` list in the statement (atoms counted only
+/// inside a list's own rows, matching the row-cap scope above), so
+/// `Engine::parse_one` can refuse a list whose AST alone would
+/// exceed the query memory limit *before* `Parser::parse_sql`
+/// builds it.
+fn check_values_row_cap(toks: &[ShapeTok]) -> Result<u64> {
+    let max_rows = super::plan::MAX_VALUES_ROWS;
+    let mut depth: i64 = 0;
+    let mut active = false;
+    let mut base: i64 = 0;
+    let mut in_row = false;
+    let mut rows: usize = 0;
+    // Round-4 AST estimate accumulators, summed over all lists.
+    let mut total_rows_all: u64 = 0;
+    let mut total_atoms: u64 = 0;
+    let mut total_atom_bytes: u64 = 0;
+    for (idx, tok) in toks.iter().enumerate() {
+        match tok.kind {
+            ShapeTokKind::Word => {
+                let next_is_row_open = matches!(toks.get(idx + 1), Some(t) if t.text == "(")
+                    || (matches!(toks.get(idx + 1), Some(t) if t.kind == ShapeTokKind::Word && t.text.eq_ignore_ascii_case("row"))
+                        && matches!(toks.get(idx + 2), Some(t) if t.text == "("));
+                if tok.text.eq_ignore_ascii_case("values") && !active {
+                    if next_is_row_open {
+                        active = true;
+                        base = depth;
+                        in_row = false;
+                        rows = 0;
+                    }
+                } else if active && !in_row && depth == base {
+                    // A keyword at list level (ORDER/UNION/SELECT/...)
+                    // ends the list — except `ROW(` of the next row in
+                    // the `VALUES ROW(...)` spelling.
+                    let is_row_kw = tok.text.eq_ignore_ascii_case("row")
+                        && matches!(toks.get(idx + 1), Some(t) if t.text == "(");
+                    if !is_row_kw {
+                        active = false;
+                    }
+                }
+            }
+            ShapeTokKind::Sym => match tok.text {
+                "(" => {
+                    depth += 1;
+                    if active && !in_row && depth == base + 1 {
+                        rows += 1;
+                        total_rows_all += 1;
+                        if rows > max_rows {
+                            return Err(Error::StackDepthExceeded(format!(
+                                "VALUES list has more than {max_rows} rows (refused before parsing)"
+                            )));
+                        }
+                        in_row = true;
+                    }
+                }
+                ")" => {
+                    if active && in_row && depth == base + 1 {
+                        in_row = false;
+                    }
+                    depth -= 1;
+                    if active && depth < base {
+                        active = false;
+                    }
+                }
+                ";" => active = false,
+                _ => {}
+            },
+            ShapeTokKind::Atom => {
+                if active && in_row {
+                    total_atoms += 1;
+                    total_atom_bytes += tok.text.len() as u64;
+                }
+            }
+        }
+    }
+    Ok(total_rows_all
+        .saturating_mul(VALUES_AST_BYTES_PER_ROW)
+        .saturating_add(total_atoms.saturating_mul(VALUES_AST_BYTES_PER_ATOM))
+        .saturating_add(total_atom_bytes))
+}
+
 /// Reject SQL text whose simulated AST depth would exceed
 /// `MAX_EXPR_RAW_DEPTH`, before any recursive AST is built from it
 /// (review2, Finding 2). Runs on the raw text and again on the
 /// pre-parsed text in `Engine::parse_one`.
 pub(crate) fn validate_sql_text_shape(sql: &str) -> Result<()> {
+    validate_sql_text_shape_estimate(sql)?;
+    Ok(())
+}
+
+/// [`validate_sql_text_shape`] plus the round-4 estimated
+/// parser-AST bytes for the statement's `VALUES` lists (0 when
+/// there are none). `Engine::parse_one` uses it to refuse, before
+/// building the AST, a statement whose AST alone would exceed the
+/// query memory limit.
+pub(crate) fn validate_sql_text_shape_estimate(sql: &str) -> Result<u64> {
     let toks = shape_tokens(sql);
+    let estimate = check_values_row_cap(&toks)?;
     let mut frames = vec![ShapeFrame::new(ShapeFrameKind::Root, None)];
     let mut pos = 0usize;
     while pos < toks.len() {
@@ -5565,7 +5689,7 @@ pub(crate) fn validate_sql_text_shape(sql: &str) -> Result<()> {
     if frames.len() == 1 {
         shape_finish(&mut frames[0])?;
     }
-    Ok(())
+    Ok(estimate)
 }
 
 /// True when the statement mentions `esuyo_wait_for_seq` as a function
@@ -10135,6 +10259,74 @@ mod tests {
         );
         let err = validate_sql_text_shape(&and_chain).expect_err("real AND chain must reject");
         assert!(err.to_string().contains("raw depth"), "{err}");
+    }
+
+    #[test]
+    fn values_row_cap_scan_counts_list_rows_only() {
+        // B2: legitimate VALUES shapes (standalone, derived, CTE,
+        // set-op operand, INSERT list, ROW spelling, nested list in
+        // a row expression, and `values` inside literals or as a
+        // plain identifier) pass the pre-parse cap scan; the depth
+        // validator alone must accept them.
+        for sql in [
+            "VALUES (1), (2), (3)",
+            "VALUES ROW(1, 2), ROW(3, 4)",
+            "SELECT * FROM (VALUES (1), (2)) AS v(a) ORDER BY a",
+            "WITH v(a) AS (VALUES (1), (2)) SELECT count(*) FROM v",
+            "SELECT 1 UNION ALL VALUES (2), (3)",
+            "INSERT INTO t VALUES (1), (2), (3)",
+            "SELECT 'VALUES (1), (2)'",
+            "SELECT values FROM t",
+            "VALUES ((SELECT max(a) FROM (VALUES (1), (2)) AS s(a))), (4)",
+        ] {
+            validate_sql_text_shape(sql).unwrap_or_else(|e| panic!("{sql:?} must pass: {e}"));
+        }
+        // Over-cap is refused from tokens alone (the full 1M-row
+        // engine-level case is in tests/depth_safety.rs).
+        let mut over = String::from("VALUES ");
+        for i in 0..=crate::sql::plan::MAX_VALUES_ROWS {
+            if i > 0 {
+                over.push(',');
+            }
+            over.push_str("(1)");
+        }
+        let err = validate_sql_text_shape(&over).expect_err("over-cap VALUES must refuse");
+        assert!(err.to_string().contains("more than"), "{err}");
+        assert!(matches!(err, Error::StackDepthExceeded(_)), "{err:?}");
+    }
+
+    #[test]
+    fn values_ast_estimate_matches_measured_cost_model() {
+        // Round 4 (B2): the pre-parse estimate must be in the
+        // measured ballpark (~3.3 kB per narrow row; the model is
+        // rows*512 + atoms*3072 + atom bytes = 3585 B/row here) so
+        // a 1 MiB budget refuses a large list before the AST is
+        // built, while a default-sized budget allows 1M rows.
+        let mut sql = String::from("WITH v(a) AS (VALUES ");
+        for i in 0..10_000 {
+            if i > 0 {
+                sql.push(',');
+            }
+            sql.push_str("(1)");
+        }
+        sql.push_str(") SELECT count(*) FROM v");
+        let est = validate_sql_text_shape_estimate(&sql).expect("valid shape");
+        assert!(
+            est > 10_000 * 3_000 && est < 10_000 * 4_000,
+            "estimate for 10k narrow rows: {est}"
+        );
+        // No VALUES list -> no AST estimate.
+        assert_eq!(
+            validate_sql_text_shape_estimate("SELECT 1").expect("valid shape"),
+            0
+        );
+        // Wider rows estimate more (per-cell atoms dominate).
+        let wide = "VALUES (1,2,3,4), (5,6,7,8)";
+        let est_wide = validate_sql_text_shape_estimate(wide).expect("valid shape");
+        assert!(
+            est_wide > 8 * 3_000 && est_wide < 8 * 4_000 + 2 * 512,
+            "wide estimate: {est_wide}"
+        );
     }
 
     #[test]

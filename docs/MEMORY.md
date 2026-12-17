@@ -80,8 +80,8 @@ latency is unchanged.
 
 | Knob | Default | Where |
 |---|---|---|
-| Per-statement budget | half of physical memory | `--query-memory-limit-bytes`, `ESUYO_QUERY_MEMORY_LIMIT_BYTES`, `EngineOptions::query_memory_limit_bytes`, `SET esuyo_query_memory_limit` |
-| Process-wide total | three quarters of physical memory | `--total-memory-limit-bytes`, `ESUYO_TOTAL_MEMORY_LIMIT_BYTES`, `EngineOptions::total_memory_limit_bytes` |
+| Per-statement budget | min(1/8 of physical memory, 4 GiB) | `--query-memory-limit-bytes`, `ESUYO_QUERY_MEMORY_LIMIT_BYTES`, `EngineOptions::query_memory_limit_bytes`, `SET esuyo_query_memory_limit` |
+| Process-wide total | min(1/4 of physical memory, 4 GiB) | `--total-memory-limit-bytes`, `ESUYO_TOTAL_MEMORY_LIMIT_BYTES`, `EngineOptions::total_memory_limit_bytes` |
 
 Values are bytes; `SET` and environment values also accept `kb`, `mb`
 and `gb` suffixes (e.g. `'256mb'`, `2gb`). `0` disables the respective
@@ -96,6 +96,28 @@ statements on that connection; `RESET esuyo_query_memory_limit` or
 separate, older guard: they still reject a *finished* result over the
 given size and are off by default. They are not a substitute for the
 budgets described here.
+
+## What the defaults do on a 16 GiB host (round-5 note)
+
+The defaults above are `min(RAM/8, 4 GiB)` per query and
+`min(RAM/4, 4 GiB)` in total. On a 16 GiB host those evaluate to
+**2 GiB per query** and 4 GiB total. The pre-parse VALUES estimate
+for a 1,000,000-row single-column list is
+`rows*512 + atoms*3072 + atom bytes` = **3,585,000,000 bytes**
+(measured cost model, `pg_compat::check_values_row_cap`), which
+exceeds the 2 GiB per-query default, so on a 16 GiB host a
+1M-row VALUES query is now **refused with `53200` before the AST
+is built** (fast, no large allocation), where on a large host
+(≥32 GiB, where the per-query default reaches the 4 GiB cap) the
+same query is allowed and does allocate its ~3.3 GB. Roughly
+half a million narrow rows (~1.8 GB estimate) still fits the
+16 GiB default. This is a deliberate, documented behaviour
+change of the lower defaults: operators who legitimately need
+1M-row VALUES lists on a 16 GiB host raise
+`--query-memory-limit-bytes` / `ESUYO_QUERY_MEMORY_LIMIT_BYTES`
+(and the total, if several such queries run concurrently)
+accordingly; the estimate is conservative, so a refused query
+may in reality have fitted.
 
 ## Trade-offs and limitations
 

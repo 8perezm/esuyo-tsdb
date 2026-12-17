@@ -1,0 +1,29 @@
+[package]
+name = "esuyo-fuzz"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+libfuzzer-sys = "0.4"
+esuyo-tsdb = { path = ".." }
+tokio = { version = "1", features = ["rt", "io-util", "time", "macros"] }
+
+[[bin]]
+name = "sql_parser"
+path = "fuzz_targets/sql_parser.rs"
+
+[[bin]]
+name = "pgwire_decoder"
+path = "fuzz_targets/pgwire_decoder.rs"
+
+[[bin]]
+name = "repl_frame_decoder"
+path = "fuzz_targets/repl_frame_decoder.rs"
+
+[[bin]]
+name = "wal_record_decoder"
+path = "fuzz_targets/wal_record_decoder.rs"
+
+# Detach from any parent workspace so `cargo fuzz` owns this package.
+[workspace]

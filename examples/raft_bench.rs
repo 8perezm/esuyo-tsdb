@@ -98,6 +98,7 @@ async fn start_raft_cluster(base: &Path, n: usize, read_mode: RaftReadMode) -> V
             Arc::clone(&engine),
             Arc::clone(&state),
             NodeConfig {
+                allow_insecure_loopback: false,
                 secret: Some(SECRET.to_vec()),
                 listen_addr: Some(addr.clone()),
                 follow_addr: None,
@@ -385,6 +386,7 @@ async fn main() {
             Arc::clone(&leader),
             Arc::clone(&leader_state),
             NodeConfig {
+                allow_insecure_loopback: false,
                 secret: Some(SECRET.to_vec()),
                 listen_addr: Some(free_addr()),
                 follow_addr: None,
@@ -406,6 +408,7 @@ async fn main() {
             Arc::clone(&replica),
             Arc::clone(&replica_state),
             NodeConfig {
+                allow_insecure_loopback: false,
                 secret: Some(SECRET.to_vec()),
                 listen_addr: Some(free_addr()),
                 follow_addr: Some(leader_addr),

@@ -139,7 +139,17 @@ pub struct PgConfig {
     /// Maximum concurrent connections.
     pub max_connections: usize,
     /// Close connections idle for this many seconds (0 = disabled).
+    /// This is a whole-connection idle timeout and stays OFF by
+    /// default: application connection pools legitimately sit idle.
     pub idle_timeout_secs: u64,
+    /// Per-frame read deadline in seconds (B1): once a frame header
+    /// declares a body, the body must complete within this many
+    /// seconds or the connection is closed and its declared-frame
+    /// budget charge released. Unlike `idle_timeout_secs` this only
+    /// applies *mid-frame*, so idle pooled connections (no frame in
+    /// flight) are unaffected. Default 30 (`ESUYO_FRAME_READ_TIMEOUT_SECS`
+    /// overrides, 0 = off).
+    pub frame_read_timeout_secs: u64,
     /// Default per-statement timeout in milliseconds (0 = disabled),
     /// overridable per session with `SET statement_timeout`. The
     /// engine checks the deadline cooperatively at chunk granularity,
@@ -202,6 +212,7 @@ impl Debug for PgConfig {
             .field("auth", &self.auth)
             .field("max_connections", &self.max_connections)
             .field("idle_timeout_secs", &self.idle_timeout_secs)
+            .field("frame_read_timeout_secs", &self.frame_read_timeout_secs)
             .field("statement_timeout_ms", &self.statement_timeout_ms)
             .field("max_message_bytes", &self.max_message_bytes)
             .field("log_queries", &self.log_queries)
@@ -233,6 +244,7 @@ impl Default for PgConfig {
             auth: AuthMode::Scram,
             max_connections: 100,
             idle_timeout_secs: 0,
+            frame_read_timeout_secs: frame_read_timeout_secs_from_env(),
             statement_timeout_ms: 0,
             max_message_bytes: 16 * 1024 * 1024,
             log_queries: false,
@@ -328,6 +340,11 @@ struct ServerInner {
     /// Resolved operator directory for server-side COPY files. `None`
     /// when `--copy-dir` was not supplied.
     copy_dir: Option<copy_file::CopyDir>,
+    /// Failed-authentication backoff (M-4), keyed by source IP
+    /// (hard) and username (soft).
+    auth_throttle: Arc<crate::auth_throttle::AuthThrottle>,
+    /// Shared in-flight declared-frame budget (M-5).
+    frame_budget: Arc<FrameMemoryBudget>,
 }
 
 enum StartupKind {
@@ -365,10 +382,14 @@ impl ServerInner {
             listen_port: config.listen.port(),
             replication: replication_state,
         };
+        let scram_salt_secret = random_bytes(32).map_err(|e| {
+            std::io::Error::other(format!("scram salt secret generation failed: {e}"))
+        })?;
         let source = EsuyoAuthSource {
             user: config.user.clone(),
             password: config.password.clone(),
             mode: config.auth,
+            scram_salt_secret,
         };
         let startup = match config.auth {
             AuthMode::Scram => {
@@ -409,6 +430,8 @@ impl ServerInner {
             manager,
             startup,
             copy_dir,
+            auth_throttle: Arc::new(crate::auth_throttle::AuthThrottle::from_env()),
+            frame_budget: Arc::new(FrameMemoryBudget::from_env()),
         }))
     }
 
@@ -730,6 +753,14 @@ struct EsuyoAuthSource {
     user: String,
     password: Option<String>,
     mode: AuthMode,
+    /// Per-server secret (generated once at startup) keying the
+    /// stable per-user SCRAM salts (M2-1): known and unknown users
+    /// alike get the same salt on every connection for the life of
+    /// this server process, so salt equality across connections
+    /// cannot distinguish them. It is not derived from the password,
+    /// so a disclosed salt enables no faster offline password check
+    /// than an ordinary SCRAM transcript already does.
+    scram_salt_secret: Vec<u8>,
 }
 
 impl Debug for EsuyoAuthSource {
@@ -747,17 +778,124 @@ fn random_bytes(n: usize) -> PgWireResult<Vec<u8>> {
     crate::rng::fill_vec(n).map_err(|e| PgWireError::ApiError(Box::new(e)))
 }
 
+/// Deterministic mock credentials for an unknown user (M-3):
+/// PostgreSQL answers SCRAM for a nonexistent role exactly as for a
+/// real one - a salt derived deterministically from the username
+/// (keyed by a server-side secret) and a stored key derived from a
+/// fake password - so the message sequence *and* the PBKDF2 work are
+/// indistinguishable from a wrong password for a real user. Only the
+/// final proof check differs, which is the same `28P01` either way.
+fn mock_scram_credentials(server_secret: &str, user: &str) -> (Vec<u8>, Vec<u8>) {
+    use hmac::{Hmac, KeyInit, Mac};
+    use sha2::Sha256;
+    type HmacSha256 = Hmac<Sha256>;
+    let mut mac =
+        HmacSha256::new_from_slice(server_secret.as_bytes()).expect("hmac accepts any key length");
+    mac.update(b"esuyo-scram-mock-salt:v1:");
+    mac.update(user.as_bytes());
+    let mut salt = mac.finalize().into_bytes().to_vec();
+    salt.truncate(16);
+    let mut mac =
+        HmacSha256::new_from_slice(server_secret.as_bytes()).expect("hmac accepts any key length");
+    mac.update(b"esuyo-scram-mock-password:v1:");
+    mac.update(user.as_bytes());
+    let fake_password = hex_lower(&mac.finalize().into_bytes());
+    (salt, fake_password.into_bytes())
+}
+
+/// Stable per-user SCRAM salt (M2-1): HMAC of the username under
+/// the per-server `secret`, domain-separated by `domain`, truncated
+/// to 16 bytes. The same user gets the same salt on every
+/// connection for the life of the server — for the configured user
+/// (previously re-randomised per connection, which made it
+/// distinguishable from the deterministic mock salt of an unknown
+/// user) and for unknown users (PostgreSQL's mock-salt approach).
+/// The secret is generated at startup and independent of any
+/// password, so the salt itself is no password oracle.
+fn stable_scram_salt(secret: &[u8], domain: &[u8], user: &str) -> Vec<u8> {
+    use hmac::{Hmac, KeyInit, Mac};
+    use sha2::Sha256;
+    type HmacSha256 = Hmac<Sha256>;
+    let mut mac = HmacSha256::new_from_slice(secret).expect("hmac accepts any key length");
+    mac.update(domain);
+    mac.update(user.as_bytes());
+    let mut salt = mac.finalize().into_bytes().to_vec();
+    salt.truncate(16);
+    salt
+}
+
+fn hex_lower(bytes: &[u8]) -> String {
+    let mut s = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        s.push_str(&format!("{b:02x}"));
+    }
+    s
+}
+
 #[async_trait]
 impl AuthSource for EsuyoAuthSource {
     async fn get_password(&self, login: &LoginInfo) -> PgWireResult<Password> {
         let presented_user = login.user().unwrap_or_default().to_string();
-        if presented_user != self.user {
-            return Err(PgWireError::InvalidPassword(presented_user));
-        }
         let password = self.password.clone().unwrap_or_default();
+        if presented_user != self.user {
+            // Unknown user: never refuse early (that leaked existence
+            // via the missing SCRAM challenge and ~8x faster replies,
+            // M-3). Hand pgwire mock credentials of the same shape so
+            // the exchange runs the full course and fails identically.
+            return Ok(match self.mode {
+                AuthMode::Scram => {
+                    let secret = if password.is_empty() {
+                        "esuyo-scram-mock-server-secret".to_string()
+                    } else {
+                        password.clone()
+                    };
+                    let (_, fake) = mock_scram_credentials(&secret, &presented_user);
+                    // M2-1: mock salt stable per presented user under
+                    // the same per-server secret as the known user's
+                    // salt, so neither equality nor inequality across
+                    // connections distinguishes known from unknown.
+                    let salt = stable_scram_salt(
+                        &self.scram_salt_secret,
+                        b"esuyo-scram-mock-salt:v1:",
+                        &presented_user,
+                    );
+                    Password::new(
+                        Some(salt.clone()),
+                        gen_salted_password(
+                            std::str::from_utf8(&fake).unwrap_or_default(),
+                            &salt,
+                            SCRAM_ITERATIONS,
+                        ),
+                    )
+                }
+                AuthMode::Md5 => {
+                    let salt = random_bytes(4)?;
+                    let (_, fake) = mock_scram_credentials(&password, &presented_user);
+                    let fake_str = std::str::from_utf8(&fake).unwrap_or_default();
+                    Password::new(
+                        Some(salt.clone()),
+                        hash_md5_password(&presented_user, fake_str, &salt).into_bytes(),
+                    )
+                }
+                AuthMode::Cleartext => {
+                    let (_, fake) = mock_scram_credentials(&password, &presented_user);
+                    Password::new(None, fake)
+                }
+                AuthMode::Trust => {
+                    return Err(PgWireError::InvalidPassword(presented_user));
+                }
+            });
+        }
         Ok(match self.mode {
             AuthMode::Scram => {
-                let salt = random_bytes(16)?;
+                // M2-1: stable per-user salt (see
+                // `stable_scram_salt`), not re-randomised per
+                // connection.
+                let salt = stable_scram_salt(
+                    &self.scram_salt_secret,
+                    b"esuyo-scram-known-salt:v1:",
+                    &self.user,
+                );
                 Password::new(
                     Some(salt.clone()),
                     gen_salted_password(&password, &salt, SCRAM_ITERATIONS),
@@ -811,6 +949,37 @@ impl StartupHandler for TrustStartupHandler {
     }
 }
 
+/// Presented username stashed for the auth-throttle bookkeeping
+/// across pgwire's per-message startup rounds (M-4). Round 4: the
+/// username is only *remembered* at Startup - no slot is reserved
+/// and nothing sleeps before the credential check, so a correct
+/// password always takes the fast path. The delay is claimed only
+/// once the attempt has actually failed (see
+/// `AuthThrottle::claim_failure`).
+struct AuthAttemptUser(String);
+
+/// Round 6: the connection's `max_connections` permit, stored in the
+/// client extensions so the startup handler can release it before
+/// parking a verified failure (a parked failure holds no permit).
+struct PermitSlot(Arc<std::sync::Mutex<Option<tokio::sync::OwnedSemaphorePermit>>>);
+
+impl PermitSlot {
+    fn new(permit: Option<tokio::sync::OwnedSemaphorePermit>) -> Self {
+        PermitSlot(Arc::new(std::sync::Mutex::new(permit)))
+    }
+
+    fn release(&self) {
+        if let Ok(mut g) = self.0.lock() {
+            let _ = g.take();
+        }
+    }
+}
+
+/// Marker set when a budget-full verified failure has finished its
+/// horizon hold: handle_connection closes the socket without writing
+/// any PostgreSQL error frame.
+struct SilentAuthDrop;
+
 /// Dispatches startup handling to the concrete handler for the
 /// configured auth mode.
 struct EnumStartupHandler {
@@ -829,12 +998,101 @@ impl StartupHandler for EnumStartupHandler {
         C::Error: Debug,
         PgWireError: From<<C as Sink<PgWireBackendMessage>>::Error>,
     {
-        match &self.inner.startup {
+        // M-4: throttle repeated authentication failures. The delay
+        // is keyed to the source IP (hard) and the presented username
+        // (soft, capped low so an attacker cannot lock the legitimate
+        // user out from another address). Trust mode has no password
+        // to guess and is exempt.
+        //
+        // pgwire drives multi-round auth (SCRAM/MD5/cleartext) by
+        // calling `on_startup` once per message: the Startup round
+        // returns Ok with a challenge sent (state =
+        // AuthenticationInProgress), the password round returns the
+        // verdict. So: delay only on the Startup round, remember the
+        // presented username in session extensions for later rounds,
+        // count failures on Err, and count success only once the
+        // handler leaves the authentication states.
+        let throttle = &self.inner.auth_throttle;
+        let throttled = self.inner.config.auth != AuthMode::Trust && throttle.enabled();
+        let ip = client.socket_addr().ip();
+        let is_startup = matches!(message, PgWireFrontendMessage::Startup(_));
+        let presented_user = if is_startup {
+            match &message {
+                PgWireFrontendMessage::Startup(s) => {
+                    s.parameters.get("user").cloned().unwrap_or_default()
+                }
+                _ => String::new(),
+            }
+        } else {
+            client
+                .session_extensions()
+                .get::<AuthAttemptUser>()
+                .map(|u| u.0.clone())
+                .unwrap_or_default()
+        };
+        // Round 4: remember the presented username for the later
+        // (password) rounds, but do NOT reserve/sleep here - that
+        // pre-auth queue is what locked legitimate same-IP logins
+        // behind an attacker's burst (B3 regression). The
+        // credential check runs immediately; only a verified
+        // failure below claims a (capped, staggered) delay before
+        // its error is sent, and a correct password never waits.
+        if throttled && is_startup {
+            client
+                .session_extensions()
+                .insert::<AuthAttemptUser>(AuthAttemptUser(presented_user.clone()));
+        }
+        let result = match &self.inner.startup {
             StartupKind::Scram(h) => h.on_startup(client, message).await,
             StartupKind::Md5(h) => h.on_startup(client, message).await,
             StartupKind::Cleartext(h) => h.on_startup(client, message).await,
             StartupKind::Trust(h) => h.on_startup(client, message).await,
-        }?;
+        };
+        if throttled {
+            match &result {
+                Ok(()) => {
+                    if !matches!(
+                        client.state(),
+                        pgwire::api::PgWireConnectionState::AwaitingStartup
+                            | pgwire::api::PgWireConnectionState::AuthenticationInProgress
+                    ) {
+                        throttle.record_success(ip, &presented_user);
+                    }
+                }
+                Err(_) => {
+                    // The attempt actually failed: park its answer
+                    // until the GCRA/backoff slot. The max_connections
+                    // permit is released first so parked failures can
+                    // never exhaust the connection pool, and the parked
+                    // budget is tracked separately by the throttle.
+                    match throttle.claim_failure(ip, &presented_user) {
+                        crate::auth_throttle::FailureDecision::Delayed(wait, permit) => {
+                            if !wait.is_zero() {
+                                if let Some(slot) = client.session_extensions().get::<PermitSlot>()
+                                {
+                                    slot.release();
+                                }
+                                tokio::time::sleep(wait).await;
+                            }
+                            drop(permit);
+                        }
+                        crate::auth_throttle::FailureDecision::DropAfter(wait) => {
+                            if let Some(slot) = client.session_extensions().get::<PermitSlot>() {
+                                slot.release();
+                            }
+                            tokio::time::sleep(wait).await;
+                            client
+                                .session_extensions()
+                                .insert::<SilentAuthDrop>(SilentAuthDrop);
+                            return Err(PgWireError::ApiError(Box::new(std::io::Error::other(
+                                "parked authentication drop",
+                            ))));
+                        }
+                    }
+                }
+            }
+        }
+        result?;
         register_pg_session(client);
         Ok(())
     }
@@ -1747,6 +2005,9 @@ fn err_info(code: &str, message: String) -> ErrorInfo {
 fn map_engine_error(e: &EngineError) -> ErrorInfo {
     let code = match e {
         EngineError::Parse(_) => "42601",
+        // PostgreSQL raises 54001 (statement_too_complex) with the
+        // message "stack depth limit exceeded" for over-deep input.
+        EngineError::StackDepthExceeded(_) => "54001",
         EngineError::TableNotFound(_) => "42P01",
         EngineError::UnknownColumn(_) => "42703",
         EngineError::TableExists(_) => "42P07",
@@ -7943,55 +8204,72 @@ async fn accept_loop(
     semaphore: Arc<Semaphore>,
     mut shutdown_rx: tokio::sync::oneshot::Receiver<()>,
 ) {
+    // Total accepted-socket ceiling: normal pre-auth + authenticated
+    // sessions (`max_connections`) plus parked/overflow-held sockets.
+    // Parked failures release their `max_connections` permit, so this
+    // is what bounds file descriptors. Beyond the ceiling a new TCP
+    // connection is closed immediately (never an auth answer).
+    let total_cap = inner.config.max_connections.max(1).saturating_add(
+        (inner.auth_throttle.parked_total_limit() as usize)
+            .saturating_mul(3)
+            .saturating_add(1024),
+    );
+    let total_sem = Arc::new(Semaphore::new(total_cap));
     loop {
         let accepted = tokio::select! {
             _ = &mut shutdown_rx => break,
             res = listener.accept() => res,
         };
         match accepted {
-            Ok((stream, _addr)) => match semaphore.clone().try_acquire_owned() {
-                Ok(permit) => {
-                    if inner.config.log_queries {
-                        eprintln!(
-                            "[esuyo-pg] connection acquired ({} permits left)",
-                            semaphore.available_permits()
-                        );
+            Ok((stream, _addr)) => {
+                let total_permit = match total_sem.clone().try_acquire_owned() {
+                    Ok(p) => p,
+                    Err(_) => continue,
+                };
+                match semaphore.clone().try_acquire_owned() {
+                    Ok(permit) => {
+                        if inner.config.log_queries {
+                            eprintln!(
+                                "[esuyo-pg] connection acquired ({} permits left)",
+                                semaphore.available_permits()
+                            );
+                        }
+                        let inner_clone = inner.clone();
+                        let conn_guard = inner.engine.metrics_registry().connection_guard();
+                        tokio::spawn(async move {
+                            let _total_permit = total_permit;
+                            let _conn_guard = conn_guard;
+                            handle_connection(stream, inner_clone, Some(permit)).await;
+                        });
                     }
-                    let inner_clone = inner.clone();
-                    let conn_guard = inner.engine.metrics_registry().connection_guard();
-                    tokio::spawn(async move {
-                        let _permit = permit;
-                        let _conn_guard = conn_guard;
-                        handle_connection(stream, inner_clone).await;
-                    });
-                }
-                Err(_) => {
-                    if inner.config.log_queries {
-                        eprintln!("[esuyo-pg] connection limit reached; rejecting");
-                    }
-                    tokio::spawn(async move {
-                        let mut stream = stream;
-                        let frame = too_many_connections_frame();
-                        let _ = stream.write_all(&frame).await;
-                        let _ = stream.shutdown().await;
-                        // Drain whatever the client already sent (usually
-                        // its startup packet) before dropping the socket:
-                        // closing with unread receive data triggers a TCP
-                        // RST that can discard the 53300 frame above before
-                        // the client reads it.
-                        let mut buf = [0u8; 1024];
-                        let _ = tokio::time::timeout(Duration::from_millis(500), async {
-                            loop {
-                                match stream.read(&mut buf).await {
-                                    Ok(0) | Err(_) => break,
-                                    Ok(_) => {}
+                    Err(_) => {
+                        if inner.config.log_queries {
+                            eprintln!("[esuyo-pg] connection limit reached; rejecting");
+                        }
+                        tokio::spawn(async move {
+                            let mut stream = stream;
+                            let frame = too_many_connections_frame();
+                            let _ = stream.write_all(&frame).await;
+                            let _ = stream.shutdown().await;
+                            // Drain whatever the client already sent (usually
+                            // its startup packet) before dropping the socket:
+                            // closing with unread receive data triggers a TCP
+                            // RST that can discard the 53300 frame above before
+                            // the client reads it.
+                            let mut buf = [0u8; 1024];
+                            let _ = tokio::time::timeout(Duration::from_millis(500), async {
+                                loop {
+                                    match stream.read(&mut buf).await {
+                                        Ok(0) | Err(_) => break,
+                                        Ok(_) => {}
+                                    }
                                 }
-                            }
-                        })
-                        .await;
-                    });
+                            })
+                            .await;
+                        });
+                    }
                 }
-            },
+            }
             Err(_) => {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
@@ -8010,6 +8288,122 @@ async fn accept_loop(
 struct LimitedFrameStream {
     inner: TcpStream,
     scanner: FrameScanner,
+}
+
+/// Process-wide (per-server) budget over the *declared* lengths of
+/// frames currently in flight (M-5). A client that declares a 64 MiB
+/// Bind/CopyData frame and then stalls pins pgwire's buffer growth
+/// for that connection; charging the declared length at header time
+/// bounds how many such stalls can exist at once, regardless of how
+/// many connections are open. The charge is released byte-by-byte as
+/// the body actually arrives (the buffer itself only ever holds
+/// bytes received). `max == 0` disables the budget.
+struct FrameMemoryBudget {
+    current: std::sync::atomic::AtomicUsize,
+    max: usize,
+}
+
+/// Default per-frame read deadline (B1): `ESUYO_FRAME_READ_TIMEOUT_SECS`,
+/// else 30 s. `0` disables. Shared knob name with the gateway and
+/// replication readers (each reads the same env var).
+fn frame_read_timeout_secs_from_env() -> u64 {
+    std::env::var("ESUYO_FRAME_READ_TIMEOUT_SECS")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .unwrap_or(30)
+}
+
+/// Bodies at or below this size may use the budget reserve (B1), so a
+/// small legitimate frame (e.g. `SELECT 1`) still gets through while
+/// large declared frames hold most of the budget.
+const SMALL_FRAME_RESERVE_BYTES: usize = 64 * 1024;
+
+/// Per-connection cap on one declared frame's budget charge (B1):
+/// at most a quarter of the total budget (at least 1 MiB when the
+/// budget allows it), so no single connection can take the whole
+/// budget with one declaration. With the default 256 MiB budget the
+/// cap is 64 MiB — exactly the largest regular data frame.
+fn per_connection_frame_cap(max_budget: usize) -> usize {
+    if max_budget == 0 {
+        usize::MAX
+    } else {
+        (max_budget / 4).max(max_budget.min(1024 * 1024))
+    }
+}
+
+impl FrameMemoryBudget {
+    fn new(max: usize) -> Self {
+        FrameMemoryBudget {
+            current: std::sync::atomic::AtomicUsize::new(0),
+            max,
+        }
+    }
+
+    /// Effective charge limit for a frame of `n` bytes (B1 reserve):
+    /// large frames may not consume the last 1/16 of the budget
+    /// (capped at 4 MiB); small frames may use the full budget. The
+    /// reserve guarantees headroom for small legitimate frames even
+    /// when stalled large frames hold the rest.
+    fn limit_for(&self, n: usize) -> usize {
+        if self.max == 0 {
+            return usize::MAX;
+        }
+        let reserve = (self.max / 16).min(4 * 1024 * 1024);
+        if n <= SMALL_FRAME_RESERVE_BYTES {
+            self.max
+        } else {
+            self.max - reserve
+        }
+    }
+
+    fn from_env() -> Self {
+        let max = std::env::var("ESUYO_FRAME_MEMORY_BUDGET_BYTES")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .unwrap_or(256 * 1024 * 1024);
+        FrameMemoryBudget::new(max)
+    }
+
+    fn try_charge(&self, n: usize) -> bool {
+        if self.max == 0 || n == 0 {
+            return true;
+        }
+        let limit = self.limit_for(n);
+        let mut cur = self.current.load(Ordering::SeqCst);
+        loop {
+            let next = match cur.checked_add(n) {
+                Some(v) => v,
+                None => return false,
+            };
+            if next > limit {
+                return false;
+            }
+            match self
+                .current
+                .compare_exchange(cur, next, Ordering::SeqCst, Ordering::SeqCst)
+            {
+                Ok(_) => return true,
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+
+    fn release(&self, n: usize) {
+        if n == 0 || self.max == 0 {
+            return;
+        }
+        let mut cur = self.current.load(Ordering::SeqCst);
+        loop {
+            let next = cur.saturating_sub(n);
+            match self
+                .current
+                .compare_exchange(cur, next, Ordering::SeqCst, Ordering::SeqCst)
+            {
+                Ok(_) => return,
+                Err(actual) => cur = actual,
+            }
+        }
+    }
 }
 
 /// Small-packet bound pgwire applies to message types other than
@@ -8036,11 +8430,53 @@ struct FrameScanner {
     header_len: usize,
     body_left: usize,
     overflow: bool,
+    /// Declared-but-not-yet-received bytes charged against the
+    /// shared `budget` for the frame currently in flight.
+    budget: Option<Arc<FrameMemoryBudget>>,
+    charged: usize,
+    /// Per-connection cap on one frame's charge (B1).
+    conn_cap: usize,
+    /// Per-frame read deadline (B1): a declared frame that does not
+    /// complete within this duration overflows the scanner (the
+    /// connection is then closed and the charge released). Zero
+    /// disables.
+    frame_timeout: Duration,
+    frame_deadline: Option<std::time::Instant>,
+}
+
+impl Drop for FrameScanner {
+    fn drop(&mut self) {
+        if let Some(b) = &self.budget {
+            b.release(self.charged);
+        }
+        self.charged = 0;
+    }
 }
 
 impl FrameScanner {
+    #[allow(dead_code)]
     fn new(max_message_bytes: usize) -> Self {
+        FrameScanner::with_budget(max_message_bytes, None)
+    }
+
+    fn with_budget(max_message_bytes: usize, budget: Option<Arc<FrameMemoryBudget>>) -> Self {
+        FrameScanner::with_budget_and_timeout(
+            max_message_bytes,
+            budget,
+            Duration::from_secs(frame_read_timeout_secs_from_env()),
+        )
+    }
+
+    fn with_budget_and_timeout(
+        max_message_bytes: usize,
+        budget: Option<Arc<FrameMemoryBudget>>,
+        frame_timeout: Duration,
+    ) -> Self {
         let max_statement = max_message_bytes.min(i32::MAX as usize);
+        let conn_cap = match &budget {
+            Some(b) => per_connection_frame_cap(b.max),
+            None => usize::MAX,
+        };
         FrameScanner {
             max_statement,
             max_data: max_statement.max(MIN_DATA_FRAME_LIMIT),
@@ -8050,7 +8486,28 @@ impl FrameScanner {
             header_len: 0,
             body_left: 0,
             overflow: false,
+            budget,
+            charged: 0,
+            conn_cap,
+            frame_timeout,
+            frame_deadline: None,
         }
+    }
+
+    /// B1: if a declared frame is still incomplete past its read
+    /// deadline, mark overflow (the connection closes, releasing
+    /// its budget charge). Returns true when expired. The PG
+    /// connection loop re-polls the stream on a 10 ms tick while
+    /// awaiting the next message, so a stalled frame is reaped
+    /// promptly even though no bytes arrive.
+    fn check_frame_deadline(&mut self) -> bool {
+        if let Some(d) = self.frame_deadline {
+            if std::time::Instant::now() >= d {
+                self.overflow = true;
+                return true;
+            }
+        }
+        false
     }
 
     /// The client is authenticated: from here on `Bind`/`CopyData` may
@@ -8066,6 +8523,14 @@ impl FrameScanner {
             if self.body_left > 0 {
                 let n = self.body_left.min(bytes.len());
                 self.body_left -= n;
+                let rel = n.min(self.charged);
+                self.charged -= rel;
+                if let Some(b) = &self.budget {
+                    b.release(rel);
+                }
+                if self.body_left == 0 {
+                    self.frame_deadline = None;
+                }
                 bytes = &bytes[n..];
                 continue;
             }
@@ -8105,7 +8570,43 @@ impl FrameScanner {
                 (i32::from_be_bytes([h[1], h[2], h[3], h[4]]), limit, 4)
             };
             match usize::try_from(len) {
-                Ok(len) if len >= seen && len <= limit => self.body_left = len - seen,
+                Ok(len) if len >= seen && len <= limit => {
+                    let body = len - seen;
+                    // Charge the declared body against the shared
+                    // in-flight budget (M-5): a stalled declaration
+                    // now counts immediately, so `max_connections`
+                    // stalled 64 MiB frames cannot all pin buffers.
+                    // The charge drains as bytes actually arrive.
+                    // B1: per-connection cap — one connection may
+                    // not charge more than conn_cap with a single
+                    // declaration, whatever the global budget allows.
+                    if body > self.conn_cap {
+                        self.overflow = true;
+                    }
+                    // Never charge when the cap already refused the
+                    // frame (the charge would leak: `charged` stays 0).
+                    let ok = !self.overflow
+                        && match &self.budget {
+                            Some(b) => b.try_charge(body),
+                            None => true,
+                        };
+                    if ok && !self.overflow {
+                        self.charged = body;
+                        self.body_left = body;
+                        // B1: arm the per-frame read deadline. It
+                        // starts at declaration and is NOT extended
+                        // by arriving bytes, so a slow-drip stall
+                        // is reaped too; idle time between frames
+                        // (no header yet) is never timed here.
+                        self.frame_deadline = if self.frame_timeout.is_zero() || body == 0 {
+                            None
+                        } else {
+                            Some(std::time::Instant::now() + self.frame_timeout)
+                        };
+                    } else {
+                        self.overflow = true;
+                    }
+                }
                 _ => self.overflow = true,
             }
         }
@@ -8113,10 +8614,41 @@ impl FrameScanner {
 }
 
 impl LimitedFrameStream {
+    #[allow(dead_code)]
     fn new(inner: TcpStream, max_message_bytes: usize) -> Self {
         LimitedFrameStream {
             inner,
             scanner: FrameScanner::new(max_message_bytes),
+        }
+    }
+
+    #[allow(dead_code)]
+    fn with_budget(
+        inner: TcpStream,
+        max_message_bytes: usize,
+        budget: Arc<FrameMemoryBudget>,
+    ) -> Self {
+        LimitedFrameStream::with_budget_and_timeout(
+            inner,
+            max_message_bytes,
+            budget,
+            Duration::from_secs(frame_read_timeout_secs_from_env()),
+        )
+    }
+
+    fn with_budget_and_timeout(
+        inner: TcpStream,
+        max_message_bytes: usize,
+        budget: Arc<FrameMemoryBudget>,
+        frame_timeout: Duration,
+    ) -> Self {
+        LimitedFrameStream {
+            inner,
+            scanner: FrameScanner::with_budget_and_timeout(
+                max_message_bytes,
+                Some(budget),
+                frame_timeout,
+            ),
         }
     }
 }
@@ -8128,6 +8660,8 @@ impl AsyncRead for LimitedFrameStream {
         buf: &mut tokio::io::ReadBuf<'_>,
     ) -> std::task::Poll<std::io::Result<()>> {
         let this = self.as_mut().get_mut();
+        // B1: reap a declared-but-stalled frame at its deadline.
+        this.scanner.check_frame_deadline();
         if this.scanner.overflow {
             return std::task::Poll::Ready(Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
@@ -8270,7 +8804,11 @@ async fn pump_pending_notifications(
     true
 }
 
-async fn handle_connection(tcp: TcpStream, inner: Arc<ServerInner>) {
+async fn handle_connection(
+    tcp: TcpStream,
+    inner: Arc<ServerInner>,
+    permit: Option<tokio::sync::OwnedSemaphorePermit>,
+) {
     let _ = tcp.set_nodelay(true);
     let peer_addr = match tcp.peer_addr() {
         Ok(addr) => addr,
@@ -8279,11 +8817,21 @@ async fn handle_connection(tcp: TcpStream, inner: Arc<ServerInner>) {
     // No TLS is offered (see module docs): wrap the socket in the
     // transport frame limiter and run the plaintext negotiation loop
     // ourselves (refuse SSL/GSS requests with 'N', then await Startup).
-    let limited = LimitedFrameStream::new(tcp, inner.config.max_message_bytes);
+    let limited = LimitedFrameStream::with_budget_and_timeout(
+        tcp,
+        inner.config.max_message_bytes,
+        Arc::clone(&inner.frame_budget),
+        Duration::from_secs(inner.config.frame_read_timeout_secs),
+    );
     let mut socket = Framed::new(
         limited,
         PgWireMessageServerCodec::new(DefaultClient::new(peer_addr, false)),
     );
+    socket
+        .codec()
+        .client_info
+        .session_extensions()
+        .insert::<PermitSlot>(PermitSlot::new(permit));
     // Push the write backpressure boundary out from tokio-util's
     // 8 KiB default (see WRITE_BACKPRESSURE_BYTES): large results
     // would otherwise flush the socket every ~85 rows. The buffer
@@ -8447,6 +8995,17 @@ async fn handle_connection(tcp: TcpStream, inner: Arc<ServerInner>) {
         )
         .await;
         if let Err(e) = result {
+            if socket
+                .codec()
+                .client_info
+                .session_extensions()
+                .get::<SilentAuthDrop>()
+                .is_some()
+            {
+                // Parked-budget-full verified failure: close with no
+                // answer after the horizon hold.
+                break;
+            }
             let fatal = e.is_fatal();
             if process_error(&mut socket, e, is_extended).await.is_err() {
                 break;
@@ -8486,6 +9045,28 @@ mod tests {
         assert!(!select_preflight(|| Err(crate::Error::ReadOnlyReplica(
             "apply state poisoned".into()
         ))));
+    }
+
+    #[test]
+    fn stable_scram_salt_is_per_user_stable_and_domain_separated() {
+        // M2-1: known and unknown users must both be stable per user
+        // under one per-server secret (salt equality across
+        // connections reveals nothing), while different users,
+        // domains, or secrets give different salts.
+        let secret = [7u8; 32];
+        let a1 = stable_scram_salt(&secret, b"esuyo-scram-known-salt:v1:", "esuyo");
+        let a2 = stable_scram_salt(&secret, b"esuyo-scram-known-salt:v1:", "esuyo");
+        assert_eq!(a1, a2, "known-user salt must be stable across connections");
+        assert_eq!(a1.len(), 16);
+        let u1 = stable_scram_salt(&secret, b"esuyo-scram-mock-salt:v1:", "ghost");
+        let u2 = stable_scram_salt(&secret, b"esuyo-scram-mock-salt:v1:", "ghost");
+        assert_eq!(u1, u2, "unknown-user mock salt must be stable per user");
+        let other_user = stable_scram_salt(&secret, b"esuyo-scram-known-salt:v1:", "ghost");
+        assert_ne!(a1, other_user, "salt must depend on the user");
+        let other_domain = stable_scram_salt(&secret, b"esuyo-scram-mock-salt:v1:", "esuyo");
+        assert_ne!(a1, other_domain, "known/mock domains must differ");
+        let other_secret = stable_scram_salt(&[9u8; 32], b"esuyo-scram-known-salt:v1:", "esuyo");
+        assert_ne!(a1, other_secret, "salt must depend on the server secret");
     }
 
     #[test]
@@ -8580,6 +9161,109 @@ mod tests {
             s.scan(&header);
             assert!(s.overflow, "{header:?}");
         }
+    }
+
+    #[test]
+    fn frame_memory_budget_bounds_declared_inflight_frames() {
+        // M-5 + B1: declared-but-stalled frames charge the shared
+        // budget at header time; large frames may not use the last
+        // 1/16 (the small-frame reserve), small frames may; charges
+        // drain as bytes arrive and release on drop.
+        let budget = Arc::new(FrameMemoryBudget::new(1024 * 1024));
+        let header = |tag: u8, len: i32| -> Vec<u8> {
+            let mut v = vec![tag];
+            v.extend_from_slice(&len.to_be_bytes());
+            v
+        };
+        let mk = || {
+            let mut s = FrameScanner::with_budget_and_timeout(
+                1024,
+                Some(Arc::clone(&budget)),
+                Duration::ZERO,
+            );
+            s.startup = false;
+            s.authenticated();
+            s
+        };
+        let mut s1 = mk();
+        // Declare a large Bind body (len includes the 4 length
+        // bytes): 960 KiB is the large-frame limit (1 MiB - 64 KiB
+        // reserve) and stalls there.
+        s1.scan(&header(b'B', 4 + 960 * 1024));
+        assert!(!s1.overflow);
+        assert_eq!(budget.current.load(Ordering::SeqCst), 960 * 1024);
+        // A small frame may still charge against the reserve, so a
+        // legitimate `SELECT 1` gets through (B1).
+        let mut s2 = mk();
+        s2.scan(&header(b'B', 100));
+        assert!(!s2.overflow, "small frame must fit in the reserve");
+        assert_eq!(budget.current.load(Ordering::SeqCst), 960 * 1024 + 96);
+        // Another large declaration overflows: the large limit is
+        // already passed by the small charge above.
+        let mut s3 = mk();
+        s3.scan(&header(b'B', 4 + 200 * 1024));
+        assert!(s3.overflow, "large over-limit declaration must overflow");
+        // Delivering the body releases the charge byte-by-byte.
+        s1.scan(&vec![0u8; 960 * 1024]);
+        assert_eq!(budget.current.load(Ordering::SeqCst), 96);
+        drop(s1);
+        drop(s2);
+        drop(s3);
+        assert_eq!(budget.current.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn frame_scanner_per_connection_cap_and_deadline() {
+        // B1: one connection cannot charge more than the
+        // per-connection cap with a single declaration, and a
+        // declared frame that stalls past the read deadline
+        // expires (overflow -> connection closed, charge freed).
+        let budget = Arc::new(FrameMemoryBudget::new(1024 * 1024));
+        let header = |tag: u8, len: i32| -> Vec<u8> {
+            let mut v = vec![tag];
+            v.extend_from_slice(&len.to_be_bytes());
+            v
+        };
+        let mk = |timeout: Duration| {
+            let mut s =
+                FrameScanner::with_budget_and_timeout(1024, Some(Arc::clone(&budget)), timeout);
+            s.startup = false;
+            s.authenticated();
+            s
+        };
+        // Cap isolation: a 16 MiB budget has a 4 MiB per-connection
+        // cap and room for an 8 MiB charge globally, so only the cap
+        // can refuse this declaration (and it must not charge).
+        let budget16 = Arc::new(FrameMemoryBudget::new(16 * 1024 * 1024));
+        let mut capped =
+            FrameScanner::with_budget_and_timeout(1024, Some(budget16.clone()), Duration::ZERO);
+        capped.startup = false;
+        capped.authenticated();
+        capped.scan(&header(b'B', 4 + 8 * 1024 * 1024));
+        assert!(capped.overflow, "over-cap declaration must overflow");
+        assert_eq!(budget16.current.load(Ordering::SeqCst), 0);
+        drop(capped);
+        assert_eq!(budget16.current.load(Ordering::SeqCst), 0);
+        // Deadline: declare, stall past the deadline, expire.
+        let mut slow = mk(Duration::from_millis(30));
+        slow.scan(&header(b'B', 4 + 1024));
+        assert!(!slow.overflow);
+        assert!(!slow.check_frame_deadline(), "not yet expired");
+        std::thread::sleep(Duration::from_millis(60));
+        assert!(slow.check_frame_deadline(), "stalled frame must expire");
+        assert!(slow.overflow);
+        drop(slow);
+        assert_eq!(budget.current.load(Ordering::SeqCst), 0);
+        // Completing the body in time clears the deadline; a zero
+        // timeout never expires.
+        let mut fast = mk(Duration::from_secs(60));
+        fast.scan(&header(b'B', 4 + 8));
+        fast.scan(&[0u8; 8]);
+        assert!(!fast.check_frame_deadline());
+        let mut never = mk(Duration::ZERO);
+        never.scan(&header(b'B', 4 + 8));
+        std::thread::sleep(Duration::from_millis(40));
+        assert!(!never.check_frame_deadline(), "0 disables the deadline");
     }
 
     #[tokio::test]
