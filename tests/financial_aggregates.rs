@@ -934,6 +934,42 @@ fn financial_invalid_arguments_fail() {
     }
 }
 
+/// W2 regression: a grouped weighted aggregate over an input with
+/// zero groups (here `WHERE false`) must return no rows, not the
+/// `internal: weighted aggregate argument shape changed` error the
+/// typed kernel used to raise when it demanded an accumulator slot
+/// before looking at the mask.
+#[test]
+fn grouped_weighted_aggregates_over_empty_input_return_no_rows() {
+    let engine = Engine::in_memory();
+    ok(
+        &engine,
+        "CREATE TABLE e (ts TIMESTAMP, sym SYMBOL, px DOUBLE, qty LONG, \
+         m NUMERIC(12,4), w NUMERIC(12,4))",
+    );
+    ok(
+        &engine,
+        "INSERT INTO e VALUES \
+         ('2026-01-01 00:00:00', 'AAA', 10.0, 2, 1.5000, 3.0000), \
+         ('2026-01-01 01:00:00', 'BBB', 20.0, 4, 2.5000, 1.0000)",
+    );
+    // Float-kernel and exact-decimal-kernel weighted aggregates.
+    for sql in [
+        "SELECT sym, vwap(px, qty) FROM e WHERE false GROUP BY sym",
+        "SELECT sym, wavg(w, m) FROM e WHERE false GROUP BY sym",
+        "SELECT sym, weighted_sum(qty, px) FROM e WHERE sym = 'ZZZ' GROUP BY sym",
+    ] {
+        let got = text_rows(&engine, sql);
+        assert!(got.is_empty(), "expected no rows for {sql}, got {got:?}");
+    }
+    // Sanity: the same aggregates over the live rows still compute.
+    let got = text_rows(
+        &engine,
+        "SELECT sym, vwap(px, qty) FROM e GROUP BY sym ORDER BY sym",
+    );
+    assert_eq!(got.len(), 2);
+}
+
 /// Child mode of the thread-count check: prints a digest of the same
 /// queries the parent runs, so two `RAYON_NUM_THREADS` settings can be
 /// compared byte-for-byte.

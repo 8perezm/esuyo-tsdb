@@ -49,7 +49,7 @@ fn seeded() -> Engine {
 #[test]
 fn role_crud_and_login_gates() {
     let e = seeded();
-    e.execute("CREATE ROLE alice LOGIN PASSWORD 'alicepw'")
+    e.execute("CREATE ROLE alice LOGIN PASSWORD 'Alice!Passw0rd1'")
         .unwrap();
     e.execute("CREATE ROLE bob NOLOGIN").unwrap();
     // duplicate creation is 42710
@@ -60,7 +60,7 @@ fn role_crud_and_login_gates() {
     assert!(e.role_can_login("alice"));
     assert!(!e.role_can_login("bob"), "NOLOGIN role must not log in");
     assert!(!e.role_can_login("nosuch"), "unknown role must not log in");
-    assert!(e.verify_role_cleartext("alice", b"alicepw"));
+    assert!(e.verify_role_cleartext("alice", b"Alice!Passw0rd1"));
     assert!(!e.verify_role_cleartext("alice", b"wrong"));
     assert!(e.role_scram_parts("alice").is_some());
     assert!(e.role_md5_hex("alice").is_some());
@@ -69,18 +69,21 @@ fn role_crud_and_login_gates() {
     let def = e.role_def("alice").unwrap();
     let verifier = def.pg_verifier().unwrap();
     assert!(verifier.starts_with("SCRAM-SHA-256$"), "{verifier}");
-    assert!(!verifier.contains("alicepw"));
+    assert!(!verifier.contains("Alice!Passw0rd1"));
     // password change takes effect immediately
-    e.execute("ALTER ROLE alice PASSWORD 'newpw'").unwrap();
-    assert!(!e.verify_role_cleartext("alice", b"alicepw"));
-    assert!(e.verify_role_cleartext("alice", b"newpw"));
+    e.execute("ALTER ROLE alice PASSWORD 'Newpass!Passw0rd1'")
+        .unwrap();
+    assert!(!e.verify_role_cleartext("alice", b"Alice!Passw0rd1"));
+    assert!(e.verify_role_cleartext("alice", b"Newpass!Passw0rd1"));
     // PASSWORD NULL clears the verifier (passwordless role)
     e.execute("ALTER ROLE alice PASSWORD NULL").unwrap();
-    assert!(!e.verify_role_cleartext("alice", b"newpw"));
+    assert!(!e.verify_role_cleartext("alice", b"Newpass!Passw0rd1"));
     assert!(e.role_scram_parts("alice").is_none());
     // valid-until in the past blocks login
-    e.execute("CREATE ROLE carol LOGIN PASSWORD 'pw' VALID UNTIL '2000-01-01 00:00:00'")
-        .unwrap();
+    e.execute(
+        "CREATE ROLE carol LOGIN PASSWORD 'Str0ng!Passw0rd' VALID UNTIL '2000-01-01 00:00:00'",
+    )
+    .unwrap();
     assert!(!e.role_can_login("carol"));
     // a non-superuser cannot create roles
     let err = e
@@ -92,9 +95,11 @@ fn role_crud_and_login_gates() {
 #[test]
 fn privilege_matrix() {
     let e = seeded();
-    e.execute("CREATE ROLE alice LOGIN PASSWORD 'pw'").unwrap();
-    e.execute("CREATE ROLE bob LOGIN PASSWORD 'pw'").unwrap();
-    e.execute("CREATE ROLE root2 LOGIN SUPERUSER PASSWORD 'pw'")
+    e.execute("CREATE ROLE alice LOGIN PASSWORD 'Str0ng!Passw0rd'")
+        .unwrap();
+    e.execute("CREATE ROLE bob LOGIN PASSWORD 'Str0ng!Passw0rd'")
+        .unwrap();
+    e.execute("CREATE ROLE root2 LOGIN SUPERUSER PASSWORD 'Str0ng!Passw0rd'")
         .unwrap();
     e.execute("GRANT SELECT ON t TO alice").unwrap();
 
@@ -167,7 +172,8 @@ fn privilege_matrix() {
 #[test]
 fn column_grants() {
     let e = seeded();
-    e.execute("CREATE ROLE alice LOGIN PASSWORD 'pw'").unwrap();
+    e.execute("CREATE ROLE alice LOGIN PASSWORD 'Str0ng!Passw0rd'")
+        .unwrap();
     e.execute("GRANT SELECT (a, b) ON t TO alice").unwrap();
     e.execute_as_user("SELECT a, b FROM t", 9201, "alice")
         .unwrap();
@@ -189,8 +195,10 @@ fn column_grants() {
 #[test]
 fn ownership_and_ddl() {
     let e = seeded();
-    e.execute("CREATE ROLE alice LOGIN PASSWORD 'pw'").unwrap();
-    e.execute("CREATE ROLE bob LOGIN PASSWORD 'pw'").unwrap();
+    e.execute("CREATE ROLE alice LOGIN PASSWORD 'Str0ng!Passw0rd'")
+        .unwrap();
+    e.execute("CREATE ROLE bob LOGIN PASSWORD 'Str0ng!Passw0rd'")
+        .unwrap();
     // alice creates her own table and owns it
     e.execute_as_user("CREATE TABLE mine (x LONG)", 9301, "alice")
         .unwrap();
@@ -217,7 +225,7 @@ fn ownership_and_ddl() {
     let err = e.execute("DROP ROLE bob").unwrap_err();
     assert_eq!(sqlstate(&err), "2BP01", "{err}");
     // cannot revoke/drop the last superuser
-    e.execute("CREATE ROLE onlysuper LOGIN SUPERUSER PASSWORD 'pw'")
+    e.execute("CREATE ROLE onlysuper LOGIN SUPERUSER PASSWORD 'Str0ng!Passw0rd'")
         .unwrap();
     // bootstrap 'esuyo' also exists as superuser; drop onlysuper freely
     e.execute("DROP ROLE onlysuper").unwrap();
@@ -227,7 +235,8 @@ fn ownership_and_ddl() {
 fn membership_set_role_and_identity() {
     let e = seeded();
     e.execute("CREATE ROLE analyst NOLOGIN").unwrap();
-    e.execute("CREATE ROLE alice LOGIN PASSWORD 'pw'").unwrap();
+    e.execute("CREATE ROLE alice LOGIN PASSWORD 'Str0ng!Passw0rd'")
+        .unwrap();
     e.execute("GRANT SELECT ON t TO analyst").unwrap();
     e.execute("GRANT analyst TO alice").unwrap();
     // membership grants the privileges (INHERIT default)
@@ -274,7 +283,8 @@ fn membership_set_role_and_identity() {
     assert_eq!(sqlstate(&err), "42501", "{err}");
     // SET SESSION AUTHORIZATION to another (existing) role is
     // superuser-only; to self is allowed for any role (A2).
-    e.execute("CREATE ROLE bob LOGIN PASSWORD 'pw'").unwrap();
+    e.execute("CREATE ROLE bob LOGIN PASSWORD 'Str0ng!Passw0rd'")
+        .unwrap();
     let err = e
         .execute_as_user("SET SESSION AUTHORIZATION bob", 9401, "alice")
         .unwrap_err();
@@ -288,7 +298,8 @@ fn membership_set_role_and_identity() {
 #[test]
 fn catalog_views_have_real_rows() {
     let e = seeded();
-    e.execute("CREATE ROLE alice LOGIN PASSWORD 'pw'").unwrap();
+    e.execute("CREATE ROLE alice LOGIN PASSWORD 'Str0ng!Passw0rd'")
+        .unwrap();
     e.execute("GRANT SELECT ON t TO alice").unwrap();
     let r = e
         .execute("SELECT rolname, rolsuper, rolcanlogin FROM pg_roles ORDER BY rolname")
@@ -373,7 +384,8 @@ fn catalog_views_have_real_rows() {
     assert!(acl.contains("alice=r/esuyo"), "relacl: {acl}");
     // pg_attribute.attacl carries column grants (psql \dp column
     // privileges).
-    e.execute("CREATE ROLE colr LOGIN PASSWORD 'pw'").unwrap();
+    e.execute("CREATE ROLE colr LOGIN PASSWORD 'Str0ng!Passw0rd'")
+        .unwrap();
     e.execute("GRANT SELECT (a) ON t TO colr").unwrap();
     let r = e
         .execute("SELECT a.attacl FROM pg_attribute a, pg_class c WHERE a.attrelid = c.oid AND c.relname = 't' AND a.attname = 'a'")
@@ -388,7 +400,8 @@ fn persistence_across_restart() {
     {
         let e = Engine::open(dir.path()).unwrap();
         e.execute("CREATE TABLE t (a LONG)").unwrap();
-        e.execute("CREATE ROLE alice LOGIN PASSWORD 'pw'").unwrap();
+        e.execute("CREATE ROLE alice LOGIN PASSWORD 'Str0ng!Passw0rd'")
+            .unwrap();
         e.execute("GRANT SELECT ON t TO alice").unwrap();
     }
     let e = Engine::open(dir.path()).unwrap();
@@ -405,7 +418,7 @@ fn persistence_across_restart() {
 #[test]
 fn connection_limit() {
     let e = seeded();
-    e.execute("CREATE ROLE alice LOGIN PASSWORD 'pw' CONNECTION LIMIT 1")
+    e.execute("CREATE ROLE alice LOGIN PASSWORD 'Str0ng!Passw0rd' CONNECTION LIMIT 1")
         .unwrap();
     e.register_role_session(9701, "alice");
     assert!(e.role_connection_limit_reached("alice"));
@@ -459,7 +472,7 @@ async fn wire_auth_per_role() {
     for auth in [AuthMode::Scram, AuthMode::Md5, AuthMode::Cleartext] {
         let engine = Arc::new(seeded());
         engine
-            .execute("CREATE ROLE alice LOGIN PASSWORD 'alicepw'")
+            .execute("CREATE ROLE alice LOGIN PASSWORD 'Alice!Passw0rd1'")
             .unwrap();
         engine.execute("GRANT SELECT ON t TO alice").unwrap();
         let server: ServerHandle = pg_start(engine.clone(), pg_config(auth))
@@ -468,7 +481,7 @@ async fn wire_auth_per_role() {
         let addr = server.local_addr();
 
         // alice logs in with her own password and is enforced
-        let alice = connect_as(addr, "alice", "alicepw")
+        let alice = connect_as(addr, "alice", "Alice!Passw0rd1")
             .await
             .unwrap_or_else(|e| panic!("{auth:?} alice login: {e}"));
         let rows = alice
@@ -517,7 +530,7 @@ async fn wire_auth_per_role() {
 async fn wire_trust_requires_login_role() {
     let engine = Arc::new(seeded());
     engine
-        .execute("CREATE ROLE reader LOGIN PASSWORD 'pw'")
+        .execute("CREATE ROLE reader LOGIN PASSWORD 'Str0ng!Passw0rd'")
         .unwrap();
     engine.execute("CREATE ROLE group1 NOLOGIN").unwrap();
     engine.execute("GRANT SELECT ON t TO reader").unwrap();
@@ -583,6 +596,7 @@ async fn replication_carries_role_catalog() {
             secret: Some(secret.clone()),
             listen_addr: Some("127.0.0.1:0".into()),
             follow_addr: None,
+            allow_insecure_loopback: false,
         },
     )
     .await
@@ -601,6 +615,7 @@ async fn replication_carries_role_catalog() {
             secret: Some(secret),
             listen_addr: Some("127.0.0.1:0".into()),
             follow_addr: Some(leader_repl),
+            allow_insecure_loopback: false,
         },
     )
     .await
@@ -608,7 +623,7 @@ async fn replication_carries_role_catalog() {
 
     leader.execute("CREATE TABLE t (a LONG)").unwrap();
     leader
-        .execute("CREATE ROLE alice LOGIN PASSWORD 'pw'")
+        .execute("CREATE ROLE alice LOGIN PASSWORD 'Str0ng!Passw0rd'")
         .unwrap();
     leader.execute("GRANT SELECT ON t TO alice").unwrap();
     let seq = lstate.last_write_seq();
@@ -685,11 +700,11 @@ async fn gateway_role_smoke() {
     engine.execute("CREATE TABLE t (a LONG)").unwrap();
     engine.execute("INSERT INTO t VALUES (1)").unwrap();
     engine
-        .execute("CREATE ROLE reader LOGIN PASSWORD 'readerpw'")
+        .execute("CREATE ROLE reader LOGIN PASSWORD 'Reader!Passw0rd1'")
         .unwrap();
     engine.execute("GRANT SELECT ON t TO reader").unwrap();
     engine
-        .execute("CREATE ROLE writer LOGIN PASSWORD 'writerpw'")
+        .execute("CREATE ROLE writer LOGIN PASSWORD 'Writer!Passw0rd1'")
         .unwrap();
     engine
         .execute("GRANT SELECT, INSERT ON t TO writer")
@@ -702,6 +717,7 @@ async fn gateway_role_smoke() {
             secret: Some(secret.clone()),
             listen_addr: Some("127.0.0.1:0".into()),
             follow_addr: None,
+            allow_insecure_loopback: false,
         },
     )
     .await
@@ -752,7 +768,7 @@ async fn gateway_role_smoke() {
     let gw_addr = gw.local_addr();
 
     // read-only role: SELECT works, INSERT refused (42501) at gateway
-    let reader = connect_as(gw_addr, "reader", "readerpw")
+    let reader = connect_as(gw_addr, "reader", "Reader!Passw0rd1")
         .await
         .expect("reader login");
     let rows = reader
@@ -768,7 +784,7 @@ async fn gateway_role_smoke() {
     drop(reader);
 
     // writer role: INSERT works through the gateway
-    let writer = connect_as(gw_addr, "writer", "writerpw")
+    let writer = connect_as(gw_addr, "writer", "Writer!Passw0rd1")
         .await
         .expect("writer login");
     writer
@@ -791,7 +807,7 @@ async fn gateway_role_smoke() {
     // Forged identity changes from the client must not escalate:
     // SET SESSION AUTHORIZATION to a writer (or the bootstrap
     // superuser) is refused and the session stays `reader`.
-    let reader = connect_as(gw_addr, "reader", "readerpw")
+    let reader = connect_as(gw_addr, "reader", "Reader!Passw0rd1")
         .await
         .expect("reader login again");
     for forged in [
@@ -826,7 +842,7 @@ async fn gateway_role_smoke() {
         cfg.host("127.0.0.1")
             .port(gw_addr.port())
             .user(&evil)
-            .password("readerpw")
+            .password("Reader!Passw0rd1")
             .dbname("esuyo");
         let res = cfg.connect(NoTls).await;
         assert!(res.is_err(), "injected username {evil:?} must not log in");
@@ -837,6 +853,226 @@ async fn gateway_role_smoke() {
     }
 
     drop(gw);
+    drop(pg);
+}
+
+/// Roles7 merge (gateway, security-critical): catalog-role failures
+/// at the gateway go through main's login throttle exactly like
+/// configured-user failures, and unknown/NOLOGIN/wrong-password/
+/// SCRAM-name-mismatch failures are indistinguishable (same 28P01
+/// template, full exchange, no early refusal). No early return may
+/// skip the throttle for catalog roles.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn gateway_catalog_failures_throttled_and_indistinguishable() {
+    use std::time::{Duration, Instant};
+
+    use esuyo_tsdb::gateway::{start as gw_start, GatewayConfig, NodeSpec};
+    use esuyo_tsdb::repl::net::{start_node, NodeConfig};
+    use esuyo_tsdb::repl::state::Role;
+    use esuyo_tsdb::{AckMode, EngineOptions, ReplConfig, ReplState};
+
+    let secret = b"roles-gw7-secret".to_vec();
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path().to_path_buf();
+    let rcfg = ReplConfig {
+        node_id: "leader".to_string(),
+        initial_role: Some(Role::Leader),
+        wal_segment_bytes: 1 << 20,
+        ack_mode: AckMode::Local,
+        ack_timeout_ms: 400,
+        ..Default::default()
+    };
+    let state = Arc::new(ReplState::new(root.clone(), rcfg).expect("state"));
+    let _ = state.set_role(Role::Leader);
+    let opts = EngineOptions {
+        replication: Some(Arc::clone(&state)),
+        ..EngineOptions::default()
+    };
+    let engine = Arc::new(Engine::open_with_options(&root, opts).expect("engine"));
+    engine.execute("CREATE TABLE t (a LONG)").unwrap();
+    engine.execute("INSERT INTO t VALUES (1)").unwrap();
+    engine
+        .execute("CREATE ROLE reader LOGIN PASSWORD 'Reader!Passw0rd1'")
+        .unwrap();
+    engine.execute("GRANT SELECT ON t TO reader").unwrap();
+    engine.execute("CREATE ROLE nologr NOLOGIN").unwrap();
+
+    let node = start_node(
+        Arc::clone(&engine),
+        Arc::clone(&state),
+        NodeConfig {
+            secret: Some(secret.clone()),
+            listen_addr: Some("127.0.0.1:0".into()),
+            follow_addr: None,
+            allow_insecure_loopback: false,
+        },
+    )
+    .await
+    .expect("leader node");
+    let repl_addr = node.repl_addr().expect("repl addr");
+    let pg_cfg = PgConfig {
+        listen: "127.0.0.1:0".parse().expect("loopback"),
+        user: "esuyo".to_string(),
+        password: None,
+        auth: AuthMode::Trust,
+        max_connections: 50,
+        idle_timeout_secs: 0,
+        statement_timeout_ms: 0,
+        max_message_bytes: 16 * 1024 * 1024,
+        log_queries: false,
+        replication: Some(Arc::clone(&state)),
+        copy_chunk_rows: 100_000,
+        result_memory_limit_bytes: 0,
+        ..Default::default()
+    };
+    let pg = pg_start(Arc::clone(&engine), pg_cfg)
+        .await
+        .expect("pg start");
+    let pg_addr = pg.local_addr();
+    let mk_gw = |auth: AuthMode| GatewayConfig {
+        listen: "127.0.0.1:0".parse().expect("loopback"),
+        user: "esuyo".to_string(),
+        password: Some("gwbootpw".to_string()),
+        auth,
+        nodes: vec![NodeSpec { pg_addr, repl_addr }],
+        cluster_secret: Some(secret.clone()),
+        backend_user: "esuyo".to_string(),
+        backend_password: None,
+        backend_auth: AuthMode::Trust,
+        max_lag_records: 1000,
+        max_lag_ms: 0,
+        poll_interval_ms: 100,
+        wait_for_seq_timeout_ms: 600,
+        max_connections: 50,
+        idle_timeout_secs: 0,
+        log_routing: false,
+        max_frame_bytes: esuyo_tsdb::gateway::proto::MAX_FRAME_BYTES,
+    };
+    let gw = gw_start(mk_gw(AuthMode::Cleartext))
+        .await
+        .expect("gateway start");
+    let gw_addr = gw.local_addr();
+
+    let fail_msg = |err: &tokio_postgres::Error| {
+        let db = err.as_db_error().expect("db error");
+        assert_eq!(db.code().code(), "28P01", "{db:?}");
+        db.message().to_string()
+    };
+    // Five fast wrong-password failures for the catalog role...
+    let mut reader_msg = String::new();
+    for i in 0..5 {
+        let t0 = Instant::now();
+        let err = connect_as(gw_addr, "reader", "wrongpw").await.unwrap_err();
+        reader_msg = fail_msg(&err);
+        assert!(
+            t0.elapsed() < Duration::from_millis(500),
+            "attempt {i} should be fast pre-throttle, took {:?}",
+            t0.elapsed()
+        );
+    }
+    // ...and the sixth is throttled: catalog failures are counted.
+    let t0 = Instant::now();
+    let err = connect_as(gw_addr, "reader", "wrongpw").await.unwrap_err();
+    assert_eq!(fail_msg(&err), reader_msg);
+    assert!(
+        t0.elapsed() >= Duration::from_millis(500),
+        "6th catalog-role failure must be throttled, took {:?}",
+        t0.elapsed()
+    );
+    // Unknown and NOLOGIN roles: identical 28P01 template (only the
+    // username substitution differs) — no existence leak, no 28000.
+    for user in ["ghosty", "nologr"] {
+        let err = connect_as(gw_addr, user, "wrongpw").await.unwrap_err();
+        let msg = fail_msg(&err);
+        assert_eq!(
+            msg.replace(user, "reader"),
+            reader_msg,
+            "{user} must be indistinguishable from a wrong password"
+        );
+    }
+    // A correct catalog login is never delayed by the failures.
+    let t0 = Instant::now();
+    let client = connect_as(gw_addr, "reader", "Reader!Passw0rd1")
+        .await
+        .expect("correct reader login after failures");
+    assert!(
+        t0.elapsed() < Duration::from_millis(900),
+        "{:?}",
+        t0.elapsed()
+    );
+    drop(client);
+    gw.shutdown().await;
+
+    // SCRAM gateway: catalog wrong password, unknown role and a
+    // mismatched SCRAM client-first username all end in throttled
+    // 28P01 after the full exchange — never an early 28000.
+    let gw2 = gw_start(mk_gw(AuthMode::Scram))
+        .await
+        .expect("scram gateway start");
+    let gw2_addr = gw2.local_addr();
+    let err = connect_as(gw2_addr, "reader", "wrongpw").await.unwrap_err();
+    assert_eq!(fail_msg(&err), reader_msg);
+    let err = connect_as(gw2_addr, "ghosty", "wrongpw").await.unwrap_err();
+    assert_eq!(fail_msg(&err).replace("ghosty", "reader"), reader_msg);
+    // Raw mismatch: startup user=reader, SCRAM username=attacker.
+    {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let mut stream = tokio::net::TcpStream::connect(gw2_addr)
+            .await
+            .expect("connect");
+        let mut payload = Vec::new();
+        payload.extend_from_slice(&196608i32.to_be_bytes());
+        payload.extend_from_slice(b"reader\0");
+        payload.extend_from_slice(b"database\0esuyo\0\0");
+        let mut pkt = Vec::new();
+        pkt.extend_from_slice(&((payload.len() + 4) as i32).to_be_bytes());
+        pkt.extend_from_slice(&payload);
+        stream.write_all(&pkt).await.expect("startup");
+        async fn read_msg(stream: &mut tokio::net::TcpStream) -> (u8, Vec<u8>) {
+            let mut head = [0u8; 5];
+            tokio::time::timeout(Duration::from_secs(10), stream.read_exact(&mut head))
+                .await
+                .expect("read timeout")
+                .expect("read head");
+            let len = i32::from_be_bytes(head[1..5].try_into().unwrap()) as usize;
+            let mut body = vec![0u8; len - 4];
+            stream.read_exact(&mut body).await.expect("read body");
+            (head[0], body)
+        }
+        let (ty, body) = read_msg(&mut stream).await;
+        assert_eq!(ty, b'R');
+        assert_eq!(i32::from_be_bytes(body[0..4].try_into().unwrap()), 10);
+        let client_first = "n,,n=attacker,r=rawnonce123456";
+        let mut msg = vec![b'p'];
+        let mut inner = Vec::new();
+        inner.extend_from_slice(b"SCRAM-SHA-256\0");
+        inner.extend_from_slice(&(client_first.len() as i32).to_be_bytes());
+        inner.extend_from_slice(client_first.as_bytes());
+        msg.extend_from_slice(&((inner.len() + 4) as i32).to_be_bytes());
+        msg.extend_from_slice(&inner);
+        stream.write_all(&msg).await.expect("sasl initial");
+        let (ty, body) = read_msg(&mut stream).await;
+        assert_eq!(ty, b'R', "mismatch must still get SASLContinue");
+        assert_eq!(i32::from_be_bytes(body[0..4].try_into().unwrap()), 11);
+        let server_first = String::from_utf8_lossy(&body[4..]).to_string();
+        let full_nonce = server_first
+            .split(",s=")
+            .next()
+            .and_then(|h| h.strip_prefix("r="))
+            .unwrap_or("rawnonce123456")
+            .to_string();
+        let client_final = format!("c=biws,r={full_nonce},p={}", "A".repeat(44));
+        let mut msg = vec![b'p'];
+        msg.extend_from_slice(&((client_final.len() + 4) as i32).to_be_bytes());
+        msg.extend_from_slice(client_final.as_bytes());
+        stream.write_all(&msg).await.expect("sasl final");
+        let (ty, body) = read_msg(&mut stream).await;
+        assert_eq!(ty, b'E', "mismatch must fail as a wrong password");
+        let text = String::from_utf8_lossy(&body).to_string();
+        assert!(text.contains("28P01"), "mismatch must be 28P01: {text:?}");
+        assert!(!text.contains("does not exist"), "{text:?}");
+    }
+    gw2.shutdown().await;
     drop(pg);
 }
 
@@ -851,7 +1087,7 @@ async fn gateway_role_smoke() {
 fn unprivileged_statement_shapes_denied() {
     let e = seeded();
     e.execute("CREATE TABLE u (a LONG)").unwrap();
-    e.execute("CREATE ROLE mallory LOGIN PASSWORD 'pw'")
+    e.execute("CREATE ROLE mallory LOGIN PASSWORD 'Str0ng!Passw0rd'")
         .unwrap();
     e.execute("CREATE VIEW v AS SELECT a FROM t").unwrap();
     for sql in [
@@ -895,7 +1131,7 @@ fn unprivileged_statement_shapes_denied() {
 fn revoke_cascade_restrict_and_diamonds() {
     let e = seeded();
     for r in ["mem", "leaf", "other", "aa", "bb", "cc"] {
-        e.execute(&format!("CREATE ROLE {r} LOGIN PASSWORD 'pw'"))
+        e.execute(&format!("CREATE ROLE {r} LOGIN PASSWORD 'Str0ng!Passw0rd'"))
             .unwrap();
     }
     let can = |sid: u64, user: &str| e.execute_as_user("SELECT a FROM t", sid, user).is_ok();
@@ -968,8 +1204,10 @@ fn revoke_cascade_restrict_and_diamonds() {
 fn membership_admin_option_and_cascade() {
     let e = seeded();
     e.execute("CREATE ROLE grp NOLOGIN").unwrap();
-    e.execute("CREATE ROLE mem LOGIN PASSWORD 'pw'").unwrap();
-    e.execute("CREATE ROLE leaf LOGIN PASSWORD 'pw'").unwrap();
+    e.execute("CREATE ROLE mem LOGIN PASSWORD 'Str0ng!Passw0rd'")
+        .unwrap();
+    e.execute("CREATE ROLE leaf LOGIN PASSWORD 'Str0ng!Passw0rd'")
+        .unwrap();
     e.execute("GRANT SELECT ON t TO grp").unwrap();
     e.execute("GRANT grp TO mem WITH ADMIN OPTION").unwrap();
     e.execute_as_user("GRANT grp TO leaf", 9921, "mem").unwrap();
@@ -1005,9 +1243,10 @@ fn noinherit_set_role_and_session_authorization() {
     let e = seeded();
     e.execute("CREATE ROLE top NOLOGIN").unwrap();
     e.execute("CREATE ROLE mid NOLOGIN NOINHERIT").unwrap();
-    e.execute("CREATE ROLE leaf LOGIN PASSWORD 'pw' NOINHERIT")
+    e.execute("CREATE ROLE leaf LOGIN PASSWORD 'Str0ng!Passw0rd' NOINHERIT")
         .unwrap();
-    e.execute("CREATE ROLE alice LOGIN PASSWORD 'pw'").unwrap();
+    e.execute("CREATE ROLE alice LOGIN PASSWORD 'Str0ng!Passw0rd'")
+        .unwrap();
     e.execute("GRANT SELECT ON t TO top").unwrap();
     e.execute("GRANT mid TO leaf").unwrap();
     e.execute("GRANT top TO mid").unwrap();
@@ -1079,9 +1318,12 @@ fn standalone_sequences() {
     let err = e.execute("CREATE SEQUENCE s1").unwrap_err();
     assert_eq!(sqlstate(&err), "42710", "{err}");
 
-    e.execute("CREATE ROLE alice LOGIN PASSWORD 'pw'").unwrap();
-    e.execute("CREATE ROLE bob LOGIN PASSWORD 'pw'").unwrap();
-    e.execute("CREATE ROLE carol LOGIN PASSWORD 'pw'").unwrap();
+    e.execute("CREATE ROLE alice LOGIN PASSWORD 'Str0ng!Passw0rd'")
+        .unwrap();
+    e.execute("CREATE ROLE bob LOGIN PASSWORD 'Str0ng!Passw0rd'")
+        .unwrap();
+    e.execute("CREATE ROLE carol LOGIN PASSWORD 'Str0ng!Passw0rd'")
+        .unwrap();
     // no privilege: nextval refused 42501
     let err = e
         .execute_as_user("SELECT nextval('s1')", 9941, "alice")
@@ -1110,8 +1352,10 @@ fn standalone_sequences() {
         .unwrap();
     assert_eq!(rows_text(&r)[0][0].as_deref(), Some("205"));
     // sequence grant cascade: owner -> mem2 (GO) -> leaf2
-    e.execute("CREATE ROLE mem2 LOGIN PASSWORD 'pw'").unwrap();
-    e.execute("CREATE ROLE leaf2 LOGIN PASSWORD 'pw'").unwrap();
+    e.execute("CREATE ROLE mem2 LOGIN PASSWORD 'Str0ng!Passw0rd'")
+        .unwrap();
+    e.execute("CREATE ROLE leaf2 LOGIN PASSWORD 'Str0ng!Passw0rd'")
+        .unwrap();
     e.execute("GRANT USAGE ON SEQUENCE s1 TO mem2 WITH GRANT OPTION")
         .unwrap();
     e.execute_as_user("GRANT USAGE ON SEQUENCE s1 TO leaf2", 9944, "mem2")
@@ -1142,7 +1386,7 @@ fn torn_roles_tmp_ignored_and_no_plaintext() {
     let dir = tempfile::tempdir().unwrap();
     {
         let e = Engine::open(dir.path()).unwrap();
-        e.execute("CREATE ROLE alice LOGIN PASSWORD 'alice-secret-pw'")
+        e.execute("CREATE ROLE alice LOGIN PASSWORD 'Alice!Secret1pw'")
             .unwrap();
     }
     // Simulate kill -9 during the next persist: garbage tmp file.
@@ -1151,7 +1395,7 @@ fn torn_roles_tmp_ignored_and_no_plaintext() {
     assert!(e.role_can_login("alice"), "committed .roles must survive");
     let content = std::fs::read(dir.path().join(".roles")).unwrap();
     assert!(
-        !String::from_utf8_lossy(&content).contains("alice-secret-pw"),
+        !String::from_utf8_lossy(&content).contains("Alice!Secret1pw"),
         ".roles must hold verifiers only"
     );
     // Even a corrupt .roles must not brick startup (empty catalog).
@@ -1168,10 +1412,10 @@ async fn wire_copy_privileges_and_reexecute() {
     use futures::StreamExt;
     let engine = Arc::new(seeded());
     engine
-        .execute("CREATE ROLE alice LOGIN PASSWORD 'alicepw'")
+        .execute("CREATE ROLE alice LOGIN PASSWORD 'Alice!Passw0rd1'")
         .unwrap();
     engine
-        .execute("CREATE ROLE mallory LOGIN PASSWORD 'mallorypw'")
+        .execute("CREATE ROLE mallory LOGIN PASSWORD 'Mallory!Passw0rd1'")
         .unwrap();
     engine.execute("GRANT SELECT (a) ON t TO alice").unwrap();
     let server: ServerHandle = pg_start(engine.clone(), pg_config(AuthMode::Scram))
@@ -1189,7 +1433,9 @@ async fn wire_copy_privileges_and_reexecute() {
     }
 
     // mallory: nothing — both COPY forms refused 42501
-    let mallory = connect_as(addr, "mallory", "mallorypw").await.unwrap();
+    let mallory = connect_as(addr, "mallory", "Mallory!Passw0rd1")
+        .await
+        .unwrap();
     let err = copy_out_text(&mallory, "COPY t TO STDOUT")
         .await
         .unwrap_err();
@@ -1201,7 +1447,7 @@ async fn wire_copy_privileges_and_reexecute() {
     drop(mallory);
 
     // alice: SELECT (a) only
-    let alice = connect_as(addr, "alice", "alicepw").await.unwrap();
+    let alice = connect_as(addr, "alice", "Alice!Passw0rd1").await.unwrap();
     let text = copy_out_text(&alice, "COPY (SELECT a FROM t) TO STDOUT")
         .await
         .expect("column SELECT copy");
@@ -1217,13 +1463,13 @@ async fn wire_copy_privileges_and_reexecute() {
     // A refused COPY IN closes the client connection, so the denied
     // attempt runs on its own connection.
     {
-        let denied = connect_as(addr, "alice", "alicepw").await.unwrap();
+        let denied = connect_as(addr, "alice", "Alice!Passw0rd1").await.unwrap();
         let stmt = denied.prepare("COPY t (a) FROM STDIN").await.unwrap();
         assert!(denied.copy_in::<_, bytes::Bytes>(&stmt).await.is_err());
     }
     drop(alice);
     engine.execute("GRANT INSERT (a) ON t TO alice").unwrap();
-    let alice = connect_as(addr, "alice", "alicepw").await.unwrap();
+    let alice = connect_as(addr, "alice", "Alice!Passw0rd1").await.unwrap();
     let stmt = alice.prepare("COPY t (a) FROM STDIN").await.unwrap();
     let sink = alice
         .copy_in::<_, bytes::Bytes>(&stmt)
@@ -1254,7 +1500,7 @@ async fn wire_copy_privileges_and_reexecute() {
 async fn wire_connection_limit_53300() {
     let engine = Arc::new(seeded());
     engine
-        .execute("CREATE ROLE alice LOGIN PASSWORD 'alicepw' CONNECTION LIMIT 1")
+        .execute("CREATE ROLE alice LOGIN PASSWORD 'Alice!Passw0rd1' CONNECTION LIMIT 1")
         .unwrap();
     let server: ServerHandle = pg_start(engine.clone(), pg_config(AuthMode::Trust))
         .await
@@ -1277,7 +1523,7 @@ async fn wire_connection_limit_53300() {
 async fn wire_connection_limit_concurrent_logins() {
     let engine = Arc::new(seeded());
     engine
-        .execute("CREATE ROLE alice LOGIN PASSWORD 'alicepw' CONNECTION LIMIT 1")
+        .execute("CREATE ROLE alice LOGIN PASSWORD 'Alice!Passw0rd1' CONNECTION LIMIT 1")
         .unwrap();
     let server: ServerHandle = pg_start(engine.clone(), pg_config(AuthMode::Trust))
         .await
@@ -1317,7 +1563,7 @@ async fn wire_connection_limit_concurrent_logins() {
 fn round2_owner_membership_and_granted_by() {
     let e = seeded();
     for r in ["alice", "other", "mem"] {
-        e.execute(&format!("CREATE ROLE {r} LOGIN PASSWORD 'pw'"))
+        e.execute(&format!("CREATE ROLE {r} LOGIN PASSWORD 'Str0ng!Passw0rd'"))
             .unwrap();
     }
     let sid_a = 9211;
@@ -1394,7 +1640,8 @@ fn round2_owner_membership_and_granted_by() {
 #[test]
 fn round2_system_table_prefix_and_pg_shadow() {
     let e = seeded();
-    e.execute("CREATE ROLE alice LOGIN PASSWORD 'pw'").unwrap();
+    e.execute("CREATE ROLE alice LOGIN PASSWORD 'Str0ng!Passw0rd'")
+        .unwrap();
     let sid_a = 9221;
     e.execute("CREATE TABLE pg_userdata_x (a LONG)").unwrap();
     e.execute("INSERT INTO pg_userdata_x VALUES (1)").unwrap();
@@ -1428,7 +1675,8 @@ fn round2_system_table_prefix_and_pg_shadow() {
 #[test]
 fn round2_for_update_requires_update() {
     let e = seeded();
-    e.execute("CREATE ROLE alice LOGIN PASSWORD 'pw'").unwrap();
+    e.execute("CREATE ROLE alice LOGIN PASSWORD 'Str0ng!Passw0rd'")
+        .unwrap();
     let sid_a = 9231;
     e.execute("GRANT SELECT ON t TO alice").unwrap();
     for sql in ["SELECT a FROM t FOR UPDATE", "SELECT a FROM t FOR SHARE"] {
@@ -1466,7 +1714,8 @@ fn round2_for_update_requires_update() {
 #[test]
 fn round2_insert_column_grants() {
     let e = seeded();
-    e.execute("CREATE ROLE alice LOGIN PASSWORD 'pw'").unwrap();
+    e.execute("CREATE ROLE alice LOGIN PASSWORD 'Str0ng!Passw0rd'")
+        .unwrap();
     let sid_a = 9241;
     e.execute("GRANT INSERT (a) ON t TO alice").unwrap();
     e.execute_as_user("INSERT INTO t (a) VALUES (5)", sid_a, "alice")
@@ -1495,7 +1744,7 @@ fn round2_insert_column_grants() {
 fn round2_function_execute_grants() {
     let e = seeded();
     for r in ["alice", "bob"] {
-        e.execute(&format!("CREATE ROLE {r} LOGIN PASSWORD 'pw'"))
+        e.execute(&format!("CREATE ROLE {r} LOGIN PASSWORD 'Str0ng!Passw0rd'"))
             .unwrap();
     }
     let sid_a = 9251;
@@ -1569,7 +1818,7 @@ fn round2_function_acl_persists() {
     {
         let e = Engine::open(dir.path()).unwrap();
         for r in ["alice", "bob"] {
-            e.execute(&format!("CREATE ROLE {r} LOGIN PASSWORD 'pw'"))
+            e.execute(&format!("CREATE ROLE {r} LOGIN PASSWORD 'Str0ng!Passw0rd'"))
                 .unwrap();
         }
         e.execute("CREATE FUNCTION f1(x LONG) RETURNS LONG AS $$ SELECT x + 1 $$")
@@ -1592,7 +1841,8 @@ fn round2_roles_file_permissions() {
     let dir = tempfile::tempdir().unwrap();
     {
         let e = Engine::open(dir.path()).unwrap();
-        e.execute("CREATE ROLE alice LOGIN PASSWORD 'pw'").unwrap();
+        e.execute("CREATE ROLE alice LOGIN PASSWORD 'Str0ng!Passw0rd'")
+            .unwrap();
     }
     let path = dir.path().join(".roles");
     assert!(path.exists(), ".roles must exist after a role DDL");
@@ -1639,10 +1889,10 @@ async fn round3_subscribe_revoke_terminates_feed() {
     );
     engine.execute("CREATE TABLE t (a LONG, b TEXT)").unwrap();
     engine
-        .execute("CREATE ROLE alice LOGIN PASSWORD 'alicepw'")
+        .execute("CREATE ROLE alice LOGIN PASSWORD 'Alice!Passw0rd1'")
         .unwrap();
     engine
-        .execute("CREATE ROLE mallory LOGIN PASSWORD 'mallorypw'")
+        .execute("CREATE ROLE mallory LOGIN PASSWORD 'Mallory!Passw0rd1'")
         .unwrap();
     engine.execute("GRANT SELECT ON t TO alice").unwrap();
     let server = pg_start(engine.clone(), pg_config(AuthMode::Scram))
@@ -1654,7 +1904,7 @@ async fn round3_subscribe_revoke_terminates_feed() {
         .expect("bootstrap writer");
 
     // Initial denial: no SELECT privilege refuses the subscription.
-    let mallory = connect_as(addr, "mallory", "mallorypw")
+    let mallory = connect_as(addr, "mallory", "Mallory!Passw0rd1")
         .await
         .expect("mallory login");
     for sql in [
@@ -1726,7 +1976,7 @@ async fn round3_subscribe_revoke_terminates_feed() {
 
     // Plain COPY form: re-runs check_copy_privilege with the original
     // column list on a catalog version change.
-    let alice = connect_as(addr, "alice", "alicepw").await.unwrap();
+    let alice = connect_as(addr, "alice", "Alice!Passw0rd1").await.unwrap();
     expect_revoked(
         &writer,
         &engine,
@@ -1739,7 +1989,7 @@ async fn round3_subscribe_revoke_terminates_feed() {
 
     // Query form: re-plans and re-validates the SELECT on catalog change.
     engine.execute("GRANT SELECT ON t TO alice").unwrap();
-    let alice = connect_as(addr, "alice", "alicepw").await.unwrap();
+    let alice = connect_as(addr, "alice", "Alice!Passw0rd1").await.unwrap();
     expect_revoked(
         &writer,
         &engine,
@@ -1764,8 +2014,11 @@ async fn round3_saslprep_password_parity() {
     };
     use esuyo_tsdb::sql::roles::{make_verifiers, saslprep_password, verify_cleartext};
 
-    let nfd = "pa\u{0308}ss";
-    let nfc = "p\u{00e4}ss";
+    // Compliant with the role password policy (>=12 chars, letter +
+    // digit + symbol) while keeping the NFD/NFC pair: the combining
+    // diaeresis composes to ä under SASLprep.
+    let nfd = "pa\u{0308}ssw0rd!xyz";
+    let nfc = "p\u{00e4}ssw0rd!xyz";
     assert_eq!(saslprep_password(nfd), nfc);
     assert_eq!(saslprep_password(nfc), nfc);
 
@@ -1859,7 +2112,7 @@ async fn round3_auth_failure_message_names_startup_user() {
     for auth in [AuthMode::Scram, AuthMode::Md5, AuthMode::Cleartext] {
         let engine = Arc::new(seeded());
         engine
-            .execute("CREATE ROLE alice LOGIN PASSWORD 'alicepw'")
+            .execute("CREATE ROLE alice LOGIN PASSWORD 'Alice!Passw0rd1'")
             .unwrap();
         let server: ServerHandle = pg_start(engine.clone(), pg_config(auth))
             .await
@@ -1898,7 +2151,8 @@ async fn round3_auth_failure_message_names_startup_user() {
 #[test]
 fn round4_column_privilege_lists_are_per_privilege() {
     let e = seeded();
-    e.execute("CREATE ROLE combo LOGIN PASSWORD 'pw'").unwrap();
+    e.execute("CREATE ROLE combo LOGIN PASSWORD 'Str0ng!Passw0rd'")
+        .unwrap();
     e.execute("GRANT SELECT (a), UPDATE (b) ON t TO combo")
         .unwrap();
     e.execute_as_user("SELECT a FROM t", 10401, "combo")
@@ -1925,7 +2179,8 @@ fn round4_column_privilege_lists_are_per_privilege() {
         .unwrap_err();
     assert_eq!(sqlstate(&err), "42501", "{err}");
     // Mixed form: table-level SELECT + column-scoped UPDATE.
-    e.execute("CREATE ROLE mix LOGIN PASSWORD 'pw'").unwrap();
+    e.execute("CREATE ROLE mix LOGIN PASSWORD 'Str0ng!Passw0rd'")
+        .unwrap();
     e.execute("GRANT SELECT, UPDATE (b) ON t TO mix").unwrap();
     e.execute_as_user("SELECT a, c FROM t", 10402, "mix")
         .unwrap();
@@ -1942,7 +2197,8 @@ fn round4_column_privilege_lists_are_per_privilege() {
 #[test]
 fn round4_delete_and_update_where_require_select() {
     let e = seeded();
-    e.execute("CREATE ROLE delr LOGIN PASSWORD 'pw'").unwrap();
+    e.execute("CREATE ROLE delr LOGIN PASSWORD 'Str0ng!Passw0rd'")
+        .unwrap();
     e.execute("GRANT DELETE ON t TO delr").unwrap();
     let err = e
         .execute_as_user("DELETE FROM t WHERE a = 1", 10501, "delr")
@@ -1951,14 +2207,16 @@ fn round4_delete_and_update_where_require_select() {
     e.execute_as_user("DELETE FROM t", 10501, "delr").unwrap();
     // With SELECT on the predicate column the same DELETE is allowed.
     let e2 = seeded();
-    e2.execute("CREATE ROLE delr2 LOGIN PASSWORD 'pw'").unwrap();
+    e2.execute("CREATE ROLE delr2 LOGIN PASSWORD 'Str0ng!Passw0rd'")
+        .unwrap();
     e2.execute("GRANT DELETE ON t TO delr2").unwrap();
     e2.execute("GRANT SELECT (a) ON t TO delr2").unwrap();
     e2.execute_as_user("DELETE FROM t WHERE a = 1", 10502, "delr2")
         .unwrap();
     // UPDATE with only UPDATE grant is denied when WHERE reads a column.
     let e3 = seeded();
-    e3.execute("CREATE ROLE upd LOGIN PASSWORD 'pw'").unwrap();
+    e3.execute("CREATE ROLE upd LOGIN PASSWORD 'Str0ng!Passw0rd'")
+        .unwrap();
     e3.execute("GRANT UPDATE ON t TO upd").unwrap();
     let err = e3
         .execute_as_user("UPDATE t SET b = 'q' WHERE a = 1", 10503, "upd")
@@ -1974,9 +2232,10 @@ fn round4_delete_and_update_where_require_select() {
 #[test]
 fn round4_superuser_not_inherited_and_reset_role() {
     let e = seeded();
-    e.execute("CREATE ROLE su LOGIN SUPERUSER PASSWORD 'pw'")
+    e.execute("CREATE ROLE su LOGIN SUPERUSER PASSWORD 'Str0ng!Passw0rd'")
         .unwrap();
-    e.execute("CREATE ROLE member LOGIN PASSWORD 'pw'").unwrap();
+    e.execute("CREATE ROLE member LOGIN PASSWORD 'Str0ng!Passw0rd'")
+        .unwrap();
     e.execute("GRANT su TO member").unwrap();
     // Member inherits privileges of su, but not the superuser attribute.
     let err = e
@@ -2007,9 +2266,11 @@ fn round4_superuser_not_inherited_and_reset_role() {
 #[test]
 fn round4_view_acl_and_owner_rights() {
     let e = Engine::in_memory();
-    e.execute("CREATE ROLE owner LOGIN PASSWORD 'pw'").unwrap();
-    e.execute("CREATE ROLE reader LOGIN PASSWORD 'pw'").unwrap();
-    e.execute("CREATE ROLE outsider LOGIN PASSWORD 'pw'")
+    e.execute("CREATE ROLE owner LOGIN PASSWORD 'Str0ng!Passw0rd'")
+        .unwrap();
+    e.execute("CREATE ROLE reader LOGIN PASSWORD 'Str0ng!Passw0rd'")
+        .unwrap();
+    e.execute("CREATE ROLE outsider LOGIN PASSWORD 'Str0ng!Passw0rd'")
         .unwrap();
     e.execute_as_user("CREATE TABLE base (a LONG)", 10700, "owner")
         .unwrap();
@@ -2048,7 +2309,7 @@ fn round4_view_acl_and_owner_rights() {
 #[test]
 fn round4_public_sentinel_rejected_and_legacy_migrated() {
     let e = seeded();
-    e.execute("CREATE ROLE zz_user LOGIN PASSWORD 'pw'")
+    e.execute("CREATE ROLE zz_user LOGIN PASSWORD 'Str0ng!Passw0rd'")
         .unwrap();
     let err = e
         .execute("CREATE ROLE \"__esuyo_public__\" LOGIN")
@@ -2105,8 +2366,10 @@ fn round4_concurrent_role_catalog_mutations_serialize() {
         handles.push(std::thread::spawn(move || {
             for i in 0..per_thread {
                 let name = format!("cr_{t}_{i}");
-                eng.execute(&format!("CREATE ROLE {name} LOGIN PASSWORD 'pw'"))
-                    .unwrap_or_else(|e| panic!("{name}: {e}"));
+                eng.execute(&format!(
+                    "CREATE ROLE {name} LOGIN PASSWORD 'Str0ng!Passw0rd'"
+                ))
+                .unwrap_or_else(|e| panic!("{name}: {e}"));
                 eng.execute(&format!("GRANT SELECT ON t TO {name}"))
                     .unwrap_or_else(|e| panic!("{name} grant: {e}"));
             }
@@ -2128,7 +2391,8 @@ fn round4_concurrent_role_catalog_mutations_serialize() {
     }
     // Race REVOKE against an unrelated CREATE ROLE: the revoke must
     // never be lost.
-    e.execute("CREATE ROLE race_r LOGIN PASSWORD 'pw'").unwrap();
+    e.execute("CREATE ROLE race_r LOGIN PASSWORD 'Str0ng!Passw0rd'")
+        .unwrap();
     for round in 0..25 {
         e.execute("GRANT SELECT ON t TO race_r").unwrap();
         let eng = Arc::clone(&e);
@@ -2164,8 +2428,8 @@ async fn round4_extended_protocol_role_ddl() {
     let addr = server.local_addr();
     let client = connect_as(addr, "esuyo", "x").await.expect("connect");
     for sql in [
-        "CREATE ROLE prep_r LOGIN PASSWORD 'pw'",
-        "CREATE ROLE prep_m LOGIN PASSWORD 'pw'",
+        "CREATE ROLE prep_r LOGIN PASSWORD 'Str0ng!Passw0rd'",
+        "CREATE ROLE prep_m LOGIN PASSWORD 'Str0ng!Passw0rd'",
         "ALTER ROLE prep_r NOSUPERUSER",
         "GRANT SELECT ON t TO prep_r",
         "REVOKE SELECT ON t FROM prep_r",
@@ -2208,7 +2472,8 @@ async fn round4_extended_protocol_role_ddl() {
 /// statement-level variants need. Returns (engine, session id).
 fn r5_seeded() -> (Engine, u64) {
     let e = seeded();
-    e.execute("CREATE ROLE cbr LOGIN PASSWORD 'pw'").unwrap();
+    e.execute("CREATE ROLE cbr LOGIN PASSWORD 'Str0ng!Passw0rd'")
+        .unwrap();
     e.execute("GRANT SELECT (a) ON t TO cbr").unwrap();
     e.execute("CREATE TABLE dst (x LONG, y TEXT)").unwrap();
     e.execute("GRANT INSERT ON dst TO cbr").unwrap();
@@ -2500,10 +2765,11 @@ fn r5_column_bypass_inside_udf_body() {
 #[test]
 fn r5_alter_view_owner_to_owner_rights() {
     let e = seeded();
-    e.execute("CREATE ROLE vowner LOGIN PASSWORD 'pw'").unwrap();
-    e.execute("CREATE ROLE vreader LOGIN PASSWORD 'pw'")
+    e.execute("CREATE ROLE vowner LOGIN PASSWORD 'Str0ng!Passw0rd'")
         .unwrap();
-    e.execute("CREATE ROLE vnoaccess LOGIN PASSWORD 'pw'")
+    e.execute("CREATE ROLE vreader LOGIN PASSWORD 'Str0ng!Passw0rd'")
+        .unwrap();
+    e.execute("CREATE ROLE vnoaccess LOGIN PASSWORD 'Str0ng!Passw0rd'")
         .unwrap();
     e.execute("GRANT SELECT ON t TO vowner").unwrap();
     // View owned by vowner over t; reader has SELECT on the view only.
@@ -2559,8 +2825,9 @@ fn r5_alter_view_owner_to_owner_rights() {
 #[test]
 fn r5_view_explicit_column_list() {
     let e = seeded();
-    e.execute("CREATE ROLE vowner LOGIN PASSWORD 'pw'").unwrap();
-    e.execute("CREATE ROLE vreader LOGIN PASSWORD 'pw'")
+    e.execute("CREATE ROLE vowner LOGIN PASSWORD 'Str0ng!Passw0rd'")
+        .unwrap();
+    e.execute("CREATE ROLE vreader LOGIN PASSWORD 'Str0ng!Passw0rd'")
         .unwrap();
     e.execute("GRANT SELECT ON t TO vowner").unwrap();
     e.execute_as_user(
@@ -2579,7 +2846,8 @@ fn r5_view_explicit_column_list() {
         .execute_as_user("SELECT a FROM vcol", 12202, "vreader")
         .is_err());
     // Column-level grant on the view's renamed column works.
-    e.execute("CREATE ROLE vcolr LOGIN PASSWORD 'pw'").unwrap();
+    e.execute("CREATE ROLE vcolr LOGIN PASSWORD 'Str0ng!Passw0rd'")
+        .unwrap();
     e.execute("GRANT SELECT (x) ON vcol TO vcolr").unwrap();
     e.execute_as_user("SELECT x FROM vcol", 12203, "vcolr")
         .unwrap();
@@ -2594,8 +2862,9 @@ fn r5_view_explicit_column_list() {
 #[test]
 fn r5_view_with_correlated_subquery() {
     let e = seeded();
-    e.execute("CREATE ROLE vowner LOGIN PASSWORD 'pw'").unwrap();
-    e.execute("CREATE ROLE vreader LOGIN PASSWORD 'pw'")
+    e.execute("CREATE ROLE vowner LOGIN PASSWORD 'Str0ng!Passw0rd'")
+        .unwrap();
+    e.execute("CREATE ROLE vreader LOGIN PASSWORD 'Str0ng!Passw0rd'")
         .unwrap();
     e.execute("GRANT SELECT ON t TO vowner").unwrap();
     e.execute_as_user(
@@ -2626,7 +2895,8 @@ fn r5_concurrent_role_ddl_disk_engine_no_lost_updates() {
     let e = Arc::new(Engine::open(&dir).unwrap());
     e.execute("CREATE TABLE t (a LONG, b TEXT)").unwrap();
     e.execute("INSERT INTO t VALUES (1, 'x')").unwrap();
-    e.execute("CREATE ROLE probe LOGIN PASSWORD 'pw'").unwrap();
+    e.execute("CREATE ROLE probe LOGIN PASSWORD 'Str0ng!Passw0rd'")
+        .unwrap();
     let started = std::time::Instant::now();
     let mut handles = Vec::new();
     for t in 0..6u64 {
@@ -2634,8 +2904,10 @@ fn r5_concurrent_role_ddl_disk_engine_no_lost_updates() {
         handles.push(std::thread::spawn(move || {
             for i in 0..20u64 {
                 let name = format!("r5r_{t}_{i}");
-                eng.execute(&format!("CREATE ROLE {name} LOGIN PASSWORD 'pw'"))
-                    .unwrap_or_else(|err| panic!("CREATE {name}: {err}"));
+                eng.execute(&format!(
+                    "CREATE ROLE {name} LOGIN PASSWORD 'Str0ng!Passw0rd'"
+                ))
+                .unwrap_or_else(|err| panic!("CREATE {name}: {err}"));
                 eng.execute(&format!("GRANT SELECT ON t TO {name}"))
                     .unwrap_or_else(|err| panic!("GRANT {name}: {err}"));
             }
@@ -2645,7 +2917,7 @@ fn r5_concurrent_role_ddl_disk_engine_no_lost_updates() {
     let mut worst_verify = Duration::ZERO;
     for _ in 0..50 {
         let t0 = std::time::Instant::now();
-        assert!(e.verify_role_cleartext("probe", b"pw"));
+        assert!(e.verify_role_cleartext("probe", b"Str0ng!Passw0rd"));
         worst_verify = worst_verify.max(t0.elapsed());
         std::thread::sleep(Duration::from_millis(5));
     }
@@ -2684,7 +2956,8 @@ fn r5_concurrent_role_ddl_disk_engine_no_lost_updates() {
 #[test]
 fn r6_column_alias_rename_cannot_hide_ungranted_column() {
     let e = seeded();
-    e.execute("CREATE ROLE cbr LOGIN PASSWORD 'pw'").unwrap();
+    e.execute("CREATE ROLE cbr LOGIN PASSWORD 'Str0ng!Passw0rd'")
+        .unwrap();
     e.execute("GRANT SELECT (a) ON t TO cbr").unwrap();
     e.execute("CREATE TABLE u6 (a LONG)").unwrap();
     e.execute("INSERT INTO u6 VALUES (1), (2)").unwrap();
@@ -2712,7 +2985,8 @@ fn r6_column_alias_rename_cannot_hide_ungranted_column() {
     // View path: same rename over a view whose ACL grants only (a).
     e.execute("CREATE VIEW v6 AS SELECT a, b, c FROM t")
         .unwrap();
-    e.execute("CREATE ROLE vwr LOGIN PASSWORD 'pw'").unwrap();
+    e.execute("CREATE ROLE vwr LOGIN PASSWORD 'Str0ng!Passw0rd'")
+        .unwrap();
     e.execute("GRANT SELECT (a) ON v6 TO vwr").unwrap();
     e.execute_as_user("SELECT vv.a FROM v6 AS vv(a, b, c)", 13002, "vwr")
         .unwrap();
@@ -2728,7 +3002,8 @@ fn r6_column_alias_rename_cannot_hide_ungranted_column() {
 #[test]
 fn r6_array_subquery_over_user_tables_not_erased() {
     let e = seeded();
-    e.execute("CREATE ROLE cbr LOGIN PASSWORD 'pw'").unwrap();
+    e.execute("CREATE ROLE cbr LOGIN PASSWORD 'Str0ng!Passw0rd'")
+        .unwrap();
     e.execute("GRANT SELECT (a) ON t TO cbr").unwrap();
     for sql in [
         "SELECT ARRAY(SELECT b FROM t)",
@@ -2751,7 +3026,8 @@ fn r6_array_subquery_over_user_tables_not_erased() {
 #[test]
 fn r6_pg_stat_statements_superuser_only() {
     let e = seeded();
-    e.execute("CREATE ROLE cbr LOGIN PASSWORD 'pw'").unwrap();
+    e.execute("CREATE ROLE cbr LOGIN PASSWORD 'Str0ng!Passw0rd'")
+        .unwrap();
     let err = e
         .execute_as_user("SELECT * FROM pg_stat_statements", 13201, "cbr")
         .unwrap_err();
@@ -2764,8 +3040,10 @@ fn r6_pg_stat_statements_superuser_only() {
 #[test]
 fn r6_alter_role_set_requires_self_or_admin() {
     let e = seeded();
-    e.execute("CREATE ROLE cbr LOGIN PASSWORD 'pw'").unwrap();
-    e.execute("CREATE ROLE other LOGIN PASSWORD 'pw'").unwrap();
+    e.execute("CREATE ROLE cbr LOGIN PASSWORD 'Str0ng!Passw0rd'")
+        .unwrap();
+    e.execute("CREATE ROLE other LOGIN PASSWORD 'Str0ng!Passw0rd'")
+        .unwrap();
     let err = e
         .execute_as_user(
             "ALTER ROLE cbr SET statement_timeout = '1s'",
@@ -2779,4 +3057,82 @@ fn r6_alter_role_set_requires_self_or_admin() {
         .unwrap();
     e.execute("ALTER ROLE cbr SET statement_timeout = '2s'")
         .unwrap();
+}
+
+/// Owner decision 2026-12-16: role passwords need >=12 characters
+/// with a letter, a digit and a symbol (22023 stating the rule);
+/// NULL means no password login; a pre-supplied SCRAM verifier is
+/// accepted unchanged.
+#[test]
+fn role_password_policy_boundaries() {
+    let e = seeded();
+    let weak_cases: &[(&str, &str, &str)] = &[
+        // (role, password, missing fragment named in the message)
+        ("w11", "Abcdefgh1!x", "12 characters"), // 11 chars
+        ("wnodigit", "Abcdefghijk!", "digit"),
+        ("wnosymbol", "Abcdefghijk1", "symbol"),
+        ("wnoletter", "12345678901!", "letter"),
+        ("wempty", "", "12 characters"),
+    ];
+    for (role, pw, fragment) in weak_cases {
+        let err = e
+            .execute(&format!("CREATE ROLE {role} LOGIN PASSWORD '{pw}'"))
+            .unwrap_err();
+        assert_eq!(sqlstate(&err), "22023", "{role}: {err}");
+        assert!(
+            err.to_string().contains(fragment),
+            "{role}: message must state the rule ({fragment}): {err}"
+        );
+        assert!(!e.role_can_login(role), "{role} must not be created");
+    }
+    // Exactly 12 compliant chars: accepted.
+    e.execute("CREATE ROLE ok12 LOGIN PASSWORD 'Abcdefgh1!xy'")
+        .unwrap();
+    assert!(e.verify_role_cleartext("ok12", b"Abcdefgh1!xy"));
+    // Unicode letters count as letters (10 x ä + digit + symbol = 12).
+    e.execute("CREATE ROLE uni12 LOGIN PASSWORD 'ääääääääää1!'")
+        .unwrap();
+    assert!(e.verify_role_cleartext("uni12", "ääääääääää1!".as_bytes()));
+    // NULL password: allowed, and password login stays impossible.
+    e.execute("CREATE ROLE nopw LOGIN PASSWORD NULL").unwrap();
+    assert!(e.role_scram_parts("nopw").is_none());
+    assert!(!e.verify_role_cleartext("nopw", b"anything1!AA"));
+    // ALTER ROLE enforces the same rule and keeps the old verifier.
+    let err = e.execute("ALTER ROLE ok12 PASSWORD 'short1!'").unwrap_err();
+    assert_eq!(sqlstate(&err), "22023", "{err}");
+    assert!(e.verify_role_cleartext("ok12", b"Abcdefgh1!xy"));
+    e.execute("ALTER ROLE ok12 PASSWORD 'Newpass!Passw0rd1'")
+        .unwrap();
+    assert!(e.verify_role_cleartext("ok12", b"Newpass!Passw0rd1"));
+    // Pre-supplied SCRAM verifier: accepted unchanged, plaintext
+    // (known only to the verifier's creator) still verifies.
+    let (verifier, _) =
+        esuyo_tsdb::sql::roles::make_verifiers("Str0ng!Passw0rd", "supplied").unwrap();
+    e.execute(&format!("CREATE ROLE supplied LOGIN PASSWORD '{verifier}'"))
+        .unwrap();
+    let def = e.role_def("supplied").unwrap();
+    assert_eq!(def.verifier.as_deref(), Some(verifier.as_str()));
+    assert!(e.verify_role_cleartext("supplied", b"Str0ng!Passw0rd"));
+    assert!(e.role_scram_parts("supplied").is_some());
+    // A malformed verifier-shaped literal is refused, not hashed.
+    let err = e
+        .execute("CREATE ROLE badver LOGIN PASSWORD 'SCRAM-SHA-256$junk'")
+        .unwrap_err();
+    assert_eq!(sqlstate(&err), "22023", "{err}");
+}
+
+/// A weak *configured* server password only warns at startup: the
+/// server still starts and authenticates with it (never refuses).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn weak_configured_password_warns_but_starts() {
+    let engine = Arc::new(seeded());
+    let mut cfg = pg_config(AuthMode::Cleartext);
+    cfg.password = Some("weak".to_string());
+    let server: ServerHandle = pg_start(engine, cfg).await.expect("pg start");
+    let addr = server.local_addr();
+    let client = connect_as(addr, "esuyo", "weak")
+        .await
+        .expect("weak configured password still authenticates");
+    drop(client);
+    drop(server);
 }

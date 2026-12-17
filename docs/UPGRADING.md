@@ -42,6 +42,17 @@ a new directory is refused; an old follower joining a new leader, a new
 follower joining an old leader, and an old node joining a new Raft cluster
 are all refused with no data copied and no divergence.
 
+One purely additive on-disk change rides along and needs no migration:
+raw partition generations gain a `.checksums` sidecar (per-column-file
+length + CRC32C, trailer-CRC'd) used to detect silent bit rot in
+checkpointed data (`docs/OPERATIONS.md` §6.3). An older directory has
+no sidecars and opens unverified; sidecars appear at the next
+checkpoint, generation publish, or deferred sync. There is **no**
+disk-format-version bump for this: the sidecar is a new sibling file,
+never referenced by `.schema`, and the format marker above still
+governs downgrade refusal. (Compressed partitions are covered by
+their container CRCs and carry no sidecar verdict.)
+
 ## Standalone (single node, no replication)
 
 1. Stop the old server cleanly and wait for the PID to exit. Do not leave a
@@ -105,6 +116,21 @@ handshake refusal keeps such a peer out entirely, and the
 undecodable-record guard refuses a session that somehow receives one.
 Deleting or vacuuming data does not lower the protocol version: once any
 node has run this build, treat the whole deployment as v5.
+
+## Backup manifest v2 (online backups)
+
+Online/incremental backups write manifest **v2**
+(`esuyo-backup\t2`, additive `kind`/`wal_seq`/`term`/`table`/
+`incr_from` lines and `file`/`reffile` entries carrying a source
+mtime). This is a backup-format addition, not a data-directory
+format change: **v1 offline backups written by earlier builds
+still verify and restore in this build** (`tests/backup_offline.rs`
+pins the v1 path; `tests/backup_online.rs` pins v2). Conversely, an
+earlier binary cannot read a v2 manifest (unknown header) — under
+the stop-all/no-downgrade rule above, restore v2 backups only with
+this build or newer. No new WAL record kinds were added for online
+backup (`BACKUP TO` is a node-local admin statement and is not
+logged or replicated).
 
 ## Cross-build check used to validate this document
 

@@ -131,9 +131,19 @@ pub enum Error {
     #[error("operator does not exist: {0}")]
     UndefinedFunction(String),
 
-    /// Integer division (or modulo) by zero. Float division follows IEEE-754.
+    /// Division (or modulo) by zero, integer and float alike
+    /// (PostgreSQL raises `22012` for float division by zero too,
+    /// except `NaN / 0` which yields NaN).
     #[error("division by zero")]
     DivisionByZero,
+
+    /// A float mathematical function was called outside its domain
+    /// (`sqrt` of a negative, `ln`/`log` of a non-positive,
+    /// `power` domain violations). The message is the PostgreSQL
+    /// wording; the wire code is `2201F` (sqrt/power) or `2201E`
+    /// (log/ln, identified by the message prefix).
+    #[error("{0}")]
+    FloatDomain(String),
 
     /// An integer arithmetic or aggregate result overflowed `i64`.
     #[error("integer overflow: {0}")]
@@ -314,7 +324,51 @@ pub enum Error {
     /// PostgreSQL as SQLSTATE `40P01` (deadlock_detected).
     #[error("deadlock detected: {0}")]
     DeadlockDetected(String),
+
+    /// A statement PostgreSQL forbids inside a transaction block
+    /// (currently `BACKUP TO`, HIGH-4) was issued inside an explicit
+    /// `BEGIN`. Surfaced over PostgreSQL as SQLSTATE `25001`
+    /// (`active_sql_transaction`), as in PostgreSQL.
+    #[error("{0}")]
+    InExplicitTransaction(String),
+    /// User-controlled nesting/chaining exceeded the explicit stack
+    /// depth bound (UNION legs, expression nesting, parentheses,
+    /// CASE/function nesting, join chains, ...). Raised *before* any
+    /// recursion over the shape runs, so a hostile statement gets a
+    /// clean error instead of overflowing a worker stack and
+    /// aborting the whole process. Surfaced over PostgreSQL as
+    /// SQLSTATE `54001` (statement_too_complex), mirroring
+    /// PostgreSQL's "stack depth limit exceeded".
+    #[error("stack depth limit exceeded: {0}")]
+    StackDepthExceeded(String),
 }
 
 /// Convenience alias used throughout the crate.
 pub type Result<T> = std::result::Result<T, Error>;
+
+/// Re-wrap an I/O error with the path that produced it, preserving
+/// the io error kind (NotFound stays NotFound) so a vanished-file
+/// race names the exact file instead of a bare "No such file or
+/// directory" with no path.
+pub(crate) fn io_path(e: std::io::Error, path: &std::path::Path) -> Error {
+    Error::Io(std::io::Error::new(
+        e.kind(),
+        format!("{}: {}", path.display(), e),
+    ))
+}
+
+/// Add operation context to an error, preserving the error variant
+/// (and the io kind for [`Error::Io`]) so kind/variant-based
+/// tolerance checks keep working: a `CorruptLog` stays a
+/// `CorruptLog`, never downgraded to a generic io error.
+pub(crate) fn with_ctx(e: Error, context: String) -> Error {
+    match e {
+        Error::Io(io) => Error::Io(std::io::Error::new(io.kind(), format!("{context}: {io}"))),
+        Error::CorruptLog(m) => Error::CorruptLog(format!("{context}: {m}")),
+        Error::CorruptColumnFile(m) => Error::CorruptColumnFile(format!("{context}: {m}")),
+        Error::LogGap(m) => Error::LogGap(format!("{context}: {m}")),
+        Error::SchemaMismatch(m) => Error::SchemaMismatch(format!("{context}: {m}")),
+        Error::InvalidSchemaFile(m) => Error::InvalidSchemaFile(format!("{context}: {m}")),
+        other => Error::Io(std::io::Error::other(format!("{context}: {other}"))),
+    }
+}

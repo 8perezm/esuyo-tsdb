@@ -304,7 +304,9 @@ pub enum Value {
     Bool(bool),
     /// 64-bit integer.
     Long(i64),
-    /// 64-bit float. NaN is normalized to [`Value::Null`] by the executor.
+    /// 64-bit float. Computed results may carry a genuine NaN (as in
+    /// PostgreSQL); only storage slices use NaN as their NULL sentinel,
+    /// and those surface as [`Value::Null`] when read.
     Float(f64),
     /// Text (symbol columns surface here as their dictionary string).
     Text(String),
@@ -341,7 +343,7 @@ impl Value {
 
     /// Render Postgres-style: `t`/`f` for bools, `YYYY-MM-DD HH:MM:SS.ffffff`
     /// for timestamps, a plain decimal for numbers, the string itself for
-    /// text, and `None` for NULL (including a NaN float).
+    /// text, and `None` for NULL. A computed float NaN renders as `NaN`.
     pub fn to_text(&self) -> Option<String> {
         self.to_text_with_precision(6)
     }
@@ -353,13 +355,7 @@ impl Value {
             Value::Null => None,
             Value::Bool(b) => Some(if *b { "t".to_string() } else { "f".to_string() }),
             Value::Long(v) => Some(v.to_string()),
-            Value::Float(v) => {
-                if v.is_nan() {
-                    None
-                } else {
-                    Some(format_float(*v))
-                }
-            }
+            Value::Float(v) => Some(format_float(*v)),
             Value::Text(s) => Some(s.clone()),
             Value::Timestamp(ns) => Some(format_timestamp_ns_precision(*ns, digits)),
             Value::TimestampTz(ns) => Some(format_timestamptz_ns_precision(
@@ -393,6 +389,12 @@ pub(crate) fn format_float(v: f64) -> String {
 /// Same bytes as [`format_float`], written straight into any `fmt::Write`.
 /// The columnar COPY encoder uses this to format into a shared byte buffer
 /// instead of allocating a `String` per float cell.
+///
+/// PostgreSQL's `float8out` picks scientific notation when the decimal
+/// exponent is < -4 or >= 15 (`DBL_DIG`), using the shortest round-trip
+/// digits and an `e±XX` exponent with at least two digits (verified on
+/// the PG 18.7 oracle: `1e14` -> `100000000000000`, `1e15` -> `1e+15`,
+/// `1e-5` -> `1e-05`, `5e-324` -> `5e-324`).
 pub(crate) fn write_float<W: std::fmt::Write + ?Sized>(v: f64, w: &mut W) -> std::fmt::Result {
     if v.is_infinite() {
         if v > 0.0 {
@@ -403,11 +405,64 @@ pub(crate) fn write_float<W: std::fmt::Write + ?Sized>(v: f64, w: &mut W) -> std
     } else if v.is_nan() {
         w.write_str("NaN")
     } else if v == 0.0 {
-        // PostgreSQL 18 renders negative zero as `0`
-        // (`(-0.0)::float8::text` -> '0', verified on the oracle).
-        w.write_str("0")
+        // PostgreSQL renders negative zero as `-0`
+        // (`'-0'::float8::text` -> '-0', verified on the PG 18.7 oracle).
+        w.write_str(if v.is_sign_negative() { "-0" } else { "0" })
     } else {
-        write!(w, "{v}")
+        write_shortest_decimal(w, &format!("{v:e}"), 15)
+    }
+}
+
+/// Render Rust's shortest scientific form (`[-]d[.ddd]e<exp>`) the way
+/// PostgreSQL does: fixed notation unless `exp < -4 || exp >= sci_limit`,
+/// scientific exponents signed with at least two digits.
+fn write_shortest_decimal<W: std::fmt::Write + ?Sized>(
+    w: &mut W,
+    sci: &str,
+    sci_limit: i32,
+) -> std::fmt::Result {
+    let (mantissa, exp_str) = sci.split_once('e').expect("LowerExp form");
+    let exp: i32 = exp_str.parse().expect("LowerExp exponent");
+    let (neg, mantissa) = match mantissa.strip_prefix('-') {
+        Some(rest) => (true, rest),
+        None => (false, mantissa),
+    };
+    let digits: String = mantissa.chars().filter(|c| *c != '.').collect();
+    if neg {
+        w.write_str("-")?;
+    }
+    if exp < -4 || exp >= sci_limit {
+        w.write_str(&digits[..1])?;
+        if digits.len() > 1 {
+            w.write_str(".")?;
+            w.write_str(&digits[1..])?;
+        }
+        let sign = if exp < 0 { "-" } else { "+" };
+        let magnitude = exp.unsigned_abs();
+        if magnitude < 10 {
+            write!(w, "e{sign}0{magnitude}")
+        } else {
+            write!(w, "e{sign}{magnitude}")
+        }
+    } else if exp >= 0 {
+        let int_len = (exp as usize) + 1;
+        if digits.len() <= int_len {
+            w.write_str(&digits)?;
+            for _ in digits.len()..int_len {
+                w.write_str("0")?;
+            }
+        } else {
+            w.write_str(&digits[..int_len])?;
+            w.write_str(".")?;
+            w.write_str(&digits[int_len..])?;
+        }
+        Ok(())
+    } else {
+        w.write_str("0.")?;
+        for _ in 0..(-exp - 1) {
+            w.write_str("0")?;
+        }
+        w.write_str(&digits)
     }
 }
 
@@ -424,6 +479,10 @@ pub(crate) fn format_real(v: f32) -> String {
 
 /// Same bytes as [`format_real`], written straight into any `fmt::Write`
 /// (the columnar COPY encoder's shared byte buffer).
+///
+/// PostgreSQL's `float4out` uses the `f32` shortest digits with the
+/// `FLT_DIG` (6) scientific threshold: `999999` -> `999999`,
+/// `1000000` -> `1e+06` (oracle-verified).
 pub(crate) fn write_real<W: std::fmt::Write + ?Sized>(v: f32, w: &mut W) -> std::fmt::Result {
     if v.is_infinite() {
         if v > 0.0 {
@@ -434,9 +493,9 @@ pub(crate) fn write_real<W: std::fmt::Write + ?Sized>(v: f32, w: &mut W) -> std:
     } else if v.is_nan() {
         w.write_str("NaN")
     } else if v == 0.0 {
-        w.write_str("0")
+        w.write_str(if v.is_sign_negative() { "-0" } else { "0" })
     } else {
-        write!(w, "{v}")
+        write_shortest_decimal(w, &format!("{v:e}"), 6)
     }
 }
 
@@ -453,7 +512,8 @@ pub enum ResultColumn {
     Long(Vec<Option<i64>>),
     /// Real column (`f32` values; NaN is stored as `None`).
     Real(Vec<Option<f32>>),
-    /// Float column (NaN is stored as `None`).
+    /// Float column. `None` is NULL; a computed NaN is stored as
+    /// `Some(NaN)` (storage-originated NULLs never reach here as NaN).
     Float(Vec<Option<f64>>),
     /// Text column (symbol columns land here when their values are
     /// computed text rather than dictionary references).
@@ -1109,11 +1169,11 @@ pub(crate) fn column_append(column: &mut ResultColumn, value: Value) -> Result<(
         },
         ResultColumn::Real(v) => match value {
             Value::Null => v.push(None),
-            Value::Float(f) => v.push(if f.is_nan() { None } else { Some(f as f32) }),
+            Value::Float(f) => v.push(Some(f as f32)),
             Value::Long(x) => v.push(Some(x as f32)),
             Value::Numeric(d) => {
                 let f = d.to_f64() as f32;
-                v.push(if f.is_nan() { None } else { Some(f) })
+                v.push(Some(f))
             }
             other => {
                 return Err(Error::TypeError(format!(
@@ -1124,11 +1184,13 @@ pub(crate) fn column_append(column: &mut ResultColumn, value: Value) -> Result<(
         },
         ResultColumn::Float(v) => match value {
             Value::Null => v.push(None),
-            Value::Float(f) => v.push(if f.is_nan() { None } else { Some(f) }),
+            // Computed NaN is a genuine value (H7); storage NULLs
+            // arrive as Value::Null.
+            Value::Float(f) => v.push(Some(f)),
             Value::Long(x) => v.push(Some(x as f64)),
             Value::Numeric(d) => {
                 let f = d.to_f64();
-                v.push(if f.is_nan() { None } else { Some(f) })
+                v.push(Some(f))
             }
             other => {
                 return Err(Error::TypeError(format!(
@@ -1324,9 +1386,8 @@ fn value_kind(v: &Value) -> &'static str {
 /// [`float_to_i64_round`].
 pub(crate) fn float_to_i64_trunc(f: f64) -> Result<i64> {
     if !f.is_finite() {
-        return Err(Error::TypeError(format!(
-            "cannot cast non-finite double {f} to long"
-        )));
+        // PostgreSQL: float->int of NaN/±Inf is 22003 (out of range).
+        return Err(Error::Overflow("bigint out of range".into()));
     }
     // 2^63 is exactly representable; -2^63 is i64::MIN.
     if f >= 9_223_372_036_854_775_808.0 || f < -9_223_372_036_854_775_808.0 {
@@ -1342,9 +1403,8 @@ pub(crate) fn float_to_i64_trunc(f: f64) -> Result<i64> {
 /// through and the range check rejects them).
 pub(crate) fn float_to_i64_round(f: f64) -> Result<i64> {
     if !f.is_finite() {
-        return Err(Error::TypeError(format!(
-            "cannot cast non-finite double {f} to long"
-        )));
+        // PostgreSQL: float->int of NaN/±Inf is 22003 (out of range).
+        return Err(Error::Overflow("bigint out of range".into()));
     }
     let r = f.round_ties_even();
     // 2^63 is exactly representable; -2^63 is i64::MIN.
@@ -2781,7 +2841,12 @@ mod tests {
         assert_eq!(Value::Bool(true).to_text(), Some("t".to_string()));
         assert_eq!(Value::Bool(false).to_text(), Some("f".to_string()));
         assert_eq!(Value::Null.to_text(), None);
-        assert_eq!(Value::Float(f64::NAN).to_text(), None);
+        // Computed NaN is a genuine float value (PG), not NULL.
+        assert_eq!(Value::Float(f64::NAN).to_text(), Some("NaN".to_string()));
+        assert_eq!(
+            Value::Float(f64::INFINITY).to_text(),
+            Some("Infinity".to_string())
+        );
         assert_eq!(Value::Float(10.0).to_text(), Some("10".to_string()));
         assert_eq!(Value::Float(1.5).to_text(), Some("1.5".to_string()));
         assert_eq!(Value::Long(-3).to_text(), Some("-3".to_string()));

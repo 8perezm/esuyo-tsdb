@@ -89,6 +89,7 @@ async fn serve(
         engine,
         state,
         NodeConfig {
+            allow_insecure_loopback: false,
             secret: Some(secret.to_vec()),
             listen_addr: Some("127.0.0.1:0".to_string()),
             follow_addr: follow,
@@ -444,6 +445,7 @@ impl Cluster {
                 node.eng(),
                 node.st(),
                 NodeConfig {
+                    allow_insecure_loopback: false,
                     secret: secret.clone(),
                     listen_addr: Some(raft_addr.clone()),
                     follow_addr: None,
@@ -652,6 +654,119 @@ async fn raft_cluster_converges_on_committed_block_only() {
             "node {} trades after alter-block",
             node.id
         );
+    }
+
+    pg.shutdown().await;
+    cluster.stop_all().await;
+}
+
+/// Regression (review-perf7 / scenario f): concurrent explicit
+/// multi-table transactions over Raft must not deadlock when one
+/// transaction's unique-key loser is aborted while another
+/// transaction waits in the commit pipeline barrier for SM apply.
+///
+/// The loser's synchronous `abort` proposes a `TX_ABORT` whose SM
+/// apply takes the aborted table's commit guard (`tx_discard_registered`),
+/// while a concurrent winner used to hold its commit guards across
+/// `pipeline_barrier_begin` -> `wait_applied_through_log` (which waits
+/// for that very apply): apply <-> proposer deadlock. All transactions
+/// must complete (the loser with a 23505, the rest committing both
+/// tables atomically).
+#[tokio::test(flavor = "multi_thread")]
+async fn raft_concurrent_multitable_tx_abort_does_not_deadlock() {
+    const ROUNDS: usize = 12;
+    const NT: usize = 24;
+    let mut cluster = Cluster::start(3).await;
+    let leader_idx = cluster.wait_leader(Duration::from_secs(20)).await;
+    let leader = cluster.nodes[leader_idx].eng();
+
+    for sql in [
+        "CREATE TABLE f1 (a LONG, v LONG)",
+        "CREATE TABLE f2 (a LONG, v LONG)",
+        "CREATE UNIQUE INDEX uq_f1 ON f1 (a)",
+        "CREATE UNIQUE INDEX uq_f2 ON f2 (a)",
+    ] {
+        leader.execute(sql).expect("ddl on leader");
+    }
+    let ddl_seq = cluster.nodes[leader_idx].st().applied_seq();
+    for node in &cluster.nodes {
+        wait_seq(&node.st(), ddl_seq, "ddl applied");
+    }
+
+    let pg_cfg = PgConfig {
+        listen: "127.0.0.1:0".parse().expect("listen"),
+        auth: AuthMode::Trust,
+        ..Default::default()
+    };
+    let pg = pg_start(Arc::clone(&leader), pg_cfg)
+        .await
+        .expect("pg start");
+    let addr = pg.local_addr();
+
+    for rnd in 0..ROUNDS {
+        let mut handles = Vec::with_capacity(NT);
+        for k in 0..NT {
+            handles.push(tokio::spawn(async move {
+                let cc = connect(addr).await;
+                exec_ok(&cc, "BEGIN").await;
+                // k = 0 and k = 1 share a key range: exactly one of
+                // the pair wins, the other fails COMMIT with 23505
+                // and synchronously aborts its staged CopyTxState
+                // transactions while the remaining commits run.
+                let base = if k < 2 {
+                    rnd as i64 * 10_000
+                } else {
+                    rnd as i64 * 10_000 + k as i64 * 100
+                };
+                for i in 0..20i64 {
+                    let a = base + i;
+                    let sql1 = format!("INSERT INTO f1 VALUES ({a}, {})", k + 1);
+                    let sql2 = format!("INSERT INTO f2 VALUES ({a}, {})", k + 1);
+                    cc.simple_query(&sql1).await.expect("stage f1");
+                    cc.simple_query(&sql2).await.expect("stage f2");
+                }
+                // The COMMIT result is ignored: the unique loser errors
+                // (23505) while the winners commit. A hang never returns
+                // and is caught by the select deadline below.
+                let _ = cc.simple_query("COMMIT").await;
+            }));
+        }
+        let deadline = tokio::time::sleep(Duration::from_secs(45));
+        tokio::pin!(deadline);
+        for (k, h) in handles.into_iter().enumerate() {
+            tokio::select! {
+                _ = &mut deadline => panic!(
+                    "deadlock: raft concurrent multi-table tx r{rnd} task {k} \
+                     did not finish (commit_guard held across apply wait?)"
+                ),
+                r = h => { r.expect("tx task panicked"); }
+            }
+        }
+    }
+
+    // Every round commits NT-1 transactions (20 rows each in both f1
+    // and f2); all nodes must converge with no torn table pair.
+    let want = ((NT - 1) * ROUNDS * 20) as i64;
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    loop {
+        let c1: Vec<i64> = cluster
+            .nodes
+            .iter()
+            .map(|n| engine_count_table(&n.eng(), "f1"))
+            .collect();
+        let c2: Vec<i64> = cluster
+            .nodes
+            .iter()
+            .map(|n| engine_count_table(&n.eng(), "f2"))
+            .collect();
+        if c1.iter().all(|&c| c == want) && c2.iter().all(|&c| c == want) {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "convergence after concurrent tx: f1={c1:?} f2={c2:?} want {want}"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
     }
 
     pg.shutdown().await;

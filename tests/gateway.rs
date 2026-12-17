@@ -270,6 +270,7 @@ impl Cluster3 {
             Arc::clone(&leader.engine),
             Arc::clone(&leader.state),
             NodeConfig {
+                allow_insecure_loopback: false,
                 secret: Some(secret.clone()),
                 listen_addr: Some("127.0.0.1:0".into()),
                 follow_addr: None,
@@ -288,6 +289,7 @@ impl Cluster3 {
             Arc::clone(&r1.engine),
             Arc::clone(&r1.state),
             NodeConfig {
+                allow_insecure_loopback: false,
                 secret: Some(secret.clone()),
                 listen_addr: Some("127.0.0.1:0".into()),
                 follow_addr: Some(leader_repl.clone()),
@@ -306,6 +308,7 @@ impl Cluster3 {
             Arc::clone(&r2.engine),
             Arc::clone(&r2.state),
             NodeConfig {
+                allow_insecure_loopback: false,
                 secret: Some(secret.clone()),
                 listen_addr: Some("127.0.0.1:0".into()),
                 follow_addr: Some(proxy.addr.to_string()),
@@ -1421,6 +1424,7 @@ async fn failover_promote_and_fenced_old_leader() {
         Arc::clone(&cluster.leader.engine),
         Arc::clone(&cluster.leader.state),
         NodeConfig {
+            allow_insecure_loopback: false,
             secret: Some(cluster.secret.clone()),
             listen_addr: Some(old_repl.to_string()),
             follow_addr: Some(cluster.r1.repl_addr.to_string()),

@@ -28,7 +28,7 @@ These are the gaps most likely to be noticed by a financial user.
 |---|---|---|
 | Real transactions | **Partly delivered:** staged `INSERT`s are invisible until `COMMIT` and discarded by `ROLLBACK`. `UPDATE`/`DELETE`/DDL inside a block still run immediately after a loud *publish-first* / *not covered* `WARNING` (design `docs/design/TRANSACTIONS.md` §1.5; tests `tests/transactions_pg.rs`, `tests/transactions_repl.rs`). The owner has decided this must behave like PostgreSQL 18; see section 1, *Transactional UPDATE, DELETE and DDL*. | Owner (decided 2026-12-16) |
 | User accounts and privileges | One configured user, no per-table permissions, no separate admin credential. | Gap |
-| Online backup | Backup needs the server stopped. Also no backup encryption. | Gap |
+| Online backup | **Delivered (branch `feat/online-backup`):** consistent backup of a running server at a recorded WAL seq (`admin backup --online`, SQL `BACKUP TO`, admin-only), incremental chains, copy throttling, deep verify, WAL archiving (`--archive-wal`) with `--until <wal_seq>` point-in-time restore, and the cluster single-node restore runbook in `docs/OPERATIONS.md`. Still owed: backup encryption, timestamp-form PITR (WAL records carry no commit timestamp). | Gap (encryption/timestamp PITR remain) |
 | Rolling upgrades | A cluster must be stopped and upgraded together. New record types have no version gate. | Limit |
 | Query fan-out across nodes | The gateway routes reads but does not split one query over several nodes. | Gap |
 | In-memory view of recent ticks | Like kdb+'s real-time database: keep only the last few minutes pinned in memory, fed by the subscription stream. Today's data is already queryable as soon as it is inserted. | Gap |
@@ -86,3 +86,5 @@ These are the gaps most likely to be noticed by a financial user.
 
 The q language and q's network protocol. The interface stays PostgreSQL SQL
 and the PostgreSQL wire protocol unless the owner decides otherwise.
+
+Things beyond version 2 are proposed in `ROADMAP-V3.md`.

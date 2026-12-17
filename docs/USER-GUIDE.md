@@ -817,7 +817,19 @@ INSERT INTO accounts VALUES (1, 50.00);
 **Upsert.** `INSERT … ON CONFLICT` infers the PRIMARY KEY (a column
 list naming exactly the key columns, `ON CONSTRAINT {table}_pkey`,
 or no target for `DO NOTHING`). A target that does not match the
-key is `42P10`; `DO UPDATE` without a target is refused.
+key is `42P10`; `DO UPDATE` without a target is refused. The column
+list may instead name exactly the columns of any `CREATE UNIQUE
+INDEX` — that index becomes the arbiter (`DO UPDATE` then updates
+the row matched by the index, the proposed PRIMARY KEY is not
+inserted), on keyed and unkeyed tables alike; `ON CONSTRAINT`
+still accepts only the PRIMARY KEY's `{table}_pkey` name. With no
+target, `DO NOTHING` catches conflicts on the PRIMARY KEY *and* on
+every secondary UNIQUE index (rows matching any unique index are
+skipped). With a target, an arbiter-index hit decides the row
+(skip, or update that row) without consulting the other unique
+indexes — matching PostgreSQL precedence — while a row that would
+insert but collides with a non-arbiter unique index still fails
+with `23505`.
 
 ```sql
 INSERT INTO accounts VALUES (1, 25.00)
@@ -1132,8 +1144,19 @@ component is exempt), key swaps within one `UPDATE` statement
 are legal, and creating the index over data that already
 contains duplicates fails with `23505` without registering
 anything. A unique index is *not* a constraint: no
-`pg_constraint` row appears, and `ON CONFLICT` does not target
-it.
+`pg_constraint` row appears, but `ON CONFLICT` may target it as
+arbiter (a column list naming exactly its columns), and targetless
+`ON CONFLICT DO NOTHING` catches conflicts on it like any other
+unique index (see the Upsert paragraph under "Keyed tables").
+
+Two documented divergences from PostgreSQL hide in the NULL
+exemption: a `FLOAT`/`DOUBLE` `NaN` is this engine's storage NULL
+sentinel, so `NaN` keys are exempt exactly like NULLs — two `NaN`
+inserts into a unique float column both succeed (PostgreSQL keeps
+`NaN` as a value and raises `23505` on the second). And the
+all-zero UUID is rejected at ingest ("uuid all-zero value is
+reserved for NULL"), so the nil UUID can never be stored, let
+alone deduplicated (PostgreSQL accepts the first nil UUID).
 
 `ALTER TABLE` keeps definitions consistent everywhere (catalog,
 persisted files, replication): `DROP COLUMN` drops dependent
@@ -1580,6 +1603,20 @@ column; an explicit `GROUP BY` with `SAMPLE BY` is unsupported; the
 timestamp may only appear bare or inside aggregates; the usual
 aggregates (`avg`, `count`, `sum`, `min`, `max`, …) go in the select
 list.
+
+**`first()`/`last()` visit order.** Within a bucket, `first(x)` and
+`last(x)` return the first/last value in *scan (storage) visit
+order*, not timestamp order — so when storage order differs from
+timestamp order, `first(ts)` is not necessarily the bucket's
+earliest timestamp. The plain `SAMPLE BY` shape is internally
+consistent (it has always answered this way, and every execution
+kernel for the plain shape preserves it bit-for-bit), but an
+equivalently-shaped query forced onto a different kernel — say by
+adding a tautological `WHERE`, or an extra aggregate — may visit
+rows in a different order and answer `first`/`last` from the other
+end. If you need timestamp-ordered first/last, aggregate with
+`min`/`max` over the timestamp, or sort before aggregating,
+instead of relying on `first`/`last` here.
 
 ### FILL — emitting empty buckets
 
@@ -2539,12 +2576,12 @@ prior `SET ROLE` for that session.
 ### Roles and passwords
 
 ```sql
-CREATE ROLE alice LOGIN PASSWORD 'alicepw';
-CREATE USER app SUPERUSER PASSWORD 'apppw';        -- USER defaults to LOGIN
+CREATE ROLE alice LOGIN PASSWORD 'Alice!Passw0rd1';
+CREATE USER app SUPERUSER PASSWORD 'App!Passw0rd12'; -- USER defaults to LOGIN
 CREATE ROLE analyst NOLOGIN;                        -- group role, cannot log in
-CREATE ROLE limited LOGIN PASSWORD 'pw' CONNECTION LIMIT 2
+CREATE ROLE limited LOGIN PASSWORD 'Limited!Pass12' CONNECTION LIMIT 2
   VALID UNTIL '2027-01-01 00:00:00';
-ALTER ROLE alice PASSWORD 'newpw';                  -- or PASSWORD NULL (clears it)
+ALTER ROLE alice PASSWORD 'Newpass!Passw0rd1';      -- or PASSWORD NULL (clears it)
 ALTER ROLE alice NOLOGIN;
 ALTER ROLE alice RENAME TO alice2;
 GRANT analyst TO alice;                              -- membership (INHERIT is on by default)
@@ -2562,6 +2599,16 @@ are accepted and ignored. Role administration requires superuser, or
 `CREATEROLE` for non-superuser roles; a role may change its own
 password. Duplicate creation fails with `42710`, unknown roles with
 `42704`.
+
+Role passwords must satisfy the password policy (owner decision
+2026-12-16): at least 12 characters, with at least one letter, one
+digit and one symbol — enforced on `CREATE ROLE ... PASSWORD` and
+`ALTER ROLE ... PASSWORD` (`22023` stating the rule; `PASSWORD NULL`
+is always allowed and means no password login). A pre-supplied
+SCRAM verifier string (`PASSWORD 'SCRAM-SHA-256$...'`) is accepted
+unchanged instead (MD5 login is then unavailable for that role).
+The *configured* server/gateway password is not policy-checked at
+startup: a weak one only logs a warning and startup continues.
 
 Only password *verifiers* are stored — a SCRAM-SHA-256 verifier plus
 the MD5 inner hash used by MD5 authentication — never plaintext
@@ -2892,26 +2939,61 @@ the cluster as the gateway sees it.
 
 ## Backup, restore and health checks
 
-Backup is **offline**: stop the server first (this is enforced — the
-data-directory lock makes `backup`/`restore` refuse a directory a
-running server holds, and a raw file copy of a live directory can tear).
-There is no online file-copy backup on this branch.
+There are two backup paths. **Offline** (stop the server first; this is
+enforced — the data-directory lock makes offline `backup`/`restore`
+refuse a directory a running server holds, and a raw file copy of a
+live directory can tear). And **online**: the server keeps running
+while a consistent copy is cut at a recorded WAL sequence.
 
 ```sh
+# Offline (server stopped):
 ./target/release/esuyo-server admin backup  ./db /var/backups/esuyo-2026-12-13
+
+# Online (server running; dest is a server-side path):
+./target/release/esuyo-server admin backup --online /var/backups/esuyo-2026-12-14 \
+  --addr 127.0.0.1:5432 --user esuyo        # password via --password-file or $ESUYO_PASSWORD
+#   add --incremental-from <previous backup> and/or --rate-limit-mb-s <n>
+
 ./target/release/esuyo-server admin verify  /var/backups/esuyo-2026-12-13
+./target/release/esuyo-server admin verify  --deep /var/backups/esuyo-2026-12-14
 ./target/release/esuyo-server admin restore /var/backups/esuyo-2026-12-13 ./db-restored
 ```
+
+The same online backup is available in SQL, restricted to the admin
+(superuser) account:
+
+```sql
+BACKUP TO '/var/backups/esuyo-2026-12-14';
+BACKUP TO '/var/backups/esuyo-2026-12-15' INCREMENTAL FROM '/var/backups/esuyo-2026-12-14' RATE LIMIT 50;
+```
+
+It returns one row `(dest, wal_seq, term, files, bytes)`: the backup
+is the exact state at that WAL seq, even though writers ran
+throughout. Incremental backups reference unchanged files in their
+parent instead of copying them; verify/restore resolve the chain
+and refuse a broken one loudly (keep the chain together). With the
+server run under `--archive-wal <dir>`, `admin restore <backup>
+<dir> --until <wal_seq> --wal-dir <archive>` additionally replays
+archived WAL to a point in time (numeric seq; WAL records carry no
+commit timestamps, so no timestamp form). `verify --deep` also
+opens a scratch restore and compares per-table row counts and
+content CRCs with the manifest.
 
 `backup` copies then verifies its own copy (sizes + CRC32C manifest);
 `restore` verifies the whole backup before touching the target;
 destinations/targets must not exist, or must be empty directories.
-`verify` is read-only and safe to run any time. For a Raft cluster,
-back up/restore the whole cluster while stopped — restoring one node
-beside its live original duplicates identity/state lineage; to rejoin a
-*live* cluster, start from a fresh data directory and let catch-up
-populate it. The full runbook (manifest format, guarantees, metrics
-endpoint) is in [`docs/OPERATIONS.md`](OPERATIONS.md).
+`verify` is read-only and safe to run any time. A backup killed
+mid-run has no manifest (it is written last) and is refused as
+incomplete. For a whole Raft cluster, back up/restore all nodes
+while stopped — restoring one node beside its live original
+duplicates identity/state lineage. To rebuild *one* member of a
+live cluster from an online backup, restore it into that node's
+directory while it is stopped and start it with its normal
+replication flags; its persisted applied seq is the backup's
+`wal_seq` and normal catch-up takes it from there (runbook in
+[`docs/OPERATIONS.md`](OPERATIONS.md) §2). The full runbook
+(manifest format, guarantees, metrics endpoint) is in
+[`docs/OPERATIONS.md`](OPERATIONS.md).
 
 With `--metrics-listen <addr>` (off by default, loopback only unless
 `--metrics-allow-non-loopback` is given — there is no authentication on
@@ -3570,8 +3652,10 @@ each verified against the code/tests on this branch:
   been used, WAL kind 33 records appear and older binaries fail to
   apply them, so upgrade every node before creating the first role
   (see [Users, roles and privileges](#users-roles-and-privileges));
-  without a cluster secret, replication is
-  loopback-only corruption detection, not authentication. Manual mode
+  without a cluster secret the replication/Raft listener refuses to
+  start unless the explicit `--repl-insecure-loopback` flag is passed
+  (loopback-only, corruption detection only, mutating admin ops still
+  refused). Manual mode
   has no automatic failover. Raft (openraft 0.9.26) has no pre-vote and
   no check-quorum step-down — a partitioned ex-leader stays "leader"
   in its own view but never acks (see
@@ -3607,6 +3691,8 @@ one place.
 | 14 | `upper`/`lower` apply Unicode case mapping regardless of database locale | Under a C-locale PostgreSQL, non-ASCII letters stay unchanged (`'café'` → `'CAFé'`); here they fold (`'CAFÉ'`) |
 | 15 | `date ± interval` is a `timestamp` bounded by the nanosecond timestamp range (1678–2262) | Intervals pushing a date outside that range error instead of producing a wider-range timestamp |
 | 16 | Textual `'NaN'`/`'Infinity'` float input: `Infinity` is preserved, `NaN` becomes NULL on storage | Same kdb+ NULL-sentinel semantics as #2; cast results computed in-flight still render as `NaN` |
+| 17 | `NaN` is exempt from UNIQUE enforcement on float columns | `NaN` is the storage NULL sentinel (#2), and NULLs are exempt (NULLS DISTINCT); two `NaN` inserts both succeed where PostgreSQL raises `23505` on the second |
+| 18 | The all-zero (nil) UUID is rejected at ingest | "uuid all-zero value is reserved for NULL"; PostgreSQL accepts the first nil UUID and rejects only the duplicate, so that exemption path is unreachable here |
 
 The fixed-tier scan path (§9.3) compares and sums same-scale
 `NUMERIC(p,s)` coefficients directly (`examples/n8_bench.rs` measures this

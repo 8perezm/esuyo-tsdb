@@ -1551,6 +1551,85 @@ pub fn cleartext_password_matches(expected_plain: &str, candidate: &[u8]) -> boo
     ct_eq(expected.as_bytes(), &got)
 }
 
+/// Role password policy (owner decision 2026-12-16): at least 12
+/// characters (Unicode scalar count), with at least one letter
+/// (Unicode alphabetic), at least one ASCII digit and at least one
+/// symbol (a character that is neither alphanumeric, whitespace nor
+/// control). Returns `Some(problem)` naming what is missing, or
+/// `None` when the password satisfies the policy. The password text
+/// itself is never included in the problem string.
+pub fn password_policy_problem(password: &str) -> Option<String> {
+    let mut missing: Vec<&str> = Vec::new();
+    if password.chars().count() < 12 {
+        missing.push("at least 12 characters");
+    }
+    if !password.chars().any(|c| c.is_alphabetic()) {
+        missing.push("at least one letter");
+    }
+    if !password.chars().any(|c| c.is_ascii_digit()) {
+        missing.push("at least one digit");
+    }
+    if !password
+        .chars()
+        .any(|c| !c.is_alphanumeric() && !c.is_whitespace() && !c.is_control())
+    {
+        missing.push("at least one symbol");
+    }
+    if missing.is_empty() {
+        None
+    } else {
+        Some(format!(
+            "passwords must be at least 12 characters long and contain at least one letter, one digit and one symbol (missing: {})",
+            missing.join(", ")
+        ))
+    }
+}
+
+/// Enforce [`password_policy_problem`] for `CREATE/ALTER ROLE ...
+/// PASSWORD`, as SQLSTATE 22023 (`InvalidParameterValue`).
+pub fn validate_role_password(password: &str) -> Result<()> {
+    match password_policy_problem(password) {
+        Some(problem) => Err(Error::InvalidParameterValue(problem)),
+        None => Ok(()),
+    }
+}
+
+/// Startup warning for a *configured* (gateway/server/backend)
+/// password that fails the role policy: log only, never refuse —
+/// pre-existing deployments keep working while operators are told
+/// to rotate. The password text is never logged.
+pub fn warn_if_weak_configured_password(password: Option<&str>, what: &str) {
+    if let Some(pw) = password {
+        if let Some(problem) = password_policy_problem(pw) {
+            eprintln!(
+                "[esuyo] WARNING: the configured {what} password is weak ({problem}); \
+                 startup continues, but rotate to a password that satisfies the policy"
+            );
+        }
+    }
+}
+
+/// Verifiers for a `PASSWORD '<pw>'` literal in CREATE/ALTER ROLE.
+/// A pre-supplied SCRAM verifier (`SCRAM-SHA-256$...`, PostgreSQL's
+/// `password_encryption` output) is accepted unchanged and exempt
+/// from the plaintext policy; it carries no MD5 inner hash, so MD5
+/// login is unavailable for such a role (SCRAM/cleartext verify
+/// against the verifier as usual). Any other literal is checked
+/// against the policy (22023) and then hashed.
+fn verifiers_for_role_password(password: &str, username: &str) -> Result<(String, String)> {
+    if let Some(rest) = password.strip_prefix("SCRAM-SHA-256$") {
+        let _ = rest;
+        if parse_verifier(password).is_some() {
+            return Ok((password.to_string(), String::new()));
+        }
+        return Err(Error::InvalidParameterValue(
+            "malformed SCRAM verifier in PASSWORD literal".to_string(),
+        ));
+    }
+    validate_role_password(password)?;
+    make_verifiers(password, username)
+}
+
 /// Build (scram verifier string, md5 inner hex) from a plaintext
 /// password. Server-feature only (pbkdf2/sha2/hmac/md-5 crates); the
 /// plaintext exists only for this call and is never stored.
@@ -2461,12 +2540,20 @@ impl crate::Engine {
     /// locally pre-installed optimistic mutation (R5-4) may already
     /// be ahead of an older snapshot being applied).
     pub(crate) fn install_role_catalog(&self, cat: RoleCatalog) -> Result<()> {
-        if cat.version < self.roles_snapshot().version {
+        // `<=` (roles7): an equal-version snapshot is the same
+        // mutation already live — the leader's optimistic install
+        // (`mutate_catalog`/`object_created_record`) or a replayed
+        // record — never a distinct change, because every version
+        // is allocated exactly once under `roles_write_lock`
+        // (`install_optimistic`/`mutate_catalog`) or in WAL apply
+        // order. Ignoring it (instead of replacing) makes a racing
+        // equal-version snapshot harmless instead of a clobber.
+        if cat.version <= self.roles_snapshot().version {
             return Ok(());
         }
         self.persist_roles(&cat)?;
         let _install_guard = self.roles_write_lock.lock();
-        if cat.version < self.roles_snapshot().version {
+        if cat.version <= self.roles_snapshot().version {
             return Ok(());
         }
         self.install_in_memory(cat);
@@ -2544,18 +2631,30 @@ impl crate::Engine {
     /// same atomic batch. `None` when the catalog is still empty
     /// (pre-roles databases stay byte-identical in the log).
     pub(crate) fn object_created_record(&self, key: &str) -> Option<crate::repl::RecordKind> {
-        let mut cat = self.roles_snapshot();
-        if cat.roles.is_empty() {
-            return None;
-        }
+        // Allocate the version + snapshot atomically via the same
+        // optimistic install the standalone hooks use (roles7):
+        // previously this read a snapshot outside
+        // `roles_write_lock` and derived `version + 1`, so a CREATE
+        // racing a role mutation could mint a second snapshot at
+        // the same version and clobber the first at apply time.
+        // Now the version is minted exactly once under the lock and
+        // installed locally; the piggybacked WAL record carries
+        // that identical snapshot, and `install_role_catalog`'s
+        // equal-version guard makes the leader's own apply a no-op.
         let owner = self.session_identity_for(None).current_user;
-        cat.owners.insert(key.to_string(), owner.clone());
-        // ALTER DEFAULT PRIVILEGES for tables (not views/functions).
-        if !key.starts_with("func:") && !self.view_exists(key) {
-            self.apply_default_privs(&mut cat, &owner, key);
-        }
-        cat.version = cat.version.wrapping_add(1);
-        Some(crate::repl::RecordKind::RoleCatalog {
+        let key_owned = key.to_string();
+        let installed = self.install_optimistic(|cat| {
+            if cat.roles.is_empty() {
+                return false;
+            }
+            cat.owners.insert(key_owned.clone(), owner.clone());
+            // ALTER DEFAULT PRIVILEGES for tables (not views/functions).
+            if !key_owned.starts_with("func:") && !self.view_exists(&key_owned) {
+                self.apply_default_privs(cat, &owner, &key_owned);
+            }
+            true
+        });
+        installed.map(|cat| crate::repl::RecordKind::RoleCatalog {
             text: cat.serialize(),
         })
     }
@@ -2591,11 +2690,32 @@ impl crate::Engine {
         }
     }
 
+    /// Persist an optimistic standalone install, rolling the
+    /// in-memory catalog back to `base` on failure (roles7): a
+    /// `.roles` write error must surface to the caller and must not
+    /// leave memory ahead of disk (the install would silently
+    /// revert on restart). Rollback is version-guarded, so a
+    /// mutation chained onto this install is not clobbered.
+    fn persist_optimistic_or_rollback(
+        &self,
+        base: &RoleCatalog,
+        installed: &RoleCatalog,
+    ) -> Result<()> {
+        match self.persist_roles_coalesced(installed) {
+            Ok(()) => Ok(()),
+            Err(e) => {
+                self.rollback_role_install(base, installed.version);
+                Err(e)
+            }
+        }
+    }
+
     /// Standalone (non-replicated) counterpart of
     /// [`Self::object_created_record`]: mutate + persist locally.
-    pub(crate) fn note_object_created(&self, key: &str) {
+    pub(crate) fn note_object_created(&self, key: &str) -> Result<()> {
         let owner = self.session_identity_for(None).current_user;
         let key_owned = key.to_string();
+        let base = self.roles_snapshot();
         let installed = self.install_optimistic(|cat| {
             if cat.roles.is_empty() {
                 return false;
@@ -2606,8 +2726,9 @@ impl crate::Engine {
             }
             true
         });
-        if let Some(cat) = installed {
-            let _ = self.persist_roles_coalesced(&cat);
+        match installed {
+            Some(cat) => self.persist_optimistic_or_rollback(&base, &cat),
+            None => Ok(()),
         }
     }
 
@@ -2638,12 +2759,14 @@ impl crate::Engine {
     /// Local deterministic cleanup when a DROP TABLE/VIEW/FUNCTION
     /// executes standalone (optimistic install, R5-4: never holds
     /// `roles_write_lock` across the `.roles` persist).
-    pub(crate) fn catalog_object_dropped(&self, key: &str) {
+    pub(crate) fn catalog_object_dropped(&self, key: &str) -> Result<()> {
         let key_owned = key.to_string();
+        let base = self.roles_snapshot();
         if let Some(cat) = self.install_optimistic(|cat| Self::catalog_drop_inner(cat, &key_owned))
         {
-            let _ = self.persist_roles_coalesced(&cat);
+            self.persist_optimistic_or_rollback(&base, &cat)?;
         }
+        Ok(())
     }
 
     /// Apply-path variant of [`Self::catalog_object_dropped`]: the
@@ -2709,13 +2832,15 @@ impl crate::Engine {
 
     /// Local deterministic rename of owner/grant keys (RENAME TABLE
     /// standalone; optimistic install, R5-4).
-    pub(crate) fn catalog_object_renamed(&self, old: &str, new: &str) {
+    pub(crate) fn catalog_object_renamed(&self, old: &str, new: &str) -> Result<()> {
         let (old_owned, new_owned) = (old.to_string(), new.to_string());
+        let base = self.roles_snapshot();
         if let Some(cat) =
             self.install_optimistic(|cat| Self::catalog_rename_inner(cat, &old_owned, &new_owned))
         {
-            let _ = self.persist_roles_coalesced(&cat);
+            self.persist_optimistic_or_rollback(&base, &cat)?;
         }
+        Ok(())
     }
 
     /// Apply-path variant of [`Self::catalog_object_renamed`] (see
@@ -3449,6 +3574,22 @@ impl crate::Engine {
                 st.persisted_version = base.version;
             }
             self.roles_commit_cond.notify_all();
+        } else {
+            // Chained case (roles7 note): a later mutation installed
+            // on top of the failed one, so rolling back to `base`
+            // would clobber a mutation whose client may already have
+            // been acked. The failed change therefore rides along
+            // in memory (and in any later committed snapshot) even
+            // though its client saw an error — the documented
+            // deviation, now logged instead of silent. On the
+            // replicated path the failed snapshot is also already
+            // in the WAL ahead of the chained one (ticket order),
+            // so this matches apply order on every node.
+            eprintln!(
+                "[esuyo] WARNING: role catalog rollback of version {failed_version} skipped: \
+                 a later mutation (version {}) chained onto it; the failed change rides along",
+                self.roles_snapshot_arc().version
+            );
         }
     }
 
@@ -3968,7 +4109,7 @@ impl crate::Engine {
             )));
         }
         let (verifier, md5_hex) = match &opts.password {
-            Some(Some(pw)) => make_verifiers(pw, &name)?,
+            Some(Some(pw)) => verifiers_for_role_password(pw, &name)?,
             _ => (String::new(), String::new()),
         };
         let (cat, base, ticket) = self.mutate_catalog(|cat, _eng| {
@@ -4283,7 +4424,7 @@ impl crate::Engine {
             }
         }
         let (verifier, md5_hex) = match &opts.password {
-            Some(Some(pw)) => make_verifiers(pw, &name)?,
+            Some(Some(pw)) => verifiers_for_role_password(pw, &name)?,
             _ => (String::new(), String::new()),
         };
         let has_password_opt = opts.password.is_some();
@@ -5906,6 +6047,16 @@ fn priv_walk_query(
                 priv_walk_expr(eng, &o.expr, c, depth + 1);
             }
         }
+        QueryPlan::Values(v) => {
+            // Non-literal cells can embed subqueries (main's flat
+            // ValuesPlan); walk them like any other expression.
+            for e in v.exprs.iter().flatten() {
+                priv_walk_expr(eng, e, c, depth + 1);
+            }
+            for o in &v.order_by {
+                priv_walk_expr(eng, &o.expr, c, depth + 1);
+            }
+        }
     }
 }
 
@@ -6659,6 +6810,15 @@ impl crate::Engine {
                 self.check_query_locks(ident, &s.left)?;
                 self.check_query_locks(ident, &s.right)
             }
+            QueryPlan::Values(v) => {
+                for e in v.exprs.iter().flatten() {
+                    self.check_expr_locks(ident, e)?;
+                }
+                for o in &v.order_by {
+                    self.check_expr_locks(ident, &o.expr)?;
+                }
+                Ok(())
+            }
         }
     }
 
@@ -7079,6 +7239,13 @@ impl crate::Engine {
             LogicalPlan::Alter(alter) => self.require_owner(&ident, &alter.table, &alter.table),
             LogicalPlan::RenameTable { old, .. } => self.require_owner(&ident, old, old),
             LogicalPlan::Explain { inner, .. } => self.check_plan_privileges_for(&ident, inner),
+            // BACKUP is node-local admin work: the pg layer restricts
+            // it to the configured admin, and the engine re-checks
+            // the *effective* identity so a gateway session whose
+            // backend login is the admin but whose session
+            // authorization is a restricted catalog role cannot
+            // reach it either.
+            LogicalPlan::Backup { .. } => self.require_superuser(&ident, "run BACKUP"),
         }
     }
 }

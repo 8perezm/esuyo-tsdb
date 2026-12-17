@@ -305,6 +305,25 @@ impl crate::Engine {
                 name: "QUERY PLAN".to_string(),
                 ty: SqlType::Text,
             }],
+            LogicalPlan::Backup { .. } => [
+                "dest",
+                "wal_seq",
+                "term",
+                "files",
+                "bytes",
+                "source_corrupt",
+            ]
+            .iter()
+            .enumerate()
+            .map(|(i, name)| ResultColumnDesc {
+                name: name.to_string(),
+                ty: if i == 0 || i == 5 {
+                    SqlType::Text
+                } else {
+                    SqlType::Long
+                },
+            })
+            .collect(),
             LogicalPlan::Insert(insert) => insert
                 .returning
                 .iter()
@@ -2112,6 +2131,607 @@ pub(crate) fn rewrite_listening_channels(engine: &crate::Engine, stmt: &mut sast
     }
 }
 
+/// PostgreSQL jsonb existence operators `?`, `?|`, `?&` cannot be
+/// tokenised by sqlparser (it stops at `?`), so rewrite them outside
+/// string literals/comments to `OPERATOR(pg_catalog.?)` spellings
+/// sqlparser does accept (`@@@`/`@@@@` sentinels for `?|`/`?&`, which
+/// sqlparser cannot tokenise even inside `OPERATOR(...)`);
+/// `plan_binary` lowers those to the internal
+/// `__json_exists*` functions (M7). A `?` is only rewritten in
+/// operator position (preceded by a value-ending token), so bind
+/// placeholders (`= ?`, `(?, ?)`) pass through untouched.
+pub(crate) fn rewrite_json_existence_ops(sql: &str) -> String {
+    let bytes = sql.as_bytes();
+    let mut out = String::with_capacity(sql.len() + 16);
+    let mut i = 0usize;
+    let mut prev_significant: Option<u8> = None;
+    while i < bytes.len() {
+        let b = bytes[i];
+        match b {
+            b'\'' => {
+                // String literal ('' is an escaped quote).
+                let start = i;
+                i += 1;
+                while i < bytes.len() {
+                    if bytes[i] == b'\'' {
+                        if bytes.get(i + 1) == Some(&b'\'') {
+                            i += 2;
+                            continue;
+                        }
+                        i += 1;
+                        break;
+                    }
+                    i += 1;
+                }
+                out.push_str(&sql[start..i]);
+                prev_significant = Some(b'\'');
+            }
+            b'"' => {
+                let start = i;
+                i += 1;
+                while i < bytes.len() && bytes[i] != b'"' {
+                    i += 1;
+                }
+                if i < bytes.len() {
+                    i += 1;
+                }
+                out.push_str(&sql[start..i]);
+                prev_significant = Some(b'"');
+            }
+            b'-' if bytes.get(i + 1) == Some(&b'-') => {
+                let start = i;
+                while i < bytes.len() && bytes[i] != b'\n' {
+                    i += 1;
+                }
+                out.push_str(&sql[start..i]);
+            }
+            b'/' if bytes.get(i + 1) == Some(&b'*') => {
+                let start = i;
+                let mut depth = 0usize;
+                while i < bytes.len() {
+                    if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'*') {
+                        depth += 1;
+                        i += 2;
+                    } else if bytes[i] == b'*' && bytes.get(i + 1) == Some(&b'/') {
+                        depth -= 1;
+                        i += 2;
+                        if depth == 0 {
+                            break;
+                        }
+                    } else {
+                        i += 1;
+                    }
+                }
+                out.push_str(&sql[start..i]);
+            }
+            b'?' => {
+                let prev_ok = matches!(
+                    prev_significant,
+                    Some(b'\'') | Some(b'"') | Some(b')') | Some(b']')
+                ) || prev_significant
+                    .is_some_and(|c| c.is_ascii_alphanumeric() || c == b'_');
+                let two = bytes.get(i + 1).copied();
+                if prev_ok && two == Some(b'|') {
+                    out.push_str(" OPERATOR(pg_catalog.@@@) ");
+                    i += 2;
+                    prev_significant = Some(b'|');
+                } else if prev_ok && two == Some(b'&') {
+                    out.push_str(" OPERATOR(pg_catalog.@@@@) ");
+                    i += 2;
+                    prev_significant = Some(b'&');
+                } else if prev_ok {
+                    out.push_str(" OPERATOR(pg_catalog.?) ");
+                    i += 1;
+                    prev_significant = Some(b'?');
+                } else {
+                    out.push('?');
+                    i += 1;
+                    prev_significant = Some(b'?');
+                }
+            }
+            _ => {
+                let ch_len = utf8_len(b);
+                out.push_str(&sql[i..i + ch_len]);
+                if !b.is_ascii_whitespace() {
+                    prev_significant = Some(b);
+                }
+                i += ch_len;
+            }
+        }
+    }
+    out
+}
+
+/// PostgreSQL window frame `EXCLUDE CURRENT ROW|GROUP|TIES` cannot
+/// be parsed by sqlparser 0.64 (its `WindowFrame` has no exclude
+/// field and the parser stops at `EXCLUDE`). Rewrite each occurrence
+/// inside an `OVER (...)` spec by wrapping the window call:
+/// `sum(x) OVER (... EXCLUDE TIES)` becomes
+/// `__esuyo_win_exclude_ties(sum(x)) OVER (...)` with the EXCLUDE
+/// clause deleted; `plan_function` unwraps the wrapper and threads
+/// the exclusion into the planned frame (M4). Occurrences outside an
+/// OVER spec (CREATE TABLE exclusion constraints, named-window
+/// definitions) are left untouched.
+pub(crate) fn rewrite_window_exclude(sql: &str) -> String {
+    let mut cur = sql.to_string();
+    for _ in 0..64 {
+        match rewrite_one_window_exclude(&cur) {
+            Some(next) => cur = next,
+            None => break,
+        }
+    }
+    cur
+}
+
+fn is_sql_word_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_' || b == b'$' || b >= 0x80
+}
+
+fn skip_ws_comments(bytes: &[u8], mut i: usize) -> usize {
+    while i < bytes.len() {
+        if bytes[i].is_ascii_whitespace() {
+            i += 1;
+        } else if bytes[i] == b'-' && bytes.get(i + 1) == Some(&b'-') {
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+        } else if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'*') {
+            let mut depth = 0usize;
+            while i < bytes.len() {
+                if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'*') {
+                    depth += 1;
+                    i += 2;
+                } else if bytes[i] == b'*' && bytes.get(i + 1) == Some(&b'/') {
+                    depth -= 1;
+                    i += 2;
+                    if depth == 0 {
+                        break;
+                    }
+                } else {
+                    i += 1;
+                }
+            }
+        } else {
+            break;
+        }
+    }
+    i
+}
+
+fn read_sql_word(bytes: &[u8], from: usize) -> Option<(usize, usize)> {
+    let start = skip_ws_comments(bytes, from);
+    let mut i = start;
+    while i < bytes.len() && is_sql_word_byte(bytes[i]) {
+        i += 1;
+    }
+    if i > start {
+        Some((start, i))
+    } else {
+        None
+    }
+}
+
+fn sql_word_lower(bytes: &[u8], w: (usize, usize)) -> String {
+    String::from_utf8_lossy(&bytes[w.0..w.1]).to_ascii_lowercase()
+}
+
+/// Paren stack for the EXCLUDE scan: `(open_pos, over_word_start,
+/// def_name_range)` per nesting level.
+type ExcludeParenStack = Vec<(usize, Option<usize>, Option<(usize, usize)>)>;
+
+fn rewrite_one_window_exclude(sql: &str) -> Option<String> {
+    let bytes = sql.as_bytes();
+    // Paren stack: (open_pos, Some(over_word_start) if the '(' follows
+    // OVER, Some(name_range) if the '(' follows `name AS` — a named
+    // window / CTE definition paren). Matching pairs recorded as
+    // (close_pos, open_pos) as they close (only pairs closed before
+    // the EXCLUDE are needed).
+    let mut stack: ExcludeParenStack = Vec::new();
+    let mut pairs: Vec<(usize, usize)> = Vec::new();
+    let mut last_word: Option<(usize, usize)> = None;
+    let mut prev_word: Option<(usize, usize)> = None;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        match b {
+            b'\'' => {
+                i += 1;
+                while i < bytes.len() {
+                    if bytes[i] == b'\'' {
+                        if bytes.get(i + 1) == Some(&b'\'') {
+                            i += 2;
+                            continue;
+                        }
+                        i += 1;
+                        break;
+                    }
+                    i += 1;
+                }
+                last_word = None;
+            }
+            b'"' => {
+                i += 1;
+                while i < bytes.len() {
+                    if bytes[i] == b'"' {
+                        if bytes.get(i + 1) == Some(&b'"') {
+                            i += 2;
+                            continue;
+                        }
+                        i += 1;
+                        break;
+                    }
+                    i += 1;
+                }
+                last_word = None;
+            }
+            b'-' if bytes.get(i + 1) == Some(&b'-') => {
+                while i < bytes.len() && bytes[i] != b'\n' {
+                    i += 1;
+                }
+            }
+            b'/' if bytes.get(i + 1) == Some(&b'*') => {
+                i = skip_ws_comments(bytes, i);
+            }
+            b'(' => {
+                let over = last_word
+                    .filter(|w| sql_word_lower(bytes, *w) == "over")
+                    .map(|w| w.0);
+                // `name AS (...)`: a named-window (or CTE) definition
+                // paren — remembered so an EXCLUDE directly inside it
+                // can be encoded into the definition name (see
+                // `try_named_window_exclude_rewrite`).
+                let def_name = match (prev_word, last_word) {
+                    (Some(p), Some(l)) if over.is_none() && sql_word_lower(bytes, l) == "as" => {
+                        Some(p)
+                    }
+                    _ => None,
+                };
+                stack.push((i, over, def_name));
+                last_word = None;
+                prev_word = None;
+                i += 1;
+            }
+            b')' => {
+                if let Some((open, _, _)) = stack.pop() {
+                    pairs.push((i, open));
+                }
+                last_word = None;
+                prev_word = None;
+                i += 1;
+            }
+            _ if is_sql_word_byte(b) && !b.is_ascii_digit() => {
+                let start = i;
+                while i < bytes.len() && is_sql_word_byte(bytes[i]) {
+                    i += 1;
+                }
+                let w = (start, i);
+                if sql_word_lower(bytes, w) == "exclude" {
+                    if let Some(next) = try_window_exclude_rewrite(sql, bytes, w, &stack, &pairs) {
+                        return Some(next);
+                    }
+                }
+                prev_word = last_word;
+                last_word = Some(w);
+            }
+            _ => {
+                if !b.is_ascii_whitespace() {
+                    last_word = None;
+                    prev_word = None;
+                }
+                i += 1;
+            }
+        }
+    }
+    None
+}
+
+fn try_window_exclude_rewrite(
+    sql: &str,
+    bytes: &[u8],
+    exclude_word: (usize, usize),
+    stack: &ExcludeParenStack,
+    pairs: &[(usize, usize)],
+) -> Option<String> {
+    let (mode_suffix, mode_end) = {
+        let w1 = read_sql_word(bytes, exclude_word.1)?;
+        match sql_word_lower(bytes, w1).as_str() {
+            // `EXCLUDE NO OTHERS` is the default (no exclusion):
+            // simply delete the clause — no wrapper needed, in
+            // inline frames and named definitions alike (F1).
+            "no" => {
+                let w2 = read_sql_word(bytes, w1.1)?;
+                if sql_word_lower(bytes, w2) != "others" {
+                    return None;
+                }
+                return Some(format!("{}{}", &sql[..exclude_word.0], &sql[w2.1..]));
+            }
+            "group" => ("_group", w1.1),
+            "ties" => ("_ties", w1.1),
+            "current" => {
+                let w2 = read_sql_word(bytes, w1.1)?;
+                if sql_word_lower(bytes, w2) != "row" {
+                    return None;
+                }
+                ("_current_row", w2.1)
+            }
+            _ => return None,
+        }
+    };
+    // Named-window definition (`WINDOW w AS (... EXCLUDE ...)`):
+    // the innermost `name AS (` paren is above any OVER paren (or
+    // there is none). Encode the exclusion into the definition
+    // name and rename references; the planner decodes the suffix
+    // back into the frame (F1, round 3).
+    let def_idx = stack.iter().rposition(|(_, _, d)| d.is_some());
+    let over_idx = stack.iter().rposition(|(_, o, _)| o.is_some());
+    if let Some(di) = def_idx {
+        if over_idx.is_none_or(|oi| di > oi) {
+            let name_range = stack[di].2?;
+            return try_named_window_exclude_rewrite(
+                sql,
+                bytes,
+                exclude_word,
+                mode_suffix,
+                mode_end,
+                name_range,
+            );
+        }
+    }
+    // Innermost unmatched OVER (...) spec paren.
+    let over_start = stack.iter().rev().find_map(|(_, over, _)| *over)?;
+    // The token right before OVER must be the call's closing paren.
+    let mut j = over_start;
+    while j > 0 && bytes[j - 1].is_ascii_whitespace() {
+        j -= 1;
+    }
+    if j == 0 || bytes[j - 1] != b')' {
+        return None;
+    }
+    let close_pos = j - 1;
+    let find_open = |close: usize| pairs.iter().find(|(c, _)| *c == close).map(|(_, o)| *o);
+    let mut open_pos = find_open(close_pos)?;
+    let name_start_of = |open: usize| -> usize {
+        // Skip any whitespace between the name and its '(' (e.g.
+        // `FILTER (WHERE ...)`), then walk back over the possibly
+        // schema-qualified name.
+        let mut s = open;
+        while s > 0 && bytes[s - 1].is_ascii_whitespace() {
+            s -= 1;
+        }
+        while s > 0
+            && (is_sql_word_byte(bytes[s - 1]) || bytes[s - 1] == b'.' || bytes[s - 1] == b'"')
+        {
+            s -= 1;
+        }
+        s
+    };
+    let last_component = |from: usize, to: usize| -> String {
+        let text = &sql[from..to];
+        text.rsplit('.')
+            .next()
+            .unwrap_or(text)
+            .trim()
+            .trim_matches('"')
+            .to_ascii_lowercase()
+    };
+    let mut fn_start = name_start_of(open_pos);
+    if last_component(fn_start, open_pos) == "filter" {
+        // `count(*) FILTER (WHERE ...) OVER (...)`: wrap from the
+        // aggregate call whose parens precede FILTER.
+        let mut k = fn_start;
+        while k > 0 && bytes[k - 1].is_ascii_whitespace() {
+            k -= 1;
+        }
+        if k == 0 || bytes[k - 1] != b')' {
+            return None;
+        }
+        open_pos = find_open(k - 1)?;
+        fn_start = name_start_of(open_pos);
+    }
+    if fn_start >= open_pos {
+        return None;
+    }
+    let wrapper = format!("__esuyo_win_exclude{mode_suffix}(");
+    let mut out = String::with_capacity(sql.len() + wrapper.len() + 2);
+    out.push_str(&sql[..fn_start]);
+    out.push_str(&wrapper);
+    out.push_str(&sql[fn_start..close_pos + 1]);
+    out.push(')');
+    out.push_str(&sql[close_pos + 1..exclude_word.0]);
+    out.push_str(&sql[mode_end..]);
+    Some(out)
+}
+
+/// Named-window `EXCLUDE` rewrite (F1): `WINDOW w AS (spec EXCLUDE
+/// TIES)` becomes `WINDOW w__esuyo_exclude_ties AS (spec)` with
+/// every window reference to `w` renamed to the encoded name; the
+/// planner strips the suffix back into `WindowExclude` when the
+/// definition is resolved ([`super::plan`] decoding in
+/// `resolve_window_spec`). Only unquoted identifiers are renamed;
+/// a quoted window name keeps the old `42601` behaviour.
+fn try_named_window_exclude_rewrite(
+    sql: &str,
+    bytes: &[u8],
+    exclude_word: (usize, usize),
+    mode_suffix: &str,
+    mode_end: usize,
+    name_range: (usize, usize),
+) -> Option<String> {
+    let name_text = &sql[name_range.0..name_range.1];
+    if !name_text.bytes().all(|b| is_sql_word_byte(b) && b != b'"') || name_text.is_empty() {
+        return None;
+    }
+    let name_lower = name_text.to_ascii_lowercase();
+    let new_name = format!("{name_text}__esuyo_exclude{mode_suffix}");
+    let mut edits: Vec<(usize, usize, String)> = vec![
+        (name_range.0, name_range.1, new_name.clone()),
+        (exclude_word.0, mode_end, String::new()),
+    ];
+    for r in named_window_ref_ranges(sql, bytes, &name_lower, name_range) {
+        edits.push((r.0, r.1, new_name.clone()));
+    }
+    edits.sort_by_key(|e| e.0);
+    let mut out = String::with_capacity(sql.len() + 64);
+    let mut cur = 0usize;
+    for (s, e, rep) in edits {
+        if s < cur {
+            return None;
+        }
+        out.push_str(&sql[cur..s]);
+        out.push_str(&rep);
+        cur = e;
+    }
+    out.push_str(&sql[cur..]);
+    Some(out)
+}
+
+/// Word ranges of window *references* to `name_lower` in `sql`:
+/// `OVER name`, the first word inside an `OVER (...)` spec or a
+/// `name AS (...)` definition paren (chained named windows), and a
+/// bare `AS name` inside a `WINDOW` clause. The definition name
+/// itself (`def_name_range`) is excluded. Strings, quoted
+/// identifiers and comments are skipped.
+fn named_window_ref_ranges(
+    _sql: &str,
+    bytes: &[u8],
+    name_lower: &str,
+    def_name_range: (usize, usize),
+) -> Vec<(usize, usize)> {
+    #[derive(Clone, Copy, PartialEq)]
+    enum ParenKind {
+        Over,
+        Def,
+        Other,
+    }
+    let lower = |w: (usize, usize)| sql_word_lower(bytes, w);
+    let mut refs = Vec::new();
+    let mut stack: Vec<ParenKind> = Vec::new();
+    let mut window_stack: Vec<bool> = Vec::new();
+    let mut in_window = false;
+    let mut last_word: Option<(usize, usize)> = None;
+    let mut prev_word: Option<(usize, usize)> = None;
+    let mut first_pending = false;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        match b {
+            b'\'' => {
+                i += 1;
+                while i < bytes.len() {
+                    if bytes[i] == b'\'' {
+                        if bytes.get(i + 1) == Some(&b'\'') {
+                            i += 2;
+                            continue;
+                        }
+                        i += 1;
+                        break;
+                    }
+                    i += 1;
+                }
+                last_word = None;
+                prev_word = None;
+                first_pending = false;
+            }
+            b'"' => {
+                i += 1;
+                while i < bytes.len() {
+                    if bytes[i] == b'"' {
+                        if bytes.get(i + 1) == Some(&b'"') {
+                            i += 2;
+                            continue;
+                        }
+                        i += 1;
+                        break;
+                    }
+                    i += 1;
+                }
+                last_word = None;
+                prev_word = None;
+                first_pending = false;
+            }
+            b'-' if bytes.get(i + 1) == Some(&b'-') => {
+                while i < bytes.len() && bytes[i] != b'\n' {
+                    i += 1;
+                }
+            }
+            b'/' if bytes.get(i + 1) == Some(&b'*') => {
+                i = skip_ws_comments(bytes, i);
+            }
+            b'(' => {
+                let kind = if last_word.is_some_and(|w| lower(w) == "over") {
+                    ParenKind::Over
+                } else if last_word.is_some_and(|w| lower(w) == "as") && prev_word.is_some() {
+                    ParenKind::Def
+                } else {
+                    ParenKind::Other
+                };
+                stack.push(kind);
+                window_stack.push(in_window);
+                in_window = false;
+                first_pending = true;
+                last_word = None;
+                prev_word = None;
+                i += 1;
+            }
+            b')' => {
+                stack.pop();
+                in_window = window_stack.pop().unwrap_or(false);
+                first_pending = false;
+                last_word = None;
+                prev_word = None;
+                i += 1;
+            }
+            _ if is_sql_word_byte(b) && !b.is_ascii_digit() => {
+                let start = i;
+                while i < bytes.len() && is_sql_word_byte(bytes[i]) {
+                    i += 1;
+                }
+                let w = (start, i);
+                let lw = lower(w);
+                if lw == name_lower && w != def_name_range {
+                    // `OVER name` / `AS name`: the word immediately
+                    // before the reference is `last_word`.
+                    let last_lw = last_word.map(lower);
+                    let is_ref = last_lw.as_deref() == Some("over")
+                        || (first_pending
+                            && matches!(stack.last(), Some(ParenKind::Over | ParenKind::Def)))
+                        || (in_window && last_lw.as_deref() == Some("as"));
+                    if is_ref {
+                        refs.push(w);
+                    }
+                }
+                match lw.as_str() {
+                    "window" => in_window = true,
+                    "order" | "group" | "limit" | "offset" | "having" | "fetch" | "union"
+                    | "intersect" | "except" => in_window = false,
+                    _ => {}
+                }
+                prev_word = last_word;
+                last_word = Some(w);
+                first_pending = false;
+            }
+            _ => {
+                if !b.is_ascii_whitespace() {
+                    last_word = None;
+                    prev_word = None;
+                    first_pending = false;
+                }
+                i += 1;
+            }
+        }
+    }
+    refs
+}
+
+fn utf8_len(b: u8) -> usize {
+    match b {
+        0x00..=0x7f => 1,
+        0xc0..=0xdf => 2,
+        0xe0..=0xef => 3,
+        _ => 4,
+    }
+}
+
 pub(crate) fn rewrite_generate_series(stmt: &mut sast::Statement) {
     match stmt {
         sast::Statement::Query(q) => tf_walk_query(q),
@@ -2228,8 +2848,22 @@ fn tf_walk_tf(tf: &mut sast::TableFactor) {
                 sast::Expr::Function(f) => tvf_stub_query(&func_last_name(f)),
                 _ => None,
             };
-            if let Some(values_q) = generate_series_values(expr).or(stub_q) {
-                let taken_alias = alias.take();
+            let gs_q = generate_series_values(expr);
+            let single_col = gs_q.is_some();
+            if let Some(values_q) = gs_q.or(stub_q) {
+                let mut taken_alias = alias.take();
+                // PostgreSQL: a bare table alias on a single-column
+                // function renames the output column (`FROM
+                // generate_series(1,2) g` – header and reference are
+                // `g`); model it with an explicit column alias (M6).
+                if single_col {
+                    if let Some(a) = &mut taken_alias {
+                        if a.columns.is_empty() {
+                            a.columns =
+                                vec![sast::TableAliasColumnDef::from_name(a.name.value.clone())];
+                        }
+                    }
+                }
                 *tf = sast::TableFactor::Derived {
                     lateral: false,
                     subquery: Box::new(values_q),
@@ -4414,7 +5048,10 @@ where
 /// A chain such as `1+1+...` is not flattened: the planner and evaluator
 /// recurse once per link. Debug builds have much larger frames (96 links
 /// overflowed a 2 MiB thread stack); release builds were measured to
-/// handle 255 links and 1000 set-operation legs on the same stack.
+/// handle 255 links on the same stack. (Set-operation legs were
+/// once allowed to 1024 in release; a 1000-leg UNION ALL aborted a
+/// tokio worker on its 2 MiB stack - review-wirefuzz H-1 - so the
+/// leg bound below is now the same in every profile.)
 pub(crate) const MAX_EXPR_DEPTH: usize = if cfg!(debug_assertions) { 64 } else { 256 };
 /// Absolute nesting limit (counting every AND/OR link), bounding
 /// the recursive mut-walker / clone / drop recursions over the AST.
@@ -4422,7 +5059,7 @@ pub(crate) const MAX_EXPR_RAW_DEPTH: usize = 1024;
 /// Maximum number of set-operation legs (`UNION`/`EXCEPT`/`INTERSECT`)
 /// in one chain: sqlparser builds them left-deep and the planner recurses
 /// once per leg, so a longer chain is refused before the AST exists.
-pub(crate) const MAX_SET_LEGS: usize = if cfg!(debug_assertions) { 128 } else { 1024 };
+pub(crate) const MAX_SET_LEGS: usize = 128;
 
 pub(crate) fn walk_expr_read<F>(expr: &sast::Expr, f: &mut F) -> Result<()>
 where
@@ -4441,12 +5078,12 @@ where
             Frame::Exit(e) => f(e)?,
             Frame::Enter(e, raw, eff) => {
                 if raw > MAX_EXPR_RAW_DEPTH {
-                    return Err(Error::Parse(format!(
+                    return Err(Error::StackDepthExceeded(format!(
                         "expression nesting exceeds the maximum raw depth of {MAX_EXPR_RAW_DEPTH}"
                     )));
                 }
                 if eff > MAX_EXPR_DEPTH {
-                    return Err(Error::Parse(format!(
+                    return Err(Error::StackDepthExceeded(format!(
                         "expression nesting exceeds the maximum depth of {MAX_EXPR_DEPTH}"
                     )));
                 }
@@ -4583,7 +5220,7 @@ impl ShapeFrame {
 }
 
 fn shape_depth_err() -> Error {
-    Error::Parse(format!(
+    Error::StackDepthExceeded(format!(
         "expression nesting exceeds the maximum raw depth of {MAX_EXPR_RAW_DEPTH}"
     ))
 }
@@ -4791,7 +5428,7 @@ fn shape_set_op(frames: &mut [ShapeFrame]) -> Result<()> {
         Some(prev) => {
             let c = prev.max(core) + 1;
             if c > MAX_SET_LEGS {
-                return Err(Error::Parse(format!(
+                return Err(Error::StackDepthExceeded(format!(
                     "expression nesting exceeds the maximum raw depth \
                      ({MAX_SET_LEGS} UNION/EXCEPT/INTERSECT legs)"
                 )));
@@ -5557,12 +6194,144 @@ fn shape_tokens(sql: &str) -> Vec<ShapeTok<'_>> {
     toks
 }
 
+/// Measured parser-AST cost model for query-shape `VALUES` lists
+/// (round 4, B2). A 1M-row single-column list peaks at ~3.3 GB RSS
+/// (review-wirefuzz4 matrix: 100k rows ~330 MB, 1M rows ~3.3 GB;
+/// re-measured 2026-12-17: VmHWM 3,369,704 kB for 1M rows),
+/// i.e. ~3.3 kB per row/cell for narrow literal rows - the
+/// `Vec<Vec<Expr>>` sqlparser AST, which the old flat-plan charge
+/// (~40 B/cell) missed entirely. The estimate is
+/// `rows * VALUES_AST_BYTES_PER_ROW + atoms_in_rows *
+/// VALUES_AST_BYTES_PER_ATOM + atom_text_bytes`.
+///
+/// Limits-batch (2026-12-17): the per-atom constant is raised from
+/// 3072 to 4096 so the *total* peak (AST + flat plan + execution
+/// copies coexisting) is covered, not just the AST alone. At the
+/// old constants a 1M x 1 list estimated 3.585 GB and was *allowed*
+/// under the default 4 GiB per-query budget, allocating its full
+/// ~3.3 GB. Now it estimates ~4.6 GB and is refused with `53200`
+/// before the AST is built on any host whose default budget is the
+/// 4 GiB cap (RAM >= 32 GiB); on a 16 GiB host (2 GiB budget) a 1M
+/// list was already refused and ~450k narrow rows still fit.
+/// 100k narrow rows (~460 MB estimate) still pass everywhere.
+/// The same constants drive the real charge in
+/// `plan_values_query` (and `plan_insert`), so the pre-parse
+/// refusal and the planning charge agree.
+pub(crate) const VALUES_AST_BYTES_PER_ROW: u64 = 512;
+pub(crate) const VALUES_AST_BYTES_PER_ATOM: u64 = 4_096;
+
+/// B2 (round 3): refuse an over-cap `VALUES` list from the token
+/// stream, BEFORE the parser allocates the row AST. One
+/// `VALUES` list may hold at most
+/// [`super::plan::MAX_VALUES_ROWS`] rows; the row count is the
+/// number of parenthesised groups at the list's own nesting level
+/// (commas/expressions inside a row do not count, nested lists
+/// inside a row expression are left to the planner's own cap check
+/// as a backstop). String literals/comments/quoted identifiers are
+/// single `Atom` tokens in this stream and never match. This runs
+/// over the already-tokenised shape stream, so it adds no second
+/// tokenisation pass; lists over the cap previously allocated
+/// ~1.4-3.4 GB of parser/planner rows before the planner refused
+/// them with the same `54001` error.
+///
+/// Round 4: also returns the estimated parser-AST bytes summed
+/// over every `VALUES` list in the statement (atoms counted only
+/// inside a list's own rows, matching the row-cap scope above), so
+/// `Engine::parse_one` can refuse a list whose AST alone would
+/// exceed the query memory limit *before* `Parser::parse_sql`
+/// builds it.
+fn check_values_row_cap(toks: &[ShapeTok]) -> Result<u64> {
+    let max_rows = super::plan::MAX_VALUES_ROWS;
+    let mut depth: i64 = 0;
+    let mut active = false;
+    let mut base: i64 = 0;
+    let mut in_row = false;
+    let mut rows: usize = 0;
+    // Round-4 AST estimate accumulators, summed over all lists.
+    let mut total_rows_all: u64 = 0;
+    let mut total_atoms: u64 = 0;
+    let mut total_atom_bytes: u64 = 0;
+    for (idx, tok) in toks.iter().enumerate() {
+        match tok.kind {
+            ShapeTokKind::Word => {
+                let next_is_row_open = matches!(toks.get(idx + 1), Some(t) if t.text == "(")
+                    || (matches!(toks.get(idx + 1), Some(t) if t.kind == ShapeTokKind::Word && t.text.eq_ignore_ascii_case("row"))
+                        && matches!(toks.get(idx + 2), Some(t) if t.text == "("));
+                if tok.text.eq_ignore_ascii_case("values") && !active {
+                    if next_is_row_open {
+                        active = true;
+                        base = depth;
+                        in_row = false;
+                        rows = 0;
+                    }
+                } else if active && !in_row && depth == base {
+                    // A keyword at list level (ORDER/UNION/SELECT/...)
+                    // ends the list — except `ROW(` of the next row in
+                    // the `VALUES ROW(...)` spelling.
+                    let is_row_kw = tok.text.eq_ignore_ascii_case("row")
+                        && matches!(toks.get(idx + 1), Some(t) if t.text == "(");
+                    if !is_row_kw {
+                        active = false;
+                    }
+                }
+            }
+            ShapeTokKind::Sym => match tok.text {
+                "(" => {
+                    depth += 1;
+                    if active && !in_row && depth == base + 1 {
+                        rows += 1;
+                        total_rows_all += 1;
+                        if rows > max_rows {
+                            return Err(Error::StackDepthExceeded(format!(
+                                "VALUES list has more than {max_rows} rows (refused before parsing)"
+                            )));
+                        }
+                        in_row = true;
+                    }
+                }
+                ")" => {
+                    if active && in_row && depth == base + 1 {
+                        in_row = false;
+                    }
+                    depth -= 1;
+                    if active && depth < base {
+                        active = false;
+                    }
+                }
+                ";" => active = false,
+                _ => {}
+            },
+            ShapeTokKind::Atom => {
+                if active && in_row {
+                    total_atoms += 1;
+                    total_atom_bytes += tok.text.len() as u64;
+                }
+            }
+        }
+    }
+    Ok(total_rows_all
+        .saturating_mul(VALUES_AST_BYTES_PER_ROW)
+        .saturating_add(total_atoms.saturating_mul(VALUES_AST_BYTES_PER_ATOM))
+        .saturating_add(total_atom_bytes))
+}
+
 /// Reject SQL text whose simulated AST depth would exceed
 /// `MAX_EXPR_RAW_DEPTH`, before any recursive AST is built from it
 /// (review2, Finding 2). Runs on the raw text and again on the
 /// pre-parsed text in `Engine::parse_one`.
 pub(crate) fn validate_sql_text_shape(sql: &str) -> Result<()> {
+    validate_sql_text_shape_estimate(sql)?;
+    Ok(())
+}
+
+/// [`validate_sql_text_shape`] plus the round-4 estimated
+/// parser-AST bytes for the statement's `VALUES` lists (0 when
+/// there are none). `Engine::parse_one` uses it to refuse, before
+/// building the AST, a statement whose AST alone would exceed the
+/// query memory limit.
+pub(crate) fn validate_sql_text_shape_estimate(sql: &str) -> Result<u64> {
     let toks = shape_tokens(sql);
+    let estimate = check_values_row_cap(&toks)?;
     let mut frames = vec![ShapeFrame::new(ShapeFrameKind::Root, None)];
     let mut pos = 0usize;
     while pos < toks.len() {
@@ -5587,7 +6356,7 @@ pub(crate) fn validate_sql_text_shape(sql: &str) -> Result<()> {
     if frames.len() == 1 {
         shape_finish(&mut frames[0])?;
     }
-    Ok(())
+    Ok(estimate)
 }
 
 /// True when the statement mentions `esuyo_wait_for_seq` as a function
@@ -10513,6 +11282,76 @@ mod tests {
         );
         let err = validate_sql_text_shape(&and_chain).expect_err("real AND chain must reject");
         assert!(err.to_string().contains("raw depth"), "{err}");
+    }
+
+    #[test]
+    fn values_row_cap_scan_counts_list_rows_only() {
+        // B2: legitimate VALUES shapes (standalone, derived, CTE,
+        // set-op operand, INSERT list, ROW spelling, nested list in
+        // a row expression, and `values` inside literals or as a
+        // plain identifier) pass the pre-parse cap scan; the depth
+        // validator alone must accept them.
+        for sql in [
+            "VALUES (1), (2), (3)",
+            "VALUES ROW(1, 2), ROW(3, 4)",
+            "SELECT * FROM (VALUES (1), (2)) AS v(a) ORDER BY a",
+            "WITH v(a) AS (VALUES (1), (2)) SELECT count(*) FROM v",
+            "SELECT 1 UNION ALL VALUES (2), (3)",
+            "INSERT INTO t VALUES (1), (2), (3)",
+            "SELECT 'VALUES (1), (2)'",
+            "SELECT values FROM t",
+            "VALUES ((SELECT max(a) FROM (VALUES (1), (2)) AS s(a))), (4)",
+        ] {
+            validate_sql_text_shape(sql).unwrap_or_else(|e| panic!("{sql:?} must pass: {e}"));
+        }
+        // Over-cap is refused from tokens alone (the full 1M-row
+        // engine-level case is in tests/depth_safety.rs).
+        let mut over = String::from("VALUES ");
+        for i in 0..=crate::sql::plan::MAX_VALUES_ROWS {
+            if i > 0 {
+                over.push(',');
+            }
+            over.push_str("(1)");
+        }
+        let err = validate_sql_text_shape(&over).expect_err("over-cap VALUES must refuse");
+        assert!(err.to_string().contains("more than"), "{err}");
+        assert!(matches!(err, Error::StackDepthExceeded(_)), "{err:?}");
+    }
+
+    #[test]
+    fn values_ast_estimate_matches_measured_cost_model() {
+        // Round 4 (B2): the pre-parse estimate must be in the
+        // measured ballpark (limits-batch raised the per-atom
+        // constant to 4096 to cover AST + plan + execution peak:
+        // rows*512 + atoms*4096 + atom bytes = ~4609 B/row here) so
+        // a 1 MiB budget refuses a large list before the AST is
+        // built, and a 1M-row list exceeds even the default 4 GiB
+        // budget (refused early instead of allocating ~3.3 GB).
+        let mut sql = String::from("WITH v(a) AS (VALUES ");
+        for i in 0..10_000 {
+            if i > 0 {
+                sql.push(',');
+            }
+            sql.push_str("(1)");
+        }
+        sql.push_str(") SELECT count(*) FROM v");
+        let est = validate_sql_text_shape_estimate(&sql).expect("valid shape");
+        assert!(
+            est > 10_000 * 4_000 && est < 10_000 * 5_000,
+            "estimate for 10k narrow rows: {est}"
+        );
+        // No VALUES list -> no AST estimate.
+        assert_eq!(
+            validate_sql_text_shape_estimate("SELECT 1").expect("valid shape"),
+            0
+        );
+        // Wider rows estimate more (per-cell atoms dominate).
+        let wide = "VALUES (1,2,3,4), (5,6,7,8)";
+        let est_wide = validate_sql_text_shape_estimate(wide).expect("valid shape");
+        assert!(
+            est_wide > 8 * 4_000 && est_wide < 8 * 5_000 + 2 * 512,
+            "wide estimate: {est_wide}"
+        );
     }
 
     #[test]

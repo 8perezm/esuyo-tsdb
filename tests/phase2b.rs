@@ -590,12 +590,19 @@ fn stddev_large_offset_matches_two_pass() {
     let got_std: f64 = rows[0][0].as_deref().unwrap().parse().unwrap();
     let got_var: f64 = rows[0][1].as_deref().unwrap().parse().unwrap();
     let (want_var, want_std) = two_pass(&xs);
+    // Tolerance is 1e-7 (not the older 1e-9): the transition now
+    // follows PostgreSQL's own sum-based Welford (round-3 F2/F3
+    // fit), whose per-step mean recomputation from the running sum
+    // loses ~1e-9 relative here — matching PG bit-for-bit on small
+    // inputs is worth more than beating its large-offset error.
+    // A naive sum/sum-of-squares would be off by orders of
+    // magnitude, which this still catches.
     assert!(
-        approx_eq(got_var, want_var, 1e-9),
+        approx_eq(got_var, want_var, 1e-7),
         "var_samp: got {got_var}, two-pass {want_var}"
     );
     assert!(
-        approx_eq(got_std, want_std, 1e-9),
+        approx_eq(got_std, want_std, 1e-7),
         "stddev_samp: got {got_std}, two-pass {want_std}"
     );
 
@@ -610,7 +617,7 @@ fn stddev_large_offset_matches_two_pass() {
         let got: f64 = row[1].as_deref().unwrap().parse().unwrap();
         let (_, want) = two_pass(&by_group[&g]);
         assert!(
-            approx_eq(got, want, 1e-9),
+            approx_eq(got, want, 1e-7),
             "group {g}: got {got}, two-pass {want}"
         );
     }

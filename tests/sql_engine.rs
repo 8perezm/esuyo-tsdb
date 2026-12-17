@@ -231,11 +231,14 @@ fn expressions_and_scalar_functions() {
         assert_eq!(&text_rows(&engine, sql), expected, "SQL: {sql}");
     }
 
-    // Float8 division by zero is IEEE infinity, not an error. N5 makes
-    // bare `1.0` numeric (where division by zero is an error), so cast
-    // explicitly to keep testing the float path.
-    let rows = value_rows(&engine, "SELECT 1.0::double / 0.0::double");
-    assert!(matches!(rows[0][0], Value::Float(f) if f.is_infinite() && f > 0.0));
+    // Float8 division by zero errors 22012 in PostgreSQL (only NaN/0
+    // is NaN). Cast explicitly to keep testing the float path.
+    assert!(matches!(
+        engine.execute("SELECT 1.0::double / 0.0::double"),
+        Err(Error::DivisionByZero)
+    ));
+    let rows = value_rows(&engine, "SELECT 'NaN'::double / 0.0::double");
+    assert!(matches!(rows[0][0], Value::Float(f) if f.is_nan()));
     // Numeric division by zero errors, as in PostgreSQL.
     assert!(matches!(
         engine.execute("SELECT 1.0 / 0.0"),
@@ -2165,6 +2168,100 @@ fn numeric_arithmetic_typing_and_overflow() {
             vec![
                 vec![Value::Float(f64::from(0.2f32))],
                 vec![Value::Float(f64::from(0.4f32))],
+            ]
+        );
+    });
+}
+
+/// P1 regression: PG-float-typed arithmetic over exact-numeric
+/// operands (`px * 1.0` with a float column, `n * CAST(1.0 AS
+/// double)`) runs the typed f64 kernel (numeric constants and
+/// fixed-tier columns convert via `Decimal::to_f64`, exactly like
+/// the scalar path) instead of falling back to per-row
+/// exact-decimal arithmetic. Pure numeric×numeric (the
+/// `bsz * 1.0 / (bsz + asz)` imbalance) stays exact decimal.
+#[test]
+fn float_typed_arithmetic_over_numeric_operands() {
+    both_backends(|engine| {
+        ok(
+            engine,
+            "CREATE TABLE q (ts TIMESTAMP, px DOUBLE, n NUMERIC(12,2), bsz LONG, asz LONG)",
+        );
+        ok(
+            engine,
+            "INSERT INTO q VALUES \
+             ('2026-01-01 00:00:00', 1.5, 1.50, 1, 3), \
+             ('2026-01-01 01:00:00', 2.25, 2.25, 3, 1), \
+             ('2026-01-01 02:00:00', NULL, NULL, 0, 0)",
+        );
+        assert_eq!(
+            value_rows(engine, "SELECT px * 1.0, px + 0.0 FROM q ORDER BY ts"),
+            vec![
+                vec![Value::Float(1.5), Value::Float(1.5)],
+                vec![Value::Float(2.25), Value::Float(2.25)],
+                vec![Value::Null, Value::Null],
+            ]
+        );
+        // The imbalance idiom: exact-decimal kernel (bigint × numeric
+        // literal), cast to float8 only at the end. (Separate table:
+        // no zero denominator anywhere in the batch.)
+        ok(engine, "CREATE TABLE q2 (ts TIMESTAMP, bsz LONG, asz LONG)");
+        ok(
+            engine,
+            "INSERT INTO q2 VALUES \
+             ('2026-01-01 00:00:00', 1, 3), ('2026-01-01 01:00:00', 3, 1)",
+        );
+        assert_eq!(
+            value_rows(
+                engine,
+                "SELECT (bsz * 1.0 / (bsz + asz))::double FROM q2 ORDER BY ts"
+            ),
+            vec![vec![Value::Float(0.25)], vec![Value::Float(0.75)]]
+        );
+        assert_eq!(
+            value_rows(
+                engine,
+                "SELECT avg((bsz * 1.0 / (bsz + asz))::double) FROM q2"
+            ),
+            vec![vec![Value::Float(0.5)]]
+        );
+        // Numeric column × `::double` cast: float8 result.
+        assert_eq!(
+            value_rows(engine, "SELECT n * CAST(1.0 AS double) FROM q ORDER BY ts"),
+            vec![
+                vec![Value::Float(1.5)],
+                vec![Value::Float(2.25)],
+                vec![Value::Null],
+            ]
+        );
+        // Numeric × numeric literal stays exact (scales add: 2 + 1).
+        assert_eq!(
+            text_rows(engine, "SELECT n * 1.0 FROM q ORDER BY ts"),
+            vec![
+                vec![Some("1.500".to_string())],
+                vec![Some("2.250".to_string())],
+                vec![None],
+            ]
+        );
+        // Float division by zero over `q` (third row: 0.0 / 0) is a
+        // 22012 error, exactly as in PostgreSQL `float8div` (the
+        // `NaN / 0 = NaN` case aside) and as in the scalar kernel
+        // (`check_float_divisor`). The typed kernel mirrors the
+        // scalar path here; it does not report NaN-as-NULL.
+        let err = engine
+            .execute("SELECT (bsz * CAST(1.0 AS double)) / (bsz + asz) FROM q ORDER BY ts")
+            .expect_err("float division by zero must error");
+        assert!(
+            matches!(err, Error::DivisionByZero),
+            "expected DivisionByZero, got {err:?}"
+        );
+        // Real-typed result over a numeric operand rounds once to f32.
+        assert_eq!(
+            value_rows(engine, "SELECT n * CAST(1.0 AS real) FROM q ORDER BY ts"),
+            vec![
+                vec![Value::Float(1.5)],
+                vec![Value::Float(2.25)],
+                vec![Value::Null],
             ]
         );
     });

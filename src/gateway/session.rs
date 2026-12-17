@@ -35,6 +35,30 @@ use super::proto::{
     parse_parameter_status, parse_parse, parse_query, read_cstr, GwError, GwResult,
 };
 use super::{CancelRegistry, CancelTarget, ClusterState, GatewayConfig, NodeInfo, PidAllocator};
+
+/// Mock password for an unknown gateway role (M-3): derived from the
+/// *server* password with HMAC-SHA-256, so it is deterministic for
+/// the server but unknowable to a client - no presented credential
+/// can match it, and the exchange fails with the same 28P01 as a
+/// wrong password for the real user.
+fn mock_gateway_password(server_password: &str, user: &str) -> String {
+    use hmac::{Hmac, KeyInit, Mac};
+    use sha2::Sha256;
+    type HmacSha256 = Hmac<Sha256>;
+    let key = if server_password.is_empty() {
+        "esuyo-gateway-mock-server-secret"
+    } else {
+        server_password
+    };
+    let mut mac = HmacSha256::new_from_slice(key.as_bytes()).expect("hmac accepts any key length");
+    mac.update(b"esuyo-gateway-mock-password:v1:");
+    mac.update(user.as_bytes());
+    let mut out = String::with_capacity(64);
+    for b in mac.finalize().into_bytes() {
+        out.push_str(&format!("{b:02x}"));
+    }
+    out
+}
 use crate::pg::AuthMode;
 use crate::repl::state::Role;
 
@@ -751,6 +775,8 @@ async fn fetch_role_auth_info(
     None
 }
 
+pub type PermitSlot = std::sync::Arc<std::sync::Mutex<Option<tokio::sync::OwnedSemaphorePermit>>>;
+
 pub async fn handle_connection(
     mut stream: TcpStream,
     peer: SocketAddr,
@@ -758,7 +784,12 @@ pub async fn handle_connection(
     cfg: std::sync::Arc<GatewayConfig>,
     registry: CancelRegistry,
     pid_alloc: std::sync::Arc<PidAllocator>,
+    permit: Option<tokio::sync::OwnedSemaphorePermit>,
 ) -> GwResult<()> {
+    // Round 6: the max_connections permit is released before a
+    // verified failure is parked (parked failures have their own
+    // budget in AuthThrottle and must never exhaust the pool).
+    let permit_slot: PermitSlot = std::sync::Arc::new(std::sync::Mutex::new(permit));
     // One fixed deadline covers negotiation and every auth read below,
     // so repeated SSL/GSS requests or trickled bytes cannot extend it.
     let auth_deadline = tokio::time::Instant::now() + AUTH_DEADLINE;
@@ -840,6 +871,11 @@ pub async fn handle_connection(
         }
     };
 
+    // Only the configured user terminates at the gateway on the
+    // pre-roles path (main behaviour); any other user takes the
+    // catalog-role path below, and unknown/NOLOGIN roles run the
+    // same mock-credential exchange as a wrong password (M-3).
+    let known_user = params.user == cfg.user;
     // Multi-user catalog roles: when the startup user is not the
     // configured gateway user, fetch the role's auth material from
     // the leader (internal superuser-only query over a short-lived
@@ -898,7 +934,19 @@ pub async fn handle_connection(
         }
     }
 
-    let password = cfg.password.clone().unwrap_or_default();
+    let password = if known_user {
+        cfg.password.clone().unwrap_or_default()
+    } else {
+        mock_gateway_password(cfg.password.as_deref().unwrap_or_default(), &params.user)
+    };
+
+    // M-4 / B3 (round 4): no pre-auth reservation or sleep. The
+    // credential exchange below runs immediately, so a correct
+    // password succeeds at once no matter what wrong attempts from
+    // this IP are queued; only a verified failure claims a delay,
+    // via `write_auth_failure`, before its error is sent. Trust
+    // mode has no password to guess.
+    let throttled = cfg.auth != AuthMode::Trust && cluster.auth_throttle.enabled();
 
     // ---- auth termination ----
     match cfg.auth {
@@ -943,16 +991,18 @@ pub async fn handle_connection(
                     let _ = proto::write_raw(&mut stream, &proto::msg_authentication_ok()).await;
                 }
                 _ => {
-                    let _ = proto::write_raw(
+                    write_auth_failure(
                         &mut stream,
-                        &proto::msg_error_response(
-                            "28P01",
-                            "FATAL",
-                            &format!(
-                                "password authentication failed for user \"{}\"",
-                                params.user
-                            ),
+                        &cluster.auth_throttle,
+                        throttled,
+                        peer.ip(),
+                        &params.user,
+                        "28P01",
+                        &format!(
+                            "password authentication failed for user \"{}\"",
+                            params.user
                         ),
+                        &permit_slot,
                     )
                     .await;
                     return Ok(());
@@ -996,16 +1046,18 @@ pub async fn handle_connection(
                     let _ = proto::write_raw(&mut stream, &proto::msg_authentication_ok()).await;
                 }
                 _ => {
-                    let _ = proto::write_raw(
+                    write_auth_failure(
                         &mut stream,
-                        &proto::msg_error_response(
-                            "28P01",
-                            "FATAL",
-                            &format!(
-                                "password authentication failed for user \"{}\"",
-                                params.user
-                            ),
+                        &cluster.auth_throttle,
+                        throttled,
+                        peer.ip(),
+                        &params.user,
+                        "28P01",
+                        &format!(
+                            "password authentication failed for user \"{}\"",
+                            params.user
                         ),
+                        &permit_slot,
                     )
                     .await;
                     return Ok(());
@@ -1069,20 +1121,19 @@ pub async fn handle_connection(
                 return Ok(());
             };
             // Empty SCRAM username = use the startup-packet user.
-            if !scram_user.is_empty() && scram_user != params.user {
-                let _ = proto::write_raw(
-                    &mut stream,
-                    &proto::msg_error_response(
-                        "28000",
-                        "FATAL",
-                        &format!("role \"{scram_user}\" does not exist"),
-                    ),
-                )
-                .await;
-                return Ok(());
-            }
+            // A mismatched SCRAM username must NOT be refused early
+            // (28000): it runs the exchange against dummy/mock
+            // credentials and fails 28P01 through the throttle at
+            // verification, like any other wrong password (M-3 +
+            // roles indistinguishable failures).
+            let scram_mismatch = !scram_user.is_empty() && scram_user != params.user;
+            let eff_password = if scram_mismatch {
+                mock_gateway_password(cfg.password.as_deref().unwrap_or_default(), &scram_user)
+            } else {
+                password.clone()
+            };
             let server_first_result = match &role_info {
-                Some(info) if info.login && auth_user.is_some() => {
+                Some(info) if info.login && auth_user.is_some() && !scram_mismatch => {
                     let parts = crate::sql::roles::parse_verifier(&info.verifier)
                         .unwrap_or_else(crate::Engine::dummy_scram_parts);
                     proto::scram_server_first_verifier(
@@ -1109,7 +1160,7 @@ pub async fn handle_connection(
                         &gs2,
                     )
                 }
-                None => proto::scram_server_first(&password, &nonce, &bare, &gs2),
+                None => proto::scram_server_first(&eff_password, &nonce, &bare, &gs2),
             };
             let (server_first, state) = match server_first_result {
                 Ok(v) => v,
@@ -1147,22 +1198,30 @@ pub async fn handle_connection(
                     let _ = proto::write_raw(&mut stream, &proto::msg_authentication_ok()).await;
                 }
                 None => {
-                    let _ = proto::write_raw(
+                    write_auth_failure(
                         &mut stream,
-                        &proto::msg_error_response(
-                            "28P01",
-                            "FATAL",
-                            &format!(
-                                "password authentication failed for user \"{}\"",
-                                params.user
-                            ),
+                        &cluster.auth_throttle,
+                        throttled,
+                        peer.ip(),
+                        &params.user,
+                        "28P01",
+                        &format!(
+                            "password authentication failed for user \"{}\"",
+                            params.user
                         ),
+                        &permit_slot,
                     )
                     .await;
                     return Ok(());
                 }
             }
         }
+    }
+
+    if cfg.auth != AuthMode::Trust {
+        cluster
+            .auth_throttle
+            .record_success(peer.ip(), &params.user);
     }
 
     // ---- session identity + greeting ----
@@ -1254,6 +1313,48 @@ pub async fn handle_connection(
         conn.close().await;
     }
     result
+}
+
+/// Send an authentication-failure response, charging the throttle
+/// delay for the verified failure first (round-4 B3 design: only
+/// failing attempts pay; a correct password never reaches here).
+/// When the per-IP queue of delayed failures is full, the failure
+/// is refused immediately with the standard too-many-attempts error
+/// (`53300`) and no task is held sleeping.
+#[allow(clippy::too_many_arguments)]
+async fn write_auth_failure<W>(
+    stream: &mut W,
+    throttle: &crate::auth_throttle::AuthThrottle,
+    throttled: bool,
+    peer_ip: std::net::IpAddr,
+    user: &str,
+    code: &str,
+    message: &str,
+    permit_slot: &PermitSlot,
+) where
+    W: tokio::io::AsyncWrite + Unpin,
+{
+    if throttled {
+        match throttle.claim_failure(peer_ip, user) {
+            crate::auth_throttle::FailureDecision::Delayed(wait, permit) => {
+                if !wait.is_zero() {
+                    if let Ok(mut g) = permit_slot.lock() {
+                        let _ = g.take();
+                    }
+                    tokio::time::sleep(wait).await;
+                }
+                drop(permit);
+            }
+            crate::auth_throttle::FailureDecision::DropAfter(wait) => {
+                if let Ok(mut g) = permit_slot.lock() {
+                    let _ = g.take();
+                }
+                tokio::time::sleep(wait).await;
+                return;
+            }
+        }
+    }
+    let _ = proto::write_raw(stream, &proto::msg_error_response(code, "FATAL", message)).await;
 }
 
 async fn read_password<R>(

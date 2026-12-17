@@ -770,7 +770,7 @@ impl Engine {
                 f.sync_all()?;
             }
             std::fs::rename(&tmp, &path)?;
-            crate::partition::sync_dir_best_effort(&dir);
+            crate::partition::sync_dir(&dir)?;
         }
         self.views
             .write()
@@ -918,7 +918,7 @@ impl Engine {
                 f.sync_all()?;
             }
             std::fs::rename(&tmp, &path)?;
-            crate::partition::sync_dir_best_effort(&dir);
+            crate::partition::sync_dir(&dir)?;
         }
         let arc = Arc::new(indexes::SecondaryIndex::new(def.clone()));
         self.indexes
@@ -1231,6 +1231,32 @@ impl Engine {
             // overlap with already-applied column data idempotent).
             return Ok(());
         }
+        // Restored-backup / snapshot-installed shape (manual mode):
+        // the tree is complete through the snapshot base
+        // (`applied_seq == snap_base_seq`) but the WAL directory is
+        // empty — restore ships no WAL, and a snapshot install's
+        // `reset_to` is in-memory only, so a reopened WAL starts at
+        // seq 1 while the leader's tail starts at `applied + 1`.
+        // Every tail record then fails `append_at` as a gap
+        // ("expected seq 1, got {applied+1}") and the node wedges
+        // at the base seq forever (round-3 review:
+        // `follower-backup-into-new-follower-converges`,
+        // `restore-onto-live-cluster-node`, both frozen with
+        // `wal_last_seq=0`). Raft mode handles the same shape in
+        // `seed_backup_log_base`; here, reset the empty WAL's floor
+        // to the snapshot base so the next append is `applied + 1`.
+        // The shape is exact: empty WAL, positive base, base ==
+        // applied. A node with retained records, or whose applied
+        // watermark has moved past its base, is untouched.
+        if let Some(wal) = state.wal() {
+            if wal.last_seq() == 0 {
+                if let Some((base_seq, _, _)) = state.snapshot_base() {
+                    if base_seq > 0 && base_seq == state.applied_seq() {
+                        wal.reset_to(base_seq)?;
+                    }
+                }
+            }
+        }
         self.replay_wal()?;
         let _ = state.apply_retention();
         Ok(())
@@ -1513,6 +1539,9 @@ impl Engine {
         if let Some(r) = self.try_repl_show(sql)? {
             return Ok((r, ExecStats::default()));
         }
+        if let Some(r) = self.try_verify_table(sql)? {
+            return Ok((r, ExecStats::default()));
+        }
         if let Some(r) = self.try_wait_for_seq_text(sql, token.as_deref())? {
             return Ok((r, ExecStats::default()));
         }
@@ -1601,6 +1630,82 @@ impl Engine {
             vec![name.to_string()],
             &[SqlType::Text],
             vec![vec![Value::Text(value)]],
+        )?;
+        Ok(Some(QueryResult::Rows(rs)))
+    }
+
+    /// `VERIFY TABLE <name>` (F3, durability audit): check every
+    /// partition's column files against its `.checksums` sidecar,
+    /// returning one `(partition, column, status)` row per column
+    /// file. Statuses: `ok`, `ok-prefix` (recorded prefix matches,
+    /// uncheckpointed tail present), `mismatch` (bit rot in
+    /// checkpointed bytes), `shorter-than-recorded`,
+    /// `missing-file`, `unverified` (no sidecar/entry yet),
+    /// `sidecar-corrupt`, and `in-memory` for mem tables.
+    /// Read-only; any other shape falls through to the real parser.
+    fn try_verify_table(&self, sql: &str) -> Result<Option<QueryResult>> {
+        let trimmed = sql.trim().trim_end_matches(';').trim();
+        let lower = trimmed.to_ascii_lowercase();
+        let Some(rest) = lower.strip_prefix("verify") else {
+            return Ok(None);
+        };
+        if !rest.starts_with(|c: char| c.is_whitespace()) {
+            return Ok(None);
+        }
+        let Some(rest) = rest.trim_start().strip_prefix("table") else {
+            return Ok(None);
+        };
+        if !rest.starts_with(|c: char| c.is_whitespace()) {
+            return Ok(None);
+        }
+        let name = rest.trim().trim_matches('"');
+        if name.is_empty() || name.contains(|c: char| c.is_whitespace() || c == ';') {
+            return Ok(None);
+        }
+        let handle = self.lookup_table(name)?;
+        let mut rows: Vec<Vec<Value>> = Vec::new();
+        for date in handle.list_dates()? {
+            let partition = date.to_string();
+            if handle.is_in_memory() {
+                rows.push(vec![
+                    Value::Text(partition),
+                    Value::Text(String::new()),
+                    Value::Text("in-memory".to_string()),
+                ]);
+                continue;
+            }
+            let Some(root) = self.root() else {
+                // Disk handle without a root: nothing on disk to check.
+                continue;
+            };
+            let part_root = root.join(&partition).join(handle.name());
+            let storage = crate::partition::resolve_storage_dir(&part_root);
+            let report =
+                crate::partition::verify_partition_checksums_report(&storage, handle.schema())?;
+            if let crate::partition::ChecksumsSidecarState::Corrupt(detail) = &report.sidecar {
+                rows.push(vec![
+                    Value::Text(partition),
+                    Value::Text(String::new()),
+                    Value::Text(format!("sidecar-corrupt: {detail}")),
+                ]);
+                continue;
+            }
+            for (column, status) in &report.columns {
+                rows.push(vec![
+                    Value::Text(partition.clone()),
+                    Value::Text(column.clone()),
+                    Value::Text(status.label().to_string()),
+                ]);
+            }
+        }
+        let rs = ResultSet::from_rows(
+            vec![
+                "partition".to_string(),
+                "column".to_string(),
+                "status".to_string(),
+            ],
+            &[SqlType::Text, SqlType::Text, SqlType::Text],
+            rows,
         )?;
         Ok(Some(QueryResult::Rows(rs)))
     }
@@ -1981,9 +2086,29 @@ impl Engine {
         // (review2, Finding 2): a flat 100k-term AND chain would
         // otherwise be built into a deep AST whose recursive
         // drop/clone aborts the process before validation runs.
-        pg_compat::validate_sql_text_shape(sql)?;
+        let mut ast_estimate = pg_compat::validate_sql_text_shape_estimate(sql)?;
         let preparsed = ts_syntax::preparse(sql)?;
-        pg_compat::validate_sql_text_shape(&preparsed.sql)?;
+        ast_estimate =
+            ast_estimate.max(pg_compat::validate_sql_text_shape_estimate(&preparsed.sql)?);
+        // Round 4 (B2): refuse BEFORE building the parser AST when
+        // the estimated AST cost alone exceeds the effective
+        // per-query memory limit. A 1M-row VALUES list estimated
+        // ~3.6 GB at a 1 MiB budget previously allocated the full
+        // ~3.3 GB AST and only then failed the ~96 MB planning
+        // charge with 53200. The estimate is then reserved against
+        // the process-wide total for the rest of this parse, so a
+        // second concurrent oversized parse is refused before its
+        // AST is built instead of coexisting with the first (~6.6 GB
+        // for two 1M lists); planning re-charges the real cost
+        // against the per-query/total budgets under the statement
+        // guard. A limit of 0 disables both checks, as elsewhere.
+        let effective_limit = mem_budget::effective_limit(self.options.query_memory_limit_bytes);
+        if effective_limit > 0 && ast_estimate > effective_limit {
+            return Err(Error::ResultTooLarge(format!(
+                "query requires at least {ast_estimate} bytes of memory for its VALUES lists, exceeding the per-query limit of {effective_limit} bytes"
+            )));
+        }
+        let _ast_reservation = mem_budget::GlobalReservation::try_reserve(ast_estimate)?;
         // Widen `FOR NO KEY UPDATE` / `FOR KEY SHARE` to the
         // UPDATE/SHARE spellings sqlparser carries (the strength
         // distinction is documented as collapsed in USER-GUIDE).
@@ -1993,6 +2118,10 @@ impl Engine {
         // (it eats FOR as a column alias): give them a dummy
         // FROM source first (see the rewrite's docs).
         let lock_sql = pg_compat::rewrite_fromless_locking_clause(&lock_sql);
+        // jsonb existence operators (`?`/`?|`/`?&`) do not tokenise in
+        // sqlparser; rewrite them to OPERATOR(pg_catalog.?) first (M7).
+        let lock_sql = pg_compat::rewrite_json_existence_ops(&lock_sql);
+        let lock_sql = pg_compat::rewrite_window_exclude(&lock_sql);
         let statements = Parser::parse_sql(&GenericDialect {}, &lock_sql)
             .map_err(|e| Error::Parse(e.to_string()))?;
         if statements.len() != 1 {
@@ -2034,6 +2163,14 @@ impl Engine {
                 tables: vacuum.tables,
                 date: vacuum.date,
                 full: vacuum.full,
+            });
+        }
+        if let Some(backup) = extras.backup.take() {
+            return Ok(plan::LogicalPlan::Backup {
+                dest: backup.dest,
+                incremental_from: backup.incremental_from,
+                rate_limit_mb_s: backup.rate_limit_mb_s,
+                allow_corrupt: backup.allow_corrupt,
             });
         }
         if let Some(alter) = extras.alter.take() {
@@ -2133,6 +2270,16 @@ impl Engine {
                 let sid = sequences::current_session_id();
                 self.explicit_tx_non_tx_statement(sid, what, token.as_deref())?;
             }
+            // HIGH-4: BACKUP inside an explicit transaction block
+            // is refused (SQLSTATE 25001, like PostgreSQL's BACKUP/
+            // VACUUM-class non-transactional commands) BEFORE any
+            // publish-first staging flush: a backup must never ship
+            // staged rows a later ROLLBACK would erase.
+            if extras.backup.is_some() {
+                return Err(crate::Error::InExplicitTransaction(
+                    "BACKUP cannot run inside a transaction block".to_string(),
+                ));
+            }
         }
         // Phase 7a: SEAL TABLE was rewritten to a dummy SELECT by the
         // pre-parser; dispatch it as its own plan kind here.
@@ -2161,6 +2308,16 @@ impl Engine {
                 full: vacuum.full,
             };
             self.check_plan_privileges(&plan)?;
+            let result = exec::execute_plan(self, &plan, &dict, now_ns, &mut stats)?;
+            return Ok((result, stats));
+        }
+        if let Some(backup) = extras.backup.take() {
+            let plan = plan::LogicalPlan::Backup {
+                dest: backup.dest,
+                incremental_from: backup.incremental_from,
+                rate_limit_mb_s: backup.rate_limit_mb_s,
+                allow_corrupt: backup.allow_corrupt,
+            };
             let result = exec::execute_plan(self, &plan, &dict, now_ns, &mut stats)?;
             return Ok((result, stats));
         }
@@ -2224,6 +2381,13 @@ impl Engine {
                     };
                     return Ok((result, stats));
                 }
+                plan::LogicalPlan::Backup { .. } => {
+                    // HIGH-4 (planned-form defence in depth; the
+                    // extras path above is the live route).
+                    return Err(crate::Error::InExplicitTransaction(
+                        "BACKUP cannot run inside a transaction block".to_string(),
+                    ));
+                }
                 other => {
                     let what = match other {
                         plan::LogicalPlan::Create { .. } => "CREATE TABLE",
@@ -2233,6 +2397,7 @@ impl Engine {
                         plan::LogicalPlan::Seal { .. } => "SEAL TABLE",
                         plan::LogicalPlan::Compress { .. } => "COMPRESS",
                         plan::LogicalPlan::Vacuum { .. } => "VACUUM",
+                        plan::LogicalPlan::Backup { .. } => "BACKUP",
                         plan::LogicalPlan::Alter(_) => "ALTER TABLE",
                         plan::LogicalPlan::RenameTable { .. } => "RENAME TABLE",
                         plan::LogicalPlan::Insert(_) => "INSERT into a keyed table",

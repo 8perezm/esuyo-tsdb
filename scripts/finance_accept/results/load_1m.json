@@ -1,0 +1,62 @@
+{
+ "phase": "load",
+ "scale": "1M",
+ "load": {
+  "symbols": {
+   "rows": 100,
+   "secs": 0.005,
+   "mb": 0.004393,
+   "rows_per_sec": 19929
+  },
+  "calendar": {
+   "rows": 28,
+   "secs": 0.052,
+   "mb": 0.000915,
+   "rows_per_sec": 536
+  },
+  "corp_actions": {
+   "rows": 29,
+   "secs": 0.029,
+   "mb": 0.001222,
+   "rows_per_sec": 988
+  },
+  "trades": {
+   "rows": 985482,
+   "secs": 2.583,
+   "mb": 50.621284,
+   "rows_per_sec": 381501
+  },
+  "quotes": {
+   "rows": 1001855,
+   "secs": 2.714,
+   "mb": 52.600479,
+   "rows_per_sec": 369181
+  },
+  "orders": {
+   "rows": 11286,
+   "secs": 0.356,
+   "mb": 0.797303,
+   "rows_per_sec": 31729
+  },
+  "fills": {
+   "rows": 15532,
+   "secs": 0.102,
+   "mb": 0.800396,
+   "rows_per_sec": 151743
+  },
+  "bars_1s": {
+   "rows": 956791,
+   "secs": 2.692,
+   "mb": 67.874177,
+   "rows_per_sec": 355399
+  },
+  "bars_1m": {
+   "rows": 443406,
+   "secs": 1.283,
+   "mb": 34.013989,
+   "rows_per_sec": 345567
+  }
+ },
+ "total_secs": 9.85,
+ "rss_mb": 111.09765625
+}

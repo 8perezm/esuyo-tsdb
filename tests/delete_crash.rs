@@ -75,6 +75,10 @@ fn raft_mode_without_a_runtime_is_no_longer_refused() {
     // started Raft runtime has no propose path, so it uses the same
     // manual WAL marker every other replicated leader uses — DELETE
     // must neither be refused nor silently skipped.
+    // Take the fault lock too: the sibling crash tests arm a
+    // process-global fault point, and this test's DELETE must not
+    // run while one is armed (pre-existing cross-talk flake).
+    let _guard = FAULT_LOCK.lock().expect("fault lock");
     let dir = tempfile::tempdir().expect("tempdir");
     let state = ReplState::new(
         dir.path().to_path_buf(),

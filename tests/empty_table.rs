@@ -674,6 +674,7 @@ async fn manual_streaming_pair_replicates_empty_table() {
         Arc::clone(&leader),
         Arc::clone(&leader_state),
         NodeConfig {
+            allow_insecure_loopback: false,
             secret: Some(secret.clone()),
             listen_addr: Some("127.0.0.1:0".into()),
             follow_addr: None,
@@ -686,6 +687,7 @@ async fn manual_streaming_pair_replicates_empty_table() {
         Arc::clone(&replica),
         Arc::clone(&replica_state),
         NodeConfig {
+            allow_insecure_loopback: false,
             secret: Some(secret.clone()),
             listen_addr: Some("127.0.0.1:0".into()),
             follow_addr: Some(laddr),
@@ -765,6 +767,7 @@ async fn snapshot_after_wal_compaction_join_preserves_empty_table() {
         Arc::clone(&leader),
         Arc::clone(&leader_state),
         NodeConfig {
+            allow_insecure_loopback: false,
             secret: Some(secret.clone()),
             listen_addr: Some("127.0.0.1:0".into()),
             follow_addr: None,
@@ -777,6 +780,7 @@ async fn snapshot_after_wal_compaction_join_preserves_empty_table() {
         Arc::clone(&replica),
         Arc::clone(&replica_state),
         NodeConfig {
+            allow_insecure_loopback: false,
             secret: Some(secret.clone()),
             listen_addr: Some("127.0.0.1:0".into()),
             follow_addr: Some(laddr),
@@ -894,6 +898,7 @@ async fn raft_snapshot_purge_and_cold_restart_preserve_empty_table() {
                 Arc::clone(engine),
                 Arc::clone(state),
                 NodeConfig {
+                    allow_insecure_loopback: false,
                     secret: Some(SECRET.to_vec()),
                     listen_addr: Some(addr.to_string()),
                     follow_addr: None,
