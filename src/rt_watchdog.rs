@@ -39,6 +39,14 @@ static PROGRESS: AtomicU64 = AtomicU64::new(0);
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 /// Watchdog spawned at most once per process.
 static SPAWNED: AtomicBool = AtomicBool::new(false);
+/// Registry master switch (round-2 perf fix): registration is a
+/// single relaxed atomic load when disabled, so library/test use
+/// (watchdog never spawned) pays ~nothing on the guard hot path.
+/// `spawn_watchdog` enables it.  When enabled, registration stores
+/// the `ThreadId` by value and the `#[track_caller]` location as
+/// `&'static` file/line — no formatting and no per-acquire string
+/// allocation beyond the table name.
+static ENABLED: AtomicBool = AtomicBool::new(false);
 
 /// Stall threshold: no apply progress for this long while guards are
 /// held counts as a stall.  Normal guard holds are milliseconds;
@@ -52,7 +60,7 @@ struct GuardRecord {
     id: u64,
     kind: &'static str,
     table: String,
-    thread: String,
+    thread: std::thread::ThreadId,
     site_file: &'static str,
     site_line: u32,
     since: Instant,
@@ -80,12 +88,15 @@ pub(crate) fn register_guard(
     table: &str,
     site: &'static std::panic::Location<'static>,
 ) -> u64 {
+    if !ENABLED.load(Ordering::Relaxed) {
+        return 0;
+    }
     let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
     registry().lock().push(GuardRecord {
         id,
         kind,
         table: table.to_string(),
-        thread: format!("{:?}", std::thread::current().id()),
+        thread: std::thread::current().id(),
         site_file: site.file(),
         site_line: site.line(),
         since: Instant::now(),
@@ -95,6 +106,9 @@ pub(crate) fn register_guard(
 
 /// Remove a registration (wrapper Drop).
 pub(crate) fn unregister_guard(id: u64) {
+    if id == 0 {
+        return;
+    }
     let mut reg = registry().lock();
     if let Some(pos) = reg.iter().position(|r| r.id == id) {
         reg.swap_remove(pos);
@@ -118,7 +132,7 @@ pub(crate) fn dump_holders(min_age: Duration) -> String {
         .iter()
         .map(|r| {
             format!(
-                "guard#{} kind={} table={} thread={} site={}:{} held_ms={}",
+                "guard#{} kind={} table={} thread={:?} site={}:{} held_ms={}",
                 r.id,
                 r.kind,
                 r.table,
@@ -151,6 +165,7 @@ pub fn spawn_watchdog() {
     if SPAWNED.swap(true, Ordering::SeqCst) {
         return;
     }
+    ENABLED.store(true, Ordering::Relaxed);
     let _ = std::thread::Builder::new()
         .name("rt-watchdog".into())
         .spawn(|| {
@@ -188,6 +203,9 @@ mod tests {
 
     #[test]
     fn registry_tracks_and_dumps_holders() {
+        // Registration is gated on ENABLED (off unless the watchdog
+        // is spawned); enable it for this test's registry checks.
+        ENABLED.store(true, Ordering::Relaxed);
         let id = register_guard("commit", "t_watch", std::panic::Location::caller());
         // Younger than any threshold: hidden by the age filter.
         assert!(dump_holders(Duration::from_secs(3600)).contains("none older"));

@@ -389,13 +389,12 @@ class WedgeSoak:
                                 f"INSERT INTO {mt} VALUES ('{md} 10:00:00','AAPL',%s,%s)" % (rnd.random() * 500.0, rnd.randint(1, 1000)))
                     self._timed(cur, "seal", f"SEAL TABLE {mt}")
                     self._timed(cur, "vacuum", f"VACUUM TABLE {mt} FOR DATE '{od}'")
-                    # COMPRESS deliberately omitted: under load its
-                    # CompressPartition apply intermittently fails on
-                    # followers with a layout-CRC mismatch vs the
-                    # leader-recorded LayoutDesc (observed in proof2:
-                    # cluster-wide failed-stop within 30 s).  Tracked
-                    # as a finding in docs/wedge3.md; not the lock
-                    # wedge this harness hunts.
+                    # COMPRESS omitted again: despite the capture-settle
+                    # fix, CompressPartition apply still fences with a
+                    # deterministic leader-vs-follower layout CRC
+                    # mismatch (identical CRCs in proof2 and final1) —
+                    # seal generation bytes diverge by node role.  See
+                    # docs/wedge3.md round-2 finding.
                     self._timed(cur, "maint_select", f"SELECT COUNT(*) FROM {mt}")
                     self._timed(cur, "maint_drop", f"DROP TABLE IF EXISTS {mt}")
                     q = rnd.choice([

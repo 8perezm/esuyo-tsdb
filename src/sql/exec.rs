@@ -2485,6 +2485,19 @@ fn repl_compress(
                 }
             }
         }
+        // Settle bg VACUUM publishes before capturing source
+        // descriptors (wedge3 round-2 COMPRESS fix): a pending vacuum
+        // publish rewrites the generation (new body/parted CRCs), and
+        // followers settle vacuums before applying CompressPartition
+        // (apply.rs non-append barrier), so capturing pre-publish
+        // here would record a layout no follower can reproduce —
+        // cluster-wide failed-stop on the CRC fence.  Mirrors
+        // `vacuum_entries`, which settles both workers before capture.
+        if let Some(root) = engine.root() {
+            let targets: Vec<(String, Date)> =
+                plan.to_compress.iter().map(|d| (tname.clone(), *d)).collect();
+            crate::bg_vacuum::wait_partitions_settled(&root, &targets);
+        }
         let entries = compress_entries(engine, table, &tname, &plan.to_compress)?;
         if entries.is_empty() {
             return Ok(QueryResult::Command {
@@ -2528,6 +2541,13 @@ fn repl_compress(
                 )));
             }
         }
+    }
+    // Same bg-vacuum settle before descriptor capture as the Raft
+    // path above (wedge3 round-2 COMPRESS fix).
+    if let Some(root) = engine.root() {
+        let targets: Vec<(String, Date)> =
+            plan.to_compress.iter().map(|d| (tname.clone(), *d)).collect();
+        crate::bg_vacuum::wait_partitions_settled(&root, &targets);
     }
     let entries = compress_entries(engine, table, &tname, &plan.to_compress)?;
     if entries.is_empty() {

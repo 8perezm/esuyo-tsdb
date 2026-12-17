@@ -11,6 +11,18 @@ proven) were NOT merged; their diffs were not ported wholesale —
 current `main` already contains the commit-guard drop fixes those
 branches pioneered (verified by audit below).
 
+## Exit-gate table (round 2 — appended 2026-12-17 ~16:48 UTC, at the
+## 1.5 h limit; round-1 content follows below unchanged)
+
+| ID | requirement | status | evidence (file + key number) |
+|----|-------------|--------|------------------------------|
+| 1 | Full suite ×2 on server w/ slot, fmt, clippy -D warnings | PARTIAL | Suite #1: `~/bench/wt-fix-wedge3-srv/run/suite1.log` on server — **2366 passed, 1 failed** (`fuzz_garbage_connections_do_not_panic_server`, passes isolated on rerun = load flake). Suite #2 NOT run; fmt/clippy NOT rerun in round 2 (round-1 clean below stands for round-1 code only). |
+| 2 | Speed vs pristine main, laptop `quiet`, 7 alternations, runs ≥5 s, >+2% fixed/explained | PARTIAL | 7-alternation loop done (raw JSONL: local shell transcript `sh_2849c43d...out`); medians in Round-2 §2 below. Caveats: laptop 1-min load 4.12 at loop launch (>2 target); copy_1m/multirow runs <1 s (≥5 s not met); Raft 3-node shape NOT run. insert_single +3.96% → **+0.9% after registry fast-path fix**; upd_del_tx rerun +4.8% unexplained (finding). |
+| 3 | COMPRESS: root cause + deterministic repro + fix + 20 rounds/3 nodes verify rc 0 | PARTIAL | Root cause narrowed (leader capture missed bg-vacuum settle) and fix landed in `src/sql/exec.rs` `repl_compress`, but **insufficient**: soak final1 still fenced with CRCs byte-identical to proof2 (leader parted 3798976260/body 2419641942 vs followers 832652915/3295478418). `scripts/compress_repro.py` 20 rounds passes pre- AND post-fix on quiet laptop (race needs contention) → no deterministic repro; no Rust `#[ignore]` test written. See Round-2 §3. |
+| 4 | ONE 60-min soak on quiet host after items 1–3, COMPRESS in lane only if fixed | PARTIAL | final2 (COMPRESS out): started 15:59:10 UTC at server load 0.37 (1-min), stopped by exact PID at the 16:48 deadline after **48.5 min achieved** (60-min target missed). **0 STALLs, 0 watchdog `runtime stalled` lines**, 4 checkpoints, applied_seq converged 30862 on all nodes, per-table COUNT/SUM identical, `verify-data` rc 0 ×3 (46 partitions, corrupt=0). Physical file digests NOT byte-identical (91/254 differ, sealed-generation files only — see §4). Logs: `~/bench/wt-fix-wedge3-srv/run/final2/` on server. |
+| 5 | Negative control shown capable of failing, with N | DONE | Server: 1-byte flip in final2/node1 `events/gen-000001/qty` → `admin verify-data` **rc=1, corrupt=1** (recorded_crc 0xc4fb48bb vs computed 0x479aa7e3); restored → rc=0. Log: `~/bench/wt-fix-wedge3-srv/run/negctl-bad.log`. **N=46 partitions, 203 COLUMN checks per run.** (First attempt flipped a WAL byte → rc 0: verify-data does not examine WAL.) |
+| 6 | Cleanup: own PIDs stopped, own build/data dirs deleted, remainders listed | DONE | Server: target + final1/final2 node data dirs deleted (79 GB free; `~/bench/wt-fix-wedge3-srv` 41 MB of logs+src copy remains). Laptop: `/dev/shm/fix-wedge3-target`, `wt-fix-wedge3-lap`, `wt-main-lap`, `compress-old`, negctl copies deleted. Local worktree-root `*.tgz` remain (local deletion permission-blocked; leader to remove). Ports 22151–22156/22161 free everywhere. |
+
 ## Reproduction (before fixes)
 
 New harness `scripts/wedge_soak.py`: 3-node Raft cluster on loopback
@@ -274,3 +286,185 @@ the leader is done; test executables already deleted after runs).
 Laptop: `~/bench/wt-fix-wedge3-lap`, `/dev/shm/fix-wedge3-target`
 (remove when done).  Local: `wedge3.tgz`, `wedge3fix.tgz` in the
 worktree root (remove).  Nothing left running.
+
+---
+
+# Round 2 (2026-12-17, resumed task, 1.5 h limit from ~15:18 UTC)
+
+## R2-1. Full suite (item 1) — PARTIAL
+
+Suite #1 on the server under a suite slot
+(`cargo test --all-features --no-fail-fast`, log
+`~/bench/wt-fix-wedge3-srv/run/suite1.log`, `SUITE1-RC:101`):
+**2366 passed, 1 failed** — `fuzz_garbage_connections_do_not_panic_server`
+(`tests/pg_protocol.rs:115`, "connect user=esuyo should succeed: db
+error").  The single test rerun in isolation passed (1 passed, 38
+filtered), so this is a load flake under the shared server, not a
+branch regression.  Suite #2 was **not** run (superseded by the
+COMPRESS/perf/soak sequence and the deadline).  fmt and clippy were
+**not** rerun in round 2; the round-1 clean results in Gates below
+cover round-1 code only — round-2 edits (`src/rt_watchdog.rs` fast
+path, `src/sql/exec.rs` compress settle, scripts) compiled clean in
+release builds on both hosts but have no fmt/clippy evidence.
+
+## R2-2. Speed vs pristine main (item 2) — PARTIAL
+
+Method: pristine-main binary from a read-only tar of
+`esuyo-timeseries-db` (0 `TrackedGuard` occurrences) vs branch
+binary, laptop `agent@192.168.5.56`, `~/bench/run/quiet`, single-node,
+fresh data dir per run, 7 alternations.  Laptop 1-min load at launch
+was 4.12 (above the <2 target — stated, not hidden).  All shapes ran;
+copy_1m (~0.85 s) and multirow_70k (~0.09 s) runs are <5 s, so the
+≥5 s requirement is **not met** for those two shapes.  Raft 3-node
+INSERT shape was **not run**.  Medians (main → branch1, n=7):
+
+| shape | main | branch | Δ |
+|-------|------|--------|---|
+| insert_single_50k | 3.356 s | 3.489 s | **+3.96%** |
+| executemany_100k | 1.035 s | 1.025 s | −0.97% |
+| multirow_70k (<1 s runs) | 0.087 s | 0.090 s | +3.45% |
+| copy_1m (<1 s runs) | 0.845 s | 0.865 s | +2.37% |
+| upd_del_auto_20k | 184.169 s | 187.538 s | +1.83% |
+| upd_del_tx_20k | 16.114 s | 16.611 s | **+3.08%** |
+| point_select_20k | 6.764 s | 6.916 s | **+2.25%** |
+| aggregate_x20 | 0.122 s | 0.120 s | −1.64% |
+
+Fix applied for the insert-path regression: guard registry fast path
+in `src/rt_watchdog.rs` — `ENABLED` atomic gate (registration is one
+relaxed load + return 0 when the watchdog was never spawned),
+`ThreadId` stored by value instead of `format!`, and
+`&'static Location` file/line stored instead of formatted strings
+(the `rt_watchdog` unit test now enables the registry explicitly).
+Rerun (optimized `branch2` binary, 5 alternations, `--only` the four
+>2%-candidate shapes; note `--only` skips upd_del_auto seeding, so
+upd_del_tx deletes actually hit rows in the rerun — branch-vs-main
+within the rerun is comparable, absolute times are not comparable to
+loop 1):
+
+| shape | main median | branch2 median | Δ |
+|-------|-------------|----------------|---|
+| insert_single_50k | 3.355 s | 3.384 s | **+0.9% — fixed** |
+| copy_1m (<1 s runs) | 0.845 s | 0.871 s | +3.1% (sub-second noise band) |
+| upd_del_tx_20k | 11.702 s | 12.269 s | **+4.8% — unexplained finding** |
+| point_select_20k | 7.114 s | 7.143 s | +0.4% |
+
+OPEN FINDING: upd_del_tx_20k is +3.08% in loop 1 and +4.8% in the
+rerun.  The tx path acquires commit/delete guards per statement
+inside explicit transactions; with the watchdog spawned (server
+binary) the enabled registry still costs per acquisition there.
+This was not fixed or control-run in round 2 (deadline) — it needs a
+dedicated control (e.g. registry-enabled main-equivalent build, or
+batching registration per transaction) before merge.  multirow/copy
+deltas are inside sub-second measurement noise but are reported, not
+dismissed.
+
+## R2-3. COMPRESS layout-CRC (item 3) — root cause narrowed, NOT fixed
+
+Root-cause progress: the leader's `repl_compress` captured the source
+`LayoutDesc` after settling only background **seals**
+(`wait_bg_seals`, exec.rs:2106), while follower apply settles bg
+seal+vacuum (`apply.rs:723-724`); `vacuum_entries` settles both
+(exec.rs:2761).  Fix landed: `bg_vacuum::wait_partitions_settled`
+before both `compress_entries` call sites in `repl_compress`
+(Raft-proposed and manual paths).  This part is correct and stays.
+
+But it is **insufficient**.  Soak final1 (fixed binary, COMPRESS back
+in lane) failed-stopped in ~30 s with CRCs **byte-identical to
+proof2**: leader recorded `parted_crc 3798976260 / body_crc
+2419641942`, followers computed `832652915 / 3295478418` (epoch 2,
+body_rows 1), at log index 39 — i.e. a deterministic leader-vs-
+follower divergence in seal-generation bytes by node role, not a
+timing race.  Remaining suspects: bg-seal fence/late-tail merge
+timing across state-machine batch boundaries, or job slots surviving
+a DROP+recreate of the same-name `wedge_maint_5` table.  Mechanism
+unproven.
+
+Repro status: `scripts/compress_repro.py` (20 rounds, 2000 rows +
+DELETEs, 3 nodes) **passes on both pre-fix and fixed binaries** on
+the quiet laptop — the vacuum publishes in ms there, so the race
+needs contention.  No deterministic Rust test was written; the
+pause hooks exist (`bg_vacuum::set_pause_for_root` points 2/3,
+`src/bg_vacuum.rs:154-215`, precedent `tests/review_recent.rs:826`)
+and a `#[ignore]`d cluster test using them is the owed follow-up.
+COMPRESS was therefore kept **out** of the final2 soak lane again.
+
+## R2-4. Final soak (item 4) — PARTIAL (48.5 of 60 min, clean)
+
+final1 (with COMPRESS) failed-stopped on the CRC fence above and was
+killed by exact PID.  final2 relaunched 15:59:10 UTC on the server
+(1-min load 0.37 at launch, <3 quiet-host requirement met at start),
+fixed binary, COMPRESS lane removed, 6 workers.  At the 16:48 UTC
+deadline the harness was frozen (`kill -STOP 3647589`) and the run
+stopped by PID; **achieved duration ≈48.5 min** (last minute_status
+elapsed 2883.3 s; applied_seq 30779 at that point, converged to
+**30862 on all three nodes** when queried at stop).
+
+Results: **0 STALLs** (probe gap never >20 s), **0 watchdog
+`runtime stalled` lines** in any node log, 4 admin-snapshot
+checkpoints (every ~10 min).  Per-table COUNT/SUM queried on all
+three nodes at stop — identical on all nodes: events 285763 rows
+(SUM qty 143066943, SUM px 71394765.80), trades_pk 3191 rows,
+plain_t 1390 rows (`manual_tables.json`).  `admin verify-data` on
+each stopped data dir: **rc 0 ×3, partitions=46, corrupt=0**
+(`manual_verify_node{1,2,3}.log`).
+
+Honest partial: physical file digests are **not byte-identical** —
+91 of 254 files differ per node pair, all in sealed-generation
+column files (`sym`, `sym.parted`, gen-000001/000002 files;
+`manual_digest.json`).  Logical contents are identical (counts/sums
+above) and verify-data is clean, but the harness's byte-identical
+file check fails.  This is the same family as the COMPRESS finding:
+per-node seal-generation bytes diverge at kill time (bg seal/vacuum
+jobs pending at SIGTERM differ by node) — it is **not** claimed as a
+pass.
+
+## R2-5. Negative control (exit gate §3) — DONE
+
+`verify-data` capability-to-fail, N=46 partitions / 203 COLUMN
+checks per run on final2/node1:
+- Attempt 1 (laptop): 1-byte flip in a WAL segment of a copy →
+  rc 0.  verify-data does not examine WAL.  (Recorded, not hidden.)
+- Attempt 2 (server): backup → 1-byte flip at offset 57352 in
+  `2026.12.14/events/gen-000001/qty` → `verify-data` **rc=1,
+  corrupt=1**, `MISMATCH len=114664 recorded_crc=0xc4fb48bb
+  computed_crc=0x479aa7e3` (`negctl-bad.log`) → restore from backup →
+  **rc=0, corrupt=0**.  The oracle fails on broken input and only on
+  broken input.
+
+Existing failure evidence, for the record: proof2/final1 node logs
+show the CompressPartition CRC fence firing (the check that caught
+the COMPRESS divergence), and repro1 stall captures show the probe
+watchdog firing on the pre-fix binary.
+
+## R2-6. Cleanup (round 2)
+
+Server: final1/final2 node PIDs killed by exact PID (3647589
+python, 3647590/3647617/3647643 nodes), ports 22151–22156 free;
+server `target/` and final1/final2 node data dirs deleted (79 GB
+free); `~/bench/wt-fix-wedge3-srv` remains at 41 MB (run logs,
+src copy) for the leader.  Laptop: own `/dev/shm` target and
+`wt-*` dirs deleted, port 22161 free.  Local: `r2.tgz`,
+`wedge3.tgz`, `wedge3fix.tgz` in the worktree root
+remain — local file deletion is permission-blocked in this
+environment; leader to remove.
+
+## What I did NOT do (round 2)
+
+- Full suite #2 — not run (suite #1 only: 2366 passed / 1 load-flake
+  failure, rerun green).  fmt and clippy were not rerun on round-2
+  edits; no evidence files exist for them in round 2.
+- Raft 3-node INSERT perf shape — not run.  Perf runs ≥5 s — not met
+  for copy_1m/multirow (sub-second).  Laptop load <2 at perf launch
+  — not met (4.12 1-min at loop-1 launch; stated, alternating design
+  mitigates but does not erase it).
+- upd_del_tx_20k +3–5% regression — not fixed, not control-run.  Open
+  finding above; do not merge on the assumption it is noise.
+- COMPRESS fix — the capture-settle change is in but proven
+  insufficient; deterministic repro and the owed `#[ignore]` Rust
+  test (bg_vacuum pause hooks) not written; 20-round under-load
+  verify not achieved (quiet-laptop repro passes pre- and post-fix,
+  i.e. it does not reproduce).
+- 60-minute soak — 48.5 min achieved, stopped at the deadline by
+  exact PID.  Byte-identical file check — FAILED (91/254 files);
+  logical identity + verify-data rc 0 are the actual evidence.
+- No commit/merge (leader's remit, unchanged).
