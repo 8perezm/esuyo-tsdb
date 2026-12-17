@@ -3573,6 +3573,27 @@ impl crate::Engine {
             if st.persisted_version == failed_version {
                 st.persisted_version = base.version;
             }
+            // R8 persist-injection finding: the rollback rewinds the
+            // catalog version, so the next mutation reuses
+            // `failed_version`. The stale persist_error recorded for
+            // that version must be dropped here, otherwise
+            // persist_roles_coalesced short-circuits every later
+            // commit at the reused version without ever retrying
+            // the write (permanent wedge after one .roles failure).
+            if st
+                .persist_error
+                .as_ref()
+                .is_some_and(|(v, _)| *v == failed_version)
+            {
+                st.persist_error = None;
+            }
+            if st
+                .pending
+                .as_ref()
+                .is_some_and(|p| p.version == failed_version)
+            {
+                st.pending = None;
+            }
             self.roles_commit_cond.notify_all();
         } else {
             // Chained case (roles7 note): a later mutation installed
@@ -3678,8 +3699,17 @@ impl crate::Engine {
         }
         if let Some(def) = ident.catalog.roles.get(&ident.current_user) {
             if def.createrole {
-                // CREATEROLE may administer non-superuser roles.
-                return ident.catalog.roles.get(target).is_none_or(|t| !t.superuser);
+                // CREATEROLE may administer non-superuser roles. The
+                // target check uses the EFFECTIVE role definition
+                // (R8-1): the virtual bootstrap superuser has no
+                // catalog row until materialized, so a raw
+                // `catalog.roles.get(target)` misses it and used to
+                // let CREATEROLE alter/drop/rename the bootstrap
+                // superuser. A nonexistent target still passes here
+                // and is refused as UndefinedRole downstream.
+                return self
+                    .role_def_in(&ident.catalog, target)
+                    .is_none_or(|t| !t.superuser);
             }
         }
         false
@@ -4112,10 +4142,28 @@ impl crate::Engine {
             Some(Some(pw)) => verifiers_for_role_password(pw, &name)?,
             _ => (String::new(), String::new()),
         };
-        let (cat, base, ticket) = self.mutate_catalog(|cat, _eng| {
+        let (cat, base, ticket) = self.mutate_catalog(|cat, eng| {
             for r in &opts.in_role {
-                if !cat.roles.contains_key(r) && r != &name {
-                    return Err(Error::UndefinedRole(r.clone()));
+                // R8-1: resolve IN ROLE targets through the effective
+                // role definition, not the raw catalog: the virtual
+                // bootstrap superuser exists (as a superuser) even
+                // without a catalog row. A non-superuser may not make
+                // a new role a member of a superuser role (that is a
+                // SET ROLE escalation path), and an unknown target is
+                // UndefinedRole as before.
+                match eng.role_def_in(cat, r) {
+                    None => {
+                        if r != &name {
+                            return Err(Error::UndefinedRole(r.clone()));
+                        }
+                    }
+                    Some(def) => {
+                        if def.superuser && !ident.superuser {
+                            return Err(permission_denied(format!(
+                                "must be superuser to create a role in superuser role \"{r}\""
+                            )));
+                        }
+                    }
                 }
             }
             let oid = cat.next_oid.max(11);
@@ -5189,7 +5237,15 @@ impl crate::Engine {
                 .get(&ident.current_user)
                 .is_some_and(|r| r.createrole);
             for r in &roles {
-                if !admin.contains(r) && !createrole {
+                // R8-1: CREATEROLE alone must not confer membership in
+                // a superuser role (checked on the effective def, so
+                // the virtual bootstrap superuser counts). Only an
+                // ADMIN OPTION holder (or a superuser, handled above)
+                // may grant/revoke a superuser role's membership.
+                let target_super = self
+                    .role_def_in(&ident.catalog, r)
+                    .is_some_and(|d| d.superuser);
+                if !admin.contains(r) && (!createrole || target_super) {
                     return Err(permission_denied(format!(
                         "must be superuser to grant role \"{r}\""
                     )));
@@ -6633,7 +6689,11 @@ impl crate::Engine {
             || crate::sql::pg_compat::is_virtual_name(lower.as_str())
     }
 
-    fn check_query_select(&self, ident: &IdentitySnapshot, query: &QueryPlan) -> Result<()> {
+    pub(crate) fn check_query_select(
+        &self,
+        ident: &IdentitySnapshot,
+        query: &QueryPlan,
+    ) -> Result<()> {
         // R5-1: one exhaustive walk collects tables, per-table
         // referenced columns (including inside every expression
         // subquery), and expanded views.

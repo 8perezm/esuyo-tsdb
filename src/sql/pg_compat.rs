@@ -1326,8 +1326,9 @@ pub(crate) fn rewrite_statement(engine: &crate::Engine, stmt: &mut sast::Stateme
     let mut alias_map: std::collections::HashMap<String, String> = std::collections::HashMap::new();
     collect_table_aliases_stmt(stmt, &mut alias_map);
     let catalog_only = statement_is_catalog_only(stmt);
+    let tainted_ctes = tainted_cte_names(engine, stmt);
     walk_statement_mut(stmt, &mut |expr: &mut sast::Expr| {
-        rewrite_expr(engine, expr, &alias_map, catalog_only);
+        rewrite_expr(engine, expr, &alias_map, catalog_only, &tainted_ctes);
         Ok(())
     })?;
     // Table-valued functions, SELECT-list SRFs, correlated-subquery
@@ -4112,6 +4113,7 @@ fn rewrite_expr(
     expr: &mut sast::Expr,
     alias_map: &std::collections::HashMap<String, String>,
     catalog_only: bool,
+    tainted_ctes: &std::collections::HashSet<String>,
 ) {
     // `alias.tableoid`: PostgreSQL exposes every relation's own oid as
     // the system column `tableoid`, but our virtual catalogs have no
@@ -4229,14 +4231,29 @@ fn rewrite_expr(
             // over user tables must reach the planner (which either
             // privilege-checks it or refuses it) — erasing it to NULL
             // here silently bypassed the column-privilege collector.
+            // R8-2: the old text-only gate also erased subqueries over
+            // CTEs (`WITH q AS (SELECT b FROM t) SELECT
+            // ARRAY(SELECT b FROM q)`): `q` is neither virtual nor an
+            // existing table, so it slipped through. The gate is now
+            // AST-based (every FROM relation of the subquery itself
+            // must be virtual/catalog or absent, recursing through
+            // derived tables and the subquery's own CTEs), refs to
+            // tainted statement CTEs (directly or transitively over
+            // user tables) disqualify, and a text scan catches user
+            // tables named only inside nested expressions (EXISTS /
+            // scalar subqueries in WHERE). Non-degraded subqueries
+            // reach the planner and its privilege collector.
             let catalog_only = match &f.args {
                 sast::FunctionArguments::Subquery(q) => {
-                    super::roles::extract_from_tables(&q.to_string())
-                        .iter()
-                        .all(|t| {
-                            is_virtual_name(t)
-                                || (!engine.table_exists(t) && !engine.view_exists(t))
-                        })
+                    query_is_catalog_only_or_no_from(q)
+                        && super::roles::extract_from_tables(&q.to_string())
+                            .iter()
+                            .all(|t| {
+                                let tl = t.to_ascii_lowercase();
+                                !tainted_ctes.contains(&tl)
+                                    && (is_virtual_name(&tl)
+                                        || (!engine.table_exists(t) && !engine.view_exists(t)))
+                            })
                 }
                 _ => false,
             };
@@ -7285,6 +7302,161 @@ fn tf_is_catalog_only(tf: &sast::TableFactor) -> bool {
             table_with_joins, ..
         } => twj_is_catalog_only(table_with_joins),
         _ => false,
+    }
+}
+
+/// `query_is_catalog_only`, plus subqueries with no FROM relations at
+/// all (`ARRAY(SELECT 1)`, `ARRAY(SELECT 'x' WHERE ...)`) count as
+/// catalog-only: they name no relation, so erasing them cannot hide
+/// a user-table read (nested expression subqueries naming user
+/// tables are caught separately by the caller's text scan).
+fn query_is_catalog_only_or_no_from(q: &sast::Query) -> bool {
+    if query_is_catalog_only(q) {
+        return true;
+    }
+    if let Some(with) = &q.with {
+        if !with
+            .cte_tables
+            .iter()
+            .all(|c| query_is_catalog_only_or_no_from(&c.query))
+        {
+            return false;
+        }
+    }
+    set_expr_is_catalog_only_or_no_from(&q.body)
+}
+
+fn set_expr_is_catalog_only_or_no_from(body: &sast::SetExpr) -> bool {
+    match body {
+        sast::SetExpr::Select(sel) => {
+            sel.from.is_empty() || sel.from.iter().all(twj_is_catalog_only)
+        }
+        sast::SetExpr::Values(_) => true,
+        sast::SetExpr::Query(q) => query_is_catalog_only_or_no_from(q),
+        sast::SetExpr::SetOperation { left, right, .. } => {
+            set_expr_is_catalog_only_or_no_from(left) && set_expr_is_catalog_only_or_no_from(right)
+        }
+        _ => false,
+    }
+}
+
+/// Names (lowercased) of CTEs defined anywhere in the statement whose
+/// bodies reach a user table — directly, transitively through other
+/// CTEs, or only inside a nested expression subquery. Recursive
+/// CTEs reference themselves in FROM, so they never qualify as
+/// catalog-only and are always tainted (conservative). Used by the
+/// ARRAY-subquery gate (R8-2) so a subquery over (or shadowing a
+/// virtual name with) a tainted CTE is never erased to NULL.
+fn tainted_cte_names(
+    engine: &crate::Engine,
+    stmt: &sast::Statement,
+) -> std::collections::HashSet<String> {
+    let mut defs: Vec<(String, sast::Query)> = Vec::new();
+    match stmt {
+        sast::Statement::Query(q) => collect_cte_defs_query(q, &mut defs),
+        sast::Statement::Insert(ins) => {
+            if let Some(src) = &ins.source {
+                collect_cte_defs_query(src, &mut defs);
+            }
+        }
+        _ => {}
+    }
+    let mut tainted: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for (name, body) in &defs {
+        let text_user_table = super::roles::extract_from_tables(&body.to_string())
+            .iter()
+            .any(|t| {
+                !is_virtual_name(&t.to_ascii_lowercase())
+                    && (engine.table_exists(t) || engine.view_exists(t))
+            });
+        if text_user_table || !query_is_catalog_only_or_no_from(body) {
+            tainted.insert(name.clone());
+        }
+    }
+    // Transitive: a CTE over a tainted CTE is tainted.
+    loop {
+        let mut changed = false;
+        for (name, body) in &defs {
+            if tainted.contains(name) {
+                continue;
+            }
+            if super::roles::extract_from_tables(&body.to_string())
+                .iter()
+                .any(|t| tainted.contains(&t.to_ascii_lowercase()))
+            {
+                tainted.insert(name.clone());
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    tainted
+}
+
+fn collect_cte_defs_query(q: &sast::Query, out: &mut Vec<(String, sast::Query)>) {
+    if let Some(with) = &q.with {
+        for cte in &with.cte_tables {
+            let name = cte
+                .alias
+                .name
+                .to_string()
+                .to_ascii_lowercase()
+                .trim_matches('"')
+                .to_string();
+            out.push((name, (*cte.query).clone()));
+            collect_cte_defs_query(&cte.query, out);
+        }
+    }
+    collect_cte_defs_set_expr(&q.body, out);
+    // WITH clauses inside expression subqueries (ARRAY / EXISTS /
+    // scalar) reachable from this query's expressions.
+    let _ = walk_query_read(q, &mut |e| {
+        match e {
+            sast::Expr::Subquery(sub) => collect_cte_defs_query(sub, out),
+            sast::Expr::Exists { subquery: sub, .. } => collect_cte_defs_query(sub, out),
+            sast::Expr::Function(f) => {
+                if let sast::FunctionArguments::Subquery(sub) = &f.args {
+                    collect_cte_defs_query(sub, out);
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    });
+}
+
+fn collect_cte_defs_set_expr(body: &sast::SetExpr, out: &mut Vec<(String, sast::Query)>) {
+    match body {
+        sast::SetExpr::Select(sel) => {
+            for tfj in &sel.from {
+                collect_cte_defs_twj(tfj, out);
+            }
+        }
+        sast::SetExpr::Query(q) => collect_cte_defs_query(q, out),
+        sast::SetExpr::SetOperation { left, right, .. } => {
+            collect_cte_defs_set_expr(left, out);
+            collect_cte_defs_set_expr(right, out);
+        }
+        _ => {}
+    }
+}
+
+fn collect_cte_defs_twj(tfj: &sast::TableWithJoins, out: &mut Vec<(String, sast::Query)>) {
+    collect_cte_defs_tf(&tfj.relation, out);
+    for j in &tfj.joins {
+        collect_cte_defs_tf(&j.relation, out);
+    }
+}
+
+fn collect_cte_defs_tf(tf: &sast::TableFactor, out: &mut Vec<(String, sast::Query)>) {
+    match tf {
+        sast::TableFactor::Derived { subquery, .. } => collect_cte_defs_query(subquery, out),
+        sast::TableFactor::NestedJoin {
+            table_with_joins, ..
+        } => collect_cte_defs_twj(table_with_joins, out),
+        _ => {}
     }
 }
 

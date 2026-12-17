@@ -13522,8 +13522,22 @@ impl<'a> ExprPlanner<'a> {
         }
         let (arg_asts, duplicate_treatment, agg_order) = match &f.args {
             sast::FunctionArguments::None => (Vec::new(), None, Vec::new()),
-            sast::FunctionArguments::Subquery(_) => {
-                return unsupported("function arguments as subqueries")
+            sast::FunctionArguments::Subquery(subq) => {
+                // R8-2: an ARRAY(subquery) over user tables is not
+                // evaluated by this planner, but it must still be
+                // privilege-checked first so an unauthorized caller
+                // gets PostgreSQL's 42501 (via the collector on the
+                // subquery plan) instead of a generic Unsupported —
+                // and never a silently-erased success. Catalog-only
+                // ARRAY subqueries were already degraded to NULL by
+                // pg_compat rewrite and never reach here.
+                if name.eq_ignore_ascii_case("array") {
+                    if let Ok(qp) = self.plan_subquery(subq) {
+                        let ident = super::roles::current_identity();
+                        self.engine.check_query_select(&ident, &qp)?;
+                    }
+                }
+                return unsupported("function arguments as subqueries");
             }
             sast::FunctionArguments::List(list) => {
                 // `array_agg(x ORDER BY y)` / `string_agg(x, d ORDER BY y)`:

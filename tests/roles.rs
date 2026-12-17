@@ -781,7 +781,36 @@ async fn gateway_role_smoke() {
         .await
         .unwrap_err();
     assert_eq!(err.code().map(|c| c.code()), Some("42501"), "{err}");
+    // R8-3: a read-only role may COPY ... TO STDOUT through the
+    // gateway (export is a read), while COPY ... FROM stays refused.
+    {
+        use futures::StreamExt;
+        let mut stream = Box::pin(
+            reader
+                .copy_out("COPY t TO STDOUT")
+                .await
+                .expect("reader COPY TO via gateway"),
+        );
+        let mut out = String::new();
+        while let Some(item) = stream.next().await {
+            out.push_str(&String::from_utf8_lossy(&item.expect("copy chunk")));
+        }
+        assert!(out.contains('1'), "{out}");
+    }
     drop(reader);
+    {
+        let denied = connect_as(gw_addr, "reader", "Reader!Passw0rd1")
+            .await
+            .expect("reader login");
+        // The gateway refuses COPY FROM for a read-only role as soon
+        // as the statement is parsed (42501, read-only at gateway).
+        let err = denied
+            .prepare("COPY t FROM STDIN")
+            .await
+            .expect_err("read-only COPY FROM refused at the gateway");
+        assert_eq!(err.code().map(|c| c.code()), Some("42501"), "{err}");
+        drop(denied);
+    }
 
     // writer role: INSERT works through the gateway
     let writer = connect_as(gw_addr, "writer", "Writer!Passw0rd1")
@@ -1375,6 +1404,67 @@ fn standalone_sequences() {
     let err = e.execute("SELECT nextval('s1')").unwrap_err();
     assert_ne!(sqlstate(&err), "42501", "{err}");
     e.execute("DROP SEQUENCE IF EXISTS s1").unwrap();
+}
+
+/// R8: `.roles` persist failure at role-DDL commit time (engine-level
+/// standalone path, where commit persists synchronously) must
+/// surface as an error and roll the in-memory catalog back — never
+/// leave memory ahead of disk. Covers ENOSPC (/dev/full tmp),
+/// a directory in place of `.roles`, and a read-only data dir.
+/// (In esuyo-server WAL mode durability is the WAL record and
+/// `.roles` is rewritten on replay, so the injection point there is
+/// restart/replay — covered by the crash harness.)
+#[cfg(unix)]
+#[test]
+fn r8_roles_persist_failure_rolls_back() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().to_path_buf();
+    let e = Engine::open(&root).unwrap();
+    e.execute("CREATE ROLE base1 LOGIN PASSWORD 'Str0ng!Passw0rd'")
+        .unwrap();
+    let roles_file = root.join(".roles");
+    assert!(roles_file.exists(), "baseline .roles written");
+
+    // ENOSPC: tmp path is a symlink to /dev/full.
+    std::os::unix::fs::symlink("/dev/full", root.join(".roles.tmp")).unwrap();
+    let err = e
+        .execute("CREATE ROLE enospc1 LOGIN PASSWORD 'Str0ng!Passw0rd'")
+        .unwrap_err();
+    assert_eq!(sqlstate(&err), "other", "{err}");
+    assert!(!e.role_can_login("enospc1"), "enospc1 must be rolled back");
+    assert!(e.role_def("enospc1").is_none());
+    std::fs::remove_file(root.join(".roles.tmp")).unwrap();
+
+    // Directory in place of the .roles file: rename onto it fails.
+    std::fs::rename(&roles_file, root.join(".roles.saved")).unwrap();
+    std::fs::create_dir(&roles_file).unwrap();
+    let err = e
+        .execute("CREATE ROLE dirfile1 LOGIN PASSWORD 'Str0ng!Passw0rd'")
+        .unwrap_err();
+    assert_eq!(sqlstate(&err), "other", "{err}");
+    assert!(e.role_def("dirfile1").is_none(), "dirfile1 rolled back");
+    std::fs::remove_dir(&roles_file).unwrap();
+    std::fs::rename(root.join(".roles.saved"), &roles_file).unwrap();
+
+    // Read-only data directory: tmp creation fails.
+    std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o555)).unwrap();
+    let res = e.execute("CREATE ROLE rodir1 LOGIN PASSWORD 'Str0ng!Passw0rd'");
+    std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(res.is_err(), "rodir1 create must fail: {res:?}");
+    assert!(e.role_def("rodir1").is_none(), "rodir1 rolled back");
+
+    // Good DDL works again, and only good DDL survives a restart.
+    e.execute("CREATE ROLE after1 LOGIN PASSWORD 'Str0ng!Passw0rd'")
+        .unwrap();
+    drop(e);
+    let e2 = Engine::open(&root).unwrap();
+    assert!(e2.role_can_login("after1"));
+    assert!(e2.role_can_login("base1"));
+    for gone in ["enospc1", "dirfile1", "rodir1"] {
+        assert!(!e2.role_can_login(gone), "{gone} must not persist");
+        assert!(e2.role_def(gone).is_none(), "{gone} must not persist");
+    }
 }
 
 /// Part 2b: a torn `.roles.tmp` left by kill -9 mid-persist is
@@ -3119,6 +3209,152 @@ fn role_password_policy_boundaries() {
         .execute("CREATE ROLE badver LOGIN PASSWORD 'SCRAM-SHA-256$junk'")
         .unwrap_err();
     assert_eq!(sqlstate(&err), "22023", "{err}");
+}
+
+/// R8-1 (CRITICAL): a CREATEROLE role must not administer the
+/// bootstrap superuser. The bootstrap role had no catalog row until
+/// materialized, and the target-superuser check read the raw
+/// catalog, so CREATEROLE could ALTER its password, DROP/RENAME it
+/// and grant itself membership in it — full takeover. Every target
+/// decision must use the effective role definition.
+#[test]
+fn r8_createrole_cannot_admin_bootstrap_superuser() {
+    let e = seeded();
+    e.execute("CREATE ROLE cr8 LOGIN CREATEROLE PASSWORD 'Str0ng!Passw0rd'")
+        .unwrap();
+    e.execute("CREATE ROLE plain8 LOGIN PASSWORD 'Str0ng!Passw0rd'")
+        .unwrap();
+    let sid_cr = 14101;
+    let sid_plain = 14102;
+    // Virtual bootstrap (no catalog row yet): all refused 42501.
+    for sql in [
+        "ALTER ROLE esuyo PASSWORD 'Hacked!Passw0rd1'",
+        "ALTER ROLE esuyo RENAME TO hackedboot",
+        "ALTER ROLE esuyo SET statement_timeout = '1s'",
+        "DROP ROLE esuyo",
+        "GRANT esuyo TO plain8",
+        "GRANT esuyo TO cr8 WITH ADMIN OPTION",
+        "CREATE ROLE sneaky LOGIN IN ROLE esuyo PASSWORD 'Str0ng!Passw0rd'",
+    ] {
+        let err = e.execute_as_user(sql, sid_cr, "cr8").unwrap_err();
+        assert_eq!(sqlstate(&err), "42501", "{sql}: {err}");
+    }
+    // A plain role cannot grant itself the bootstrap role either.
+    let err = e
+        .execute_as_user("GRANT esuyo TO plain8", sid_plain, "plain8")
+        .unwrap_err();
+    assert_eq!(sqlstate(&err), "42501", "{err}");
+    // Bootstrap identity unchanged, no sneaky membership created.
+    assert!(e.role_def("esuyo").is_some_and(|d| d.superuser));
+    assert!(!e.role_can_login("sneaky"));
+    // SET ROLE to the bootstrap role is refused (not a member).
+    assert!(e.execute_as_user("SET ROLE esuyo", sid_cr, "cr8").is_err());
+    // Legitimate CREATEROLE administration of non-superusers works.
+    e.execute_as_user(
+        "CREATE ROLE madebycr LOGIN PASSWORD 'Str0ng!Passw0rd'",
+        sid_cr,
+        "cr8",
+    )
+    .unwrap();
+    e.execute_as_user(
+        "ALTER ROLE plain8 PASSWORD 'Newpass!Passw0rd1'",
+        sid_cr,
+        "cr8",
+    )
+    .unwrap();
+    e.execute_as_user("GRANT plain8 TO madebycr", sid_cr, "cr8")
+        .unwrap();
+    // Materialized bootstrap row (superuser ALTER creates it): the
+    // same refusals hold, and the superuser itself can still ALTER.
+    e.execute("ALTER ROLE esuyo PASSWORD 'Boot!Passw0rd12'")
+        .unwrap();
+    assert!(e.verify_role_cleartext("esuyo", b"Boot!Passw0rd12"));
+    for sql in [
+        "ALTER ROLE esuyo PASSWORD 'Hacked!Passw0rd1'",
+        "DROP ROLE esuyo",
+        "GRANT esuyo TO plain8",
+    ] {
+        let err = e.execute_as_user(sql, sid_cr, "cr8").unwrap_err();
+        assert_eq!(sqlstate(&err), "42501", "materialized {sql}: {err}");
+    }
+    assert!(e.verify_role_cleartext("esuyo", b"Boot!Passw0rd12"));
+}
+
+/// R8-1 renamed-bootstrap case: after a legitimate superuser rename
+/// of the bootstrap role, the renamed (materialized) superuser is
+/// still protected from CREATEROLE administration.
+#[test]
+fn r8_createrole_cannot_admin_renamed_bootstrap() {
+    let e = seeded();
+    e.execute("ALTER ROLE esuyo RENAME TO rootboot").unwrap();
+    e.execute("CREATE ROLE cr9 LOGIN CREATEROLE PASSWORD 'Str0ng!Passw0rd'")
+        .unwrap();
+    for sql in [
+        "ALTER ROLE rootboot PASSWORD 'Hacked!Passw0rd1'",
+        "DROP ROLE rootboot",
+        "GRANT rootboot TO cr9",
+    ] {
+        let err = e.execute_as_user(sql, 14111, "cr9").unwrap_err();
+        assert_eq!(sqlstate(&err), "42501", "{sql}: {err}");
+    }
+    // The old virtual name must not become usable for takeover
+    // either (it resurrects as a virtual superuser; any refusal —
+    // permission or undefined — is safe here).
+    assert!(e
+        .execute_as_user("ALTER ROLE esuyo PASSWORD 'Hacked!Passw0rd1'", 14111, "cr9")
+        .is_err());
+}
+
+/// R8-2: ARRAY(subquery) over a CTE (or derived/shadowing/nested
+/// shapes) over an unauthorized table must reach the privilege
+/// collector and be refused — not be erased to NULL by the
+/// catalog-degrade gate in pg_compat rewrite. The direct and plain
+/// CTE shapes are refused 42501 (PostgreSQL parity); the remaining
+/// shapes must at minimum not succeed.
+#[test]
+fn r8_array_subquery_over_cte_refused_for_unprivileged() {
+    let e = seeded();
+    e.execute("CREATE ROLE nosel8 LOGIN PASSWORD 'Str0ng!Passw0rd'")
+        .unwrap();
+    e.execute("CREATE ROLE col8 LOGIN PASSWORD 'Str0ng!Passw0rd'")
+        .unwrap();
+    // col8 may read column a only; b is unauthorized.
+    e.execute("GRANT SELECT (a) ON t TO col8").unwrap();
+    let sid = 14121;
+    for sql in [
+        "SELECT ARRAY(SELECT b FROM t)",
+        "WITH q AS (SELECT b FROM t) SELECT ARRAY(SELECT b FROM q)",
+        "WITH q AS (SELECT b FROM t), r AS (SELECT b FROM q) SELECT ARRAY(SELECT b FROM r)",
+        "SELECT ARRAY(SELECT q2.b FROM (SELECT a, b, c FROM t) q2)",
+        "WITH pg_class AS (SELECT b FROM t) SELECT ARRAY(SELECT b FROM pg_class)",
+        "SELECT (SELECT b FROM t)",
+    ] {
+        let err = e.execute_as_user(sql, sid, "col8").unwrap_err();
+        assert_eq!(sqlstate(&err), "42501", "{sql}: {err}");
+    }
+    // No-privilege role: every shape refused (42501 where the
+    // collector decides; an Unsupported refusal is safe for the
+    // exotic shapes, silent success is not).
+    for sql in [
+        "SELECT ARRAY(SELECT b FROM t)",
+        "WITH q AS (SELECT b FROM t) SELECT ARRAY(SELECT b FROM q)",
+        "WITH q AS (SELECT b FROM t), r AS (SELECT b FROM q) SELECT ARRAY(SELECT b FROM r)",
+        "SELECT ARRAY(SELECT s.b FROM t, LATERAL (SELECT t.b) s)",
+        "WITH RECURSIVE q(n) AS (SELECT b FROM t UNION ALL SELECT n + 1 FROM q LIMIT 1) SELECT ARRAY(SELECT n FROM q)",
+        "SELECT a FROM t WHERE EXISTS (SELECT 1 FROM t t2 WHERE t2.b = 'x')",
+        "SELECT (SELECT b FROM t)",
+    ] {
+        let err = e.execute_as_user(sql, sid, "nosel8").unwrap_err();
+        assert!(
+            sqlstate(&err) == "42501" || sqlstate(&err) == "0A000" || sqlstate(&err) == "other",
+            "{sql}: {err}"
+        );
+    }
+    // The catalog-only degrade still works for the superuser.
+    e.execute("SELECT array_to_string(ARRAY(SELECT relname FROM pg_class), ',')")
+        .unwrap();
+    // And an authorized plain SELECT is unaffected.
+    e.execute_as_user("SELECT a FROM t", sid, "col8").unwrap();
 }
 
 /// A weak *configured* server password only warns at startup: the
