@@ -1,0 +1,23 @@
+oldD rows 5000000 load_ms 2711.7
+   agg_superuser_ms median 8.6862 best 8.3723
+   point_superuser_ms median 12.5609 best 11.6737
+   ins_point_superuser_ms median 0.501 best 0.3053
+   inserts_ms 35486.0 rate 2818.0
+   role_setup_error parse error: sql parser error: Expected: end of statement, found: LOGIN at Line: 1, Column: 20
+newD rows 5000000 load_ms 2747.0
+   agg_superuser_ms median 9.445 best 8.6383
+   agg_role_ms median 9.736 best 8.4739
+   point_superuser_ms median 12.0597 best 11.1531
+   point_role_ms median 15.7527 best 13.9408
+   ins_point_superuser_ms median 0.4274 best 0.2573
+   ins_point_role_ms median 0.3521 best 0.3165
+   inserts_ms 35623.7 rate 2807.1
+
+=== medians across runs ===
+agg_superuser_ms old 8.686196990311146 new 9.445023999433033
+agg_role_ms old None new 9.735984000144526
+point_superuser_ms old 12.560865012346767 new 12.059650995070115
+point_role_ms old None new 15.752727005747147
+ins_point_superuser_ms old 0.50099499640055 new 0.42739600758068264
+ins_point_role_ms old None new 0.3520720056258142
+inserts_ms old 35486.043341996265 new 35623.70342400391

@@ -1,0 +1,511 @@
+diff --git a/src/bg_vacuum.rs b/src/bg_vacuum.rs
+index 2ae35a3..7766d25 100644
+--- a/src/bg_vacuum.rs
++++ b/src/bg_vacuum.rs
+@@ -403,6 +403,33 @@ pub fn wait_all_settled(root: &Path) {
+     }
+ }
+ 
++/// Wait until every in-flight vacuum on the specific `(table, date)`
++/// partitions in `targets` has settled (published or failed),
++/// including jobs scheduled while waiting. Mirrors
++/// `bg_seal::wait_partitions_settled`; `root` is the engine data
++/// root and partition keys are `root/<date>/<table>`.
++pub(crate) fn wait_partitions_settled(root: &Path, targets: &[(String, Date)]) {
++    loop {
++        let signals: Vec<DoneSignal> = {
++            let state = coord().state.lock().expect("bg-vacuum state");
++            targets
++                .iter()
++                .filter_map(|(table, date)| {
++                    let part = root.join(date.to_string()).join(table);
++                    state.slots.get(&(part, *date)).map(|s| Arc::clone(&s.done))
++                })
++                .filter(|sig| !signal_done(sig))
++                .collect()
++        };
++        if signals.is_empty() {
++            return;
++        }
++        for signal in &signals {
++            let _ = settle_signal(signal, Duration::from_secs(30), &|| Ok(()));
++        }
++    }
++}
++
+ /// Wait out pending vacuums on `targets` that will shrink row counts.
+ pub fn wait_pending_vacuum(root: &Path, targets: &[(String, Date)]) {
+     let _ = wait_pending_vacuum_cancellable(root, targets, &|| Ok(()));
+diff --git a/src/ops.rs b/src/ops.rs
+index f8cb63a..0c54a4a 100644
+--- a/src/ops.rs
++++ b/src/ops.rs
+@@ -3025,7 +3025,14 @@ pub fn backup_data_dir_allow_corrupt(
+     // so a doomed run does not create `<src>/.lock` needlessly.
+     let _lock_guard = lock_for_offline("back up", src)?;
+ 
+-    let (dirs, files) = collect_tree(src)?;
++    let (dirs, mut files) = collect_tree(src)?;
++    // `.checksums` write-staging temps are never backup data (same
++    // predicate as the Raft snapshot walk): a crash orphan would
++    // otherwise ship in every offline backup forever.
++    files.retain(|rel| {
++        let name = rel.rsplit('/').next().unwrap_or(rel.as_str());
++        !crate::partition::is_checksums_staging_name(name)
++    });
+     // Round-3 MED / round-5 HIGH B: refuse to silently ship a source
+     // whose column files fail their `.checksums` sidecars — but do
+     // it without a second read pass. Sidecar/schema *metadata* is
+diff --git a/src/partition.rs b/src/partition.rs
+index 746f945..c56de8d 100644
+--- a/src/partition.rs
++++ b/src/partition.rs
+@@ -3737,9 +3737,11 @@ pub(crate) fn write_partition_checksums(storage: &Path, schema: &[ColumnDef]) ->
+     // unique suffix (still ending `.tmp`, so snapshot capture keeps
+     // its vanish-tolerance for in-flight staging) makes every
+     // writer's temp private; the rename race is gone at the source.
+-    // A crash mid-write leaves at most one small orphan temp, swept
+-    // by the next writer... (never swept live: deleting temps here
+-    // would recreate the race for in-flight writers).
++    // A crash mid-write leaves at most one small orphan temp per
++    // crashed writer; `sweep_orphan_checksums_temps` removes them at
++    // engine open (dead pid or older than an hour — never swept live
++    // here: deleting temps here would recreate the race for
++    // in-flight writers).
+     static CHECKSUMS_TMP_COUNTER: AtomicUsize = AtomicUsize::new(0);
+     let tmp = storage.join(format!(
+         ".checksums-{}-{}.tmp",
+@@ -3765,6 +3767,101 @@ pub(crate) fn write_partition_checksums(storage: &Path, schema: &[ColumnDef]) ->
+     Ok(())
+ }
+ 
++/// Parse a `.checksums-<pid>-<n>.tmp` staging name, returning the
++/// writer pid. The legacy fixed `.checksums.tmp` returns `None`
++/// here but is still staging (see [`is_checksums_staging_name`]).
++fn checksums_staging_pid(name: &str) -> Option<u32> {
++    let rest = name.strip_prefix(".checksums-")?.strip_suffix(".tmp")?;
++    let (pid, n) = rest.split_once('-')?;
++    if n.is_empty() || !n.bytes().all(|b| b.is_ascii_digit()) {
++        return None;
++    }
++    pid.parse::<u32>().ok()
++}
++
++/// Whether `name` is a `.checksums` write-staging temp (per-writer
++/// `.checksums-<pid>-<n>.tmp` or the legacy fixed `.checksums.tmp`).
++/// Such files are never snapshot/backup data.
++pub(crate) fn is_checksums_staging_name(name: &str) -> bool {
++    name == ".checksums.tmp" || checksums_staging_pid(name).is_some()
++}
++
++/// Whether `pid` names a live process (unix `kill(pid, 0)`; EPERM
++/// means alive but not ours to signal). Non-unix platforms cannot
++/// probe, so only the age rule below applies there.
++fn pid_alive(pid: u32) -> bool {
++    #[cfg(unix)]
++    {
++        if pid == 0 {
++            return true;
++        }
++        // SAFETY: kill with signal 0 only probes existence.
++        let rc = unsafe { libc::kill(pid as libc::pid_t, 0) };
++        if rc == 0 {
++            return true;
++        }
++        std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
++    }
++    #[cfg(not(unix))]
++    {
++        let _ = pid;
++        true
++    }
++}
++
++/// Sweep orphan `.checksums` staging temps under `root` (recursive,
++/// bounded depth). A temp is removed only when its writer pid is
++/// dead (and not ours) or it is older than one hour; fresh temps of
++/// live writers — including this process — always survive. Called
++/// at disk-engine open, after the root lock is held and only when
++/// not read-only, so no live writer in another process can be the
++/// lock holder. Best-effort: every error is ignored.
++pub(crate) fn sweep_orphan_checksums_temps(root: &Path) {
++    fn walk(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {
++        if depth > 6 {
++            return;
++        }
++        let Ok(entries) = fs::read_dir(dir) else {
++            return;
++        };
++        for entry in entries.flatten() {
++            let path = entry.path();
++            let Ok(ft) = entry.file_type() else { continue };
++            if ft.is_dir() {
++                walk(&path, depth + 1, out);
++            } else if ft.is_file() {
++                if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
++                    if is_checksums_staging_name(name) {
++                        out.push(path);
++                    }
++                }
++            }
++        }
++    }
++    let mut candidates = Vec::new();
++    walk(root, 0, &mut candidates);
++    let ours = std::process::id();
++    for path in candidates {
++        let name = path
++            .file_name()
++            .and_then(|n| n.to_str())
++            .unwrap_or_default()
++            .to_string();
++        let dead_writer = match checksums_staging_pid(&name) {
++            Some(pid) => pid != ours && !pid_alive(pid),
++            None => false, // legacy fixed name: age rule only
++        };
++        let stale = fs::metadata(&path)
++            .and_then(|m| m.modified())
++            .ok()
++            .and_then(|t| t.elapsed().ok())
++            .is_some_and(|age| age > std::time::Duration::from_secs(3600));
++        if dead_writer || stale {
++            let _ = fs::remove_file(&path);
++        }
++    }
++}
++
+ /// Refresh the sidecar of every partition under `root`
+ /// (`<root>/<date>/<table>` with a readable `.schema`). Partitions
+ /// that vanish mid-walk are skipped; genuine IO errors propagate
+diff --git a/src/repl/apply.rs b/src/repl/apply.rs
+index d14ac40..f85736d 100644
+--- a/src/repl/apply.rs
++++ b/src/repl/apply.rs
+@@ -209,6 +209,48 @@ fn collect_insert_targets(kind: &RecordKind, out: &mut Vec<(String, Date)>) -> b
+     }
+ }
+ 
++/// Collect the `(table, date)` partitions a `TxDmlCommit` touches
++/// (inserts, deletes and updates). Returns `true` only for a
++/// `TxDmlCommit` (or a `Batch` made solely of `TxDmlCommit`s plus
++/// layout-neutral `SeqAlloc`/`Noop` entries), so the caller can use
++/// the partition-scoped settle barrier for the touched partitions
++/// instead of the coarse root-wide `wait_all`. The commit's
++/// positions were fenced against the settled layout of exactly
++/// these partitions at build time (the leader settles them before
++/// taking commit guards), so waiting for all of them — not just
++/// vacuuming ones — is the targeted form of the old `wait_all`
++/// guarantee, and it avoids waiting on unrelated partitions whose
++/// publish needs a commit guard the manual-commit thread holds.
++fn collect_txdml_targets(kind: &RecordKind, out: &mut Vec<(String, Date)>) -> bool {
++    match kind {
++        RecordKind::TxDmlCommit(commit) => {
++            for t in &commit.tables {
++                for p in &t.inserts {
++                    out.push((t.table.clone(), p.date));
++                }
++                for p in &t.deletes {
++                    out.push((t.table.clone(), p.date));
++                }
++                for p in &t.updates {
++                    out.push((t.table.clone(), p.date));
++                }
++            }
++            true
++        }
++        RecordKind::SeqAlloc { .. } | RecordKind::Noop => true,
++        RecordKind::Batch { entries } => {
++            let mut inner: Vec<(String, Date)> = Vec::new();
++            if entries.iter().all(|e| collect_txdml_targets(e, &mut inner)) {
++                out.extend(inner);
++                true
++            } else {
++                false
++            }
++        }
++        _ => false,
++    }
++}
++
+ /// Crash simulation: after a schema change's data is fsynced but before
+ /// its epoch/applied marker is persisted. Both `persist_state` (via
+ /// `commit_schema_epochs`) and `mark_synced` (via `checkpoint_applied`) are
+@@ -664,6 +706,19 @@ impl crate::Engine {
+             if collect_insert_targets(&record.kind, &mut targets) {
+                 crate::bg_seal::wait_pending_vacuum(root, &targets);
+                 crate::bg_vacuum::wait_pending_vacuum(root, &targets);
++            } else if collect_txdml_targets(&record.kind, &mut targets) {
++                // Targeted settle (txdml3 deadlock fix): a manual-mode
++                // leader applies inline on the commit thread, which
++                // must not hold the table commit guard across this
++                // apply (a bg publish needs it) — the commit paths
++                // settle these partitions before taking commit guards
++                // and drop them before logging, so this wait on the
++                // apply thread can always complete. Followers/Raft
++                // apply on other threads and never held the guard.
++                targets.sort();
++                targets.dedup();
++                crate::bg_seal::wait_partitions_settled(root, &targets);
++                crate::bg_vacuum::wait_partitions_settled(root, &targets);
+             } else {
+                 crate::bg_seal::wait_all_settled(root);
+                 crate::bg_vacuum::wait_all_settled(root);
+diff --git a/src/sql/exec.rs b/src/sql/exec.rs
+index 4635e21..d23bf4f 100644
+--- a/src/sql/exec.rs
++++ b/src/sql/exec.rs
+@@ -11987,7 +11987,17 @@ fn copy_commit_pause_checkpoint() {}
+ fn manual_abort_tx(engine: &crate::Engine, table: &str, txid: u64) {
+     let handle = engine.lookup_table(table).ok();
+     let _delete = handle.as_ref().and_then(|h| h.delete_guard(None).ok());
++    // Take the commit guard only to keep the delete -> commit ->
++    // barrier/repl global order against concurrent writers, then
++    // DROP it before `log_and_apply` (txdml3 deadlock fix): the
++    // TxAbort apply settles bg work in
++    // `apply_log_record_inner_impl` while a publish needs this
++    // guard — holding it across wedges abort against publish.
++    // Apply (`tx_discard_registered`) re-takes it itself; the
++    // delete guard held here excludes the writers that could race
++    // that re-take.
+     let _commit = handle.as_ref().map(|h| h.commit_guard());
++    drop(_commit);
+     let _ = engine.log_and_apply(RecordKind::TxAbort { txid });
+ }
+ 
+@@ -13229,7 +13239,6 @@ impl CopyTxState {
+         // repl write lock this path holds. Locks are reentrant for
+         // the same-thread apply below.
+         let _delete = handle.delete_guard(cancel)?;
+-        let _commit = handle.commit_guard();
+         // Barrier first: no INSERT record may sit
+         // appended-but-unapplied ahead of the commit marker (its
+         // Segment starts allocate against the visible counts here).
+@@ -13247,13 +13256,35 @@ impl CopyTxState {
+         if !state.is_write_allowed() {
+             return Err(state.read_only_error());
+         }
++        // Targeted settle BEFORE the commit guard (txdml3 deadlock
++        // fix): a bg-seal/vacuum publish for a touched partition
++        // needs the commit guard to settle, and the inline apply
++        // below settles in `apply_log_record_inner_impl` — holding
++        // the guard across that wait (the old order) wedges commit
++        // against publish. Settling the touched partitions here
++        // (delete+barrier+repl held, commit free) lets publishes
++        // finish; verify + `commit_parts` then run under the guard,
++        // which drops before log+apply (apply re-takes it itself;
++        // the delete guard still excludes interleaving writers).
++        if let Some(root) = engine.root() {
++            let targets: Vec<(String, Date)> = self
++                .tracks
++                .keys()
++                .map(|d| (handle.name().to_string(), *d))
++                .collect();
++            crate::bg_seal::wait_partitions_settled(root, &targets);
++            crate::bg_vacuum::wait_partitions_settled(root, &targets);
++        }
++        let _commit = handle.commit_guard();
+         self.verify_unique_prepared(engine, handle, &prepared, cancel)?;
+         drop(prepared);
++        let partitions = self.commit_parts(handle)?;
++        drop(_commit);
+         let rec = engine.log_and_apply_batch_locked(vec![RecordKind::TxCommit {
+             txid: self.txid,
+             table: self.table.clone(),
+             schema_version: self.schema_version,
+-            partitions: self.commit_parts(handle)?,
++            partitions,
+         }])?;
+         if timing {
+             eprintln!(
+@@ -13831,7 +13862,6 @@ fn commit_txs_group_manual(
+     let mut _commit_guards = Vec::with_capacity(txs.len());
+     for &idx in &order {
+         _delete_guards.push(txs[idx].1.delete_guard(cancel)?);
+-        _commit_guards.push(txs[idx].1.commit_guard());
+     }
+     let _barrier = state.pipeline_barrier_begin_cancellable(&|| check_token(cancel))?;
+     let _lock = lock_repl_write_cancellable(engine, cancel)?;
+@@ -13839,6 +13869,25 @@ fn commit_txs_group_manual(
+     if !state.is_write_allowed() {
+         return Err(state.read_only_error());
+     }
++    // Targeted settle BEFORE the commit guards + drop them before
++    // log+apply (txdml3 deadlock fix, same as `commit_manual`): a
++    // bg publish needs a commit guard to settle, and the inline
++    // apply settles — holding the guards across it wedges.
++    if let Some(root) = engine.root() {
++        let mut targets: Vec<(String, Date)> = Vec::new();
++        for (tx, handle) in txs.iter() {
++            for d in tx.tracks.keys() {
++                targets.push((handle.name().to_string(), *d));
++            }
++        }
++        targets.sort();
++        targets.dedup();
++        crate::bg_seal::wait_partitions_settled(root, &targets);
++        crate::bg_vacuum::wait_partitions_settled(root, &targets);
++    }
++    for &idx in &order {
++        _commit_guards.push(txs[idx].1.commit_guard());
++    }
+     for (tx, handle) in txs.iter() {
+         CopyTxState::precheck_tx_group(tx, handle, engine, cancel)?;
+     }
+@@ -13851,11 +13900,12 @@ fn commit_txs_group_manual(
+             partitions: tx.commit_parts(handle)?,
+         });
+     }
++    drop(_commit_guards);
+     let rec = engine.log_and_apply_batch_locked(entries)?;
+     let ack = engine.wait_ack_mode(rec.seq);
+-    // Decision logged + applied: release the table guards (they
+-    // borrow `txs`) before taking the outcomes out mutably.
+-    drop(_commit_guards);
++    // Decision logged + applied: release the delete guards (they
++    // borrow `txs`) before taking the outcomes out mutably. (Commit
++    // guards already dropped before log+apply above.)
+     drop(_delete_guards);
+     let mut outcomes: Vec<Option<TxOutcome>> = Vec::with_capacity(txs.len());
+     for (tx, _) in txs.iter_mut() {
+diff --git a/src/sql/explicit_tx.rs b/src/sql/explicit_tx.rs
+index f9d90b4..f22b7f9a 100644
+--- a/src/sql/explicit_tx.rs
++++ b/src/sql/explicit_tx.rs
+@@ -1913,6 +1913,41 @@ impl crate::Engine {
+             return Ok(0);
+         }
+         let mode = crate::sql::exec::copy_tx_mode(self)?;
++        // Partitions this commit touches (insert/delete/update
++        // dates per table): the replicated arms settle background
++        // seal/vacuum work on exactly these BEFORE taking any
++        // commit guard (txdml3 deadlock fix — a bg publish needs
++        // the commit guard, so settling under it wedges against
++        // the settle wait in apply).
++        let mut settle_targets: Vec<(String, crate::types::Date)> = Vec::new();
++        {
++            let mut staged_by_key: BTreeMap<String, &StagedTable> = BTreeMap::new();
++            for (k, v) in tables {
++                staged_by_key.insert(k.to_ascii_lowercase(), v);
++            }
++            let mut disk_by_key: BTreeMap<String, &DiskTableOverlay> = BTreeMap::new();
++            for (k, v) in disk {
++                disk_by_key.insert(k.to_ascii_lowercase(), v);
++            }
++            for (key, handle) in &handles {
++                let name = handle.name().to_string();
++                if let Some(s) = staged_by_key.get(key) {
++                    for date in s.partitions.keys() {
++                        settle_targets.push((name.clone(), *date));
++                    }
++                }
++                if let Some(o) = disk_by_key.get(key) {
++                    for date in o.deleted.keys() {
++                        settle_targets.push((name.clone(), *date));
++                    }
++                    for date in o.updated.keys() {
++                        settle_targets.push((name.clone(), *date));
++                    }
++                }
++            }
++        }
++        settle_targets.sort();
++        settle_targets.dedup();
+         match mode {
+             crate::sql::exec::CopyTxMode::Standalone => {
+                 // Same guard order as the Raft group commit
+@@ -1955,13 +1990,27 @@ impl crate::Engine {
+                     .ok_or_else(|| Error::Repl("replication not configured".into()))?;
+                 // Guard order (docs/design/RAFT-COMMIT-GUARDS.md):
+                 // delete guards (sorted) -> pipeline barrier ->
+-                // commit guards (sorted) -> repl write lock ->
+-                // precheck/submit. Manual apply runs inline on
++                // repl write lock -> targeted bg settle -> commit
++                // guards (sorted) -> precheck/submit -> DROP commit
++                // guards -> log+apply. Manual apply runs inline on
+                 // this thread under the repl lock; the delete
+                 // guards keep the commit-time PK/UNIQUE
+                 // revalidation atomic against concurrent
+                 // check-then-append writers, and stay held across
+                 // the ack wait (apply never takes them).
++                //
++                // txdml3 deadlock fix: the commit guards must NOT
++                // be held across the inline apply's settle wait —
++                // a bg-seal/vacuum publish needs the commit guard
++                // to signal done, so holding it here wedged the
++                // commit against the publish forever (the merge's
++                // FOLLOW-UP hang in high4). Settling the touched
++                // partitions BEFORE taking the guards frees the
++                // publish, and dropping the guards before
++                // `log_and_apply_locked` lets apply's own targeted
++                // settle (apply.rs) complete; the delete guards +
++                // repl write lock still exclude every writer that
++                // could interleave a layout change.
+                 let _delete_guards: Vec<_> = handles
+                     .iter()
+                     .map(|(_, h)| h.delete_guard(cancel))
+@@ -1969,20 +2018,28 @@ impl crate::Engine {
+                 let _barrier = state.pipeline_barrier_begin_cancellable(&|| {
+                     crate::sql::cancel::check_token(cancel)
+                 })?;
+-                let _commit_guards: Vec<_> =
+-                    handles.iter().map(|(_, h)| h.commit_guard()).collect();
+                 let _lock = crate::sql::exec::lock_repl_write_cancellable(self, cancel)?;
+                 if !state.is_write_allowed() {
+                     return Err(state.read_only_error());
+                 }
++                if let Some(root) = self.root() {
++                    crate::bg_seal::wait_partitions_settled(root, &settle_targets);
++                    crate::bg_vacuum::wait_partitions_settled(root, &settle_targets);
++                }
++                let mut _commit_guards: Vec<_> =
++                    handles.iter().map(|(_, h)| h.commit_guard()).collect();
+                 let (commit, rows) = self.build_tx_dml_commit(&handles, tables, disk)?;
+                 if commit.tables.is_empty() {
+                     return Ok(0);
+                 }
+                 crate::sql::cancel::check_token(cancel)?;
++                // Serialization point passed (record built under
++                // guards + repl lock): release the commit guards so
++                // the inline apply's settle and any racing publish
++                // can take them; delete guards stay held.
++                drop(_commit_guards);
+                 let rec =
+                     self.log_and_apply_locked(crate::repl::RecordKind::TxDmlCommit(commit))?;
+-                drop(_commit_guards);
+                 self.wait_ack_mode(rec.seq)?;
+                 Ok(rows)
+             }
+@@ -2017,6 +2074,16 @@ impl crate::Engine {
+                     }
+                     let _gate = rt.lock_write_gate();
+                     let _barrier = rt.pipeline_barrier_begin(&state)?;
++                    // Targeted settle before commit guards (txdml3
++                    // deadlock fix, same as the Manual arm): no bg
++                    // publish for a touched partition may be in
++                    // flight when the layout fences below are
++                    // captured, and the publish needs the commit
++                    // guard, so settle first while it is free.
++                    if let Some(root) = self.root() {
++                        crate::bg_seal::wait_partitions_settled(root, &settle_targets);
++                        crate::bg_vacuum::wait_partitions_settled(root, &settle_targets);
++                    }
+                     let mut _commit_guards = Vec::with_capacity(handles.len());
+                     for (_, h) in &handles {
+                         _commit_guards.push(h.commit_guard());
+diff --git a/src/sql/mod.rs b/src/sql/mod.rs
+index 3736478..585d479 100644
+--- a/src/sql/mod.rs
++++ b/src/sql/mod.rs
+@@ -373,6 +373,12 @@ impl Engine {
+         if options.replication.is_some() {
+             db.set_auto_seal_allowed(false);
+         }
++        // Orphan `.checksums` staging sweep (STEP 4): the root lock
++        // is held here (Database::open took it) and a read-only open
++        // shares another process's lock, so only sweep as the writer.
++        if !db.is_read_only() {
++            crate::partition::sweep_orphan_checksums_temps(&root_buf);
++        }
+         let sequences = Arc::new(sequences::SequenceAllocator::new(Some(root_buf.clone())));
+         let engine = Engine {
+             catalog: RwLock::new(BTreeMap::new()),

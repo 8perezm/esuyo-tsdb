@@ -1,0 +1,227 @@
+[
+ {
+  "group": "prep",
+  "label": "PG:prepared_after_revoke",
+  "pg": [],
+  "es": [
+   "err",
+   "42501",
+   "permission denied for view r5pv"
+  ],
+  "severity": "OK",
+  "note": "prepare=('ok', 'PREPARE') first_exec=('ok', 'rows:2') | expected=err got=err"
+ },
+ {
+  "group": "prep",
+  "label": "ES:prepared_after_revoke",
+  "pg": [],
+  "es": [
+   "err",
+   "0A000",
+   "unsupported SQL: statement starting EXECUTE r5pp"
+  ],
+  "severity": "OK",
+  "note": "prepare=('err', '0A000', 'unsupported SQL: statement starting PREPARE r5pp AS SELECT * FROM r5pv') first_exec=('err', '0A000', 'unsupported SQL: statement starting EXECUTE r5pp') | expected=err got=err"
+ },
+ {
+  "group": "extended",
+  "label": "PG:before_revoke_iter6",
+  "pg": [],
+  "es": [
+   "ok",
+   "rows:1"
+  ],
+  "severity": "OK",
+  "note": "expected=ok got=ok"
+ },
+ {
+  "group": "extended",
+  "label": "PG:after_revoke_prepared",
+  "pg": [],
+  "es": [
+   "err",
+   "42501",
+   "permission denied for view r5pv"
+  ],
+  "severity": "OK",
+  "note": "expected=err got=err"
+ },
+ {
+  "group": "extended",
+  "label": "ES:before_revoke_iter6",
+  "pg": [],
+  "es": [
+   "ok",
+   "rows:1"
+  ],
+  "severity": "OK",
+  "note": "expected=ok got=ok"
+ },
+ {
+  "group": "extended",
+  "label": "ES:after_revoke_prepared",
+  "pg": [],
+  "es": [
+   "err",
+   "42501",
+   "permission denied for table r5pv"
+  ],
+  "severity": "OK",
+  "note": "expected=err got=err"
+ },
+ {
+  "group": "cursor",
+  "label": "PG:fetch_after_revoke",
+  "pg": [],
+  "es": [
+   "ok",
+   "rows:1"
+  ],
+  "severity": "OK",
+  "note": "first_fetch=('ok', 'rows:1') (PG allows open cursor to finish) | expected=ok got=ok"
+ },
+ {
+  "group": "cursor",
+  "label": "ES",
+  "pg": [],
+  "es": [],
+  "severity": "INFO",
+  "note": "unsupported SQL: statement starting DECLARE rc CURSOR FOR SELECT * FROM r5pv"
+ },
+ {
+  "group": "copy",
+  "label": "PG:copy_view_to",
+  "pg": [],
+  "es": [
+   "err",
+   "XXXX",
+   "AttributeError: 'memoryview' object has no attribute 'splitlines'"
+  ],
+  "severity": "SECURITY",
+  "note": "expected=ok got=err"
+ },
+ {
+  "group": "copy",
+  "label": "PG:copy_view_after_revoke",
+  "pg": [],
+  "es": [
+   "err",
+   "?????",
+   "sending query failed: another command is already in progress"
+  ],
+  "severity": "OK",
+  "note": "expected=err got=err"
+ },
+ {
+  "group": "copy",
+  "label": "ES:copy_view_to",
+  "pg": [],
+  "es": [
+   "err",
+   "XXXX",
+   "AttributeError: 'memoryview' object has no attribute 'splitlines'"
+  ],
+  "severity": "SECURITY",
+  "note": "expected=ok got=err"
+ },
+ {
+  "group": "copy",
+  "label": "ES:copy_view_after_revoke",
+  "pg": [],
+  "es": [
+   "err",
+   "?????",
+   "sending query failed: another command is already in progress"
+  ],
+  "severity": "OK",
+  "note": "expected=err got=err"
+ },
+ {
+  "group": "replace",
+  "label": "PG:nonowner_replace_view",
+  "pg": [],
+  "es": [
+   "err",
+   "42501",
+   "must be owner of view r5pv"
+  ],
+  "severity": "OK",
+  "note": "expected=err got=err"
+ },
+ {
+  "group": "replace",
+  "label": "ES:nonowner_replace_view",
+  "pg": [],
+  "es": [
+   "err",
+   "42501",
+   "must be owner of table r5pv"
+  ],
+  "severity": "OK",
+  "note": "expected=err got=err"
+ },
+ {
+  "group": "udf",
+  "label": "PG:create_udf",
+  "pg": [],
+  "es": [],
+  "severity": "INFO",
+  "note": "('ok', 'CREATE FUNCTION')"
+ },
+ {
+  "group": "udf",
+  "label": "PG:udf_in_outer_where",
+  "pg": [],
+  "es": [],
+  "severity": "INFO",
+  "note": "('err', '42501', 'permission denied for table r5log')"
+ },
+ {
+  "group": "udf",
+  "label": "ES:create_udf",
+  "pg": [],
+  "es": [],
+  "severity": "INFO",
+  "note": "('ok', 'CREATE FUNCTION')"
+ },
+ {
+  "group": "udf",
+  "label": "ES:udf_in_outer_where",
+  "pg": [],
+  "es": [],
+  "severity": "INFO",
+  "note": "('err', '22012', 'division by zero')"
+ },
+ {
+  "group": "matview",
+  "label": "PG",
+  "pg": [],
+  "es": [],
+  "severity": "INFO",
+  "note": "('ok', 'SELECT 2')"
+ },
+ {
+  "group": "matview",
+  "label": "ES",
+  "pg": [],
+  "es": [],
+  "severity": "INFO",
+  "note": "('err', '0A000', 'unsupported SQL: CREATE MATERIALIZED VIEW')"
+ },
+ {
+  "group": "explain-analyze",
+  "label": "PG",
+  "pg": [],
+  "es": [],
+  "severity": "INFO",
+  "note": "('ok', 'rows:6')"
+ },
+ {
+  "group": "explain-analyze",
+  "label": "ES",
+  "pg": [],
+  "es": [],
+  "severity": "INFO",
+  "note": "('ok', 'rows:6')"
+ }
+]

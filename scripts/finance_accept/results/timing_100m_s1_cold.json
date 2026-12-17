@@ -1,0 +1,306 @@
+{
+ "phase": "timing",
+ "scale": "100M",
+ "entries": [
+  {
+   "id": "A02",
+   "cat": "aggregates",
+   "desc": "average trade price per symbol",
+   "times": {
+    "cold": 0.26
+   },
+   "rows": 200,
+   "error": null,
+   "sql": "SELECT sym, avg(px) FROM trades GROUP BY sym ORDER BY sym",
+   "rss_mb": 1162.6328125
+  },
+  {
+   "id": "A06",
+   "cat": "aggregates",
+   "desc": "min/max trade price per symbol",
+   "times": {
+    "cold": 0.359
+   },
+   "rows": 200,
+   "error": null,
+   "sql": "SELECT sym, min(px), max(px) FROM trades GROUP BY sym ORDER BY sym",
+   "rss_mb": 1162.7421875
+  },
+  {
+   "id": "A10",
+   "cat": "aggregates",
+   "desc": "count of distinct venues used per symbol",
+   "times": {
+    "cold": 31.104
+   },
+   "rows": 200,
+   "error": null,
+   "sql": "SELECT sym, count(DISTINCT venue) FROM trades GROUP BY sym ORDER BY sym",
+   "rss_mb": 1535.171875
+  },
+  {
+   "id": "B-15m",
+   "cat": "bars_sample_by",
+   "desc": "OHLCV bars SAMPLE BY 15m",
+   "times": {
+    "cold": 0.565
+   },
+   "rows": 101894,
+   "error": null,
+   "sql": "SELECT ts, sym, first(px), max(px), min(px), last(px), sum(qty), count(*) FROM trades SAMPLE BY 15m ORDER BY ts, sym",
+   "rss_mb": 3106.78125
+  },
+  {
+   "id": "B-bars1m-daily",
+   "cat": "bars_tables",
+   "desc": "daily close/volume from stored 1m bars",
+   "times": {
+    "cold": 0.016
+   },
+   "rows": 3919,
+   "error": null,
+   "sql": "SELECT sym, date_trunc('day', ts) AS d, last(close), sum(volume) FROM bars_1m GROUP BY sym, d ORDER BY sym, d",
+   "rss_mb": 3142.359375
+  },
+  {
+   "id": "C03",
+   "cat": "latest_on",
+   "desc": "last trade per symbol before day 10 (WHERE after)",
+   "times": {
+    "cold": 0.004
+   },
+   "rows": 200,
+   "error": null,
+   "sql": "SELECT sym, ts, px FROM trades LATEST ON ts PARTITION BY sym WHERE ts < '2026-03-09' ORDER BY sym",
+   "rss_mb": 3142.421875
+  },
+  {
+   "id": "G05",
+   "cat": "returns_vol",
+   "desc": "correlation of trade px and qty per symbol",
+   "times": {
+    "cold": 16.406
+   },
+   "rows": 200,
+   "error": null,
+   "sql": "SELECT sym, corr(px, qty) FROM trades GROUP BY sym ORDER BY sym",
+   "rss_mb": 3142.421875
+  },
+  {
+   "id": "H-pc99",
+   "cat": "percentiles",
+   "desc": "percentile_cont(0.99) trade px per sym",
+   "times": {
+    "cold": 1.15
+   },
+   "rows": 200,
+   "error": null,
+   "sql": "SELECT sym, percentile_cont(0.99) WITHIN GROUP (ORDER BY px) FROM trades GROUP BY sym ORDER BY sym",
+   "rss_mb": 3176.3671875
+  },
+  {
+   "id": "H-spread-p95",
+   "cat": "percentiles",
+   "desc": "p95 quoted spread per symbol",
+   "times": {
+    "cold": 23.825
+   },
+   "rows": 200,
+   "error": null,
+   "sql": "SELECT sym, percentile_cont(0.95) WITHIN GROUP (ORDER BY ask - bid) FROM quotes GROUP BY sym ORDER BY sym",
+   "rss_mb": 8542.48828125
+  },
+  {
+   "id": "I04",
+   "cat": "topn",
+   "desc": "highest-priced trades",
+   "times": {
+    "cold": 2.01
+   },
+   "rows": 10,
+   "error": null,
+   "sql": "SELECT ts, sym, px, qty FROM trades ORDER BY px DESC, ts, sym LIMIT 10",
+   "rss_mb": 8621.8125
+  },
+  {
+   "id": "J01",
+   "cat": "orders_fills",
+   "desc": "order count by status",
+   "times": {
+    "cold": 0.007
+   },
+   "rows": 3,
+   "error": null,
+   "sql": "SELECT status, count(*) FROM orders GROUP BY status ORDER BY status",
+   "rss_mb": 8626.13671875
+  },
+  {
+   "id": "J05",
+   "cat": "orders_fills",
+   "desc": "fill ratio by venue (filled qty / child qty)",
+   "times": {
+    "cold": 0.18
+   },
+   "rows": 5,
+   "error": null,
+   "sql": "SELECT o.venue, sum(f.qty) / sum(o.qty) FROM orders o LEFT JOIN fills f ON f.order_id = o.order_id GROUP BY o.venue ORDER BY o.venue",
+   "rss_mb": 8705.9453125
+  },
+  {
+   "id": "K01",
+   "cat": "calendar_corp_tz",
+   "desc": "open days in window from calendar table",
+   "times": {
+    "cold": 0.002
+   },
+   "rows": 1,
+   "error": null,
+   "sql": "SELECT count(*) FROM calendar WHERE ts >= '2026-03-02' AND ts < '2026-03-28' AND is_open",
+   "rss_mb": 8706.16015625
+  },
+  {
+   "id": "K06",
+   "cat": "calendar_corp_tz",
+   "desc": "9:30 ET open on DST days: literal conversions",
+   "times": {
+    "cold": 0.001
+   },
+   "rows": 1,
+   "error": null,
+   "sql": "SELECT TIMESTAMP '2026-03-06 09:30:00' AT TIME ZONE 'America/New_York', TIMESTAMP '2026-03-09 09:30:00' AT TIME ZONE 'America/New_York'",
+   "rss_mb": 8706.35546875
+  },
+  {
+   "id": "K10",
+   "cat": "calendar_corp_tz",
+   "desc": "to_char day formatting on calendar",
+   "times": {
+    "cold": 0.0
+   },
+   "rows": 4,
+   "error": null,
+   "sql": "SELECT to_char(ts, 'YYYY-MM-DD') AS d FROM calendar WHERE is_open AND ts >= '2026-03-02' AND ts < '2026-03-06' ORDER BY d",
+   "rss_mb": 8706.35546875
+  },
+  {
+   "id": "L04",
+   "cat": "scalars",
+   "desc": "xbar(5, qty): rounded-down size buckets",
+   "times": {
+    "cold": 6.027
+   },
+   "rows": 5,
+   "error": null,
+   "sql": "SELECT xbar(5, qty) AS b, count(*) FROM trades GROUP BY b ORDER BY b LIMIT 5",
+   "rss_mb": 8713.3046875
+  },
+  {
+   "id": "L08",
+   "cat": "scalars",
+   "desc": "power/sqrt: avg sqrt(px) per symbol",
+   "times": {
+    "cold": 2.043
+   },
+   "rows": 200,
+   "error": null,
+   "sql": "SELECT sym, avg(sqrt(px)) FROM trades GROUP BY sym ORDER BY sym",
+   "rss_mb": 8713.31640625
+  },
+  {
+   "id": "M03",
+   "cat": "cte_subquery",
+   "desc": "scalar subquery: symbols priced above global max/2",
+   "times": {
+    "cold": 1.085
+   },
+   "rows": 8,
+   "error": null,
+   "sql": "SELECT sym FROM symbols WHERE sym IN (SELECT sym FROM trades WHERE px > (SELECT max(px) / 2 FROM trades)) ORDER BY sym",
+   "rss_mb": 8867.1953125
+  },
+  {
+   "id": "O02",
+   "cat": "edges",
+   "desc": "single-symbol day slice with ORDER BY ts DESC LIMIT",
+   "times": {
+    "cold": 0.051
+   },
+   "rows": 5,
+   "error": null,
+   "sql": "SELECT ts, px, qty FROM trades WHERE sym = 'AAPL' AND ts >= '2026-03-02' AND ts < '2026-03-03' ORDER BY ts DESC LIMIT 5",
+   "rss_mb": 8867.1953125
+  },
+  {
+   "id": "O06",
+   "cat": "edges",
+   "desc": "quote staleness: avg seconds since previous quote per sym",
+   "times": {
+    "cold": 163.444
+   },
+   "rows": 200,
+   "error": null,
+   "sql": "SELECT sym, avg(deltas_sec) FROM (SELECT sym, extract(epoch from ts) - lag(extract(epoch from ts)) OVER (PARTITION BY sym ORDER BY ts) AS deltas_sec FROM quotes) s GROUP BY sym ORDER BY sym",
+   "rss_mb": 16301.2890625
+  },
+  {
+   "id": "P-vwapb-1h",
+   "cat": "bars_sample_by",
+   "desc": "VWAP in each 1h bar",
+   "times": {
+    "cold": 4.074
+   },
+   "rows": 27433,
+   "error": null,
+   "sql": "SELECT ts, sym, vwap(px, qty) FROM trades SAMPLE BY 1h ORDER BY ts, sym",
+   "rss_mb": 13267.96875
+  },
+  {
+   "id": "P-quote-imbalance",
+   "cat": "quotes_stats",
+   "desc": "avg L1 size imbalance bsz/(bsz+asz)",
+   "times": {
+    "cold": 134.112
+   },
+   "rows": 200,
+   "error": null,
+   "sql": "SELECT sym, avg(bsz * 1.0 / (bsz + asz)) FROM quotes GROUP BY sym ORDER BY sym",
+   "rss_mb": 14794.22265625
+  },
+  {
+   "id": "P-tz-literal-hours",
+   "cat": "calendar_corp_tz",
+   "desc": "extract hour of 09:30 ET literals",
+   "times": {
+    "cold": 0.001
+   },
+   "rows": 1,
+   "error": null,
+   "sql": "SELECT extract(hour from (TIMESTAMP '2026-03-06 09:30:00' AT TIME ZONE 'America/New_York')), extract(hour from (TIMESTAMP '2026-03-09 09:30:00' AT TIME ZONE 'America/New_York'))",
+   "rss_mb": 14794.28125
+  },
+  {
+   "id": "P-median-qty",
+   "cat": "percentiles",
+   "desc": "median trade size per symbol",
+   "times": {
+    "cold": 0.897
+   },
+   "rows": 200,
+   "error": null,
+   "sql": "SELECT sym, median(qty) FROM trades GROUP BY sym ORDER BY sym",
+   "rss_mb": 14794.28125
+  },
+  {
+   "id": "P-asof-tol100",
+   "cat": "asof_join",
+   "desc": "ASOF with TOLERANCE 100ms (most unmatched)",
+   "times": {
+    "cold": 2.289
+   },
+   "rows": 1,
+   "error": null,
+   "sql": "SELECT count(q.bid) FROM trades t ASOF JOIN quotes q ON (t.sym = q.sym) TOLERANCE 100ms",
+   "rss_mb": 14794.28125
+  }
+ ]
+}

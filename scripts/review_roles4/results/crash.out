@@ -1,0 +1,13 @@
+{
+ "kills": 300,
+ "bad_start": 0,
+ "bad_mode": [],
+ "bad_mode_count": 0,
+ "malformed": 0,
+ "missing_roles_file": 0,
+ "final_start_has_malformed_warning": false,
+ "final_start_log_tail": "esuyo-server listening on 127.0.0.1:19912 (user esuyo, auth trust, data /home/miguel/bench/wt-review-roles4-srv/crash_roles/data)\n",
+ "base_role_survived": true,
+ "final_roles_mode": "0o600",
+ "roles_tmp_exists": false
+}

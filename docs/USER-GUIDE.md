@@ -193,29 +193,55 @@ SELECT sym, COUNT(*), SUM(qty) FROM trades GROUP BY sym ORDER BY sym;
 ```
 
 Outside an explicit block, statements autocommit. Inside
-`BEGIN` … `COMMIT`, `INSERT` and `COPY FROM` are **staged**: other
-sessions cannot see the rows until `COMMIT`, at which point they
-appear all at once (across day partitions, across several tables in
-one block, replicas and Raft); `ROLLBACK`, a dropped connection, or
-a crash before `COMMIT` discards them. Your own session *can* read
-its staged rows back — selects, aggregates and joins see committed
-plus staged data — while other sessions see nothing until `COMMIT`.
-`COMMIT` of a failed block discards everything staged and answers
-with the `ROLLBACK` tag, exactly like PostgreSQL. `SAVEPOINT` /
-`ROLLBACK TO` / `RELEASE` undo to the savepoint correctly (unknown
-names are error `3B001`), and after an error the block is in the
-PostgreSQL failed state — statements are rejected with `25P02`
-until `ROLLBACK` or `ROLLBACK TO SAVEPOINT`. `INSERT … SELECT`
-stages transactionally like a plain `INSERT`. `UPDATE`, `DELETE`
-and DDL cannot stage, so inside a block they run immediately (after
-publishing any staged rows first, preserving statement order) with
-a `WARNING` that they are not covered by the transaction; a later
-`ROLLBACK` repeats a warning listing exactly what remains applied.
-The one refused shape is `COPY … TO` / `SUBSCRIBE` by the owning
-session while rows are staged (`0A000`) — commit first. Staged data
-is bounded by the query memory limit (`53200` when exceeded,
-nothing staged). Full semantics, including what autocommit-off
-drivers experience, are in
+`BEGIN` … `COMMIT`, `INSERT`, `INSERT … SELECT`, `COPY FROM`,
+`UPDATE`, `DELETE`, `UPDATE … FROM`, `DELETE … USING` and `TRUNCATE`
+are **transactional on both in-memory and disk tables**: changes are
+staged per session and other sessions cannot see them until `COMMIT`,
+at which point they appear all at once (across day partitions, across
+several tables in one block, replicas and Raft). `ROLLBACK`, a dropped
+connection, or a crash before `COMMIT` discards them. Your own session
+*can* read its staged changes back — selects, aggregates, joins and
+write targets see committed plus staged/overlay data — while other
+sessions see nothing until `COMMIT`. `COMMIT` of a failed block
+discards everything staged and answers with the `ROLLBACK` tag, exactly
+like PostgreSQL. `SAVEPOINT` / `ROLLBACK TO` / `RELEASE` undo to the
+savepoint correctly (unknown names are error `3B001`), and after an
+error the block is in the PostgreSQL failed state — statements are
+rejected with `25P02` until `ROLLBACK` or `ROLLBACK TO SAVEPOINT`.
+In-memory tables use a private per-session shadow (a concurrent
+committed change makes `COMMIT` fail `40001` rather than clobber it);
+disk tables use a sparse per-session overlay of tombstones, update
+patches and staged inserts, published as one atomic `TxDmlCommit` WAL
+record (kind 38) or standalone `.tx/txdml-<txid>` journal. Disk
+`UPDATE`/`DELETE` take table-granularity locks held to block end
+(a second writer waits and rechecks; INSERT-only transactions keep
+flowing), and commit-time validation returns `40001` / `23505` on
+conflicts. Three behaviours differ from PostgreSQL and are worth
+knowing: (1) **unique/PK enforcement is deferred to `COMMIT`** for
+staged inserts — a duplicate-key `INSERT` inside a block succeeds as a
+statement and the whole block then fails `COMMIT` with `23505`
+(PostgreSQL raises `23505` at the `INSERT` itself and puts the block
+in the failed state); (2) a staged `TRUNCATE` does not lock other
+readers out — they keep seeing the committed rows until `COMMIT`
+(PostgreSQL's `AccessExclusive` lock makes them wait), though the
+visibility result is the same; (3) `UPDATE` of a primary-key column
+is rejected by the planner. The isolation level actually provided is
+**read committed** (that is what `SHOW transaction_isolation`
+reports; `SET TRANSACTION ISOLATION LEVEL …` is remembered for
+`SHOW` but does not change semantics — in-memory shadow tables are
+the one snapshot-isolated exception, see the design note).
+**DDL** (`CREATE`/`DROP`/`ALTER`/`RENAME TABLE`, `SEAL`,
+`COMPRESS`, `VACUUM`, …) still runs immediately inside a block (after
+publishing any staged rows first, preserving statement order) with a
+`WARNING` that it is not covered by the transaction; a later `ROLLBACK`
+repeats a warning listing exactly what remains applied. The one refused
+shape is `COPY … TO` / `SUBSCRIBE` by the owning session while rows are
+staged/shadowed (`0A000`) — commit first. `COPY FROM` into a keyed
+table remains refused (`0A000`; use `INSERT … ON CONFLICT`), and
+`INSERT … ON CONFLICT` on a keyed disk table inside a block is
+refused/publish-first. Staged and shadow data is bounded by the query
+memory limit (`53200` when exceeded, nothing staged/statement restored).
+Full semantics, including what autocommit-off drivers experience, are in
 [`docs/design/TRANSACTIONS.md`](design/TRANSACTIONS.md). See also
 [Limits](#limits-and-differences-from-postgresql).
 
@@ -821,7 +847,19 @@ INSERT INTO accounts VALUES (1, 50.00);
 **Upsert.** `INSERT … ON CONFLICT` infers the PRIMARY KEY (a column
 list naming exactly the key columns, `ON CONSTRAINT {table}_pkey`,
 or no target for `DO NOTHING`). A target that does not match the
-key is `42P10`; `DO UPDATE` without a target is refused.
+key is `42P10`; `DO UPDATE` without a target is refused. The column
+list may instead name exactly the columns of any `CREATE UNIQUE
+INDEX` — that index becomes the arbiter (`DO UPDATE` then updates
+the row matched by the index, the proposed PRIMARY KEY is not
+inserted), on keyed and unkeyed tables alike; `ON CONSTRAINT`
+still accepts only the PRIMARY KEY's `{table}_pkey` name. With no
+target, `DO NOTHING` catches conflicts on the PRIMARY KEY *and* on
+every secondary UNIQUE index (rows matching any unique index are
+skipped). With a target, an arbiter-index hit decides the row
+(skip, or update that row) without consulting the other unique
+indexes — matching PostgreSQL precedence — while a row that would
+insert but collides with a non-arbiter unique index still fails
+with `23505`.
 
 ```sql
 INSERT INTO accounts VALUES (1, 25.00)
@@ -924,11 +962,14 @@ wherever the view appears in `FROM`/joins; views over views work
 as WAL kinds 27/28 — **older binaries refuse them as
 `CorruptLog`**, same upgrade rule as keyed tables. Views are
 read-only (`INSERT`/`UPDATE`/`DELETE` naming a view fails),
-explicit view column lists and materialized views are refused,
-and there is no dependency protection: dropping a table under a
-view leaves the view defined but its queries failing until the
-table exists again. `DROP VIEW [IF EXISTS] name[, …]` removes
-definitions.
+explicit view column lists, materialized views and
+`security_invoker`/other view options are refused, and there is no
+dependency protection: dropping a table under a view leaves the view
+defined but its queries failing until the table exists again. Under
+multi-user roles, selecting a view requires `SELECT` on the view and
+the defining query is authorised with the view owner's privileges
+(see [Users, roles and privileges](#users-roles-and-privileges)).
+`DROP VIEW [IF EXISTS] name[, …]` removes definitions.
 
 **User-defined functions.** `CREATE [OR REPLACE] FUNCTION name(args)
 RETURNS type LANGUAGE sql [STRICT] AS $$ body $$` defines a
@@ -1133,8 +1174,19 @@ component is exempt), key swaps within one `UPDATE` statement
 are legal, and creating the index over data that already
 contains duplicates fails with `23505` without registering
 anything. A unique index is *not* a constraint: no
-`pg_constraint` row appears, and `ON CONFLICT` does not target
-it.
+`pg_constraint` row appears, but `ON CONFLICT` may target it as
+arbiter (a column list naming exactly its columns), and targetless
+`ON CONFLICT DO NOTHING` catches conflicts on it like any other
+unique index (see the Upsert paragraph under "Keyed tables").
+
+Two documented divergences from PostgreSQL hide in the NULL
+exemption: a `FLOAT`/`DOUBLE` `NaN` is this engine's storage NULL
+sentinel, so `NaN` keys are exempt exactly like NULLs — two `NaN`
+inserts into a unique float column both succeed (PostgreSQL keeps
+`NaN` as a value and raises `23505` on the second). And the
+all-zero UUID is rejected at ingest ("uuid all-zero value is
+reserved for NULL"), so the nil UUID can never be stored, let
+alone deduplicated (PostgreSQL accepts the first nil UUID).
 
 `ALTER TABLE` keeps definitions consistent everywhere (catalog,
 persisted files, replication): `DROP COLUMN` drops dependent
@@ -1581,6 +1633,20 @@ column; an explicit `GROUP BY` with `SAMPLE BY` is unsupported; the
 timestamp may only appear bare or inside aggregates; the usual
 aggregates (`avg`, `count`, `sum`, `min`, `max`, …) go in the select
 list.
+
+**`first()`/`last()` visit order.** Within a bucket, `first(x)` and
+`last(x)` return the first/last value in *scan (storage) visit
+order*, not timestamp order — so when storage order differs from
+timestamp order, `first(ts)` is not necessarily the bucket's
+earliest timestamp. The plain `SAMPLE BY` shape is internally
+consistent (it has always answered this way, and every execution
+kernel for the plain shape preserves it bit-for-bit), but an
+equivalently-shaped query forced onto a different kernel — say by
+adding a tautological `WHERE`, or an extra aggregate — may visit
+rows in a different order and answer `first`/`last` from the other
+end. If you need timestamp-ordered first/last, aggregate with
+`min`/`max` over the timestamp, or sort before aggregating,
+instead of relying on `first`/`last` here.
 
 ### FILL — emitting empty buckets
 
@@ -2266,15 +2332,17 @@ without a name work normally.
 With the default `autocommit=False`, psycopg drives a real
 `BEGIN` … `COMMIT` and the ordinary script just works: create
 tables, insert into several of them, select them back (you see your
-own staged rows), delete, update, then `commit()` — your batch is
-invisible to everyone else until then, and `rollback()` genuinely
-discards everything still staged. Two behaviours to know about:
-`UPDATE`/`DELETE`/DDL inside the block run immediately (not covered
-by the transaction — a `WARNING` notice says so, and a later
-`rollback()` repeats a warning listing what remains applied; check
-`conn.pgconn.notices` / your notice handler), and `commit()` of a
-failed block discards all staged rows and reports `ROLLBACK`, as in
-PostgreSQL. See [`docs/design/TRANSACTIONS.md`](design/TRANSACTIONS.md).
+own staged rows), delete, update, truncate, then `commit()` — both
+in-memory table DML and disk-table DML (including UPDATE/DELETE/
+TRUNCATE) are transactional and invisible to everyone else until then,
+and `rollback()` genuinely discards all shadow/overlay changes and
+still-staged rows. Behaviours to know about: DDL inside the block
+still runs immediately (not covered by the transaction — a `WARNING`
+notice says so, and a later `rollback()` repeats a warning listing
+what remains applied; check `conn.pgconn.notices` / your notice
+handler), and `commit()` of a failed block discards all changes and
+reports `ROLLBACK`, as in PostgreSQL. See
+[`docs/design/TRANSACTIONS.md`](design/TRANSACTIONS.md).
 
 ## LISTEN/NOTIFY and SELECT locking clauses
 
@@ -2520,6 +2588,246 @@ no further change to any view. See the module docs in
 `tests/catalog_meta.rs` and the Python model in
 `tests/fixtures/catalog_meta_model.py`.
 
+## Users, roles and privileges
+
+The server is multi-user: alongside the single bootstrap identity it
+supports PostgreSQL-style roles with passwords, role memberships,
+table/column privileges and object ownership. Privileges are enforced
+on every statement shape (simple and extended protocol, `COPY`,
+`INSERT ... SELECT`, `UPDATE ... FROM`, `DELETE ... USING`, joins,
+subqueries, CTEs, views and functions) on the leader **and** on
+replicas, and a denied statement fails with SQLSTATE `42501`
+(`permission denied for table <name>`). Superusers bypass all checks.
+`GRANT`/`REVOKE` take effect on the very next statement of every
+session — no reconnect needed (per-session effective-privilege caches
+are invalidated by the catalog version).
+
+**Bootstrap superuser.** The configured `--user` (default `esuyo`,
+password from `--password-file`/`ESUYO_PASSWORD`) always exists as a
+virtual superuser (oid 10), even when no roles have been created; an
+explicit `ALTER ROLE` on it materialises a real catalog row. With an
+empty role catalog the behaviour is exactly the historical
+single-user one, and unregistered embedded `Engine::execute` callers
+keep bootstrap-superuser semantics. Embedded multi-user callers use
+`Engine::execute_as_user(sql, session_id, user)`, which preserves a
+prior `SET ROLE` for that session.
+
+### Roles and passwords
+
+```sql
+CREATE ROLE alice LOGIN PASSWORD 'Alice!Passw0rd1';
+CREATE USER app SUPERUSER PASSWORD 'App!Passw0rd12'; -- USER defaults to LOGIN
+CREATE ROLE analyst NOLOGIN;                        -- group role, cannot log in
+CREATE ROLE limited LOGIN PASSWORD 'Limited!Pass12' CONNECTION LIMIT 2
+  VALID UNTIL '2027-01-01 00:00:00';
+ALTER ROLE alice PASSWORD 'Newpass!Passw0rd1';      -- or PASSWORD NULL (clears it)
+ALTER ROLE alice NOLOGIN;
+ALTER ROLE alice RENAME TO alice2;
+GRANT analyst TO alice;                              -- membership (INHERIT is on by default)
+REVOKE analyst FROM alice;
+DROP ROLE alice;
+```
+
+Options: `LOGIN`/`NOLOGIN`, `SUPERUSER`/`NOSUPERUSER`,
+`INHERIT`/`NOINHERIT`, `CREATEROLE`/`NOCREATEROLE`, `CREATEDB`/
+`NOCREATEDB` (parsed; only superuser/CREATEROLE actually gate role
+administration), `CONNECTION LIMIT <n>` (`-1` = unlimited),
+`VALID UNTIL '<timestamp>'`, `PASSWORD '<pw>'` / `PASSWORD NULL`,
+`IN ROLE <r>[, ...]`, and a leading `WITH`. `REPLICATION`/`BYPASSRLS`
+are accepted and ignored. Role administration requires superuser, or
+`CREATEROLE` for non-superuser roles; a role may change its own
+password. Duplicate creation fails with `42710`, unknown roles with
+`42704`.
+
+Role passwords must satisfy the password policy (owner decision
+2026-12-16): at least 12 characters, with at least one letter, one
+digit and one symbol — enforced on `CREATE ROLE ... PASSWORD` and
+`ALTER ROLE ... PASSWORD` (`22023` stating the rule; `PASSWORD NULL`
+is always allowed and means no password login). A pre-supplied
+SCRAM verifier string (`PASSWORD 'SCRAM-SHA-256$...'`) is accepted
+unchanged instead (MD5 login is then unavailable for that role).
+The *configured* server/gateway password is not policy-checked at
+startup: a weak one only logs a warning and startup continues.
+
+Only password *verifiers* are stored — a SCRAM-SHA-256 verifier plus
+the MD5 inner hash used by MD5 authentication — never plaintext
+(`ALTER ROLE ... PASSWORD` replaces them immediately; live sessions
+keep working). All three wire modes (`--auth scram|md5|cleartext`)
+authenticate catalog roles against their stored verifier, exactly as
+`--auth trust` (loopback-only) accepts any existing login role.
+Unknown role, `NOLOGIN` role, expired `VALID UNTIL` and wrong
+password are indistinguishable (`28P01`, same message; dummy SCRAM
+material is used for unknown roles). A role at its `CONNECTION LIMIT`
+is refused new logins with `53300`.
+
+`DROP ROLE` is refused with `2BP01` while the role still owns objects
+or holds table/column privileges (reassign ownership with
+`ALTER TABLE ... OWNER TO` and revoke first), and dropping — or
+removing superuser from — the *last* superuser is refused. Dropping a
+role terminates its live sessions: their next statement fails rather
+than silently continuing under another identity.
+
+### Session identity
+
+```sql
+SELECT current_user, session_user, current_role;
+SET ROLE analyst;        -- any membership (or superuser); RESET ROLE restores
+SET SESSION AUTHORIZATION other;   -- superuser only; DEFAULT restores
+```
+
+`SET ROLE` requires membership in the target role (or superuser);
+membership is checked transitively and ignoring `INHERIT` flags —
+a `NOINHERIT` role may still `SET ROLE` to any role it is a member
+of, directly or through intermediate memberships (matching
+PostgreSQL); the flag only suppresses automatic inheritance.
+Role attributes (`SUPERUSER`, `CREATEROLE`, `CREATEDB`) belong to
+the role itself and are never inherited through `INHERIT`
+membership: a member of a superuser role must `SET ROLE` to it
+explicitly, and `RESET ROLE` drops the assumed attributes.
+`SET SESSION AUTHORIZATION` to *another* role requires superuser,
+but setting it to your own name is allowed for any role (again as
+in PostgreSQL — a no-op for the identity, but accepted). The
+gateway applies `SET SESSION AUTHORIZATION <role>` on each backend
+connection (see [The gateway](#the-gateway)), and refuses to
+record/replay client-supplied `SET ROLE` / `SET SESSION
+AUTHORIZATION` statements.
+
+### Privileges and ownership
+
+```sql
+GRANT SELECT, INSERT ON t TO alice;
+GRANT SELECT (a, b), UPDATE (a) ON t TO alice;            -- column-level (per privilege)
+GRANT ALL ON ALL TABLES IN SCHEMA public TO analyst;       -- currently-existing tables
+GRANT SELECT ON t TO PUBLIC;
+REVOKE INSERT ON t FROM alice;
+REVOKE SELECT (a) ON t FROM alice;
+ALTER DEFAULT PRIVILEGES FOR ROLE alice IN SCHEMA public
+  GRANT SELECT ON TABLES TO analyst;                       -- tables alice creates later
+ALTER TABLE t OWNER TO bob;                                -- owner or superuser
+```
+
+Privileges are `SELECT`, `INSERT`, `UPDATE`, `DELETE`, `TRUNCATE`
+(`ALL [PRIVILEGES]` = all five) on tables and views; `WITH GRANT
+OPTION` is recorded and honoured (granting otherwise requires
+ownership or superuser). `COPY FROM` requires `INSERT`, `COPY TO`
+requires `SELECT` (including `COPY (SELECT ...)`). The creator of a
+table, view or function owns it and implicitly holds every privilege
+on it; DDL on an existing object (`DROP`/`ALTER`/`RENAME TABLE`,
+`SEAL`, `VACUUM`, `CREATE INDEX` on it, ...) requires ownership or
+superuser. Any login role may `CREATE TABLE`/`VIEW`/`FUNCTION` (it
+becomes the owner) — there is no per-schema `CREATE` privilege.
+
+`REVOKE` follows PostgreSQL's dependency model: the default is
+`RESTRICT` (refused with `2BP01` while another role's grant was made
+using the revoked privilege), `CASCADE` propagates the loss
+transitively, and `REVOKE GRANT OPTION FOR ...` /
+`REVOKE ADMIN OPTION FOR ...` remove only the grant/admin option.
+A non-owner grantor revoking a grant removes only its own record —
+privileges granted by someone else survive; the object owner (or a
+superuser) revoking removes every grantor's record. Membership
+self-grants and cycles are refused with `0LP01`. The `PUBLIC`
+pseudo-role is granted with the bare keyword only; its internal
+sentinel name and the legacy `__esuyo_public__` name cannot be
+created or targeted as role names (`42601`/`42704`), and older
+`.roles` files with `__esuyo_public__` grantee rows are migrated to
+`PUBLIC` on load. Role/privilege/ownership/sequence DDL also works
+over the extended protocol (prepared statements). `PUBLIC` is granted
+with the keyword; the internal sentinel and the legacy
+`__esuyo_public__` role name are reserved and rejected (old catalogs
+migrate their legacy public-grantee rows on load). Role, privilege,
+membership, owner and sequence DDL also works over the extended
+protocol (prepared statements), not only simple queries.
+
+Details and limitations to know before you rely on them:
+
+- **Views run with their owner's rights; SQL functions run as the
+  caller.** Selecting from a view requires `SELECT` on the view
+  itself, and the expanded defining query is checked as the view
+  owner (as in PostgreSQL), so the caller does not need privileges
+  on the base tables — and revoking `SELECT` on the view blocks the
+  caller even if they still hold base-table grants. Keep the view
+  owner's own base-table privileges intact. Nested views apply the
+  same rule per level. Views are read-only, and there is no
+  `security_invoker` option or materialized-view support (both
+  refused); SQL UDF bodies are inlined and run with caller identity.
+- **Column grants are best-effort.** Enforcement uses the columns
+  referenced by the plan; for derived tables/CTEs column attribution
+  degrades to the base tables it can resolve. Use table-level grants
+  where you need a hard guarantee. `DELETE ... WHERE` and
+  `UPDATE ... WHERE`/`SET` require `SELECT` on the columns they read
+  (in addition to the write privilege), matching PostgreSQL. Column
+  lists in a multi-privilege `GRANT`/`REVOKE` apply only to that
+  privilege; mixed forms such as `GRANT SELECT, UPDATE (b)` grant
+  table-level `SELECT` and column-level `UPDATE`.
+- **`VACUUM` requires table ownership.** `VACUUM t` is limited to the
+  table owner (or a superuser), and a bare `VACUUM` (all tables)
+  requires superuser. PostgreSQL additionally lets a role with the
+  `pg_maintain` predefined role — or any role, for its own tables in
+  some configurations — vacuum; esuyo has no maintenance-role
+  concept, so ownership is the only non-superuser path. This is the
+  conservative choice: vacuum reclaims storage and rewrites
+  partitions, so it stays with the owner.
+- **`DROP ROLE` terminates live sessions.** Dropping a role kills
+  its open connections: their next statement fails instead of
+  continuing. PostgreSQL refuses to drop a role with active
+  connections only implicitly (via `pg_terminate_backend` being a
+  manual step); esuyo terminates them deterministically so a dropped
+  identity can never keep acting. Reconnecting requires the role to
+  be re-created.
+- **Standalone sequences have a narrowed option set.** `CREATE
+  SEQUENCE name [START [WITH] n] [INCREMENT [BY] n]` is stored in
+  the role catalog (entities named `[AS type]`, bounds, `CACHE`,
+  `CYCLE`, `OWNED BY` are accepted and ignored — there is no
+  bounds/cycling enforcement), and `nextval`/`currval`/`setval`
+  enforce `USAGE`/`SELECT`/`UPDATE` sequence privileges
+  PostgreSQL-style. Serial-column sequences are unchanged.
+
+### Catalog views and functions
+
+`pg_roles`, `pg_user` and `pg_auth_members` carry real rows, with
+`rolpassword` masked to `NULL` for non-superusers. `pg_authid`
+itself is superuser-only (`42501` for any other role, as in
+PostgreSQL). Also carrying real rows:
+`information_schema.role_table_grants`, `information_schema.table_privileges`,
+`information_schema.role_column_grants` and
+`information_schema.column_privileges` (owner and `PUBLIC` grants
+included). `has_table_privilege(t, 'SELECT')`,
+`has_column_privilege(t, 'a', 'SELECT')` and `pg_has_role('analyst')`
+answer for the current identity (or another named role in the
+three-argument forms). psql `\du` lists roles from `pg_roles`, and
+`\dp`/`\z` show table ACLs from `pg_class.relacl` (owner first, then
+explicit grants; column grants live in `pg_attribute.attacl`). The
+*Column privileges* line of `\dp` may still render blank — that
+correlated-subquery shape is a pre-existing engine limitation, the
+underlying `attacl` values are populated.
+
+### Persistence, replication and the gateway
+
+The catalog lives in `<data-dir>/.roles` (atomic replace, like
+`.views/`/`.functions/`), so restarts, snapshots and backups carry
+it; protect that file like the data itself — it holds password
+verifiers. In a cluster the catalog replicates as WAL record kind
+33 (a whole-catalog snapshot; a new object's owner is piggybacked
+atomically onto its `CREATE TABLE`/`VIEW`/`FUNCTION` batch), in
+both manual leader/replica streaming and Raft, and replicas enforce
+the same grants. Kind 33 records only appear once roles exist
+(pre-roles logs are byte-identical), but **an older binary cannot
+decode kind 33 and will fail to apply it**: upgrade every node
+before creating the first role — there is no rolling upgrade across
+this boundary.
+
+Through `esuyo-gateway`, clients may log in as catalog roles, not
+just `--user`: the gateway fetches the role's verifier from the
+leader over an internal superuser-only channel, terminates
+SCRAM/MD5/cleartext authentication itself, then runs
+`SET SESSION AUTHORIZATION <role>` on the backend connection, where
+the backend re-enforces every grant. A role with no write privilege
+anywhere (including via `PUBLIC` or defaults) and no owned objects
+is read-only: the gateway refuses its writes itself with `42501`
+before routing; roles with some write privilege are checked
+per-table by the backend. With `--auth trust` the gateway still
+requires the role to exist and be `LOGIN`.
+
 ## Replication (manual leader/replica)
 
 For a small cluster you operate yourself: one leader accepts writes,
@@ -2670,26 +2978,61 @@ the cluster as the gateway sees it.
 
 ## Backup, restore and health checks
 
-Backup is **offline**: stop the server first (this is enforced — the
-data-directory lock makes `backup`/`restore` refuse a directory a
-running server holds, and a raw file copy of a live directory can tear).
-There is no online file-copy backup on this branch.
+There are two backup paths. **Offline** (stop the server first; this is
+enforced — the data-directory lock makes offline `backup`/`restore`
+refuse a directory a running server holds, and a raw file copy of a
+live directory can tear). And **online**: the server keeps running
+while a consistent copy is cut at a recorded WAL sequence.
 
 ```sh
+# Offline (server stopped):
 ./target/release/esuyo-server admin backup  ./db /var/backups/esuyo-2026-12-13
+
+# Online (server running; dest is a server-side path):
+./target/release/esuyo-server admin backup --online /var/backups/esuyo-2026-12-14 \
+  --addr 127.0.0.1:5432 --user esuyo        # password via --password-file or $ESUYO_PASSWORD
+#   add --incremental-from <previous backup> and/or --rate-limit-mb-s <n>
+
 ./target/release/esuyo-server admin verify  /var/backups/esuyo-2026-12-13
+./target/release/esuyo-server admin verify  --deep /var/backups/esuyo-2026-12-14
 ./target/release/esuyo-server admin restore /var/backups/esuyo-2026-12-13 ./db-restored
 ```
+
+The same online backup is available in SQL, restricted to the admin
+(superuser) account:
+
+```sql
+BACKUP TO '/var/backups/esuyo-2026-12-14';
+BACKUP TO '/var/backups/esuyo-2026-12-15' INCREMENTAL FROM '/var/backups/esuyo-2026-12-14' RATE LIMIT 50;
+```
+
+It returns one row `(dest, wal_seq, term, files, bytes)`: the backup
+is the exact state at that WAL seq, even though writers ran
+throughout. Incremental backups reference unchanged files in their
+parent instead of copying them; verify/restore resolve the chain
+and refuse a broken one loudly (keep the chain together). With the
+server run under `--archive-wal <dir>`, `admin restore <backup>
+<dir> --until <wal_seq> --wal-dir <archive>` additionally replays
+archived WAL to a point in time (numeric seq; WAL records carry no
+commit timestamps, so no timestamp form). `verify --deep` also
+opens a scratch restore and compares per-table row counts and
+content CRCs with the manifest.
 
 `backup` copies then verifies its own copy (sizes + CRC32C manifest);
 `restore` verifies the whole backup before touching the target;
 destinations/targets must not exist, or must be empty directories.
-`verify` is read-only and safe to run any time. For a Raft cluster,
-back up/restore the whole cluster while stopped — restoring one node
-beside its live original duplicates identity/state lineage; to rejoin a
-*live* cluster, start from a fresh data directory and let catch-up
-populate it. The full runbook (manifest format, guarantees, metrics
-endpoint) is in [`docs/OPERATIONS.md`](OPERATIONS.md).
+`verify` is read-only and safe to run any time. A backup killed
+mid-run has no manifest (it is written last) and is refused as
+incomplete. For a whole Raft cluster, back up/restore all nodes
+while stopped — restoring one node beside its live original
+duplicates identity/state lineage. To rebuild *one* member of a
+live cluster from an online backup, restore it into that node's
+directory while it is stopped and start it with its normal
+replication flags; its persisted applied seq is the backup's
+`wal_seq` and normal catch-up takes it from there (runbook in
+[`docs/OPERATIONS.md`](OPERATIONS.md) §2). The full runbook
+(manifest format, guarantees, metrics endpoint) is in
+[`docs/OPERATIONS.md`](OPERATIONS.md).
 
 With `--metrics-listen <addr>` (off by default, loopback only unless
 `--metrics-allow-non-loopback` is given — there is no authentication on
@@ -3315,22 +3658,35 @@ each verified against the code/tests on this branch:
 - **No TLS.** `SSLRequest`/`GSSENCRequest` are refused; the listener is
   plaintext. Terminate TLS in front of it or keep it on a trusted
   network.
-- **One user, no privileges.** `--user` (default `esuyo`) is the only
-  accepted name; nothing per-table. Password required unless
-  `--auth trust`, which is refused on non-loopback listen addresses.
-- **Explicit transactions stage `INSERT`/`COPY FROM` (and
-  `INSERT … SELECT`)** (see
-  [`docs/design/TRANSACTIONS.md`](design/TRANSACTIONS.md)): rows are
-  invisible to other sessions until `COMMIT` — atomically, across
+- **Roles are opt-in; views run with their owner's rights.** The
+  bootstrap `--user` (default `esuyo`) stays a superuser and the
+  behaviour with an empty role catalog is unchanged; see
+  [Users, roles and privileges](#users-roles-and-privileges). A view
+  requires `SELECT` on the view itself and evaluates its defining
+  query as the view owner (no `security_invoker` option or
+  materialized views); SQL functions run as the caller. Column grants
+  are best-effort for complex shapes, and any login role may create
+  objects it then owns (no schema `CREATE` privilege). `--auth trust`
+  is refused on non-loopback listen addresses.
+- **Explicit transactions stage DML on in-memory and disk tables**
+  (`INSERT`/`INSERT … SELECT`/`COPY FROM`/`UPDATE`/`DELETE`/`UPDATE …
+  FROM`/`DELETE … USING`/`TRUNCATE`; see
+  [`docs/design/TRANSACTIONS.md`](design/TRANSACTIONS.md)): changes
+  are invisible to other sessions until `COMMIT` — atomically, across
   day partitions and across several tables in one block —
   `ROLLBACK`/disconnect/crash discard them, savepoints undo
   correctly, and a failed block rejects statements with `25P02`
   until rollback; `COMMIT` of a failed block discards everything
-  (tag `ROLLBACK`). Your own session reads its staged rows back.
-  `UPDATE`/`DELETE`/DDL inside a block run immediately with a
-  `WARNING` (staged rows publish first; `ROLLBACK` lists what
-  remains applied), and `COPY TO`/`SUBSCRIBE` by the owning session
-  while rows are staged is refused (`0A000`). `BEGIN READ ONLY`
+  (tag `ROLLBACK`). Your own session reads its staged changes back.
+  Disk DML commits through the atomic `TxDmlCommit` WAL record
+  (kind 38), replicated/Raft-applied and recovered from its standalone
+  journal; old binaries refuse kind 38. DDL (`CREATE`/`DROP`/`ALTER`/
+  `RENAME TABLE`, `SEAL`, `COMPRESS`, `VACUUM`, …) inside a block
+  still runs immediately with a `WARNING` (staged rows publish first;
+  `ROLLBACK` lists what remains applied) — transactional DDL is Phase 2
+  and not yet implemented. `COPY TO`/`SUBSCRIBE` by the owning session
+  while rows are staged is refused (`0A000`), and `COPY FROM` into
+  keyed tables remains unsupported (`0A000`). `BEGIN READ ONLY`
   pinning exists at the gateway, but the engine does not enforce
   read-only.
 - **Unsupported SQL:** `MERGE`, correlated
@@ -3449,8 +3805,14 @@ each verified against the code/tests on this branch:
   can differ in the last bit between layouts. One writer per data
   directory: `esuyo-server` refuses to start on a locked directory.
 - **Replication/Raft specifics:** protocol v5 is a stop-all upgrade
-  (no rolling compatibility); without a cluster secret, replication is
-  loopback-only corruption detection, not authentication. Manual mode
+  (no rolling compatibility) — likewise, once the role catalog has
+  been used, WAL kind 33 records appear and older binaries fail to
+  apply them, so upgrade every node before creating the first role
+  (see [Users, roles and privileges](#users-roles-and-privileges));
+  without a cluster secret the replication/Raft listener refuses to
+  start unless the explicit `--repl-insecure-loopback` flag is passed
+  (loopback-only, corruption detection only, mutating admin ops still
+  refused). Manual mode
   has no automatic failover. Raft (openraft 0.9.26) has no pre-vote and
   no check-quorum step-down — a partitioned ex-leader stays "leader"
   in its own view but never acks (see
@@ -3486,6 +3848,8 @@ one place.
 | 14 | `upper`/`lower` apply Unicode case mapping regardless of database locale | Under a C-locale PostgreSQL, non-ASCII letters stay unchanged (`'café'` → `'CAFé'`); here they fold (`'CAFÉ'`) |
 | 15 | `date ± interval` is a `timestamp` bounded by the nanosecond timestamp range (1678–2262) | Intervals pushing a date outside that range error instead of producing a wider-range timestamp |
 | 16 | Textual `'NaN'`/`'Infinity'` float input: `Infinity` is preserved, `NaN` becomes NULL on storage | Same kdb+ NULL-sentinel semantics as #2; cast results computed in-flight still render as `NaN` |
+| 17 | `NaN` is exempt from UNIQUE enforcement on float columns | `NaN` is the storage NULL sentinel (#2), and NULLs are exempt (NULLS DISTINCT); two `NaN` inserts both succeed where PostgreSQL raises `23505` on the second |
+| 18 | The all-zero (nil) UUID is rejected at ingest | "uuid all-zero value is reserved for NULL"; PostgreSQL accepts the first nil UUID and rejects only the duplicate, so that exemption path is unreachable here |
 
 The fixed-tier scan path (§9.3) compares and sums same-scale
 `NUMERIC(p,s)` coefficients directly (`examples/n8_bench.rs` measures this

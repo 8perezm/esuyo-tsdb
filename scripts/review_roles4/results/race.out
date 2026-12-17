@@ -1,0 +1,29 @@
+{
+ "concurrent_create_role": {
+  "attempted": 60,
+  "errors": 0,
+  "missing": 58,
+  "missing_sample": [
+   "race_c_1797376791_0",
+   "race_c_1797376791_1",
+   "race_c_1797376791_2",
+   "race_c_1797376791_3",
+   "race_c_1797376791_4",
+   "race_c_1797376791_5",
+   "race_c_1797376791_6",
+   "race_c_1797376791_7",
+   "race_c_1797376791_8",
+   "race_c_1797376791_9"
+  ],
+  "error_sample": []
+ },
+ "revoke_lost_race": {
+  "rounds": 120,
+  "revoke_lost": 1,
+  "sample": [
+   1,
+   0,
+   0
+  ]
+ }
+}
