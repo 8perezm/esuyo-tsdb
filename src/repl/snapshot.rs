@@ -564,7 +564,15 @@ pub fn create_snapshot_opts(
                                 &root.join(&offsets_rel),
                                 &root.join(&blob_rel),
                                 visible,
-                            )?
+                            )
+                            .map_err(|e| {
+                                snap_io_ctx(
+                                    e,
+                                    format!(
+                                        "snapshot plan: variable-numeric offsets {offsets_rel}"
+                                    ),
+                                )
+                            })?
                         };
                         if visible > 0 && blob_limit > 0 {
                             required_files.insert(blob_rel.clone());
@@ -775,6 +783,13 @@ pub fn create_snapshot_opts(
                 || fname == ".updated.tmp"
                 || fname.ends_with(".sidx.tmp")
                 || fname.ends_with(".gidx.tmp")
+                // `.checksums` staging: per-writer unique names
+                // (`.checksums-<pid>-<n>.tmp`, see
+                // `write_partition_checksums`) published concurrently
+                // outside the snapshot locks; also skip the legacy
+                // fixed `.checksums.tmp` from older binaries in a
+                // rolling upgrade.
+                || (fname.starts_with(".checksums") && fname.ends_with(".tmp"))
                 || fname.ends_with(".parted.tmp"))
         {
             continue;

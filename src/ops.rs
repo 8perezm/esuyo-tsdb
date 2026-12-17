@@ -2765,6 +2765,82 @@ fn check_source_file(job: &SourceFileJob) -> OpsResult<FileOutcome> {
     }
 }
 
+/// Worker count for backup/verify parallelism (review-backup5 F2).
+///
+/// The round-5 parallelization used rayon's global pool, which
+/// defaults to one thread per core: on a live node an online backup
+/// could saturate every core with CRC/SHA/copy work and starve
+/// foreground INSERTs. Backups now run on a dedicated bounded pool:
+/// `min(8, cores / 2)` workers (at least 2 when the host has ≥2
+/// cores), so half the machine always stays available. The
+/// `ESUYO_BACKUP_THREADS` environment variable overrides the count
+/// (parsed as a positive integer, clamped to 1..=64; invalid or
+/// zero values fall back to the default).
+fn backup_thread_count(cores: usize, env_override: Option<&str>) -> usize {
+    if let Some(n) = env_override
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .filter(|&n| n > 0)
+    {
+        return n.min(64);
+    }
+    let default = (cores / 2).min(8);
+    if cores >= 2 {
+        default.max(2)
+    } else {
+        default.max(1)
+    }
+}
+
+fn backup_pool() -> &'static rayon::ThreadPool {
+    static POOL: std::sync::OnceLock<rayon::ThreadPool> = std::sync::OnceLock::new();
+    POOL.get_or_init(|| {
+        let cores = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1);
+        let threads =
+            backup_thread_count(cores, std::env::var("ESUYO_BACKUP_THREADS").ok().as_deref());
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(threads)
+            .thread_name(|i| format!("esuyo-backup-{i}"))
+            .build()
+            .expect("backup thread pool must build")
+    })
+}
+
+/// Review-backup5 F4 (all-zero-columns gap): a sealed generation's
+/// `.layout` records how many body rows the seal published. If it
+/// records rows but NO column file carries any bytes (all
+/// zero-length/missing, sidecar absent or regenerated over the
+/// emptiness), the tree cannot be an honestly empty partition —
+/// an empty seal records `body_rows = 0` and never trips this.
+/// Compressed generations keep their bytes in encoded containers,
+/// not raw column files, so they are exempt; an online staged
+/// generation replaced underfoot (`gen_replaced`) is handled by
+/// the live re-check, not here.
+fn sealed_all_zero_columns_corrupt(
+    root: &Path,
+    meta: &PartitionSourceMeta,
+    has_evidence: bool,
+    gen_replaced: bool,
+) -> Option<String> {
+    if meta.compressed || gen_replaced || has_evidence || meta.schema_files.is_empty() {
+        return None;
+    }
+    let part_root = root.join(&meta.part_rel);
+    match crate::partition::LayoutDesc::read_from(&part_root) {
+        Ok(Some(desc)) if desc.body_rows > 0 => Some(format!(
+            "{} (sealed .layout records {} body rows but every column file is empty or missing)",
+            slash_rel(&meta.part_rel),
+            desc.body_rows
+        )),
+        Ok(_) => None,
+        Err(e) => Some(format!(
+            "{} (unreadable .layout: {e})",
+            slash_rel(&meta.part_rel)
+        )),
+    }
+}
+
 /// Check every partition in the tree at `root` against its
 /// `.checksums` sidecar: each recorded column file must be at least
 /// its recorded (checkpointed) length with a matching prefix CRC32C,
@@ -2817,6 +2893,9 @@ fn scan_tree_source(root: &Path, live_root: Option<&Path>) -> OpsResult<SourceCh
             .collect();
         let has_evidence = has_data_evidence(&meta.schema_files, &evidence_lengths);
         let gen_replaced = live_generation_replaced(meta, root, live_root);
+        if let Some(c) = sealed_all_zero_columns_corrupt(root, meta, has_evidence, gen_replaced) {
+            check.corrupt.push(c);
+        }
         let entry_map: std::collections::HashMap<&str, (u64, u32)> = meta
             .entries
             .iter()
@@ -2846,7 +2925,8 @@ fn scan_tree_source(root: &Path, live_root: Option<&Path>) -> OpsResult<SourceCh
             });
         }
     }
-    let outcomes: Vec<OpsResult<FileOutcome>> = jobs.par_iter().map(check_source_file).collect();
+    let outcomes: Vec<OpsResult<FileOutcome>> =
+        backup_pool().install(|| jobs.par_iter().map(check_source_file).collect());
     for outcome in outcomes {
         let outcome = outcome?;
         if outcome.verified {
@@ -3000,6 +3080,9 @@ pub fn backup_data_dir_allow_corrupt(
             }))
             .collect();
         let has_evidence = has_data_evidence(&meta.schema_files, &evidence_lengths);
+        if let Some(c) = sealed_all_zero_columns_corrupt(src, meta, has_evidence, false) {
+            pre_corrupt.push(c);
+        }
         for name in &meta.schema_files {
             let rel_file = join_rel(&meta.rel_dir, name);
             if has_evidence
@@ -3076,8 +3159,9 @@ pub fn backup_data_dir_allow_corrupt(
     }
     let outcomes: Vec<OpsResult<CopyOutcome>> = {
         use rayon::prelude::*;
-        files
-            .par_iter()
+        backup_pool().install(|| {
+            files
+                .par_iter()
             .map(|rel| -> OpsResult<CopyOutcome> {
                 let rel_path = rel_path_from_slash(rel)?;
                 let from = src.join(&rel_path);
@@ -3129,6 +3213,7 @@ pub fn backup_data_dir_allow_corrupt(
                 Ok(outcome)
             })
             .collect()
+        })
     };
     let mut corrupt_during: Vec<String> = Vec::new();
     for outcome in outcomes {
@@ -3830,7 +3915,8 @@ fn verify_tree(data_root: &Path, manifest: &Manifest) -> OpsResult<()> {
     // mismatch in file order is the one reported, exactly as the
     // sequential loop did.
     use rayon::prelude::*;
-    let hashed: Vec<OpsResult<FileHash>> = hash_jobs.par_iter().map(|(_, p)| file_crc(p)).collect();
+    let hashed: Vec<OpsResult<FileHash>> =
+        backup_pool().install(|| hash_jobs.par_iter().map(|(_, p)| file_crc(p)).collect());
     for ((f, _), result) in hash_jobs.iter().zip(hashed) {
         let (size, crc, sha) = result?;
         if size != f.size || crc != f.crc {
@@ -5155,6 +5241,28 @@ mod tests {
         assert_eq!(h.finish(), crate::repl::log::crc32c(b"123456789"));
     }
 
+    /// Review-backup5 F2: backup parallelism is bounded by default
+    /// (half the cores, capped at 8, at least 2) instead of rayon's
+    /// global all-cores pool, and `ESUYO_BACKUP_THREADS` overrides
+    /// it within sane limits.
+    #[test]
+    fn backup_thread_count_bounds_default_and_honours_override() {
+        assert_eq!(backup_thread_count(32, None), 8);
+        assert_eq!(backup_thread_count(16, None), 8);
+        assert_eq!(backup_thread_count(8, None), 4);
+        assert_eq!(backup_thread_count(4, None), 2);
+        assert_eq!(backup_thread_count(2, None), 2);
+        assert_eq!(backup_thread_count(1, None), 1);
+        assert_eq!(backup_thread_count(32, Some("3")), 3);
+        assert_eq!(backup_thread_count(32, Some(" 5 ")), 5);
+        // Invalid / zero overrides fall back to the bounded default.
+        assert_eq!(backup_thread_count(8, Some("0")), 4);
+        assert_eq!(backup_thread_count(8, Some("abc")), 4);
+        assert_eq!(backup_thread_count(8, Some("")), 4);
+        // Absurd overrides are clamped.
+        assert_eq!(backup_thread_count(8, Some("999")), 64);
+    }
+
     #[test]
     fn statement_kind_classification() {
         assert_eq!(StatementKind::from_sql("SELECT 1"), StatementKind::Select);
@@ -5363,6 +5471,35 @@ mod tests {
         // Overlapping paths are refused.
         assert!(backup_data_dir(&src, &src.join("backup")).is_err());
         assert!(restore_backup(&backup, &backup.join("data")).is_err());
+    }
+
+    /// Review-backup5 F4: a sealed partition whose every column
+    /// file was zeroed (sidecar removed/regenerated) must be
+    /// refused when its `.layout` still records sealed body rows —
+    /// never shipped as a valid empty backup. An honestly empty
+    /// seal (`body_rows = 0`) must NOT be refused.
+    #[test]
+    fn backup_refuses_sealed_partition_with_all_zero_columns() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("data");
+        fs::create_dir_all(&src).unwrap();
+        write_tree(&src);
+        let part = src.join("2026.12.11/trades");
+        fs::write(part.join("ts"), b"").unwrap();
+        fs::write(part.join("sym"), b"").unwrap();
+
+        // Sealed with rows, then every column zeroed.
+        fs::write(part.join(".layout"), b"v1 0 2 00000000 00000000\n").unwrap();
+        let backup = tmp.path().join("backup");
+        let err = backup_data_dir(&src, &backup).unwrap_err();
+        assert!(err.to_string().contains("body rows"), "{err}");
+        assert!(!backup.exists(), "refused backup must not be left behind");
+
+        // Honestly empty seal: no refusal.
+        fs::write(part.join(".layout"), b"v1 0 0 00000000 00000000\n").unwrap();
+        let backup2 = tmp.path().join("backup2");
+        backup_data_dir(&src, &backup2).unwrap();
+        assert!(verify_backup(&backup2).is_ok());
     }
 
     #[test]

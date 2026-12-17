@@ -313,3 +313,30 @@ pub enum Error {
 
 /// Convenience alias used throughout the crate.
 pub type Result<T> = std::result::Result<T, Error>;
+
+/// Re-wrap an I/O error with the path that produced it, preserving
+/// the io error kind (NotFound stays NotFound) so a vanished-file
+/// race names the exact file instead of a bare "No such file or
+/// directory" with no path.
+pub(crate) fn io_path(e: std::io::Error, path: &std::path::Path) -> Error {
+    Error::Io(std::io::Error::new(
+        e.kind(),
+        format!("{}: {}", path.display(), e),
+    ))
+}
+
+/// Add operation context to an error, preserving the error variant
+/// (and the io kind for [`Error::Io`]) so kind/variant-based
+/// tolerance checks keep working: a `CorruptLog` stays a
+/// `CorruptLog`, never downgraded to a generic io error.
+pub(crate) fn with_ctx(e: Error, context: String) -> Error {
+    match e {
+        Error::Io(io) => Error::Io(std::io::Error::new(io.kind(), format!("{context}: {io}"))),
+        Error::CorruptLog(m) => Error::CorruptLog(format!("{context}: {m}")),
+        Error::CorruptColumnFile(m) => Error::CorruptColumnFile(format!("{context}: {m}")),
+        Error::LogGap(m) => Error::LogGap(format!("{context}: {m}")),
+        Error::SchemaMismatch(m) => Error::SchemaMismatch(format!("{context}: {m}")),
+        Error::InvalidSchemaFile(m) => Error::InvalidSchemaFile(format!("{context}: {m}")),
+        other => Error::Io(std::io::Error::other(format!("{context}: {other}"))),
+    }
+}

@@ -3286,8 +3286,12 @@ pub(crate) fn sync_live_partition(partition_root: &Path, schema: &[ColumnDef]) -
         for def in schema {
             let path = storage.join(&def.name);
             if path.exists() {
-                let f = OpenOptions::new().read(true).write(true).open(&path)?;
-                f.sync_all()?;
+                let f = OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .open(&path)
+                    .map_err(|e| crate::error::io_path(e, &path))?;
+                f.sync_all().map_err(|e| crate::error::io_path(e, &path))?;
             }
         }
     }
@@ -3720,13 +3724,43 @@ pub(crate) fn write_partition_checksums(storage: &Path, schema: &[ColumnDef]) ->
     }
     let trailer = crc32c_fast(content.as_bytes());
     content.push_str(&format!("#end {trailer:08x}\n"));
-    let tmp = storage.join(".checksums.tmp");
-    {
-        let mut f = File::create(&tmp)?;
-        f.write_all(content.as_bytes())?;
-        f.sync_all()?;
+    // Unique staging name per writer (review-backup5 F3 root cause):
+    // this sidecar is published from several CONCURRENT threads with
+    // no common lock — the detached periodic-checkpoint worker
+    // (`write_all_partition_checksums_best_effort`), synchronous
+    // apply-time `sync_live_partition`, exec/COPY commit syncs and
+    // seal publishes. Sharing one fixed `.checksums.tmp` name let a
+    // sibling writer rename the shared temp away between this
+    // writer's create and rename, failing its rename with ENOENT —
+    // and when the victim was a synchronous apply sync, the error
+    // poisoned the node's apply state until restart. A per-writer
+    // unique suffix (still ending `.tmp`, so snapshot capture keeps
+    // its vanish-tolerance for in-flight staging) makes every
+    // writer's temp private; the rename race is gone at the source.
+    // A crash mid-write leaves at most one small orphan temp, swept
+    // by the next writer... (never swept live: deleting temps here
+    // would recreate the race for in-flight writers).
+    static CHECKSUMS_TMP_COUNTER: AtomicUsize = AtomicUsize::new(0);
+    let tmp = storage.join(format!(
+        ".checksums-{}-{}.tmp",
+        std::process::id(),
+        CHECKSUMS_TMP_COUNTER.fetch_add(1, Ordering::Relaxed)
+    ));
+    let write_tmp = || -> Result<()> {
+        let mut f = File::create(&tmp).map_err(|e| crate::error::io_path(e, &tmp))?;
+        f.write_all(content.as_bytes())
+            .map_err(|e| crate::error::io_path(e, &tmp))?;
+        f.sync_all().map_err(|e| crate::error::io_path(e, &tmp))?;
+        Ok(())
+    };
+    if let Err(e) = write_tmp() {
+        let _ = fs::remove_file(&tmp);
+        return Err(e);
     }
-    fs::rename(&tmp, storage.join(CHECKSUMS_FILE))?;
+    if let Err(e) = fs::rename(&tmp, storage.join(CHECKSUMS_FILE)) {
+        let _ = fs::remove_file(&tmp);
+        return Err(crate::error::io_path(e, &storage.join(CHECKSUMS_FILE)));
+    }
     sync_dir(storage)?;
     Ok(())
 }
@@ -6023,8 +6057,11 @@ fn column_segment_len(column: &ColumnDef, rows: u64) -> u64 {
 /// and stay within the blob; otherwise the pair is corrupt.
 pub(crate) fn var_blob_len_at(offsets_path: &Path, blob_path: &Path, row: u64) -> Result<u64> {
     use std::io::{Read, Seek, SeekFrom};
-    let mut file = File::open(offsets_path)?;
-    let len = file.metadata()?.len();
+    let mut file = File::open(offsets_path).map_err(|e| crate::error::io_path(e, offsets_path))?;
+    let len = file
+        .metadata()
+        .map_err(|e| crate::error::io_path(e, offsets_path))?
+        .len();
     let need = row
         .checked_add(1)
         .and_then(|n| n.checked_mul(8))
@@ -6036,8 +6073,10 @@ pub(crate) fn var_blob_len_at(offsets_path: &Path, blob_path: &Path, row: u64) -
         )));
     }
     let mut buf = [0u8; 8];
-    file.seek(SeekFrom::Start(row * 8))?;
-    file.read_exact(&mut buf)?;
+    file.seek(SeekFrom::Start(row * 8))
+        .map_err(|e| crate::error::io_path(e, offsets_path))?;
+    file.read_exact(&mut buf)
+        .map_err(|e| crate::error::io_path(e, offsets_path))?;
     let offset = u64::from_le_bytes(buf);
     let blob_len = fs::metadata(blob_path).map(|m| m.len()).unwrap_or(0);
     if offset > blob_len {
@@ -10620,6 +10659,53 @@ mod tests {
             16,
             "verify must precede truncation"
         );
+    }
+
+    /// Review-backup5 F3 regression: concurrent `.checksums`
+    /// publishers (detached checkpoint worker vs synchronous
+    /// apply-time syncs) must never steal each other's staging
+    /// file. With the old single fixed `.checksums.tmp` name, a
+    /// sibling's rename made the victim's rename fail with ENOENT
+    /// — and when the victim was synchronous apply, it poisoned
+    /// the node's apply state until restart. Hammer the writer
+    /// from several threads released together; every call must
+    /// succeed and the final sidecar must verify.
+    #[test]
+    fn checksums_concurrent_writers_never_steal_staging_file() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let part = write_raw_partition(&dir.path().join("2026.12.11").join("t"));
+        let schema = schema();
+        write_partition_checksums(&part, &schema).expect("seed sidecar");
+
+        const THREADS: usize = 4;
+        const ITERS: usize = 200;
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(THREADS));
+        let mut handles = Vec::new();
+        for _ in 0..THREADS {
+            let part = part.clone();
+            let schema = schema.clone();
+            let barrier = std::sync::Arc::clone(&barrier);
+            handles.push(std::thread::spawn(move || {
+                barrier.wait();
+                for _ in 0..ITERS {
+                    write_partition_checksums(&part, &schema)
+                        .expect("concurrent checksums write must not fail");
+                }
+            }));
+        }
+        for h in handles {
+            h.join().expect("writer thread panicked");
+        }
+        verify_partition_checksums(&part, &schema).expect("final sidecar verifies");
+        // No in-flight staging files may be left behind by
+        // successful writers.
+        let leftovers: Vec<_> = std::fs::read_dir(&part)
+            .expect("read_dir")
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.starts_with(".checksums") && n.ends_with(".tmp"))
+            .collect();
+        assert!(leftovers.is_empty(), "staging leftovers: {leftovers:?}");
     }
 
     /// F3 edges: appends past the recorded length verify by prefix

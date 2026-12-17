@@ -98,6 +98,53 @@ fn opts_default() -> OnlineBackupOptions {
     OnlineBackupOptions::default()
 }
 
+/// Review-backup5 F1: an online backup refused because a
+/// variable-numeric offsets file is missing must NAME the file.
+/// (Pre-fix the bare ENOENT from `var_blob_len_at` escaped the
+/// snapshot plan before the required-files check could name it.)
+#[test]
+fn online_backup_refusal_names_missing_variable_numeric_offsets_file() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let data = tmp.path().join("data");
+    let (leader, _state) = repl_leader(&data);
+    ok(&leader, "CREATE TABLE vn (id LONG, n NUMERIC)");
+    for i in 0..3 {
+        ok(&leader, &format!("INSERT INTO vn VALUES ({i}, {i})"));
+    }
+    // Find and delete the live offsets file for column `n` of `vn`.
+    fn find_file(dir: &Path, pred: &dyn Fn(&Path) -> bool) -> Option<PathBuf> {
+        for entry in fs::read_dir(dir).ok()? {
+            let p = entry.ok()?.path();
+            if p.is_dir() {
+                if let Some(found) = find_file(&p, pred) {
+                    return Some(found);
+                }
+            } else if pred(&p) {
+                return Some(p);
+            }
+        }
+        None
+    }
+    let offsets = find_file(&data, &|p: &Path| {
+        p.file_name().is_some_and(|n| n == "n")
+            && p.parent()
+                .is_some_and(|par| par.file_name().is_some_and(|n| n == "vn"))
+            && p.metadata().is_ok_and(|m| m.len() > 0)
+    })
+    .expect("vn offsets file exists before deletion");
+    fs::remove_file(&offsets).expect("delete offsets file");
+
+    let dest = tmp.path().join("bk");
+    let err = backup_online(&leader, &dest, &opts_default())
+        .expect_err("backup must refuse a missing offsets file");
+    let msg = err.to_string();
+    assert!(
+        msg.contains("vn/n"),
+        "refusal must name the missing offsets file, got: {msg}"
+    );
+    assert!(!dest.exists(), "refused backup leaves no destination");
+}
+
 #[test]
 fn online_backup_quiesced_matches_statement_prefix_and_ignores_later_writes() {
     let tmp = tempfile::tempdir().expect("tempdir");

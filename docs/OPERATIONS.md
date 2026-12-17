@@ -272,6 +272,40 @@ marked backup with `--allow-corrupt` copies the damaged bytes
 exactly as backed up; `admin verify-data` on the restored tree
 (§6.3) then names the same files against their sidecars.
 
+#### Backup parallelism is bounded (`ESUYO_BACKUP_THREADS`)
+
+The parallel source scan, the copy+prefix-verify pass and the
+post-write deep verify run on a dedicated bounded thread pool,
+never on rayon's global all-cores pool: by default
+`min(8, cores/2)` workers (at least 2 on hosts with ≥2 cores), so
+an online backup on a live node cannot saturate every core with
+CRC/SHA-256/copy work and starve foreground INSERTs. Set
+`ESUYO_BACKUP_THREADS=<n>` to override (positive integer, clamped
+to 1..=64; invalid values fall back to the default). Raising it
+speeds large offline backups on an otherwise idle stopped node;
+lowering it (e.g. `2`) minimises interference on a busy live node.
+
+#### Known limit: all-zero columns with no sealed row record
+
+A partition whose every column file is zero-length is
+indistinguishable from an honestly empty partition from the column
+bytes alone, so freshness of the `.checksums` sidecar is what
+normally proves damage (a file shorter than recorded is refused,
+above). One case is now refused explicitly: a **sealed**
+generation whose `.layout` records `body_rows > 0` while no column
+file carries any bytes (e.g. every column zeroed and the sidecar
+removed or regenerated over the emptiness) — an honest empty seal
+records `body_rows = 0` and is never refused. The residual gap,
+documented rather than silently shipped: an **unsealed** (or
+plain-sealed without a `.layout` row record) partition whose every
+column file is zeroed *and* whose sidecar is absent or regenerated
+over the emptiness still verifies as an empty partition, because
+the tree carries no other surviving row-count evidence to refuse
+it by without also refusing legitimately empty partitions. Keep
+sidecars (let checkpoints/seals run) and treat any external
+zeroing of a whole partition's columns as data loss to investigate,
+not as an empty-table signal.
+
 ### Incremental backups
 
 `--incremental-from <previous backup>` (or the SQL form) references
