@@ -6,7 +6,7 @@ accepted or decided it, or when it was proven not a bug. One line per closed
 item: date closed, short title, severity, evidence. No open finding is moved
 here. Process notes that are now rules are logged the same way.
 
-## Closed findings (60)
+## Closed findings (71)
 
 | Date closed | Short title | Sev | Evidence |
 |---|---|---|---|
@@ -70,6 +70,17 @@ here. Process notes that are now rules are logged the same way.
 | 2026-12-17 | `replay_end_checkpoint_does_not_synced_past_queued_seal_record` flaky under load | L | `f945194`; `docs/review-flaky-tests2.md` (main 10/20 failed, fix 0/100) |
 | 2026-12-17 | SCRAM salt oracle (known vs unknown user salt) | M | already on main: `stable_scram_salt`; `tests/auth_hardening.rs::scram_unknown_user_runs_full_mock_challenge`; `docs/limits-batch.md` |
 | 2026-12-17 | Memory limits not charged for unique-index builds and dense `SAMPLE BY` buffers | M | `f945194`; `tests/memlimit.rs::create_unique_index_key_materialisation_is_charged`; SAMPLE BY was already charged |
+| 2026-12-17 | `BACKUP` failed in 69% of first attempts under mixed load (manifest entries missing from staging) | H | `7a1a45d`; `docs/review-backup6.md` (500/500 churn rounds, `stress_nasty` 200, `stress_and_sql` 200) |
+| 2026-12-17 | After `ALTER ... ADD COLUMN` on a `CLUSTER BY` table every `BACKUP` failed until restart | H | `7a1a45d`; `docs/review-backup6.md`, `tests/backup_online.rs` |
+| 2026-12-17 | Incremental backup resurrected files deleted between links | H | `7a1a45d`; `docs/review-backup5.md`, `docs/review-backup6.md` |
+| 2026-12-17 | `BACKUP` inside an explicit transaction shipped staged rows that restore as committed after `ROLLBACK` | H | `7a1a45d`; `docs/review-backup5.md` (refused with `25001`-class error) |
+| 2026-12-17 | WAL archiver froze the active segment at its first copy; PITR beyond about seq 152 refused | H | `7a1a45d`; `docs/review-backup5.md` |
+| 2026-12-17 | PITR replayed a foreign timeline's WAL without a lineage check | H | `7a1a45d`; `docs/review-backup5.md` |
+| 2026-12-17 | New Raft cluster bootstrapped from a backup never converged / never elected a leader | H | `7a1a45d`; cluster_rounds 30/30 and cluster_special 9/9 in `docs/review-backup6.md` |
+| 2026-12-17 | Restoring a follower backup into a new follower or live node froze at the backup's seq (WAL floor) | H | `7a1a45d`; `docs/review-backup5.md` |
+| 2026-12-17 | Backup copied a truncated or zeroed column file silently; `verify --deep` passed | M | `7a1a45d`; source checksums, sealed all-zero refusal; `docs/review-backup6.md` (zeroed sealed partition refused and named) |
+| 2026-12-17 | Apply-state poisoning on any replica: shared `.checksums.tmp` staging name | H | `7a1a45d`; unit test `checksums_concurrent_writers_never_steal_staging_file` fails before, passes after; main 9/20 poisoned, fix 0/40 (`docs/review-backup6.md`) |
+| 2026-12-17 | Online backup round 2 had no re-review and gate runs | ? | `docs/review-backup5.md`, `docs/review-backup6.md` (clippy, targeted x3, suite 2,346/0) |
 
 ## Finished job history (moved from the ROADMAP-V1 job table)
 
