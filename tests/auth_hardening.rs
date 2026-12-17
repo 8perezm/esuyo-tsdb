@@ -307,6 +307,19 @@ async fn scram_unknown_user_runs_full_mock_challenge() {
         message_real,
         "Password authentication failed for user \"esuyo\""
     );
+    // M2-1 salt oracle (limits-batch): the KNOWN user's salt must
+    // also be stable across connections. Pre-fix it was re-randomised
+    // per connection while the unknown user's mock salt was
+    // deterministic, so two connections told known from unknown
+    // apart with no password attempt at all. Both must now be
+    // stable per username under one per-server secret, with the
+    // same iteration count (i=4096 asserted above on both paths).
+    let (_, server_first_real2, _, _) = raw_scram_wrong_proof(addr, "esuyo").await;
+    assert_eq!(
+        salt_of(&server_first_real),
+        salt_of(&server_first_real2),
+        "known-user salt must be stable across connections (M2-1)"
+    );
     // Timing sanity (not a distribution test): both complete the
     // same PBKDF2 work; assert the ghost path is not the old
     // near-instant refusal by checking it took measurable time.

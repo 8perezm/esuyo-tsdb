@@ -11,7 +11,7 @@
 //! fail cleanly here (the depth bounds are explicit); the point of
 //! the test is process survival, not maximal permissiveness.
 
-use esuyo_tsdb::{Engine, QueryResult};
+use esuyo_tsdb::{Engine, EngineOptions, Error, QueryResult};
 
 fn run_all() {
     let e = Engine::in_memory();
@@ -288,7 +288,16 @@ fn run_all() {
 /// never a crash — and the engine keeps answering afterwards.
 #[test]
 fn values_row_cap_errors_cleanly() {
-    let e = Engine::in_memory();
+    // Limits-batch: run with the memory guard disabled so this test
+    // exercises the 1,000,000-row *shape cap* itself. At default
+    // budgets the raised VALUES estimate (4,613,888,890 bytes for
+    // 1M×1) now refuses an at-cap list as `ResultTooLarge` before
+    // the cap is even reached (covered in tests/memlimit.rs).
+    let e = Engine::in_memory_with_options(EngineOptions {
+        query_memory_limit_bytes: 0,
+        total_memory_limit_bytes: 0,
+        ..EngineOptions::default()
+    });
     let mut sql = String::with_capacity(8_000_008);
     sql.push_str("VALUES ");
     for i in 0..=1_000_000usize {
@@ -298,10 +307,15 @@ fn values_row_cap_errors_cleanly() {
         sql.push_str(&format!("({i})"));
     }
     let res = e.execute(&sql);
-    assert!(
-        res.is_err(),
-        "1,000,001-row VALUES must be refused by the row cap, got {res:?}"
-    );
+    match &res {
+        Err(Error::StackDepthExceeded(msg)) => {
+            assert!(
+                msg.contains("VALUES list has more than"),
+                "over-cap refusal must be the row cap, got: {msg}"
+            );
+        }
+        other => panic!("1,000,001-row VALUES must be refused by the row cap, got {other:?}"),
+    }
     // Exactly at the cap is allowed (flat node, no depth growth) —
     // checked with LIMIT so the result stays small; planning still
     // walks every row.
@@ -316,7 +330,19 @@ fn values_row_cap_errors_cleanly() {
     at_cap.push_str(") AS v(a) LIMIT 3");
     match e.execute(&at_cap) {
         Ok(QueryResult::Rows(rs)) => assert_eq!(rs.row_count(), 3, "at-cap VALUES with LIMIT 3"),
-        other => panic!("1,000,000-row VALUES must be accepted: {other:?}"),
+        // The process-wide total guard is shared across this test
+        // binary and another test's default engine can re-enable it
+        // (4 GiB) concurrently; a `ResultTooLarge` memory refusal is
+        // then legitimate (limits-batch raised the estimate above
+        // 4 GiB). What must never happen at the cap is the *row-cap*
+        // refusal (`StackDepthExceeded`) or any other error.
+        Err(Error::ResultTooLarge(msg)) => {
+            assert!(
+                !msg.contains("VALUES list has more than"),
+                "at-cap VALUES refused by row cap (must be memory guard or success): {msg}"
+            );
+        }
+        other => panic!("1,000,000-row VALUES must be accepted or memory-refused: {other:?}"),
     }
 }
 

@@ -479,6 +479,12 @@ impl ServerInner {
                 },
             ),
             "intervalstyle" => Some("postgres".to_string()),
+            "application_name" => Some(String::new()),
+            "lock_timeout" => Some("0".to_string()),
+            "idle_in_transaction_session_timeout" => Some("0".to_string()),
+            "extra_float_digits" => Some("1".to_string()),
+            "transaction_read_only" => Some("off".to_string()),
+            "default_transaction_deferrable" => Some("off".to_string()),
             "transaction_isolation" => Some("read committed".to_string()),
             "default_transaction_isolation" => Some("read committed".to_string()),
             "bytea_output" => Some("hex".to_string()),
@@ -3907,6 +3913,80 @@ where
     }
 }
 
+/// Whether a `SET` parameter name is recognised (limits-batch,
+/// review-wirefuzz2 L2-3): PostgreSQL rejects unknown names with
+/// `42704`, except custom variable classes (any name containing a
+/// dot, e.g. `myapp.x`, `esuyo.consistency`), which are stored
+/// verbatim. The three settable `esuyo_*` server parameters are
+/// accepted (other `esuyo_*` names — read-only status values and
+/// startup-only knobs like `esuyo_repl_insecure_loopback` — are
+/// rejected like any unknown name), as is every name this server
+/// reports via `SHOW`/`SHOW ALL` plus the PostgreSQL user-context
+/// parameters real clients send at connect or session setup
+/// (psycopg, pgjdbc, SQLAlchemy, asyncpg). Names arrive
+/// lower-cased from `parse_set`.
+fn accepted_set_name(name: &str) -> bool {
+    if name.contains('.') {
+        return true;
+    }
+    matches!(
+        name,
+        "application_name"
+            | "bytea_output"
+            | "client_encoding"
+            | "datestyle"
+            | "default_text_search_config"
+            | "default_transaction_deferrable"
+            | "default_transaction_isolation"
+            | "default_transaction_read_only"
+            | "esuyo_query_memory_limit"
+            | "esuyo_result_memory_limit"
+            | "esuyo_timestamp_precision"
+            | "extra_float_digits"
+            | "idle_in_transaction_session_timeout"
+            | "idle_session_timeout"
+            | "in_hot_standby"
+            | "integer_datetimes"
+            | "intervalstyle"
+            | "is_superuser"
+            | "lc_messages"
+            | "lc_monetary"
+            | "lc_numeric"
+            | "lc_time"
+            | "lock_timeout"
+            | "max_index_keys"
+            | "port"
+            | "scram_iterations"
+            | "search_path"
+            | "server_encoding"
+            | "server_version"
+            | "server_version_num"
+            | "standard_conforming_strings"
+            | "statement_timeout"
+            | "timezone"
+            | "transaction_isolation"
+            | "transaction_read_only"
+    )
+}
+
+/// Reject unrecognised `SET` names with PostgreSQL's `42704`
+/// (limits-batch, L2-3). Previously every name was silently
+/// stored, so `SHOW nosuchparam` happily returned the stored value
+/// and operators could believe a setting took effect when it did
+/// not (e.g. `SET esuyo_repl_insecure_loopback = on`).
+#[allow(clippy::result_large_err)]
+fn validate_set_names(pairs: &[(String, String)]) -> std::result::Result<(), ErrorInfo> {
+    for (name, _) in pairs {
+        if !accepted_set_name(name) {
+            return Err(err_info(
+                "42704",
+                format!("unrecognized configuration parameter \"{name}\""),
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Validate `intervalstyle`/`datestyle` SET values (22023 on bogus
 /// values, review tz3/T4); canonicalises in place.
 #[allow(clippy::result_large_err)]
@@ -4995,6 +5075,11 @@ where
             )));
         }
         SessionCmd::Set(mut pairs) => {
+            // Reject unknown parameter names (42704), as PostgreSQL
+            // does (limits-batch, L2-3); custom dotted names pass.
+            if let Err(e) = validate_set_names(&pairs) {
+                return Response::Error(Box::new(e));
+            }
             // Validate the time zone eagerly (PostgreSQL rejects an
             // unknown zone at SET time with 22023). Accept the
             // `INTERVAL '5 hours'` form as a fixed offset, and store
@@ -5049,6 +5134,11 @@ where
             return Response::Execution(Tag::new("SET"));
         }
         SessionCmd::SetLocal(mut pairs) => {
+            // Unknown names are rejected (42704) even outside a
+            // transaction block, as PostgreSQL does (limits-batch).
+            if let Err(e) = validate_set_names(&pairs) {
+                return Response::Error(Box::new(e));
+            }
             // PostgreSQL SET LOCAL outside a transaction block is a
             // no-op with a 25001 warning; inside one it applies for
             // the block only and reverts at COMMIT/ROLLBACK alike

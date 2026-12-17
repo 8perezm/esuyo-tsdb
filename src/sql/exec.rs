@@ -15304,6 +15304,49 @@ fn fast_write_reject(engine: &crate::Engine) -> Option<Error> {
     }
 }
 
+/// Retained-bytes estimate for one parsed fast-INSERT template: the
+/// `Vec<Vec<FastValue>>` literal rows (one Vec header/allocation per
+/// row plus one `FastValue` per cell) plus owned text/number payload
+/// bytes. Borrowed text ranges into the SQL string add nothing (the
+/// string already exists). Limits-batch: the fast path bypasses the
+/// parser entirely, so without this check `INSERT ... VALUES`
+/// literals were never charged to any memory budget.
+fn fast_insert_estimate(parsed: &FastInsert) -> u64 {
+    fn value_bytes(v: &FastValue) -> u64 {
+        let mut bytes = std::mem::size_of::<FastValue>() as u64;
+        match v {
+            FastValue::Text(FastText::Owned(s)) => bytes = bytes.saturating_add(s.len() as u64),
+            FastValue::Number(s) => bytes = bytes.saturating_add(s.len() as u64),
+            FastValue::Cast(inner, _) => bytes = bytes.saturating_add(value_bytes(inner)),
+            _ => {}
+        }
+        bytes
+    }
+    let mut bytes = (parsed.rows.len() as u64).saturating_mul(24);
+    for row in &parsed.rows {
+        for v in row {
+            bytes = bytes.saturating_add(value_bytes(v));
+        }
+    }
+    bytes
+}
+
+/// Refuse a fast INSERT whose retained literal rows exceed the
+/// effective per-query budget (0 = unlimited, like every other
+/// guard), and charge the estimate when a statement guard is
+/// installed. The fast path runs outside `execute_parsed`'s guard,
+/// so the explicit limit check is the enforcement; `charge` keeps
+/// the process-wide accounting honest for guarded callers.
+fn check_fast_insert_budget(engine: &crate::Engine, estimate: u64) -> Result<()> {
+    let limit = crate::sql::mem_budget::effective_limit(engine.options.query_memory_limit_bytes);
+    if limit > 0 && estimate > limit {
+        return Err(Error::ResultTooLarge(format!(
+            "INSERT ... VALUES requires at least {estimate} bytes of memory for its literal rows, exceeding the per-query limit of {limit} bytes"
+        )));
+    }
+    crate::sql::mem_budget::charge(estimate)
+}
+
 /// Execute one fast INSERT (single execute). `None` = not eligible
 /// (wrong shape or parameter-count mismatch; caller falls back).
 pub(crate) fn try_fast_insert(
@@ -15318,6 +15361,11 @@ pub(crate) fn try_fast_insert(
         return None;
     }
     if let Some(e) = fast_write_reject(engine) {
+        return Some(Err(e));
+    }
+    // Limits-batch: charge the literal rows to the query memory
+    // budget (the fast path previously bypassed every guard).
+    if let Err(e) = check_fast_insert_budget(engine, fast_insert_estimate(&parsed)) {
         return Some(Err(e));
     }
     Some((|| {
@@ -15364,6 +15412,19 @@ pub(crate) fn try_execute_insert_many(
         return None;
     }
     if let Some(e) = fast_write_reject(engine) {
+        return Some(Err(InsertManyFailure {
+            error: e,
+            committed_executes: 0,
+            per_execute_rows: Vec::new(),
+        }));
+    }
+    // Limits-batch: the coalesced accumulator retains every execute's
+    // rows until the single append, so charge the whole batch (the
+    // per-execute template estimate repeated per parameter set).
+    if let Err(e) = check_fast_insert_budget(
+        engine,
+        fast_insert_estimate(&parsed).saturating_mul(param_sets.len() as u64),
+    ) {
         return Some(Err(InsertManyFailure {
             error: e,
             committed_executes: 0,

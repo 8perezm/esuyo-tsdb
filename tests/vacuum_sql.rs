@@ -35,6 +35,30 @@ fn text_rows(engine: &Engine, sql: &str) -> Vec<Vec<Option<String>>> {
     }
 }
 
+/// L2-6 (review-wirefuzz2, limits-batch): `VACUUM` followed by `(`
+/// with no closing paren panicked the parser (`slice index starts
+/// at 2 but ends at 1` in `skip_balanced` handling) — found by
+/// coverage-guided fuzzing. The wire contained it per-connection
+/// (`XX000`), but the build aborts on panic, so it had to be a clean
+/// parse error. All unterminated shapes must error with `42601`
+/// and the engine must keep serving afterwards.
+#[test]
+fn unterminated_vacuum_options_error_cleanly() {
+    let engine = Engine::in_memory();
+    for sql in ["VACUUM\n(", "VACUUM (", "VACUUM (FULL", "\nVACUUM("] {
+        let err = engine.execute(sql).expect_err(&format!(
+            "{sql:?} must be a parse error, not a panic/success"
+        ));
+        assert!(
+            matches!(err, esuyo_tsdb::Error::Parse(_)),
+            "{sql:?}: expected Parse error, got {err:?}"
+        );
+    }
+    // Engine still alive and well-formed VACUUM works.
+    assert_eq!(text_rows(&engine, "SELECT 1 AS one").len(), 1);
+    let _ = ok(&engine, "VACUUM");
+}
+
 fn live_gen(root: &Path, date: &str, table: &str) -> PathBuf {
     let part = root.join(date).join(table);
     // Open (never sealed/vacuumed) partitions have no generation
