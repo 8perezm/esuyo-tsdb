@@ -4802,6 +4802,17 @@ impl crate::Engine {
             .filter_map(|(key, proof)| proof.map(|end| (key, end)))
             .collect();
         targets.sort();
+        // Pass 1: measure every proven partition first, so the
+        // heal-provenance marker (F3) can be published BEFORE any
+        // column file is cut. marker_ok=false (marker write
+        // failed) vetoes truncations: cutting rows without
+        // provenance would recreate the verify-data rc=1 shape.
+        let root: Option<std::path::PathBuf> = self.root().map(std::path::Path::to_path_buf);
+        let pre_marker = match &root {
+            Some(r) => crate::partition::read_heal_proof(r),
+            None => HashMap::new(),
+        };
+        let mut plan: Vec<(String, Date, u64, u64)> = Vec::new(); // table, date, proven, physical
         for ((table, date), proven_rows) in targets {
             let handle = match self.lookup_table(&table) {
                 Ok(h) => h,
@@ -4823,7 +4834,73 @@ impl crate::Engine {
                     continue;
                 }
             };
+            plan.push((table, date, proven_rows, physical));
+        }
+        let mut marker_ok = true;
+        let marker_entries: Vec<(String, String, u64, u64)> = plan
+            .iter()
+            .filter(|(_, _, proven_rows, physical)| physical > proven_rows)
+            .map(|(t, d, p, _)| (t.clone(), d.to_string(), applied_floor, *p))
+            .collect();
+        if !marker_entries.is_empty() {
+            if let Some(r) = &root {
+                if let Err(e) = crate::partition::write_heal_proof(r, &marker_entries) {
+                    eprintln!(
+                        "[repl] startup heal: heal-proof marker write failed ({e}); \
+                         abandoning excess-row truncation (no unprovenanced cuts)"
+                    );
+                    marker_ok = false;
+                }
+            }
+            // No root (in-memory engine): no files, no marker, no
+            // offline verifier — the cut proceeds unmarked.
+        }
+        // Pass 2: cut. After each successful cut, rewrite the
+        // partition's `.checksums` sidecar from the truncated
+        // bytes (unique staging + atomic rename inside
+        // `write_partition_checksums`), so the offline verifier
+        // never sees ShorterThanRecorded for a healed partition.
+        // A partition carrying a PRE-EXISTING marker whose rows
+        // are already at/below the proof gets the same sidecar
+        // rewrite: that is the crash-during-heal completion path
+        // (kill after the marker, before/during the cut or the
+        // sidecar rewrite) — this heal is idempotent, so the next
+        // startup finishes exactly those steps.
+        //
+        // The rewrite fires ONLY when a sidecar already exists:
+        // an absent sidecar verifies clean as Unverified, and
+        // creating one on the healed node alone would diverge
+        // its file tree from peers that checkpointed nothing
+        // (byte-identical-tree invariant).
+        let rewrite_sidecar = |table: &str, date: Date, handle: &TableHandle| {
+            let Some(r) = &root else { return };
+            let part = r.join(date.to_string()).join(table);
+            let storage = crate::partition::resolve_storage_dir(&part);
+            if !storage.is_dir() {
+                return;
+            }
+            if !storage.join(crate::partition::CHECKSUMS_FILE).exists() {
+                return;
+            }
+            if let Err(e) = crate::partition::write_partition_checksums(&storage, handle.schema()) {
+                eprintln!(
+                    "[repl] startup heal: table {table:?} partition {date}: \
+                     post-heal sidecar rewrite failed ({e}); will retry next startup"
+                );
+            }
+        };
+        for (table, date, proven_rows, physical) in plan {
+            let handle = match self.lookup_table(&table) {
+                Ok(h) => h,
+                Err(_) => continue,
+            };
             if physical <= proven_rows {
+                if pre_marker.contains_key(&(table.clone(), date.to_string())) {
+                    rewrite_sidecar(&table, date, &handle);
+                }
+                continue;
+            }
+            if !marker_ok {
                 continue;
             }
             match self.sealed_parted_index(&handle, date) {
@@ -4846,13 +4923,16 @@ impl crate::Engine {
                 }
             }
             match handle.truncate_partition_date(date, proven_rows) {
-                Ok(actual) => eprintln!(
-                    "[repl] startup heal: table {table:?} partition {date}: truncated \
-                     {physical} physical rows to the log-proven {proven_rows} \
-                     ({actual} rows remain; surplus rows belonged to entries absent \
-                     from the surviving log and will re-land iff the leader \
-                     replicates them)"
-                ),
+                Ok(actual) => {
+                    eprintln!(
+                        "[repl] startup heal: table {table:?} partition {date}: truncated \
+                         {physical} physical rows to the log-proven {proven_rows} \
+                         ({actual} rows remain; surplus rows belonged to entries absent \
+                         from the surviving log and will re-land iff the leader \
+                         replicates them)"
+                    );
+                    rewrite_sidecar(&table, date, &handle);
+                }
                 Err(e) => eprintln!(
                     "[repl] startup heal: table {table:?} partition {date}: \
                      truncation to {proven_rows} rows failed ({e}); skipping"
@@ -6657,6 +6737,13 @@ mod tests {
         {
             let dir = tempfile::tempdir().expect("tempdir");
             build(dir.path(), false, 2);
+            // Pre-cut sidecar over all 4 rows: the heal must
+            // refresh it to the truncated bytes.
+            let storage0 = crate::partition::resolve_storage_dir(
+                &dir.path().join("2026.12.11").join("trades"),
+            );
+            crate::partition::write_partition_checksums(&storage0, &schema)
+                .expect("pre-cut sidecar");
             let (engine, state) = open(dir.path());
             // Deterministic applied floor: applied through seq 2
             // (the surviving Append), coverage 0.
@@ -6670,6 +6757,143 @@ mod tests {
             // Idempotent: a second heal is a no-op.
             engine.heal_excess_rows_beyond_log(0).expect("heal again");
             assert_eq!(rows(&engine).len(), 2);
+            // F3: provenance marker + refreshed sidecar landed.
+            let proof = crate::partition::read_heal_proof(dir.path());
+            assert_eq!(
+                proof.get(&("trades".to_string(), "2026.12.11".to_string())),
+                Some(&(2, 2)),
+                "heal marker must record (floor=2, proven_end=2): {proof:?}"
+            );
+            let storage = crate::partition::resolve_storage_dir(
+                &dir.path().join("2026.12.11").join("trades"),
+            );
+            let report = crate::partition::verify_partition_checksums_report(&storage, &schema)
+                .expect("verify sidecar");
+            assert!(
+                report
+                    .columns
+                    .iter()
+                    .all(|(_, s)| *s == crate::ColumnChecksumStatus::Ok),
+                "post-heal sidecar must verify Ok (no ShorterThanRecorded): {report:?}"
+            );
+        }
+
+        // Absent-sidecar path: with no pre-existing `.checksums`
+        // the heal must NOT create one (a heal-only sidecar would
+        // diverge this node's file tree from peers — the
+        // raft_cluster byte-identical invariant), and the
+        // truncated partition still verifies clean (Unverified).
+        {
+            let dir = tempfile::tempdir().expect("tempdir");
+            build(dir.path(), false, 2);
+            let storage = crate::partition::resolve_storage_dir(
+                &dir.path().join("2026.12.11").join("trades"),
+            );
+            let _ = std::fs::remove_file(storage.join(crate::partition::CHECKSUMS_FILE));
+            let (engine, state) = open(dir.path());
+            state.force_set_applied_persisted(2).expect("floor");
+            let had_sidecar = storage.join(crate::partition::CHECKSUMS_FILE).exists();
+            engine.heal_excess_rows_beyond_log(0).expect("heal");
+            assert_eq!(
+                rows(&engine),
+                vec![Some("10".to_string()), Some("11".to_string())],
+                "only the log-proven rows may remain"
+            );
+            assert_eq!(
+                storage.join(crate::partition::CHECKSUMS_FILE).exists(),
+                had_sidecar,
+                "heal must not create a sidecar where none existed"
+            );
+            if !had_sidecar {
+                let report = crate::partition::verify_partition_checksums_report(&storage, &schema)
+                    .expect("verify sidecar");
+                assert!(
+                    report.is_clean(),
+                    "no-sidecar healed partition must verify clean: {report:?}"
+                );
+            }
+        }
+
+        // F4 crash phases (round 2): kill after the marker but
+        // before/during the cut must be completed idempotently by
+        // the next startup heal — rows cut, columns equal, sidecar
+        // refreshed. Phase C: all columns already cut, sidecar
+        // still records the pre-cut length.
+        {
+            let dir = tempfile::tempdir().expect("tempdir");
+            build(dir.path(), false, 2);
+            let part = dir.path().join("2026.12.11").join("trades");
+            let storage = crate::partition::resolve_storage_dir(&part);
+            crate::partition::write_partition_checksums(&storage, &schema)
+                .expect("pre-cut sidecar");
+            crate::partition::write_heal_proof(
+                dir.path(),
+                &[("trades".to_string(), "2026.12.11".to_string(), 2, 2)],
+            )
+            .expect("marker");
+            for col in ["ts", "px"] {
+                let f = std::fs::OpenOptions::new()
+                    .write(true)
+                    .open(storage.join(col))
+                    .expect("open col");
+                f.set_len(16).expect("cut col"); // 2 rows * 8 bytes
+            }
+            let (engine, state) = open(dir.path());
+            state.force_set_applied_persisted(2).expect("floor");
+            engine
+                .heal_excess_rows_beyond_log(0)
+                .expect("heal completes");
+            assert_eq!(rows(&engine).len(), 2, "rows already at proven end");
+            let report = crate::partition::verify_partition_checksums_report(&storage, &schema)
+                .expect("verify sidecar");
+            assert!(
+                report
+                    .columns
+                    .iter()
+                    .all(|(_, s)| *s == crate::ColumnChecksumStatus::Ok),
+                "crash-completed heal must refresh the stale sidecar: {report:?}"
+            );
+        }
+
+        // F4 phase B: kill between columns (only `ts` cut). Open
+        // recovery equalizes column lengths before the heal (the
+        // production order); the heal then completes the sidecar.
+        {
+            let dir = tempfile::tempdir().expect("tempdir");
+            build(dir.path(), false, 2);
+            let part = dir.path().join("2026.12.11").join("trades");
+            let storage = crate::partition::resolve_storage_dir(&part);
+            crate::partition::write_partition_checksums(&storage, &schema)
+                .expect("pre-cut sidecar");
+            crate::partition::write_heal_proof(
+                dir.path(),
+                &[("trades".to_string(), "2026.12.11".to_string(), 2, 2)],
+            )
+            .expect("marker");
+            let f = std::fs::OpenOptions::new()
+                .write(true)
+                .open(storage.join("ts"))
+                .expect("open ts");
+            f.set_len(16).expect("cut ts only");
+            let (engine, state) = open(dir.path());
+            state.force_set_applied_persisted(2).expect("floor");
+            engine
+                .heal_excess_rows_beyond_log(0)
+                .expect("heal completes");
+            assert_eq!(
+                rows(&engine),
+                vec![Some("10".to_string()), Some("11".to_string())],
+                "between-columns kill must converge to the proven rows"
+            );
+            let report = crate::partition::verify_partition_checksums_report(&storage, &schema)
+                .expect("verify sidecar");
+            assert!(
+                report
+                    .columns
+                    .iter()
+                    .all(|(_, s)| *s == crate::ColumnChecksumStatus::Ok),
+                "between-columns heal must refresh the sidecar: {report:?}"
+            );
         }
 
         // Zero-proof (cut-54 shape): the cut keeps only the CREATE

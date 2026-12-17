@@ -3339,6 +3339,36 @@ pub(crate) fn sync_live_partition(partition_root: &Path, schema: &[ColumnDef]) -
 /// Column-checksum sidecar file inside a partition storage directory.
 pub const CHECKSUMS_FILE: &str = ".checksums";
 
+/// Startup-heal provenance marker (round-2 F3): one line per
+/// healed partition, `<table>\t<date>\t<floor_seq>\t<proven_end>`.
+/// The Raft startup heal writes it (atomically, before truncating)
+/// whenever it cuts physical rows back to the log-proven end;
+/// `verify_data_dir`'s WAL cross-check then skips appends ABOVE
+/// that heal floor (their rows were deliberately cut and re-land
+/// via SM re-apply iff they commit). No marker = no heal happened
+/// = the cross-check applies in full, so a genuinely truncated
+/// column still fails loudly.
+///
+/// Location: inside `wal/` (see [`heal_proof_paths`]). The `wal/`
+/// directory is already node-local state excluded from snapshot
+/// capture and from cross-node byte-identical tree comparisons,
+/// and segment purges delete only `*.seg` files, so the marker
+/// survives log purge. A snapshot install resets `wal/` and with
+/// it the marker — harmless: the post-install WAL holds only
+/// post-snapshot records, whose appends the cross-check evaluates
+/// against the snapshot's physical rows as usual.
+pub const HEAL_PROOF_FILE: &str = ".healproof";
+
+/// Candidate locations of the heal marker under a data root, in
+/// preference order: `wal/.healproof` (current), then
+/// `.healproof` at the root (round-2 early builds).
+fn heal_proof_paths(root: &Path) -> [PathBuf; 2] {
+    [
+        root.join("wal").join(HEAL_PROOF_FILE),
+        root.join(HEAL_PROOF_FILE),
+    ]
+}
+
 /// Sidecar header line (format version 1).
 const CHECKSUMS_HEADER: &str = "# esuyo-checksums v1";
 
@@ -3767,6 +3797,104 @@ pub(crate) fn write_partition_checksums(storage: &Path, schema: &[ColumnDef]) ->
     Ok(())
 }
 
+/// Read the heal-provenance marker ([`HEAL_PROOF_FILE`]) under
+/// `root` (`wal/.healproof`, falling back to the early root
+/// location): `(table, date) -> (floor_seq, proven_end)`, keeping the highest
+/// floor (then highest end) per partition. A missing/unreadable
+/// marker yields an empty map — the verify cross-check then
+/// applies in full, exactly as before the marker existed.
+pub(crate) fn read_heal_proof(root: &Path) -> HashMap<(String, String), (u64, u64)> {
+    let mut out: HashMap<(String, String), (u64, u64)> = HashMap::new();
+    // Current location first (`wal/.healproof`), then the round-2
+    // early root location; entries from both merge by highest floor.
+    for path in heal_proof_paths(root) {
+        let Ok(text) = fs::read_to_string(&path) else {
+            continue;
+        };
+        for line in text.lines() {
+            let mut it = line.split('\t');
+            let (Some(table), Some(date), Some(floor), Some(end)) =
+                (it.next(), it.next(), it.next(), it.next())
+            else {
+                continue;
+            };
+            if let (Ok(f), Ok(e)) = (floor.parse::<u64>(), end.parse::<u64>()) {
+                let ent = out
+                    .entry((table.to_string(), date.to_string()))
+                    .or_insert((f, e));
+                if f > ent.0 || (f == ent.0 && e > ent.1) {
+                    *ent = (f, e);
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Merge `entries` (`(table, date, floor_seq, proven_end)`) into
+/// the heal-provenance marker under `root` (`wal/.healproof`) and
+/// publish it atomically:
+/// unique staging name per writer (pid + counter, mirroring
+/// [`write_partition_checksums`]) + fsync + rename + dir fsync, so
+/// a crash leaves the old or the new marker, never a torn one.
+/// The heal calls this BEFORE truncating any column file: a kill
+/// at any later heal phase therefore already has provenance on
+/// disk, and the next startup's heal completes the cut + sidecar
+/// rewrite idempotently.
+pub(crate) fn write_heal_proof(root: &Path, entries: &[(String, String, u64, u64)]) -> Result<()> {
+    use std::io::Write as _;
+    if entries.is_empty() || !root.is_dir() {
+        return Ok(());
+    }
+    let mut merged = read_heal_proof(root);
+    for (t, d, f, e) in entries {
+        let ent = merged.entry((t.clone(), d.clone())).or_insert((*f, *e));
+        if *f > ent.0 || (*f == ent.0 && *e > ent.1) {
+            *ent = (*f, *e);
+        }
+    }
+    let mut lines: Vec<String> = merged
+        .iter()
+        .map(|((t, d), (f, e))| format!("{t}\t{d}\t{f}\t{e}\n"))
+        .collect();
+    lines.sort();
+    let content: String = lines.concat();
+    // Publish inside `wal/` (see `heal_proof_paths`): staging file
+    // in the same directory so the rename is atomic. Create `wal/`
+    // if a bare data root (e.g. a verify fixture) has none yet.
+    let target = heal_proof_paths(root)[0].clone();
+    let wal_dir = target
+        .parent()
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| root.to_path_buf());
+    fs::create_dir_all(&wal_dir).map_err(|e| crate::error::io_path(e, &wal_dir))?;
+    static HEALPROOF_TMP_COUNTER: AtomicUsize = AtomicUsize::new(0);
+    let tmp = wal_dir.join(format!(
+        ".healproof-{}-{}.tmp",
+        std::process::id(),
+        HEALPROOF_TMP_COUNTER.fetch_add(1, Ordering::Relaxed)
+    ));
+    let write_tmp = || -> Result<()> {
+        let mut f = File::create(&tmp).map_err(|e| crate::error::io_path(e, &tmp))?;
+        f.write_all(content.as_bytes())
+            .map_err(|e| crate::error::io_path(e, &tmp))?;
+        f.sync_all().map_err(|e| crate::error::io_path(e, &tmp))?;
+        Ok(())
+    };
+    if let Err(e) = write_tmp() {
+        let _ = fs::remove_file(&tmp);
+        return Err(e);
+    }
+    if let Err(e) = fs::rename(&tmp, &target) {
+        let _ = fs::remove_file(&tmp);
+        return Err(crate::error::io_path(e, &target));
+    }
+    sync_dir(&wal_dir)?;
+    // Persist a just-created `wal/` directory entry as well.
+    let _ = sync_dir(root);
+    Ok(())
+}
+
 /// Parse a `.checksums-<pid>-<n>.tmp` staging name, returning the
 /// writer pid. The legacy fixed `.checksums.tmp` returns `None`
 /// here but is still staging (see [`is_checksums_staging_name`]).
@@ -4005,6 +4133,7 @@ fn wal_append_behind_issues(
     state: &ReplStateWatermark,
     records: &[crate::repl::LogRecord],
     partitions: &[WalPartitionMeta],
+    heal_floors: &HashMap<(String, String), (u64, u64)>,
 ) -> HashMap<PathBuf, Vec<String>> {
     use crate::repl::RecordKind;
     let watermark = state.applied_seq.max(state.synced_seq);
@@ -4070,6 +4199,17 @@ fn wal_append_behind_issues(
                         || unsafe_parts.contains(&(table.clone(), date_s.clone()))
                     {
                         continue;
+                    }
+                    // Heal provenance (F3): appends ABOVE the
+                    // recorded heal floor were deliberately cut
+                    // back by the startup heal; their start_row
+                    // legitimately exceeds the physical rows until
+                    // SM re-apply re-lands them. Appends at/below
+                    // the floor are still checked in full.
+                    if let Some((floor, _end)) = heal_floors.get(&(table.clone(), date_s.clone())) {
+                        if seq > *floor {
+                            continue;
+                        }
                     }
                     let Some(meta) = partitions
                         .iter()
@@ -4155,7 +4295,8 @@ pub fn verify_data_dir(root: &Path) -> Result<Vec<(PathBuf, PartitionChecksumRep
         let wal_dir = root.join("wal");
         if wal_dir.is_dir() {
             let records = crate::repl::log::scan_wal_dir_read_only(&wal_dir)?;
-            let issues = wal_append_behind_issues(&state, &records, &wal_parts);
+            let heal_floors = read_heal_proof(root);
+            let issues = wal_append_behind_issues(&state, &records, &wal_parts, &heal_floors);
             for (part_root, report) in &mut out {
                 if let Some(list) = issues.get(part_root) {
                     report.wal_issues.extend(list.iter().cloned());
@@ -11105,5 +11246,74 @@ mod tests {
             reports[0].1
         );
         assert!(reports[0].1.is_clean(), "{:?}", reports[0].1);
+    }
+
+    /// F3 (round 2): the startup heal's provenance marker makes
+    /// `verify_data_dir` skip WAL appends ABOVE the heal floor
+    /// (their rows were deliberately cut), while the same shape
+    /// WITHOUT a marker still fails, and appends at/below the
+    /// floor are never masked by a marker.
+    #[test]
+    fn verify_data_dir_honours_heal_proof_marker() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let build = |name: &str, applied: u64, marker: Option<&[(String, String, u64, u64)]>| {
+            let root = dir.path().join(name);
+            let part = root.join("1970.01.01").join("t");
+            std::fs::create_dir_all(&part).expect("mkdir");
+            write_raw_partition(&part); // 2 physical rows
+            crate::types::write_schema_file(&part.join(".schema"), &schema()).expect("schema");
+            write_partition_checksums(&part, &schema()).expect("sidecar");
+            write_repl_state(&root, applied, applied);
+            write_wal_frames(&root, &[create_rec(1, "t"), append_rec(2, "t", 5)]);
+            if let Some(entries) = marker {
+                write_heal_proof(&root, entries).expect("heal marker");
+            }
+            root
+        };
+
+        // A: marker floor=1 (the watermark), append seq 2 above
+        // the floor -> skipped; report clean.
+        let root = build(
+            "dbA",
+            1,
+            Some(&[("t".to_string(), "1970.01.01".to_string(), 1, 2)]),
+        );
+        let reports = verify_data_dir(&root).expect("verify");
+        assert_eq!(reports.len(), 1);
+        assert!(
+            reports[0].1.wal_issues.is_empty() && reports[0].1.is_clean(),
+            "healed partition must verify clean: {:?}",
+            reports[0].1
+        );
+
+        // B (negative): identical shape, NO marker -> still flagged.
+        let root = build("dbB", 1, None);
+        let reports = verify_data_dir(&root).expect("verify");
+        assert_eq!(reports[0].1.wal_issues.len(), 1, "{:?}", reports[0].1);
+        assert!(!reports[0].1.is_clean(), "{:?}", reports[0].1);
+
+        // C: marker floor=5 covers the append's seq (2) -> the
+        // marker does NOT mask at/below-floor corruption.
+        let root = build(
+            "dbC",
+            5,
+            Some(&[("t".to_string(), "1970.01.01".to_string(), 5, 2)]),
+        );
+        let reports = verify_data_dir(&root).expect("verify");
+        assert_eq!(reports[0].1.wal_issues.len(), 1, "{:?}", reports[0].1);
+        assert!(!reports[0].1.is_clean(), "{:?}", reports[0].1);
+
+        // D: marker merge keeps the highest floor per partition.
+        let root = build("dbD", 1, None);
+        write_heal_proof(&root, &[("t".to_string(), "1970.01.01".to_string(), 3, 2)])
+            .expect("marker 1");
+        write_heal_proof(&root, &[("t".to_string(), "1970.01.01".to_string(), 7, 4)])
+            .expect("marker 2");
+        let proof = read_heal_proof(&root);
+        assert_eq!(
+            proof.get(&("t".to_string(), "1970.01.01".to_string())),
+            Some(&(7, 4)),
+            "highest floor must win: {proof:?}"
+        );
     }
 }
