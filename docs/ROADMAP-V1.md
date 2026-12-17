@@ -164,6 +164,7 @@ Rows written before 2026-12-16 08:00 may say a fix round is "running": all of th
 | M | transactional DML | Phase 1 (UPDATE, DELETE, TRUNCATE in explicit transactions, WAL kind 38) is on `main` (`1983d3b`). Open: phase 2 DDL inside transactions, keyed `COPY`, `ON CONFLICT` on keyed disk tables, shadow-commit replication. | Open |
 | ? | version gate | Needs independent review. | Fixed on feat/version-gate (In review) |
 | M | testing | `update_replication::follower_matches_after_update_restart_and_catchup` fails deterministically on dev-03 (6 cores, 2/2 runs, found by the tz7 suite timing run) and passes on dev-02 (20 cores). Slow-CPU race or timing assumption; triage whether it hides a real replication race. | `tests/update_replication.rs` | tz7 report (`docs/tz7.md`) | Open |
+| H | speed | The catalog branch (`fix/catalog4` merged with main) makes the seeded fuzz test's iteration 561, an 8-way self-join, take 13-14 s; the same test passes on pristine main in 22 s in total. Deterministic on dev-02, dev-03 and a targeted rerun. A planner/executor regression; blocks the catalog merge. Round 6 (Ember) running. | `fix/catalog4` | `docs/catalog5.md` | Open (job running) |
 
 ### 8.3 Decisions waiting for the owner 
 
