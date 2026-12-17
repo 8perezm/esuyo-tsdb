@@ -6,7 +6,7 @@ accepted or decided it, or when it was proven not a bug. One line per closed
 item: date closed, short title, severity, evidence. No open finding is moved
 here. Process notes that are now rules are logged the same way.
 
-## Closed findings (71)
+## Closed findings (73)
 
 | Date closed | Short title | Sev | Evidence |
 |---|---|---|---|
@@ -81,6 +81,8 @@ here. Process notes that are now rules are logged the same way.
 | 2026-12-17 | Backup copied a truncated or zeroed column file silently; `verify --deep` passed | M | `7a1a45d`; source checksums, sealed all-zero refusal; `docs/review-backup6.md` (zeroed sealed partition refused and named) |
 | 2026-12-17 | Apply-state poisoning on any replica: shared `.checksums.tmp` staging name | H | `7a1a45d`; unit test `checksums_concurrent_writers_never_steal_staging_file` fails before, passes after; main 9/20 poisoned, fix 0/40 (`docs/review-backup6.md`) |
 | 2026-12-17 | Online backup round 2 had no re-review and gate runs | ? | `docs/review-backup5.md`, `docs/review-backup6.md` (clippy, targeted x3, suite 2,346/0) |
+| 2026-12-17 | Transactional DML merged with main without re-running proofs or independent review | M | `1983d3b`; reviews `docs/review-txdml3.md`, `docs/review-txdml5.md` (GO), proofs in `scripts/txdml_proof`, 40.7-min stress + 20-min Raft stress, suite 2,364/1 (known flake), e2e clean |
+| 2026-12-17 | Merge hang: txdml commit held the table commit guard across the apply's root-wide settle wait (deadlock with bg-seal publish) | H | `1983d3b`; `tests/backup_online.rs` `txdml3_*` per-kind matrix tests, `high4_backup_inside_explicit_tx_refused` 0.12 s; `docs/txdml3-merge.md`, `docs/review-txdml5.md` (pre-fix tree hangs, fix passes) |
 
 ## Finished job history (moved from the ROADMAP-V1 job table)
 
