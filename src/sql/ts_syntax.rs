@@ -2488,7 +2488,17 @@ pub fn preparse(sql: &str) -> Result<Preparsed> {
                     // group for FULL (PostgreSQL 16+ option form).
                     if is_sym(toks.get(j), b'(') {
                         let group_end = skip_balanced(&toks, j);
-                        if group_end > toks.len() {
+                        // `skip_balanced` returns `toks.len()` when the
+                        // group is unbalanced — which is also the
+                        // legitimate end of a group closing on the last
+                        // token. Distinguish by the closing token: an
+                        // unterminated group (e.g. `VACUUM (`) must
+                        // error here, not slice `toks[j+1..end-1]` with
+                        // start > end (L2-6 fuzz panic).
+                        if group_end > toks.len()
+                            || group_end <= j + 1
+                            || !is_sym(toks.get(group_end - 1), b')')
+                        {
                             return Err(Error::Parse("unterminated VACUUM options".to_string()));
                         }
                         if toks[j + 1..group_end.saturating_sub(1)]

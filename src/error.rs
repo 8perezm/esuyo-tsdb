@@ -289,6 +289,16 @@ pub enum Error {
     /// (`active_sql_transaction`), as in PostgreSQL.
     #[error("{0}")]
     InExplicitTransaction(String),
+    /// User-controlled nesting/chaining exceeded the explicit stack
+    /// depth bound (UNION legs, expression nesting, parentheses,
+    /// CASE/function nesting, join chains, ...). Raised *before* any
+    /// recursion over the shape runs, so a hostile statement gets a
+    /// clean error instead of overflowing a worker stack and
+    /// aborting the whole process. Surfaced over PostgreSQL as
+    /// SQLSTATE `54001` (statement_too_complex), mirroring
+    /// PostgreSQL's "stack depth limit exceeded".
+    #[error("stack depth limit exceeded: {0}")]
+    StackDepthExceeded(String),
 }
 
 /// Convenience alias used throughout the crate.

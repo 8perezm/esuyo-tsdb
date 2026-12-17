@@ -2779,16 +2779,25 @@ async fn pgwire_binary_copy_date_and_interval() {
 
     // N4 COPY TO: DATE field is exactly 4 bytes, 8780 days after
     // 2000-01-01 (2024-01-15), big-endian.
-    let stream = client
-        .copy_out("COPY bd TO STDOUT WITH (FORMAT binary)")
-        .await
-        .expect("binary copy out date");
-    tokio::pin!(stream);
-    let mut data = Vec::new();
-    while let Some(chunk) = stream.next().await {
-        data.extend_from_slice(&chunk.expect("copy chunk"));
-    }
-    let fields = binary_copy_fields(&data);
+    //
+    // tokio-postgres stops yielding a CopyOutStream at CopyDone while
+    // CommandComplete/ReadyForQuery are still in flight. Drop the stream
+    // (closing its response channel) before issuing the next command;
+    // keeping an exhausted stream pinned makes the connection task block
+    // on a full response channel if the server flushes those messages
+    // separately (timing-dependent hang, wirefuzz round 6).
+    let fields = {
+        let stream = client
+            .copy_out("COPY bd TO STDOUT WITH (FORMAT binary)")
+            .await
+            .expect("binary copy out date");
+        tokio::pin!(stream);
+        let mut data = Vec::new();
+        while let Some(chunk) = stream.next().await {
+            data.extend_from_slice(&chunk.expect("copy chunk"));
+        }
+        binary_copy_fields(&data)
+    };
     assert_eq!(fields.len(), 3, "ts, date, sym expected: {fields:?}");
     assert_eq!(fields[1].len(), 4, "DATE binary field must be 4 bytes");
     assert_eq!(
@@ -2797,16 +2806,18 @@ async fn pgwire_binary_copy_date_and_interval() {
     );
 
     // N5 COPY TO: INTERVAL field is 16 bytes (time_us, days, months).
-    let stream = client
-        .copy_out("COPY (SELECT INTERVAL '1 day 2 hours') TO STDOUT WITH (FORMAT binary)")
-        .await
-        .expect("binary copy out interval");
-    tokio::pin!(stream);
-    let mut data = Vec::new();
-    while let Some(chunk) = stream.next().await {
-        data.extend_from_slice(&chunk.expect("copy chunk"));
-    }
-    let fields = binary_copy_fields(&data);
+    let fields = {
+        let stream = client
+            .copy_out("COPY (SELECT INTERVAL '1 day 2 hours') TO STDOUT WITH (FORMAT binary)")
+            .await
+            .expect("binary copy out interval");
+        tokio::pin!(stream);
+        let mut data = Vec::new();
+        while let Some(chunk) = stream.next().await {
+            data.extend_from_slice(&chunk.expect("copy chunk"));
+        }
+        binary_copy_fields(&data)
+    };
     assert_eq!(fields.len(), 1, "one interval field expected: {fields:?}");
     assert_eq!(
         fields[0].len(),
