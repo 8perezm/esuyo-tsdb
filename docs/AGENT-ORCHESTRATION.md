@@ -146,7 +146,13 @@ session takes several in one branch, because the review and the gate, not the
 fixing, dominate the time. Each bug still gets its own commit and a test that
 fails on `main` and passes on the branch; a high-severity bug leads its batch and
 is not squeezed; a batch closes only when every item is fixed or moved to an
-owner decision with the reason.
+owner decision with the reason. An item is removed from `ROADMAP-V1.md` at the
+merge that closes it (or at the owner's accepted decision, or when it is proven
+not a bug), and one line is added to `docs/ROADMAP-V1-CLOSED.md` with the date,
+short title, severity and the commit plus test or document that proves it. The
+roadmap is a live list of open and in-review work, with the current state of each
+row and no log of dated updates; a merged branch alone does not close a finding
+whose own evidence still shows it open.
 
 ## 10. Confidentiality and safety
 

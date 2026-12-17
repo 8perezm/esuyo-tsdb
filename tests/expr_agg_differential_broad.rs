@@ -710,7 +710,8 @@ fn expr_agg_errors_match() {
             &format!("overflow/{expr}"),
         );
     }
-    // NULL divisors do not error; float division by zero is IEEE.
+    // NULL divisors do not error; float division by zero errors 22012
+    // identically on both paths.
     for (fast, slow) in [
         ("SELECT SUM(d / z), MIN(d / z), MAX(d / z) FROM t",
          "SELECT SUM(CAST(d / z AS DOUBLE)), MIN(CAST(d / z AS DOUBLE)), MAX(CAST(d / z AS DOUBLE)) FROM t"),
@@ -824,11 +825,19 @@ fn expr_agg_cancellation() {
             "pre-cancelled token must abort {sql}: {result:?}"
         );
     }
-    // A live token runs to completion on both fast and cast forms.
+    // A live token runs identically to the plain execute (the data
+    // can legitimately overflow float multiplication now, so compare
+    // outcomes instead of requiring success).
     let token = Arc::new(CancelToken::new());
-    assert!(engine
-        .execute_with_cancel("SELECT SUM(d * l) FROM t", token)
-        .is_ok());
+    let plain = engine.execute("SELECT SUM(d * l) FROM t");
+    let with_token = engine.execute_with_cancel("SELECT SUM(d * l) FROM t", token);
+    match (&plain, &with_token) {
+        (Ok(QueryResult::Rows(a)), Ok(QueryResult::Rows(b))) => {
+            assert_eq!(a.to_text_rows(), b.to_text_rows());
+        }
+        (Err(ea), Err(eb)) => assert_eq!(ea.to_string(), eb.to_string()),
+        (a, b) => panic!("live-token result diverged from plain execute: {a:?} / {b:?}"),
+    }
 }
 
 #[test]
@@ -837,14 +846,26 @@ fn expr_agg_parallel_serial_determinism() {
     // reduction result run-to-run. Values are deliberately not exactly
     // representable so a lane/partition-order change would be observable.
     let engine = build(32, false, false, false);
+    // Capture success-or-error as a string: the data can legitimately
+    // overflow float arithmetic (22003), and determinism must hold for
+    // the error outcome too.
+    let outcome = |sql: &str| match engine.execute(sql) {
+        Ok(QueryResult::Rows(rs)) => format!("{:?}", rs.to_text_rows()),
+        Ok(other) => format!("{other:?}"),
+        Err(e) => format!("Err({e})"),
+    };
+    // One error kind per statement: with several independently-failing
+    // aggregates the parallel scan may surface any of them first.
     for sql in [
-        "SELECT SUM(d * l), AVG(d * l), SUM(d / e), SUM(m * n) FROM t",
+        "SELECT SUM(d * l), AVG(d * l) FROM t",
+        "SELECT SUM(d / e) FROM t",
+        "SELECT SUM(m * n) FROM t",
         "SELECT sym, SUM(d * l), AVG(d * l) FROM t GROUP BY sym ORDER BY sym",
         "SELECT ts, SUM(d * l) FROM t SAMPLE BY 1h ORDER BY ts",
     ] {
-        let first = run(&engine, sql).to_text_rows();
+        let first = outcome(sql);
         for _ in 0..40 {
-            let again = run(&engine, sql).to_text_rows();
+            let again = outcome(sql);
             assert_eq!(first, again, "non-deterministic result for {sql}");
         }
     }

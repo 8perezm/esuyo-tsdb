@@ -1457,21 +1457,23 @@ fn n18_interval_functions() {
     );
 }
 
-/// N19: TIME casts anchor at 2000-01-01.
+/// N19: PostgreSQL has no TIME -> timestamp/timestamptz/date cast
+/// (42846 cannot cast type time without time zone to ...), so these
+/// casts must error rather than anchor at 2000-01-01.
 #[test]
-fn n19_time_casts_anchor_2000() {
+fn n19_time_casts_to_timestamp_error() {
     let e = Engine::in_memory();
-    assert_eq!(
-        one(&e, "SELECT (TIME '12:30:00')::timestamp"),
-        "2000-01-01 12:30:00"
-    );
-    assert_eq!(one(&e, "SELECT (TIME '12:30:00')::date"), "2000-01-01");
-    ok(&e, "SET TIME ZONE 'America/New_York'");
-    assert_eq!(
-        one(&e, "SELECT (TIME '12:30:00')::timestamptz::text"),
-        "2000-01-01 12:30:00-05"
-    );
-    ok(&e, "RESET TIME ZONE");
+    for sql in [
+        "SELECT (TIME '12:30:00')::timestamp",
+        "SELECT (TIME '12:30:00')::date",
+        "SELECT (TIME '12:30:00')::timestamptz",
+    ] {
+        let err = e.execute(sql).expect_err(&format!("{sql} must error"));
+        assert!(
+            err.to_string().contains("cannot cast"),
+            "{sql}: unexpected error {err}"
+        );
+    }
 }
 
 /// N20: RANGE window frames over a TIMESTAMPTZ ORDER BY.

@@ -1,0 +1,76 @@
+# Closed items from the version 1 roadmap
+
+Items removed from `ROADMAP-V1.md`. A row is closed when its fix is on `main`
+(commit or merge and the test or document that proves it), when the owner
+accepted or decided it, or when it was proven not a bug. One line per closed
+item: date closed, short title, severity, evidence. No open finding is moved
+here. Process notes that are now rules are logged the same way.
+
+## Closed findings (52)
+
+| Date closed | Short title | Sev | Evidence |
+|---|---|---|---|
+| 2026-12-16 | UNION ALL stack overflow abort | H | `a82d0e2` (lineage `fix/wirefuzz`); `tests/depth_safety.rs`; `docs/SECURITY.md` H-1 |
+| 2026-12-16 | 30k-row query-shape VALUES stack overflow | H | `b5fe11c`, `a82d0e2`; `docs/review-wirefuzz2.md` H2-1; `docs/SECURITY.md` H-1 |
+| 2026-12-16 | Own-data review/gate status note (review done, gate pending) | - | merge `32800d5` (08:10), `030ab8f`; full suite 2,176/0, chaos, Raft chaos, real clients |
+| 2026-12-16 | COPY/INSERT deadlock on unique-key tables | H | `45ba08a`; `tests/transactions_repl.rs::raft_concurrent_multitable_tx_abort_does_not_deadlock`; `docs/review-perf8.md` section 9 |
+| 2026-12-16 | False 23505 after delete-all and reseed (stale index tail) | H | `45ba08a`; `scripts/review_perf6/delete_reseed_probe.py`, 100k keys x 6 cycles, `fails=0`; `docs/review-perf6.md` |
+| 2026-12-16 | Own-data merged log note (status line, not a bug) | - | merge `32800d5`, job table done 2026-12-16 08:10 |
+| 2026-12-17 | NaN variance/stddev returns a finite number | H | `032bd53` (lineage `583af36`); `docs/review-fuzz-sql6.md` section 0 |
+| 2026-12-16 | Three Raft test targets fail on `fix/perf5` | H | `45ba08a`; `docs/review-perf8.md` section 9, new regression test green 3x |
+| 2026-12-16 | `fix/perf5` merge conflicts with main (2 hunks) | M | resolved 14:30 on `fix/perf5`; merged in `45ba08a` |
+| 2026-12-16 | Power-loss boot refusal (replication log gap) | H | `eac19b1`; `docs/review-safety2.md` section 3; `docs/review-safety1.md` F-R1 |
+| 2026-12-16 | `verify-data` reports corrupt=0 on unbootable directory | M | `eac19b1`; `docs/review-safety2.md` section 3 (rc 1 / corrupt 2) |
+| 2026-12-16 | `executemany` 4.4% slower after durability merge | L | `eac19b1`; `docs/review-safety2.md` section 8 (+1.2%), measurement noise |
+| 2026-12-16 | 1M-row VALUES materialises 2.9 GB under the cap | M | `a82d0e2`; `docs/MEMORY.md`; test `frame_memory_budget_bounds_declared_inflight_frames` |
+| 2026-12-16 | `pg_protocol` binary test hung over 33 minutes | M | `a82d0e2`; `docs/review-wirefuzz7.md` section 4; `pg_protocol` 39/39 x3 |
+| 2026-12-17 | Fuzz round-5 NO-GO blockers (eager division, signed zero, GROUP BY float) | H | `032bd53`; `docs/review-fuzz-sql6.md` sections 0 and 9; `tests/n5_literals.rs` |
+| 2026-12-17 | Snapshot sidecar temp flake and deterministic checkpoint flake | M | `032bd53`, `6b28de5`; `tests/indexes.rs::snapshot_carries_index_definitions` |
+| 2026-12-16 | Login throttle queues correct logins behind wrong ones | H | `a82d0e2`; `tests/auth_hardening.rs::pg_auth_failures_are_throttled_after_threshold`; `docs/SECURITY.md` M-4 |
+| 2026-12-16 | 1M-row VALUES allocates 3.3 GB before refusal | M | `a82d0e2`; `docs/MEMORY.md` (1 MiB budget, 138 MB) |
+| 2026-12-16 | Chunked DELETE kill -9 LogGap refuses to boot | H | `eac19b1`; `docs/review-safety2.md` section 5 (`chunk_audit.py`) |
+| 2026-12-16 | Distributed brute force after throttle redesign | M | `a82d0e2`; `docs/SECURITY.md` round-5 F1/F2 (global per-username failure layer) |
+| 2026-12-16 | Torn column set after DROP/CREATE power cut | H | `eac19b1`; proven harness artifact on the pre-fix base: `docs/review-safety2.md` section 4 |
+| 2026-12-16 | Duplicate unique keys on Raft after early guard drop | H | `45ba08a`; `docs/review-perf8.md` section 9.1; `scripts/review_perf8/unique_race_hard.py` |
+| 2026-12-16 | Group commit wedge on Raft with early guard drop | H | `45ba08a`; `docs/review-perf8.md` section 9.2; scenario f 100 rounds clean |
+| 2026-12-16 | Scenario c: four concurrent transactions on one row | M | `45ba08a`; `docs/review-perf8.md` section 4, scenario c `fails=0` |
+| 2026-12-16 | `tokio-postgres` default-on dependency | M | owner decision 2026-12-16 23:50, `a4800bf`; allowed, stays default-on |
+| 2026-12-17 | Class D last-ulp difference on the fuzz branch | L | `032bd53`; `docs/review-fuzz-sql6.md` section 3, branch-only mismatches 0 |
+| 2026-12-16 | Distributed brute force 4,377/s from 100 addresses | M | `a82d0e2`; `docs/SECURITY.md` round-5 F1/F2 |
+| 2026-12-16 | Success resets the whole per-address counter; unbounded map | L | `a82d0e2`; `docs/SECURITY.md` round-5 F1/F2 (success halves, 50k cap) |
+| 2026-12-16 | 16 GiB host default budget refuses 1M-row VALUES | L | `a82d0e2`; `docs/MEMORY.md` section "What the defaults do on a 16 GiB host" |
+| 2026-12-16 | Whole-file LF to CRLF churn in `src/sql/mod.rs` | L | `9ad5b3a`; rule recorded in `docs/AGENT-ORCHESTRATION.md` section 8 |
+| 2026-12-17 | Permanent Raft failed-stop after `raft fatal on write` | H | `032bd53`; `docs/review-raft-fatal.md` section 9; `snapshot_excludes_transient_sidecar_staging_files` |
+| 2026-12-16 | Immediate 53300 refusal leaks the verified guess | H | `a82d0e2`; `docs/review-wirefuzz7.md` section (a); `docs/SECURITY.md` round-6 F2 |
+| 2026-12-16 | Sleeping failures exhaust `max_connections` permits | H | `a82d0e2`; `docs/review-wirefuzz7.md` section (a); `PermitSlot` unit tests |
+| 2026-12-16 | `pg_protocol` binary copy date/interval hang | M | `a82d0e2`; `docs/review-wirefuzz7.md` section 4 (test bug, 39/39 x3) |
+| 2026-12-16 | Truncating success halving; replication keyed on `node_id` | M | `a82d0e2`; `docs/SECURITY.md` round-6 F2; `success_halves_with_rounding_up_not_truncation`, `replication_scoped_key_is_source_address_not_node_id` |
+| 2026-12-16 | `ESUYO_AUTH_THROTTLE_*` truncated with `as u32` | L | `a82d0e2`; `docs/review-wirefuzz7.md` section 3; `env_values_are_bounded_before_cast` |
+| 2026-12-16 | OpenCode provider outage and session-resume note | M | process note resolved: reviews `c8ee760` and `5e3bf9c` completed and merged |
+| 2026-12-16 | Early-disconnect guessing oracle | M | owner accepted option A 2026-12-16 22:58; `8244762`, `62f043d`; `docs/SECURITY.md` M-4b |
+| 2026-12-16 | Server disk incident (24.6 GB) | L | closed by leader 2026-12-16; `e0cf97a`; disk recovered to 64 GB |
+| 2026-12-16 | Replica acknowledges write before sync under `--wal-sync batch` | H | `eac19b1`; `docs/durability-perf.md` sections 1 and 3; `docs/review-safety2.md` sections 1 and 8 |
+| 2026-12-16 | Flipped bit served as a wrong value, no read-time check | M | `eac19b1`; `docs/review-safety2.md` section 6 (`bitrot.py`, `verify_smoke.py`) |
+| 2026-12-16 | Recovery refuses to start on a torn column tail | M | `eac19b1`; `docs/durability-perf.md` section 2 (F4 startup heal unchanged) |
+| 2026-12-16 | Best-effort directory syncs at publish points | M | `eac19b1`; `docs/durability-perf.md` section 2 (bounded strict tree sync) |
+| 2026-12-16 | Replication without a secret grants cluster admin | M | `a82d0e2`; `start_node_refuses_no_secret_without_opt_in`; `docs/SECURITY.md` M-1 |
+| 2026-12-16 | 256 MiB pre-MAC frame allocation | M | `a82d0e2`; `secure_frame_small_type_cap_rejected_from_header`, `secure_frame_declared_huge_body_is_not_preallocated` |
+| 2026-12-16 | Auth oracles: unknown user vs wrong password | M | `a82d0e2`; `tests/auth_hardening.rs::scram_unknown_user_runs_full_mock_challenge`; `docs/SECURITY.md` M-3 |
+| 2026-12-16 | No login throttling (177 to 2,700 guesses/s) | M | `a82d0e2`; `tests/auth_hardening.rs::pg_auth_failures_are_throttled_after_threshold`; `docs/SECURITY.md` M-4 |
+| 2026-12-16 | `FILL(LINEAR)` rounds interpolated `count(*)` | L | `eac19b1`; `43978b4` finance acceptance fixes |
+| 2026-12-16 | Two concurrent COPYs commit the same keys (perf round 3) | H | `45ba08a`; `docs/review-perf8.md` section 9.1 |
+| 2026-12-16 | Weighted aggregates with `WHERE false`; `avg(a*1.0/(a+b))` 80x slower | M | `eac19b1`; `43978b4` finance acceptance fixes |
+| 2026-12-16 | Debug vs release speed comparison (process) | process | `docs/durability-perf.md` section 1; rule in `docs/AGENT-ORCHESTRATION.md` section 11 |
+| 2026-12-16 | Workers deleting each other's test executables; server disk full | process | `docs/AGENT-ORCHESTRATION.md` sections 6 and 11 (one target per worker, suite slots) |
+
+## Finished job history (moved from the ROADMAP-V1 job table)
+
+Long dated notes for finished jobs are kept here so the job table reads as a
+live list. All commits below are on `main`.
+
+- Job 1: 17:22 the bisect patch was wrong (duplicate unique keys in 3 of 30 rounds and a group-commit wedge); 19:35 `fix/perf8` done with both guard fixes and the TxAbort/commit-guard deadlock, scenarios a-h x 30 rounds clean, three Raft targets green 3x, suites 2,198/0 twice, speed within 3%; 20:55 Hy4 review GO (guard order proven, scenario f 100 rounds, 2,228 passed, the 600 s Raft write error pre-existing); 21:20 merged and pushed (`45ba08a`), gates on the merged tree fmt/clippy clean, full suite 2,228/0, chaos seeds 61/62, real psycopg standalone and Raft all pass.
+- Job 2: merged 2026-12-16 17:22 (`eac19b1`, pushed) with the boot-failure-after-power-cut fix, crash-atomic `DROP TABLE`, chunked `DELETE` recovery, `verify-data` hardening and finance fixes; gates fmt/clippy, 2,203 passed with two checkpoint-test flakes (rerun 8/8 lib runs green; reviewer's two suites 2,205/0), chaos seeds 61/62 standalone and Raft, real psycopg standalone and Raft rc 0.
+- Job 3: 20:20 round-6 review NO-GO (53300 oracle, sleeping failures holding permits, integer halving, rotatable node id, env truncation, `pg_protocol` hang); 22:10 round 6 done (parked failures, separate budgets, 36/36 and 30/30 correct logins, suite twice clean); 22:55 Hy4 review conditional GO (~3,000 verified guesses/s, 2,262 passed); 22:58 owner accepted option A and the role password policy; 23:35 merged and pushed (`a82d0e2`), gates clean, suite 2,261 passed with one unrelated flake.
+- Job 4: reviewed 12:30 NO-GO with fix round 3 queued (NaN variance, window speed); rounds 3 to 6 each NO-GO for new findings; round 7 done and reviewed GO; merged 2026-12-17 01:50 (`032bd53`).
+- Job 5: 17:42 round-2 review NO-GO (HIGH-7 Raft bootstrap, follower restore regression, silent corrupt column); 20:50 round 4 done (Raft bootstrap 10/10, WAL floor, checksums, optional `pg-client`); 22:00 round-4 review NO-GO (missing column shipped silently, offline backup 3.5x slower); 00:40 round 5 done (`fix/backup4`, 400 churn rounds clean, offline 0.64x main, suites 2,261/0 on run 2); round-5 review still running.
+- Job 6: `fix/owndata2` merged 08:10, `integ/safety1` merged 17:22; reviews of perf, network, fuzz-sql and backup all subsequently reported GO in `docs/review-perf8.md`, `docs/review-wirefuzz7.md`, `docs/review-fuzz-sql6.md` and the backup review rounds.
