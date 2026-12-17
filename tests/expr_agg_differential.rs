@@ -247,10 +247,16 @@ fn expr_agg_errors_match_current_path() {
                                         ('2026-01-01 00:01:00', 2.5, 0, 4)",
         )
         .unwrap();
-    // Float division by zero is IEEE (infinity), NULL for 0/0.
-    same(&engine, "SELECT SUM(px/qty), MIN(px/qty), MAX(px/qty) FROM e",
-         "SELECT SUM(CAST(px/qty AS DOUBLE)), MIN(CAST(px/qty AS DOUBLE)), MAX(CAST(px/qty AS DOUBLE)) FROM e",
-         "float-div0");
+    // Float division by zero errors 22012 on both paths (PostgreSQL
+    // semantics; qty contains a 0 row).
+    let a = engine.execute("SELECT SUM(px/qty), MIN(px/qty), MAX(px/qty) FROM e");
+    let b = engine.execute(
+        "SELECT SUM(CAST(px/qty AS DOUBLE)), MIN(CAST(px/qty AS DOUBLE)), MAX(CAST(px/qty AS DOUBLE)) FROM e",
+    );
+    assert!(
+        a.is_err() && b.is_err(),
+        "float div0 must fail on both paths: {a:?} / {b:?}"
+    );
     // Integer division by zero is an error on both paths.
     let a = engine.execute("SELECT SUM(i/0) FROM e");
     let b = engine.execute("SELECT SUM(CAST(i/0 AS BIGINT)) FROM e");

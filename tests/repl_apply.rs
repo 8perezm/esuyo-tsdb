@@ -683,9 +683,6 @@ fn replay_end_checkpoint_does_not_synced_past_queued_seal_record() {
         // (~10–20% flake either way the pause is armed). With only
         // the manual seal record below in the log, the single job
         // the reopen schedules is the one that parks at the pause.
-        // (Redo of the fix/fuzz-sql4 test change, which never merged
-        // to main; the pause is additionally root-scoped below so a
-        // sibling test's seal job in this binary cannot consume it.)
         wal.append(
             RecordKind::Append {
                 table: "tb".to_string(),

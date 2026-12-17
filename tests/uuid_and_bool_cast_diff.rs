@@ -7,10 +7,14 @@
 //!    scans produce one chunk per date, so a handful of rows spread over
 //!    a few dates is enough to trigger it.  A column-wise chunk append
 //!    (with and without ORDER BY) and a filtered append are covered.
-//! 2. PostgreSQL permits `bool::int2/int4/int8/float4/float8/numeric`
-//!    as 1 / 0; the engine used to reject these casts outright.
+//! 2. PostgreSQL's only bool -> numeric cast is int4 (1/0); bool ->
+//!    int2/int8/float/real/numeric is 42846 (`cannot cast type boolean
+//!    to ...`), oracle-verified against PG 18.7 in the differential
+//!    fuzz campaign. (An earlier sqldiff-based claim that PG permits
+//!    bool::int2/int8/float8/numeric was wrong; the engine's former
+//!    blanket widening has been narrowed to int4 only.)
 
-use esuyo_tsdb::{Engine, QueryResult, Value};
+use esuyo_tsdb::{Engine, QueryResult};
 
 const A: &str = "3f2504e0-4f89-11d3-9a0c-0305e82c3301";
 const B: &str = "00000000-0000-0000-0000-000000000002";
@@ -99,7 +103,7 @@ fn uuid_projection_across_date_chunks() {
 }
 
 #[test]
-fn bool_casts_to_numeric_types() {
+fn bool_casts_to_numeric_types_error() {
     both_backends(|engine| {
         ok(engine, "CREATE TABLE b (ts TIMESTAMP, flag BOOL)");
         // BOOL has no in-band NULL sentinel in this engine, so only the
@@ -111,41 +115,34 @@ fn bool_casts_to_numeric_types() {
              ('2026-12-11 10:01:00', FALSE)",
         );
 
-        // Integer targets widen to a Long carrying 1 / 0.
-        for expr in ["flag::SMALLINT", "flag::INTEGER", "flag::LONG"] {
-            let rs = match ok(engine, &format!("SELECT {expr} FROM b ORDER BY ts")) {
-                QueryResult::Rows(rs) => rs,
-                other => panic!("expected rows for {expr}, got {other:?}"),
-            };
-            let got = rs.rows();
-            assert_eq!(
-                got,
-                vec![vec![Value::Long(1)], vec![Value::Long(0)]],
-                "{expr}"
-            );
-        }
-
-        // Float and numeric targets keep their own result representations.
-        let rs = match ok(engine, "SELECT flag::DOUBLE FROM b ORDER BY ts") {
-            QueryResult::Rows(rs) => rs,
-            _other => panic!("expected rows"),
-        };
+        // PG 18.7: bool -> int4 is the one allowed numeric cast (1/0).
         assert_eq!(
-            rs.rows(),
-            vec![vec![Value::Float(1.0)], vec![Value::Float(0.0)]],
-            "flag::DOUBLE"
+            text_rows(engine, "SELECT flag::INTEGER FROM b ORDER BY ts"),
+            vec![vec![some("1")], vec![some("0")]],
+            "flag::INTEGER"
+        );
+        assert_eq!(
+            text_rows(engine, "SELECT flag::INT FROM b ORDER BY ts"),
+            vec![vec![some("1")], vec![some("0")]],
+            "flag::INT"
         );
 
-        let rs = match ok(engine, "SELECT flag::NUMERIC FROM b ORDER BY ts") {
-            QueryResult::Rows(rs) => rs,
-            _other => panic!("expected rows"),
-        };
-        let got: Vec<Option<String>> = rs
-            .rows()
-            .into_iter()
-            .flat_map(|r| r.into_iter().map(|v| v.to_text()))
-            .collect();
-        assert_eq!(got, vec![some("1"), some("0")], "flag::NUMERIC");
+        // PG 18.7: bool -> int2/int8/float/real/numeric is 42846.
+        for expr in [
+            "flag::SMALLINT",
+            "flag::LONG",
+            "flag::DOUBLE",
+            "flag::REAL",
+            "flag::NUMERIC",
+        ] {
+            let err = engine
+                .execute(&format!("SELECT {expr} FROM b ORDER BY ts"))
+                .expect_err(&format!("{expr} must error"));
+            assert!(
+                err.to_string().contains("cannot cast"),
+                "{expr}: unexpected error {err}"
+            );
+        }
     });
 }
 

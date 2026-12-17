@@ -279,6 +279,24 @@ fn insert(engine: &Engine, table: &str, data: &[Row]) {
     }
 }
 
+/// PG float equality for result comparison: NaN equals NaN
+/// (computed NaN floats are genuine values, so `f64 ==` would
+/// report a spurious mismatch when both paths produce NaN).
+fn values_match(a: &Value, b: &Value) -> bool {
+    match (a, b) {
+        (Value::Float(x), Value::Float(y)) => x == y || (x.is_nan() && y.is_nan()),
+        _ => a == b,
+    }
+}
+
+fn rows_match(expected: &[Vec<Value>], actual: &[Vec<Value>]) -> bool {
+    expected.len() == actual.len()
+        && expected
+            .iter()
+            .zip(actual)
+            .all(|(e, a)| e.len() == a.len() && e.iter().zip(a).all(|(u, v)| values_match(u, v)))
+}
+
 fn compare(
     label: &str,
     sql: &str,
@@ -286,7 +304,7 @@ fn compare(
     actual: &[Vec<Value>],
     failures: &mut Vec<String>,
 ) {
-    if expected == actual {
+    if rows_match(expected, actual) {
         return;
     }
     let mut msg = format!(
@@ -295,7 +313,7 @@ fn compare(
         actual.len()
     );
     for (i, (e, a)) in expected.iter().zip(actual.iter()).enumerate() {
-        if e != a {
+        if !rows_match(std::slice::from_ref(e), std::slice::from_ref(a)) {
             msg.push_str(&format!("row {i}:\n  expected {e:?}\n  actual   {a:?}\n"));
             if msg.lines().count() > 40 {
                 break;

@@ -1900,6 +1900,10 @@ impl Engine {
         // (it eats FOR as a column alias): give them a dummy
         // FROM source first (see the rewrite's docs).
         let lock_sql = pg_compat::rewrite_fromless_locking_clause(&lock_sql);
+        // jsonb existence operators (`?`/`?|`/`?&`) do not tokenise in
+        // sqlparser; rewrite them to OPERATOR(pg_catalog.?) first (M7).
+        let lock_sql = pg_compat::rewrite_json_existence_ops(&lock_sql);
+        let lock_sql = pg_compat::rewrite_window_exclude(&lock_sql);
         let statements = Parser::parse_sql(&GenericDialect {}, &lock_sql)
             .map_err(|e| Error::Parse(e.to_string()))?;
         if statements.len() != 1 {

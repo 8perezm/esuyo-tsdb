@@ -1357,6 +1357,9 @@ impl RaftLogStorage<TypeConfig> for RaftLogStore {
                 Ok(())
             }
             Err(e) => {
+                eprintln!(
+                    "esuyo-server: raft log append failed (first log_id={first_log_id:?}): {e}"
+                );
                 let ioe = match &e {
                     Error::Io(ioe) => std::io::Error::new(
                         ioe.kind(),
@@ -1632,6 +1635,9 @@ impl RaftStateMachine<TypeConfig> for RaftSM {
                 Ok(o) => o,
                 Err(join_err) => {
                     let log_id = log_ids[0];
+                    eprintln!(
+                        "esuyo-server: raft sm apply task panicked at {log_id:?}: {join_err}"
+                    );
                     return Err(map_storage_err(
                         Error::Io(std::io::Error::other(format!(
                             "raft sm apply task panicked: {join_err}"
@@ -1642,7 +1648,16 @@ impl RaftStateMachine<TypeConfig> for RaftSM {
                 }
             };
             for (i, outcome) in outcomes.into_iter().enumerate() {
-                let seq = outcome?;
+                let seq = match outcome {
+                    Ok(s) => s,
+                    Err(e) => {
+                        eprintln!(
+                            "esuyo-server: raft sm apply failed at {:?}: {e}",
+                            log_ids[i]
+                        );
+                        return Err(e);
+                    }
+                };
                 let log_id = log_ids[i];
                 let _ = self.state.note_write(seq);
                 if let Some(m) = &memberships[i] {
@@ -1789,41 +1804,70 @@ impl RaftSnapshotBuilder<TypeConfig> for SnapshotBuilderImpl {
                 )
             })?
             .to_path_buf();
-        let nonce = net::random_nonce().map_err(|e| {
-            io_subject(
-                openraft::ErrorSubject::Snapshot(None),
-                openraft::ErrorVerb::Read,
-                format!("cannot generate snapshot nonce: {e}"),
-            )
-        })?;
-        let snap_dir = root.join(".snapshots").join(format!(
-            "raft-{}-{}",
-            std::process::id(),
-            hex_suffix(&nonce)
-        ));
-        let dir_clone = snap_dir.clone();
-        let built: Result<(crate::repl::snapshot::SnapshotManifest, Vec<u8>)> =
-            tokio::task::spawn_blocking(move || {
-                let manifest = create_snapshot(&engine, &state, &dir_clone)?;
-                let pkg = package_snapshot(&dir_clone, &manifest)?;
-                Ok((manifest, pkg))
-            })
-            .await
-            .map_err(|e| {
+        // Retry transient vanish races (io NotFound) instead of
+        // letting one failed snapshot build kill the Raft core:
+        // publishers outside the snapshot locks (lazy index
+        // sidecar tmp+rename) can unlink/rename a file between the
+        // snapshot walk and its copy. A fresh attempt re-walks the
+        // tree and succeeds; only a persistent NotFound (3 attempts)
+        // surfaces as a storage error. The failed attempt's
+        // snapshot dir is always cleaned up.
+        let mut attempt = 0u32;
+        let (manifest, pkg) = loop {
+            attempt += 1;
+            let nonce = net::random_nonce().map_err(|e| {
                 io_subject(
                     openraft::ErrorSubject::Snapshot(None),
-                    openraft::ErrorVerb::Write,
-                    format!("snapshot task failed: {e}"),
+                    openraft::ErrorVerb::Read,
+                    format!("cannot generate snapshot nonce: {e}"),
                 )
             })?;
-        let (manifest, pkg) = built.map_err(|e| {
-            map_storage_err(
-                e,
-                openraft::ErrorSubject::Snapshot(None),
-                openraft::ErrorVerb::Write,
-            )
-        })?;
-        let _ = std::fs::remove_dir_all(&snap_dir);
+            let snap_dir = root.join(".snapshots").join(format!(
+                "raft-{}-{}",
+                std::process::id(),
+                hex_suffix(&nonce)
+            ));
+            let dir_clone = snap_dir.clone();
+            let engine_retry = Arc::clone(&engine);
+            let state_retry = Arc::clone(&state);
+            let built: Result<(crate::repl::snapshot::SnapshotManifest, Vec<u8>)> =
+                tokio::task::spawn_blocking(move || {
+                    let manifest = create_snapshot(&engine_retry, &state_retry, &dir_clone)?;
+                    let pkg = package_snapshot(&dir_clone, &manifest)?;
+                    Ok((manifest, pkg))
+                })
+                .await
+                .map_err(|e| {
+                    io_subject(
+                        openraft::ErrorSubject::Snapshot(None),
+                        openraft::ErrorVerb::Write,
+                        format!("snapshot task failed: {e}"),
+                    )
+                })?;
+            match built {
+                Ok(pair) => {
+                    let _ = std::fs::remove_dir_all(&snap_dir);
+                    break pair;
+                }
+                Err(e) => {
+                    let _ = std::fs::remove_dir_all(&snap_dir);
+                    let transient =
+                        matches!(&e, Error::Io(io) if io.kind() == std::io::ErrorKind::NotFound);
+                    if transient && attempt < 3 {
+                        eprintln!(
+                            "esuyo-server: raft snapshot build hit transient NotFound (attempt {attempt}/3), retrying: {e}"
+                        );
+                        continue;
+                    }
+                    eprintln!("esuyo-server: raft snapshot build failed: {e}");
+                    return Err(map_storage_err(
+                        e,
+                        openraft::ErrorSubject::Snapshot(None),
+                        openraft::ErrorVerb::Write,
+                    ));
+                }
+            }
+        };
         let meta_snapshot = self.meta.snapshot();
         let seq = manifest.seq;
         let membership = scan_membership(&self.state, &meta_snapshot, seq);
@@ -3150,6 +3194,59 @@ fn clone_write_result(r: &Result<u64>) -> Result<u64> {
     }
 }
 
+/// Record the failed-stop exactly once: the first caller wins the
+/// reason slot and prints the single loud log line every later
+/// watcher tick / bridge reply would otherwise have to repeat.
+/// The stored reason always carries the underlying Fatal display
+/// (e.g. the StorageError naming the apply/log/snapshot operation
+/// and its io cause), never just a channel error.
+fn note_raft_failed_stop(
+    failed: &AtomicBool,
+    failed_reason: &RwLock<Option<String>>,
+    self_id: u64,
+    cause: &str,
+) {
+    if !failed.swap(true, Ordering::SeqCst) {
+        let reason = format!("raft fatal: {cause}");
+        match failed_reason.write() {
+            Ok(mut g) => *g = Some(reason.clone()),
+            Err(p) => *p.into_inner() = Some(reason.clone()),
+        }
+        eprintln!("esuyo-server: raft node {self_id} failed-stop: {reason}");
+    }
+}
+
+/// Best-effort recovery of the Fatal that stopped the Raft core,
+/// for the bridge paths where the raw oneshot only reports
+/// "channel closed". OpenRaft records the stopping error in the
+/// metrics `running_state`; poll briefly for it (the core may not
+/// have published it yet when the responder was dropped), mirroring
+/// OpenRaft's own bounded wait in `get_core_stopped_error_bounded`.
+/// A panicked core never sets `running_state`, so on timeout fall
+/// back to a generic cause — the panic message itself is printed
+/// to stderr by the panic hook.
+async fn core_fatal_cause(raft: &RaftHandle) -> String {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+    loop {
+        let cause = {
+            let m = raft.metrics();
+            let borrowed = m.borrow();
+            match &borrowed.running_state {
+                Err(f) => Some(format!("{f}")),
+                Ok(_) => None,
+            }
+        };
+        if let Some(c) = cause {
+            return c;
+        }
+        if tokio::time::Instant::now() >= deadline {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    "raft core stopped without a fatal detail in metrics (see node log for a panic)".to_string()
+}
+
 fn bridge_loop(
     raft: RaftHandle,
     mut rx: tokio::sync::mpsc::UnboundedReceiver<BridgeMsg>,
@@ -3295,6 +3392,7 @@ fn bridge_loop(
                                 let peers = peers.clone();
                                 let failed_c = Arc::clone(&failed);
                                 let failed_reason_c = Arc::clone(&failed_reason);
+                                let raft_c = raft.clone();
                                 let prof_reply = RaftProfileTimer::new();
                                 rt.spawn(async move {
                                     let res: Result<u64> =
@@ -3319,23 +3417,32 @@ fn bridge_loop(
                                             ))) => Err(Error::Repl(format!(
                                                 "membership write rejected: {e}"
                                             ))),
-                                            Ok(Err(f)) => Err(Error::OutcomeUnknown(format!(
-                                                "raft fatal on write ({f}); outcome unknown — re-read the linearizable count before retrying"
-                                            ))),
+                                            Ok(Err(_closed)) => {
+                                                // The raw oneshot only says
+                                                // "channel closed": the core
+                                                // dropped the responder because
+                                                // it stopped. Recover the real
+                                                // Fatal from metrics so the
+                                                // client (and failed_reason)
+                                                // name the cause, not the
+                                                // channel.
+                                                let cause = core_fatal_cause(&raft_c).await;
+                                                note_raft_failed_stop(
+                                                    &failed_c,
+                                                    &failed_reason_c,
+                                                    self_id,
+                                                    &cause,
+                                                );
+                                                Err(Error::OutcomeUnknown(format!(
+                                                    "raft fatal on write ({cause}); outcome unknown — re-read the linearizable count before retrying"
+                                                )))
+                                            }
                                             Err(_) => Err(Error::OutcomeUnknown(format!(
                                                 "write timed out after {:?}; outcome unknown — it may or may not have committed; re-read the linearizable count before retrying",
                                                 write_timeout
                                             ))),
                                         };
                                     prof_reply.record(RAFT_PROFILE_BRIDGE_REPLY_WAIT);
-                                    if let Err(Error::OutcomeUnknown(m)) = &res {
-                                        if m.contains("raft fatal") {
-                                            failed_c.store(true, Ordering::SeqCst);
-                                            if let Ok(mut g) = failed_reason_c.write() {
-                                                *g = Some(m.clone());
-                                            }
-                                        }
-                                    }
                                     let mut replies = replies.into_iter();
                                     if let Some(first) = replies.next() {
                                         for r in replies.by_ref() {
@@ -3346,17 +3453,11 @@ fn bridge_loop(
                                 });
                             }
                             Ok(Err(f)) => {
+                                let cause = format!("{f}");
+                                note_raft_failed_stop(&failed, &failed_reason, self_id, &cause);
                                 let res: Result<u64> = Err(Error::OutcomeUnknown(format!(
-                                    "raft fatal on write ({f}); outcome unknown — re-read the linearizable count before retrying"
+                                    "raft fatal on write ({cause}); outcome unknown — re-read the linearizable count before retrying"
                                 )));
-                                if let Err(Error::OutcomeUnknown(m)) = &res {
-                                    if m.contains("raft fatal") {
-                                        failed.store(true, Ordering::SeqCst);
-                                        if let Ok(mut g) = failed_reason.write() {
-                                            *g = Some(m.clone());
-                                        }
-                                    }
-                                }
                                 let mut replies = replies.into_iter();
                                 if let Some(first) = replies.next() {
                                     for r in replies.by_ref() {
@@ -3641,12 +3742,7 @@ async fn watcher_loop(
         }
         let is_failed = failed.load(Ordering::SeqCst) || failed_now.is_some();
         if let Some(reason) = &failed_now {
-            if !failed.swap(true, Ordering::SeqCst) {
-                match failed_reason.write() {
-                    Ok(mut g) => *g = Some(reason.clone()),
-                    Err(p) => *p.into_inner() = Some(reason.clone()),
-                }
-            }
+            note_raft_failed_stop(&failed, &failed_reason, self_id, reason);
         }
         // Election counting: new term in which this node is leader.
         if matches!(m.state, openraft::ServerState::Leader)
