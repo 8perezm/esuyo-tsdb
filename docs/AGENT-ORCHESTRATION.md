@@ -94,8 +94,8 @@ Nothing reaches `main` without all of these on the final merged tree:
 
 ## 6. Machines and resources
 
-- Two Linux machines are approved: the **benchmark server** (shared with other
-  work; everything lives under one directory; **the free disk floor is exactly
+- Two Linux machines are approved: the **benchmark server** (drained, cordoned and
+  idle, used only by this project; everything lives under one directory; **the free disk floor is exactly
   20 GB and is never lowered**; the leader alerts at 27 GB) and the **benchmark
   laptop** (a RAM disk for builds; its SSD is spared: no run data there).
 - Build and test discipline for workers: the standard build environment (no
