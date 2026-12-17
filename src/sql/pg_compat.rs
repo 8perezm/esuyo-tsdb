@@ -8009,7 +8009,7 @@ fn build_virtual_defs(engine: &crate::Engine, users: &[UserInfo]) -> Vec<VDef> {
     ));
 
     // --- pg_type ---
-    let builtin_types: [(i64, &str, i64, &str); 16] = [
+    let builtin_types: [(i64, &str, i64, &str); 19] = [
         (16, "bool", 1, "B"),
         (20, "int8", 8, "N"),
         (21, "int2", 2, "N"),
@@ -8026,6 +8026,9 @@ fn build_virtual_defs(engine: &crate::Engine, users: &[UserInfo]) -> Vec<VDef> {
         (2205, "regclass", 4, "N"),
         (1700, "numeric", -1, "N"),
         (2950, "uuid", 16, "U"),
+        (1082, "date", 4, "D"),
+        (1083, "time", 8, "D"),
+        (1186, "interval", 16, "T"),
     ];
     defs.push((
         "pg_type".into(),

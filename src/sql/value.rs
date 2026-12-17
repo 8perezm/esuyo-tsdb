@@ -1696,7 +1696,7 @@ pub(crate) fn parse_timestamp_ns(text: &str) -> Result<i64> {
     // rather than reporting invalid syntax.
     let out_of_range = || {
         Error::TypeError(format!(
-            "timestamp out of range: {text:?} (supported range is 1677-09-21 to 2262-04-11)"
+            "timestamp out of range: {text:?} (supported range is 1677-09-21 00:12:43.145224193 to 2262-04-11 23:47:16.854775807)"
         ))
     };
     let bc_trimmed = text
@@ -1853,7 +1853,7 @@ pub(crate) fn parse_timestamp_ns(text: &str) -> Result<i64> {
     }
     timestamp_ns_from_parts(days, secs, sub_ns, offset_ns).ok_or_else(|| {
         Error::TypeError(format!(
-            "timestamp out of range: {text:?} (supported range is 1677-09-21 to 2262-04-11)"
+            "timestamp out of range: {text:?} (supported range is 1677-09-21 00:12:43.145224193 to 2262-04-11 23:47:16.854775807)"
         ))
     })
 }
@@ -2212,7 +2212,7 @@ pub(crate) fn parse_timestamptz_ns(text: &str, zone: crate::sql::tz::Zone) -> Re
         if !head.is_empty() && !tok.is_empty() {
             if tok.eq_ignore_ascii_case("BC") {
                 return Err(Error::TypeError(format!(
-                    "timestamp out of range: {trimmed:?} (supported range is 1677-09-21 to 2262-04-11)"
+                    "timestamp out of range: {trimmed:?} (supported range is 1677-09-21 00:12:43.145224193 to 2262-04-11 23:47:16.854775807)"
                 )));
             }
             if let Some(off_ns) = parse_iso_offset_token_ns(tok) {

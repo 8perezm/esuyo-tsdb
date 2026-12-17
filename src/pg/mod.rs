@@ -9063,7 +9063,7 @@ mod tests {
         // review tz5 F4/F5: out-of-range datetime fields / timestamps are
         // 22008 (datetime_field_overflow / datetime_value_out_of_range).
         for msg in [
-            "timestamp out of range: \"0044-06-15 12:00:00 BC\" (supported range is 1677-09-21 to 2262-04-11)",
+            "timestamp out of range: \"0044-06-15 12:00:00 BC\" (supported range is 1677-09-21 00:12:43.145224193 to 2262-04-11 23:47:16.854775807)",
             "date field value out of range: 2024-02-30",
             "time field value out of range: 0:60:00",
         ] {

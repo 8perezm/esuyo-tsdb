@@ -225,7 +225,14 @@ pub(crate) fn extract_float_field(field: &str, ns: i64) -> Option<f64> {
     // path and once per column on the vector path.
     let f = field.trim();
     if f.eq_ignore_ascii_case("epoch") {
-        Some(ns as f64 / NS_PER_SECOND as f64)
+        // Decompose into whole seconds + sub-second remainder like
+        // PostgreSQL: `ns as f64 / 1e9` loses the last microsecond
+        // for large |ns| (e.g. 1965-01-02 03:04:05.999999 gave
+        // -157668954.00000098 instead of -157668954.000001).
+        Some(
+            ns.div_euclid(NS_PER_SECOND) as f64
+                + ns.rem_euclid(NS_PER_SECOND) as f64 / NS_PER_SECOND as f64,
+        )
     } else if f.eq_ignore_ascii_case("julian") {
         // PostgreSQL julian: midnight-based day count (1970-01-01
         // 00:00 is JD 2440588; tz4/R5).

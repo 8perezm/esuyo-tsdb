@@ -206,6 +206,75 @@ fn f8_justify_canonical_form() {
     );
 }
 
+#[test]
+fn epoch_extract_keeps_microsecond_for_pre_epoch_instants() {
+    // PG18: -157668954.000001. `ns as f64 / 1e9` gave -157668954.00000098
+    // (tz7 differential, 1 of 824 expressions).
+    let e = Engine::in_memory();
+    assert_eq!(
+        one(
+            &e,
+            "SELECT extract(epoch FROM TIMESTAMP '1965-01-02 03:04:05.999999')::text"
+        ),
+        "-157668954.000001"
+    );
+    assert_eq!(
+        one(
+            &e,
+            "SELECT date_part('epoch', TIMESTAMPTZ '1965-01-02 03:04:05.999999+00')::text"
+        ),
+        "-157668954.000001"
+    );
+}
+
+#[test]
+fn f11_out_of_range_message_states_exact_bounds() {
+    let e = Engine::in_memory();
+    // The old message claimed support from 1677-09-21 00:00:00, a value
+    // the i64-nanosecond representation rejects (22008). The message
+    // must state the exact representable bounds instead.
+    let m = err(&e, "SELECT TIMESTAMP '1677-09-21 00:00:00'");
+    assert!(
+        m.contains("1677-09-21 00:12:43.145224193"),
+        "lower bound not precise: {m}"
+    );
+    assert!(
+        m.contains("2262-04-11 23:47:16.854775807"),
+        "upper bound not precise: {m}"
+    );
+    // And those stated bounds are exactly the accepted ones.
+    let _ = one(
+        &e,
+        "SELECT (TIMESTAMP '1677-09-21 00:12:43.145224193')::text",
+    );
+    let _ = one(
+        &e,
+        "SELECT (TIMESTAMP '2262-04-11 23:47:16.854775807')::text",
+    );
+    assert!(e
+        .execute("SELECT TIMESTAMP '1677-09-21 00:12:43.145224192'")
+        .is_err());
+}
+
+#[test]
+fn f12_pg_type_catalog_has_interval_date_time_rows() {
+    // pgjdbc `getObject()` on an interval column throws
+    // `Cannot invoke "String.endsWith(String)" because "pgTypeName"
+    // is null`: it resolves the column OID (1186) through pg_type,
+    // and the virtual catalog had no interval (or date/time) row.
+    let e = Engine::in_memory();
+    for (oid, name) in [(1186, "interval"), (1082, "date"), (1083, "time")] {
+        assert_eq!(
+            one(
+                &e,
+                &format!("SELECT typname FROM pg_type WHERE oid = {oid}")
+            ),
+            name,
+            "pg_type row for oid {oid}"
+        );
+    }
+}
+
 #[cfg(feature = "server")]
 #[tokio::test]
 async fn f10_backend_pid_is_the_registry_and_cancel_pid() {
