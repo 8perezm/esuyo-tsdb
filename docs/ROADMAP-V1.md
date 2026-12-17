@@ -67,7 +67,7 @@ because it is the one that decides cluster safety. Batches that touch
 
 ## 8. Open bugs and findings
 
-Open: 59 (H 12, M 37, L 10) - Fixed on branch: 29 - Closed so far: 60 (see ROADMAP-V1-CLOSED.md)
+Open: 59 (H 12, M 37, L 10) - Fixed on branch: 30 - Closed so far: 60 (see ROADMAP-V1-CLOSED.md)
 
 Everything known and not yet fixed, so nothing is forgotten. Severity: H =
 wrong answer, data loss, crash or security hole; M = wrong behaviour with a
@@ -117,6 +117,7 @@ CURRENT state in one or two sentences, not a log of dated updates.
 | M | Window frame/`EXCLUDE` boundaries differ from PostgreSQL in about 0.6% of random combinations (49 of 8,200; present on main); `corr` and `covar` window aggregates unsupported. | open (job 10) | `docs/review-fuzz-sql4.md` | Open |
 | L | Float arithmetic does not raise PostgreSQL's underflow error (13 of 2,000 random expressions); `%` on float8 is an engine extension. | open | fuzz merge report | Open |
 | M | Guarded division still raises `22012` for rows the result discards: a division inside `JOIN ... ON`, an outer filter over a subquery/CTE, and `LIMIT` discarding a zero divisor in the same chunk. Pre-existing vs main, not introduced by round 7; owner accepted as a follow-up at the GO merge. | `fix/fuzz-sql6` (merged) | `docs/review-fuzz-sql6.md` F-6-1, F-6-2 | Open |
+| H | cluster batch A | **Apply-state poisoning on any replica (on `main` today)**: `write_partition_checksums` stages through ONE fixed name `.checksums.tmp` shared by concurrent publishers (checkpoint worker, apply-time sync, COPY, seal); a sibling renaming it makes the victim's rename fail with ENOENT and, when the victim is the apply sync, the node is read-only until restart (measured 2 of 10 runs of the churn harness with no backups at all). Fixed on `fix/backup5` (unique per-writer staging, snapshot skip, path context on apply IO errors, regression test); independent review (Hy4, `review/backup6`) running; audit of other fixed staging names requested. | `fix/backup5` | `docs/review-backup5.md` finding 3; author report | In review |
 | M | cluster batch A | Raft chaos (seed 61) fails about 1 run in 3 on plain main: after a leader kill the resumed gateway ingest sees one client error at several steps. Needs a look at writes in flight during a leader change and at the harness expectation. | e2e gate 2026-12-17 | Open |
 | L | `tests/select_stream.rs` `stalled_stream_statement_timeout_frees_blocking_thread` and `cancel_request_aborts_stalled_stream` fail under CPU load (19 of 30 runs on plain `main` at 8 burners; pass at normal load): the test assumes the loopback buffer fills so the stream stalls; a fast CPU lets the whole stream complete before the 200 ms timeout. Make the test independent of buffer size (larger result or a smaller socket buffer). | next flaky-tests batch | `docs/review-flaky-tests2.md` (branch `review/flaky-tests2`) | Open |
 | L | `repl::apply::tests::throttled_checkpoint_runs_detached_and_advances_watermark` failed 1 of 20 on `fix/flaky-tests2` at load 24 on its unchanged 15 s deadline; `tests/ops.rs` metrics-port test fails only under artificial load. | next flaky-tests batch | `docs/review-flaky-tests2.md` | Open |
