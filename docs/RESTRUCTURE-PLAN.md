@@ -1,6 +1,9 @@
 # Restructure plan (roadmap job 11)
 
-Status: PLAN ONLY, nothing started (2026-12-17). Tracked as job 11 in
+Status: DRAIN STARTED 2026-12-18 (the open feature branches are being merged;
+no new feature work on the big files; see section 4). Revised 2026-12-18 by
+the leader at the owner's instruction ("you can make further improvements and
+refinements"; "I trust your decision"). Tracked as job 11 in
 `ROADMAP-V1.md`. Owner constraint: **no change in functionality.** Every step
 is a pure move, rename or dependency cut, proven by an identical test result.
 
@@ -9,9 +12,11 @@ Source of this plan: a read-only survey of the tree on 2026-12-17 (main at
 
 ## 0. Rules for every step
 
-1. **Start only after the open feature branches are merged** (roles, constraints,
-   catalog, tiering, matviews, time zones; see roadmap job 7). Owner decision
-   2026-12-16/19:40: merge first, then split. Tell the owner before step 2.
+1. **Start the Rust steps (phase B onward) only after the open feature branches
+   are merged** (see section 4 for the exact list and the drain). Owner
+   decision 2026-12-16: merge first, then split. Owner decision 2026-12-18:
+   do it sooner rather than later, the leader decides the timing and does not
+   need to ask before starting a step (it reports each step as it merges).
 2. One step = one branch = one reviewed merge. Moves and edits never share a
    commit (`git mv` commits are separate so history follows files).
 3. Proof per step, before and after, must be identical:
@@ -21,8 +26,26 @@ Source of this plan: a read-only survey of the tree on 2026-12-17 (main at
 4. Author-2 plus reviewer-1 plus gate redundancy still applies (owner:
    keep full test redundancy).
 5. Do not run a restructure branch in parallel with a feature branch that
-   touches the same area. Max 4 workers still applies; file moves are a
-   leader-merges job.
+   touches the same area. The worker limit is the target in
+   `AGENT-ORCHESTRATION.md` section 0; file moves are a leader-merges job.
+6. (2026-12-18) **Pure moves are proven mechanically, not by reading.** A
+   split step must pass the *line-multiset proof*: concatenate every line of
+   the files before the step and of the files after it, drop only the lines
+   the step is allowed to add or change (`mod`/`pub use`/`use`/visibility
+   edits, listed in the step's own commit), sort, and diff: the result must
+   be EMPTY. It must also pass the item-set proof (the set of `fn`, `struct`,
+   `enum`, `impl`, `trait`, `const`, `static`, `macro_rules!`, `type` item
+   names with their enclosing module path is identical before and after, via a
+   `syn`-based script), `cargo test -- --list` equal before and after, and a
+   negative control (move one line by hand in a scratch copy: the proof must
+   fail). Visibility edits (`pub(super)` and friends, needed when a private
+   item ends up in another file) are a SEPARATE commit and are listed.
+7. (2026-12-18) **Splitter tool first.** Before the first split a worker writes
+   `tools/restructure/split_rs.py` (mapping file in, moved files out, proofs
+   from rule 6 built in) and a dry run on a scratch copy of `exec.rs` with the
+   proposed module map. The real steps then only run the tool. This keeps the
+   54k-line move reviewable: the reviewer checks the map and the proofs, not
+   54k lines.
 
 ## 1. What the survey found
 
@@ -115,12 +138,13 @@ Order: smallest blast radius first, `exec.rs` once branches are merged.
 
 | Step | Move |
 |---|---|
+| B0 | (2026-12-18) The splitter tool and the `exec.rs` dry run (rules 6 and 7): `tools/restructure/split_rs.py`, `docs/restructure/exec-split-map.md` with module boundaries, line counts per module, the cross-references between modules and the visibility edits each needs. No change to `src/`. Can run now. |
 | B1 | Group `src/sql/` into the subdirectories in section 2 with `git mv` and `mod.rs` re-exports; keep every public path stable via `pub use` |
 | B2 | Split `sql/exec.rs` (53k) by operator family into `sql/exec/*.rs`, each under about 2,000 lines |
 | B3 | Split `sql/plan.rs`, `sql/expr.rs`, `sql/catalog.rs`, `sql/tvf.rs` |
 | B4 | Split `partition.rs`, `pg/mod.rs`, `pg/copy.rs`, `ops.rs`, `repl/apply.rs`, `repl/raft.rs`, `repl/record.rs` |
 | B5 | Move large inline `#[cfg(test)]` blocks (for example `partition.rs` tests from about line 8,900) into sibling `tests.rs` files |
-| B6 | Add the file size check to the gates (this is the last half of job 11): fail above 4,000 lines, warn above 2,000 |
+| B6 | Add the file size check to the gates (this is the last half of job 11): fail above 4,000 lines, warn above 2,000. (2026-12-18) Until then the leader's gate script prints a warning when a file above 4,000 lines GROWS, so the files do not get bigger during the drain. |
 
 Proof per step: identical suite result and speed; `cargo doc` public item list
 diff is empty (use `cargo public-api` or compare `cargo doc` JSON).
@@ -170,8 +194,23 @@ and after, mapping paths), same pass count.
 
 ## 4. Order and sizing
 
-1. Wait for the roadmap job 7 merges. Meanwhile Phase A can run (it touches no
-   Rust and no files that feature branches change, except docs links).
+0. (2026-12-18, DRAIN) Merge order for the branches in flight, each after its
+   review, the gates and the end-to-end run: `fix/slowcpu1` + `fix/soak2`
+   (review running), `fix/onc1`, `fix/snap1`, `fix/compress1` (round 3),
+   `fix/tz6` (round 9, then re-review), `fix/catalog4` (round 7, then
+   review). **Until they have merged, do not launch NEW author jobs that edit
+   `sql/exec.rs`, `sql/plan.rs`, `sql/pg_compat.rs`, `pg/mod.rs`,
+   `partition.rs`, `repl/*.rs`, `sql/expr.rs`, `sql/catalog.rs`**; reviews,
+   documentation, test/script tidying, the splitter tool and the dry run
+   (rule 7) are allowed. The three stale branches (`feat/tiering` line,
+   `fix/matviews3`, `feat/version-gate`, each about 260 commits behind) are
+   NOT merged first: a worker ports them onto the new layout after phase B
+   (re-implementation guided by their diffs); they are nice-to-have work.
+   New worker evidence goes to `tools/review-harness/<task>/` (not
+   `scripts/review_*`), so Phase A1 has nothing new to move.
+1. Wait for the roadmap job 7 merges. Phase A (no Rust) runs once the drain has
+   merged the branches that add files under `scripts/` and `docs/`; Phase A and
+   B1/B2 may then run in parallel (disjoint files).
 2. B1, B2, B3, B4, B5, B6 (the original job 11).
 3. C1 to C7, then D1 to D5.
 4. E1 to E3 can run any time after B; do them before D5 so the pipeline is
@@ -180,8 +219,12 @@ and after, mapping paths), same pass count.
 Effort: the edits are mechanical and done by workers, so the time is set by
 the gates (full suite, differential tests, speed check, independent review per
 step), not by writing code. Count steps, not days: A 6 steps, B 6, C 7, D 5,
-E 3. Measure the real gate time on the first step (A1 or B1) and size the rest
-from that. Phases C and D are the only ones with real risk; stop and re-plan
+E 3. Measured gate cost today (2026-12-18): a full suite takes 20 to 25
+minutes plus the build (three server slots), the gates and the end-to-end run
+about 45 to 60 minutes with queueing, an independent review 1.5 to 2.5 hours;
+a step is therefore about 3 to 4 hours wall clock from worker finish to
+`main`, and steps on disjoint files can run in parallel. Measure the real
+gate time on the first step (A1 or B1) and size the rest from that. Phases C and D are the only ones with real risk; stop and re-plan
 if C2 or C4 needs more than a trait and a move.
 
 ## 5. Risks
