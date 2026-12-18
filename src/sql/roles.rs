@@ -1733,6 +1733,12 @@ pub fn md5_wire_response(_md5_hex: &str, _salt: &[u8]) -> String {
 /// version — the O(1)-per-statement check).
 #[derive(Debug, Clone)]
 pub struct SessionRole {
+    /// The authenticated login identity for this connection; fixed at
+    /// registration. `SET SESSION AUTHORIZATION DEFAULT` and
+    /// `RESET SESSION AUTHORIZATION` restore this user, as in
+    /// PostgreSQL. Distinct from `session_user`, which a superuser
+    /// `SET SESSION AUTHORIZATION <other>` changes.
+    pub login_user: String,
     pub session_user: String,
     pub current_user: String,
     pub cached_version: u64,
@@ -1745,6 +1751,11 @@ pub struct SessionRole {
 /// without an engine reference.
 #[derive(Debug, Clone)]
 pub struct IdentitySnapshot {
+    /// Authenticated login user (see `SessionRole::login_user`):
+    /// the target of `SET SESSION AUTHORIZATION DEFAULT` /
+    /// `RESET SESSION AUTHORIZATION`, and a user a switched session
+    /// may always switch back to without superuser.
+    pub login_user: String,
     pub session_user: String,
     pub current_user: String,
     pub effective: BTreeSet<String>,
@@ -1788,6 +1799,7 @@ pub fn identity_snapshot() -> Option<Arc<IdentitySnapshot>> {
 /// historical single-user behaviour.
 pub fn default_identity() -> IdentitySnapshot {
     IdentitySnapshot {
+        login_user: "esuyo".to_string(),
         session_user: "esuyo".to_string(),
         current_user: "esuyo".to_string(),
         effective: BTreeSet::from(["esuyo".to_string()]),
@@ -2003,6 +2015,135 @@ fn lex(sql: &str) -> Vec<Tok> {
     out
 }
 
+/// Session-identity form of one statement, as decided by this
+/// module's own tokenizer ([`lex`]). The gateway classifies client
+/// statements with this same function (see
+/// `crate::gateway::classify::session_authorization_target`), so
+/// the gateway's view of "is this an identity change, and to whom"
+/// can never diverge from what the engine executes: comments,
+/// quoting and whitespace are tokenized identically on both sides.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum SsaForm {
+    /// `SET SESSION AUTHORIZATION <name>` (unquoted names are
+    /// already lowercased by `lex`, quoted names keep their case).
+    Named(String),
+    /// `SET SESSION AUTHORIZATION FLOOR <name>`: also rebase the
+    /// session's login (floor) user to `<name>`. Only a session
+    /// that is itself superuser may set the floor; the gateway
+    /// uses this form when it applies the client identity on a
+    /// backend connection logged in as the backend user, so a
+    /// later client `... DEFAULT` / `RESET SESSION
+    /// AUTHORIZATION` restores the client identity, never the
+    /// backend login user.
+    Floored(String),
+    /// `SET SESSION AUTHORIZATION DEFAULT` or
+    /// `RESET SESSION AUTHORIZATION`.
+    DefaultRestore,
+    /// `DISCARD ALL`.
+    DiscardAll,
+}
+
+/// Classify one statement (already split at `;` by the caller, or a
+/// single statement) as a session-identity statement using [`lex`].
+/// `Ok(None)` = not an identity statement. `Err(())` = the
+/// statement opens like an identity change but cannot be tokenized
+/// into exactly one of the forms above; callers that must fail
+/// closed (the gateway) refuse it.
+pub(crate) fn session_authorization_form(sql: &str) -> std::result::Result<Option<SsaForm>, ()> {
+    // Cheap prefix gate (same scan the role dispatch uses): only
+    // SET/RESET/DISCARD-led statements can be identity changes, and
+    // the hot path (SELECT/INSERT/...) never pays for a full lex.
+    let (first, _) = first_two_words(sql);
+    if !matches!(first.as_str(), "set" | "reset" | "discard") {
+        return Ok(None);
+    }
+    let toks = lex(sql);
+    // Trailing semicolons carry no meaning here.
+    let mut end = toks.len();
+    while end > 0 && toks[end - 1] == Tok::Sym(';') {
+        end -= 1;
+    }
+    let toks = &toks[..end];
+    let word = |i: usize| -> Option<&str> {
+        match toks.get(i) {
+            Some(Tok::Word(w)) => Some(w.as_str()),
+            _ => None,
+        }
+    };
+    let ident_at = |i: usize| -> Option<String> {
+        match toks.get(i) {
+            Some(Tok::Word(w)) => Some(w.clone()),
+            Some(Tok::Ident(s)) => Some(s.clone()),
+            _ => None,
+        }
+    };
+    match first.as_str() {
+        "discard" => {
+            if word(1) == Some("all") {
+                if toks.len() == 2 {
+                    Ok(Some(SsaForm::DiscardAll))
+                } else {
+                    Err(())
+                }
+            } else {
+                Ok(None)
+            }
+        }
+        "set" => {
+            // SET SESSION AUTHORIZATION ...
+            if word(1) == Some("session") && word(2) == Some("authorization") {
+                let mut i = 3;
+                let floored = word(i) == Some("floor");
+                if floored {
+                    i += 1;
+                }
+                if toks.len() != i + 1 {
+                    return Err(());
+                }
+                return match ident_at(i) {
+                    Some(name) if name == "default" && !floored => {
+                        Ok(Some(SsaForm::DefaultRestore))
+                    }
+                    Some(name) if name == "default" => Err(()),
+                    Some(name) => Ok(Some(if floored {
+                        SsaForm::Floored(name)
+                    } else {
+                        SsaForm::Named(name)
+                    })),
+                    None => Err(()),
+                };
+            }
+            // SET LOCAL SESSION AUTHORIZATION ... opens like an
+            // identity change: fail closed.
+            if word(1) == Some("local")
+                && word(2) == Some("session")
+                && word(3) == Some("authorization")
+            {
+                return Err(());
+            }
+            // SET AUTHORIZATION <name> (no SESSION): the pg layer
+            // routes it here; fail closed rather than guess.
+            if word(1) == Some("authorization") {
+                return Err(());
+            }
+            Ok(None)
+        }
+        "reset" => {
+            // RESET SESSION AUTHORIZATION
+            if word(1) == Some("session") && word(2) == Some("authorization") {
+                return if toks.len() == 3 {
+                    Ok(Some(SsaForm::DefaultRestore))
+                } else {
+                    Err(())
+                };
+            }
+            // RESET SESSION <not AUTHORIZATION> is a plain GUC reset.
+            Ok(None)
+        }
+        _ => Ok(None),
+    }
+}
+
 /// First two `Word` tokens of `sql` (lowercased), scanning only the
 /// statement prefix (whitespace/comments skipped, mirroring `lex`).
 /// Empty string when the token is absent or not a word. This is the
@@ -2196,7 +2337,7 @@ pub(crate) fn is_role_statement_sql(sql: &str) -> bool {
         || first == "grant"
         || first == "revoke"
         || (first == "set" && (second == "role" || second == "session"))
-        || (first == "reset" && second == "role")
+        || (first == "reset" && (second == "role" || second == "session"))
         || (first == "alter" && second == "default")
     {
         return true;
@@ -3025,6 +3166,7 @@ impl crate::Engine {
         sessions.insert(
             sid,
             SessionRole {
+                login_user: user.to_string(),
                 session_user: user.to_string(),
                 current_user: user.to_string(),
                 cached_version: u64::MAX,
@@ -3032,6 +3174,69 @@ impl crate::Engine {
                 superuser: false,
             },
         );
+        self.terminated_role_sessions
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(&sid);
+    }
+
+    /// `SET SESSION AUTHORIZATION <target>` on an existing session:
+    /// updates `session_user`/`current_user` but preserves the
+    /// authenticated `login_user`, so a later switch back to the
+    /// login user (`... DEFAULT` / `RESET SESSION AUTHORIZATION`,
+    /// or naming the login user directly) stays possible. For a
+    /// session with no registered entry (embedded callers), the
+    /// entry is created with `login_fallback` as the login user.
+    /// `SET SESSION AUTHORIZATION FLOOR <target>`: like
+    /// [`Self::set_session_authorization`] but also rebases the
+    /// session's login (floor) user to `target`. The caller
+    /// (`stmt_set_role`) only allows this when the current session
+    /// identity is superuser, which is exactly the moment the
+    /// gateway applies a client identity on a backend connection
+    /// logged in as the backend user: from then on, `DEFAULT` /
+    /// `RESET SESSION AUTHORIZATION` on that connection restore
+    /// the client, never the backend user.
+    pub fn set_session_authorization_floored(&self, sid: u64, target: &str) {
+        let mut sessions = self.role_sessions.lock().unwrap_or_else(|p| p.into_inner());
+        sessions.insert(
+            sid,
+            SessionRole {
+                login_user: target.to_string(),
+                session_user: target.to_string(),
+                current_user: target.to_string(),
+                cached_version: u64::MAX,
+                effective: BTreeSet::new(),
+                superuser: false,
+            },
+        );
+        self.terminated_role_sessions
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(&sid);
+    }
+
+    pub fn set_session_authorization(&self, sid: u64, target: &str, login_fallback: &str) {
+        let mut sessions = self.role_sessions.lock().unwrap_or_else(|p| p.into_inner());
+        match sessions.get_mut(&sid) {
+            Some(s) => {
+                s.session_user = target.to_string();
+                s.current_user = target.to_string();
+                s.cached_version = u64::MAX;
+            }
+            None => {
+                sessions.insert(
+                    sid,
+                    SessionRole {
+                        login_user: login_fallback.to_string(),
+                        session_user: target.to_string(),
+                        current_user: target.to_string(),
+                        cached_version: u64::MAX,
+                        effective: BTreeSet::new(),
+                        superuser: false,
+                    },
+                );
+            }
+        }
         self.terminated_role_sessions
             .lock()
             .unwrap_or_else(|p| p.into_inner())
@@ -3101,6 +3306,7 @@ impl crate::Engine {
                     s.cached_version = cat.version;
                 }
                 IdentitySnapshot {
+                    login_user: s.login_user.clone(),
                     session_user: s.session_user.clone(),
                     current_user: s.current_user.clone(),
                     effective: s.effective.clone(),
@@ -3111,6 +3317,7 @@ impl crate::Engine {
                 }
             }
             None => IdentitySnapshot {
+                login_user: bootstrap.clone(),
                 session_user: bootstrap.clone(),
                 current_user: bootstrap.clone(),
                 effective: BTreeSet::new(),
@@ -3860,7 +4067,7 @@ impl crate::Engine {
             || first == "grant"
             || first == "revoke"
             || (first == "set" && (second == "role" || second == "session"))
-            || (first == "reset" && second == "role")
+            || (first == "reset" && (second == "role" || second == "session"))
             || (first == "alter" && second == "default");
         // Internal gateway channel: SELECT esuyo_role_verifier('x')
         if !is_role_stmt {
@@ -4798,9 +5005,23 @@ impl crate::Engine {
             if !cur.eat_word("authorization") {
                 return Err(parse_error("expected AUTHORIZATION after SET SESSION"));
             }
-            // SET SESSION AUTHORIZATION user | DEFAULT
+            // SET SESSION AUTHORIZATION user | DEFAULT. DEFAULT
+            // restores the authenticated login user (PostgreSQL),
+            // not the current session_user, which a previous
+            // superuser switch may have changed. The FLOOR form
+            // additionally rebases the login user (see
+            // `set_session_authorization_floored`); it is refused
+            // unless the current session identity is superuser,
+            // so a switched-to (non-superuser) session can never
+            // move its own floor.
+            let floored = cur.eat_word("floor");
             let target = if cur.eat_word("default") {
-                ident.session_user.clone()
+                if floored {
+                    return Err(parse_error(
+                        "SET SESSION AUTHORIZATION FLOOR requires a user name",
+                    ));
+                }
+                ident.login_user.clone()
             } else if cur.eat_word("none") {
                 return Err(permission_denied(
                     "SET SESSION AUTHORIZATION NONE is not supported",
@@ -4822,20 +5043,35 @@ impl crate::Engine {
             }
             // PostgreSQL: a nonexistent role is 22023 (checked for
             // superusers too); setting the session authorization to
-            // one's own name is allowed for any role (A2); anything
-            // else requires superuser.
+            // one's own name is allowed for any role (A2), as is
+            // switching back to the authenticated login user (how a
+            // session a superuser switched to another role regains
+            // its login identity); anything else requires superuser.
             if self.role_def(&target).is_none() && target != ident.bootstrap_user {
                 return Err(Error::InvalidParameterValue(format!(
                     "role \"{target}\" does not exist"
                 )));
             }
-            if self.enforcement_active(ident) && !ident.superuser && target != ident.session_user {
+            if floored && !ident.superuser {
+                return Err(permission_denied(
+                    "permission denied to set the session authorization floor",
+                ));
+            }
+            if self.enforcement_active(ident)
+                && !ident.superuser
+                && target != ident.session_user
+                && target != ident.login_user
+            {
                 return Err(permission_denied(format!(
                     "permission denied to set session authorization \"{target}\""
                 )));
             }
             let sid = crate::sql::sequences::current_session_id();
-            self.register_role_session(sid, &target);
+            if floored {
+                self.set_session_authorization_floored(sid, &target);
+            } else {
+                self.set_session_authorization(sid, &target, &ident.login_user);
+            }
             return command("SET");
         }
         if !cur.eat_word("role") {
@@ -4858,6 +5094,7 @@ impl crate::Engine {
         {
             let mut sessions = self.role_sessions.lock().unwrap_or_else(|p| p.into_inner());
             sessions.entry(sid).or_insert_with(|| SessionRole {
+                login_user: ident.login_user.clone(),
                 session_user: ident.session_user.clone(),
                 current_user: ident.session_user.clone(),
                 cached_version: u64::MAX,
@@ -4907,6 +5144,25 @@ impl crate::Engine {
 
     fn stmt_reset_role(&self, cur: &mut Cursor, ident: &IdentitySnapshot) -> Result<QueryResult> {
         cur.eat_word("reset");
+        if cur.eat_word("session") {
+            // RESET SESSION AUTHORIZATION: restore the authenticated
+            // login user (PostgreSQL; equivalent to
+            // SET SESSION AUTHORIZATION DEFAULT). Always allowed:
+            // it can only regain the identity this connection
+            // authenticated as, never escalate.
+            if !cur.eat_word("authorization") {
+                return Err(parse_error("expected AUTHORIZATION after RESET SESSION"));
+            }
+            if !cur.at_end() {
+                return Err(parse_error(
+                    "unexpected tokens in RESET SESSION AUTHORIZATION",
+                ));
+            }
+            let sid = crate::sql::sequences::current_session_id();
+            let login = ident.login_user.clone();
+            self.set_session_authorization(sid, &login, &login);
+            return command("RESET");
+        }
         if !cur.eat_word("role") {
             return Err(parse_error("expected ROLE after RESET"));
         }
@@ -6601,6 +6857,30 @@ fn priv_walk_source(
                 let mut idxs = std::collections::BTreeSet::new();
                 on_expr.collect_columns(&mut idxs);
                 priv_attribute_against(&combined, &idxs, c);
+                // Defense in depth (R6-1 regression): also attribute by
+                // the column's *output* name as written in ON. Index
+                // attribution alone can miss a FROM-alias rename when
+                // the planner resolves the reference by output name but
+                // reports the physical position (or vice versa); the
+                // output name maps back to exactly one physical column
+                // per side, and reading it needs that column's grant.
+                let mut refs: Vec<(usize, String)> = Vec::new();
+                collect_on_column_refs(on_expr, &mut refs);
+                for (idx, name) in refs {
+                    let side: &[(Option<String>, String, String)] = if idx < left_cols.len() {
+                        &left_cols
+                    } else {
+                        &right_cols
+                    };
+                    for (table, physical, output) in side {
+                        if output.eq_ignore_ascii_case(&name) {
+                            if let Some(t) = table {
+                                c.add_col(t, physical);
+                            }
+                            break;
+                        }
+                    }
+                }
                 priv_walk_expr(eng, on_expr, c, depth + 1);
             }
             for u in using {
@@ -6818,6 +7098,83 @@ fn collect_subqueries(expr: &crate::sql::expr::Expr, out: &mut Vec<QueryPlan>) {
     }
 }
 
+/// Collect `(index, output name)` for every `Expr::Column` in an
+/// expression (join-ON attribution by written name; see the JOIN arm
+/// of `priv_walk_source`).
+fn collect_on_column_refs(expr: &crate::sql::expr::Expr, out: &mut Vec<(usize, String)>) {
+    use crate::sql::expr::Expr;
+    let mut stack: Vec<&Expr> = vec![expr];
+    while let Some(e) = stack.pop() {
+        match e {
+            Expr::Column { idx, name, .. } => out.push((*idx, name.clone())),
+            Expr::Literal(_) | Expr::Default | Expr::Window { .. } | Expr::Aggregate { .. } => {}
+            Expr::Unary { expr, .. } => stack.push(expr),
+            Expr::Binary { left, right, .. } => {
+                stack.push(left);
+                stack.push(right);
+            }
+            Expr::IsNull { expr, .. } => stack.push(expr),
+            Expr::InList { expr, list, .. } => {
+                stack.push(expr);
+                for x in list {
+                    stack.push(x);
+                }
+            }
+            Expr::Between {
+                expr, low, high, ..
+            } => {
+                stack.push(expr);
+                stack.push(low);
+                stack.push(high);
+            }
+            Expr::Like { expr, pattern, .. } => {
+                stack.push(expr);
+                stack.push(pattern);
+            }
+            Expr::Case {
+                operand,
+                whens,
+                else_result,
+                ..
+            } => {
+                if let Some(op) = operand {
+                    stack.push(op);
+                }
+                for (cond, res) in whens {
+                    stack.push(cond);
+                    stack.push(res);
+                }
+                if let Some(x) = else_result {
+                    stack.push(x);
+                }
+            }
+            Expr::Cast { expr, .. } => stack.push(expr),
+            Expr::Function { args, .. } => {
+                for a in args {
+                    stack.push(a);
+                }
+            }
+            Expr::Extract { expr, .. } => stack.push(expr),
+            Expr::IsDistinctFrom { left, right, .. } => {
+                stack.push(left);
+                stack.push(right);
+            }
+            Expr::StrictNull { args, body, .. } => {
+                for a in args {
+                    stack.push(a);
+                }
+                stack.push(body);
+            }
+            // Subquery plans have their own scopes; their columns are
+            // attributed by the recursive `priv_walk_query`.
+            Expr::ScalarSubquery { .. }
+            | Expr::InSubquery { .. }
+            | Expr::AnyAllSubquery { .. }
+            | Expr::Exists { .. } => {}
+        }
+    }
+}
+
 // (R5-1: `referenced_columns_by_table` was replaced by the single
 // exhaustive walk in `priv_collect` above, which also descends into
 // expression subqueries — the old collector never did, which was
@@ -6933,6 +7290,7 @@ impl crate::Engine {
             superuser = true;
         }
         IdentitySnapshot {
+            login_user: owner.to_string(),
             session_user: owner.to_string(),
             current_user: owner.to_string(),
             effective,

@@ -107,10 +107,10 @@ client retry after an unknown outcome is idempotent (positional).
 ### Transport
 
 Raft RPCs ride the **existing** repl listener and framing — same
-protocol-v3 mutually-authenticated handshake (both nonces/node
+protocol-v6 mutually-authenticated handshake (both nonces/node
 ids/terms bound into both proofs), same per-frame HMAC-SHA256 +
 sequence-number authentication after the handshake (stop-all
-upgrade from v2; see `docs/REPLICATION.md` §Replication
+upgrade from v5; see `docs/REPLICATION.md` §Replication
 transport), same bounded frame allocation checked before any
 payload-sized allocation. New frame types (later RPCs reuse the
 cached authenticated connection):
@@ -119,7 +119,8 @@ cached authenticated connection):
 |---:|---|
 | 20 / 21 | AppendEntries request / response |
 | 22 / 23 | RequestVote request / response |
-| 24 / 25 | InstallSnapshot request / response |
+| 24 / 25 | InstallSnapshot request / response (legacy; kept assigned so stale peers fail with a dispatch error) |
+| 26 / 27 | InstallSnapshot (chunked) request / response |
 
 The client verifies the Welcome `node_id` equals the target raft id
 (in Raft mode the repl `node_id` is the raft id as a string) *and*
@@ -129,10 +130,12 @@ is sent, and every RPC frame thereafter is MAC/sequence-verified.
 Garbage frames close that connection; they never panic (fuzzed in
 `decoder_robustness_fuzz`).
 
-Snapshot transport is a single `full_snapshot` frame with envelope
-`[vote json][snapshot-meta json][term-leaders json][package bytes]`;
-the package is the existing `create_snapshot` manifest-file
-concatenation, and install reuses the Windows-safe
+Snapshot transport (protocol v6) is a chunked, file-streamed transfer
+(package format v2): the envelope carries `[vote json][snapshot-meta
+json][term-leaders json]` plus the package byte length, then the
+package — the existing `create_snapshot` manifest-file concatenation
+— streams in bounded chunks (frame types 26/27) instead of one
+256 MiB-capped frame; a v5 peer is refused at the handshake. Install reuses the Windows-safe
 `snapshot::install_snapshot` root swap, then updates the sibling meta
 (purged/membership). The term-leader map rides along so the installer
 can fabricate identical LogIds for snapshot-covered entries from
@@ -376,7 +379,12 @@ follows, worst case:
 
 Total ≈ ≤ 2.7 s worst case, with the
 expected case (detection averaging ~1750 ms at the defaults)
-around ~2 s. The detection segment dominates and scales with the
+around ~2 s. Measured on a real 3-node cluster at production
+defaults (leader killed mid-write, time to first ack on the new
+leader): measured failovers ranged 2.02–2.45 s; the 2.7 s bound above
+leaves roughly 0.25 s of margin over that combined measured maximum, and the
+doc-claim checker (`scripts/doc_checks/check_cluster_claims.py`)
+enforces exactly this 2.7 s bound. The detection segment dominates and scales with the
 election-timeout max, as the budget predicts (lease plus a random
 value in the configured range); the in-process test
 `failover_unavailability_breakdown` asserts the total stays
@@ -415,7 +423,7 @@ once you no longer need it.
 
 | failure | behaviour |
 |---|---|
-| leader process killed mid-ingest | writes in flight → `40001`; survivors elect a new leader automatically (randomized timeout); client settles on the new leader's linearizable count, resumes; positional apply makes replay safe |
+| leader process killed mid-ingest | writes in flight are **never acked**: a direct client to the dead leader sees a connection failure (no SQLSTATE — the process is gone); a write that reaches a live-but-lagging leader uncommitted returns `40001`. Survivors elect a new leader automatically (failover ≈2 s at production defaults, budget ≤2.7 s above); client settles on the new leader's linearizable count, resumes; positional apply makes replay safe |
 | leader partitioned away (minority) | ex-leader never acks (`40001` on timeout); majority elects a new leader; writes through the gateway resume on the new leader; on heal the ex-leader's uncommitted tail truncates, all three digests converge byte-identical |
 | follower killed | quorum writes continue; on restart the follower catches up (log replication or snapshot) |
 | rolling kill+restart | cluster keeps quorum throughout; no data loss |

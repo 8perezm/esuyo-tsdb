@@ -261,8 +261,15 @@ pub(crate) fn column_to_values(col: &ColumnData) -> Vec<Value> {
 pub(crate) fn column_to_values_def(col: &ColumnData, def: Option<&ColumnDef>) -> Vec<Value> {
     let scale = def.map_or(0, |d| i32::from(d.scale()));
     match col {
-        // Bool storage has no NULL sentinel: 0 is false, any nonzero true.
-        ColumnData::Bool(v) => v.iter().map(|&x| Value::Bool(x != 0)).collect(),
+        // Bool bytes 0/1 are false/true; the NULL sentinel maps to NULL.
+        ColumnData::Bool(v) => v
+            .iter()
+            .map(|&x| {
+                crate::types::bool_from_stored(x)
+                    .map(Value::Bool)
+                    .unwrap_or(Value::Null)
+            })
+            .collect(),
         ColumnData::Short(v) => v
             .iter()
             .map(|&x| {

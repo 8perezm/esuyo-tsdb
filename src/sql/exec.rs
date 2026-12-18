@@ -335,8 +335,10 @@ impl FusedPred<'_> {
                 _ => false,
             },
             FusedPred::CmpBool(s, c, op) => match (s.get(i), c) {
-                (Some(&v), Some(c)) => {
-                    let v = v != 0;
+                (Some(&raw), Some(c)) => {
+                    let Some(v) = crate::types::bool_from_stored(raw) else {
+                        return false;
+                    };
                     match op {
                         BinaryOp::Eq => v == *c,
                         BinaryOp::NotEq => v != *c,
@@ -788,8 +790,10 @@ fn delete_chunk_pred_bytes(mask: &MaskPred<'_>, len: usize) -> Vec<u8> {
                     let (c, op) = (*c, *op);
                     pack(
                         &mut bytes,
-                        s.iter().take(len).map(move |&v| {
-                            let v = v != 0;
+                        s.iter().take(len).map(move |&raw| {
+                            let Some(v) = crate::types::bool_from_stored(raw) else {
+                                return false;
+                            };
                             c.is_some_and(|c| match op {
                                 BinaryOp::Eq => v == c,
                                 BinaryOp::NotEq => v != c,
@@ -3640,6 +3644,55 @@ fn validate_captured_records(
                 )));
             }
         }
+    }
+
+    // Seal-before-layout-fenced-commit on one partition is refused: batch apply
+    // has no settle between entries. Commit-before-seal stays accepted.
+    fn seal_order_violation(entries: &[RecordKind]) -> Option<(String, Date)> {
+        fn walk(
+            entries: &[RecordKind],
+            sealed: &mut HashSet<(String, Date)>,
+        ) -> Option<(String, Date)> {
+            for entry in entries {
+                match entry {
+                    RecordKind::Batch { entries } => {
+                        if let Some(hit) = walk(entries, sealed) {
+                            return Some(hit);
+                        }
+                    }
+                    RecordKind::SealPartition { table, date, .. } => {
+                        sealed.insert((table.clone(), *date));
+                    }
+                    _ => {
+                        let (table, dates) = match entry {
+                            RecordKind::UpdateCommit {
+                                table, partitions, ..
+                            } => (table, partitions.iter().map(|p| p.date).collect::<Vec<_>>()),
+                            RecordKind::DeleteCommit {
+                                table, partitions, ..
+                            } => (table, partitions.iter().map(|p| p.date).collect::<Vec<_>>()),
+                            RecordKind::DeleteCommitMarker {
+                                table, partitions, ..
+                            } => (table, partitions.iter().map(|p| p.date).collect::<Vec<_>>()),
+                            _ => continue,
+                        };
+                        for date in dates {
+                            if sealed.contains(&(table.clone(), date)) {
+                                return Some((table.clone(), date));
+                            }
+                        }
+                    }
+                }
+            }
+            None
+        }
+        walk(entries, &mut HashSet::new())
+    }
+    if let Some((table, date)) = seal_order_violation(entries) {
+        return Err(Error::SchemaChanged(format!(
+            "captured statement holds a SealPartition before a layout-fenced commit \
+             for table {table:?} date {date}; retry the statement"
+        )));
     }
 
     // UpdateCommit schema-version consistency within one captured batch.
@@ -6656,7 +6709,9 @@ pub(crate) fn slice_value_at(
 ) -> Value {
     match slice {
         ColumnSlice::Bool(v) => match v.get(idx) {
-            Some(b) => Value::Bool(*b != 0),
+            Some(b) => crate::types::bool_from_stored(*b)
+                .map(Value::Bool)
+                .unwrap_or(Value::Null),
             None => Value::Null,
         },
         ColumnSlice::Short(v) => match v.get(idx) {
@@ -6775,7 +6830,9 @@ fn raw_cell_value(def: &ColumnDef, cell: &[u8], dict: &SymSnapshot) -> Result<Va
         })
     };
     Ok(match def.ty {
-        ColumnType::Bool => Value::Bool(take(1)?[0] != 0),
+        ColumnType::Bool => crate::types::bool_from_stored(take(1)?[0])
+            .map(Value::Bool)
+            .unwrap_or(Value::Null),
         ColumnType::Short => {
             let x = i16::from_le_bytes(take(2)?.try_into().expect("2 bytes"));
             if x == SHORT_NULL {
@@ -11009,18 +11066,13 @@ fn push_numeric16(out: &mut Vec<i128>, def: &ColumnDef, v: &RawScalar<'_>) -> Re
 pub(crate) fn push_typed(col: &mut ColumnData, def: &ColumnDef, v: &RawScalar<'_>) -> Result<()> {
     match (def.ty, col) {
         (ColumnType::Bool, ColumnData::Bool(out)) => match v {
-            RawScalar::Null => {
-                return Err(Error::TypeError(format!(
-                    "cannot insert NULL into BOOLEAN column {:?}",
-                    def.name
-                )))
-            }
-            RawScalar::Bool(b) => out.push(u8::from(*b)),
-            RawScalar::Long(n) => out.push(u8::from(*n != 0)),
+            RawScalar::Null => out.push(crate::types::BOOL_NULL),
+            RawScalar::Bool(b) => out.push(crate::types::bool_to_stored(Some(*b))),
+            RawScalar::Long(n) => out.push(crate::types::bool_to_stored(Some(*n != 0))),
             RawScalar::Text(_) | RawScalar::OwnedText(_) => {
                 let t = v.as_str().unwrap_or_default();
                 match parse_bool_text(t) {
-                    Some(b) => out.push(u8::from(b)),
+                    Some(b) => out.push(crate::types::bool_to_stored(Some(b))),
                     None => {
                         return Err(Error::TypeError(format!(
                             "invalid boolean literal: {:?}",
@@ -19162,7 +19214,10 @@ fn update_agg(
     match def.func {
         AggFunc::Ext(_) => {
             if let AggKind::Ext(st) = &mut state.kind {
-                st.update(args, dict)?;
+                // `order_vals` feeds inline ORDER BY inside collecting
+                // aggregates (json_agg/jsonb_agg); other extension states
+                // ignore it.
+                st.update(args, order_vals, dict)?;
             }
             Ok(())
         }
@@ -19173,6 +19228,14 @@ fn update_agg(
             Ok(())
         }
         AggFunc::ArrayAgg => {
+            // A FILTER (WHERE p) is carried as a trailing boolean operand
+            // (see `plan_aggregate`): skip rows the filter rejects without
+            // inserting a NULL element, while keeping genuine NULL inputs.
+            if let Some(flag) = args.get(1).copied().flatten() {
+                if !matches!(flag, Value::Bool(true)) {
+                    return Ok(());
+                }
+            }
             // array_agg keeps NULLs (unlike the other aggregates).
             let Some(value) = arg else { return Ok(()) };
             if let Some(seen) = &mut state.seen {
@@ -20955,7 +21018,10 @@ fn finalize_acc(acc: &Acc, def: &AggregateDef) -> Result<Value> {
             best.map_or(Value::Null, wrap)
         }
         Acc::MinMaxF(best, _) => best.map_or(Value::Null, float_value),
-        Acc::MinMaxB(best, _) => best.map_or(Value::Null, |b| Value::Bool(b != 0)),
+        Acc::MinMaxB(best, _) => best
+            .and_then(crate::types::bool_from_stored)
+            .map(Value::Bool)
+            .unwrap_or(Value::Null),
         Acc::WFloat {
             swv,
             sw,
@@ -21418,12 +21484,24 @@ fn count_star_pred(mask: &MaskPred<'_>, len: usize) -> u64 {
             _ => 0,
         },
         MaskPred::Pred(FusedPred::CmpBool(keys, Some(c), op)) => match op {
-            BinaryOp::Eq => count_filtered(&keys[..len.min(keys.len())], |v| (v != 0) == *c),
-            BinaryOp::NotEq => count_filtered(&keys[..len.min(keys.len())], |v| (v != 0) != *c),
-            BinaryOp::Lt => count_filtered(&keys[..len.min(keys.len())], |v| v == 0 && *c),
-            BinaryOp::LtEq => count_filtered(&keys[..len.min(keys.len())], |v| (v != 0) <= *c),
-            BinaryOp::Gt => count_filtered(&keys[..len.min(keys.len())], |v| v != 0 && !*c),
-            BinaryOp::GtEq => count_filtered(&keys[..len.min(keys.len())], |v| (v != 0) >= *c),
+            BinaryOp::Eq => count_filtered(&keys[..len.min(keys.len())], |v| {
+                crate::types::bool_from_stored(v).is_some_and(|v| v == *c)
+            }),
+            BinaryOp::NotEq => count_filtered(&keys[..len.min(keys.len())], |v| {
+                crate::types::bool_from_stored(v).is_some_and(|v| v != *c)
+            }),
+            BinaryOp::Lt => count_filtered(&keys[..len.min(keys.len())], |v| {
+                crate::types::bool_from_stored(v).is_some_and(|v| !v && *c)
+            }),
+            BinaryOp::LtEq => count_filtered(&keys[..len.min(keys.len())], |v| {
+                crate::types::bool_from_stored(v).is_some_and(|v| v <= *c)
+            }),
+            BinaryOp::Gt => count_filtered(&keys[..len.min(keys.len())], |v| {
+                crate::types::bool_from_stored(v).is_some_and(|v| v && !*c)
+            }),
+            BinaryOp::GtEq => count_filtered(&keys[..len.min(keys.len())], |v| {
+                crate::types::bool_from_stored(v).is_some_and(|v| v >= *c)
+            }),
             _ => 0,
         },
         MaskPred::Pred(FusedPred::SymCmp(keys, kind, negated)) => keys
@@ -24251,7 +24329,10 @@ fn compute_gids(
 
         // Single text-ish key over a materialized text vector or a
         // constant: probe with `&str`, clone the string only on miss.
-        let textish = matches!(plan.group_by[0].ty(), SqlType::Text | SqlType::Symbol);
+        let textish = matches!(
+            plan.group_by[0].ty(),
+            SqlType::Text | SqlType::Symbol | SqlType::TypedText(_, _)
+        );
         if textish {
             match &keycols[0] {
                 KeyCol::Text(values) => {
@@ -24332,8 +24413,16 @@ fn compute_gids(
                 )?;
             }
             KeyCol::B(BoolCol::Slice(s)) => {
+                // `s` holds *stored* bytes (0=false, 1=true, BOOL_NULL=2).
+                // Decode through `bool_from_stored` so the NULL sentinel is
+                // grouped as NULL, never folded into `true` by `v != 0`.
+                // (A NULL group key must not match another NULL key in a
+                // join, exactly like every other typed NULL sentinel.)
                 gid_pass_single_words(
-                    s.iter().map(|&v| (u64::from(v != 0), false)),
+                    s.iter().map(|&v| match crate::types::bool_from_stored(v) {
+                        Some(b) => (u64::from(b), false),
+                        None => (0, true),
+                    }),
                     mask,
                     len,
                     &mut gids,
@@ -24630,14 +24719,16 @@ enum AggMode {
 }
 
 fn is_textish_key(e: &Expr) -> bool {
-    matches!(e.ty(), SqlType::Text | SqlType::Symbol)
-        && !matches!(
-            e,
-            Expr::Column {
-                ty: SqlType::Symbol,
-                ..
-            }
-        )
+    matches!(
+        e.ty(),
+        SqlType::Text | SqlType::Symbol | SqlType::TypedText(_, _)
+    ) && !matches!(
+        e,
+        Expr::Column {
+            ty: SqlType::Symbol,
+            ..
+        }
+    )
 }
 
 /// Static typed/generic routing for one aggregate query. The generic
@@ -24671,7 +24762,10 @@ fn agg_mode(plan: &SelectPlan) -> AggMode {
     }
     if plan.aggregates.iter().any(|d| {
         matches!(d.func, AggFunc::Min | AggFunc::Max)
-            && matches!(d.ty, SqlType::Text | SqlType::Symbol)
+            && matches!(
+                d.ty,
+                SqlType::Text | SqlType::Symbol | SqlType::TypedText(_, _)
+            )
     }) {
         return AggMode::Generic;
     }
@@ -26347,6 +26441,15 @@ impl SymRank {
 /// Symbol ids -> dictionary-carrying result column: copies the
 /// `u32` ids only (no per-row string allocation, no dictionary
 /// locks); text resolves on demand from the snapshot arena.
+/// Resolve one symbol id into owned text (`SYMBOL_NULL` -> NULL).
+fn decode_symbol_text(id: u32, dict: &SymSnapshot) -> Option<String> {
+    if id == SYMBOL_NULL {
+        None
+    } else {
+        dict.get_str(id).map(|s| s.to_string())
+    }
+}
+
 fn symbol_slice_to_column(s: &[u32], dict: &SymSnapshot) -> ResultColumn {
     ResultColumn::from_symbol_ids(
         s.iter()
@@ -26362,7 +26465,10 @@ fn vector_to_result_column(
     len: usize,
     dict: &SymSnapshot,
 ) -> ResultColumn {
-    let expected_text = matches!(ty, SqlType::Symbol | SqlType::Text | SqlType::Null);
+    let expected_text = matches!(
+        ty,
+        SqlType::Symbol | SqlType::Text | SqlType::TypedText(_, _) | SqlType::Null
+    );
     let col = match v {
         Vector::Const(value) => {
             let mut col = ResultColumn::empty_for_type(ty);
@@ -26374,7 +26480,11 @@ fn vector_to_result_column(
             }
             return col;
         }
-        Vector::BoolSlice(s) => ResultColumn::Bool(s.iter().map(|&b| Some(b != 0)).collect()),
+        Vector::BoolSlice(s) => ResultColumn::Bool(
+            s.iter()
+                .map(|&b| crate::types::bool_from_stored(b))
+                .collect(),
+        ),
         Vector::BoolVec(s) => ResultColumn::Bool(s.clone()),
         Vector::BoolOptSlice(s) => ResultColumn::Bool(s.to_vec()),
         Vector::ShortSlice(s) => ResultColumn::Short(
@@ -29727,11 +29837,11 @@ fn relcol_matches_ty(col: &RelCol, ty: SqlType) -> bool {
             | (RelCol::Timestamp(_), SqlType::Timestamp)
             | (
                 RelCol::Symbol(_),
-                SqlType::Symbol | SqlType::Text | SqlType::Null
+                SqlType::Symbol | SqlType::Text | SqlType::TypedText(_, _) | SqlType::Null
             )
             | (
                 RelCol::Text(_),
-                SqlType::Symbol | SqlType::Text | SqlType::Null
+                SqlType::Symbol | SqlType::Text | SqlType::TypedText(_, _) | SqlType::Null
             )
             | (RelCol::Numeric(_), SqlType::Numeric(_))
             | (RelCol::Uuid(_), SqlType::Uuid)
@@ -29853,6 +29963,8 @@ fn relcol_to_result_column(
                 }
                 ResultColumn::Int(out)
             }
+            // The branch side widened f32 results as SqlType::Real (R2
+            // parameter typing); keep that arm alongside main's f64 Float.
             (RelCol::Float(v), SqlType::Real) => {
                 ResultColumn::Real(convert_slice_checked(v, n, cancel, |&x| {
                     if rel_float_is_null(x) {
@@ -29898,7 +30010,12 @@ fn relcol_to_result_column(
                     }
                 })?)
             }
-            (RelCol::Symbol(v), SqlType::Symbol | SqlType::Text | SqlType::Null) => {
+            // TypedText carries the wire OID/typmod (R6/R7); it is backed
+            // by a Symbol/Text column just like the untyped variants.
+            (
+                RelCol::Symbol(v),
+                SqlType::Symbol | SqlType::Text | SqlType::TypedText(_, _) | SqlType::Null,
+            ) => {
                 ResultColumn::from_symbol_ids(
                     convert_slice_checked(v, n, cancel, |&x| {
                         if x == SYMBOL_NULL {
@@ -29910,9 +30027,10 @@ fn relcol_to_result_column(
                     dict,
                 )
             }
-            (RelCol::Text(v), SqlType::Symbol | SqlType::Text | SqlType::Null) => {
-                ResultColumn::Text(convert_slice_checked(v, n, cancel, |s| s.clone())?)
-            }
+            (
+                RelCol::Text(v),
+                SqlType::Symbol | SqlType::Text | SqlType::TypedText(_, _) | SqlType::Null,
+            ) => ResultColumn::Text(convert_slice_checked(v, n, cancel, |s| s.clone())?),
             (RelCol::Numeric(v), SqlType::Numeric(_)) => {
                 ResultColumn::Numeric(convert_slice_checked(v, n, cancel, |v| v.clone())?)
             }
@@ -30605,17 +30723,20 @@ fn relcol_from_values(vals: &[Value], ty: SqlType) -> RelCol {
                 })
                 .collect(),
         ),
-        SqlType::Symbol | SqlType::Text | SqlType::Json | SqlType::Jsonb | SqlType::Array(_) => {
-            RelCol::Text(
-                vals.iter()
-                    .map(|v| match v {
-                        Value::Text(s) => Some(s.clone()),
-                        Value::Null => None,
-                        other => other.to_text(),
-                    })
-                    .collect(),
-            )
-        }
+        SqlType::Symbol
+        | SqlType::Text
+        | SqlType::TypedText(_, _)
+        | SqlType::Json
+        | SqlType::Jsonb
+        | SqlType::Array(_) => RelCol::Text(
+            vals.iter()
+                .map(|v| match v {
+                    Value::Text(s) => Some(s.clone()),
+                    Value::Null => None,
+                    other => other.to_text(),
+                })
+                .collect(),
+        ),
         SqlType::Numeric(_) => RelCol::Numeric(
             vals.iter()
                 .map(|v| match v {
@@ -34032,6 +34153,13 @@ fn compute_window_columns_generic(
             .iter()
             .map(|i| eval_over_relation(rel, &i.expr, dict, now_ns, cancel))
             .collect::<Result<Vec<_>>>()?;
+        // Inline ORDER BY inside `array_agg(... ORDER BY ...) OVER (...)`:
+        // these keys order the collected array only, not the frame.
+        let collect_order_vals: Vec<Vec<Value>> = def
+            .collect_order
+            .iter()
+            .map(|i| eval_over_relation(rel, &i.expr, dict, now_ns, cancel))
+            .collect::<Result<Vec<_>>>()?;
         let arg_vals: Vec<Value> = match &def.arg {
             Some(a) => eval_over_relation(rel, a, dict, now_ns, cancel)?,
             None => vec![Value::Null; n],
@@ -34865,6 +34993,75 @@ fn compute_window_columns_generic(
                                 };
                             }
                         }
+                        AggFunc::ArrayAgg => {
+                            // Collect the frame's values (NULLs kept, like
+                            // array_agg) and emit them as a PostgreSQL array
+                            // literal. An inline `ORDER BY` inside the call
+                            // orders the collected values without changing the
+                            // window frame (`collect_order`).
+                            for (pos, &row) in sorted.iter().enumerate() {
+                                if pos & (CHUNK_ROWS - 1) == 0 {
+                                    check_token(cancel)?;
+                                }
+                                result[row] = match frame_range(pos) {
+                                    Some((l, r)) => {
+                                        let mut items: Vec<(Value, Vec<Value>)> = (l..=r)
+                                            .map(|p| {
+                                                let rr = sorted[p];
+                                                (
+                                                    arg_vals[rr].clone(),
+                                                    collect_order_vals
+                                                        .iter()
+                                                        .map(|v| v[rr].clone())
+                                                        .collect(),
+                                                )
+                                            })
+                                            .collect();
+                                        if !collect_order_vals.is_empty() {
+                                            items.sort_by(|a, b| {
+                                                for (k, o) in def.collect_order.iter().enumerate() {
+                                                    let av = a.1.get(k).unwrap_or(&Value::Null);
+                                                    let bv = b.1.get(k).unwrap_or(&Value::Null);
+                                                    if av.is_null() != bv.is_null() {
+                                                        let nulls_first =
+                                                            o.nulls_first.unwrap_or(o.desc);
+                                                        let ord = if av.is_null() {
+                                                            if nulls_first {
+                                                                std::cmp::Ordering::Less
+                                                            } else {
+                                                                std::cmp::Ordering::Greater
+                                                            }
+                                                        } else if nulls_first {
+                                                            std::cmp::Ordering::Greater
+                                                        } else {
+                                                            std::cmp::Ordering::Less
+                                                        };
+                                                        if ord != std::cmp::Ordering::Equal {
+                                                            return ord;
+                                                        }
+                                                    } else {
+                                                        let mut ord = compare_values(av, bv, dict);
+                                                        if o.desc {
+                                                            ord = ord.reverse();
+                                                        }
+                                                        if ord != std::cmp::Ordering::Equal {
+                                                            return ord;
+                                                        }
+                                                    }
+                                                }
+                                                std::cmp::Ordering::Equal
+                                            });
+                                        }
+                                        let vals: Vec<Value> =
+                                            items.into_iter().map(|(v, _)| v).collect();
+                                        let elem_ty =
+                                            def.arg.as_ref().map_or(SqlType::Null, |a| a.ty());
+                                        Value::Text(format_pg_array_literal(&vals, elem_ty))
+                                    }
+                                    None => Value::Null,
+                                };
+                            }
+                        }
                         other => {
                             return Err(Error::Unsupported(format!(
                                 "window aggregate {}",
@@ -35655,6 +35852,7 @@ fn build_sample_column(rows: &[Vec<Value>], pos: usize, ty: SqlType) -> Option<R
             .map(ResultColumn::Interval),
         SqlType::Symbol
         | SqlType::Text
+        | SqlType::TypedText(_, _)
         | SqlType::Null
         | SqlType::Json
         | SqlType::Jsonb
@@ -36439,7 +36637,9 @@ fn parted_direct_agg(
                 RunView::B(v) => {
                     let pick = if first { v.first() } else { v.last() };
                     if let Some(&x) = pick {
-                        out = Value::Bool(x != 0);
+                        out = crate::types::bool_from_stored(x)
+                            .map(Value::Bool)
+                            .unwrap_or(Value::Null);
                     }
                 }
                 _ => {}
@@ -39888,6 +40088,7 @@ fn literal_for_type(value: Value, ty: SqlType) -> Expr {
             | (SqlType::Float, Value::Float(_))
             | (SqlType::Text, Value::Text(_))
             | (SqlType::Symbol, Value::Text(_))
+            | (SqlType::TypedText(_, _), Value::Text(_))
             | (SqlType::Timestamp, Value::Timestamp(_))
             | (SqlType::Null, _)
     );
@@ -40369,9 +40570,11 @@ impl RelCol {
             // Materialised INTERVAL results travel as PG text (the
             // scalar evaluator parses it back where compared).
             SqlType::Interval => RelCol::Text(Vec::new()),
-            SqlType::Text | SqlType::Json | SqlType::Jsonb | SqlType::Array(_) => {
-                RelCol::Text(Vec::new())
-            }
+            SqlType::Text
+            | SqlType::TypedText(_, _)
+            | SqlType::Json
+            | SqlType::Jsonb
+            | SqlType::Array(_) => RelCol::Text(Vec::new()),
             SqlType::Numeric(_) => RelCol::Numeric(Vec::new()),
             SqlType::Uuid => RelCol::Uuid(Vec::new()),
         }
@@ -40686,7 +40889,12 @@ pub(crate) fn var_decimal_at(offsets: &[u64], blob: &[u8], i: usize) -> Option<D
 }
 
 /// Append the kept rows of one storage slice to a relation column.
-fn append_slice_rows(col: &mut RelCol, slice: &ColumnSlice<'_>, mask: Option<&[bool]>) {
+fn append_slice_rows(
+    col: &mut RelCol,
+    slice: &ColumnSlice<'_>,
+    mask: Option<&[bool]>,
+    dict: &SymSnapshot,
+) {
     let n = match slice {
         ColumnSlice::Bool(v) => v.len(),
         ColumnSlice::Short(v) => v.len(),
@@ -40705,12 +40913,12 @@ fn append_slice_rows(col: &mut RelCol, slice: &ColumnSlice<'_>, mask: Option<&[b
     match (&mut *col, slice) {
         (RelCol::Bool(out), ColumnSlice::Bool(v)) => {
             if keep_all {
-                out.extend(v.iter().map(|&b| Some(b != 0)));
+                out.extend(v.iter().map(|&b| crate::types::bool_from_stored(b)));
             } else {
                 let m = mask.unwrap_or(&[]);
                 for (i, &b) in v.iter().enumerate() {
                     if m.get(i).copied().unwrap_or(false) {
-                        out.push(Some(b != 0));
+                        out.push(crate::types::bool_from_stored(b));
                     }
                 }
             }
@@ -40807,6 +41015,22 @@ fn append_slice_rows(col: &mut RelCol, slice: &ColumnSlice<'_>, mask: Option<&[b
                 for (i, &x) in v.iter().enumerate() {
                     if m.get(i).copied().unwrap_or(false) {
                         out.push(x);
+                    }
+                }
+            }
+        }
+        // Declared TEXT/VARCHAR columns are physically stored as
+        // symbol ids (declared types are kept on
+        // the plan while storage stays Symbol). Resolve ids through the
+        // query dictionary when materialising into a text relation.
+        (RelCol::Text(out), ColumnSlice::Symbol(v)) => {
+            if keep_all {
+                out.extend(v.iter().map(|&x| decode_symbol_text(x, dict)));
+            } else {
+                let m = mask.unwrap_or(&[]);
+                for (i, &x) in v.iter().enumerate() {
+                    if m.get(i).copied().unwrap_or(false) {
+                        out.push(decode_symbol_text(x, dict));
                     }
                 }
             }
@@ -41052,7 +41276,7 @@ fn materialize_table(
                     match gathered.get(idx).and_then(|g| g.as_ref()) {
                         Some(g) => {
                             if kept_count == pos_chunk.len() {
-                                append_gathered_all(col, g);
+                                append_gathered_all(col, g, dict_ref);
                             } else {
                                 for i in 0..pos_chunk.len() {
                                     let keep = match &mask {
@@ -41060,7 +41284,7 @@ fn materialize_table(
                                         Some(m) => m.get(i).copied().unwrap_or(false),
                                     };
                                     if keep {
-                                        push_gathered_at(col, g, i);
+                                        push_gathered_at(col, g, i, dict_ref);
                                     }
                                 }
                             }
@@ -41171,7 +41395,7 @@ fn materialize_table(
                 };
                 for (idx, col) in out.cols.iter_mut().enumerate() {
                     match slice_map.get(&idx) {
-                        Some(slice) => append_slice_rows(col, slice, append_mask),
+                        Some(slice) => append_slice_rows(col, slice, append_mask, dict_ref),
                         None => col.extend_nulls(kept_count),
                     }
                 }
@@ -41751,8 +41975,8 @@ fn key_mode_for_tys(l: SqlType, r: SqlType) -> KeyMode {
         KeyMode::BoolK
     } else if l == SqlType::Uuid && r == SqlType::Uuid {
         KeyMode::Uuid
-    } else if (l == SqlType::Symbol || l == SqlType::Text)
-        && (r == SqlType::Symbol || r == SqlType::Text)
+    } else if (l == SqlType::Symbol || l == SqlType::Text || matches!(l, SqlType::TypedText(_, _)))
+        && (r == SqlType::Symbol || r == SqlType::Text || matches!(r, SqlType::TypedText(_, _)))
     {
         KeyMode::Str
     } else if numeric(l) && numeric(r) {
@@ -42526,7 +42750,9 @@ fn stream_key_mode(probe_ty: SqlType, build_col: &RelCol) -> Option<KeyMode> {
     // arm unreachable rather than a silent row drop.
     Some(match (probe_ty, build_col) {
         (SqlType::Symbol, RelCol::Symbol(_)) => KeyMode::SymRaw,
-        (SqlType::Symbol | SqlType::Text, RelCol::Text(_)) => KeyMode::Str,
+        (SqlType::Symbol | SqlType::Text | SqlType::TypedText(_, _), RelCol::Text(_)) => {
+            KeyMode::Str
+        }
         (SqlType::Bool, RelCol::Bool(_)) => KeyMode::BoolK,
         (SqlType::Float, RelCol::Float(_)) => KeyMode::F64,
         (SqlType::Long | SqlType::Timestamp, RelCol::Long(_) | RelCol::Timestamp(_)) => {
@@ -42818,9 +43044,11 @@ impl GatheredCol {
                 GatheredCol::Timestamp(vec![i64::MIN; n])
             }
             SqlType::Interval => GatheredCol::Text(vec![None; n]),
-            SqlType::Text | SqlType::Json | SqlType::Jsonb | SqlType::Array(_) => {
-                GatheredCol::Text(vec![None; n])
-            }
+            SqlType::Text
+            | SqlType::TypedText(_, _)
+            | SqlType::Json
+            | SqlType::Jsonb
+            | SqlType::Array(_) => GatheredCol::Text(vec![None; n]),
             SqlType::Numeric(_) => GatheredCol::Numeric(vec![None; n]),
             SqlType::Uuid => GatheredCol::Uuid(vec![None; n]),
             // Join-gathered columns stay widened (see RelCol).
@@ -42850,7 +43078,11 @@ fn gather_probe_slice(slice: &ColumnSlice<'_>, positions: &[u32]) -> GatheredCol
         ColumnSlice::Bool(v) => GatheredCol::Bool(
             positions
                 .iter()
-                .map(|&i| v.get(i as usize).copied().unwrap_or(0))
+                .map(|&i| {
+                    v.get(i as usize)
+                        .copied()
+                        .unwrap_or(crate::types::BOOL_NULL)
+                })
                 .collect(),
         ),
         ColumnSlice::Long(v) => GatheredCol::Long(
@@ -43203,7 +43435,10 @@ impl ProbeCol<'_> {
                 }
                 f64_key_word(x as f64)
             }
-            ProbeCol::B(v) => u64::from(*v.get(pos)? != 0),
+            // `v` holds stored bytes (0=false, 1=true, BOOL_NULL=2). Decode
+            // through the sentinel-aware helper: a NULL key must not match
+            // `true` (or another NULL) on the streaming join probe.
+            ProbeCol::B(v) => u64::from(crate::types::bool_from_stored(*v.get(pos)?)?),
             ProbeCol::S(v) => {
                 let x = *v.get(pos)?;
                 if x == SYMBOL_NULL {
@@ -43714,7 +43949,7 @@ fn relcol_get_value(col: &RelCol, i: usize, dict: &SymSnapshot) -> Value {
 fn push_slice_at(col: &mut RelCol, slice: &ColumnSlice<'_>, pos: usize) {
     match (&mut *col, slice) {
         (RelCol::Bool(out), ColumnSlice::Bool(v)) => {
-            out.push(v.get(pos).map(|&b| Some(b != 0)).unwrap_or(None))
+            out.push(v.get(pos).and_then(|&b| crate::types::bool_from_stored(b)))
         }
         (RelCol::Long(out), ColumnSlice::Long(v)) => {
             out.push(v.get(pos).copied().unwrap_or(LONG_NULL))
@@ -43768,7 +44003,7 @@ fn push_slice_at(col: &mut RelCol, slice: &ColumnSlice<'_>, pos: usize) {
 /// positions selection passes the predicate mask unchanged, the
 /// per-row `push_gathered_at` loop over 100k+ rows was pure overhead
 /// next to `extend_from_slice`).
-fn append_gathered_all(col: &mut RelCol, g: &GatheredCol) {
+fn append_gathered_all(col: &mut RelCol, g: &GatheredCol, dict: &SymSnapshot) {
     match (&mut *col, g) {
         (RelCol::Bool(out), GatheredCol::Bool(v)) => {
             out.extend(v.iter().map(|&b| Some(b != 0)));
@@ -43781,6 +44016,10 @@ fn append_gathered_all(col: &mut RelCol, g: &GatheredCol) {
         (RelCol::Symbol(out), GatheredCol::Symbol(v)) => out.extend_from_slice(v),
         (RelCol::Timestamp(out), GatheredCol::Timestamp(v)) => out.extend_from_slice(v),
         (RelCol::Text(out), GatheredCol::Text(v)) => out.extend(v.iter().cloned()),
+        // Declared TEXT columns stored as symbol ids.
+        (RelCol::Text(out), GatheredCol::Symbol(v)) => {
+            out.extend(v.iter().map(|&x| decode_symbol_text(x, dict)));
+        }
         (RelCol::Numeric(out), GatheredCol::Numeric(v)) => out.extend(v.iter().cloned()),
         (RelCol::Uuid(out), GatheredCol::Uuid(v)) => out.extend(v.iter().copied()),
         _ => {
@@ -43800,10 +44039,10 @@ fn append_gathered_all(col: &mut RelCol, g: &GatheredCol) {
     }
 }
 
-fn push_gathered_at(col: &mut RelCol, g: &GatheredCol, i: usize) {
+fn push_gathered_at(col: &mut RelCol, g: &GatheredCol, i: usize, dict: &SymSnapshot) {
     match (&mut *col, g) {
         (RelCol::Bool(out), GatheredCol::Bool(v)) => {
-            out.push(v.get(i).map(|&b| Some(b != 0)).unwrap_or(None))
+            out.push(v.get(i).and_then(|&b| crate::types::bool_from_stored(b)))
         }
         (RelCol::Bool(out), GatheredCol::BoolOpt(v)) => out.push(v.get(i).copied().flatten()),
         (RelCol::Long(out), GatheredCol::Long(v)) => {
@@ -43819,6 +44058,10 @@ fn push_gathered_at(col: &mut RelCol, g: &GatheredCol, i: usize) {
             out.push(v.get(i).copied().unwrap_or(i64::MIN))
         }
         (RelCol::Text(out), GatheredCol::Text(v)) => out.push(v.get(i).cloned().flatten()),
+        // Declared TEXT columns stored as symbol ids.
+        (RelCol::Text(out), GatheredCol::Symbol(v)) => {
+            out.push(v.get(i).and_then(|&x| decode_symbol_text(x, dict)));
+        }
         (RelCol::Numeric(out), GatheredCol::Numeric(v)) => out.push(v.get(i).cloned().flatten()),
         (RelCol::Uuid(out), GatheredCol::Uuid(v)) => out.push(v.get(i).copied().flatten()),
         _ => col.extend_nulls(1),
@@ -44443,7 +44686,9 @@ fn eval_warg(
         SqlType::Float | SqlType::Real => WArg::Float(Vec::with_capacity(rel.len)),
         SqlType::Timestamp => WArg::Ts(Vec::with_capacity(rel.len)),
         SqlType::Bool => WArg::Bool(Vec::with_capacity(rel.len)),
-        SqlType::Symbol | SqlType::Text | SqlType::Null => WArg::Text(Vec::with_capacity(rel.len)),
+        SqlType::Symbol | SqlType::Text | SqlType::TypedText(_, _) | SqlType::Null => {
+            WArg::Text(Vec::with_capacity(rel.len))
+        }
         SqlType::Numeric(_) => WArg::Num(Vec::with_capacity(rel.len)),
         _ => WArg::Long(Vec::with_capacity(rel.len)),
     };
@@ -48197,7 +48442,7 @@ fn try_asof_direct(
                         .and_then(|cols| cols.get(j))
                         .and_then(|g| g.as_ref())
                     {
-                        Some(g) => push_gathered_at(&mut right_cols[j], g, k),
+                        Some(g) => push_gathered_at(&mut right_cols[j], g, k, dict),
                         None => right_cols[j].extend_nulls(1),
                     }
                 }
@@ -48892,11 +49137,18 @@ fn asof_match_row(
 fn push_asof_right_value(g: &mut GatheredCol, slice: Option<&ColumnSlice<'_>>, pos: usize) {
     match g {
         GatheredCol::Bool(out) => match slice {
-            Some(ColumnSlice::Bool(v)) => out.push(v.get(pos).copied().unwrap_or(0)),
-            _ => out.push(0),
+            // Raw byte gather: keep the stored byte verbatim (0/1/2) so the
+            // NULL sentinel survives; an unmatched ASOF row is NULL, not false.
+            Some(ColumnSlice::Bool(v)) => {
+                out.push(v.get(pos).copied().unwrap_or(crate::types::BOOL_NULL))
+            }
+            _ => out.push(crate::types::BOOL_NULL),
         },
         GatheredCol::BoolOpt(out) => match slice {
-            Some(ColumnSlice::Bool(v)) => out.push(v.get(pos).map(|&b| b != 0)),
+            // `v` holds stored bytes; decode through the sentinel-aware helper.
+            Some(ColumnSlice::Bool(v)) => {
+                out.push(v.get(pos).and_then(|&b| crate::types::bool_from_stored(b)))
+            }
             _ => out.push(None),
         },
         GatheredCol::Long(out) => match slice {
@@ -54435,9 +54687,18 @@ mod tests {
         validate_captured_records(&engine, std::slice::from_ref(&seal), &[])
             .expect("live SealPartition expected epoch accepted");
         assert_schema_changed(
-            validate_captured_records(&engine, &[seal, append(physical, append_cols())], &[]),
+            validate_captured_records(
+                &engine,
+                &[seal.clone(), append(physical, append_cols())],
+                &[],
+            ),
             "SealPartition + Append same partition",
         );
+        let bad_order = [seal.clone(), commit(live, vec![patch.clone()], physical)];
+        let res = validate_captured_records(&engine, &bad_order, &[]);
+        assert_schema_changed(res, "SealPartition before UpdateCommit same partition");
+        let ok_order = [commit(live, vec![patch.clone()], physical), seal];
+        validate_captured_records(&engine, &ok_order, &[]).expect("commit-before-seal ok");
         assert_schema_changed(
             validate_captured_records(
                 &engine,
