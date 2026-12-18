@@ -917,7 +917,7 @@ async fn r11_quoted_cursor_name() {
 }
 
 /// MOVE advances without returning rows; scroll forms get a clean 0A000;
-/// DECLARE outside a transaction gets 25000, like PostgreSQL.
+/// DECLARE outside a transaction gets 25P01, like PostgreSQL 18.
 #[tokio::test]
 async fn r11_move_scroll_and_autocommit_errors() {
     let (client, _srv) = start(&[]).await;
@@ -944,6 +944,15 @@ async fn r11_move_scroll_and_autocommit_errors() {
     );
     client.simple_query("CLOSE ALL").await.expect("CLOSE ALL");
     client.simple_query("COMMIT").await.expect("commit");
+
+    // Outside a transaction block DECLARE is refused with 25P01
+    // (no_active_sql_transaction) and the session stays usable.
+    let err = client
+        .simple_query("DECLARE c_auto CURSOR FOR SELECT id FROM r11t")
+        .await
+        .expect_err("DECLARE outside a transaction must be refused");
+    assert!(query_err(&err).contains("25p01"), "{err:?}");
+    assert_eq!(rows(&client, "SELECT 1").await, vec![vec![Some("1".to_string())]]);
 
     // An error aborts the block, so each negative case gets a fresh one.
     client.simple_query("BEGIN").await.expect("begin");

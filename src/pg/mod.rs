@@ -6424,10 +6424,10 @@ where
         }
         SessionCmd::Declare { name, query, hold } => {
             // PostgreSQL refuses DECLARE outside an explicit transaction:
-            // `NoActiveSqlTransaction` (25000).
+            // `no_active_sql_transaction` (25P01).
             if tx_status != TransactionStatus::Transaction {
                 return Response::Error(Box::new(err_info(
-                    "25000",
+                    "25P01",
                     "DECLARE CURSOR can only be used in transaction blocks".to_string(),
                 )));
             }
