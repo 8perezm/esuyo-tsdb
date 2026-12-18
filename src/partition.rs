@@ -3716,6 +3716,72 @@ fn partition_checksum_error(storage: &Path, schema: &[ColumnDef]) -> Option<Stri
     verdict
 }
 
+/// Identity of a storage directory (device + inode on Unix), used
+/// to tell a superseded generation from the directory a sidecar
+/// write started on: a generation publish (or DROP) removes the
+/// old generation directory and a later publish may recreate the
+/// same generation name with different bytes.
+#[cfg(unix)]
+fn storage_dir_identity(storage: &Path) -> Option<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt as _;
+    fs::metadata(storage).ok().map(|m| (m.dev(), m.ino()))
+}
+
+#[cfg(not(unix))]
+fn storage_dir_identity(_storage: &Path) -> Option<(u64, u64)> {
+    None
+}
+
+/// Whether `storage` no longer is the directory a sidecar write
+/// started on (removed, or removed and recreated under the same
+/// generation name by a publish). A sidecar computed from a
+/// superseded generation must never be published: the publisher
+/// owns the new generation's sidecar (written at the flip), the
+/// pending-seal watermark clamp keeps any checkpoint from
+/// certifying the unpublished record, and a dropped partition
+/// has no sidecar to certify at all.
+fn storage_superseded(storage: &Path, identity: Option<(u64, u64)>) -> bool {
+    if !storage.is_dir() {
+        return true;
+    }
+    match identity {
+        Some(id) => storage_dir_identity(storage) != Some(id),
+        None => false,
+    }
+}
+
+/// Test / fault-injection pause inside [`write_partition_checksums`],
+/// fired after the staging file is written and before the rename,
+/// scoped to one storage path so parallel tests cannot consume
+/// each other's hook. Lets a test remove the storage directory
+/// (a generation publish superseding it) in exactly the window
+/// where the rename would otherwise fail with ENOENT.
+#[cfg(any(test, feature = "fault-inject"))]
+type ChecksumsPauseHook = (PathBuf, Box<dyn FnOnce() + Send>);
+
+#[cfg(any(test, feature = "fault-inject"))]
+static CHECKSUMS_PAUSE_HOOK: Mutex<Option<ChecksumsPauseHook>> = Mutex::new(None);
+
+#[cfg(any(test, feature = "fault-inject"))]
+#[allow(dead_code)] // test/fault-inject API: armed by tests
+pub fn set_checksums_pause_hook(path: PathBuf, hook: Box<dyn FnOnce() + Send>) {
+    *crate::lock(&CHECKSUMS_PAUSE_HOOK) = Some((path, hook));
+}
+
+#[cfg(any(test, feature = "fault-inject"))]
+fn run_checksums_pause_hook(storage: &Path) {
+    let hook = {
+        let mut slot = crate::lock(&CHECKSUMS_PAUSE_HOOK);
+        match slot.as_ref() {
+            Some((p, _)) if p.as_path() == storage => slot.take().map(|(_, h)| h),
+            _ => None,
+        }
+    };
+    if let Some(hook) = hook {
+        hook();
+    }
+}
+
 /// (Re)write a storage directory's `.checksums` sidecar from the
 /// current column-file bytes: temp + fsync + rename + dir fsync,
 /// so a crash leaves the old or the new sidecar, never a torn one.
@@ -3726,6 +3792,7 @@ pub(crate) fn write_partition_checksums(storage: &Path, schema: &[ColumnDef]) ->
     if !storage.is_dir() {
         return Ok(());
     }
+    let dir_identity = storage_dir_identity(storage);
     let mut content = String::from(CHECKSUMS_HEADER);
     content.push('\n');
     for name in column_sidecar_files(schema) {
@@ -3733,7 +3800,25 @@ pub(crate) fn write_partition_checksums(storage: &Path, schema: &[ColumnDef]) ->
         let Ok(meta) = fs::metadata(&path) else {
             continue;
         };
-        let crc = crc32c_of_prefix(&path, meta.len())?;
+        let crc = match crc32c_of_prefix(&path, meta.len()) {
+            Ok(crc) => crc,
+            Err(e) => {
+                // The column file vanished under the CRC read: a
+                // generation publish (or DROP) superseded this
+                // storage directory mid-walk. Skip this partition
+                // instead of failing the caller — for the
+                // synchronous checkpoint that failure used to
+                // propagate out of apply and fail-stop the node.
+                // The publisher owns the new generation's sidecar,
+                // and the pending-seal clamp keeps the checkpoint
+                // from certifying the unpublished record (see
+                // `storage_superseded`).
+                if storage_superseded(storage, dir_identity) || !path.exists() {
+                    return Ok(());
+                }
+                return Err(e);
+            }
+        };
         // Append-only growth past the recorded length is fine (the
         // CRC covers the recorded prefix), but a SHRINK means a
         // rollback/truncate rewrote the bytes under the CRC read:
@@ -3792,13 +3877,45 @@ pub(crate) fn write_partition_checksums(storage: &Path, schema: &[ColumnDef]) ->
     };
     if let Err(e) = write_tmp() {
         let _ = fs::remove_file(&tmp);
+        // Staging creation failed because the storage directory
+        // was superseded (removed / recreated by a publish)
+        // under this write: nothing to certify for the old
+        // generation. Other errors stay strict.
+        if storage_superseded(storage, dir_identity) {
+            return Ok(());
+        }
         return Err(e);
+    }
+    #[cfg(any(test, feature = "fault-inject"))]
+    run_checksums_pause_hook(storage);
+    // Superseded while the staging file was written (the CRC
+    // walk over a large partition takes long enough for a
+    // background publish to flip and delete this generation):
+    // publishing the stale sidecar into a recreated directory
+    // would certify the old generation's CRCs against the new
+    // generation's bytes, and renaming inside the removed
+    // directory fails with ENOENT. Skip instead — the publisher
+    // writes the new generation's sidecar at its flip.
+    if storage_superseded(storage, dir_identity) {
+        let _ = fs::remove_file(&tmp);
+        return Ok(());
     }
     if let Err(e) = fs::rename(&tmp, storage.join(CHECKSUMS_FILE)) {
         let _ = fs::remove_file(&tmp);
+        // The staging file vanished with its directory (the
+        // publish removed the whole generation, possibly
+        // recreating the name since): superseded, not an error.
+        if storage_superseded(storage, dir_identity) || !tmp.exists() {
+            return Ok(());
+        }
         return Err(crate::error::io_path(e, &storage.join(CHECKSUMS_FILE)));
     }
-    sync_dir(storage)?;
+    if let Err(e) = sync_dir(storage) {
+        if storage_superseded(storage, dir_identity) {
+            return Ok(());
+        }
+        return Err(e);
+    }
     Ok(())
 }
 
@@ -11214,6 +11331,59 @@ mod tests {
             .filter(|n| n.starts_with(".checksums") && n.ends_with(".tmp"))
             .collect();
         assert!(leftovers.is_empty(), "staging leftovers: {leftovers:?}");
+    }
+
+    /// A generation publish superseding the storage directory
+    /// (remove old generation, optionally recreate the name)
+    /// while a sidecar write is between staging and rename must
+    /// skip this partition, not fail with ENOENT: the synchronous
+    /// apply-time checkpoint propagates that error out of apply
+    /// and fail-stops the node. The stale sidecar must also never
+    /// land in a recreated directory — it certifies the old
+    /// generation's CRCs, and the publisher owns the new
+    /// generation's sidecar.
+    #[test]
+    fn checksums_write_skips_storage_removed_mid_write() {
+        // Directory gone at rename time.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let part = write_raw_partition(&dir.path().join("2026.12.11").join("t"));
+        let schema = schema();
+        write_partition_checksums(&part, &schema).expect("seed sidecar");
+        let victim = part.clone();
+        set_checksums_pause_hook(
+            part.clone(),
+            Box::new(move || {
+                std::fs::remove_dir_all(&victim).expect("publish removes old generation");
+            }),
+        );
+        write_partition_checksums(&part, &schema)
+            .expect("superseded storage mid-write must skip, not ENOENT");
+        assert!(!part.exists(), "writer must not recreate the directory");
+
+        // Directory removed and recreated (new generation under
+        // the same name) at rename time: skip, and publish
+        // nothing into the new directory.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let part = write_raw_partition(&dir.path().join("2026.12.11").join("t"));
+        write_partition_checksums(&part, &schema).expect("seed sidecar");
+        let victim = part.clone();
+        set_checksums_pause_hook(
+            part.clone(),
+            Box::new(move || {
+                std::fs::remove_dir_all(&victim).expect("publish removes old generation");
+                std::fs::create_dir_all(&victim).expect("publish recreates generation");
+            }),
+        );
+        write_partition_checksums(&part, &schema)
+            .expect("recreated storage mid-write must skip, not ENOENT");
+        assert!(
+            part.is_dir(),
+            "recreated generation directory stays (publisher's)"
+        );
+        assert!(
+            !part.join(CHECKSUMS_FILE).exists(),
+            "stale sidecar must not be published into the new generation"
+        );
     }
 
     /// F3 edges: appends past the recorded length verify by prefix

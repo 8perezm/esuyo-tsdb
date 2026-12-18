@@ -1255,7 +1255,21 @@ impl crate::Engine {
             // F3: refresh every partition's checksum sidecar BEFORE
             // the sync + watermark below certify these bytes as the
             // checkpointed state that recovery verifies against.
-            crate::partition::write_all_partition_checksums(root)?;
+            // Hold the seal-publish guard across the walk so a
+            // background publish/deferred cleanup cannot remove a
+            // generation directory mid-walk (the rename then fails
+            // with ENOENT and this synchronous checkpoint would
+            // fail-stop the node out of apply). Lock order matches
+            // snapshot creation (repl write lock, then this guard);
+            // publish paths never take the repl lock, so no cycle.
+            // The vanished-storage tolerance in
+            // `write_partition_checksums` covers publishers that
+            // already passed the guard (deferred cleanup runs lock
+            // free) and the detached periodic checkpoint.
+            {
+                let _seal_pub = crate::cluster::seal_publish_guard();
+                crate::partition::write_all_partition_checksums(root)?;
+            }
             sync_filesystem(root)?;
         }
         if epoch_marker_fault_armed() {
