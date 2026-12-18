@@ -4685,6 +4685,48 @@ mod tests {
         );
     }
 
+    /// Batched ON CONFLICT DO UPDATE (more conflicts than the
+    /// batch threshold) inside an explicit-tx block on a standalone
+    /// engine: the staged patches are visible in-block and vanish
+    /// on rollback, leaving the pre-block rows untouched.
+    #[test]
+    fn large_batched_upsert_rolls_back_in_explicit_tx() {
+        let dir = tempfile::tempdir().expect("tx dir");
+        let e = crate::Engine::open(dir.path()).expect("open standalone");
+        e.execute("CREATE TABLE bt (id LONG PRIMARY KEY, v LONG)")
+            .expect("create bt");
+        let preload: Vec<String> = (0..50).map(|i| format!("({i},{i})")).collect();
+        e.execute(&format!("INSERT INTO bt VALUES {}", preload.join(",")))
+            .expect("preload bt");
+        const A: u64 = 9701;
+        e.explicit_tx_begin(A);
+        // 30 conflicts (> batch threshold), no inserts: the staged
+        // patches must be visible in-block and vanish on rollback.
+        let rows: Vec<String> = (20..50).map(|i| format!("({i},{})", 900 + i)).collect();
+        e.execute_in_session(
+            &format!(
+                "INSERT INTO bt VALUES {} ON CONFLICT (id) DO UPDATE SET v = EXCLUDED.v",
+                rows.join(",")
+            ),
+            A,
+        )
+        .expect("in-block large batched upsert");
+        assert_eq!(
+            rows_text_in(&e, A, "SELECT v FROM bt WHERE id = 25"),
+            vec![vec![Some("925".to_string())]],
+            "staged upsert must be visible inside the block"
+        );
+        e.explicit_tx_rollback(A);
+        let expected: Vec<Vec<Option<String>>> = (0..50)
+            .map(|i| vec![Some(i.to_string()), Some(i.to_string())])
+            .collect();
+        assert_eq!(
+            rows_text_in(&e, 0, "SELECT id, v FROM bt ORDER BY id"),
+            expected,
+            "rolled-back batched upsert must leave the table untouched"
+        );
+    }
+
     /// Disk UPDATE RETURNING on a replicated engine: the
     /// explicit-tx branch resolves the new symbol through the
     /// detached arena WITHOUT live-interning before commit;
