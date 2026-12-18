@@ -1,0 +1,69 @@
+rest = "core"
+
+[modules.apply_core]
+items = [
+    "impl:Engine",
+    "impl:Engine",
+    "impl:Engine.record_is_stale",
+    "impl:Engine.commit_schema_epochs",
+    "impl:Engine.record_direct_schema_epochs",
+    "impl:Engine.vacuum_watch",
+    "impl:Engine.apply_log_record",
+    "impl:Engine.apply_log_record_locked",
+    "impl:Engine.apply_log_record_locked_from_wal",
+    "impl:Engine.apply_log_record_inner",
+    "impl:Engine.apply_log_record_inner_impl",
+    "impl:Engine.checkpoint_applied",
+    "impl:Engine.maybe_checkpoint_applied_locked",
+    "impl:Engine.maybe_checkpoint_applied",
+    "impl:Engine.spawn_throttled_checkpoint",
+    "impl:Engine.load_replay_scope",
+    "impl:Engine.apply_kind_locked",
+    "impl:Engine.intern_record_symbols",
+    "impl:Engine.flush_replayed_symbols",
+    "impl:Engine.wait_ack_mode",
+    "impl:Engine.promote",
+    "impl:Engine.demote",
+    "impl:Engine.close_partition",
+    "impl:Engine._schema_types",
+]
+
+[modules.tx_dml]
+items = [
+    "impl:Engine.apply_batch_entries_locked",
+    "impl:Engine.reconstruct_delete_staging_from_wal",
+    "impl:Engine.prevalidate_batch_layouts",
+    "impl:Engine.apply_delete_commit_marker",
+    "impl:Engine.apply_delete_commit",
+    "impl:Engine.apply_update_commit",
+    "impl:Engine.apply_tx_dml_commit",
+    "impl:Engine.apply_append",
+    "impl:Engine.log_and_apply_locked",
+    "impl:Engine.preflight_appends",
+    "impl:Engine.log_and_apply_batch_locked",
+    "impl:Engine.log_and_apply",
+    "impl:Engine.pipeline_submit_insert",
+    "impl:Engine.pipeline_finish_insert",
+    "impl:Engine.pipeline_finish_insert_inner",
+]
+
+[modules.wal_heal]
+items = [
+    "impl:Engine.layout_mismatch",
+    "impl:Engine.advance_heal_proof",
+    "impl:Engine.clear_heal_proof_for_kind",
+    "impl:Engine.torn_tail_healable",
+    "impl:Engine.verify_overlapping_prefix",
+    "impl:Engine.sealed_parted_index",
+    "impl:Engine.sealed_parted_index_compute",
+    "impl:Engine.verify_sealed_overlap",
+    "impl:Engine.verify_sealed_body",
+    "impl:Engine.stored_row_keys",
+    "impl:Engine.stored_row_keys_cached",
+    "impl:Engine.append_target_matching",
+    "impl:Engine.record_creates_table",
+    "impl:Engine.startup_heal_candidate",
+    "impl:Engine.replay_wal",
+    "impl:Engine.heal_excess_rows_beyond_log",
+    "impl:Engine.rollback_failed_leader_record",
+]

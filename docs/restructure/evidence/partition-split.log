@@ -1,0 +1,5 @@
+source: C:\Users\miguel\AppData\Local\Temp\opencode\dryrun-fix3\partition\src\partition.rs  module: crate::partition
+files written under: C:\Users\miguel\AppData\Local\Temp\opencode\dryrun-fix3\partition\src\partition
+unmapped items -> rest: 74 (listed in C:\Users\miguel\AppData\Local\Temp\opencode\dryrun-fix3\partition\src\partition.proof.json manifest / edits)
+LINE-MULTISET proof: PASS N=11093 source non-blank lines, 11267 after, added=177 removed=3 visibility_edits=64 path_rewrites=0
+ITEM-SET proof: PASS N=410 items before, 410 after

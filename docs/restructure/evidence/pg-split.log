@@ -1,0 +1,5 @@
+source: C:\Users\miguel\AppData\Local\Temp\opencode\dryrun-fix3\pg\src\pg\mod.rs  module: crate::pg
+files written under: C:\Users\miguel\AppData\Local\Temp\opencode\dryrun-fix3\pg\src\pg
+unmapped items -> rest: 35 (listed in C:\Users\miguel\AppData\Local\Temp\opencode\dryrun-fix3\pg\src\pg\pg.proof.json manifest / edits)
+LINE-MULTISET proof: PASS N=11599 source non-blank lines, 11742 after, added=146 removed=3 visibility_edits=211 path_rewrites=0
+ITEM-SET proof: PASS N=364 items before, 364 after

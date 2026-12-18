@@ -19,7 +19,8 @@ Everything the owner changes from time to time is in this table. No other file, 
 | Review model | `opencode-go/hy4-flash` (`#high`) | 2026-12-17 | "Use hy4 for reviews" |
 | Last-resort model | `opencode-go/deepseek-v4.1-flash` (weekday starts only 04-06 and 10-01 UTC; weekends any time) | 2026-12-17 | "Use DeepSeek as a last resort"; not used on 2026-12-17 |
 | Approved machines | dev-02 (server), the laptop, dev-03 (details in `worker-rules/MACHINES.md`) | 2026-12-17 | |
-| Server disk floor | exactly 20 GB free, never raised | 2026-12-16 | |
+| Server disk floor | exactly 20 GB free, never raised | 2026-12-16 | About 154 GB free on 2026-12-18 after the owner agreed old generated comparison data could go |
+| **Full test suites at once on the server** | **3** | 2026-12-18 | Was 2 because each build takes about 9 GB and the disk was tight; raised when the old comparison data (112 GB) was deleted. Not more than 3: the timing-sensitive tests flake above about 20 test threads on 20 cores |
 
 **How a change of the worker count works.**
 - **Raising** (for example 6 to 8): the leader launches the extra workers immediately from the queue (reviews of finished branches first, then new jobs), checking that the machines can take them (load, suite slots, disk) and says so if they cannot.
@@ -27,7 +28,7 @@ Everything the owner changes from time to time is in this table. No other file, 
 - **The scheduled check** (every 30 minutes) tells the leader to read this table for the target. The leader compares the live count with it at every check and every finish, and refills or holds accordingly.
 - The leader records every change in the change log below, and updates the private orchestration notes and the memory index in the same step.
 
-Change log: 2026-12-16 4 workers; 2026-12-17 6 workers; 2026-12-18 settings moved into this table.
+Change log: 2026-12-16 4 workers; 2026-12-17 6 workers; 2026-12-18 settings moved into this table; 2026-12-18 server suite slots 2 to 3 (disk space freed).
 
 ## 1. Roles
 
@@ -228,3 +229,20 @@ Today workers skipped required items in five ways: a reviewer stopped at 0.9 h o
 
 A worker brief used to repeat about 9 KB of standing rules (machines, environment line, locks, disk and load, waiting, exit gate), and the repeated copies had drifted into contradicting each other (laptop-only versus server, laptop suites versus never). The standing rules now live in four documents in a folder next to the worktrees, outside the repository (`worker-rules/`: `README-FIRST.md`, `WORKER-RULES.md`, `MACHINES.md`, `EXIT-GATE.md`, each with a version stamp). A brief is a short header, a read-first pointer and the task. The worker's first message must say `Rules read: worker-rules <version>`, which the leader checks. When a rule changes, the leader edits the document once, bumps the version, and tells running workers with one short instruction to re-read it; the lessons table records why. The folder never contains private benchmark material, because workers must not read it. The leader builds briefs with a small generator script from a task file.
 | 2026-12-18 | A reviewed GO branch (constraints, new WAL record kind) merged text-clean with main (power-loss added an exhaustive match over record kinds) but failed to compile: `non-exhaustive patterns` | Reviews run on the tree they were given; after main moves, re-merge and compile all targets BEFORE gates; new enum variants need a grep of every exhaustive match; the fix goes on the feature branch, not on the integration tree |
+
+## Keeping branches close to `main` (added 2026-12-18, owner's concern: branches far behind `main` make merging harder)
+
+A branch that drifts far from `main` costs more at merge time: today the time-zone branch was about 200 commits behind, and COMPRESS and time zones each hit four text conflicts plus one semantic break (a new record kind broke an exhaustive match elsewhere). The rule is to merge `main` into a branch often, but only when nobody is working on it.
+
+1. **Only the leader merges** `main` into a branch. Workers cannot run git merge (and the one hand-made merge that was allowed dropped 878 files). If conflicts are large the leader hands the worker the tree in mid-merge and the worker resolves them by editing files; the leader commits.
+2. **Merge window = the gap between rounds.** A round is one worker session on a branch (2 to 3 hours). When it finishes and before the next worker (author or reviewer) starts, the leader merges current `main`, runs the per-directory diff check (`git diff --numstat main HEAD` per top-level directory), and compiles ALL targets from `git archive`. No merge of `main` into a branch that a worker or reviewer is working on: it would invalidate their build and their evidence.
+3. **Maximum lag is one round.** Because every round starts from a freshly merged tree, a branch is never more than about one round (2 to 3 hours of `main` movement) behind its own worker. The hourly check lists `behind=N` per worker; a branch idle for a long time (not in a round) is merged at the next gap, not left to age.
+4. **New jobs** branch from the latest `main`; nothing to merge.
+5. **Merges to `main` are allowed at any time** (they do not touch a worker's tree). If a merge to `main` touches files a running worker is editing, the leader tells that worker at once so it can plan for the later merge.
+6. **Reviews run on the tree they are given.** After a review verdict, if `main` moved, the leader merges again, recompiles, and runs the gates on the merged tree before pushing. A semantic break found there goes back to the feature branch as a fix, not as a patch on the integration tree.
+7. **The speed baseline moves with `main`.** Whenever `main` is merged into a branch, the leader builds a new pristine tarball from that `main`, puts it on all three hosts and names it in the next brief (`worker-rules/MACHINES.md` refers to the file in the brief); a baseline older than a merge that touched the measured path can hide a regression or invent one.
+
+## Restructure drain (added 2026-12-18, owner: do the restructure sooner; the leader decides the timing)
+
+Job 11 (splitting the large files, then the module and crate restructure in `docs/RESTRUCTURE-PLAN.md`) is under way. Until the branches in flight have merged the leader does not launch new author jobs that edit the big source files (`sql/exec.rs`, `plan.rs`, `pg_compat.rs`, `pg/mod.rs`, `partition.rs`, `repl/*.rs`, `sql/expr.rs`, `sql/catalog.rs`): free slots go to reviews, merges, documentation and test/script tidying and to the splitter tool and its dry run (`tools/restructure/`). Workers put new scripts and evidence under `tools/review-harness/<task>/`, not `scripts/`, and keep their hunks in the big files small (worker-rules v3). Each restructure step is proven by a mechanical line-multiset proof, an item-set proof and an identical test list, not by reading the diff (plan rules 6 and 7). The leader reports each step as it merges and does not ask first.
+

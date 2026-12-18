@@ -1,0 +1,85 @@
+    Checking esuyo-tsdb v0.1.0 (/home/miguel/bench/wt-restr-b0-srv)
+warning: unused import: `self::overlay::deleted_bitmap_len`
+  --> src/partition/mod.rs:62:16
+   |
+62 | pub(crate) use self::overlay::deleted_bitmap_len;
+   |                ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = note: `#[warn(unused_imports)]` (part of `#[warn(unused)]`) on by default
+
+warning: unused import: `self::overlay::read_deleted_bitmap`
+  --> src/partition/mod.rs:67:16
+   |
+67 | pub(crate) use self::overlay::read_deleted_bitmap;
+   |                ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+warning: unused import: `self::overlay::load_word_window`
+  --> src/partition/mod.rs:72:16
+   |
+72 | pub(crate) use self::overlay::load_word_window;
+   |                ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+warning: unused import: `self::overlay::UpdatedCacheKey`
+  --> src/partition/mod.rs:93:5
+   |
+93 | use self::overlay::UpdatedCacheKey;
+   |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+warning: unused import: `self::journal::DeleteCommitRecord`
+   --> src/partition/mod.rs:104:16
+    |
+104 | pub(crate) use self::journal::DeleteCommitRecord;
+    |                ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+warning: unused import: `self::journal::UpdateCommitRecord`
+   --> src/partition/mod.rs:110:16
+    |
+110 | pub(crate) use self::journal::UpdateCommitRecord;
+    |                ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+warning: unused import: `self::integrity::HEAL_PROOF_FILE`
+   --> src/partition/mod.rs:130:9
+    |
+130 | pub use self::integrity::HEAL_PROOF_FILE;
+    |         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+warning: unused import: `self::integrity::crc32c_of_prefix`
+   --> src/partition/mod.rs:134:5
+    |
+134 | use self::integrity::crc32c_of_prefix;
+    |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+warning: unused import: `self::partition_core::CompressionState`
+   --> src/partition/mod.rs:181:16
+    |
+181 | pub(crate) use self::partition_core::CompressionState;
+    |                ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+warning: unused import: `self::partition_core::derive_layout_desc`
+   --> src/partition/mod.rs:187:16
+    |
+187 | pub(crate) use self::partition_core::derive_layout_desc;
+    |                ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+warning: unused import: `self::partition_core::ReplStateWatermark`
+   --> src/partition/mod.rs:199:5
+    |
+199 | use self::partition_core::ReplStateWatermark;
+    |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+warning: unused import: `self::partition_core::VarPairMmap`
+   --> src/partition/mod.rs:219:5
+    |
+219 | use self::partition_core::VarPairMmap;
+    |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+warning: unused import: `self::partition_core::DecodedCells`
+   --> src/partition/mod.rs:220:5
+    |
+220 | use self::partition_core::DecodedCells;
+    |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+warning: `esuyo-tsdb` (lib) generated 13 warnings (run `cargo fix --lib -p esuyo-tsdb` to apply 13 suggestions)
+warning: `esuyo-tsdb` (lib test) generated 9 warnings (9 duplicates)
+    Finished `dev` profile [unoptimized] target(s) in 34.43s
+check_wall=34.49
