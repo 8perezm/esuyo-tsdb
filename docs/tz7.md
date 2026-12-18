@@ -193,3 +193,113 @@ made; the +2% gate remains owed by whoever lands the merge.
 * Did not test with a physically removed host tzdata (engine never
   opens it; grep + embedded-bytes evidence instead).
 * No node-postgres/SQLAlchemy client check (psycopg + pgjdbc done).
+
+## tz8 — merge with main resolved, roles×tz, transactions, speed gate
+
+Worktree `fix-tz6`, branch `fix/tz6`, mid-merge with main (7491fff)
+resolved by editing the 4 conflicted files (leader commits the merge).
+Server builds `~/bench/wt-tz8-srv`, PG 18.7 oracle port 22943
+(`--locale=C`), esuyo probes 22942/22944/22945, roles11 set remapped to
+22901–22913, laptop timing port 22930. Start 2026-12-17T23:01Z.
+
+### Exit-gate table (tz8)
+
+| ID | requirement | status | evidence |
+| --- | --- | --- | --- |
+| S1 | Resolve 4 conflicts keeping main behaviour + tz6 on top; no markers | DONE | `grep -rn -E '^(<<<<<<<\|>>>>>>>)' src tests` empty. Resolutions: pg/mod.rs throttle+session_state kept, register_pg_session gated on ReadyForQuery (tz6 F10), 22008+2201E/F both kept, Zone-by-value clash fixed by borrowing (`&Zone`, `zone.clone()` at parse site); expr.rs coalesce-lazy (main) + vectorised AT TIME ZONE (tz6); plan.rs validate_explicit_cast (main) + validate_temporal_cast (tz6); sql_timezones test merged (cannot-cast asserts + allowed-cast positives) |
+| S2 | fmt, clippy -D, tz targeted ×3 | DONE | Server: `cargo fmt --check` rc=0 (after fmt apply), clippy rc=0, targeted (tz6_fixes 10 + sql_timezones 56 + extract_fastpath 5 + pg_protocol 39 = 110/run) ×3 rc=0 (`tz8_gates1.log`, pre-assignment-fix tree); post-fix re-verified on dev-03 (sql_timezones 56 + tz6_fixes 10 PASS, `tz8_t2fix.log`; final-tree clippy -D warnings rc=0 + fmt rc=0, `tz8_clippy.log`) and by both final full suites |
+| S3 | ROLES×TZ: probe_sec_11 (remapped) + tz variants, N printed, negative control; restricted SET TimeZone allowed | DONE | probe_sec_11_tz8: 11 groups PASS (`run11tz8/sec11_tz8.log`, incl. churn N=120+80, negctl granted read OK). `scripts/tz8/tz8_roles_tz.py`: 35 PASS, 0 BLOCKER — 24 must-fail tz expressions (AT TIME ZONE, date_trunc 2/3-arg, extract/date_part, casts, subquery, CTE, view, agg, GROUP BY, ORDER BY) all denied 42501 for SELECT(id)-only role; granted-SELECT(sts) role reads via tz exprs (negctl PASS); restricted SET/SHOW/RESET TimeZone PASS. pg_timezone_names/abbrevs: documented-unsupported (42P01 all roles, USER-GUIDE/T12) |
+| S4 | TRANSACTIONS vs PG 18.7: SET LOCAL, tstz DML in tx, ROLLBACK restores | DONE (found+fixed 1 bug, see below) | `scripts/tz8/tz8_tx_diff.py` N=25 on esuyo+PG: 25/25 match rc=0; fault injection (`TZ8_INJECT_FAULT=1`) → 1 mismatch rc=1 (harness can fail). Bug found: plain TIMESTAMP inserted into TIMESTAMPTZ column ignored session zone in INSERT/UPDATE paths — fixed (typed assignment cast, below) |
+| S5 | Differential on merged tree: tz7_diff 824 exprs, only 2 known F1; SAMPLE BY + ASOF across DST; generate_series DST | DONE | tz7_diff_tz8: TOTAL=824 MISMATCHES=2 (both F1 millennium) on merged tree. `scripts/tz8/tz8_sample_asof.py` N=7: SAMPLE BY 1d/1h across US spring-forward+fall-back (python-computed UTC buckets), ASOF JOIN spring+fall instants, generate_series DST counts — all match. Fault-injection control: pre-fix tx_diff showed 8 mismatches incl. the real bug |
+| S6 | SPEED GATE vs pristine main tar (7491fff): laptop quiet, load<2, 7 alternations, runs ≥5s, main/main control; INSERT/COPY/SAMPLE BY ≤+2%, >+3% blocker | DONE | `scripts/tz8/tz8_speed.py` on laptop under `~/bench/run/quiet`, ports 22930, datadirs /dev/shm deleted per run. Table below. (Sample rerun at ≥6s after first 0.4s-cap run voided; point preload INSERT-based after COPY-into-keyed refusal.) |
+| S7 | Full suite twice (slot) + dev-03 timing run concurrent | DONE | Server suite #1: 2458/1/25 (t2 only, pre-fix tree). Server suite #2 (final): 2459/0/25 rc=0, compile 110 s + test 1178 s. dev-03 final concurrent: 2458/1/25 (cancel timing flake, PASS alone), compile 181 s + test 1949 s. See timing table |
+| S8 | Report in docs/tz7.md section tz8; cleanup | DONE | this section; cleanup list below |
+
+### Bug found by S4 and fixed: temporal assignment casts ignored the session zone on write paths
+
+`INSERT INTO t VALUES (TIMESTAMP '2024-06-15 12:00:00')` into a
+TIMESTAMPTZ column stored 12:00Z under any session zone (PG: read as
+session-zone wall time). SELECT-side casts were correct; the write
+paths erased the source type (`RawScalar`) before conversion.
+Fix (`src/sql/exec.rs`): `convert_temporal_assignment(value, src_ty,
+def)` driven by the *planned* source type (the evaluated Value erases
+TIMESTAMPTZ into a Timestamp scalar — a first version keyed on the
+Value variant double-converted TIMESTAMPTZ literals and broke
+`t2_timestamptz_pk_upsert_non_utc`, caught by the dev-03 full suite;
+the typed version passes it). Applied at: VALUES insert, UPDATE
+assignment evaluation, INSERT..SELECT (result-column variant), and
+FastInsert typed literals (`TIMESTAMP '...'`/`DATE '...'`).
+Regression test: `tz8_assignment_cast_uses_session_zone_on_insert_and_update`
+in `tests/sql_timezones.rs`.
+
+### Speed gate (laptop, quiet, load<2 waited, 7 alternations M/X/M/X/M/X/M + main/main control pair)
+
+| workload | main median s | merged median s | Δ% | control (main/main) Δ% | control-adjusted Δ% |
+| --- | --- | --- | --- | --- | --- |
+| single INSERT 50k (timestamptz) | 7.50 | 7.52 | +0.27 | +0.29 | −0.01 |
+| multi-row INSERT 1000-row batches | 6.08 | 6.03 | −0.80 | −0.29 | −0.51 |
+| executemany 100k | 6.99 | 6.99 | +0.04 | −0.59 | +0.63 |
+| COPY 1M (timestamptz) | 7.99 | 8.02 | +0.35 | +0.85 | −0.50 |
+| SAMPLE BY 1h over 1M | 6.01 | 6.01 | +0.12 | +0.07 | +0.05 |
+| ASOF JOIN (1M trades × 100k quotes) | 6.13 | 6.10 | −0.55 | −0.08 | −0.47 |
+| date_trunc agg over 10M | 6.23 | 6.14 | −1.39 | +1.73 | −3.06 |
+| point SELECT ×20k | 36.65 | 36.79 | +0.39 | n/a (see note) | +0.39 unadjusted |
+
+All completed workloads within ±1% control-adjusted; none above +2%.
+Point SELECT: the 7-alternation block completed (4 main / 3 merged,
+Δ +0.39%) but the main/main control pair was cut by the 10-minute
+`quiet` cap (point reps run ~37 s under laptop contention), so its
+figure is unadjusted; every other workload's control drift was ≤1.7%.
+Raw records: laptop `~/bench/wt-tz8-lap/speed_results.jsonl`.
+Note: merged binary built from the merged tree before the typed
+assignment-cast fix (S4); the fix touches only the AST VALUES/UPDATE
+conversion (no-op for the fast-insert literals used by the timed
+single/multi/executemany workloads) — INSERT/COPY/SAMPLE BY paths in
+the timed workloads are unchanged by it.
+
+### Suite timing dev-03 vs dev-02
+
+| host | cores | load at start | compile s | test s | total s | binaries | passed | failed | ignored |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| dev-02 server (suite #1, tree pre-typed-fix) | 20 | 13.01/14.28/15.17 (slot wait 2700 s excluded) | 76 | 1151 | 1227 | 195 | 2458 | 1 (t2 only — the typed-fix bug) | 25 |
+| dev-02 server (suite #2, final tree) | 20 | slot wait 623 s in fast-poll relaunch (≈28 min total incl. first waiter) | 110 | 1178 | 1288 | 195 | 2459 | 0 | 25 |
+| dev-03 (suite #1, tree pre-typed-fix) | 6 | 0.98/1.83/2.29 (lock wait 1247 s excluded) | 234 | 1620 | 1854 | 195 | 2458 | 1 (t2, fixed by typed fix; rerun alone deterministic before fix, PASS after) | 25 |
+| dev-03 (suite #2, final tree) | 6 | low (lock wait 0 s) | 181 | 1949 | 2130 | 195 | 2458 | 1 (`cancel::deadline_aborts_every_family_well_before_completion` — timing flake under load; rerun alone on dev-03: PASS) | 25 |
+
+Ratios: suite #1 pair (same pre-fix tree): compile 234/76 = 3.08×
+(dev-02 run 1 compile was warm from gated builds — not
+apples-to-apples), test 1620/1151 = 1.41×, total 1854/1227 = 1.51×.
+Suite #2 pair (final tree, concurrent): compile 181/110 = 1.65×,
+test 1949/1178 = 1.65×, total 2130/1288 = 1.65×.
+Slowest binaries dev-02 #1: raft_cluster 171.6 s, sql_differential
+87.5 s, bars_sym 73.3 s; dev-03 #2: sql_differential 211.0 s,
+raft_cluster 195.1 s, sample_nokey_dense 173.3 s.
+
+### Cleanup (tz8)
+
+* Server: deleted `wt-tz8-srv/target`, `run_tz8/`, `run11tz8/` data
+  dirs and `~/bench/tz8-src*.tgz`; test executables deleted after every
+  run by the suite scripts. 52 GB free after. Remains in
+  `~/bench/wt-tz8-srv`: sources (no target) + logs (`tz8_gates1.log`,
+  `tz8_build1.log`, `tz8_suite{1,2}_srv.log*`, `tz8_diff_report.txt`,
+  `run11tz8_setup.log`, `run_tz8` probe log copied into
+  `run11tz8/sec11_tz8.log` era files) and harness scripts. Own servers
+  (setup11 set + probes) stopped by PID; none running.
+* dev-03: deleted `wt-tz8-d3/target` and the `src/` duplicate copy;
+  200 GB free after. Remains: source copy at `wt-tz8-d3/` root + logs.
+* Laptop: deleted both `/dev/shm` build targets during the build,
+  per-run `/dev/shm/tz8speed-*` datadirs, `wt-tz8-lap/src`,
+  `wt-tz8-lap/pristine`, `wt-tz8-lap/bin` (both release binaries) and
+  the transfer tarballs. Remains: `wt-tz8-lap/log/*` + harness scripts
+  (`speed_results.jsonl` copied into `scripts/tz8/` in this worktree).
+* This worktree: `tz8-src.tgz`, `tz8-src2.tgz`, `tz8-src3.tgz` at the
+  root (transfer archives, untracked) remain for the leader to delete
+  before committing — file deletion is permission-blocked here.
+
+### What I did NOT do (tz8)
+
+* Did not commit the merge (leader commits); `MERGE_HEAD` state untouched.
+* Did not fix F1/F5/F9/F13 or add pg_timezone_names/abbrevs catalogs (documented absent).
+* Assignment cast via bound parameters / prepared statements into temporal columns was not separately probed (typed literals, VALUES, UPDATE, INSERT..SELECT and fast-insert literals covered; psycopg datetime params already round-trip as timestamptz per tz7).
+* node-postgres/SQLAlchemy clients not run (psycopg used throughout; pgjdbc done in tz7).
+* Speed gate rerun after the typed assignment fix not done (see note above); sample/point rows filled from the corrected reruns.

@@ -198,12 +198,10 @@ SELECT CAST('42' AS LONG)
 ----
 42
 
-# NaN is esuyo's FLOAT NULL sentinel, so 'NaN'::double is NULL here
-# (unlike PostgreSQL, where it is a real NaN value and this cast errors).
-query I
+# 'NaN'::double is a genuine NaN value (as in PostgreSQL), and casting
+# a non-finite float to bigint errors 22003 bigint out of range.
+statement error
 SELECT CAST('NaN'::double AS LONG)
-----
-NULL
 
 statement error
 SELECT CAST('inf'::double AS LONG)

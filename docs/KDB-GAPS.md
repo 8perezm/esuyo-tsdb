@@ -41,17 +41,32 @@ following entries are no longer accurate; they were confirmed against
 the current source and tests (a fresh binary re-probe of every row was
 out of scope for this pass):
 
-- **0.1 "Transactions are not transactions" — IMPLEMENTED.** Explicit
-  transactions stage `INSERT`s invisibly and `ROLLBACK` discards them.
-  `UPDATE`/`DELETE`/DDL inside a block deliberately run immediately
-  after a loud *publish-first* `WARNING` and a *not covered by this
-  transaction* `WARNING` (design: `docs/design/TRANSACTIONS.md` §1.5);
-  `ROLLBACK` then recaps the immediate changes. Wire tests pin this:
-  `tests/transactions_pg.rs`, `tests/transactions_repl.rs`; unit tests:
-  `src/sql/explicit_tx.rs`. See also
+- **0.1 "Transactions are not transactions" — IMPLEMENTED (DML on
+  in-memory and disk tables).** Explicit transactions stage
+  `INSERT`/`COPY FROM` invisibly and `ROLLBACK` discards them.
+  In-memory tables run `INSERT`/`UPDATE`/`DELETE`/`UPDATE … FROM`/
+  `DELETE … USING` against a private per-session shadow table with
+  full commit, rollback, savepoint and read-your-own-writes semantics;
+  concurrent committed changes make `COMMIT` fail `40001`. Disk tables
+  run `INSERT`/`UPDATE`/`DELETE`/`UPDATE … FROM`/`DELETE … USING`/
+  `TRUNCATE` through a sparse per-session overlay (tombstones, update
+  patches, staged inserts — no whole-table copy) and publish on
+  `COMMIT` as ONE atomic `TxDmlCommit` WAL record (kind 38,
+  `docs/WAL-KINDS.md`; standalone `.tx/txdml-<txid>` journal), applied
+  identically by manual replication, Raft and crash recovery; a second
+  writer touching staged rows waits and rechecks, and commit-time
+  PK/UNIQUE validation returns `40001`/`23505` on conflict. DDL inside
+  a block still runs immediately after a loud *publish-first* `WARNING`
+  and a *not covered by this transaction* `WARNING`; `ROLLBACK` then
+  recaps those immediate changes — Phase 2 transactional DDL remains
+  open. In-memory shadow commits are node-local (not
+  WAL-logged/replicated yet). Design: `docs/design/TRANSACTIONS.md`.
+  Wire tests pin this: `tests/transactions_pg.rs`,
+  `tests/transactions_repl.rs`, and `scripts/txdml/` proof harnesses;
+  unit tests: `src/sql/explicit_tx.rs`. See also
   `docs/reviews/DELETE-IN-TRANSACTION.md`. The original two-connection
   "uncommitted writes are visible" claim does not hold for staged
-  INSERTs.
+  INSERTs or in-memory shadow DML.
 - **Window functions** (listed under "Exclusions" as missing) are
   IMPLEMENTED: `OVER (…)` frames, ranking, named windows, moving/
   financial functions and typed fast kernels. See `docs/USER-GUIDE.md`,
@@ -69,7 +84,7 @@ snapshot and should not be reused without re-probing.
 
 ## Priority 0 — WRONG ANSWERS and CRASH-level correctness
 
-### 0.1 Transactions are not transactions: ROLLBACK is a no-op, uncommitted writes are visible (STALE — see re-verification note above)
+### 0.1 Transactions are not transactions: ROLLBACK is a no-op, uncommitted writes are visible (STALE — see re-verification note above; DML transactional on in-memory and disk tables, Phase 2 DDL still immediate)
 
 **Evidence.** Default psycopg connection (autocommit=False):
 

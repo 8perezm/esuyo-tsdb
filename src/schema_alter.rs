@@ -1678,7 +1678,9 @@ fn write_cluster_config(root: &Path, table: &str, cluster: Option<&str>) -> Resu
     match cluster {
         None => {
             let _ = fs::remove_file(&path);
-            sync_dir_best_effort(root);
+            // F5: strict — clearing CLUSTER BY decides the config
+            // a reopen restores.
+            crate::partition::sync_dir(root)?;
             Ok(())
         }
         Some(col) => {
@@ -1689,7 +1691,7 @@ fn write_cluster_config(root: &Path, table: &str, cluster: Option<&str>) -> Resu
                 f.sync_all()?;
             }
             fs::rename(&tmp, &path)?;
-            sync_dir_best_effort(root);
+            crate::partition::sync_dir(root)?;
             Ok(())
         }
     }
@@ -2382,8 +2384,10 @@ fn build_partition(
             }
         }
     }
-    sync_dir_best_effort(&tmp);
-    sync_dir_best_effort(part_root);
+    // F5: strict — the generation must be durable before the
+    // publish flip (strict CURRENT sync) points readers at it.
+    crate::partition::sync_dir(&tmp)?;
+    crate::partition::sync_dir(part_root)?;
     if let Some(mirror) = &decoded_mirror {
         let _ = fs::remove_dir_all(mirror);
     }
@@ -2814,7 +2818,7 @@ fn restore_file_bytes(path: &Path, bytes: Option<&[u8]>) -> Result<()> {
         None => {
             let _ = fs::remove_file(path);
             if let Some(parent) = path.parent() {
-                sync_dir_best_effort(parent);
+                crate::partition::sync_dir(parent)?;
             }
             Ok(())
         }
@@ -2829,7 +2833,7 @@ fn restore_file_bytes(path: &Path, bytes: Option<&[u8]>) -> Result<()> {
             }
             fs::rename(&tmp, path)?;
             if let Some(parent) = path.parent() {
-                sync_dir_best_effort(parent);
+                crate::partition::sync_dir(parent)?;
             }
             Ok(())
         }
@@ -4150,7 +4154,7 @@ fn rename_primary_key_file(root: &Path, old: &str, new: &str) -> Result<()> {
         } else {
             fs::rename(&old_path, &new_path)?;
         }
-        sync_dir_best_effort(root);
+        crate::partition::sync_dir(root)?;
     }
     Ok(())
 }
@@ -4167,7 +4171,7 @@ fn rename_cluster_file(root: &Path, old: &str, new: &str) -> Result<()> {
         } else {
             fs::rename(&old_path, &new_path)?;
         }
-        sync_dir_best_effort(root);
+        crate::partition::sync_dir(root)?;
     }
     Ok(())
 }
@@ -4469,17 +4473,30 @@ pub(crate) fn write_alter_journal(root: &Path, kind: &RecordKind) -> Result<Path
         journal_append_record(&mut f, &payload)?;
         f.sync_all()?;
     }
-    sync_dir_best_effort(&tx_dir);
+    // F5 (durability audit): strict dir syncs — the marker must be
+    // durable before publish begins (the doc comment always claimed
+    // this; the sync was best-effort). The `.tx` entry in the data
+    // root is synced too, so creating `.tx` cannot strand the marker.
+    crate::partition::sync_dir(&tx_dir)?;
+    crate::partition::sync_dir(root)?;
     Ok(path)
 }
 
 /// Delete a standalone journal after successful publish/recovery
-/// and fsync the `.tx` dir.
-pub(crate) fn delete_alter_journal(path: &Path) {
-    let _ = fs::remove_file(path);
-    if let Some(dir) = path.parent() {
-        sync_dir_best_effort(dir);
+/// and fsync the `.tx` dir. Strict (F5): on the verified-rollback
+/// path a lost unlink would resurrect the journal and replay an
+/// ALTER the client was told failed, so callers must surface a
+/// failure (ban writes) rather than ignore it.
+pub(crate) fn delete_alter_journal(path: &Path) -> Result<()> {
+    match fs::remove_file(path) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(Error::Io(e)),
     }
+    if let Some(dir) = path.parent() {
+        crate::partition::sync_dir(dir)?;
+    }
+    Ok(())
 }
 
 /// Parse the first framed (len+CRC) record of a journal file we

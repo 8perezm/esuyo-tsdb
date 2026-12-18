@@ -1,0 +1,58 @@
+{
+ "setup": [
+  [
+   "DROP TABLE IF EXISTS sbt",
+   "ok"
+  ],
+  [
+   "DROP TABLE IF EXISTS sbu",
+   "ok"
+  ],
+  [
+   "CREATE TABLE sbt (ts TIMESTAMP, a LONG)",
+   "ok"
+  ],
+  [
+   "CREATE TABLE sbu (ts TIMESTAMP, a LONG)",
+   "ok"
+  ],
+  [
+   "INSERT INTO sbt VALUES (TIMESTAMP '2026-01-01 00:00:00', 1)",
+   "ok"
+  ],
+  [
+   "INSERT INTO sbu VALUES (TIMESTAMP '2026-01-01 00:00:00', 2)",
+   "ok"
+  ],
+  [
+   "DROP ROLE IF EXISTS sb_sel",
+   "ok"
+  ],
+  [
+   "CREATE ROLE sb_sel LOGIN PASSWORD 'pw'",
+   "ok"
+  ],
+  [
+   "GRANT SELECT ON sbt TO sb_sel",
+   "ok"
+  ]
+ ],
+ "results": {
+  "sample_granted": [
+   "ok",
+   "[(1,)]"
+  ],
+  "sample_ungranted": [
+   "err",
+   "42501 permission denied for table sbu"
+  ],
+  "sample_ungranted_ts": [
+   "err",
+   "42501 permission denied for table sbu"
+  ],
+  "asof_granted_ungranted": [
+   "err",
+   "42501 permission denied for table sbu"
+  ]
+ }
+}

@@ -215,6 +215,100 @@ fn mentions_sequence_fn(sql: &str) -> bool {
     false
 }
 
+/// Whether a COPY statement is the read-only export form
+/// `COPY <table|query> TO STDOUT [WITH ...]` (R8-3). The direction
+/// keyword is found by a quote/comment-aware scan at parenthesis
+/// depth 0, so the FROM inside `COPY (SELECT ... FROM t) TO STDOUT`
+/// is not mistaken for the COPY direction. The SUBSCRIBE streaming
+/// form also spells TO STDOUT but must stay leader-bound (Write).
+fn copy_to_stdout_is_read(sql: &str) -> bool {
+    if contains_word(&sql.to_ascii_lowercase(), "subscribe") {
+        return false;
+    }
+    let words = top_level_words(sql);
+    for (idx, w) in words.iter().enumerate() {
+        if w == "to" {
+            return words.get(idx + 1).is_some_and(|n| n == "stdout");
+        }
+        if w == "from" {
+            return false;
+        }
+    }
+    false
+}
+
+/// Lowercased word tokens at parenthesis depth 0, skipping string
+/// literals, quoted identifiers and comments.
+fn top_level_words(sql: &str) -> Vec<String> {
+    let b = sql.as_bytes();
+    let mut words = Vec::new();
+    let mut depth: i32 = 0;
+    let mut i = 0usize;
+    while i < b.len() {
+        match b[i] {
+            b'\'' => {
+                i += 1;
+                while i < b.len() {
+                    if b[i] == b'\'' {
+                        if b.get(i + 1) == Some(&b'\'') {
+                            i += 2;
+                            continue;
+                        }
+                        i += 1;
+                        break;
+                    }
+                    i += 1;
+                }
+            }
+            b'"' => {
+                i += 1;
+                while i < b.len() {
+                    if b[i] == b'"' {
+                        if b.get(i + 1) == Some(&b'"') {
+                            i += 2;
+                            continue;
+                        }
+                        i += 1;
+                        break;
+                    }
+                    i += 1;
+                }
+            }
+            b'-' if b.get(i + 1) == Some(&b'-') => {
+                while i < b.len() && b[i] != b'\n' {
+                    i += 1;
+                }
+            }
+            b'/' if b.get(i + 1) == Some(&b'*') => {
+                i += 2;
+                while i + 1 < b.len() && !(b[i] == b'*' && b[i + 1] == b'/') {
+                    i += 1;
+                }
+                i = (i + 2).min(b.len());
+            }
+            b'(' => {
+                depth += 1;
+                i += 1;
+            }
+            b')' => {
+                depth -= 1;
+                i += 1;
+            }
+            c if depth == 0 && (c.is_ascii_alphabetic() || c == b'_') => {
+                let start = i;
+                while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'_') {
+                    i += 1;
+                }
+                words.push(sql[start..i].to_ascii_lowercase());
+            }
+            _ => {
+                i += 1;
+            }
+        }
+    }
+    words
+}
+
 /// Classify one SQL statement (already split if multi-statement).
 pub fn classify_one(sql: &str) -> Class {
     let s = strip_leading_comments(sql);
@@ -272,10 +366,20 @@ pub fn classify_one(sql: &str) -> Class {
         }
         "SET" | "RESET" => Class::Session,
         "DISCARD" | "DEALLOCATE" => Class::Session,
-        "INSERT" | "CREATE" | "DROP" | "ALTER" | "UPDATE" | "DELETE" | "TRUNCATE" | "COPY"
-        | "GRANT" | "REVOKE" | "VACUUM" | "ANALYZE" | "CLUSTER" | "REINDEX" | "COMMENT"
-        | "LOCK" | "REFRESH" | "MERGE" | "PREPARE" | "EXECUTE" | "CALL" | "DO" | "LISTEN"
-        | "UNLISTEN" | "NOTIFY" | "CHECKPOINT" => Class::Write,
+        // R8-3: COPY ... TO STDOUT is a read (export); every other
+        // COPY form (FROM STDIN/file, TO file/PROGRAM, and the
+        // SUBSCRIBE streaming form) is a write and stays leader-bound.
+        "COPY" => {
+            if copy_to_stdout_is_read(s) {
+                Class::Read
+            } else {
+                Class::Write
+            }
+        }
+        "INSERT" | "CREATE" | "DROP" | "ALTER" | "UPDATE" | "DELETE" | "TRUNCATE" | "GRANT"
+        | "REVOKE" | "VACUUM" | "ANALYZE" | "CLUSTER" | "REINDEX" | "COMMENT" | "LOCK"
+        | "REFRESH" | "MERGE" | "PREPARE" | "EXECUTE" | "CALL" | "DO" | "LISTEN" | "UNLISTEN"
+        | "NOTIFY" | "CHECKPOINT" | "BACKUP" => Class::Write,
         _ => Class::Write,
     };
     if class.is_read() && mentions_sequence_fn(s) {
@@ -597,6 +701,16 @@ mod tests {
         // Bare DELETE is a write (design §1.1: no classify change —
         // DELETE joins INSERT/... in the Write arm, task 2 test).
         assert_eq!(classify_one("DELETE FROM t WHERE n > 1"), Class::Write);
+        // BACKUP is a node-local admin statement: leader-bound like
+        // other admin writes (never served as a replica read).
+        assert_eq!(
+            classify_one("BACKUP TO '/var/backups/esuyo-1'"),
+            Class::Write
+        );
+        assert_eq!(
+            classify_one("backup to '/x' incremental from '/y'"),
+            Class::Write
+        );
         assert_eq!(classify_one("delete from t"), Class::Write);
         assert_eq!(classify_one("SHOW application_name"), Class::Read);
         assert_eq!(classify_one("EXPLAIN SELECT 1"), Class::Read);
@@ -617,6 +731,15 @@ mod tests {
             Class::Read
         );
         assert_eq!(classify_one("SAMPLE nonsense"), Class::Write); // unknown -> leader
+                                                                   // R8-3: COPY ... TO STDOUT is a read (read-only roles may
+                                                                   // export); the FROM inside the parenthesized query is not
+                                                                   // the COPY direction.
+        assert_eq!(classify_one("COPY t TO STDOUT"), Class::Read);
+        assert_eq!(
+            classify_one("COPY (SELECT a FROM t WHERE b = 'x FROM y') TO STDOUT WITH (FORMAT csv)"),
+            Class::Read
+        );
+        assert_eq!(classify_one("copy t (a, b) to stdout"), Class::Read);
         assert_eq!(classify_query("SELECT 1; SELECT 2"), Class::Read);
         assert_eq!(
             classify_query("SELECT 1; INSERT INTO t VALUES (1)"),
@@ -671,7 +794,8 @@ mod tests {
             "ALTER TABLE t ADD COLUMN n LONG",
             "SEAL TABLE t FOR DATE '2026-12-11'",
             "COPY t FROM STDIN",
-            "COPY t TO STDOUT",
+            "COPY t TO '/tmp/out.csv'",
+            "COPY t TO PROGRAM 'cat'",
             "  -- leading comment\nINSERT INTO t VALUES (1)",
         ] {
             assert_eq!(classify_one(sql), Class::Write, "sql={sql}");

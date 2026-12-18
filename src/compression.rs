@@ -295,6 +295,7 @@ fn materialize_patched_dir(
                 &dir.join(&def.name),
                 &mut crate::partition::Crc32cStream::new(),
                 patch,
+                perm.len(),
             )?;
         } else {
             crate::cluster::write_permuted_column(
@@ -304,6 +305,7 @@ fn materialize_patched_dir(
                 &dir.join(&def.name),
                 &mut crate::partition::Crc32cStream::new(),
                 patch,
+                perm.len(),
             )?;
         }
         std::thread::yield_now();

@@ -59,11 +59,9 @@ fn next_random() -> f64 {
 }
 
 fn float_value(f: f64) -> Value {
-    if f.is_nan() {
-        Value::Null
-    } else {
-        Value::Float(f)
-    }
+    // Computed results carry genuine NaN (PostgreSQL semantics); only
+    // storage slices use NaN as their NULL sentinel.
+    Value::Float(f)
 }
 
 fn kind(s: ScalarRef<'_>) -> &'static str {
@@ -356,6 +354,179 @@ fn format_token_at(bytes: &[u8], i: usize) -> Option<(&'static str, usize)> {
 // there. `format_token_at` above is retained for the
 // `to_date`/`to_timestamp` parsers.
 
+/// PostgreSQL `to_char` for NaN/±Infinity (formatting.c special-value
+/// handling, oracle-verified; M8): infinities that do not fit the
+/// integer digit slots overflow to `#` across the digit positions
+/// (keeping `.`/groups), a wide-enough pattern prints the word
+/// `Infinity` right-aligned; `NaN` prints right-aligned in the
+/// integer field (fraction dropped), or hashes when the pattern
+/// starts with a mandatory `0` digit. `FM` suppresses sign/blank
+/// padding.
+fn to_char_special(value: &Decimal, fmt: &str) -> Result<Value> {
+    #[derive(Clone, PartialEq)]
+    enum ST {
+        Lit(String),
+        Fm,
+        Digit(char),
+        Dot,
+        Comma,
+        Sign,
+    }
+    let chars: Vec<char> = fmt.chars().collect();
+    let mut toks: Vec<ST> = Vec::new();
+    let mut i = 0usize;
+    while i < chars.len() {
+        let c = chars[i];
+        let up = c.to_ascii_uppercase();
+        let peek2 = if i + 1 < chars.len() {
+            chars[i + 1].to_ascii_uppercase()
+        } else {
+            '\0'
+        };
+        match c {
+            '"' => {
+                i += 1;
+                let mut lit = String::new();
+                while i < chars.len() && chars[i] != '"' {
+                    lit.push(chars[i]);
+                    i += 1;
+                }
+                if i >= chars.len() {
+                    return Err(Error::Unsupported(
+                        "to_char: unterminated quoted literal".into(),
+                    ));
+                }
+                i += 1;
+                toks.push(ST::Lit(lit));
+            }
+            'F' | 'f' if peek2 == 'M' => {
+                toks.push(ST::Fm);
+                i += 2;
+            }
+            'M' | 'm' if peek2 == 'I' => {
+                toks.push(ST::Sign);
+                i += 2;
+            }
+            'S' | 's' if peek2 == 'G' => {
+                toks.push(ST::Sign);
+                i += 2;
+            }
+            '9' | '0' => {
+                toks.push(ST::Digit(c));
+                i += 1;
+            }
+            '.' | 'D' | 'd' => {
+                toks.push(ST::Dot);
+                i += 1;
+            }
+            ',' | 'G' | 'g' => {
+                toks.push(ST::Comma);
+                i += 1;
+            }
+            _ => {
+                let _ = up;
+                toks.push(ST::Lit(c.to_string()));
+                i += 1;
+            }
+        }
+    }
+    let fm = toks.contains(&ST::Fm);
+    let is_nan = value.is_nan();
+    let neg_inf = !is_nan && value.is_negative();
+    let has_sign_tok = toks.contains(&ST::Sign);
+    let dot_pos = toks
+        .iter()
+        .position(|t| *t == ST::Dot)
+        .unwrap_or(usize::MAX);
+    let int_field_len = toks[..dot_pos.min(toks.len())]
+        .iter()
+        .filter(|t| matches!(t, ST::Digit(_) | ST::Comma))
+        .count();
+    let int_digit_slots = toks[..dot_pos.min(toks.len())]
+        .iter()
+        .filter(|t| matches!(t, ST::Digit(_)))
+        .count();
+    let first_digit = toks.iter().find_map(|t| match t {
+        ST::Digit(c) => Some(*c),
+        _ => None,
+    });
+    // Mode: word ("NaN"/"Infinity" right-aligned in the integer
+    // field), or hashes across every digit slot.
+    #[derive(PartialEq)]
+    enum Mode {
+        Word(&'static str),
+        Hash,
+    }
+    let mode = if is_nan {
+        if first_digit == Some('0') || int_digit_slots < 3 {
+            Mode::Hash
+        } else {
+            Mode::Word("NaN")
+        }
+    } else if int_field_len >= 8 {
+        Mode::Word("Infinity")
+    } else {
+        Mode::Hash
+    };
+    let sign_char: Option<&str> = if neg_inf {
+        Some("-")
+    } else if fm {
+        None
+    } else {
+        Some(" ")
+    };
+    let mut out = String::new();
+    let mut laid_word = false;
+    let mut implicit_sign_done = has_sign_tok;
+    let mut word_pending = matches!(mode, Mode::Word(_));
+    for (idx, tok) in toks.iter().enumerate() {
+        match tok {
+            ST::Fm => {}
+            ST::Lit(s) => out.push_str(s),
+            ST::Sign => {
+                if let Some(sc) = sign_char {
+                    out.push_str(sc);
+                }
+            }
+            ST::Digit(_) | ST::Comma | ST::Dot => {
+                if !implicit_sign_done {
+                    if let Some(sc) = sign_char {
+                        out.push_str(sc);
+                    }
+                    implicit_sign_done = true;
+                }
+                if word_pending {
+                    // Word is laid at the first digit/comma slot;
+                    // dot and beyond are dropped for specials.
+                    if matches!(tok, ST::Digit(_) | ST::Comma) {
+                        if let Mode::Word(w) = mode {
+                            if !fm {
+                                let pad = int_field_len.saturating_sub(w.len());
+                                out.extend(std::iter::repeat_n(' ', pad));
+                            }
+                            out.push_str(w);
+                        }
+                        laid_word = true;
+                        word_pending = false;
+                    }
+                    continue;
+                }
+                if laid_word {
+                    continue;
+                }
+                match tok {
+                    ST::Digit(_) => out.push('#'),
+                    ST::Comma => out.push(','),
+                    ST::Dot => out.push('.'),
+                    _ => unreachable!(),
+                }
+                let _ = idx;
+            }
+        }
+    }
+    Ok(Value::Text(out))
+}
+
 /// PostgreSQL numeric `to_char` (formatting.c): digit patterns
 /// `9`/`0`, `.`, `,`, `V`, `S`, `MI`, `PR`, `L`, `$`, `TH`, `RN`,
 /// `Eeee` and the `FM` blank-suppression modifier, verified against
@@ -363,9 +534,7 @@ fn format_token_at(bytes: &[u8], i: usize) -> Option<(&'static str, usize)> {
 /// Overflow renders `#` across the whole pattern width.
 fn to_char_num(value: &Decimal, fmt: &str) -> Result<Value> {
     if value.is_special() {
-        return Err(Error::Unsupported(
-            "to_char: numeric special values are not supported".into(),
-        ));
+        return to_char_special(value, fmt);
     }
     type NT = TcTok;
     // Tokenise the format (patterns are case-insensitive in PG).
@@ -1377,24 +1546,31 @@ pub(crate) fn apply_extra(
                 Value::Null
             } else if args.len() == 1 {
                 let x = num(arg(args, 0))?;
-                if x == 0.0 {
-                    return Err(Error::TypeError("cannot take logarithm of zero".into()));
-                }
                 if x < 0.0 {
-                    return Err(Error::TypeError(
+                    return Err(Error::FloatDomain(
                         "cannot take logarithm of a negative number".into(),
                     ));
+                }
+                if x == 0.0 {
+                    return Err(Error::FloatDomain("cannot take logarithm of zero".into()));
                 }
                 float_value(x.log10())
             } else {
                 let base = num(arg(args, 0))?;
                 let x = num(arg(args, 1))?;
-                if !base.is_finite() || !x.is_finite() || base <= 0.0 || base == 1.0 || x <= 0.0 {
-                    return Err(Error::TypeError(
-                        "log(b, x) requires b > 0, b <> 1 and x > 0".into(),
+                if base.is_nan() || x.is_nan() {
+                    float_value(f64::NAN)
+                } else if x < 0.0 || base < 0.0 {
+                    return Err(Error::FloatDomain(
+                        "cannot take logarithm of a negative number".into(),
                     ));
+                } else if x == 0.0 || base == 0.0 {
+                    return Err(Error::FloatDomain("cannot take logarithm of zero".into()));
+                } else if base == 1.0 {
+                    return Err(Error::DivisionByZero);
+                } else {
+                    float_value(x.log(base))
                 }
-                float_value(x.log(base))
             }
         }
         "mod" | "div" => {
@@ -1404,7 +1580,7 @@ pub(crate) fn apply_extra(
                 let a = int_arg(arg(args, 0), name)?;
                 let b = int_arg(arg(args, 1), name)?;
                 if b == 0 {
-                    return Err(Error::TypeError(format!("division by zero in {name}")));
+                    return Err(Error::DivisionByZero);
                 }
                 if name == "mod" {
                     Value::Long(a.checked_rem(b).ok_or_else(|| {
@@ -1425,7 +1601,7 @@ pub(crate) fn apply_extra(
                     other => decimal_arg(other)?,
                 };
                 if b.is_zero() {
-                    return Err(Error::TypeError(format!("division by zero in {name}")));
+                    return Err(Error::DivisionByZero);
                 }
                 let r = if name == "mod" {
                     a.rem(&b)?
@@ -1437,7 +1613,7 @@ pub(crate) fn apply_extra(
                 let a = num(arg(args, 0))?;
                 let b = num(arg(args, 1))?;
                 if b == 0.0 {
-                    return Err(Error::TypeError(format!("division by zero in {name}")));
+                    return Err(Error::DivisionByZero);
                 }
                 float_value(if name == "mod" {
                     a % b

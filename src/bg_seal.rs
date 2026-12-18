@@ -314,11 +314,27 @@ static PAUSE_REACHED: AtomicU32 = AtomicU32::new(0);
 static PAUSE_RELEASE: AtomicBool = AtomicBool::new(false);
 #[cfg(any(test, feature = "fault-inject"))]
 static FAIL_BUILD: AtomicBool = AtomicBool::new(false);
+// Scope the hook to a partition root (mirrors bg_vacuum). The pause
+// state is process-global, so without a scope, an unrelated seal job
+// from another test in the same test binary can park at the hook and
+// satisfy `wait_pause`, letting a test proceed while its own seal is
+// not yet parked — or consume the one-shot pause so its own seal
+// publishes before the "still unpublished" assertion. Only jobs under
+// `PAUSE_ROOT` park; `None` keeps the original global behaviour.
+#[cfg(any(test, feature = "fault-inject"))]
+static PAUSE_ROOT: std::sync::Mutex<Option<std::path::PathBuf>> = std::sync::Mutex::new(None);
 
 /// Arm a one-shot pause at a build checkpoint (1 = before build,
 /// 2 = after build, 3 = before publish).
 #[cfg(any(test, feature = "fault-inject"))]
 pub fn set_pause(point: u32) {
+    set_pause_for_root(point, None);
+}
+
+/// Arm a pause hook that only affects seal jobs under `root`.
+#[cfg(any(test, feature = "fault-inject"))]
+pub fn set_pause_for_root(point: u32, root: Option<&std::path::Path>) {
+    *PAUSE_ROOT.lock().unwrap_or_else(|e| e.into_inner()) = root.map(std::path::Path::to_path_buf);
     PAUSE_RELEASE.store(false, Ordering::SeqCst);
     PAUSE_REACHED.store(0, Ordering::SeqCst);
     PAUSE_POINT.store(point, Ordering::SeqCst);
@@ -350,19 +366,36 @@ pub fn fail_next_build() {
 }
 
 #[cfg(any(test, feature = "fault-inject"))]
-fn pause(point: u32) {
-    if PAUSE_POINT.load(Ordering::SeqCst) == point {
-        PAUSE_REACHED.store(point, Ordering::SeqCst);
-        let deadline = Instant::now() + Duration::from_secs(30);
-        while !PAUSE_RELEASE.load(Ordering::SeqCst) && Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(1));
-        }
-        PAUSE_POINT.store(0, Ordering::SeqCst);
+fn pause_applies(
+    point: u32,
+    armed: u32,
+    root: &std::path::Path,
+    scoped: &Option<std::path::PathBuf>,
+) -> bool {
+    armed == point && scoped.as_ref().is_none_or(|t| root.starts_with(t))
+}
+
+#[cfg(any(test, feature = "fault-inject"))]
+fn pause(point: u32, root: &std::path::Path) {
+    // Drop the scope guard before parking: holding it would serialize
+    // every other seal job in the process behind this one.
+    let applies = {
+        let scoped = PAUSE_ROOT.lock().unwrap_or_else(|e| e.into_inner());
+        pause_applies(point, PAUSE_POINT.load(Ordering::SeqCst), root, &scoped)
+    };
+    if !applies {
+        return;
     }
+    PAUSE_REACHED.store(point, Ordering::SeqCst);
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !PAUSE_RELEASE.load(Ordering::SeqCst) && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    PAUSE_POINT.store(0, Ordering::SeqCst);
 }
 
 #[cfg(not(any(test, feature = "fault-inject")))]
-fn pause(_point: u32) {}
+fn pause(_point: u32, _root: &std::path::Path) {}
 
 /// Compute the fence for a partition from its files (no locks held).
 fn fence_of(root: &Path, table: &Table, schema_version: u64) -> Result<Fence> {
@@ -1125,6 +1158,11 @@ fn heal_torn_publish_at(
     }
     match derived.write_atomic(root) {
         Ok(()) => {
+            // Completing the layout write also makes any overlay
+            // pointer bound to the pre-heal generation/layout stale;
+            // GC it here (no staging-temp cleanup: this path does not
+            // hold the writers guard).
+            crate::partition::gc_inert_overlay_artifacts(root, false);
             eprintln!(
                 "[repl] healed torn seal publish at {}: completed .layout \
                  epoch {expected} for generation {gen_number}",
@@ -1186,7 +1224,7 @@ fn process_job(job: &mut Job) {
                 return;
             }
         }
-        pause(1);
+        pause(1, &job.root);
         #[cfg(any(test, feature = "fault-inject"))]
         if FAIL_BUILD.swap(false, Ordering::SeqCst) {
             stats_add(|s| s.retries += 1);
@@ -1241,7 +1279,7 @@ fn process_job(job: &mut Job) {
             }
         };
         stats_add(|s| s.builds += 1);
-        pause(2);
+        pause(2, &job.root);
         // `publish` either renames this temp generation into place or
         // (on `already_sealed`) removes it. Keep the path so every
         // non-publishing outcome can discard it too — a stray
@@ -1368,7 +1406,7 @@ fn publish(
     job: &Job,
     built: crate::cluster::BuiltGeneration,
 ) -> std::result::Result<crate::cluster::SealOutcome, PublishError> {
-    pause(3);
+    pause(3, &job.root);
     if target_retired(job) {
         return Err(PublishError::Fence);
     }

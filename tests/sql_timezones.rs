@@ -1462,10 +1462,11 @@ fn n18_interval_functions() {
     );
 }
 
-/// N19: temporal casts follow PostgreSQL's `pg_cast` (review-tz6 F4).
-/// PG refuses `time -> date/timestamp(/tz)` (42846); the old
-/// "anchor at 2000-01-01" behaviour was non-PG and was removed. The two
-/// casts PG does allow (time -> interval, interval -> time) still work.
+/// N19: temporal casts follow PostgreSQL's `pg_cast` (review-tz6 F4;
+/// main's wording): PostgreSQL has no TIME -> timestamp/timestamptz/date
+/// cast (42846 cannot cast type time without time zone to ...), so these
+/// casts must error rather than anchor at 2000-01-01. The two casts PG
+/// does allow (time -> interval, interval -> time) still work.
 #[test]
 fn n19_time_casts_follow_pg_cast() {
     let e = Engine::in_memory();
@@ -1474,7 +1475,11 @@ fn n19_time_casts_follow_pg_cast() {
         "SELECT (TIME '12:30:00')::date",
         "SELECT (TIME '12:30:00')::timestamptz",
     ] {
-        assert!(e.execute(sql).is_err(), "pg_cast forbids: {sql}");
+        let err = e.execute(sql).expect_err(&format!("{sql} must error"));
+        assert!(
+            err.to_string().contains("cannot cast"),
+            "{sql}: unexpected error {err}"
+        );
     }
     ok(&e, "SET TIME ZONE 'America/New_York'");
     assert!(one(&e, "SELECT (TIME '12:30:00')::interval::text").contains("12:30:00"));
@@ -2637,5 +2642,80 @@ fn tz5_f9_generate_series_24h_absolute_vs_day_calendar() {
         )
         .expect_err("months refused");
     assert!(err.to_string().contains("month"), "{err}");
+    ok(&e, "RESET TIME ZONE");
+}
+
+/// tz8: assignment casts into temporal columns follow the session zone.
+/// A plain TIMESTAMP stored into a TIMESTAMPTZ column is read as
+/// session-zone wall time (PG semantics), and a TIMESTAMPTZ stored into
+/// a plain TIMESTAMP column converts instant -> session wall time.
+/// Covers INSERT VALUES, UPDATE and INSERT..SELECT (found by the tz8
+/// transaction differential vs PG 18.7; SELECT casts were already right).
+#[test]
+fn tz8_assignment_cast_uses_session_zone_on_insert_and_update() {
+    let e = Engine::in_memory();
+    ok(
+        &e,
+        "CREATE TABLE ac8 (id int primary key, tz timestamptz, up timestamptz, ts timestamp)",
+    );
+    ok(&e, "SET TIME ZONE 'Asia/Kolkata'");
+    ok(
+        &e,
+        "INSERT INTO ac8 VALUES (1, TIMESTAMP '2024-06-15 12:00:00', NULL, \
+         TIMESTAMPTZ '2024-06-15 12:00:00+00')",
+    );
+    // tz column: 12:00 wall in Kolkata == 06:30 UTC instant.
+    assert_eq!(
+        one(
+            &e,
+            "SELECT (tz AT TIME ZONE 'UTC')::text FROM ac8 WHERE id = 1"
+        ),
+        "2024-06-15 06:30:00"
+    );
+    // ts column: 12:00Z instant == 17:30 wall in Kolkata.
+    assert_eq!(
+        one(&e, "SELECT ts::text FROM ac8 WHERE id = 1"),
+        "2024-06-15 17:30:00"
+    );
+    // UPDATE path applies the same assignment cast (on `up`, since the
+    // designated partition column `tz` refuses UPDATE by design).
+    ok(
+        &e,
+        "UPDATE ac8 SET up = TIMESTAMP '2024-06-15 13:00:00' WHERE id = 1",
+    );
+    assert_eq!(
+        one(
+            &e,
+            "SELECT (up AT TIME ZONE 'UTC')::text FROM ac8 WHERE id = 1"
+        ),
+        "2024-06-15 07:30:00"
+    );
+    // INSERT..SELECT from a plain-timestamp source.
+    ok(&e, "CREATE TABLE ac8src (w timestamp)");
+    ok(
+        &e,
+        "INSERT INTO ac8src VALUES (TIMESTAMP '2024-06-15 14:00:00')",
+    );
+    ok(&e, "INSERT INTO ac8 SELECT 2, w, NULL, NULL FROM ac8src");
+    assert_eq!(
+        one(
+            &e,
+            "SELECT (tz AT TIME ZONE 'UTC')::text FROM ac8 WHERE id = 2"
+        ),
+        "2024-06-15 08:30:00"
+    );
+    // Negative control: under UTC the same insert is the identity.
+    ok(&e, "SET TIME ZONE 'UTC'");
+    ok(
+        &e,
+        "INSERT INTO ac8 VALUES (3, TIMESTAMP '2024-06-15 12:00:00', NULL, NULL)",
+    );
+    assert_eq!(
+        one(
+            &e,
+            "SELECT (tz AT TIME ZONE 'UTC')::text FROM ac8 WHERE id = 3"
+        ),
+        "2024-06-15 12:00:00"
+    );
     ok(&e, "RESET TIME ZONE");
 }

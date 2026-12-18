@@ -30,9 +30,9 @@ use super::scalar_extra::{apply_extra, extract_float_field, extract_int_field};
 use super::tz::{self, PgInterval};
 use super::value::{
     date_add_days, date_diff_days, date_trunc_ns, days_from_civil, decimal_to_i64_round,
-    float_to_i64_round, float_to_i64_trunc, format_date_ns, format_time_ns, format_timestamp_ns,
-    format_timestamptz_ns, parse_date_ns, parse_time_ns, parse_timestamp_ns, parse_timestamptz_ns,
-    start_of_day_ns, ExtractPart, SqlType, Value, NS_PER_DAY,
+    float_to_i64_round, float_to_i64_trunc, format_date_ns, format_real, format_time_ns,
+    format_timestamp_ns, format_timestamptz_ns, parse_date_ns, parse_time_ns, parse_timestamp_ns,
+    parse_timestamptz_ns, start_of_day_ns, ExtractPart, SqlType, Value, NS_PER_DAY,
 };
 
 /// Unary operators in the typed expression tree.
@@ -81,6 +81,7 @@ pub enum BinaryOp {
 
 /// Aggregate functions recognised by the planner.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[allow(private_interfaces)]
 pub enum AggFunc {
     /// `count(*)` / `count(col)` / `count(DISTINCT col)`
     Count,
@@ -806,13 +807,9 @@ impl<'a> ScalarRef<'a> {
             ScalarRef::Null => Value::Null,
             ScalarRef::Bool(b) => Value::Bool(b),
             ScalarRef::Long(v) => Value::Long(v),
-            ScalarRef::Float(v) => {
-                if v.is_nan() {
-                    Value::Null
-                } else {
-                    Value::Float(v)
-                }
-            }
+            // Storage slices map their NaN sentinel to Null before
+            // reaching here; a Float scalar NaN is computed and stays.
+            ScalarRef::Float(v) => Value::Float(v),
             ScalarRef::Timestamp(v) => Value::Timestamp(v),
             ScalarRef::Symbol(idx) => match dict.get(idx) {
                 Some(s) => Value::Text(s),
@@ -846,13 +843,9 @@ pub fn value_scalar<'a>(v: &'a Value) -> ScalarRef<'a> {
         Value::Null => ScalarRef::Null,
         Value::Bool(b) => ScalarRef::Bool(*b),
         Value::Long(x) => ScalarRef::Long(*x),
-        Value::Float(f) => {
-            if f.is_nan() {
-                ScalarRef::Null
-            } else {
-                ScalarRef::Float(*f)
-            }
-        }
+        // A NaN Float value is computed (storage NaNs never become
+        // Value::Float) and must not collapse to NULL (H7).
+        Value::Float(f) => ScalarRef::Float(*f),
         Value::Text(s) => ScalarRef::Text(s),
         Value::Timestamp(ns) => ScalarRef::Timestamp(*ns),
         // A DATE is a midnight timestamp in the type-erased evaluator;
@@ -968,9 +961,57 @@ fn scalar_kind(s: ScalarRef<'_>) -> &'static str {
     }
 }
 
+/// PostgreSQL float ordering (`float8cmp`): NaN is equal to NaN and
+/// greater than every non-NaN value (including ±Inf).
+pub(crate) fn cmp_f64_pg(a: f64, b: f64) -> Ordering {
+    match (a.is_nan(), b.is_nan()) {
+        (true, true) => Ordering::Equal,
+        (true, false) => Ordering::Greater,
+        (false, true) => Ordering::Less,
+        (false, false) => a.partial_cmp(&b).unwrap_or(Ordering::Equal),
+    }
+}
+
+/// PostgreSQL hit test for `v <op> c` where `c` is a constant,
+/// written branch-free (for a non-NaN `c`) so slice kernels classify
+/// with plain IEEE compares the compiler can vectorise — the
+/// [`cmp_f64_pg`] match + `partial_cmp` per element defeats
+/// vectorisation (round-4 filter regression). For non-NaN `c` a NaN
+/// `v` is greatest, so `>`/`>=` gain `v != v` and the other
+/// operators are plain IEEE (`v < c`/`v <= c` are already false for
+/// NaN, `v == c` false, `v != c` true). For NaN `c` every non-NaN
+/// `v` is Less and a NaN `v` is Equal. Callers exclude the
+/// canonical-NULL-bits `v` themselves (slice kernels map it to
+/// NULL); this helper agrees with `cmp_hit(op, cmp_f64_pg(v, c))`
+/// for every `v`/`c` pair, NULL bits included.
+#[inline(always)]
+#[allow(clippy::eq_op)] // `v != v` is the NaN test these arms need
+pub(crate) fn cmp_f64_const_hit(v: f64, c: f64, op: BinaryOp) -> bool {
+    if c.is_nan() {
+        let v_nan = v.is_nan();
+        match op {
+            BinaryOp::Eq | BinaryOp::GtEq => v_nan,
+            BinaryOp::NotEq | BinaryOp::Lt => !v_nan,
+            BinaryOp::LtEq => true,
+            _ => false,
+        }
+    } else {
+        match op {
+            BinaryOp::Eq => v == c,
+            BinaryOp::NotEq => v != c,
+            BinaryOp::Lt => v < c,
+            BinaryOp::LtEq => v <= c,
+            BinaryOp::Gt => (v > c) | (v != v),
+            BinaryOp::GtEq => (v >= c) | (v != v),
+            _ => false,
+        }
+    }
+}
+
 fn compare_long_float(long: i64, f: f64) -> Option<Ordering> {
     if f.is_nan() {
-        return None;
+        // PG: NaN is the largest float value.
+        return Some(Ordering::Less);
     }
     if f.is_infinite() {
         return Some(if f > 0.0 {
@@ -1011,10 +1052,32 @@ pub fn compare_scalars(
     if a.is_null() || b.is_null() {
         return Ok(None);
     }
-    if matches!(a, ScalarRef::Float(f) if f.is_nan())
-        || matches!(b, ScalarRef::Float(f) if f.is_nan())
+    // PostgreSQL float comparisons never yield NULL for NaN: NaN
+    // equals NaN and sorts above all non-NaN numbers. Applied when
+    // the other side is numeric (a text other side goes through the
+    // literal-parse arms below, which use the same ordering).
     {
-        return Ok(None);
+        let float_nan = |s: ScalarRef<'_>| matches!(s, ScalarRef::Float(f) if f.is_nan());
+        let is_numeric = |s: ScalarRef<'_>| {
+            matches!(
+                s,
+                ScalarRef::Long(_)
+                    | ScalarRef::Float(_)
+                    | ScalarRef::Numeric8(..)
+                    | ScalarRef::Numeric16(..)
+                    | ScalarRef::Decimal(_)
+            )
+        };
+        if float_nan(a) && is_numeric(b) {
+            return Ok(Some(if float_nan(b) {
+                Ordering::Equal
+            } else {
+                Ordering::Greater
+            }));
+        }
+        if float_nan(b) && is_numeric(a) {
+            return Ok(Some(Ordering::Less));
+        }
     }
     let numeric = |s: ScalarRef<'_>| {
         matches!(
@@ -1054,9 +1117,7 @@ pub fn compare_scalars(
             (ScalarRef::Float(x), ScalarRef::Long(y)) => compare_long_float(y, x)
                 .map(Ordering::reverse)
                 .unwrap_or(Ordering::Equal),
-            (ScalarRef::Float(x), ScalarRef::Float(y)) => {
-                x.partial_cmp(&y).unwrap_or(Ordering::Equal)
-            }
+            (ScalarRef::Float(x), ScalarRef::Float(y)) => cmp_f64_pg(x, y),
             _ => Ordering::Equal,
         }));
     }
@@ -1144,7 +1205,7 @@ pub fn compare_scalars(
                     "invalid input syntax for type double precision: {t:?}"
                 ))
             })?;
-            Ok(Some(x.partial_cmp(&y).unwrap_or(Ordering::Equal)))
+            Ok(Some(cmp_f64_pg(x, y)))
         }
         (ScalarRef::Text(t), ScalarRef::Float(y)) => {
             let x: f64 = t.trim().parse().map_err(|_| {
@@ -1152,7 +1213,7 @@ pub fn compare_scalars(
                     "invalid input syntax for type double precision: {t:?}"
                 ))
             })?;
-            Ok(Some(x.partial_cmp(&y).unwrap_or(Ordering::Equal)))
+            Ok(Some(cmp_f64_pg(x, y)))
         }
         (ScalarRef::Bool(x), ScalarRef::Text(t)) => {
             let y = parse_bool_literal(t).ok_or_else(|| {
@@ -1255,28 +1316,42 @@ pub(crate) fn parse_int_input(t: &str, type_name: &str) -> Result<i64> {
     )))
 }
 
+/// Whether a parsed float literal overflowed/underflowed its target
+/// type the way PostgreSQL's `float4in`/`float8in` reject it (22003):
+/// a finite literal that parsed to ±Inf, or a nonzero literal that
+/// parsed to exactly 0. Infinity/NaN spellings are genuine inputs.
+fn float_text_out_of_range(literal: &str, value: f64, is_infinite: bool) -> bool {
+    let lower = literal.trim().to_ascii_lowercase();
+    let is_inf_word = matches!(
+        lower.as_str(),
+        "inf" | "+inf" | "-inf" | "infinity" | "+infinity" | "-infinity"
+    );
+    let is_nan_word = matches!(lower.as_str(), "nan" | "+nan" | "-nan");
+    if is_inf_word || is_nan_word {
+        return false;
+    }
+    if is_infinite {
+        return true;
+    }
+    value == 0.0
+        && literal
+            .trim_start_matches(['+', '-'])
+            .chars()
+            .take_while(|c| *c != 'e' && *c != 'E')
+            .any(|c| ('1'..='9').contains(&c))
+}
+
 /// Cast a scalar to `target` (the runtime half of `CAST`, also used for
 /// CASE/coalesce unification and INSERT coercion paths in the executor).
 pub fn cast_scalar(s: ScalarRef<'_>, target: SqlType, dict: &SymSnapshot) -> Result<Value> {
     if s.is_null() {
         return Ok(Value::Null);
     }
-    // PostgreSQL casts boolean to integer/float/numeric as 1 / 0.  Widen
-    // to a Long before the numeric targets instead of rejecting it; other
-    // targets (uuid, timestamp, text, symbol) keep their existing errors.
-    if let ScalarRef::Bool(b) = s {
-        if matches!(
-            target,
-            SqlType::Short
-                | SqlType::Int
-                | SqlType::Long
-                | SqlType::Real
-                | SqlType::Float
-                | SqlType::Numeric(_)
-        ) {
-            return cast_scalar(ScalarRef::Long(if b { 1 } else { 0 }), target, dict);
-        }
-    }
+    // PostgreSQL has no boolean->numeric cast except int4 (42846 for
+    // int2/int8/float/real/numeric; M3). The planner rejects the
+    // invalid explicit CASTs; here bool falls through to the
+    // per-target arms, which error for numeric targets (except Int)
+    // and render `true`/`false` for text targets.
     if let ScalarRef::Symbol(idx) = s {
         return match dict.get_str(idx) {
             Some(text) => cast_scalar(ScalarRef::Text(text), target, dict),
@@ -1324,6 +1399,8 @@ pub fn cast_scalar(s: ScalarRef<'_>, target: SqlType, dict: &SymSnapshot) -> Res
             ))),
         },
         SqlType::Int => match s {
+            // PG: bool -> int4 is the one bool->numeric cast (1/0).
+            ScalarRef::Bool(b) => Ok(Value::Long(i64::from(b))),
             ScalarRef::Long(v) => Ok(Value::Long(i64::from(checked_int(v)?))),
             ScalarRef::Float(f) => Ok(Value::Long(i64::from(checked_int(float_to_i64_round(f)?)?))),
             ScalarRef::Text(t) => {
@@ -1355,33 +1432,38 @@ pub fn cast_scalar(s: ScalarRef<'_>, target: SqlType, dict: &SymSnapshot) -> Res
         SqlType::Real => match s {
             ScalarRef::Long(v) => Ok(Value::Float(f64::from(v as f32))),
             ScalarRef::Float(f) => {
-                if f.is_nan() {
-                    Ok(Value::Null)
+                if f.is_finite() && (f as f32).is_infinite() {
+                    Err(Error::Overflow("value out of range: overflow".into()))
                 } else {
                     Ok(Value::Float(f64::from(f as f32)))
                 }
             }
             ScalarRef::Text(t) => {
                 let t = t.trim();
-                t.parse::<f32>()
-                    .map(|f| {
-                        if f.is_nan() {
-                            Value::Null
+                match t.parse::<f32>() {
+                    Ok(f) => {
+                        if float_text_out_of_range(t, f64::from(f), f.is_infinite()) {
+                            Err(Error::Overflow(format!(
+                                "\"{t}\" is out of range for type real"
+                            )))
                         } else {
-                            Value::Float(f64::from(f))
+                            Ok(Value::Float(f64::from(f)))
                         }
-                    })
-                    .map_err(|_| {
-                        Error::TypeError(format!("invalid input syntax for type real: {t:?}"))
-                    })
+                    }
+                    Err(_) => Err(Error::TypeError(format!(
+                        "invalid input syntax for type real: {t:?}"
+                    ))),
+                }
             }
             s if scalar_is_decimal_family(s) => {
-                let f = scalar_decimal_required(s)?.to_f64() as f32;
-                Ok(if f.is_nan() {
-                    Value::Null
+                let d = scalar_decimal_required(s)?;
+                let f64v = d.to_f64();
+                let f = f64v as f32;
+                if !d.is_special() && f.is_infinite() {
+                    Err(Error::Overflow("value out of range: overflow".into()))
                 } else {
-                    Value::Float(f64::from(f))
-                })
+                    Ok(Value::Float(f64::from(f)))
+                }
             }
             _ => Err(Error::TypeError(format!(
                 "cannot cast {} to real",
@@ -1393,11 +1475,20 @@ pub fn cast_scalar(s: ScalarRef<'_>, target: SqlType, dict: &SymSnapshot) -> Res
             ScalarRef::Float(f) => Ok(Value::Float(f)),
             ScalarRef::Text(t) => {
                 let t = t.trim();
-                t.parse::<f64>().map(Value::Float).map_err(|_| {
-                    Error::TypeError(format!(
+                match t.parse::<f64>() {
+                    Ok(f) => {
+                        if float_text_out_of_range(t, f, f.is_infinite()) {
+                            Err(Error::Overflow(format!(
+                                "\"{t}\" is out of range for type double precision"
+                            )))
+                        } else {
+                            Ok(Value::Float(f))
+                        }
+                    }
+                    Err(_) => Err(Error::TypeError(format!(
                         "invalid input syntax for type double precision: {t:?}"
-                    ))
-                })
+                    ))),
+                }
             }
             s if scalar_is_decimal_family(s) => {
                 Ok(Value::Float(scalar_decimal_required(s)?.to_f64()))
@@ -1414,6 +1505,11 @@ pub fn cast_scalar(s: ScalarRef<'_>, target: SqlType, dict: &SymSnapshot) -> Res
             // specials pass through here and are rejected only by
             // fixed-tier storage writers.
             let d = scalar_decimal_required(s)?;
+            // PG: ±Inf into a precision-bearing numeric typmod is
+            // 22003 numeric field overflow (NaN passes through).
+            if d.is_infinite() && crate::types::numeric_precision(tm).is_some() {
+                return Err(Error::Overflow("numeric field overflow".into()));
+            }
             let applied = d.apply_precision_scale(
                 crate::types::numeric_precision(tm),
                 crate::types::numeric_scale(tm),
@@ -1431,9 +1527,14 @@ pub fn cast_scalar(s: ScalarRef<'_>, target: SqlType, dict: &SymSnapshot) -> Res
                 scalar_kind(s)
             ))),
         },
-        SqlType::Text | SqlType::Symbol => match scalar_to_text_string(s, dict) {
-            Some(text) => Ok(Value::Text(text)),
-            None => Ok(Value::Null),
+        // PG: bool -> text renders `true`/`false` (the `t`/`f` form is
+        // only bool's output function, not its text cast).
+        SqlType::Text | SqlType::Symbol => match s {
+            ScalarRef::Bool(b) => Ok(Value::Text(if b { "true" } else { "false" }.to_string())),
+            _ => match scalar_to_text_string(s, dict) {
+                Some(text) => Ok(Value::Text(text)),
+                None => Ok(Value::Null),
+            },
         },
         SqlType::Timestamp => match scalar_to_timestamp(s)? {
             Some(ns) => Ok(Value::Timestamp(ns)),
@@ -1478,6 +1579,14 @@ pub fn cast_scalar(s: ScalarRef<'_>, target: SqlType, dict: &SymSnapshot) -> Res
         SqlType::Interval => match s {
             ScalarRef::Null => Ok(Value::Null),
             ScalarRef::Interval(iv) => Ok(Value::Interval(iv)),
+            // TIME values travel as Timestamp scalars; PG casts
+            // time -> interval (date/timestamp sources are rejected
+            // by the planner's cast validation).
+            ScalarRef::Timestamp(ns) => Ok(Value::Interval(PgInterval {
+                months: 0,
+                days: 0,
+                ns,
+            })),
             ScalarRef::Text(t) => {
                 tz::parse_interval_full(t)
                     .map(Value::Interval)
@@ -1728,6 +1837,13 @@ fn cast_expr_scalar(
     target: SqlType,
     dict: &SymSnapshot,
 ) -> Result<Value> {
+    if source == SqlType::Real && matches!(target, SqlType::Text | SqlType::Symbol) {
+        return match s {
+            ScalarRef::Null => Ok(Value::Null),
+            ScalarRef::Float(f) => Ok(Value::Text(format_real(f as f32))),
+            _ => cast_scalar(s, target, dict),
+        };
+    }
     if source == SqlType::Date && matches!(target, SqlType::Text | SqlType::Symbol) {
         return match s {
             ScalarRef::Null => Ok(Value::Null),
@@ -1860,10 +1976,31 @@ fn cast_expr_scalar(
 }
 
 fn float_value(f: f64) -> Value {
-    if f.is_nan() {
-        Value::Null
+    // Computed results carry genuine NaN (PostgreSQL semantics); only
+    // storage slices use NaN as their NULL sentinel.
+    Value::Float(f)
+}
+
+/// PostgreSQL `float8pl`-family overflow rule: a finite-input
+/// operation whose result overflows to ±Inf is a `22003` error, not
+/// an infinite result (infinities produced from infinite inputs
+/// propagate normally).
+pub(crate) fn check_float_overflow(out: f64, a: f64, b: f64) -> Result<f64> {
+    if out.is_infinite() && a.is_finite() && b.is_finite() {
+        Err(Error::Overflow("value out of range: overflow".into()))
     } else {
-        Value::Float(f)
+        Ok(out)
+    }
+}
+
+/// PostgreSQL float division-by-zero rule (`22012`), with the
+/// `NaN / 0 = NaN` exception (`float8div` checks `isnan(arg1)`
+/// first). Applies to `/` and to the engine's float `%` extension.
+pub(crate) fn check_float_divisor(a: f64, b: f64) -> Result<()> {
+    if b == 0.0 && !a.is_nan() {
+        Err(Error::DivisionByZero)
+    } else {
+        Ok(())
     }
 }
 
@@ -2285,11 +2422,15 @@ pub fn apply_binary_scalar(
     if result_ty == SqlType::Real {
         // Real arithmetic: compute in f64, round the result to f32
         // once (identical rounding in the typed kernel avoids
-        // scalar/kernel divergence). NaN -> NULL; ±Inf preserved.
+        // scalar/kernel divergence). Computed NaN is a genuine
+        // value; finite overflow (f64 or f32 range) is `22003`.
         let a = scalar_as_f64(l)
             .ok_or_else(|| Error::TypeError("expected a numeric operand".into()))?;
         let b = scalar_as_f64(r)
             .ok_or_else(|| Error::TypeError("expected a numeric operand".into()))?;
+        if matches!(op, BinaryOp::Divide | BinaryOp::Modulo) {
+            check_float_divisor(a, b)?;
+        }
         let out = match op {
             BinaryOp::Plus => a + b,
             BinaryOp::Minus => a - b,
@@ -2302,22 +2443,25 @@ pub fn apply_binary_scalar(
                 ))
             }
         };
-        return Ok(if out.is_nan() {
-            Value::Null
-        } else {
-            Value::Float(f64::from(out as f32))
-        });
+        let out32 = out as f32;
+        if a.is_finite() && b.is_finite() && out32.is_infinite() {
+            return Err(Error::Overflow("value out of range: overflow".into()));
+        }
+        return Ok(Value::Float(f64::from(out32)));
     }
     if result_ty == SqlType::Float {
         let a = scalar_as_f64(l)
             .ok_or_else(|| Error::TypeError("expected a numeric operand".into()))?;
         let b = scalar_as_f64(r)
             .ok_or_else(|| Error::TypeError("expected a numeric operand".into()))?;
+        if matches!(op, BinaryOp::Divide | BinaryOp::Modulo) {
+            check_float_divisor(a, b)?;
+        }
         let out = match op {
             BinaryOp::Plus => a + b,
             BinaryOp::Minus => a - b,
             BinaryOp::Multiply => a * b,
-            BinaryOp::Divide => a / b, // IEEE: x/0 = ±inf, 0/0 = NaN(->NULL)
+            BinaryOp::Divide => a / b, // x/0 is a 22012 error (above), not ±Inf
             BinaryOp::Modulo => a % b,
             _ => {
                 return Err(Error::TypeError(
@@ -2325,7 +2469,7 @@ pub fn apply_binary_scalar(
                 ))
             }
         };
-        return Ok(float_value(out));
+        return Ok(float_value(check_float_overflow(out, a, b)?));
     }
     // Integer arithmetic (checked; division by zero is an error).
     let a = scalar_as_i64(l).ok_or_else(|| Error::TypeError("expected a long operand".into()))?;
@@ -2616,6 +2760,49 @@ fn session_setting_value(key: &str) -> String {
     }
 }
 
+/// Parse one array operand of `||`/`array_cat`/`array_append`/
+/// `array_prepend`: SQL NULL maps to `None`; malformed text is the
+/// PostgreSQL 22P02 invalid-text-representation error.
+fn array_node_arg(
+    s: ScalarRef<'_>,
+    dict: &SymSnapshot,
+) -> Result<Option<super::array_value::Node>> {
+    if s.is_null() {
+        return Ok(None);
+    }
+    let Some(text) = scalar_to_text_string(s, dict) else {
+        return Ok(None);
+    };
+    super::array_value::parse_nested(&text)
+        .map(Some)
+        .ok_or_else(|| Error::TypeError(format!("invalid array literal: {text:?}")))
+}
+
+/// Render one element operand for append/prepend: cast to the unified
+/// element type (canonical PostgreSQL element text); SQL NULL stays a
+/// NULL element.
+fn array_elem_leaf(
+    s: ScalarRef<'_>,
+    source_ty: SqlType,
+    elem_ty: SqlType,
+    dict: &SymSnapshot,
+) -> Result<Option<String>> {
+    if s.is_null() {
+        return Ok(None);
+    }
+    Ok(Some(format_array_element_text(
+        s, source_ty, elem_ty, dict,
+    )?))
+}
+
+/// Scalar element type of a planned array result type.
+fn array_result_elem_ty(ty: SqlType) -> SqlType {
+    match ty {
+        SqlType::Array(oid) => SqlType::from_array_oid(oid).unwrap_or(SqlType::Text),
+        _ => SqlType::Text,
+    }
+}
+
 /// Apply a scalar function to scalar arguments (shared by vector loops
 /// and grouped evaluation). `now_ns` is the query's `now()` timestamp.
 pub fn apply_function_scalar(
@@ -2637,6 +2824,76 @@ pub fn apply_function_scalar(
                     .ok_or_else(|| Error::Unsupported(format!("array OID {oid} unsupported")))?,
                 _ => SqlType::Text,
             };
+            // Multi-dimensional constructor (`ARRAY[[1,2],[3,4]]`):
+            // inner ARRAY elements are spliced as sublists instead of
+            // being quoted as scalar element texts.
+            if arg_tys.iter().any(|t| matches!(t, SqlType::Array(_))) {
+                let mut children: Vec<super::array_value::Node> = Vec::with_capacity(args.len());
+                for (i, a) in args.iter().enumerate() {
+                    let src = arg_tys.get(i).copied().unwrap_or(SqlType::Null);
+                    if a.is_null() {
+                        children.push(super::array_value::Node::Leaf(None));
+                    } else if matches!(src, SqlType::Array(_)) {
+                        let text = scalar_to_text_string(*a, dict).ok_or_else(|| {
+                            Error::TypeError("invalid array literal: null".to_string())
+                        })?;
+                        children.push(super::array_value::require_nested(&text, "__array_ctor")?);
+                    } else {
+                        children.push(super::array_value::Node::Leaf(Some(
+                            format_array_element_text(*a, src, elem_ty, dict)?,
+                        )));
+                    }
+                }
+                let mut slice_shape: Option<Vec<usize>> = None;
+                for child in &children {
+                    match child {
+                        super::array_value::Node::List(_) => {
+                            let shape =
+                                super::array_value::uniform_shape(child).ok_or_else(|| {
+                                    Error::TypeError(
+                                        "multidimensional arrays must have matching dimensions"
+                                            .to_string(),
+                                    )
+                                })?;
+                            match &slice_shape {
+                                None => slice_shape = Some(shape),
+                                Some(prev) if *prev == shape => {}
+                                Some(_) => {
+                                    return Err(Error::TypeError(
+                                        "multidimensional arrays must have matching dimensions"
+                                            .to_string(),
+                                    ));
+                                }
+                            }
+                        }
+                        super::array_value::Node::Leaf(Some(_)) => {
+                            if slice_shape.is_some() {
+                                return Err(Error::TypeError(
+                                    "multidimensional arrays must have matching dimensions"
+                                        .to_string(),
+                                ));
+                            }
+                        }
+                        super::array_value::Node::Leaf(None) => {}
+                    }
+                }
+                // A scalar element before any slice was collected
+                // above is only an error if a slice appears later.
+                if children
+                    .iter()
+                    .any(|c| matches!(c, super::array_value::Node::List(_)))
+                    && children
+                        .iter()
+                        .any(|c| matches!(c, super::array_value::Node::Leaf(Some(_))))
+                {
+                    return Err(Error::TypeError(
+                        "multidimensional arrays must have matching dimensions".to_string(),
+                    ));
+                }
+                return Ok(Value::Text(super::array_value::format_nested(
+                    &super::array_value::Node::List(children),
+                )));
+            }
             let mut rendered: Vec<Option<String>> = Vec::with_capacity(args.len());
             for (i, a) in args.iter().enumerate() {
                 if a.is_null() {
@@ -2716,10 +2973,22 @@ pub fn apply_function_scalar(
         "gen_random_uuid" | "gen_random_guid" => crate::uuid::Uuid::gen_random().map(Value::Uuid),
         "abs" => match args.first().copied().unwrap_or(ScalarRef::Null) {
             ScalarRef::Null => Ok(Value::Null),
-            ScalarRef::Long(v) => v
-                .checked_abs()
-                .map(Value::Long)
-                .ok_or_else(|| overflow_err("abs of the minimum long overflowed")),
+            ScalarRef::Long(v) => {
+                // PG abs() at the argument width: abs(int2/int4 min)
+                // is out of range at that width (22003).
+                match arg_tys.first().copied() {
+                    Some(SqlType::Short) if v == i64::from(i16::MIN) => {
+                        return Err(Error::Overflow("smallint out of range".into()))
+                    }
+                    Some(SqlType::Int) if v == i64::from(i32::MIN) => {
+                        return Err(Error::Overflow("integer out of range".into()))
+                    }
+                    _ => {}
+                }
+                v.checked_abs()
+                    .map(Value::Long)
+                    .ok_or_else(|| overflow_err("abs of the minimum long overflowed"))
+            }
             ScalarRef::Float(f) => Ok(float_value(f.abs())),
             // N5: decimal literals arrive as `ScalarRef::Decimal`; PG's
             // `abs(numeric)` returns numeric, so keep the exact value.
@@ -2826,14 +3095,40 @@ pub fn apply_function_scalar(
             }
             let xf = scalar_as_f64(x)
                 .ok_or_else(|| Error::TypeError("expected a numeric argument".into()))?;
-            let out = match name {
-                "sqrt" => xf.sqrt(),
-                "ln" => xf.ln(),
-                _ => xf.exp(),
-            };
-            // Domain results (NaN) become SQL NULL, matching the float
-            // null sentinel; infinities follow IEEE-754.
-            Ok(float_value(out))
+            // PostgreSQL domain errors (2201F/2201E); NaN inputs
+            // propagate NaN (comparisons are false), ±Inf follows
+            // the C library (ln(-Inf) is negative -> error).
+            match name {
+                "sqrt" => {
+                    if xf < 0.0 {
+                        return Err(Error::FloatDomain(
+                            "cannot take square root of a negative number".into(),
+                        ));
+                    }
+                    Ok(float_value(xf.sqrt()))
+                }
+                "ln" => {
+                    if xf < 0.0 {
+                        return Err(Error::FloatDomain(
+                            "cannot take logarithm of a negative number".into(),
+                        ));
+                    }
+                    if xf == 0.0 {
+                        return Err(Error::FloatDomain("cannot take logarithm of zero".into()));
+                    }
+                    Ok(float_value(xf.ln()))
+                }
+                _ => {
+                    let out = xf.exp();
+                    if out.is_infinite() && xf.is_finite() {
+                        return Err(Error::Overflow("value out of range: overflow".into()));
+                    }
+                    if out == 0.0 && xf.is_finite() && xf < 0.0 {
+                        return Err(Error::Overflow("value out of range: underflow".into()));
+                    }
+                    Ok(float_value(out))
+                }
+            }
         }
         "power" => {
             let a = args.first().copied().unwrap_or(ScalarRef::Null);
@@ -2845,7 +3140,30 @@ pub fn apply_function_scalar(
                 .ok_or_else(|| Error::TypeError("power requires numeric arguments".into()))?;
             let yf = scalar_as_f64(b)
                 .ok_or_else(|| Error::TypeError("power requires numeric arguments".into()))?;
-            Ok(float_value(xf.powf(yf)))
+            // PostgreSQL `dpow` domain checks (2201F), then range
+            // checks on the result (22003 overflow/underflow).
+            // `x^0 = 1` for every x (incl. NaN/±Inf) falls out of
+            // the checks below: y == 0 is neither < 0 nor
+            // non-integral.
+            if xf == 0.0 && yf < 0.0 {
+                return Err(Error::FloatDomain(
+                    "zero raised to a negative power is undefined".into(),
+                ));
+            }
+            if xf < 0.0 && yf.is_finite() && yf.fract() != 0.0 {
+                return Err(Error::FloatDomain(
+                    "a negative number raised to a non-integer power yields a complex result"
+                        .into(),
+                ));
+            }
+            let out = xf.powf(yf);
+            if out.is_infinite() && xf.is_finite() && yf.is_finite() && xf != 0.0 {
+                return Err(Error::Overflow("value out of range: overflow".into()));
+            }
+            if out == 0.0 && xf.is_finite() && yf.is_finite() && xf != 0.0 {
+                return Err(Error::Overflow("value out of range: underflow".into()));
+            }
+            Ok(float_value(out))
         }
         "coalesce" | "ifnull" => {
             for arg in args {
@@ -2877,6 +3195,34 @@ pub fn apply_function_scalar(
                 } else {
                     text.to_uppercase()
                 })),
+            }
+        }
+        "initcap" => {
+            // PG (C locale): a "word" is a run of ASCII alphanumerics;
+            // its first character is upper-cased and the rest
+            // lower-cased. Every other character (including non-ASCII)
+            // passes through unchanged and ends the word (M9).
+            let x = args.first().copied().unwrap_or(ScalarRef::Null);
+            match scalar_text_cow(x, dict) {
+                None => Ok(Value::Null),
+                Some(text) => {
+                    let mut out = String::with_capacity(text.len());
+                    let mut in_word = false;
+                    for c in text.chars() {
+                        if c.is_ascii_alphanumeric() {
+                            out.push(if in_word {
+                                c.to_ascii_lowercase()
+                            } else {
+                                c.to_ascii_uppercase()
+                            });
+                            in_word = true;
+                        } else {
+                            out.push(c);
+                            in_word = false;
+                        }
+                    }
+                    Ok(Value::Text(out))
+                }
             }
         }
         "length" => {
@@ -3433,8 +3779,8 @@ pub fn apply_function_scalar(
             match scalar_to_text_string(x, dict) {
                 None => Ok(Value::Null),
                 Some(s) => {
-                    let elements = super::array_value::require_array(&s, "cardinality")?;
-                    Ok(Value::Long(elements.len() as i64))
+                    let node = super::array_value::require_nested(&s, "cardinality")?;
+                    Ok(Value::Long(super::array_value::leaf_count(&node) as i64))
                 }
             }
         }
@@ -3447,7 +3793,10 @@ pub fn apply_function_scalar(
             let s = scalar_to_text_string(x, dict).unwrap_or_default();
             let n = scalar_to_text_string(needle, dict).unwrap_or_default();
             let start = args.get(2).copied().and_then(scalar_as_i64).unwrap_or(1);
-            let elements = super::array_value::require_array(&s, "array_position")?;
+            let elements = super::array_value::leaves(&super::array_value::require_nested(
+                &s,
+                "array_position",
+            )?);
             Ok(elements
                 .iter()
                 .skip((start - 1).max(0) as usize)
@@ -3455,122 +3804,112 @@ pub fn apply_function_scalar(
                 .map(|i| Value::Long(i as i64 + start.max(1)))
                 .unwrap_or(Value::Null))
         }
-        "array_cat" => {
-            let mut out: Vec<Option<String>> = Vec::new();
-            for arg in args {
-                if let Some(s) = scalar_to_text_string(*arg, dict) {
-                    out.extend(super::array_value::require_array(&s, "array_cat")?);
+        "array_cat" | "__array_cat_op" => {
+            // PostgreSQL array concatenation: a NULL array operand is
+            // the empty array (both NULL stays NULL); incompatible
+            // shapes are error 2202E ("cannot concatenate incompatible
+            // arrays").
+            let a = array_node_arg(args.first().copied().unwrap_or(ScalarRef::Null), dict)?;
+            let b = array_node_arg(args.get(1).copied().unwrap_or(ScalarRef::Null), dict)?;
+            match (a, b) {
+                (None, None) => Ok(Value::Null),
+                (Some(n), None) | (None, Some(n)) => {
+                    Ok(Value::Text(super::array_value::format_nested(&n)))
+                }
+                (Some(a), Some(b)) => {
+                    let cat = super::array_value::cat(a, b).ok_or_else(|| {
+                        Error::TypeError("cannot concatenate incompatible arrays".to_string())
+                    })?;
+                    Ok(Value::Text(super::array_value::format_nested(&cat)))
                 }
             }
-            Ok(Value::Text(super::array_value::format(&out)))
         }
-        "array_append" | "array_prepend" => {
+        "array_append" | "array_prepend" | "__array_append_op" | "__array_prepend_op" => {
             // PostgreSQL: array_append(anyarray, anyelement) but
-            // array_prepend(anyelement, anyarray) — the element comes first.
-            let (arr, elem) = if name == "array_prepend" {
-                (args.get(1).copied(), args.first().copied())
+            // array_prepend(anyelement, anyarray) — the element comes
+            // first. A NULL array operand is the empty array; the
+            // (possibly NULL) element is appended/prepended. Only
+            // zero/one-dimensional arrays accept an element.
+            let prepend = name.contains("prepend");
+            let (arr, arr_ty, elem, elem_ty_src) = if prepend {
+                (
+                    args.get(1).copied().unwrap_or(ScalarRef::Null),
+                    arg_tys.get(1).copied().unwrap_or(SqlType::Null),
+                    args.first().copied().unwrap_or(ScalarRef::Null),
+                    arg_tys.first().copied().unwrap_or(SqlType::Null),
+                )
             } else {
-                (args.first().copied(), args.get(1).copied())
+                (
+                    args.first().copied().unwrap_or(ScalarRef::Null),
+                    arg_tys.first().copied().unwrap_or(SqlType::Null),
+                    args.get(1).copied().unwrap_or(ScalarRef::Null),
+                    arg_tys.get(1).copied().unwrap_or(SqlType::Null),
+                )
             };
-            let arr = arr.unwrap_or(ScalarRef::Null);
-            let s = scalar_to_text_string(arr, dict).unwrap_or_default();
-            let mut out = super::array_value::require_array(&s, name)?;
-            let value = match elem {
-                None => None,
-                Some(e) => scalar_to_text_string(e, dict),
+            let _ = arr_ty;
+            let mut node = match array_node_arg(arr, dict)? {
+                Some(n) => n,
+                None => super::array_value::Node::List(Vec::new()),
             };
-            if name == "array_prepend" {
-                out.insert(0, value);
-            } else {
-                out.push(value);
+            let shape = super::array_value::uniform_shape(&node).unwrap_or_default();
+            if shape.len() > 1 {
+                return Err(Error::TypeError(
+                    "argument must be empty or one-dimensional array".to_string(),
+                ));
             }
-            Ok(Value::Text(super::array_value::format(&out)))
-        }
-        "array_upper" => {
-            // Dimension 1 only: count top-level elements of the PG
-            // array-literal text (the form catalog array columns use).
-            let x = args.first().copied().unwrap_or(ScalarRef::Null);
-            let dim = args.get(1).copied().unwrap_or(ScalarRef::Null);
-            if x.is_null() || dim.is_null() {
-                return Ok(Value::Null);
-            }
-            if scalar_as_i64(dim) != Some(1) {
-                return Ok(Value::Null);
-            }
-            match scalar_to_text_string(x, dict) {
-                None => Ok(Value::Null),
-                Some(s) => {
-                    let inner = s.trim().trim_start_matches('{').trim_end_matches('}');
-                    if inner.trim().is_empty() {
-                        return Ok(Value::Long(0));
+            let leaf = array_elem_leaf(elem, elem_ty_src, array_result_elem_ty(ty), dict)?;
+            match &mut node {
+                super::array_value::Node::List(items) => {
+                    if prepend {
+                        items.insert(0, super::array_value::Node::Leaf(leaf));
+                    } else {
+                        items.push(super::array_value::Node::Leaf(leaf));
                     }
-                    let mut depth = 0i32;
-                    let mut in_quotes = false;
-                    let mut count = 1i64;
-                    let mut prev = '\0';
-                    for c in inner.chars() {
-                        if in_quotes {
-                            if c == '"' && prev != '\\' {
-                                in_quotes = false;
-                            }
-                        } else {
-                            match c {
-                                '"' => in_quotes = true,
-                                '{' => depth += 1,
-                                '}' => depth -= 1,
-                                ',' if depth == 0 => count += 1,
-                                _ => {}
-                            }
-                        }
-                        prev = c;
-                    }
-                    Ok(Value::Long(count))
+                }
+                super::array_value::Node::Leaf(_) => {
+                    return Err(Error::TypeError(
+                        "argument must be empty or one-dimensional array".to_string(),
+                    ));
                 }
             }
+            Ok(Value::Text(super::array_value::format_nested(&node)))
         }
-        "array_length" => {
-            // Dimension 1 only, over the PG array-literal text form.
-            // Unlike array_upper (whose empty-array 0 the psql
-            // describe rewrites rely on), array_length follows
-            // PostgreSQL: NULL for a NULL or empty array. psql 17+
-            // \l and \dp test `array_length(acl, 1) = 0` to print
-            // '(none)' for an empty-but-present acl.
+        "array_upper" | "array_length" => {
+            // Over the PG array-literal text form, any dimension:
+            // the bound is the shape of that dimension (NULL when
+            // the array or dimension is absent). Unlike array_upper
+            // (whose empty-array 0 the psql describe rewrites rely
+            // on), array_length follows PostgreSQL: NULL for a NULL
+            // or empty array. psql 17+ \l and \dp test
+            // `array_length(acl, 1) = 0` to print '(none)' for an
+            // empty-but-present acl.
             let x = args.first().copied().unwrap_or(ScalarRef::Null);
             let dim = args.get(1).copied().unwrap_or(ScalarRef::Null);
             if x.is_null() || dim.is_null() {
                 return Ok(Value::Null);
             }
-            if scalar_as_i64(dim) != Some(1) {
+            let Some(d) = scalar_as_i64(dim) else {
                 return Ok(Value::Null);
-            }
+            };
             match scalar_to_text_string(x, dict) {
                 None => Ok(Value::Null),
                 Some(s) => {
-                    let inner = s.trim().trim_start_matches('{').trim_end_matches('}');
-                    if inner.trim().is_empty() {
+                    let node = super::array_value::require_nested(&s, name)?;
+                    let shape = super::array_value::uniform_shape(&node).unwrap_or_default();
+                    if shape.as_slice() == [0] {
+                        return Ok(if name == "array_upper" && d == 1 {
+                            Value::Long(0)
+                        } else {
+                            Value::Null
+                        });
+                    }
+                    if d < 1 {
                         return Ok(Value::Null);
                     }
-                    let mut depth = 0i32;
-                    let mut in_quotes = false;
-                    let mut count = 1i64;
-                    let mut prev = '\0';
-                    for c in inner.chars() {
-                        if in_quotes {
-                            if c == '"' && prev != '\\' {
-                                in_quotes = false;
-                            }
-                        } else {
-                            match c {
-                                '"' => in_quotes = true,
-                                '{' => depth += 1,
-                                '}' => depth -= 1,
-                                ',' if depth == 0 => count += 1,
-                                _ => {}
-                            }
-                        }
-                        prev = c;
+                    match shape.get((d - 1) as usize) {
+                        Some(&n) => Ok(Value::Long(n as i64)),
+                        None => Ok(Value::Null),
                     }
-                    Ok(Value::Long(count))
                 }
             }
         }
@@ -3586,12 +3925,112 @@ pub fn apply_function_scalar(
             if x.is_null() {
                 return Ok(Value::Null);
             }
-            Ok(Value::Text("esuyo".into()))
+            let ident = super::roles::current_identity();
+            let oid = scalar_as_i64(x);
+            let name = oid.and_then(|o| {
+                ident
+                    .catalog
+                    .roles
+                    .values()
+                    .find(|d| d.oid as i64 == o)
+                    .map(|d| d.name.clone())
+                    .or_else(|| {
+                        if o == 10 {
+                            Some(ident.bootstrap_user.clone())
+                        } else {
+                            None
+                        }
+                    })
+            });
+            Ok(match name {
+                Some(n) => Value::Text(n),
+                None => Value::Null,
+            })
         }
-        "has_table_privilege"
-        | "has_any_column_privilege"
-        | "has_column_privilege"
-        | "has_database_privilege"
+        "has_table_privilege" | "has_any_column_privilege" | "has_column_privilege" => {
+            // Forms: (table, priv), (table, column, priv),
+            // (user, table, priv), (user, table, column, priv).
+            let text_of = |i: usize| -> Option<String> {
+                args.get(i).and_then(|a| scalar_to_text_string(*a, dict))
+            };
+            let priv_bit_of = |s: &str| -> Option<u8> {
+                use super::roles::*;
+                Some(match s.trim().to_ascii_uppercase().as_str() {
+                    "SELECT" => PRIV_SELECT,
+                    "INSERT" => PRIV_INSERT,
+                    "UPDATE" => PRIV_UPDATE,
+                    "DELETE" => PRIV_DELETE,
+                    "TRUNCATE" => PRIV_TRUNCATE,
+                    "REFERENCES" => PRIV_REFERENCES,
+                    "TRIGGER" => PRIV_TRIGGER,
+                    "ALL" | "ALL PRIVILEGES" => PRIV_ALL,
+                    _ => return None,
+                })
+            };
+            let ident = super::roles::current_identity();
+            let cur = ident.current_user.clone();
+            let unpacked: Option<(String, String, Option<String>, String)> = match args.len() {
+                2 => text_of(0)
+                    .zip(text_of(1))
+                    .map(|(t, p)| (cur.clone(), t, None, p)),
+                3 if name == "has_table_privilege" => {
+                    // (user, table, priv): PG overloads are typed;
+                    // text forms here treat 3-arg as (user, table, priv).
+                    text_of(1)
+                        .zip(text_of(2))
+                        .map(|(t, p)| (text_of(0).unwrap_or_else(|| cur.clone()), t, None, p))
+                }
+                3 => text_of(0)
+                    .zip(text_of(2))
+                    .map(|(t, p)| (cur.clone(), t, text_of(1), p)),
+                4 => text_of(1)
+                    .zip(text_of(3))
+                    .map(|(t, p)| (text_of(0).unwrap_or_else(|| cur.clone()), t, text_of(2), p)),
+                _ => None,
+            };
+            let Some((user, table, column, priv_text)) = unpacked else {
+                return Ok(Value::Null);
+            };
+            let Some(bit) = priv_bit_of(&priv_text) else {
+                return Ok(Value::Null);
+            };
+            let table = table
+                .trim_matches('"')
+                .rsplit('.')
+                .next()
+                .unwrap_or(&table)
+                .to_string();
+            let snap = if user == ident.current_user {
+                (*ident).clone()
+            } else {
+                let (effective, superuser) = ident.catalog.effective_set(&user);
+                super::roles::IdentitySnapshot {
+                    session_user: user.clone(),
+                    current_user: user.clone(),
+                    effective,
+                    superuser,
+                    catalog: ident.catalog.clone(),
+                    bootstrap_user: ident.bootstrap_user.clone(),
+                    registered: ident.registered,
+                }
+            };
+            let cols: Option<Vec<String>> = column.map(|c| vec![c]);
+            let ok = if name == "has_any_column_privilege" && cols.is_none() {
+                // Table-level or any column grant of the privilege.
+                crate::Engine::snapshot_has_table_priv(&snap, &table, bit, None)
+                    || snap
+                        .catalog
+                        .column_grants
+                        .iter()
+                        .any(|((t, _, g), (bits, _))| {
+                            t == &table && snap.effective.contains(g) && bits & bit != 0
+                        })
+            } else {
+                crate::Engine::snapshot_has_table_priv(&snap, &table, bit, cols.as_deref())
+            };
+            Ok(Value::Bool(ok))
+        }
+        "has_database_privilege"
         | "has_schema_privilege"
         | "has_type_privilege"
         | "has_sequence_privilege"
@@ -3650,10 +4089,48 @@ pub fn apply_function_scalar(
         }
         "pg_has_role" => {
             if args.iter().any(|a| a.is_null()) {
-                Ok(Value::Null)
-            } else {
-                Ok(Value::Bool(true))
+                return Ok(Value::Null);
             }
+            let ident = super::roles::current_identity();
+            let text_of = |i: usize| -> Option<String> {
+                args.get(i).and_then(|a| scalar_to_text_string(*a, dict))
+            };
+            let resolve_user = |s: &str| -> String {
+                if let Ok(oid) = s.trim().parse::<i64>() {
+                    if let Some(d) = ident.catalog.roles.values().find(|d| d.oid as i64 == oid) {
+                        return d.name.clone();
+                    }
+                    if oid == 10 {
+                        return ident.bootstrap_user.clone();
+                    }
+                }
+                s.trim_matches('"').to_string()
+            };
+            let (user, role) = match args.len() {
+                1 => (
+                    ident.current_user.clone(),
+                    text_of(0).map(|s| resolve_user(&s)).unwrap_or_default(),
+                ),
+                _ => (
+                    text_of(0)
+                        .map(|s| resolve_user(&s))
+                        .unwrap_or_else(|| ident.current_user.clone()),
+                    text_of(1).map(|s| resolve_user(&s)).unwrap_or_default(),
+                ),
+            };
+            let user_super = ident
+                .catalog
+                .roles
+                .get(&user)
+                .map(|d| d.superuser)
+                .unwrap_or(
+                    user == ident.bootstrap_user && !ident.catalog.roles.contains_key(&user),
+                );
+            let ok = user_super
+                || user == role
+                || (user == ident.current_user && ident.effective.contains(&role))
+                || ident.catalog.is_member_of(&user, &role);
+            Ok(Value::Bool(ok))
         }
         "pg_cardinality_error" => {
             // Internal helper generated by correlated-subquery
@@ -3906,14 +4383,20 @@ pub fn apply_function_scalar(
                 None => return Ok(Value::Null),
             };
             let reg = super::sessions::registry();
+            let who = super::roles::current_identity().session_user.clone();
             let ok = if name == "pg_cancel_backend" {
-                reg.cancel_as(pid as i32, "esuyo")
+                reg.cancel_as(pid as i32, &who)
             } else {
-                reg.terminate_as(pid as i32, "esuyo")
+                reg.terminate_as(pid as i32, &who)
             };
             Ok(Value::Bool(ok))
         }
-        "current_user" | "session_user" | "user" => Ok(Value::Text("esuyo".into())),
+        "current_user" | "current_role" => Ok(Value::Text(
+            super::roles::current_identity().current_user.clone(),
+        )),
+        "session_user" | "user" => Ok(Value::Text(
+            super::roles::current_identity().session_user.clone(),
+        )),
         "greatest" | "least" => {
             // Postgres semantics: NULL arguments are ignored; the result
             // is NULL only when every argument is NULL.
@@ -3955,11 +4438,20 @@ pub fn apply_function_scalar(
             let x = args.first().copied().unwrap_or(ScalarRef::Null);
             match x {
                 ScalarRef::Null => Ok(Value::Null),
-                ScalarRef::Long(v) => Ok(Value::Long(match v.cmp(&0) {
-                    Ordering::Greater => 1,
-                    Ordering::Less => -1,
-                    Ordering::Equal => 0,
-                })),
+                ScalarRef::Long(v) => {
+                    let s = match v.cmp(&0) {
+                        Ordering::Greater => 1,
+                        Ordering::Less => -1,
+                        Ordering::Equal => 0,
+                    };
+                    // PG sign(int|real) returns float8; the planned
+                    // type (Float) drives the runtime value kind.
+                    Ok(if ty == SqlType::Float {
+                        Value::Float(s as f64)
+                    } else {
+                        Value::Long(s)
+                    })
+                }
                 ScalarRef::Float(f) => Ok(float_value(if f > 0.0 {
                     1.0
                 } else if f < 0.0 {
@@ -4036,6 +4528,14 @@ pub fn apply_function_scalar(
             }
             let xf = scalar_as_f64(x)
                 .ok_or_else(|| Error::TypeError("log10 requires a numeric argument".into()))?;
+            if xf < 0.0 {
+                return Err(Error::FloatDomain(
+                    "cannot take logarithm of a negative number".into(),
+                ));
+            }
+            if xf == 0.0 {
+                return Err(Error::FloatDomain("cannot take logarithm of zero".into()));
+            }
             Ok(float_value(xf.log10()))
         }
         "substring" | "substr" => {
@@ -4294,6 +4794,86 @@ pub fn apply_function_scalar(
                 Some(v) => Value::Text(v.to_json_text()),
             })
         }
+        "__json_exists" | "__json_exists_any" | "__json_exists_all" => {
+            // Internal helpers for the jsonb `?`/`?|`/`?&` operators.
+            // NULL on either side yields NULL; NULL array elements in
+            // `?|`/`?&` are ignored (PostgreSQL behaviour, probed).
+            let text = match scalar_to_text_string(args[0], dict) {
+                None => return Ok(Value::Null),
+                Some(t) => t,
+            };
+            let rhs = args.get(1).copied().unwrap_or(ScalarRef::Null);
+            if rhs.is_null() {
+                return Ok(Value::Null);
+            }
+            let root = super::json_value::parse_json(&text)?;
+            if name == "__json_exists" {
+                let key = match scalar_to_text_string(rhs, dict) {
+                    None => return Ok(Value::Null),
+                    Some(k) => k,
+                };
+                Ok(Value::Bool(super::json_value::jsonb_exists_key(
+                    &root, &key,
+                )))
+            } else {
+                let rhs_text = scalar_to_text_string(rhs, dict).unwrap_or_default();
+                let elems = super::array_value::parse(&rhs_text).ok_or_else(|| {
+                    Error::TypeError(format!("malformed array literal: {rhs_text:?}"))
+                })?;
+                let keys: Vec<&str> = elems.iter().filter_map(|e| e.as_deref()).collect();
+                let hit = if name == "__json_exists_any" {
+                    keys.iter()
+                        .any(|k| super::json_value::jsonb_exists_key(&root, k))
+                } else {
+                    keys.iter()
+                        .all(|k| super::json_value::jsonb_exists_key(&root, k))
+                };
+                Ok(Value::Bool(hit))
+            }
+        }
+        "__json_contains" => {
+            // Internal helper for the jsonb `@>`/`<@` operators.
+            let (Some(lt), Some(rt)) = (
+                scalar_to_text_string(args[0], dict),
+                scalar_to_text_string(args.get(1).copied().unwrap_or(ScalarRef::Null), dict),
+            ) else {
+                return Ok(Value::Null);
+            };
+            let a = super::json_value::parse_json(&lt)?;
+            let b = super::json_value::parse_json(&rt)?;
+            Ok(Value::Bool(super::json_value::jsonb_contains(&a, &b)))
+        }
+        "__json_get_path" | "__json_get_path_text" => {
+            // Internal helpers for the jsonb `#>`/`#>>` operators: the
+            // right operand is a text[] path.
+            let text = match scalar_to_text_string(args[0], dict) {
+                None => return Ok(Value::Null),
+                Some(t) => t,
+            };
+            let rhs = args.get(1).copied().unwrap_or(ScalarRef::Null);
+            if rhs.is_null() {
+                return Ok(Value::Null);
+            }
+            let rhs_text = scalar_to_text_string(rhs, dict).unwrap_or_default();
+            let elems = super::array_value::parse(&rhs_text).ok_or_else(|| {
+                Error::TypeError(format!("malformed array literal: {rhs_text:?}"))
+            })?;
+            if elems.iter().any(|e| e.is_none()) {
+                return Ok(Value::Null);
+            }
+            let path: Vec<super::json_value::PathStep> = elems
+                .into_iter()
+                .map(|e| super::json_value::PathStep::Key(e.expect("checked non-null above")))
+                .collect();
+            let found = super::json_value::extract_from_text(&text, &path)?;
+            Ok(match found {
+                None => Value::Null,
+                Some(ref v) if name == "__json_get_path_text" => {
+                    super::json_value::as_text(v).map_or(Value::Null, Value::Text)
+                }
+                Some(v) => Value::Text(v.to_jsonb_text()),
+            })
+        }
         other => match apply_extra(other, args, arg_tys, ty, dict, now_ns)? {
             Some(value) => Ok(value),
             None => Err(Error::Unsupported(format!("function {other}"))),
@@ -4316,14 +4896,16 @@ pub fn like_match(value: &str, pattern: &str, case_insensitive: bool) -> bool {
     let mut star_pi: Option<usize> = None;
     let mut star_si = 0usize;
     while si < value_chars.len() {
-        if pi < pattern_chars.len()
+        if pi < pattern_chars.len() && pattern_chars[pi] == '%' {
+            // Wildcard first (H1): a subject char of '%' must not be
+            // consumed as a literal match for the wildcard.
+            star_pi = Some(pi);
+            star_si = si;
+            pi += 1;
+        } else if pi < pattern_chars.len()
             && (pattern_chars[pi] == '_' || pattern_chars[pi] == value_chars[si])
         {
             si += 1;
-            pi += 1;
-        } else if pi < pattern_chars.len() && pattern_chars[pi] == '%' {
-            star_pi = Some(pi);
-            star_si = si;
             pi += 1;
         } else if let Some(sp) = star_pi {
             pi = sp + 1;
@@ -4479,11 +5061,15 @@ impl<'a> Vector<'a> {
                 _ => ScalarRef::Null,
             },
             Vector::FloatSlice(v) => match v.get(i) {
-                Some(x) if !x.is_nan() => ScalarRef::Float(*x),
+                // Canonical bits = storage NULL; an escaped payload
+                // is a computed NaN in a relation chunk (see
+                // `F64Col::get`).
+                Some(x) if x.to_bits() != crate::types::FLOAT_NULL_BITS => ScalarRef::Float(*x),
                 _ => ScalarRef::Null,
             },
             Vector::FloatVec(v) => match v.get(i) {
-                Some(Some(x)) if !x.is_nan() => ScalarRef::Float(*x),
+                // Computed vector: NaN is a genuine value (H7).
+                Some(Some(x)) => ScalarRef::Float(*x),
                 _ => ScalarRef::Null,
             },
             Vector::TimestampSlice(v) => match v.get(i) {
@@ -4579,13 +5165,13 @@ impl<'a> Vector<'a> {
             Vector::LongSlice(v) => v.len() < n || v[..n].contains(&LONG_NULL),
             Vector::LongVec(v) => v.len() < n || v[..n].iter().any(|x| x.is_none()),
             Vector::RealSlice(v) => v.len() < n || v[..n].iter().any(|x| x.is_nan()),
-            Vector::FloatSlice(v) => v.len() < n || v[..n].iter().any(|x| x.is_nan()),
-            Vector::FloatVec(v) => {
+            Vector::FloatSlice(v) => {
                 v.len() < n
                     || v[..n]
                         .iter()
-                        .any(|x| x.is_none() || x.is_some_and(|f| f.is_nan()))
+                        .any(|x| x.to_bits() == crate::types::FLOAT_NULL_BITS)
             }
+            Vector::FloatVec(v) => v.len() < n || v[..n].iter().any(|x| x.is_none()),
             Vector::TimestampSlice(v) => v.len() < n || v[..n].contains(&TIMESTAMP_NULL),
             Vector::TimestampVec(v) => v.len() < n || v[..n].iter().any(|x| x.is_none()),
             Vector::SymbolSlice(v) => v.len() < n || v[..n].contains(&SYMBOL_NULL),
@@ -4782,17 +5368,14 @@ pub fn build_typed_vector(values: Vec<Value>, ty: SqlType) -> Result<Vector<'sta
                 })
                 .collect::<Result<Vec<Option<i64>>>>()?,
         ),
+        // Computed NaN is a genuine FloatVec value (Some), distinct
+        // from NULL (None) — H7. Storage NaNs never arrive as
+        // Value::Float.
         SqlType::Real => Vector::FloatVec(
             values
                 .into_iter()
                 .map(|v| match v {
-                    Value::Float(f) => {
-                        if f.is_nan() {
-                            None
-                        } else {
-                            Some(f64::from(f as f32))
-                        }
-                    }
+                    Value::Float(f) => Some(f64::from(f as f32)),
                     Value::Long(x) => Some(f64::from(x as f32)),
                     _ => None,
                 })
@@ -4802,13 +5385,7 @@ pub fn build_typed_vector(values: Vec<Value>, ty: SqlType) -> Result<Vector<'sta
             values
                 .into_iter()
                 .map(|v| match v {
-                    Value::Float(f) => {
-                        if f.is_nan() {
-                            None
-                        } else {
-                            Some(f)
-                        }
-                    }
+                    Value::Float(f) => Some(f),
                     Value::Long(x) => Some(x as f64),
                     _ => None,
                 })
@@ -5016,16 +5593,21 @@ impl F64Col<'_> {
         match self {
             F64Col::Slice(s) => {
                 let v = s[i];
-                (!v.is_nan()).then_some(v)
+                // Only the canonical quiet-NaN pattern is the NULL
+                // sentinel. Storage slices carry nothing else (any
+                // stored NaN is written canonical), and executor
+                // relation chunks mark a *computed* NaN with an
+                // escaped payload (see FLOAT_NULL_BITS), which must
+                // read here as a genuine value — this is what lets
+                // `stddev`/`avg` over a VALUES/derived column see a
+                // computed NaN instead of skipping it as NULL.
+                (v.to_bits() != crate::types::FLOAT_NULL_BITS).then_some(v)
             }
             F64Col::Real(s) => {
                 let v = s[i];
                 (!v.is_nan()).then_some(f64::from(v))
             }
-            F64Col::Opt(s) => match s[i] {
-                Some(f) if !f.is_nan() => Some(f),
-                _ => None,
-            },
+            F64Col::Opt(s) => s[i],
             F64Col::Const(c) => *c,
         }
     }
@@ -5092,9 +5674,7 @@ pub(crate) fn f64_col<'a>(v: &'a Vector<'a>) -> Option<F64Col<'a>> {
         Vector::FloatSlice(s) => Some(F64Col::Slice(s)),
         Vector::RealSlice(s) => Some(F64Col::Real(s)),
         Vector::FloatVec(s) => Some(F64Col::Opt(s)),
-        Vector::Const(Value::Float(f)) => {
-            Some(F64Col::Const(if f.is_nan() { None } else { Some(*f) }))
-        }
+        Vector::Const(Value::Float(f)) => Some(F64Col::Const(Some(*f))),
         Vector::Const(Value::Null) => Some(F64Col::Const(None)),
         _ => None,
     }
@@ -5117,6 +5697,42 @@ pub(crate) fn num_col<'a>(v: &'a Vector<'a>) -> Option<NumCol<'a>> {
     i64_col(v)
         .map(NumCol::I)
         .or_else(|| f64_col(v).map(NumCol::F))
+}
+
+/// `f64` operand source for the Float/Real typed kernels: the plain
+/// integer/float column views, or any exact-decimal vector read
+/// through `Decimal::to_f64` (the same conversion `scalar_as_f64`
+/// applies per row — fixed-tier coefficients and materialised
+/// decimals included). Without the decimal arm, a PG-float result
+/// over a numeric operand (`px * 1.0`, `bsz * 1.0 / (bsz + asz)`)
+/// declined the typed kernel and fell back to per-row scalar
+/// `Decimal` arithmetic.
+enum F64Src<'a> {
+    Num(NumCol<'a>),
+    Dec(&'a Vector<'a>),
+}
+
+impl F64Src<'_> {
+    #[inline]
+    fn get(&self, i: usize) -> Option<f64> {
+        match self {
+            F64Src::Num(c) => c.get_f64(i),
+            F64Src::Dec(v) => vector_decimal_at(v, i).and_then(|d| {
+                let f = d.to_f64();
+                (!f.is_nan()).then_some(f)
+            }),
+        }
+    }
+}
+
+fn f64_src<'a>(v: &'a Vector<'a>) -> Option<F64Src<'a>> {
+    if let Some(c) = num_col(v) {
+        Some(F64Src::Num(c))
+    } else if vector_decimal_capable(v) {
+        Some(F64Src::Dec(v))
+    } else {
+        None
+    }
 }
 
 /// Exact decimal at row `i` of a numeric-family vector (`None` for
@@ -5154,7 +5770,7 @@ pub(crate) fn vector_decimal_at(v: &Vector<'_>, i: usize) -> Option<Decimal> {
         Vector::LongVec(s) => s.get(i).copied().flatten().map(Decimal::from_i64),
         Vector::FloatSlice(s) => s
             .get(i)
-            .filter(|x| !x.is_nan())
+            .filter(|x| x.to_bits() != crate::types::FLOAT_NULL_BITS)
             .map(|x| Decimal::from_f64(*x)),
         Vector::RealSlice(s) => s
             .get(i)
@@ -5237,9 +5853,7 @@ fn cmp_f64_tri(op: BinaryOp, a: &F64Col<'_>, b: &F64Col<'_>, len: usize) -> Vec<
     let mut out = Vec::with_capacity(len);
     for i in 0..len {
         out.push(match (a.get(i), b.get(i)) {
-            (Some(x), Some(y)) => {
-                tri_hit(cmp_hit(op, x.partial_cmp(&y).unwrap_or(Ordering::Equal)))
-            }
+            (Some(x), Some(y)) => tri_hit(cmp_hit(op, cmp_f64_pg(x, y))),
             _ => -1,
         });
     }
@@ -5268,7 +5882,7 @@ fn i64_exact_as_f64(x: i64) -> bool {
 /// `None` means SQL NULL.
 pub(crate) fn const_f64_of(v: &Value) -> Option<Option<f64>> {
     match v {
-        Value::Float(f) => Some(if f.is_nan() { None } else { Some(*f) }),
+        Value::Float(f) => Some(Some(*f)),
         Value::Long(x) if i64_exact_as_f64(*x) => Some(Some(*x as f64)),
         Value::Null => Some(None),
         _ => None,
@@ -5282,7 +5896,9 @@ pub(crate) fn const_i64_of(v: &Value) -> Option<Option<i64>> {
         Value::Long(x) | Value::Timestamp(x) => Some(Some(*x)),
         Value::Float(f) => {
             if f.is_nan() {
-                Some(None)
+                // A NaN constant is a genuine value (PG ordering), not
+                // NULL: decline so the caller uses the generic path.
+                None
             } else if *f == f.trunc()
                 && *f >= -9_223_372_036_854_775_808.0
                 && *f < 9_223_372_036_854_775_808.0
@@ -5298,37 +5914,81 @@ pub(crate) fn const_i64_of(v: &Value) -> Option<Option<i64>> {
 }
 
 /// Float slice vs constant comparison kernel: the operator is matched
-/// once, outside the row loop. NaN is NULL.
+/// once, outside the row loop. Only the canonical quiet-NaN bits are
+/// NULL (storage sentinel); a genuine NaN (escaped payload in a
+/// relation chunk, or any payload in a computed slice) compares under
+/// PostgreSQL ordering: NaN equals NaN and is greater than every
+/// non-NaN value, including ±Inf. The per-element form is the
+/// branch-free equivalent of `cmp_hit(op, cmp_f64_pg(v, c))` (see
+/// [`cmp_f64_const_hit`]); a NaN constant is dispatched once above.
 #[inline]
+#[allow(clippy::eq_op)] // `v != v` is the NaN test the `>`/`>=` arms need
 fn cmp_f64_slice_const(s: &[f64], c: f64, op: BinaryOp) -> Vec<i8> {
+    let is_null = |v: f64| v.to_bits() == crate::types::FLOAT_NULL_BITS;
+    // A NaN constant is dispatched once, outside the loop: every
+    // non-NaN `v` is Less than it and a genuine NaN `v` is Equal
+    // (see `cmp_f64_const_hit`). The hot non-NaN-`c` arms below use
+    // plain IEEE compares (plus `v != v` for `>`/`>=`, where a NaN
+    // `v` wins under PG ordering) so the loop vectorises exactly
+    // like the pre-round-4 kernel; semantics are unchanged.
+    if c.is_nan() {
+        return match op {
+            BinaryOp::Eq | BinaryOp::GtEq => s
+                .iter()
+                .map(|&v| if is_null(v) { -1 } else { tri_hit(v.is_nan()) })
+                .collect(),
+            BinaryOp::NotEq | BinaryOp::Lt => s
+                .iter()
+                .map(|&v| if is_null(v) { -1 } else { tri_hit(!v.is_nan()) })
+                .collect(),
+            BinaryOp::LtEq => s.iter().map(|&v| if is_null(v) { -1 } else { 1 }).collect(),
+            BinaryOp::Gt => s.iter().map(|&v| if is_null(v) { -1 } else { 0 }).collect(),
+            _ => s
+                .iter()
+                .map(|&v| if !is_null(v) { 0 } else { -1 })
+                .collect(),
+        };
+    }
     match op {
         BinaryOp::Eq => s
             .iter()
-            .map(|&v| if !v.is_nan() { tri_hit(v == c) } else { -1 })
+            .map(|&v| if is_null(v) { -1 } else { tri_hit(v == c) })
             .collect(),
         BinaryOp::NotEq => s
             .iter()
-            .map(|&v| if !v.is_nan() { tri_hit(v != c) } else { -1 })
+            .map(|&v| if is_null(v) { -1 } else { tri_hit(v != c) })
             .collect(),
         BinaryOp::Lt => s
             .iter()
-            .map(|&v| if !v.is_nan() { tri_hit(v < c) } else { -1 })
+            .map(|&v| if is_null(v) { -1 } else { tri_hit(v < c) })
             .collect(),
         BinaryOp::LtEq => s
             .iter()
-            .map(|&v| if !v.is_nan() { tri_hit(v <= c) } else { -1 })
+            .map(|&v| if is_null(v) { -1 } else { tri_hit(v <= c) })
             .collect(),
         BinaryOp::Gt => s
             .iter()
-            .map(|&v| if !v.is_nan() { tri_hit(v > c) } else { -1 })
+            .map(|&v| {
+                if is_null(v) {
+                    -1
+                } else {
+                    tri_hit((v > c) | (v != v))
+                }
+            })
             .collect(),
         BinaryOp::GtEq => s
             .iter()
-            .map(|&v| if !v.is_nan() { tri_hit(v >= c) } else { -1 })
+            .map(|&v| {
+                if is_null(v) {
+                    -1
+                } else {
+                    tri_hit((v >= c) | (v != v))
+                }
+            })
             .collect(),
         _ => s
             .iter()
-            .map(|&v| if !v.is_nan() { 0 } else { -1 })
+            .map(|&v| if !is_null(v) { 0 } else { -1 })
             .collect(),
     }
 }
@@ -5726,7 +6386,8 @@ fn tri_to_boolvec(tri: Vec<i8>) -> Vector<'static> {
 
 /// Typed arithmetic over numeric columns. Mirrors `apply_binary_scalar`
 /// exactly (NULL propagation first, then checked integer ops with
-/// division-by-zero errors; IEEE float ops with NaN→NULL via `None`).
+/// division-by-zero errors; float division-by-zero and finite-input
+/// overflow are errors too; computed NaN stays a value).
 /// Returns `Ok(None)` when no typed kernel applies.
 fn typed_arith(
     op: BinaryOp,
@@ -5751,64 +6412,87 @@ fn typed_arith(
     }
     match result_ty {
         SqlType::Float => {
-            let a = num_col(lv)?;
-            let b = num_col(rv)?;
+            let a = f64_src(lv)?;
+            let b = f64_src(rv)?;
             // Slice×slice fast path (the common gathered/storage
             // shape): zip directly instead of per-row enum dispatch,
             // with the operator selected once outside the loop.
+            // Storage NaN inputs are NULL (None); computed NaN
+            // results are genuine values (Some(NaN)). Division by
+            // zero is a 22012 error and finite-input overflow a
+            // 22003 error, mirroring `apply_binary_scalar`.
             fn zip_arith<F: Fn(f64, f64) -> f64>(
                 x: &[f64],
                 y: &[f64],
                 len: usize,
+                is_div_op: bool,
                 f: F,
-            ) -> Vec<Option<f64>> {
+            ) -> Result<Vec<Option<f64>>> {
                 let n = x.len().min(y.len()).min(len);
-                let mut out: Vec<Option<f64>> = x[..n]
-                    .iter()
-                    .zip(y[..n].iter())
-                    .map(|(&p, &q)| {
-                        if p.is_nan() || q.is_nan() {
-                            None
-                        } else {
-                            let v = f(p, q);
-                            (!v.is_nan()).then_some(v)
-                        }
-                    })
-                    .collect();
-                out.resize(len, None);
-                out
-            }
-            if let (NumCol::F(F64Col::Slice(x)), NumCol::F(F64Col::Slice(y))) = (&a, &b) {
-                let out = match op {
-                    BinaryOp::Plus => zip_arith(x, y, len, |p, q| p + q),
-                    BinaryOp::Minus => zip_arith(x, y, len, |p, q| p - q),
-                    BinaryOp::Multiply => zip_arith(x, y, len, |p, q| p * q),
-                    BinaryOp::Divide => zip_arith(x, y, len, |p, q| p / q),
-                    BinaryOp::Modulo => zip_arith(x, y, len, |p, q| p % q),
-                    _ => Vec::new(),
-                };
-                if !out.is_empty() || len == 0 {
-                    return Some(Ok(Vector::FloatVec(out)));
-                }
-            }
-            let mut out = Vec::with_capacity(len);
-            for i in 0..len {
-                out.push(match (a.get_f64(i), b.get_f64(i)) {
-                    (Some(x), Some(y)) => {
-                        let v = match op {
-                            BinaryOp::Plus => x + y,
-                            BinaryOp::Minus => x - y,
-                            BinaryOp::Multiply => x * y,
-                            BinaryOp::Divide => x / y,
-                            BinaryOp::Modulo => x % y,
-                            _ => return None,
-                        };
-                        (!v.is_nan()).then_some(v)
+                let mut out: Vec<Option<f64>> = Vec::with_capacity(len);
+                for (&p, &q) in x[..n].iter().zip(y[..n].iter()) {
+                    // Only the canonical quiet-NaN bits are the storage
+                    // NULL sentinel; a genuine NaN (escaped payload)
+                    // propagates through the arithmetic like PG.
+                    if p.to_bits() == crate::types::FLOAT_NULL_BITS
+                        || q.to_bits() == crate::types::FLOAT_NULL_BITS
+                    {
+                        out.push(None);
+                        continue;
                     }
-                    _ => None,
-                });
+                    if is_div_op && q == 0.0 && !p.is_nan() {
+                        return Err(Error::DivisionByZero);
+                    }
+                    let v = f(p, q);
+                    check_float_overflow(v, p, q)?;
+                    out.push(Some(v));
+                }
+                out.resize(len, None);
+                Ok(out)
             }
-            Some(Ok(Vector::FloatVec(out)))
+            if let (
+                F64Src::Num(NumCol::F(F64Col::Slice(x))),
+                F64Src::Num(NumCol::F(F64Col::Slice(y))),
+            ) = (&a, &b)
+            {
+                let is_div_op = matches!(op, BinaryOp::Divide | BinaryOp::Modulo);
+                let out = match op {
+                    BinaryOp::Plus => zip_arith(x, y, len, is_div_op, |p, q| p + q),
+                    BinaryOp::Minus => zip_arith(x, y, len, is_div_op, |p, q| p - q),
+                    BinaryOp::Multiply => zip_arith(x, y, len, is_div_op, |p, q| p * q),
+                    BinaryOp::Divide => zip_arith(x, y, len, is_div_op, |p, q| p / q),
+                    BinaryOp::Modulo => zip_arith(x, y, len, is_div_op, |p, q| p % q),
+                    _ => return None,
+                };
+                return Some(out.map(Vector::FloatVec));
+            }
+            Some((|| {
+                let mut out = Vec::with_capacity(len);
+                for i in 0..len {
+                    out.push(match (a.get(i), b.get(i)) {
+                        (Some(x), Some(y)) => {
+                            if matches!(op, BinaryOp::Divide | BinaryOp::Modulo) {
+                                check_float_divisor(x, y)?;
+                            }
+                            let v = match op {
+                                BinaryOp::Plus => x + y,
+                                BinaryOp::Minus => x - y,
+                                BinaryOp::Multiply => x * y,
+                                BinaryOp::Divide => x / y,
+                                BinaryOp::Modulo => x % y,
+                                _ => {
+                                    return Err(Error::TypeError(
+                                        "internal: non-arithmetic operator in arithmetic".into(),
+                                    ))
+                                }
+                            };
+                            Some(check_float_overflow(v, x, y)?)
+                        }
+                        _ => None,
+                    });
+                }
+                Ok(Vector::FloatVec(out))
+            })())
         }
         SqlType::Long => {
             // Timestamp difference: ts - ts -> long nanoseconds.
@@ -5873,13 +6557,16 @@ fn typed_arith(
         SqlType::Real => {
             // Mirror `apply_binary_scalar`'s Real arm exactly: f64
             // compute, one f32 rounding of the result.
-            let a = num_col(lv)?;
-            let b = num_col(rv)?;
+            let a = f64_src(lv)?;
+            let b = f64_src(rv)?;
             Some((|| {
                 let mut out = Vec::with_capacity(len);
                 for i in 0..len {
-                    out.push(match (a.get_f64(i), b.get_f64(i)) {
+                    out.push(match (a.get(i), b.get(i)) {
                         (Some(x), Some(y)) => {
+                            if matches!(op, BinaryOp::Divide | BinaryOp::Modulo) {
+                                check_float_divisor(x, y)?;
+                            }
                             let v = match op {
                                 BinaryOp::Plus => x + y,
                                 BinaryOp::Minus => x - y,
@@ -5892,11 +6579,11 @@ fn typed_arith(
                                     ))
                                 }
                             };
-                            if v.is_nan() {
-                                None
-                            } else {
-                                Some(f64::from(v as f32))
+                            let v32 = v as f32;
+                            if x.is_finite() && y.is_finite() && v32.is_infinite() {
+                                return Err(Error::Overflow("value out of range: overflow".into()));
                             }
+                            Some(f64::from(v32))
                         }
                         _ => None,
                     });
@@ -6199,7 +6886,10 @@ fn is_null_tri(v: &Vector<'_>, negated: bool, len: usize) -> Vec<i8> {
             s.iter().map(|o| hit(o.is_none())).collect()
         }
         Vector::RealSlice(s) => s.iter().map(|&x| hit(x.is_nan())).collect(),
-        Vector::FloatSlice(s) => s.iter().map(|&x| hit(x.is_nan())).collect(),
+        Vector::FloatSlice(s) => s
+            .iter()
+            .map(|&x| hit(x.to_bits() == crate::types::FLOAT_NULL_BITS))
+            .collect(),
         Vector::FloatVec(s) => s.iter().map(|o| hit(o.is_none())).collect(),
         Vector::SymbolSlice(s) => s.iter().map(|&x| hit(x == SYMBOL_NULL)).collect(),
         Vector::TextVec(s) => s.iter().map(|o| hit(o.is_none())).collect(),
@@ -6376,12 +7066,16 @@ fn typed_in_tri(
     if let Some(col) = f64_col(lv) {
         let mut set: Vec<f64> = Vec::with_capacity(elems.len());
         let mut saw_null_elem = false;
+        // A NaN element is a genuine value under PG ordering (NaN =
+        // NaN), never a NULL element: track it separately because
+        // `f64` equality in `set.contains` can never match it.
+        let mut saw_nan_elem = false;
         for e in elems {
             match e {
                 Vector::Const(Value::Null) => saw_null_elem = true,
                 Vector::Const(Value::Float(f)) => {
                     if f.is_nan() {
-                        saw_null_elem = true;
+                        saw_nan_elem = true;
                     } else {
                         set.push(*f);
                     }
@@ -6394,7 +7088,11 @@ fn typed_in_tri(
         for i in 0..len {
             out.push(match col.get(i) {
                 None => finish(false, saw_null_elem, true),
-                Some(x) => finish(set.contains(&x), saw_null_elem, false),
+                Some(x) => finish(
+                    set.contains(&x) || (saw_nan_elem && x.is_nan()),
+                    saw_null_elem,
+                    false,
+                ),
             });
         }
         return Some(out);
@@ -7034,10 +7732,38 @@ pub fn eval_expr<'a>(expr: &Expr, chunk: &ChunkView<'a>) -> Result<Vector<'a>> {
                     }
                 }
             }
-            let mut arg_vecs = Vec::with_capacity(args.len());
-            for a in args {
-                arg_vecs.push(eval_expr(a, chunk)?);
-            }
+            let arg_result: Result<Vec<Vector<'a>>> =
+                args.iter().map(|a| eval_expr(a, chunk)).collect();
+            let arg_vecs = match arg_result {
+                Ok(v) => v,
+                Err(e)
+                    if is_division_by_zero(&e)
+                        && matches!(name.as_str(), "coalesce" | "ifnull") =>
+                {
+                    // PostgreSQL evaluates COALESCE arguments lazily, in
+                    // order, and stops at the first non-NULL result: a
+                    // division by zero in a later argument must not error
+                    // for a row an earlier argument already satisfies
+                    // (and a division by zero in the argument that *is*
+                    // evaluated still errors, via the per-row eval).
+                    let mut values = Vec::with_capacity(chunk.len);
+                    for i in 0..chunk.len {
+                        let row = row_chunk(chunk, i);
+                        let mut chosen = Value::Null;
+                        for a in args {
+                            let v = eval_expr(a, &row)?;
+                            let s = v.get_scalar(0, row.dict);
+                            if !s.is_null() {
+                                chosen = s.to_value(row.dict);
+                                break;
+                            }
+                        }
+                        values.push(cast_scalar(value_scalar(&chosen), *ty, chunk.dict)?);
+                    }
+                    return build_typed_vector(values, *ty);
+                }
+                Err(e) => return Err(e),
+            };
             // Vectorised AT TIME ZONE / timezone(zone, ts) with a
             // constant zone and a timestamp column: parse the zone once
             // per chunk and convert the slice directly (review tz5 perf:
@@ -7384,6 +8110,154 @@ pub fn eval_expr<'a>(expr: &Expr, chunk: &ChunkView<'a>) -> Result<Vector<'a>> {
         | Expr::Exists { .. } => Err(Error::Unsupported(
             "subquery was not rewritten before evaluation (internal)".into(),
         )),
+    }
+}
+
+/// Whether `e` is the deferrable division-by-zero error (`22012`).
+/// PostgreSQL raises it only when the division actually executes for
+/// a row that reaches the result; the vectorised kernels evaluate a
+/// whole chunk before the executor applies its WHERE mask, so the
+/// mask-aware entry points below re-evaluate per surviving row instead
+/// of propagating the chunk-wide error (review F-5-1).
+pub(crate) fn is_division_by_zero(e: &Error) -> bool {
+    matches!(e, Error::DivisionByZero)
+}
+
+/// Evaluate `expr` over `chunk`, but only *commit* rows for which
+/// `keep(i)` holds: when the vectorised evaluation fails with division
+/// by zero, fall back to per-row evaluation of the surviving rows
+/// (exactly PostgreSQL's row-at-a-time semantics for the rows that
+/// reach the result) and leave the other lanes NULL. Used by the
+/// executor choke points that compute a WHERE mask before evaluating
+/// projections, group keys, aggregate arguments and ORDER BY keys, so
+/// `SELECT a/b FROM p WHERE b <> 0` no longer errors on a discarded
+/// row. The fast path is untouched when no division by zero occurs.
+pub fn eval_expr_for_rows<'a>(
+    expr: &Expr,
+    chunk: &ChunkView<'a>,
+    keep: &dyn Fn(usize) -> bool,
+) -> Result<Vector<'a>> {
+    match eval_expr(expr, chunk) {
+        Ok(v) => Ok(v),
+        Err(e) if is_division_by_zero(&e) => {
+            let mut values = vec![Value::Null; chunk.len];
+            for (i, slot) in values.iter_mut().enumerate() {
+                if !keep(i) {
+                    continue;
+                }
+                let row = row_chunk(chunk, i);
+                let v = eval_expr(expr, &row)?;
+                *slot = v.get_scalar(0, row.dict).to_value(row.dict);
+            }
+            build_typed_vector(values, expr.ty())
+        }
+        Err(e) => Err(e),
+    }
+}
+
+/// One-row tri-state evaluation with PostgreSQL AND/OR short-circuit:
+/// the right operand of `AND` is not evaluated for a row the left
+/// operand already rejects (and symmetrically for `OR`), so a guarded
+/// division (`b <> 0 AND a/b > 1`) only errors on rows that reach it.
+/// Only used as the division-by-zero fallback of [`eval_tri_for_rows`].
+fn tri_eval_row(expr: &Expr, row: &ChunkView<'_>) -> Result<i8> {
+    match expr {
+        Expr::Binary {
+            op: BinaryOp::And,
+            left,
+            right,
+            ..
+        } => {
+            let l = tri_eval_row(left, row)?;
+            if l == 0 {
+                return Ok(0);
+            }
+            let r = tri_eval_row(right, row)?;
+            Ok(match and3(tri_bool(l), tri_bool(r)) {
+                Some(true) => 1,
+                Some(false) => 0,
+                None => -1,
+            })
+        }
+        Expr::Binary {
+            op: BinaryOp::Or,
+            left,
+            right,
+            ..
+        } => {
+            let l = tri_eval_row(left, row)?;
+            if l == 1 {
+                return Ok(1);
+            }
+            let r = tri_eval_row(right, row)?;
+            Ok(match (l, r) {
+                (1, _) | (_, 1) => 1,
+                (0, 0) => 0,
+                _ => -1,
+            })
+        }
+        Expr::Unary {
+            op: UnaryOp::Not,
+            expr,
+            ..
+        } => Ok(-tri_eval_row(expr, row)?),
+        Expr::Binary {
+            op, left, right, ..
+        } if matches!(
+            op,
+            BinaryOp::Eq
+                | BinaryOp::NotEq
+                | BinaryOp::Lt
+                | BinaryOp::LtEq
+                | BinaryOp::Gt
+                | BinaryOp::GtEq
+        ) =>
+        {
+            let lv = eval_expr(left, row)?;
+            let rv = eval_expr(right, row)?;
+            let t = generic_cmp_tri(*op, &lv, &rv, left.ty(), right.ty(), row)?;
+            Ok(t.first().copied().unwrap_or(-1))
+        }
+        _ => {
+            let t = eval_tri(expr, row)?;
+            Ok(t.first().copied().unwrap_or(-1))
+        }
+    }
+}
+
+fn tri_bool(t: i8) -> Option<bool> {
+    match t {
+        1 => Some(true),
+        0 => Some(false),
+        _ => None,
+    }
+}
+
+/// [`eval_tri`] with the division-by-zero deferral of
+/// [`eval_expr_for_rows`]: rows `keep(i)` rejects are never evaluated
+/// (their lanes read NULL, which the WHERE mask treats as dropped),
+/// and AND/OR short-circuit per evaluated row. Used for WHERE masks,
+/// where the predicate itself executes for every scanned row that is
+/// not tombstoned.
+pub fn eval_tri_for_rows(
+    expr: &Expr,
+    chunk: &ChunkView<'_>,
+    keep: &dyn Fn(usize) -> bool,
+) -> Result<Vec<i8>> {
+    match eval_tri(expr, chunk) {
+        Ok(t) => Ok(t),
+        Err(e) if is_division_by_zero(&e) => {
+            let mut out = vec![-1i8; chunk.len];
+            for (i, slot) in out.iter_mut().enumerate() {
+                if !keep(i) {
+                    continue;
+                }
+                let row = row_chunk(chunk, i);
+                *slot = tri_eval_row(expr, &row)?;
+            }
+            Ok(out)
+        }
+        Err(e) => Err(e),
     }
 }
 
@@ -8001,6 +8875,95 @@ mod tests {
         assert!(!like_match("aab", "%ac", false));
     }
 
+    /// Round-5 speed fix: the branch-free constant-comparison forms
+    /// must agree with `cmp_hit(op, cmp_f64_pg(v, c))` for every
+    /// operator and every (value, constant) pair over finite, ±Inf,
+    /// NaN (several payloads, incl. the canonical NULL bits and the
+    /// escaped relation payload), ±0.0 and denormals; the slice
+    /// kernel must additionally map only the canonical bits to NULL.
+    #[test]
+    fn cmp_f64_const_hit_matches_pg_ordering() {
+        let vals: Vec<f64> = vec![
+            0.0,
+            -0.0,
+            1.0,
+            -1.0,
+            500.0,
+            -500.5,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            f64::NAN,
+            f64::from_bits(0x7ff8_0000_0000_0001), // escaped genuine NaN
+            f64::from_bits(0xfff8_0000_0000_0000), // negative quiet NaN
+            f64::from_bits(0x7ff0_0000_0000_0001), // signalling payload
+            f64::from_bits(1),                     // denormal
+            f64::MAX,
+            f64::MIN_POSITIVE,
+        ];
+        let consts: Vec<f64> = vals.clone();
+        let ops = [
+            BinaryOp::Eq,
+            BinaryOp::NotEq,
+            BinaryOp::Lt,
+            BinaryOp::LtEq,
+            BinaryOp::Gt,
+            BinaryOp::GtEq,
+        ];
+        for &v in &vals {
+            for &c in &consts {
+                for op in ops {
+                    assert_eq!(
+                        cmp_f64_const_hit(v, c, op),
+                        cmp_hit(op, cmp_f64_pg(v, c)),
+                        "v={v:?} ({:#x}) c={c:?} ({:#x}) op={op:?}",
+                        v.to_bits(),
+                        c.to_bits()
+                    );
+                }
+            }
+        }
+        // Slice kernel: canonical NULL bits -> -1, everything else
+        // follows PG ordering (round-4 semantics, unchanged).
+        let slice: Vec<f64> = vals
+            .iter()
+            .copied()
+            .chain(std::iter::once(f64::from_bits(
+                crate::types::FLOAT_NULL_BITS,
+            )))
+            .collect();
+        for &c in &consts {
+            for op in ops {
+                let expect: Vec<i8> = slice
+                    .iter()
+                    .map(|&v| {
+                        if v.to_bits() == crate::types::FLOAT_NULL_BITS {
+                            -1
+                        } else {
+                            tri_hit(cmp_hit(op, cmp_f64_pg(v, c)))
+                        }
+                    })
+                    .collect();
+                assert_eq!(
+                    cmp_f64_slice_const(&slice, c, op),
+                    expect,
+                    "c={c:?} op={op:?}"
+                );
+            }
+        }
+        // Non-comparison operators keep the round-4 default arm.
+        for &c in &consts {
+            let out = cmp_f64_slice_const(&slice, c, BinaryOp::Plus);
+            for (i, &v) in slice.iter().enumerate() {
+                let want = if v.to_bits() == crate::types::FLOAT_NULL_BITS {
+                    -1
+                } else {
+                    0
+                };
+                assert_eq!(out[i], want, "c={c:?} i={i}");
+            }
+        }
+    }
+
     #[test]
     fn three_valued_logic() {
         assert_eq!(and3(Some(false), None), Some(false));
@@ -8022,7 +8985,9 @@ mod tests {
             &dict,
         );
         assert!(matches!(err, Err(Error::DivisionByZero)));
-        let ok = apply_binary_scalar(
+        // PG: float division by zero errors (22012) too; only a NaN
+        // dividend yields NaN instead of an error.
+        let ferr = apply_binary_scalar(
             BinaryOp::Divide,
             ScalarRef::Float(1.0),
             ScalarRef::Float(0.0),
@@ -8030,8 +8995,21 @@ mod tests {
             SqlType::Float,
             SqlType::Float,
             &dict,
+        );
+        assert!(matches!(ferr, Err(Error::DivisionByZero)));
+        let nan = apply_binary_scalar(
+            BinaryOp::Divide,
+            ScalarRef::Float(f64::NAN),
+            ScalarRef::Float(0.0),
+            SqlType::Float,
+            SqlType::Float,
+            SqlType::Float,
+            &dict,
         )
-        .expect("float div");
-        assert_eq!(ok, Value::Float(f64::INFINITY));
+        .expect("NaN/0");
+        assert!(
+            matches!(nan, Value::Float(v) if v.is_nan()),
+            "NaN/0 must be NaN, got {nan:?}"
+        );
     }
 }

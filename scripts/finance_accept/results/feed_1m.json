@@ -1,0 +1,19 @@
+{
+ "phase": "feed",
+ "readers": {
+  "n_queries": 71,
+  "p50_s": 0.9874,
+  "p95_s": 11.2493,
+  "p99_s": 12.5548,
+  "max_s": 12.555,
+  "errors": [],
+  "rss_mb": 4731.55078125
+ },
+ "feed": {
+  "multi_rows": 341000,
+  "multi_rows_per_sec": 11267,
+  "single_rows": 931,
+  "errors": [],
+  "deleted_after": 341931
+ }
+}

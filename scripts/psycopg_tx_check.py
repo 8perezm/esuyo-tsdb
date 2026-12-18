@@ -102,12 +102,25 @@ def main():
         # Invisible to the observer until commit.
         check(observer.execute("SELECT COUNT(*) FROM t1").fetchone()[0] == 0,
               "observer sees nothing before commit")
-        # Delete and update inside the block keep working.
+        # Delete and update inside the block are transactional: visible
+        # to this session immediately, invisible to the observer until
+        # COMMIT, and no legacy "not covered" warning is emitted.
         cur.execute("DELETE FROM t2 WHERE sym = 'BBB'")
         cur.execute("UPDATE t1 SET px = 7.5 WHERE sym = 'AAA'")
-        check(any("UPDATE" in n and "not covered" in n for n in notices),
-              "UPDATE warning received: {!r}".format(notices))
+        check(not any(("UPDATE" in n or "DELETE" in n) and "not covered" in n
+                      for n in notices),
+              "no non-transactional DML warning: {!r}".format(notices))
+        cur.execute("SELECT px FROM t1 WHERE sym = 'AAA'")
+        check(cur.fetchone() == (7.5,), "own UPDATE read-your-own-writes")
+        cur.execute("SELECT COUNT(*) FROM t2")
+        check(cur.fetchone()[0] == 0, "own DELETE read-your-own-writes")
+        check(observer.execute("SELECT px FROM t1 WHERE sym = 'AAA'").fetchone() is None,
+              "observer t1 still invisible after in-block UPDATE")
+        check(observer.execute("SELECT COUNT(*) FROM t2").fetchone()[0] == 0,
+              "observer t2 still invisible after in-block DELETE")
         conn.commit()
+        check(observer.execute("SELECT px FROM t1 WHERE sym = 'AAA'").fetchone() == (7.5,),
+              "observer sees updated t1 after commit")
         cur.execute("SELECT sym, px FROM t1")
         check(cur.fetchone() == ("AAA", 7.5), "t1 after commit (own conn)")
         check(observer.execute("SELECT COUNT(*) FROM t1").fetchone()[0] == 1,

@@ -1,0 +1,49 @@
+{
+ "control_correct_scram": "R",
+ "control_server_first": "r=rawnonce7xTN8tQ2q1kqLpf3Ia8SPhHWT+,s=gcV1qc08OXLv0Kub5cfJJA==,i=4096",
+ "control_client_final": "c=biws,r=rawnonce7xTN8tQ2q1kqLpf3Ia8SPhHWT+,p=P17a8SWtXPTxrZjqkA69zDdYBmwalA797z2DSjvt+mQ=",
+ "proof_replay": {
+  "steps": [
+   "R",
+   "R",
+   "E"
+  ],
+  "error": {
+   "S": "FATAL",
+   "C": "08P01",
+   "M": "Failed to parse scram message: Nonce mismatch"
+  }
+ },
+ "cb_plus": {
+  "steps": [
+   "R",
+   "E"
+  ],
+  "error": {
+   "S": "FATAL",
+   "C": "08P01",
+   "M": "Unsupported SASL authentication method SCRAM-SHA-256-PLUS"
+  }
+ },
+ "saslprep_confusable": {
+  "types": [
+   "R",
+   "R",
+   "S",
+   "S",
+   "S",
+   "S",
+   "S",
+   "S"
+  ],
+  "error": null
+ },
+ "cleartext_downgrade": {
+  "ty": "E",
+  "error": {
+   "S": "FATAL",
+   "C": "08P01",
+   "M": "Failed to parse scram message: bootpw"
+  }
+ }
+}

@@ -1,0 +1,40 @@
+{
+ "initial_leader": 1,
+ "before_kill": {
+  "r_ok": [
+   "ok",
+   "[(1,)]"
+  ],
+  "r_no": [
+   "err",
+   "42501: permission denied for table rt"
+  ],
+  "r_rev": [
+   "err",
+   "42501: permission denied for table rt"
+  ]
+ },
+ "new_leader": 2,
+ "after_kill": {
+  "r_ok": [
+   "ok",
+   "[(1,), (2,)]"
+  ],
+  "r_no": [
+   "err",
+   "42501: permission denied for table rt"
+  ],
+  "r_rev": [
+   "err",
+   "42501: permission denied for table rt"
+  ]
+ },
+ "new_leader_grant": [
+  "ok",
+  "[(1,), (2,)]"
+ ],
+ "new_leader_revoke": [
+  "err",
+  "42501: permission denied for table rt"
+ ]
+}

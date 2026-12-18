@@ -305,6 +305,25 @@ impl crate::Engine {
                 name: "QUERY PLAN".to_string(),
                 ty: SqlType::Text,
             }],
+            LogicalPlan::Backup { .. } => [
+                "dest",
+                "wal_seq",
+                "term",
+                "files",
+                "bytes",
+                "source_corrupt",
+            ]
+            .iter()
+            .enumerate()
+            .map(|(i, name)| ResultColumnDesc {
+                name: name.to_string(),
+                ty: if i == 0 || i == 5 {
+                    SqlType::Text
+                } else {
+                    SqlType::Long
+                },
+            })
+            .collect(),
             LogicalPlan::Insert(insert) => insert
                 .returning
                 .iter()
@@ -417,6 +436,9 @@ impl crate::Engine {
         token: Option<std::sync::Arc<crate::sql::CancelToken>>,
     ) -> Result<QueryResult> {
         super::cancel::check_token(token.as_deref())?;
+        if let Some(r) = self.try_role_statement(sql, token.as_deref()) {
+            return r;
+        }
         // Phase 7b fast INSERT for prepared/extended executes:
         // literal+placeholder templates append directly. Parameter
         // count mismatches and other shapes fall back to the AST
@@ -1304,8 +1326,9 @@ pub(crate) fn rewrite_statement(engine: &crate::Engine, stmt: &mut sast::Stateme
     let mut alias_map: std::collections::HashMap<String, String> = std::collections::HashMap::new();
     collect_table_aliases_stmt(stmt, &mut alias_map);
     let catalog_only = statement_is_catalog_only(stmt);
+    let tainted_ctes = tainted_cte_names(engine, stmt);
     walk_statement_mut(stmt, &mut |expr: &mut sast::Expr| {
-        rewrite_expr(engine, expr, &alias_map, catalog_only);
+        rewrite_expr(engine, expr, &alias_map, catalog_only, &tainted_ctes);
         Ok(())
     })?;
     // Table-valued functions, SELECT-list SRFs, correlated-subquery
@@ -2109,6 +2132,607 @@ pub(crate) fn rewrite_listening_channels(engine: &crate::Engine, stmt: &mut sast
     }
 }
 
+/// PostgreSQL jsonb existence operators `?`, `?|`, `?&` cannot be
+/// tokenised by sqlparser (it stops at `?`), so rewrite them outside
+/// string literals/comments to `OPERATOR(pg_catalog.?)` spellings
+/// sqlparser does accept (`@@@`/`@@@@` sentinels for `?|`/`?&`, which
+/// sqlparser cannot tokenise even inside `OPERATOR(...)`);
+/// `plan_binary` lowers those to the internal
+/// `__json_exists*` functions (M7). A `?` is only rewritten in
+/// operator position (preceded by a value-ending token), so bind
+/// placeholders (`= ?`, `(?, ?)`) pass through untouched.
+pub(crate) fn rewrite_json_existence_ops(sql: &str) -> String {
+    let bytes = sql.as_bytes();
+    let mut out = String::with_capacity(sql.len() + 16);
+    let mut i = 0usize;
+    let mut prev_significant: Option<u8> = None;
+    while i < bytes.len() {
+        let b = bytes[i];
+        match b {
+            b'\'' => {
+                // String literal ('' is an escaped quote).
+                let start = i;
+                i += 1;
+                while i < bytes.len() {
+                    if bytes[i] == b'\'' {
+                        if bytes.get(i + 1) == Some(&b'\'') {
+                            i += 2;
+                            continue;
+                        }
+                        i += 1;
+                        break;
+                    }
+                    i += 1;
+                }
+                out.push_str(&sql[start..i]);
+                prev_significant = Some(b'\'');
+            }
+            b'"' => {
+                let start = i;
+                i += 1;
+                while i < bytes.len() && bytes[i] != b'"' {
+                    i += 1;
+                }
+                if i < bytes.len() {
+                    i += 1;
+                }
+                out.push_str(&sql[start..i]);
+                prev_significant = Some(b'"');
+            }
+            b'-' if bytes.get(i + 1) == Some(&b'-') => {
+                let start = i;
+                while i < bytes.len() && bytes[i] != b'\n' {
+                    i += 1;
+                }
+                out.push_str(&sql[start..i]);
+            }
+            b'/' if bytes.get(i + 1) == Some(&b'*') => {
+                let start = i;
+                let mut depth = 0usize;
+                while i < bytes.len() {
+                    if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'*') {
+                        depth += 1;
+                        i += 2;
+                    } else if bytes[i] == b'*' && bytes.get(i + 1) == Some(&b'/') {
+                        depth -= 1;
+                        i += 2;
+                        if depth == 0 {
+                            break;
+                        }
+                    } else {
+                        i += 1;
+                    }
+                }
+                out.push_str(&sql[start..i]);
+            }
+            b'?' => {
+                let prev_ok = matches!(
+                    prev_significant,
+                    Some(b'\'') | Some(b'"') | Some(b')') | Some(b']')
+                ) || prev_significant
+                    .is_some_and(|c| c.is_ascii_alphanumeric() || c == b'_');
+                let two = bytes.get(i + 1).copied();
+                if prev_ok && two == Some(b'|') {
+                    out.push_str(" OPERATOR(pg_catalog.@@@) ");
+                    i += 2;
+                    prev_significant = Some(b'|');
+                } else if prev_ok && two == Some(b'&') {
+                    out.push_str(" OPERATOR(pg_catalog.@@@@) ");
+                    i += 2;
+                    prev_significant = Some(b'&');
+                } else if prev_ok {
+                    out.push_str(" OPERATOR(pg_catalog.?) ");
+                    i += 1;
+                    prev_significant = Some(b'?');
+                } else {
+                    out.push('?');
+                    i += 1;
+                    prev_significant = Some(b'?');
+                }
+            }
+            _ => {
+                let ch_len = utf8_len(b);
+                out.push_str(&sql[i..i + ch_len]);
+                if !b.is_ascii_whitespace() {
+                    prev_significant = Some(b);
+                }
+                i += ch_len;
+            }
+        }
+    }
+    out
+}
+
+/// PostgreSQL window frame `EXCLUDE CURRENT ROW|GROUP|TIES` cannot
+/// be parsed by sqlparser 0.64 (its `WindowFrame` has no exclude
+/// field and the parser stops at `EXCLUDE`). Rewrite each occurrence
+/// inside an `OVER (...)` spec by wrapping the window call:
+/// `sum(x) OVER (... EXCLUDE TIES)` becomes
+/// `__esuyo_win_exclude_ties(sum(x)) OVER (...)` with the EXCLUDE
+/// clause deleted; `plan_function` unwraps the wrapper and threads
+/// the exclusion into the planned frame (M4). Occurrences outside an
+/// OVER spec (CREATE TABLE exclusion constraints, named-window
+/// definitions) are left untouched.
+pub(crate) fn rewrite_window_exclude(sql: &str) -> String {
+    let mut cur = sql.to_string();
+    for _ in 0..64 {
+        match rewrite_one_window_exclude(&cur) {
+            Some(next) => cur = next,
+            None => break,
+        }
+    }
+    cur
+}
+
+fn is_sql_word_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_' || b == b'$' || b >= 0x80
+}
+
+fn skip_ws_comments(bytes: &[u8], mut i: usize) -> usize {
+    while i < bytes.len() {
+        if bytes[i].is_ascii_whitespace() {
+            i += 1;
+        } else if bytes[i] == b'-' && bytes.get(i + 1) == Some(&b'-') {
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+        } else if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'*') {
+            let mut depth = 0usize;
+            while i < bytes.len() {
+                if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'*') {
+                    depth += 1;
+                    i += 2;
+                } else if bytes[i] == b'*' && bytes.get(i + 1) == Some(&b'/') {
+                    depth -= 1;
+                    i += 2;
+                    if depth == 0 {
+                        break;
+                    }
+                } else {
+                    i += 1;
+                }
+            }
+        } else {
+            break;
+        }
+    }
+    i
+}
+
+fn read_sql_word(bytes: &[u8], from: usize) -> Option<(usize, usize)> {
+    let start = skip_ws_comments(bytes, from);
+    let mut i = start;
+    while i < bytes.len() && is_sql_word_byte(bytes[i]) {
+        i += 1;
+    }
+    if i > start {
+        Some((start, i))
+    } else {
+        None
+    }
+}
+
+fn sql_word_lower(bytes: &[u8], w: (usize, usize)) -> String {
+    String::from_utf8_lossy(&bytes[w.0..w.1]).to_ascii_lowercase()
+}
+
+/// Paren stack for the EXCLUDE scan: `(open_pos, over_word_start,
+/// def_name_range)` per nesting level.
+type ExcludeParenStack = Vec<(usize, Option<usize>, Option<(usize, usize)>)>;
+
+fn rewrite_one_window_exclude(sql: &str) -> Option<String> {
+    let bytes = sql.as_bytes();
+    // Paren stack: (open_pos, Some(over_word_start) if the '(' follows
+    // OVER, Some(name_range) if the '(' follows `name AS` — a named
+    // window / CTE definition paren). Matching pairs recorded as
+    // (close_pos, open_pos) as they close (only pairs closed before
+    // the EXCLUDE are needed).
+    let mut stack: ExcludeParenStack = Vec::new();
+    let mut pairs: Vec<(usize, usize)> = Vec::new();
+    let mut last_word: Option<(usize, usize)> = None;
+    let mut prev_word: Option<(usize, usize)> = None;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        match b {
+            b'\'' => {
+                i += 1;
+                while i < bytes.len() {
+                    if bytes[i] == b'\'' {
+                        if bytes.get(i + 1) == Some(&b'\'') {
+                            i += 2;
+                            continue;
+                        }
+                        i += 1;
+                        break;
+                    }
+                    i += 1;
+                }
+                last_word = None;
+            }
+            b'"' => {
+                i += 1;
+                while i < bytes.len() {
+                    if bytes[i] == b'"' {
+                        if bytes.get(i + 1) == Some(&b'"') {
+                            i += 2;
+                            continue;
+                        }
+                        i += 1;
+                        break;
+                    }
+                    i += 1;
+                }
+                last_word = None;
+            }
+            b'-' if bytes.get(i + 1) == Some(&b'-') => {
+                while i < bytes.len() && bytes[i] != b'\n' {
+                    i += 1;
+                }
+            }
+            b'/' if bytes.get(i + 1) == Some(&b'*') => {
+                i = skip_ws_comments(bytes, i);
+            }
+            b'(' => {
+                let over = last_word
+                    .filter(|w| sql_word_lower(bytes, *w) == "over")
+                    .map(|w| w.0);
+                // `name AS (...)`: a named-window (or CTE) definition
+                // paren — remembered so an EXCLUDE directly inside it
+                // can be encoded into the definition name (see
+                // `try_named_window_exclude_rewrite`).
+                let def_name = match (prev_word, last_word) {
+                    (Some(p), Some(l)) if over.is_none() && sql_word_lower(bytes, l) == "as" => {
+                        Some(p)
+                    }
+                    _ => None,
+                };
+                stack.push((i, over, def_name));
+                last_word = None;
+                prev_word = None;
+                i += 1;
+            }
+            b')' => {
+                if let Some((open, _, _)) = stack.pop() {
+                    pairs.push((i, open));
+                }
+                last_word = None;
+                prev_word = None;
+                i += 1;
+            }
+            _ if is_sql_word_byte(b) && !b.is_ascii_digit() => {
+                let start = i;
+                while i < bytes.len() && is_sql_word_byte(bytes[i]) {
+                    i += 1;
+                }
+                let w = (start, i);
+                if sql_word_lower(bytes, w) == "exclude" {
+                    if let Some(next) = try_window_exclude_rewrite(sql, bytes, w, &stack, &pairs) {
+                        return Some(next);
+                    }
+                }
+                prev_word = last_word;
+                last_word = Some(w);
+            }
+            _ => {
+                if !b.is_ascii_whitespace() {
+                    last_word = None;
+                    prev_word = None;
+                }
+                i += 1;
+            }
+        }
+    }
+    None
+}
+
+fn try_window_exclude_rewrite(
+    sql: &str,
+    bytes: &[u8],
+    exclude_word: (usize, usize),
+    stack: &ExcludeParenStack,
+    pairs: &[(usize, usize)],
+) -> Option<String> {
+    let (mode_suffix, mode_end) = {
+        let w1 = read_sql_word(bytes, exclude_word.1)?;
+        match sql_word_lower(bytes, w1).as_str() {
+            // `EXCLUDE NO OTHERS` is the default (no exclusion):
+            // simply delete the clause — no wrapper needed, in
+            // inline frames and named definitions alike (F1).
+            "no" => {
+                let w2 = read_sql_word(bytes, w1.1)?;
+                if sql_word_lower(bytes, w2) != "others" {
+                    return None;
+                }
+                return Some(format!("{}{}", &sql[..exclude_word.0], &sql[w2.1..]));
+            }
+            "group" => ("_group", w1.1),
+            "ties" => ("_ties", w1.1),
+            "current" => {
+                let w2 = read_sql_word(bytes, w1.1)?;
+                if sql_word_lower(bytes, w2) != "row" {
+                    return None;
+                }
+                ("_current_row", w2.1)
+            }
+            _ => return None,
+        }
+    };
+    // Named-window definition (`WINDOW w AS (... EXCLUDE ...)`):
+    // the innermost `name AS (` paren is above any OVER paren (or
+    // there is none). Encode the exclusion into the definition
+    // name and rename references; the planner decodes the suffix
+    // back into the frame (F1, round 3).
+    let def_idx = stack.iter().rposition(|(_, _, d)| d.is_some());
+    let over_idx = stack.iter().rposition(|(_, o, _)| o.is_some());
+    if let Some(di) = def_idx {
+        if over_idx.is_none_or(|oi| di > oi) {
+            let name_range = stack[di].2?;
+            return try_named_window_exclude_rewrite(
+                sql,
+                bytes,
+                exclude_word,
+                mode_suffix,
+                mode_end,
+                name_range,
+            );
+        }
+    }
+    // Innermost unmatched OVER (...) spec paren.
+    let over_start = stack.iter().rev().find_map(|(_, over, _)| *over)?;
+    // The token right before OVER must be the call's closing paren.
+    let mut j = over_start;
+    while j > 0 && bytes[j - 1].is_ascii_whitespace() {
+        j -= 1;
+    }
+    if j == 0 || bytes[j - 1] != b')' {
+        return None;
+    }
+    let close_pos = j - 1;
+    let find_open = |close: usize| pairs.iter().find(|(c, _)| *c == close).map(|(_, o)| *o);
+    let mut open_pos = find_open(close_pos)?;
+    let name_start_of = |open: usize| -> usize {
+        // Skip any whitespace between the name and its '(' (e.g.
+        // `FILTER (WHERE ...)`), then walk back over the possibly
+        // schema-qualified name.
+        let mut s = open;
+        while s > 0 && bytes[s - 1].is_ascii_whitespace() {
+            s -= 1;
+        }
+        while s > 0
+            && (is_sql_word_byte(bytes[s - 1]) || bytes[s - 1] == b'.' || bytes[s - 1] == b'"')
+        {
+            s -= 1;
+        }
+        s
+    };
+    let last_component = |from: usize, to: usize| -> String {
+        let text = &sql[from..to];
+        text.rsplit('.')
+            .next()
+            .unwrap_or(text)
+            .trim()
+            .trim_matches('"')
+            .to_ascii_lowercase()
+    };
+    let mut fn_start = name_start_of(open_pos);
+    if last_component(fn_start, open_pos) == "filter" {
+        // `count(*) FILTER (WHERE ...) OVER (...)`: wrap from the
+        // aggregate call whose parens precede FILTER.
+        let mut k = fn_start;
+        while k > 0 && bytes[k - 1].is_ascii_whitespace() {
+            k -= 1;
+        }
+        if k == 0 || bytes[k - 1] != b')' {
+            return None;
+        }
+        open_pos = find_open(k - 1)?;
+        fn_start = name_start_of(open_pos);
+    }
+    if fn_start >= open_pos {
+        return None;
+    }
+    let wrapper = format!("__esuyo_win_exclude{mode_suffix}(");
+    let mut out = String::with_capacity(sql.len() + wrapper.len() + 2);
+    out.push_str(&sql[..fn_start]);
+    out.push_str(&wrapper);
+    out.push_str(&sql[fn_start..close_pos + 1]);
+    out.push(')');
+    out.push_str(&sql[close_pos + 1..exclude_word.0]);
+    out.push_str(&sql[mode_end..]);
+    Some(out)
+}
+
+/// Named-window `EXCLUDE` rewrite (F1): `WINDOW w AS (spec EXCLUDE
+/// TIES)` becomes `WINDOW w__esuyo_exclude_ties AS (spec)` with
+/// every window reference to `w` renamed to the encoded name; the
+/// planner strips the suffix back into `WindowExclude` when the
+/// definition is resolved ([`super::plan`] decoding in
+/// `resolve_window_spec`). Only unquoted identifiers are renamed;
+/// a quoted window name keeps the old `42601` behaviour.
+fn try_named_window_exclude_rewrite(
+    sql: &str,
+    bytes: &[u8],
+    exclude_word: (usize, usize),
+    mode_suffix: &str,
+    mode_end: usize,
+    name_range: (usize, usize),
+) -> Option<String> {
+    let name_text = &sql[name_range.0..name_range.1];
+    if !name_text.bytes().all(|b| is_sql_word_byte(b) && b != b'"') || name_text.is_empty() {
+        return None;
+    }
+    let name_lower = name_text.to_ascii_lowercase();
+    let new_name = format!("{name_text}__esuyo_exclude{mode_suffix}");
+    let mut edits: Vec<(usize, usize, String)> = vec![
+        (name_range.0, name_range.1, new_name.clone()),
+        (exclude_word.0, mode_end, String::new()),
+    ];
+    for r in named_window_ref_ranges(sql, bytes, &name_lower, name_range) {
+        edits.push((r.0, r.1, new_name.clone()));
+    }
+    edits.sort_by_key(|e| e.0);
+    let mut out = String::with_capacity(sql.len() + 64);
+    let mut cur = 0usize;
+    for (s, e, rep) in edits {
+        if s < cur {
+            return None;
+        }
+        out.push_str(&sql[cur..s]);
+        out.push_str(&rep);
+        cur = e;
+    }
+    out.push_str(&sql[cur..]);
+    Some(out)
+}
+
+/// Word ranges of window *references* to `name_lower` in `sql`:
+/// `OVER name`, the first word inside an `OVER (...)` spec or a
+/// `name AS (...)` definition paren (chained named windows), and a
+/// bare `AS name` inside a `WINDOW` clause. The definition name
+/// itself (`def_name_range`) is excluded. Strings, quoted
+/// identifiers and comments are skipped.
+fn named_window_ref_ranges(
+    _sql: &str,
+    bytes: &[u8],
+    name_lower: &str,
+    def_name_range: (usize, usize),
+) -> Vec<(usize, usize)> {
+    #[derive(Clone, Copy, PartialEq)]
+    enum ParenKind {
+        Over,
+        Def,
+        Other,
+    }
+    let lower = |w: (usize, usize)| sql_word_lower(bytes, w);
+    let mut refs = Vec::new();
+    let mut stack: Vec<ParenKind> = Vec::new();
+    let mut window_stack: Vec<bool> = Vec::new();
+    let mut in_window = false;
+    let mut last_word: Option<(usize, usize)> = None;
+    let mut prev_word: Option<(usize, usize)> = None;
+    let mut first_pending = false;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        match b {
+            b'\'' => {
+                i += 1;
+                while i < bytes.len() {
+                    if bytes[i] == b'\'' {
+                        if bytes.get(i + 1) == Some(&b'\'') {
+                            i += 2;
+                            continue;
+                        }
+                        i += 1;
+                        break;
+                    }
+                    i += 1;
+                }
+                last_word = None;
+                prev_word = None;
+                first_pending = false;
+            }
+            b'"' => {
+                i += 1;
+                while i < bytes.len() {
+                    if bytes[i] == b'"' {
+                        if bytes.get(i + 1) == Some(&b'"') {
+                            i += 2;
+                            continue;
+                        }
+                        i += 1;
+                        break;
+                    }
+                    i += 1;
+                }
+                last_word = None;
+                prev_word = None;
+                first_pending = false;
+            }
+            b'-' if bytes.get(i + 1) == Some(&b'-') => {
+                while i < bytes.len() && bytes[i] != b'\n' {
+                    i += 1;
+                }
+            }
+            b'/' if bytes.get(i + 1) == Some(&b'*') => {
+                i = skip_ws_comments(bytes, i);
+            }
+            b'(' => {
+                let kind = if last_word.is_some_and(|w| lower(w) == "over") {
+                    ParenKind::Over
+                } else if last_word.is_some_and(|w| lower(w) == "as") && prev_word.is_some() {
+                    ParenKind::Def
+                } else {
+                    ParenKind::Other
+                };
+                stack.push(kind);
+                window_stack.push(in_window);
+                in_window = false;
+                first_pending = true;
+                last_word = None;
+                prev_word = None;
+                i += 1;
+            }
+            b')' => {
+                stack.pop();
+                in_window = window_stack.pop().unwrap_or(false);
+                first_pending = false;
+                last_word = None;
+                prev_word = None;
+                i += 1;
+            }
+            _ if is_sql_word_byte(b) && !b.is_ascii_digit() => {
+                let start = i;
+                while i < bytes.len() && is_sql_word_byte(bytes[i]) {
+                    i += 1;
+                }
+                let w = (start, i);
+                let lw = lower(w);
+                if lw == name_lower && w != def_name_range {
+                    // `OVER name` / `AS name`: the word immediately
+                    // before the reference is `last_word`.
+                    let last_lw = last_word.map(lower);
+                    let is_ref = last_lw.as_deref() == Some("over")
+                        || (first_pending
+                            && matches!(stack.last(), Some(ParenKind::Over | ParenKind::Def)))
+                        || (in_window && last_lw.as_deref() == Some("as"));
+                    if is_ref {
+                        refs.push(w);
+                    }
+                }
+                match lw.as_str() {
+                    "window" => in_window = true,
+                    "order" | "group" | "limit" | "offset" | "having" | "fetch" | "union"
+                    | "intersect" | "except" => in_window = false,
+                    _ => {}
+                }
+                prev_word = last_word;
+                last_word = Some(w);
+                first_pending = false;
+            }
+            _ => {
+                if !b.is_ascii_whitespace() {
+                    last_word = None;
+                    prev_word = None;
+                    first_pending = false;
+                }
+                i += 1;
+            }
+        }
+    }
+    refs
+}
+
+fn utf8_len(b: u8) -> usize {
+    match b {
+        0x00..=0x7f => 1,
+        0xc0..=0xdf => 2,
+        0xe0..=0xef => 3,
+        _ => 4,
+    }
+}
+
 pub(crate) fn rewrite_generate_series(stmt: &mut sast::Statement) {
     match stmt {
         sast::Statement::Query(q) => tf_walk_query(q),
@@ -2225,8 +2849,22 @@ fn tf_walk_tf(tf: &mut sast::TableFactor) {
                 sast::Expr::Function(f) => tvf_stub_query(&func_last_name(f)),
                 _ => None,
             };
-            if let Some(values_q) = generate_series_values(expr).or(stub_q) {
-                let taken_alias = alias.take();
+            let gs_q = generate_series_values(expr);
+            let single_col = gs_q.is_some();
+            if let Some(values_q) = gs_q.or(stub_q) {
+                let mut taken_alias = alias.take();
+                // PostgreSQL: a bare table alias on a single-column
+                // function renames the output column (`FROM
+                // generate_series(1,2) g` – header and reference are
+                // `g`); model it with an explicit column alias (M6).
+                if single_col {
+                    if let Some(a) = &mut taken_alias {
+                        if a.columns.is_empty() {
+                            a.columns =
+                                vec![sast::TableAliasColumnDef::from_name(a.name.value.clone())];
+                        }
+                    }
+                }
                 *tf = sast::TableFactor::Derived {
                     lateral: false,
                     subquery: Box::new(values_q),
@@ -3475,6 +4113,7 @@ fn rewrite_expr(
     expr: &mut sast::Expr,
     alias_map: &std::collections::HashMap<String, String>,
     catalog_only: bool,
+    tainted_ctes: &std::collections::HashSet<String>,
 ) {
     // `alias.tableoid`: PostgreSQL exposes every relation's own oid as
     // the system column `tableoid`, but our virtual catalogs have no
@@ -3588,8 +4227,40 @@ fn rewrite_expr(
         if func_last_name(f).eq_ignore_ascii_case("array")
             && matches!(f.args, sast::FunctionArguments::Subquery(_))
         {
-            *expr = sast::Expr::Value(sast::Value::Null.into());
-            return;
+            // R6-2: only degrade catalog-only subqueries. A subquery
+            // over user tables must reach the planner (which either
+            // privilege-checks it or refuses it) — erasing it to NULL
+            // here silently bypassed the column-privilege collector.
+            // R8-2: the old text-only gate also erased subqueries over
+            // CTEs (`WITH q AS (SELECT b FROM t) SELECT
+            // ARRAY(SELECT b FROM q)`): `q` is neither virtual nor an
+            // existing table, so it slipped through. The gate is now
+            // AST-based (every FROM relation of the subquery itself
+            // must be virtual/catalog or absent, recursing through
+            // derived tables and the subquery's own CTEs), refs to
+            // tainted statement CTEs (directly or transitively over
+            // user tables) disqualify, and a text scan catches user
+            // tables named only inside nested expressions (EXISTS /
+            // scalar subqueries in WHERE). Non-degraded subqueries
+            // reach the planner and its privilege collector.
+            let catalog_only = match &f.args {
+                sast::FunctionArguments::Subquery(q) => {
+                    query_is_catalog_only_or_no_from(q)
+                        && super::roles::extract_from_tables(&q.to_string())
+                            .iter()
+                            .all(|t| {
+                                let tl = t.to_ascii_lowercase();
+                                !tainted_ctes.contains(&tl)
+                                    && (is_virtual_name(&tl)
+                                        || (!engine.table_exists(t) && !engine.view_exists(t)))
+                            })
+                }
+                _ => false,
+            };
+            if catalog_only {
+                *expr = sast::Expr::Value(sast::Value::Null.into());
+                return;
+            }
         }
     }
     // pgjdbc getTypeInfo shape:
@@ -3878,7 +4549,9 @@ fn rewrite_expr(
         if ident.quote_style.is_none() {
             let lower = ident.value.to_ascii_lowercase();
             let fname = match lower.as_str() {
-                "current_user" | "session_user" | "user" => Some("current_user"),
+                "current_user" => Some("current_user"),
+                "current_role" => Some("current_role"),
+                "session_user" | "user" => Some("session_user"),
                 "current_schema" => Some("current_schema"),
                 "current_catalog" => Some("current_database"),
                 _ => None,
@@ -4392,7 +5065,10 @@ where
 /// A chain such as `1+1+...` is not flattened: the planner and evaluator
 /// recurse once per link. Debug builds have much larger frames (96 links
 /// overflowed a 2 MiB thread stack); release builds were measured to
-/// handle 255 links and 1000 set-operation legs on the same stack.
+/// handle 255 links on the same stack. (Set-operation legs were
+/// once allowed to 1024 in release; a 1000-leg UNION ALL aborted a
+/// tokio worker on its 2 MiB stack - review-wirefuzz H-1 - so the
+/// leg bound below is now the same in every profile.)
 pub(crate) const MAX_EXPR_DEPTH: usize = if cfg!(debug_assertions) { 64 } else { 256 };
 /// Absolute nesting limit (counting every AND/OR link), bounding
 /// the recursive mut-walker / clone / drop recursions over the AST.
@@ -4400,7 +5076,7 @@ pub(crate) const MAX_EXPR_RAW_DEPTH: usize = 1024;
 /// Maximum number of set-operation legs (`UNION`/`EXCEPT`/`INTERSECT`)
 /// in one chain: sqlparser builds them left-deep and the planner recurses
 /// once per leg, so a longer chain is refused before the AST exists.
-pub(crate) const MAX_SET_LEGS: usize = if cfg!(debug_assertions) { 128 } else { 1024 };
+pub(crate) const MAX_SET_LEGS: usize = 128;
 
 pub(crate) fn walk_expr_read<F>(expr: &sast::Expr, f: &mut F) -> Result<()>
 where
@@ -4419,12 +5095,12 @@ where
             Frame::Exit(e) => f(e)?,
             Frame::Enter(e, raw, eff) => {
                 if raw > MAX_EXPR_RAW_DEPTH {
-                    return Err(Error::Parse(format!(
+                    return Err(Error::StackDepthExceeded(format!(
                         "expression nesting exceeds the maximum raw depth of {MAX_EXPR_RAW_DEPTH}"
                     )));
                 }
                 if eff > MAX_EXPR_DEPTH {
-                    return Err(Error::Parse(format!(
+                    return Err(Error::StackDepthExceeded(format!(
                         "expression nesting exceeds the maximum depth of {MAX_EXPR_DEPTH}"
                     )));
                 }
@@ -4561,7 +5237,7 @@ impl ShapeFrame {
 }
 
 fn shape_depth_err() -> Error {
-    Error::Parse(format!(
+    Error::StackDepthExceeded(format!(
         "expression nesting exceeds the maximum raw depth of {MAX_EXPR_RAW_DEPTH}"
     ))
 }
@@ -4769,7 +5445,7 @@ fn shape_set_op(frames: &mut [ShapeFrame]) -> Result<()> {
         Some(prev) => {
             let c = prev.max(core) + 1;
             if c > MAX_SET_LEGS {
-                return Err(Error::Parse(format!(
+                return Err(Error::StackDepthExceeded(format!(
                     "expression nesting exceeds the maximum raw depth \
                      ({MAX_SET_LEGS} UNION/EXCEPT/INTERSECT legs)"
                 )));
@@ -5535,12 +6211,144 @@ fn shape_tokens(sql: &str) -> Vec<ShapeTok<'_>> {
     toks
 }
 
+/// Measured parser-AST cost model for query-shape `VALUES` lists
+/// (round 4, B2). A 1M-row single-column list peaks at ~3.3 GB RSS
+/// (review-wirefuzz4 matrix: 100k rows ~330 MB, 1M rows ~3.3 GB;
+/// re-measured 2026-12-17: VmHWM 3,369,704 kB for 1M rows),
+/// i.e. ~3.3 kB per row/cell for narrow literal rows - the
+/// `Vec<Vec<Expr>>` sqlparser AST, which the old flat-plan charge
+/// (~40 B/cell) missed entirely. The estimate is
+/// `rows * VALUES_AST_BYTES_PER_ROW + atoms_in_rows *
+/// VALUES_AST_BYTES_PER_ATOM + atom_text_bytes`.
+///
+/// Limits-batch (2026-12-17): the per-atom constant is raised from
+/// 3072 to 4096 so the *total* peak (AST + flat plan + execution
+/// copies coexisting) is covered, not just the AST alone. At the
+/// old constants a 1M x 1 list estimated 3.585 GB and was *allowed*
+/// under the default 4 GiB per-query budget, allocating its full
+/// ~3.3 GB. Now it estimates ~4.6 GB and is refused with `53200`
+/// before the AST is built on any host whose default budget is the
+/// 4 GiB cap (RAM >= 32 GiB); on a 16 GiB host (2 GiB budget) a 1M
+/// list was already refused and ~450k narrow rows still fit.
+/// 100k narrow rows (~460 MB estimate) still pass everywhere.
+/// The same constants drive the real charge in
+/// `plan_values_query` (and `plan_insert`), so the pre-parse
+/// refusal and the planning charge agree.
+pub(crate) const VALUES_AST_BYTES_PER_ROW: u64 = 512;
+pub(crate) const VALUES_AST_BYTES_PER_ATOM: u64 = 4_096;
+
+/// B2 (round 3): refuse an over-cap `VALUES` list from the token
+/// stream, BEFORE the parser allocates the row AST. One
+/// `VALUES` list may hold at most
+/// [`super::plan::MAX_VALUES_ROWS`] rows; the row count is the
+/// number of parenthesised groups at the list's own nesting level
+/// (commas/expressions inside a row do not count, nested lists
+/// inside a row expression are left to the planner's own cap check
+/// as a backstop). String literals/comments/quoted identifiers are
+/// single `Atom` tokens in this stream and never match. This runs
+/// over the already-tokenised shape stream, so it adds no second
+/// tokenisation pass; lists over the cap previously allocated
+/// ~1.4-3.4 GB of parser/planner rows before the planner refused
+/// them with the same `54001` error.
+///
+/// Round 4: also returns the estimated parser-AST bytes summed
+/// over every `VALUES` list in the statement (atoms counted only
+/// inside a list's own rows, matching the row-cap scope above), so
+/// `Engine::parse_one` can refuse a list whose AST alone would
+/// exceed the query memory limit *before* `Parser::parse_sql`
+/// builds it.
+fn check_values_row_cap(toks: &[ShapeTok]) -> Result<u64> {
+    let max_rows = super::plan::MAX_VALUES_ROWS;
+    let mut depth: i64 = 0;
+    let mut active = false;
+    let mut base: i64 = 0;
+    let mut in_row = false;
+    let mut rows: usize = 0;
+    // Round-4 AST estimate accumulators, summed over all lists.
+    let mut total_rows_all: u64 = 0;
+    let mut total_atoms: u64 = 0;
+    let mut total_atom_bytes: u64 = 0;
+    for (idx, tok) in toks.iter().enumerate() {
+        match tok.kind {
+            ShapeTokKind::Word => {
+                let next_is_row_open = matches!(toks.get(idx + 1), Some(t) if t.text == "(")
+                    || (matches!(toks.get(idx + 1), Some(t) if t.kind == ShapeTokKind::Word && t.text.eq_ignore_ascii_case("row"))
+                        && matches!(toks.get(idx + 2), Some(t) if t.text == "("));
+                if tok.text.eq_ignore_ascii_case("values") && !active {
+                    if next_is_row_open {
+                        active = true;
+                        base = depth;
+                        in_row = false;
+                        rows = 0;
+                    }
+                } else if active && !in_row && depth == base {
+                    // A keyword at list level (ORDER/UNION/SELECT/...)
+                    // ends the list — except `ROW(` of the next row in
+                    // the `VALUES ROW(...)` spelling.
+                    let is_row_kw = tok.text.eq_ignore_ascii_case("row")
+                        && matches!(toks.get(idx + 1), Some(t) if t.text == "(");
+                    if !is_row_kw {
+                        active = false;
+                    }
+                }
+            }
+            ShapeTokKind::Sym => match tok.text {
+                "(" => {
+                    depth += 1;
+                    if active && !in_row && depth == base + 1 {
+                        rows += 1;
+                        total_rows_all += 1;
+                        if rows > max_rows {
+                            return Err(Error::StackDepthExceeded(format!(
+                                "VALUES list has more than {max_rows} rows (refused before parsing)"
+                            )));
+                        }
+                        in_row = true;
+                    }
+                }
+                ")" => {
+                    if active && in_row && depth == base + 1 {
+                        in_row = false;
+                    }
+                    depth -= 1;
+                    if active && depth < base {
+                        active = false;
+                    }
+                }
+                ";" => active = false,
+                _ => {}
+            },
+            ShapeTokKind::Atom => {
+                if active && in_row {
+                    total_atoms += 1;
+                    total_atom_bytes += tok.text.len() as u64;
+                }
+            }
+        }
+    }
+    Ok(total_rows_all
+        .saturating_mul(VALUES_AST_BYTES_PER_ROW)
+        .saturating_add(total_atoms.saturating_mul(VALUES_AST_BYTES_PER_ATOM))
+        .saturating_add(total_atom_bytes))
+}
+
 /// Reject SQL text whose simulated AST depth would exceed
 /// `MAX_EXPR_RAW_DEPTH`, before any recursive AST is built from it
 /// (review2, Finding 2). Runs on the raw text and again on the
 /// pre-parsed text in `Engine::parse_one`.
 pub(crate) fn validate_sql_text_shape(sql: &str) -> Result<()> {
+    validate_sql_text_shape_estimate(sql)?;
+    Ok(())
+}
+
+/// [`validate_sql_text_shape`] plus the round-4 estimated
+/// parser-AST bytes for the statement's `VALUES` lists (0 when
+/// there are none). `Engine::parse_one` uses it to refuse, before
+/// building the AST, a statement whose AST alone would exceed the
+/// query memory limit.
+pub(crate) fn validate_sql_text_shape_estimate(sql: &str) -> Result<u64> {
     let toks = shape_tokens(sql);
+    let estimate = check_values_row_cap(&toks)?;
     let mut frames = vec![ShapeFrame::new(ShapeFrameKind::Root, None)];
     let mut pos = 0usize;
     while pos < toks.len() {
@@ -5565,7 +6373,7 @@ pub(crate) fn validate_sql_text_shape(sql: &str) -> Result<()> {
     if frames.len() == 1 {
         shape_finish(&mut frames[0])?;
     }
-    Ok(())
+    Ok(estimate)
 }
 
 /// True when the statement mentions `esuyo_wait_for_seq` as a function
@@ -6413,6 +7221,12 @@ const VIRTUAL_NAMES: &[&str] = &[
     // Internal: key-ordinal rows backing LATERAL unnest(indkey/conkey)
     // reflection queries (appended last so all other oids stay stable).
     "_key_columns",
+    // information_schema privilege views (appended after _key_columns
+    // so all earlier oids stay stable).
+    "role_table_grants",
+    "table_privileges",
+    "role_column_grants",
+    "column_privileges",
     // Secondary-index statistics (appended after `_key_columns` so
     // every oid above stays stable).
     "pg_stat_user_indexes",
@@ -6488,6 +7302,164 @@ fn tf_is_catalog_only(tf: &sast::TableFactor) -> bool {
             table_with_joins, ..
         } => twj_is_catalog_only(table_with_joins),
         _ => false,
+    }
+}
+
+/// `query_is_catalog_only`, plus subqueries with no FROM relations at
+/// all (`ARRAY(SELECT 1)`, `ARRAY(SELECT 'x' WHERE ...)`) count as
+/// catalog-only: they name no relation, so erasing them cannot hide
+/// a user-table read (nested expression subqueries naming user
+/// tables are caught separately by the caller's text scan).
+fn query_is_catalog_only_or_no_from(q: &sast::Query) -> bool {
+    if query_is_catalog_only(q) {
+        return true;
+    }
+    if let Some(with) = &q.with {
+        if !with
+            .cte_tables
+            .iter()
+            .all(|c| query_is_catalog_only_or_no_from(&c.query))
+        {
+            return false;
+        }
+    }
+    set_expr_is_catalog_only_or_no_from(&q.body)
+}
+
+fn set_expr_is_catalog_only_or_no_from(body: &sast::SetExpr) -> bool {
+    match body {
+        sast::SetExpr::Select(sel) => {
+            sel.from.is_empty() || sel.from.iter().all(twj_is_catalog_only)
+        }
+        sast::SetExpr::Values(_) => true,
+        sast::SetExpr::Query(q) => query_is_catalog_only_or_no_from(q),
+        sast::SetExpr::SetOperation { left, right, .. } => {
+            set_expr_is_catalog_only_or_no_from(left) && set_expr_is_catalog_only_or_no_from(right)
+        }
+        _ => false,
+    }
+}
+
+/// Names (lowercased) of CTEs defined anywhere in the statement whose
+/// bodies reach a user table — directly or transitively through other
+/// CTEs. Only structural WITH clauses are collected (see
+/// collect_cte_defs_query for why expressions are not walked). Recursive
+/// CTEs reference themselves in FROM, so they never qualify as
+/// catalog-only and are always tainted (conservative). Used by the
+/// ARRAY-subquery gate (R8-2) so a subquery over (or shadowing a
+/// virtual name with) a tainted CTE is never erased to NULL.
+fn tainted_cte_names(
+    engine: &crate::Engine,
+    stmt: &sast::Statement,
+) -> std::collections::HashSet<String> {
+    let mut defs: Vec<(String, sast::Query)> = Vec::new();
+    match stmt {
+        sast::Statement::Query(q) => collect_cte_defs_query(q, &mut defs),
+        sast::Statement::Insert(ins) => {
+            if let Some(src) = &ins.source {
+                collect_cte_defs_query(src, &mut defs);
+            }
+        }
+        _ => {}
+    }
+    let mut tainted: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for (name, body) in &defs {
+        let text_user_table = super::roles::extract_from_tables(&body.to_string())
+            .iter()
+            .any(|t| {
+                !is_virtual_name(&t.to_ascii_lowercase())
+                    && (engine.table_exists(t) || engine.view_exists(t))
+            });
+        if text_user_table || !query_is_catalog_only_or_no_from(body) {
+            tainted.insert(name.clone());
+        }
+    }
+    // Transitive: a CTE over a tainted CTE is tainted.
+    loop {
+        let mut changed = false;
+        for (name, body) in &defs {
+            if tainted.contains(name) {
+                continue;
+            }
+            if super::roles::extract_from_tables(&body.to_string())
+                .iter()
+                .any(|t| tainted.contains(&t.to_ascii_lowercase()))
+            {
+                tainted.insert(name.clone());
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    tainted
+}
+
+fn collect_cte_defs_query(q: &sast::Query, out: &mut Vec<(String, sast::Query)>) {
+    if let Some(with) = &q.with {
+        for cte in &with.cte_tables {
+            let name = cte
+                .alias
+                .name
+                .to_string()
+                .to_ascii_lowercase()
+                .trim_matches('"')
+                .to_string();
+            out.push((name, (*cte.query).clone()));
+            collect_cte_defs_query(&cte.query, out);
+        }
+    }
+    collect_cte_defs_set_expr(&q.body, out);
+    // R9 speed fix: deliberately NO walk over this query's
+    // expressions. The R8 version called walk_query_read over every
+    // expression of every statement just to find WITH clauses inside
+    // expression subqueries — a second full AST walk per statement
+    // (measured +31.6% on multi-row INSERT ... VALUES, scaling with
+    // the number of value expressions). CTEs defined inside an
+    // expression subquery cannot be referenced from outside it, and
+    // inside it the ARRAY gate's own checks apply: the subquery-local
+    // AST check (query_is_catalog_only_or_no_from recurses into the
+    // subquery's own WITH bodies) plus the gate's text scan over the
+    // subquery. Taint is therefore collected only from structural
+    // WITH clauses (query/CTE bodies, set-operation arms, FROM
+    // derived tables), which is exactly the set of CTE names an
+    // ARRAY subquery in this statement can reference by name. For
+    // statements without WITH (plain INSERT ... VALUES, simple
+    // SELECT/UPDATE/DELETE) this costs one structural pass over the
+    // FROM tree and collects nothing — no expression visits at all.
+}
+
+fn collect_cte_defs_set_expr(body: &sast::SetExpr, out: &mut Vec<(String, sast::Query)>) {
+    match body {
+        sast::SetExpr::Select(sel) => {
+            for tfj in &sel.from {
+                collect_cte_defs_twj(tfj, out);
+            }
+        }
+        sast::SetExpr::Query(q) => collect_cte_defs_query(q, out),
+        sast::SetExpr::SetOperation { left, right, .. } => {
+            collect_cte_defs_set_expr(left, out);
+            collect_cte_defs_set_expr(right, out);
+        }
+        _ => {}
+    }
+}
+
+fn collect_cte_defs_twj(tfj: &sast::TableWithJoins, out: &mut Vec<(String, sast::Query)>) {
+    collect_cte_defs_tf(&tfj.relation, out);
+    for j in &tfj.joins {
+        collect_cte_defs_tf(&j.relation, out);
+    }
+}
+
+fn collect_cte_defs_tf(tf: &sast::TableFactor, out: &mut Vec<(String, sast::Query)>) {
+    match tf {
+        sast::TableFactor::Derived { subquery, .. } => collect_cte_defs_query(subquery, out),
+        sast::TableFactor::NestedJoin {
+            table_with_joins, ..
+        } => collect_cte_defs_twj(table_with_joins, out),
+        _ => {}
     }
 }
 
@@ -6973,6 +7945,25 @@ fn compat_view_schema(name: &str) -> Option<Vec<ColumnDef>> {
             ("update_rule", text),
             ("delete_rule", text),
         ]),
+        "role_table_grants" | "table_privileges" => s(&[
+            ("grantor", text),
+            ("grantee", text),
+            ("table_catalog", text),
+            ("table_schema", text),
+            ("table_name", text),
+            ("privilege_type", text),
+            ("is_grantable", text),
+        ]),
+        "role_column_grants" | "column_privileges" => s(&[
+            ("grantor", text),
+            ("grantee", text),
+            ("table_catalog", text),
+            ("table_schema", text),
+            ("table_name", text),
+            ("column_name", text),
+            ("privilege_type", text),
+            ("is_grantable", text),
+        ]),
         "views" => s(&[
             ("table_catalog", text),
             ("table_schema", text),
@@ -7310,6 +8301,150 @@ fn build_compat_views(engine: &crate::Engine, users: &[UserInfo]) -> Vec<VDef> {
         compat_view_schema("referential_constraints").expect("schema"),
         rc_rows,
     ));
+
+    // --- role_table_grants / table_privileges / column grants ---
+    // Rows come from the role catalog; owners implicitly hold every
+    // privilege (as in PostgreSQL's information_schema views).
+    {
+        use super::roles;
+        let catalog = engine.roles_snapshot();
+        let bootstrap = engine.bootstrap_user();
+        let display_grantee = |g: &str| -> String {
+            if g == roles::PUBLIC_GRANTEE {
+                "PUBLIC".to_string()
+            } else {
+                g.to_string()
+            }
+        };
+        let bit_names: [u8; 7] = [
+            roles::PRIV_SELECT,
+            roles::PRIV_INSERT,
+            roles::PRIV_UPDATE,
+            roles::PRIV_DELETE,
+            roles::PRIV_TRUNCATE,
+            roles::PRIV_REFERENCES,
+            roles::PRIV_TRIGGER,
+        ];
+        let mut rt_rows: Vec<Vec<Value>> = Vec::new();
+        let mut tp_rows: Vec<Vec<Value>> = Vec::new();
+        let push_table_priv = |grantor: &str,
+                               grantee: &str,
+                               table: &str,
+                               bits: u8,
+                               grantable: bool,
+                               rt: &mut Vec<Vec<Value>>,
+                               tp: &mut Vec<Vec<Value>>| {
+            for bit in bit_names {
+                if bits & bit != 0 {
+                    let row = vec![
+                        txt(grantor),
+                        txt(&display_grantee(grantee)),
+                        txt("esuyo"),
+                        txt("public"),
+                        txt(table),
+                        txt(roles::priv_name(bit)),
+                        txt(if grantable { "YES" } else { "NO" }),
+                    ];
+                    rt.push(row.clone());
+                    tp.push(row);
+                }
+            }
+        };
+        for (table, owner) in &catalog.owners {
+            if table.starts_with("func:") {
+                continue;
+            }
+            push_table_priv(
+                owner,
+                owner,
+                table,
+                roles::PRIV_ALL,
+                true,
+                &mut rt_rows,
+                &mut tp_rows,
+            );
+        }
+        // Objects created before roles existed have no owners entry;
+        // their implicit owner is the bootstrap user (as in
+        // snapshot_has_table_priv), so they still get owner rows.
+        for table in user_table_names(engine)
+            .into_iter()
+            .chain(engine.view_names())
+        {
+            if !catalog.owners.contains_key(&table) {
+                push_table_priv(
+                    &bootstrap,
+                    &bootstrap,
+                    &table,
+                    roles::PRIV_ALL,
+                    true,
+                    &mut rt_rows,
+                    &mut tp_rows,
+                );
+            }
+        }
+        for ((table, grantee), (bits, grant_option)) in &catalog.table_grants {
+            let grantor = catalog
+                .owners
+                .get(table)
+                .map(|o| o.as_str())
+                .unwrap_or(bootstrap.as_str());
+            push_table_priv(
+                grantor,
+                grantee,
+                table,
+                *bits,
+                *grant_option,
+                &mut rt_rows,
+                &mut tp_rows,
+            );
+        }
+        defs.push((
+            "role_table_grants".into(),
+            compat_view_schema("role_table_grants").expect("schema"),
+            rt_rows,
+        ));
+        defs.push((
+            "table_privileges".into(),
+            compat_view_schema("table_privileges").expect("schema"),
+            tp_rows,
+        ));
+        let mut rcg_rows: Vec<Vec<Value>> = Vec::new();
+        let mut cp_rows: Vec<Vec<Value>> = Vec::new();
+        for ((table, column, grantee), (bits, grant_option)) in &catalog.column_grants {
+            let grantor = catalog
+                .owners
+                .get(table)
+                .map(|o| o.as_str())
+                .unwrap_or(bootstrap.as_str());
+            for bit in bit_names {
+                if bits & bit != 0 {
+                    let row = vec![
+                        txt(grantor),
+                        txt(&display_grantee(grantee)),
+                        txt("esuyo"),
+                        txt("public"),
+                        txt(table),
+                        txt(column),
+                        txt(roles::priv_name(bit)),
+                        txt(if *grant_option { "YES" } else { "NO" }),
+                    ];
+                    rcg_rows.push(row.clone());
+                    cp_rows.push(row);
+                }
+            }
+        }
+        defs.push((
+            "role_column_grants".into(),
+            compat_view_schema("role_column_grants").expect("schema"),
+            rcg_rows,
+        ));
+        defs.push((
+            "column_privileges".into(),
+            compat_view_schema("column_privileges").expect("schema"),
+            cp_rows,
+        ));
+    }
 
     // --- views: CREATE VIEW definitions from the engine ---
     defs.push((
@@ -7659,6 +8794,7 @@ fn view_output_columns(engine: &crate::Engine, name: &str) -> Vec<(String, SqlTy
 
 fn build_virtual_defs(engine: &crate::Engine, users: &[UserInfo]) -> Vec<VDef> {
     use super::catalog_meta::ConstraintKind;
+    use super::roles;
     let mut defs: Vec<VDef> = Vec::new();
     // Constraints shared by pg_class / pg_index / pg_constraint so their
     // synthetic oids agree across every reflection join.
@@ -7852,6 +8988,11 @@ fn build_virtual_defs(engine: &crate::Engine, users: &[UserInfo]) -> Vec<VDef> {
         });
     }
 
+    // Role catalog for pg_class.relacl / relowner and
+    // pg_attribute.attacl (psql \dp / \z read these).
+    let role_catalog = engine.roles_snapshot();
+    let bootstrap_user = engine.bootstrap_user();
+
     // --- pg_class ---
     defs.push((
         "pg_class".into(),
@@ -7892,13 +9033,56 @@ fn build_virtual_defs(engine: &crate::Engine, users: &[UserInfo]) -> Vec<VDef> {
         ],
         rels.iter()
             .map(|r| {
+                let owner_name: &str = role_catalog
+                    .owners
+                    .get(&r.name)
+                    .map(|o| o.as_str())
+                    .unwrap_or(bootstrap_user.as_str());
+                let relowner_oid = engine
+                    .role_def(owner_name)
+                    .map(|d| d.oid as i64)
+                    .unwrap_or(10);
+                // aclitem[] text for user tables/views: owner first
+                // (implicit all privileges), then explicit grants;
+                // PUBLIC displays as the empty grantee. Anything else
+                // (virtuals, sequences, indexes) keeps NULL (= the
+                // default ACL) as before.
+                let relacl_value = if r.namespace == NS_PUBLIC && (r.kind == "r" || r.kind == "v") {
+                    let mut items: Vec<String> = vec![format!(
+                        "{owner_name}={}/{}",
+                        roles::acl_privilege_letters(roles::PRIV_ALL, false),
+                        owner_name
+                    )];
+                    for ((table, grantee), (bits, go)) in &role_catalog.table_grants {
+                        if table == &r.name && *bits != 0 {
+                            let g = if grantee == roles::PUBLIC_GRANTEE {
+                                ""
+                            } else {
+                                grantee.as_str()
+                            };
+                            items.push(format!(
+                                "{}={}/{}",
+                                g,
+                                roles::acl_privilege_letters(*bits, *go),
+                                owner_name
+                            ));
+                        }
+                    }
+                    let elems: Vec<String> = items
+                        .iter()
+                        .map(|i| format!("\"{}\"", i.replace('\\', "\\\\").replace('"', "\\\"")))
+                        .collect();
+                    txt(&format!("{{{}}}", elems.join(",")))
+                } else {
+                    nul()
+                };
                 vec![
                     lng(r.oid),
                     txt(&r.name),
                     lng(r.namespace),
                     lng(0),
                     lng(0),
-                    lng(10),
+                    lng(relowner_oid),
                     lng(2),
                     lng(r.oid),
                     lng(0),
@@ -7924,7 +9108,7 @@ fn build_virtual_defs(engine: &crate::Engine, users: &[UserInfo]) -> Vec<VDef> {
                     txt("d"),
                     boolean(false),
                     lng(0),
-                    nul(),
+                    relacl_value,
                     nul(),
                 ]
             })
@@ -7935,6 +9119,42 @@ fn build_virtual_defs(engine: &crate::Engine, users: &[UserInfo]) -> Vec<VDef> {
     let mut attr_rows: Vec<Vec<Value>> = Vec::new();
     for rel in &rels {
         for (i, cdef) in rel.schema.iter().enumerate() {
+            // attacl: explicit column grants only (NULL = default,
+            // owner-implicit), as aclitem[] text for psql \dp.
+            let attacl_value = {
+                let mut items: Vec<String> = Vec::new();
+                if rel.namespace == NS_PUBLIC && (rel.kind == "r" || rel.kind == "v") {
+                    let owner_name: &str = role_catalog
+                        .owners
+                        .get(&rel.name)
+                        .map(|o| o.as_str())
+                        .unwrap_or(bootstrap_user.as_str());
+                    for ((table, column, grantee), (bits, go)) in &role_catalog.column_grants {
+                        if table == &rel.name && column == &cdef.name && *bits != 0 {
+                            let g = if grantee == roles::PUBLIC_GRANTEE {
+                                ""
+                            } else {
+                                grantee.as_str()
+                            };
+                            items.push(format!(
+                                "{}={}/{}",
+                                g,
+                                roles::acl_privilege_letters(*bits, *go),
+                                owner_name
+                            ));
+                        }
+                    }
+                }
+                if items.is_empty() {
+                    nul()
+                } else {
+                    let elems: Vec<String> = items
+                        .iter()
+                        .map(|i| format!("\"{}\"", i.replace('\\', "\\\\").replace('"', "\\\"")))
+                        .collect();
+                    txt(&format!("{{{}}}", elems.join(",")))
+                }
+            };
             attr_rows.push(vec![
                 lng(rel.oid),
                 txt(&cdef.name),
@@ -7957,7 +9177,7 @@ fn build_virtual_defs(engine: &crate::Engine, users: &[UserInfo]) -> Vec<VDef> {
                 lng(0),
                 lng(0),
                 lng(-1),
-                nul(),
+                attacl_value,
                 nul(),
                 nul(),
                 match &cdef.default {
@@ -8144,70 +9364,172 @@ fn build_virtual_defs(engine: &crate::Engine, users: &[UserInfo]) -> Vec<VDef> {
         ]],
     ));
 
-    // --- pg_roles / pg_user ---
-    let rolename = "esuyo";
-    defs.push((
-        "pg_roles".into(),
-        vec![
-            col("oid", ColumnType::Long),
-            col("rolname", ColumnType::Symbol),
-            col("rolsuper", ColumnType::Bool),
-            col("rolinherit", ColumnType::Bool),
-            col("rolcreaterole", ColumnType::Bool),
-            col("rolcreatedb", ColumnType::Bool),
-            col("rolcanlogin", ColumnType::Bool),
-            col("rolreplication", ColumnType::Bool),
-            col("rolconnlimit", ColumnType::Long),
-            col("rolpassword", ColumnType::Symbol),
-            col("rolvaliduntil", ColumnType::Timestamp),
-            col("rolbypassrls", ColumnType::Bool),
-            col("rolconfig", ColumnType::Symbol),
-        ],
-        vec![vec![
-            lng(10),
-            txt(rolename),
-            boolean(true),
-            boolean(true),
-            boolean(false),
-            boolean(false),
-            boolean(true),
-            boolean(false),
-            lng(-1),
-            nul(),
-            nul(),
-            boolean(false),
-            nul(),
-        ]],
-    ));
-    defs.push((
-        "pg_user".into(),
-        vec![
-            col("oid", ColumnType::Long),
-            col("usename", ColumnType::Symbol),
-            col("usesysid", ColumnType::Long),
-            col("usecreatedb", ColumnType::Bool),
-            col("usesuper", ColumnType::Bool),
-            col("userepl", ColumnType::Bool),
-            col("usepassword", ColumnType::Symbol),
-            col("usebypassrls", ColumnType::Bool),
-            col("passwd", ColumnType::Symbol),
-            col("valuntil", ColumnType::Timestamp),
-            col("useconfig", ColumnType::Symbol),
-        ],
-        vec![vec![
-            lng(10),
-            txt(rolename),
-            lng(10),
-            boolean(false),
-            boolean(true),
-            boolean(false),
-            nul(),
-            boolean(false),
-            nul(),
-            nul(),
-            nul(),
-        ]],
-    ));
+    // --- pg_roles / pg_user / pg_authid / pg_auth_members ---
+    // Real rows from the role catalog (plus the virtual bootstrap
+    // superuser when it has no catalog row). Password verifiers are
+    // masked (NULL) unless the calling identity is superuser.
+    {
+        let role_defs = engine.all_role_defs();
+        let ident = super::roles::current_identity();
+        let show_passwords = ident.superuser;
+        let valid_until = |d: &super::roles::RoleDef| match d.valid_until_ns {
+            Some(ns) => Value::Timestamp(ns),
+            None => nul(),
+        };
+        let mut pg_roles_rows: Vec<Vec<Value>> = Vec::new();
+        let mut pg_user_rows: Vec<Vec<Value>> = Vec::new();
+        let mut pg_authid_rows: Vec<Vec<Value>> = Vec::new();
+        for d in &role_defs {
+            let password = if show_passwords {
+                d.pg_verifier().map(|v| txt(&v)).unwrap_or_else(nul)
+            } else {
+                nul()
+            };
+            // N6 parity: non-superusers see the PostgreSQL mask
+            // (`********`) in pg_roles.rolpassword when a verifier
+            // exists, not NULL. pg_user.usepassword stays NULL.
+            let roles_password = if show_passwords {
+                d.pg_verifier().map(|v| txt(&v)).unwrap_or_else(nul)
+            } else if d.pg_verifier().is_some() {
+                txt("********")
+            } else {
+                nul()
+            };
+            pg_roles_rows.push(vec![
+                lng(d.oid as i64),
+                txt(&d.name),
+                boolean(d.superuser),
+                boolean(d.inherit),
+                boolean(d.createrole),
+                boolean(d.createdb),
+                boolean(d.login),
+                boolean(false),
+                lng(d.connlimit),
+                roles_password,
+                valid_until(d),
+                boolean(false),
+                nul(),
+            ]);
+            pg_user_rows.push(vec![
+                lng(d.oid as i64),
+                txt(&d.name),
+                lng(d.oid as i64),
+                boolean(d.createdb),
+                boolean(d.superuser),
+                boolean(false),
+                nul(),
+                boolean(false),
+                nul(),
+                valid_until(d),
+                nul(),
+            ]);
+            pg_authid_rows.push(vec![
+                lng(d.oid as i64),
+                txt(&d.name),
+                boolean(d.superuser),
+                boolean(d.inherit),
+                boolean(d.createrole),
+                boolean(d.createdb),
+                boolean(d.login),
+                boolean(false),
+                boolean(false),
+                lng(d.connlimit),
+                password,
+                valid_until(d),
+            ]);
+        }
+        defs.push((
+            "pg_roles".into(),
+            vec![
+                col("oid", ColumnType::Long),
+                col("rolname", ColumnType::Symbol),
+                col("rolsuper", ColumnType::Bool),
+                col("rolinherit", ColumnType::Bool),
+                col("rolcreaterole", ColumnType::Bool),
+                col("rolcreatedb", ColumnType::Bool),
+                col("rolcanlogin", ColumnType::Bool),
+                col("rolreplication", ColumnType::Bool),
+                col("rolconnlimit", ColumnType::Long),
+                col("rolpassword", ColumnType::Symbol),
+                col("rolvaliduntil", ColumnType::Timestamp),
+                col("rolbypassrls", ColumnType::Bool),
+                col("rolconfig", ColumnType::Symbol),
+            ],
+            pg_roles_rows,
+        ));
+        defs.push((
+            "pg_user".into(),
+            vec![
+                col("oid", ColumnType::Long),
+                col("usename", ColumnType::Symbol),
+                col("usesysid", ColumnType::Long),
+                col("usecreatedb", ColumnType::Bool),
+                col("usesuper", ColumnType::Bool),
+                col("userepl", ColumnType::Bool),
+                col("usepassword", ColumnType::Symbol),
+                col("usebypassrls", ColumnType::Bool),
+                col("passwd", ColumnType::Symbol),
+                col("valuntil", ColumnType::Timestamp),
+                col("useconfig", ColumnType::Symbol),
+            ],
+            pg_user_rows,
+        ));
+        defs.push((
+            "pg_authid".into(),
+            vec![
+                col("oid", ColumnType::Long),
+                col("rolname", ColumnType::Symbol),
+                col("rolsuper", ColumnType::Bool),
+                col("rolinherit", ColumnType::Bool),
+                col("rolcreaterole", ColumnType::Bool),
+                col("rolcreatedb", ColumnType::Bool),
+                col("rolcanlogin", ColumnType::Bool),
+                col("rolreplication", ColumnType::Bool),
+                col("rolbypassrls", ColumnType::Bool),
+                col("rolconnlimit", ColumnType::Long),
+                col("rolpassword", ColumnType::Symbol),
+                col("rolvaliduntil", ColumnType::Timestamp),
+            ],
+            pg_authid_rows,
+        ));
+        let catalog = engine.roles_snapshot();
+        let oid_of = |name: &str| -> i64 {
+            role_defs
+                .iter()
+                .find(|d| d.name == name)
+                .map(|d| d.oid as i64)
+                .unwrap_or(0)
+        };
+        let mut member_rows: Vec<Vec<Value>> = Vec::new();
+        let mut next_oid: i64 = 900_000;
+        for (member, granted) in &catalog.memberships {
+            for (role, admin) in granted {
+                member_rows.push(vec![
+                    lng(next_oid),
+                    lng(oid_of(role)),
+                    lng(oid_of(member)),
+                    lng(oid_of(&engine.bootstrap_user())),
+                    boolean(*admin),
+                    boolean(true),
+                    boolean(true),
+                ]);
+                next_oid += 1;
+            }
+        }
+        defs.push((
+            "pg_auth_members".into(),
+            vec![
+                col("oid", ColumnType::Long),
+                col("roleid", ColumnType::Long),
+                col("member", ColumnType::Long),
+                col("grantor", ColumnType::Long),
+                col("admin_option", ColumnType::Bool),
+                col("inherit_option", ColumnType::Bool),
+                col("set_option", ColumnType::Bool),
+            ],
+            member_rows,
+        ));
+    }
 
     // --- pg_settings ---
     let settings: [(&str, &str, &str); 15] = [
@@ -10138,6 +11460,76 @@ mod tests {
         );
         let err = validate_sql_text_shape(&and_chain).expect_err("real AND chain must reject");
         assert!(err.to_string().contains("raw depth"), "{err}");
+    }
+
+    #[test]
+    fn values_row_cap_scan_counts_list_rows_only() {
+        // B2: legitimate VALUES shapes (standalone, derived, CTE,
+        // set-op operand, INSERT list, ROW spelling, nested list in
+        // a row expression, and `values` inside literals or as a
+        // plain identifier) pass the pre-parse cap scan; the depth
+        // validator alone must accept them.
+        for sql in [
+            "VALUES (1), (2), (3)",
+            "VALUES ROW(1, 2), ROW(3, 4)",
+            "SELECT * FROM (VALUES (1), (2)) AS v(a) ORDER BY a",
+            "WITH v(a) AS (VALUES (1), (2)) SELECT count(*) FROM v",
+            "SELECT 1 UNION ALL VALUES (2), (3)",
+            "INSERT INTO t VALUES (1), (2), (3)",
+            "SELECT 'VALUES (1), (2)'",
+            "SELECT values FROM t",
+            "VALUES ((SELECT max(a) FROM (VALUES (1), (2)) AS s(a))), (4)",
+        ] {
+            validate_sql_text_shape(sql).unwrap_or_else(|e| panic!("{sql:?} must pass: {e}"));
+        }
+        // Over-cap is refused from tokens alone (the full 1M-row
+        // engine-level case is in tests/depth_safety.rs).
+        let mut over = String::from("VALUES ");
+        for i in 0..=crate::sql::plan::MAX_VALUES_ROWS {
+            if i > 0 {
+                over.push(',');
+            }
+            over.push_str("(1)");
+        }
+        let err = validate_sql_text_shape(&over).expect_err("over-cap VALUES must refuse");
+        assert!(err.to_string().contains("more than"), "{err}");
+        assert!(matches!(err, Error::StackDepthExceeded(_)), "{err:?}");
+    }
+
+    #[test]
+    fn values_ast_estimate_matches_measured_cost_model() {
+        // Round 4 (B2): the pre-parse estimate must be in the
+        // measured ballpark (limits-batch raised the per-atom
+        // constant to 4096 to cover AST + plan + execution peak:
+        // rows*512 + atoms*4096 + atom bytes = ~4609 B/row here) so
+        // a 1 MiB budget refuses a large list before the AST is
+        // built, and a 1M-row list exceeds even the default 4 GiB
+        // budget (refused early instead of allocating ~3.3 GB).
+        let mut sql = String::from("WITH v(a) AS (VALUES ");
+        for i in 0..10_000 {
+            if i > 0 {
+                sql.push(',');
+            }
+            sql.push_str("(1)");
+        }
+        sql.push_str(") SELECT count(*) FROM v");
+        let est = validate_sql_text_shape_estimate(&sql).expect("valid shape");
+        assert!(
+            est > 10_000 * 4_000 && est < 10_000 * 5_000,
+            "estimate for 10k narrow rows: {est}"
+        );
+        // No VALUES list -> no AST estimate.
+        assert_eq!(
+            validate_sql_text_shape_estimate("SELECT 1").expect("valid shape"),
+            0
+        );
+        // Wider rows estimate more (per-cell atoms dominate).
+        let wide = "VALUES (1,2,3,4), (5,6,7,8)";
+        let est_wide = validate_sql_text_shape_estimate(wide).expect("valid shape");
+        assert!(
+            est_wide > 8 * 4_000 && est_wide < 8 * 5_000 + 2 * 512,
+            "wide estimate: {est_wide}"
+        );
     }
 
     #[test]

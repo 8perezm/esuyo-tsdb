@@ -1,0 +1,7 @@
+VERDICT no-select-start: ('err', '42501', 'permission denied for table sub_t')
+VERDICT direct-select-after-revoke: ('err', '42501', 'permission denied for table sub_t')
+VERDICT leaked-after-revoke: False rows= []
+{
+ "AVAIL": 1,
+ "INFO": 6
+}
