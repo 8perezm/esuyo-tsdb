@@ -1066,6 +1066,10 @@ pub struct WindowDef {
     pub partition_by: Vec<Expr>,
     /// `ORDER BY` keys.
     pub order_by: Vec<WindowOrder>,
+    /// Inline `ORDER BY` inside the `array_agg(... ORDER BY ...)` call with
+    /// `OVER`. These keys order the collected array but do not affect the
+    /// window's partitioning or frame (unlike `order_by`).
+    pub collect_order: Vec<WindowOrder>,
     /// Explicit frame, when given.
     pub frame: Option<WindowFrame>,
     /// Result type.
@@ -1540,6 +1544,11 @@ fn sql_type_from_printed(printed_up: &str, dt: &str) -> Result<SqlType> {
         "FLOAT" | "DOUBLE" | "DOUBLE PRECISION" | "FLOAT8" | "FLOAT32" | "FLOAT64" => {
             SqlType::Float
         }
+        // The quoted PostgreSQL-internal `"char"` type (OID 18) is a
+        // single-byte enum used by catalogs such as `pg_class.relkind`;
+        // pg_dump casts relkind literals to it. Values are one-character
+        // strings, so representing it as Text keeps comparisons working.
+        "\"CHAR\"" => SqlType::Text,
         "CHAR" | "CHARACTER" | "VARCHAR" | "CHARACTER VARYING" | "CHAR VARYING" | "NVARCHAR"
         | "TEXT" | "STRING" | "SYMBOL" | "LONGTEXT" | "MEDIUMTEXT" | "TINYTEXT" | "NAME"
         | "BPCHAR" => SqlType::Text,
@@ -2647,6 +2656,45 @@ fn checked_numeric_typmod(ty: ColumnType, typmod: i32) -> Result<i32> {
     })
 }
 
+/// Declared Symbol-column typmod marker for a CREATE/ALTER column
+/// definition. Returns `None` for legacy SYMBOL
+/// columns and non-Symbol types.
+fn declared_symbol_typmod(dt: &sast::DataType) -> Option<i32> {
+    use crate::types::*;
+    let printed = dt.to_string().to_ascii_uppercase();
+    let trimmed = printed.trim();
+    if let Ok(SqlType::Array(oid)) = sql_type_from_data_type(dt) {
+        return Some(symbol_array_typmod(oid));
+    }
+    let (head_raw, params) = match trimmed.find('(') {
+        Some(i) => (trimmed[..i].trim(), Some(trimmed[i..].trim())),
+        None => (trimmed, None),
+    };
+    let head = head_raw.rsplit('.').next().unwrap_or(head_raw).trim();
+    let length = || -> Option<u32> {
+        let p = params?;
+        if !p.starts_with('(') || !p.ends_with(')') {
+            return None;
+        }
+        p[1..p.len() - 1].trim().parse::<u32>().ok()
+    };
+    match (head, params.is_some()) {
+        ("TEXT", false) => Some(SYMBOL_TEXT_TYPMOD),
+        ("JSON", false) => Some(SYMBOL_JSON_TYPMOD),
+        ("JSONB", false) => Some(SYMBOL_JSONB_TYPMOD),
+        ("NAME", false) => Some(SYMBOL_NAME_TYPMOD),
+        ("INT2VECTOR", false) => Some(SYMBOL_INT2VECTOR_TYPMOD),
+        ("OIDVECTOR", false) => Some(SYMBOL_OIDVECTOR_TYPMOD),
+        ("VARCHAR" | "CHARACTER VARYING" | "CHAR VARYING", false) => Some(SYMBOL_VARCHAR_TYPMOD),
+        ("VARCHAR" | "CHARACTER VARYING" | "CHAR VARYING", true) => {
+            Some(symbol_varchar_typmod(length()?))
+        }
+        ("CHAR" | "CHARACTER" | "BPCHAR", false) => Some(SYMBOL_BPCHAR_TYPMOD),
+        ("CHAR" | "CHARACTER" | "BPCHAR", true) => Some(symbol_bpchar_typmod(length()?)),
+        _ => None,
+    }
+}
+
 fn plan_create(
     engine: &crate::Engine,
     ct: &sast::CreateTable,
@@ -2830,6 +2878,11 @@ fn plan_create(
             .ok_or_else(|| Error::Unsupported(format!("column type {}", col.data_type)))?;
         let typmod =
             checked_numeric_typmod(storage_ty, sql_ty.typmod().unwrap_or(NUMERIC_UNCONSTRAINED))?;
+        let typmod = if storage_ty == ColumnType::Symbol {
+            declared_symbol_typmod(&col.data_type).unwrap_or(typmod)
+        } else {
+            typmod
+        };
         // Serial pseudo-types (design §10.1): the column is the integer
         // storage type plus an owned sequence default. The seq id is
         // derived from the stable table id + column id, so it survives
@@ -3310,12 +3363,14 @@ fn rewrite_scalar_placeholders(
 /// builtin arm lands here too; the registry-enumeration test in
 /// this module's tests refuses CREATE for every name.
 pub(crate) const BUILTIN_FUNCTION_NAMES: &[&str] = &[
+    "__array_append_op",
+    "__array_cat_op",
+    "__array_elem",
+    "__array_prepend_op",
     "__esuyo_win_exclude_current_row",
     "__esuyo_win_exclude_group",
     "__esuyo_win_exclude_ties",
-    "__array_append_op",
-    "__array_cat_op",
-    "__array_prepend_op",
+    "__expandarray_record",
     "__json_contains",
     "__json_exists",
     "__json_exists_all",
@@ -3594,8 +3649,10 @@ fn is_builtin_function_name(name: &str) -> bool {
     matches!(
         name,
         "abs"
-            | "acos"
             | "acldefault"
+            | "acos"
+| "__array_elem"
+            | "__expandarray_record"
             | "array_length"
             | "array_to_string"
             | "array_upper"
@@ -4454,6 +4511,11 @@ fn alter_storage_ty(dt: &sast::DataType) -> Result<(ColumnType, i32)> {
         .ok_or_else(|| Error::Unsupported(format!("column type {dt}")))?;
     let typmod =
         checked_numeric_typmod(storage_ty, sql_ty.typmod().unwrap_or(NUMERIC_UNCONSTRAINED))?;
+    let typmod = if storage_ty == ColumnType::Symbol {
+        declared_symbol_typmod(dt).unwrap_or(typmod)
+    } else {
+        typmod
+    };
     Ok((storage_ty, typmod))
 }
 
@@ -5880,7 +5942,7 @@ fn eval_alter_default(
     // which the v2 wire codec encodes as "no default" (empty) —
     // B1 behaviour, accepted there.
     Ok(match col {
-        ColumnData::Bool(v) => Some(ColumnDefault::Bool(v[0] != 0)),
+        ColumnData::Bool(v) => crate::types::bool_from_stored(v[0]).map(ColumnDefault::Bool),
         ColumnData::Short(v) => Some(ColumnDefault::Short(v[0])),
         ColumnData::Int(v) => Some(ColumnDefault::Int(v[0])),
         ColumnData::Long(v) => Some(ColumnDefault::Long(v[0])),
@@ -8730,6 +8792,7 @@ fn distinct_on_rewrite(mut plan: SelectPlan) -> Result<QueryPlan> {
         default: None,
         partition_by: distinct_on,
         order_by: win_order,
+        collect_order: Vec::new(),
         frame: None,
         ty: SqlType::Long,
     });
@@ -11265,6 +11328,42 @@ fn expand_wildcard(
 
 /// Default output name for an unaliased projection item.
 fn default_output_name(ast: &AstExpr, planned: &Expr) -> String {
+    // PostgreSQL labels an unaliased cast projection with the canonical
+    // type alias (`SELECT 1::integer` -> `int4`, `'x'::text` -> `text`),
+    // not the source spelling.
+    if let AstExpr::Cast { data_type, .. } = ast {
+        let printed = data_type.to_string().to_ascii_lowercase();
+        let head_full = printed.split('(').next().unwrap_or("").trim();
+        let head = head_full.rsplit('.').next().unwrap_or(head_full).trim();
+        let label = match head {
+            "boolean" | "bool" => "bool",
+            "smallint" | "int2" => "int2",
+            "integer" | "int" | "int4" => "int4",
+            "bigint" | "int8" => "int8",
+            "real" | "float4" => "float4",
+            "double precision" | "float8" | "double" | "float" => "float8",
+            "text" => "text",
+            "character varying" | "varchar" => "varchar",
+            "character" | "char" | "bpchar" => "bpchar",
+            "timestamp without time zone" | "timestamp" => "timestamp",
+            "timestamp with time zone" | "timestamptz" => "timestamptz",
+            "time without time zone" | "time" => "time",
+            "time with time zone" | "timetz" => "timetz",
+            "date" => "date",
+            "numeric" | "decimal" => "numeric",
+            "interval" => "interval",
+            "uuid" => "uuid",
+            "json" => "json",
+            "jsonb" => "jsonb",
+            "name" => "name",
+            "oid" => "oid",
+            "regclass" => "regclass",
+            "regtype" => "regtype",
+            "regproc" => "regproc",
+            other => other,
+        };
+        return label.to_string();
+    }
     match planned {
         Expr::Column { name, .. } => name.clone(),
         Expr::Aggregate { .. } => {
@@ -11956,7 +12055,11 @@ fn is_textish(ty: SqlType) -> bool {
     // functions accept them wherever a text argument is expected.
     matches!(
         ty,
-        SqlType::Text | SqlType::Symbol | SqlType::Null | SqlType::Array(_)
+        SqlType::Text
+            | SqlType::Symbol
+            | SqlType::TypedText(_, _)
+            | SqlType::Null
+            | SqlType::Array(_)
     )
 }
 
@@ -12129,7 +12232,17 @@ fn comparable(a: SqlType, b: SqlType) -> bool {
     // Allow the numeric-vs-Symbol comparison the reflection join needs;
     // Text-vs-numeric stays strict (matches PostgreSQL's untyped-literal
     // behaviour and the psql16 error fixtures).
-    if (a.is_numeric() && b == SqlType::Symbol) || (a == SqlType::Symbol && b.is_numeric()) {
+    //
+    // Declared TEXT columns are TypedText(25) over the same Symbol
+    // storage: they take the same exception as legacy
+    // Symbol. Without it, planning `long = text` fails before the
+    // post-plan privilege check runs, so a restricted role sees a
+    // type error instead of 42501 for a join ON over a renamed
+    // ungranted TEXT column (roles R6-1). The runtime comparison
+    // still errors with the same message for permitted users.
+    if (a.is_numeric() && matches!(b, SqlType::Symbol | SqlType::TypedText(_, _)))
+        || (matches!(a, SqlType::Symbol | SqlType::TypedText(_, _)) && b.is_numeric())
+    {
         return true;
     }
     (a == SqlType::Timestamp && b == SqlType::Text)
@@ -14637,7 +14750,11 @@ impl<'a> ExprPlanner<'a> {
             if !f.within_group.is_empty() {
                 return unsupported("WITHIN GROUP combined with OVER");
             }
-            if !agg_order.is_empty() {
+            // Inline `ORDER BY` inside `array_agg(... ORDER BY ...)` is
+            // allowed with OVER: it orders the collected array without
+            // changing the window frame. Other window aggregates keep the
+            // refusal (their frame semantics would be ambiguous).
+            if !agg_order.is_empty() && name != "array_agg" {
                 return unsupported("inline ORDER BY with OVER");
             }
             // Window `EXCLUDE` clause: sqlparser cannot tokenise it
@@ -14702,6 +14819,7 @@ impl<'a> ExprPlanner<'a> {
                     over,
                     inner_filter,
                     exclude,
+                    Vec::new(),
                 );
             }
             return self.plan_window(
@@ -14711,6 +14829,7 @@ impl<'a> ExprPlanner<'a> {
                 over,
                 filter_expr,
                 WindowExclude::None,
+                agg_order,
             );
         }
 
@@ -14737,7 +14856,10 @@ impl<'a> ExprPlanner<'a> {
                 return self.plan_financial_aggregate(agg, &arg_asts, &[], filter_expr);
             }
             if let AggFunc::Ext(ext) = agg {
-                if !agg_order.is_empty() {
+                // `json_agg`/`jsonb_agg` are collecting aggregates and
+                // honour inline ORDER BY (like array_agg/string_agg).
+                let json_ordered = matches!(ext, ExtAggFunc::JsonAgg | ExtAggFunc::JsonbAgg);
+                if !agg_order.is_empty() && !json_ordered {
                     return unsupported(format!("inline ORDER BY with {name}"));
                 }
                 // FILTER is folded into the first argument with the same
@@ -14746,7 +14868,7 @@ impl<'a> ExprPlanner<'a> {
                 // never contributes — including the two-argument functions
                 // (max_by/min_by, twap, regr_*) whose second operand is
                 // non-NULL: they check the first operand before using it.
-                return self.plan_ext_aggregate(ext, &arg_asts, distinct, &filter_expr);
+                return self.plan_ext_aggregate(ext, &arg_asts, distinct, &filter_expr, agg_order);
             }
             return self.plan_aggregate(agg, &arg_asts, distinct, filter_expr, agg_order);
         }
@@ -15224,6 +15346,9 @@ impl<'a> ExprPlanner<'a> {
         ))
     }
 
+    // Both the branch's EXCLUDE frame clause and main's aggregate
+    // ORDER BY are threaded through (8 args after the merge).
+    #[allow(clippy::too_many_arguments)]
     fn plan_window(
         &mut self,
         name: &str,
@@ -15232,6 +15357,7 @@ impl<'a> ExprPlanner<'a> {
         over: &sast::WindowType,
         filter: Option<Expr>,
         exclude: WindowExclude,
+        agg_order: Vec<AggregateOrder>,
     ) -> Result<Expr> {
         let raw_spec = match over {
             sast::WindowType::WindowSpec(spec) => spec.clone(),
@@ -15268,11 +15394,13 @@ impl<'a> ExprPlanner<'a> {
         // aggregates or nested windows.
         let saved_allow_window = self.allow_window;
         self.allow_window = false;
-        let planned = self.plan_window_inner(name, arg_asts, distinct, &spec, filter, exclude);
+        let planned =
+            self.plan_window_inner(name, arg_asts, distinct, &spec, filter, exclude, agg_order);
         self.allow_window = saved_allow_window;
         planned
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn plan_window_inner(
         &mut self,
         name: &str,
@@ -15281,6 +15409,7 @@ impl<'a> ExprPlanner<'a> {
         spec: &sast::WindowSpec,
         filter: Option<Expr>,
         exclude: WindowExclude,
+        agg_order: Vec<AggregateOrder>,
     ) -> Result<Expr> {
         // FILTER is folded into the value argument of the aggregate
         // window functions (sum/avg/min/max/count and the moving
@@ -15707,9 +15836,10 @@ impl<'a> ExprPlanner<'a> {
                         | AggFunc::VarSamp
                         | AggFunc::VarPop
                         | AggFunc::Median
+                        | AggFunc::ArrayAgg
                 ) {
                     return unsupported(format!(
-                        "window aggregate {} (only sum/avg/min/max/count/stddev/variance/median are supported)",
+                        "window aggregate {} (only sum/avg/min/max/count/stddev/variance/median/array_agg are supported)",
                         agg.as_str()
                     ));
                 }
@@ -15750,9 +15880,17 @@ impl<'a> ExprPlanner<'a> {
                             agg.as_str()
                         ));
                     }
-                    let a = wrap_filter_arg(&filter, arg_expr(self, 0)?);
+                    let a = if agg == AggFunc::ArrayAgg && filter.is_some() {
+                        // The collecting window kernel keeps NULLs, so the
+                        // CASE-wrap used for other window aggregates would
+                        // insert spurious NULL elements.
+                        return unsupported("array_agg FILTER with OVER");
+                    } else {
+                        wrap_filter_arg(&filter, arg_expr(self, 0)?)
+                    };
                     let ty = match agg {
                         AggFunc::Count => SqlType::Long,
+                        AggFunc::ArrayAgg => SqlType::Array(array_oid_for(a.ty())),
                         AggFunc::Sum => {
                             require_numeric(a.ty(), "sum")?;
                             numeric_result_ty(a.ty())
@@ -15783,6 +15921,14 @@ impl<'a> ExprPlanner<'a> {
             }
         };
 
+        let collect_order: Vec<WindowOrder> = agg_order
+            .into_iter()
+            .map(|o| WindowOrder {
+                expr: o.expr,
+                desc: o.desc,
+                nulls_first: o.nulls_first,
+            })
+            .collect();
         Ok(self.register_window(WindowDef {
             func,
             arg,
@@ -15791,6 +15937,7 @@ impl<'a> ExprPlanner<'a> {
             default,
             partition_by,
             order_by,
+            collect_order,
             frame,
             ty,
         }))
@@ -15806,6 +15953,7 @@ impl<'a> ExprPlanner<'a> {
         arg_asts: &[sast::FunctionArg],
         distinct: bool,
         filter: &Option<Expr>,
+        order_by: Vec<AggregateOrder>,
     ) -> Result<Expr> {
         let name = func.as_str();
         let is_json = matches!(
@@ -15945,7 +16093,7 @@ impl<'a> ExprPlanner<'a> {
             arg: Some(first),
             extra_args: extra,
             delim: None,
-            order_by: Vec::new(),
+            order_by,
             distinct,
             star: false,
             ty,
@@ -16114,11 +16262,6 @@ impl<'a> ExprPlanner<'a> {
         if !order_by.is_empty() && !matches!(func, AggFunc::ArrayAgg | AggFunc::StringAgg) {
             return unsupported(format!("inline ORDER BY with {}", func.as_str()));
         }
-        if filter.is_some() && func == AggFunc::ArrayAgg {
-            // This engine's array_agg keeps NULLs, so the CASE-wrap
-            // rewrite would wrongly insert NULL elements; refuse.
-            return unsupported("array_agg with FILTER clause");
-        }
         let star = arg_asts.len() == 1
             && matches!(
                 &arg_asts[0],
@@ -16213,7 +16356,19 @@ impl<'a> ExprPlanner<'a> {
             _ => return unsupported("named arguments in aggregate calls"),
         };
         let arg = self.plan(arg_ast, false)?;
-        let arg = wrap_filter_arg(&filter, arg);
+        // `array_agg` keeps NULL inputs as array elements, so folding
+        // FILTER into the argument with `CASE WHEN p THEN arg END` would
+        // insert spurious NULLs. Instead carry the filter's boolean as a
+        // trailing operand; the array_agg kernel skips rows whose flag is
+        // not TRUE (exactly PostgreSQL's FILTER semantics) while keeping
+        // genuine NULL inputs. Every other aggregate keeps the CASE wrap.
+        let mut filter_extra: Vec<Expr> = Vec::new();
+        let arg = if func == AggFunc::ArrayAgg && filter.is_some() {
+            filter_extra.push(filter.clone().expect("checked above"));
+            arg
+        } else {
+            wrap_filter_arg(&filter, arg)
+        };
         let ty = match func {
             AggFunc::Count => SqlType::Long,
             AggFunc::Sum => {
@@ -16258,7 +16413,7 @@ impl<'a> ExprPlanner<'a> {
         let def = AggregateDef {
             func,
             arg: Some(arg),
-            extra_args: Vec::new(),
+            extra_args: filter_extra,
             delim: agg_delim,
             order_by,
             distinct,
@@ -16837,6 +16992,13 @@ impl<'a> ExprPlanner<'a> {
                 }
                 SqlType::Bool
             }
+            "acldefault" => {
+                // pg_dump/pg_dumpall fetch acldefault(objtype, owner) to
+                // decide whether to emit GRANT/REVOKE. We have no ACLs, so
+                // a NULL default matches our NULL *acl columns.
+                arity((2, 2))?;
+                SqlType::Text
+            }
             "format_type" => {
                 arity((1, 2))?;
                 SqlType::Text
@@ -16968,16 +17130,13 @@ impl<'a> ExprPlanner<'a> {
                 arity((3, 3))?;
                 SqlType::Text
             }
-            "acldefault" => {
-                arity((2, 2))?;
-                SqlType::Text
-            }
             "tableoid" => {
                 // Internal scalar backing the `alias.tableoid`
                 // substitution in pg_compat (identity over the
-                // substituted oid literal).
+                // substituted oid literal). Typed Int: OID-valued
+                // columns are read as i32 by clients (r9).
                 arity((1, 1))?;
-                SqlType::Long
+                SqlType::Int
             }
             "pg_get_userbyid" => {
                 arity((1, 1))?;
@@ -17062,6 +17221,14 @@ impl<'a> ExprPlanner<'a> {
             }
             "pg_get_indexdef" => {
                 arity((1, 3))?;
+                SqlType::Text
+            }
+            "__array_elem" => {
+                arity((2, 2))?;
+                SqlType::Long
+            }
+            "__expandarray_record" => {
+                arity((2, 2))?;
                 SqlType::Text
             }
             "pg_get_function_result"

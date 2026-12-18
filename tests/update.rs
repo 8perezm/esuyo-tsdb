@@ -225,12 +225,15 @@ fn null_bool_decimal_uuid_and_symbol_roundtrip() {
             ),
         );
 
-        // BOOLEAN NULL is rejected exactly as on INSERT, atomically.
-        let err = err_of(&e, "UPDATE ty SET flag = NULL WHERE sym = 'A'");
-        assert!(!err.is_empty(), "bool NULL update must fail: {err}");
+        // R10: BOOLEAN NULL is now a valid stored value; an UPDATE to NULL
+        // succeeds and the column reads back as NULL.
+        assert_eq!(
+            command(&e, "UPDATE ty SET flag = NULL WHERE sym = 'A'"),
+            ("UPDATE".into(), 1)
+        );
         assert_eq!(
             text_of(&e, "SELECT flag FROM ty WHERE sym = 'A'"),
-            vec![vec!["t"]]
+            vec![vec!["NULL"]]
         );
 
         // Decimal arithmetic, boolean flip, uuid retarget and NULL writes.

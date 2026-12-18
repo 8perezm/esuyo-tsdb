@@ -1400,8 +1400,41 @@ where
 /// (design §10.6). Ids never repeat for the life of the server process.
 static NEXT_SEQUENCE_SESSION: AtomicU64 = AtomicU64::new(1);
 
+/// A named SQL cursor declared with `DECLARE ... CURSOR FOR <query>`.
+/// The query is retained verbatim; each FETCH re-executes it under a bounded
+/// LIMIT/OFFSET window so the full result is never materialised at once.
+#[derive(Clone)]
+struct CursorState {
+    query: String,
+    hold: bool,
+    /// Next row ordinal to fetch (0-based).
+    pos: usize,
+    /// Parameters bound by the DECLARE (extended protocol); FETCH reuses them.
+    params: Option<(Vec<Value>, Vec<Option<u32>>)>,
+}
+
+/// FETCH/MOVE direction and count. Scroll-back forms are rejected with
+/// SQLSTATE 0A000 (feature not supported) instead of being silently
+/// misinterpreted as forward motion.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FetchAmount {
+    Next,
+    Count(usize),
+    All,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FetchDir {
+    Forward,
+    /// PRIOR / FIRST / LAST / BACKWARD / RELATIVE / ABSOLUTE.
+    Scroll,
+}
+
 #[derive(Default)]
 struct SessionState {
+    /// Named cursors declared in this session. Non-HOLD cursors are dropped
+    /// at COMMIT/ROLLBACK; all are dropped when the session ends (Drop).
+    cursors: HashMap<String, CursorState>,
     /// Unique per-connection sequence session (0 is reserved for embedded
     /// callers that have no pgwire session). Also keys the engine's
     /// explicit-transaction staging buffer for this connection.
@@ -1622,6 +1655,9 @@ enum SessionCmd {
     Show(String),
     ShowAll,
     Begin,
+    /// `LOCK TABLE ...` (pg_dump acquires ACCESS SHARE before dumping a
+    /// table). We have single-writer DML, so this is a safe no-op.
+    LockTable,
     Commit,
     Rollback,
     /// `SAVEPOINT <name>`: snapshots the session's staged buffer in
@@ -1631,6 +1667,26 @@ enum SessionCmd {
     RollbackToSavepoint(String),
     DiscardAll,
     Deallocate(Option<String>),
+    /// `DECLARE <name> [WITH HOLD] CURSOR [WITH HOLD] FOR <select>`.
+    Declare {
+        name: String,
+        query: String,
+        hold: bool,
+    },
+    /// `FETCH [direction] [count] [FROM|IN] <name>`.
+    Fetch {
+        name: String,
+        amount: FetchAmount,
+        dir: FetchDir,
+    },
+    /// `MOVE [direction] [count] [FROM|IN] <name>`.
+    Move {
+        name: String,
+        amount: FetchAmount,
+        dir: FetchDir,
+    },
+    /// `CLOSE <name>` / `CLOSE ALL` (empty name means all).
+    Close(String),
     /// `LISTEN <channel>`
     Listen(String),
     /// `UNLISTEN [<channel>]` (`None` = `UNLISTEN *`)
@@ -1902,6 +1958,97 @@ fn parse_set(rest: &str) -> Vec<(String, String)> {
     vec![(name.to_ascii_lowercase(), unquote_value(value_part))]
 }
 
+/// Parse `DECLARE <name> [WITH HOLD] CURSOR [WITH HOLD] FOR <select>`.
+fn parse_declare(rest: &str) -> Option<(String, String, bool)> {
+    let t = rest.trim();
+    let upper = t.to_ascii_uppercase();
+    let hold = upper.contains("WITH HOLD");
+    let for_pos = upper.find(" FOR ")?;
+    let head = t[..for_pos].trim();
+    let query = t[for_pos + 5..].trim().trim_end_matches(';').trim();
+    if query.is_empty() {
+        return None;
+    }
+    let head_up = head.to_ascii_uppercase();
+    let cursor_pos = head_up.find("CURSOR")?;
+    let mut name_part = head[..cursor_pos].trim();
+    // `DECLARE <name> WITH HOLD CURSOR ...` puts WITH HOLD between the name
+    // and CURSOR; strip it so the cursor is registered under its real name.
+    if let Some(pos) = name_part.to_ascii_uppercase().find("WITH HOLD") {
+        name_part = name_part[..pos].trim();
+    }
+    let name = if let Some(r) = name_part.strip_prefix('"') {
+        r.trim_end_matches('"').to_string()
+    } else {
+        name_part.to_string()
+    };
+    if name.is_empty() {
+        return None;
+    }
+    Some((name, query.to_string(), hold))
+}
+
+/// Parse `FETCH`/`MOVE` tails: optional direction, optional count, optional
+/// FROM/IN, then the cursor name. Scroll forms are flagged for a 0A000 error.
+/// Cursor name token: a plain identifier or a double-quoted identifier
+/// (with doubled-quote escapes), matching how `parse_declare` stores it.
+fn cursor_name_token(s: &str) -> String {
+    let t = s.trim_start();
+    if let Some(rest) = t.strip_prefix('"') {
+        let mut out = String::new();
+        let mut chars = rest.chars();
+        while let Some(c) = chars.next() {
+            if c == '"' {
+                if chars.clone().next() == Some('"') {
+                    chars.next();
+                    out.push('"');
+                } else {
+                    break;
+                }
+            } else {
+                out.push(c);
+            }
+        }
+        out
+    } else {
+        let (name, _) = next_token(t);
+        name.trim_end_matches(';').to_string()
+    }
+}
+
+fn parse_fetch_move(rest: &str) -> (String, FetchAmount, FetchDir) {
+    let mut t = rest.trim().trim_end_matches(';').trim();
+    let mut dir = FetchDir::Forward;
+    let mut amount = FetchAmount::Next;
+    loop {
+        let (w, after) = next_token(t);
+        if w.is_empty() {
+            break;
+        }
+        match w.to_ascii_uppercase().as_str() {
+            "FORWARD" => dir = FetchDir::Forward,
+            "NEXT" => amount = FetchAmount::Next,
+            "ALL" => amount = FetchAmount::All,
+            "PRIOR" | "LAST" | "FIRST" | "BACKWARD" | "RELATIVE" | "ABSOLUTE" => {
+                dir = FetchDir::Scroll
+            }
+            "FROM" | "IN" => {
+                t = after;
+                break;
+            }
+            _ => {
+                if w.chars().all(|c| c.is_ascii_digit()) {
+                    amount = FetchAmount::Count(w.parse::<usize>().unwrap_or(1));
+                } else {
+                    break; // the cursor name
+                }
+            }
+        }
+        t = after.trim_start();
+    }
+    (cursor_name_token(t), amount, dir)
+}
+
 fn classify(sql: &str) -> SessionCmd {
     let s = strip_leading_comments(sql);
     let (word, rest) = first_word(s);
@@ -2040,6 +2187,7 @@ fn classify(sql: &str) -> SessionCmd {
             }
         }
         "BEGIN" => SessionCmd::Begin,
+        "LOCK" => SessionCmd::LockTable,
         "START" => {
             let (w2, _) = first_word(rest.trim_start());
             if w2 == "TRANSACTION" {
@@ -2120,6 +2268,22 @@ fn classify(sql: &str) -> SessionCmd {
             },
             Err(e) => SessionCmd::CopyBad(e.code, e.message),
         },
+        "DECLARE" => match parse_declare(rest) {
+            Some((name, query, hold)) => SessionCmd::Declare { name, query, hold },
+            None => SessionCmd::Unsupported("DECLARE".to_string()),
+        },
+        "FETCH" => {
+            let (name, amount, dir) = parse_fetch_move(rest);
+            SessionCmd::Fetch { name, amount, dir }
+        }
+        "MOVE" => {
+            let (name, amount, dir) = parse_fetch_move(rest);
+            SessionCmd::Move { name, amount, dir }
+        }
+        "CLOSE" => {
+            let (name, _) = next_token(rest);
+            SessionCmd::Close(name.trim_matches('"').to_string())
+        }
         _ => SessionCmd::Other,
     }
 }
@@ -2502,6 +2666,7 @@ fn pg_type_of(ty: SqlType) -> Type {
         SqlType::Json => Type::JSON,
         SqlType::Jsonb => Type::JSONB,
         SqlType::Array(oid) => Type::from_oid(oid).unwrap_or(Type::TEXT_ARRAY),
+        SqlType::TypedText(oid, _) => Type::from_oid(oid).unwrap_or(Type::VARCHAR),
         SqlType::Null => Type::UNKNOWN,
     }
 }
@@ -2524,6 +2689,15 @@ fn pg_type_size(ty: SqlType) -> i16 {
         SqlType::Interval => 16,
         SqlType::Uuid => 16,
         SqlType::Json | SqlType::Jsonb | SqlType::Array(_) => -1,
+        SqlType::TypedText(oid, _) => {
+            if oid == 19 {
+                64
+            } else if oid == 22 || oid == 30 {
+                -2
+            } else {
+                -1
+            }
+        }
     }
 }
 
@@ -2542,16 +2716,24 @@ fn field_format(format: Option<&Format>, idx: usize) -> FieldFormat {
 
 /// PostgreSQL element OID for an array type OID this engine models
 /// (`1007` -> 23 for `_int4`, ...); `None` for non-encodable arrays.
+/// Union of the catalog map (`_bpchar`/`_name`/`_oid`/
+/// `_json`) and main's binary-array encoder map. `jsonb[]` (3807),
+/// the vector array types (1006/1013) and `_inet` stay out: their
+/// binary layout is not the text-leaf encoding below.
 fn pg_array_elem_oid(array_oid: u32) -> Option<u32> {
     Some(match array_oid {
         1000 => 16,        // _bool
+        1002 => 18,        // _char
+        1003 => 19,        // _name
         1005 => 21,        // _int2
         1007 => 23,        // _int4
         1009 => 25,        // _text
+        1014 => 1042,      // _bpchar
         1015 => 1043,      // _varchar
         1016 | 1020 => 20, // _int8 (1020 is the legacy alias)
         1021 => 700,       // _float4
         1022 => 701,       // _float8
+        1028 => 26,        // _oid
         1115 => 1114,      // _timestamp
         1182 => 1082,      // _date
         1183 => 1083,      // _time
@@ -2559,6 +2741,44 @@ fn pg_array_elem_oid(array_oid: u32) -> Option<u32> {
         1187 => 1186,      // _interval
         1231 => 1700,      // _numeric
         2951 => 2950,      // _uuid
+        199 => 114,        // _json
+        _ => return None,
+    })
+}
+
+/// Element-OID map for the older text-value binary encoder
+/// (`encode_binary_text_value`): covers the types that
+/// encoder's `encode_binary_elem` understands, including ones the
+/// nested array encoder refuses (so they fail cleanly to NULL
+/// instead of emitting malformed bytes).
+fn array_elem_oid(array_oid: u32) -> Option<u32> {
+    Some(match array_oid {
+        1000 => 16,
+        1005 => 21,
+        1007 => 23,
+        1016 => 20,
+        1021 => 700,
+        1022 => 701,
+        1009 => 25,
+        1014 => 1042,
+        1015 => 1043,
+        1003 => 19,
+        1002 => 18,
+        1028 => 26,
+        1006 => 22,
+        1013 => 30,
+        2951 => 2950,
+        199 => 114,
+        3807 => 3802,
+        1231 => 1700,
+        1182 => 1082,
+        1183 => 1083,
+        1115 => 1114,
+        1185 => 1184,
+        1187 => 1186,
+        1270 => 1266,
+        1041 => 869,
+        2210 => 2205,
         _ => return None,
     })
 }
@@ -2588,7 +2808,8 @@ fn put_pg_binary_array_elem(
         1016 | 1020 => buf.put_i64(leaf.parse::<i64>().unwrap_or(0)),
         1021 => buf.put_f32(leaf.parse::<f32>().unwrap_or(0.0)),
         1022 => buf.put_f64(leaf.parse::<f64>().unwrap_or(0.0)),
-        1009 | 1015 => buf.put_slice(leaf.as_bytes()),
+        1009 | 1015 | 1014 | 1003 | 1002 | 199 => buf.put_slice(leaf.as_bytes()),
+        1028 => buf.put_u32(leaf.parse::<u32>().unwrap_or(0)),
         1115 => {
             let us = crate::sql::value::parse_timestamp_ns(leaf)
                 .map(|ns| ns.div_euclid(1_000).saturating_sub(PG_EPOCH_US))
@@ -2678,19 +2899,22 @@ fn put_pg_binary_array(buf: &mut BytesMut, array_oid: u32, text: &str, zone: cra
     }
 }
 
-/// `jsonb` has a real binary wire encoding this engine does not
-/// produce: the cells hold the *text-format* representation.
-/// Reporting such a field as binary would send text bytes under a
-/// binary format code, which clients (e.g. psycopg's jsonb loader)
-/// cannot decode. Report and encode it as text instead so the
-/// client's text loader is used. Arrays of encodable element types
+/// Binary format policy: `jsonb` honours a
+/// binary request with the PostgreSQL version byte (1) followed by
+/// the JSON text (`encode_binary_text_value`), which asyncpg's
+/// binary jsonb decoder accepts. Arrays of encodable element types
 /// honour the client's requested format with the real binary array
 /// encoding (`put_pg_binary_array`, H6); `json`'s binary
 /// representation is its raw text bytes, so it is safe to leave as
-/// binary.
+/// binary. Vector types (`int2vector`/`oidvector`) stay text.
 fn field_format_for_type(ty: SqlType, format: Option<&Format>, idx: usize) -> FieldFormat {
     match ty {
-        SqlType::Jsonb => FieldFormat::Text,
+        // Vectors keep their historical text representation.
+        SqlType::TypedText(oid, _) if oid == 22 || oid == 30 => FieldFormat::Text,
+        // jsonb honours a binary request: the encoder emits the
+        // PostgreSQL version byte (1) followed by the JSON text
+        // which asyncpg/psycopg binary loaders accept.
+        SqlType::Jsonb => field_format(format, idx),
         SqlType::Array(oid) if array_binary_encodable(oid) => field_format(format, idx),
         SqlType::Array(_) => FieldFormat::Text,
         _ => field_format(format, idx),
@@ -2744,6 +2968,16 @@ fn fields_from_result_set(rs: &ResultSet, format: Option<&Format>) -> Vec<FieldI
                 SqlType::Json => (Type::JSON, -1),
                 SqlType::Jsonb => (Type::JSONB, -1),
                 SqlType::Array(oid) => (Type::from_oid(oid).unwrap_or(Type::TEXT_ARRAY), -1),
+                SqlType::TypedText(oid, _) => (
+                    Type::from_oid(oid).unwrap_or(Type::VARCHAR),
+                    if oid == 19 {
+                        64
+                    } else if oid == 22 || oid == 30 {
+                        -2
+                    } else {
+                        -1
+                    },
+                ),
                 // Plain text results are PG `text` (25), not varchar.
                 SqlType::Text => (Type::TEXT, -1),
                 _ => match col {
@@ -2771,6 +3005,7 @@ fn fields_from_result_set(rs: &ResultSet, format: Option<&Format>) -> Vec<FieldI
                 .unwrap_or_else(|| format!("column{i}"));
             let typmod = match rs.column_types.get(i) {
                 Some(&SqlType::Numeric(tm)) => tm,
+                Some(&SqlType::TypedText(_, tm)) => tm,
                 _ => -1,
             };
             FieldInfo::new(
@@ -2998,6 +3233,124 @@ struct DataRowOwned {
     data: BytesMut,
 }
 
+/// Encode one binary element of a PostgreSQL array into `out`.
+fn encode_binary_elem(out: &mut BytesMut, s: &str, elem_oid: u32) -> bool {
+    match elem_oid {
+        16 => match s.trim().to_ascii_lowercase().as_str() {
+            "t" | "true" | "1" => out.put_u8(1),
+            "f" | "false" | "0" => out.put_u8(0),
+            _ => return false,
+        },
+        21 => match s.trim().parse::<i16>() {
+            Ok(v) => out.put_i16(v),
+            Err(_) => return false,
+        },
+        23 => match s.trim().parse::<i32>() {
+            Ok(v) => out.put_i32(v),
+            Err(_) => return false,
+        },
+        20 => match s.trim().parse::<i64>() {
+            Ok(v) => out.put_i64(v),
+            Err(_) => return false,
+        },
+        26 => match s.trim().parse::<u32>() {
+            Ok(v) => out.put_u32(v),
+            Err(_) => return false,
+        },
+        700 => match s.trim().parse::<f32>() {
+            Ok(v) => out.put_f32(v),
+            Err(_) => return false,
+        },
+        701 => match s.trim().parse::<f64>() {
+            Ok(v) => out.put_f64(v),
+            Err(_) => return false,
+        },
+        2950 => {
+            let hex: Vec<u8> = s
+                .chars()
+                .filter(|c| *c != '-')
+                .collect::<String>()
+                .into_bytes();
+            if hex.len() != 32 {
+                return false;
+            }
+            for pair in hex.chunks(2) {
+                let hi = (pair[0] as char).to_digit(16);
+                let lo = (pair[1] as char).to_digit(16);
+                match (hi, lo) {
+                    (Some(h), Some(l)) => out.put_u8(((h << 4) | l) as u8),
+                    _ => return false,
+                }
+            }
+        }
+        25 | 1042 | 1043 | 19 | 18 | 114 => out.put_slice(s.as_bytes()),
+        3802 => {
+            out.put_u8(1);
+            out.put_slice(s.as_bytes());
+        }
+        _ => return false,
+    }
+    true
+}
+
+/// Encode PostgreSQL binary array (1-dimension; empty input -> ndim 0).
+fn encode_binary_array_into(out: &mut BytesMut, text: &str, elem_oid: u32) -> bool {
+    let elems = match crate::sql::expr::parse_pg_array_literal(text) {
+        Ok(e) => e,
+        Err(_) => return false,
+    };
+    let ndim: i32 = if elems.is_empty() { 0 } else { 1 };
+    let hasnull: i32 = if elems.iter().any(|e| e.is_none()) {
+        1
+    } else {
+        0
+    };
+    out.put_i32(ndim);
+    out.put_i32(hasnull);
+    out.put_u32(elem_oid);
+    if ndim == 0 {
+        return true;
+    }
+    out.put_i32(elems.len() as i32);
+    out.put_i32(1);
+    for e in elems {
+        match e {
+            None => out.put_i32(-1),
+            Some(s) => {
+                let mut elem = BytesMut::new();
+                if !encode_binary_elem(&mut elem, &s, elem_oid) {
+                    return false;
+                }
+                out.put_i32(elem.len() as i32);
+                out.put_slice(&elem);
+            }
+        }
+    }
+    true
+}
+
+/// Encode a text-held value in binary according to the field OID: jsonb gets
+/// its version byte, arrays get the array binary layout, everything else is
+/// raw UTF-8 bytes. Returns false when the value cannot be encoded (the
+/// caller then emits NULL rather than malformed bytes).
+fn encode_binary_text_value(buf: &mut BytesMut, s: &str, oid: u32) -> bool {
+    if oid == 3802 {
+        buf.put_u8(1);
+        buf.put_slice(s.as_bytes());
+        return true;
+    }
+    if let Some(elem_oid) = array_elem_oid(oid) {
+        let mut tmp = BytesMut::new();
+        if !encode_binary_array_into(&mut tmp, s, elem_oid) {
+            return false;
+        }
+        buf.put_slice(&tmp);
+        return true;
+    }
+    buf.put_slice(s.as_bytes());
+    true
+}
+
 fn encode_field(
     buf: &mut BytesMut,
     value: &Value,
@@ -3029,9 +3382,14 @@ fn encode_field(
             // Array-typed fields carry PG array-literal text; in
             // binary format they must be re-encoded as real PG
             // binary arrays, not sent as raw text bytes (H6).
+            // jsonb gets its version byte (M1) via the text encoder.
             Value::Text(s) => {
                 let oid = field.datatype().oid();
-                if array_binary_encodable(oid) {
+                if oid == 3802 {
+                    if !encode_binary_text_value(buf, s, oid) {
+                        is_null = true;
+                    }
+                } else if array_binary_encodable(oid) {
                     put_pg_binary_array(buf, oid, s, zone);
                 } else {
                     buf.put_slice(s.as_bytes());
@@ -3253,7 +3611,10 @@ fn encode_field_from_column(
             crate::ResultColumn::Long(v) => match v.get(row_idx).copied().flatten() {
                 Some(x) => match field.datatype().oid() {
                     // D7 oid/xid/cid catalog columns are 4-byte uints in
-                    // PostgreSQL binary; asyncpg-style clients request them.
+                    // PostgreSQL binary; int2/int4 catalog columns encode at
+                    // their real width too.
+                    21 => buf.put_i16(x as i16),
+                    23 => buf.put_i32(x as i32),
                     26..=28 => buf.put_u32(x as u32),
                     _ => buf.put_i64(x),
                 },
@@ -3306,9 +3667,14 @@ fn encode_field_from_column(
                     Some(Some(s)) => {
                         // Array-typed fields carry PG array-literal
                         // text; binary format needs the real PG
-                        // binary array encoding (H6).
+                        // binary array encoding (H6). jsonb gets its
+                        // version byte (M1).
                         let oid = field.datatype().oid();
-                        if array_binary_encodable(oid) {
+                        if oid == 3802 {
+                            if !encode_binary_text_value(buf, s, oid) {
+                                is_null = true;
+                            }
+                        } else if array_binary_encodable(oid) {
                             put_pg_binary_array(buf, oid, s, zone);
                         } else {
                             buf.put_slice(s.as_bytes());
@@ -3787,7 +4153,22 @@ fn decode_binary(oid: u32, bytes: &[u8]) -> Result<Value, ErrorInfo> {
 
 #[allow(clippy::result_large_err)]
 fn decode_text(oid: Option<u32>, text: &str) -> Result<Value, ErrorInfo> {
-    let bad = |what: &str| param_error(format!("invalid input syntax for {what}: {text:?}"));
+    // PostgreSQL classifies malformed parameter text by target type:
+    // datetime-family types get 22007 (invalid_datetime_format), every
+    // other type 22P02 (invalid_text_representation). A generic
+    // `param_error` (22023) is reserved for parameter *shape* problems
+    // such as a bad binary length, not for malformed input text.
+    let bad = |what: &str| {
+        let code = if matches!(what, "date" | "timestamp" | "time" | "interval") {
+            "22007"
+        } else {
+            "22P02"
+        };
+        err_info(
+            code,
+            format!("invalid input syntax for type {what}: {text:?}"),
+        )
+    };
     Ok(match oid {
         Some(16) => match text.to_ascii_lowercase().as_str() {
             "t" | "true" | "yes" | "on" | "1" => Value::Bool(true),
@@ -3849,8 +4230,26 @@ fn decode_params(
     let mut values = Vec::with_capacity(portal.parameters.len());
     let mut hints = Vec::with_capacity(portal.parameters.len());
     for (i, raw) in portal.parameters.iter().enumerate() {
-        let hint_type = portal.statement.parameter_types.get(i).cloned().flatten();
-        let oid = hint_type.map(|t| t.oid());
+        // Use the effective (possibly inferred) parameter types here too:
+        // asyncpg sends no Parse types but its binary parameter bytes must be
+        // decoded with the same OIDs reported in ParameterDescription.
+        let hint_type = portal
+            .statement
+            .statement
+            .param_types
+            .get(i)
+            .copied()
+            .flatten()
+            .or_else(|| {
+                portal
+                    .statement
+                    .parameter_types
+                    .get(i)
+                    .cloned()
+                    .flatten()
+                    .map(|t| t.oid())
+            });
+        let oid = hint_type;
         hints.push(oid.filter(|o| *o != 0));
         let value = match raw {
             None => Value::Null,
@@ -3876,7 +4275,19 @@ fn decode_params(
 #[derive(Debug, Clone)]
 struct PgStatement {
     sql: String,
+    /// Type OIDs supplied by the client in Parse (usually empty for asyncpg).
     param_oids: Vec<Option<u32>>,
+    /// Effective parameter types used for both ParameterDescription and
+    /// binary/text parameter decoding. Includes types inferred from casts
+    /// and column comparisons when the client supplied no hints (N9).
+    param_types: Vec<Option<u32>>,
+    /// Parameter count fixed at Parse time (with `param_types`), so
+    /// Describe(Statement) does not need to re-prepare.
+    param_count: usize,
+    /// DECLARE cursor recognised at Parse: (cursor name, inner query).
+    /// Cached so Bind does not re-`classify` the SQL on every execution:
+    /// per-Bind classify was pure per-execute overhead.
+    declare_cursor: Option<(String, String)>,
 }
 
 struct PgQueryParser {
@@ -3964,22 +4375,102 @@ impl QueryParser for PgQueryParser {
         // Session-level statements and engine-owned role/privilege DDL
         // are accepted without the sqlparser prepare pass (the engine's
         // role interceptor executes them); everything else must parse.
-        if classify(sql) == SessionCmd::Other && !crate::sql::roles::is_role_statement_sql(sql) {
-            if let Err(e) = self.inner.engine.parse_one(sql) {
-                return Err(PgWireError::UserError(Box::new(map_engine_error(&e))));
+        // Keep the parsed statement: parameter inference below reuses
+        // it instead of paying a second full sqlparser pass per Parse.
+        // Classify once per Parse: this used to run three times here,
+        // and the per-Bind DECLARE check re-classified again.
+        let cmd = classify(sql);
+        let mut parsed_stmt = None;
+        if cmd == SessionCmd::Other && !crate::sql::roles::is_role_statement_sql(sql) {
+            match self.inner.engine.parse_one(sql) {
+                Ok((stmt, _)) => parsed_stmt = Some(stmt),
+                Err(e) => return Err(PgWireError::UserError(Box::new(map_engine_error(&e)))),
             }
         }
+        // Infer effective parameter types once at Parse time so binary
+        // parameter decoding (which has no access to the engine) uses the
+        // same types as the ParameterDescription sent to the client.
+        // A DECLARE binds its parameters to the cursor query; infer their
+        // effective types from that SELECT so binary parameters decode with
+        // the same OIDs reported in ParameterDescription.
+        //
+        // Inference only (parse + placeholder count + cast/column
+        // inference) — NOT a full prepare: `prepare_typed` substitutes
+        // dummies and plans the statement (up to six modes), and doing
+        // that at Parse made pipelined parameterized execution
+        // (executemany, which never Describes) several times slower
+        // than main. `Prepared.param_types` is exactly the inferred
+        // hints, so ParameterDescription/binary decoding are
+        // unaffected; Describe still prepares for the row schema.
+        // Borrow the SQL text instead of cloning it per Parse (the clone
+        // only existed to serve the Declare arm's owned query string).
+        let effective: std::borrow::Cow<'_, str> = match &cmd {
+            SessionCmd::Declare { query, .. } => std::borrow::Cow::Borrowed(query.as_str()),
+            _ => std::borrow::Cow::Borrowed(sql),
+        };
+        let fallback = || {
+            (
+                placeholder_scan_count(&effective).max(param_oids.len()),
+                param_oids.clone(),
+            )
+        };
+        // No prescan result is cached here: every rewrite call site
+        // recomputes `sql_may_need_rewrite` from the stored SQL text,
+        // so an unconditional scan at Parse would be pure overhead
+        // (parameter inference below always runs: typed
+        // ParameterDescription is a correctness requirement for
+        // asyncpg/pgjdbc binary encoding).
+        let (param_count, param_types) = {
+            match &cmd {
+                // Role statements reach here with no parsed form (skipped
+                // above) and DECLARE wraps an inner query: both keep the
+                // sql-text inference path. A parsed Other statement infers
+                // from the AST already in hand — no second parse.
+                SessionCmd::Declare { .. } => self
+                    .inner
+                    .engine
+                    .inferred_param_count_types(&effective, &param_oids)
+                    .unwrap_or_else(fallback),
+                SessionCmd::Other => match &parsed_stmt {
+                    Some(stmt) => self
+                        .inner
+                        .engine
+                        .inferred_param_count_types_parsed(stmt, &param_oids)
+                        .unwrap_or_else(fallback),
+                    None => self
+                        .inner
+                        .engine
+                        .inferred_param_count_types(&effective, &param_oids)
+                        .unwrap_or_else(fallback),
+                },
+                _ => (
+                    placeholder_scan_count(&effective).max(param_oids.len()),
+                    param_oids.clone(),
+                ),
+            }
+        };
+        let declare_cursor = match &cmd {
+            SessionCmd::Declare { name, query, .. } => Some((name.clone(), query.clone())),
+            _ => None,
+        };
         Ok(Some(PgStatement {
             sql: sql.to_string(),
             param_oids,
+            param_types,
+            param_count,
+            declare_cursor,
         }))
     }
 
     fn get_parameter_types(&self, stmt: &Self::Statement) -> PgWireResult<Vec<Type>> {
-        let count = match self.inner.engine.prepare_typed(&stmt.sql, &stmt.param_oids) {
-            Ok(prepared) => prepared.param_count,
-            Err(_) => placeholder_scan_count(&stmt.sql).max(stmt.param_oids.len()),
-        };
+        // ParameterDescription is fixed at Parse time in PostgreSQL
+        // (and in `do_parse` above): report the types inferred there
+        // (explicit casts / column comparisons) instead of the raw
+        // client hints, which would label every parameter OID 705
+        // (unknown) and make asyncpg refuse temporal arguments.
+        // No re-prepare here: that cost a full plan per Describe on
+        // top of the Parse-time inference.
+        let count = stmt.param_count;
         if count > crate::sql::pg_compat::MAX_PLACEHOLDER_PARAMS {
             return Err(PgWireError::UserError(Box::new(err_info(
                 "54000",
@@ -3991,7 +4482,7 @@ impl QueryParser for PgQueryParser {
         }
         let mut out = Vec::with_capacity(count);
         for i in 0..count {
-            let oid = stmt.param_oids.get(i).copied().flatten();
+            let oid = stmt.param_types.get(i).copied().flatten();
             out.push(match oid {
                 Some(o) => Type::from_oid(o).unwrap_or(Type::UNKNOWN),
                 None => Type::UNKNOWN,
@@ -4007,6 +4498,14 @@ impl QueryParser for PgQueryParser {
     ) -> PgWireResult<Vec<FieldInfo>> {
         let fmt0 = field_format(column_format, 0);
         match classify(&stmt.sql) {
+            // DECLARE/FETCH/MOVE/CLOSE have no statement-level row
+            // description (PostgreSQL sends NoData for DECLARE; the rows
+            // come back on the FETCH simple query). Returning fields here
+            // makes libpq see TUPLES_OK where psycopg expects COMMAND_OK.
+            SessionCmd::Declare { .. }
+            | SessionCmd::Fetch { .. }
+            | SessionCmd::Move { .. }
+            | SessionCmd::Close(_) => Ok(Vec::new()),
             SessionCmd::Show(name) => Ok(vec![FieldInfo::new(name, None, None, Type::TEXT, fmt0)]),
             SessionCmd::ShowAll => Ok(vec![
                 FieldInfo::new("name".to_string(), None, None, Type::TEXT, fmt0),
@@ -4030,6 +4529,7 @@ impl QueryParser for PgQueryParser {
             | SessionCmd::RoleSet(_)
             | SessionCmd::Reset(_)
             | SessionCmd::Begin
+            | SessionCmd::LockTable
             | SessionCmd::Commit
             | SessionCmd::Rollback
             | SessionCmd::Savepoint(_)
@@ -4058,10 +4558,20 @@ impl QueryParser for PgQueryParser {
                 if crate::sql::roles::is_role_statement_sql(&stmt.sql) {
                     return Ok(Vec::new());
                 }
+                // Pass the Parse-time inferred types, not the raw client
+                // hints: re-inferring here re-gathers every table schema
+                // on each Describe(portal) (per execution in a
+                // parameterized loop). When no inference was recorded
+                // (empty vec), prepare_typed infers as before.
+                let hint_source: &[Option<u32>] = if stmt.param_types.is_empty() {
+                    &stmt.param_oids
+                } else {
+                    &stmt.param_types
+                };
                 let prepared = self
                     .inner
                     .engine
-                    .prepare_typed(&stmt.sql, &stmt.param_oids)
+                    .prepare_typed(&stmt.sql, hint_source)
                     .map_err(|e| PgWireError::UserError(Box::new(map_engine_error(&e))))?;
                 Ok(prepared
                     .result_columns
@@ -4838,9 +5348,20 @@ fn fields_from_select_plan(
                 SqlType::Json => (Type::JSON, -1),
                 SqlType::Jsonb => (Type::JSONB, -1),
                 SqlType::Array(oid) => (Type::from_oid(oid).unwrap_or(Type::TEXT_ARRAY), -1),
+                SqlType::TypedText(oid, _) => (
+                    Type::from_oid(oid).unwrap_or(Type::VARCHAR),
+                    if oid == 19 {
+                        64
+                    } else if oid == 22 || oid == 30 {
+                        -2
+                    } else {
+                        -1
+                    },
+                ),
             };
             let typmod = match ty {
                 SqlType::Numeric(tm) => tm,
+                SqlType::TypedText(_, tm) => tm,
                 _ => -1,
             };
             FieldInfo::new(
@@ -5601,7 +6122,9 @@ where
         }
         SessionCmd::Reset(_) => Some(crate::ops::StatementKind::Reset),
         SessionCmd::Show(_) | SessionCmd::ShowAll => Some(crate::ops::StatementKind::Show),
-        SessionCmd::Begin | SessionCmd::Savepoint(_) => Some(crate::ops::StatementKind::Begin),
+        SessionCmd::Begin | SessionCmd::LockTable | SessionCmd::Savepoint(_) => {
+            Some(crate::ops::StatementKind::Begin)
+        }
         SessionCmd::Commit | SessionCmd::ReleaseSavepoint(_) => {
             Some(crate::ops::StatementKind::Commit)
         }
@@ -5610,6 +6133,10 @@ where
         }
         SessionCmd::DiscardAll
         | SessionCmd::Deallocate(_)
+        | SessionCmd::Declare { .. }
+        | SessionCmd::Fetch { .. }
+        | SessionCmd::Move { .. }
+        | SessionCmd::Close(_)
         | SessionCmd::Listen(_)
         | SessionCmd::Unlisten(_)
         | SessionCmd::Notify { .. }
@@ -5772,6 +6299,54 @@ fn sql_is_backup(sql: &str) -> bool {
 
 /// Execute one statement (simple or extended) and produce a single
 /// `Response`. Session statements are answered here.
+/// Build a bounded LIMIT/OFFSET window over a DECLARE'd query. One FETCH
+/// materialises at most `count` rows, so a named cursor never holds the
+/// whole result set in memory.
+fn cursor_window_sql(query: &str, pos: usize, amount: FetchAmount) -> String {
+    let inner = query.trim().trim_end_matches(';').trim();
+    let upper = inner.to_ascii_uppercase();
+    let has_window =
+        upper.contains(" LIMIT ") || upper.contains(" OFFSET ") || upper.contains("FETCH FIRST");
+    // Keep placeholders at the top level: parameter substitution inside a
+    // derived table can lose the bound Value's type. Append LIMIT/OFFSET to
+    // the original query whenever it has none of its own.
+    if !has_window {
+        let mut out = inner.to_string();
+        match amount {
+            FetchAmount::All => {}
+            FetchAmount::Next => out.push_str(" LIMIT 1"),
+            FetchAmount::Count(n) => out.push_str(&format!(" LIMIT {n}")),
+        }
+        if pos > 0 {
+            out.push_str(&format!(" OFFSET {pos}"));
+        }
+        return out;
+    }
+    let offset = if pos > 0 {
+        format!(" OFFSET {pos}")
+    } else {
+        String::new()
+    };
+    match amount {
+        FetchAmount::All => format!("SELECT * FROM ({inner}) AS esuyo_cursor{offset}"),
+        FetchAmount::Next => {
+            format!("SELECT * FROM ({inner}) AS esuyo_cursor LIMIT 1{offset}")
+        }
+        FetchAmount::Count(n) => {
+            format!("SELECT * FROM ({inner}) AS esuyo_cursor LIMIT {n}{offset}")
+        }
+    }
+}
+
+/// Non-HOLD cursors die at COMMIT; ROLLBACK closes even WITH HOLD cursors.
+fn drop_cursors_at_commit(session: &std::sync::Mutex<SessionState>) {
+    lock_session(session).cursors.retain(|_, c| c.hold);
+}
+
+fn drop_all_cursors(session: &std::sync::Mutex<SessionState>) {
+    lock_session(session).cursors.clear();
+}
+
 async fn handle_sql_inner<C>(
     inner: &Arc<ServerInner>,
     client: &mut C,
@@ -5823,6 +6398,7 @@ where
         }
     }
     let cmd = classify(sql);
+    let is_cursor_move = matches!(&cmd, SessionCmd::Move { .. });
     let tx_status = client.transaction_status();
     let session = session_state(client, &inner.engine);
 
@@ -5845,6 +6421,105 @@ where
                 "0A000",
                 format!("{word} is not supported by esuyo-tsdb"),
             )));
+        }
+        SessionCmd::Declare { name, query, hold } => {
+            // PostgreSQL refuses DECLARE outside an explicit transaction:
+            // `NoActiveSqlTransaction` (25000).
+            if tx_status != TransactionStatus::Transaction {
+                return Response::Error(Box::new(err_info(
+                    "25000",
+                    "DECLARE CURSOR can only be used in transaction blocks".to_string(),
+                )));
+            }
+            if let Err(e) = inner.engine.parse_one(&query) {
+                return Response::Error(Box::new(map_engine_error(&e)));
+            }
+            lock_session(&session).cursors.insert(
+                name,
+                CursorState {
+                    query,
+                    hold,
+                    pos: 0,
+                    params: params.clone(),
+                },
+            );
+            return Response::Execution(Tag::new("DECLARE CURSOR"));
+        }
+        SessionCmd::Fetch { name, amount, dir } | SessionCmd::Move { name, amount, dir } => {
+            let is_move = is_cursor_move;
+            if matches!(dir, FetchDir::Scroll) {
+                return Response::Error(Box::new(err_info(
+                    "0A000",
+                    "scrollable cursors (PRIOR/FIRST/LAST/BACKWARD/RELATIVE/ABSOLUTE) \
+                     are not supported by esuyo-tsdb"
+                        .to_string(),
+                )));
+            }
+            let (window_sql, cparams) = {
+                let guard = lock_session(&session);
+                let Some(c) = guard.cursors.get(&name) else {
+                    return Response::Error(Box::new(err_info(
+                        "34000",
+                        format!("cursor \"{name}\" does not exist"),
+                    )));
+                };
+                (cursor_window_sql(&c.query, c.pos, amount), c.params.clone())
+            };
+            // Reuse the normal SELECT execution path (streaming, cancel,
+            // Describe/field formats) on a bounded LIMIT/OFFSET window.
+            let mut resp = Box::pin(handle_sql_inner(
+                inner,
+                client,
+                &window_sql,
+                cparams,
+                result_format,
+                started,
+            ))
+            .await;
+            if let Response::Query(q) = &mut resp {
+                if is_move {
+                    // MOVE discards the rows but advances by the number that
+                    // were actually available (not past the end).
+                    let mut rows =
+                        std::mem::replace(&mut q.data_rows, Box::pin(futures::stream::empty()));
+                    let mut moved = 0usize;
+                    while let Some(item) = rows.next().await {
+                        if item.is_ok() {
+                            moved += 1;
+                        }
+                    }
+                    if let Some(c) = lock_session(&session).cursors.get_mut(&name) {
+                        c.pos = c.pos.saturating_add(moved);
+                    }
+                    return Response::Execution(Tag::new("MOVE").with_rows(moved));
+                }
+                // FETCH advances the cursor lazily as the client consumes the
+                // bounded row stream, so position tracks rows actually sent.
+                let sess = session.clone();
+                let rows = std::mem::replace(&mut q.data_rows, Box::pin(futures::stream::empty()));
+                let counted = rows.map(move |item| {
+                    if item.is_ok() {
+                        if let Some(c) = lock_session(&sess).cursors.get_mut(&name) {
+                            c.pos = c.pos.saturating_add(1);
+                        }
+                    }
+                    item
+                });
+                q.data_rows = Box::pin(counted);
+                q.set_command_tag("FETCH");
+            }
+            return resp;
+        }
+        SessionCmd::Close(name) => {
+            if name.is_empty() || name.eq_ignore_ascii_case("ALL") {
+                drop_all_cursors(&session);
+            } else if lock_session(&session).cursors.remove(&name).is_none() {
+                return Response::Error(Box::new(err_info(
+                    "34000",
+                    format!("cursor \"{name}\" does not exist"),
+                )));
+            }
+            return Response::Execution(Tag::new("CLOSE CURSOR"));
         }
         SessionCmd::Set(mut pairs) => {
             // Reject unknown parameter names (42704), as PostgreSQL
@@ -6062,6 +6737,7 @@ where
             return Response::TransactionStart(Tag::new("BEGIN"));
         }
         SessionCmd::Commit => {
+            drop_cursors_at_commit(&session);
             let sid = lock_session(&session).seq_session_id;
             // In a multi-statement simple Query the wire status is
             // still Idle when COMMIT is reached (pgwire applies the
@@ -6137,6 +6813,8 @@ where
             };
         }
         SessionCmd::Rollback => {
+            // A ROLLBACK closes all cursors, including WITH HOLD ones.
+            drop_all_cursors(&session);
             // Discard every staged row. Nothing staged was ever
             // landed, so this cannot fail and needs no log record;
             // statements that ran immediately inside the block stay
@@ -6248,7 +6926,14 @@ where
                 Err(e) => Response::Error(Box::new(map_engine_error(&e))),
             };
         }
+        SessionCmd::LockTable => {
+            // pg_dump issues `LOCK TABLE <t> IN ACCESS SHARE MODE` to get a
+            // consistent snapshot. DML is serialised by the engine, so the
+            // lock has no effect; acknowledge it like PostgreSQL does.
+            return Response::Execution(Tag::new("LOCK TABLE"));
+        }
         SessionCmd::DiscardAll => {
+            drop_all_cursors(&session);
             // DISCARD ALL cannot run inside a transaction block:
             // silently dropping the staged buffer under a live
             // 'Transaction' wire status would turn later writes
@@ -7223,6 +7908,10 @@ fn copy_out_column_defs(sel: &crate::sql::plan::SelectPlan) -> Vec<crate::types:
                 SqlType::Real => (ColumnType::Real, -1),
                 SqlType::Float => (ColumnType::Float, -1),
                 SqlType::Symbol | SqlType::Text | SqlType::Null => (ColumnType::Symbol, -1),
+                SqlType::TypedText(oid, tm) => (
+                    ColumnType::Symbol,
+                    crate::types::symbol_typmod_from_pg(oid, tm),
+                ),
                 SqlType::Timestamp => (ColumnType::Timestamp, -1),
                 SqlType::Date => (ColumnType::Timestamp, crate::types::DATE_TYPMOD),
                 SqlType::Time => (ColumnType::Timestamp, crate::types::TIME_TYPMOD),
@@ -8719,13 +9408,57 @@ impl ExtendedQueryHandler for Backend {
                     );
                 if suppress {
                     suppress_sql = portal.statement.statement.sql.clone();
-                    suppress_hints = portal
-                        .statement
-                        .statement
-                        .param_oids
-                        .iter()
-                        .map(|o| o.filter(|v| *v != 0))
+                    // Deferred batches key on the EFFECTIVE (inferred)
+                    // parameter types returned by `decode_params`, not
+                    // the raw client Parse OIDs: comparing against the
+                    // raw hints flushed the pending batch on every Bind
+                    // of a pipelined executemany (each row then executed
+                    // separately, ~2x slower than main). Mirror
+                    // `decode_params`' hint computation exactly.
+                    suppress_hints = (0..portal.parameters.len())
+                        .map(|i| {
+                            portal
+                                .statement
+                                .statement
+                                .param_types
+                                .get(i)
+                                .copied()
+                                .flatten()
+                                .or_else(|| {
+                                    portal
+                                        .statement
+                                        .parameter_types
+                                        .get(i)
+                                        .cloned()
+                                        .flatten()
+                                        .map(|t| t.oid())
+                                })
+                                .filter(|o| *o != 0)
+                        })
                         .collect();
+                }
+                // R11: a DECLARE also creates a server-side cursor that
+                // PostgreSQL exposes as a named portal. Real clients (e.g.
+                // psycopg) issue Describe(portal = cursor_name) right after
+                // the DECLARE to learn the result shape; register a portal
+                // under the cursor name whose statement is the inner SELECT
+                // so that lookup succeeds and reports the correct row schema.
+                if let Some((name, query)) = &portal.statement.statement.declare_cursor {
+                    let inner = PgStatement {
+                        sql: query.clone(),
+                        param_oids: portal.statement.statement.param_oids.clone(),
+                        param_types: portal.statement.statement.param_types.clone(),
+                        param_count: portal.statement.statement.param_count,
+                        declare_cursor: None,
+                    };
+                    let stored = Arc::new(StoredStatement::new(
+                        name.clone(),
+                        inner,
+                        portal.statement.parameter_types.clone(),
+                    ));
+                    client
+                        .portal_store()
+                        .put_portal(Arc::new(Portal::new_cursor(name.clone(), stored)));
                 }
                 client.portal_store().put_portal(Arc::new(portal));
             }
@@ -10754,6 +11487,26 @@ mod tests {
     }
 
     #[test]
+    fn decode_text_param_sqlstate_classification() {
+        // PostgreSQL classifies malformed parameter text by target type
+        // (numeric/bool/etc. 22P02, datetime family 22007). A generic
+        // 22023 is only for parameter *shape* errors (e.g. bad binary
+        // length). Regression for the deferred-INSERT decode path.
+        let code = |oid, text| decode_text(Some(oid), text).unwrap_err().code;
+        assert_eq!(code(23, "abc"), "22P02", "bad int4 text");
+        assert_eq!(code(21, "abc"), "22P02", "bad int2 text");
+        assert_eq!(code(16, "maybe"), "22P02", "bad bool text");
+        assert_eq!(code(1082, "not-a-date"), "22007", "bad date text");
+        assert_eq!(code(1114, "not-a-timestamp"), "22007", "bad ts text");
+        // Happy path still decodes normally.
+        assert_eq!(
+            decode_text(Some(23), "42").unwrap(),
+            Value::Long(42),
+            "valid int4 text"
+        );
+    }
+
+    #[test]
     fn binary_array_param_decodes_to_array_text() {
         // int8[] {1, NULL, 3} in PostgreSQL binary array format.
         let mut bytes: Vec<u8> = Vec::new();
@@ -11780,7 +12533,40 @@ mod tests {
     }
 
     #[test]
-    fn jsonb_and_array_fields_are_text_even_when_binary_is_requested() {
+    fn binary_jsonb_and_int2_array_wire_bytes() {
+        let mut b = BytesMut::new();
+        assert!(encode_binary_text_value(&mut b, "{\"a\":1}", 3802));
+        assert_eq!(&b[..], b"\x01{\"a\":1}");
+        let mut b = BytesMut::new();
+        assert!(encode_binary_text_value(&mut b, "{1,NULL,3}", 1005));
+        let mut exp = BytesMut::new();
+        exp.put_i32(1); // ndim
+        exp.put_i32(1); // hasnull
+        exp.put_u32(21); // elem type int2
+        exp.put_i32(3); // dim length
+        exp.put_i32(1); // lower bound
+        exp.put_i32(2);
+        exp.put_i16(1);
+        exp.put_i32(-1); // NULL element
+        exp.put_i32(2);
+        exp.put_i16(3);
+        assert_eq!(&b[..], &exp[..]);
+        // Empty array: ndim 0 header only.
+        let mut b = BytesMut::new();
+        assert!(encode_binary_text_value(&mut b, "{}", 1005));
+        let mut exp = BytesMut::new();
+        exp.put_i32(0);
+        exp.put_i32(0);
+        exp.put_u32(21);
+        assert_eq!(&b[..], &exp[..]);
+        // Unsupported element type is refused (no malformed bytes).
+        let mut b = BytesMut::new();
+        assert!(!encode_binary_text_value(&mut b, "{abc}", 1041));
+        assert!(b.is_empty());
+    }
+
+    #[test]
+    fn jsonb_and_array_fields_honour_binary_requests() {
         // jsonb and PostgreSQL arrays have real binary encodings that this
         // engine does not produce: the cells hold text-format bytes. If a
         // client asks for binary format, the field must be reported (and
@@ -11809,8 +12595,8 @@ mod tests {
         };
         let fields = fields_from_result_set(&rs, Some(&Format::UnifiedBinary));
         assert_eq!(fields[0].format(), FieldFormat::Binary); // json binary == raw text
-        assert_eq!(fields[1].format(), FieldFormat::Text); // jsonb
-        assert_eq!(fields[2].format(), FieldFormat::Binary); // array (H6)
+        assert_eq!(fields[1].format(), FieldFormat::Binary); // jsonb: 0x01 + text (M1)
+        assert_eq!(fields[2].format(), FieldFormat::Binary); // int8[] binary layout (H6)
         assert_eq!(fields[3].format(), FieldFormat::Binary); // control
                                                              // And text mode is unchanged for every field.
         let fields = fields_from_result_set(&rs, None);
