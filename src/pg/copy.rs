@@ -887,6 +887,12 @@ pub(crate) struct CopyInState {
     /// `new`); ≥2 selects the error-context-preserving capture in
     /// `push_row_fields` without any per-row scan.
     tstz_def_count: usize,
+    /// tz13: decided ONCE per COPY statement: text-format COPY
+    /// into a table with a timestamptz column needs the
+    /// `push_row_fields` pre-parse; binary COPY fields arrive
+    /// already typed (kind == target kind), so the loop is skipped
+    /// wholesale instead of variant-matching every field per row.
+    preparse_tstz_text: bool,
 }
 
 use std::sync::Arc;
@@ -1023,6 +1029,7 @@ impl CopyInState {
             }),
         };
         let tstz_def_count = target_defs.iter().filter(|d| d.is_timestamptz()).count();
+        let preparse_tstz_text = spec.format != CopyFormat::Binary && tstz_def_count > 0;
         Ok(CopyInState {
             spec,
             handle,
@@ -1046,6 +1053,7 @@ impl CopyInState {
             push_ns: 0,
             zone: None,
             tstz_def_count,
+            preparse_tstz_text,
         })
     }
 
@@ -1433,7 +1441,7 @@ fn push_row_fields(state: &mut CopyInState, fields: &mut [RawScalar<'_>]) -> Res
     // the original line byte-identically (with ≤1 timestamptz
     // column the failing field is replaced only after its own
     // parse succeeds, so its context is likewise untouched).
-    if state.tstz_def_count > 0 {
+    if state.preparse_tstz_text {
         let mut err_line: Option<String> = None;
         for i in 0..fields.len() {
             let text: &str = match &fields[i] {

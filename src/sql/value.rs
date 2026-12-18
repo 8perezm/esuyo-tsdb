@@ -2342,7 +2342,151 @@ fn attached_offset_fast(text: &str) -> bool {
     }
 }
 
+/// tz13 fast path for the dominant timestamptz text shape
+/// `YYYY-MM-DD[ T]HH:MM:SS[.frac][Z|z|±HH[:MM[:SS]]|±HHMM]` and
+/// the offset-less form (read in `zone`): one pass over the bytes,
+/// zero allocation, returning `None` for ANY deviation so the
+/// caller falls through to the full parser below (which then
+/// reproduces results and errors byte-identically for every
+/// other shape, including all error cases). Accepted ranges
+/// mirror the general parser's (hour<24, min/sec<60, offset
+/// h<24 m/s<60, leap-aware day validation, year != 0); anything
+/// outside them is a `None`, never a converted instant.
+fn parse_timestamptz_fast(text: &str, zone: &crate::sql::tz::Zone) -> Option<i64> {
+    if !text.is_ascii() {
+        return None;
+    }
+    let b = text.as_bytes();
+    let mut lo = 0usize;
+    let mut hi = b.len();
+    while lo < hi && matches!(b[lo], b' ' | b'\t' | b'\n' | 0x0b | 0x0c | b'\r') {
+        lo += 1;
+    }
+    while hi > lo && matches!(b[hi - 1], b' ' | b'\t' | b'\n' | 0x0b | 0x0c | b'\r') {
+        hi -= 1;
+    }
+    let b = &b[lo..hi];
+    if b.len() < 19 {
+        return None;
+    }
+    let dig = |i: usize| -> Option<i64> {
+        let c = *b.get(i)?;
+        if c.is_ascii_digit() {
+            Some((c - b'0') as i64)
+        } else {
+            None
+        }
+    };
+    let num2 = |i: usize| -> Option<i64> { Some(dig(i)? * 10 + dig(i + 1)?) };
+    if b[4] != b'-'
+        || b[7] != b'-'
+        || (b[10] != b' ' && b[10] != b'T')
+        || b[13] != b':'
+        || b[16] != b':'
+    {
+        return None;
+    }
+    let year = dig(0)? * 1000 + dig(1)? * 100 + dig(2)? * 10 + dig(3)?;
+    if year == 0 {
+        return None;
+    }
+    let month = num2(5)?;
+    let day = num2(8)?;
+    let hour = num2(11)?;
+    let minute = num2(14)?;
+    let second = num2(17)?;
+    if !(0..24).contains(&hour) || !(0..60).contains(&minute) || !(0..60).contains(&second) {
+        return None;
+    }
+    let mut sub_ns: i64 = 0;
+    let mut idx = 19usize;
+    if b.get(idx) == Some(&b'.') {
+        idx += 1;
+        let start = idx;
+        let mut val: i64 = 0;
+        let mut scale: i64 = 100_000_000;
+        while let Some(c) = b.get(idx) {
+            if !c.is_ascii_digit() {
+                break;
+            }
+            if idx - start < 9 {
+                val += ((c - b'0') as i64) * scale;
+                scale /= 10;
+            }
+            idx += 1;
+        }
+        if idx == start || idx - start > 9 {
+            return None;
+        }
+        sub_ns = val;
+    }
+    let days = days_from_civil_validated(year, month, day)?;
+    let secs = hour * 3600 + minute * 60 + second;
+    if idx == b.len() {
+        // Offset-less: wall time read in the session zone.
+        let wall = timestamp_ns_from_parts(days, secs, sub_ns, 0)?;
+        return Some(zone.wall_to_utc(wall));
+    }
+    match b[idx] {
+        b'Z' | b'z' => {
+            if idx + 1 == b.len() {
+                timestamp_ns_from_parts(days, secs, sub_ns, 0)
+            } else {
+                None
+            }
+        }
+        b'+' | b'-' => {
+            let sign: i64 = if b[idx] == b'-' { -1 } else { 1 };
+            let rest = &b[idx + 1..];
+            let (oh, om, os, used): (i64, i64, i64, usize) = if rest.len() >= 5
+                && rest[2] == b':'
+                && rest[0].is_ascii_digit()
+                && rest[1].is_ascii_digit()
+                && rest[3].is_ascii_digit()
+                && rest[4].is_ascii_digit()
+            {
+                let h = (rest[0] - b'0') as i64 * 10 + (rest[1] - b'0') as i64;
+                let m = (rest[3] - b'0') as i64 * 10 + (rest[4] - b'0') as i64;
+                if rest.len() == 5 {
+                    (h, m, 0, 5)
+                } else if rest.len() == 8
+                    && rest[5] == b':'
+                    && rest[6].is_ascii_digit()
+                    && rest[7].is_ascii_digit()
+                {
+                    let s = (rest[6] - b'0') as i64 * 10 + (rest[7] - b'0') as i64;
+                    (h, m, s, 8)
+                } else {
+                    return None;
+                }
+            } else if rest.len() == 4 && rest.iter().all(|c| c.is_ascii_digit()) {
+                let h = (rest[0] - b'0') as i64 * 10 + (rest[1] - b'0') as i64;
+                let m = (rest[2] - b'0') as i64 * 10 + (rest[3] - b'0') as i64;
+                (h, m, 0, 4)
+            } else if rest.len() == 2 && rest.iter().all(|c| c.is_ascii_digit()) {
+                let h = (rest[0] - b'0') as i64 * 10 + (rest[1] - b'0') as i64;
+                (h, 0, 0, 2)
+            } else {
+                return None;
+            };
+            if used != rest.len()
+                || !(0..24).contains(&oh)
+                || !(0..60).contains(&om)
+                || !(0..60).contains(&os)
+            {
+                return None;
+            }
+            let offset_ns = sign * (oh * 3600 + om * 60 + os) * NS_PER_SECOND;
+            timestamp_ns_from_parts(days, secs, sub_ns, offset_ns)
+        }
+        _ => None,
+    }
+}
+
 pub(crate) fn parse_timestamptz_ns(text: &str, zone: crate::sql::tz::Zone) -> Result<i64> {
+    if let Some(ns) = parse_timestamptz_fast(text, &zone) {
+        return Ok(ns);
+    }
     let trimmed = text.trim();
     // tz11 (review-tz10 F4/F5) attached-offset fast path, tz12
     // classifier single-pass: text COPY and multi-row VALUES
@@ -3490,8 +3634,27 @@ mod tests {
             0i64, 1, 999, 1677, 1678, 1900, 1969, 1999, 2023, 2024, 2025, 2262, 2263, 9999,
         ];
         let offs = [
-            "+00", "-05:30", "+05:30", "Z", "z", "+0000", "-0500", "+14:00", "-12", "+5", "",
+            "+00",
+            "-05:30",
+            "+05:30",
+            "Z",
+            "z",
+            "+0000",
+            "-0500",
+            "+14:00",
+            "-12",
+            "+5",
+            "",
             "+25:00",
+            "+24:00",
+            "+23:60",
+            "+00:00:60",
+            "+00:00:00",
+            "+23:59:59",
+            "-00:30",
+            "+000",
+            "+00:",
+            "+:00",
         ];
         let toks = [
             "UTC",
@@ -3569,5 +3732,94 @@ mod tests {
             }
         }
         assert_eq!(cases, 200_000);
+        // tz13 directed near-misses for the fast-path shape: leap
+        // validity, field ranges, offset forms/ranges, fraction
+        // truncation (>9 digits falls back), boundary years.
+        for text in [
+            "2024-02-29 12:00:00+00",
+            "2023-02-29 12:00:00+00",
+            "2024-02-30 12:00:00+00",
+            "2024-04-31 12:00:00Z",
+            "2024-01-01 24:00:00+00",
+            "2024-01-01 23:60:00+00",
+            "2024-01-01 23:59:60+00",
+            "2024-01-01 23:59:59+24:00",
+            "2024-01-01 23:59:59+23:59:59",
+            "2024-01-01 23:59:59+23:59:60",
+            "2024-01-01 23:59:59.1234567895+00",
+            "2024-01-01 23:59:59.123456789+05:30",
+            "2024-01-01T23:59:59-0000",
+            "2024-01-01 23:59:59+00:00:00",
+            "2024-01-01 23:59:59+0",
+            "2024-01-01 23:59:59+000",
+            "2024-01-01 23:59:59z",
+            "2024-01-01 23:59:59Zz",
+            "0000-01-01 00:00:00+00",
+            "1677-09-21 00:12:43.145224193+00",
+            "1677-09-21 00:12:43.145224192+00",
+            "2262-04-11 23:47:16.854775807+00",
+            "2262-04-11 23:47:16.854775808+00",
+            "9999-12-31 23:59:59+00",
+            "2024-01-01 12:00:00",
+            "2024-01-01T12:00:00",
+            " 2024-01-01 12:00:00+00 ",
+            "2024-01-01 12:00:00.000000001-05:30",
+            "2024-01-01 12:00:00+00 BC",
+            "2024-01-01 12:00:00 PST",
+            "2024-01-01 12:00:00 +00",
+            "2024-01-01t12:00:00+00",
+            "2024-1-01 12:00:00+00",
+            "2024-01-01 12:00:00.+00",
+        ] {
+            for zone in &zones {
+                cases += 1;
+                let a = parse_timestamptz_ns(text, zone.clone());
+                let b = old_parse(text, zone.clone());
+                match (a, b) {
+                    (Ok(x), Ok(y)) => assert_eq!(x, y, "directed ns mismatch for {text:?}"),
+                    (Err(e1), Err(e2)) => assert_eq!(
+                        format!("{e1:?}"),
+                        format!("{e2:?}"),
+                        "directed error mismatch for {text:?}"
+                    ),
+                    (a, b) => {
+                        panic!("directed kind mismatch for {text:?}: new={a:?} old={b:?}")
+                    }
+                }
+            }
+        }
+        assert_eq!(cases, 200_000 + 34 * 4);
+    }
+
+    /// tz13 microbench (explicit run only): dominant-shape parse
+    /// cost, fast path vs the general parser main uses.
+    /// `cargo test --release --lib tz13_parse_microbench -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn tz13_parse_microbench() {
+        let zone = crate::sql::tz::Zone::utc();
+        let texts = [
+            "2024-06-15 12:00:00+00",
+            "2024-06-15 12:00:00.123456+05:30",
+            "2024-06-15 12:00:00Z",
+            "2024-06-15 12:00:00",
+        ];
+        for text in texts {
+            let n = 200_000u64;
+            let t0 = std::time::Instant::now();
+            let mut acc: i64 = 0;
+            for _ in 0..n {
+                acc ^= parse_timestamptz_ns(text, zone.clone()).expect("parse");
+            }
+            let fast_ns = t0.elapsed().as_nanos() as f64 / n as f64;
+            let t0 = std::time::Instant::now();
+            for _ in 0..n {
+                acc ^= parse_timestamp_ns(text).unwrap_or(0);
+            }
+            let gen_ns = t0.elapsed().as_nanos() as f64 / n as f64;
+            eprintln!(
+                "MICROBENCH {text:?} tstz_fast={fast_ns:.1}ns general={gen_ns:.1}ns acc={acc}"
+            );
+        }
     }
 }
