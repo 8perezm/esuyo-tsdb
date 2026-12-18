@@ -6,7 +6,7 @@ accepted or decided it, or when it was proven not a bug. One line per closed
 item: date closed, short title, severity, evidence. No open finding is moved
 here. Process notes that are now rules are logged the same way.
 
-## Closed findings (87)
+## Closed findings (85)
 
 | Date closed | Short title | Sev | Evidence |
 |---|---|---|---|

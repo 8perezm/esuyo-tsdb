@@ -67,7 +67,7 @@ because it is the one that decides cluster safety. Batches that touch
 
 ## 8. Open bugs and findings
 
-Open: 68 (H 16, M 41, L 11; recounted from the section 8 rows) - Fixed on branch: 8 - Closed so far: 87 (see ROADMAP-V1-CLOSED.md)
+Open: 68 (H 16, M 41, L 11; recounted from the section 8 rows) - Fixed on branch: 8 - Closed so far: 85 (see ROADMAP-V1-CLOSED.md)
 
 Everything known and not yet fixed, so nothing is forgotten. Severity: H =
 wrong answer, data loss, crash or security hole; M = wrong behaviour with a
