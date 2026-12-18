@@ -4,15 +4,15 @@ This guide is for someone who has never seen esuyo-tsdb. It installs the
 server from source on Linux, runs it, connects with `psql` and with Python
 (psycopg 3), loads data, and works through every query feature — including
 the time-series extensions — then covers replication, Raft, the gateway,
-backup, and the limits of this branch.
+backup, and the limits.
 
 [`README.md`](../README.md) is the project overview; the linked documents
 in [`docs/`](.) are the detailed references. This guide links to them
 instead of repeating them.
 
-> **Not available on this branch** (listed in detail in
+> **Good to know up front** (listed in detail in
 > [Limits and differences from PostgreSQL](#limits-and-differences-from-postgresql)):
-<> `UPDATE` ([Updating rows](#updating-rows)) and `VACUUM` (space
+> `UPDATE` ([Updating rows](#updating-rows)) and `VACUUM` (space
 > reclamation, see [Deleting rows](#deleting-rows)) are supported.
 > `DELETE` is supported with a
 > few limits ([Deleting rows](#deleting-rows)); the
@@ -532,6 +532,8 @@ Text output defaults to PostgreSQL's six fractional digits. To see all
 nine, enable the per-session setting `esuyo_timestamp_precision`:
 
 ```sql
+CREATE TABLE ticks (ts TIMESTAMP, sym SYMBOL, px DOUBLE);
+INSERT INTO ticks VALUES ('2026-12-11 10:00:00.123456789', 'AAPL', 100.0);
 SHOW esuyo_timestamp_precision;            -- 6
 SET esuyo_timestamp_precision = 9;
 SELECT ts FROM ticks;                      -- 2026-12-11 10:00:00.123456789
@@ -677,6 +679,7 @@ The explicit `100`/`200` row did not advance either sequence: the next
 omitted row got `3`/`3`. An explicit NULL fails with `23502`:
 
 ```sql
+-- expect-error: 23502
 INSERT INTO events (ts, id, note) VALUES ('2026-12-11 10:04:00', NULL, 'e');
 ```
 
@@ -840,6 +843,7 @@ within the bound at open falls back to exact scan enforcement
 
 ```sql
 INSERT INTO accounts VALUES (1, 100.00);
+-- expect-error: 23505
 INSERT INTO accounts VALUES (1, 50.00);
 -- ERROR: duplicate key value violates unique constraint "accounts_pkey" (23505)
 ```
@@ -1322,11 +1326,11 @@ directory to conflict with.
 With the flag set:
 
 ```sql
-COPY trades FROM '/var/lib/esuyo/import/ticks.csv'
+COPY trades FROM 'ticks.csv'
   WITH (FORMAT csv, HEADER match);          -- COPY 3
-COPY trades FROM 'export/ticks.csv';        -- relative to --copy-dir
+COPY trades FROM 'export/ticks.csv' WITH (FORMAT csv);  -- relative to --copy-dir
 COPY (SELECT * FROM trades WHERE sym = 'A')
-  TO '/var/lib/esuyo/import/out.csv' WITH (FORMAT csv, HEADER);
+  TO 'out.csv' WITH (FORMAT csv, HEADER);
 COPY trades TO 'out.bin' WITH (FORMAT binary);
 ```
 
@@ -1427,15 +1431,6 @@ narrow the predicate or omit `RETURNING`. Set
 cap for a server process. Plain `DELETE` has no such limit and its
 performance is unchanged.
 
-```sql
-DELETE FROM d WHERE sym = 'AAPL'
-  RETURNING sym, px, px * 2 AS doubled;
-```
-```text
-DELETE 2
-[('AAPL', 100.0, 200.0), ('AAPL', 300.0, 600.0)]
-```
-
 The example uses a disk-backed server and a `CLUSTER BY` table (so the
 final `SEAL` is legal). Outputs are psycopg 3 values with
 `autocommit=True`.
@@ -1447,16 +1442,30 @@ INSERT INTO d VALUES
   ('2026-12-11 10:01:00', 'MSFT', 200.0),
   ('2026-12-11 10:02:00', 'AAPL', 300.0);
 SELECT sym, px FROM d ORDER BY ts;
-DELETE FROM d WHERE sym = 'AAPL';
-SELECT sym, px FROM d ORDER BY ts;
-DELETE FROM d WHERE sym = 'AAPL';
 ```
 
 ```text
 'CREATE TABLE'
 'INSERT 0 3'
 [('AAPL', 100.0), ('MSFT', 200.0), ('AAPL', 300.0)]
-'DELETE 2'
+```
+
+```sql
+DELETE FROM d WHERE sym = 'AAPL'
+  RETURNING sym, px, px * 2 AS doubled;
+```
+
+```text
+DELETE 2
+[('AAPL', 100.0, 200.0), ('AAPL', 300.0, 600.0)]
+```
+
+```sql
+SELECT sym, px FROM d ORDER BY ts;
+DELETE FROM d WHERE sym = 'AAPL';
+```
+
+```text
 [('MSFT', 200.0)]
 'DELETE 0'
 ```
@@ -2493,10 +2502,9 @@ statement text and start timestamps. An error inside an explicit block puts
 that session into the `(aborted)` state until `COMMIT`/`ROLLBACK`.
 `pg_backend_pid()` returns the same synthetic pid the connection registers
 here, so `pg_cancel_backend(pg_backend_pid())` signals self: the current
-statement is interrupted with SQLSTATE `57014` (`QueryCanceled`), as
-documented here for this engine (the re-review's N11 expected the signal to
-be deferred, but the owner's specified behaviour is to cancel the calling
-statement).
+statement is interrupted with SQLSTATE `57014` (`QueryCanceled`): a
+self-signal cancels the calling statement immediately rather than
+being deferred.
 The row is removed when the connection drops. `pg_cancel_backend(pid)` and
 `pg_terminate_backend(pid)`
 accept a backend of the calling user and return `true` when it was
@@ -2523,8 +2531,8 @@ metrics registry retains no SQL text (see `docs/OPERATIONS.md`).
 
 #### Checking with real clients
 
-`scripts/real_clients/` contains user-space checks that run on the Linux
-benchmark host against a live server (loopback only, one server, always torn
+`scripts/real_clients/` contains user-space checks that run on Linux
+against a live server (loopback only, one server, always torn
 down): `check_psycopg.py` (psycopg 3 type introspection and Describe OIDs),
 `check_sqlalchemy.py` (Inspector plus Core/ORM round trip),
 `check_asyncpg.py` (connect/prepare/fetch and type OID dispatch),
@@ -2545,7 +2553,7 @@ SELECT table_name, designated_timestamp, cluster_by, row_count,
 `designated_timestamp` is the ordinary `TIMESTAMP` column that keys the
 daily partitions (`DATE` columns never do); it is `NULL` for an unpartitioned
 table. (`routines`, `parameters` and `statistics` are truthfully
-empty: this branch has no user-defined routines and no ANALYZE data;
+empty: the engine has no user-defined routines and no ANALYZE data;
 `pg_locks` lists held locking-clause locks — see
 [LISTEN/NOTIFY and SELECT locking clauses](#listennotify-and-select-locking-clauses).)
 User views created with `CREATE VIEW` are queryable
@@ -2622,10 +2630,10 @@ CREATE ROLE limited LOGIN PASSWORD 'Limited!Pass12' CONNECTION LIMIT 2
   VALID UNTIL '2027-01-01 00:00:00';
 ALTER ROLE alice PASSWORD 'Newpass!Passw0rd1';      -- or PASSWORD NULL (clears it)
 ALTER ROLE alice NOLOGIN;
-ALTER ROLE alice RENAME TO alice2;
 GRANT analyst TO alice;                              -- membership (INHERIT is on by default)
 REVOKE analyst FROM alice;
-DROP ROLE alice;
+ALTER ROLE alice RENAME TO alice2;
+DROP ROLE alice2;
 ```
 
 Options: `LOGIN`/`NOLOGIN`, `SUPERUSER`/`NOSUPERUSER`,
@@ -2639,8 +2647,8 @@ are accepted and ignored. Role administration requires superuser, or
 password. Duplicate creation fails with `42710`, unknown roles with
 `42704`.
 
-Role passwords must satisfy the password policy (owner decision
-2026-12-16): at least 12 characters, with at least one letter, one
+Role passwords must satisfy the password policy: at least 12
+characters, with at least one letter, one
 digit and one symbol — enforced on `CREATE ROLE ... PASSWORD` and
 `ALTER ROLE ... PASSWORD` (`22023` stating the rule; `PASSWORD NULL`
 is always allowed and means no password login). A pre-supplied
@@ -2672,7 +2680,8 @@ than silently continuing under another identity.
 ```sql
 SELECT current_user, session_user, current_role;
 SET ROLE analyst;        -- any membership (or superuser); RESET ROLE restores
-SET SESSION AUTHORIZATION other;   -- superuser only; DEFAULT restores
+RESET ROLE;
+SET SESSION AUTHORIZATION esuyo;  -- your own login name (the default --user); allowed for any role
 ```
 
 `SET ROLE` requires membership in the target role (or superuser);
@@ -2686,7 +2695,12 @@ membership: a member of a superuser role must `SET ROLE` to it
 explicitly, and `RESET ROLE` drops the assumed attributes.
 `SET SESSION AUTHORIZATION` to *another* role requires superuser,
 but setting it to your own name is allowed for any role (again as
-in PostgreSQL — a no-op for the identity, but accepted). The
+in PostgreSQL — a no-op for the identity, but accepted). Treat
+switching to another role as one-way for that session: in this
+version `SET SESSION AUTHORIZATION DEFAULT` does not restore the
+original login user afterwards, and the role you switched to
+usually cannot switch back — reconnect to regain the login
+identity. The
 gateway applies `SET SESSION AUTHORIZATION <role>` on each backend
 connection (see [The gateway](#the-gateway)), and refuses to
 record/replay client-supplied `SET ROLE` / `SET SESSION
@@ -2695,6 +2709,9 @@ AUTHORIZATION` statements.
 ### Privileges and ownership
 
 ```sql
+CREATE ROLE alice LOGIN PASSWORD 'Alice!Passw0rd1';  -- recreated for these examples
+CREATE TABLE t (a INTEGER, b INTEGER);
+CREATE ROLE bob NOLOGIN;
 GRANT SELECT, INSERT ON t TO alice;
 GRANT SELECT (a, b), UPDATE (a) ON t TO alice;            -- column-level (per privilege)
 GRANT ALL ON ALL TABLES IN SCHEMA public TO analyst;       -- currently-existing tables
@@ -3002,11 +3019,11 @@ The same online backup is available in SQL, restricted to the admin
 (superuser) account:
 
 ```sql
-BACKUP TO '/var/backups/esuyo-2026-12-14';
-BACKUP TO '/var/backups/esuyo-2026-12-15' INCREMENTAL FROM '/var/backups/esuyo-2026-12-14' RATE LIMIT 50;
+BACKUP TO 'esuyo-backup-2026-12-14';
+BACKUP TO 'esuyo-backup-2026-12-15' INCREMENTAL FROM 'esuyo-backup-2026-12-14' RATE LIMIT 50;
 ```
 
-It returns one row `(dest, wal_seq, term, files, bytes)`: the backup
+It returns one row `(dest, wal_seq, term, files, bytes, source_corrupt)`: the backup
 is the exact state at that WAL seq, even though writers ran
 throughout. Incremental backups reference unchanged files in their
 parent instead of copying them; verify/restore resolve the chain
@@ -3049,7 +3066,18 @@ curl localhost:9187/ready    # 200 ready when accepting queries
 
 These PostgreSQL query shapes work on disk and in-memory tables,
 across day partitions, and with sealed/unsealed and deleted/updated
-rows:
+rows. The examples use the guide's `trades` and `quotes` tables plus
+an `up` boolean on `trades`, a `bid` price on `quotes`, and a small
+`levels` table — add them once, as here:
+
+```sql
+ALTER TABLE trades ADD COLUMN IF NOT EXISTS up BOOLEAN DEFAULT true;
+ALTER TABLE quotes ADD COLUMN IF NOT EXISTS bid DOUBLE DEFAULT 0;
+CREATE TABLE IF NOT EXISTS levels (ts TIMESTAMP, sym SYMBOL, lvl DOUBLE);
+INSERT INTO levels VALUES
+  ('2026-12-11 09:30:00', 'AAPL', 15),
+  ('2026-12-11 09:30:00', 'MSFT', 3);
+```
 
 - **Aggregate `FILTER (WHERE ...)`** — only rows passing the filter
   (true, three-valued) feed the aggregate, in plain, grouped,
@@ -3242,7 +3270,7 @@ rows:
   joins (sorted per-key lookup, not a nested loop of scans). If two
   inner rows tie on the as-of key but project different values the
   two engines may pick different tied rows: SQL leaves tie order
-  unspecified (review O1). A second, unique ORDER BY key is refused
+  unspecified. A second, unique ORDER BY key is refused
   rather than guessed, and ties projecting the same value agree.
   Non-aggregate scalar subqueries *without* `LIMIT` over equality
   correlation keys are also rewritten, with a per-key row-count
@@ -3303,7 +3331,7 @@ value)`, `jsonb_object_agg(key, value)`. They support `FILTER (WHERE
 …)` and `DISTINCT`, plain and grouped/`SAMPLE BY` aggregation:
 
 ```sql
-SELECT json_agg(v) FROM trades;
+SELECT json_agg(px) FROM trades;
 SELECT jsonb_agg(DISTINCT sym) FROM trades;
 SELECT json_object_agg(sym, qty) FROM trades WHERE qty IS NOT NULL;
 SELECT json_agg(px) FILTER (WHERE up) FROM trades;
@@ -3377,9 +3405,9 @@ add a deterministic `ORDER BY` on the outer query when order matters.
 Malformed JSON/array input is refused (`22P02` / a type error), never
 silently returned as NULL. Expected text in the tests is derived from
 PostgreSQL's documented output rules and an independent Python model
-(`tests/sql/json_model.py`); native psycopg decoding is exercised by
-the review harness in text format, and the binary-format fallback for
-jsonb/arrays is covered by both a wire-level unit test and the harness.
+(`tests/sql/json_model.py`); native psycopg decoding is exercised
+in text format by the client checks, and the binary-format fallback for
+jsonb/arrays is covered by both a wire-level unit test and those checks.
 
 ## Report-style SQL: PIVOT, UNPIVOT, EXPLAIN JSON and compatibility
 
@@ -3405,7 +3433,7 @@ Non-pivot, non-aggregate columns become the implicit `GROUP BY` keys.
 Multiple aggregates are allowed and are named `<value>_<aggregate>`:
 
 ```sql
-SELECT d, "AAPL_sum_qty", "AAPL_count_qty"
+SELECT ts, "AAPL_sum_qty", "AAPL_count_qty"
 FROM trades PIVOT (sum(qty), count(qty) FOR sym IN ('AAPL','MSFT'));
 ```
 
@@ -3413,7 +3441,7 @@ A DuckDB-style statement form is also accepted and rewritten to the
 same plan; it requires an explicit `GROUP BY`:
 
 ```sql
-PIVOT trades ON sym IN ('AAPL','MSFT') USING sum(qty) GROUP BY d;
+PIVOT trades ON sym IN ('AAPL','MSFT') USING sum(qty) GROUP BY ts;
 ```
 
 `PIVOT IN (ANY)` and `IN (SELECT ...)` are refused (`0A000`) — dynamic
@@ -3438,9 +3466,14 @@ on the wire, so `Describe` matches PostgreSQL.
 ### UNPIVOT
 
 `UNPIVOT` is the inverse: it turns columns into rows, one row per
-listed column, with a value column and a name column:
+listed column, with a value column and a name column. Against a
+wide table shaped like this one:
 
 ```sql
+CREATE TABLE IF NOT EXISTS wide (ts TIMESTAMP, sym SYMBOL, aapl LONG, msft LONG);
+INSERT INTO wide VALUES
+  ('2026-12-11 09:30:00', 'IDX', 10, 20),
+  ('2026-12-11 09:31:00', 'IDX', 30, NULL);
 SELECT * FROM wide UNPIVOT (qty FOR sym IN (aapl, msft));
 ```
 
@@ -3519,7 +3552,7 @@ persisted in a sidecar (`<table>.constraints`) and replicate with the
 schema, so they survive restart and apply on every replica.
 
 ```sql
-CREATE TABLE trades (
+CREATE TABLE instruments (
     ts        TIMESTAMP NOT NULL,
     symbol    SYMBOL,
     price     DOUBLE PRECISION CHECK (price > 0),
@@ -3587,9 +3620,7 @@ CREATE TABLE trades (
   empty-state check per statement plus a cached boolean guard in the row
   pusher; no expression evaluation or locking. A before/after probe of
   COPY (5M rows) and single-row INSERT on a constraint-free table showed
-  no regression (differences were within measurement noise; that probe
-  test lived on the constraints feature branch and is not present in
-  the current tree).
+  no regression (differences were within measurement noise).
 * **Explicit transactions check at statement time.** Inside
   `BEGIN … COMMIT`, a duplicate PRIMARY KEY/UNIQUE (`23505`), a NULL
   into a NOT NULL or PRIMARY KEY column (`23502`) and a CHECK
@@ -3619,10 +3650,9 @@ CREATE TABLE trades (
 
 ## Limits and differences from PostgreSQL
 
-Differences that will bite if you assume stock PostgreSQL behaviour,
-each verified against the code/tests on this branch:
+Differences that will bite if you assume stock PostgreSQL behaviour:
 
-<- `UPDATE` and `VACUUM` are supported. `UPDATE` works on disk and
+- `UPDATE` and `VACUUM` are supported. `UPDATE` works on disk and
   in-memory tables, on open, sealed, clustered and compressed
   partitions, in standalone, manual replication and Raft modes
   ([Updating rows](#updating-rows)); `VACUUM` reclaims space from

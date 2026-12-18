@@ -146,7 +146,7 @@ command then fails with a clear "built without the pg-client
 feature" error (offline backup/restore/verify and server-side SQL
 `BACKUP TO` are unaffected).
 
-Feature sets verified to compile (round-5): the default set
+Feature sets verified to compile: the default set
 (`server,pg-client`), `--no-default-features --features server`
 (server without the wire client), `--no-default-features
 --features pg-client` (library only; the client dependency is
@@ -182,8 +182,8 @@ serialised: exactly one succeeds and the destination stays valid.
 In SQL directly:
 
 ```sql
-BACKUP TO '/var/backups/esuyo-2026-12-13';
-BACKUP TO '/var/backups/esuyo-2026-12-14' INCREMENTAL FROM '/var/backups/esuyo-2026-12-13' RATE LIMIT 50;
+BACKUP TO 'esuyo-backup-2026-12-13';
+BACKUP TO 'esuyo-backup-ops-2026-12-14' INCREMENTAL FROM 'esuyo-backup-2026-12-13' RATE LIMIT 50;
 ```
 
 The cut reuses the replication snapshot (`repl::snapshot`): a brief
@@ -653,8 +653,8 @@ nodes' Raft configuration, never from the backup):
    startup: an empty WAL whose `applied_seq` equals its snapshot
    base has its floor reset to that base, so the leader's tail
    records starting at `wal_seq + 1` append normally instead of
-   failing as a log gap forever (round-3 regression: follower-backup
-   restores freezing at the backup seq).
+   failing as a log gap forever (follower-backup restores must not
+   freeze at the backup seq).
 5. Verify before trusting it: a leader is elected, a probe write
    replicates to all nodes, `SHOW esuyo_status` applied seqs agree,
    and a table dump equals the backup's state (plus the probe).
@@ -824,50 +824,33 @@ with absolute max-set semantics. Consequences for operators:
   (§4): an older binary cannot decode the numeric typmods, the newer WAL
   record kinds, or the `.seq` state.
 
-### Verification performed
+### Checking this yourself after an upgrade
 
-The matrix above was exercised on the Linux test node against
-binaries built from commits `937cef7`, `1c789a0` and `59c4117`: each
-created a directory with SQL and COPY (all fixed types, clustered
-and sealed tables, DELETEs, ALTER/RENAME, serial/numeric where the
-build supported them, and a transaction left open at an unclean
-`kill -9`), the current build reopened it and every row compared
-equal, and writes continued and survived a second restart. Both
-mixed-version leader/follower directions were checked: with the v3
-handshake bump they refuse the peer at connect time (the follower
-applies no records at all) instead of the v2 behaviour where an old
-follower silently skipped new-kind records and diverged.
-`tests/upgrade_compat.rs` and the
-`undecodable_record_poisons_node_and_explains_upgrade` unit test
-guard the on-disk contract and the refusal behaviour.
+Stop every node, install the new build everywhere, then (per
+[UPGRADING.md](UPGRADING.md)): start the new build on the old
+directory, confirm row counts and a representative ordered
+`SELECT` match your pre-upgrade snapshot, run
+`admin verify-data`, and only then resume writes. A peer on a
+different replication protocol version is refused at connect time
+(the follower applies no records), and a record this build cannot
+decode poisons the follower with an explanation instead of being
+silently skipped.
 
 ## 5. Allocator / RSS tuning
 
-`esuyo-server` does **not** set a glibc arena limit by default. A
-30-minute soak against the same workload showed that a startup
-`mallopt(M_ARENA_MAX, 2)` cut anonymous RSS about 4x (287 MB vs
-1.17 GB at 30 min, with the same ~59 MB dataset), so arena retention
-is real: glibc keeps a heap of freed pages per concurrently
-allocating thread. Column-file pages are file-backed (mmap), count
-in RSS but are reclaimable, and are not part of this effect.
+`esuyo-server` does **not** set a glibc arena limit by default.
+Arena retention is real: glibc keeps a heap of freed pages per
+concurrently allocating thread, so anonymous RSS can stay well
+above the live working set after a peak. Column-file pages are
+file-backed (mmap), count in RSS but are reclaimable, and are not
+part of this effect.
 
-However, a cap is **not applied** because it costs throughput where
-it matters. Through the PG wire on a 20M-row `trades` / 2M-row
-`quotes` dataset, six query shapes at 1 and 8 clients plus 32-client
-INSERTs were measured for caps 2/4/8/16 and uncapped, three
-alternating repetitions, `flock -x`, medians relative to uncapped:
-
-| cap | worst shape | throughput vs uncapped |
-|---|---|---|
-| 2 | window, 8 clients | 0.18x |
-| 4 | window, 8 clients | 0.39x |
-| 8 | window, 8 clients | 0.64x |
-| 16 | SAMPLE BY, 1 client | 0.87x |
-
-No cap kept every shape within 3% of uncapped, so capping is not
-recommended: two arenas serialise allocation across the 8 client /
-32 insert threads. The earlier claim that the cap was free was based
-on a small fixed dataset without parallel scans and is withdrawn.
+A cap is **not applied** because it costs throughput where it
+matters: with few arenas, allocation serialises across the many
+concurrently running client/insert threads, and parallel scan
+shapes suffer most. Capping is therefore an operator trade-off
+(lower RSS, lower peak throughput), not a free win; measure it
+against your own workload before adopting it.
 
 **Operator override.** `MALLOC_ARENA_MAX` is still honoured natively
 by glibc, so an operator who prefers lower RSS over peak throughput
@@ -976,7 +959,7 @@ Checkpoint syncs: the checkpoint that advances the
 regular file under the data root, then directories deepest-first)
 instead of `syncfs`-ing the whole filesystem — a whole-filesystem
 sync flushes unrelated processes' dirty pages on a shared host
-and was measured stalling a writer for ~700 ms after a large
+and can stall a writer after a large
 COPY. The throttled *periodic* checkpoint (the replay-tail bound
 on the leader write path) runs on a detached thread and certifies
 at most the `applied_seq` sampled when it started, so INSERTs

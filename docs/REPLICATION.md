@@ -55,7 +55,7 @@ Manual failover:
   operator's.
 - `demote <leader-addr>` — become `Replica`, persist the leader
   address, and start following it (the follower loop re-resolves the
-  persisted leader address every round, so this also works on a node
+  persisted leader address on every poll cycle, so this also works on a node
   restarted without `--follow`; equivalently, restart the ex-leader
   with `--role replica --follow <new-leader>`).
 - A node whose log diverges force-resubscribes, installs a snapshot,
@@ -158,8 +158,8 @@ high-water advance) and `SeqSetVal` (19, explicit `setval`). Two Phase
   (`CorruptLog` + durable layout fence) for snapshot resync rather
   than guessing. Seals deferred behind an open in-place transaction
   carry the same record fence into the background build.
-  Apply is synchronous: the rewrite cost (~6.5–7.8M rows/s measured
-  on the development laptop) is paid on each node's apply path. A `Batch` payload is
+  Apply is synchronous: the rewrite cost, which grows with the
+  partition size, is paid on each node's apply path. A `Batch` payload is
 `[u32 count][kind u8][len u32][payload]*…` with raw (unflagged) sub-kind
 bytes; nested batches are rejected at encode, decode and apply. Since
 Every client statement is logged as **one record**: a
@@ -338,25 +338,17 @@ frame (or connection close) — never a panic. The MITM attacks
 (bit-flip with recomputed WAL CRC, replay, reorder, rogue-leader
 impersonation, admin-response tamper) are covered end-to-end by
 `tests/repl_auth_mitm.rs` (plus framing unit tests in
-`src/repl/net.rs`); each was accepted on the v1 protocol and is
+`src/repl/net.rs`); each was accepted on the oldest protocol and is
 rejected — connection closed, genuine stream resumed after
-reconnect — on the current v4 protocol.
+reconnect — on the current protocol.
 
-Performance (measured on the shared dev server, release builds,
-old/new bench binaries alternated run-by-run; medians over runs,
-ranges overlap throughout — treat as "no regression beyond noise
-detectable", not as precise deltas): Raft commit latency
-(`raft_bench`, 3-node, 100-row statements, 1 client) median
-0.68 ms/stmt on v1 vs 0.53 ms/stmt on v2 over 5 alternating rounds
-(paired adjacent-run deltas within ±0.1 ms); Raft 3-node 8-client
-throughput median ~162k vs ~156k rows/s; manual follower catch-up
-(`repl_bench`, `ack=replicas=1`) median 237k vs 243k rows/s over
-15 alternating rounds each. The MAC adds one HMAC-SHA256 pass over
-each frame's payload (sub-microsecond for RPC-sized frames, vs
-fsync + network rounds on the commit path); the read path drops
-the old second payload copy (the verified buffer, minus its MAC
-trailer, is returned as-is), and the write path still copies the
-payload exactly once into its single wire buffer.
+Performance note: the MAC adds one HMAC-SHA256 pass over each
+frame's payload, which is small next to the fsync and network
+costs on the commit path; the read path returns the verified
+buffer as-is (minus its MAC trailer), and the write path copies
+the payload exactly once into its single wire buffer. No
+throughput figures are quoted here: measure against your own
+workload and hardware.
 
 The leader streams records from the follower's `from_seq` (heartbeats
 when caught up), records replica acks by node id, and serves snapshots
@@ -368,9 +360,8 @@ task feeds acks through a bounded channel and `Wal::append_notify()`
 (a Tokio `Notify`, `server` feature) wakes the streamer the moment a
 record lands (enable-before-recheck, so no lost wakeups; a 100 ms
 heartbeat remains only as the idle cadence). Followers ack immediately
-after applying each `Entries` frame. Together these removed the old
-100 ms poll + 30 ms drain cadence from the `ack=replicas=N` path
-(~100 ms/stmt → single-digit ms/stmt on loopback).
+after applying each `Entries` frame, so the `ack=replicas=N` path is
+no longer bound by a poll-and-drain cadence.
 
 ### Ack modes (`--ack-mode`, `--ack-timeout-ms`)
 

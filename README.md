@@ -54,8 +54,8 @@ Server defaults: listen `127.0.0.1:5432`, user `esuyo`, auth `scram`
 `--idle-timeout-secs 0` (off), `--statement-timeout-ms 0` (off),
 `--max-message-bytes 16777216`, `--copy-chunk-rows 100000`,
 `--result-memory-limit-bytes 0` (off), plus the materialisation budgets
-`--query-memory-limit-bytes` (default half of physical memory) and
-`--total-memory-limit-bytes` (default three quarters of it, process-wide). Run
+`--query-memory-limit-bytes` (default min(1/8 of physical memory, 4 GiB)) and
+`--total-memory-limit-bytes` (default min(1/4 of physical memory, 4 GiB), process-wide). Run
 `esuyo-server --help` for the full flag list;
 [`docs/PROTOCOL.md`](docs/PROTOCOL.md) documents the wire protocol,
 type mapping and catalog stubs.
@@ -155,10 +155,9 @@ before. `SAMPLE BY FILL(...)` and `ASOF`/`SAMPLE BY` literal syntax
 is unchanged.
 
 Not supported (reported as `Error::Unsupported`, SQLSTATE `0A000` over
-the wire): `MERGE`, `RIGHT`/`FULL` joins, correlated
-subqueries, recursive CTEs, and other statements outside the list above.
-Column options in `ALTER TABLE` such as `NOT NULL` are unsupported
-(`0A000`).
+the wire): `MERGE`, recursive CTEs, correlated subquery shapes outside
+the decorrelated forms listed in the user guide, and other statements
+outside the list above.
 
 `DELETE FROM t [WHERE ...] [RETURNING ...]` is supported on disk and
 in-memory tables (standalone, manual replication and Raft): it masks the
@@ -206,10 +205,9 @@ not sent updated rows as new ticks — they receive the same
 summarised in [`docs/USER-GUIDE.md`](docs/USER-GUIDE.md).
 
 Not supported (reported as `Error::Unsupported`, SQLSTATE `0A000` over
-the wire): `MERGE`, `RIGHT`/`FULL` joins, correlated
-subqueries, recursive CTEs, and other
-statements outside the list above. Column options in `ALTER TABLE`
-such as `NOT NULL` are unsupported (`0A000`).
+the wire): `MERGE`, recursive CTEs, correlated subquery shapes outside
+the decorrelated forms listed in the user guide, and other statements
+outside the list above.
 
 Column types, with the SQL spellings accepted, are `BOOLEAN` (1 B, no
 NULL); `SMALLINT`/`INT2` (2 B), `INTEGER`/`INT`/`INT4` (4 B),
@@ -262,7 +260,7 @@ the engine; over the wire they are truncated to microseconds.
   (text, CSV and binary) streams in chunks of `--copy-chunk-rows` rows
   (default 100000) that stay invisible until the whole load commits.
   If a row fails, no row of that `COPY` is kept; the error is reported
-  at `CopyDone`. See [`docs/INGEST.md`](docs/INGEST.md)
+  at `CopyDone`. See [`docs/LOADING-CSV.md`](docs/LOADING-CSV.md)
   for supported options and limits (including `ENCODING` accepting
   only UTF8/SQLASCII and `HEADER MATCH` for `COPY FROM` only).
 - **Results stream in bounded memory.** Simple single-table `SELECT`s
@@ -274,9 +272,9 @@ the engine; over the wire they are truncated to microseconds.
 - **Big queries are bounded.** Materialising shapes — a whole-table
    `ORDER BY`, a `GROUP BY` with many keys, a window function, a
    materialised join — charge retained bytes to a per-statement budget
-   (default half of physical memory, `--query-memory-limit-bytes`, env
+   (default min(1/8 of physical memory, 4 GiB), `--query-memory-limit-bytes`, env
    `ESUYO_QUERY_MEMORY_LIMIT_BYTES`) and to a process-wide budget
-   (default three quarters of physical memory, `--total-memory-limit-bytes`, env
+   (default min(1/4 of physical memory, 4 GiB), `--total-memory-limit-bytes`, env
    `ESUYO_TOTAL_MEMORY_LIMIT_BYTES`). Exceeding either aborts only that
    statement with SQLSTATE `53200` and a message naming the limit; the
    connection stays usable, other queries and `INSERT`s keep running.
@@ -302,8 +300,11 @@ the engine; over the wire they are truncated to microseconds.
 - **No TLS.** `SSLRequest`/`GSSENCRequest` are answered `N`; the
   PostgreSQL listener is plaintext. Put it behind a trusted network
   or tunnel if the traffic needs protection in transit.
-- **One PostgreSQL user.** `--user` (default `esuyo`) is the single
-  accepted user name; there are no per-table privileges. The password
+- **Bootstrap user plus roles.** `--user` (default `esuyo`) is the
+  bootstrap superuser; additional login and group roles with table
+  and column privileges can be created in SQL (see
+  [`docs/USER-GUIDE.md`](docs/USER-GUIDE.md) §Users, roles and
+  privileges). The password
   comes from `--password-file` or `$ESUYO_PASSWORD` and is required
   unless `--auth trust`. Auth modes: `scram` (default), `md5`,
   `cleartext`, `trust`. `trust` is refused on non-loopback listen

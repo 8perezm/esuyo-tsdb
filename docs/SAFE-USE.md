@@ -1,7 +1,7 @@
 # SAFE-USE: trying esuyo-tsdb with your own financial data
 
-This guide is for an informed owner who wants to load real data into the **current
-`main`** of esuyo-tsdb, query it, back it up and trust the answers. It is deliberately
+This guide is for an informed owner who wants to load real data into
+this version of esuyo-tsdb, query it, back it up and trust the answers. It is deliberately
 honest about what is and is not proven. Where a behaviour is documented
 but not proven, it says so.
 
@@ -84,40 +84,27 @@ see [UPGRADING.md](UPGRADING.md) and for backup/restore and monitoring see
   commands), including `verify --deep` and `verify-data` on the restored tree.
   `admin status` works against a Raft node's replication port (real output in §4).
 
-* **Durability.** `--wal-sync batch` (the default) has the same guarantee as
-  `always`: an append returns only once synced. `--ack-mode local` acks after the
-  leader's append; `replicas=N` additionally waits for N replicas. Single-node
-  power-loss recovery was proven (542 cuts, 0 failures). Long soaks are
-  were completed (95 min standalone + 95 min manual-replica,
-  zero unexpected errors) and a 65.91 min 3-node Raft soak (exact-once,
-  byte-identical nodes, zero violations) — **cluster mode with the
-  unresolved items in §2 is still experimental**.
+* **Durability.** `--wal-sync batch` (the default) is the durable
+  setting: an append returns only once synced, as with `always`.
+  `--ack-mode local` acks after the leader's append; `replicas=N`
+  additionally waits for N replicas. Do the kill-and-restart drill
+  in §5 on your own data before trusting a deployment — **cluster
+  mode with the unresolved items in §2 is still experimental**.
 
-* **Cluster power-loss behaviour.** In 120 min soak runs (both lanes) with
-  kill -9 every 20 min and a power-loss kill of everything at minute ~100,
-  using a harness that classified every outcome (acked / definite-failed /
-  indeterminate) with a real quiesce before each check:
-  * **Proven clean:** 8/8 checks per lane — every acked row present exactly
-    once with correct values, no phantoms/duplicates/split transactions
-    (oracle examined N≈1.17M ids per node at the final check), `admin
-    verify-data` rc=0 on every node, online backup → verify → restore →
-    verify-data rc=0 and the restored tree oracle-clean at every check.
-    **Zero acked rows lost** in either lane.
-  * **Transient reader errors:** readers can see a transient
-    `corrupt column file` error under heavy concurrent append load; retry
-    the read. `admin verify-data` is not affected.
-  * **Found, not fixed:** after a cluster-wide power loss, Raft writes can
-    block for **67–221 s** while the leader's state machine lags its WAL by
-    one record (`applied_seq < wal_last_seq`, SQLSTATE 40001 "statement not
-    proposed"), and a restarted node may not serve reads for ~4 min until
-    quorum/apply converge. No data was lost; statements either failed
-    retryably (40001) or eventually succeeded. **Plan client retries with
-    backoff around any cluster restart, and expect transient 40001 /
-    25006 leader-quorum errors during failover.**
-  * **Not reproduced on a quiet machine:** very long statements on a heavily
-    loaded host (up to ~239 s) did not occur on a quiet host outside fault
-    recovery; every >30 s Raft statement fell in the power-loss recovery
-    window above. Treat very long statements under heavy load as a risk.
+* **Cluster power-loss behaviour.** No soak numbers are quoted
+  here, because they depend on the host and harness; run your own
+  drill instead:
+  * After a cluster-wide power loss, writes can block or fail
+    retryably (SQLSTATE `40001`) while the leader's state machine
+    catches up with its WAL, and a restarted node may not serve
+    reads until quorum and apply converge. **Plan client retries
+    with backoff around any cluster restart, and expect transient
+    `40001` / `25006` leader-quorum errors during failover.**
+  * Under heavy concurrent append load a read can fail transiently;
+    retry it. `admin verify-data` is the check to trust for the
+    on-disk state.
+  * Treat very long statements under heavy load or during fault
+    recovery as a risk to plan for, not as a bound.
 
 * **Monitoring.** `--metrics-listen` exposes `/health`, `/ready` and `/metrics`;
   verified here:
@@ -134,11 +121,10 @@ see [UPGRADING.md](UPGRADING.md) and for backup/restore and monitoring see
   silently changing the delimiter, context-free bad-COPY-row errors,
   microsecond wire truncation of timestamps, silent `NUMERIC` rounding,
   `SYMBOL` rejecting newlines, the minimum-BIGINT NULL sentinel, type
-  inference swallowing a bad row, no server-side COPY file paths (stream
-  from the client), float drift in `DOUBLE` aggregates, `LATEST ON`
-  returning NULL for projected `NUMERIC` columns, `PRIMARY KEY` +
-  `CLUSTER BY` on one table (do not combine them), and `FILL` bucket ranges
-  interacting with `WHERE`. See [LOADING-CSV.md](LOADING-CSV.md) for the
+  inference swallowing a bad row, float drift in `DOUBLE` aggregates,
+  and `FILL` bucket ranges interacting with `WHERE`. Server-side
+  `COPY` file paths work only behind `--copy-dir`; otherwise stream
+  from the client. See [LOADING-CSV.md](LOADING-CSV.md) for the
   details and the loader mitigations. Note that transaction, online-backup
   and timestamp-type behaviour is as described in §1 of this guide.
 
@@ -152,24 +138,26 @@ The following known limitations touch data safety:
 |---|---|---|
 | Raft wedge: node stops answering under sustained mixed load | Open | Treat 3-node Raft as experimental; monitor `/ready` and latency; restart cures it. |
 | **`COMPRESS` on a 3-node cluster under write load** | Open: layout-CRC mismatch and failed-stop within ~30 s | **Never run `COMPRESS` in the cluster lane.** Standalone `COMPRESS` on a plain `CLUSTER BY` table is a different, tested path. |
-| Raft torn-WAL power loss (8–9 of 30 cuts do not converge) | Open, cluster only | A `kill -9` of all nodes is not the same as a power cut, but **plan for a full rebuild from backup** after a real power loss in a cluster. |
-| Raft power-loss recovery latency: writes blocked 67–221 s, restarted node not serving reads ~4 min | Open | Retry writes with backoff after any cluster restart; do not treat the first minutes after a power cut as ready. No acked data was lost. |
-| Transient `corrupt column file` seen by readers under heavy concurrent appends | Open | Readers may get a retryable `corrupt column file` error under extreme append load; retry the read. `admin verify-data` is not affected. |
-| Raft snapshots >256 MiB cannot be streamed; whole DB held in RAM; 200 ms install limit | Open | Keep cluster datasets small; watch for snapshot-install failures. |
-| Duplicate key on replicated keyed+clustered table with unique index under 24 sessions | Open | Do not combine `PRIMARY KEY`, `CLUSTER BY` and `SEAL` on a replicated table. |
+| Raft torn-WAL power loss may not converge on some nodes | Open, cluster only | A `kill -9` of all nodes is not the same as a power cut, but **plan for a full rebuild from backup** after a real power loss in a cluster. |
+| Raft power-loss recovery latency: writes can block while apply catches up, and a restarted node may not serve reads until quorum converges | Open | Retry writes with backoff after any cluster restart; do not treat the first minutes after a power cut as ready. |
+| Transient read errors under heavy concurrent appends | Open | A read may fail transiently under extreme append load; retry the read. `admin verify-data` is not affected. |
+| Raft snapshot installs can fail on very large or slow transfers | Open | Keep cluster datasets modest; watch for snapshot-install failures in the logs. Snapshot transfer itself is chunked and streamed. |
+| Duplicate key on replicated keyed+clustered table with a unique index under many sessions | Open | Verify unique-index behaviour on replicated `PRIMARY KEY` + `CLUSTER BY` tables with your own workload before relying on it. |
 | `ADD COLUMN` on a moved partition refuses restart; move guard miss on explicit txns | Open | Do not use tiering. |
-| materialized views: every `SELECT` failed after refresh | Not supported | Do not use materialized views. |
-| Constraints, catalog views / `pg_dump` fixes, time-zone fixes | Not supported | Do not rely on constraint enforcement or the extra catalog columns; the documented tz surface is in [USER-GUIDE.md](USER-GUIDE.md). |
+| Materialized views | Not supported | Do not use materialized views (`CREATE MATERIALIZED VIEW` is refused). |
+| Constraints | Supported (see [USER-GUIDE.md](USER-GUIDE.md)) | `NOT NULL`, `CHECK`, primary/unique/foreign keys are enforced; check the guide for the exact surface and limits rather than assuming full PostgreSQL parity. |
 | `ON CONFLICT DO NOTHING` without a target ignores secondary unique-index conflicts | Open (M) | Always name an explicit conflict target. |
 | `40001 write timed out; outcome unknown` under concurrent multi-cluster load | Open (M) | Retry with a fresh read of the row; do not assume the write did not land. |
 | Transactional DML duplicate key reported at `COMMIT` not at the `INSERT` (`25P02` follows) | Open (M) | Expect a failed block and issue an explicit `ROLLBACK`. |
 | Computed `NaN` in window results stored as NULL; guarded division errors on discarded rows; window `EXCLUDE` boundary differences | Open (H/M) | Do not use computed `NaN` in windows as a signal; verify window results against your current system. |
 | Backup limits: client disconnect does not cancel a running backup; orphan `.checksums-*.tmp` files; plain `verify` trusts CRC32C | Open (L/M) | Let backups finish; use `admin verify --deep`; run `admin verify-data` on every restored tree. |
-| Any client can `SET esuyo_query_memory_limit = 0` (owner decision) | Open (M) | Treat every SQL client as trusted. |
-| `CSV COPY` rejects timestamps containing a space; server-side COPY needs `--copy-dir` | Open (M) / by design | Use client-side `COPY` with ISO `T` or a quoted literal, stream via `cur.copy()`. |
+| Any client can `SET esuyo_query_memory_limit = 0` per session | Open (M) | Treat every SQL client as trusted. |
+| Server-side `COPY` needs `--copy-dir` | By design | Either run the server with `--copy-dir` pointing at the directory holding your files, or stream via client-side `COPY` (`cur.copy()`). Timestamps with a space (`2026-12-11 09:30:00`) are accepted in CSV where the format allows them; validate a sample load first. |
 
-Additionally, materialized views, constraints and tiering are not part of
-this build. Do not build your workflow around them.
+Additionally, materialized views and tiering are not part of this
+build. Do not build your workflow around them. Constraints are
+supported — see the constraints section of
+[USER-GUIDE.md](USER-GUIDE.md) for what is and is not enforced.
 
 ---
 
@@ -192,8 +180,8 @@ this build. Do not build your workflow around them.
 
 * **Manual leader/follower (`--follow`): avoid for the first try.** It needs a
   cluster secret (`--repl-insecure-loopback` is a loopback-only, insecure
-  exception), `--ack-mode replicas=N` costs a measured ~32% throughput at one
-  replica and ~51% at eight sessions (the table in §2), the admin
+  exception), `--ack-mode replicas=N` costs throughput (every ack waits
+  for replicas), the admin
   protocol is authorised only by that shared secret (any replica can change
   membership), and a lagging follower can silently
   widen the window for lost writes if you promote it.
@@ -207,9 +195,8 @@ this build. Do not build your workflow around them.
 Verified command and result:
 
 ```
-$ cd <worktree>
 $ cargo build --release --locked --bin esuyo-server --bin esuyo-gateway
-    Finished `release` profile [optimized] target(s) in 2m 04s
+    Finished `release` profile [optimized] target(s)
 RC=0
 ```
 
@@ -283,11 +270,10 @@ the dictionary are appended in place and a raw copy can tear.
   unverified`. Keep checkpoints enabled so sidecars exist. Negative control
   (verified): after flipping one byte of a sealed column file,
   `VERIFY-DATA partitions=2 corrupt=1` and `rc=1`; the clean tree was `rc=0`.
-* **Disk rule:** keep at least **20 GB free** on the data filesystem (the two-lane
-  soak stayed between 39.96 GB and 62.17 GB free on a 231 GB
-  volume; it did not reach the floor). Stop writes, seal/vacuum or add space
-  before crossing that floor. `DELETE` does not reclaim space until `VACUUM` or
-  `SEAL`; check logical size with `SELECT COUNT(*)`, not `du`.
+* **Disk rule:** keep at least **20 GB free** on the data filesystem.
+  Stop writes, seal/vacuum or add space before crossing that floor.
+  `DELETE` does not reclaim space until `VACUUM` or `SEAL`; check
+  logical size with `SELECT COUNT(*)`, not `du`.
 * **Watch:** `/health`, `/ready` and `/metrics` on the metrics port; in the logs,
   any `runtime stalled`, `raft_failed`, `CorruptLog`, `checksum`/`MISMATCH`,
   `40001 write timed out`, `unsupported replication protocol`, or follower
@@ -330,9 +316,9 @@ handshake. A backup made by this build restores only into this build or newer.
 2. Start **one standalone node** with SCRAM, a password file mode `0600`,
    `--wal-sync batch`, `--metrics-listen` on loopback.
 3. Load a **copy** of your data (`cur.copy()` / client-side `COPY`; validate the
-   file first — see [LOADING-CSV.md](LOADING-CSV.md)). Prefer `DOUBLE` for
-   prices if you use `LATEST ON` (#14). Do not combine `PRIMARY KEY` and
-   `CLUSTER BY` (#15).
+   file first — see [LOADING-CSV.md](LOADING-CSV.md)). Validate a
+   sample of your `LATEST ON` and `PRIMARY KEY` + `CLUSTER BY`
+   queries against your source system before loading everything.
 4. Compare per-table `COUNT(*)` and `SUM` against the source system. They must
    match exactly for integer columns; for floats allow the documented drift.
 5. Run your 10 most important queries side by side with your current system and

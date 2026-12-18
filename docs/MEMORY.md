@@ -117,7 +117,7 @@ separate, older guard: they still reject a *finished* result over the
 given size and are off by default. They are not a substitute for the
 budgets described here.
 
-## What the defaults do on a 16 GiB host (round-5 note)
+## What the defaults do on a 16 GiB host
 
 The defaults above are `min(RAM/8, 4 GiB)` per query and
 `min(RAM/4, 4 GiB)` in total. On a 16 GiB host those evaluate to
@@ -126,18 +126,15 @@ apply on every host size.
 
 The pre-parse VALUES estimate for a 1,000,000-row single-column
 list is `rows*512 + atoms*4096 + atom bytes` ≈ **4.61 GB**
-(measured cost model, `pg_compat::check_values_row_cap`;
-the per-atom constant is 3072
-so the estimate covers the full AST + plan + execution peak —
-re-measured `VmHWM` 3,369,704 kB ≈ 3.2 GiB for the allowed form
-of this query). That estimate exceeds **both** the 16 GiB host's
+(cost model, `pg_compat::check_values_row_cap`; the per-atom
+constant is chosen so the estimate covers the full AST + plan +
+execution peak). That estimate exceeds **both** the 16 GiB host's
 2 GiB per-query default **and** the 4 GiB cap that larger hosts
-hit, so a 1M-row VALUES query is now **refused with `53200`
-before the AST is built** (fast, no large allocation) on every
-host size — previously it was allowed under the 4 GiB cap and
-allocated its ~3.3 GB. On a 16 GiB host roughly **465,000**
+hit, so a 1M-row VALUES query is **refused with `53200`**
+before the AST is built (fast, no large allocation) on every
+host size. On a 16 GiB host roughly **465,000**
 narrow rows (~2 GiB estimate) still fit the default; a 100,000-row
-VALUES list (~460 MB estimate, ~360 MB measured RSS) passes with
+VALUES list (~460 MB estimate) passes with
 default settings on any host. This is a deliberate, documented
 behaviour change: operators who legitimately need 1M-row VALUES
 lists raise `--query-memory-limit-bytes` /
@@ -158,18 +155,17 @@ privilege gate on the setting; see below).
   one chunk (`CHUNK_ROWS = 262144` rows) before the next check, and a
   parallel chunk may already be in flight when a sibling trips the
   limit. Overshoot is therefore bounded by a few chunks times the
-  active worker count.
+  number of chunks running in parallel.
 - The total is per process. Several engines in one process share it;
   opening another engine resets its limit to that engine's option value.
 - Streaming and top-k paths already avoid materialisation, but they are
   shape-dependent; a query that falls back from streaming is charged as
   a normal materialising query.
 - Any authenticated client can raise or disable its own session limit
-  with `SET esuyo_query_memory_limit` (deliberately not
-  gated — the roles/privilege branch is not merged; owner decision
-  pending). An operator-set server default is therefore a guard
-  against accidents and unauthenticated exhaustion, not against a
-  malicious authenticated client; the process-wide total budget
+  with `SET esuyo_query_memory_limit` (deliberately not gated). An
+  operator-set server default is therefore a guard against accidents
+  and runaway queries, not against a malicious authenticated
+  client; the process-wide total budget
   (`--total-memory-limit-bytes`) still applies to every session.
 - `tests/memlimit.rs` covers the per-query and wire behaviour (including
   53200, connection reuse and continuing writes); unit tests in
