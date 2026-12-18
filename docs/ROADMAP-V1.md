@@ -170,6 +170,7 @@ Rows written before 2026-12-16 08:00 may say a fix round is "running": all of th
 | L | clients | pgjdbc `Timestamp`/`LocalDateTime` binding throws an NPE (tz review F3, unclassified: pre-existing vs branch); asyncpg typed binary parameters rejected (F4). | `fix/tz6` | `docs/review-tz8.md` | Open (tz9 classifies) |
 | H | cluster | Wiped-follower recovery after a leader restart can stall for more than 5 minutes in log replay plus the follower snapshot build (an 88-byte package, no chunk transfer engages); reproduced twice in the snap1 dev-03 supplements; suspected pre-existing wedge-family issue, not yet compared with pristine main. | `src/repl/raft.rs` / apply | `docs/snap1.md` | Open (snap1 round 2 owed) |
 | L | sql | Duplicate arbiter key inside ONE `ON CONFLICT DO UPDATE` statement returns SQLSTATE 23505 here, PostgreSQL returns 21000 ("cannot affect row a second time"); outcome class and final state match. | `src/sql/exec.rs` | `docs/onc1.md` | Open |
+| M | speed | `fix/catalog4` extended-protocol point SELECT is still 2.5-3.1% slower than main after round 7 (ext_param -3.1%, ext_prepared -2.5%, simple +0.3%); two per-Parse costs removed, residual about 8 us/execute not isolated. Hard rule: above +2% must be fixed or explained; reproducible > +3% blocks the merge. Round 8 (hunk bisect, negative controls, conflicts with main) pending. | `src/pg/mod.rs`, `src/sql/pg_compat.rs` | `docs/catalog5.md` catalog7 | Open (catalog8 owed) |
 
 ### 8.3 Decisions waiting for the owner 
 
