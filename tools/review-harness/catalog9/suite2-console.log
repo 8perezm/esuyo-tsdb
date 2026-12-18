@@ -1,0 +1,9 @@
+START full2 Fri 18 Dec 09:25:55 UTC 2026 host=dev-02
+ 09:25:55 up 5 days, 23:44, 18 users,  load average: 10.00, 8.22, 7.24
+/dev/mapper/ubuntu--vg-ubuntu--lv  231G  107G  113G  49% /
+waiting for suite slot1...
+SLOT ACQUIRED Fri 18 Dec 09:26:18 UTC 2026
+SUITE full2 rc=0 elapsed=1421s Fri 18 Dec 09:49:59 UTC 2026
+TOTALS passed/failed/ignored approx: 2527 0 25
+binaries: 197
+END full2 Fri 18 Dec 09:50:00 UTC 2026

@@ -4284,6 +4284,10 @@ struct PgStatement {
     /// Parameter count fixed at Parse time (with `param_types`), so
     /// Describe(Statement) does not need to re-prepare.
     param_count: usize,
+    /// DECLARE cursor recognised at Parse: (cursor name, inner query).
+    /// Cached so Bind does not re-`classify` the SQL on every execution
+    /// (catalog9 F1: per-Bind classify was pure per-execute overhead).
+    declare_cursor: Option<(String, String)>,
 }
 
 struct PgQueryParser {
@@ -4374,8 +4378,11 @@ impl QueryParser for PgQueryParser {
         // Keep the parsed statement: parameter inference below reuses
         // it instead of paying a second full sqlparser pass per Parse
         // (catalog7 point-select regression: −9.2% ops vs main).
+        // Classify once per Parse (catalog9 F1): this used to run three
+        // times here, and the per-Bind DECLARE check re-classified again.
+        let cmd = classify(sql);
         let mut parsed_stmt = None;
-        if classify(sql) == SessionCmd::Other && !crate::sql::roles::is_role_statement_sql(sql) {
+        if cmd == SessionCmd::Other && !crate::sql::roles::is_role_statement_sql(sql) {
             match self.inner.engine.parse_one(sql) {
                 Ok((stmt, _)) => parsed_stmt = Some(stmt),
                 Err(e) => return Err(PgWireError::UserError(Box::new(map_engine_error(&e)))),
@@ -4396,9 +4403,11 @@ impl QueryParser for PgQueryParser {
         // than main. `Prepared.param_types` is exactly the inferred
         // hints, so ParameterDescription/binary decoding are
         // unaffected; Describe still prepares for the row schema.
-        let effective = match classify(sql) {
-            SessionCmd::Declare { query, .. } => query,
-            _ => sql.to_string(),
+        // Borrow the SQL text instead of cloning it per Parse (the clone
+        // only existed to serve the Declare arm's owned query string).
+        let effective: std::borrow::Cow<'_, str> = match &cmd {
+            SessionCmd::Declare { query, .. } => std::borrow::Cow::Borrowed(query.as_str()),
+            _ => std::borrow::Cow::Borrowed(sql),
         };
         let fallback = || {
             (
@@ -4406,7 +4415,7 @@ impl QueryParser for PgQueryParser {
                 param_oids.clone(),
             )
         };
-        let (param_count, param_types) = match classify(sql) {
+        let (param_count, param_types) = match &cmd {
             // Role statements reach here with no parsed form (skipped
             // above) and DECLARE wraps an inner query: both keep the
             // sql-text inference path. A parsed Other statement infers
@@ -4433,11 +4442,16 @@ impl QueryParser for PgQueryParser {
                 param_oids.clone(),
             ),
         };
+        let declare_cursor = match &cmd {
+            SessionCmd::Declare { name, query, .. } => Some((name.clone(), query.clone())),
+            _ => None,
+        };
         Ok(Some(PgStatement {
             sql: sql.to_string(),
             param_oids,
             param_types,
             param_count,
+            declare_cursor,
         }))
     }
 
@@ -9422,14 +9436,13 @@ impl ExtendedQueryHandler for Backend {
                 // the DECLARE to learn the result shape; register a portal
                 // under the cursor name whose statement is the inner SELECT
                 // so that lookup succeeds and reports the correct row schema.
-                if let SessionCmd::Declare { name, query, .. } =
-                    classify(&portal.statement.statement.sql)
-                {
+                if let Some((name, query)) = &portal.statement.statement.declare_cursor {
                     let inner = PgStatement {
-                        sql: query,
+                        sql: query.clone(),
                         param_oids: portal.statement.statement.param_oids.clone(),
                         param_types: portal.statement.statement.param_types.clone(),
                         param_count: portal.statement.statement.param_count,
+                        declare_cursor: None,
                     };
                     let stored = Arc::new(StoredStatement::new(
                         name.clone(),
@@ -9438,7 +9451,7 @@ impl ExtendedQueryHandler for Backend {
                     ));
                     client
                         .portal_store()
-                        .put_portal(Arc::new(Portal::new_cursor(name, stored)));
+                        .put_portal(Arc::new(Portal::new_cursor(name.clone(), stored)));
                 }
                 client.portal_store().put_portal(Arc::new(portal));
             }

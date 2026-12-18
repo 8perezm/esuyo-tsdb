@@ -1797,15 +1797,25 @@ pub(crate) fn rewrite_statement(engine: &crate::Engine, stmt: &mut sast::Stateme
     // The relation an unqualified `tableoid` resolves to (pg_dump's pg_type
     // query uses a bare `tableoid`, not `<alias>.tableoid`). Resolve it once
     // from the outermost FROM relation so the expression walker can fold it.
-    let bare_tableoid_oid = first_from_table(stmt).map(|base| {
-        if is_virtual_name(&base) {
-            pg_relation_oid(&base)
-                .or_else(|| real_catalog_oid(&base))
-                .unwrap_or_else(|| virtual_oid(&base))
-        } else {
-            table_oid(engine, &base)
-        }
-    });
+    // Lazy (catalog9 F1): the fold in `rewrite_expr` only fires for a bare
+    // `tableoid` identifier on a catalog-only statement, so resolve the OID
+    // only then. `table_oid` snapshots and sorts the whole user catalog
+    // (lock + clones + hash maps) and ran on every statement — measured
+    // ~4.2µs per rewrite, ~84% of the branch's extended-protocol point-
+    // SELECT regression vs pristine main.
+    let bare_tableoid_oid = if catalog_only && stmt_has_bare_tableoid(stmt) {
+        first_from_table(stmt).map(|base| {
+            if is_virtual_name(&base) {
+                pg_relation_oid(&base)
+                    .or_else(|| real_catalog_oid(&base))
+                    .unwrap_or_else(|| virtual_oid(&base))
+            } else {
+                table_oid(engine, &base)
+            }
+        })
+    } else {
+        None
+    };
     let top_bases = statement_top_bases(stmt);
     let tainted_ctes = tainted_cte_names(engine, stmt);
     // F8 (constraints4): rewrite `_pg_expandarray` metadata shapes
@@ -1983,6 +1993,21 @@ fn expand_factor(tf: &mut sast::TableFactor, map: &mut ExpandMap) {
             }
         }
     }
+}
+
+/// Whether the statement contains a bare `tableoid` identifier anywhere
+/// (the only shape `rewrite_expr`'s bare-tableoid fold can fire on).
+fn stmt_has_bare_tableoid(stmt: &sast::Statement) -> bool {
+    let mut found = false;
+    let _ = walk_statement(stmt, &mut |e: &sast::Expr| {
+        if let sast::Expr::Identifier(id) = e {
+            if id.value.eq_ignore_ascii_case("tableoid") {
+                found = true;
+            }
+        }
+        Ok(())
+    });
+    found
 }
 
 /// Base name of the first FROM relation in statement order — the relation
@@ -9478,11 +9503,13 @@ fn pg_type_name(col: &crate::ColumnDef) -> String {
 }
 
 fn pg_data_type(col: &crate::ColumnDef) -> String {
-    let (oid, tm) = col.pg_type_typmod();
-    let decorated = |base: &str| match crop_typmod(tm) {
-        Some(n) => format!("{base}({n})"),
-        None => base.to_string(),
-    };
+    // PostgreSQL `information_schema.columns.data_type` is
+    // `format_type(atttypid, NULL)`: the undecorated base name, with any
+    // typmod carried by the separate precision/length columns (PG16
+    // fixture `information_schema.sql`; PG18.7 oracle agrees). Rendering
+    // `numeric(786434)` here was catalog9 F2a: the raw typmod-minus-4 of
+    // `numeric(12,2)` leaked into data_type.
+    let (oid, _tm) = col.pg_type_typmod();
     match oid {
         16 => "boolean".into(),
         21 => "smallint".into(),
@@ -9490,14 +9517,14 @@ fn pg_data_type(col: &crate::ColumnDef) -> String {
         20 => "bigint".into(),
         700 => "real".into(),
         701 => "double precision".into(),
-        1043 => decorated("character varying"),
-        1042 => decorated("character"),
+        1043 => "character varying".into(),
+        1042 => "character".into(),
         25 => "text".into(),
         1114 => "timestamp without time zone".into(),
         1082 => "date".into(),
         1083 => "time without time zone".into(),
         1184 => "timestamp with time zone".into(),
-        1700 => decorated("numeric"),
+        1700 => "numeric".into(),
         2950 => "uuid".into(),
         114 => "json".into(),
         3802 => "jsonb".into(),
@@ -9514,13 +9541,20 @@ fn pg_data_type(col: &crate::ColumnDef) -> String {
     }
 }
 
-/// Length component of a PostgreSQL `VARCHAR(n)`/`CHAR(n)` typmod.
-fn crop_typmod(tm: i32) -> Option<i32> {
-    if tm >= 4 {
-        Some(tm - 4)
-    } else {
-        None
+/// PostgreSQL `information_schema` numeric precision/scale decode for a
+/// NUMERIC column typmod (PG16 fixture `_pg_numeric_precision` /
+/// `_pg_numeric_scale`): `(precision, scale) = (((tm-4) >> 16) & 0xFFFF,
+/// (tm-4) & 0xFFFF)`, both NULL when the typmod is the unconstrained -1.
+/// The raw scale field is returned uninterpreted, exactly as PG's view
+/// does (a negative declared scale reads back as its stored bit pattern,
+/// e.g. 2046 for `numeric(10,-2)` on PG18.7).
+fn numeric_precision_scale(col: &crate::ColumnDef) -> Option<(i64, i64)> {
+    let tm = col.pg_type_typmod().1;
+    if tm < 0 {
+        return None;
     }
+    let v = tm - 4;
+    Some((((v >> 16) & 0xFFFF) as i64, (v & 0xFFFF) as i64))
 }
 
 fn typlen(col: &crate::ColumnDef) -> i64 {
@@ -12810,15 +12844,35 @@ fn build_virtual_defs(engine: &crate::Engine, users: &[UserInfo]) -> Vec<VDef> {
                     ColumnType::Long => lng(64),
                     ColumnType::Real => lng(24),
                     ColumnType::Float => lng(53),
+                    // PG16 `_pg_numeric_precision(1700, tm)`: typmod decode,
+                    // NULL for unconstrained numeric (catalog9 F2a).
+                    ColumnType::Numeric => match numeric_precision_scale(cdef) {
+                        Some((p, _)) => lng(p),
+                        None => nul(),
+                    },
                     _ => nul(),
                 },
-                if is_num { lng(2) } else { nul() },
-                // PG numeric_scale: 0 for integer types, NULL for floats.
+                // PG16 `_pg_numeric_precision_radix`: 2 for int/float, 10
+                // for numeric (constrained or not).
+                if is_num {
+                    lng(2)
+                } else if cdef.ty == ColumnType::Numeric {
+                    lng(10)
+                } else {
+                    nul()
+                },
+                // PG numeric_scale: 0 for integer types, NULL for floats,
+                // typmod decode for numeric (PG16 `_pg_numeric_scale`).
                 if matches!(
                     cdef.ty,
                     ColumnType::Short | ColumnType::Int | ColumnType::Long
                 ) {
                     lng(0)
+                } else if cdef.ty == ColumnType::Numeric {
+                    match numeric_precision_scale(cdef) {
+                        Some((_, s)) => lng(s),
+                        None => nul(),
+                    }
                 } else {
                     nul()
                 },
@@ -12901,11 +12955,26 @@ fn build_virtual_defs(engine: &crate::Engine, users: &[UserInfo]) -> Vec<VDef> {
                     ColumnType::Long => lng(64),
                     ColumnType::Real => lng(24),
                     ColumnType::Float => lng(53),
+                    ColumnType::Numeric => match numeric_precision_scale(&cd) {
+                        Some((p, _)) => lng(p),
+                        None => nul(),
+                    },
                     _ => nul(),
                 },
-                if is_num { lng(2) } else { nul() },
+                if is_num {
+                    lng(2)
+                } else if ct == ColumnType::Numeric {
+                    lng(10)
+                } else {
+                    nul()
+                },
                 if matches!(ct, ColumnType::Short | ColumnType::Int | ColumnType::Long) {
                     lng(0)
+                } else if ct == ColumnType::Numeric {
+                    match numeric_precision_scale(&cd) {
+                        Some((_, s)) => lng(s),
+                        None => nul(),
+                    }
                 } else {
                     nul()
                 },
@@ -14989,6 +15058,55 @@ mod tests {
             .unwrap();
         assert!(txt.starts_with("{esuyo="), "{txt}");
         assert!(txt.ends_with("/esuyo}"), "{txt}");
+    }
+
+    #[test]
+    fn acldefault_object_type_letters_match_oracle() {
+        // catalog9 F3, measured on PostgreSQL 18.7 (acldefault_sql):
+        // 'S' owner U, 's' owner rwU, 'f' PUBLIC X + owner X,
+        // 'd' PUBLIC Tc + owner CTc.
+        let e = crate::Engine::in_memory();
+        let q = |t: char| {
+            rows_of(&e, &format!("SELECT acldefault('{t}', 10)"))[0][0]
+                .to_text()
+                .unwrap()
+        };
+        assert_eq!(q('S'), "{esuyo=U/esuyo}");
+        assert_eq!(q('s'), "{esuyo=rwU/esuyo}");
+        assert_eq!(q('f'), "{=X/esuyo,esuyo=X/esuyo}");
+        assert_eq!(q('d'), "{=Tc/esuyo,esuyo=CTc/esuyo}");
+    }
+
+    #[test]
+    fn information_schema_numeric_typmod_decode() {
+        // catalog9 F2a: data_type is format_type(atttypid, NULL) — the
+        // undecorated base name — and precision/scale decode from the
+        // typmod (PG16 fixture _pg_numeric_precision/_scale; PG18.7
+        // oracle: numeric(12,2) -> data_type 'numeric', 12, radix 10, 2).
+        // Before the fix data_type rendered `numeric(786434)`.
+        let e = crate::Engine::in_memory();
+        e.execute("CREATE TABLE t (a NUMERIC(12,2), b VARCHAR(10), c NUMERIC)")
+            .expect("create");
+        let rows = rows_of(
+            &e,
+            "SELECT data_type, numeric_precision, numeric_precision_radix, \
+             numeric_scale FROM information_schema.columns \
+             WHERE table_name = 't' ORDER BY ordinal_position",
+        );
+        let cell = |r: usize, c: usize| rows[r][c].to_text();
+        assert_eq!(rows.len(), 3, "{rows:?}");
+        assert_eq!(cell(0, 0).as_deref(), Some("numeric"));
+        assert_eq!(cell(0, 1).as_deref(), Some("12"));
+        assert_eq!(cell(0, 2).as_deref(), Some("10"));
+        assert_eq!(cell(0, 3).as_deref(), Some("2"));
+        assert_eq!(cell(1, 0).as_deref(), Some("character varying"));
+        assert_eq!(cell(1, 1), None);
+        assert_eq!(cell(1, 2), None);
+        assert_eq!(cell(1, 3), None);
+        assert_eq!(cell(2, 0).as_deref(), Some("numeric"));
+        assert_eq!(cell(2, 1), None, "unconstrained numeric precision");
+        assert_eq!(cell(2, 2).as_deref(), Some("10"));
+        assert_eq!(cell(2, 3), None, "unconstrained numeric scale");
     }
 
     #[test]

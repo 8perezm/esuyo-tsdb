@@ -650,3 +650,166 @@ Finished + CLIPPY_RC=0). fmt `--check` rc=0.
   suite #2's full pass, not three identical repetitions.
 - No commits made (leader commits); the 4 conflict files remain
   `UU` in git status until the leader marks them resolved.
+
+---
+
+## catalog9 (round 9, Ember RESUMED) — F1 isolation/fix, F2a, F3; F2/F4 classified
+
+Rules read: worker-rules 2026-12-18 v3. Start 2026-12-18 08:43 UTC,
+end 2026-12-18 ~10:35 UTC. Hosts: laptop `agent@192.168.5.56`
+(release builds, oracle, speed gate, JDBC probes, real clients),
+dev-02 `miguel@192.168.5.40` (fmt/clippy/targeted/full suites),
+dev-03 `agent@192.168.5.92` (fixed-count bisect + phase timing).
+Baseline: pristine main `f534fec` (`~/bench/pristine-main-f534fec.tgz`);
+reviewer main binary reused (md5 `14fc771502ee40691e892ce85d153b9d`);
+branch binary rebuilt byte-identical to reviewer's
+(`ba9661cf59e2733f2f62ba56d91dc83f`) before fixes; fixed binary md5
+`e43cc9f6443613825e7ebed75e145dad`. Ports used: 23361–23363 (speed),
+23371 (bisect/probes), 23381 (real clients), 25432/25433 (PG18.7 oracle).
+
+### Requirements table
+
+| ID | requirement | status | evidence (file + key number) |
+|----|------------|--------|------------------------------|
+| 1 | Isolate F1 by measurement (microbench/instruction counts or phase timing + fixed-count bisect on dev-03/dev-02) | DONE | `perf` empirically blocked (`perf_event_paranoid=4`, no CAP_PERFMON; laptop + dev-03). Phase-timing scratch builds on dev-03: branch `rewrite_statement` 20.99µs/call vs main 16.03µs/call; Δ+4.96µs = bare-tableoid 4.19 (84%) + tvf 0.58 + name-tableoid 0.16 + expandarray 0.07. `infer_param_types` 0.11µs/call (eliminated, agrees with reviewer's v-noinfer). `tools/review-harness/catalog9/dev03-timing-summary.txt` |
+| 2 | Fix isolated cause(s), small hunks; correctness unchanged (review_catalog2/4, pg_protocol, reviewer 22 param cases, TZ9JdbcProbe 15/15, Cat8IndexInfo, Cat8ParamMeta) + negative controls | DONE | Lazy `bare_tableoid_oid` (only when catalog-only + bare `tableoid` prescan hits) in `src/sql/pg_compat.rs`; Parse classify-once + borrowed effective SQL + per-Bind DECLARE classify cached at Parse in `src/pg/mod.rs`. Targeted ×3 green (`t9b/t9c/t9d-targeted.log`); verify8r branch-vs-fixed consoles identical except the F2a line (`verify9-branch.console`, `verify9-fixed.console`); JDBC probes 15/15 + Npe + IndexInfo + ParamMeta (`jdbc-probes-fixed.log`); negctrl tree fails new lib tests (`negctrl9-lib.log`) |
+| 3 | Speed again reviewer-style (laptop quiet, 9 alternations, ≥5s, fixed N=20,000 + throughput, main/main swapped); within +2%, >+3% blocker | DONE | Laptop quiet, 3 rotations × 3 labels, main2 = same main binary swapped (`point-r0-2.tsv`, `bulk1-r0-2.tsv`, `bulk2-r0-2.tsv`): fixed_param_20k **+0.02%** (was +5.04%), ext_param −1.25% (control +0.15%), fixed_prepared +1.85% (control −0.57%), ext_prepared −2.50% (control −2.13%, instance effect), simple +0.02%, executemany −1.38% (control −2.62%), COPY +1.28%, GROUP BY +0.44%, SAMPLE BY −1.84%, single INSERT −2.72% (control −1.20%), multi INSERT −1.88% (control −1.29%), ASOF +26.7% (control +3.0%; reviewer-established instance-effect anomaly, single-shot scan) |
+| 4a | F2a: `information_schema.columns.data_type` `numeric(786434)` fix + test | DONE (oracle semantics differ from brief text — see detail) | PG18.7 oracle + PG16 fixture: `data_type='numeric'` undecorated, precision 12, radix 10, scale 2 (`oracle-cat9.log`). Fixed `pg_data_type` + numeric precision/scale/radix decode in both columns builders; unit test `information_schema_numeric_typmod_decode` green, fails on broken tree (`negctrl9-lib.log`) |
+| 4b | F3: `acldefault` letters for `S`/`f`/`d` vs PG18.7 oracle + differential test | DONE | PG18.7 measured: `S`→owner `U`, `s`→owner `rwU`, `f`→`=X/owner,owner=X/owner`, `d`→`=Tc/owner,owner=CTc/owner` (`oracle-cat9.log`). Implemented in `src/sql/expr.rs`; unit test `acldefault_object_type_letters_match_oracle` green, fails on broken tree. `r` (`arwdDxt`) / `n`/`T` (`UC`) kept at PG16-targeted values (existing tests) |
+| 4c | F2 (table-level PK/UNIQUE/CHECK refused): check pristine + history ownership; do NOT fix; reproducer + classification | DONE (classified, not fixed per brief) | Pristine main == fixed: `CREATE TABLE cons (…, PRIMARY KEY(a,b), UNIQUE(c), CHECK(c>0))` → `0A000 unsupported SQL: table constraints in CREATE TABLE` (`src/sql/plan.rs`); column-level PK ok; PG18.7 accepts. Pre-existing on `f534fec` (constraints grammar merged pre-f534fec via review/constraints4); owner: constraints worker (`f2f4-clean.log`) |
+| 4d | F4 (alice CREATE in public): check pristine + ownership; do NOT fix; reproducer + classification | DONE (classified, not fixed per brief) | Pristine main == fixed: alice `CREATE TABLE nope_alice (id INT)` in public succeeds; PG18.7 oracle: `42501 permission denied for schema public`. Pre-existing on `f534fec`; owner: roles/schema-privilege-defaults worker (`f2f4-clean.log`) |
+| 5 | Gates: fmt, clippy `-D warnings`, targeted ×3, full suite ×2 on dev-02, real clients rerun; known flakes 10× alone + pristine | DONE | fmt rc=0 (files pulled back from dev-02); clippy rc=0 (`clippy9.log`); targeted ×3 post-fix rc=0 (`t9b/t9c/t9d`); suite #1 pre-fix tree rc=0 2525/0/25 elapsed 1502s (`suite1-console.log`); suite #2 fixed tree rc=0 **2527/0/25** elapsed 1421s (`suite2-console.log`); no flakes occurred (no reruns needed); real clients ALL CLIENTS DONE with only the 2 known asyncpg ERRs (`real_clients9.log`) |
+
+### F1 detail (isolation → fix → re-measure)
+
+`perf stat/record` was tried first on laptop and dev-03 and is
+unusable on both (`perf_event_paranoid=4`, no CAP_PERFMON:
+"No supported events found" even for software events on own
+processes). Per the brief's fallback, phase timing in scratch
+builds on quiet dev-03 plus fixed-count wall bisect isolated the
+cause. Attribution per `rewrite_statement` call (marginal µs
+between 60k/80k-call dumps, dev-03):
+
+| segment | main | branch | Δ |
+|---------|------|--------|---|
+| total `rewrite_statement` | 16.03 | 20.99 | +4.96 |
+| `bare_tableoid_oid` → `table_oid(engine, base)` | — | 4.19 | +4.19 |
+| `tvf::rewrite` | 9.70 | 10.28 | +0.58 |
+| alias collect + `name_tableoid_projections_stmt` | 1.34 | 1.49 | +0.15 |
+| expandarray rewrite | 1.26 | 1.33 | +0.07 |
+
+`table_oid` snapshots the catalog (RwLock read, clone every key,
+lowercase+sort, HashMap+HashSet build in `assign_user_oids`) and
+ran on **every** statement, although the bare-`tableoid` fold it
+feeds only fires for catalog-only statements containing a bare
+`tableoid` identifier (pg_dump's pg_type query). Fix: resolve the
+OID only in that case (prescan via the existing read-only
+`walk_statement`); semantics identical by construction (the fold
+is gated on exactly those two conditions, and no code path
+constructs a bare `tableoid` identifier — verified by grep).
+Secondary Parse/Bind trims: `classify(sql)` ran 3× per Parse and
+once more per Bind (DECLARE check); now once per Parse, the SQL
+text is borrowed instead of cloned for inference, and the
+DECLARE (name, query) pair is cached on `PgStatement` at Parse.
+Wall check on dev-03 pre-fix: disabling the bare computation in a
+scratch variant (`vnotab`) recovered most of the branch-vs-main
+gap (medians: prepared 8.48s→8.12s vs main 8.20s; param
+8.33s→8.16s vs main 8.10s); reviewer's three eliminated hunks
+were not re-litigated (infer measured 0.11µs/call, negligible).
+
+Correctness-unchanged evidence: the reviewer's `verify8r.py`
+(catalog differential N=910, PARAM N=22, security, constraints,
+pg_type, expandarray) run against pre-fix branch and fixed
+binaries produces byte-identical consoles except the F2a line
+(`numeric(786434)` → `numeric`): CATALOG mismatch=630 and
+PARAM mismatch=3 on both (cons-table F2 cascade, timestamptz
+rendering, text_array repr — all pre-existing/identical);
+SECURITY identical ES-vs-PG. JDBC: TZ9JdbcProbe SUMMARY
+pass=15 fail=0 (ROW 9 date residual unchanged), TZ9JdbcNpe no
+NPE, Cat8IndexInfo both indexes, Cat8ParamMeta typed params.
+
+Negative controls: scratch tree `src-broken9` (laptop) with the
+three faults re-injected (bare fold forced off, numeric
+decorated, acldefault collapsed): both new lib tests FAIL
+(rc=101, `negctrl9-lib.log`). Honest note: `r9_tableoid` and
+`tableoid_substitution_keeps_column_name` pass even with the
+bare fold forced off — a second resolution path covers the
+tested shapes, so those tests do not by themselves prove the
+fold; the gate's safety rests on the equivalence argument
+above plus suite/verify8r parity.
+
+### F2a detail (brief text vs oracle)
+
+The brief expected PG `data_type = numeric(12,2)`. Measured
+PG18.7 oracle and the in-repo PG16 fixture
+(`tests/fixtures/pg16_src/information_schema.sql`:
+`data_type = format_type(atttypid, NULL)`,
+`_pg_numeric_precision`/`_pg_numeric_scale`) agree instead:
+`data_type='numeric'`, `numeric_precision=12`,
+`numeric_precision_radix=10`, `numeric_scale=2` (unconstrained
+numeric: precision/scale NULL, radix 10). Implemented the
+oracle/fixture semantics: undecorated `pg_data_type` plus
+typmod decode `((tm-4)>>16)&0xFFFF` / `(tm-4)&0xFFFF` in both
+columns builders (user tables + views). Note `character_maximum_length`
+for varchar/char columns is still NULL in our builder
+(pre-existing, outside F2a's scope; PG returns the length).
+
+### F3 detail
+
+PG18.7 `acldefault` measured for owner oid 10: `r`→`arwdDxtm`
+(PG16 target keeps `arwdDxt`, as existing tests/fixture use),
+`S`→`U`, `s`→`rwU`, `f`→PUBLIC `X` + owner `X`,
+`d`→PUBLIC `Tc` + owner `CTc`, `n`→owner `UC`,
+`T`→PUBLIC `U` + owner `U` (PG18 differs from our PG16-targeted
+`UC`; left unchanged — outside F3's S/f/d scope and covered by
+the existing r9 test), `L`→owner `rw`, unknown letters error in
+PG (our lenient relation-set fallback kept). Implemented
+S/s/f/d; unit test asserts the four oracle strings.
+
+### Suites and gates (item 5 detail)
+
+Suite #1 (`cat7_suite.sh full1`, pre-fix tree, slot acquired
+08:48:00 UTC): rc=0, **2525 passed / 0 failed / 25 ignored**,
+elapsed 1502 s. Suite #2 (`full2`, fixed tree, slot acquired
+09:26:18 UTC): rc=0, **2527 passed / 0 failed / 25 ignored**
+(+2 new unit tests), elapsed 1421 s. No `select_stream` /
+`backend_pid_matches_activity` flakes occurred in either run.
+Targeted post-fix (dev-02): review_catalog4 28 + review_catalog2
+24 + pg_protocol 39, three consecutive runs rc=0
+(`t9b-targeted.log`, `t9c.log`, `t9d.log`); new lib unit tests
+green (`t9a-unit.log`). fmt rc=0; clippy `--all-features
+--all-targets -- -D warnings` rc=0 (`clippy9.log`). Real clients
+on the fixed binary: `ALL CLIENTS DONE`, only the 2 known
+round-7 asyncpg ERRs (`int2[]`/`oid[]` pg_type rows)
+(`real_clients9.log`).
+
+### What I did NOT do
+
+- F2 and F4 not fixed (per brief: classification only — both
+  pre-existing on pristine `f534fec`, identical on the fixed
+  binary; exact reproducers in `f2f4-clean.log`, owners:
+  constraints grammar / roles schema-privilege defaults).
+- The residual +0.58µs/call `tvf::rewrite` delta (expandarray
+  SRF prescans) left in place: ~0.5% of an execute, measured
+  and judged not worth the regression risk in this round; the
+  speed gate is within target without it.
+- ASOF +26.7% in the bulk2 group not investigated: reviewer
+  already established ASOF variance as an instance effect
+  (their main2 tracked branch); single-shot 1M-row scan here
+  shows the same instability (control +3.0%).
+- `acldefault('r')` kept at the PG16 value `arwdDxt` (PG18 adds
+  `m`); `acldefault('T')` kept at PG16-targeted `UC` (PG18
+  returns PUBLIC+owner `U`) — codebase targets PG16 fixtures,
+  and F3 scoped S/f/d only.
+- `numeric(12,2)` in the brief's F2a expected string was not
+  implemented literally: oracle + PG16 fixture both show
+  undecorated `numeric` with separate precision/scale columns
+  (see F2a detail). Leader to adjudicate if the brief text
+  intended a different surface.
+- `character_maximum_length`/`character_octet_length` remain
+  NULL for varchar/char columns (pre-existing builder gap,
+  adjacent to F2a but outside its stated scope).
+- perf-based instruction counts not produced: `perf` is
+  blocked on every host available (paranoid=4); phase-timing
+  attribution used instead, per the brief's fallback list.
+- No commits made (leader commits).

@@ -4173,11 +4173,21 @@ pub fn apply_function_scalar(
                 .first()
                 .and_then(|a| scalar_to_text_string(*a, dict))
                 .unwrap_or_default();
-            let letters = match objtype.chars().next() {
-                Some('n') | Some('T') => "UC",
-                _ => "arwdDxt",
+            // catalog9 F3 (PG18.7 oracle measured): sequences grant the
+            // owner U ('S'; lowercase 's' gives rwU), functions grant
+            // EXECUTE to PUBLIC and the owner ('f'), databases grant
+            // CONNECT/TEMPORARY to PUBLIC and CREATE+CONNECT+TEMPORARY to
+            // the owner ('d'). Relations keep the PG16-targeted set used
+            // by the information_schema fixtures (PG18 adds 'm').
+            let body = match objtype.chars().next() {
+                Some('n') | Some('T') => format!("{owner}=UC/{owner}"),
+                Some('S') => format!("{owner}=U/{owner}"),
+                Some('s') => format!("{owner}=rwU/{owner}"),
+                Some('f') => format!("=X/{owner},{owner}=X/{owner}"),
+                Some('d') => format!("=Tc/{owner},{owner}=CTc/{owner}"),
+                _ => format!("{owner}=arwdDxt/{owner}"),
             };
-            Ok(Value::Text(format!("{{{owner}={letters}/{owner}}}")))
+            Ok(Value::Text(format!("{{{body}}}")))
         }
         "tableoid" => {
             // Internal scalar backing the `alias.tableoid`

@@ -1,0 +1,36 @@
+CAT9T calls=40000 alias_us=54162 expand_us=50702 tvf_us=390667 total_us=645891
+CAT9T calls=60000 alias_us=80721 expand_us=76011 tvf_us=585960 total_us=968290
+CAT9T calls=80000 alias_us=107437 expand_us=101144 tvf_us=780036 total_us=1288925
+RESULT round=0 label=main mode=prepared N=20000 elapsed=7.396 ops=2704 load1=4.19
+RESULT round=0 label=main mode=param N=20000 elapsed=7.553 ops=2648 load1=3.86
+RESULT round=0 label=branch mode=prepared N=20000 elapsed=7.878 ops=2539 load1=3.50
+RESULT round=0 label=branch mode=param N=20000 elapsed=7.899 ops=2532 load1=3.30
+RESULT round=1 label=branch mode=prepared N=20000 elapsed=9.256 ops=2161 load1=3.10
+RESULT round=1 label=branch mode=param N=20000 elapsed=7.824 ops=2556 load1=2.85
+RESULT round=1 label=main mode=prepared N=20000 elapsed=8.896 ops=2248 load1=3.27
+RESULT round=1 label=main mode=param N=20000 elapsed=7.701 ops=2597 load1=3.09
+RESULT round=2 label=main mode=prepared N=20000 elapsed=7.462 ops=2680 load1=2.85
+RESULT round=2 label=main mode=param N=20000 elapsed=7.526 ops=2657 load1=2.56
+RESULT round=2 label=branch mode=prepared N=20000 elapsed=8.160 ops=2451 load1=2.44
+RESULT round=2 label=branch mode=param N=20000 elapsed=7.849 ops=2548 load1=2.29
+RESULT round=0 label=main mode=prepared N=20000 elapsed=10.363 ops=1930 load1=4.91
+RESULT round=0 label=main mode=param N=20000 elapsed=14.468 ops=1382 load1=4.53
+RESULT round=0 label=branch mode=prepared N=20000 elapsed=8.946 ops=2236 load1=4.92
+RESULT round=0 label=branch mode=param N=20000 elapsed=8.046 ops=2486 load1=4.60
+RESULT round=0 label=vnotab mode=prepared N=20000 elapsed=8.123 ops=2462 load1=4.05
+RESULT round=0 label=vnotab mode=param N=20000 elapsed=8.023 ops=2493 load1=3.58
+RESULT round=1 label=branch mode=prepared N=20000 elapsed=8.477 ops=2359 load1=3.41
+RESULT round=1 label=branch mode=param N=20000 elapsed=8.463 ops=2363 load1=3.46
+RESULT round=1 label=vnotab mode=prepared N=20000 elapsed=8.170 ops=2448 load1=3.23
+RESULT round=1 label=vnotab mode=param N=20000 elapsed=8.231 ops=2430 load1=2.96
+RESULT round=1 label=main mode=prepared N=20000 elapsed=8.103 ops=2468 load1=2.73
+RESULT round=1 label=main mode=param N=20000 elapsed=8.132 ops=2459 load1=2.68
+---branch-timing1
+CAT9 calls=60000 name_us=9873 bare_us=250789 pre_us=127546 walk_us=98243 total_us=1274778 infer_calls=30000 infer_us=3278
+CAT9 calls=80000 name_us=13160 bare_us=335022 pre_us=169840 walk_us=131130 total_us=1695853 infer_calls=40000 infer_us=4324
+---branch-timing2
+CAT9T calls=60000 alias_us=88366 expand_us=79289 tvf_us=605825 total_us=1246953
+CAT9T calls=80000 alias_us=118252 expand_us=105965 tvf_us=811405 total_us=1666938
+---main-timing2
+CAT9T calls=60000 alias_us=80721 expand_us=76011 tvf_us=585960 total_us=968290
+CAT9T calls=80000 alias_us=107437 expand_us=101144 tvf_us=780036 total_us=1288925

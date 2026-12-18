@@ -1,0 +1,33 @@
+   Compiling esuyo-tsdb v0.1.0 (/home/agent/bench/catalog9/src-broken9)
+    Finished `test` profile [unoptimized] target(s) in 1m 12s
+     Running unittests src/lib.rs (/dev/shm/catalog9-target/debug/build/esuyo-tsdb/241d1da813ade62f/out/esuyo_tsdb-241d1da813ade62f)
+
+running 2 tests
+test sql::pg_compat::tests::acldefault_object_type_letters_match_oracle ... FAILED
+test sql::pg_compat::tests::information_schema_numeric_typmod_decode ... FAILED
+
+failures:
+
+---- sql::pg_compat::tests::acldefault_object_type_letters_match_oracle stdout ----
+
+thread 'sql::pg_compat::tests::acldefault_object_type_letters_match_oracle' (712460) panicked at src/sql/pg_compat.rs:15074:9:
+assertion `left == right` failed
+  left: "{esuyo=arwdDxt/esuyo}"
+ right: "{esuyo=U/esuyo}"
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+---- sql::pg_compat::tests::information_schema_numeric_typmod_decode stdout ----
+
+thread 'sql::pg_compat::tests::information_schema_numeric_typmod_decode' (712461) panicked at src/sql/pg_compat.rs:15098:9:
+assertion `left == right` failed
+  left: Some("numeric(786434)")
+ right: Some("numeric")
+
+
+failures:
+    sql::pg_compat::tests::acldefault_object_type_letters_match_oracle
+    sql::pg_compat::tests::information_schema_numeric_typmod_decode
+
+test result: FAILED. 0 passed; 2 failed; 0 ignored; 0 measured; 654 filtered out; finished in 0.03s
+
+error: test failed, to rerun pass `--lib`
