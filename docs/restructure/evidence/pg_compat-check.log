@@ -1,0 +1,18 @@
+    Checking esuyo-tsdb v0.1.0 (/home/miguel/bench/wt-restr-b0-srv)
+warning: unused import: `self::oids::USER_OID_BASE`
+  --> src/sql/pg_compat/mod.rs:67:16
+   |
+67 | pub(crate) use self::oids::USER_OID_BASE;
+   |                ^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = note: `#[warn(unused_imports)]` (part of `#[warn(unused)]`) on by default
+
+warning: unused import: `self::oids::USER_OID_RANGE`
+  --> src/sql/pg_compat/mod.rs:68:5
+   |
+68 | use self::oids::USER_OID_RANGE;
+   |     ^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+warning: `esuyo-tsdb` (lib) generated 2 warnings (run `cargo fix --lib -p esuyo-tsdb` to apply 2 suggestions)
+    Finished `dev` profile [unoptimized] target(s) in 32.43s
+check_wall=32.48

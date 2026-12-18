@@ -1,0 +1,4 @@
+control 1 (corrupt one moved line in builtins.rs): proof FAILED as required (line N=17914, items N=303)
+control 2 (drop item const:BUILTIN_FUNCTION_NAMES from builtins.rs): proof FAILED as required (line N=17914, items N=303)
+uncorrupted tree proof: PASS (N=17914 lines, 303 items)
+NEGATIVE CONTROL OK: both corruptions detected, clean tree passes

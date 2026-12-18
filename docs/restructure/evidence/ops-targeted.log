@@ -1,0 +1,122 @@
+warning: unused import: `super::*`
+ --> src/ops/core.rs:1:5
+  |
+1 | use super::*;
+  |     ^^^^^^^^
+  |
+  = note: `#[warn(unused_imports)]` (part of `#[warn(unused)]`) on by default
+
+warning: unused import: `self::backup::DATA_DIR_LOCK_NAME`
+   --> src/ops/mod.rs:105:5
+    |
+105 | use self::backup::DATA_DIR_LOCK_NAME;
+    |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+warning: unused import: `self::backup::backup_thread_count`
+   --> src/ops/mod.rs:113:5
+    |
+113 | use self::backup::backup_thread_count;
+    |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+warning: unused import: `self::backup::restore_backup_inner`
+   --> src/ops/mod.rs:119:5
+    |
+119 | use self::backup::restore_backup_inner;
+    |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+warning: unused import: `self::backup::write_seeded_repl_state`
+   --> src/ops/mod.rs:120:16
+    |
+120 | pub(crate) use self::backup::write_seeded_repl_state;
+    |                ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+warning: `esuyo-tsdb` (lib) generated 5 warnings (run `cargo fix --lib -p esuyo-tsdb` to apply 5 suggestions)
+    Finished `test` profile [unoptimized] target(s) in 0.06s
+     Running tests/backup_offline.rs (target/debug/build/esuyo-tsdb/4752ee581aeb185a/out/backup_offline-4752ee581aeb185a)
+
+running 11 tests
+test offline_backup_refuses_missing_and_zero_columns_keyed_and_open ... ok
+test offline_backup_preserves_serial_high_water ... ok
+test offline_backup_refuses_bit_flipped_column ... ok
+test offline_backup_refuses_symlinked_column ... ok
+test offline_backup_refuses_truncated_column_unless_allow_corrupt ... ok
+test orphan_checksums_temps_skipped_by_offline_backup_and_swept_at_open ... ok
+test offline_backup_refuses_missing_and_zero_length_columns ... ok
+test offline_backup_reports_partial_coverage_for_stale_sidecar ... ok
+test offline_backup_interrupted_detected_and_recoverable ... ok
+test offline_backup_restore_matches_full_committed_history ... ok
+test offline_backup_at_prefix_resumes_to_full_history ... ok
+
+test result: ok. 11 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.59s
+
+     Running tests/backup_online.rs (target/debug/build/esuyo-tsdb/2d026de21f952a02/out/backup_online-2d026de21f952a02)
+
+running 29 tests
+test high1_mixed_load_backup_loop_succeeds ... ok
+test backup_to_over_wire_extended_protocol ... ok
+test high4_backup_inside_explicit_tx_refused ... ok
+test high2_backup_after_clustered_alter_succeeds ... ok
+test deep_verify_catches_tampered_data_and_passes_clean_backup ... ok
+test low2_orphan_staging_sweep_removes_dead_keeps_live ... ok
+test high6_pitr_refuses_foreign_timeline_archive ... ok
+test incomplete_backup_without_manifest_is_refused ... ok
+test high3_incremental_drop_create_no_resurrection ... ok
+test low3_backup_tree_modes_tightened ... ok
+test high5_archiver_active_prefix_grows_and_pitr_reaches_final ... ok
+test incremental_chain_restores_and_broken_chain_is_refused ... ok
+test med3_restored_backup_seeded_applied_seq ... ok
+test online_backup_refusal_names_missing_variable_numeric_offsets_file ... ok
+test online_backup_open_partition_without_sidecar_ships_unverified ... ok
+test med1_concurrent_same_dest_backups_serialised ... ok
+test med2_crc_collision_tamper_caught_by_plain_verify ... ok
+test online_backup_rate_limited_still_verifies ... ok
+test online_backup_under_load_matches_wal_prefix ... ok
+test online_backup_refuses_symlinked_live_column ... ok
+test online_backup_refuses_corrupt_sealed_column_unless_allow_corrupt ... ok
+test sql_backup_to_statement_and_refusals ... ok
+test online_backup_quiesced_matches_statement_prefix_and_ignores_later_writes ... ok
+test restored_backup_followed_by_wal_tail_replay_converges ... ok
+test pitr_replays_archived_wal_to_until_seq ... ok
+test online_backup_refuses_missing_and_zero_length_live_columns ... ok
+test txdml3_commit_with_pending_seal_standalone ... ok
+test online_backups_under_delete_update_seal_drop_churn_succeed ... ok
+test txdml3_commit_with_pending_seal_manual_leader_all_kinds ... ok
+
+test result: ok. 29 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 18.51s
+
+     Running tests/backup_snapshot.rs (target/debug/build/esuyo-tsdb/b41ab6a203c5e3f4/out/backup_snapshot-b41ab6a203c5e3f4)
+
+running 7 tests
+test corrupt_snapshot_detected_before_swap_and_recoverable ... ok
+test committed_copy_snapshot_matches_wal_history ... ok
+test interrupted_snapshot_bootstrap_rolls_back_and_recovers ... ok
+test snapshot_during_open_copy_no_resurrection ... ok
+test snapshot_before_delete_commit_replays_to_post_delete ... ok
+test follower_bootstrapped_under_load_converges_and_keeps_sequence ... ok
+test leader_snapshot_under_mixed_load_matches_wal_prefix ... ok
+
+test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.94s
+
+     Running tests/ops.rs (target/debug/build/esuyo-tsdb/c898901d53f4615a/out/ops-c898901d53f4615a)
+
+running 7 tests
+test engine_metrics_http_endpoints ... ok
+test backup_restore_roundtrip_query_identical_and_corruption_detected ... ok
+test pg_frontend_metrics_connections_copy_and_errors ... ok
+test server_binary_refuses_non_loopback_metrics_without_opt_in ... ok
+test gateway_binary_metrics_readiness_without_leader ... ok
+test running_server_lock_blocks_backup_and_restore ... ok
+test server_binary_metrics_flag_and_offline_backup_cli ... ok
+
+test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 13.91s
+
+     Running tests/stream_metrics_and_copy_tag.rs (target/debug/build/esuyo-tsdb/6a153138dec21ac4/out/stream_metrics_and_copy_tag-6a153138dec21ac4)
+
+running 4 tests
+test extended_protocol_empty_copy_sends_framing_and_copy_zero ... ok
+test copy_to_framing_bytes_and_tag_empty_and_nonempty ... ok
+test streamed_select_and_copy_to_are_counted_and_empty_copy_tag_is_zero ... ok
+test cancelled_streamed_select_is_counted_as_an_error ... ok
+
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.19s
+

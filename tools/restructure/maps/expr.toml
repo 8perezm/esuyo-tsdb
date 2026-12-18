@@ -1,0 +1,78 @@
+rest = "core"
+
+[modules.functions]
+items = [
+    "fn:apply_function_scalar",
+]
+
+[modules.scalar]
+items = [
+    "enum:BinaryOp",
+    "fn:scalar_to_text_string",
+    "fn:cmp_f64_pg",
+    "fn:cmp_f64_const_hit",
+    "fn:compare_long_float",
+    "fn:compare_scalars",
+    "fn:compare_values",
+    "fn:cast_scalar",
+    "fn:cast_array_literal_text",
+    "fn:cast_expr_scalar",
+    "fn:apply_binary_scalar",
+    "fn:cmp_hit",
+    "fn:tri_hit",
+    "fn:cmp_i64_tri",
+    "fn:cmp_f64_tri",
+    "fn:cmp_bool_tri",
+    "fn:cmp_f64_slice_const",
+    "fn:cmp_i64_slice_const",
+    "fn:cmp_num_slice_tri",
+    "fn:cmp_i128_slice_const",
+    "fn:cmp_tri",
+    "fn:tri_to_boolvec",
+    "fn:typed_arith",
+    "fn:vector_to_tri",
+    "fn:is_null_tri",
+    "fn:tri_not",
+    "fn:tri_and",
+    "fn:tri_or",
+    "fn:generic_cmp_tri",
+    "fn:typed_in_tri",
+    "fn:tri_bool",
+]
+
+[modules.eval]
+items = [
+    "fn:eval_tri_bool_chain",
+    "fn:eval_tri",
+    "fn:eval_bool_chain_expr",
+    "fn:eval_case_vector",
+    "fn:eval_case_per_row",
+    "fn:eval_expr",
+    "fn:eval_expr_for_rows",
+    "fn:tri_eval_row",
+    "fn:eval_tri_for_rows",
+    "fn:eval_binary",
+    "fn:eval_in_list",
+]
+
+[modules.group]
+items = [
+    "fn:eval_group_bool_chain",
+    "fn:eval_group_expr",
+]
+
+[modules.vector]
+items = [
+    "enum:Vector",
+    "impl:Vector",
+    "enum:ChunkCol",
+    "struct:ChunkView",
+    "impl:ChunkView",
+    "fn:sub_slice",
+    "fn:build_typed_vector",
+    "fn:i64_col",
+    "fn:f64_col",
+    "fn:bool_col",
+    "fn:vector_decimal_at",
+    "fn:vector_decimal_capable",
+]
