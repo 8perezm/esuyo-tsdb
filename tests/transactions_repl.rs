@@ -1015,9 +1015,14 @@ async fn raft_concurrent_multitable_tx_abort_does_not_deadlock() {
                 let cc = connect(addr).await;
                 exec_ok(&cc, "BEGIN").await;
                 // k = 0 and k = 1 share a key range: exactly one of
-                // the pair wins, the other fails COMMIT with 23505
-                // and synchronously aborts its staged CopyTxState
-                // transactions while the remaining commits run.
+                // the pair wins. The loser fails with 23505 — at the
+                // staging STATEMENT when the winner has already
+                // committed (statement-time UNIQUE validation,
+                // constraints4), otherwise at COMMIT — and
+                // synchronously aborts its staged CopyTxState while
+                // the remaining commits run. Either failure point is
+                // a correct unique violation; this test's invariant
+                // is deadlock-freedom and exactly one winner.
                 let base = if k < 2 {
                     rnd as i64 * 10_000
                 } else {
@@ -1027,12 +1032,22 @@ async fn raft_concurrent_multitable_tx_abort_does_not_deadlock() {
                     let a = base + i;
                     let sql1 = format!("INSERT INTO f1 VALUES ({a}, {})", k + 1);
                     let sql2 = format!("INSERT INTO f2 VALUES ({a}, {})", k + 1);
-                    cc.simple_query(&sql1).await.expect("stage f1");
-                    cc.simple_query(&sql2).await.expect("stage f2");
+                    if cc.simple_query(&sql1).await.is_err()
+                        || cc.simple_query(&sql2).await.is_err()
+                    {
+                        // Lost the race to the paired task: the
+                        // winner already committed these keys, so
+                        // statement-time validation rejected us
+                        // (23505) and the block is in the failed
+                        // state. Stop staging; the COMMIT below
+                        // discards the partial block.
+                        break;
+                    }
                 }
                 // The COMMIT result is ignored: the unique loser errors
-                // (23505) while the winners commit. A hang never returns
-                // and is caught by the select deadline below.
+                // (23505, at staging or at COMMIT) while the winners
+                // commit. A hang never returns and is caught by the
+                // select deadline below.
                 let _ = cc.simple_query("COMMIT").await;
             }));
         }

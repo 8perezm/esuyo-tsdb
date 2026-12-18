@@ -29,6 +29,7 @@ pub(crate) mod cancel;
 pub(crate) mod catalog;
 pub mod catalog_meta;
 pub(crate) mod compensated;
+pub(crate) mod constraints;
 pub(crate) mod exec;
 pub(crate) mod explain_json;
 pub(crate) mod explicit_tx;
@@ -577,6 +578,16 @@ impl Engine {
                     crate::partition::sync_dir_best_effort(root);
                 }
                 continue;
+            }
+            // Restore the persisted enforcement state
+            // (`<root>/<table>.constraints`): NOT NULL / CHECK /
+            // volatile defaults / generated columns. A malformed file
+            // degrades to the empty state rather than bricking
+            // discovery (like `.primarykey`).
+            if let Some(root) = self.backend().root() {
+                if let Some(state) = constraints::read_constraints_file(root, &name) {
+                    handle.set_enforcement_state(state);
+                }
             }
             self.register_table(Arc::clone(&handle));
             // Rebuild the in-memory PRIMARY KEY index from the live
@@ -1557,6 +1568,9 @@ impl Engine {
         if let Some(r) = self.try_repl_show(sql)? {
             return Ok((r, ExecStats::default()));
         }
+        if let Some(r) = self.try_lock_table(sql) {
+            return Ok((r, ExecStats::default()));
+        }
         if let Some(r) = self.try_verify_table(sql)? {
             return Ok((r, ExecStats::default()));
         }
@@ -1605,6 +1619,25 @@ impl Engine {
             seq_functions::flush_pending(self)?;
         }
         Ok((result, stats))
+    }
+
+    /// `LOCK TABLE ... [IN <mode> MODE] [NOWAIT]`: accepted as a
+    /// no-op (this engine has no lock-conflict semantics to honor;
+    /// pg_dump issues ACCESS SHARE locks before reading table data,
+    /// and refusing the statement would abort the dump). The lock
+    /// mode and table list are not validated beyond a non-empty
+    /// remainder.
+    fn try_lock_table(&self, sql: &str) -> Option<QueryResult> {
+        let trimmed = sql.trim().trim_end_matches(';').trim();
+        let lower = trimmed.to_ascii_lowercase();
+        let rest = lower.strip_prefix("lock table")?;
+        if !rest.starts_with(|c: char| c.is_whitespace()) || rest.trim().is_empty() {
+            return None;
+        }
+        Some(QueryResult::Command {
+            tag: "LOCK TABLE".to_string(),
+            rows_affected: 0,
+        })
     }
 
     /// `SHOW esuyo_applied_seq|esuyo_last_write_seq|esuyo_status|...`
@@ -2139,6 +2172,7 @@ impl Engine {
         // jsonb existence operators (`?`/`?|`/`?&`) do not tokenise in
         // sqlparser; rewrite them to OPERATOR(pg_catalog.?) first (M7).
         let lock_sql = pg_compat::rewrite_json_existence_ops(&lock_sql);
+        let lock_sql = pg_compat::rewrite_qualified_operators(&lock_sql);
         let lock_sql = pg_compat::rewrite_window_exclude(&lock_sql);
         let statements = Parser::parse_sql(&GenericDialect {}, &lock_sql)
             .map_err(|e| Error::Parse(e.to_string()))?;
