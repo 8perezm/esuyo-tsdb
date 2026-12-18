@@ -391,6 +391,15 @@ pub struct FaultControl {
     /// payload after its CRC is computed, simulating in-flight
     /// corruption. One-shot: the retry must succeed.
     corrupt_next_snapshot_chunk: AtomicBool,
+    /// Test-observable counters (snap1 e2e): snapshot chunks this
+    /// node sent as leader, and snapshot chunks this node refused
+    /// for a CRC mismatch as follower. Let the in-repo streaming
+    /// tests prove a transfer really was multi-chunk and a corrupt
+    /// chunk really was rejected (and retried), instead of passing
+    /// vacuously through the log-replay catch-up path.
+    snapshot_chunks_sent: AtomicU64,
+    snapshot_chunk_crc_refusals: AtomicU64,
+    snapshot_stream_attempt_failures: AtomicU64,
 }
 
 impl FaultControl {
@@ -488,6 +497,27 @@ impl FaultControl {
     fn take_corrupt_next_snapshot_chunk(&self) -> bool {
         self.corrupt_next_snapshot_chunk
             .swap(false, Ordering::SeqCst)
+    }
+
+    pub fn note_snapshot_chunk_sent(&self) {
+        self.snapshot_chunks_sent.fetch_add(1, Ordering::SeqCst);
+    }
+    pub fn snapshot_chunks_sent(&self) -> u64 {
+        self.snapshot_chunks_sent.load(Ordering::SeqCst)
+    }
+    pub fn note_snapshot_chunk_crc_refusal(&self) {
+        self.snapshot_chunk_crc_refusals
+            .fetch_add(1, Ordering::SeqCst);
+    }
+    pub fn snapshot_chunk_crc_refusals(&self) -> u64 {
+        self.snapshot_chunk_crc_refusals.load(Ordering::SeqCst)
+    }
+    pub fn note_snapshot_stream_attempt_failure(&self) {
+        self.snapshot_stream_attempt_failures
+            .fetch_add(1, Ordering::SeqCst);
+    }
+    pub fn snapshot_stream_attempt_failures(&self) -> u64 {
+        self.snapshot_stream_attempt_failures.load(Ordering::SeqCst)
     }
 }
 
@@ -2649,6 +2679,7 @@ impl RaftNetworkImpl {
                 let last = payload.len() - 1;
                 payload[last] ^= 0xFF;
             }
+            self.faults.note_snapshot_chunk_sent();
             let res: SnapRes = self
                 .roundtrip(
                     net::MSG_RAFT_SNAPSHOT_CHUNK_REQ,
@@ -2815,6 +2846,7 @@ impl RaftNetwork<TypeConfig> for RaftNetworkImpl {
             {
                 Ok(resp) => return Ok(resp),
                 Err(e) => {
+                    self.faults.note_snapshot_stream_attempt_failure();
                     eprintln!(
                         "snap1: snapshot stream attempt {} to node {} failed: {e:?}; \
                          restarting transfer from offset 0",
@@ -3491,6 +3523,7 @@ impl RaftRuntime {
         hasher.update(&[flags]);
         hasher.update(&data);
         if hasher.finish() != chunk_crc {
+            self.faults.note_snapshot_chunk_crc_refusal();
             eprintln!(
                 "snap1: snapshot chunk crc mismatch at offset {offset} \
                  (computed {:08x} != header {chunk_crc:08x}); transfer aborted",
