@@ -139,3 +139,118 @@ dev-03, and a targeted rerun (`t7.log`). Not fixed this round.
   (verified non-overlapping instead of lock-held); a lock-held dev-03
   rerun of the final tree was not done.
 - No commits made (leader commits the merge).
+
+## catalog6
+
+Follow-up round on `fix/catalog4` (HEAD `b59830c`, uncommitted working-tree
+changes, leader commits). Closed the catalog5 open probes and ran the owed
+speed A/B.
+
+### iter561 8-way self-join: not a planner regression
+
+Same-state A/B (identical accumulated fixture on both binaries) proves no
+join slowdown: branch 9.35s vs main 9.01s, identical 19,131,876 rows. The
+divergence is data accumulation: catalog R10 made `push_typed` accept NULL
+into a BOOLEAN column, so seeded-fuzz INSERTs omitting `flag` succeed on the
+merged tree (`Ok`) where pristine main errors
+(`type error: cannot insert NULL into BOOLEAN column "flag"`). Rows pile up
+(AAPL 4→9 by iter561) and the join legitimately returns 19M rows. Fix is
+test isolation, not a semantics revert: `tests/sql_robust_fuzz.rs` now resets
+`t`/`q` (`reset_rows`) every seeded iteration, plus regression test
+`eight_way_self_join_on_fixture_is_fast` (exact iter561 SQL, 65,536 rows on
+the fresh fixture, <5s bound). Negative control: pre-fix seeded test fails at
+iter561 (RC=101, `fuzz-branch.log`); post-fix `sql_robust_fuzz` 10/10.
+
+### Roles x catalog visibility (PG16 oracle probe)
+
+`pg_class`/`pg_attribute`/`pg_tables` agree for a restricted role (world
+readable in PG too), but ES leaked the ungranted `secret_t`/`secret_col` in
+`information_schema.tables`/`columns` where PG shows only granted tables.
+Fixed in `src/sql/pg_compat.rs`: `build_virtual_defs` filters user
+table/column/view rows by the thread-local identity's privileges
+(SELECT/INSERT/UPDATE/DELETE/TRUNCATE/REFERENCES; superuser unfiltered).
+Regression test `information_schema_filtered_for_restricted_role` in
+`tests/roles.rs` (pre-fix fails, post-fix 61/61).
+
+### Parameterized-execution speed regressions (found by the A/B, fixed)
+
+1. Parse-time cost: `do_parse` full-`prepare_typed` (plan up to 6 modes) per
+   statement and `infer_param_types` paying `row_count_total` (disk snapshot
+   opens) per Parse. Fixed with lightweight inference
+   (`gather_users(engine, with_stats=false)`), infer-only Parse
+   (`Engine::inferred_param_count_types`), and `PgStatement.param_count`
+   cached so Describe(Statement) does not re-prepare.
+2. executemany coalescing defeat: branch `decode_params` returns EFFECTIVE
+   (inferred) hints, but the Bind-suppress mismatch check compared the
+   deferred batch's `param_oids` against RAW client Parse OIDs — mismatch on
+   every Bind flushed the batch per row (3 `statx` on the partition `.closed`
+   marker per row; 35k/s vs main 64–96k/s). Fixed by mirroring
+   `decode_params`' hint computation in the suppress check. Post-fix
+   executemany_param at parity (diag2: branch 83,616/s vs main 79,724/s).
+3. Residual: parameterized point-select loop still ~5% slower than main in
+   isolated diag (branch point_param 3,991/s vs main 4,221/s; literal
+   −7.5%). Not root-caused in the time available; see gate table.
+
+### Speed gate vs pristine main (laptop `~/bench/run/quiet`, 7 alternations)
+
+Evidence: `~/bench/catalog6/gate-final.tsv` (+ per-chunk logs). Means of 7:
+
+| workload | main | branch | delta (ops) |
+|---|---|---|---|
+| single_insert | 15,879/s | 15,950/s | +0.45% |
+| multi_insert_1000 | 1,185,122/s | 1,191,138/s | +0.51% |
+| executemany | 92,854/s | 93,310/s | +0.49% |
+| copy_1m | 1,828,232/s | 1,811,365/s | −0.92% |
+| point_select | 3,909/s | 3,549/s | −9.20% |
+| join3 | 0.9/s | 1.0/s | +6.06% (quantized) |
+| eightway_selfjoin | 40.7/s | 38.7/s | −4.81% |
+| sample_by_1m | 37.6/s | 36.9/s | −1.86% |
+| groupby_agg_1m | 133.1/s | 135.6/s | +1.82% |
+| catalog_intro_x1000 | 75.7/s | 74.3/s | −1.85% |
+
+Insert/COPY/executemany within ±2%: PASS. point_select (−9.2% ops ≈ +10%
+time) exceeds the +3% blocker threshold: FAIL (open, residual per-execute
+overhead above). eightway −4.8% ops is within count quantization (194 vs 204
+calls/5s) but also above threshold on its face. Laptop load during gate
+rounds was 1.0–1.99 (quiet wrapper respected, near the <2 bound).
+
+### pg_dump -s restore into ES (PG16 dump probe)
+
+PG16 `pg_dump -s` (1,808 bytes, 21 statements) replayed into fresh ES:
+16 ok / 5 errors — psql `\restrict`/`\unrestrict` meta lines (parse error),
+separate `ALTER TABLE ONLY ... ADD CONSTRAINT ... PRIMARY KEY` unsupported
+×2, `GRANT` to a non-dumped role fails. Tables/columns created correctly.
+Evidence: `~/bench/catalog6/probes-out.log`, `pg-schema-dump.sql`.
+
+### bytea parameter OID probe (raw pgwire Parse+Describe)
+
+PG16 `SELECT $1::bytea` → ParameterDescription OID 17. ES →
+`0A000 unsupported SQL: column type BYTEA` (untyped ES OID 705 vs PG 25).
+No engine fix attempted: BYTEA storage/binary decode is out of scope for
+this round. Evidence: `~/bench/catalog6/bytea-out.log`.
+
+### pgjdbc getPrimaryKeys
+
+Noted overlap with `fix/constraints3` (commit `8d5897b` F6–F10 dispositions
+already cover getPrimaryKeys); not duplicated here.
+
+### Gates
+
+- `cargo fmt --check`: clean (applied `cargo fmt` on server scratch, copied
+  back).
+- `cargo clippy --all-targets -- -D warnings`: clean.
+- Targeted suites (`roles`, `sql_robust_fuzz`, `pg_protocol`,
+  `transactions_pg`) ×3 on server: all green (61+10+39+34 tests per run).
+- Full suite ×2: NOT run (time limit); owed before merge.
+
+### What I did NOT do (catalog6)
+
+- Full test suite (×2) not run against the final tree.
+- point_select residual ~5–9% parameterized-execute overhead not
+  root-caused (perf blocked by `perf_event_paranoid=4`, ptrace blocked);
+  speed gate therefore PARTIAL (Insert/COPY PASS, point_select FAIL vs the
+  +3% rule).
+- BYTEA column/parameter support not implemented (probe only, above).
+- pg_dump restore gaps (`\restrict` lines, standalone ADD CONSTRAINT
+  PRIMARY KEY) not fixed.
+- No commits made.

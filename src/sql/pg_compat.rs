@@ -178,6 +178,35 @@ impl crate::Engine {
         self.prepare_typed(sql, &[])
     }
 
+    /// Parameter count/types for a statement WITHOUT planning it:
+    /// parse, count placeholders, then run the same cast/column
+    /// inference `prepare_typed` performs. The wire layer calls this
+    /// at Parse time on every statement; a full `prepare_typed`
+    /// (substitute + rewrite + plan, up to six modes) there made
+    /// pipelined parameterized execution (executemany) several
+    /// times slower than main, which does not prepare at Parse.
+    /// `Prepared.param_types` is exactly these inferred hints, so
+    /// the results are interchangeable for ParameterDescription
+    /// and binary parameter decoding. `None` when the statement
+    /// does not parse (or exceeds the placeholder cap); callers
+    /// fall back to the client-supplied hints.
+    pub fn inferred_param_count_types(
+        &self,
+        sql: &str,
+        param_oids: &[Option<u32>],
+    ) -> Option<(usize, Vec<Option<u32>>)> {
+        let (stmt, _) = self.parse_one(sql).ok()?;
+        let param_count = placeholder_count(&stmt);
+        if param_count > MAX_PLACEHOLDER_PARAMS {
+            return None;
+        }
+        let mut hints: Vec<Option<u32>> = (0..param_count)
+            .map(|i| param_oids.get(i).copied().flatten())
+            .collect();
+        infer_param_types(&stmt, self, &mut hints);
+        Some((param_count, hints))
+    }
+
     /// Like [`Engine::prepare`], with client-supplied parameter type
     /// OID hints (`None` per slot = unknown).
     pub fn prepare_typed(&self, sql: &str, param_oids: &[Option<u32>]) -> Result<Prepared> {
@@ -734,7 +763,7 @@ fn infer_param_types(stmt: &sast::Statement, engine: &crate::Engine, hints: &mut
     if hints.iter().all(|h| h.is_some()) {
         return;
     }
-    let users = gather_users(engine);
+    let users = gather_users(engine, false);
     let mut tables = from_table_columns(stmt, &users);
     // UPDATE/INSERT target columns participate in parameter inference
     // too (`UPDATE t SET col = $1`, `INSERT INTO t (col) VALUES ($1)`).
@@ -8571,7 +8600,7 @@ struct UserInfo {
     row_count: usize,
 }
 
-fn gather_users(engine: &crate::Engine) -> Vec<UserInfo> {
+fn gather_users(engine: &crate::Engine, with_stats: bool) -> Vec<UserInfo> {
     let snapshot: Vec<(String, std::sync::Arc<TableHandle>)> = {
         let catalog = match engine.catalog().read() {
             Ok(g) => g,
@@ -8590,10 +8619,20 @@ fn gather_users(engine: &crate::Engine) -> Vec<UserInfo> {
             // `n_live_tup` is a logical estimate: undo the correction from
             // rolled-back non-tx DML (review N16) while the physical row
             // count still reflects those applied statements.
+            // `with_stats=false` (parameter-type inference on the
+            // per-Parse hot path) skips `row_count_total`, which on
+            // disk tables opens a snapshot per date partition —
+            // milliseconds of file I/O per parameterized statement.
+            // Inference only needs names/schemas; the catalog
+            // builder keeps real counts.
             row_count: {
-                let adj = handle.table_stats().live_adjust();
-                let live = handle.row_count_total() as i64 + adj;
-                live.max(0) as usize
+                if with_stats {
+                    let adj = handle.table_stats().live_adjust();
+                    let live = handle.row_count_total() as i64 + adj;
+                    live.max(0) as usize
+                } else {
+                    0
+                }
             },
             schema: handle.schema().to_vec(),
             // The catalog key is lowercased; the handle keeps the exact
@@ -8772,7 +8811,7 @@ fn sql_mentions_bare_catalog(lower: &str) -> bool {
 }
 
 fn refresh(engine: &crate::Engine) -> Result<std::sync::Arc<SymSnapshot>> {
-    let users = gather_users(engine);
+    let users = gather_users(engine, true);
     let user_names: HashSet<String> = users.iter().map(|u| u.name.clone()).collect();
     let defs = build_virtual_defs(engine, &users);
     // Catalog strings intern into a DETACHED overlay arena, never
@@ -11200,6 +11239,39 @@ fn build_virtual_defs(engine: &crate::Engine, users: &[UserInfo]) -> Vec<VDef> {
     ));
 
     // --- information_schema.tables / columns / schemata ---
+    // PostgreSQL privilege visibility (catalog6 probe vs PG): a
+    // non-superuser sees a user table (and its columns) here only
+    // when it owns the table or holds some privilege on it / its
+    // columns. pg_class / pg_attribute stay world-readable, exactly
+    // as in PostgreSQL. The bootstrap/superuser identity (the
+    // default when no session snapshot is installed) sees
+    // everything, preserving embedded behaviour.
+    let ident = roles::current_identity();
+    let info_visible = |table: &str, cols: &[String]| -> bool {
+        if ident.superuser {
+            return true;
+        }
+        const BITS: [u8; 6] = [
+            roles::PRIV_SELECT,
+            roles::PRIV_INSERT,
+            roles::PRIV_UPDATE,
+            roles::PRIV_DELETE,
+            roles::PRIV_TRUNCATE,
+            roles::PRIV_REFERENCES,
+        ];
+        BITS.iter()
+            .any(|&b| crate::Engine::snapshot_has_table_priv(&ident, table, b, None))
+            || cols.iter().any(|c| {
+                BITS.iter().any(|&b| {
+                    crate::Engine::snapshot_has_table_priv(
+                        &ident,
+                        table,
+                        b,
+                        Some(std::slice::from_ref(c)),
+                    )
+                })
+            })
+    };
     let tables_schema = vec![
         col("table_catalog", ColumnType::Symbol),
         col("table_schema", ColumnType::Symbol),
@@ -11216,6 +11288,12 @@ fn build_virtual_defs(engine: &crate::Engine, users: &[UserInfo]) -> Vec<VDef> {
     ];
     let table_rows: Vec<Vec<Value>> = users
         .iter()
+        .filter(|u| {
+            info_visible(
+                &u.name,
+                &u.schema.iter().map(|c| c.name.clone()).collect::<Vec<_>>(),
+            )
+        })
         .map(|u| {
             vec![
                 txt("esuyo"),
@@ -11232,24 +11310,30 @@ fn build_virtual_defs(engine: &crate::Engine, users: &[UserInfo]) -> Vec<VDef> {
                 nul(),
             ]
         })
-        .chain(engine.view_names().into_iter().map(|name| {
-            // SQLAlchemy / JDBC getTables(..., 'VIEW') and Grafana read
-            // `information_schema.tables` as well as pg_class.relkind.
-            vec![
-                txt("esuyo"),
-                txt("public"),
-                txt(&name),
-                txt("VIEW"),
-                nul(),
-                nul(),
-                nul(),
-                nul(),
-                nul(),
-                txt("NO"),
-                txt("NO"),
-                nul(),
-            ]
-        }))
+        .chain(
+            engine
+                .view_names()
+                .into_iter()
+                .filter(|name| info_visible(name, &[]))
+                .map(|name| {
+                    // SQLAlchemy / JDBC getTables(..., 'VIEW') and Grafana read
+                    // `information_schema.tables` as well as pg_class.relkind.
+                    vec![
+                        txt("esuyo"),
+                        txt("public"),
+                        txt(&name),
+                        txt("VIEW"),
+                        nul(),
+                        nul(),
+                        nul(),
+                        nul(),
+                        nul(),
+                        txt("NO"),
+                        txt("NO"),
+                        nul(),
+                    ]
+                }),
+        )
         .chain(
             all_virtual_names()
                 .into_iter()
@@ -11316,6 +11400,9 @@ fn build_virtual_defs(engine: &crate::Engine, users: &[UserInfo]) -> Vec<VDef> {
     let mut column_rows: Vec<Vec<Value>> = Vec::new();
     for u in users {
         for (i, cdef) in u.schema.iter().enumerate() {
+            if !info_visible(&u.name, std::slice::from_ref(&cdef.name)) {
+                continue;
+            }
             let is_num = matches!(
                 cdef.ty,
                 ColumnType::Short

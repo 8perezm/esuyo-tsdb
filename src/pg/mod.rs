@@ -4269,6 +4269,9 @@ struct PgStatement {
     /// binary/text parameter decoding. Includes types inferred from casts
     /// and column comparisons when the client supplied no hints (N9).
     param_types: Vec<Option<u32>>,
+    /// Parameter count fixed at Parse time (with `param_types`), so
+    /// Describe(Statement) does not need to re-prepare.
+    param_count: usize,
 }
 
 struct PgQueryParser {
@@ -4367,43 +4370,52 @@ impl QueryParser for PgQueryParser {
         // A DECLARE binds its parameters to the cursor query; infer their
         // effective types from that SELECT so binary parameters decode with
         // the same OIDs reported in ParameterDescription.
+        //
+        // Inference only (parse + placeholder count + cast/column
+        // inference) — NOT a full prepare: `prepare_typed` substitutes
+        // dummies and plans the statement (up to six modes), and doing
+        // that at Parse made pipelined parameterized execution
+        // (executemany, which never Describes) several times slower
+        // than main. `Prepared.param_types` is exactly the inferred
+        // hints, so ParameterDescription/binary decoding are
+        // unaffected; Describe still prepares for the row schema.
         let effective = match classify(sql) {
             SessionCmd::Declare { query, .. } => query,
             _ => sql.to_string(),
         };
-        let param_types = self
-            .inner
-            .engine
-            .prepare_typed(&effective, &param_oids)
-            .map(|p| p.param_types)
-            .unwrap_or_else(|_| param_oids.clone());
+        let (param_count, param_types) = match classify(sql) {
+            SessionCmd::Declare { .. } | SessionCmd::Other => self
+                .inner
+                .engine
+                .inferred_param_count_types(&effective, &param_oids)
+                .unwrap_or_else(|| {
+                    (
+                        placeholder_scan_count(&effective).max(param_oids.len()),
+                        param_oids.clone(),
+                    )
+                }),
+            _ => (
+                placeholder_scan_count(&effective).max(param_oids.len()),
+                param_oids.clone(),
+            ),
+        };
         Ok(Some(PgStatement {
             sql: sql.to_string(),
             param_oids,
             param_types,
+            param_count,
         }))
     }
 
     fn get_parameter_types(&self, stmt: &Self::Statement) -> PgWireResult<Vec<Type>> {
-        // Keep the prepared result: its `param_types` carry inferred types
-        // (explicit casts / column comparisons) for clients like asyncpg
-        // that send no OID hints. Reporting from the raw hints instead would
-        // label every parameter OID 705 (unknown), which makes asyncpg refuse
-        // to bind temporal arguments.
-        // A DECLARE binds parameters to the cursor query, not to the
-        // DECLARE wrapper: infer ParameterDescription from the inner SELECT.
-        let effective = match classify(&stmt.sql) {
-            SessionCmd::Declare { query, .. } => query,
-            _ => stmt.sql.clone(),
-        };
-        let prepared = self
-            .inner
-            .engine
-            .prepare_typed(&effective, &stmt.param_oids);
-        let count = match &prepared {
-            Ok(p) => p.param_count,
-            Err(_) => placeholder_scan_count(&effective).max(stmt.param_oids.len()),
-        };
+        // ParameterDescription is fixed at Parse time in PostgreSQL
+        // (and in `do_parse` above): report the types inferred there
+        // (explicit casts / column comparisons) instead of the raw
+        // client hints, which would label every parameter OID 705
+        // (unknown) and make asyncpg refuse temporal arguments.
+        // No re-prepare here: that cost a full plan per Describe on
+        // top of the Parse-time inference.
+        let count = stmt.param_count;
         if count > crate::sql::pg_compat::MAX_PLACEHOLDER_PARAMS {
             return Err(PgWireError::UserError(Box::new(err_info(
                 "54000",
@@ -4415,10 +4427,7 @@ impl QueryParser for PgQueryParser {
         }
         let mut out = Vec::with_capacity(count);
         for i in 0..count {
-            let oid = match &prepared {
-                Ok(p) => p.param_types.get(i).copied().flatten(),
-                Err(_) => stmt.param_types.get(i).copied().flatten(),
-            };
+            let oid = stmt.param_types.get(i).copied().flatten();
             out.push(match oid {
                 Some(o) => Type::from_oid(o).unwrap_or(Type::UNKNOWN),
                 None => Type::UNKNOWN,
@@ -4494,10 +4503,20 @@ impl QueryParser for PgQueryParser {
                 if crate::sql::roles::is_role_statement_sql(&stmt.sql) {
                     return Ok(Vec::new());
                 }
+                // Pass the Parse-time inferred types, not the raw client
+                // hints: re-inferring here re-gathers every table schema
+                // on each Describe(portal) (per execution in a
+                // parameterized loop). When no inference was recorded
+                // (empty vec), prepare_typed infers as before.
+                let hint_source: &[Option<u32>] = if stmt.param_types.is_empty() {
+                    &stmt.param_oids
+                } else {
+                    &stmt.param_types
+                };
                 let prepared = self
                     .inner
                     .engine
-                    .prepare_typed(&stmt.sql, &stmt.param_oids)
+                    .prepare_typed(&stmt.sql, hint_source)
                     .map_err(|e| PgWireError::UserError(Box::new(map_engine_error(&e))))?;
                 Ok(prepared
                     .result_columns
@@ -9304,12 +9323,33 @@ impl ExtendedQueryHandler for Backend {
                     );
                 if suppress {
                     suppress_sql = portal.statement.statement.sql.clone();
-                    suppress_hints = portal
-                        .statement
-                        .statement
-                        .param_oids
-                        .iter()
-                        .map(|o| o.filter(|v| *v != 0))
+                    // Deferred batches key on the EFFECTIVE (inferred)
+                    // parameter types returned by `decode_params`, not
+                    // the raw client Parse OIDs: comparing against the
+                    // raw hints flushed the pending batch on every Bind
+                    // of a pipelined executemany (each row then executed
+                    // separately, ~2x slower than main). Mirror
+                    // `decode_params`' hint computation exactly.
+                    suppress_hints = (0..portal.parameters.len())
+                        .map(|i| {
+                            portal
+                                .statement
+                                .statement
+                                .param_types
+                                .get(i)
+                                .copied()
+                                .flatten()
+                                .or_else(|| {
+                                    portal
+                                        .statement
+                                        .parameter_types
+                                        .get(i)
+                                        .cloned()
+                                        .flatten()
+                                        .map(|t| t.oid())
+                                })
+                                .filter(|o| *o != 0)
+                        })
                         .collect();
                 }
                 // R11: a DECLARE also creates a server-side cursor that
@@ -9325,6 +9365,7 @@ impl ExtendedQueryHandler for Backend {
                         sql: query,
                         param_oids: portal.statement.statement.param_oids.clone(),
                         param_types: portal.statement.statement.param_types.clone(),
+                        param_count: portal.statement.statement.param_count,
                     };
                     let stored = Arc::new(StoredStatement::new(
                         name.clone(),
