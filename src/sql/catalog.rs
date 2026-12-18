@@ -98,10 +98,26 @@ impl Default for MemSymbols {
 /// watermark taken at snapshot time. Interning new symbols stays
 /// O(new symbols); readers never block writers beyond a brief arena
 /// lock, and always see a consistent prefix of the dictionary.
+/// Tag bit marking a detached (arena/overlay) symbol id in a dual
+/// snapshot (compress4, review-cc2 F4). Untagged ids are live database
+/// ids; tagged ids are `ARENA_TAG | overlay_index`. The two id spaces
+/// overlap numerically (`base_len` is where both continue), so without
+/// the tag a single snapshot cannot resolve both correctly — the tag
+/// makes the wrong resolution unrepresentable: [`SymSnapshot::get_str`]
+/// and [`SymSnapshot::resolve`] are the only id↔text conversions, and
+/// both dispatch on the tag. Detached ids never reach disk or WAL
+/// records (records carry strings; apply interns in log order).
+pub(crate) const ARENA_TAG: u32 = 1 << 31;
+
 pub struct SymSnapshot {
     shared: Arc<crate::symbol::SharedSymbols>,
     /// Database dictionary watermark: ids `< len` are database ids.
     len: usize,
+    /// Dual mode (compress4): untagged ids resolve in `shared` up to
+    /// `len` (the CURRENT live watermark at snapshot creation, not a
+    /// frozen BEGIN base), tagged ids resolve in `overlay`. In
+    /// non-dual merged mode, overlay index `i` surfaces as `len + i`.
+    dual: bool,
     /// Detached overlay arena holding virtual-catalog strings that
     /// must never enter the database dictionary (query-driven
     /// interning would diverge node dictionaries — see
@@ -122,6 +138,7 @@ impl SymSnapshot {
         SymSnapshot {
             shared: Arc::new(crate::symbol::SharedSymbols::from_list(&list)),
             len,
+            dual: false,
             overlay: None,
             overlay_len: 0,
         }
@@ -132,6 +149,7 @@ impl SymSnapshot {
         SymSnapshot {
             shared,
             len,
+            dual: false,
             overlay: None,
             overlay_len: 0,
         }
@@ -150,9 +168,43 @@ impl SymSnapshot {
         SymSnapshot {
             shared: base_shared,
             len: base_len,
+            dual: false,
             overlay: Some(overlay),
             overlay_len,
         }
+    }
+
+    /// Dual snapshot (compress4): `shared`/`live_len` are the CURRENT
+    /// live dictionary (fresh watermark — rows committed after a
+    /// transaction's BEGIN resolve through it), while detached
+    /// overlay strings resolve only via tagged ids
+    /// (`ARENA_TAG | overlay_index`). `resolve` returns the live id
+    /// for live-present strings and a tagged id for overlay-only
+    /// strings; `get_str` dispatches on the tag. This is the single
+    /// resolver for every in-block read path: committed cells carry
+    /// untagged live ids, this session's staged/patched cells carry
+    /// tagged arena ids, and neither can alias the other.
+    pub fn dual_merged(
+        live_shared: Arc<crate::symbol::SharedSymbols>,
+        live_len: usize,
+        overlay: Arc<crate::symbol::SharedSymbols>,
+    ) -> Self {
+        let overlay_len = overlay.len();
+        SymSnapshot {
+            shared: live_shared,
+            len: live_len,
+            dual: true,
+            overlay: Some(overlay),
+            overlay_len,
+        }
+    }
+
+    /// Whether this is a tagged dual snapshot (compress4): untagged
+    /// ids are live, tagged ids (`ARENA_TAG | overlay_index`) are
+    /// overlay. Dense slot arrays indexed by raw id must decline
+    /// when this is true — a tagged id would index out of bounds.
+    pub fn is_dual(&self) -> bool {
+        self.dual
     }
 
     /// Whether this snapshot carries a virtual-catalog overlay.
@@ -178,6 +230,9 @@ impl SymSnapshot {
         }
         let overlay = self.overlay.as_ref()?;
         let rel = overlay.resolve_within(symbol, self.overlay_len)?;
+        if self.dual {
+            return rel.checked_add(ARENA_TAG);
+        }
         u32::try_from(self.len).ok()?.checked_add(rel)
     }
 
@@ -186,9 +241,19 @@ impl SymSnapshot {
         if index == SYMBOL_NULL {
             return None;
         }
+        if self.dual && index & ARENA_TAG != 0 {
+            let overlay = self.overlay.as_ref()?;
+            return overlay.get_str_within(index & !ARENA_TAG, self.overlay_len);
+        }
         let idx = index as usize;
         if idx < self.len {
             return self.shared.get_str_within(index, self.len);
+        }
+        if self.dual {
+            // Untagged id at/above the live watermark: not resolvable
+            // here (a later live snapshot may know it). Never fall
+            // through to the overlay — that was the F4 aliasing bug.
+            return None;
         }
         let overlay = self.overlay.as_ref()?;
         let rel = u32::try_from(idx.checked_sub(self.len)?).ok()?;
@@ -5421,8 +5486,9 @@ impl crate::Engine {
     /// early interning would make the two dictionaries diverge (the
     /// COMPRESS layout-CRC fail-stop). Strings already in the live
     /// dictionary keep their database ids; overlay-only strings get
-    /// `base_len + overlay_index` ids, meaningful only inside the
-    /// returned snapshot.
+    /// tagged detached ids (`ARENA_TAG | overlay_index`, compress4
+    /// dual snapshot), meaningful only inside the returned snapshot
+    /// (or a statement overlay extended append-only from it).
     pub(crate) fn symbol_snapshot_with_overlay(
         &self,
         extra: &[String],
@@ -5440,7 +5506,7 @@ impl crate::Engine {
         }
         let overlay =
             std::sync::Arc::new(crate::symbol::SharedSymbols::from_list(&overlay_strings));
-        std::sync::Arc::new(SymSnapshot::merged(shared, len, overlay))
+        std::sync::Arc::new(SymSnapshot::dual_merged(shared, len, overlay))
     }
 
     pub(crate) fn mem_symbols(&self) -> Option<Arc<MemSymbols>> {

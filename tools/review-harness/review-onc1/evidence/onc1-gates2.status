@@ -1,0 +1,20 @@
+GATES2 START Fri 18 Dec 04:06:11 UTC 2026
+ROUND 1 keyed_tables RC=0 passed=27 failed=0 ignored=0
+ROUND 1 keyed_replication RC=0 passed=4 failed=0 ignored=0
+ROUND 1 upsert RC=0 passed=6 failed=0 ignored=0
+ROUND 1 constraints RC=0 passed=32 failed=0 ignored=0
+ROUND 1 transactions_pg RC=0 passed=34 failed=0 ignored=0
+ROUND 1 pg_protocol RC=0 passed=39 failed=0 ignored=0
+ROUND 2 keyed_tables RC=0 passed=27 failed=0 ignored=0
+ROUND 2 keyed_replication RC=0 passed=4 failed=0 ignored=0
+ROUND 2 upsert RC=0 passed=6 failed=0 ignored=0
+ROUND 2 constraints RC=0 passed=32 failed=0 ignored=0
+ROUND 2 transactions_pg RC=0 passed=34 failed=0 ignored=0
+ROUND 2 pg_protocol RC=0 passed=39 failed=0 ignored=0
+ROUND 3 keyed_tables RC=0 passed=27 failed=0 ignored=0
+ROUND 3 keyed_replication RC=0 passed=4 failed=0 ignored=0
+ROUND 3 upsert RC=0 passed=6 failed=0 ignored=0
+ROUND 3 constraints RC=0 passed=32 failed=0 ignored=0
+ROUND 3 transactions_pg RC=0 passed=34 failed=0 ignored=0
+ROUND 3 pg_protocol RC=0 passed=39 failed=0 ignored=0
+GATES2 DONE Fri 18 Dec 04:07:31 UTC 2026

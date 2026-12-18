@@ -536,6 +536,80 @@ async fn manual_replica_applies_disk_tx_dml_atomically() {
     leader_node.shutdown();
 }
 
+/// slowcpu1 regression: a disk TxDmlCommit whose ONLY effect is an
+/// UPDATE to a symbol the follower has never interned. Planning the
+/// apply interns the new symbol (buffered in the dictionary writer);
+/// the patch files reference its code, so the dictionary line must be
+/// flushed to the `sym` file before the patch/pointer writes publish.
+/// Checked while the follower engine is still alive: without the
+/// flush the file lacks the entry deterministically (the dev-03
+/// "restart lost the update" NULL-symbol failure), regardless of
+/// shutdown/drop timing. The tx deliberately contains no INSERT:
+/// `apply_append` would flush the dictionary incidentally and mask
+/// the missing ordering.
+#[tokio::test(flavor = "multi_thread")]
+async fn tx_dml_update_new_symbol_flushed_before_patch_publish() {
+    let secret = b"tx-dml-sym-secret".to_vec();
+    let ldir = tempfile::tempdir().expect("ldir");
+    let rdir = tempfile::tempdir().expect("rdir");
+
+    let (leader, lstate) = repl_engine(ldir.path(), Role::Leader, "leader");
+    leader.execute(CREATE_TRADES).expect("create");
+    leader
+        .execute(
+            "INSERT INTO trades VALUES \
+             ('2026-12-11 10:00:00', 'AAA', 1.0, 1)",
+        )
+        .expect("seed");
+    let seed_seq = lstate.applied_seq();
+    let leader_node = serve(Arc::clone(&leader), Arc::clone(&lstate), &secret, None).await;
+    let laddr = leader_node.repl_addr().unwrap().to_string();
+
+    let (follower, fstate) = repl_engine(rdir.path(), Role::Replica, "replica");
+    assert!(fstate.set_leader_addr(Some(laddr.clone())).is_ok());
+    let _fnode = serve(
+        Arc::clone(&follower),
+        Arc::clone(&fstate),
+        &secret,
+        Some(laddr),
+    )
+    .await;
+    wait_seq(&fstate, seed_seq, "follower (seed)");
+
+    let pg_cfg = PgConfig {
+        listen: "127.0.0.1:0".parse().expect("listen"),
+        auth: AuthMode::Trust,
+        ..Default::default()
+    };
+    let pg = pg_start(Arc::clone(&leader), pg_cfg)
+        .await
+        .expect("pg start");
+    let writer = connect(pg.local_addr()).await;
+
+    // Update-only tx setting a brand-new symbol on the follower.
+    exec_ok(&writer, "BEGIN").await;
+    exec_ok(&writer, "UPDATE trades SET sym = 'ZZNEW' WHERE sym = 'AAA'").await;
+    exec_ok(&writer, "COMMIT").await;
+    let committed = lstate.applied_seq();
+    wait_seq(&fstate, committed, "follower (tx update)");
+
+    assert_eq!(
+        engine_text_rows(&follower, "SELECT sym FROM trades"),
+        vec![vec![Some("ZZNEW".to_string())]],
+        "follower did not apply the tx update"
+    );
+    // The regression oracle: dictionary FILE must already carry the
+    // new entry while the follower engine is alive (no drop/flush yet).
+    let sym_file = std::fs::read_to_string(rdir.path().join("sym")).expect("follower sym file");
+    assert!(
+        sym_file.lines().any(|l| l == "ZZNEW"),
+        "TxDmlCommit apply published a patch referencing unflushed symbol ZZNEW: {sym_file:?}"
+    );
+
+    pg.shutdown().await;
+    leader_node.shutdown();
+}
+
 // ---------------------------------------------------------------------
 // Minimal 3-node Raft cluster (pattern from tests/raft_restart.rs).
 // ---------------------------------------------------------------------

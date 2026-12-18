@@ -3504,6 +3504,19 @@ impl crate::Engine {
                 }
             }
 
+            // F7 ordering (slowcpu1): symbols interned while planning
+            // this record sit in the dictionary BufWriter; the patch
+            // files written below reference their codes, so the
+            // dictionary must be flushed BEFORE any patch/pointer
+            // byte lands — exactly the ordering `apply_update_commit`
+            // gets from `flush_disk_date`. Without it a crash (or a
+            // reopen while this engine is still alive) reads the
+            // patch codes against a dictionary file that lacks the
+            // new entry and yields NULLs (the dev-03
+            // update_replication failure).
+            if !plan.updates.is_empty() {
+                self.flush_replayed_symbols()?;
+            }
             let mut updated_targets: Vec<(Date, Arc<UpdatedState>)> = Vec::new();
             let mut superseded_upd: Vec<(std::path::PathBuf, u64)> = Vec::new();
             for u in plan.updates {

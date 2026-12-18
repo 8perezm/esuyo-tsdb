@@ -3902,6 +3902,7 @@ fn flush_record_capture(engine: &crate::Engine, cancel: Option<&CancelToken>) ->
     let super::keyed::CaptureFrame {
         records: entries,
         undo,
+        ..
     } = super::keyed::capture_take();
     if entries.is_empty() {
         return Ok(());
@@ -7965,10 +7966,21 @@ fn execute_update(
                 }
             }
         }
-        // Replicated explicit-tx RETURNING: intern the captured
-        // strings into the block's detached arena and resolve
-        // through its merged snapshot (the live dictionary must not
-        // gain execution-time ids; see `explicit_tx_dict_ids`).
+        // RETURNING must resolve brand-new symbols now, but successor
+        // interning otherwise happens at commit. Resolution by engine
+        // kind (merge of compress1 + onc1 §3.2 #2 — neither side alone
+        // is correct on all engines):
+        // - replicated explicit-tx block: intern the captured strings
+        //   into the block's detached arena and resolve through its
+        //   dual snapshot (the live dictionary must not gain
+        //   execution-time ids; see `explicit_tx_dict_ids`).
+        // - replicated autocommit: resolve through a detached overlay
+        //   snapshot WITHOUT live interning (execution-time live ids
+        //   would precede the commit record's log position and diverge
+        //   node dictionaries — the same hazard Fix B removed from
+        //   `publish_captured_successors`).
+        // - standalone: intern captured strings live first (append-only;
+        //   WAL records carry strings, commit re-interns to same ids).
         update_returning_rows = Some(
             if engine.explicit_tx_is_active_current() && engine.replication().is_some() {
                 let sid = super::sequences::current_session_id();
@@ -7996,7 +8008,29 @@ fn execute_update(
                         now_ns,
                     )?,
                 }
+            } else if engine.replication().is_some() {
+                let mut strings: Vec<String> = Vec::new();
+                for col in &captured {
+                    if let ColumnData::SymbolStr(values) = col {
+                        for v in values.iter().flatten() {
+                            strings.push(v.clone());
+                        }
+                    }
+                }
+                let snap = engine.symbol_snapshot_with_overlay(&strings);
+                returning_result_in(
+                    engine,
+                    schema,
+                    returning,
+                    &captured,
+                    total_matched as usize,
+                    now_ns,
+                    &snap,
+                )?
             } else {
+                for (def, col) in schema.iter().zip(captured.iter()) {
+                    let _ = intern_successor_symbols(engine, def, col)?;
+                }
                 returning_result(
                     engine,
                     schema,
@@ -8573,6 +8607,12 @@ fn execute_update_mem(
                 }
             }
         }
+        // Intern captured brand-new symbols before resolving
+        // RETURNING (commit-time interning is still ahead; see the
+        // disk-path twin above).
+        for (def, col) in schema.iter().zip(captured.iter()) {
+            let _ = intern_successor_symbols(engine, def, col)?;
+        }
         update_returning_rows = Some(returning_result(
             engine,
             schema,
@@ -8802,7 +8842,19 @@ fn publish_captured_successors(
                 match values {
                     ColumnData::SymbolStr(strings) => {
                         let extra: Vec<String> = strings.iter().flatten().cloned().collect();
-                        let snap = engine.symbol_snapshot_with_overlay(&extra);
+                        // ONE statement-wide append-only overlay for
+                        // the whole capture frame (onc1 §3.2 #1,
+                        // compress4): the next inner update decodes
+                        // this seeded patch through the identical
+                        // snapshot, so tagged ids keep their meaning
+                        // across inner updates. Falls back to a
+                        // one-shot overlay only if capture state is
+                        // somehow absent (publish is capture-only).
+                        let snap = if super::keyed::capture_active() {
+                            super::keyed::capture_overlay_intern(engine, &extra)
+                        } else {
+                            engine.symbol_snapshot_with_overlay(&extra)
+                        };
                         let mut ids = Vec::with_capacity(strings.len());
                         for s in strings {
                             match s {
@@ -15417,6 +15469,39 @@ fn execute_insert_on_conflict(
                             "internal: cannot build ON CONFLICT arbiter equality".into(),
                         )
                     });
+                // Dictionary snapshot for this inner UPDATE (onc1
+                // §3.2 #1, compress4): an earlier inner update of
+                // THIS statement may have encoded brand-new symbols
+                // into its seeded patch, and the next inner update
+                // decodes that predecessor patch — and evaluates
+                // WHERE/assignments against rows it touched —
+                // against the snapshot it is handed. The source must
+                // be the SAME detached snapshot that encoded those
+                // cells, never a refresh of the live dictionary:
+                // - explicit-tx block: the block's stable dual
+                //   snapshot (tagged arena ids, append-only arena);
+                // - autocommit capture: the capture frame's ONE
+                //   statement overlay (built append-only by
+                //   `publish_captured_successors`), falling back to
+                //   the live snapshot before the first publish;
+                // - standalone: the live snapshot (append-only
+                //   superset — the original onc1 refresh).
+                // A live refresh on a detached engine would either
+                // miss tagged ids (`UPDATE patch symbol id N does
+                // not resolve`) or silently resolve them to an
+                // unrelated live symbol at the same numeric id.
+                let fresh_dict =
+                    if engine.explicit_tx_is_active_current() && engine.replication().is_some() {
+                        let sid = super::sequences::current_session_id();
+                        match engine.explicit_tx_staged_snapshot(sid) {
+                            Some(snap) => snap,
+                            None => engine.symbol_snapshot(),
+                        }
+                    } else if let Some(snap) = super::keyed::capture_overlay_snapshot() {
+                        snap
+                    } else {
+                        engine.symbol_snapshot()
+                    };
                 // Release the commit guard around execute_update
                 // (seal-settle deadlock — see decl comment).
                 _commit_guard = None;
@@ -15446,7 +15531,7 @@ fn execute_insert_on_conflict(
                         Some(&full_where),
                         &referenced_cols,
                         &insert.returning,
-                        dict,
+                        &fresh_dict,
                         now_ns,
                         stats,
                     )?;
@@ -15533,14 +15618,81 @@ fn execute_insert_on_conflict(
                 stats.cancel_token(),
             )?;
             if !insert.returning.is_empty() {
-                let rs = returning_result(
-                    engine,
-                    schema,
-                    &insert.returning,
-                    &ins_cols,
-                    inserted_count as usize,
-                    now_ns,
-                )?;
+                // Under record capture the append above is deferred
+                // (buffered, not yet applied/interned) until the
+                // batch flush below, so brand-new symbols would not
+                // resolve in RETURNING yet (onc1 §3.2 #3, compress4):
+                // - replicated: resolve through a detached overlay
+                //   snapshot, NEVER live-intern at execution time
+                //   (the flush's apply interns record strings in log
+                //   order; early live ids would diverge dictionaries).
+                //   Inside an explicit-tx block the append above has
+                //   staged the rows, so the block's dual snapshot is
+                //   the resolver; in autocommit capture the capture
+                //   frame's statement overlay (append-only) is.
+                // - standalone: intern captured strings live first
+                //   (append-only; flush apply re-interns to same ids).
+                let rs = if engine.replication().is_some() {
+                    let extra_strings: Vec<String> = ins_cols
+                        .iter()
+                        .filter_map(|c| match c {
+                            ColumnData::SymbolStr(v) => Some(v.iter().flatten().cloned()),
+                            _ => None,
+                        })
+                        .flatten()
+                        .collect();
+                    // Capture overlay FIRST (compress4): a keyed
+                    // upsert inside an explicit-tx block is diverted
+                    // (`explicit_tx_non_tx_statement`) to run as a
+                    // non-tx statement under record capture, so its
+                    // inserted rows never enter the tx arena — the
+                    // staged snapshot cannot resolve them (INR9
+                    // rendered NULL). The capture frame's append-only
+                    // overlay interns them detached. The staged
+                    // snapshot serves plain in-block inserts.
+                    let snap = if super::keyed::capture_active() {
+                        super::keyed::capture_overlay_intern(engine, &extra_strings)
+                    } else if engine.explicit_tx_is_active_current() {
+                        let sid = super::sequences::current_session_id();
+                        match engine.explicit_tx_staged_snapshot(sid) {
+                            Some(s) => s,
+                            None => engine.symbol_snapshot_with_overlay(&extra_strings),
+                        }
+                    } else {
+                        engine.symbol_snapshot_with_overlay(&extra_strings)
+                    };
+                    // Fallback: if the chosen snapshot still cannot
+                    // resolve some inserted string (e.g. a capture
+                    // overlay frozen before it, or a staged snapshot
+                    // missing it), resolve through a fresh overlay
+                    // built from the inserted strings themselves.
+                    let snap = if extra_strings.iter().any(|s| snap.resolve(s).is_none()) {
+                        engine.symbol_snapshot_with_overlay(&extra_strings)
+                    } else {
+                        snap
+                    };
+                    returning_result_in(
+                        engine,
+                        schema,
+                        &insert.returning,
+                        &ins_cols,
+                        inserted_count as usize,
+                        now_ns,
+                        &snap,
+                    )?
+                } else {
+                    for (def, col) in schema.iter().zip(ins_cols.iter()) {
+                        let _ = intern_successor_symbols(engine, def, col)?;
+                    }
+                    returning_result(
+                        engine,
+                        schema,
+                        &insert.returning,
+                        &ins_cols,
+                        inserted_count as usize,
+                        now_ns,
+                    )?
+                };
                 inserted_returning_rows = rs.rows();
             }
             Ok(())
@@ -20052,10 +20204,26 @@ fn is_nan_bits(bits: u64) -> bool {
 
 /// Symbol dictionary indexes that are NULL or outside the query's
 /// dictionary snapshot canonicalize to the NULL group (the generic path
-/// resolves missing indexes to NULL values).
+/// resolves missing indexes to NULL values). On a tagged dual
+/// snapshot (compress4) resolvability must go through the snapshot's
+/// single resolver (`get_str`): arena ids carry `ARENA_TAG` and a raw
+/// `< dict_len` bound would canonicalise them to NULL — the F4 GROUP
+/// BY aliasing bug. On every non-dual snapshot ids are dense
+/// (`0..len`, overlay ids included), so the raw bound is exact and
+/// O(1) with no dictionary lookup per row (SAMPLE BY/GROUP BY scan
+/// millions of rows through here).
 #[inline]
-fn canon_symbol(idx: u32, dict_len: usize) -> u32 {
-    if idx != SYMBOL_NULL && (idx as usize) < dict_len {
+fn canon_symbol(idx: u32, dict: &SymSnapshot) -> u32 {
+    if idx == SYMBOL_NULL {
+        return SYMBOL_NULL;
+    }
+    if dict.is_dual() {
+        if dict.get_str(idx).is_some() {
+            idx
+        } else {
+            SYMBOL_NULL
+        }
+    } else if (idx as usize) < dict.len() {
         idx
     } else {
         SYMBOL_NULL
@@ -23859,7 +24027,7 @@ impl KeyCol<'_> {
     fn try_word(&self, i: usize, dict: &SymSnapshot) -> Option<(u64, bool)> {
         match self {
             KeyCol::Sym(s) => match s.get(i) {
-                Some(&idx) if canon_symbol(idx, dict.len()) != SYMBOL_NULL => {
+                Some(&idx) if canon_symbol(idx, dict) != SYMBOL_NULL => {
                     Some((u64::from(idx), false))
                 }
                 _ => Some((0, true)),
@@ -23892,7 +24060,7 @@ impl KeyCol<'_> {
                 ScalarRef::Float(f) => Some((f64_key_word(f), false)),
                 ScalarRef::Bool(b) => Some((u64::from(b), false)),
                 ScalarRef::Symbol(idx) => {
-                    if canon_symbol(idx, dict.len()) != SYMBOL_NULL {
+                    if canon_symbol(idx, dict) != SYMBOL_NULL {
                         Some((u64::from(idx), false))
                     } else {
                         Some((0, true))
@@ -23915,7 +24083,7 @@ impl KeyCol<'_> {
     fn key_text(&self, i: usize, dict: &SymSnapshot) -> String {
         match self {
             KeyCol::Sym(s) => match s.get(i) {
-                Some(&idx) if canon_symbol(idx, dict.len()) != SYMBOL_NULL => {
+                Some(&idx) if canon_symbol(idx, dict) != SYMBOL_NULL => {
                     format!("s:{}", dict.get_str(idx).unwrap_or("<unknown>"))
                 }
                 _ => "n".to_string(),
@@ -24061,7 +24229,8 @@ fn compute_gids(
     // array, no hashing at all.
     if nkeys == 1 {
         if let KeyCol::Sym(slice) = &keycols[0] {
-            if dict.len() <= DENSE_SYMBOL_LIMIT
+            if !dict.is_dual()
+                && dict.len() <= DENSE_SYMBOL_LIMIT
                 && dict.len() <= len.saturating_mul(4).saturating_add(8192)
             {
                 let dict_len = dict.len();
@@ -24071,7 +24240,7 @@ fn compute_gids(
                         continue;
                     }
                     let raw = slice.get(i).copied().unwrap_or(SYMBOL_NULL);
-                    let slot = if canon_symbol(raw, dict_len) != SYMBOL_NULL {
+                    let slot = if canon_symbol(raw, dict) != SYMBOL_NULL {
                         raw as usize
                     } else {
                         dict_len
@@ -24140,7 +24309,6 @@ fn compute_gids(
 
     // Single-word packed path (custom open-addressing table).
     if nkeys == 1 {
-        let dict_len = dict.len();
         match &keycols[0] {
             KeyCol::I(I64Col::Slice(s)) => {
                 gid_pass_single_words(
@@ -24185,7 +24353,7 @@ fn compute_gids(
             KeyCol::Sym(s) => {
                 gid_pass_single_words(
                     s.iter().map(|&idx| {
-                        if canon_symbol(idx, dict_len) != SYMBOL_NULL {
+                        if canon_symbol(idx, dict) != SYMBOL_NULL {
                             (u64::from(idx), false)
                         } else {
                             (0, true)
@@ -25793,7 +25961,8 @@ fn run_agg_chunk_typed(plan: &SelectPlan, chunk: &ChunkView<'_>) -> Result<Typed
     };
     let dense_nslots: Option<usize> = sym_slice.and_then(|_| {
         let nslots = dict_len + 1;
-        if dict_len <= DENSE_SYMBOL_LIMIT
+        if !dict.is_dual()
+            && dict_len <= DENSE_SYMBOL_LIMIT
             && dict_len <= len.saturating_mul(4).saturating_add(8192)
             && nslots.saturating_mul(stride) <= DENSE_AGG_ACC_CAP
         {
@@ -25825,7 +25994,7 @@ fn run_agg_chunk_typed(plan: &SelectPlan, chunk: &ChunkView<'_>) -> Result<Typed
             }
             prefix_rows += 1;
             let raw = slice.get(i).copied().unwrap_or(SYMBOL_NULL);
-            let slot = if canon_symbol(raw, dict_len) != SYMBOL_NULL {
+            let slot = if canon_symbol(raw, dict) != SYMBOL_NULL {
                 raw as usize
             } else {
                 dict_len
@@ -25846,7 +26015,7 @@ fn run_agg_chunk_typed(plan: &SelectPlan, chunk: &ChunkView<'_>) -> Result<Typed
                     continue;
                 }
                 let raw = slice.get(i).copied().unwrap_or(SYMBOL_NULL);
-                let slot = if canon_symbol(raw, dict_len) != SYMBOL_NULL {
+                let slot = if canon_symbol(raw, dict) != SYMBOL_NULL {
                     raw as usize
                 } else {
                     dict_len
@@ -25869,7 +26038,7 @@ fn run_agg_chunk_typed(plan: &SelectPlan, chunk: &ChunkView<'_>) -> Result<Typed
                     continue;
                 }
                 let raw = slice.get(i).copied().unwrap_or(SYMBOL_NULL);
-                let slot = if canon_symbol(raw, dict_len) != SYMBOL_NULL {
+                let slot = if canon_symbol(raw, dict) != SYMBOL_NULL {
                     raw as usize
                 } else {
                     dict_len
@@ -25986,7 +26155,7 @@ fn run_agg_chunk_typed(plan: &SelectPlan, chunk: &ChunkView<'_>) -> Result<Typed
             let rep_key = if keycols.len() == 1 {
                 if let KeyCol::Sym(slice) = &keycols[0] {
                     let raw = slice.get(rep_row).copied().unwrap_or(SYMBOL_NULL);
-                    GroupKey::Sym(canon_symbol(raw, dict.len()))
+                    GroupKey::Sym(canon_symbol(raw, dict))
                 } else {
                     GroupKey::Vals(key_values.iter().map(KeyVal::of).collect())
                 }
@@ -26143,7 +26312,14 @@ impl SymRank {
         let mut distinct: Vec<u32> = Vec::new();
         for row in 0..total {
             if let DirectKey::Sym(Some(id)) = flat[row * nk + col] {
-                if (id as usize) < dict_len {
+                // Tagged dual ids are >= 2^31 and must not be filtered
+                // by a raw bound; non-dual ids are dense in 0..len.
+                let ok = if dict.is_dual() {
+                    dict.get_str(id).is_some()
+                } else {
+                    (id as usize) < dict_len
+                };
+                if ok {
                     distinct.push(id);
                 }
             }
@@ -26159,7 +26335,7 @@ impl SymRank {
             }
         }
         texts.sort_unstable_by(|a, b| a.0.cmp(b.0));
-        if dict_len <= 8_000_000 {
+        if !dict.is_dual() && dict_len <= 8_000_000 {
             let mut dense = vec![u32::MAX; dict_len];
             for (pos, &(_, id)) in texts.iter().enumerate() {
                 dense[id as usize] = pos as u32;
@@ -32184,158 +32360,168 @@ fn compute_window_column_fast(
     // pristine. For a symbol partition the segments come straight
     // from the counting-sort offsets (non-empty slots, in slot
     // order) instead of a second `packed()` scan over every row.
-    let (mut perm, segments): (Vec<u32>, Vec<(usize, usize)>) =
-        if perm_cache.key == Some(part_col_idx) {
-            (perm_cache.perm.clone(), perm_cache.segments.clone())
-        } else {
-            let mut perm: Vec<u32> = Vec::with_capacity(n);
-            let mut symbol_segments: Option<Vec<(usize, usize)>> = None;
-            match &part_col {
-                None => perm.extend(0..n as u32),
-                Some(WinCol::S(ids)) => {
-                    // Counting sort by symbol id (NULL group last).
-                    let mut max_id: Option<u32> = None;
-                    for (i, &id) in ids.iter().take(n).enumerate() {
-                        if i & (CHUNK_ROWS - 1) == 0 && cancel.is_some_and(|t| t.is_cancelled()) {
-                            return None;
-                        }
-                        if id != SYMBOL_NULL {
-                            max_id = Some(max_id.map_or(id, |m: u32| m.max(id)));
-                        }
+    let (mut perm, segments): (Vec<u32>, Vec<(usize, usize)>) = if perm_cache.key
+        == Some(part_col_idx)
+    {
+        (perm_cache.perm.clone(), perm_cache.segments.clone())
+    } else {
+        let mut perm: Vec<u32> = Vec::with_capacity(n);
+        let mut symbol_segments: Option<Vec<(usize, usize)>> = None;
+        match &part_col {
+            None => perm.extend(0..n as u32),
+            Some(WinCol::S(ids)) => {
+                // Counting sort by symbol id (NULL group last).
+                let mut max_id: Option<u32> = None;
+                for (i, &id) in ids.iter().take(n).enumerate() {
+                    if i & (CHUNK_ROWS - 1) == 0 && cancel.is_some_and(|t| t.is_cancelled()) {
+                        return None;
                     }
-                    let slots = max_id.map_or(1, |m| m as usize + 2);
-                    let mut counts = vec![0usize; slots];
-                    let slot_of = |id: u32, slots: usize| -> usize {
-                        if id == SYMBOL_NULL {
-                            slots - 1
-                        } else {
-                            id as usize
-                        }
-                    };
-                    for (i, &id) in ids.iter().take(n).enumerate() {
-                        if i & (CHUNK_ROWS - 1) == 0 && cancel.is_some_and(|t| t.is_cancelled()) {
-                            return None;
-                        }
-                        counts[slot_of(id, slots)] += 1;
-                    }
-                    let mut offsets = vec![0usize; slots];
-                    let mut run = 0usize;
-                    for i in 0..slots {
-                        if i & (CHUNK_ROWS - 1) == 0 && cancel.is_some_and(|t| t.is_cancelled()) {
-                            return None;
-                        }
-                        offsets[i] = run;
-                        run += counts[i];
-                    }
-                    // Segments = non-empty slots in slot order
-                    // (id ascending, NULL group last) — exactly the
-                    // boundaries the old packed() scan found.
-                    symbol_segments = Some(
-                        (0..slots)
-                            .filter(|&i| counts[i] > 0)
-                            .map(|i| (offsets[i], offsets[i] + counts[i]))
-                            .collect(),
-                    );
-                    perm.resize(n, 0);
-                    let mut cursor = offsets;
-                    for (row, &id) in ids.iter().take(n).enumerate() {
-                        if cancelled_at(row) {
-                            return None;
-                        }
-                        let slot = slot_of(id, slots);
-                        perm[cursor[slot]] = row as u32;
-                        cursor[slot] += 1;
+                    if id != SYMBOL_NULL {
+                        max_id = Some(max_id.map_or(id, |m: u32| m.max(id)));
                     }
                 }
-                Some(col) => {
-                    perm.extend(0..n as u32);
-                    let mut keys: Vec<Option<u64>> = Vec::with_capacity(n);
-                    for row in 0..n {
-                        if cancelled_at(row) {
-                            return None;
-                        }
-                        keys.push(col.packed(row));
+                // Tagged dual ids (compress4, ARENA_TAG | index)
+                // would size this array at ~2^31 slots. Decline
+                // to the generic window path when the id range
+                // dwarfs the row count (counting sort is wasteful
+                // there anyway); the generic path partitions by
+                // resolved value.
+                if max_id.is_some_and(|m| (m as usize) > n.saturating_mul(4).saturating_add(8192)) {
+                    return None;
+                }
+                let slots = max_id.map_or(1, |m| m as usize + 2);
+                let mut counts = vec![0usize; slots];
+                let slot_of = |id: u32, slots: usize| -> usize {
+                    if id == SYMBOL_NULL {
+                        slots - 1
+                    } else {
+                        id as usize
                     }
-                    if cancel.is_some() {
-                        // Cancellable merge sort replaces the
-                        // uninterruptible library sort; the row
-                        // tiebreaker keeps the total order identical.
-                        if merge_sort_cancellable(
-                            &mut perm,
-                            |&a, &b| {
-                                let ka = keys[a as usize];
-                                let kb = keys[b as usize];
-                                (ka.is_none(), ka.unwrap_or(0), a).cmp(&(
-                                    kb.is_none(),
-                                    kb.unwrap_or(0),
-                                    b,
-                                ))
-                            },
-                            cancel,
-                        )
-                        .is_err()
-                        {
-                            return None;
+                };
+                for (i, &id) in ids.iter().take(n).enumerate() {
+                    if i & (CHUNK_ROWS - 1) == 0 && cancel.is_some_and(|t| t.is_cancelled()) {
+                        return None;
+                    }
+                    counts[slot_of(id, slots)] += 1;
+                }
+                let mut offsets = vec![0usize; slots];
+                let mut run = 0usize;
+                for i in 0..slots {
+                    if i & (CHUNK_ROWS - 1) == 0 && cancel.is_some_and(|t| t.is_cancelled()) {
+                        return None;
+                    }
+                    offsets[i] = run;
+                    run += counts[i];
+                }
+                // Segments = non-empty slots in slot order
+                // (id ascending, NULL group last) — exactly the
+                // boundaries the old packed() scan found.
+                symbol_segments = Some(
+                    (0..slots)
+                        .filter(|&i| counts[i] > 0)
+                        .map(|i| (offsets[i], offsets[i] + counts[i]))
+                        .collect(),
+                );
+                perm.resize(n, 0);
+                let mut cursor = offsets;
+                for (row, &id) in ids.iter().take(n).enumerate() {
+                    if cancelled_at(row) {
+                        return None;
+                    }
+                    let slot = slot_of(id, slots);
+                    perm[cursor[slot]] = row as u32;
+                    cursor[slot] += 1;
+                }
+            }
+            Some(col) => {
+                perm.extend(0..n as u32);
+                let mut keys: Vec<Option<u64>> = Vec::with_capacity(n);
+                for row in 0..n {
+                    if cancelled_at(row) {
+                        return None;
+                    }
+                    keys.push(col.packed(row));
+                }
+                if cancel.is_some() {
+                    // Cancellable merge sort replaces the
+                    // uninterruptible library sort; the row
+                    // tiebreaker keeps the total order identical.
+                    if merge_sort_cancellable(
+                        &mut perm,
+                        |&a, &b| {
+                            let ka = keys[a as usize];
+                            let kb = keys[b as usize];
+                            (ka.is_none(), ka.unwrap_or(0), a).cmp(&(
+                                kb.is_none(),
+                                kb.unwrap_or(0),
+                                b,
+                            ))
+                        },
+                        cancel,
+                    )
+                    .is_err()
+                    {
+                        return None;
+                    }
+                } else {
+                    perm.sort_unstable_by_key(|&row| {
+                        let k = keys[row as usize];
+                        (k.is_none(), k.unwrap_or(0), row)
+                    });
+                }
+            }
+        }
+
+        let segments = match symbol_segments {
+            Some(s) => s,
+            None => {
+                // Partition segments in perm order (packed scan).
+                let mut segments: Vec<(usize, usize)> = Vec::new();
+                let mut s = 0usize;
+                while s < n {
+                    let mut e = s + 1;
+                    if let Some(col) = &part_col {
+                        let first = col.packed(perm[s] as usize);
+                        while e < n && col.packed(perm[e] as usize) == first {
+                            if cancelled_at(e) {
+                                return None;
+                            }
+                            e += 1;
                         }
                     } else {
-                        perm.sort_unstable_by_key(|&row| {
-                            let k = keys[row as usize];
-                            (k.is_none(), k.unwrap_or(0), row)
-                        });
+                        e = n;
                     }
+                    segments.push((s, e));
+                    s = e;
                 }
+                segments
             }
-
-            let segments = match symbol_segments {
-                Some(s) => s,
-                None => {
-                    // Partition segments in perm order (packed scan).
-                    let mut segments: Vec<(usize, usize)> = Vec::new();
-                    let mut s = 0usize;
-                    while s < n {
-                        let mut e = s + 1;
-                        if let Some(col) = &part_col {
-                            let first = col.packed(perm[s] as usize);
-                            while e < n && col.packed(perm[e] as usize) == first {
-                                if cancelled_at(e) {
-                                    return None;
-                                }
-                                e += 1;
-                            }
-                        } else {
-                            e = n;
-                        }
-                        segments.push((s, e));
-                        s = e;
-                    }
-                    segments
-                }
-            };
-            perm_cache.key = Some(part_col_idx);
-            perm_cache.perm = perm.clone();
-            perm_cache.segments = segments.clone();
-            // Invariant the window already-ordered skips rely on
-            // for their FAST path (LOW-3): within a partition
-            // segment, rows are row-id ascending (stable counting
-            // sort / identity / (key,row) total-order sort above).
-            // The skips check the tiebreak themselves regardless;
-            // this assertion makes a future perm source that is
-            // merely key-sorted fail loudly in debug builds.
-            #[cfg(debug_assertions)]
-            if let Some(col) = &part_col {
-                for &(gs, ge) in &segments {
-                    for p in gs + 1..ge {
-                        if col.packed(perm[p - 1] as usize) == col.packed(perm[p] as usize) {
-                            debug_assert!(
-                                perm[p - 1] < perm[p],
-                                "window perm segment is not row-id ascending within its partition"
-                            );
-                        }
-                    }
-                }
-            }
-            (perm, segments)
         };
+        perm_cache.key = Some(part_col_idx);
+        perm_cache.perm = perm.clone();
+        perm_cache.segments = segments.clone();
+        // Invariant the window already-ordered skips rely on
+        // for their FAST path (LOW-3): within a partition
+        // segment, rows are row-id ascending (stable counting
+        // sort / identity / (key,row) total-order sort above).
+        // The skips check the tiebreak themselves regardless;
+        // this assertion makes a future perm source that is
+        // merely key-sorted fail loudly in debug builds.
+        #[cfg(debug_assertions)]
+        if let Some(col) = &part_col {
+            for &(gs, ge) in &segments {
+                for p in gs + 1..ge {
+                    if col.packed(perm[p - 1] as usize) == col.packed(perm[p] as usize) {
+                        debug_assert!(
+                            perm[p - 1] < perm[p],
+                            "window perm segment is not row-id ascending within its partition"
+                        );
+                    }
+                }
+            }
+        }
+        (perm, segments)
+    };
 
     // Segment kernels run sequentially for small inputs (the
     // original loop: per-segment already-ordered check, then the
@@ -50837,6 +51023,70 @@ mod tests {
             ..crate::EngineOptions::default()
         };
         Arc::new(crate::Engine::open_with_options(root, opts).expect("open engine"))
+    }
+
+    /// onc1 regression (failing layer): on a WAL-backed engine a
+    /// multi-row ON CONFLICT DO UPDATE assigning brand-new SYMBOL
+    /// values failed at the second inner UPDATE — its predecessor
+    /// patch (symbol id interned by the first inner update) was
+    /// decoded against the statement-start dictionary snapshot
+    /// (`UPDATE patch symbol id N does not resolve`). The apply loop
+    /// now refreshes the snapshot per inner update.
+    #[test]
+    fn onconflict_multirow_new_symbols_replicated() {
+        let stamp = u64::try_from(
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos(),
+        )
+        .unwrap_or(0);
+        let root =
+            std::env::temp_dir().join(format!("esuyo-onc1-test-{}-{stamp}", std::process::id()));
+        std::fs::create_dir_all(&root).expect("root");
+        let engine = repl_test_engine(&root);
+        let run = |sql: &str| match engine.execute(sql) {
+            Ok(r) => r,
+            Err(e) => panic!("statement failed: {sql}\nerror: {e}"),
+        };
+        run(
+            "CREATE TABLE kt (ts TIMESTAMP, sym SYMBOL, px DOUBLE, qty LONG, \
+             PRIMARY KEY(qty)) CLUSTER BY (sym)",
+        );
+        for q in 0..40 {
+            run(&format!(
+                "INSERT INTO kt VALUES ('2026-12-08 10:00:00','BASE',1.0,{q})"
+            ));
+        }
+        let vals: Vec<String> = (0..20)
+            .map(|i| format!("('2026-12-08 11:00:00','NEW{i}',1.0,{i})"))
+            .collect();
+        run(&format!(
+            "INSERT INTO kt VALUES {} ON CONFLICT (qty) DO UPDATE SET sym=EXCLUDED.sym",
+            vals.join(",")
+        ));
+        let got = match run("SELECT qty, sym FROM kt WHERE qty < 20 ORDER BY qty") {
+            QueryResult::Rows(rs) => rs.rows(),
+            other => panic!("expected rows, got {other:?}"),
+        };
+        let want: Vec<Vec<Value>> = (0..20)
+            .map(|i| vec![Value::Long(i), Value::Text(format!("NEW{i}"))])
+            .collect();
+        assert_eq!(got, want, "every conflicting row must take its new symbol");
+        // Edge: NULL new symbol multi-row must also apply cleanly.
+        let nulls: Vec<String> = (0..5)
+            .map(|i| format!("('2026-12-08 12:00:00',NULL,2.0,{i})"))
+            .collect();
+        run(&format!(
+            "INSERT INTO kt VALUES {} ON CONFLICT (qty) DO UPDATE SET sym=EXCLUDED.sym",
+            nulls.join(",")
+        ));
+        let got = match run("SELECT sym FROM kt WHERE qty = 0") {
+            QueryResult::Rows(rs) => rs.rows(),
+            other => panic!("expected rows, got {other:?}"),
+        };
+        assert_eq!(got, vec![vec![Value::Null]]);
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     /// Finding 7 (review2): replicated DDL checks the cancel token

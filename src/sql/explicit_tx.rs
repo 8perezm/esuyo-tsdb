@@ -323,8 +323,9 @@ pub(crate) struct ExplicitTxState {
     /// overlay arena holding every symbol string staged by this
     /// block, interned at staging time. Statement snapshots, staged
     /// overlay conversions and staged UPDATE patch cells all resolve
-    /// through `SymSnapshot::merged(base, arena)`, whose ids are
-    /// stable for the block's whole life — the leader never assigns
+    /// through the dual snapshot (`dict_snapshot`: current live for
+    /// untagged ids, TAGGED arena ids for staged strings — compress4),
+    /// whose arena ids are stable for the block's whole life — the leader never assigns
     /// live ids ahead of the commit record's log position, so node
     /// dictionaries cannot diverge (COMPRESS layout-CRC fail-stop).
     /// `None` on standalone engines; the commit record carries raw
@@ -334,14 +335,23 @@ pub(crate) struct ExplicitTxState {
 }
 
 impl ExplicitTxState {
-    /// Merged snapshot over the frozen base + tx overlay arena, or
-    /// `None` when this block has no detached dictionary.
-    fn dict_snapshot(&self) -> Option<std::sync::Arc<SymSnapshot>> {
-        let (shared, len) = self.dict_base.as_ref()?;
+    /// Dual snapshot (compress4): CURRENT live dictionary (caller
+    /// supplies its parts, taken fresh per statement) for untagged
+    /// committed ids + this block's tx arena for tagged detached
+    /// ids, or `None` when this block has no detached dictionary.
+    /// The frozen `dict_base` is retained only to test base
+    /// membership in `explicit_tx_dict_ids`; it is no longer the
+    /// snapshot's live part (that aliasing was review-cc2 F4).
+    fn dict_snapshot(
+        &self,
+        live_shared: &std::sync::Arc<crate::symbol::SharedSymbols>,
+        live_len: usize,
+    ) -> Option<std::sync::Arc<SymSnapshot>> {
+        self.dict_base.as_ref()?;
         let arena = self.dict_arena.as_ref()?;
-        Some(std::sync::Arc::new(SymSnapshot::merged(
-            std::sync::Arc::clone(shared),
-            *len,
+        Some(std::sync::Arc::new(SymSnapshot::dual_merged(
+            std::sync::Arc::clone(live_shared),
+            live_len,
             std::sync::Arc::clone(arena),
         )))
     }
@@ -1446,8 +1456,12 @@ impl crate::Engine {
         // stable for the block's life; staged strings were interned
         // into the tx arena at staging time).
         {
+            let (live_shared, live_len) = self.symbol_snapshot_parts();
             let map = self.explicit_txs_lock();
-            if let Some(snap) = map.get(&session_id).and_then(|st| st.dict_snapshot()) {
+            if let Some(snap) = map
+                .get(&session_id)
+                .and_then(|st| st.dict_snapshot(&live_shared, live_len))
+            {
                 return Some(snap);
             }
         }
@@ -1494,17 +1508,18 @@ impl crate::Engine {
                     if let Some(id) = base_shared.resolve_within(text, base_len) {
                         ids.push(id);
                     } else {
+                        // Tagged detached id (compress4): arena rel
+                        // index under ARENA_TAG, so it can never alias
+                        // a live id assigned after BEGIN. Decoded only
+                        // through a dual snapshot (see `dict_snapshot`).
                         let rel = arena.intern(text)?;
-                        ids.push(
-                            u32::try_from(base_len)
-                                .ok()
-                                .and_then(|b| b.checked_add(rel))
-                                .ok_or_else(|| {
-                                    Error::InvalidSymbol(
-                                        "symbol dictionary exceeds u32 indexes".to_string(),
-                                    )
-                                })?,
-                        );
+                        ids.push(rel.checked_add(crate::sql::catalog::ARENA_TAG).ok_or_else(
+                            || {
+                                Error::InvalidSymbol(
+                                    "symbol dictionary exceeds u32 indexes".to_string(),
+                                )
+                            },
+                        )?);
                     }
                 }
                 None => ids.push(SYMBOL_NULL),
@@ -1587,7 +1602,8 @@ impl crate::Engine {
         // Block snapshot for statement-time validation, taken before
         // `entry` mutably borrows `st.tables` (the arena is interned
         // into only after validation, so the watermark is stable).
-        let block_dict_snapshot = st.dict_snapshot();
+        let (live_shared, live_len) = self.symbol_snapshot_parts();
+        let block_dict_snapshot = st.dict_snapshot(&live_shared, live_len);
         let limit = limit_override.unwrap_or_else(|| self.explicit_tx_limit());
         let new_bytes = st.bytes.saturating_add(added_bytes);
         if limit > 0 && new_bytes > limit {
@@ -2762,7 +2778,8 @@ impl crate::Engine {
                     }
                 }
             }
-            let dict_snapshot = st.dict_snapshot();
+            let (live_shared, live_len) = self.symbol_snapshot_parts();
+            let dict_snapshot = st.dict_snapshot(&live_shared, live_len);
             let disk_overlay = std::mem::take(&mut *crate::lock(&st.disk));
             let tables = std::mem::take(&mut st.tables);
             let disk_rows = if tables.is_empty() && disk_overlay.is_empty() {
@@ -2852,7 +2869,8 @@ impl crate::Engine {
                 }
             }
         }
-        let dict_snapshot = st.dict_snapshot();
+        let (live_shared, live_len) = self.symbol_snapshot_parts();
+        let dict_snapshot = st.dict_snapshot(&live_shared, live_len);
         let disk_result = if tables.is_empty() && disk_overlay.is_empty() {
             Ok(0)
         } else {
@@ -4172,5 +4190,479 @@ mod tests {
             vec![vec![Some("1".into()), Some("BASE".into())]],
             "full rollback leaves only the seed (N=1 interleaving)"
         );
+    }
+
+    // --- compress4 / review-cc2 F4: in-block read paths vs post-BEGIN
+    // committed symbols (tagged dual snapshot) ---
+    //
+    // Deterministic aliasing shape (consumer_probe.py): session A
+    // BEGINs and stages 'ARENA4' (first arena id); session B autocommits
+    // 'LATE4', whose LIVE id is numerically the same first detached id.
+    // Every in-block read path must render/filter/group the committed
+    // row as LATE4 and the staged row as ARENA4. Pre-fix (merged
+    // snapshot) the committed row rendered as ARENA4 and vanished from
+    // `WHERE sym='LATE4'` (10/11 paths wrong).
+
+    fn rows_text_in(engine: &crate::Engine, sid: u64, sql: &str) -> Vec<Vec<Option<String>>> {
+        match engine
+            .execute_in_session(sql, sid)
+            .expect("in-session query")
+        {
+            crate::QueryResult::Rows(rs) => rs.to_text_rows(),
+            other => panic!("unexpected result for {sql}: {other:?}"),
+        }
+    }
+
+    const F4_A: u64 = 9501;
+    const F4_B: u64 = 9502;
+
+    fn f4_setup() -> (tempfile::TempDir, Arc<crate::Engine>) {
+        let dir = tempfile::tempdir().expect("leader dir");
+        let engine = tx_repl_leader(dir.path(), "leader-cc4");
+        engine
+            .execute("CREATE TABLE t (sym SYMBOL, ts TIMESTAMP, qty LONG) CLUSTER BY (sym)")
+            .expect("create t");
+        engine
+            .execute("CREATE TABLE committed (sym SYMBOL, qty LONG) CLUSTER BY (sym)")
+            .expect("create committed");
+        engine
+            .execute("INSERT INTO t VALUES ('SEEDA', '2026-12-01 10:00:00', 1)")
+            .expect("seed A");
+        engine
+            .execute("INSERT INTO t VALUES ('SEEDB', '2026-12-01 10:00:00', 2)")
+            .expect("seed B");
+        engine
+            .execute("INSERT INTO committed VALUES ('JOINME', 7)")
+            .expect("seed committed");
+        engine.explicit_tx_begin(F4_A);
+        engine
+            .execute_in_session(
+                "INSERT INTO t VALUES ('ARENA4', '2026-12-01 10:00:00', 3)",
+                F4_A,
+            )
+            .expect("A stages ARENA4 (first arena id)");
+        engine
+            .execute_in_session(
+                "INSERT INTO t VALUES ('LATE4', '2026-12-01 10:00:00', 4)",
+                F4_B,
+            )
+            .expect("B autocommits LATE4 (live id == first arena id numerically)");
+        (dir, engine)
+    }
+
+    fn f4_sorted_texts(rows: &[Vec<Option<String>>]) -> Vec<String> {
+        let mut v: Vec<String> = rows
+            .iter()
+            .filter_map(|r| r.first().and_then(|c| c.clone()))
+            .collect();
+        v.sort();
+        v
+    }
+
+    #[test]
+    fn f4_where_literal_finds_post_begin_committed_row() {
+        let (_d, e) = f4_setup();
+        assert_eq!(
+            rows_text_in(&e, F4_A, "SELECT qty FROM t WHERE sym = 'LATE4'"),
+            vec![vec![Some("4".to_string())]]
+        );
+    }
+
+    #[test]
+    fn f4_where_count_post_begin_committed_row() {
+        let (_d, e) = f4_setup();
+        assert_eq!(
+            rows_text_in(&e, F4_A, "SELECT count(*) FROM t WHERE sym = 'LATE4'"),
+            vec![vec![Some("1".to_string())]]
+        );
+    }
+
+    #[test]
+    fn f4_distinct_renders_both_symbols() {
+        let (_d, e) = f4_setup();
+        let rows = rows_text_in(&e, F4_A, "SELECT DISTINCT sym FROM t ORDER BY 1");
+        assert_eq!(
+            f4_sorted_texts(&rows),
+            vec!["ARENA4", "LATE4", "SEEDA", "SEEDB"]
+        );
+    }
+
+    #[test]
+    fn f4_group_by_separates_arena_and_late() {
+        let (_d, e) = f4_setup();
+        let rows = rows_text_in(
+            &e,
+            F4_A,
+            "SELECT sym, count(*) FROM t GROUP BY sym ORDER BY 1",
+        );
+        assert_eq!(rows.len(), 4, "one group per symbol: {rows:?}");
+        for r in &rows {
+            assert_eq!(r.get(1).and_then(|c| c.as_deref()), Some("1"), "{rows:?}");
+        }
+        assert_eq!(
+            f4_sorted_texts(&rows),
+            vec!["ARENA4", "LATE4", "SEEDA", "SEEDB"]
+        );
+    }
+
+    #[test]
+    fn f4_order_by_pairs_text_with_qty() {
+        let (_d, e) = f4_setup();
+        let rows = rows_text_in(&e, F4_A, "SELECT sym, qty FROM t ORDER BY sym");
+        let mut pairs: Vec<(String, String)> = rows
+            .iter()
+            .map(|r| (r[0].clone().expect("sym"), r[1].clone().expect("qty")))
+            .collect();
+        pairs.sort();
+        assert_eq!(
+            pairs,
+            vec![
+                ("ARENA4".into(), "3".into()),
+                ("LATE4".into(), "4".into()),
+                ("SEEDA".into(), "1".into()),
+                ("SEEDB".into(), "2".into()),
+            ]
+        );
+    }
+
+    #[test]
+    fn f4_join_in_block() {
+        let (_d, e) = f4_setup();
+        let rows = rows_text_in(
+            &e,
+            F4_A,
+            "SELECT t.qty, committed.qty FROM t JOIN committed ON t.sym = committed.sym ORDER BY 1",
+        );
+        assert_eq!(rows.len(), 0, "JOINME is not a t.sym value: {rows:?}");
+    }
+
+    #[test]
+    fn f4_for_update_finds_post_begin_row() {
+        let (_d, e) = f4_setup();
+        assert_eq!(
+            rows_text_in(&e, F4_A, "SELECT qty FROM t WHERE sym = 'LATE4' FOR UPDATE"),
+            vec![vec![Some("4".to_string())]]
+        );
+    }
+
+    #[test]
+    fn f4_window_over_post_begin_rows() {
+        let (_d, e) = f4_setup();
+        let rows = rows_text_in(
+            &e,
+            F4_A,
+            "SELECT sym, row_number() OVER (ORDER BY sym) FROM t",
+        );
+        assert_eq!(rows.len(), 4, "{rows:?}");
+        assert_eq!(
+            f4_sorted_texts(&rows),
+            vec!["ARENA4", "LATE4", "SEEDA", "SEEDB"]
+        );
+        let mut rns: Vec<String> = rows.iter().filter_map(|r| r[1].clone()).collect();
+        rns.sort();
+        assert_eq!(rns, vec!["1", "2", "3", "4"]);
+    }
+
+    #[test]
+    fn f4_sample_by_in_block() {
+        let (_d, e) = f4_setup();
+        let rows = rows_text_in(
+            &e,
+            F4_A,
+            "SELECT sym, count(*) FROM t SAMPLE BY 1d ORDER BY 1",
+        );
+        assert_eq!(rows.len(), 4, "{rows:?}");
+        assert_eq!(
+            f4_sorted_texts(&rows),
+            vec!["ARENA4", "LATE4", "SEEDA", "SEEDB"]
+        );
+    }
+
+    #[test]
+    fn f4_latest_on_in_block() {
+        let (_d, e) = f4_setup();
+        let rows = rows_text_in(&e, F4_A, "SELECT sym FROM t LATEST ON ts PARTITION BY sym");
+        assert_eq!(
+            f4_sorted_texts(&rows),
+            vec!["ARENA4", "LATE4", "SEEDA", "SEEDB"]
+        );
+    }
+
+    #[test]
+    fn f4_window_partition_by_sym_in_block() {
+        // PARTITION BY sym exercises the window counting-sort fast
+        // path, which sizes its slot array by max raw id: a tagged
+        // arena id (~2^31) must decline to the generic path instead
+        // of attempting a ~2^31-slot allocation.
+        let (_d, e) = f4_setup();
+        let rows = rows_text_in(
+            &e,
+            F4_A,
+            "SELECT sym, row_number() OVER (PARTITION BY sym ORDER BY qty) FROM t",
+        );
+        assert_eq!(rows.len(), 4, "{rows:?}");
+        assert_eq!(
+            f4_sorted_texts(&rows),
+            vec!["ARENA4", "LATE4", "SEEDA", "SEEDB"]
+        );
+        for r in &rows {
+            assert_eq!(
+                r.get(1).and_then(|c| c.as_deref()),
+                Some("1"),
+                "one row per partition: {rows:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn f4_where_arena_literal_matches_only_staged_row() {
+        let (_d, e) = f4_setup();
+        assert_eq!(
+            rows_text_in(&e, F4_A, "SELECT qty FROM t WHERE sym = 'ARENA4'"),
+            vec![vec![Some("3".to_string())]],
+            "arena literal must not alias the post-BEGIN committed row"
+        );
+    }
+
+    // --- compress4 / onc1 §3.2 merge-condition hunks (each fails if
+    // its hunk is reverted) ---
+
+    fn onc_engine() -> (tempfile::TempDir, Arc<crate::Engine>) {
+        let dir = tempfile::tempdir().expect("leader dir");
+        let engine = tx_repl_leader(dir.path(), "leader-onc4");
+        engine
+            .execute(
+                "CREATE TABLE kt (ts TIMESTAMP, sym SYMBOL, qty LONG, \
+                 PRIMARY KEY (qty)) CLUSTER BY (sym)",
+            )
+            .expect("create kt");
+        for q in 0..3 {
+            engine
+                .execute(&format!(
+                    "INSERT INTO kt VALUES ('2026-12-08 10:00:00', 'BASE', {q})"
+                ))
+                .expect("seed kt");
+        }
+        (dir, engine)
+    }
+
+    /// §3.2 #1 (explicit-tx arm): multi-row ON CONFLICT DO UPDATE in a
+    /// block, assigning brand-new symbols per row. Inner updates must
+    /// decode predecessor patches through the block's stable tagged
+    /// snapshot — a live refresh would miss tagged ids (XX001) or
+    /// resolve them to unrelated live symbols.
+    #[test]
+    fn onc1_phase2_explicit_tx_new_symbols() {
+        let (_d, e) = onc_engine();
+        const A: u64 = 9601;
+        e.explicit_tx_begin(A);
+        e.execute_in_session(
+            "INSERT INTO kt VALUES \
+             ('2026-12-08 11:00:00','UPN0',0),\
+             ('2026-12-08 11:00:00','UPN1',1),\
+             ('2026-12-08 11:00:00','UPN2',2),\
+             ('2026-12-08 11:00:00','INSN9',9) \
+             ON CONFLICT (qty) DO UPDATE SET sym = EXCLUDED.sym",
+            A,
+        )
+        .expect("in-block multirow upsert with new symbols");
+        assert_eq!(
+            rows_text_in(&e, A, "SELECT qty, sym FROM kt ORDER BY qty"),
+            vec![
+                vec![Some("0".into()), Some("UPN0".into())],
+                vec![Some("1".into()), Some("UPN1".into())],
+                vec![Some("2".into()), Some("UPN2".into())],
+                vec![Some("9".into()), Some("INSN9".into())],
+            ],
+            "in-block upsert results (mis-decoded predecessor = wrong text)"
+        );
+        e.explicit_tx_commit(A, None).expect("commit");
+        assert_eq!(
+            select_text(&e, "SELECT qty, sym FROM kt ORDER BY qty"),
+            vec![
+                vec![Some("0".into()), Some("UPN0".into())],
+                vec![Some("1".into()), Some("UPN1".into())],
+                vec![Some("2".into()), Some("UPN2".into())],
+                vec![Some("9".into()), Some("INSN9".into())],
+            ],
+        );
+    }
+
+    /// §3.2 #2 (disk UPDATE RETURNING): replicated explicit-tx branch
+    /// resolves the new symbol through the detached arena WITHOUT
+    /// live-interning before commit; replicated autocommit resolves
+    /// through an overlay. Reverting to main's live loop leaks the
+    /// string into the live dict pre-commit (first assertion);
+    /// reverting to compress3's HEAD-only branch renders NULL
+    /// (RETURNING assertion).
+    #[test]
+    fn onc1_disk_update_returning_detached() {
+        let (_d, e) = wd_engine();
+        const A: u64 = 9602;
+        e.explicit_tx_begin(A);
+        let rows = rows_text_in(
+            &e,
+            A,
+            "UPDATE wd SET sym = 'RETNEW4' WHERE id = 1 RETURNING sym",
+        );
+        assert_eq!(rows, vec![vec![Some("RETNEW4".to_string())]]);
+        assert!(
+            !e.symbol_snapshot().list().iter().any(|s| s == "RETNEW4"),
+            "replicated explicit-tx RETURNING must not live-intern pre-commit"
+        );
+        e.explicit_tx_commit(A, None).expect("commit");
+        // Autocommit replicated arm (fresh block-less engine state):
+        let rows = rows_text_in(
+            &e,
+            0,
+            "UPDATE wd SET sym = 'RETAUTO4' WHERE id = 1 RETURNING sym",
+        );
+        assert_eq!(rows, vec![vec![Some("RETAUTO4".to_string())]]);
+    }
+
+    /// §3.2 #3 (upsert inserted-row RETURNING): in an explicit-tx
+    /// upsert, the INSERTED row's brand-new symbol must resolve in
+    /// RETURNING through the detached path (capture overlay first —
+    /// the diverted statement never enters the tx arena, so the
+    /// staged snapshot alone renders it NULL). Success arm: the
+    /// diverted statement applies immediately, so the inserted
+    /// row's symbol is live after the statement (append applied at
+    /// flush) while the updated row's successor stays detached
+    /// until block commit. Failure arm (the revert-sensitive
+    /// observable): a RETURNING expression error aborts the
+    /// statement after resolution but before flush; main's live
+    /// intern loop would leave the inserted symbol stray-interned
+    /// in the live dictionary (followers never see it — dictionary
+    /// divergence), the detached path must not.
+    #[test]
+    fn onc1_upsert_insert_returning_no_live_intern() {
+        let (_d, e) = onc_engine();
+        const A: u64 = 9603;
+        e.explicit_tx_begin(A);
+        let rows = rows_text_in(
+            &e,
+            A,
+            "INSERT INTO kt VALUES \
+             ('2026-12-08 11:00:00','UPR0',0),\
+             ('2026-12-08 11:00:00','INR9',9) \
+             ON CONFLICT (qty) DO UPDATE SET sym = EXCLUDED.sym RETURNING qty, sym",
+        );
+        let texts: Vec<String> = rows
+            .iter()
+            .filter_map(|r| r.get(1).and_then(|c| c.clone()))
+            .collect();
+        assert!(
+            texts.iter().any(|t| t == "UPR0") && texts.iter().any(|t| t == "INR9"),
+            "RETURNING must resolve both new symbols: {rows:?}"
+        );
+        let live = e.symbol_snapshot().list();
+        assert!(
+            live.iter().any(|s| s == "INR9"),
+            "diverted append applies at flush: {live:?}"
+        );
+        assert!(
+            !live.iter().any(|s| s == "UPR0"),
+            "updated-row successor must stay detached until commit: {live:?}"
+        );
+        e.explicit_tx_commit(A, None).expect("commit");
+        assert_eq!(
+            select_text(
+                &e,
+                "SELECT qty, sym FROM kt WHERE qty IN (0, 9) ORDER BY qty"
+            ),
+            vec![
+                vec![Some("0".into()), Some("UPR0".into())],
+                vec![Some("9".into()), Some("INR9".into())],
+            ],
+            "both symbols resolve from the live dictionary after commit"
+        );
+
+        // Failure arm: RETURNING eval error after resolution, before
+        // flush — no stray live interning may survive the abort.
+        let (_d2, e2) = onc_engine();
+        const B: u64 = 9604;
+        e2.explicit_tx_begin(B);
+        let failed = e2.execute_in_session(
+            "INSERT INTO kt VALUES \
+             ('2026-12-08 11:00:00','UPR0B',0),\
+             ('2026-12-08 11:00:00','INR9B',9) \
+             ON CONFLICT (qty) DO UPDATE SET sym = EXCLUDED.sym \
+             RETURNING qty, CAST(sym AS LONG)",
+            B,
+        );
+        assert!(
+            failed.is_err(),
+            "CAST of a symbol to LONG must fail: {failed:?}"
+        );
+        let live = e2.symbol_snapshot().list();
+        assert!(
+            !live.iter().any(|s| s == "INR9B" || s == "UPR0B"),
+            "aborted upsert live-interned RETURNING symbols: {live:?}"
+        );
+        e2.explicit_tx_rollback(B);
+        assert_eq!(
+            select_text(&e2, "SELECT qty, sym FROM kt ORDER BY qty"),
+            vec![
+                vec![Some("0".into()), Some("BASE".into())],
+                vec![Some("1".into()), Some("BASE".into())],
+                vec![Some("2".into()), Some("BASE".into())],
+            ],
+            "aborted upsert left no rows behind"
+        );
+
+        // Log-order arm (autocommit): the capture flush applies
+        // records in log order — the inner UPDATE's successor
+        // (UPR0A) must enter the live dictionary BEFORE the inserted
+        // row's symbol (INR9A). Main's live RETURNING loop interns
+        // the inserted strings at resolution time, ahead of the
+        // flush, flipping that order and diverging leader/follower
+        // dictionary ids (followers intern strictly in log order).
+        let (_d3, e3) = onc_engine();
+        let rows = match e3
+            .execute(
+                "INSERT INTO kt VALUES \
+                 ('2026-12-08 11:00:00','UPR0A',0),\
+                 ('2026-12-08 11:00:00','INR9A',9) \
+                 ON CONFLICT (qty) DO UPDATE SET sym = EXCLUDED.sym RETURNING qty, sym",
+            )
+            .expect("autocommit upsert")
+        {
+            crate::QueryResult::Rows(rs) => rs.to_text_rows(),
+            other => panic!("unexpected {other:?}"),
+        };
+        let texts: Vec<String> = rows
+            .iter()
+            .filter_map(|r| r.get(1).and_then(|c| c.clone()))
+            .collect();
+        assert!(
+            texts.iter().any(|t| t == "UPR0A") && texts.iter().any(|t| t == "INR9A"),
+            "autocommit RETURNING must resolve both new symbols: {rows:?}"
+        );
+        let live = e3.symbol_snapshot().list();
+        let pos = |s: &str| live.iter().position(|x| x == s);
+        assert!(
+            pos("UPR0A") < pos("INR9A"),
+            "live interning must follow log order (update successor before insert): {live:?}"
+        );
+    }
+
+    /// §3.2 #4 (mem twin): mem-engine UPDATE RETURNING resolves a
+    /// brand-new symbol (main's live-intern loop on the mem path).
+    /// Reverting that loop renders NULL here.
+    #[test]
+    fn onc1_mem_update_returning_new_symbol() {
+        let e = crate::Engine::in_memory();
+        e.execute("CREATE TABLE mt (sym SYMBOL, qty LONG)")
+            .expect("create mt");
+        e.execute("INSERT INTO mt VALUES ('OLDM4', 1)")
+            .expect("seed mt");
+        let rows = match e
+            .execute("UPDATE mt SET sym = 'NEWMEM4' WHERE qty = 1 RETURNING sym")
+            .expect("mem update returning")
+        {
+            crate::QueryResult::Rows(rs) => rs.to_text_rows(),
+            other => panic!("unexpected {other:?}"),
+        };
+        assert_eq!(rows, vec![vec![Some("NEWMEM4".to_string())]]);
     }
 }

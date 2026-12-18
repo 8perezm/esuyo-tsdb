@@ -1,0 +1,194 @@
+   Compiling esuyo-tsdb v0.1.0 (/home/agent/bench/review-b0/perf/s)
+warning: unused imports: `AtomicBool`, `AtomicU32`, and `Ordering`
+  --> src/bg_seal.rs:37:25
+   |
+37 | use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+   |                         ^^^^^^^^^^  ^^^^^^^^^  ^^^^^^^^
+   |
+   = note: `#[warn(unused_imports)]` (part of `#[warn(unused)]`) on by default
+
+warning: unused imports: `AtomicBool`, `AtomicU32`, and `Ordering`
+  --> src/bg_vacuum.rs:15:25
+   |
+15 | use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+   |                         ^^^^^^^^^^  ^^^^^^^^^  ^^^^^^^^
+
+warning: unused import: `Ordering`
+  --> src/repl/apply.rs:25:37
+   |
+25 | use std::sync::atomic::{AtomicBool, Ordering};
+   |                                     ^^^^^^^^
+
+warning: unused import: `self::window::WindowIdentityKey`
+   --> src/sql/exec/mod.rs:410:5
+    |
+410 | use self::window::WindowIdentityKey;
+    |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+warning: unused import: `self::join_window::WjOwner`
+   --> src/sql/exec/mod.rs:451:5
+    |
+451 | use self::join_window::WjOwner;
+    |     ^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+warning: unused import: `self::join_window::WjKind`
+   --> src/sql/exec/mod.rs:452:5
+    |
+452 | use self::join_window::WjKind;
+    |     ^^^^^^^^^^^^^^^^^^^^^^^^^
+
+warning: unused import: `self::join_window::WjSlice`
+   --> src/sql/exec/mod.rs:453:5
+    |
+453 | use self::join_window::WjSlice;
+    |     ^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+warning: unused import: `self::join_window::WjIndex`
+   --> src/sql/exec/mod.rs:454:5
+    |
+454 | use self::join_window::WjIndex;
+    |     ^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+warning: unused import: `self::join_window::WjPart`
+   --> src/sql/exec/mod.rs:455:5
+    |
+455 | use self::join_window::WjPart;
+    |     ^^^^^^^^^^^^^^^^^^^^^^^^^
+
+warning: unused import: `self::join_window::WjSeg`
+   --> src/sql/exec/mod.rs:456:5
+    |
+456 | use self::join_window::WjSeg;
+    |     ^^^^^^^^^^^^^^^^^^^^^^^^
+
+warning: unused import: `self::join_window::WjVal`
+   --> src/sql/exec/mod.rs:457:5
+    |
+457 | use self::join_window::WjVal;
+    |     ^^^^^^^^^^^^^^^^^^^^^^^^
+
+warning: unused import: `self::capture::validate_captured_records`
+   --> src/sql/exec/mod.rs:462:5
+    |
+462 | use self::capture::validate_captured_records;
+    |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+warning: unused import: `self::dml_insert::BuiltInsert`
+   --> src/sql/exec/mod.rs:472:16
+    |
+472 | pub(crate) use self::dml_insert::BuiltInsert;
+    |                ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+warning: unused import: `self::dml_insert::InsertManyOutcome`
+   --> src/sql/exec/mod.rs:478:16
+    |
+478 | pub(crate) use self::dml_insert::InsertManyOutcome;
+    |                ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+warning: unused import: `self::dml_insert::InsertManyFailure`
+   --> src/sql/exec/mod.rs:479:16
+    |
+479 | pub(crate) use self::dml_insert::InsertManyFailure;
+    |                ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+warning: unused import: `self::dml_delete::delete_chunk_pred_bytes`
+   --> src/sql/exec/mod.rs:482:5
+    |
+482 | use self::dml_delete::delete_chunk_pred_bytes;
+    |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+warning: unused import: `self::dml_delete::delete_fault_after_marker`
+   --> src/sql/exec/mod.rs:509:16
+    |
+509 | pub(crate) use self::dml_delete::delete_fault_after_marker;
+    |                ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+warning: unused import: `self::dml_delete::DELETE_RETURNING_MAX_ROWS`
+   --> src/sql/exec/mod.rs:512:9
+    |
+512 | pub use self::dml_delete::DELETE_RETURNING_MAX_ROWS;
+    |         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+warning: unused import: `self::dml_delete::delete_returning_max_rows`
+   --> src/sql/exec/mod.rs:513:9
+    |
+513 | pub use self::dml_delete::delete_returning_max_rows;
+    |         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+warning: unused import: `self::dml_delete::check_delete_returning_limit`
+   --> src/sql/exec/mod.rs:514:16
+    |
+514 | pub(crate) use self::dml_delete::check_delete_returning_limit;
+    |                ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+warning: unused import: `self::dml_update::update_fault_after_marker`
+   --> src/sql/exec/mod.rs:538:16
+    |
+538 | pub(crate) use self::dml_update::update_fault_after_marker;
+    |                ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+warning: unused import: `self::dml_update::UPDATE_RETURNING_MAX_ROWS`
+   --> src/sql/exec/mod.rs:539:9
+    |
+539 | pub use self::dml_update::UPDATE_RETURNING_MAX_ROWS;
+    |         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+warning: unused import: `self::dml_update::update_returning_max_rows`
+   --> src/sql/exec/mod.rs:540:9
+    |
+540 | pub use self::dml_update::update_returning_max_rows;
+    |         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+warning: unused import: `self::dml_update::check_update_returning_limit`
+   --> src/sql/exec/mod.rs:541:16
+    |
+541 | pub(crate) use self::dml_update::check_update_returning_limit;
+    |                ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+warning: unused import: `self::copy::CopyTxTrack`
+   --> src/sql/exec/mod.rs:618:5
+    |
+618 | use self::copy::CopyTxTrack;
+    |     ^^^^^^^^^^^^^^^^^^^^^^^
+
+warning: unused import: `self::copy::LiveCopyRetention`
+   --> src/sql/exec/mod.rs:620:5
+    |
+620 | use self::copy::LiveCopyRetention;
+    |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+warning: unused import: `self::core::FxHasher`
+   --> src/sql/exec/mod.rs:692:5
+    |
+692 | use self::core::FxHasher;
+    |     ^^^^^^^^^^^^^^^^^^^^
+
+warning: unused import: `self::core::FxBuild`
+   --> src/sql/exec/mod.rs:694:5
+    |
+694 | use self::core::FxBuild;
+    |     ^^^^^^^^^^^^^^^^^^^
+
+warning: unused import: `self::core::OsVal`
+   --> src/sql/exec/mod.rs:723:5
+    |
+723 | use self::core::OsVal;
+    |     ^^^^^^^^^^^^^^^^^
+
+warning: unused import: `Ordering`
+  --> src/vacuum.rs:23:36
+   |
+23 | use std::sync::atomic::{AtomicU32, Ordering};
+   |                                    ^^^^^^^^
+
+warning: static `EPOCH_MARKER_FAULT` is never used
+   --> src/repl/apply.rs:467:8
+    |
+467 | static EPOCH_MARKER_FAULT: AtomicBool = AtomicBool::new(false);
+    |        ^^^^^^^^^^^^^^^^^^
+    |
+    = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+warning: `esuyo-tsdb` (lib) generated 31 warnings (run `cargo fix --lib -p esuyo-tsdb` to apply 30 suggestions)
+    Finished `release` profile [optimized] target(s) in 2m 18s
+split_build_wall=138.79

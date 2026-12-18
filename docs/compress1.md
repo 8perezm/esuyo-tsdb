@@ -723,3 +723,104 @@ workload regresses beyond noise. Evidence: laptop
   `src/sql/explicit_tx.rs`, `src/sql/constraints.rs`,
   `tests/transactions_repl.rs`, plus new `scripts/review_compress2/speed3.py`
   and this docs section.
+
+## compress4 (round 4: onc1 merge conditions + review-cc2 F4)
+
+Rules read: worker-rules 2026-12-18 v3. Start 2026-12-18T06:25:48Z;
+this section written ~08:50Z against the 08:55Z limit (see speed/suite
+caveats under "What I did NOT do").
+
+### Requirements vs evidence
+
+| Requirement | Evidence |
+|---|---|
+| Resolve mid-merge `src/sql/exec.rs` conflict keeping main's onc1 upsert fix + compress3 detached dictionary | Conflict hunk (disk UPDATE RETURNING) resolved three-way: replicated explicit-tx = detached arena (`explicit_tx_dict_ids` + staged snapshot); replicated autocommit = overlay snapshot + `returning_result_in` (no live intern); standalone = main's live-intern loop. No conflict markers remain. |
+| onc1 §3.2 #1: stable ONE statement overlay across Phase-2 (no per-inner live/staged refresh) | `CaptureFrame.overlay_*` in `keyed.rs` (`capture_overlay_intern`/`capture_overlay_snapshot`); `publish_captured_successors` encodes through it; Phase-2 `fresh_dict` = block dual snapshot in explicit-tx, else capture overlay, else live. Test `onc1_phase2_explicit_tx_new_symbols`; negco (live refresh) FAILS it. |
+| onc1 §3.2 #2: disk UPDATE RETURNING detached (replicated), live only standalone | Conflict-hunk branch above. Test `onc1_disk_update_returning_detached` (RETNEW4 absent from live dict pre-commit; autocommit arm resolves). Negco (live loop) FAILS it. |
+| onc1 §3.2 #3: upsert inserted-row RETURNING detached, no duplicate live loop | Capture overlay preferred over staged snapshot (diverted upserts never enter tx arena — INR9 rendered NULL otherwise) + overlay-from-strings fallback if chosen snapshot cannot resolve an inserted string. Test `onc1_upsert_insert_returning_no_live_intern` (success + abort arms + autocommit log-order arm). Negco (live loop) FAILS log-order arm. |
+| onc1 §3.2 #4: mem twin UPDATE RETURNING | Kept main's live-intern loop on mem path. Test `onc1_mem_update_returning_new_symbol`; negco (loop removed → NULL) FAILS it. |
+| Pristine failure class `XX001 UPDATE patch symbol id does not resolve` stays gone | `grep -c` = 0 in diff_pg/repl/tx_rollback logs on this tree. |
+| F4 fixed at root: committed vs staged ids unconfusable, single resolver all read paths | Tagged dual snapshot (`ARENA_TAG = 1<<31`, `SymSnapshot::dual_merged` in `catalog.rs`): untagged ids resolve via CURRENT live watermark, tagged via overlay; `resolve`/`get_str` is the single resolver. `canon_symbol` + all `< dict_len` guards audited: canon now resolves via snapshot (non-dual keeps O(1) raw bound — see speed note); dense slot paths gated `!is_dual()` (compute_gids dense, typed dense grouping, `SymRank` dense→Map for dual); `slot_of` closures (28003/28492) decline to generic; window counting-sort declines when id range dwarfs rows (tagged would size ~2^31 slots); ASOF gallop/window-join dense arrays decline per-row to generic matchers; window-finish symbol fast path only under `!has_overlay`. 12 `f4_*` unit tests (11 reviewer paths + window PARTITION BY). |
+| consumer_probe 11/11 vs PG 18.7 | Strict row order 9/11; the 2 diffs (window, latest-on) are order-only (identical rows/pairs — both queries have no ORDER BY). Multiset comparison: **11/11**, verify-data rc=0 ×3, post-rollback LATE_SYM correct on all nodes. Ports patched 238xx→235xx in run-dir copy. |
+| Own differential N≥1,000 incl. in-block reads × post-BEGIN × aliasing ids | New `tools/review-harness/compress4/diff_f4.py`: **N=1,140 compared statements, 0 mismatches** (60 iters × 18 read paths + post-state; COMMIT/ROLLBACK alternating), verify rc=0 ×3, sym files identical (270 lines ×3). Negco: tampered row detected. Pristine control: reads pass on main (95 stmts) but dictionaries diverge (25 vs 23/23) → RESULT FAIL as expected. Plus `diff_tx.py` (port+bytes-norm patched run copy): **statements=1120, mismatches=0**, `--negco` fires. |
+| onc1 harness re-run | `diff_pg` seed7 n=450: EXAMINED 487 FAILS 1 — sole failure is the pre-existing F3 ktx FINAL mismatch (identical FINAL on pristine via `tx_rollback.py` RESULT PASS); SQLSTATE pairs identical to onc1's. `repl.py` 30 cycles: EXAMINED 31 FAILS 0, verify rc=0 ×3, negco detected. `crash.py`: PASS (0/200 applied, sym 5 B, verify rc=0). |
+| `rollback_dict.py`: main divergence GONE on this branch, FAIL on main | Fixed: PASS, sym lens [14,14,14]. Pristine f534fec: FAIL_DIVERGENCE lens [20,14,14] (leader 20 B vs followers 14 B — main's exact signature). |
+| ALTER 30 cycles | `alter_probe.py` (patched ports): SUMMARY cycles=30 failed=0, sym/layouts/constraints identical, counts 3259×3, verify rc=0 ×3. |
+| Big proof ×3 quiet dev-03 | **PASS ×3** (60 cycles each; failover + SIGKILL mid-COMPRESS; sym/seq/counts identical, verify rc=0 ×3). Run 1 started at load 1.81 (<2 after one blocking wait); runs 2–3 started at 3.57/3.75 (self-load from proof writers). No apply-gap reproduced. |
+| Speed A/B (hard rule) | **PARTIAL — see below.** Laptop release builds: fixed built OK (×2, final md5 `2b3d0783…`); pristine release build starved twice on `bench.lock` (RC124, empty logs — other workers' exclusive holds). Used readload worker's pristine release binary after verifying its tree is byte-identical to the tar (`diff -rq src` clean, Cargo.lock identical, default features include `server`). Rounds 0–2 (3 alternations, 12 workloads incl. in-block, 5 s windows, load 1.17–1.95 at starts) completed; main/main control NOT run (deadline). **Finding: SAMPLE BY fix 1.1–1.8/s vs main 6.3–6.9/s** — root-caused to per-row `dict.get_str` in the new `canon_symbol`; fixed (non-dual keeps O(1) raw bound; `SymRank::build` likewise), unit tests pass, fixed release rebuilt — **but not re-measured before the deadline** (laptop load 5.5 at 08:44Z). All other workloads within noise of main across 3 rounds (insert/multirow/executemany/copy/tx1000pk/txupdate/pointsel/pointsel_ext/scan_hot/scan_cold/inblock). Full 7-alternation + control re-measure of the final binary is REQUIRED before merge. |
+| Gates: fmt, clippy `-D warnings`, targeted ×3, full suite ×2 on dev-02 | fmt clean (dev-03 `cargo fmt` applied, files copied back). Clippy `--all-targets --features server -D warnings` RC=0. Targeted ×3 (constraints/transactions_repl/transactions_pg/update_replication/compression_sql + lib f4_/onc1_/merged_snapshot/compress_after/update_of_staged): all RC=0 ×3 rounds (lib 19 passed/round). **Suite 1: passed=2503 failed=0 ignored=25** (dev-02 slot 2, 06:51–07:17Z). **Suite 2: passed=2503 failed=0 ignored=25** (slot 3, 08:16–08:36Z). Both suites ran the pre-canon-optimisation tree (canon O(1) fix landed ~08:30Z, after suite 2's copy); the final tree was re-verified with targeted f4_/onc1_ subset (6 passed) on dev-03 — a final full-suite on the exact final bytes is still warranted. Known flakes (`stalled_stream_…`, `compress_after_explicit_tx_…` case 7) passed inside both suites + targeted ×3, so no isolated rerun was needed. |
+| Report: append compress4 here; scripts under `tools/review-harness/compress4/` | This section. New scripts: `tools/review-harness/compress4/diff_f4.py`, `speed_c4.py`. Port-patched run copies live only in dev-03 `c4-run/` (disclosed). |
+
+### Audit table (F4 read paths → resolver)
+
+SELECT/WHERE literal+pruning, GROUP BY (typed+generic), ORDER BY
+(`SymRank`), DISTINCT, JOIN, window (ORDER BY and PARTITION BY),
+RETURNING, aggregates, LATEST ON, ASOF, SAMPLE BY, FOR UPDATE: all
+funnel through `SymSnapshot::resolve`/`get_str` (dual-aware) or
+`canon_symbol` (dual-aware). Dense raw-id slot arrays (grouped
+accumulators, `SymRank::Dense`, window counting sort, ASOF gallop
+cursors, window-join scatter) either gate on `!is_dual()` or decline
+per-row/whole-path to generic matchers — verified at each site
+(exec.rs canon callers, dense gates, 28003/28492 `slot_of`, 32369
+counting sort, 42638 BuildTable dense, 47352 wj scatter `get_mut`
+decline, 47838/49288 ASOF gallop decline, 45515 window finish under
+`!has_overlay`). 12 `f4_*` tests cover the 11 reviewer paths + window
+partition; `diff_f4.py` covers them differentially vs PG.
+
+### Known accepted edge of the tag design
+
+Same symbol text staged in the arena AND committed live post-BEGIN:
+literal `resolve` is live-first, so id-comparison paths (JOIN/ASOF
+raw-id matching, typed GROUP BY rep keys) may miss the staged twin —
+it renders correctly wherever rows materialise via `get_str`, and
+aliasing to a *wrong* string is unrepresentable (the F4 bug class).
+Not exercised by consumer_probe/diff_f4 shapes (disjoint A/B texts).
+
+### Cleanup / remains (leader deletes; deletion commands are blocked for this worker)
+
+- dev-03 `~/bench/wt-fix-compress1/`: `c4-src`, `c4-neg` (negco scratch),
+  `c4-pristine`, `c4-target`, `c4-pristine-target`, `c4-run/` (logs:
+  test-f4-*.log, negco4*.log, cp1/cp2.log, onc1-*.log, rbd-*.log,
+  txrb.log, df4*.log, dtx*.log, alter30.log, big1-3.log, targeted-c4.log;
+  binaries are in the target dirs). PG oracle on 23500 was stopped;
+  data dir `c3-pgdata` left in place.
+- dev-02 `~/bench/wt-fix-compress1-srv/`: `c4-src`, `c4-target`,
+  `suite-c4-1.log` + `suite-c4-2.log` (both 2503/0/25).
+- Laptop `~/bench/c4-{fix,pristine}-src`, `~/bench/c4-bin/` (esuyo-fix
+  final md5 `2b3d07832945c879bb6718e510ad17d6`, esuyo-main = copy of
+  readload pristine2s), `/dev/shm/c4-target`, `/dev/shm/c4-pristine-target`
+  (partial), `/dev/shm/c4-speed-results.jsonl` (rounds 0–2).
+- Local temp: `c4-src-fmt.tgz`, `negco4.py`, `c4-suite.sh`,
+  `c4-targeted.sh` under `%LOCALAPPDATA%\Temp\opencode` (copies).
+- Worktree: no git mutations by this worker. `src/sql/exec.rs` remains
+  UU in the leader's index (contention resolved in working copy only).
+  Changed files: `src/sql/catalog.rs`, `src/sql/exec.rs`,
+  `src/sql/explicit_tx.rs`, `src/sql/keyed.rs`, this docs section,
+  `tools/review-harness/compress4/{diff_f4.py,speed_c4.py}`.
+
+### What I did NOT do
+
+- Did NOT complete the speed hard rule: no 7 alternations, no
+  main/main control (deadline + laptop `bench.lock` starvation +
+  load 5.5 at 08:44Z). Rounds 0–2 used the pre-canon-fix fixed
+  binary; the SAMPLE BY regression fix (canon O(1) non-dual path)
+  is unit-tested and rebuilt but **not re-measured**. Re-run
+  `tools/review-harness/compress4/speed_c4.py` (7 rounds + `--control`)
+  on a quiet laptop before merge; treat SAMPLE BY as the regression
+  to clear.
+- Full suites ×2 both passed (2503/0/25 each) but on the
+  pre-canon-optimisation bytes; the exact final tree (canon O(1)
+  fix) got targeted subset verification only. One more full suite
+  on the final bytes is recommended before merge.
+- Did NOT run the isolated flake reruns (stalled_stream pristine
+  comparison; compress_after case-7 ×10 alone): suite 1 (which
+  contains both) passed clean and targeted ×3 passed, so no failure
+  needed triage this round.
+- Did NOT commit/merge (leader does); did NOT touch the leader's git
+  index; did NOT delete targets/test executables (blocked commands —
+  remains listed above for the leader, contrary to MACHINES.md v3's
+  post-run `find … -delete`).
+- F3 (savepoint-rollback upsert residue, diff_pg's sole FAIL) remains
+  accepted/documented from review-onc1 — identical on pristine, not
+  chased.
+
