@@ -1,0 +1,20 @@
+START Fri 18 Dec 08:50:44 UTC 2026 load:  08:50:44 up 12:00,  7 users,  load average: 0.43, 0.51, 2.10
+matrix done, load:  08:56:44 up 12:06,  8 users,  load average: 1.06, 1.84, 2.26
+BUILD_GATEWAY_RC=0
+CHAOS_CLUSTER_61 RC=0 Fri 18 Dec 08:57:45 UTC 2026
+  cleaned up r1 (pid 706252)
+  cleaned up r2 (pid 706669)
+  cleaned up gateway (pid 702551)
+CHAOS_CLUSTER_62 RC=0 Fri 18 Dec 08:58:44 UTC 2026
+  cleaned up r1 (pid 706955)
+  cleaned up r2 (pid 707015)
+  cleaned up gateway (pid 706796)
+CHAOS_RAFT_61 RC=0 Fri 18 Dec 09:00:10 UTC 2026
+  cleaned up 3 (pid 710443)
+  cleaned up gateway (pid 707103)
+  work dir kept at /home/agent/bench/wt-fix-fence1-d3/src/scripts/work_raft_seed61
+CHAOS_RAFT_62 RC=0 Fri 18 Dec 09:01:19 UTC 2026
+  cleaned up 3 (pid 712777)
+  cleaned up gateway (pid 711718)
+  work dir kept at /home/agent/bench/wt-fix-fence1-d3/src/scripts/work_raft_seed62
+DONE_CHAOS Fri 18 Dec 09:01:19 UTC 2026
