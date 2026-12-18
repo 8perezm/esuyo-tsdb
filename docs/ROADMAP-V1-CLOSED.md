@@ -6,7 +6,7 @@ accepted or decided it, or when it was proven not a bug. One line per closed
 item: date closed, short title, severity, evidence. No open finding is moved
 here. Process notes that are now rules are logged the same way.
 
-## Closed findings (90)
+## Closed findings (92)
 
 | Date closed | Short title | Sev | Evidence |
 |---|---|---|---|
@@ -100,6 +100,8 @@ here. Process notes that are now rules are logged the same way.
 | 2026-12-18 | `update_replication::follower_matches_after_update_restart_and_catchup` failed on dev-03: REAL bug (follower interned a new symbol only into a BufWriter, so a restart lost a TxDml update patch) | M | `66a374f` (`fix/slowcpu1`, GO in `docs/review-ss1.md`: repro 0/10 on old tarball, cured 10/10 with only the flush); suite 2,476/0 + 1 load flake, e2e clean on a quiet server |
 | 2026-12-18 | `corrupt column file` reader error under load (500 ms torn-length retry expired) | M | `66a374f` (`fix/soak2`, `live_row_count` complete-row minimum; review GO: 30-min writer + 8 readers 0 findings, unit negative control) |
 | 2026-12-18 | Multi-row `INSERT ... ON CONFLICT DO UPDATE SET sym = EXCLUDED.sym` with new symbols failed with `DataCorrupted` / `XX001 UPDATE patch symbol id does not resolve` | M | `2a596a6` (`fix/onc1`, review GO `docs/review-onc1.md`: pristine repro, 487-statement differential vs PG 18.7 with 276-failure control, replication 30 cycles kill -9, crash 0/200); suite 2,479/0/25, e2e clean. Merge condition recorded for `fix/compress1`. |
+| 2026-12-18 | A Raft node could not be caught up by snapshot once the data passed about 256 MiB (one-frame, in-memory package capped by `MAX_FRAME`; add-node and follower recovery after log purge) | H | `0a2281c` (`fix/snap1`: streamed package v2, chunked with CRC and retries, `PROTO_VERSION` 6; review GO `docs/review-snap2.md`: 74-case fault matrix with negative control, independent 3-node proof 600 MiB add-node + 1.5 GiB purge recovery with kill -9, rolling-upgrade fail-closed, 3 e2e tests with negative controls); suite 2,487/0/25, e2e clean |
+| 2026-12-18 | Wiped-follower recovery stall > 5 min (suspected snapshot bug) | H | root-caused by `docs/snap1.md` snap2 S1 and confirmed in review: NOT a snapshot defect but the 2-node fence/vote deadlock, tracked as its own open row (fix `fix/fence1` running) |
 
 ## Finished job history (moved from the ROADMAP-V1 job table)
 
