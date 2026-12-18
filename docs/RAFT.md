@@ -381,8 +381,8 @@ Total ≈ ≤ 2.7 s worst case, with the
 expected case (detection averaging ~1750 ms at the defaults)
 around ~2 s. Measured on a real 3-node cluster at production
 defaults (leader killed mid-write, time to first ack on the new
-leader): 10 failovers ranged 2.02–2.24 s; the 2.7 s bound above
-is that measured maximum plus roughly 0.5 s of margin, and the
+leader): measured failovers ranged 2.02–2.45 s; the 2.7 s bound above
+leaves roughly 0.25 s of margin over that combined measured maximum, and the
 doc-claim checker (`scripts/doc_checks/check_cluster_claims.py`)
 enforces exactly this 2.7 s bound. The detection segment dominates and scales with the
 election-timeout max, as the budget predicts (lease plus a random

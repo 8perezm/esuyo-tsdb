@@ -1006,10 +1006,10 @@ def main():
         # negative control fails through that bound assertion.
         expect = {"failover_max_s": 0.001, "no_leader_code": "57P03"}
 
-    root = tempfile.mkdtemp(prefix="docex2-claims-")
+    root = tempfile.mkdtemp(prefix="cluster-claims-")
     secret = os.path.join(root, "secret.txt")
     with open(secret, "w") as f:
-        f.write("docex2-cluster-claims-secret\n")
+        f.write("cluster-claims-secret\n")
     ctx = {
         "server": server_bin,
         "gateway": gateway_bin,

@@ -742,7 +742,7 @@ fn admin_cmd(args: &[&str]) -> (ExitStatus, String, String) {
     )
 }
 
-/// D3 (docex): `admin <subcommand> --help` prints that
+/// `admin <subcommand> --help` prints that
 /// subcommand's own help (not the whole top-level server usage),
 /// and the unknown-subcommand error lists every working
 /// subcommand, including backup|restore|verify|verify-data|cluster.

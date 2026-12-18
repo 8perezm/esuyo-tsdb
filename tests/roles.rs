@@ -1455,7 +1455,7 @@ fn noinherit_set_role_and_session_authorization() {
     assert_eq!(sqlstate(&err), "22023", "{err}");
 }
 
-/// D1 (docex): `SET SESSION AUTHORIZATION DEFAULT` and
+/// `SET SESSION AUTHORIZATION DEFAULT` and
 /// `RESET SESSION AUTHORIZATION` restore the authenticated login
 /// user even after a superuser switched the session to another
 /// role, and that switched (non-superuser) session may itself

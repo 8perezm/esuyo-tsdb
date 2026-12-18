@@ -50,7 +50,7 @@ fn engine_is_send_and_sync() {
     assert_send_sync::<Engine>();
 }
 
-/// D2 (docex): an over-cap `generate_series` refusal (53200) must
+/// An over-cap `generate_series` refusal (53200) must
 /// state the true numbers: the row count it would produce and the
 /// 100,000-row expansion cap that actually fired — not claim the
 /// (much larger) per-query memory limit was exceeded when the
