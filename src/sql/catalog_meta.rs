@@ -369,6 +369,11 @@ pub struct TableStats {
     /// replay of the same commit does not double-count. 0 = local path.
     last_delete_txid: AtomicU64,
     last_update_txid: AtomicU64,
+    /// Logical live-row correction after a rolled-back transaction whose
+    /// UPDATE/DELETE ran immediately (and therefore cannot be undone in
+    /// storage). `pg_stat_user_tables.n_live_tup` applies it so a rollback
+    /// does not leave the estimate overstating the pre-block live count.
+    live_adjust: AtomicI64,
 }
 
 impl TableStats {
@@ -401,6 +406,18 @@ impl TableStats {
         }
         self.updates.fetch_add(n as u64, Ordering::Relaxed);
         true
+    }
+
+    /// Correct the logical live count by `delta` (negative when a rollback
+    /// published rows that the caller wants excluded from `n_live_tup`).
+    pub fn add_live_adjust(&self, delta: i64) {
+        if delta != 0 {
+            self.live_adjust.fetch_add(delta, Ordering::Relaxed);
+        }
+    }
+
+    pub fn live_adjust(&self) -> i64 {
+        self.live_adjust.load(Ordering::Relaxed)
     }
 
     pub fn note_vacuum(&self, now_ns: i64) {

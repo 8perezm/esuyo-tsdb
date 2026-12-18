@@ -54,6 +54,17 @@ fn setup(engine: &Engine, seal: bool) {
     engine
         .execute("CREATE TABLE q (ts TIMESTAMP, sym SYMBOL, bid DOUBLE) CLUSTER BY (sym)")
         .expect("create q");
+    load_rows(engine);
+    if seal {
+        engine.execute("SEAL TABLE t").expect("seal t");
+        engine.execute("SEAL TABLE q").expect("seal q");
+    }
+}
+
+/// Insert the fixture rows (and delete the first date, leaving an empty
+/// partition behind). Split out of `setup` so the seeded fuzzer can
+/// restore the exact fixture state between iterations.
+fn load_rows(engine: &Engine) {
     // Three dates; empty partitions are created by INSERTs of other dates
     // and by the DELETE of every row on one date below.
     for (date, n) in [("2026-12-09", 3usize), ("2026-12-10", 4), ("2026-12-11", 3)] {
@@ -92,10 +103,29 @@ fn setup(engine: &Engine, seal: bool) {
     engine
         .execute("DELETE FROM t WHERE ts >= '2026-12-09 00:00:00' AND ts < '2026-12-10 00:00:00'")
         .expect("delete whole date");
-    if seal {
-        engine.execute("SEAL TABLE t").expect("seal t");
-        engine.execute("SEAL TABLE q").expect("seal q");
-    }
+}
+
+/// Restore the fixture state exactly: drop every row the fuzzed
+/// statements inserted into `t`/`q`, then reload the fixture rows.
+///
+/// The seeded fuzzer runs 1000 iterations against three long-lived
+/// engines. Statements executed inside one iteration may legitimately
+/// INSERT rows (e.g. the generated
+/// `INSERT INTO t (ts, sym, qty) VALUES (..., 'AAPL', ...)`), and
+/// BOOLEAN columns now accept NULL (catalog R10), so inserts that omit
+/// the `flag` column succeed. Without a reset those rows accumulate
+/// across iterations: by iteration 561 `t` held 9 'AAPL' rows instead
+/// of the fixture's 4, and the 8-way self-join probe therefore
+/// produced 9^7 * 4 = 19.1M result rows instead of 65k — tripping the
+/// 10s hang detector even though the same query on the same data
+/// takes the same time on pristine main (which rejects the inserts).
+/// Resetting per iteration keeps every iteration's starting state
+/// identical to the fixture the probes were validated on, while
+/// statements within one iteration still see each other's effects.
+fn reset_rows(engine: &Engine) {
+    engine.execute("DELETE FROM t").expect("reset t");
+    engine.execute("DELETE FROM q").expect("reset q");
+    load_rows(engine);
 }
 
 fn run_one(engine: &Engine, sql: &str, ctx: &str) {
@@ -572,6 +602,13 @@ fn seeded_generated_and_mutated_statements() {
     ];
 
     for iter in 0..iterations {
+        // Every iteration starts from the fixture state; see
+        // `reset_rows`. Without this, successful fuzz INSERTs
+        // accumulate and legitimately huge join results trip the
+        // hang detector (19.1M rows).
+        for (engine, _) in &engines {
+            reset_rows(engine);
+        }
         let mut statements = vec![generated(&mut rng)];
         for _ in 0..3 {
             let seed = rng.slice(&seeds);
@@ -586,4 +623,38 @@ fn seeded_generated_and_mutated_statements() {
             }
         }
     }
+}
+
+/// Regression: the exact statement that tripped the hang
+/// detector at seeded-fuzz iteration 561 (note the space in
+/// `c .sym`, preserved from the mutation) must stay fast on the
+/// fixture tables, where the 8-way self-join yields
+/// 4^7 * 4 = 65,536 rows. A planner/executor regression that turned
+/// the hash join into a nested loop over a cross product would blow
+/// past this bound by orders of magnitude; the bound is set with
+/// ~50x margin over the observed debug time (~0.1s) so it only trips
+/// on a genuine blowup, never on host noise. The complementary
+/// failure mode — the fixture state itself growing until the join
+/// legitimately returns 19.1M rows — is covered by the per-iteration
+/// `reset_rows` in the seeded fuzzer above (negative control: with
+/// 9 'AAPL' rows in `t` this same statement takes ~9s in a debug
+/// build and produces 19,131,876 rows).
+#[test]
+fn eight_way_self_join_on_fixture_is_fast() {
+    let engine = Engine::in_memory();
+    setup(&engine, false);
+    let sql = "SELECT a.sym FROM t a JOIN t b ON a.sym=b.sym JOIN t c ON b.sym=c .sym \
+               JOIN t d ON c.sym=d.sym JOIN t e ON d.sym=e.sym JOIN q f ON e.sym=f.sym \
+               JOIN t g ON f.sym=g.sym JOIN t h ON g.sym=h.sym";
+    let start = Instant::now();
+    let res = engine.execute(sql).expect("8-way self-join");
+    let elapsed = start.elapsed();
+    match res {
+        QueryResult::Rows(rs) => assert_eq!(rs.row_count(), 65_536, "8-way self-join row count"),
+        QueryResult::Command { .. } => panic!("8-way self-join returned a command result"),
+    }
+    assert!(
+        elapsed < Duration::from_secs(5),
+        "8-way self-join on the small fixture took {elapsed:?} (bound 5s)"
+    );
 }

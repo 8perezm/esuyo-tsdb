@@ -1606,7 +1606,7 @@ impl Engine {
         }
         let (mut stmt, extras) = self.parse_one(sql)?;
         let overlay = pg_compat::maybe_refresh(self, sql)?;
-        pg_compat::rewrite_statement(self, &mut stmt)?;
+        pg_compat::rewrite_statement_maybe(self, &mut stmt, sql)?;
         // N4b: evaluate sequence functions against the leader allocator and
         // the session's currval, replacing them with integer literals before
         // the planner sees them. This must happen after the read-only fast
@@ -2284,19 +2284,36 @@ impl Engine {
                 return Ok((r, ExecStats::default()));
             }
         }
-        // Read-your-own-writes: intern this session's staged symbol
-        // strings BEFORE the dict snapshot so partition pruning and
-        // attribute selection resolve symbols that exist only in
-        // staged rows (append-only interning; see explicit_tx.rs).
-        if self.explicit_tx_is_active_current() {
-            let sid = sequences::current_session_id();
-            self.explicit_tx_preintern_staged(sid);
-        }
+        // Read-your-own-writes: this session's staged symbol strings
+        // must resolve in the dict snapshot (partition pruning and
+        // attribute selection must not short-circuit a scan whose
+        // only matching rows are staged). Standalone nodes intern
+        // them into the live dictionary (append-only; see
+        // explicit_tx.rs). Replicated nodes must NOT: interning at
+        // execution time assigns live ids ahead of the commit
+        // record's log position while followers intern at apply in
+        // log order, permanently diverging the dictionaries (and
+        // failing the CompressPartition layout fence after the next
+        // seal). Replicated nodes instead take a detached-overlay
+        // snapshot (`explicit_tx_staged_snapshot`).
         // A catalog-refreshing caller passes its merged snapshot
         // (database + virtual-catalog overlay) so literals and
         // virtual-table ids resolve in one id space; everyone else
         // takes a fresh database snapshot.
-        let dict = dict_override.unwrap_or_else(|| self.symbol_snapshot());
+        let dict = if let Some(d) = dict_override {
+            d
+        } else if self.explicit_tx_is_active_current() {
+            let sid = sequences::current_session_id();
+            if self.replication().is_some() {
+                self.explicit_tx_staged_snapshot(sid)
+                    .unwrap_or_else(|| self.symbol_snapshot())
+            } else {
+                self.explicit_tx_preintern_staged(sid);
+                self.symbol_snapshot()
+            }
+        } else {
+            self.symbol_snapshot()
+        };
         let now_ns = value::now_ns();
         let mut stats = ExecStats {
             cancel_token: token.clone(),
@@ -2497,14 +2514,30 @@ impl Engine {
                     let table_name = built.handle.name().to_string();
                     self.explicit_tx_stage(sid, &table_name, built.partitions)?;
                     let result = if built.capture_returning {
-                        QueryResult::Rows(exec::returning_result(
-                            self,
-                            &built.schema,
-                            &insert.returning,
-                            &built.returning_cols,
-                            built.total as usize,
-                            now_ns,
-                        )?)
+                        // Replicated staged RETURNING resolves through
+                        // the detached-overlay snapshot built by
+                        // `build_insert_partitions` (live dictionary
+                        // untouched until the commit applies).
+                        let rs = match &built.returning_snapshot {
+                            Some(snapshot) => exec::returning_result_in(
+                                self,
+                                &built.schema,
+                                &insert.returning,
+                                &built.returning_cols,
+                                built.total as usize,
+                                now_ns,
+                                snapshot,
+                            )?,
+                            None => exec::returning_result(
+                                self,
+                                &built.schema,
+                                &insert.returning,
+                                &built.returning_cols,
+                                built.total as usize,
+                                now_ns,
+                            )?,
+                        };
+                        QueryResult::Rows(rs)
                     } else {
                         QueryResult::Command {
                             tag: "INSERT".to_string(),

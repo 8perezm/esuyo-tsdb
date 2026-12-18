@@ -1528,8 +1528,10 @@ pub fn cast_scalar(s: ScalarRef<'_>, target: SqlType, dict: &SymSnapshot) -> Res
             ))),
         },
         // PG: bool -> text renders `true`/`false` (the `t`/`f` form is
-        // only bool's output function, not its text cast).
-        SqlType::Text | SqlType::Symbol => match s {
+        // only bool's output function, not its text cast). TypedText
+        // targets (name/int2vector/oidvector catalog columns) render
+        // like text too.
+        SqlType::Text | SqlType::Symbol | SqlType::TypedText(_, _) => match s {
             ScalarRef::Bool(b) => Ok(Value::Text(if b { "true" } else { "false" }.to_string())),
             _ => match scalar_to_text_string(s, dict) {
                 Some(text) => Ok(Value::Text(text)),
@@ -1643,7 +1645,7 @@ pub fn cast_scalar(s: ScalarRef<'_>, target: SqlType, dict: &SymSnapshot) -> Res
 /// element texts (`None` for NULL elements). Bare text without braces
 /// is a single-element array. Backslash escapes inside quoted
 /// elements follow PostgreSQL's input rules.
-fn parse_pg_array_literal(text: &str) -> Result<Vec<Option<String>>> {
+pub(crate) fn parse_pg_array_literal(text: &str) -> Result<Vec<Option<String>>> {
     let t = text.trim();
     if !t.starts_with('{') {
         return Ok(vec![Some(t.to_string())]);
@@ -1841,7 +1843,12 @@ fn cast_expr_scalar(
             _ => cast_scalar(s, target, dict),
         };
     }
-    if source == SqlType::Date && matches!(target, SqlType::Text | SqlType::Symbol) {
+    if source == SqlType::Date
+        && matches!(
+            target,
+            SqlType::Text | SqlType::Symbol | SqlType::TypedText(_, _)
+        )
+    {
         return match s {
             ScalarRef::Null => Ok(Value::Null),
             ScalarRef::Timestamp(ns) => Ok(Value::Text(format_date_ns(ns))),
@@ -1850,7 +1857,10 @@ fn cast_expr_scalar(
     }
     // TIME / TIMESTAMPTZ travel as Timestamp scalars; the source type
     // decides the conversion (session-zone wall clock for TIMESTAMPTZ).
-    if matches!(target, SqlType::Text | SqlType::Symbol) {
+    if matches!(
+        target,
+        SqlType::Text | SqlType::Symbol | SqlType::TypedText(_, _)
+    ) {
         if source == SqlType::Time {
             return match s {
                 ScalarRef::Null => Ok(Value::Null),
@@ -2573,8 +2583,44 @@ pub fn format_type_name(oid: i64) -> String {
         1082 => "date".into(),
         114 => "json".into(),
         3802 => "jsonb".into(),
+        1083 => "time without time zone".into(),
+        1266 => "time with time zone".into(),
+        1115 => "timestamp without time zone[]".into(),
+        1182 => "date[]".into(),
+        1183 => "time without time zone[]".into(),
+        1185 => "timestamp with time zone[]".into(),
+        1186 => "interval".into(),
+        1187 => "interval[]".into(),
+        1231 => "numeric[]".into(),
+        2951 => "uuid[]".into(),
+        199 => "json[]".into(),
+        3807 => "jsonb[]".into(),
+        22 => "int2vector".into(),
+        30 => "oidvector".into(),
+        1006 => "int2vector[]".into(),
+        1013 => "oidvector[]".into(),
+        18 => "\"char\"".into(),
+        1002 => "\"char\"[]".into(),
+        1041 => "inet[]".into(),
+        2210 => "regclass[]".into(),
+        24 => "regproc".into(),
+        2206 => "regtype".into(),
+        1000 => "boolean[]".into(),
+        1005 => "smallint[]".into(),
+        1007 => "integer[]".into(),
+        1016 => "bigint[]".into(),
+        1021 => "real[]".into(),
+        1022 => "double precision[]".into(),
+        1009 => "text[]".into(),
+        1014 => "character[]".into(),
+        1015 => "character varying[]".into(),
+        1028 => "oid[]".into(),
+        1003 => "name[]".into(),
         0 => "unknown".into(),
-        other => format!("oid {other}"),
+        other => match crate::types::pg_array_elem_name(other as u32) {
+            Some(elem) => format!("{elem}[]"),
+            None => format!("oid {other}"),
+        },
     }
 }
 
@@ -2624,6 +2670,10 @@ pub fn format_type_with_typmod(oid: i64, typmod: i64) -> String {
         }
         1043 => format!("character varying({})", typmod - 4),
         1042 => format!("character({})", typmod - 4),
+        1083 => format!("time({typmod}) without time zone"),
+        1114 => format!("timestamp({typmod}) without time zone"),
+        1184 => format!("timestamp({typmod}) with time zone"),
+        1266 => format!("time({typmod}) with time zone"),
         _ => format_type_name(oid),
     }
 }
@@ -2868,6 +2918,50 @@ pub fn apply_function_scalar(
         // `ARRAY[...]` constructor (planned under this synthetic
         // name): elements are cast to the array's element type and
         // rendered as a PostgreSQL array literal.
+        "__array_elem" => {
+            // Runtime element access for catalog array/vector columns
+            // 1-based index, NULL when out of range or the
+            // index/array is NULL. Vector columns like int2vector/oidvector
+            // are stored space-separated (`1 2`); true arrays use braces.
+            let root_arg = args.first().copied().unwrap_or(ScalarRef::Null);
+            let idx_arg = args.get(1).copied().unwrap_or(ScalarRef::Null);
+            if root_arg.is_null() || idx_arg.is_null() {
+                return Ok(Value::Null);
+            }
+            let idx = match scalar_as_i64(idx_arg) {
+                Some(i) if i >= 1 => i,
+                _ => return Ok(Value::Null),
+            };
+            let Some(text) = scalar_to_text_string(root_arg, dict) else {
+                return Ok(Value::Null);
+            };
+            let trimmed = text.trim();
+            let elems: Vec<Option<String>> = if trimmed.starts_with('{') {
+                parse_pg_array_literal(trimmed)?
+            } else {
+                trimmed
+                    .split_whitespace()
+                    .map(|tok| Some(tok.to_string()))
+                    .collect()
+            };
+            match elems.get((idx - 1) as usize) {
+                Some(Some(s)) => match s.trim().parse::<i64>() {
+                    Ok(v) => Ok(Value::Long(v)),
+                    Err(_) => Ok(Value::Text(s.clone())),
+                },
+                _ => Ok(Value::Null),
+            }
+        }
+        "__expandarray_record" => {
+            // pgjdbc's bare `_pg_expandarray(key)` projection:
+            // render the `(value, ordinality)` record from the two joined
+            // catalog columns.
+            let x = args.first().copied().unwrap_or(ScalarRef::Null);
+            let n = args.get(1).copied().unwrap_or(ScalarRef::Null);
+            let xs = scalar_to_text_string(x, dict).unwrap_or_default();
+            let ns = scalar_to_text_string(n, dict).unwrap_or_default();
+            Ok(Value::Text(format!("({xs},{ns})")))
+        }
         "__array_ctor" => {
             let elem_ty = match ty {
                 SqlType::Array(oid) => SqlType::from_array_oid(oid)
@@ -4070,7 +4164,30 @@ pub fn apply_function_scalar(
                         })
                 })
                 .unwrap_or_else(|| ident.bootstrap_user.clone());
-            Ok(Value::Text(format!("{{{owner}=arwdDxt/{owner}}}")))
+            // Per-object-type default letters (PostgreSQL acldefault_sql):
+            // relations get the full table privileges, namespaces and
+            // types only USAGE+CREATE. Returning the relation set for
+            // 'n'/'T' made pg_dump compare unequal against real PG
+            // ACLs.
+            let objtype = args
+                .first()
+                .and_then(|a| scalar_to_text_string(*a, dict))
+                .unwrap_or_default();
+            // sequences grant the
+            // owner U ('S'; lowercase 's' gives rwU), functions grant
+            // EXECUTE to PUBLIC and the owner ('f'), databases grant
+            // CONNECT/TEMPORARY to PUBLIC and CREATE+CONNECT+TEMPORARY to
+            // the owner ('d'). Relations keep the PG16-targeted set used
+            // by the information_schema fixtures (PG18 adds 'm').
+            let body = match objtype.chars().next() {
+                Some('n') | Some('T') => format!("{owner}=UC/{owner}"),
+                Some('S') => format!("{owner}=U/{owner}"),
+                Some('s') => format!("{owner}=rwU/{owner}"),
+                Some('f') => format!("=X/{owner},{owner}=X/{owner}"),
+                Some('d') => format!("=Tc/{owner},{owner}=CTc/{owner}"),
+                _ => format!("{owner}=arwdDxt/{owner}"),
+            };
+            Ok(Value::Text(format!("{{{body}}}")))
         }
         "tableoid" => {
             // Internal scalar backing the `alias.tableoid`
@@ -4110,6 +4227,13 @@ pub fn apply_function_scalar(
                 Some(n) => Value::Text(n),
                 None => Value::Null,
             })
+        }
+        "pg_table_is_visible" => {
+            let x = args.first().copied().unwrap_or(ScalarRef::Null);
+            match scalar_as_i64(x) {
+                None => Ok(Value::Null),
+                Some(oid) => Ok(Value::Bool(super::pg_compat::relation_oid_is_visible(oid))),
+            }
         }
         "has_table_privilege" | "has_any_column_privilege" | "has_column_privilege" => {
             // Forms: (table, priv), (table, column, priv),
@@ -4198,7 +4322,6 @@ pub fn apply_function_scalar(
         | "has_schema_privilege"
         | "has_type_privilege"
         | "has_sequence_privilege"
-        | "pg_table_is_visible"
         | "pg_type_is_visible"
         | "pg_function_is_visible"
         | "pg_operator_is_visible"
@@ -4211,7 +4334,32 @@ pub fn apply_function_scalar(
         | "pg_ts_template_is_visible"
         | "pg_opfamily_is_visible"
         | "pg_statistics_obj_is_visible" => Ok(Value::Bool(true)),
-        "pg_get_indexdef" | "pg_get_constraintdef" => {
+        "pg_get_indexdef" => {
+            let oid = args.first().copied().and_then(scalar_as_i64);
+            let def = oid.and_then(super::catalog_meta::definition);
+            let colno = args.get(1).copied().and_then(scalar_as_i64).unwrap_or(0);
+            match (def, colno) {
+                (None, _) => Ok(Value::Null),
+                (Some(def), 0) => Ok(Value::Text(def)),
+                (Some(def), n) if n > 0 => {
+                    // R8: 3-arg form returns just the n-th key column. The
+                    // registry stores `... USING btree (a, b)`; pull the
+                    // parenthesised key list and select the n-th item.
+                    let inner = def
+                        .rfind('(')
+                        .and_then(|open| def[open + 1..].split(')').next())
+                        .map(str::to_string);
+                    let picked = inner.and_then(|list| {
+                        list.split(',')
+                            .nth((n - 1) as usize)
+                            .map(|s| s.trim().to_string())
+                    });
+                    Ok(picked.map_or(Value::Null, Value::Text))
+                }
+                (Some(_), _) => Ok(Value::Null),
+            }
+        }
+        "pg_get_constraintdef" => {
             // Definitions are published by the catalog view builder
             // alongside the pg_index / pg_constraint rows, so a client
             // reading those rows gets the matching definition. Objects
@@ -4362,9 +4510,18 @@ pub fn apply_function_scalar(
                 return Ok(Value::Bool(all));
             }
             let mut saw_null = false;
+            // True array literals are comma-separated; catalog key
+            // vectors (`'1 2 3'` for int2vector/oidvector) are
+            // space-separated without braces.
+            let comma_list = t.starts_with('{');
+            let tokens: Vec<&str> = if comma_list {
+                inner.split(',').collect()
+            } else {
+                inner.split_whitespace().collect()
+            };
             let mut saw_true = false;
             let mut saw_false = false;
-            for raw in inner.split(',') {
+            for raw in tokens {
                 let tok = raw.trim();
                 let (elem, quoted) = if let Some(q) = tok.strip_prefix('"') {
                     (
@@ -5216,7 +5373,9 @@ impl<'a> Vector<'a> {
         match self {
             Vector::Const(v) => value_scalar(v),
             Vector::BoolSlice(v) => match v.get(i) {
-                Some(b) => ScalarRef::Bool(*b != 0),
+                Some(b) => {
+                    crate::types::bool_from_stored(*b).map_or(ScalarRef::Null, ScalarRef::Bool)
+                }
                 None => ScalarRef::Null,
             },
             Vector::BoolVec(v) => match v.get(i) {
@@ -5689,18 +5848,21 @@ pub fn build_typed_vector(values: Vec<Value>, ty: SqlType) -> Result<Vector<'sta
                 })
                 .collect(),
         ),
-        SqlType::Text | SqlType::Symbol | SqlType::Json | SqlType::Jsonb | SqlType::Array(_) => {
-            Vector::TextVec(
-                values
-                    .into_iter()
-                    .map(|v| match v {
-                        Value::Null => None,
-                        Value::Text(s) => Some(s),
-                        other => other.to_text(),
-                    })
-                    .collect(),
-            )
-        }
+        SqlType::Text
+        | SqlType::Symbol
+        | SqlType::TypedText(_, _)
+        | SqlType::Json
+        | SqlType::Jsonb
+        | SqlType::Array(_) => Vector::TextVec(
+            values
+                .into_iter()
+                .map(|v| match v {
+                    Value::Null => None,
+                    Value::Text(s) => Some(s),
+                    other => other.to_text(),
+                })
+                .collect(),
+        ),
         SqlType::Null => Vector::TextVec(values.into_iter().map(|_| None).collect()),
         SqlType::Uuid => Vector::UuidVec(
             values
@@ -5798,7 +5960,7 @@ impl F64Col<'_> {
 
 /// Boolean column view for typed kernels.
 pub(crate) enum BoolCol<'a> {
-    /// Borrowed storage bytes (0/1, never NULL).
+    /// Borrowed storage bytes (0=false, 1=true, 2=NULL sentinel).
     Slice(&'a [u8]),
     /// Owned values.
     Opt(&'a [Option<bool>]),
@@ -5810,7 +5972,7 @@ impl BoolCol<'_> {
     #[inline(always)]
     pub(crate) fn get(&self, i: usize) -> Option<bool> {
         match self {
-            BoolCol::Slice(s) => Some(s[i] != 0),
+            BoolCol::Slice(s) => crate::types::bool_from_stored(s[i]),
             BoolCol::Opt(s) => s[i],
             BoolCol::Const(c) => *c,
         }
@@ -7021,7 +7183,10 @@ fn typed_unary(
 /// Materialize a boolean vector as a tri-state mask (fallback path).
 fn vector_to_tri(v: &Vector<'_>, chunk: &ChunkView<'_>) -> Vec<i8> {
     match v {
-        Vector::BoolSlice(s) => s.iter().map(|&b| tri_hit(b != 0)).collect(),
+        Vector::BoolSlice(s) => s
+            .iter()
+            .map(|&b| crate::types::bool_from_stored(b).map_or(-1, tri_hit))
+            .collect(),
         Vector::BoolVec(s) => s
             .iter()
             .map(|o| match o {
@@ -7058,7 +7223,10 @@ fn is_null_tri(v: &Vector<'_>, negated: bool, len: usize) -> Vec<i8> {
     let hit = |is_null: bool| tri_hit(is_null != negated);
     match v {
         Vector::Const(cv) => vec![hit(cv.is_null()); len],
-        Vector::BoolSlice(s) => s.iter().map(|_| hit(false)).collect(),
+        Vector::BoolSlice(s) => s
+            .iter()
+            .map(|&b| hit(crate::types::bool_from_stored(b).is_none()))
+            .collect(),
         Vector::BoolVec(s) => s.iter().map(|o| hit(o.is_none())).collect(),
         Vector::LongSlice(s) | Vector::TimestampSlice(s) => {
             s.iter().map(|&x| hit(x == LONG_NULL)).collect()

@@ -891,8 +891,8 @@ fn encode_columns(out: &mut Vec<u8>, columns: &[ColumnData]) -> Result<usize> {
             ColumnData::Bool(v) => {
                 w_u8(out, TAG_BOOL);
                 for &b in v {
-                    if b > 1 {
-                        return Err(corrupt("bool value > 1"));
+                    if b > crate::types::BOOL_NULL {
+                        return Err(corrupt("bool value > 2"));
                     }
                     w_u8(out, b);
                 }
@@ -2099,8 +2099,8 @@ fn decode_columns(r: &mut Reader) -> Result<Vec<ColumnData>> {
                 let mut v = Vec::with_capacity(rows);
                 for _ in 0..rows {
                     let b = r.u8()?;
-                    if b > 1 {
-                        return Err(corrupt("bool value > 1 in log"));
+                    if b > crate::types::BOOL_NULL {
+                        return Err(corrupt("bool value > 2 in log"));
                     }
                     v.push(b);
                 }
