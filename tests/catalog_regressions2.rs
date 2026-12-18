@@ -1,4 +1,4 @@
-//! Regression tests for the real-client re-review .
+//! Regression tests for real-client compatibility .
 //!
 //! Every query is the verbatim minimal repro from N1–N16/D7. They run
 //! against the in-process pgwire server with a tokio-postgres client so the
@@ -31,7 +31,7 @@ async fn start(setup: &[&str]) -> (Client, ServerHandle) {
         .port(addr.port())
         .user("esuyo")
         .dbname("esuyo")
-        .application_name("review_catalog2");
+        .application_name("catalog_regressions2");
     let (client, connection) = ccfg.connect(NoTls).await.expect("connect");
     tokio::spawn(async move {
         let _ = connection.await;
@@ -61,7 +61,7 @@ fn flat(r: &[Vec<Option<String>>]) -> Vec<String> {
 }
 
 /// N1: psycopg/SQLAlchemy's type introspection query cannot connect without
-/// to_regtype(). Exact minimal repro from the review.
+/// to_regtype(). Exact minimal repro.
 #[tokio::test(flavor = "multi_thread")]
 async fn n1_to_regtype_connect_query() {
     let (client, _server) = start(&[]).await;
@@ -588,7 +588,7 @@ async fn asyncpg_pg_type_rows_present() {
         ("_oid", 1028, 26),
         ("inet", 869, 0),
         // OID 705 (unknown): bare `SELECT ?` results carry it; pgjdbc
-        // TypeInfoCache NPEs when pg_type has no 705 row (tz9 F3).
+        // TypeInfoCache NPEs when pg_type has no 705 row.
         ("unknown", 705, 0),
         ("bytea", 17, 0),
         ("_bytea", 1001, 17),
@@ -615,7 +615,7 @@ async fn asyncpg_pg_type_rows_present() {
     }
 }
 
-/// F1 (review-constraints4): a secondary UNIQUE index created with
+/// A secondary UNIQUE index created with
 /// CREATE UNIQUE INDEX must appear in pg_index/pg_class reflection
 /// alongside the PK index, mirroring pgjdbc getIndexInfo's join.
 #[tokio::test(flavor = "multi_thread")]
@@ -690,7 +690,7 @@ async fn f1_secondary_unique_index_reflected() {
 /// N16: rolled-back DML keeps the cumulative counters but must not leave
 /// `n_live_tup` overstating the (empty) table.
 ///
-/// Merge note (catalog5): main's transactional staging publishes rows
+/// main's transactional staging publishes rows
 /// (and their stat counters) only at COMMIT, so a rolled-back block
 /// counts nothing at all — verified identical (0,0,0,0) on pristine
 /// main. The merge keeps main's behaviour, so the counters are all
@@ -719,12 +719,12 @@ async fn n16_rollback_live_tup_zero() {
     );
 }
 
-/// review-tz2 N8: `pg_type` must publish every common temporal / array / JSON
+/// `pg_type` must publish every common temporal / array / JSON
 /// type with its real PostgreSQL oid, typlen, typcategory, typelem and
 /// typarray. pgjdbc resolves type names (N10) and asyncpg array codecs from
 /// exactly these rows.
 #[tokio::test(flavor = "multi_thread")]
-async fn tz_n8_pg_type_temporal_and_array_rows() {
+async fn pg_type_temporal_and_array_rows() {
     let (client, _server) = start(&[]).await;
     // oid, typname, typlen, typcategory, typelem, typarray
     let want: &[(i64, &str, &str, &str, &str, &str)] = &[
@@ -789,12 +789,12 @@ async fn tz_n8_pg_type_temporal_and_array_rows() {
     }
 }
 
-/// review-tz2 N9: clients that send no parameter OID hints (asyncpg) must get
+/// Clients that send no parameter OID hints (asyncpg) must get
 /// a typed ParameterDescription rather than OID 705. Casts and comparisons
 /// against typed columns are unambiguous; context-free placeholders stay
 /// unknown and explicit client hints are never overwritten.
 #[tokio::test(flavor = "multi_thread")]
-async fn tz_n9_parameter_type_inference() {
+async fn parameter_type_inference_from_columns() {
     let engine = Engine::in_memory();
     engine
         .execute("CREATE TABLE tzp (ts TIMESTAMPTZ, d DATE, tm TIME, sym SYMBOL)")
@@ -811,7 +811,7 @@ async fn tz_n9_parameter_type_inference() {
             .unwrap_or_else(|e| panic!("prepare {sql}: {e}"));
         assert_eq!(p.param_types, vec![want], "{sql}: {p:?}");
     }
-    // review-catalog3 R2: DATE/TIME column comparisons now infer their real
+    // DATE/TIME column comparisons now infer their real
     // declared OIDs (1082/1083) instead of leaving the parameter unknown.
     for (sql, want) in [
         ("SELECT sym FROM tzp WHERE d = $1", Some(1082)),
@@ -832,7 +832,7 @@ async fn tz_n9_parameter_type_inference() {
         .prepare_typed("SELECT sym FROM tzp WHERE ts >= $1", &[Some(1114)])
         .expect("prepare hinted");
     assert_eq!(p.param_types, vec![Some(1114)], "explicit hint: {p:?}");
-    // catalog8 4c: OID 0 means "unspecified" in the wire protocol
+    // OID 0 means "unspecified" in the wire protocol
     // (pgjdbc sends a 0 slot per parameter at Parse); it must not
     // block inference, or pgjdbc encodes setDate values as
     // timestamp text that DATE columns reject.

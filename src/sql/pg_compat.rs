@@ -202,7 +202,7 @@ impl crate::Engine {
     /// [`Self::inferred_param_count_types`] for a statement the caller
     /// has already parsed (the pgwire Parse path parses once for
     /// validation, then infers; re-parsing there cost a full sqlparser
-    /// pass per unnamed-protocol execution — catalog7 point-select
+    /// pass per unnamed-protocol execution for point selects
     /// regression measured −9.2% ops vs pristine main).
     pub fn inferred_param_count_types_parsed(
         &self,
@@ -238,11 +238,11 @@ impl crate::Engine {
             .collect();
         // asyncpg sends no parameter OIDs: infer typed slots from explicit
         // casts and column comparisons so ParameterDescription is not OID 705.
-        // catalog10 note: param inference is NOT skipped on the
-        // prescan-skip path. Measured cost is ~0.11us/call (catalog9
+        // Param inference is not skipped on the
+        // prescan-skip path. Measured cost is ~0.11us/call
         // phase timing), far below the rewrite cost the prescan
         // removes, while skipping it breaks typed ParameterDescription
-        // for asyncpg/pgjdbc (tz_n9, catalog8 4c: pgjdbc sends OID 0
+        // for asyncpg/pgjdbc (pgjdbc sends OID 0
         // slots and relies on inference for DATE/TIMESTAMP encoding).
         infer_param_types(&stmt, self, &mut hints);
         // Plan with dummy literals; unknown-typed slots are tried as
@@ -634,7 +634,7 @@ fn column_param_oid(col: &crate::ColumnDef) -> u32 {
 
 /// PG parameter OID for an explicit cast target (`$1::timestamptz`,
 /// `$1::int4`, `$1::jsonb`, `$1::text[]`, ...). Mirrors PostgreSQL's
-/// parse-time parameter typing (review finding R2).
+/// parse-time parameter typing.
 fn data_type_param_oid(dt: &sast::DataType) -> Option<u32> {
     // Text-family spellings all collapse to SqlType::Text internally;
     // distinguish them from the declared type token.
@@ -783,7 +783,7 @@ fn from_table_columns(
 /// [`from_table_columns`]) plus the UPDATE/INSERT target table.
 /// Inference never resolves columns of any other table, so gathering
 /// every user table (catalog snapshot + per-table schema clones +
-/// OID assignment) on each Parse was pure overhead — catalog7
+/// OID assignment) on each Parse was pure overhead
 /// point-select regression.
 fn referenced_table_names(stmt: &sast::Statement) -> Vec<String> {
     fn push_name(out: &mut Vec<String>, name: &sast::ObjectName) {
@@ -862,7 +862,7 @@ fn infer_param_types(stmt: &sast::Statement, engine: &crate::Engine, hints: &mut
     // and can report the real column type. Leaving Some(0) in place
     // made every pgjdbc parameter report OID 705, and pgjdbc then
     // encoded e.g. setDate values as timestamp text (`2024-06-15
-    // +01`) that no DATE column accepts (tz9 F3 / catalog8 4c).
+    // +01`) that no DATE column accepts.
     for h in hints.iter_mut() {
         if *h == Some(0) {
             *h = None;
@@ -1789,8 +1789,8 @@ fn format_ts_full(ns: i64) -> String {
     }
 }
 
-/// --- catalog10 prescan ---------------------------------------------------
-/// Cheap case-insensitive SQL-text prescan (catalog10 step 1): when the
+/// --- SQL-text prescan ---------------------------------------------------
+/// Cheap case-insensitive SQL-text prescan: when the
 /// text contains none of the trigger tokens below, `rewrite_statement`
 /// is skipped entirely and the parsed statement is used as-is.
 ///
@@ -1936,7 +1936,7 @@ pub(crate) fn rewrite_statement(engine: &crate::Engine, stmt: &mut sast::Stateme
     // The relation an unqualified `tableoid` resolves to (pg_dump's pg_type
     // query uses a bare `tableoid`, not `<alias>.tableoid`). Resolve it once
     // from the outermost FROM relation so the expression walker can fold it.
-    // Lazy (catalog9 F1): the fold in `rewrite_expr` only fires for a bare
+    // Lazy: the fold in `rewrite_expr` only fires for a bare
     // `tableoid` identifier on a catalog-only statement, so resolve the OID
     // only then. `table_oid` snapshots and sorts the whole user catalog
     // (lock + clones + hash maps) and ran on every statement — measured
@@ -2491,7 +2491,7 @@ fn expand_select(
                         if top_level {
                             // PostgreSQL returns one record column
                             // for a bare expandarray projection
-                            // (review_catalog4 r4); the attnum-only
+                            // the attnum-only
                             // form plus a leaked sibling column
                             // broke that shape.
                             *expr = make_call(
@@ -5622,7 +5622,7 @@ fn pg_size_literal(engine: &crate::Engine, fname: &str, arg: &sast::Expr) -> Opt
     }
 }
 
-#[allow(clippy::too_many_arguments)] // merged HEAD+main signature (catalog8)
+#[allow(clippy::too_many_arguments)] // merged signature
 fn rewrite_expr(
     engine: &crate::Engine,
     expr: &mut sast::Expr,
@@ -5643,7 +5643,7 @@ fn rewrite_expr(
             if let Some(oid) = bare_tableoid_oid {
                 // Same `tableoid(oid)` call form as the qualified
                 // path below so the column keeps its name and its
-                // Int (OID) wire type (review_catalog4 r9).
+                // Int (OID) wire type.
                 *expr = make_one_arg_call(
                     "tableoid",
                     sast::Expr::Value(sast::Value::Number(oid.to_string(), false).into()),
@@ -5849,7 +5849,7 @@ fn rewrite_expr(
             // pgjdbc selects a boolean comparison (`relkind = 'c'`), while
             // pg_dump's pg_type query selects the bare `relkind` column
             // (text) inside a CASE. Preserve each shape's result type so
-            // the surrounding CASE/coalesce branches still unify.
+            // the enclosing CASE/coalesce branches still unify.
             let compact: String = text.chars().filter(|c| !c.is_whitespace()).collect();
             let is_bool_cmp = compact.contains("relkind=")
                 || compact.contains("=relkind")
@@ -6014,8 +6014,8 @@ fn rewrite_expr(
                     // Catalog key-vector subscripts (`conkey[1]` in
                     // psql \d+, `indoption[i]` in pgjdbc) execute for
                     // real via the planner's `__array_subscript`
-                    // lowering — leave them untouched (constraints4
-                    // F7/F8). Other subscripts still degrade below.
+                    // lowering — leave them untouched
+                    // Other subscripts still degrade below.
                     if matches!(
                         root_col.as_deref(),
                         Some("conkey" | "indkey" | "indoption" | "indclass" | "indcollation")
@@ -6042,7 +6042,7 @@ fn rewrite_expr(
                                 .unwrap_or_else(null_expr),
                             // Non-literal subscript of a catalog array/vector
                             // column (e.g. `indkey[pos]`): resolve the element at
-                            // runtime instead of collapsing to NULL (review R4).
+                            // runtime instead of collapsing to NULL.
                             _ => make_call("__array_elem", vec![root_ref.clone(), idx_ref.clone()]),
                         };
                         Some(elem)
@@ -6166,7 +6166,7 @@ fn rewrite_expr(
             if let sast::Expr::Value(v) = inner.as_ref() {
                 if let Some(text) = v.value.clone().into_string() {
                     // Known builtin input/output names resolve to their
-                    // real PG OIDs (review R7 follow-up), bare or
+                    // real PG OIDs, bare or
                     // schema-qualified, so catalog comparisons such as
                     // `typinput = 'boolin'::regproc` and
                     // `typinput = 'pg_catalog.array_in'::regproc` hold.
@@ -6220,7 +6220,7 @@ fn rewrite_expr(
             }
         }
         // `(<expr>::regtype)::text` / `::varchar`: PostgreSQL renders a
-        // regtype OID as format_type(oid, -1) (review R7). Clients such as
+        // regtype OID as format_type(oid, -1). Clients such as
         // pgjdbc compare `t.typname` against `format_type(...)`, which is
         // emitted as this nested cast shape.
         if matches!(head, "TEXT" | "VARCHAR" | "BPCHAR") {
@@ -9021,7 +9021,7 @@ const VIRTUAL_NAMES: &[&str] = &[
     // pg_dump reads security labels from this view; we have none to emit
     // (appended last so every oid above stays stable).
     "pg_seclabels",
-    // information_schema constraint/trigger views (review M4). The
+    // information_schema constraint/trigger views. The
     // CHECK-constraints view is populated on main (declared CHECK
     // constraints); appended last so every oid above stays stable.
     "check_constraints",
@@ -9051,7 +9051,7 @@ pub(crate) fn is_information_schema_relation(name: &str) -> bool {
 
 /// Whether a relation OID is visible for an unqualified lookup
 /// (`pg_table_is_visible`): information_schema relations are not in
-/// the default search_path (review finding R5).
+/// the default search_path.
 pub(crate) fn relation_oid_is_visible(oid: i64) -> bool {
     let lo = 100_000i64;
     let hi = lo + VIRTUAL_NAMES.len() as i64;
@@ -9335,7 +9335,7 @@ fn generated_catalog_schema(name: &str) -> Option<Vec<ColumnDef>> {
             out.push(col(n, ty));
         }
     }
-    // `pg_index.indkey` is int2vector in PG (review R4): carry the
+    // `pg_index.indkey` is int2vector in PG: carry the
     // declared-symbol typmod so planning/`pg_typeof(indkey)` see it.
     if name == "pg_index" {
         for c in out.iter_mut() {
@@ -9413,7 +9413,7 @@ fn col_t(name: &str, ty: ColumnType, typmod: i32) -> ColumnDef {
 }
 
 /// Real PostgreSQL 18 `pg_type.typinput`/`typoutput` OIDs per type OID
-/// (review R7 follow-up): clients such as asyncpg/pgjdbc compare these
+/// clients such as asyncpg/pgjdbc compare these
 /// against `'boolin'::regproc`-style literals and resolve the function
 /// names, so synthetic values break the comparison. Verified against a
 /// PG 18.7 oracle (`SELECT typinput::regproc::text, typinput, typoutput
@@ -9464,7 +9464,7 @@ fn pg_type_io_oids(type_oid: i64) -> (i64, i64) {
 }
 
 /// Resolve a builtin input/output function name to its real PostgreSQL
-/// OID for `'name'::regproc` literals (review R7 follow-up).
+/// OID for `'name'::regproc` literals.
 fn pg_regproc_oid(name: &str) -> Option<i64> {
     let n = name.trim().trim_matches('"').to_ascii_lowercase();
     let tail = n.rsplit('.').next().unwrap_or(&n);
@@ -9645,7 +9645,7 @@ fn pg_data_type(col: &crate::ColumnDef) -> String {
     // `format_type(atttypid, NULL)`: the undecorated base name, with any
     // typmod carried by the separate precision/length columns (PG16
     // fixture `information_schema.sql`; PG18.7 oracle agrees). Rendering
-    // `numeric(786434)` here was catalog9 F2a: the raw typmod-minus-4 of
+    // `numeric(786434)`: the raw typmod-minus-4 of
     // `numeric(12,2)` leaked into data_type.
     let (oid, _tm) = col.pg_type_typmod();
     match oid {
@@ -9733,7 +9733,7 @@ fn gather_users(engine: &crate::Engine, with_stats: bool) -> Vec<UserInfo> {
         .into_iter()
         .map(|(_key, handle)| UserInfo {
             // `n_live_tup` is a logical estimate: undo the correction from
-            // rolled-back non-tx DML (review N16) while the physical row
+            // rolled-back non-tx DML while the physical row
             // count still reflects those applied statements.
             // `with_stats=false` (parameter-type inference on the
             // per-Parse hot path) skips `row_count_total`, which on
@@ -10884,7 +10884,7 @@ fn build_compat_views(engine: &crate::Engine, users: &[UserInfo]) -> Vec<VDef> {
     ));
 
     // --- triggers: no triggers exist in this engine; truthful
-    // empty view (review M4). (check_constraints rows are built
+    // empty view. (check_constraints rows are built
     // with the declared CHECK constraints above.)
     defs.push((
         "triggers".into(),
@@ -11722,7 +11722,7 @@ fn build_virtual_defs(engine: &crate::Engine, users: &[UserInfo]) -> Vec<VDef> {
         (2950, "uuid", 16, "U"),
         // OID 705 (unknown): bare `SELECT ?` and NULL-typed results
         // carry it on the wire; without a pg_type row pgjdbc's
-        // TypeInfoCache.getSQLType NPEs (tz9 F3). PG: typlen -2,
+        // TypeInfoCache.getSQLType NPEs. PG: typlen -2,
         // category 'X', pseudo-type.
         (705, "unknown", -2, "X"),
         (17, "bytea", -1, "U"),
@@ -11785,7 +11785,7 @@ fn build_virtual_defs(engine: &crate::Engine, users: &[UserInfo]) -> Vec<VDef> {
         builtin_types
             .iter()
             .map(|(oid, name, len, cat)| {
-                // Real PostgreSQL input/output function OIDs (review R7
+                // Real PostgreSQL input/output function OIDs
                 // follow-up): clients compare `typinput` against builtin
                 // regproc literals such as `'boolin'::regproc`.
                 let (tin, tout) = pg_type_io_oids(*oid);
@@ -11842,14 +11842,14 @@ fn build_virtual_defs(engine: &crate::Engine, users: &[UserInfo]) -> Vec<VDef> {
                     (1028, "_oid", -1, false, "A", 26, 0, -1, "i"),
                     (869, "inet", -1, false, "I", 0, 1041, 0, "i"),
                     // PG array aliases for name and "char" (asyncpg/SQLAlchemy
-                    // resolve these by typname at connect time; review R7).
+                    // resolve these by typname at connect time.
                     (1003, "_name", -1, false, "A", 19, 0, -1, "i"),
                     (1002, "_char", -1, false, "A", 18, 0, -1, "i"),
                     (1041, "_inet", -1, false, "A", 869, 0, -1, "i"),
                     (1006, "_int2vector", -1, false, "A", 22, 0, -1, "i"),
                     (1013, "_oidvector", -1, false, "A", 30, 0, -1, "i"),
                     (2210, "_regclass", -1, false, "A", 2205, 0, -1, "i"),
-                    // Temporal scalars (review-tz2 N8). `typelem`/`typarray`
+                    // Temporal scalars. `typelem`/`typarray`
                     // are the real PostgreSQL OIDs so clients that resolve
                     // type names / array element types from pg_type work.
                     // oid, name, typlen, byval, category, typelem, typarray, typinput, align
@@ -11877,7 +11877,7 @@ fn build_virtual_defs(engine: &crate::Engine, users: &[UserInfo]) -> Vec<VDef> {
                     (1231, "_numeric", -1, false, "A", 1700, 0, -1, "i"),
                     (2951, "_uuid", -1, false, "A", 2950, 0, -1, "i"),
                     (1001, "_bytea", -1, false, "A", 17, 0, -1, "i"),
-                    // JSON types and their arrays (review-tz2 N8).
+                    // JSON types and their arrays.
                     (114, "json", -1, false, "U", 0, 199, 0, "i"),
                     (3802, "jsonb", -1, false, "U", 0, 3807, 0, "i"),
                     (199, "_json", -1, false, "A", 114, 0, -1, "i"),
@@ -11887,7 +11887,7 @@ fn build_virtual_defs(engine: &crate::Engine, users: &[UserInfo]) -> Vec<VDef> {
                 .map(|(oid, name, len, byval, cat, elem, array, _input, align)| {
                     // Arrays: real `array_in`/`array_out` OIDs (750/751),
                     // matching `'pg_catalog.array_in'::regproc` literals
-                    // (review R7 follow-up).
+                    //.
                     let (tin, tout) = pg_type_io_oids(oid);
                     vec![
                         lng(oid),
@@ -12252,7 +12252,7 @@ fn build_virtual_defs(engine: &crate::Engine, users: &[UserInfo]) -> Vec<VDef> {
             col("indislive", ColumnType::Bool),
             col("indisreplident", ColumnType::Bool),
             // int2vector (OID 22) in PG: the typmod marker makes
-            // `pg_typeof(indkey)` report `int2vector` (review R4).
+            // `pg_typeof(indkey)` report `int2vector`.
             col_t(
                 "indkey",
                 ColumnType::Symbol,
@@ -12603,7 +12603,7 @@ fn build_virtual_defs(engine: &crate::Engine, users: &[UserInfo]) -> Vec<VDef> {
     // Secondary indexes (CREATE INDEX) have no pg_constraint row, but
     // pgjdbc's getIndexInfo expands pg_index.indkey for every index;
     // without rows here the _key_columns join drops secondary indexes
-    // (catalog8 4b / review-constraints4 F1).
+    //.
     for index in sec_indexes.iter() {
         let owner = users
             .iter()
@@ -12769,7 +12769,7 @@ fn build_virtual_defs(engine: &crate::Engine, users: &[UserInfo]) -> Vec<VDef> {
     ));
 
     // --- information_schema.tables / columns / schemata ---
-    // PostgreSQL privilege visibility (catalog6 probe vs PG): a
+    // PostgreSQL privilege visibility: a
     // non-superuser sees a user table (and its columns) here only
     // when it owns the table or holds some privilege on it / its
     // columns. pg_class / pg_attribute stay world-readable, exactly
@@ -12983,7 +12983,7 @@ fn build_virtual_defs(engine: &crate::Engine, users: &[UserInfo]) -> Vec<VDef> {
                     ColumnType::Real => lng(24),
                     ColumnType::Float => lng(53),
                     // PG16 `_pg_numeric_precision(1700, tm)`: typmod decode,
-                    // NULL for unconstrained numeric (catalog9 F2a).
+                    // NULL for unconstrained numeric.
                     ColumnType::Numeric => match numeric_precision_scale(cdef) {
                         Some((p, _)) => lng(p),
                         None => nul(),
@@ -13582,7 +13582,7 @@ fn virtual_schema(name: &str) -> Vec<ColumnDef> {
             col("indislive", ColumnType::Bool),
             col("indisreplident", ColumnType::Bool),
             // int2vector (OID 22) in PG: the typmod marker makes
-            // `pg_typeof(indkey)` report `int2vector` (review R4).
+            // `pg_typeof(indkey)` report `int2vector`.
             col_t(
                 "indkey",
                 ColumnType::Symbol,
@@ -14157,7 +14157,7 @@ mod tests {
         }
     }
 
-    /// catalog10 prescan: every trigger family must hit the prescan.
+    /// Prescan: every trigger family must hit the prescan.
     /// Removing a token from `sql_may_need_rewrite` fails the matching
     /// row here (and the differential below), which is the negative
     /// control for the token list.
@@ -14213,7 +14213,7 @@ mod tests {
         }
     }
 
-    /// catalog10 prescan differential: for >=20,000 generated
+    /// Prescan differential: for >=20,000 generated
     /// statements (deterministic template x parameter grid over plain
     /// DML plus every trigger shape), whenever the prescan says
     /// "skip" the full rewrite path must produce byte-identical text.
@@ -15341,7 +15341,7 @@ mod tests {
 
     #[test]
     fn acldefault_object_type_letters_match_oracle() {
-        // catalog9 F3, measured on PostgreSQL 18.7 (acldefault_sql):
+        // measured on PostgreSQL 18.7 (acldefault_sql):
         // 'S' owner U, 's' owner rwU, 'f' PUBLIC X + owner X,
         // 'd' PUBLIC Tc + owner CTc.
         let e = crate::Engine::in_memory();
@@ -15358,7 +15358,7 @@ mod tests {
 
     #[test]
     fn information_schema_numeric_typmod_decode() {
-        // catalog9 F2a: data_type is format_type(atttypid, NULL) — the
+        // data_type is format_type(atttypid, NULL) — the
         // undecorated base name — and precision/scale decode from the
         // typmod (PG16 fixture _pg_numeric_precision/_scale; PG18.7
         // oracle: numeric(12,2) -> data_type 'numeric', 12, radix 10, 2).
@@ -15770,14 +15770,14 @@ mod tests {
         );
     }
 
-    /// catalog7: the AST-reuse inference entry point (pgwire Parse
+    /// The AST-reuse inference entry point (pgwire Parse
     /// path) must agree with the sql-text version and with
     /// `prepare()`, including INSERT/UPDATE target tables (which the
     /// named-tables gather must include) and the exclusion of
     /// unreferenced and virtual catalog tables. N=10 cases.
     #[test]
     #[allow(clippy::type_complexity)]
-    fn catalog7_inferred_types_parsed_matches_sql_version() {
+    fn inferred_types_parsed_matches_sql_version() {
         let e = crate::Engine::in_memory();
         e.execute("CREATE TABLE pt (ts TIMESTAMP, sym SYMBOL, qty LONG)")
             .expect("create pt");

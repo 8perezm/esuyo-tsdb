@@ -40627,7 +40627,7 @@ fn append_slice_rows(
             }
         }
         // Declared TEXT/VARCHAR columns are physically stored as
-        // symbol ids (review-catalog3 R1 keeps their declared type on
+        // symbol ids (declared types are kept on
         // the plan while storage stays Symbol). Resolve ids through the
         // query dictionary when materialising into a text relation.
         (RelCol::Text(out), ColumnSlice::Symbol(v)) => {
@@ -43623,7 +43623,7 @@ fn append_gathered_all(col: &mut RelCol, g: &GatheredCol, dict: &SymSnapshot) {
         (RelCol::Symbol(out), GatheredCol::Symbol(v)) => out.extend_from_slice(v),
         (RelCol::Timestamp(out), GatheredCol::Timestamp(v)) => out.extend_from_slice(v),
         (RelCol::Text(out), GatheredCol::Text(v)) => out.extend(v.iter().cloned()),
-        // Declared TEXT columns stored as symbol ids (review-catalog3 R1).
+        // Declared TEXT columns stored as symbol ids.
         (RelCol::Text(out), GatheredCol::Symbol(v)) => {
             out.extend(v.iter().map(|&x| decode_symbol_text(x, dict)));
         }
@@ -43665,7 +43665,7 @@ fn push_gathered_at(col: &mut RelCol, g: &GatheredCol, i: usize, dict: &SymSnaps
             out.push(v.get(i).copied().unwrap_or(i64::MIN))
         }
         (RelCol::Text(out), GatheredCol::Text(v)) => out.push(v.get(i).cloned().flatten()),
-        // Declared TEXT columns stored as symbol ids (review-catalog3 R1).
+        // Declared TEXT columns stored as symbol ids.
         (RelCol::Text(out), GatheredCol::Symbol(v)) => {
             out.push(v.get(i).and_then(|&x| decode_symbol_text(x, dict)));
         }

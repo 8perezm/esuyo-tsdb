@@ -763,7 +763,7 @@ async fn extended_describe_before_bind_reports_types() {
         "INSERT describe should be NoData"
     );
 
-    // Timestamp text parameter through extended protocol: review-catalog3
+    // Timestamp text parameter through extended protocol.
     // R2 now infers the timestamp column type for the bare placeholder, so
     // the text-param shape spells the text cast explicitly.
     let rows = client

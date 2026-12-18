@@ -394,7 +394,7 @@ fn catalog_views_have_real_rows() {
     assert!(attacl.contains("colr=r/esuyo"), "attacl: {attacl}");
 }
 
-/// catalog6 probe (vs PostgreSQL): a restricted role must see only
+/// A restricted role must see only
 /// its granted tables in `information_schema.tables` /
 /// `information_schema.columns`, matching PG, while `pg_class` /
 /// `pg_attribute` stay world-readable there too. Before the fix the

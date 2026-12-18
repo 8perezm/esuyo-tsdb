@@ -1193,7 +1193,7 @@ async fn extended_protocol_params_and_describe_types_in_block() {
 
     exec_ok(&client, "BEGIN").await;
     // Extended protocol with text parameters stages like literals.
-    // review-catalog3 R2 infers the target column types for bare
+    // Parameter inference infers the target column types for bare
     // placeholders, so the text-input shape casts explicitly.
     let n = client
         .execute(
@@ -1461,7 +1461,7 @@ async fn autocommit_off_driver_script_end_to_end() {
     )
     .await
     .expect("create t2 in block");
-    // Parameters ride as text; review-catalog3 R2 infers the target
+    // Parameters ride as text; inference infers the target
     // column types for bare placeholders, so the text-input shape
     // casts explicitly (as with the existing extended-protocol test).
     tx.execute(

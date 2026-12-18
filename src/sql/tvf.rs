@@ -4966,7 +4966,7 @@ impl Rewriter {
                                 // Bare `_pg_expandarray(key)` projection
                                 // (pgjdbc's KEYS column): render the
                                 // `(attnum, ordinality)` record text rather
-                                // than a bare integer (review R4).
+                                // than a bare integer.
                                 *x = mk_call(
                                     "__expandarray_record",
                                     vec![

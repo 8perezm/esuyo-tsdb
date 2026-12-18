@@ -2716,7 +2716,7 @@ fn field_format(format: Option<&Format>, idx: usize) -> FieldFormat {
 
 /// PostgreSQL element OID for an array type OID this engine models
 /// (`1007` -> 23 for `_int4`, ...); `None` for non-encodable arrays.
-/// Union of the catalog round's map (HEAD: `_bpchar`/`_name`/`_oid`/
+/// Union of the catalog map (`_bpchar`/`_name`/`_oid`/
 /// `_json`) and main's binary-array encoder map. `jsonb[]` (3807),
 /// the vector array types (1006/1013) and `_inet` stay out: their
 /// binary layout is not the text-leaf encoding below.
@@ -2747,7 +2747,7 @@ fn pg_array_elem_oid(array_oid: u32) -> Option<u32> {
 }
 
 /// Element-OID map for the older text-value binary encoder
-/// (`encode_binary_text_value`, review M1): covers the types that
+/// (`encode_binary_text_value`): covers the types that
 /// encoder's `encode_binary_elem` understands, including ones the
 /// nested array encoder refuses (so they fail cleanly to NULL
 /// instead of emitting malformed bytes).
@@ -2899,7 +2899,7 @@ fn put_pg_binary_array(buf: &mut BytesMut, array_oid: u32, text: &str, zone: cra
     }
 }
 
-/// Binary format policy (review M1 + main H6): `jsonb` honours a
+/// Binary format policy: `jsonb` honours a
 /// binary request with the PostgreSQL version byte (1) followed by
 /// the JSON text (`encode_binary_text_value`), which asyncpg's
 /// binary jsonb decoder accepts. Arrays of encodable element types
@@ -2913,7 +2913,7 @@ fn field_format_for_type(ty: SqlType, format: Option<&Format>, idx: usize) -> Fi
         SqlType::TypedText(oid, _) if oid == 22 || oid == 30 => FieldFormat::Text,
         // jsonb honours a binary request: the encoder emits the
         // PostgreSQL version byte (1) followed by the JSON text
-        // (review M1), which asyncpg/psycopg binary loaders accept.
+        // which asyncpg/psycopg binary loaders accept.
         SqlType::Jsonb => field_format(format, idx),
         SqlType::Array(oid) if array_binary_encodable(oid) => field_format(format, idx),
         SqlType::Array(_) => FieldFormat::Text,
@@ -3612,7 +3612,7 @@ fn encode_field_from_column(
                 Some(x) => match field.datatype().oid() {
                     // D7 oid/xid/cid catalog columns are 4-byte uints in
                     // PostgreSQL binary; int2/int4 catalog columns encode at
-                    // their real width too (review M1/R6).
+                    // their real width too.
                     21 => buf.put_i16(x as i16),
                     23 => buf.put_i32(x as i32),
                     26..=28 => buf.put_u32(x as u32),
@@ -4285,13 +4285,9 @@ struct PgStatement {
     /// Describe(Statement) does not need to re-prepare.
     param_count: usize,
     /// DECLARE cursor recognised at Parse: (cursor name, inner query).
-    /// Cached so Bind does not re-`classify` the SQL on every execution
-    /// (catalog9 F1: per-Bind classify was pure per-execute overhead).
+    /// Cached so Bind does not re-`classify` the SQL on every execution:
+    /// per-Bind classify was pure per-execute overhead.
     declare_cursor: Option<(String, String)>,
-    /// catalog10 prescan result for the effective SQL: false means no
-    /// token that can trigger a catalog rewrite is present, so the
-    /// rewrite + param inference were skipped at Parse.
-    needs_rewrite: bool,
 }
 
 struct PgQueryParser {
@@ -4380,10 +4376,9 @@ impl QueryParser for PgQueryParser {
         // are accepted without the sqlparser prepare pass (the engine's
         // role interceptor executes them); everything else must parse.
         // Keep the parsed statement: parameter inference below reuses
-        // it instead of paying a second full sqlparser pass per Parse
-        // (catalog7 point-select regression: −9.2% ops vs main).
-        // Classify once per Parse (catalog9 F1): this used to run three
-        // times here, and the per-Bind DECLARE check re-classified again.
+        // it instead of paying a second full sqlparser pass per Parse.
+        // Classify once per Parse: this used to run three times here,
+        // and the per-Bind DECLARE check re-classified again.
         let cmd = classify(sql);
         let mut parsed_stmt = None;
         if cmd == SessionCmd::Other && !crate::sql::roles::is_role_statement_sql(sql) {
@@ -4419,13 +4414,12 @@ impl QueryParser for PgQueryParser {
                 param_oids.clone(),
             )
         };
-        // catalog10 prescan (cached on PgStatement below): the rewrite
-        // is skipped for token-free SQL at every rewrite call site.
-        // Param inference still runs on this path (see the note in
-        // `prepare_typed`): it costs ~0.11us/call but typed
+        // No prescan result is cached here: every rewrite call site
+        // recomputes `sql_may_need_rewrite` from the stored SQL text,
+        // so an unconditional scan at Parse would be pure overhead
+        // (parameter inference below always runs: typed
         // ParameterDescription is a correctness requirement for
-        // asyncpg/pgjdbc binary encoding.
-        let needs_rewrite = crate::sql::pg_compat::sql_may_need_rewrite(&effective);
+        // asyncpg/pgjdbc binary encoding).
         let (param_count, param_types) = {
             match &cmd {
                 // Role statements reach here with no parsed form (skipped
@@ -4465,7 +4459,6 @@ impl QueryParser for PgQueryParser {
             param_types,
             param_count,
             declare_cursor,
-            needs_rewrite,
         }))
     }
 
@@ -9457,7 +9450,6 @@ impl ExtendedQueryHandler for Backend {
                         param_types: portal.statement.statement.param_types.clone(),
                         param_count: portal.statement.statement.param_count,
                         declare_cursor: None,
-                        needs_rewrite: portal.statement.statement.needs_rewrite,
                     };
                     let stored = Arc::new(StoredStatement::new(
                         name.clone(),

@@ -1,4 +1,4 @@
-//! Regression tests for docs/review-catalog3.md fixes (R1-R8, M3, M6).
+//! Regression tests for catalog compatibility fixes.
 //!
 //! These run against the in-process pgwire server with a tokio-postgres
 //! client, so parsing, rewriting, planning, execution and Describe all
@@ -31,7 +31,7 @@ async fn start(setup: &[&str]) -> (Client, ServerHandle) {
         .port(addr.port())
         .user("esuyo")
         .dbname("esuyo")
-        .application_name("review_catalog4");
+        .application_name("catalog_regressions");
     let (client, connection) = ccfg.connect(NoTls).await.expect("connect");
     tokio::spawn(async move {
         let _ = connection.await;
@@ -382,7 +382,7 @@ async fn r10_nullable_boolean_accepts_null_and_omitted() {
             (4, Some(true)),
             (5, Some(false)),
         ],
-        "nullable bool round-trip: {vals:?}"
+        "nullable bool text encoding: {vals:?}"
     );
 
     // NULL flags must not be mistaken for true/false by predicates.
@@ -883,7 +883,7 @@ async fn r11_declare_fetch_forward_close() {
     client.simple_query("COMMIT").await.expect("commit");
 }
 
-/// Quoted (case-sensitive) cursor identifiers must round-trip through
+/// Quoted (case-sensitive) cursor identifiers must be preserved through
 /// DECLARE and FETCH/MOVE/CLOSE, including the `IN` synonym. Real clients
 /// (psycopg) always quote the cursor name.
 #[tokio::test]

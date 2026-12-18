@@ -86,7 +86,7 @@ fn pivot_standard_explicit_list() {
                     vec![
                         SqlType::Date,
                         SqlType::Float,
-                        // review-catalog3 R1: a TEXT-declared GROUP BY key
+                        // A TEXT-declared GROUP BY key
                         // preserves its declared type (OID 25) instead of
                         // flattening to legacy Symbol.
                         SqlType::TypedText(25, -1),

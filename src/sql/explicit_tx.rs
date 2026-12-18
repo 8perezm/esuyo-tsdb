@@ -316,7 +316,7 @@ pub(crate) struct ExplicitTxState {
     /// Live row count of every user table when the block began. A
     /// ROLLBACK uses this to correct `n_live_tup` for UPDATE/DELETE that
     /// ran immediately (they published staged rows and cannot be undone
-    /// in storage, but must not overstate the estimate — review N16).
+    /// in storage, but must not overstate the estimate).
     live_at_begin: BTreeMap<String, usize>,
     /// Tables touched by immediate statements (UPDATE/DELETE/keyed
     /// INSERT) in this block, with the table handle identity and

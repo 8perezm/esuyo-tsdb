@@ -2920,7 +2920,7 @@ pub fn apply_function_scalar(
         // rendered as a PostgreSQL array literal.
         "__array_elem" => {
             // Runtime element access for catalog array/vector columns
-            // (review R4): 1-based index, NULL when out of range or the
+            // 1-based index, NULL when out of range or the
             // index/array is NULL. Vector columns like int2vector/oidvector
             // are stored space-separated (`1 2`); true arrays use braces.
             let root_arg = args.first().copied().unwrap_or(ScalarRef::Null);
@@ -2953,7 +2953,7 @@ pub fn apply_function_scalar(
             }
         }
         "__expandarray_record" => {
-            // pgjdbc's bare `_pg_expandarray(key)` projection (review R4):
+            // pgjdbc's bare `_pg_expandarray(key)` projection:
             // render the `(value, ordinality)` record from the two joined
             // catalog columns.
             let x = args.first().copied().unwrap_or(ScalarRef::Null);
@@ -4168,12 +4168,12 @@ pub fn apply_function_scalar(
             // relations get the full table privileges, namespaces and
             // types only USAGE+CREATE. Returning the relation set for
             // 'n'/'T' made pg_dump compare unequal against real PG
-            // ACLs (catalog8 suite fix, review_catalog4 r9).
+            // ACLs.
             let objtype = args
                 .first()
                 .and_then(|a| scalar_to_text_string(*a, dict))
                 .unwrap_or_default();
-            // catalog9 F3 (PG18.7 oracle measured): sequences grant the
+            // sequences grant the
             // owner U ('S'; lowercase 's' gives rwU), functions grant
             // EXECUTE to PUBLIC and the owner ('f'), databases grant
             // CONNECT/TEMPORARY to PUBLIC and CREATE+CONNECT+TEMPORARY to
@@ -4512,7 +4512,7 @@ pub fn apply_function_scalar(
             let mut saw_null = false;
             // True array literals are comma-separated; catalog key
             // vectors (`'1 2 3'` for int2vector/oidvector) are
-            // space-separated without braces (review R4).
+            // space-separated without braces.
             let comma_list = t.starts_with('{');
             let tokens: Vec<&str> = if comma_list {
                 inner.split(',').collect()

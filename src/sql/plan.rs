@@ -2657,7 +2657,7 @@ fn checked_numeric_typmod(ty: ColumnType, typmod: i32) -> Result<i32> {
 }
 
 /// Declared Symbol-column typmod marker for a CREATE/ALTER column
-/// definition (review finding R1). Returns `None` for legacy SYMBOL
+/// definition. Returns `None` for legacy SYMBOL
 /// columns and non-Symbol types.
 fn declared_symbol_typmod(dt: &sast::DataType) -> Option<i32> {
     use crate::types::*;
@@ -11330,7 +11330,7 @@ fn expand_wildcard(
 fn default_output_name(ast: &AstExpr, planned: &Expr) -> String {
     // PostgreSQL labels an unaliased cast projection with the canonical
     // type alias (`SELECT 1::integer` -> `int4`, `'x'::text` -> `text`),
-    // not the source spelling (review M3).
+    // not the source spelling.
     if let AstExpr::Cast { data_type, .. } = ast {
         let printed = data_type.to_string().to_ascii_lowercase();
         let head_full = printed.split('(').next().unwrap_or("").trim();
@@ -12234,7 +12234,7 @@ fn comparable(a: SqlType, b: SqlType) -> bool {
     // behaviour and the psql16 error fixtures).
     //
     // Declared TEXT columns are TypedText(25) over the same Symbol
-    // storage (review R1): they take the same exception as legacy
+    // storage: they take the same exception as legacy
     // Symbol. Without it, planning `long = text` fails before the
     // post-plan privilege check runs, so a restricted role sees a
     // type error instead of 42501 for a join ON over a renamed

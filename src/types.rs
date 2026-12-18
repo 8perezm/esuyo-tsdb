@@ -199,7 +199,7 @@ pub const TIMESTAMPTZ_TYPMOD: i32 = -1_184;
 /// `atttypmod` and the wire RowDescription to distinguish TEXT, VARCHAR(n),
 /// CHAR(n), JSON, JSONB, NAME and array columns.  Keeping the declared
 /// type in `ColumnDef.typmod` preserves the storage layout while making
-/// the catalog faithful (review finding R1).
+/// the catalog faithful.
 pub const SYMBOL_TEXT_TYPMOD: i32 = -2_000_001;
 pub const SYMBOL_VARCHAR_TYPMOD: i32 = -2_000_002;
 pub const SYMBOL_BPCHAR_TYPMOD: i32 = -2_000_003;
@@ -544,7 +544,7 @@ impl ColumnType {
             Some(i) => (s[..i].trim(), s[i..].trim()),
             None => (s, ""),
         };
-        // Declared array tokens (`.schema` round-trip of Symbol-backed arrays).
+        // Declared array tokens (`.schema` text form of Symbol-backed arrays).
         if let Some(base) = s.strip_suffix("[]") {
             let base = base.trim();
             let (bhead, bparams) = match base.find('(') {
@@ -1941,8 +1941,8 @@ mod tests {
             assert_eq!(def.precision(), None);
             assert_eq!(def.scale(), 0);
         }
-        // review-catalog3 R1: declared Symbol types (varchar/text/json/...)
-        // round-trip through the .schema parser with their typmod marker,
+        // Declared Symbol types (varchar/text/json/...)
+        // through the .schema parser with their typmod marker,
         // while genuinely unknown type names still error.
         assert_eq!(
             ColumnType::parse_with_typmod("varchar").expect("declared varchar"),

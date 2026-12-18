@@ -470,7 +470,7 @@ async fn uuid_wire_roundtrip_and_binary_copy() {
         vec![vec![some(A), some("first")]]
     );
 
-    // Text parameter cast to uuid: review-catalog3 R2 infers the cast
+    // Text parameter cast to uuid: inference infers the cast
     // target for bare placeholders, so spell the text input cast.
     client
         .execute(

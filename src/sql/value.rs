@@ -71,7 +71,7 @@ pub enum SqlType {
     Array(u32),
     /// A declared string/JSON/array column carried in Symbol storage,
     /// preserving its PostgreSQL type OID and typmod for metadata and
-    /// the wire protocol (review finding R1). Values behave like text.
+    /// the wire protocol. Values behave like text.
     TypedText(u32, i32),
     /// The type of the `NULL` literal (unknown until unified with a context)
     Null,
@@ -1800,7 +1800,7 @@ pub(crate) fn parse_timestamp_ns(text: &str) -> Result<i64> {
         .unwrap_or(text);
     // Trailing named UTC/GMT zone (e.g. `'2026-12-15 10:00 UTC'::timestamptz`):
     // UTC/GMT are fixed offset 0, so strip the name before parsing the wall
-    // clock (review M6). Only an uppercase/mixed-case zone token is stripped.
+    // clock. Only an uppercase/mixed-case zone token is stripped.
     {
         let lower = text.to_ascii_lowercase();
         if let Some(stripped) = lower
@@ -1859,7 +1859,7 @@ pub(crate) fn parse_timestamp_ns(text: &str) -> Result<i64> {
             let mut found: Option<usize> = None;
             // A date with a bare numeric offset and no time-of-day
             // (`'2026-12-15 +00'::timestamptz`): the offset starts the time
-            // field (review M6). Also accept the usual time+offset form.
+            // field. Also accept the usual time+offset form.
             for (i, b) in time.bytes().enumerate() {
                 if (b == b'+' || b == b'-') && (i > 0 || time.trim_start().starts_with(['+', '-']))
                 {
@@ -2257,7 +2257,7 @@ pub(crate) fn text_has_zone_offset(text: &str) -> bool {
     if t.ends_with(['Z', 'z']) {
         return true;
     }
-    // Named fixed zones accepted by PostgreSQL timestamp input (review M6).
+    // Named fixed zones accepted by PostgreSQL timestamp input.
     let lower = t.to_ascii_lowercase();
     if lower.ends_with(" utc") || lower.ends_with(" gmt") {
         return true;

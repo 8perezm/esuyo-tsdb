@@ -605,7 +605,7 @@ fn seeded_generated_and_mutated_statements() {
         // Every iteration starts from the fixture state; see
         // `reset_rows`. Without this, successful fuzz INSERTs
         // accumulate and legitimately huge join results trip the
-        // hang detector (catalog6 iter561, 19.1M rows).
+        // hang detector (19.1M rows).
         for (engine, _) in &engines {
             reset_rows(engine);
         }
@@ -625,7 +625,7 @@ fn seeded_generated_and_mutated_statements() {
     }
 }
 
-/// Regression (catalog6): the exact statement that tripped the hang
+/// Regression: the exact statement that tripped the hang
 /// detector at seeded-fuzz iteration 561 (note the space in
 /// `c .sym`, preserved from the mutation) must stay fast on the
 /// fixture tables, where the 8-way self-join yields
