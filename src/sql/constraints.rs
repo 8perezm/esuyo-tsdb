@@ -346,9 +346,16 @@ pub(crate) fn validate_partitions(
     }
     if !state.checks.is_empty() {
         let compiled = compile_enforcement(engine, schema, &state)?;
-        let symbols = engine.symbol_snapshot();
+        // Materialise through the CALLER's snapshot (`dict`), the
+        // same one CHECK evaluation below uses: on a replicated
+        // explicit-tx path that is the block's merged snapshot, so
+        // any `Symbol(ids)` cells resolve in the id space they were
+        // built in — a fresh live snapshot would alias detached
+        // arena ids to unrelated live symbols (compress3 audit).
+        // Insert partitions normally carry `SymbolStr` (immune),
+        // but the two must never disagree when they do not.
         for (_, columns) in partitions {
-            let rows = super::keyed::column_data_rows(schema, columns, &symbols)?;
+            let rows = super::keyed::column_data_rows(schema, columns, dict)?;
             for (def, planned, cols) in &compiled.checks {
                 for row in &rows {
                     eval_check_row(planned, cols, row, handle.name(), &def.name, dict, now_ns)?;

@@ -511,7 +511,8 @@ pub(crate) fn shadow_table_lookup(name: &str) -> Option<Arc<TableHandle>> {
 fn tx_dml_effective_disk_rows(
     handle: &TableHandle,
     schema: &[ColumnDef],
-    symbols: &SymSnapshot,
+    live_symbols: &SymSnapshot,
+    staged_symbols: Option<&SymSnapshot>,
     ov: Option<&DiskTableOverlay>,
 ) -> Result<Vec<Vec<Value>>> {
     let mut dates = handle.list_dates()?;
@@ -548,6 +549,46 @@ fn tx_dml_effective_disk_rows(
             row_count: snap.row_count,
             deleted: deleted.clone(),
         };
+        // Dual id-space resolution (compress3): cells this session
+        // patched carry DETACHED arena ids (or frozen-base ids) in
+        // the overlay patch bytes, while untouched committed cells
+        // carry LIVE ids — and both spaces start at the same numeric
+        // range (`base_len` at BEGIN), so no single snapshot resolves
+        // both correctly. Patched cells are overridden with the
+        // session's typed successor values (strings verbatim; raw ids
+        // resolved through the block snapshot), falling back to
+        // resolving the patch bytes through the block snapshot;
+        // every other cell resolves through the live dictionary.
+        let mut patched_overrides: HashMap<(usize, usize), Value> = HashMap::new();
+        let mut patched_cells: std::collections::HashSet<(usize, u32)> =
+            std::collections::HashSet::new();
+        if let Some(u) = ov.and_then(|o| o.updated.get(&date)) {
+            for patch in &u.state.patches {
+                if let Some(idx) = schema.iter().position(|d| d.name == patch.name) {
+                    for &p in patch.positions.iter() {
+                        patched_cells.insert((idx, p));
+                    }
+                }
+            }
+            let snap = staged_symbols.unwrap_or(live_symbols);
+            for (col_name, positions, values) in &u.typed {
+                let Some(idx) = schema.iter().position(|d| d.name == *col_name) else {
+                    continue;
+                };
+                let def = &schema[idx];
+                if let Ok(vals) = crate::sql::keyed::column_data_rows(
+                    std::slice::from_ref(def),
+                    std::slice::from_ref(values),
+                    snap,
+                ) {
+                    for (i, &p) in positions.iter().enumerate() {
+                        if let Some(v) = vals.get(i).and_then(|r| r.first()) {
+                            patched_overrides.insert((idx, p as usize), v.clone());
+                        }
+                    }
+                }
+            }
+        }
         let row_count = source.row_count();
         let mut slices = Vec::with_capacity(schema.len());
         for idx in 0..schema.len() {
@@ -559,12 +600,19 @@ fn tx_dml_effective_disk_rows(
             }
             let mut row = Vec::with_capacity(schema.len());
             for (idx, def) in schema.iter().enumerate() {
-                row.push(crate::sql::exec::slice_value_at(
-                    slices[idx],
-                    pos,
-                    symbols,
-                    def,
-                ));
+                let v = if let Some(ov_val) = patched_overrides.get(&(idx, pos)) {
+                    ov_val.clone()
+                } else if patched_cells.contains(&(idx, pos as u32)) {
+                    match staged_symbols {
+                        Some(s) => crate::sql::exec::slice_value_at(slices[idx], pos, s, def),
+                        None => {
+                            crate::sql::exec::slice_value_at(slices[idx], pos, live_symbols, def)
+                        }
+                    }
+                } else {
+                    crate::sql::exec::slice_value_at(slices[idx], pos, live_symbols, def)
+                };
+                row.push(v);
             }
             rows.push(row);
         }
@@ -581,7 +629,8 @@ fn tx_dml_validate_unique(
     engine: &crate::Engine,
     handle: &TableHandle,
     schema: &[ColumnDef],
-    symbols: &SymSnapshot,
+    live_symbols: &SymSnapshot,
+    staged_symbols: Option<&SymSnapshot>,
     staged: Option<&StagedTable>,
     ov: Option<&DiskTableOverlay>,
 ) -> Result<()> {
@@ -607,7 +656,9 @@ fn tx_dml_validate_unique(
                 continue;
             }
             staged_rows.extend(crate::sql::keyed::column_data_rows(
-                schema, columns, symbols,
+                schema,
+                columns,
+                staged_symbols.unwrap_or(live_symbols),
             )?);
         }
     }
@@ -653,7 +704,7 @@ fn tx_dml_validate_unique(
     if !disk_rows_needed {
         return Ok(());
     }
-    let disk_rows = tx_dml_effective_disk_rows(handle, schema, symbols, ov)?;
+    let disk_rows = tx_dml_effective_disk_rows(handle, schema, live_symbols, staged_symbols, ov)?;
 
     if full_pk_needed {
         let mut seen: HashSet<Vec<u8>> =
@@ -1533,6 +1584,10 @@ impl crate::Engine {
                 ))
             }
         };
+        // Block snapshot for statement-time validation, taken before
+        // `entry` mutably borrows `st.tables` (the arena is interned
+        // into only after validation, so the watermark is stable).
+        let block_dict_snapshot = st.dict_snapshot();
         let limit = limit_override.unwrap_or_else(|| self.explicit_tx_limit());
         let new_bytes = st.bytes.saturating_add(added_bytes);
         if limit > 0 && new_bytes > limit {
@@ -1632,12 +1687,21 @@ impl crate::Engine {
                 let ov_clone = crate::lock(&st.disk)
                     .get(&table.to_ascii_lowercase())
                     .cloned();
-                let symbols = self.symbol_snapshot();
+                // Dual-space validation (compress3): committed rows
+                // resolve through the LIVE dictionary; this block's
+                // staged UPDATE patches carry detached arena ids and
+                // resolve through the block snapshot (typed overlay
+                // values override the patch bytes). Using either
+                // snapshot alone aliases the other space (false or
+                // missed 23505 — review-cc F1/F2).
+                let live_symbols = self.symbol_snapshot();
+                let staged_symbols = block_dict_snapshot.clone();
                 tx_dml_validate_unique(
                     self,
                     &handle,
                     handle.schema(),
-                    &symbols,
+                    &live_symbols,
+                    staged_symbols.as_deref(),
                     Some(&candidate),
                     ov_clone.as_ref(),
                 )?;
@@ -2064,10 +2128,20 @@ impl crate::Engine {
                 // ids on replicated blocks; validate through the
                 // block's merged snapshot so they resolve to the
                 // strings this session staged.
-                let symbols = dict_snapshot
-                    .clone()
-                    .unwrap_or_else(|| self.symbol_snapshot());
-                tx_dml_validate_unique(self, handle, schema, &symbols, staged, ov)?;
+                // Dual-space validation (compress3): live dictionary
+                // for committed cells, the block's merged snapshot
+                // for staged patch cells (see the statement-time
+                // call in `explicit_tx_stage_with_limit`).
+                let live_symbols = self.symbol_snapshot();
+                tx_dml_validate_unique(
+                    self,
+                    handle,
+                    schema,
+                    &live_symbols,
+                    dict_snapshot.as_deref(),
+                    staged,
+                    ov,
+                )?;
             }
 
             if !deletes.is_empty() || !updates.is_empty() || !inserts.is_empty() {
@@ -3811,5 +3885,292 @@ mod tests {
             "rolled-back staged symbols leaked into live dict: {live_after_rollback:?}"
         );
         assert_eq!(count(&leader, "t"), 1, "only the committed row remains");
+    }
+
+    // --- compress3: statement-time UNIQUE/PK vs detached arena ids ---
+    //
+    // On replicated engines a block's staged UPDATE patch cells carry
+    // DETACHED arena ids (`base_len + arena_index`) while concurrently
+    // committed rows carry LIVE ids continuing from the same
+    // `base_len`. Resolving both through ONE snapshot aliases them:
+    // through the live snapshot an arena id either misses (F2: a real
+    // duplicate is only caught at COMMIT) or aliases a different live
+    // symbol (F1: a false 23505); through the merged snapshot a
+    // post-BEGIN committed live id aliases an arena string (a real
+    // duplicate vs that committed row is missed). The validator must
+    // resolve patched cells through the block snapshot and committed
+    // cells through the live dictionary (compare by string).
+
+    fn tx_repl_leader(root: &std::path::Path, node: &str) -> Arc<crate::Engine> {
+        use crate::repl::state::Role;
+        let rcfg = crate::repl::ReplConfig {
+            node_id: node.to_string(),
+            initial_role: Some(Role::Leader),
+            ..Default::default()
+        };
+        let state = crate::repl::ReplState::new(root.to_path_buf(), rcfg).expect("repl state");
+        let _ = state.set_role(Role::Leader);
+        let opts = crate::EngineOptions {
+            replication: Some(state),
+            ..Default::default()
+        };
+        Arc::new(crate::Engine::open_with_options(root, opts).expect("open repl leader"))
+    }
+
+    fn select_text(engine: &crate::Engine, sql: &str) -> Vec<Vec<Option<String>>> {
+        match engine.execute(sql).expect("select") {
+            crate::QueryResult::Rows(rs) => rs.to_text_rows(),
+            other => panic!("unexpected result {other:?}"),
+        }
+    }
+
+    fn wd_engine() -> (tempfile::TempDir, Arc<crate::Engine>) {
+        let dir = tempfile::tempdir().expect("leader dir");
+        let engine = tx_repl_leader(dir.path(), "leader-cc3");
+        engine
+            .execute(
+                "CREATE TABLE wd (id LONG PRIMARY KEY, sym SYMBOL, \
+                 ts TIMESTAMP)",
+            )
+            .expect("create wd");
+        engine
+            .execute("CREATE UNIQUE INDEX wd_sym_uq ON wd (sym)")
+            .expect("unique index wd.sym");
+        engine
+            .execute("CREATE TABLE other (sym SYMBOL, ts TIMESTAMP)")
+            .expect("create other");
+        engine
+            .execute("INSERT INTO wd VALUES (1, 'BASE', '2026-12-01 10:00:00')")
+            .expect("seed wd");
+        (dir, engine)
+    }
+
+    /// F1: session A renames row1 to a brand-new symbol (arena id =
+    /// base_len). Session B then interns a DIFFERENT symbol into the
+    /// live dictionary, taking the same numeric id (autocommit insert
+    /// into another table, so no wd row duplicates). A's INSERT of
+    /// B's symbol into wd is valid and must NOT be rejected.
+    #[test]
+    fn tx_unique_no_false_23505_when_live_id_collides_with_arena() {
+        let (_dir, engine) = wd_engine();
+        const A: u64 = 9301;
+        const B: u64 = 9302;
+        engine.explicit_tx_begin(A);
+        engine
+            .execute_in_session("UPDATE wd SET sym = 'ARENA1' WHERE id = 1", A)
+            .expect("A renames row1 (arena id)");
+        engine
+            .execute_in_session(
+                "INSERT INTO other VALUES ('LIVE1', '2026-12-01 10:00:00')",
+                B,
+            )
+            .expect("B interns LIVE1 at the arena id numerically");
+        engine
+            .execute_in_session(
+                "INSERT INTO wd VALUES (2, 'LIVE1', '2026-12-01 10:00:00')",
+                A,
+            )
+            .expect("A insert of LIVE1 must not false-23505 against the arena rename");
+        engine.explicit_tx_commit(A, None).expect("commit A");
+        assert_eq!(
+            select_text(&engine, "SELECT id, sym FROM wd ORDER BY id"),
+            vec![
+                vec![Some("1".into()), Some("ARENA1".into())],
+                vec![Some("2".into()), Some("LIVE1".into())],
+            ],
+            "F1 final contents (N=1 interleaving)"
+        );
+    }
+
+    /// F2: with no concurrent writer, inserting the symbol a row was
+    /// renamed TO inside the same block is a duplicate detected at
+    /// the INSERT statement (23505), not deferred to COMMIT.
+    #[test]
+    fn tx_unique_catches_duplicate_of_arena_update_at_statement() {
+        let (_dir, engine) = wd_engine();
+        engine
+            .execute("INSERT INTO wd VALUES (2, 'OTHER2', '2026-12-01 10:00:00')")
+            .expect("seed row2");
+        const A: u64 = 9311;
+        engine.explicit_tx_begin(A);
+        engine
+            .execute_in_session("UPDATE wd SET sym = 'UNIQNEW2' WHERE id = 1", A)
+            .expect("A renames row1");
+        let err = engine
+            .execute_in_session(
+                "INSERT INTO wd VALUES (3, 'UNIQNEW2', '2026-12-01 10:00:00')",
+                A,
+            )
+            .expect_err("duplicate of the in-block rename must fail at the statement");
+        assert!(
+            matches!(err, Error::UniqueViolation(_)),
+            "expected UniqueViolation (23505) at statement, got {err:?}"
+        );
+        engine.explicit_tx_rollback(A);
+        assert_eq!(
+            select_text(&engine, "SELECT id, sym FROM wd ORDER BY id"),
+            vec![
+                vec![Some("1".into()), Some("BASE".into())],
+                vec![Some("2".into()), Some("OTHER2".into())],
+            ],
+            "rollback leaves committed rows untouched (N=1 interleaving)"
+        );
+    }
+
+    /// Dual-space guard: a duplicate against a row B COMMITTED after
+    /// A began (live id in the collision range) must also be caught
+    /// at the statement. Resolving committed rows through the merged
+    /// snapshot (the naive one-line fix) aliases that live id to A's
+    /// arena string and misses it.
+    #[test]
+    fn tx_unique_catches_duplicate_of_post_begin_committed_row() {
+        let (_dir, engine) = wd_engine();
+        const A: u64 = 9321;
+        const B: u64 = 9322;
+        engine.explicit_tx_begin(A);
+        engine
+            .execute_in_session("UPDATE wd SET sym = 'ARN3' WHERE id = 1", A)
+            .expect("A renames row1 (arena id)");
+        engine
+            .execute_in_session(
+                "INSERT INTO wd VALUES (9, 'POSTLIVE3', '2026-12-01 10:00:00')",
+                B,
+            )
+            .expect("B commits POSTLIVE3 after A began");
+        let err = engine
+            .execute_in_session(
+                "INSERT INTO wd VALUES (3, 'POSTLIVE3', '2026-12-01 10:00:00')",
+                A,
+            )
+            .expect_err("duplicate of B's post-BEGIN committed row must fail at statement");
+        assert!(
+            matches!(err, Error::UniqueViolation(_)),
+            "expected UniqueViolation (23505) at statement, got {err:?}"
+        );
+        engine.explicit_tx_rollback(A);
+        assert_eq!(
+            select_text(&engine, "SELECT id, sym FROM wd ORDER BY id"),
+            vec![
+                vec![Some("1".into()), Some("BASE".into())],
+                vec![Some("9".into()), Some("POSTLIVE3".into())],
+            ],
+            "only B's committed row survives A's rollback (N=1 interleaving)"
+        );
+    }
+
+    /// Composite SYMBOL keys: (a) a composite UNIQUE index — an
+    /// in-block rename frees the old composite key for re-insert and
+    /// occupies the new one, both judged at statement time through
+    /// the arena-id patch; (b) a composite PRIMARY KEY (key columns
+    /// are immutable, so the rename is DELETE + re-INSERT) — the
+    /// deleted key is freed and its duplicate caught at statement.
+    #[test]
+    fn tx_composite_symbol_pk_update_frees_old_key() {
+        let dir = tempfile::tempdir().expect("leader dir");
+        let engine = tx_repl_leader(dir.path(), "leader-cc3pk");
+        engine
+            .execute("CREATE TABLE cu (id LONG, sym SYMBOL, sub LONG, v LONG)")
+            .expect("create cu");
+        engine
+            .execute("CREATE UNIQUE INDEX cu_key ON cu (sym, sub)")
+            .expect("composite unique index");
+        engine
+            .execute("INSERT INTO cu VALUES (1, 'K1', 1, 10), (2, 'K1', 2, 20), (3, 'K2', 1, 30)")
+            .expect("seed cu");
+        engine
+            .execute(
+                "CREATE TABLE cpk (sym SYMBOL, sub LONG, v LONG, \
+                 PRIMARY KEY (sym, sub))",
+            )
+            .expect("create cpk");
+        engine
+            .execute("INSERT INTO cpk VALUES ('K1', 1, 10), ('K1', 2, 20), ('K2', 1, 30)")
+            .expect("seed cpk");
+        const A: u64 = 9331;
+        // (a) composite UNIQUE via arena-id UPDATE patch.
+        engine.explicit_tx_begin(A);
+        engine
+            .execute_in_session("UPDATE cu SET sym = 'K3' WHERE id = 1", A)
+            .expect("A renames (K1,1) -> (K3,1)");
+        engine
+            .execute_in_session("INSERT INTO cu VALUES (4, 'K1', 1, 11)", A)
+            .expect("old composite key is freed by the rename");
+        let err = engine
+            .execute_in_session("INSERT INTO cu VALUES (5, 'K3', 1, 12)", A)
+            .expect_err("new composite key is taken by the rename");
+        assert!(
+            matches!(err, Error::UniqueViolation(_)),
+            "expected UniqueViolation (23505) at statement, got {err:?}"
+        );
+        engine.explicit_tx_rollback(A);
+        // (b) composite PK via DELETE + re-INSERT in one block.
+        engine.explicit_tx_begin(A);
+        engine
+            .execute_in_session("DELETE FROM cpk WHERE sym = 'K1' AND sub = 1", A)
+            .expect("A deletes (K1,1)");
+        engine
+            .execute_in_session("INSERT INTO cpk VALUES ('K1', 1, 11)", A)
+            .expect("deleted composite PK is freed");
+        let err = engine
+            .execute_in_session("INSERT INTO cpk VALUES ('K1', 1, 12)", A)
+            .expect_err("re-inserted composite PK duplicate must fail");
+        assert!(
+            matches!(err, Error::UniqueViolation(_)),
+            "expected UniqueViolation (23505) at statement, got {err:?}"
+        );
+        engine.explicit_tx_rollback(A);
+        assert_eq!(
+            select_text(&engine, "SELECT sym, sub FROM cpk ORDER BY sym, sub"),
+            vec![
+                vec![Some("K1".into()), Some("1".into())],
+                vec![Some("K1".into()), Some("2".into())],
+                vec![Some("K2".into()), Some("1".into())],
+            ],
+            "rollback restores the seed (N=1 interleaving)"
+        );
+    }
+
+    /// ROLLBACK TO SAVEPOINT restores the overlay the statement-time
+    /// validator sees: after rolling back a rename, its symbol is
+    /// free again and the pre-savepoint rename is enforced again.
+    #[test]
+    fn tx_unique_statement_time_after_rollback_to_savepoint() {
+        let (_dir, engine) = wd_engine();
+        const A: u64 = 9341;
+        engine.explicit_tx_begin(A);
+        engine
+            .execute_in_session("UPDATE wd SET sym = 'SPX4' WHERE id = 1", A)
+            .expect("A renames row1 -> SPX4");
+        engine.explicit_tx_savepoint(A, "s1").expect("savepoint");
+        engine
+            .execute_in_session("UPDATE wd SET sym = 'SPY4' WHERE id = 1", A)
+            .expect("A renames row1 -> SPY4 inside savepoint");
+        engine
+            .explicit_tx_rollback_to_savepoint(A, "s1")
+            .expect("rollback to savepoint");
+        // SPY4 was rolled back: inserting it succeeds.
+        engine
+            .execute_in_session(
+                "INSERT INTO wd VALUES (2, 'SPY4', '2026-12-01 10:00:00')",
+                A,
+            )
+            .expect("rolled-back rename frees SPY4");
+        // SPX4 (pre-savepoint rename) is still taken: 23505 now.
+        let err = engine
+            .execute_in_session(
+                "INSERT INTO wd VALUES (3, 'SPX4', '2026-12-01 10:00:00')",
+                A,
+            )
+            .expect_err("pre-savepoint rename still enforced after rollback-to");
+        assert!(
+            matches!(err, Error::UniqueViolation(_)),
+            "expected UniqueViolation (23505) at statement, got {err:?}"
+        );
+        engine.explicit_tx_rollback(A);
+        assert_eq!(
+            select_text(&engine, "SELECT id, sym FROM wd ORDER BY id"),
+            vec![vec![Some("1".into()), Some("BASE".into())]],
+            "full rollback leaves only the seed (N=1 interleaving)"
+        );
     }
 }

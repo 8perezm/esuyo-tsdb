@@ -452,3 +452,274 @@ noise-level). No speed finding.
   COMPRESSed table after snapshot+compact is proven, the install line is
   not.
 - No commits made (leader commits).
+
+---
+
+# Round 3 — compress3: review-cc F1/F2 dual-snapshot validator fix (builder, 2026-12-18)
+
+Rules read: worker-rules 2026-12-18 v1.
+Start `2026-12-18T02:50Z`, end `2026-12-18T04:52Z`. Worktree `fix-compress1`
+(branch `fix/compress1`), ports 23500–23549. Hosts: dev-03
+`agent@192.168.5.92` (probes, PG 18.7 oracle on 23500, big proof), dev-02
+`miguel@192.168.5.40` (fmt/clippy/targeted/full suites), laptop
+`agent@192.168.5.56` (release speed A/B). Pristine control: byte-exact
+tarball `~/bench/pristine-main-7491fff.tgz` on the laptop. Findings fixed:
+`docs/review-cc.md` F1 (false 23505) and F2 (statement-time duplicate missed,
+deferred to COMMIT). F3 (orphan symbol after `kill -9` during gated ALTER
+prebuild) was investigated only to confirm it is unchanged in mechanism and
+left as a documented residual — no detached-interner cure attempted this
+round (see "What I did NOT do").
+
+## Requirements table
+
+| ID | Requirement | Status | Evidence |
+|---|---|---|---|
+| R3-1 | Fix F1: no false 23505 when a live id assigned after BEGIN collides with a detached arena id (statement time) | DONE | `tx_unique_no_false_23505_when_live_id_collides_with_arena` (`src/sql/explicit_tx.rs:3954`); pre-fix FAILED with false `UniqueViolation("\"wd_sym_uq\" (sym) already exists")`, post-fix passes |
+| R3-2 | Fix F2: duplicate of an in-block UPDATE's new key rejected at the INSERT statement (23505 + `25P02` block state), not deferred to COMMIT | DONE | `tx_unique_catches_duplicate_of_arena_update_at_statement` (`:3989`); pre-fix INSERT wrongly succeeded, post-fix 23505 at statement |
+| R3-3 | Reject the naive merged-snapshot-only fix: duplicates of rows committed after BEGIN (live ids in the same numeric range as arena ids) must still be caught | DONE | `tx_unique_catches_duplicate_of_post_begin_committed_row` (`:4026`) — passes pre-fix for the wrong reason, guards against the one-line `st.dict_snapshot()` swap |
+| R3-4 | Composite keys: composite UNIQUE via UPDATE, composite SYMBOL PK via DELETE frees the old key for reinsert | DONE | `tx_composite_symbol_pk_update_frees_old_key` (`:4068`); pre-fix composite case missed |
+| R3-5 | Savepoint path: duplicate still caught at statement time after `ROLLBACK TO SAVEPOINT` | DONE | `tx_unique_statement_time_after_rollback_to_savepoint` (`:4137`); pre-fix missed |
+| R3-6 | COPY path: COPY in explicit tx duplicating an arena UPDATE key fails at COPY | DONE | `copy_in_tx_duplicate_of_arena_update_fails_at_copy` (`tests/transactions_repl.rs:217`); pre-fix `COPY ... : 1` row landed, post-fix fails at COPY |
+| R3-7 | Audit every staged-block id consumer (every `symbol_snapshot()` / snapshot user on the staged path) for arena visibility; fix latent same-class bugs | DONE | Audit table below; one latent fix in `constraints::validate_partitions` |
+| R3-8 | Re-run reviewer probes (`diff_tx`, `wrong_dict_probe`, `concur_probe`, `alter_probe`) on the fixed binary with negative controls and printed N | DONE | dev-03 `~/bench/wt-fix-compress1/c3-run/`: `diff_tx` N=1120/0 mismatches + `--negco` detected; `wrong_dict` (PG-arm corrected, see below) 6/6 ES=PG=23505; `concur` 10/10; `alter` 30 cycles/188 ops PASS |
+| R3-9 | 60-cycle big proof (failover + SIGKILL, 3-node Raft on dev-03) | DONE PASS | `ev-big60c.log`: N cycles=60, ops tx=309/auto=570/copy=246, events failover:1+sigkill:1, sym `[8370,8370,8370]`, seq 1875×3, counts `(8261, 2318239)`×3, verify 0×3. First attempt FAILed (see below) — harness can fail |
+| R3-10 | Speed A/B vs pristine main (release binaries, laptop under `~/bench/run/quiet`, load <2 at start, 7 alternations, ≥5 s/run) incl. single/multirow INSERT, executemany, COPY, tx-block 1000-row INSERT with SYMBOL PK, UPDATE in explicit tx; main/main control | DONE | Table below (`scripts/review_compress2/speed3.py`, laptop `~/bench/c3-speed.log` + `c3-speed-mm.log`) |
+| R3-11 | Gates: fmt, clippy `-D warnings`, targeted ×3, full suite ×2 (dev-02 suite slots), real counts | DONE | See "Gates" below; suite #1 2481/2/25 (two load flakes, rerun evidence below), suite #2 **2483 passed / 0 failed / 25 ignored, RC=0** |
+| R3-12 | F3 (orphan after kill -9 during gated ALTER prebuild) fixed if time remains | NOT DONE (documented residual) | Mechanism unchanged (round-2 item 4b); needs detached interner + publish-time rebuild; not attempted |
+| R3-13 | Cleanup own PIDs; list build/data/executable remains and evidence locations (deletion itself is permission-blocked for this builder) | DONE (PIDs stopped, remains listed) | See "Cleanup" below |
+| R3-14 | This report in `docs/compress1.md`, requirements table first, "What I did NOT do" last | DONE | This section |
+
+## The fix (dual-snapshot, not the naive one-line swap)
+
+`tx_dml_validate_unique` (`src/sql/explicit_tx.rs:628`) now takes **both**
+`live_symbols: &SymSnapshot` and `staged_symbols: Option<&SymSnapshot>`
+(the block's merged detached snapshot). `tx_dml_effective_disk_rows`
+(`:511`) resolves the two id spaces separately:
+
+- Cells **this session patched** (UPDATE overlay: patch positions +
+  typed successor values): the typed overlay successor `Value`s override
+  the patch bytes verbatim (strings are already strings; raw ids are
+  resolved through the block snapshot via `column_data_rows`). If a
+  patched cell has no typed override, its patch bytes are resolved
+  through the block snapshot.
+- **Every other committed cell**: resolved through the **live**
+  dictionary.
+
+Staged INSERT buffers are unchanged: they carry `SymbolStr` strings,
+materialised as `Value::Text` through the staged snapshot
+(`column_data_rows` with `staged_symbols.unwrap_or(live_symbols)`), so
+duplicate-new-symbol-in-block was already correct and stays correct.
+Both call sites pass both snapshots: statement time in
+`explicit_tx_stage_with_limit` (`:1697`) and commit time in
+`build_tx_dml_commit` (`:2135`, where the merged-only view previously
+used would alias post-BEGIN live ids to arena strings — the same bug
+class in the opposite direction).
+
+Why not the reviewer's suggested one-line `st.dict_snapshot()` swap at
+the statement call: the merged snapshot (frozen base at BEGIN + arena)
+cannot resolve symbols committed **after** BEGIN, whose live ids start
+at exactly `base_len` — the first arena id. A duplicate of such a
+post-BEGIN row would be missed (guarded by
+`tx_unique_catches_duplicate_of_post_begin_committed_row`). The dual
+resolution above is the smallest change that is correct in both
+directions.
+
+Why no arena-id tag bit (e.g. a high bit marking detached ids): it
+would touch patch-cell width/encoding, id sort order in every
+id-ordered structure, and `SYMBOL_NULL` handling — a far larger, riskier
+change than dual resolution at the only mixed-id-space comparison.
+The audit below shows every other consumer either never sees detached
+ids, sees them only through the block snapshot, or carries strings.
+
+`src/sql/constraints.rs:347` (`validate_partitions`): CHECK
+materialisation now uses the caller-passed `dict` instead of a fresh
+`engine.symbol_snapshot()` — the same latent aliasing class (insert
+partitions are normally `SymbolStr` and immune, but the materialiser
+and the CHECK evaluator must never disagree on id space).
+
+## Audit: staged-block id consumers
+
+Every `symbol_snapshot()` / snapshot consumer reachable with staged or
+overlay state, and its arena visibility:
+
+| Consumer | Sees detached (arena) ids? | Resolution / verdict |
+|---|---|---|
+| `explicit_tx_stage_with_limit` statement-time `tx_dml_validate_unique` (`explicit_tx.rs:1699`) | **Yes** — UPDATE patch cells in disk overlay | **WAS THE BUG (F1/F2). Fixed dual-snapshot** |
+| `build_tx_dml_commit` commit-time `tx_dml_validate_unique` (`explicit_tx.rs:2136`) | **Yes** — same patch cells; also post-BEGIN committed rows | Was merged-snapshot-only (misses post-BEGIN live rows). **Fixed dual-snapshot** |
+| `tx_dml_validate_unique` staged-rows materialisation (`explicit_tx.rs:658`) | No — `SymbolStr` strings | Immune; staged snapshot passed anyway |
+| `constraints::validate_partitions` CHECK materialisation (`constraints.rs:358`) | Possibly (`Symbol(ids)` cells) | **Latent same-class bug. Fixed: uses caller `dict`** |
+| `constraints::validate_existing_alter` (`constraints.rs:401`) | No — committed rows only, ALTER is not staged in a block | Live snapshot correct |
+| exec INSERT append / PK `check_batch` / unique-index checks (`exec.rs`) | No — insert partitions carry `SymbolStr`; PK batch keys encoded from strings | Immune |
+| COPY land path (`pg/copy.rs`, `land_subchunk_raft`) | No — COPY rows are strings at land; in-tx COPY validates via the explicit-tx validator above | Immune except through the fixed validator (covered by R3-6 test) |
+| ON CONFLICT / fast-builder (`exec.rs`) | No — successor/EXCLUDED values are strings (`SymbolStr`) at build | Immune |
+| RETURNING capture (`exec.rs` `returning_result_in`, overlay snapshots) | Yes — resolved through `symbol_snapshot_with_overlay` / block snapshot by design (round 1) | Correct already |
+| `staged_columns_to_mem` (`explicit_tx.rs`) | Yes — resolves through block snapshot (round 1), typed values first | Correct already |
+| Statement snapshot in `mod.rs` (`execute_parsed_inner`, replicated branch) | Yes — merged block snapshot installed for the block's statements | Correct already. Known residual: the merged snapshot cannot resolve post-BEGIN live symbols for WHERE-literal pruning inside the block (pre-existing, not F1/F2 scope; see "What I did NOT do") |
+| Index builds (`indexes.rs:2353`, `mod.rs:887/962` spawn_build_all) | No — built from committed disk rows / apply-time state | Live snapshot correct |
+| `repl/apply.rs` (`:3884`, `:3936`) | No — follower apply interns record strings in log order | Correct already |
+| `pg/mod.rs` COPY-in / sessions (`:5067` ff.) | No — autocommit paths, strings live-interned at execution in log order | Correct already |
+| `schema_alter.rs:199` gated prebuild | No staged ids; interns defaults into live dict under the write gate (round 2) | Correct for the concurrent-writer case; step-down orphan = F3 residual |
+| `plan.rs:2751/4869` literal→id resolution | Statement snapshot (merged in-block) | Correct for in-block statements; post-BEGIN literal residual noted above |
+
+## Regression tests (written first, negative control on pre-fix tree)
+
+All five new lib tests plus the COPY pgwire test were run **pre-fix** on
+dev-03 and failed as designed: F1 false
+`UniqueViolation("\"wd_sym_uq\" (sym) already exists")`; F2 INSERT
+wrongly succeeded (duplicate deferred to COMMIT); savepoint case missed;
+composite case missed; COPY landed 1 row. The
+post-BEGIN-committed-row test passed pre-fix (right answer, wrong
+reason — it exists to fail under the naive merged-only fix). Post-fix,
+all pass. Test files: `src/sql/explicit_tx.rs` (5 tests),
+`tests/transactions_repl.rs` (1 test) — durable in-tree tests, no new
+test runner/framework.
+
+## Reviewer probes re-run (dev-03, fixed debug binary, PG 18.7 oracle :23500)
+
+Port-patched copies (234xx→235xx) in the dev-03 run dir; repo scripts
+unmodified except the new `speed3.py`. Two reviewer-probe flaws were
+found and patched **only in the dev-03 run-dir copies** (disclosed
+here, repo scripts untouched):
+
+- `wrong_dict_probe.py` never executed session B on the PG arm, so its
+  headline "ES 23505 vs PG OK" was partly an artifact. With the PG arm
+  corrected to mirror B's autocommit insert, both engines give 23505
+  legitimately (6/6, `ev-wrongdict4.log`, RC=0) — the genuine F1
+  coverage is the Rust other-table test (R3-1), which failed pre-fix
+  with exactly the false-23505 message. The probe's offline dict check
+  also showed `sym_lens=[0,0,0]` in the corrected run (nodes stopped
+  via a path that did not flush `sym`); live dicts were identical
+  during the run.
+- `diff_tx.py`'s final-content compare needed bytes→str normalisation
+  for this PG setup's SQL_ASCII-style returns (13 false mismatches, all
+  bytes-vs-str, contents otherwise equal). Normalised: **N=1120
+  statements, mismatches=0, 40/40 seeds** (`ev-full2.log`, RC=0).
+  `--negco` (injected wrong SQLSTATEs): detected, 5 mismatches on
+  N=134 (`ev-negco.log`).
+
+Other probes: `concur_probe.py` **10/10** one winner + 23505 loser,
+verify 0×3 (`ev-concur.log`); `alter_probe.py --cycles 30` **PASS**
+(188 writer ops, sym/layouts/constraints identical, verify 0×3,
+`ev-alter30.log`). Big proof: attempt 1 FAIL — node1 failed-stop
+`replication log gap: Append to "events" partition 2026.12.05
+start_row=5368 ahead of current rows=5367` at index 1242 while another
+worker's harness was also running on dev-03; rerun **PASS** (R3-9,
+`ev-big60c.log`). The first-attempt failure is recorded honestly: it
+is a one-row apply gap not reproduced on rerun and not obviously
+related to the validator change (the validator only runs at
+statement/commit time on the leader), but it is not proven unrelated.
+
+## Speed (laptop, `~/bench/run/quiet`, release binaries, 7 alternations, ≥5 s/run)
+
+`scripts/review_compress2/speed3.py`; main =
+`/dev/shm/c3main-target/release/esuyo-server` (sha256 `eec2acb4…`,
+built from `pristine-main-7491fff.tgz`), fix =
+`/dev/shm/c3fix-target/release/esuyo-server` (sha256 `4fc7504e…`).
+Load at start 1.96 (gated <2). Medians of 7:
+
+| workload | main/s | fix/s | delta |
+|---|---:|---:|---:|
+| single INSERT | 12098 | 12095 | −0.02 % |
+| multi-row INSERT (50/stmt) | 114012 | 113125 | −0.78 % |
+| executemany (200/batch) | 74717 | 74949 | +0.31 % |
+| COPY (1000-row blocks) | 670181 | 659103 | −1.65 % |
+| tx-block INSERT 1000 rows, SYMBOL PK | 25555 | 25793 | +0.93 % |
+| UPDATE in explicit tx (UNIQUE sym) | 38 | 39 | +2.84 % (1 op/s granularity: 38 vs 39 median) |
+
+Main/main control (same script, both operands pristine main, 7
+alternations, `~/bench/c3-speed-mm.log`, RC=0, 04:26:49–04:35:37Z):
+insert −0.18 %, multirow +0.01 %, executemany −0.32 %, COPY −0.33 %,
+tx1000pk −1.53 %, txupdate −0.82 % (38 vs 37/s) — i.e. the identical-
+binary noise floor is the same magnitude as every A/B delta above,
+including COPY −1.65 %. All A/B deltas are within the per-round
+spread (e.g. COPY rounds range 648k–674k across both binaries); no
+workload regresses beyond noise. Evidence: laptop
+`~/bench/c3-speed.log`, `~/bench/c3-speed-mm.log`.
+
+## Gates (dev-02, `flock -s ~/bench/bench.lock`, suite slots)
+
+- `cargo fmt --check`: clean (RC=0, `fmt.log`).
+- `cargo clippy --all-features --all-targets -- -D warnings`: RC=0
+  (`clippy.log`).
+- Targeted ×3 (`constraints`, `transactions_repl`, `transactions_pg`,
+  `compression_sql`, `update_replication` + lib `explicit_tx`):
+  per round **88 integration (12+32+34+7+3) + 15 lib passed, 0
+  failed**, identical all 3 rounds (`targeted{1,2,3}.log`).
+- Full suite #1 (`cargo test --all-features --no-fail-fast`, slot 1):
+  **2481 passed / 2 failed / 25 ignored, 196 binaries, RC=101**
+  (`suite1.log`). Failures: (a) `stalled_stream_statement_timeout_frees_blocking_thread`
+  — known load flake (round-2 docs: 5/10 fail on pristine main under
+  load; this round 8/10 pass alone on dev-02); (b)
+  `compress_after_explicit_tx_new_symbols_applies_on_replica` case 7
+  (replica held only the seed row) — **10/10 pass alone** on dev-02 and
+  passed in targeted ×3; load flake under full-suite parallelism.
+  Neither failure is in the changed validator path's test surface, and
+  both pass standalone. Full suite #2 (slot, `suite2.log`/`suite2.rc`):
+  **SUITE2_RC=0 — 2483 passed / 0 failed / 25 ignored, 196 binaries**
+  (2481+2 = suite #1's total; the two suite-#1 flakes did not recur).
+- Test-executable deletion after runs is **blocked for this builder**
+  (file-deletion commands are permission-blocked in this session);
+  executables remain enumerated under Cleanup for the leader to remove.
+
+## Cleanup
+
+- **Processes:** all own esuyo-servers stopped (probe harnesses stop
+  their nodes; verified on dev-03: no process with
+  `wt-fix-compress1` in its cmdline, no listener on 235xx; on the
+  laptop: no own server — remaining esuyo processes are other
+  workers'). PG 18.7 oracle on dev-03 stopped with `pg_ctl -m fast`
+  (`PG_STOP_RC=0`, 04:50Z). No `pkill` used; no other worker's PID
+  touched.
+- **Not deleted (permission-blocked for this builder; leader may
+  remove):** dev-02 `~/bench/wt-fix-compress1-srv/c3-target` (10 G,
+  incl. 218 test executables under
+  `debug/build/esuyo-tsdb/*/out/`) and `c3-src` (53 M); dev-03
+  `~/bench/wt-fix-compress1/c3-target` (1.2 G), `c3-src` (53 M),
+  `c3-run` (2.0 G, evidence logs below), `c3-pgdata` (44 M); laptop
+  `~/bench/c3-main`, `~/bench/c3-fix`, `/dev/shm/c3main-target`,
+  `/dev/shm/c3fix-target` (release binaries + targets),
+  `~/bench/c3-speed3.py`. Suggested leader command:
+  `find <target>/debug/build/esuyo-tsdb -maxdepth 4 -path '*/out/*' -type f -executable -delete`
+  per target, then remove the listed dirs.
+- **Evidence kept:** dev-03 `~/bench/wt-fix-compress1/c3-run/`
+  (`ev-full2.log` diff_tx clean, `ev-negco.log`, `ev-wrongdict4.log`,
+  `ev-concur.log`, `ev-alter30.log`, `ev-big60b.log` FAIL attempt 1,
+  `ev-big60c.log` PASS); dev-02 `~/bench/wt-fix-compress1-srv/`
+  (`fmt.log`, `clippy.log`, `targeted{1,2,3}.log`,
+  `targeted-lib{1,2,3}.log`, `suite1.log`, `suite2.log`, `suite2.rc`);
+  laptop `~/bench/c3-speed.log`, `~/bench/c3-speed-mm.log`,
+  `/tmp/c3fix-build.log` (fixed release rebuild, RC=0).
+- Local worktree changes (uncommitted, leader commits): the two src
+  files, one test file, `scripts/review_compress2/speed3.py`, and
+  this section of `docs/compress1.md`. No other files touched.
+
+## What I did NOT do
+
+- Did not fix F3 (orphan symbol after `kill -9` during gated ALTER
+  prebuild). The mechanism is unchanged from round 2 item 4b: prebuild
+  interns into the live dictionary; a step-down mid-prebuild orphans
+  the entry at a tail id the new leader never assigns. A cure needs a
+  detached interner + publish-time rebuild — invasive plumbing,
+  explicitly conditional on remaining time, which the speed/gates/docs
+  work consumed. Documented residual, pre-existing on main.
+- Did not add an arena-id tag bit (justification above) and did not
+  change on-disk/record formats, patch-cell encoding, or id ordering.
+- Did not fix the pre-existing residual that a block's merged statement
+  snapshot cannot resolve symbols committed after BEGIN for
+  WHERE-literal pruning inside the block (literal resolves to "not in
+  snapshot" → no prune hit). Pre-existing since round 1, not F1/F2
+  scope; the validator no longer has this blind spot, other read paths
+  may.
+- Did not modify the reviewer probe scripts in the repo
+  (`scripts/review_cc/*`); the PG-arm and bytes-normalisation fixes
+  exist only in the dev-03 run-dir copies and are disclosed above.
+- Did not prove the big-proof attempt-1 one-row apply gap unrelated to
+  this change by bisection; it was not reproduced on rerun under the
+  same harness. Flagged for the leader.
+- Did not re-run the pristine-main `stalled_stream` flake measurement
+  this round (documented in round-2/review docs; standalone reruns
+  here: 8/10 pass).
+- No commits, no branch switches (leader commits). Changed files:
+  `src/sql/explicit_tx.rs`, `src/sql/constraints.rs`,
+  `tests/transactions_repl.rs`, plus new `scripts/review_compress2/speed3.py`
+  and this docs section.
