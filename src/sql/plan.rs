@@ -5836,6 +5836,31 @@ fn classify_default(
         }
         return Ok(ClassifiedDefault::Expr(expr_ast.to_string()));
     }
+    // tz9: a constant temporal default whose kind differs from the
+    // target column's kind (TIMESTAMP '...' into TIMESTAMPTZ, DATE
+    // into TIMESTAMPTZ, TIMESTAMPTZ into TIMESTAMP/DATE, ...) must
+    // NOT freeze at DDL time: PostgreSQL applies the assignment
+    // cast with the *inserting* session's zone. Store it as an
+    // expression default and evaluate (and convert) per row.
+    if ty == ColumnType::Timestamp
+        && matches!(
+            planned.ty(),
+            SqlType::Timestamp | SqlType::TimestampTz | SqlType::Date | SqlType::Time
+        )
+    {
+        let target_kind = if typmod == crate::types::TIMESTAMPTZ_TYPMOD {
+            SqlType::TimestampTz
+        } else if typmod == crate::types::DATE_TYPMOD {
+            SqlType::Date
+        } else if typmod == crate::types::TIME_TYPMOD {
+            SqlType::Time
+        } else {
+            SqlType::Timestamp
+        };
+        if planned.ty() != target_kind {
+            return Ok(ClassifiedDefault::Expr(expr_ast.to_string()));
+        }
+    }
     Ok(ClassifiedDefault::Const(eval_alter_default(
         engine, ty, typmod, expr_ast, dict, now_ns,
     )?))
@@ -5878,7 +5903,9 @@ fn eval_alter_default(
         typmod,
     };
     let mut col = super::exec::empty_column_for_def(&template);
-    let raw = super::exec::RawScalar::from_value(&value);
+    // tz9: tag by the planned type (a TIMESTAMPTZ default may travel
+    // as `Value::Timestamp` instant ns).
+    let raw = super::exec::RawScalar::from_value_typed(&value, planned.ty());
     super::exec::push_typed(&mut col, &template, &raw)?;
     // Note: `DEFAULT ''` on a symbol column stores `Symbol("")`,
     // which the v2 wire codec encodes as "no default" (empty) —
@@ -6033,7 +6060,19 @@ pub(crate) fn default_result_pushable(result: SqlType, target: ColumnType) -> bo
                 | SqlType::Text
                 | SqlType::Null
         ),
-        Timestamp => matches!(result, SqlType::Timestamp | SqlType::Text | SqlType::Null),
+        // tz9: every temporal result kind is storable in a temporal
+        // column — the ingest funnel applies the session-zone
+        // assignment cast (TIMESTAMP<->TIMESTAMPTZ, DATE/TIME), exactly
+        // as PostgreSQL does for GENERATED/DEFAULT expressions.
+        Timestamp => matches!(
+            result,
+            SqlType::Timestamp
+                | SqlType::TimestampTz
+                | SqlType::Date
+                | SqlType::Time
+                | SqlType::Text
+                | SqlType::Null
+        ),
         Numeric => matches!(
             result,
             SqlType::Short

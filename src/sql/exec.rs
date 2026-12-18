@@ -499,6 +499,18 @@ fn fused_cmp_pred<'a>(
         (Vector::Const(cv), _) => (&rv, cv, rev_cmp_local(op)),
         _ => return Ok(None),
     };
+    // tz9: a mixed TIMESTAMPTZ vs TIMESTAMP/DATE compare must not
+    // fuse into the raw-ns kernel below: the plain side is read in
+    // the session zone first (mirrors the `eval_tri`/`eval_binary`
+    // zoned skips). Declining makes the caller materialize the
+    // generic tri mask, which converts per row.
+    let mixed_temporal = (left.ty() == SqlType::TimestampTz
+        && matches!(right.ty(), SqlType::Timestamp | SqlType::Date))
+        || (right.ty() == SqlType::TimestampTz
+            && matches!(left.ty(), SqlType::Timestamp | SqlType::Date));
+    if mixed_temporal {
+        return Ok(None);
+    }
     Ok(match col_vec {
         Vector::FloatSlice(s) => {
             super::expr::const_f64_of(const_val).map(|c| FusedPred::CmpF64(s, c, eff_op))
@@ -3998,9 +4010,10 @@ fn whole_partition_proof(
                 high,
                 negated: false,
             } if is_designated_column(inner, designated_idx) => {
+                let col_ty = designated_col_ty(inner);
                 let (Some(l), Some(h)) = (
-                    const_timestamp(low, dict, now_ns),
-                    const_timestamp(high, dict, now_ns),
+                    const_timestamp_for(low, col_ty, dict, now_ns),
+                    const_timestamp_for(high, col_ty, dict, now_ns),
                 ) else {
                     return false;
                 };
@@ -4844,7 +4857,7 @@ fn scan_staged_update_partition(
                 Some(v) => v.clone(),
                 None => slice_value_at(slice, row, dict, def),
             };
-            push_typed(&mut new_col, def, &RawScalar::from_value(&v))?;
+            push_typed(&mut new_col, def, &RawScalar::from_value_for_def(&v, def))?;
         }
         replacement[col_idx] = new_col;
     }
@@ -4884,7 +4897,11 @@ fn scan_staged_update_partition(
                     Some(v) => v.clone(),
                     None => slice_value_at(slice, p, dict, def),
                 };
-                push_typed(&mut captured[idx], def, &RawScalar::from_value(&v))?;
+                push_typed(
+                    &mut captured[idx],
+                    def,
+                    &RawScalar::from_value_for_def(&v, def),
+                )?;
             }
         }
         Some(captured)
@@ -5212,6 +5229,13 @@ fn execute_delete(
         let (scan_pool, gentle_scan) = delete_scan_pool_for_statement();
         let yield_between_chunks =
             gentle_scan || std::env::var("ESUYO_DELETE_YIELD").is_ok_and(|v| v == "1");
+        // tz9: capture the session zone HERE, on the executing
+        // thread. `scan_chunks` runs under `pool.install` (below) or
+        // on rayon workers; a capture inside it would read those
+        // threads' default UTC thread-local and silently evaluate
+        // mixed temporal compares in the wrong zone (mirrors the
+        // UPDATE scan at the execute_update pool install).
+        let zone = super::tz::current_zone();
         let scan_chunks = || -> Result<Vec<DeleteChunkHits>> {
             let scan_one = |task: &MutationTask<'_>| -> Result<DeleteChunkHits> {
                 check_token(cancel)?;
@@ -5276,16 +5300,13 @@ fn execute_delete(
             if seq_sensitive {
                 tasks.iter().map(scan_one).collect()
             } else {
-                {
-                    let zone = super::tz::current_zone();
-                    tasks
-                        .par_iter()
-                        .map(|t| {
-                            let _zone_guard = super::tz::enter_zone_value(&zone);
-                            scan_one(t)
-                        })
-                        .collect()
-                }
+                tasks
+                    .par_iter()
+                    .map(|t| {
+                        let _zone_guard = super::tz::enter_zone_value(&zone);
+                        scan_one(t)
+                    })
+                    .collect()
             }
         };
         let chunk_hits = match scan_pool {
@@ -6624,6 +6645,8 @@ fn raw_scalar_to_value(v: RawScalar<'_>) -> Value {
         RawScalar::Long(n) => Value::Long(n),
         RawScalar::Float(f) => Value::Float(f),
         RawScalar::Timestamp(ns) => Value::Timestamp(ns),
+        RawScalar::TimestampTz(ns) => Value::TimestampTz(ns),
+        RawScalar::Date(ns) => Value::Date(ns),
         RawScalar::Text(s) => Value::Text(s.to_string()),
         RawScalar::OwnedText(s) => Value::Text(s),
         RawScalar::Numeric(d) => Value::Numeric(d),
@@ -6881,7 +6904,7 @@ fn successor_columns(
         let mut values = empty_column_for_def(def);
         for (&pos, v) in cells {
             positions.push(pos);
-            push_typed(&mut values, def, &RawScalar::from_value(v))?;
+            push_typed(&mut values, def, &RawScalar::from_value_for_def(v, def))?;
         }
         out.push((col_idx, positions, values));
     }
@@ -7194,11 +7217,32 @@ fn eval_update_assignments(
         }
         let mut values = Vec::with_capacity(matched_local.len());
         if matches!(expr, Expr::Default) {
+            // tz9: expression defaults (now(), CURRENT_DATE, and
+            // zone-sensitive literal defaults stored as expressions)
+            // evaluate per row here too, with the assignment cast —
+            // previously they silently produced NULL on UPDATE.
+            let expr_default = {
+                let state = handle.enforcement();
+                if state.expr_defaults.iter().any(|(id, _)| *id == def.id) {
+                    let compiled = super::constraints::compile_enforcement(engine, schema, &state)?;
+                    compiled.expr_defaults[*col_idx].clone()
+                } else {
+                    None
+                }
+            };
             for _ in matched_local {
                 let scalar = resolve_default_scalar(schema, Some(&sequences), *col_idx)?;
                 let v = match scalar {
                     Some(s) => raw_scalar_to_value(s),
-                    None => Value::Null,
+                    None => match &expr_default {
+                        Some(e) => convert_temporal_assignment(
+                            &eval_row_default(e, dict, now_ns)?,
+                            e.ty(),
+                            def,
+                        )
+                        .into_owned(),
+                        None => Value::Null,
+                    },
                 };
                 check_update_serial_null(def, &v)?;
                 values.push(v);
@@ -7252,7 +7296,12 @@ fn eval_update_assignments(
                     out.push((i, Vec::with_capacity(matched_local.len())));
                 }
                 if let Some((_, values)) = out.iter_mut().find(|(idx, _)| *idx == i) {
-                    values.push(row_values[i].clone());
+                    // tz9: assignment cast from the generated
+                    // expression's planned type, as for assignments.
+                    let gen_ty = gen.as_ref().expect("checked is_some").0.ty();
+                    let gv = convert_temporal_assignment(&row_values[i], gen_ty, &schema[i])
+                        .into_owned();
+                    values.push(gv);
                 }
             }
         }
@@ -7943,7 +7992,11 @@ fn execute_update(
                         Some(v) => v.clone(),
                         None => slice_value_at(slice, pos as usize, dict, def),
                     };
-                    push_typed(&mut captured[idx], def, &RawScalar::from_value(&v))?;
+                    push_typed(
+                        &mut captured[idx],
+                        def,
+                        &RawScalar::from_value_for_def(&v, def),
+                    )?;
                 }
             }
         }
@@ -8511,7 +8564,11 @@ fn execute_update_mem(
                         Some(v) => v.clone(),
                         None => slice_value_at(slice, pos as usize, dict, def),
                     };
-                    push_typed(&mut captured[idx], def, &RawScalar::from_value(&v))?;
+                    push_typed(
+                        &mut captured[idx],
+                        def,
+                        &RawScalar::from_value_for_def(&v, def),
+                    )?;
                 }
             }
         }
@@ -9655,7 +9712,11 @@ fn execute_create_table_as(
     let inserted = rows.len() as u64;
     let load_step = (|| -> Result<()> {
         for row in &rows {
-            let scalars: Vec<RawScalar<'_>> = row.iter().map(RawScalar::from_value).collect();
+            let scalars: Vec<RawScalar<'_>> = row
+                .iter()
+                .enumerate()
+                .map(|(j, v)| RawScalar::from_value_for_def(v, &schema[j]))
+                .collect();
             builder.push_row(&scalars)?;
         }
         append_partitioned(
@@ -10559,7 +10620,20 @@ pub(crate) enum RawScalar<'a> {
     Bool(bool),
     Long(i64),
     Float(f64),
+    /// Plain TIMESTAMP wall-clock ns (no zone attached). TIME values
+    /// also travel here (ns since midnight), as before: no assignment
+    /// conversion distinguishes them at the ingest funnel.
     Timestamp(i64),
+    /// TIMESTAMPTZ instant ns (tz9): tagged so the ingest funnel
+    /// (`push_typed`/`partition_date`) can apply the session-zone
+    /// assignment cast when the target is a plain TIMESTAMP/DATE/TIME
+    /// column. Untagged instants were indistinguishable from wall
+    /// times — the root cause of the tz8 F1 bound-parameter bug.
+    TimestampTz(i64),
+    /// DATE calendar-day ns (UTC-midnight encoding of the date);
+    /// tagged like `TimestampTz` so assignment into a TIMESTAMPTZ
+    /// column reads midnight in the session zone (tz9).
+    Date(i64),
     Text(&'a str),
     OwnedText(String),
     /// Exact decimal (owned; expression/COPY-decoded values).
@@ -10577,10 +10651,12 @@ impl<'a> RawScalar<'a> {
             Value::Float(f) => RawScalar::Float(*f),
             Value::Text(s) => RawScalar::Text(s.as_str()),
             Value::Timestamp(ns) => RawScalar::Timestamp(*ns),
-            // DATE is stored as midnight ns; the raw executor layer is
-            // type-erased and the planned result type re-tags it on output.
-            // TIME/TIMESTAMPTZ likewise travel as their storage ns.
-            Value::Date(ns) | Value::Time(ns) | Value::TimestampTz(ns) => RawScalar::Timestamp(*ns),
+            // tz9: TIMESTAMPTZ/DATE keep their tag so `push_typed` can
+            // apply the assignment cast; TIME travels as its storage
+            // ns (no tagged variant, as before).
+            Value::TimestampTz(ns) => RawScalar::TimestampTz(*ns),
+            Value::Date(ns) => RawScalar::Date(*ns),
+            Value::Time(ns) => RawScalar::Timestamp(*ns),
             // INTERVAL has no storage column; render PG text so uses
             // against typed columns fail with a type error, not a
             // silent zero.
@@ -10589,6 +10665,48 @@ impl<'a> RawScalar<'a> {
             }
             Value::Numeric(d) => RawScalar::Numeric(d.clone()),
             Value::Uuid(u) => RawScalar::Uuid(*u),
+        }
+    }
+
+    /// Tag a temporal `Value` by its *planned* type (tz9), not its
+    /// variant: TIMESTAMPTZ/DATE/TIME results frequently travel as
+    /// `Value::Timestamp` storage ns, so the variant alone cannot
+    /// drive the assignment cast in `push_typed`. Non-temporal types
+    /// fall back to [`Self::from_value`].
+    pub(crate) fn from_value_typed(v: &'a Value, ty: SqlType) -> Self {
+        match v {
+            Value::Timestamp(ns) | Value::TimestampTz(ns) | Value::Date(ns) | Value::Time(ns) => {
+                match ty {
+                    SqlType::TimestampTz => RawScalar::TimestampTz(*ns),
+                    SqlType::Date => RawScalar::Date(*ns),
+                    SqlType::Timestamp | SqlType::Time => RawScalar::Timestamp(*ns),
+                    _ => Self::from_value(v),
+                }
+            }
+            _ => Self::from_value(v),
+        }
+    }
+
+    /// Tag a temporal `Value` that already holds *target storage* ns
+    /// by the target column's temporal kind (tz9), so `push_typed`'s
+    /// assignment cast is the identity for it. Used where storage
+    /// values (successor/capture/proposed rows) re-enter ingest:
+    /// tagging by variant would misread a TIMESTAMPTZ column's
+    /// instant (which travels as `Value::Timestamp`) as wall time.
+    pub(crate) fn from_value_for_def(v: &'a Value, def: &ColumnDef) -> Self {
+        match v {
+            Value::Timestamp(ns) | Value::TimestampTz(ns) | Value::Date(ns) | Value::Time(ns)
+                if def.ty == ColumnType::Timestamp =>
+            {
+                if def.is_timestamptz() {
+                    RawScalar::TimestampTz(*ns)
+                } else if def.is_date() {
+                    RawScalar::Date(*ns)
+                } else {
+                    RawScalar::Timestamp(*ns)
+                }
+            }
+            _ => Self::from_value(v),
         }
     }
 
@@ -10638,14 +10756,18 @@ impl<'a> RawScalar<'a> {
                 Some(Some(x)) => RawScalar::Timestamp(*x),
                 _ => RawScalar::Null,
             },
-            // DATE is stored as midnight ns; the raw executor layer is
-            // type-erased and retags it, matching `Value::Date` handling.
+            // DATE/TIMESTAMPTZ keep their tag (tz9) so the ingest
+            // funnel applies the assignment cast; TIME travels as
+            // its storage ns, like `Value::Time`.
             RC::Date(v) => match v.get(i) {
-                Some(Some(x)) => RawScalar::Timestamp(*x),
+                Some(Some(x)) => RawScalar::Date(*x),
                 _ => RawScalar::Null,
             },
-            // TIME/TIMESTAMPTZ travel as their storage ns, like `Value`.
-            RC::Time(v) | RC::TimestampTz(v) => match v.get(i) {
+            RC::TimestampTz(v) => match v.get(i) {
+                Some(Some(x)) => RawScalar::TimestampTz(*x),
+                _ => RawScalar::Null,
+            },
+            RC::Time(v) => match v.get(i) {
                 Some(Some(x)) => RawScalar::Timestamp(*x),
                 _ => RawScalar::Null,
             },
@@ -10674,7 +10796,7 @@ impl<'a> RawScalar<'a> {
             RawScalar::Long(_) => "long",
             RawScalar::Float(_) => "double",
             RawScalar::Text(_) | RawScalar::OwnedText(_) => "text",
-            RawScalar::Timestamp(_) => "timestamp",
+            RawScalar::Timestamp(_) | RawScalar::TimestampTz(_) | RawScalar::Date(_) => "timestamp",
             RawScalar::Numeric(_) => "numeric",
             RawScalar::Uuid(_) => "uuid",
         }
@@ -10696,7 +10818,9 @@ impl<'a> RawScalar<'a> {
             RawScalar::Bool(b) => if *b { "t" } else { "f" }.to_string(),
             RawScalar::Long(v) => v.to_string(),
             RawScalar::Float(f) => format_float(*f),
-            RawScalar::Timestamp(ns) => format_timestamp_ns(*ns),
+            RawScalar::Timestamp(ns) | RawScalar::TimestampTz(ns) | RawScalar::Date(ns) => {
+                format_timestamp_ns(*ns)
+            }
             RawScalar::Text(s) => (*s).to_string(),
             RawScalar::OwnedText(s) => s.clone(),
             RawScalar::Numeric(d) => d.to_display_string(),
@@ -10808,7 +10932,7 @@ fn raw_to_decimal(v: &RawScalar<'_>) -> Result<Option<Decimal>> {
                 "cannot insert boolean into NUMERIC column".into(),
             ))
         }
-        RawScalar::Timestamp(_) => {
+        RawScalar::Timestamp(_) | RawScalar::TimestampTz(_) | RawScalar::Date(_) => {
             return Err(Error::TypeError(
                 "cannot insert timestamp into NUMERIC column".into(),
             ))
@@ -10866,17 +10990,76 @@ fn convert_temporal_assignment<'v>(
         Value::Timestamp(ns) | Value::TimestampTz(ns) | Value::Date(ns) | Value::Time(ns) => ns,
         _ => return Cow::Borrowed(v),
     };
+    if *ns == TIMESTAMP_NULL {
+        return Cow::Borrowed(v);
+    }
+    // tz9: also normalise the variant to the source type on the
+    // identity arms, so a TIMESTAMPTZ source travelling as
+    // `Value::Timestamp` (instant) re-tags correctly downstream
+    // (`RawScalar::from_value` in the successor merge) instead of
+    // being re-read as wall time by `push_typed`.
     match src {
         SqlType::Timestamp | SqlType::Date if def.is_timestamptz() => {
             Cow::Owned(Value::TimestampTz(zone().wall_to_utc(*ns)))
         }
-        SqlType::TimestampTz if def.is_timestamp_column() && !def.is_timestamptz() => {
-            Cow::Owned(Value::Timestamp(zone().utc_to_wall(*ns)))
+        SqlType::Timestamp if def.is_date() => {
+            Cow::Owned(Value::Date(crate::sql::value::start_of_day_ns(*ns)))
         }
+        SqlType::Timestamp if def.is_time() => {
+            Cow::Owned(Value::Time(ns.rem_euclid(86_400_000_000_000)))
+        }
+        SqlType::Timestamp => Cow::Owned(Value::Timestamp(*ns)),
+        SqlType::Date => Cow::Owned(Value::Date(*ns)),
+        SqlType::TimestampTz if def.is_timestamptz() => Cow::Owned(Value::TimestampTz(*ns)),
         SqlType::TimestampTz if def.is_date() => Cow::Owned(Value::Date(
             crate::sql::value::start_of_day_ns(zone().utc_to_wall(*ns)),
         )),
+        SqlType::TimestampTz if def.is_time() => Cow::Owned(Value::Time(
+            zone().utc_to_wall(*ns).rem_euclid(86_400_000_000_000),
+        )),
+        SqlType::TimestampTz if def.is_timestamp_column() => {
+            Cow::Owned(Value::Timestamp(zone().utc_to_wall(*ns)))
+        }
         _ => Cow::Borrowed(v),
+    }
+}
+
+/// The ONE central assignment-cast conversion (tz9): storage ns for
+/// a temporal source of kind `src` entering column `def`, through
+/// the session zone. `push_typed` and `PartitionedColumns::
+/// partition_date` both funnel through here, so every ingest path
+/// (fast INSERT, bound parameters, executemany, INSERT..SELECT,
+/// COPY-decoded scalars, defaults, generated columns) converts
+/// identically. The NULL sentinel passes through untouched.
+fn convert_temporal_ns(src: SqlType, ns: i64, def: &ColumnDef) -> i64 {
+    if ns == TIMESTAMP_NULL || def.ty != ColumnType::Timestamp {
+        return ns;
+    }
+    let zone = super::tz::current_zone();
+    match src {
+        SqlType::Timestamp | SqlType::Date => {
+            if def.is_timestamptz() {
+                zone.wall_to_utc(ns)
+            } else if def.is_date() {
+                crate::sql::value::start_of_day_ns(ns)
+            } else if def.is_time() {
+                ns.rem_euclid(86_400_000_000_000)
+            } else {
+                ns
+            }
+        }
+        SqlType::TimestampTz => {
+            if def.is_timestamptz() {
+                ns
+            } else if def.is_date() {
+                crate::sql::value::start_of_day_ns(zone.utc_to_wall(ns))
+            } else if def.is_time() {
+                zone.utc_to_wall(ns).rem_euclid(86_400_000_000_000)
+            } else {
+                zone.utc_to_wall(ns)
+            }
+        }
+        _ => ns,
     }
 }
 
@@ -11033,7 +11216,13 @@ pub(crate) fn push_typed(col: &mut ColumnData, def: &ColumnDef, v: &RawScalar<'_
         },
         (ColumnType::Timestamp, ColumnData::Timestamp(out)) => match v {
             RawScalar::Null => out.push(TIMESTAMP_NULL),
-            RawScalar::Timestamp(ns) => out.push(*ns),
+            // tz9: the tagged source kind drives the session-zone
+            // assignment cast, centrally, for every ingest path.
+            RawScalar::Timestamp(ns) => out.push(convert_temporal_ns(SqlType::Timestamp, *ns, def)),
+            RawScalar::TimestampTz(ns) => {
+                out.push(convert_temporal_ns(SqlType::TimestampTz, *ns, def))
+            }
+            RawScalar::Date(ns) => out.push(convert_temporal_ns(SqlType::Date, *ns, def)),
             RawScalar::Text(_) | RawScalar::OwnedText(_) => {
                 // Typmod-marked TIME/TIMESTAMPTZ columns parse their
                 // text form (session zone for offset-less tstz);
@@ -11162,7 +11351,18 @@ fn resolve_default_scalar(
             // builders always carry the engine's allocator.
             None => Ok(Some(RawScalar::Null)),
         },
-        other => Ok(other.as_ref().map(default_raw_scalar)),
+        other => Ok(other.as_ref().map(default_raw_scalar).map(|s| {
+            // tz9: a frozen `ColumnDefault::Timestamp` already holds
+            // target-storage ns (converted at DDL by `push_typed`), so
+            // re-tag it by the target kind — `push_typed`'s cast then
+            // stays the identity instead of re-reading an instant as
+            // wall time (or vice versa).
+            match s {
+                RawScalar::Timestamp(ns) if def.is_timestamptz() => RawScalar::TimestampTz(ns),
+                RawScalar::Timestamp(ns) if def.is_date() => RawScalar::Date(ns),
+                other => other,
+            }
+        })),
     }
 }
 
@@ -11203,9 +11403,21 @@ fn eval_row_default_for(
     now_ns: i64,
 ) -> Result<Option<RawScalar<'static>>> {
     if let (Some(expr), Some(dict)) = (expr_defaults.get(idx).and_then(|e| e.as_ref()), eval_dict) {
-        Ok(Some(value_to_owned_scalar(eval_row_default(
-            expr, dict, now_ns,
-        )?)))
+        // tz9: tag by the planned expression type so `push_typed`
+        // applies the assignment cast (e.g. CURRENT_DATE into a
+        // TIMESTAMPTZ column, now() into a plain TIMESTAMP column).
+        let v = eval_row_default(expr, dict, now_ns)?;
+        Ok(Some(match &v {
+            Value::Timestamp(ns) | Value::TimestampTz(ns) | Value::Date(ns) | Value::Time(ns) => {
+                match expr.ty() {
+                    SqlType::TimestampTz => RawScalar::TimestampTz(*ns),
+                    SqlType::Date => RawScalar::Date(*ns),
+                    SqlType::Timestamp | SqlType::Time => RawScalar::Timestamp(*ns),
+                    _ => value_to_owned_scalar(v),
+                }
+            }
+            _ => value_to_owned_scalar(v),
+        }))
     } else {
         Ok(None)
     }
@@ -11220,9 +11432,9 @@ fn value_to_owned_scalar(v: Value) -> RawScalar<'static> {
         Value::Long(n) => RawScalar::Long(n),
         Value::Float(f) => RawScalar::Float(f),
         Value::Text(s) => RawScalar::OwnedText(s),
-        Value::Timestamp(ns) | Value::Date(ns) | Value::Time(ns) | Value::TimestampTz(ns) => {
-            RawScalar::Timestamp(ns)
-        }
+        Value::Timestamp(ns) | Value::Time(ns) => RawScalar::Timestamp(ns),
+        Value::TimestampTz(ns) => RawScalar::TimestampTz(ns),
+        Value::Date(ns) => RawScalar::Date(ns),
         Value::Interval(iv) => RawScalar::OwnedText(super::tz::format_interval_postgres(iv)),
         Value::Numeric(d) => RawScalar::Numeric(d),
         Value::Uuid(u) => RawScalar::Uuid(u),
@@ -11397,7 +11609,18 @@ impl PartitionedColumns {
                     RawScalar::Null => Err(Error::TypeError(
                         "cannot insert NULL into the designated timestamp column".into(),
                     )),
-                    RawScalar::Timestamp(ns) => Ok((date_of_timestamp_ns(*ns)?, Some(*ns))),
+                    RawScalar::Timestamp(ns) => {
+                        let s = convert_temporal_ns(SqlType::Timestamp, *ns, &self.schema[didx]);
+                        Ok((date_of_timestamp_ns(s)?, Some(s)))
+                    }
+                    RawScalar::TimestampTz(ns) => {
+                        let s = convert_temporal_ns(SqlType::TimestampTz, *ns, &self.schema[didx]);
+                        Ok((date_of_timestamp_ns(s)?, Some(s)))
+                    }
+                    RawScalar::Date(ns) => {
+                        let s = convert_temporal_ns(SqlType::Date, *ns, &self.schema[didx]);
+                        Ok((date_of_timestamp_ns(s)?, Some(s)))
+                    }
                     RawScalar::Text(t) => {
                         // The designated column stores this ns
                         // directly (push_row fast path), so parse it
@@ -11604,7 +11827,24 @@ impl PartitionedColumns {
                 Ok(()) => {
                     for (i, def) in self.schema.iter().enumerate() {
                         if self.generated[i].is_some() {
-                            let v = value_to_owned_scalar(row_values[i].clone());
+                            // tz9: tag by the generated expression's
+                            // planned type so push_typed applies the
+                            // assignment cast for the target column.
+                            let gen_ty = self.generated[i]
+                                .as_ref()
+                                .map_or(SqlType::Null, |(e, _)| e.ty());
+                            let v = match &row_values[i] {
+                                Value::Timestamp(ns)
+                                | Value::TimestampTz(ns)
+                                | Value::Date(ns)
+                                | Value::Time(ns) => match gen_ty {
+                                    SqlType::TimestampTz => RawScalar::TimestampTz(*ns),
+                                    SqlType::Date => RawScalar::Date(*ns),
+                                    SqlType::Timestamp | SqlType::Time => RawScalar::Timestamp(*ns),
+                                    _ => value_to_owned_scalar(row_values[i].clone()),
+                                },
+                                _ => value_to_owned_scalar(row_values[i].clone()),
+                            };
                             if let Err(e) = push_typed(&mut cols[i], def, &v) {
                                 push_result = Err(e);
                                 break;
@@ -14808,19 +15048,11 @@ pub(crate) fn build_insert_partitions(
             };
             // Building rows is side-effect free, so cancellation is
             // honoured throughout; nothing is appended on cancel.
-            // Target position -> schema column, for the temporal
-            // assignment cast (tz8) applied to each evaluated value.
-            let pos_to_col: Vec<Option<usize>> = {
-                let mut v = vec![None; builder.target_count];
-                for (ci, p) in builder.target_map.iter().enumerate() {
-                    if let Some(p) = p {
-                        if *p < v.len() {
-                            v[*p] = Some(ci);
-                        }
-                    }
-                }
-                v
-            };
+            // tz9: temporal values are tagged by their planned type
+            // (`from_value_typed` below) and the ingest funnel applies
+            // the session-zone assignment cast centrally — this also
+            // covers bound parameters, which substitute to typed
+            // literals before planning.
             for (ri, row) in rows.iter().enumerate() {
                 if ri & (CHUNK_ROWS - 1) == 0 {
                     stats.check_cancel()?;
@@ -14838,23 +15070,12 @@ pub(crate) fn build_insert_partitions(
                         values.push(vector.get_value(0, dict));
                     }
                 }
-                for (pos, value) in values.iter_mut().enumerate() {
-                    if let Some(ci) = pos_to_col.get(pos).copied().flatten() {
-                        let def = &builder.schema[ci];
-                        let src = row.get(pos).map_or(SqlType::Null, |e| e.ty());
-                        if let std::borrow::Cow::Owned(cv) =
-                            convert_temporal_assignment(value, src, def)
-                        {
-                            *value = cv;
-                        }
-                    }
-                }
                 let mut scalars = Vec::with_capacity(row.len());
                 for (expr, value) in row.iter().zip(&values) {
                     if matches!(expr, Expr::Default) {
                         scalars.push(RawScalar::Default);
                     } else {
-                        scalars.push(RawScalar::from_value(value));
+                        scalars.push(RawScalar::from_value_typed(value, expr.ty()));
                     }
                 }
                 builder.push_row(&scalars)?;
@@ -14886,47 +15107,11 @@ pub(crate) fn build_insert_partitions(
                     stats.check_cancel()?;
                 }
                 scalars.clear();
-                for (pos, col) in rs.columns.iter().enumerate() {
-                    let s = RawScalar::from_result_column(col, ri);
-                    // Temporal assignment cast (tz8): the result-column
-                    // variant still knows timestamp vs timestamptz here.
-                    let s = match (s, col) {
-                        (RawScalar::Timestamp(ns), ResultColumn::Timestamp(_))
-                        | (RawScalar::Timestamp(ns), ResultColumn::Date(_))
-                            if builder
-                                .target_map
-                                .iter()
-                                .position(|p| *p == Some(pos))
-                                .is_some_and(|ci| builder.schema[ci].is_timestamptz()) =>
-                        {
-                            RawScalar::Timestamp(super::tz::current_zone().wall_to_utc(ns))
-                        }
-                        (RawScalar::Timestamp(ns), ResultColumn::TimestampTz(_))
-                            if builder
-                                .target_map
-                                .iter()
-                                .position(|p| *p == Some(pos))
-                                .is_some_and(|ci| {
-                                    builder.schema[ci].is_timestamp_column()
-                                        && !builder.schema[ci].is_timestamptz()
-                                }) =>
-                        {
-                            RawScalar::Timestamp(super::tz::current_zone().utc_to_wall(ns))
-                        }
-                        (RawScalar::Timestamp(ns), ResultColumn::TimestampTz(_))
-                            if builder
-                                .target_map
-                                .iter()
-                                .position(|p| *p == Some(pos))
-                                .is_some_and(|ci| builder.schema[ci].is_date()) =>
-                        {
-                            RawScalar::Timestamp(crate::sql::value::start_of_day_ns(
-                                super::tz::current_zone().utc_to_wall(ns),
-                            ))
-                        }
-                        (s, _) => s,
-                    };
-                    scalars.push(s);
+                for col in rs.columns.iter() {
+                    // tz9: `from_result_column` tags temporal cells by
+                    // result-column kind; the ingest funnel applies
+                    // the assignment cast centrally in `push_typed`.
+                    scalars.push(RawScalar::from_result_column(col, ri));
                 }
                 builder.push_row(&scalars)?;
             }
@@ -15477,7 +15662,7 @@ fn execute_insert_on_conflict(
             for &i in &inserted_idxs {
                 let scalars: Vec<RawScalar<'_>> = target_indexes
                     .iter()
-                    .map(|&idx| RawScalar::from_value(&proposed_rows[i][idx]))
+                    .map(|&idx| RawScalar::from_value_for_def(&proposed_rows[i][idx], &schema[idx]))
                     .collect();
                 builder.push_row(&scalars)?;
             }
@@ -16551,8 +16736,16 @@ fn apply_fast_cast<'a>(raw: RawScalar<'a>, kind: &FastCast) -> Result<RawScalar<
                 other.kind()
             ))),
         },
+        // tz9: casts compose on the tagged source kind — a
+        // TIMESTAMPTZ instant cast to TIMESTAMP reads the session
+        // wall clock, a naive TIMESTAMP cast to TIMESTAMPTZ reads
+        // wall time in the session zone (previously both were the
+        // identity on the erased ns, the F1 root cause for casts).
         FastCast::Timestamp => match &raw {
-            RawScalar::Timestamp(ns) => Ok(RawScalar::Timestamp(*ns)),
+            RawScalar::Timestamp(ns) | RawScalar::Date(ns) => Ok(RawScalar::Timestamp(*ns)),
+            RawScalar::TimestampTz(ns) => Ok(RawScalar::Timestamp(
+                super::tz::current_zone().utc_to_wall(*ns),
+            )),
             RawScalar::Text(t) => Ok(RawScalar::Timestamp(parse_timestamp_ns(t)?)),
             RawScalar::OwnedText(t) => Ok(RawScalar::Timestamp(parse_timestamp_ns(t)?)),
             other => Err(Error::TypeError(format!(
@@ -16561,12 +16754,15 @@ fn apply_fast_cast<'a>(raw: RawScalar<'a>, kind: &FastCast) -> Result<RawScalar<
             ))),
         },
         FastCast::TimestampTz => match &raw {
-            RawScalar::Timestamp(ns) => Ok(RawScalar::Timestamp(*ns)),
-            RawScalar::Text(t) => Ok(RawScalar::Timestamp(parse_timestamptz_ns(
+            RawScalar::Timestamp(ns) | RawScalar::Date(ns) => Ok(RawScalar::TimestampTz(
+                super::tz::current_zone().wall_to_utc(*ns),
+            )),
+            RawScalar::TimestampTz(ns) => Ok(RawScalar::TimestampTz(*ns)),
+            RawScalar::Text(t) => Ok(RawScalar::TimestampTz(parse_timestamptz_ns(
                 t,
                 super::tz::current_zone(),
             )?)),
-            RawScalar::OwnedText(t) => Ok(RawScalar::Timestamp(parse_timestamptz_ns(
+            RawScalar::OwnedText(t) => Ok(RawScalar::TimestampTz(parse_timestamptz_ns(
                 t,
                 super::tz::current_zone(),
             )?)),
@@ -16576,18 +16772,28 @@ fn apply_fast_cast<'a>(raw: RawScalar<'a>, kind: &FastCast) -> Result<RawScalar<
             ))),
         },
         FastCast::Date => match &raw {
-            RawScalar::Timestamp(ns) => Ok(RawScalar::Timestamp(
-                crate::sql::value::start_of_day_ns(*ns),
-            )),
-            RawScalar::Text(t) => Ok(RawScalar::Timestamp(parse_date_ns(t)?)),
-            RawScalar::OwnedText(t) => Ok(RawScalar::Timestamp(parse_date_ns(t)?)),
+            RawScalar::Timestamp(ns) | RawScalar::Date(ns) => {
+                Ok(RawScalar::Date(crate::sql::value::start_of_day_ns(*ns)))
+            }
+            RawScalar::TimestampTz(ns) => Ok(RawScalar::Date(crate::sql::value::start_of_day_ns(
+                super::tz::current_zone().utc_to_wall(*ns),
+            ))),
+            RawScalar::Text(t) => Ok(RawScalar::Date(parse_date_ns(t)?)),
+            RawScalar::OwnedText(t) => Ok(RawScalar::Date(parse_date_ns(t)?)),
             other => Err(Error::TypeError(format!(
                 "cannot use {} as a date",
                 other.kind()
             ))),
         },
         FastCast::Time => match &raw {
-            RawScalar::Timestamp(ns) => Ok(RawScalar::Timestamp(ns.rem_euclid(86_400_000_000_000))),
+            RawScalar::Timestamp(ns) | RawScalar::Date(ns) => {
+                Ok(RawScalar::Timestamp(ns.rem_euclid(86_400_000_000_000)))
+            }
+            RawScalar::TimestampTz(ns) => Ok(RawScalar::Timestamp(
+                super::tz::current_zone()
+                    .utc_to_wall(*ns)
+                    .rem_euclid(86_400_000_000_000),
+            )),
             RawScalar::Text(t) => Ok(RawScalar::Timestamp(parse_time_ns(t)?)),
             RawScalar::OwnedText(t) => Ok(RawScalar::Timestamp(parse_time_ns(t)?)),
             other => Err(Error::TypeError(format!(
@@ -16630,9 +16836,9 @@ pub(crate) fn param_value_to_raw(value: &Value, hint: Option<u32>) -> Result<Raw
             if hint == Some(OID_TIMESTAMPTZ) {
                 // Offset-less text into a timestamptz parameter reads
                 // in the session zone, as PostgreSQL.
-                RawScalar::Timestamp(parse_timestamptz_ns(s, super::tz::current_zone())?)
+                RawScalar::TimestampTz(parse_timestamptz_ns(s, super::tz::current_zone())?)
             } else if hint == Some(OID_DATE) {
-                RawScalar::Timestamp(parse_date_ns(s)?)
+                RawScalar::Date(parse_date_ns(s)?)
             } else if hint == Some(OID_TIME) {
                 RawScalar::Timestamp(parse_time_ns(s)?)
             } else if matches!(hint, Some(o) if OID_TS.contains(&o)) {
@@ -16664,7 +16870,13 @@ pub(crate) fn param_value_to_raw(value: &Value, hint: Option<u32>) -> Result<Raw
             }
         }
         Value::Timestamp(ns) => RawScalar::Timestamp(*ns),
-        Value::Date(ns) | Value::Time(ns) | Value::TimestampTz(ns) => RawScalar::Timestamp(*ns),
+        // tz9: keep the decoded kind — this is the F1 fix for the
+        // fast INSERT / executemany path: a naive TIMESTAMP param
+        // (OID 1114, binary or inferred) is wall time, a TIMESTAMPTZ
+        // param (OID 1184) is an instant, a DATE is a calendar day.
+        Value::Date(ns) => RawScalar::Date(*ns),
+        Value::Time(ns) => RawScalar::Timestamp(*ns),
+        Value::TimestampTz(ns) => RawScalar::TimestampTz(*ns),
         Value::Interval(iv) => RawScalar::OwnedText(crate::sql::tz::format_interval_postgres(*iv)),
         Value::Numeric(d) => RawScalar::Numeric(d.clone()),
         Value::Uuid(u) => RawScalar::Uuid(*u),
@@ -16791,45 +17003,12 @@ fn push_fast_row<'a>(
     // One scratch Vec for the whole statement: a fresh allocation per
     // row (1000/10000 rows per INSERT) showed up as pure overhead.
     scalars.clear();
-    for (pos, t) in template_row.iter().enumerate() {
-        let s = eval_fast_value(t, sql, params, hints)?;
-        // Temporal assignment cast (tz8): a typed literal
-        // `TIMESTAMP '...'`/`DATE '...'` into a TIMESTAMPTZ column (or
-        // `TIMESTAMPTZ '...'` into a plain TIMESTAMP/DATE column) must
-        // convert through the session zone, as the AST path now does.
-        // Only a single shallow cast is adjusted; chained casts keep
-        // their existing behaviour.
-        let s = match (s, t) {
-            (RawScalar::Timestamp(ns), FastValue::Cast(inner, kind))
-                if !matches!(**inner, FastValue::Cast(_, _)) =>
-            {
-                let def_is = |f: &dyn Fn(&ColumnDef) -> bool| {
-                    builder
-                        .target_map
-                        .iter()
-                        .position(|p| *p == Some(pos))
-                        .is_some_and(|ci| f(&builder.schema[ci]))
-                };
-                match kind {
-                    FastCast::Timestamp | FastCast::Date if def_is(&|d| d.is_timestamptz()) => {
-                        RawScalar::Timestamp(super::tz::current_zone().wall_to_utc(ns))
-                    }
-                    FastCast::TimestampTz
-                        if def_is(&|d| d.is_timestamp_column() && !d.is_timestamptz()) =>
-                    {
-                        RawScalar::Timestamp(super::tz::current_zone().utc_to_wall(ns))
-                    }
-                    FastCast::TimestampTz if def_is(&|d| d.is_date()) => {
-                        RawScalar::Timestamp(crate::sql::value::start_of_day_ns(
-                            super::tz::current_zone().utc_to_wall(ns),
-                        ))
-                    }
-                    _ => RawScalar::Timestamp(ns),
-                }
-            }
-            (s, _) => s,
-        };
-        scalars.push(s);
+    for t in template_row.iter() {
+        // tz9: tagged temporal scalars (typed literals, casts and
+        // bound parameters alike) convert centrally in `push_typed`;
+        // the tz8 per-template special case here only saw shallow
+        // literal casts and missed every parameter.
+        scalars.push(eval_fast_value(t, sql, params, hints)?);
     }
     builder.push_row(scalars)
 }
@@ -17177,6 +17356,44 @@ fn const_timestamp(expr: &Expr, dict: &SymSnapshot, now_ns: i64) -> Option<i64> 
     }
 }
 
+/// tz9: `const_timestamp` re-expressed in the *designated column's*
+/// storage terms. A TIMESTAMP/DATE constant compared against a
+/// TIMESTAMPTZ column is read as wall time in the session zone
+/// (PostgreSQL's mixed compare), and a TIMESTAMPTZ constant against
+/// a TIMESTAMP column is read as its session-zone wall time; using
+/// the raw ns as a partition bound would prune the partition that
+/// holds the converted instant near midnight boundaries.
+fn const_timestamp_for(
+    expr: &Expr,
+    col_ty: SqlType,
+    dict: &SymSnapshot,
+    now_ns: i64,
+) -> Option<i64> {
+    let ns = const_timestamp(expr, dict, now_ns)?;
+    if ns == TIMESTAMP_NULL {
+        return Some(ns);
+    }
+    let zone = super::tz::current_zone();
+    let src = expr.ty();
+    Some(match (src, col_ty) {
+        (SqlType::TimestampTz, SqlType::Timestamp) => zone.utc_to_wall(ns),
+        (SqlType::TimestampTz, SqlType::Date) => {
+            crate::sql::value::start_of_day_ns(zone.utc_to_wall(ns))
+        }
+        (SqlType::Timestamp | SqlType::Date, SqlType::TimestampTz) => zone.wall_to_utc(ns),
+        (SqlType::Timestamp, SqlType::Date) => crate::sql::value::start_of_day_ns(ns),
+        (SqlType::Text, SqlType::TimestampTz) => zone.wall_to_utc(ns),
+        _ => ns,
+    })
+}
+
+fn designated_col_ty(expr: &Expr) -> SqlType {
+    match expr {
+        Expr::Column { ty, .. } => *ty,
+        other => other.ty(),
+    }
+}
+
 /// Flatten top-level `AND` conjuncts.
 fn collect_conjuncts<'a>(expr: &'a Expr, out: &mut Vec<&'a Expr>) {
     // Iterative in-order flattening (Finding 8); conjuncts are
@@ -17300,10 +17517,11 @@ fn prune_from_where(
                 negated: false,
             } => {
                 if is_designated_column(expr, designated_idx) {
-                    if let Some(lo) = const_timestamp(low, dict, now_ns) {
+                    let col_ty = designated_col_ty(expr);
+                    if let Some(lo) = const_timestamp_for(low, col_ty, dict, now_ns) {
                         raise_lo(&mut pruning.lo, lo);
                     }
-                    if let Some(hi) = const_timestamp(high, dict, now_ns) {
+                    if let Some(hi) = const_timestamp_for(high, col_ty, dict, now_ns) {
                         lower_hi(&mut pruning.hi, hi);
                     }
                 }
@@ -17315,8 +17533,9 @@ fn prune_from_where(
             } if is_designated_column(expr, designated_idx) => {
                 let mut dates = BTreeSet::new();
                 let mut all_const = true;
+                let col_ty = designated_col_ty(expr);
                 for elem in list {
-                    match const_timestamp(elem, dict, now_ns) {
+                    match const_timestamp_for(elem, col_ty, dict, now_ns) {
                         Some(ns) => {
                             if let Ok(date) = date_of_timestamp_ns(ns) {
                                 dates.insert(date);
@@ -17356,12 +17575,12 @@ fn normalize_cmp(
     now_ns: i64,
 ) -> (Option<BinaryOp>, Option<i64>) {
     if is_designated_column(left, designated_idx) {
-        if let Some(ts) = const_timestamp(right, dict, now_ns) {
+        if let Some(ts) = const_timestamp_for(right, designated_col_ty(left), dict, now_ns) {
             return (Some(*op), Some(ts));
         }
     }
     if is_designated_column(right, designated_idx) {
-        if let Some(ts) = const_timestamp(left, dict, now_ns) {
+        if let Some(ts) = const_timestamp_for(left, designated_col_ty(right), dict, now_ns) {
             let flipped = match op {
                 BinaryOp::Gt => BinaryOp::Lt,
                 BinaryOp::Lt => BinaryOp::Gt,

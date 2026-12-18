@@ -8320,7 +8320,12 @@ where
                 let set_owned = set.clone();
                 let engine = inner.engine.clone();
                 let tok = token.clone();
+                // tz9: carry the session zone into the blocking
+                // thread (its thread-local would default to UTC and
+                // mis-read every naive temporal parameter).
+                let zone_name = resolve_session_zone_name(&session);
                 match run_engine_blocking_typed(engine, token.clone(), move |e| {
+                    let _zone_guard = crate::sql::tz::enter_zone(&zone_name);
                     let _limit = crate::sql::mem_budget::LimitOverride::new(query_limit);
                     e.execute_params_typed_cancel_in_session(
                         &sql_owned,
@@ -8369,7 +8374,11 @@ where
             let hints_owned = d.param_oids.clone();
             let sets_owned = d.sets.clone();
             let tok = token.clone();
+            // tz9: carry the session zone into the coalesced batch
+            // thread (see the sequential fallback above).
+            let zone_name = resolve_session_zone_name(&session);
             let handle = tokio::task::spawn_blocking(move || {
+                let _zone_guard = crate::sql::tz::enter_zone(&zone_name);
                 let _limit = crate::sql::mem_budget::LimitOverride::new(query_limit);
                 crate::sql::exec::try_execute_insert_many(
                     &engine,

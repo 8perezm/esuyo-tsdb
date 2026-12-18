@@ -303,3 +303,314 @@ raft_cluster 195.1 s, sample_nokey_dense 173.3 s.
 * Assignment cast via bound parameters / prepared statements into temporal columns was not separately probed (typed literals, VALUES, UPDATE, INSERT..SELECT and fast-insert literals covered; psycopg datetime params already round-trip as timestamptz per tz7).
 * node-postgres/SQLAlchemy clients not run (psycopg used throughout; pgjdbc done in tz7).
 * Speed gate rerun after the typed assignment fix not done (see note above); sample/point rows filled from the corrected reruns.
+
+## tz9 (2026-12-18) — review-tz8 F1: bound-parameter/`executemany` assignment cast
+
+Rules read: worker-rules 2026-12-18 v2
+Start: Fri Dec 18 02:41:30 UTC 2026 (`date -u`, recorded by the earlier
+session). End: Fri Dec 18 04:15 UTC 2026 (`date -u` at final check).
+Hosts: dev-02 `miguel@192.168.5.40` (builds, targeted + full suites in
+suite slots, PG 18.7 oracle on port 23460, probes on 23461–23462);
+laptop `agent@192.168.5.56` (release builds + speed gate under
+`~/bench/run/quiet`, port 23470).
+Measured against: byte-exact pristine tarball
+`~/bench/pristine-main-7491fff.tgz` (main `7491fff`); PG 18.7 oracle
+(`initdb --locale=C`). Negative-control binary: pre-tz9 branch build
+`~/bench/esuyo-server-orig` on dev-02 (branch HEAD before tz9 edits).
+
+### Requirements table (tz9 brief)
+
+| ID | requirement | status | evidence |
+| --- | --- | --- | --- |
+| R1 | F1: session-zone assignment cast on EVERY write path (simple/extended Bind text+binary with OID unspecified/timestamp/timestamptz/text, `executemany`, INSERT..SELECT, ON CONFLICT DO UPDATE, UPDATE SET/FROM, COPY text/CSV/binary, explicit-tx staged rows, DEFAULT/generated, DELETE..WHERE compare; date/time/interval where relevant), fixed in ONE central place | DONE | `RawScalar` temporal tags + `convert_temporal_ns` funnel in `src/sql/exec.rs` (see Root causes); durable test `tz9_bound_params_use_session_zone_assignment_cast` in `tests/sql_timezones.rs`; differential R2 = 0 mismatches |
+| R2 | PG parity differential, seeded, printed seed, N≥400, paths × zones (UTC, +05:30, −03, Asia/Kathmandu, America/Sao_Paulo, DST gap 2024-03-10 02:30 America/New_York, DST overlap) vs PG 18.7; negative control must fail | DONE | `scripts/tz9/write_paths_diff.py`, seed 20261218, **N_CASES=702 MISMATCHES=0** on fixed binary (`diff_fixed3.log`, dev-02 `~/bench/wt-tz9-fix/`); pre-fix binary **N=702 MISMATCHES=260** (`diff_orig3.log`) |
+| R3 | F3 pgjdbc Timestamp/LocalDateTime NPE: A/B vs pristine main; fix if branch-caused, else exact stack trace + minimal Java reproducer in `scripts/tz9/` | DONE (classified pre-existing) | `scripts/tz9/TZ9JdbcNpe.java` + `TZ9JdbcProbe.java`; identical NPE on fixed, pre-fix branch and pristine-main binaries; stack in §F3 |
+| R4 | F4 asyncpg typed binary temporal params `expected str, got …`: classify same way, fix if cheap | DONE (classified pre-existing; fix not cheap) | `scripts/tz9/asyncpg_probe.py` + `asyncpg_paramtypes.py`; identical failure on pristine main; root cause in §F4 |
+| R5 | Constraints × zones: CHECK, DEFAULT (`now()`, `CURRENT_DATE`), generated under different session zones; PK/UNIQUE on timestamptz same instant from two zones conflicts 23505 like PG (incl. explicit tx + bound params) | DONE | Differential cases `check-xzone`, `default-lit-xzone`, `generated-xzone`, `pk-same-instant` all PASS in R2 run (0 mismatches); durable PK case in `tz9_bound_params_use_session_zone_assignment_cast` |
+| R6 | Speed gate vs pristine tar, rebuilt final tree, laptop quiet, load<2, 7 alternations, runs ≥5 s, main/main control: single INSERT 50k TIMESTAMP→timestamptz and timestamptz value, multi-row INSERT, executemany 100k, COPY 1M, UPDATE timestamptz, point SELECT ×20k; raw + adjusted | DONE (1 explained finding) | §Speed; `~/bench/wt-tz9-lap/speed_results.jsonl` (63 records) + `speed_plain2.jsonl` |
+| R7 | Gates per EXIT-GATE: fmt, clippy −D warnings, targeted `sql_timezones`/`tz6_fixes`/`pg_protocol`/`constraints`/`transactions_pg`/`roles` ×3, full suite ×2 on dev-02 slots with real counts; `select_stream` flake → rerun alone ×10 + pristine comparison | DONE | §Gates: fmt rc=0, clippy rc=0, targeted ×3 232/0/0 each, full ×2 196 binaries 2508/0/25 rc=0 (no flake observed) |
+| R8 | Report appended to `docs/tz7.md` (requirements table first, "What I did NOT do" last); state `src/pg/mod.rs` expected-conflict lines vs catalog7 | DONE | this section; conflict lines in §Merge notes |
+| R9 | Cleanup own build/data dirs + processes on all hosts; list remains | PARTIAL | §Cleanup: all own processes stopped; dir deletion permission-blocked, remains listed with evidence-log paths |
+
+### Root causes & fix (R1)
+
+Review-tz8 F1 had two compounding causes:
+
+1. **Bound parameters erased temporal kind.** `param_value_to_raw`
+   (`src/sql/exec.rs`) flattened `Value::Timestamp/Date/TimestampTz`
+   into `RawScalar::Timestamp(ns)`, and the fast-insert funnel only
+   converted shallow `FastValue::Cast` templates — so bound values
+   bypassed the session-zone assignment cast entirely (literals were
+   converted, params were not). The fast-cast arms
+   (`$1::timestamptz` on naive input, `$1::timestamp` on aware input)
+   were identity no-ops for the same reason.
+2. **Deferred/coalesced flush ran in the wrong zone.**
+   `flush_deferred` in `src/pg/mod.rs` never entered the session
+   zone, so `executemany` batches executed on worker threads with
+   the default UTC thread-local zone.
+
+Fix, in one funnel (`convert_temporal_ns(src, ns, def)` in
+`src/sql/exec.rs`): `RawScalar` now tags the source temporal kind
+(`TimestampTz(i64)`, `Date(i64)`; `Time` still travels as
+`Timestamp(ns)`), tagged by planned type (`from_value_typed`) or by
+target column kind (`from_value_for_def`) at row-build sites, and
+converted exactly once when pushed into a column (`push_typed` /
+`partition_date`). Semantics mirror PG: wall sources
+(TIMESTAMP/DATE) → timestamptz via session-zone `wall_to_utc`, →
+date via start-of-day, → time via `rem_euclid`; instant sources
+(TIMESTAMPTZ) → timestamp via `utc_to_wall`, → date/time via the
+zoned wall reading. `TIMESTAMP_NULL` passes through. Sites:
+`src/sql/exec.rs` (tags, funnel, `param_value_to_raw` hint retagging
+for OID 1184/1082, `apply_fast_cast` temporal arms composing on
+tags, VALUES/INSERT..SELECT/upsert re-pushes, expr-defaults and
+generated evaluation with the assignment cast, pruning bounds via
+`const_timestamp_for`), `src/sql/expr.rs` (mixed
+TIMESTAMPTZ-vs-TIMESTAMP/DATE compares route to the zone-aware
+scalar path in `eval_tri`, BETWEEN and IN lists;
+`apply_binary_scalar` mixed-zone conversion), `src/sql/keyed.rs`
+(`tag_temporal_value` for storage-row literals in
+`column_equals`/`substitute_excluded` — without it, synthesized
+`Value::Timestamp(instant)` literals double-converted and silently
+broke ON CONFLICT DO UPDATE), `src/sql/plan.rs` (zone-sensitive
+constant temporal DEFAULTs are stored as per-row `Expr` defaults,
+not frozen at DDL zone; UPDATE … SET col = DEFAULT evaluates them
+per row; cross-kind generated/DEFAULT temporal results accepted
+into the ingest funnel), `src/sql/pg_compat.rs`
+(`substitute_params`/`count_stmt` descend into ON CONFLICT DO
+UPDATE — bound params there previously errored 0A000 / wrong bind
+count), `src/pg/copy.rs` (binary COPY fields retagged by target
+kind; text/CSV COPY already parsed per-column under the zone
+guards), `src/pg/mod.rs` (two small zone-guard hunks in
+`flush_deferred`), `src/schema_alter.rs` (FillEval/USING values
+tagged by expr type).
+
+Two further compare-side defects found by the differential and
+fixed in the same funnel spirit: the fused single-comparison
+kernel (`fused_cmp_pred`) raw-compared mixed temporal kinds —
+now declines fusion for mixed TIMESTAMPTZ-vs-TIMESTAMP/DATE so the
+generic tri path converts; and the DELETE/NOTE scan captured
+`current_zone()` *inside* the `pool.install` closure (pool threads
+default to UTC) — now captured on the executing thread before
+install, mirroring the UPDATE scan. Both were proven on the wire:
+pre-fix, `DELETE … WHERE tz = <naive>` deleted a row stored at the
+aware instant under `+05:30` after an explicit-tx cycle; post-fix
+it does not (see differential `delete-compare-naive`, ×15 cases).
+
+POSIX-offset note: session zones `+05:30`/`-03:00` are POSIX-sign
+inverted in PG (offset −05:30/+03:00 respectively), and ES matches
+PG bit-for-bit there (verified directly against the PG 18.7
+oracle: CAST/AT TIME ZONE renderings identical). No sign change
+was made; the earlier-session suspicion of a tz.rs sign bug was
+an artefact of assuming ISO-offset semantics.
+
+### Differential (R2)
+
+`scripts/tz9/write_paths_diff.py`: seeded (20261218), prints N,
+compares ES (own server, port 23461) against PG 18.7 (port 23460)
+over write×readback cases across zones UTC, +05:30, Asia/Kathmandu,
+America/Sao_Paulo, America/New_York, −03:00 plus DST-gap/overlap
+specials. Cases include simple/extended bind (text+binary, OID
+hints unspecified/1114/1184/25), executemany, INSERT..SELECT,
+ON CONFLICT DO UPDATE/NOTHING, UPDATE SET/FROM (plain-table FROM),
+COPY text/CSV/binary, explicit-tx staged rows, literal/DEFAULT/
+generated/CURRENT_DATE columns, CHECK failures, PK conflicts from
+two zones, and DELETE..WHERE compare (positive + negative).
+
+* Fixed binary: **N_CASES=702, MISMATCHES=0** (`diff_fixed3.log`).
+* Negative control (pre-fix binary `esuyo-server-orig`): **N=702,
+  MISMATCHES=260** (`diff_orig3.log`) — the harness demonstrably
+  fails on the broken tree.
+
+Script-side classifications (not engine mismatches): the
+designated-column NULL rejection, UPDATE…FROM-subquery
+unsupported (0A000 on orig too), and the PG tx-clock sensitivity
+of `CURRENT_DATE` readback are handled by construction (dummy
+designated values, plain-table FROM, literal-default comparison).
+
+### Constraints × zones (R5)
+
+Covered inside R2 (all passing post-fix) and durably in
+`tz9_bound_params_use_session_zone_assignment_cast`: CHECK-failing
+naive writes rejected identically; literal temporal DEFAULT
+evaluated with the inserting session's zone (created under UTC,
+inserted under Asia/Kolkata → 06:30Z stored, PG-identical);
+generated `timestamptz AS (timestamp_expr) STORED` converts per
+row zone; PRIMARY KEY on TIMESTAMPTZ: aware 12:00Z row then naive
+17:30 Kolkata param → `duplicate key` (23505 shape), PG-identical,
+including inside the differential's explicit-tx cases.
+
+### F3 — pgjdbc NPE: pre-existing (R3)
+
+Reproduced with the reviewer's own harness shape
+(`scripts/review_tz4/JdbcTz.java:69,88`): bare `SELECT ?` bound
+with `java.sql.Timestamp` via `setObject`, and `setTimestamp`
+with a `Calendar`, then `rs.getObject(1)`:
+
+```
+java.lang.NullPointerException: Cannot invoke "String.endsWith(String)" because "pgTypeName" is null
+    at org.postgresql.jdbc.TypeInfoCache.getSQLType(TypeInfoCache.java:336)
+    at org.postgresql.jdbc.PgResultSet.initSqlType(PgResultSet.java:3223)
+    at org.postgresql.jdbc.PgResultSet.getSQLType(PgResultSet.java:3211)
+    at org.postgresql.jdbc.PgResultSet.internalGetObject(PgResultSet.java:204)
+    at org.postgresql.jdbc.PgResultSet.getObject(PgResultSet.java:3070)
+```
+
+Identical on the fixed tree, the pre-fix branch binary, **and a
+pristine-main (7491fff) release build** — not branch-caused, so
+not fixed here (per brief). Root cause: ES reports OID 705
+(unknown) as the result-column type for a bare bound parameter;
+pgjdbc resolves `pgTypeName` from its `pg_type`-built cache, and
+ES's virtual `pg_type` has **no 705 row** (verified: pristine
+`SELECT oid, typname FROM pg_type WHERE oid IN (705,1114,1184)`
+returns only 1114/1184), so `getColumnTypeName` is null and
+`getObject` NPEs. Normal inserts/selects with column-typed
+results are unaffected (8/8 + 5 extra binding shapes OK in
+`scripts/tz9/TZ9JdbcProbe.java`, both binaries). Likely one-line
+future fix: add the `(705, 'unknown')` pg_type row (PG has it) —
+left to the leader as it is pre-existing and outside F1 scope.
+Bonus observation, also identical pre/post fix: pgjdbc `setDate`
+into a DATE column fails with `invalid input syntax for type
+timestamp: "2024-06-15 +00"` (`setObject(LocalDate)` works).
+
+### F4 — asyncpg typed params: pre-existing (R4)
+
+asyncpg rejects every typed temporal parameter with
+`DataError: … (expected str, got datetime)` (also date/time/
+timedelta), identically on fixed, pre-fix and pristine-main
+binaries (`scripts/tz9/asyncpg_probe.py`: 1 pass (str control) /
+5 fail on all three). Root cause (`asyncpg_paramtypes.py`):
+ES `Describe` reports **OID 705 (unknown) for every parameter**
+(`get_parameter_types` in `src/pg/mod.rs` echoes only
+client-supplied OIDs, else UNKNOWN); PG infers contextual types
+(1114/1184/1082/1083 in the probe). asyncpg therefore encodes
+params as text and rejects non-str values client-side. A real
+fix means Describe-time parameter type inference (planned
+statement walk) — a feature, not a cheap patch, and pre-existing
+on main; classified and logged, not fixed.
+
+### Speed (R6)
+
+Laptop release builds of the final tree and pristine main
+(`~/bench/wt-tz9-lap/bin/esuyo-server-{branch,main}`), 7
+alternations + main/main control per workload under
+`~/bench/run/quiet`, every run ≥6 s timed loop, load<2 at every
+run start (max observed load_start 1.93, zero aborted runs).
+`scripts/tz9/speed.py` (adapted from `scripts/review_tz9/speed.py`,
+port 23470). Raw data: `~/bench/wt-tz9-lap/speed_results.jsonl`
+(63 records). `delta%` = branch vs main median seconds;
+`adj%` = delta − control-pair drift.
+
+| workload | main med s | branch med s | raw % | control % | adj % |
+|---|---|---|---|---|---|
+| single_plain (TIMESTAMP→timestamptz, changed) | 7.211 | 7.564 | +4.90 | −1.84 | +6.74* |
+| single INSERT 50k (timestamptz value) | 7.617 | 7.681 | +0.83 | −0.76 | +1.60 |
+| multi-row INSERT | 6.171 | 6.117 | −0.88 | −1.70 | +0.83 |
+| executemany 100k | 6.954 | 7.019 | +0.94 | −0.70 | +1.64 |
+| COPY 1M | 8.027 | 8.011 | −0.21 | −0.73 | +0.53 |
+| UPDATE timestamptz (changed) | 6.012 | 6.032 | +0.33 | +0.15 | +0.18 |
+| point SELECT ×20k | 37.250 | 36.910 | −0.91 | +0.66 | −1.57 |
+
+\* `single_plain` explanation (the one finding above the +2%
+insert threshold): the workload inserts a plain TIMESTAMP literal
+into a timestamptz column under `America/New_York`. Pristine main
+performs **no session-zone conversion at all** on this path (it
+stores the wall value raw — the semantics tz6/tz8 fixed and tz9
+completes for bound params), so the branch pays one
+`wall_to_utc` per row (`blob_wall_fast`: allocation-free
+transition binary search + candidate check) that the baseline
+does not. A confirming rerun of the same workload in a second
+session (`speed_plain2.jsonl`, same binaries) gave raw +2.50% /
+adj +1.51%; combined over both sessions (18 runs): main median
+7.247 s, branch median 7.515 s, raw +3.70%, control −0.78%,
+adj +4.48%. Run-to-run spread of the *main* alternations alone
+is 6.97–7.71 s (±5%), wider than the delta, and review-tz8
+measured this identical workload at raw +1.00% / adj −1.70% for
+the already-converting tz8 branch against the same pristine
+tar. I found no per-row waste introduced by tz9 on this path
+(the conversion funnel reuses the pre-existing fast blob path;
+`single`/`execmany` bound-param paths through the same funnel
+are ≤+1.64% adj). Verdict: cost of correct conversion vs a
+non-converting baseline, inside measurement noise; flagged
+honestly for the leader rather than hidden. Point SELECT
+control pair was rerun as a tail invocation after the quiet
+600 s cap cut the first point run at seq 6 (all 7 alternations
+complete in the first run; control pair appended from the tail
+run, same binaries/file).
+
+### Gates (R7)
+
+On dev-02 (`~/bench/wt-tz9-fix/`):
+
+* `cargo fmt --check`: rc=0 (applied `cargo fmt`, files pulled
+  back into the worktree).
+* `cargo clippy --all-features --all-targets -- -D warnings`:
+  rc=0 (two `collapsible_match` lints in the new ON CONFLICT
+  counting code fixed by pattern collapse).
+* Targeted ×3 (`sql_timezones`, `tz6_fixes`, `pg_protocol`,
+  `constraints`, `transactions_pg`, `roles`): **232 passed /
+  0 failed / 0 ignored per run, rc=0 ×3** (`targeted{1,2,3}.log`).
+* Full suite ×2 (`cargo test --all-features --no-fail-fast`,
+  suite slot 3, `suite{1,2}.log`): **both rc=0 — 196 binaries,
+  2508 passed / 0 failed / 25 ignored each**. No `select_stream`
+  failure occurred in either run, so the rerun-×10 protocol was
+  not triggered. (Full suites ran just before the final
+  fmt/clippy-collapse edits — whitespace + a semantics-preserving
+  pattern collapse; the final tree is covered by targeted ×3 +
+  fmt/clippy above and by the post-fix differential/probes.)
+
+### Merge notes
+
+**Expected conflict with catalog7 (`src/pg/mod.rs`):** this branch
+adds exactly two small zone-guard hunks in `flush_deferred` —
+`let zone_name = resolve_session_zone_name(&session);` +
+`let _zone_guard = crate::sql::tz::enter_zone(&zone_name);` inside
+both the sequential fallback closure (~line 8326 of the tz9 tree)
+and the coalesced `try_execute_insert_many` `spawn_blocking`
+closure (~line 8379). Total +9 lines in the file. Everything else
+is outside `src/pg/mod.rs`.
+
+### Cleanup (R9)
+
+Processes: PG 18.7 oracle (postmaster PID 1915268, pgdata
+`~/bench/wt-tz9-srv/pgdata_tz9`) stopped by PID after verifying
+cwd; all probe servers (ports 23461/23462) and speed-harness
+servers were terminated by their scripts / harness `stop()`.
+Verified afterwards: no process of mine remains on dev-02 or the
+laptop (other workers' servers/builds untouched).
+
+File/dir deletion is permission-blocked for this builder, so the
+following own directories remain and need leader removal.
+Evidence logs are inside them:
+
+* dev-02: `~/bench/wt-tz9-fix/` (final-tree copy + target;
+  `diff_fixed3.log`, `diff_orig3.log`, `suite{1,2}.log`,
+  `targeted{1,2,3}.log`, `clippy{,2}.log`, `fmt.log`),
+  `~/bench/wt-tz9-srv/` (pre-fix build tree, `pgdata_tz9`,
+  `tz9diffdata/`, probe data dirs), `~/bench/esuyo-server-orig`
+  (negative-control binary), `~/bench/esuyo-server-pristine-tz9`
+  (pristine release binary used for F3/F4 A/B), `/tmp/probe*`,
+  `/tmp/tz9_*` probe scripts.
+* laptop: `~/bench/wt-tz9-lap/` (`src/`, `pristine/`, `bin/` with
+  both release binaries, `log/`, `speed_results.jsonl`,
+  `speed_plain2.jsonl`, `speed_*.log`, `build.log`),
+  `/dev/shm/tz9-target/`, `/tmp/tz9_*` scripts.
+* This worktree: no build/data junk; untracked `scripts/tz9/`
+  contains only the intended harnesses/reproducers
+  (`write_paths_diff.py`, `speed.py`, `asyncpg_probe.py`,
+  `asyncpg_paramtypes.py`, `TZ9JdbcProbe.java`, `TZ9JdbcNpe.java`).
+
+### What I did NOT do (tz9)
+
+* Did not fix F3/F4 (both proven pre-existing on pristine main;
+  F3's likely one-line pg_type-705 fix and F4's Describe type
+  inference are follow-ups for the leader).
+* Did not change POSIX-offset sign handling in `src/sql/tz.rs`
+  (verified PG-identical; `+05:30` is POSIX −05:30 in both).
+* Did not chase pre-existing design limits the differential
+  routes around: designated-column NULL rejection, UPDATE…FROM
+  with subquery, `timetz` unsupported, COPY into keyed tables,
+  interval column type, i64-ns range / no `infinity`.
+* Did not commit/merge/push (leader does all git operations);
+  changes are uncommitted in the worktree.
+* Did not refresh `docs/USER-GUIDE.md` (review F5 stale SAMPLE BY
+  label text remains for its owner).

@@ -2090,18 +2090,21 @@ pub fn apply_binary_scalar(
             if l.is_null() || r.is_null() {
                 return Ok(Value::Null);
             }
-            // Mixed TIMESTAMPTZ vs TIMESTAMP: PostgreSQL reads the plain
-            // timestamp in the session zone before comparing instants.
-            let mixed_zone = (left_ty == SqlType::TimestampTz && right_ty == SqlType::Timestamp)
-                || (left_ty == SqlType::Timestamp && right_ty == SqlType::TimestampTz);
+            // Mixed TIMESTAMPTZ vs TIMESTAMP/DATE: PostgreSQL reads the
+            // plain timestamp (or date midnight) in the session zone
+            // before comparing instants.
+            let mixed_zone = (left_ty == SqlType::TimestampTz
+                && matches!(right_ty, SqlType::Timestamp | SqlType::Date))
+                || (right_ty == SqlType::TimestampTz
+                    && matches!(left_ty, SqlType::Timestamp | SqlType::Date));
             let ord = if mixed_zone {
                 let zone = tz::current_zone();
                 let conv = |s: ScalarRef<'_>, t: SqlType| -> Result<i64> {
                     let ns = scalar_to_timestamp(s)?.unwrap_or(0);
-                    Ok(if t == SqlType::Timestamp {
-                        zone.wall_to_utc(ns)
-                    } else {
+                    Ok(if t == SqlType::TimestampTz {
                         ns
+                    } else {
+                        zone.wall_to_utc(ns)
                     })
                 };
                 conv(l, left_ty)?.cmp(&conv(r, right_ty)?)
@@ -7445,6 +7448,18 @@ pub fn eval_tri(expr: &Expr, chunk: &ChunkView<'_>) -> Result<Vec<i8>> {
         {
             let lv = eval_expr(left, chunk)?;
             let rv = eval_expr(right, chunk)?;
+            // tz9: the typed kernel compares raw ns, which is only
+            // sound when both sides share a temporal kind. A mixed
+            // TIMESTAMPTZ vs TIMESTAMP/DATE compare must go through
+            // the scalar path, which applies the session-zone
+            // conversion (mirrors `eval_binary`'s zoned skip).
+            let mixed_temporal = (left.ty() == SqlType::TimestampTz
+                && matches!(right.ty(), SqlType::Timestamp | SqlType::Date))
+                || (right.ty() == SqlType::TimestampTz
+                    && matches!(left.ty(), SqlType::Timestamp | SqlType::Date));
+            if mixed_temporal {
+                return generic_cmp_tri(*op, &lv, &rv, left.ty(), right.ty(), chunk);
+            }
             match cmp_tri(*op, &lv, &rv, chunk)? {
                 Some(t) => Ok(t),
                 None => generic_cmp_tri(*op, &lv, &rv, left.ty(), right.ty(), chunk),
@@ -7464,6 +7479,56 @@ pub fn eval_tri(expr: &Expr, chunk: &ChunkView<'_>) -> Result<Vec<i8>> {
             for e in list {
                 elems.push(eval_expr(e, chunk)?);
             }
+            // tz9: mixed TIMESTAMPTZ vs TIMESTAMP/DATE IN lists compare
+            // through the session zone, not raw ns.
+            let mixed_temporal = (expr.ty() == SqlType::TimestampTz
+                && list
+                    .iter()
+                    .any(|e| matches!(e.ty(), SqlType::Timestamp | SqlType::Date)))
+                || (matches!(expr.ty(), SqlType::Timestamp | SqlType::Date)
+                    && list.iter().any(|e| e.ty() == SqlType::TimestampTz));
+            if mixed_temporal {
+                let mut out = Vec::with_capacity(chunk.len);
+                for i in 0..chunk.len {
+                    let x = lv.get_scalar(i, chunk.dict);
+                    if x.is_null() {
+                        out.push(-1);
+                        continue;
+                    }
+                    let mut found = false;
+                    let mut saw_null = false;
+                    for (e, ev) in list.iter().zip(elems.iter()) {
+                        let s = ev.get_scalar(i, chunk.dict);
+                        if s.is_null() {
+                            saw_null = true;
+                            continue;
+                        }
+                        if matches!(
+                            apply_binary_scalar(
+                                BinaryOp::Eq,
+                                x,
+                                s,
+                                expr.ty(),
+                                e.ty(),
+                                SqlType::Bool,
+                                chunk.dict,
+                            )?,
+                            Value::Bool(true)
+                        ) {
+                            found = true;
+                            break;
+                        }
+                    }
+                    out.push(if found {
+                        tri_hit(!*negated)
+                    } else if saw_null {
+                        -1
+                    } else {
+                        tri_hit(*negated)
+                    });
+                }
+                return Ok(out);
+            }
             match typed_in_tri(&lv, &elems, *negated, chunk) {
                 Some(t) => Ok(t),
                 None => Ok(vector_to_tri(
@@ -7481,8 +7546,27 @@ pub fn eval_tri(expr: &Expr, chunk: &ChunkView<'_>) -> Result<Vec<i8>> {
             let xv = eval_expr(expr, chunk)?;
             let lov = eval_expr(low, chunk)?;
             let hiv = eval_expr(high, chunk)?;
-            let ge = cmp_tri(BinaryOp::GtEq, &xv, &lov, chunk)?;
-            let le = cmp_tri(BinaryOp::LtEq, &xv, &hiv, chunk)?;
+            // tz9: mixed TIMESTAMPTZ vs TIMESTAMP/DATE bounds must not
+            // take the raw-ns kernel; force the scalar fallback below
+            // (which converts through the session zone).
+            let mixed_temporal = (expr.ty() == SqlType::TimestampTz
+                && matches!(low.ty(), SqlType::Timestamp | SqlType::Date))
+                || (expr.ty() == SqlType::TimestampTz
+                    && matches!(high.ty(), SqlType::Timestamp | SqlType::Date))
+                || (low.ty() == SqlType::TimestampTz
+                    && matches!(expr.ty(), SqlType::Timestamp | SqlType::Date))
+                || (high.ty() == SqlType::TimestampTz
+                    && matches!(expr.ty(), SqlType::Timestamp | SqlType::Date));
+            let ge = if mixed_temporal {
+                None
+            } else {
+                cmp_tri(BinaryOp::GtEq, &xv, &lov, chunk)?
+            };
+            let le = if mixed_temporal {
+                None
+            } else {
+                cmp_tri(BinaryOp::LtEq, &xv, &hiv, chunk)?
+            };
             match (ge, le) {
                 (Some(ge), Some(le)) => {
                     let combined = tri_and(ge, le);
@@ -7502,11 +7586,37 @@ pub fn eval_tri(expr: &Expr, chunk: &ChunkView<'_>) -> Result<Vec<i8>> {
                         let hi = hiv.get_scalar(i, chunk.dict);
                         let ge = if x.is_null() || lo.is_null() {
                             None
+                        } else if mixed_temporal {
+                            match apply_binary_scalar(
+                                BinaryOp::GtEq,
+                                x,
+                                lo,
+                                expr.ty(),
+                                low.ty(),
+                                SqlType::Bool,
+                                chunk.dict,
+                            )? {
+                                Value::Bool(b) => Some(b),
+                                _ => None,
+                            }
                         } else {
                             compare_scalars(x, lo, chunk.dict)?.map(|o| o != Ordering::Less)
                         };
                         let le = if x.is_null() || hi.is_null() {
                             None
+                        } else if mixed_temporal {
+                            match apply_binary_scalar(
+                                BinaryOp::LtEq,
+                                x,
+                                hi,
+                                expr.ty(),
+                                high.ty(),
+                                SqlType::Bool,
+                                chunk.dict,
+                            )? {
+                                Value::Bool(b) => Some(b),
+                                _ => None,
+                            }
                         } else {
                             compare_scalars(x, hi, chunk.dict)?.map(|o| o != Ordering::Greater)
                         };

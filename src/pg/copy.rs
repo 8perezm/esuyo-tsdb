@@ -2049,7 +2049,7 @@ fn decode_binary_field<'a>(def: &ColumnDef, bytes: &'a [u8]) -> Result<RawScalar
                 let ns = crate::sql::value::pg_days_to_date_ns(days).map_err(|_| {
                     data_err(format!("date out of range for column {:?}", def.name))
                 })?;
-                return Ok(RawScalar::Timestamp(ns));
+                return Ok(RawScalar::Date(ns));
             }
             if bytes.len() != 8 {
                 return Err(data_err(format!(
@@ -2073,7 +2073,17 @@ fn decode_binary_field<'a>(def: &ColumnDef, bytes: &'a [u8]) -> Result<RawScalar
                     .filter(|v| *v != i64::MIN)
                     .ok_or_else(|| data_err("timestamp out of range in COPY binary"))?
             };
-            Ok(RawScalar::Timestamp(ns))
+            // tz9: binary COPY fields already carry the *target*
+            // kind's wire value (instant µs for TIMESTAMPTZ, wall µs
+            // for TIMESTAMP, day count for DATE) — tag by def so the
+            // ingest assignment cast stays the identity.
+            Ok(if def.is_timestamptz() {
+                RawScalar::TimestampTz(ns)
+            } else if def.is_date() && !def.is_time() {
+                RawScalar::Date(ns)
+            } else {
+                RawScalar::Timestamp(ns)
+            })
         }
         ColumnType::Symbol => {
             if bytes.contains(&0) {

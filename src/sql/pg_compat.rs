@@ -774,6 +774,24 @@ pub(crate) fn placeholder_count(stmt: &sast::Statement) -> usize {
                 if let Some(src) = &ins.source {
                     count_query(src, st);
                 }
+                // tz9: placeholders in ON CONFLICT DO UPDATE
+                // SET/WHERE count toward the bind total too.
+                if let Some(sast::OnInsert::OnConflict(oc)) = &ins.on {
+                    if let sast::OnConflictAction::DoUpdate(du) = &oc.action {
+                        for a in &du.assignments {
+                            count_expr(&a.value, st);
+                        }
+                        if let Some(sel) = &du.selection {
+                            count_expr(sel, st);
+                        }
+                    }
+                    if let Some(sast::ConflictTarget::Columns {
+                        predicate: Some(p), ..
+                    }) = &oc.conflict_target
+                    {
+                        count_expr(p, st);
+                    }
+                }
                 if let Some(ret) = &ins.returning {
                     for item in ret {
                         match item {
@@ -884,6 +902,25 @@ fn substitute_params(
                 sast::Statement::Insert(ins) => {
                     if let Some(src) = &mut ins.source {
                         self.query(src)?;
+                    }
+                    // tz9: ON CONFLICT DO UPDATE SET/WHERE may bind
+                    // parameters too; without this descent they reach
+                    // the planner as bare placeholders.
+                    if let Some(sast::OnInsert::OnConflict(oc)) = &mut ins.on {
+                        if let sast::OnConflictAction::DoUpdate(du) = &mut oc.action {
+                            for a in &mut du.assignments {
+                                self.expr(&mut a.value)?;
+                            }
+                            if let Some(sel) = &mut du.selection {
+                                self.expr(sel)?;
+                            }
+                        }
+                        if let Some(sast::ConflictTarget::Columns {
+                            predicate: Some(p), ..
+                        }) = &mut oc.conflict_target
+                        {
+                            self.expr(p)?;
+                        }
                     }
                     if let Some(ret) = &mut ins.returning {
                         for item in ret.iter_mut() {

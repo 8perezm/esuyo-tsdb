@@ -1939,7 +1939,7 @@ fn append_converted_range(
                 let mut col = empty_column_for_def(final_def);
                 for i in 0..n {
                     let v = vec.get_value(i, &ctx.dict);
-                    let raw = RawScalar::from_value(&v);
+                    let raw = RawScalar::from_value_typed(&v, expr.ty());
                     push_typed(&mut col, final_def, &raw)?;
                 }
                 let bytes = column_data_to_bytes(&col, &ctx.interner)?;
@@ -2029,7 +2029,7 @@ fn append_converted_range(
                     let mut col = empty_column_for_def(final_def);
                     for i in 0..n {
                         let v = vec.get_value(i, &ctx.dict);
-                        let raw = RawScalar::from_value(&v);
+                        let raw = RawScalar::from_value_typed(&v, expr.ty());
                         push_typed(&mut col, final_def, &raw)?;
                     }
                     let bytes = column_data_to_bytes(&col, &ctx.interner)?;
@@ -2119,7 +2119,7 @@ fn variable_values_for_range(
                 let mut col = ColumnData::NumericVar(Vec::new());
                 for i in 0..n {
                     let v = vec.get_value(i, &ctx.dict);
-                    let raw = RawScalar::from_value(&v);
+                    let raw = RawScalar::from_value_typed(&v, expr.ty());
                     push_typed(&mut col, final_def, &raw)?;
                 }
                 let ColumnData::NumericVar(values) = col else {
@@ -2197,7 +2197,7 @@ fn variable_values_for_range(
                     let mut col = ColumnData::NumericVar(Vec::new());
                     for i in 0..n {
                         let v = vec.get_value(i, &ctx.dict);
-                        let raw = RawScalar::from_value(&v);
+                        let raw = RawScalar::from_value_typed(&v, expr.ty());
                         push_typed(&mut col, final_def, &raw)?;
                     }
                     let ColumnData::NumericVar(values) = col else {
@@ -3923,7 +3923,7 @@ fn transform_mem_partitions(
                         let vec = eval_expr(expr, &chunk)?;
                         for i in 0..len {
                             let v = vec.get_value(i, &ctx.dict);
-                            let raw = RawScalar::from_value(&v);
+                            let raw = RawScalar::from_value_typed(&v, expr.ty());
                             push_typed(&mut accumulated, fdef, &raw)?;
                         }
                         pos += len;
@@ -3981,7 +3981,7 @@ fn transform_mem_partitions(
                             let vec = eval_expr(expr, &chunk)?;
                             for i in 0..len {
                                 let v = vec.get_value(i, &ctx.dict);
-                                let raw = RawScalar::from_value(&v);
+                                let raw = RawScalar::from_value_typed(&v, expr.ty());
                                 push_typed(&mut accumulated, fdef, &raw)?;
                             }
                             pos += len;

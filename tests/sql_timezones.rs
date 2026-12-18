@@ -2719,3 +2719,245 @@ fn tz8_assignment_cast_uses_session_zone_on_insert_and_update() {
     );
     ok(&e, "RESET TIME ZONE");
 }
+
+/// tz9 (review-tz8 F1): the tz8 assignment cast was bypassed by bound
+/// parameters and `executemany` — the fast-insert path erased the
+/// source temporal kind, and the deferred coalesced flush ran
+/// without the session zone. Every temporal bind flavour (typed
+/// naive/aware/date values, text with OID hints, `$n::type` casts),
+/// the UPDATE/DELETE compare sides, INSERT..SELECT, DEFAULT and
+/// GENERATED columns must convert through the session zone exactly
+/// like the literal paths (values oracle-verified against PG 18.7).
+#[test]
+fn tz9_bound_params_use_session_zone_assignment_cast() {
+    use esuyo_tsdb::Value;
+    // 2024-06-15 12:00:00 as UTC ns, and that day's UTC midnight ns.
+    const WALL_NOON: i64 = 1_718_452_800_000_000_000;
+    const DATE_DAY: i64 = 1_718_409_600_000_000_000;
+    let e = Engine::in_memory();
+    let param = |sql: &str, params: &[Value], hints: &[Option<u32>]| {
+        e.execute_params_typed(sql, params, hints)
+            .unwrap_or_else(|err| panic!("param statement failed: {sql}\nerror: {err}"))
+    };
+    let utc = |id: i64| {
+        one(
+            &e,
+            &format!("SELECT (tz AT TIME ZONE 'UTC')::text FROM bp WHERE id = {id}"),
+        )
+    };
+    ok(
+        &e,
+        "CREATE TABLE bp (id int primary key, tz timestamptz, ts timestamp, dt date, \
+         up timestamptz)",
+    );
+    ok(&e, "SET TIME ZONE 'Asia/Kolkata'"); // UTC+05:30, no DST
+                                            // Naive TIMESTAMP param (OID 1114) into TIMESTAMPTZ: wall -> instant.
+    param(
+        "INSERT INTO bp VALUES ($1, $2, NULL, NULL, NULL)",
+        &[Value::Long(1), Value::Timestamp(WALL_NOON)],
+        &[Some(23), Some(1114)],
+    );
+    assert_eq!(utc(1), "2024-06-15 06:30:00", "naive param into tstz");
+    // Aware TIMESTAMPTZ param (OID 1184) into plain TIMESTAMP:
+    // instant -> session wall time.
+    param(
+        "INSERT INTO bp VALUES ($1, TIMESTAMPTZ '2024-06-15 12:00:00+00', $2, NULL, NULL)",
+        &[Value::Long(2), Value::TimestampTz(WALL_NOON)],
+        &[Some(23), Some(1184)],
+    );
+    assert_eq!(
+        one(&e, "SELECT ts::text FROM bp WHERE id = 2"),
+        "2024-06-15 17:30:00",
+        "aware param into timestamp"
+    );
+    // DATE param into TIMESTAMPTZ: midnight in the session zone.
+    param(
+        "INSERT INTO bp VALUES ($1, $2, NULL, NULL, NULL)",
+        &[Value::Long(3), Value::Date(DATE_DAY)],
+        &[Some(23), Some(1082)],
+    );
+    assert_eq!(utc(3), "2024-06-14 18:30:00", "date param into tstz");
+    // Text params with temporal OID hints.
+    param(
+        "INSERT INTO bp VALUES ($1, $2, NULL, NULL, NULL)",
+        &[Value::Long(4), Value::Text("2024-06-15 12:00:00".into())],
+        &[Some(23), Some(1114)],
+    );
+    assert_eq!(utc(4), "2024-06-15 06:30:00", "text timestamp-hint param");
+    param(
+        "INSERT INTO bp VALUES ($1, $2, NULL, NULL, NULL)",
+        &[Value::Long(5), Value::Text("2024-06-15 12:00:00".into())],
+        &[Some(23), Some(1184)],
+    );
+    assert_eq!(utc(5), "2024-06-15 06:30:00", "text timestamptz-hint param");
+    // Untyped text param (OID 0) infers a plain timestamp.
+    param(
+        "INSERT INTO bp VALUES ($1, $2, NULL, NULL, NULL)",
+        &[Value::Long(6), Value::Text("2024-06-15 12:00:00".into())],
+        &[Some(23), None],
+    );
+    assert_eq!(utc(6), "2024-06-15 06:30:00", "untyped text param");
+    // Explicit casts of parameters in the fast template.
+    param(
+        "INSERT INTO bp VALUES ($1, $2::timestamptz, $3::timestamp, NULL, NULL)",
+        &[
+            Value::Long(7),
+            Value::Timestamp(WALL_NOON),
+            Value::TimestampTz(WALL_NOON),
+        ],
+        &[Some(23), Some(1114), Some(1184)],
+    );
+    assert_eq!(utc(7), "2024-06-15 06:30:00", "$1::timestamptz naive param");
+    assert_eq!(
+        one(&e, "SELECT ts::text FROM bp WHERE id = 7"),
+        "2024-06-15 17:30:00",
+        "$1::timestamp aware param"
+    );
+    // UPDATE assignment from a bound naive parameter (on `up`, not
+    // the designated partition column `tz`).
+    param(
+        "UPDATE bp SET up = $1 WHERE id = 1",
+        &[Value::Timestamp(WALL_NOON + 3_600_000_000_000)],
+        &[Some(1114)],
+    );
+    assert_eq!(
+        one(
+            &e,
+            "SELECT (up AT TIME ZONE 'UTC')::text FROM bp WHERE id = 1"
+        ),
+        "2024-06-15 07:30:00",
+        "UPDATE SET up = $1 naive"
+    );
+    // INSERT..SELECT with a bound parameter in the source.
+    param(
+        "INSERT INTO bp SELECT $1, $2, NULL, NULL, NULL",
+        &[Value::Long(8), Value::Timestamp(WALL_NOON)],
+        &[Some(23), Some(1114)],
+    );
+    assert_eq!(utc(8), "2024-06-15 06:30:00", "INSERT..SELECT $1");
+    // ON CONFLICT DO UPDATE SET from a bound naive parameter.
+    param(
+        "INSERT INTO bp VALUES ($1, $2, NULL, NULL, NULL) \
+         ON CONFLICT (id) DO UPDATE SET up = $3",
+        &[
+            Value::Long(1),
+            Value::Timestamp(WALL_NOON),
+            Value::Timestamp(WALL_NOON + 7_200_000_000_000),
+        ],
+        &[Some(23), Some(1114), Some(1114)],
+    );
+    assert_eq!(
+        one(
+            &e,
+            "SELECT (up AT TIME ZONE 'UTC')::text FROM bp WHERE id = 1"
+        ),
+        "2024-06-15 08:30:00",
+        "DO UPDATE SET up = $3 naive"
+    );
+    // DELETE compare side: naive param typed as timestamp must match
+    // the stored instant through the session zone.
+    param(
+        "DELETE FROM bp WHERE id = 8 AND tz = $1",
+        &[Value::Timestamp(WALL_NOON)],
+        &[Some(1114)],
+    );
+    assert_eq!(
+        one(&e, "SELECT COUNT(*) FROM bp WHERE id = 8"),
+        "0",
+        "DELETE WHERE tz = $1 naive deleted the row"
+    );
+    // DELETE compare side, negative: a row stored at the aware
+    // instant 12:00 UTC must NOT match the naive wall 12:00 read in
+    // Asia/Kolkata (= 06:30 UTC), in either AND or single-compare
+    // (fused) shape; the aware parameter at the same instant must.
+    param(
+        "INSERT INTO bp VALUES ($1, $2, NULL, NULL, NULL)",
+        &[Value::Long(9), Value::TimestampTz(WALL_NOON)],
+        &[Some(23), Some(1184)],
+    );
+    param(
+        "DELETE FROM bp WHERE id = 9 AND tz = $1",
+        &[Value::Timestamp(WALL_NOON)],
+        &[Some(1114)],
+    );
+    assert_eq!(
+        one(&e, "SELECT COUNT(*) FROM bp WHERE id = 9"),
+        "1",
+        "DELETE AND naive compare must not match the aware instant"
+    );
+    param(
+        "DELETE FROM bp WHERE tz = $1",
+        &[Value::Timestamp(WALL_NOON)],
+        &[Some(1114)],
+    );
+    assert_eq!(
+        one(&e, "SELECT COUNT(*) FROM bp WHERE id = 9"),
+        "1",
+        "DELETE single naive compare must not match the aware instant"
+    );
+    param(
+        "DELETE FROM bp WHERE id = 9 AND tz = $1",
+        &[Value::TimestampTz(WALL_NOON)],
+        &[Some(1184)],
+    );
+    assert_eq!(
+        one(&e, "SELECT COUNT(*) FROM bp WHERE id = 9"),
+        "0",
+        "DELETE aware compare must match the stored instant"
+    );
+    // DEFAULT (literal) and GENERATED columns.
+    ok(&e, "SET TIME ZONE 'UTC'");
+    ok(
+        &e,
+        "CREATE TABLE bpd (id int primary key, tz timestamptz \
+         DEFAULT TIMESTAMP '2024-06-15 12:00:00', src timestamp, \
+         gen timestamptz generated always as (src) stored)",
+    );
+    ok(&e, "SET TIME ZONE 'Asia/Kolkata'");
+    ok(
+        &e,
+        "INSERT INTO bpd (id, src) VALUES (1, TIMESTAMP '2024-06-15 12:00:00')",
+    );
+    assert_eq!(
+        one(
+            &e,
+            "SELECT (tz AT TIME ZONE 'UTC')::text FROM bpd WHERE id = 1"
+        ),
+        "2024-06-15 06:30:00",
+        "DEFAULT converted with the inserting session zone, not DDL zone"
+    );
+    assert_eq!(
+        one(
+            &e,
+            "SELECT (gen AT TIME ZONE 'UTC')::text FROM bpd WHERE id = 1"
+        ),
+        "2024-06-15 06:30:00",
+        "GENERATED timestamp -> timestamptz"
+    );
+    // PRIMARY KEY on TIMESTAMPTZ: the same instant written from two
+    // zones (aware literal under UTC, naive param under Kolkata)
+    // conflicts exactly like PG (23505).
+    ok(&e, "SET TIME ZONE 'UTC'");
+    ok(
+        &e,
+        "CREATE TABLE bppk (tz timestamptz primary key, note text)",
+    );
+    ok(
+        &e,
+        "INSERT INTO bppk VALUES (TIMESTAMPTZ '2024-06-15 12:00:00+00', 'utc')",
+    );
+    ok(&e, "SET TIME ZONE 'Asia/Kolkata'");
+    // 17:30 wall in Kolkata is the same instant as 12:00 UTC.
+    let err = e
+        .execute_params_typed(
+            "INSERT INTO bppk VALUES ($1, $2)",
+            &[
+                Value::Timestamp(WALL_NOON + 19_800_000_000_000),
+                Value::Text("kolkata".into()),
+            ],
+            &[Some(1114), Some(25)],
+        )
+        .expect_err("same instant from another zone must conflict (23505)");
+    assert!(err.to_string().contains("duplicate key"), "{err}");
+    ok(&e, "RESET TIME ZONE");
+}
