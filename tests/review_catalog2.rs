@@ -184,23 +184,13 @@ async fn n10_unnest_ordinality_order() {
     );
 }
 
-/// N13: standard column constraints in DDL are accepted; REFERENCES is
-/// refused loudly (review-catalog3 R3: no FK enforcement/metadata).
+/// N13: standard column constraints in DDL are accepted — except
+/// REFERENCES / FOREIGN KEY, which this engine deliberately
+/// refuses with 0A000 instead of silently accepting (documented
+/// deviation; PG accepts and enforces it).
 #[tokio::test(flavor = "multi_thread")]
 async fn n13_column_constraints_accepted() {
     let (client, _server) = start(&[]).await;
-    // References must fail with feature_not_supported rather than being
-    // silently accepted and ignored.
-    let err = client
-        .simple_query("CREATE TABLE px (ts TIMESTAMP NOT NULL, id LONG REFERENCES px(id))")
-        .await
-        .expect_err("REFERENCES must be refused");
-    let msg = format!("{err:?}");
-    assert!(
-        msg.to_ascii_lowercase().contains("not supported")
-            || msg.to_ascii_lowercase().contains("references"),
-        "REFERENCES error should be explicit: {msg}"
-    );
     client
         .simple_query("CREATE TABLE px (ts TIMESTAMP NOT NULL, id LONG)")
         .await
@@ -209,6 +199,15 @@ async fn n13_column_constraints_accepted() {
         .simple_query("ALTER TABLE px ALTER COLUMN ts SET NOT NULL")
         .await
         .expect("ALTER COLUMN SET NOT NULL");
+    let err = client
+        .simple_query("CREATE TABLE px2 (ts TIMESTAMP NOT NULL, id LONG REFERENCES px2(id))")
+        .await
+        .expect_err("REFERENCES must be refused with 0A000, not silently accepted");
+    let msg = format!("{err:?}");
+    assert!(
+        msg.contains("REFERENCES"),
+        "refusal names REFERENCES: {msg}"
+    );
 }
 
 /// N15: a table with a PK reports relhasindex = true (psql \d+).
@@ -567,8 +566,11 @@ async fn n14_rename_keeps_pk_constraint_name() {
         .unwrap();
     let r = rows(
         &client,
+        // contype 'p': PG 18 also catalogues a separate NOT NULL
+        // constraint row for the PK column (kk_id_not_null style);
+        // this checks the PK constraint name specifically.
         "SELECT conname FROM pg_constraint WHERE conrelid = \
-         (SELECT oid FROM pg_class WHERE relname='kr_renamed')",
+         (SELECT oid FROM pg_class WHERE relname='kr_renamed') AND contype='p'",
     )
     .await;
     assert_eq!(flat(&r), vec!["kr_pkey"], "N14 constraint name: {r:?}");
@@ -585,6 +587,11 @@ async fn asyncpg_pg_type_rows_present() {
         ("oidvector", 30, 26),
         ("_oid", 1028, 26),
         ("inet", 869, 0),
+        // OID 705 (unknown): bare `SELECT ?` results carry it; pgjdbc
+        // TypeInfoCache NPEs when pg_type has no 705 row (tz9 F3).
+        ("unknown", 705, 0),
+        ("bytea", 17, 0),
+        ("_bytea", 1001, 17),
     ];
     for (name, oid, elem) in cases {
         let r = rows(
@@ -606,6 +613,78 @@ async fn asyncpg_pg_type_rows_present() {
             "{name} typelem: {r:?}"
         );
     }
+}
+
+/// F1 (review-constraints4): a secondary UNIQUE index created with
+/// CREATE UNIQUE INDEX must appear in pg_index/pg_class reflection
+/// alongside the PK index, mirroring pgjdbc getIndexInfo's join.
+#[tokio::test(flavor = "multi_thread")]
+async fn f1_secondary_unique_index_reflected() {
+    let (client, _server) = start(&[
+        "CREATE TABLE f1t (ts TIMESTAMP, id LONG, code LONG, val LONG, PRIMARY KEY (id))",
+        "CREATE UNIQUE INDEX f1t_code_key ON f1t (code)",
+    ])
+    .await;
+    let r = rows(
+        &client,
+        "SELECT ic.relname FROM pg_index i \
+         JOIN pg_class t ON t.oid = i.indrelid \
+         JOIN pg_class ic ON ic.oid = i.indexrelid \
+         WHERE t.relname = 'f1t' AND ic.relkind = 'i' ORDER BY 1",
+    )
+    .await;
+    assert_eq!(
+        flat(&r),
+        vec!["f1t_code_key", "f1t_pkey"],
+        "F1 indexes for f1t: {r:?}"
+    );
+    // The unique index must report indisunique=true, indisprimary=false.
+    let r = rows(
+        &client,
+        "SELECT i.indisunique, i.indisprimary FROM pg_index i \
+         JOIN pg_class ic ON ic.oid = i.indexrelid \
+         WHERE ic.relname = 'f1t_code_key'",
+    )
+    .await;
+    assert_eq!(r.len(), 1, "F1 unique index row: {r:?}");
+    assert_eq!(r[0][0].as_deref(), Some("t"), "indisunique: {r:?}");
+    assert_eq!(r[0][1].as_deref(), Some("f"), "indisprimary: {r:?}");
+    // pgjdbc getIndexInfo expands indkey via _pg_expandarray for every
+    // index; the secondary index must survive that expansion (its key
+    // column `code` is attnum 3) and report indnkeyatts like the
+    // constraint-backed rows.
+    let r = rows(
+        &client,
+        "SELECT ic.relname, \
+         (information_schema._pg_expandarray(i.indkey)).n, \
+         (information_schema._pg_expandarray(i.indkey)).x, \
+         i.indnkeyatts, i.indnullsnotdistinct \
+         FROM pg_index i \
+         JOIN pg_class t ON t.oid = i.indrelid \
+         JOIN pg_class ic ON ic.oid = i.indexrelid \
+         WHERE t.relname = 'f1t' ORDER BY 1",
+    )
+    .await;
+    assert_eq!(
+        r,
+        vec![
+            vec![
+                Some("f1t_code_key".to_string()),
+                Some("1".to_string()),
+                Some("3".to_string()),
+                Some("1".to_string()),
+                Some("f".to_string())
+            ],
+            vec![
+                Some("f1t_pkey".to_string()),
+                Some("1".to_string()),
+                Some("2".to_string()),
+                Some("1".to_string()),
+                Some("f".to_string())
+            ],
+        ],
+        "F1 expandarray rows: {r:?}"
+    );
 }
 
 /// N16: rolled-back DML keeps the cumulative counters but must not leave
@@ -753,4 +832,20 @@ async fn tz_n9_parameter_type_inference() {
         .prepare_typed("SELECT sym FROM tzp WHERE ts >= $1", &[Some(1114)])
         .expect("prepare hinted");
     assert_eq!(p.param_types, vec![Some(1114)], "explicit hint: {p:?}");
+    // catalog8 4c: OID 0 means "unspecified" in the wire protocol
+    // (pgjdbc sends a 0 slot per parameter at Parse); it must not
+    // block inference, or pgjdbc encodes setDate values as
+    // timestamp text that DATE columns reject.
+    let p = engine
+        .prepare_typed("INSERT INTO tzp (d) VALUES ($1)", &[Some(0)])
+        .expect("prepare zero-hint insert");
+    assert_eq!(p.param_types, vec![Some(1082)], "zero hint insert: {p:?}");
+    let p = engine
+        .prepare_typed("SELECT sym FROM tzp WHERE d = $1", &[Some(0)])
+        .expect("prepare zero-hint comparison");
+    assert_eq!(
+        p.param_types,
+        vec![Some(1082)],
+        "zero hint comparison: {p:?}"
+    );
 }

@@ -488,9 +488,15 @@ async fn r9_acldefault_returns_aclitem_array() {
          acldefault('r', 10::oid)",
     )
     .await;
+    // PostgreSQL acldefault_sql per-type defaults: types and
+    // namespaces grant the owner UC; relations grant arwdDxt.
     assert_eq!(
         flat(&r),
-        vec!["{esuyo=UC/esuyo}", "{esuyo=UC/esuyo}", "{esuyo=UC/esuyo}"],
+        vec![
+            "{esuyo=UC/esuyo}",
+            "{esuyo=UC/esuyo}",
+            "{esuyo=arwdDxt/esuyo}"
+        ],
         "acldefault: {r:?}"
     );
 }

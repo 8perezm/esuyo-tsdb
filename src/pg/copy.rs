@@ -1206,7 +1206,24 @@ impl CopyInState {
                     .into_iter()
                     .collect();
             let table = self.spec.table.clone();
-            match engine.explicit_tx_stage_with_limit(sid, &table, partitions, self.stage_limit) {
+            // Statement-time NOT NULL / CHECK validation (constraints4):
+            // PostgreSQL rejects a violating COPY row at the COPY
+            // statement, not only at COMMIT. The authoritative
+            // re-check at commit apply stays as the final guard.
+            // (UNIQUE/PK-against-committed is checked by
+            // `explicit_tx_stage_with_limit`; keyed tables refuse
+            // COPY outright before this point.)
+            let dict = engine.symbol_snapshot();
+            let validation = crate::sql::constraints::validate_partitions(
+                engine,
+                &self.handle,
+                &partitions,
+                &dict,
+                crate::sql::exec::wall_now_ns(),
+            );
+            match validation.and_then(|_| {
+                engine.explicit_tx_stage_with_limit(sid, &table, partitions, self.stage_limit)
+            }) {
                 Ok(_) => {
                     self.committed_rows = self.staged_rows;
                 }
@@ -3268,8 +3285,12 @@ mod tests {
         let target_defs: Vec<ColumnDef> =
             target_indexes.iter().map(|&i| schema[i].clone()).collect();
         let designated = handle.designated_ts_index();
-        let builder =
+        let mut builder =
             PartitionedColumns::new_with_sequences(schema, &target_indexes, designated, None);
+        let dict = engine.symbol_snapshot();
+        builder
+            .attach_enforcement(&engine, &handle, &dict, crate::sql::exec::wall_now_ns())
+            .expect("attach enforcement");
         CopyInState::new(
             engine,
             spec,

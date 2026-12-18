@@ -2208,17 +2208,19 @@ async fn disk_tx_dml_multi_statement_and_keyed_constraints() {
         "multi-statement committed view"
     );
 
-    // Duplicate primary key against committed rows fails at COMMIT
-    // and discards the whole transaction (including other changes).
+    // Duplicate primary key against committed rows fails at the
+    // STATEMENT (constraints4: PostgreSQL detects it then), puts the
+    // block in the failed state, and COMMIT discards the whole
+    // transaction (including other changes).
     exec_ok(&writer, "BEGIN").await;
     exec_ok(&writer, "UPDATE kv SET v = 99 WHERE id = 3").await;
-    exec_ok(
+    let code = exec_err_code(
         &writer,
         "INSERT INTO kv VALUES (1, 20, '2026-12-14 10:00:00')",
     )
     .await;
-    let code = exec_err_code(&writer, "COMMIT").await;
-    assert_eq!(code, "23505", "duplicate committed PK at COMMIT");
+    assert_eq!(code, "23505", "duplicate committed PK at statement");
+    exec_ok(&writer, "COMMIT").await;
     exec_ok(&writer, "ROLLBACK").await;
     let rows = simple_rows(&observer, "SELECT id, v FROM kv WHERE id = 3").await;
     assert_eq!(
@@ -2227,28 +2229,29 @@ async fn disk_tx_dml_multi_statement_and_keyed_constraints() {
         "failed COMMIT leaked update"
     );
 
-    // Duplicate keys introduced inside the same block also fail.
+    // Duplicate keys introduced inside the same block also fail at
+    // the statement.
     exec_ok(&writer, "BEGIN").await;
-    exec_ok(
+    let code = exec_err_code(
         &writer,
         "INSERT INTO kv VALUES (5, 5, '2026-12-14 10:00:00'), \
          (5, 6, '2026-12-14 10:00:01')",
     )
     .await;
-    let code = exec_err_code(&writer, "COMMIT").await;
-    assert_eq!(code, "23505", "duplicate in-block PK at COMMIT");
+    assert_eq!(code, "23505", "duplicate in-block PK at statement");
+    exec_ok(&writer, "COMMIT").await;
     exec_ok(&writer, "ROLLBACK").await;
     assert_eq!(count(&observer, "kv").await, 3, "duplicate insert leaked");
 
-    // A null primary key is rejected at COMMIT.
+    // A null primary key is rejected at the statement.
     exec_ok(&writer, "BEGIN").await;
-    exec_ok(
+    let code = exec_err_code(
         &writer,
         "INSERT INTO kv VALUES (NULL, 7, '2026-12-14 10:00:00')",
     )
     .await;
-    let code = exec_err_code(&writer, "COMMIT").await;
-    assert_eq!(code, "23502", "null PK at COMMIT");
+    assert_eq!(code, "23502", "null PK at statement");
+    exec_ok(&writer, "COMMIT").await;
     exec_ok(&writer, "ROLLBACK").await;
 
     // DELETEs free keys: reinserting deleted ids succeeds.
@@ -2297,7 +2300,7 @@ async fn disk_tx_dml_multi_statement_and_keyed_constraints() {
 
     // UNIQUE secondary index: same-tx DELETE + INSERT of the freed
     // value commits, and a staged duplicate against a live row fails
-    // at COMMIT with 23505.
+    // at the statement with 23505.
     exec_ok(
         &observer,
         "CREATE TABLE uq_users (id LONG, email SYMBOL, ts TIMESTAMP)",
@@ -2333,13 +2336,13 @@ async fn disk_tx_dml_multi_statement_and_keyed_constraints() {
         "same-transaction UNIQUE DELETE + re-INSERT"
     );
     exec_ok(&writer, "BEGIN").await;
-    exec_ok(
+    let code = exec_err_code(
         &writer,
         "INSERT INTO uq_users VALUES (4, 'b@x', '2026-12-12 10:00:01')",
     )
     .await;
-    let code = exec_err_code(&writer, "COMMIT").await;
-    assert_eq!(code, "23505", "duplicate UNIQUE index key at COMMIT");
+    assert_eq!(code, "23505", "duplicate UNIQUE index key at statement");
+    exec_ok(&writer, "COMMIT").await;
     exec_ok(&writer, "ROLLBACK").await;
     assert_eq!(
         count(&observer, "uq_users").await,

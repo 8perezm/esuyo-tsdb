@@ -2,14 +2,16 @@
 import os, pathlib, subprocess, sys, time, socket
 
 _PORT_COUNTER = [0]
-def free_port(base=19100):
-    # Rotating allocation in 19100-19149: successive calls in this
-    # process get distinct ports (up-front multi-node allocation),
-    # and ports recycle after a full cycle (long harnesses boot
-    # hundreds of servers sequentially on the same range).
+def free_port(base=22200):
+    # Rotating allocation in 22200-22249 (round-2 task range):
+    # successive calls in this process get distinct ports
+    # (up-front multi-node allocation), and ports recycle after a
+    # full cycle (long harnesses boot hundreds of servers
+    # sequentially on the same range). PORT_OFF shifts the window
+    # by whole ports for parallel harness processes.
     off = int(os.environ.get("PORT_OFF", "0"))
-    lo = 19100 + off
-    n = 19150 - lo
+    lo = base + off
+    n = 50
     for k in range(n):
         cand = lo + ((_PORT_COUNTER[0] + k) % n)
         try:
@@ -23,7 +25,7 @@ def free_port(base=19100):
             continue
         _PORT_COUNTER[0] += k + 1
         return cand
-    raise RuntimeError("no free port in 19100-19149")
+    raise RuntimeError(f"no free port in {lo}-{lo + n - 1}")
 
 def bin_path():
     b = os.environ.get("ESUYO_BIN")

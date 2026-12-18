@@ -1472,6 +1472,41 @@ impl crate::Engine {
                 entry.schema_version = current_version;
             }
         }
+        // Statement-time PRIMARY KEY / UNIQUE validation (constraints4):
+        // PostgreSQL rejects a duplicate key at the INSERT/COPY statement
+        // when it can be detected then, not only at COMMIT. Validate a
+        // candidate buffer (previously staged rows + this statement's)
+        // against committed keys (pk index / effective disk rows with
+        // this session's overlay applied) and within itself, BEFORE
+        // merging, so a rejected statement stages nothing and the block
+        // enters the failed state. The commit-time
+        // `tx_dml_validate_unique` in `build_tx_dml_commit` stays as the
+        // final guard (it also covers keys committed concurrently).
+        let needs_unique_check = current_handle.as_ref().is_some_and(|h| {
+            h.is_keyed()
+                || self
+                    .indexes_for_table(h.name())
+                    .iter()
+                    .any(|i| i.def.unique)
+        });
+        if needs_unique_check {
+            if let Some(handle) = current_handle.clone() {
+                let mut candidate = entry.clone();
+                merge_partitions(&mut candidate.partitions, partitions.clone());
+                let ov_clone = crate::lock(&st.disk)
+                    .get(&table.to_ascii_lowercase())
+                    .cloned();
+                let symbols = self.symbol_snapshot();
+                tx_dml_validate_unique(
+                    self,
+                    &handle,
+                    handle.schema(),
+                    &symbols,
+                    Some(&candidate),
+                    ov_clone.as_ref(),
+                )?;
+            }
+        }
         merge_partitions(&mut entry.partitions, partitions);
         entry.rows += added_rows;
         st.rows += added_rows;

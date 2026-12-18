@@ -28,7 +28,7 @@ use crate::types::{
     SHORT_NULL, SYMBOL_NULL, TIMESTAMP_NULL,
 };
 
-use super::catalog_meta::{ConstraintStore, TableConstraint, TableStats};
+use super::catalog_meta::{ConstraintStore, EnforcementState, TableConstraint, TableStats};
 use super::value::Value;
 
 /// One partition's sparse UPDATE patches for the in-memory publish
@@ -2375,6 +2375,24 @@ impl TableHandle {
     /// every client-introspection view to report real PRIMARY KEYs.
     pub fn set_constraints(&self, constraints: Vec<TableConstraint>) {
         self.constraints.set_for_table(&self.name, constraints);
+    }
+
+    /// Enforced NOT NULL / CHECK / expression-default / generated
+    /// state of this table (see `catalog_meta::EnforcementState`).
+    pub fn enforcement(&self) -> EnforcementState {
+        self.constraints.enforcement()
+    }
+
+    /// Whether this table carries any enforced constraints or
+    /// expression defaults (the insert/COPY fast-path gate).
+    pub fn has_enforcement(&self) -> bool {
+        self.constraints.has_enforcement()
+    }
+
+    /// Replace the enforcement state (CREATE/ALTER publish, WAL
+    /// apply of kind 37, discovery load from `<table>.constraints`).
+    pub fn set_enforcement_state(&self, state: EnforcementState) {
+        self.constraints.set_enforcement(state);
     }
 
     /// Cumulative tuple counters behind `pg_stat_user_tables`.

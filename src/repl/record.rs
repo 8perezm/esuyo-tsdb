@@ -139,6 +139,12 @@ pub const KIND_CREATE_INDEX: u8 = 31;
 /// DROP INDEX (kind 32): payload `[name]`. Same older-binary
 /// behaviour as `KIND_CREATE_INDEX`.
 pub const KIND_DROP_INDEX: u8 = 32;
+/// SET TABLE CONSTRAINTS (kind 37): payload `[table][payload]` where
+/// `payload` is the serialized `EnforcementState` (NOT NULL / CHECK /
+/// volatile defaults / generated columns). Appended after CREATE /
+/// ALTER TABLE in the same WAL batch so constraints replicate and
+/// survive restart. Older binaries reject this kind as `CorruptLog`.
+pub const KIND_SET_TABLE_CONSTRAINTS: u8 = 37;
 /// One explicit-transaction disk-DML commit (kind 38): every staged
 /// tombstone successor, update patch successor and typed insert for
 /// the whole transaction in ONE record. Apply validates every table
@@ -348,6 +354,12 @@ pub enum AlterOp {
     /// New column `id` appears in `final_schema`; fill existing rows
     /// from that column's default (or the type NULL sentinel).
     AddColumn { id: u32 },
+    /// New column `id` with an expression default (`now()`, `random()`
+    /// ...): fill existing rows by evaluating `expr` per row.
+    AddColumnExprDefault { id: u32, expr: String },
+    /// New column `id` with a GENERATED ALWAYS AS (...) STORED
+    /// expression: compute existing rows by evaluating `expr` per row.
+    AddColumnGenerated { id: u32, expr: String },
     /// Column `id` disappears from `final_schema`.
     DropColumn { id: u32 },
     /// Materialise `src_id`'s values into `dst_id` (COPY COLUMN).
@@ -662,6 +674,13 @@ pub enum RecordKind {
     DropIndex {
         name: String,
     },
+    /// SET TABLE CONSTRAINTS (kind 37): replace the table's
+    /// enforcement state with the serialized `payload`
+    /// (`EnforcementState::to_text`).
+    SetTableConstraints {
+        table: String,
+        payload: String,
+    },
     /// Atomic explicit-transaction DML commit (kind 38): all staged
     /// inserts, deletes, and updates for every table in one block.
     TxDmlCommit(TxDmlCommit),
@@ -718,6 +737,7 @@ pub fn kind_byte_of(kind: &RecordKind) -> u8 {
         RecordKind::RoleCatalog { .. } => KIND_ROLE_CATALOG,
         RecordKind::CreateIndex { .. } => KIND_CREATE_INDEX,
         RecordKind::DropIndex { .. } => KIND_DROP_INDEX,
+        RecordKind::SetTableConstraints { .. } => KIND_SET_TABLE_CONSTRAINTS,
         RecordKind::TxDmlCommit(_) => KIND_TX_DML_COMMIT,
     }
 }
@@ -1309,6 +1329,16 @@ fn encode_alter_op(out: &mut Vec<u8>, op: &AlterOp) {
             w_u8(out, 0);
             w_u32(out, *id);
         }
+        AlterOp::AddColumnExprDefault { id, expr } => {
+            w_u8(out, 9);
+            w_u32(out, *id);
+            w_str(out, expr);
+        }
+        AlterOp::AddColumnGenerated { id, expr } => {
+            w_u8(out, 10);
+            w_u32(out, *id);
+            w_str(out, expr);
+        }
         AlterOp::DropColumn { id } => {
             w_u8(out, 1);
             w_u32(out, *id);
@@ -1388,6 +1418,16 @@ fn decode_alter_op(r: &mut Reader) -> Result<AlterOp> {
         6 => AlterOp::ClearSortedCol { id: r.u32()? },
         7 => AlterOp::SetGrouped { id: r.u32()? },
         8 => AlterOp::ClearGrouped { id: r.u32()? },
+        9 => {
+            let id = r.u32()?;
+            let expr = r.string()?;
+            AlterOp::AddColumnExprDefault { id, expr }
+        }
+        10 => {
+            let id = r.u32()?;
+            let expr = r.string()?;
+            AlterOp::AddColumnGenerated { id, expr }
+        }
         other => return Err(corrupt(format!("unknown AlterOp tag {other}"))),
     })
 }
@@ -1891,6 +1931,17 @@ pub fn encode_payload(kind: &RecordKind) -> Result<Vec<u8>> {
                     encode_columns(&mut out, &ins.columns)?;
                 }
             }
+        }
+        RecordKind::SetTableConstraints { table, payload } => {
+            check_name(table)?;
+            if payload.len() > 1024 * 1024 {
+                return Err(corrupt(format!(
+                    "SetTableConstraints payload length {} out of range",
+                    payload.len()
+                )));
+            }
+            w_str(&mut out, table);
+            w_str(&mut out, payload);
         }
         RecordKind::SeqAlloc { seq_id, high_water } => {
             w_u64(&mut out, *seq_id);
@@ -3095,6 +3146,18 @@ pub fn decode_payload(kind_byte: u8, payload: &[u8]) -> Result<RecordKind> {
             check_name(&name)?;
             RecordKind::DropIndex { name }
         }
+        KIND_SET_TABLE_CONSTRAINTS => {
+            let table = r.string()?;
+            check_name(&table)?;
+            let payload = r.string()?;
+            if payload.len() > 1024 * 1024 {
+                return Err(corrupt(format!(
+                    "SetTableConstraints payload length {} out of range",
+                    payload.len()
+                )));
+            }
+            RecordKind::SetTableConstraints { table, payload }
+        }
         KIND_SEQ_ALLOC => RecordKind::SeqAlloc {
             seq_id: r.u64()?,
             high_water: r.i64()?,
@@ -3151,6 +3214,25 @@ pub fn slice_columns_tail(columns: &[ColumnData], skip: usize) -> Vec<ColumnData
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn set_table_constraints_roundtrips() {
+        let kind = RecordKind::SetTableConstraints {
+            table: "events".to_string(),
+            payload: "ESUYO_CONSTRAINTS_V1\nN:2\n".to_string(),
+        };
+        assert_eq!(kind_byte_of(&kind), KIND_SET_TABLE_CONSTRAINTS);
+        let payload = encode_payload(&kind).expect("encode");
+        let back = decode_payload(KIND_SET_TABLE_CONSTRAINTS, &payload).expect("decode");
+        assert_eq!(format!("{back:?}"), format!("{kind:?}"));
+        // Oversized payloads are refused at encode (forged frames at
+        // decode are refused too).
+        let huge = RecordKind::SetTableConstraints {
+            table: "events".to_string(),
+            payload: "x".repeat(1024 * 1024 + 1),
+        };
+        assert!(encode_payload(&huge).is_err());
+    }
 
     #[test]
     fn append_decode_rejects_rows_beyond_payload() {

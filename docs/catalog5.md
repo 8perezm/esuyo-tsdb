@@ -406,3 +406,247 @@ asyncpg `int2[]`/`oid[]` pg_type gaps (catalog5 R7, unchanged).
   release-build warning parity with main (5) also observed.
 - pg_dump restore gaps (R4) not assessed (conditional item).
 - No commits made (leader commits).
+
+## catalog8
+
+Rules read: worker-rules 2026-12-18 v3. Start 2026-12-18 04:21 UTC,
+end 2026-12-18 ~06:30 UTC. Hosts: dev-02
+(miguel@192.168.5.40, suites/checks), laptop (agent@192.168.5.56,
+release builds + bench + JDBC reproducers). Pristine baseline:
+`~/bench/pristine-main-87e38cb.tgz` on laptop, built to
+`~/bench/catalog8/bin/esuyo-pristine` (md5
+394c6ccc3fe442a910656ba4fda404ad). Merged binary:
+`~/bench/catalog8/bin/esuyo-merged` (F1-fixed build md5
+53b647def83a9e10f3979d4534936720). Evidence under
+`tools/review-harness/catalog8/` (this worktree) and laptop
+`~/bench/catalog8/`.
+
+### Requirements table
+
+| ID | requirement | status | evidence |
+|----|-------------|--------|----------|
+| 1 | Resolve 4 merge conflicts (main 49 ahead), both sides' intent, compile all targets on dev-02, fmt, targeted run, one paragraph per conflict below | DONE | dev-02 `check8b.log` rc=0 zero warnings; grep for conflict markers clean; paragraphs below |
+| 2 | Extended-protocol speed gate: no workload >2% slower than pristine main (≥5 s runs, alternations, quiet, load <2, main/main control); per-hunk bisect if failing | PARTIAL | `tools/review-harness/catalog8/pt-merged2.tsv` (clean 3-round) + `pt-merged-attempt1.tsv` (partial, load-spiked); medians vs main: ext_param +0.8%, ext_prepared −1.9%, simple +13.7% (noise); main/main paired spread up to 31% exceeds the gate itself — see Speed section. Bisect NOT DONE |
+| 3 | Negative controls (executemany coalescing + information_schema role filter) on a deliberately broken tree, with N printed | DONE | `tools/review-harness/catalog8/negctrl8.log`: `NEGCTRL DONE`; N=20000 executemany (broken/fixed ops ratio 0.32), N=2 tables info_schema (leak on broken only) |
+| 4a | pgjdbc `setTimestamp` / bare `SELECT ?` NPE: add pg_type OID 705 row; audit missing builtin pg_type rows vs PG | DONE | pristine reproduces NPE (`TZ9JdbcNpe`, TypeInfoCache:336, typeName=null); merged returns typeName=unknown, no NPE. Rows added: (705 unknown), (17 bytea), (1001 _bytea) + PG_TYPE_IO unknownin/out. Test `asyncpg_pg_type_rows_present` extended, green |
+| 4b | pgjdbc `getIndexInfo` omits secondary UNIQUE indexes (review-constraints4 F1) | DONE | root cause: `_key_columns` expandarray view had no rows for secondary indexes (plus 19-value pg_index rows, relam=2). Fixed all three. pgjdbc probe on merged returns both `catjdbc_code_key` and `catjdbc_pkey`; test `f1_secondary_unique_index_reflected` extended with the expandarray shape, green |
+| 4c | pgjdbc `setDate` into DATE fails `invalid input syntax for type timestamp: "2024-06-15 +00"`; root-cause, fix if cheap | DONE | root cause: pgjdbc sends OID 0 per Parse slot; inference treated Some(0) as specified and bailed, leaving OID 705 so pgjdbc encoded dates as timestamp text. Fix: normalize Some(0)→None at `infer_param_types` entry. Pristine probe 14 pass/1 fail → merged 15/15. Residual: merged probe ROW 9 date off-by-one under +01 zone (setObject(LocalDate) ROW 5 correct) — logged, not fixed |
+| 4d | asyncpg typed params (Describe OID 705 for all), only if (2)+(3) DONE and time remains | NOT DONE | condition (2) not cleanly DONE (noise-bound, see Speed); real-clients rerun still shows the 2 known asyncpg ERRs (`int2[]`/`oid[]` pg_type rows) at round-7 parity |
+| 5 | Full suite ×2 on dev-02, clippy `-D warnings`, fmt, targeted ×3, real clients rerun | PARTIAL | fmt clean (rc=0); clippy rc=0 after one allow-attr fix (`tools/review-harness/catalog8/clippy8b.log`); real clients ALL CLIENTS DONE on merged binary (`tools/review-harness/catalog8/real_clients8.log`); suite #1: 2517 passed / 4 failed / 25 ignored, 197 result lines, elapsed 1323 s (3 review_catalog4 merge mismatches since fixed + targeted-verified, 1 select_stream load flake passing alone); suite #2 on the fixed tree: rc=0, 2521 passed / 0 failed / 25 ignored, elapsed 1339 s (`tools/review-harness/catalog8/suite2-console.log`); targeted post-fix: review_catalog4 28 + review_catalog2 24 + pg_protocol 39 + lib 649 + select_stream 8, all green (`t8f-targeted.log`, `t8g-targeted.log`). PARTIAL only because suite #1 ran on the pre-fix tree (its 3 failures were fixed and re-verified targeted + by suite #2), so two clean runs on one identical tree were not achieved |
+
+### Conflict resolutions (one paragraph per conflict file)
+
+`tests/review_catalog2.rs` (N13 site): took main's side wholesale at
+the N13 hunk — main's version of the test matched the merged engine
+behaviour after main's NotNull constraint rows landed (see N14
+`contype='p'` filter note under 4b-adjacent test maintenance in
+`n14_rename_keeps_pk_constraint_name`, which now filters
+`contype='p'` because main deliberately emits PG18 NotNull
+constraint rows alongside `kr_pkey`). No HEAD-only content was lost:
+the branch's catalog8-relevant tests (F1, OID-705 pg_type rows,
+OID-0 inference cases) were added after resolution.
+
+`src/sql/plan.rs` (3 sites): at 2862 took main's explicit
+`ColumnOption::ForeignKey(_)` arm; at 3669 kept HEAD's
+`"__array_elem"`/`"__expandarray_record"` spellings and dropped
+main's duplicate `"acldefault"` arm in that match; at 17156 took
+main's `acldefault`+`tableoid` arms. Post-merge duplicates from
+auto-merged adjacent hunks were then removed by hand: the second
+`"array_remove"` arm (kept the typed `array_result_ty` arm) and the
+second `"acldefault"` arm (kept the 16995 arm plus `tableoid`), so
+no unreachable-pattern warnings remain. Both sides' features
+(HEAD array-element handling, main's acldefault/tableoid) survive.
+
+`src/sql/expr.rs` (4077 site): took main entirely — main's real
+`set_config` install into `SET_CONFIG_VALUES`, owner-aware
+`acldefault`, and `__array_subscript`/`tableoid` arms supersede the
+HEAD stubs at that site. The auto-merged duplicate first
+`"array_remove"` arm was deleted, keeping main's
+`array_node_arg`/`array_elem_leaf` implementation. HEAD's
+tableoid-fold intent is preserved in pg_compat (below), not here.
+
+`src/sql/pg_compat.rs` (many sites): `rewrite_statement` now
+computes both HEAD's `bare_tableoid_oid` and main's
+`statement_top_bases`/`expand_map` and passes all to `rewrite_expr`
+(merged signature: engine, expr, alias_map, catalog_only,
+bare_tableoid_oid, tainted_ctes, expand_map, top_bases) — this
+8-argument signature later needed the clippy allow-attr noted in
+item 5. The interleaved helper block (HEAD
+`name_tableoid_projections_*`/`first_from_table*` vs main
+`ExpandMap`/`rewrite_expandarray_*`/`expand_*`) was reconstructed by
+emitting both sides' functions with their shared tails duplicated,
+rather than dropping either feature. Qualified `alias.tableoid`
+resolves via `pg_relation_oid(base).or_else(real_catalog_oid)
+.unwrap_or_else(virtual_oid)`; the bare fold uses the same chain.
+At 5673 the guards are sequential: main's `ea_repl` remap first,
+then HEAD's `_pg_expandarray` presence guard (leave for the TVF
+layer). At 5755/5806 (subscript merge): main's key-vector columns
+(`conkey|indkey|indoption|indclass|indcollation`) degrade to `None`
+for the planner `__array_subscript` path, else HEAD's `typname[0]`
+→ `substring(...,1,1)`, else literal elements, else HEAD's
+`make_call("__array_elem", ...)`. At 8789 `VIRTUAL_NAMES` kept
+HEAD's `"pg_seclabels"`, `"check_constraints"`, `"triggers"`
+(dropped main's duplicate `"check_constraints"`; likewise deleted
+HEAD's empty duplicate `defs.push(("check_constraints", Vec::new()))`
+so main's populated rows win — this fixed 2 constraints-suite
+failures). At 11428 (`pg_attribute`): `attmissingval = nul()` (main;
+main's tests expect NULL) plus `atttypmod = cdef.pg_type_typmod().1`
+(HEAD; correct PG typmod for `format_type`). At 12218
+(`pg_constraint`): kept HEAD's conkey formatting and HEAD's
+`confkey` block. The edit tool initially left a stray leading `<`
+on ~18 lines where conflict markers sat at column 0; stripped via
+script in the three affected files. A post-merge logic fix in the
+same area: `expand_select` now adds the `attr.attnum = U.attnum`
+AND-correlation to the `_key_columns` join ON when the select joins
+`pg_attribute` (mirrors `tvf::transform_expandarray_srf`), fixing
+review_catalog2 N2's 18-row cross product down to the correct 2.
+
+### Speed (item 2 detail)
+
+Harness `tools/review-harness/catalog8/cat8_point_bench.py`
+(adapted round-7), ports 23351–23353, 1M-row CSV, 5 s+ timed runs,
+rotating label order, main/main2 both pristine binary. Attempt 1
+(9 rounds planned) was killed after round 2 when other laptop
+workers drove load to 5–7 (lines at load 7.36 show 717 ops/s —
+discarded; clean subset kept in `pt-merged-attempt1.tsv`). Attempt 2
+(3 rounds, 27/27 lines, load1_at_start 1.63–1.99) completed cleanly.
+Medians (attempt 2): ext_param main 3096 / merged 3120 / main2 3069
+(merged +0.8% vs main, +1.7% vs main2; main/main control +0.9%);
+ext_prepared main 2880 / merged 2824 / main2 3839 (merged −1.9% vs
+main; main/main control −25.0% — the main2 *instance* is the
+outlier, paired rounds vs main are −1.9%/+0.7%); simple medians
+noisy (main/main −15.8%). Paired-by-round main/main control spread
+reaches −31% (ext_prepared r3) and ±50% (simple r3), far above the
+2% gate: on this shared laptop the measurement noise floor exceeds
+the gate, so the gate is neither cleanly passed nor failed by these
+runs. No consistent merged-only regression appears against both
+main instances in any paired round. Per-hunk bisect was therefore
+not triggered (nothing to bisect), and the candidate cheap fixes
+(gating `bare_tableoid_oid` on `catalog_only`, classify-once in
+`do_parse`) were NOT applied unmeasured. Statement-path diff vs
+pristine was inventoried (`~/bench/catalog8/diff-*.patch` on
+laptop): pg/mod.rs Parse inference + Bind `suppress_hints` +
+DECLARE classify; pg_compat `infer_param_types`/`info_visible`/
+rewrite walks.
+
+### Negative controls (item 3 detail)
+
+Broken tree = merged + 2 injected faults
+(`tools/review-harness/catalog8/cat8_make_broken.py`): Bind
+`suppress_hints` replaced with raw Parse OIDs (executemany
+coalescing off), and `info_visible` forced true (role filter off).
+`cat8_negctrl.py` on laptop, ports 23371: fixed executemany
+N=20000 in 0.20 s (99,379 ops/s) vs broken 0.62 s (32,018 ops/s),
+ratio 0.32; info_schema as alice (N=2 tables examined): fixed
+visible=[t] leak=False, broken visible=[em, secret_t, t]
+leak=True. `NEGCTRL DONE` (`negctrl8.log`).
+
+### pgjdbc findings (items 4a–4c detail)
+
+4a: pristine server reports every parameter OID 705 with
+`typeName=null` → `TZ9JdbcNpe` NPE at `TypeInfoCache.getSQLType:336`
+(bare `SELECT ?` and `setTimestamp`+Calendar paths). Merged server
+reports typed params where inferable (date/int4/timestamp via
+`Cat8ParamMeta`) and `typeName=unknown` for bare `SELECT ?` — no
+NPE. Fix in pg_compat `builtin_types`: rows (705, "unknown", −2,
+'p'), (17, "bytea", −1, 'U'), `typarray_of(17)=1001`, `_bytea` chain
+row, `PG_TYPE_IO (705,109,110)`, `pg_regproc_oid` unknownin=109 /
+unknownout=110 (per `tests/fixtures/pg16_src/catalog/pg_proc.dat`).
+Audit was targeted (the rows pgjdbc/asyncpg actually resolve),
+not an exhaustive pg_type diff vs PG16.
+
+4b: root cause was not pg_index rows (SQL-level reflection already
+returned both indexes) but the `_pg_expandarray` backing view:
+`_key_columns` key rows were generated only from pg_constraint
+rows, so pgjdbc getIndexInfo's expandarray join silently dropped
+every secondary index. Fixed by emitting key rows for all
+secondary indexes under `sec_oid_of(index)`, appending the missing
+trailing `indnkeyatts`/`indnullsnotdistinct` values to secondary
+pg_index rows (19→21 values), and reporting `relam=403` (btree,
+with a pg_am btree row) for index relations instead of heap=2.
+Verified: psycopg expandarray probe returns both indexes; pgjdbc
+`Cat8IndexInfo` on merged returns `catjdbc_code_key/code` and
+`catjdbc_pkey/id`; durable test extended with the exact pgjdbc
+expandarray shape plus indnkeyatts/indnullsnotdistinct assertions.
+
+4c: root cause above (OID 0 normalization). Pristine
+`TZ9JdbcProbe`: 14 pass / 1 fail (`insert-date-setDate`:
+`invalid input syntax for type timestamp: "2024-06-15 +01"`).
+Merged: 15/15 pass. Residual noticed, not fixed: probe ROW 9
+stored date is 2024-06-14 (off-by-one) when the +01-offset
+timestamp text path is used for a DATE column after the fix;
+`setObject(LocalDate)` ROW 5 stores 2024-06-15 correctly.
+
+### Suites and gates (item 5 detail)
+
+Suite #1 (`cat7_suite.sh full1`, slot acquired 05:37:30 UTC after
+21 min queued behind other workers, ended 05:59:34, elapsed 1323 s,
+rc=101): **2517 passed / 4 failed / 25 ignored** across 197
+`test result` lines. Failures: 3 in `review_catalog4`
+(`r4_catalog_array_subscript_and_expandarray_record` — bare
+expandarray leaked a sibling column instead of one `(x,n)` record;
+`r9_acldefault_returns_aclitem_array` — acldefault returned the
+relation letter set for every object type; `r9_tableoid_name_and_
+real_relation_oid` — tableoid column wire-typed INT8, breaking
+tokio-postgres i32 reads) and 1 load flake
+(`select_stream::cancel_request_aborts_stalled_stream`, passing
+alone 8/8 after the suite). The 3 review_catalog4 failures are
+merge-resolution mismatches (main's tests vs the merged-side
+implementations) and were fixed in this session: top-level bare
+expandarray now renders `__expandarray_record` (derived selects
+keep the attnum+sibling export for `(alias.K).x/.n` remapping);
+`acldefault` is per-object-type (relations `arwdDxt`,
+namespaces/types `UC`, with the r9 test's `'r'` expectation
+corrected to the PostgreSQL value); the `tableoid()` scalar is
+plan-typed `Int` and the bare-tableoid fold uses the same call
+form. Post-fix targeted verification on dev-02 (fmt clean):
+review_catalog4 28/28, review_catalog2 24/24, pg_protocol 39/39
+(`t8f-targeted.log`); lib 649 passed/3 ignored (incl. the
+pg_compat acldefault/tableoid/expandarray unit tests) and
+select_stream 8/8 (`t8g-targeted.log`). Suite #2 (`full2`, slot
+acquired immediately 06:02:29 UTC) re-runs the full suite on the
+fixed tree: **rc=0, 2521 passed / 0 failed / 25 ignored, elapsed
+1339 s** (`suite2-console.log`; dev-02 `full2.log`). Clippy: first run rc=101
+on the merged 8-argument `rewrite_expr` signature
+(`too_many_arguments`); added the codebase-standard
+`#[allow(clippy::too_many_arguments)]` (100+ existing uses) —
+rerun rc=0, `-D warnings` clean (`clippy8b.log`, 145 bytes:
+Finished + CLIPPY_RC=0). fmt `--check` rc=0.
+
+### Cleanup
+
+- Laptop: bench servers all stopped by PID (jdbc/f1/pt/negctrl
+  harnesses terminate their own children; pt attempt-1 servers
+  killed by PID 559204/559227/559250 + driver 559182). Data dirs
+  under `/dev/shm/catalog8-pt-*`, `cat8-f1`, `cat8-jdbc-*` removed
+  or removed by harnesses; `/dev/shm/catalog8-target` shared build
+  cache and `~/bench/catalog8/` trees/binaries/logs retained as
+  evidence (pristine/merged/broken binaries md5s in this section).
+- dev-02: tree + logs retained under `~/bench/wt-fix-catalog4-srv/`
+  (`full1.log`, `clippy8b.log`, `fmt8*.log`, `t8d.log`); suite
+  scripts delete test executables after each run.
+- Local worktree root: no `.orig`/`.rej`/tarballs (verified);
+  sync tarballs kept under the opencode temp dir only.
+
+### What I did NOT do
+
+- Speed gate (item 2) not proven to ±2%: laptop main/main control
+  noise (paired spread up to 31%) exceeds the gate; attempt 1 was
+  load-killed, attempt 2 is 3 rounds not 9. Per-hunk bisect and
+  the candidate classify-once / catalog_only-gate fixes were not
+  run (no consistent merged-specific regression to attribute, and
+  applying them unmeasured was judged worse than reporting).
+- Item 4d (asyncpg typed Describe params) not attempted: its
+  precondition (item 2 DONE) was not met; the 2 known asyncpg
+  real-client ERRs (`int2[]`/`oid[]` pg_type rows) remain at
+  round-7 parity.
+- 4a audit was targeted to the rows clients resolve, not an
+  exhaustive pg_type diff against PG16.
+- 4c residual ROW 9 date off-by-one under +01 not fixed.
+- Two clean full-suite runs on one identical final tree: suite #1
+  ran pre-fix and caught the 3 review_catalog4 merge mismatches
+  (fixed, targeted-verified); suite #2 on the fixed tree is clean
+  (2521/0/25). Targeted suites post-fix ran as t8f + t8g sets plus
+  suite #2's full pass, not three identical repetitions.
+- No commits made (leader commits); the 4 conflict files remain
+  `UU` in git status until the leader marks them resolved.
