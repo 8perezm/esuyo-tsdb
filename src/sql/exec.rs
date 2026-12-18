@@ -11085,13 +11085,64 @@ fn convert_temporal_assignment<'v>(
     }
 }
 
-/// The ONE central assignment-cast conversion (tz9): storage ns for
-/// a temporal source of kind `src` entering column `def`, through
-/// the session zone. `push_typed` and `PartitionedColumns::
-/// partition_date` both funnel through here, so every ingest path
-/// (fast INSERT, bound parameters, executemany, INSERT..SELECT,
-/// COPY-decoded scalars, defaults, generated columns) converts
-/// identically. The NULL sentinel passes through untouched.
+// The ONE central assignment-cast conversion (tz9): storage ns for
+// a temporal source of kind `src` entering column `def`, through
+// the session zone. `push_typed` and `PartitionedColumns::
+// partition_date` both funnel through here, so every ingest path
+// (fast INSERT, bound parameters, executemany, INSERT..SELECT,
+// COPY-decoded scalars, defaults, generated columns) converts
+// identically. The NULL sentinel passes through untouched.
+// tz11 (review-tz10 F2): one-entry thread-local memo for the
+// zone-converting arms of `convert_temporal_ns`. INSERT..SELECT of
+// a constant wall literal into a TIMESTAMPTZ column re-converts the
+// same (zone, source kind, target typmod, ns) per row; pristine main
+// pushed the raw ns, so the per-row `wall_to_utc` (66 ns measured)
+// showed up as +30 % on that path. The key carries the full session
+// `super::tz::Zone` value, the source kind and the target typmod,
+// so a zone change, a different target class or a varying value
+// always misses — the same completeness argument as the tz10 UPDATE
+// cast cache, one entry deep. Zone-free arms never consult it.
+type TemporalConvMemo = std::cell::RefCell<Option<(super::tz::Zone, u8, i32, i64, i64)>>;
+thread_local! {
+    static TEMPORAL_CONV_MEMO: TemporalConvMemo =
+        const { std::cell::RefCell::new(None) };
+}
+
+fn sql_type_disc(src: SqlType) -> u8 {
+    match src {
+        SqlType::Timestamp => 1,
+        SqlType::TimestampTz => 2,
+        SqlType::Date => 3,
+        SqlType::Time => 4,
+        _ => 0,
+    }
+}
+
+fn temporal_memo<F: FnOnce(&super::tz::Zone) -> i64>(
+    zone: &super::tz::Zone,
+    src_disc: u8,
+    typmod: i32,
+    ns: i64,
+    compute: F,
+) -> i64 {
+    if let Some(out) = TEMPORAL_CONV_MEMO.with(|m| {
+        let m = m.borrow();
+        match m.as_ref() {
+            Some((z, s, t, n, out)) if z == zone && *s == src_disc && *t == typmod && *n == ns => {
+                Some(*out)
+            }
+            _ => None,
+        }
+    }) {
+        return out;
+    }
+    let out = compute(zone);
+    TEMPORAL_CONV_MEMO.with(|m| {
+        *m.borrow_mut() = Some((zone.clone(), src_disc, typmod, ns, out));
+    });
+    out
+}
+
 fn convert_temporal_ns(src: SqlType, ns: i64, def: &ColumnDef) -> i64 {
     if ns == TIMESTAMP_NULL || def.ty != ColumnType::Timestamp {
         return ns;
@@ -11108,28 +11159,44 @@ fn convert_temporal_ns(src: SqlType, ns: i64, def: &ColumnDef) -> i64 {
     if def.is_timestamptz() {
         match src {
             SqlType::TimestampTz => ns,
-            SqlType::Timestamp | SqlType::Date => super::tz::current_zone().wall_to_utc(ns),
+            SqlType::Timestamp | SqlType::Date => {
+                let zone = super::tz::current_zone();
+                temporal_memo(&zone, sql_type_disc(src), def.typmod, ns, |z| {
+                    z.wall_to_utc(ns)
+                })
+            }
             _ => ns,
         }
     } else if def.is_date() {
         match src {
             SqlType::TimestampTz => {
-                crate::sql::value::start_of_day_ns(super::tz::current_zone().utc_to_wall(ns))
+                let zone = super::tz::current_zone();
+                temporal_memo(&zone, sql_type_disc(src), def.typmod, ns, |z| {
+                    crate::sql::value::start_of_day_ns(z.utc_to_wall(ns))
+                })
             }
             SqlType::Timestamp | SqlType::Date => crate::sql::value::start_of_day_ns(ns),
             _ => ns,
         }
     } else if def.is_time() {
         match src {
-            SqlType::TimestampTz => super::tz::current_zone()
-                .utc_to_wall(ns)
-                .rem_euclid(86_400_000_000_000),
+            SqlType::TimestampTz => {
+                let zone = super::tz::current_zone();
+                temporal_memo(&zone, sql_type_disc(src), def.typmod, ns, |z| {
+                    z.utc_to_wall(ns).rem_euclid(86_400_000_000_000)
+                })
+            }
             SqlType::Timestamp | SqlType::Date => ns.rem_euclid(86_400_000_000_000),
             _ => ns,
         }
     } else {
         match src {
-            SqlType::TimestampTz => super::tz::current_zone().utc_to_wall(ns),
+            SqlType::TimestampTz => {
+                let zone = super::tz::current_zone();
+                temporal_memo(&zone, sql_type_disc(src), def.typmod, ns, |z| {
+                    z.utc_to_wall(ns)
+                })
+            }
             _ => ns,
         }
     }
@@ -11290,9 +11357,24 @@ pub(crate) fn push_typed(col: &mut ColumnData, def: &ColumnDef, v: &RawScalar<'_
             RawScalar::Null => out.push(TIMESTAMP_NULL),
             // tz9: the tagged source kind drives the session-zone
             // assignment cast, centrally, for every ingest path.
+            // tz11: the funnel-identity (source, target) pairs push
+            // the ns directly, as pristine main did — the funnel
+            // returns `ns` unchanged for exactly these pairs
+            // (TimestampTz->timestamptz, Timestamp/Date->plain
+            // timestamp; the NULL sentinel rides along as the ns
+            // value itself). Converting pairs keep the funnel.
+            RawScalar::Timestamp(ns)
+                if !def.is_timestamptz() && !def.is_date() && !def.is_time() =>
+            {
+                out.push(*ns)
+            }
             RawScalar::Timestamp(ns) => out.push(convert_temporal_ns(SqlType::Timestamp, *ns, def)),
+            RawScalar::TimestampTz(ns) if def.is_timestamptz() => out.push(*ns),
             RawScalar::TimestampTz(ns) => {
                 out.push(convert_temporal_ns(SqlType::TimestampTz, *ns, def))
+            }
+            RawScalar::Date(ns) if !def.is_timestamptz() && !def.is_date() && !def.is_time() => {
+                out.push(*ns)
             }
             RawScalar::Date(ns) => out.push(convert_temporal_ns(SqlType::Date, *ns, def)),
             RawScalar::Text(_) | RawScalar::OwnedText(_) => {
@@ -11686,7 +11768,14 @@ impl PartitionedColumns {
                         Ok((date_of_timestamp_ns(s)?, Some(s)))
                     }
                     RawScalar::TimestampTz(ns) => {
-                        let s = convert_temporal_ns(SqlType::TimestampTz, *ns, &self.schema[didx]);
+                        // tz11: funnel-identity into a timestamptz
+                        // designated column stores the ns directly.
+                        let def = &self.schema[didx];
+                        let s = if def.is_timestamptz() {
+                            *ns
+                        } else {
+                            convert_temporal_ns(SqlType::TimestampTz, *ns, def)
+                        };
                         Ok((date_of_timestamp_ns(s)?, Some(s)))
                     }
                     RawScalar::Date(ns) => {
@@ -51016,6 +51105,72 @@ mod tests {
             // 2 days x 12 rows, minus the two tombstoned qty=4 rows.
             assert_eq!(rows, 22, "after {ddl}");
         }
+    }
+
+    /// tz11 F2: the one-entry conversion memo must never return a
+    /// stale instant across a session-zone change, and varying
+    /// values must miss. (Negative control shape: the review-tz10
+    /// cross-statement scratch cache failed exactly this probe.)
+    #[test]
+    fn tz11_temporal_memo_zone_and_varying() {
+        let mut tstz = ColumnDef::new("ts", ColumnType::Timestamp).expect("def");
+        tstz.typmod = crate::types::TIMESTAMPTZ_TYPMOD;
+        let wall = parse_timestamp_ns("2024-06-15 12:00:00").expect("parse");
+        crate::sql::tz::set_current_zone("America/New_York").expect("zone");
+        let ny = convert_temporal_ns(SqlType::Timestamp, wall, &tstz);
+        // June in New York is EDT (-4): wall 12:00 -> 16:00Z.
+        assert_eq!(
+            ny,
+            parse_timestamp_ns("2024-06-15 16:00:00").expect("parse")
+        );
+        assert_eq!(convert_temporal_ns(SqlType::Timestamp, wall, &tstz), ny);
+        crate::sql::tz::set_current_zone("UTC").expect("zone");
+        assert_eq!(convert_temporal_ns(SqlType::Timestamp, wall, &tstz), wall);
+        crate::sql::tz::set_current_zone("America/New_York").expect("zone");
+        assert_eq!(convert_temporal_ns(SqlType::Timestamp, wall, &tstz), ny);
+        assert_eq!(
+            convert_temporal_ns(SqlType::Timestamp, wall + 3_600_000_000_000, &tstz),
+            ny + 3_600_000_000_000
+        );
+        assert_eq!(
+            convert_temporal_ns(SqlType::TimestampTz, wall, &tstz),
+            wall,
+            "identity arm unchanged"
+        );
+        assert_eq!(
+            convert_temporal_ns(SqlType::Timestamp, TIMESTAMP_NULL, &tstz),
+            TIMESTAMP_NULL,
+            "NULL sentinel passthrough"
+        );
+        crate::sql::tz::set_current_zone("UTC").expect("zone reset");
+    }
+
+    /// tz11: `push_typed` funnel-identity arms store the ns directly
+    /// (pristine-main shape); converting pairs still take the
+    /// session-zone funnel.
+    #[test]
+    fn tz11_push_typed_identity_arms_match_funnel() {
+        crate::sql::tz::set_current_zone("America/New_York").expect("zone");
+        let mut tstz = ColumnDef::new("ts", ColumnType::Timestamp).expect("def");
+        tstz.typmod = crate::types::TIMESTAMPTZ_TYPMOD;
+        let plain = ColumnDef::new("ts", ColumnType::Timestamp).expect("def");
+        let ns = parse_timestamp_ns("2024-06-15 12:00:00").expect("parse");
+        let hour = 3_600_000_000_000i64;
+        let pushed = |def: &ColumnDef, v: RawScalar<'_>| -> i64 {
+            let mut col = ColumnData::Timestamp(Vec::new());
+            push_typed(&mut col, def, &v).expect("push");
+            let ColumnData::Timestamp(out) = col else {
+                panic!("timestamp column");
+            };
+            out[0]
+        };
+        assert_eq!(pushed(&tstz, RawScalar::TimestampTz(ns)), ns);
+        assert_eq!(pushed(&plain, RawScalar::Timestamp(ns)), ns);
+        assert_eq!(pushed(&plain, RawScalar::Date(ns)), ns);
+        // Converting pairs under EDT (-4): wall 12:00 -> 16:00Z instant.
+        assert_eq!(pushed(&tstz, RawScalar::Timestamp(ns)), ns + 4 * hour);
+        assert_eq!(pushed(&tstz, RawScalar::Date(ns)), ns + 4 * hour);
+        crate::sql::tz::set_current_zone("UTC").expect("zone reset");
     }
 
     /// Design §5.1 on the single SQL/COPY ingest point: writing a

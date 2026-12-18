@@ -1759,11 +1759,15 @@ pub(crate) fn parse_timestamp_ns(text: &str) -> Result<i64> {
             "timestamp out of range: {text:?} (supported range is 1677-09-21 00:12:43.145224193 to 2262-04-11 23:47:16.854775807)"
         ))
     };
-    let bc_trimmed = text
-        .strip_suffix(" BC")
-        .or_else(|| text.strip_suffix(" bc"))
-        .or_else(|| text.strip_suffix(" Bc"))
-        .or_else(|| text.strip_suffix(" bC"));
+    // tz11: every BC suffix ends in C/c; skip the four probes otherwise.
+    let bc_trimmed = if text.ends_with(['C', 'c']) {
+        text.strip_suffix(" BC")
+            .or_else(|| text.strip_suffix(" bc"))
+            .or_else(|| text.strip_suffix(" Bc"))
+            .or_else(|| text.strip_suffix(" bC"))
+    } else {
+        None
+    };
     if bc_trimmed.is_some() {
         return Err(out_of_range());
     }
@@ -2267,6 +2271,28 @@ fn parse_iso_offset_token_ns(tok: &str) -> Option<i64> {
 /// existing east reading via [`parse_timestamp_ns`].
 pub(crate) fn parse_timestamptz_ns(text: &str, zone: crate::sql::tz::Zone) -> Result<i64> {
     let trimmed = text.trim();
+    // tz11 (review-tz10 F4/F5): attached-offset fast path. Text COPY
+    // and multi-row VALUES literals carry the offset attached to the
+    // time (`... 12:00:00+00`); the spaced-token scan below (rfind +
+    // offset/abbrev token probes) cost ~28 ns/row there vs pristine
+    // main, which checked `text_has_zone_offset` first. When an
+    // explicit offset is present and the last whitespace token is not
+    // a standalone designator (does not start with `+`/`-`, not
+    // `Z`/`z`), the token scan can only fall through to
+    // `parse_timestamp_ns(text)` — take it directly. Standalone
+    // tokens (`...+05:30`, `... Z`, `... PST`, `... BC`) keep the
+    // full scan below unchanged.
+    if text_has_zone_offset(trimmed) {
+        match trimmed.rfind(|c: char| c.is_whitespace()) {
+            Some(sp) => {
+                let tok = trimmed[sp..].trim_start();
+                if !(tok.starts_with(['+', '-']) || tok.eq_ignore_ascii_case("z")) {
+                    return parse_timestamp_ns(text);
+                }
+            }
+            None => return parse_timestamp_ns(text),
+        }
+    }
     if let Some(sp) = trimmed.rfind(|c: char| c.is_whitespace()) {
         let (head, tok) = (&trimmed[..sp], trimmed[sp..].trim_start());
         if !head.is_empty() && !tok.is_empty() {
@@ -3281,5 +3307,47 @@ mod tests {
             }
             assert_eq!(ExtractPart::parse(field).unwrap_err(), want);
         }
+    }
+
+    /// tz11 F4/F5: the attached-offset fast path must agree with the
+    /// spaced-token path and with pristine main's offset-first check
+    /// for every explicit-offset shape; offset-less text still reads
+    /// in the supplied zone; BC still refuses. A drive-by failure of
+    /// any arm here was the shape of the review-tz10 COPY/INSERT
+    /// regressions.
+    #[test]
+    fn tz11_parse_timestamptz_attached_offset_paths() {
+        let zone = crate::sql::tz::Zone::utc();
+        let wall = parse_timestamp_ns("2024-06-15 12:00:00").expect("parse");
+        for text in [
+            "2024-06-15 12:00:00+00",
+            "2024-06-15 12:00:00Z",
+            "2024-06-15 12:00:00 +00",
+            "2024-06-15 12:00:00 +0000",
+            "2024-06-15 12:00:00 +00:00",
+        ] {
+            assert_eq!(
+                parse_timestamptz_ns(text, zone.clone()).expect(text),
+                wall,
+                "{text}"
+            );
+        }
+        let expect = wall - (5 * 3600 + 1800) * NS_PER_SECOND;
+        assert_eq!(
+            parse_timestamptz_ns("2024-06-15 12:00:00+05:30", zone.clone()).expect("attached"),
+            expect
+        );
+        assert_eq!(
+            parse_timestamptz_ns("2024-06-15 12:00:00 +05:30", zone.clone()).expect("spaced"),
+            expect
+        );
+        let ny = crate::sql::tz::parse_zone("America/New_York").expect("zone");
+        assert_eq!(
+            parse_timestamptz_ns("2024-06-15 12:00:00", ny).expect("offset-less"),
+            wall + 4 * 3600 * NS_PER_SECOND,
+            "offset-less June wall reads in EDT"
+        );
+        assert!(parse_timestamptz_ns("2024-01-01 12:00:00+00 BC", zone.clone()).is_err());
+        assert!(parse_timestamptz_ns("2024-01-01 12:00:00 BC", zone).is_err());
     }
 }

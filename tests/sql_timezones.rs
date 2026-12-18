@@ -342,14 +342,17 @@ fn timestamptz_column_and_now_unchanged() {
         &e,
         "CREATE TABLE m2 (ts TIMESTAMP, at TIMESTAMP WITH TIME ZONE)",
     );
-    // now()/current_timestamp keep their plain TIMESTAMP type.
+    // tz11: now()/current_timestamp are timestamptz (PG typing);
+    // they previously planned as plain TIMESTAMP, which made the
+    // tz9 funnel re-read the absolute instant as session-zone wall
+    // time on ingest into timestamptz columns.
     assert_eq!(
         one(&e, "SELECT pg_typeof(now())"),
-        "timestamp without time zone"
+        "timestamp with time zone"
     );
     assert_eq!(
         one(&e, "SELECT pg_typeof(current_timestamp)"),
-        "timestamp without time zone"
+        "timestamp with time zone"
     );
 }
 

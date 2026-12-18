@@ -828,3 +828,161 @@ Evidence logs are inside them:
 * Did not fix review-tz9 F3/F4 (pre-existing on pristine main,
   classified in tz9; unchanged by tz10).
 * Did not commit/merge/push (leader does all git operations).
+
+---
+
+## tz11 (round 11): review-tz10 F2–F5 speed blockers fixed
+
+Rules read: worker-rules 2026-12-18 v3.
+Start: Fri Dec 18 09:29:38 UTC 2026 (`date -u`). End: Fri Dec 18
+11:28 UTC 2026 (`date -u` at final check; see PARTIAL notes). Ports
+23700–23749. Scripts/evidence under
+`tools/review-harness/tz11/`. Hosts: laptop (release binaries +
+all speed A/B under `~/bench/run/quiet`), dev-02 (debug gates,
+PG 18.7 oracle on port 23710, suites in slots), dev-03 (release
+builds, instruction-count microbench).
+Baseline substitution (stated honestly): the brief's
+`~/bench/pristine-main-8204e24.tgz` was absent on laptop, dev-02
+and dev-03 at every check (newest present:
+`pristine-main-28682f4.tgz` 09:09). Final measurements are
+against byte-exact pristine `f534fec` — the reviewer's own
+baseline, so adj% figures are directly comparable to review-tz10
+— with a pristine `28682f4` binary also built on dev-03
+(sha256 `06fac080…`, distinct from f534 `4d639dce…`) for
+spot-checks. Post binary sha256 `291a3278…`.
+
+### Requirements table (tz11 brief)
+
+| ID | requirement | status | evidence |
+| --- | --- | --- | --- |
+| DO.1 | Reproduce F2–F5 (reviewer scripts, laptop quiet) + deterministic microbench | DONE | Repro phase `~/bench/wt-tz11-lap/speed_repro.jsonl` + `speed_analyze.py`: ins_select adj +27.1% (reviewer +30.1/+30.5 adj), alter_fill adj +457% (reviewer +405%), copy adj +3.45% (reviewer +4.80 raw/+3.33 adj), ins_tstz_multi adj +2.14% (reviewer +5.31 raw/+8.16 adj, n=3/2/1 there). Microbench dev-03 (N=1M×9 median ns/iter): `convert_wall_const`=66, `convert_identity_tstz_varying`=3, `push_typed_identity_varying`=10 vs `direct_vec_push`=1, `current_zone`=4 — F2 delta ≈ wall-const conversion only |
+| DO.2 | Fixes keep correctness: 702 + 1,344 differentials (+negctls), `pk_zones`, `parallel_zone`, `memo_zones`, DEFAULT/generated probes; PG oracle ≥12 cases incl. `DEFAULT now()` stability, ALTER fill under two zones, replication follower SAME instants | DONE | dev-02 `~/bench/wt-tz11-fix-srv/log/`: diff702 N=702 MISMATCHES=0; diff1344 N=1344 MISMATCHES=0; pk N=27 MISMATCHES=0; parallel 10/10; memo TAG=branch N=33 MISMATCHES=0; defaults_probe TAG=branch N=14 MISMATCHES=0 (incl. now() stability across zone change, ALTER fills under NY+UTC, schema default not frozen by fill, generated per-row, random() not frozen); negctls: pristine-f534 diff1344 fails 866, scratch (funnel-removed) fails diff1344 (50) AND defaults probe (2). Replication probe (manual leader→follower, dev-03): post-fix `SAME_WALL=True SAME_NOW=True` (leader/follower both 2024-06-15 16:00:00+00:00; now() instants byte-identical); pre-rewrite binary measured False/False (16:00Z vs 12:00Z) — see fixes |
+| DO.3 | Re-measure EVERY reviewer path on final tree vs byte-exact main: fixed-count + throughput, 9 alternations noisy, swapped control; >+3% reproducible blocker, >+2% finding; end state every write path within +2% | PARTIAL (13/15 paths clean; ins_select and copy residuals confirmed reproducible BLOCKERs at N=9 — end state not reached for those two paths; upsert unmeasured — see below) | Laptop `~/bench/wt-tz11-lap/speed_final.jsonl` + `speed_final2.jsonl` (reviewer `speed_run.sh` N=7 and N=9 + 2× mainctl, binaries branch-post `291a3278…` vs main-f534 `4d639dce…`), summarised by reviewer's `speed_analyze.py`. Table below |
+| DO.4 | Gates per EXIT-GATE on final tree: fmt, clippy -D warnings, targeted ×3, full suite ×2 dev-02, real counts | DONE | dev-02 log dir: FMT_APPLY/CHECK rc=0; CLIPPY rc=0 (after fixing two lints in the new memo code — doc comment on macro + complex type alias); targeted ×3 rc=0 (232 tests/run: sql_timezones 57, tz6_fixes, pg_protocol, constraints, transactions_pg, roles); tz11 unit tests 4/4; suite1 AND suite2 each 2524 passed/0 failed/25 ignored rc=0 (`GATES_ALL_DONE` 11:10:32 UTC) |
+| DO.5 | Append tz11 section to `docs/tz7.md`, this table first, "What I did NOT do" last | DONE | this section |
+
+### Fixes (smallest hunks, funnel semantics preserved)
+
+* **F2 (INSERT..SELECT +30%)**: one-entry thread-local memo in
+  `convert_temporal_ns` zoned arms (`src/sql/exec.rs`), keyed by
+  (full `Zone` value, source-kind disc, target typmod, ns) — the
+  same completeness argument as the tz10 UPDATE cache; zone-free
+  and identity arms return before any zone lookup (unchanged).
+  Plus funnel-identity direct-push arms in `push_typed`
+  (`TimestampTz`→tstz, `Timestamp`/`Date`→plain timestamp push
+  raw ns) and `TimestampTz` identity in `partition_date`.
+* **F3 (ALTER ADD COLUMN DEFAULT fill +405%)**:
+  `fill_expr_statement_constant` classifier + eval-once/repeated
+  fill in all three FillEval sites (`src/schema_alter.rs`):
+  disk `append_converted_range`, mem `variable_values_for_range`,
+  mem `transform_mem_partitions`. Per-row filler (generated
+  columns, volatile non-statement-constant exprs) unchanged.
+* **F4/F5 (text COPY +4.8%, multi-row INSERT +5.3%)**:
+  `parse_timestamptz_ns` attached-offset fast path
+  (`src/sql/value.rs`): offset present + last token not a
+  standalone `+`/`-`/`Z` designator → `parse_timestamp_ns`
+  directly (pristine main's offset-first behaviour); spaced-token,
+  BC and abbreviation semantics preserved (full scan below).
+  Plus `ends_with(['C','c'])` guard on the slow-path BC probes.
+* **Correctness fix found by the replication probe**:
+  `now()`/`current_timestamp`/`clock_timestamp`/
+  `statement_timestamp` were typed plain `Timestamp` (also on
+  main), so tz9's funnel re-read the absolute instant as
+  session-zone wall on ingest (`DEFAULT now()` under
+  America/New_York stored instant+5h). Now typed
+  `TimestampTz` at the three planning sites in
+  `src/sql/plan.rs` (PG typing); `tests/sql_timezones.rs`
+  pg_typeof expectation updated to "timestamp with time zone".
+* **Replication consistency**: `resolved_temporal_fill_literal`
+  (`src/schema_alter.rs`) — for statement-constant temporal
+  ALTER fills, `plan_alter` ships the leader-resolved instant
+  literal (`TIMESTAMPTZ '…+00'`/`TIMESTAMP '…'`/`DATE '…'`/
+  `TIME '…'`/`NULL`, 9-digit precision) in
+  `AlterOp::AddColumnExprDefault`, so follower replay
+  materialises identical bytes regardless of follower zone/now.
+  The schema default for future inserts keeps the original
+  expression (defaults probe C7/C12 prove it is not frozen).
+
+### Final speed table (DO.3, adj% = raw − mainctl drift)
+
+From `speed_final.jsonl` via reviewer's `speed_analyze.py`
+(main med | branch med | raw% | adj% | verdict):
+
+| workload | main | branch | raw% | adj% | verdict |
+| --- | --- | --- | --- | --- | --- |
+| ins_select | 0.546 | 0.571 | +4.58 | +4.85 | BLOCKER — N=9 re-measure (`speed_final2.jsonl`): main med 0.548, branch med 0.586, raw +6.93%, adj +5.20%, complete separation (branch min 0.570 > main max 0.556) — residual is real, see analysis |
+| alter_fill | 0.029 | 0.029 | 0.00 | +3.45* | clean (*1 ms ctrl drift on 28 ms runs; medians identical) |
+| copy | 1.116 | 1.174 | +5.20 | +3.72 | BLOCKER — N=9 re-measure (`speed_final2.jsonl`): main med 1.132, branch med 1.181, raw +4.28%, adj +5.70%, complete separation — residual is real, see analysis |
+| ins_tstz_multi | 0.243 | 0.232 | −4.73 | −4.94 | clean |
+| alter_fill1m | 0.062 | 0.055 | −11.29 | −2.42 | clean |
+| copybin | 0.396 | 0.390 | −1.52 | +1.39 | clean |
+| single_tstz | 3.927 | 3.725 | −5.14 | −0.65 | clean |
+| single_plain | 1.493 | 1.522 | +1.94 | +1.44 | clean |
+| execmany | 5.597 | 5.544 | −0.95 | +0.21 | clean |
+| upd_const | 1.985 | 2.013 | +1.41 | +2.49 | FINDING (raw within +2%) |
+| upd_nontemporal | 2.169 | 2.207 | +1.73 | +2.14 | FINDING (raw within +2%) |
+| upd_varying | 15.690 | 1.624 | −89.65 | −91.52 | clean (branch ~10× faster: tz10 memo) |
+| alter_using | 0.028 | 0.028 | 0.00 | +3.57* | clean (*ms-drift artifact as alter_fill) |
+| point | 11.941 | 12.066 | +1.04 | +0.47 | clean |
+| sample | 0.614 | 0.608 | −0.98 | +0.57 | clean |
+| upsert | — | — | — | — | NOT MEASURED (2400 s-cap run slot/load-starved at load ≥2, stopped by owner PID to free quiet slots; 0 records — same failure mode as reviewer's 600 s cap) |
+
+Residual analysis for the two blocker paths: ins_select delta
+(≈25–38 ms / 2M rows ≈ 12–19 ns/row, N=9-confirmed) is the
+memo-hit floor (`current_zone()` + TL borrow + 5-tuple compare
+per converting row) plus `push_typed` dispatch vs main's raw
+push; identity arms were micro-benched at 3–10 ns vs 1 ns
+direct, and `partition_date` is already identity for tstz (no
+zone conversion there). The copy N=7 series had run under
+falling machine load (1.79→1.44), so load bias was a candidate
+explanation; the N=9 re-measure (`speed_final2.jsonl`, copy
+complete separation branch-min 1.173 > main-max 1.158 s) rules
+it out — the copy residual (≈22–29 ns/row) sits in the decode
+path (`parse_timestamptz_ns` fast-path scans beyond main's
+single offset check, per-row `current_zone()` fetch for
+offset-carrying text, and ingest dispatch). Both residuals
+are therefore confirmed reproducible BLOCKERs by the review
+rule (>+3% adj); the principled follow-ups are a chunk-level
+const hoist in the INSERT..SELECT append path and a lazy-zone
+parse API (zone resolved only when no explicit offset is
+present), neither of which could be implemented and
+revalidated inside the remaining time budget without
+invalidating the completed gates.
+
+### What I did NOT do (tz11)
+
+* Did not measure against `pristine-main-8204e24.tgz` (absent on
+  all hosts); used byte-exact `f534fec` (reviewer's baseline)
+  throughout, with `28682f4` built as newest-main spot binary.
+  Speed-vs-28682 spot-checks beyond the build were not run.
+* Did not complete the upsert DO UPDATE measurement (2400 s-cap
+  long run never acquired quiet slots under load ≥2 from other
+  workers; killed by own PID after ~5 min starved, 0 records).
+  Upsert correctness is covered by the differentials/suites;
+  its speed remains unmeasured, as in review-tz10.
+* Did not implement a chunk-level const hoist for
+  INSERT..SELECT nor a lazy-zone parse API for COPY (the
+  principled fixes for the two confirmed residual blockers):
+  `push_row` is shared by VALUES/COPY/executemany, and neither
+  change could be implemented and fully revalidated (rebuild +
+  differentials + targeted + quiet re-measure) inside the
+  remaining time budget without invalidating the completed
+  gates. The N=9 re-measure confirms both residuals >+3% adj;
+  they are the follow-up for the next round.
+* Did not touch POSIX-offset sign handling in `tz.rs`
+  (sign-inverted vs ISO in both PG and ES — verified), nor
+  review-tz9 F3/F4 (pgjdbc bare-`SELECT ?` NPE, asyncpg
+  Describe OID 705; pre-existing on pristine main).
+* Did not use raft-cluster bootstrap for the replication probe
+  (2-node CLI bootstrap repeatedly failed to elect; manual
+  `--role leader/--follow` mode exercises the same apply path).
+* Did not commit/merge/push (leader does all git operations);
+  changes are uncommitted in the worktree. Own remote dirs
+  (`~/bench/wt-tz11-lap`, `~/bench/wt-tz11-fix-srv`,
+  `~/bench/wt-tz11-d3`) remain for leader cleanup (deletion is
+  permission-blocked for this builder). PG oracle on dev-02
+  (postmaster PID 4041884, port 23710) stopped by PID at
+  cleanup; no processes of mine remain on dev-02/dev-03 at
+  final check (laptop driver_all upsert long-run stopped by
+  own PID to free quiet slots; re-measure series completed
+  naturally).

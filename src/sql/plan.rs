@@ -5009,6 +5009,20 @@ fn plan_alter_actions(
                 let op = if let Some(expr) = generated_sql {
                     AlterOp::AddColumnGenerated { id, expr }
                 } else if let Some(expr) = expr_default_sql {
+                    // tz11: ship the leader-resolved instant literal
+                    // for statement-constant temporal fills so
+                    // follower replay materialises the same bytes
+                    // (see `resolved_temporal_fill_literal`). The
+                    // enforcement default registered above keeps the
+                    // original expression for future inserts.
+                    let expr = crate::schema_alter::resolved_temporal_fill_literal(
+                        working.last().expect("column just pushed"),
+                        &expr,
+                        engine,
+                        &dict,
+                        now_ns,
+                    )
+                    .unwrap_or(expr);
                     AlterOp::AddColumnExprDefault { id, expr }
                 } else {
                     AlterOp::AddColumn { id }
@@ -14801,7 +14815,7 @@ impl<'a> ExprPlanner<'a> {
             return Ok(Expr::Function {
                 name: "now".to_string(),
                 args: Vec::new(),
-                ty: SqlType::Timestamp,
+                ty: SqlType::TimestampTz,
             });
         }
         // Review N14: clock_timestamp()/statement_timestamp() are
@@ -14811,7 +14825,7 @@ impl<'a> ExprPlanner<'a> {
             return Ok(Expr::Function {
                 name: "now".to_string(),
                 args: Vec::new(),
-                ty: SqlType::Timestamp,
+                ty: SqlType::TimestampTz,
             });
         }
         self.plan_scalar_function(&name, &arg_asts, allow_agg)
@@ -16472,7 +16486,12 @@ impl<'a> ExprPlanner<'a> {
             }
             "now" => {
                 arity((0, 0))?;
-                SqlType::Timestamp
+                // tz11: PG types now() as timestamptz (absolute
+                // instant). Typing it plain Timestamp made the tz9
+                // funnel re-read the instant as a session-zone wall
+                // time on ingest (DEFAULT now() into a timestamptz
+                // column under a non-UTC zone stored instant+offset).
+                SqlType::TimestampTz
             }
             // Client-introspection helpers (docs/KDB-GAPS.md 1.3).
             "chr" => {
