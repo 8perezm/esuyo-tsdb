@@ -191,6 +191,88 @@ async fn manual_replication_keyed_dml_delete_reinsert_and_ctas() {
     );
 }
 
+/// onc1 regression: a multi-row `INSERT ... ON CONFLICT DO UPDATE
+/// SET sym = EXCLUDED.sym` whose symbol values are brand-new must
+/// apply EVERY conflicting row. Before the fix the second inner
+/// UPDATE decoded the first inner update's patch against the
+/// statement-start dictionary snapshot and failed with
+/// `DataCorrupted: UPDATE patch symbol id N does not resolve`.
+/// Runs on a WAL-backed leader (the shape a disk-backed server has).
+#[test]
+fn manual_leader_multirow_upsert_new_symbols() {
+    let dir = tempfile::tempdir().expect("dir");
+    let (leader, _state) = repl_engine(dir.path(), Role::Leader, "leader");
+    ok(
+        &leader,
+        "CREATE TABLE kt (ts TIMESTAMP, sym SYMBOL, px DOUBLE, qty LONG, \
+         PRIMARY KEY(qty)) CLUSTER BY (sym)",
+    );
+    for q in 0..40 {
+        ok(
+            &leader,
+            &format!("INSERT INTO kt VALUES ('2026-12-08 10:00:00','BASE',1.0,{q})"),
+        );
+    }
+    // One row works; the multi-row form must too (20 brand-new symbols).
+    ok(
+        &leader,
+        "INSERT INTO kt VALUES ('2026-12-08 11:00:00','NEW19',9.0,19) \
+         ON CONFLICT (qty) DO UPDATE SET sym=EXCLUDED.sym",
+    );
+    let vals: Vec<String> = (0..20)
+        .map(|i| format!("('2026-12-08 11:00:00','NEW{i}',1.0,{i})"))
+        .collect();
+    ok(
+        &leader,
+        &format!(
+            "INSERT INTO kt VALUES {} ON CONFLICT (qty) DO UPDATE SET sym=EXCLUDED.sym",
+            vals.join(",")
+        ),
+    );
+    let got = rows(
+        &leader,
+        "SELECT qty, sym FROM kt WHERE qty < 20 ORDER BY qty",
+    );
+    let want: Vec<Vec<Value>> = (0..20)
+        .map(|i| vec![l(i), Value::Text(format!("NEW{i}"))])
+        .collect();
+    assert_eq!(got, want, "every conflicting row must take its new symbol");
+    // Edge: duplicate key inside one DO UPDATE statement errors and
+    // changes nothing (no partial apply of the batch).
+    let dup = leader.execute(
+        "INSERT INTO kt VALUES ('2026-12-08 12:00:00','DUP',1.0,0),\
+         ('2026-12-08 12:00:00','DUP2',1.0,0) \
+         ON CONFLICT (qty) DO UPDATE SET sym=EXCLUDED.sym",
+    );
+    assert!(
+        dup.is_err(),
+        "duplicate arbiter key in one statement must error"
+    );
+    assert_eq!(
+        rows(
+            &leader,
+            "SELECT qty, sym FROM kt WHERE qty < 20 ORDER BY qty"
+        ),
+        want,
+        "rejected duplicate statement must not change stored rows"
+    );
+    // DO NOTHING with new symbols multi-row: no error, no change.
+    ok(
+        &leader,
+        &format!(
+            "INSERT INTO kt VALUES {} ON CONFLICT (qty) DO NOTHING",
+            vals.join(",")
+        ),
+    );
+    assert_eq!(
+        rows(
+            &leader,
+            "SELECT qty, sym FROM kt WHERE qty < 20 ORDER BY qty"
+        ),
+        want
+    );
+}
+
 /// Manual failover: the promoted follower's PRIMARY KEY index —
 /// rebuilt purely from applied WAL state — keeps rejecting
 /// duplicates without the old leader.
