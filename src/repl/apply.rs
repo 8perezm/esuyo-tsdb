@@ -370,6 +370,8 @@ fn fold_proven_rows(
         | RecordKind::DropFunction { .. }
         | RecordKind::CreateIndex { .. }
         | RecordKind::RoleCatalog { .. }
+        // Constraint metadata (kind 37) changes no physical rows.
+        | RecordKind::SetTableConstraints { .. }
         | RecordKind::DropIndex { .. } => {}
     }
 }
