@@ -10,8 +10,8 @@
 //! Converting instant <-> wall goes through this module.
 //!
 //! PostgreSQL's resolution rules for wall times are implemented
-//! exactly (verified against a live PostgreSQL 18 oracle, review
-//! tz4/R1; this is Python `zoneinfo` with `fold=1` for overlaps):
+//! exactly (verified against a live PostgreSQL 18 oracle,
+//!; this is Python `zoneinfo` with `fold=1` for overlaps):
 //! * Ambiguous wall time (fall back, the wall hour repeats): the
 //!   *second* instant wins — i.e. the offset in effect *after* the
 //!   transition (usually the standard offset). Example: `01:30` on
@@ -23,7 +23,7 @@
 //!   day in `America/New_York` is read as EST (`-05:00`), so `07:30`
 //!   UTC — the wall clock then reads `03:30` EDT.
 //!
-//! Zone *names* follow PostgreSQL too (tz4/R2): POSIX-signed strings
+//! Zone *names* follow PostgreSQL too: POSIX-signed strings
 //! (`UTC+3`, `+05:30` as a zone name, `ABC-3`) use the POSIX sign
 //! convention — the written offset is inverted vs UTC (`UTC+3` is
 //! UTC−03, abbreviation `UTC`). Bare hour-only names (`+05`, `3`)
@@ -59,11 +59,11 @@ pub enum Zone {
     /// behind an `Arc` owned by this zone/session. The written POSIX
     /// offset is inverted vs UTC, as in PostgreSQL. No global
     /// interning: distinct zone strings never accumulate in process
-    /// memory (review tz5/F10).
+    /// memory.
     Posix(std::sync::Arc<PosixSpec>),
 }
 
-/// One resolved POSIX zone (review tz4/R2).
+/// One resolved POSIX zone.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct PosixSpec {
     /// Canonical display name (`SHOW TIME ZONE`): for abbreviation
@@ -169,7 +169,7 @@ impl Zone {
     /// [`Zone::utc_to_wall`] per element, but resolves the embedded
     /// IANA blob zone and its transitions once per call; monotonic
     /// inputs advance a transition cursor instead of binary-searching
-    /// every row (review tz5 perf). Null slots are preserved.
+    /// every row (perf). Null slots are preserved.
     pub fn utc_to_wall_slice(&self, src: &[i64], null: i64) -> Vec<Option<i64>> {
         let mut out: Vec<Option<i64>> = Vec::with_capacity(src.len());
         match self {
@@ -501,7 +501,7 @@ fn blob_zone(name: &str) -> Option<std::sync::Arc<BlobZone>> {
 
 thread_local! {
     /// One-entry thread-local cache of the last blob zone used
-    /// (review tz4/R6): per-row zone work repeatedly resolves the
+    /// per-row zone work repeatedly resolves the
     /// same zone; this avoids the global cache mutex, the
     /// `tz.to_string()` allocation, and the Arc clone churn on
     /// every offset lookup.
@@ -810,11 +810,11 @@ fn tz_offset_at(tz: chrono_tz::Tz, ns: i64) -> i32 {
     dt.offset().fix().local_minus_utc()
 }
 
-/// Direct blob-transition wall resolution (review tz4/R6 fast
+/// Direct blob-transition wall resolution (fast
 /// path): collect the distinct offsets in effect within ±3 days of
 /// the wall time from the embedded transition table and keep every
 /// candidate that round-trips, choosing the *latest* (PostgreSQL's
-/// second-occurrence rule, tz4/R1). `None` when no candidate
+/// second-occurrence rule). `None` when no candidate
 /// round-trips (a gap, or the footer era) — the caller falls back
 /// to the sampled probes.
 fn blob_wall_fast(zone: &BlobZone, wall_ns: i64) -> Option<i64> {
@@ -878,7 +878,7 @@ const WALL_PROBES: [i64; 9] = [
 /// Candidate offsets are sampled around the wall time; any
 /// candidate that round-trips is a real interpretation (one for
 /// ordinary times, two in an overlap — PostgreSQL picks the later,
-/// second instant, tz4/R1). When none round-trips the wall time is
+/// second instant). When none round-trips the wall time is
 /// in a gap, and PostgreSQL uses the pre-transition offset.
 fn sampled_wall_to_utc(zone: &Zone, wall_ns: i64) -> i64 {
     let mut best: Option<i64> = None;
@@ -1146,7 +1146,7 @@ pub fn canonical_zone_name(zone: Zone) -> String {
 }
 
 thread_local! {
-    /// One-entry thread-local `parse_zone` cache (tz4/R6): the
+    /// One-entry thread-local `parse_zone` cache: the
     /// per-row `AT TIME ZONE` path used to uppercase, scan every
     /// chrono-tz variant and rebuild strings for every row.
     static PARSE_ZONE_CACHE: std::cell::RefCell<Option<(String, Zone)>> =
@@ -1218,7 +1218,7 @@ fn parse_zone_explicit_inner(raw: &str) -> Result<Zone> {
 }
 
 /// Parse a zone name the way PostgreSQL accepts one, verified
-/// against a live PG 18 oracle (review tz4/R2):
+/// against a live PG 18 oracle:
 /// * IANA names (`America/New_York`, `Etc/GMT+5`), case-insensitive,
 ///   tried before the abbreviation table (PG loads a tzdata zone
 ///   file named e.g. `CET` and only falls back to fixed-offset
@@ -1240,7 +1240,7 @@ fn parse_zone_explicit_inner(raw: &str) -> Result<Zone> {
 ///   accepted with abbreviation `-00`; legacy link names PG rejects
 ///   on some builds (`EST`, `Europe/Kiev`) remain accepted (documented
 ///   permissiveness). Explicit zone lookups first resolve fixed
-///   abbreviations via [`parse_zone_explicit`] (tz5/F1).
+///   abbreviations via [`parse_zone_explicit`].
 ///
 /// Names with surrounding whitespace are refused, as in PG. One
 /// pair of surrounding quotes (from callers that pass SQL-literal
@@ -1323,7 +1323,7 @@ fn parse_zone_inner(raw: &str) -> Result<Zone> {
     }
     // POSIX spellings starting with `<`, `+`, `-` or a digit cannot be
     // IANA zone names; skip the alias/chrono scans so distinct POSIX
-    // names stay O(1) per parse (review tz5/F10).
+    // names stay O(1) per parse.
     let first = raw.as_bytes().first().copied();
     let posix_only =
         matches!(first, Some(b'<' | b'+' | b'-')) || first.is_some_and(|b| b.is_ascii_digit());
@@ -1331,7 +1331,7 @@ fn parse_zone_inner(raw: &str) -> Result<Zone> {
         // IANA zone names are tried before the abbreviation table
         // (PostgreSQL loads a tzdata zone file named e.g. `CET` — with
         // DST rules — and only falls back to fixed-offset abbreviations
-        // like `EDT` when no zone file matches; review tz3/T1 grid).
+        // like `EDT` when no zone file matches; /T1 grid).
         for &(alias, tz) in ZONE_ALIASES {
             if alias.eq_ignore_ascii_case(raw) {
                 return Ok(Zone::Named(tz));
@@ -1348,7 +1348,7 @@ fn parse_zone_inner(raw: &str) -> Result<Zone> {
             }
         }
         // Abbreviation fallback (fixed offsets) for names with no IANA
-        // zone file (`EDT`, `BST`, `IST`, ...).
+        // zone file (`EDT`, `BST`, `IST`,...).
         if raw.bytes().all(|b| b.is_ascii_alphabetic()) {
             if let Some(&(_, off)) = ZONE_ABBREVIATIONS.iter().find(|(a, _)| *a == upper) {
                 return Ok(Zone::Fixed(off));
@@ -1451,7 +1451,7 @@ fn parse_zone_abbrev(s: &str) -> Option<(String, String, usize)> {
     Some((ab.clone(), ab, i))
 }
 
-/// Parse a POSIX zone name (review tz4/R2). `None` = not a POSIX
+/// Parse a POSIX zone name. `None`= not a POSIX
 /// form (the caller then raises the zone-not-recognized error).
 fn parse_posix_zone(s: &str) -> Option<Zone> {
     let b = s.as_bytes();
@@ -2056,7 +2056,7 @@ fn parse_ymd_prefix(s: &str) -> Option<(PgInterval, usize)> {
 }
 
 /// Does `s` contain an explicit `+`/`-` sign before a number
-/// (used for sql_standard leading-sign distribution, tz4/R4)?
+/// (used for sql_standard leading-sign distribution)?
 fn rest_has_explicit_sign(s: &str) -> bool {
     let b = s.as_bytes();
     let mut i = 0;
@@ -2115,7 +2115,7 @@ pub fn parse_interval_full(text: &str) -> Option<PgInterval> {
         }
         let mut tail = parse_interval_full(rest)?;
         // sql_standard distribution over the tail: a leading `-`
-        // on the Y-M group negates an all-unsigned tail (tz4/R4).
+        // on the Y-M group negates an all-unsigned tail.
         let lead_neg = stripped.starts_with('-');
         if !ago
             && lead_neg
@@ -2164,7 +2164,7 @@ pub fn parse_interval_full(text: &str) -> Option<PgInterval> {
             .checked_add(m.checked_mul(60_000_000_000)?)?
             .checked_add(sec_i.checked_mul(1_000_000_000)?.checked_add(frac_ns)?)?;
         // sql_standard distribution: `-3 4:05:06` negates the
-        // unsigned clock field too (tz4/R4).
+        // unsigned clock field too.
         let negate_clock = current_interval_style() == IntervalStyle::SqlStandard
             && !ago
             && second_present
@@ -2185,7 +2185,7 @@ pub fn parse_interval_full(text: &str) -> Option<PgInterval> {
     let mut acc = IntervalAcc::default();
     let mut saw_any = false;
     let mut i = 0usize;
-    // sql_standard input distribution (oracle-verified, tz4/R4):
+    // sql_standard input distribution (oracle-verified):
     // a leading `-` negates every later unsigned field, but only
     // when no later field carries an explicit sign. Track the
     // first field's explicit sign, any later explicit sign, and
@@ -2632,7 +2632,7 @@ pub fn set_current_interval_style(style: IntervalStyle) {
 }
 
 /// Validate + canonicalise a `datestyle` value (`ISO, MDY`, `SQL`,
-/// `German, DMY`, ...). Returns the canonical SHOW spelling.
+/// `German, DMY`,...). Returns the canonical SHOW spelling.
 pub fn canonical_datestyle(s: &str) -> Option<String> {
     let mut style: Option<&str> = None;
     let mut order = "MDY";
@@ -2718,7 +2718,7 @@ fn time_abs_str(ns: i64) -> String {
     )
 }
 
-/// PostgreSQL `sql_standard` output (oracle-verified, tz4/R4):
+/// PostgreSQL `sql_standard` output (oracle-verified):
 /// the signed-full form `±Y-M ±D ±H:MM:SS` (all three groups, zero
 /// groups included) is used when months mix with a nonzero day or
 /// time field, or for nonzero day and time fields of opposite
@@ -2768,7 +2768,7 @@ fn format_interval_sql_standard(iv: PgInterval) -> String {
 }
 
 fn format_interval_iso8601(iv: PgInterval) -> String {
-    // Oracle-verified (tz4/R4): never a leading `-P`; every field
+    // Oracle-verified: never a leading `-P`; every field
     // carries its own sign (`P-1DT-12H`, `PT-4H-5M-6S`).
     let mut out = String::from("P");
     let sgn = |neg: bool| if neg { "-" } else { "" };
@@ -2805,7 +2805,7 @@ fn format_interval_iso8601(iv: PgInterval) -> String {
 }
 
 fn format_interval_verbose(iv: PgInterval) -> String {
-    // Oracle-verified (tz4/R4): negate everything and append
+    // Oracle-verified: negate everything and append
     // `ago` iff the first nonzero field (months, then days, then
     // time) is negative; singular iff the signed value is exactly
     // 1 (seconds: absolute value 1). Zero renders as `@ 0`.
@@ -2879,7 +2879,7 @@ pub fn format_interval_postgres(iv: PgInterval) -> String {
     let mut parts: Vec<String> = Vec::new();
     let years = iv.months / 12;
     let mons = iv.months % 12;
-    // Singular iff the signed value is exactly 1 (tz4/R4:
+    // Singular iff the signed value is exactly 1 (
     // `-1 days`, `-1 years`, but `1 day`).
     if years != 0 {
         parts.push(format!(
@@ -2890,7 +2890,7 @@ pub fn format_interval_postgres(iv: PgInterval) -> String {
     if mons != 0 {
         parts.push(format!("{mons} {}", if mons == 1 { "mon" } else { "mons" }));
     }
-    // Oracle sign matrix (tz4/R4): a positive day count following
+    // Oracle sign matrix: a positive day count following
     // negative months carries an explicit `+` (`-1 mons +3 days`),
     // and that consumes the one `+` slot — otherwise a positive
     // time following a negative month/day field gets it
@@ -2906,7 +2906,7 @@ pub fn format_interval_postgres(iv: PgInterval) -> String {
     }
     // Time part: `-` when the time is negative, else `+` when a
     // printed month/day field is negative and the day field did
-    // not already take the `+` (tz4/R4).
+    // not already take the `+`.
     let t = iv.ns;
     let tsign = if t < 0 {
         "-"
@@ -2961,7 +2961,7 @@ pub fn extract_interval_int(field: &str, iv: PgInterval) -> Option<i64> {
             r / 3 + if r >= 0 { 1 } else { 0 }
         }
         // PostgreSQL defines `week` from an interval as 0: an interval
-        // has no ISO week (oracle 18.7 / review-tz6 F3).
+        // has no ISO week (oracle 18.7 /).
         "week" | "weeks" => 0,
         _ => return None,
     })
@@ -3199,7 +3199,7 @@ mod tests {
             "2024-03-10 07:30:00"
         );
         // Fall back 2024-11-03: 01:30 occurs twice (EDT then EST).
-        // PG picks the SECOND (EST, -05) => 06:30 UTC (tz4/R1,
+        // PG picks the SECOND (EST, -05) => 06:30 UTC
         // oracle-verified).
         let amb_wall = parse_timestamp_ns("2024-11-03 01:30:00").expect("wall");
         assert_eq!(
@@ -3318,7 +3318,7 @@ mod tests {
     /// (generated by `scripts/gen_tz_vectors.py`): the compiled-in
     /// chrono-tz database must agree on the offset before/after each
     /// transition instant, and `wall_to_utc` must implement the
-    /// PostgreSQL rule that follows from the same vectors (tz4/R1,
+    /// PostgreSQL rule that follows from the same vectors
     /// oracle-verified): a wall time inside a spring-forward gap
     /// reads with the pre-transition offset; a wall time inside a
     /// fall-back overlap reads with the post-transition offset
@@ -3386,7 +3386,7 @@ mod tests {
             } else if delta < 0 {
                 // Overlap: mid-overlap wall time uses the
                 // post-transition offset, i.e. its second (later)
-                // occurrence (tz4/R1).
+                // occurrence.
                 let wall = (epoch + after + (-delta) / 2) * sec_ns;
                 let got = zone.wall_to_utc(wall);
                 if got != wall - after * sec_ns {
@@ -3413,7 +3413,7 @@ mod tests {
         assert!(parse_zone("America/New_York").is_ok());
         assert!(parse_zone("america/new_york").is_ok());
         assert!(parse_zone("No/Such_Zone").is_err());
-        // POSIX-signed zone names (tz4/R2, oracle-verified): the
+        // POSIX-signed zone names oracle-verified): the
         // written offset is inverted vs UTC. Bare `±HH:MM` keeps its
         // spelling, has an empty abbreviation and an inverted
         // offset; `±HHMM` is rejected; bare hours display as
@@ -3426,7 +3426,7 @@ mod tests {
         assert!(parse_zone("+0530").is_err());
         assert!(parse_zone("Z").is_err());
         assert!(parse_zone("+05:30:15").is_err());
-        // F3: PG accepts tzdata UTC aliases and system zone names for
+        // PG accepts tzdata UTC aliases and system zone names for
         // the session zone, keeping PG's SHOW spelling.
         let z = parse_zone("Zulu").expect("zulu");
         assert_eq!(z.offset_at(0), 0);
@@ -3463,7 +3463,7 @@ mod tests {
         // `CET` is also an IANA zone (DST-aware); IANA names win over
         // the fixed-offset abbreviation table (PG zone lookup order).
         assert_eq!(parse_zone("EDT").expect("edt"), Zone::Fixed(-14_400));
-        // F1: explicit zone lookups resolve abbreviations first, so
+        // explicit zone lookups resolve abbreviations first, so
         // `'CET'` is the fixed +01 abbreviation even in summer; the
         // session zone `'CET'` is the DST-aware IANA zone.
         assert_eq!(
@@ -3492,7 +3492,7 @@ mod tests {
         let h = 3_600_000_000_000i64;
         let s = 1_000_000_000i64;
         // postgres: singular iff signed value == 1; negative date
-        // fields flip the time sign to `+` (tz4/R4).
+        // fields flip the time sign to `+`.
         assert_eq!(format_interval_postgres(iv(-1, 0, 0)), "-1 mons");
         assert_eq!(format_interval_postgres(iv(0, -1, 0)), "-1 days");
         assert_eq!(format_interval_postgres(iv(12, 0, 0)), "1 year");
@@ -3528,7 +3528,7 @@ mod tests {
         assert_eq!(format_interval_sql_standard(iv(13, 0, 0)), "1-1");
         assert_eq!(format_interval_sql_standard(iv(-11, 0, 0)), "-0-11");
         // Opposite-sign day/time pairs take the full form either
-        // way round (oracle make_interval matrix, tz4/R4).
+        // way round (oracle make_interval matrix).
         assert_eq!(
             format_interval_sql_standard(iv(0, -3, 4 * h + 5 * 60 * s + 6 * s)),
             "+0-0 -3 +4:05:06"
@@ -3569,7 +3569,7 @@ mod tests {
 
     #[test]
     fn sql_standard_input_sign_distribution() {
-        // Oracle-verified (tz4/R4): under sql_standard, a leading
+        // Oracle-verified: under sql_standard, a leading
         // `-` negates every later unsigned field, but only when no
         // later field has an explicit sign.
         let _g = enter_interval_style(IntervalStyle::SqlStandard);

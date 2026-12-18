@@ -332,7 +332,7 @@ impl crate::Engine {
                     ty: item.expr.ty(),
                 })
                 .collect(),
-            // `DELETE ... RETURNING` also produces rows. Describe (the
+            // `DELETE... RETURNING` also produces rows. Describe (the
             // extended protocol's portal/statement description) derives
             // its RowDescription from these columns; without them a
             // parameterized DELETE RETURNING sends DataRow without a
@@ -774,7 +774,7 @@ pub(crate) fn placeholder_count(stmt: &sast::Statement) -> usize {
                 if let Some(src) = &ins.source {
                     count_query(src, st);
                 }
-                // tz9: placeholders in ON CONFLICT DO UPDATE
+                // placeholders in ON CONFLICT DO UPDATE
                 // SET/WHERE count toward the bind total too.
                 if let Some(sast::OnInsert::OnConflict(oc)) = &ins.on {
                     if let sast::OnConflictAction::DoUpdate(du) = &oc.action {
@@ -903,7 +903,7 @@ fn substitute_params(
                     if let Some(src) = &mut ins.source {
                         self.query(src)?;
                     }
-                    // tz9: ON CONFLICT DO UPDATE SET/WHERE may bind
+                    // ON CONFLICT DO UPDATE SET/WHERE may bind
                     // parameters too; without this descent they reach
                     // the planner as bare placeholders.
                     if let Some(sast::OnInsert::OnConflict(oc)) = &mut ins.on {
@@ -2330,8 +2330,8 @@ pub(crate) fn rewrite_lock_clause_strengths(sql: &str) -> String {
 /// and then chokes on `UPDATE`. For every `SELECT` scope that has
 /// a top-level locking clause and no top-level `FROM` (including
 /// scalar subqueries), insert a dummy one-row FROM source before
-/// the first clause keyword (`SELECT 1 FROM (SELECT 1 AS ...) AS
-/// ... FOR UPDATE`). The dummy source contributes no locked table
+/// the first clause keyword (`SELECT 1 FROM (SELECT 1 AS...) AS
+///... FOR UPDATE`). The dummy source contributes no locked table
 /// (lock acquisition resolves real tables only) and cannot be
 /// referenced by the FROM-less projection. Set operations are left
 /// unchanged (locking clauses on them are rejected at plan time).
@@ -3151,7 +3151,7 @@ fn try_window_exclude_rewrite(
             _ => return None,
         }
     };
-    // Named-window definition (`WINDOW w AS (... EXCLUDE ...)`):
+    // Named-window definition (`WINDOW w AS (... EXCLUDE...)`):
     // the innermost `name AS (` paren is above any OVER paren (or
     // there is none). Encode the exclusion into the definition
     // name and rename references; the planner decodes the suffix
@@ -3186,7 +3186,7 @@ fn try_window_exclude_rewrite(
     let mut open_pos = find_open(close_pos)?;
     let name_start_of = |open: usize| -> usize {
         // Skip any whitespace between the name and its '(' (e.g.
-        // `FILTER (WHERE ...)`), then walk back over the possibly
+        // `FILTER (WHERE...)`), then walk back over the possibly
         // schema-qualified name.
         let mut s = open;
         while s > 0 && bytes[s - 1].is_ascii_whitespace() {
@@ -3210,7 +3210,7 @@ fn try_window_exclude_rewrite(
     };
     let mut fn_start = name_start_of(open_pos);
     if last_component(fn_start, open_pos) == "filter" {
-        // `count(*) FILTER (WHERE ...) OVER (...)`: wrap from the
+        // `count(*) FILTER (WHERE...) OVER (...)`: wrap from the
         // aggregate call whose parens precede FILTER.
         let mut k = fn_start;
         while k > 0 && bytes[k - 1].is_ascii_whitespace() {
@@ -3640,7 +3640,7 @@ fn tf_walk_tf(tf: &mut sast::TableFactor) {
 // inner-only conjuncts and `inner = outer` equalities is rewritten to a
 // LEFT JOIN against a derived table built from the subquery with the
 // correlated conjuncts removed; equality columns are projected from the
-// derived table and matched in the JOIN ... ON. The subquery expression
+// derived table and matched in the JOIN... ON. The subquery expression
 // becomes a qualified derived column (scalar) or
 // `__pg_exists IS [NOT] NULL` (EXISTS). Uncorrelated subqueries are left
 // alone (the
@@ -4938,9 +4938,9 @@ fn rewrite_expr(
             }
         }
     }
-    // `ARRAY(SELECT ...)` (psql parses this as a function call with a
+    // `ARRAY(SELECT...)` (psql parses this as a function call with a
     // subquery argument): describe queries use it inside
-    // `array_to_string(ARRAY(SELECT ...), ...)` over catalog stubs
+    // `array_to_string(ARRAY(SELECT...),...)` over catalog stubs
     // (column privileges, policies, toast options, event-trigger
     // tags) whose real result is an empty array. We have no array
     // subquery evaluation, so degrade to NULL — `array_to_string`
@@ -4988,7 +4988,7 @@ fn rewrite_expr(
         }
     }
     // pgjdbc getTypeInfo shape:
-    //   ... AND (t.typrelid = 0 OR (SELECT c.relkind = 'c'
+    //  ... AND (t.typrelid = 0 OR (SELECT c.relkind = 'c'
     //        FROM pg_catalog.pg_class c WHERE c.oid = t.typrelid))
     // Correlated scalar subqueries are unsupported by the planner. Every
     // row of our virtual pg_type has typrelid = 0 (base types only, no
@@ -5892,7 +5892,7 @@ where
 {
     // Iterative post-order (Finding 8): recursion here used to
     // overflow the stack on long flat operator chains such as
-    // `x = 1 AND x = 1 AND ...`.
+    // `x = 1 AND x = 1 AND...`.
     enum Frame<'a> {
         Enter(&'a sast::Expr, usize, usize),
         Exit(&'a sast::Expr),
@@ -5945,7 +5945,7 @@ pub(crate) fn validate_expr_depth(stmt: &sast::Statement) -> Result<()> {
 // Token-level pre-parse shape bound (review2, Finding 2).
 //
 // `validate_expr_depth` above runs on the AST, but sqlparser builds
-// the whole tree first: a 100k-term flat `x = 1 AND x = 1 AND ...`
+// the whole tree first: a 100k-term flat `x = 1 AND x = 1 AND...`
 // chain parses into a deep left-spined tree whose recursive
 // drop/clone/Display aborts the process before validation can run.
 // The scanner below walks the SQL *text* with an explicit heap stack
@@ -6004,7 +6004,7 @@ struct ShapeFrame {
     values: Vec<usize>,
     values_max: usize,
     ops: Vec<ShapeOp>,
-    /// Pending prefix operators (`NOT`, unary `-`, ...) awaiting the
+    /// Pending prefix operators (`NOT`, unary `-`,...) awaiting the
     /// next operand; each adds one depth level to it.
     prefix: usize,
     /// Deepest completed segment in this frame (comma/clause
@@ -6479,7 +6479,7 @@ fn shape_word(
             return shape_binary(f, 4, None);
         }
         if shape_is(text, "not") {
-            // `NOT IN/LIKE/BETWEEN ...` (next token handled as the
+            // `NOT IN/LIKE/BETWEEN...` (next token handled as the
             // operator) or a `NOT NULL` constraint: either way the
             // NOT itself does not nest an operand here.
             return Ok(());
@@ -7683,7 +7683,7 @@ where
 {
     // Iterative post-order traversal (Finding 8): the recursive form
     // overflowed the stack on long flat operator chains such as
-    // `x = 1 AND x = 1 AND ...`, because every level carried a large
+    // `x = 1 AND x = 1 AND...`, because every level carried a large
     // debug frame for the full `Expr` match. Children are processed
     // before their parent, exactly as the recursive form did.
     //
@@ -8116,7 +8116,7 @@ fn tf_is_catalog_only(tf: &sast::TableFactor) -> bool {
 }
 
 /// `query_is_catalog_only`, plus subqueries with no FROM relations at
-/// all (`ARRAY(SELECT 1)`, `ARRAY(SELECT 'x' WHERE ...)`) count as
+/// all (`ARRAY(SELECT 1)`, `ARRAY(SELECT 'x' WHERE...)`) count as
 /// catalog-only: they name no relation, so erasing them cannot hide
 /// a user-table read (nested expression subqueries naming user
 /// tables are caught separately by the caller's text scan).
@@ -8225,7 +8225,7 @@ fn collect_cte_defs_query(q: &sast::Query, out: &mut Vec<(String, sast::Query)>)
     // expressions. The R8 version called walk_query_read over every
     // expression of every statement just to find WITH clauses inside
     // expression subqueries — a second full AST walk per statement
-    // (measured +31.6% on multi-row INSERT ... VALUES, scaling with
+    // (measured +31.6% on multi-row INSERT... VALUES, scaling with
     // the number of value expressions). CTEs defined inside an
     // expression subquery cannot be referenced from outside it, and
     // inside it the ARRAY gate's own checks apply: the subquery-local
@@ -8235,7 +8235,7 @@ fn collect_cte_defs_query(q: &sast::Query, out: &mut Vec<(String, sast::Query)>)
     // WITH clauses (query/CTE bodies, set-operation arms, FROM
     // derived tables), which is exactly the set of CTE names an
     // ARRAY subquery in this statement can reference by name. For
-    // statements without WITH (plain INSERT ... VALUES, simple
+    // statements without WITH (plain INSERT... VALUES, simple
     // SELECT/UPDATE/DELETE) this costs one structural pass over the
     // FROM tree and collects nothing — no expression visits at all.
 }
@@ -8401,7 +8401,7 @@ fn nul() -> Value {
 
 /// SQL literal rendering of a column default for
 /// `pg_attribute.attmissingval` / `information_schema.columns
-/// .column_default` (design §4.9): booleans bare, numbers bare
+///.column_default` (design §4.9): booleans bare, numbers bare
 /// (float specials quoted, as PG renders them), symbols and
 /// timestamps single-quoted (embedded quotes doubled).
 fn render_column_default(default: &ColumnDefault) -> String {
@@ -12664,7 +12664,7 @@ mod tests {
         validate_sql_text_shape(&sql).expect("literal/comment junk must not count");
         let esc = format!("SELECT E'\\\\' || '{junk}'");
         validate_sql_text_shape(&esc).expect("E-string junk must not count");
-        // ...but the same tokens as real operators/nesting reject.
+        //...but the same tokens as real operators/nesting reject.
         let and_chain = format!(
             "SELECT x FROM t WHERE {}",
             "x = 1 AND ".repeat(5000) + "x = 1"
@@ -13541,7 +13541,7 @@ mod tests {
         let e = crate::Engine::in_memory();
         e.execute("CREATE TABLE t (ts TIMESTAMP, id LONG PRIMARY KEY, v LONG)")
             .expect("create");
-        // Same-select (expandarray).n / .x (getIndexInfo
+        // Same-select (expandarray).n /.x (getIndexInfo
         // ORDINAL_POSITION).
         let rows = rows_of(
             &e,

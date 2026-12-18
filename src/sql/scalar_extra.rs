@@ -233,7 +233,7 @@ pub(crate) fn extract_float_field(field: &str, ns: i64) -> Option<f64> {
         )
     } else if f.eq_ignore_ascii_case("julian") {
         // PostgreSQL julian: midnight-based day count (1970-01-01
-        // 00:00 is JD 2440588; tz4/R5).
+        // 00:00 is JD 2440588;).
         Some(super::value::pg_julian(ns))
     } else if f.eq_ignore_ascii_case("second") || f.eq_ignore_ascii_case("seconds") {
         // PostgreSQL keeps the fractional part for SECOND too; the
@@ -349,7 +349,7 @@ fn format_token_at(bytes: &[u8], i: usize) -> Option<(&'static str, usize)> {
 }
 
 // Temporal `to_char` formatting lives in
-// `to_char_temporal` (review tz4/R3); the dispatch arm below
+// `to_char_temporal`; the dispatch arm below
 // delegates timestamp/date/time/timestamptz/interval inputs
 // there. `format_token_at` above is retained for the
 // `to_date`/`to_timestamp` parsers.
@@ -1893,7 +1893,7 @@ pub(crate) fn apply_extra(
             } else {
                 // Keep both overloads: PG numeric to_char (oracle-
                 // verified) and the temporal engine (interval/time/date
-                // fake-tm, session-zone TZ/OF, FX/FM, tz4/R3 + tz5).
+                // fake-tm, session-zone TZ/OF, FX/FM, +).
                 use super::to_char_temporal::{to_char_temporal, TcKind};
                 let fmt = text_arg(arg(args, 1), dict)?;
                 let numeric = match arg(args, 0) {
@@ -2189,7 +2189,7 @@ mod tests {
             Value::Text("1".into()),
             "Q is a supported quarter code (review tz3/T3)"
         );
-        // PG copies unknown format text literally (tz4/R3).
+        // PG copies unknown format text literally.
         assert_eq!(to_char_ts(0, "ZX").unwrap(), Value::Text("ZX".into()));
         assert!(parse_timestamp_fmt("2026-12-11", "YYYY-MM-Q", true).is_err());
     }

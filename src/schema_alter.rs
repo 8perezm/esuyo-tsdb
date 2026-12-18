@@ -373,14 +373,14 @@ fn build_using_plans(
     Ok(plans)
 }
 
-/// tz11 (review-tz10 F3): whether a fill expression is constant for
+/// whether a fill expression is constant for
 /// the whole ALTER statement — no column references, no aggregates,
 /// windows or subqueries, and no per-row volatile functions. The
 /// statement-stable volatiles `now()` / `statement_timestamp()` read
 /// the chunk `now_ns`, so they are constant here; `random()`,
 /// `clock_timestamp()`, `nextval()`, … are not. Statement-constant
 /// fills (the common `DEFAULT TIMESTAMP '...'` into a timestamptz
-/// column that tz9 deliberately keeps as an expression default so
+/// column that deliberately keeps as an expression default so
 /// the *inserting* session's zone applies to future rows) evaluate
 /// ONCE with the ALTER statement's zone/now and repeat the bytes —
 /// pristine main's `Fill` shape — instead of re-reading every old
@@ -464,7 +464,7 @@ fn fill_expr_statement_constant(expr: &crate::sql::expr::Expr) -> bool {
     true
 }
 
-/// tz11: leader-resolved literal text for a statement-constant
+/// leader-resolved literal text for a statement-constant
 /// temporal ADD COLUMN fill (see [`fill_expr_statement_constant`]).
 /// The ALTER op ships this text instead of the original expression,
 /// so a follower replaying the record materialises the SAME stored
@@ -2074,7 +2074,7 @@ fn append_converted_range(
                     final_def.name
                 ))
             })?;
-            // tz11 F3: statement-constant fill — evaluate once under
+            // statement-constant fill — evaluate once under
             // this statement's zone/now and repeat the row bytes,
             // exactly the per-row path's value for every row.
             if !final_def.is_variable_numeric() && fill_expr_statement_constant(expr) {
@@ -2096,6 +2096,7 @@ fn append_converted_range(
                 return write_repeated(out, &row, count);
             }
             let now_ns = crate::sql::exec::wall_now_ns();
+            let src_ty = expr.ty();
             let mut pos = start;
             let end = start + count;
             while pos < end {
@@ -2120,7 +2121,7 @@ fn append_converted_range(
                 let mut col = empty_column_for_def(final_def);
                 for i in 0..n {
                     let v = vec.get_value(i, &ctx.dict);
-                    let raw = RawScalar::from_value_typed(&v, expr.ty());
+                    let raw = RawScalar::from_value_typed(&v, src_ty);
                     push_typed(&mut col, final_def, &raw)?;
                 }
 
@@ -2182,6 +2183,7 @@ fn append_converted_range(
                 .and_then(|_| using_plans.get(&final_def.id))
             {
                 // USING: evaluate chunk-wise over the old generation.
+                let src_ty = expr.ty();
                 let mut pos = start;
                 let end = start + count;
                 while pos < end {
@@ -2211,7 +2213,7 @@ fn append_converted_range(
                     let mut col = empty_column_for_def(final_def);
                     for i in 0..n {
                         let v = vec.get_value(i, &ctx.dict);
-                        let raw = RawScalar::from_value_typed(&v, expr.ty());
+                        let raw = RawScalar::from_value_typed(&v, src_ty);
                         push_typed(&mut col, final_def, &raw)?;
                     }
                     let bytes = column_data_to_bytes(&col, &ctx.interner)?;
@@ -2276,7 +2278,7 @@ fn variable_values_for_range(
                     final_def.name
                 ))
             })?;
-            // tz11 F3: statement-constant fill — evaluate once and
+            // statement-constant fill — evaluate once and
             // repeat the value (see `append_converted_range`).
             if fill_expr_statement_constant(expr) {
                 let now_ns = crate::sql::exec::wall_now_ns();
@@ -2300,6 +2302,7 @@ fn variable_values_for_range(
                 out.extend(std::iter::repeat_n(value, count));
             } else {
                 let now_ns = crate::sql::exec::wall_now_ns();
+                let src_ty = expr.ty();
                 let mut pos = start;
                 let end = start + count;
                 while pos < end {
@@ -2324,7 +2327,7 @@ fn variable_values_for_range(
                     let mut col = ColumnData::NumericVar(Vec::new());
                     for i in 0..n {
                         let v = vec.get_value(i, &ctx.dict);
-                        let raw = RawScalar::from_value_typed(&v, expr.ty());
+                        let raw = RawScalar::from_value_typed(&v, src_ty);
                         push_typed(&mut col, final_def, &raw)?;
                     }
                     let ColumnData::NumericVar(values) = col else {
@@ -2377,6 +2380,7 @@ fn variable_values_for_range(
                 .as_ref()
                 .and_then(|_| using_plans.get(&final_def.id))
             {
+                let src_ty = expr.ty();
                 let mut pos = start;
                 let end = start + count;
                 while pos < end {
@@ -2403,7 +2407,7 @@ fn variable_values_for_range(
                     let mut col = ColumnData::NumericVar(Vec::new());
                     for i in 0..n {
                         let v = vec.get_value(i, &ctx.dict);
-                        let raw = RawScalar::from_value_typed(&v, expr.ty());
+                        let raw = RawScalar::from_value_typed(&v, src_ty);
                         push_typed(&mut col, final_def, &raw)?;
                     }
                     let ColumnData::NumericVar(values) = col else {
@@ -3437,7 +3441,7 @@ fn sql_text_references_identifier(text: &str, name: &str) -> bool {
 
 /// Refuse an ALTER that would strand a live UPDATE overlay (UPDATE
 /// design §4.6): a patched column that is dropped, retyped, copied
-/// over (`COPY ... TO` it), copied FROM (`COPY ... FROM` it — the
+/// over (`COPY... TO` it), copied FROM (`COPY... FROM` it — the
 /// build reads raw base bytes, so the copy would resurrect stale
 /// values), renamed, or referenced by a retype `USING` expression
 /// (same raw-read problem) cannot keep its sparse cells meaningful
@@ -4105,7 +4109,7 @@ fn transform_mem_partitions(
                     })?;
                     let now_ns = crate::sql::exec::wall_now_ns();
                     let mut accumulated = empty_column_for_def(fdef);
-                    // tz11 F3: statement-constant fill — evaluate
+                    // statement-constant fill — evaluate
                     // once and push the same value per row (see
                     // `append_converted_range`).
                     if fill_expr_statement_constant(expr) {
@@ -4124,6 +4128,7 @@ fn transform_mem_partitions(
                             push_typed(&mut accumulated, fdef, &raw)?;
                         }
                     } else {
+                        let src_ty = expr.ty();
                         let mut pos = 0usize;
                         while pos < n {
                             let len = CHUNK_ROWS.min(n - pos);
@@ -4148,7 +4153,7 @@ fn transform_mem_partitions(
                             let vec = eval_expr(expr, &chunk)?;
                             for i in 0..len {
                                 let v = vec.get_value(i, &ctx.dict);
-                                let raw = RawScalar::from_value_typed(&v, expr.ty());
+                                let raw = RawScalar::from_value_typed(&v, src_ty);
                                 push_typed(&mut accumulated, fdef, &raw)?;
                             }
                             pos += len;
@@ -4181,6 +4186,7 @@ fn transform_mem_partitions(
                     // the §8.4 cast matrix and typmod (task N7).
                     if let Some(expr) = using_sql.as_ref().and_then(|_| using_plans.get(&fdef.id)) {
                         let mut accumulated = empty_column_for_def(fdef);
+                        let src_ty = expr.ty();
                         let mut pos = 0usize;
                         while pos < n {
                             let len = CHUNK_ROWS.min(n - pos);
@@ -4207,7 +4213,7 @@ fn transform_mem_partitions(
                             let vec = eval_expr(expr, &chunk)?;
                             for i in 0..len {
                                 let v = vec.get_value(i, &ctx.dict);
-                                let raw = RawScalar::from_value_typed(&v, expr.ty());
+                                let raw = RawScalar::from_value_typed(&v, src_ty);
                                 push_typed(&mut accumulated, fdef, &raw)?;
                             }
                             pos += len;
@@ -4879,7 +4885,7 @@ pub(crate) fn repair_partitions_fs(
 }
 
 // ---------------------------------------------------------------------------
-// Standalone journals (.tx/alter-<txid>, .tx/rename-<txid>) + recovery
+// Standalone journals (.tx/alter-<txid>,.tx/rename-<txid>) + recovery
 // ---------------------------------------------------------------------------
 
 fn journal_path(root: &Path, prefix: &str, txid: u64) -> PathBuf {
@@ -5363,7 +5369,7 @@ mod tombstone_carry_tests {
 }
 
 #[cfg(test)]
-mod tz11_fill_constant_tests {
+mod fill_constant_tests {
     use super::*;
     use crate::sql::expr::Expr;
     use crate::sql::value::Value;
@@ -5376,10 +5382,10 @@ mod tz11_fill_constant_tests {
         }
     }
 
-    /// tz11 F3: only statement-constant fills may take the
+    /// only statement-constant fills may take the
     /// evaluate-once path; generated/per-row expressions must not.
     #[test]
-    fn tz11_fill_expr_statement_constant_classification() {
+    fn fill_expr_statement_constant_classification() {
         let lit = Expr::Literal(Value::Timestamp(1_717_000_000_000_000_000));
         assert!(fill_expr_statement_constant(&lit));
         assert!(fill_expr_statement_constant(&func("now", vec![])));

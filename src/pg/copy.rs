@@ -63,11 +63,11 @@ pub(crate) struct SubscribeSpec {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct CopySpec {
     pub table: String,
-    /// `COPY (SELECT ...) TO STDOUT`: the inner query text. `None` for
+    /// `COPY (SELECT...) TO STDOUT`: the inner query text. `None` for
     /// the plain `COPY table TO STDOUT` form. Only `TO STDOUT` is parsed
     /// here; FROM STDIN with a query is invalid in PostgreSQL too.
     pub query: Option<String>,
-    /// Server-side file path from `COPY ... FROM '<path>'` / `TO '<path>'`.
+    /// Server-side file path from `COPY... FROM '<path>'` / `TO '<path>'`.
     /// `None` for the STDIN/STDOUT forms. Enabled only when the server was
     /// started with `--copy-dir`; see `pg::copy_file`.
     pub file_path: Option<String>,
@@ -305,7 +305,7 @@ fn parse_option_value_word(cur: &mut SpecCursor<'_>) -> Option<String> {
     cur.word()
 }
 
-/// Consume a parenthesised `( ... )` group at the cursor and return
+/// Consume a parenthesised `(... )` group at the cursor and return
 /// the inner text verbatim. Single/double quotes (with doubling) and
 /// nested parentheses are respected, so `WHERE x IN (1, 2)` and a
 /// quoted `')'` round-trip unchanged.
@@ -878,16 +878,16 @@ pub(crate) struct CopyInState {
     /// Sub-timer inside `parse_ns`: time in `builder.push_row`
     /// (typed conversion + column pushes) vs frame splitting.
     push_ns: u64,
-    /// tz12: session zone resolved once per COPY statement (lazily
+    /// session zone resolved once per COPY statement (lazily
     /// on first timestamptz text field) for `push_row_fields`
     /// pre-parsing. A session zone cannot change mid-COPY (the
     /// session is busy streaming), so one resolution is exact.
     zone: Option<crate::sql::tz::Zone>,
-    /// tz12: number of timestamptz target columns (precomputed in
+    /// number of timestamptz target columns (precomputed in
     /// `new`); ≥2 selects the error-context-preserving capture in
     /// `push_row_fields` without any per-row scan.
     tstz_def_count: usize,
-    /// tz13: decided ONCE per COPY statement: text-format COPY
+    /// decided ONCE per COPY statement: text-format COPY
     /// into a table with a timestamptz column needs the
     /// `push_row_fields` pre-parse; binary COPY fields arrive
     /// already typed (kind == target kind), so the loop is skipped
@@ -1426,7 +1426,7 @@ fn push_row_fields(state: &mut CopyInState, fields: &mut [RawScalar<'_>]) -> Res
         let line = copy_line_context(state, fields);
         return Err(located_copy_err(state, &data_err(msg), column, Some(&line)));
     }
-    // tz12 (COPY lazy zone + single parse): timestamptz text fields
+    // (COPY lazy zone + single parse): timestamptz text fields
     // are parsed ONCE here with the session zone resolved once per
     // COPY statement, replaced IN PLACE by typed `TimestampTz`
     // scalars (no per-row allocation, no per-row scan: the variant
@@ -2146,7 +2146,7 @@ fn decode_binary_field<'a>(def: &ColumnDef, bytes: &'a [u8]) -> Result<RawScalar
                     .filter(|v| *v != i64::MIN)
                     .ok_or_else(|| data_err("timestamp out of range in COPY binary"))?
             };
-            // tz9: binary COPY fields already carry the *target*
+            // binary COPY fields already carry the *target*
             // kind's wire value (instant µs for TIMESTAMPTZ, wall µs
             // for TIMESTAMP, day count for DATE) — tag by def so the
             // ingest assignment cast stays the identity.

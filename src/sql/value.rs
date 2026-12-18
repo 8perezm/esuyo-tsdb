@@ -120,7 +120,7 @@ impl SqlType {
     }
 
     /// Element type for a PostgreSQL array type OID (`1185` ->
-    /// `TIMESTAMPTZ`, `1182` -> `DATE`, ...). `None` for OIDs that are
+    /// `TIMESTAMPTZ`, `1182` -> `DATE`,...). `None` for OIDs that are
     /// not array types this engine models.
     pub fn from_array_oid(oid: u32) -> Option<Self> {
         Some(match oid {
@@ -1418,7 +1418,7 @@ pub(crate) fn float_to_i64_round(f: f64) -> Result<i64> {
 /// command completion tag (Postgres-style, e.g. `INSERT`).
 #[derive(Debug, Clone, PartialEq)]
 pub enum QueryResult {
-    /// A `SELECT` (or `INSERT ... SELECT`'s inner query) result.
+    /// A `SELECT` (or `INSERT... SELECT`'s inner query) result.
     Rows(ResultSet),
     /// A DDL/DML statement that produces no rows.
     Command {
@@ -1759,7 +1759,7 @@ pub(crate) fn parse_timestamp_ns(text: &str) -> Result<i64> {
             "timestamp out of range: {text:?} (supported range is 1677-09-21 00:12:43.145224193 to 2262-04-11 23:47:16.854775807)"
         ))
     };
-    // tz11: every BC suffix ends in C/c; skip the four probes otherwise.
+    // every BC suffix ends in C/c; skip the four probes otherwise.
     let bc_trimmed = if text.ends_with(['C', 'c']) {
         text.strip_suffix(" BC")
             .or_else(|| text.strip_suffix(" bc"))
@@ -2223,7 +2223,7 @@ pub(crate) fn text_has_zone_offset(text: &str) -> bool {
 }
 
 /// Parse a spaced numeric offset token from a timestamptz literal
-/// (`+05:30`, `-0500`, `+05`) as written (ISO-east, tz4/R2 literal
+/// (`+05:30`, `-0500`, `+05`) as written (ISO-east, literal
 /// rule) into nanoseconds. `None` when not that shape.
 fn parse_iso_offset_token_ns(tok: &str) -> Option<i64> {
     let (sign, body) = match tok.strip_prefix('-') {
@@ -2261,22 +2261,22 @@ fn parse_iso_offset_token_ns(tok: &str) -> Option<i64> {
 /// Parse a TIMESTAMPTZ literal: with an explicit offset/`Z` the
 /// instant is direct; without one the wall time is read in `zone`
 /// (PostgreSQL session-zone rule), with PostgreSQL DST resolution
-/// (second occurrence in an overlap, tz4/R1).
+/// (second occurrence in an overlap).
 ///
-/// A *spaced* trailing token is a zone designator (tz4/R2):
+/// A *spaced* trailing token is a zone designator:
 /// numeric tokens stay ISO-east as written (`00:00:00 +05:30`),
 /// while named tokens are zone names with POSIX signs
 /// (`00:00:00 UTC+3` is UTC−03, `00:00:00 America/New_York` reads
 /// the wall time in that zone). Attached numeric offsets keep the
 /// existing east reading via [`parse_timestamp_ns`].
-/// tz12: single-pass attached-offset classifier for the tz11
-/// fast path. Returns true exactly when the tz11 condition held:
+/// single-pass attached-offset classifier for the
+/// fast path. Returns true exactly when the condition held:
 /// `text_has_zone_offset(trimmed)` and the last whitespace token
 /// is not a standalone `+`/`-` designator or `Z`/`z`. One forward
 /// byte pass collects first-`T`, first-` `, last-whitespace and
 /// sign-after-time-start — the facts `text_has_zone_offset` and
 /// the `rfind` token probe derived from separate scans.
-/// Non-ASCII text keeps the tz11 two-scan logic verbatim
+/// Non-ASCII text keeps the two-scan logic verbatim
 /// (unicode whitespace handling); equivalence of the ASCII pass
 /// is pinned by the 200k-case differential fuzz in `mod tests`.
 fn attached_offset_fast(text: &str) -> bool {
@@ -2342,7 +2342,7 @@ fn attached_offset_fast(text: &str) -> bool {
     }
 }
 
-/// tz13 fast path for the dominant timestamptz text shape
+/// fast path for the dominant timestamptz text shape
 /// `YYYY-MM-DD[ T]HH:MM:SS[.frac][Z|z|±HH[:MM[:SS]]|±HHMM]` and
 /// the offset-less form (read in `zone`): one pass over the bytes,
 /// zero allocation, returning `None` for ANY deviation so the
@@ -2488,7 +2488,7 @@ pub(crate) fn parse_timestamptz_ns(text: &str, zone: crate::sql::tz::Zone) -> Re
         return Ok(ns);
     }
     let trimmed = text.trim();
-    // tz11 (review-tz10 F4/F5) attached-offset fast path, tz12
+    // attached-offset fast path,
     // classifier single-pass: text COPY and multi-row VALUES
     // literals carry the offset attached to the time
     // (`... 12:00:00+00`). When an explicit offset is present and
@@ -2569,7 +2569,7 @@ pub(crate) fn pg_days_to_date_ns(days: i32) -> Result<i64> {
 /// `date_trunc(unit, ts)` (UTC) with PostgreSQL semantics for
 /// `second`/`minute`/`hour`/`day`/`week`/`month`/`quarter`/`year`
 /// (plurals accepted, as in PG).  `week` truncates to Monday of the
-/// ISO week (PG `date_trunc('week', ...)`), `quarter` to the first
+/// ISO week (PG `date_trunc('week',...)`), `quarter` to the first
 /// day of the calendar quarter.
 pub(crate) fn date_trunc_ns(unit: &str, ns: i64) -> Result<i64> {
     let unit = unit.trim().to_ascii_lowercase();
@@ -2633,9 +2633,9 @@ pub(crate) enum ExtractPart {
     Hour,
     Minute,
     Second,
-    /// PostgreSQL `dow`: Sunday = 0 .. Saturday = 6.
+    /// PostgreSQL `dow`: Sunday = 0.. Saturday = 6.
     Dow,
-    /// PostgreSQL `isodow`: Monday = 1 .. Sunday = 7.
+    /// PostgreSQL `isodow`: Monday = 1.. Sunday = 7.
     IsoDow,
     /// Day of year, 1-based.
     Doy,
@@ -2673,7 +2673,7 @@ pub(crate) fn display_year_of(astro_year: i64) -> i64 {
 #[inline]
 pub(crate) fn century_of(year: i64) -> i64 {
     // `year` is the astronomical year (0 = 1 BC). Oracle-verified
-    // (tz4/R5): 1 BC → −1, 100 BC → −1, 101 BC → −2.
+    // 1 BC → −1, 100 BC → −1, 101 BC → −2.
     if year > 0 {
         (year - 1) / 100 + 1
     } else {
@@ -2691,7 +2691,7 @@ fn millennium_of(year: i64) -> i64 {
 }
 
 /// PostgreSQL `extract(julian …)`: days since the Julian epoch
-/// with the day starting at midnight (tz4/R5) — for unix day `d`
+/// with the day starting at midnight — for unix day `d`
 /// and within-day fraction `f`, `d + 2440588 + f`. Applied to the
 /// wall-clock reading for timestamptz (session zone), to the naive
 /// reading for timestamp/date.
@@ -2701,7 +2701,7 @@ pub(crate) fn pg_julian(ns: i64) -> f64 {
         + ns.rem_euclid(NS_PER_DAY) as f64 / NS_PER_DAY as f64
 }
 
-/// Exact PostgreSQL `extract(julian FROM ...)` numeric result.
+/// Exact PostgreSQL `extract(julian FROM...)` numeric result.
 ///
 /// PostgreSQL computes `numeric_add(date2j, numeric_div(time_usec,
 /// 86400000000))` where `select_div_scale` uses base-10000 digit
@@ -2883,7 +2883,7 @@ impl ExtractPart {
             ExtractPart::Quarter => (i64::from(split_ns(ns).1) - 1) / 3 + 1,
             ExtractPart::Milliseconds => ns.rem_euclid(60 * NS_PER_SECOND) / 1_000_000,
             ExtractPart::Microseconds => ns.rem_euclid(60 * NS_PER_SECOND) / 1_000,
-            // floor division on the astronomical year (tz4/R5):
+            // floor division on the astronomical year:
             // 1 BC (astro 0) → 0, 9 BC (astro −8) → −1, 44 BC → −5.
             ExtractPart::Decade => split_ns(ns).0.div_euclid(10),
             ExtractPart::Century => century_of(split_ns(ns).0),
@@ -3027,7 +3027,7 @@ pub(crate) fn validate_extract_unit(field: &str, ty: SqlType, date_part: bool) -
     // Only validate *recognised* PostgreSQL temporal fields. A completely
     // unknown field (e.g. "fortnight") is rejected downstream by the
     // existing `extract part` path, whose error text existing tests rely
-    // on; F3 is about fields PG recognises but disallows for a type.
+    // on; is about fields PG recognises but disallows for a type.
     let known = time_field || tz_field || calendar_field || f == "julian" || f == "epoch";
     if !known {
         return Ok(());
@@ -3347,7 +3347,7 @@ mod tests {
         ]);
         assert_eq!(col, text_col);
         assert_eq!(text_col, col);
-        // ...and a differing text breaks equality.
+        //...and a differing text breaks equality.
         let other_text = ResultColumn::Text(vec![
             Some("AAA".to_string()),
             Some("CCC".to_string()),
@@ -3516,14 +3516,14 @@ mod tests {
         }
     }
 
-    /// tz11 F4/F5: the attached-offset fast path must agree with the
+    /// the attached-offset fast path must agree with the
     /// spaced-token path and with pristine main's offset-first check
     /// for every explicit-offset shape; offset-less text still reads
     /// in the supplied zone; BC still refuses. A drive-by failure of
-    /// any arm here was the shape of the review-tz10 COPY/INSERT
+    /// any arm here was the shape of the COPY/INSERT
     /// regressions.
     #[test]
-    fn tz11_parse_timestamptz_attached_offset_paths() {
+    fn parse_timestamptz_attached_offset_paths() {
         let zone = crate::sql::tz::Zone::utc();
         let wall = parse_timestamp_ns("2024-06-15 12:00:00").expect("parse");
         for text in [
@@ -3558,12 +3558,12 @@ mod tests {
         assert!(parse_timestamptz_ns("2024-01-01 12:00:00 BC", zone).is_err());
     }
 
-    /// tz12: the single-pass classifier must be decision-identical
-    /// to the tz11 two-scan fast path + slow scan on 200k generated
+    /// the single-pass classifier must be decision-identical
+    /// to the two-scan fast path + slow scan on 200k generated
     /// timestamp strings (all shapes) across four zones: same ns
-    /// or same error. The reference below is the tz11 body verbatim.
+    /// or same error. The reference below is the body verbatim.
     #[test]
-    fn tz12_parse_timestamptz_fuzz_vs_old() {
+    fn parse_timestamptz_fuzz_vs_old() {
         use crate::sql::tz::Zone;
         fn old_parse(text: &str, zone: Zone) -> Result<i64> {
             let trimmed = text.trim();
@@ -3732,7 +3732,7 @@ mod tests {
             }
         }
         assert_eq!(cases, 200_000);
-        // tz13 directed near-misses for the fast-path shape: leap
+        // directed near-misses for the fast-path shape: leap
         // validity, field ranges, offset forms/ranges, fraction
         // truncation (>9 digits falls back), boundary years.
         for text in [
@@ -3791,12 +3791,12 @@ mod tests {
         assert_eq!(cases, 200_000 + 34 * 4);
     }
 
-    /// tz13 microbench (explicit run only): dominant-shape parse
+    /// microbench (explicit run only): dominant-shape parse
     /// cost, fast path vs the general parser main uses.
-    /// `cargo test --release --lib tz13_parse_microbench -- --ignored --nocapture`
+    /// `cargo test --release --lib parse_timestamptz_microbench -- --ignored --nocapture`
     #[test]
     #[ignore]
-    fn tz13_parse_microbench() {
+    fn parse_timestamptz_microbench() {
         let zone = crate::sql::tz::Zone::utc();
         let texts = [
             "2024-06-15 12:00:00+00",

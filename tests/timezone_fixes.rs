@@ -1,6 +1,6 @@
-//! Regressions for the round-6 independent review findings (F2–F8, F10).
+//! Regression tests for temporal and interval semantics.
 //!
-//! Oracle: a private PostgreSQL 18.7 instance (review-tz6). Every expected
+//! Oracle: a PostgreSQL 18.7 instance. Every expected
 //! value below was confirmed against it. Field/type and cast matrices come
 //! from PG's `pg_cast` / `extract` behaviour, not from this engine.
 
@@ -39,7 +39,7 @@ fn err(e: &Engine, sql: &str) -> String {
 }
 
 #[test]
-fn f2_interval_epoch_uses_365_25_day_year() {
+fn interval_epoch_uses_365_25_day_year() {
     let e = Engine::in_memory();
     assert_eq!(
         norm(&one(
@@ -86,7 +86,7 @@ fn f2_interval_epoch_uses_365_25_day_year() {
 }
 
 #[test]
-fn f3_extract_field_type_matrix_matches_pg() {
+fn extract_field_type_matrix_matches_pg() {
     let e = Engine::in_memory();
     e.execute("SET TIME ZONE 'America/New_York'").unwrap();
     // PG rejects these field x type combinations with 0A000; esuyo must
@@ -135,7 +135,7 @@ fn f3_extract_field_type_matrix_matches_pg() {
 }
 
 #[test]
-fn f4_temporal_cast_matrix_matches_pg_cast() {
+fn temporal_cast_matrix_matches_pg_cast() {
     let e = Engine::in_memory();
     // pg_cast forbids these (42846); esuyo used to silently allow them.
     for sql in [
@@ -158,7 +158,7 @@ fn f4_temporal_cast_matrix_matches_pg_cast() {
 }
 
 #[test]
-fn f6_make_time_and_make_interval_named_args() {
+fn make_time_and_make_interval_named_args() {
     let e = Engine::in_memory();
     let mt = one(&e, "SELECT make_time(13,45,30.5)::text");
     assert!(mt.starts_with("13:45:30"), "make_time: {mt}");
@@ -172,7 +172,7 @@ fn f6_make_time_and_make_interval_named_args() {
 }
 
 #[test]
-fn f7_unsupported_unit_sqlstate_conditions() {
+fn unsupported_unit_sqlstate_conditions() {
     let e = Engine::in_memory();
     // date_trunc('epoch'|'julian'|'isoyear', …) is 22023 in PG (not 0A000).
     for f in ["epoch", "julian", "isoyear"] {
@@ -188,7 +188,7 @@ fn f7_unsupported_unit_sqlstate_conditions() {
 }
 
 #[test]
-fn f8_justify_canonical_form() {
+fn justify_canonical_form() {
     let e = Engine::in_memory();
     assert_eq!(
         one(
@@ -209,7 +209,7 @@ fn f8_justify_canonical_form() {
 #[test]
 fn epoch_extract_keeps_microsecond_for_pre_epoch_instants() {
     // PG18: -157668954.000001. `ns as f64 / 1e9` gave -157668954.00000098
-    // (tz7 differential, 1 of 824 expressions).
+    // (differential, 1 of 824 expressions).
     let e = Engine::in_memory();
     assert_eq!(
         one(
@@ -228,7 +228,7 @@ fn epoch_extract_keeps_microsecond_for_pre_epoch_instants() {
 }
 
 #[test]
-fn f11_out_of_range_message_states_exact_bounds() {
+fn out_of_range_message_states_exact_bounds() {
     let e = Engine::in_memory();
     // The old message claimed support from 1677-09-21 00:00:00, a value
     // the i64-nanosecond representation rejects (22008). The message
@@ -257,7 +257,7 @@ fn f11_out_of_range_message_states_exact_bounds() {
 }
 
 #[test]
-fn f12_pg_type_catalog_has_interval_date_time_rows() {
+fn pg_type_catalog_has_interval_date_time_rows() {
     // pgjdbc `getObject()` on an interval column throws
     // `Cannot invoke "String.endsWith(String)" because "pgTypeName"
     // is null`: it resolves the column OID (1186) through pg_type,
@@ -277,7 +277,7 @@ fn f12_pg_type_catalog_has_interval_date_time_rows() {
 
 #[cfg(feature = "server")]
 #[tokio::test]
-async fn f10_backend_pid_is_the_registry_and_cancel_pid() {
+async fn backend_pid_is_the_registry_and_cancel_pid() {
     // SCRAM (the production default) assigns the wire pid only after the
     // SASL exchange; the registry must use that same pid, not 0.
     use esuyo_tsdb::pg::{AuthMode, PgConfig};
@@ -309,8 +309,8 @@ async fn f10_backend_pid_is_the_registry_and_cancel_pid() {
         });
         client
     }
-    let a = connect(port, "tz6-a").await;
-    let b = connect(port, "tz6-b").await;
+    let a = connect(port, "zone-a").await;
+    let b = connect(port, "zone-b").await;
     // Force registration (it is lazy on the first statement).
     a.simple_query("SELECT 1").await.unwrap();
     b.simple_query("SELECT 1").await.unwrap();
@@ -321,7 +321,7 @@ async fn f10_backend_pid_is_the_registry_and_cancel_pid() {
         .get(0);
     let reg_a: i64 = a
         .query_one(
-            "SELECT pid FROM pg_stat_activity WHERE application_name='tz6-a'",
+            "SELECT pid FROM pg_stat_activity WHERE application_name='zone-a'",
             &[],
         )
         .await
@@ -333,7 +333,7 @@ async fn f10_backend_pid_is_the_registry_and_cancel_pid() {
         "pg_backend_pid must equal the pg_stat_activity pid"
     );
     // A sibling must be able to cancel the registered pid; the old
-    // pid-0 registry row made this always false (F10).
+    // pid-0 registry row made this always false.
     let sibling_cancel: bool = b
         .query_one(&format!("SELECT pg_cancel_backend({pid_a})"), &[])
         .await

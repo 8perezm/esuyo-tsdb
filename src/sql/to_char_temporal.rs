@@ -1,5 +1,5 @@
 //! Temporal `to_char(timestamp/date/time/timestamptz/interval, fmt)`
-//! (review tz4/R3), verified against a live PostgreSQL 18 oracle.
+//!, verified against a live PostgreSQL 18 oracle.
 //!
 //! PostgreSQL's format parser is greedy-longest-match with strict
 //! case rules, all reproduced here:
@@ -23,7 +23,7 @@
 //! timestamps render `TZ` empty and `OF` as `+00`; dates take
 //! `TZ`/`OF` from the session zone at local midnight; timestamptz
 //! renders in the session zone (abbreviation computed lazily —
-//! only when a `TZ` pattern appears, tz4/R6). `time` and
+//! only when a `TZ` pattern appears). `time` and
 //! `interval` use PG's fake `pg_tm` (year = trunc(months/12),
 //! mon = remainder, day = days, signed truncating time
 //! components) and reject `MONTH`/`MON`/`DAY`/`DY`/`D`/`ID`/
@@ -408,12 +408,12 @@ fn format_of(off: i32) -> String {
     }
 }
 
-/// Format a temporal value with `to_char` semantics (tz4/R3).
+/// Format a temporal value with `to_char` semantics.
 pub(crate) fn to_char_temporal(kind: &TcKind, fmt: &str) -> Result<Value> {
     let tm = build_tm(kind);
     let bytes = fmt.as_bytes();
     let mut out = String::with_capacity(fmt.len() + 16);
-    // Lazily resolved zone abbreviation (tz4/R6): only computed
+    // Lazily resolved zone abbreviation: only computed
     // when a `TZ` token actually appears.
     let mut abbrev_cache: Option<String> = None;
     let mut i = 0usize;

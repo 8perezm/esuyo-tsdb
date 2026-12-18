@@ -203,7 +203,7 @@ fn time_fields_match_python_reference() {
             Some("1796984430.123456"),
         ])]
     );
-    // date_part always returns float8 (integral values render without .0).
+    // date_part always returns float8 (integral values render without.0).
     assert_eq!(one(&e, &format!("SELECT date_part('dow', {ts})")), "5");
     assert_eq!(
         one(&e, &format!("SELECT date_part('milliseconds', {ts})")),
@@ -259,7 +259,7 @@ fn time_construction_and_formatting() {
         ),
         "2027-01-01 00:00:00"
     );
-    // Both to_timestamp overloads return timestamptz (F2).
+    // Both to_timestamp overloads return timestamptz.
     assert_eq!(
         one(&e, "SELECT to_timestamp(1796984430.123456)"),
         "2026-12-11 10:20:30.123456+00"
@@ -319,7 +319,7 @@ fn bad_units_and_format_codes_are_refused() {
     assert!(err(&e, &format!("SELECT time_bucket('5 fortnights', {ts})")).contains("unit"));
     assert!(err(&e, &format!("SELECT date_bin('', {ts}, {ts})")).contains("interval"));
     // `Q` (quarter) is a valid to_char code since time zones round 3.
-    // Unknown to_char words render literally, as in PG (tz4/R3).
+    // Unknown to_char words render literally, as in PG.
     assert_eq!(
         one(&e, &format!("SELECT to_char({ts}, 'YYYY-ZZZZ')")),
         "2026-ZZZZ"
@@ -548,8 +548,8 @@ async fn simple_and_extended_protocol_describe_types() {
 }
 
 #[test]
-fn tz5_f6_f7_to_char_fx_and_milliseconds() {
-    // F6: trailing FX is the empty string (no internal error); FXYYYY works.
+fn to_char_fx_and_milliseconds() {
+    // trailing FX is the empty string (no internal error); FXYYYY works.
     let e = Engine::in_memory();
     assert_eq!(
         one(
@@ -570,8 +570,8 @@ fn tz5_f6_f7_to_char_fx_and_milliseconds() {
         "2024"
     );
     assert_eq!(one(&e, "SELECT to_char(DATE '2024-06-15', 'FX')"), "");
-    // F7: `MILLISECONDS` is not a PG token; greedy tokenization gives
-    // MI (minute 30) + literal "LL" + SS (second 45) + ... exactly as PG18.
+    // `MILLISECONDS` is not a PG token; greedy tokenization gives
+    // MI (minute 30) + literal "LL" + SS (second 45) +... exactly as PG18.
     assert_eq!(
         one(
             &e,

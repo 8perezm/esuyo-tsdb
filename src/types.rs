@@ -562,6 +562,7 @@ impl ColumnDef {
 
     /// Whether this column is a SQL `DATE`. Physically it is a TIMESTAMP
     /// at UTC midnight; the typmod marker is what distinguishes it.
+    #[inline]
     pub fn is_date(&self) -> bool {
         self.ty == ColumnType::Timestamp && self.typmod == DATE_TYPMOD
     }
@@ -569,12 +570,14 @@ impl ColumnDef {
     /// Whether this is a SQL `TIME` (time of day). Physically it is
     /// 8-byte nanoseconds since midnight; the typmod marker is what
     /// distinguishes it.
+    #[inline]
     pub fn is_time(&self) -> bool {
         self.ty == ColumnType::Timestamp && self.typmod == TIME_TYPMOD
     }
 
     /// Whether this is a SQL `TIMESTAMPTZ`. Physically it is the
     /// usual UTC epoch nanoseconds (the instant).
+    #[inline]
     pub fn is_timestamptz(&self) -> bool {
         self.ty == ColumnType::Timestamp && self.typmod == TIMESTAMPTZ_TYPMOD
     }
@@ -582,6 +585,7 @@ impl ColumnDef {
     /// Whether this column is the designated-timestamp kind (an ordinary
     /// TIMESTAMP or TIMESTAMPTZ, not a DATE or TIME). DATE and TIME
     /// columns never key daily partitions.
+    #[inline]
     pub fn is_timestamp_column(&self) -> bool {
         self.ty == ColumnType::Timestamp && self.typmod != DATE_TYPMOD && self.typmod != TIME_TYPMOD
     }

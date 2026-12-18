@@ -457,7 +457,7 @@ pub(crate) fn existing_key_set(
 // Expression transforms (ON CONFLICT / UPDATE … FROM / DELETE … USING)
 // ---------------------------------------------------------------------------
 
-/// Retag a storage-ns temporal value by its column type (tz9): row
+/// Retag a storage-ns temporal value by its column type: row
 /// values read back from storage travel as `Value::Timestamp`, but a
 /// TIMESTAMPTZ/DATE/TIME column's ns is an instant / day / time-of-day,
 /// not naive wall time — synthetic `col = literal` predicates built
@@ -490,7 +490,7 @@ pub(crate) fn substitute_excluded(expr: &Expr, offset: usize, replacement: &[Val
                     .get(idx - offset)
                     .cloned()
                     .unwrap_or(Value::Null);
-                // tz9: row values travel as plain `Value::Timestamp`
+                // row values travel as plain `Value::Timestamp`
                 // storage ns; retag by the column type so a
                 // TIMESTAMPTZ/DATE/TIME column's literal does not read
                 // as naive wall time in mixed temporal compares.
@@ -645,7 +645,7 @@ fn column_equals(schema: &[ColumnDef], idx: usize, value: &Value, null_safe: boo
         name: def.name.clone(),
         ty: SqlType::from_column_def(def),
     };
-    // tz9: retag the literal by the column type (see
+    // retag the literal by the column type (see
     // `tag_temporal_value`): storage ns for a TIMESTAMPTZ/DATE/TIME
     // column must not read as naive wall time.
     let lit = Expr::Literal(tag_temporal_value(value.clone(), col.ty()));
@@ -1030,7 +1030,7 @@ pub(crate) fn pk_lookup_sql(
 // (all-or-nothing on leader, restart replay, and every follower).
 // While capture is active on this thread, the leader record seams
 // (`log_and_apply_locked`, the pipelined INSERT submit/finish, Raft
-// `pipeline_submit`/`propose_blocking`) push their `RecordKind`s
+// `pipeline_submit`/`propose_blocking`) push their `RecordKind` s
 // into the capture buffer INSTEAD of logging/applying them. The
 // statement then flushes once ([`crate::sql::exec`] `flush_capture`):
 // one Batch frame logged and applied under the repl write lock

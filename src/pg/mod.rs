@@ -1325,7 +1325,7 @@ impl StartupHandler for EnumStartupHandler {
             // Register only once ReadyForQuery: with SCRAM the wire
             // pid is assigned only after the SASL exchange, so
             // registering in an earlier auth round would give
-            // pg_stat_activity a pid-0 row (tz6 F10). `handle_sql`
+            // pg_stat_activity a pid-0 row. `handle_sql`
             // also registers lazily on the first statement.
             register_pg_session(client);
         }
@@ -1455,7 +1455,7 @@ struct SessionState {
     skip_until_sync: bool,
     /// Sequence number assigned to the next deferred execute in
     /// this sync cycle (reset at Sync / simple Query). Describe
-    /// markers and batch `first_seq`s are expressed in it.
+    /// markers and batch `first_seq` s are expressed in it.
     deferred_execute_seq: usize,
     /// Pending deferred Describe(portal) responses (Phase 7d,
     /// Bug #16): execute sequence numbers whose NoData must be
@@ -1618,7 +1618,7 @@ where
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum SessionCmd {
     Set(Vec<(String, String)>),
-    /// `SET LOCAL ...`: transactional-scope only (review N21).
+    /// `SET LOCAL...`: transactional-scope only.
     SetLocal(Vec<(String, String)>),
     /// `SET ROLE` / `SET SESSION AUTHORIZATION` / `RESET ROLE`: falls
     /// through to the engine, which owns role-session identity.
@@ -2364,7 +2364,7 @@ fn map_engine_error(e: &EngineError) -> ErrorInfo {
         {
             // PostgreSQL reports malformed json/jsonb input, and malformed
             // literal/parameter input phrased by the engine as
-            // "invalid long literal: ...", as 22P02
+            // "invalid long literal:...", as 22P02
             // (invalid_text_representation), not a generic type error
             // (review round 2: deferred INSERT decode must match PG).
             "22P02"
@@ -2390,7 +2390,7 @@ fn map_engine_error(e: &EngineError) -> ErrorInfo {
             }
         }
         // PostgreSQL: a well-formed datetime literal whose field
-        // values are impossible (month 13, hour 25, ...) is 22008
+        // values are impossible (month 13, hour 25,...) is 22008
         // (datetime_field_overflow), as is a value outside the
         // representable timestamp range.
         EngineError::TypeError(msg)
@@ -2570,7 +2570,7 @@ fn field_format(format: Option<&Format>, idx: usize) -> FieldFormat {
 }
 
 /// PostgreSQL element OID for an array type OID this engine models
-/// (`1007` -> 23 for `_int4`, ...); `None` for non-encodable arrays.
+/// (`1007` -> 23 for `_int4`,...); `None` for non-encodable arrays.
 fn pg_array_elem_oid(array_oid: u32) -> Option<u32> {
     Some(match array_oid {
         1000 => 16,        // _bool
@@ -4442,7 +4442,7 @@ where
 /// (scripts/review_limits7/pg_settings_dump.py), lower-cased and sorted;
 /// the same names (original case) are in tests/pg_user_settable.txt.
 /// fix: the round-1 hand list missed 38
-/// of these (work_mem, jit, enable_*, ...) — a compatibility regression
+/// of these (work_mem, jit, enable_*,...) — a compatibility regression
 /// vs main/PG. Accepted-but-unimplemented names are stored for SHOW
 /// with no effect, exactly as on main.
 const PG_USER_SETTABLE_NAMES: &[&str] = &[
@@ -5628,7 +5628,7 @@ where
     // reports, what CancelRequest uses, and what we register here for
     // pg_stat_activity / pg_cancel_backend / pg_terminate_backend.
     // (SCRAM assigns the pid after startup, so registration must be
-    // lazy — see review-tz6 F10.)
+    // lazy.)
     register_pg_session(client);
     let sessions = crate::sql::sessions::registry();
     if sessions.is_terminated(backend_pid) {
@@ -5761,7 +5761,7 @@ impl Drop for StreamStatementRecorder {
 }
 
 /// Log preview for one statement: first 500 chars, but truncated at
-/// the first standalone `PASSWORD` keyword so `CREATE/ALTER ROLE ...
+/// the first standalone `PASSWORD` keyword so `CREATE/ALTER ROLE...
 /// PASSWORD '<pw>'` literals never reach the log in plaintext.
 /// (A false positive — e.g. the word inside a string literal — only
 /// shortens the log line.)
@@ -6568,8 +6568,8 @@ where
                     )));
                 }
             }
-            // `INSERT ... RETURNING` (pgjdbc generated keys) and
-            // `DELETE ... RETURNING` both produce rows, but keep their
+            // `INSERT... RETURNING` (pgjdbc generated keys) and
+            // `DELETE... RETURNING` both produce rows, but keep their
             // DML command tags (`INSERT 0 n` / `DELETE n`) instead of
             // SELECT's. Both the simple and extended protocol reach this
             // arm through `handle_sql_inner`.
@@ -7248,7 +7248,7 @@ where
     }
 }
 
-/// Column definitions for a projected SELECT used by `COPY (SELECT ...)`.
+/// Column definitions for a projected SELECT used by `COPY (SELECT...)`.
 /// The COPY encoders only need the column type (binary field codec) and
 /// name (CSV/TEXT header), so a planner output type converts directly.
 fn copy_out_column_defs(sel: &crate::sql::plan::SelectPlan) -> Vec<crate::types::ColumnDef> {
@@ -7436,9 +7436,9 @@ where
 /// Execute a COPY TO STDOUT as a SELECT over the target columns and
 /// encode the result rows in the requested wire format.
 ///
-/// Plain table COPY and simple `COPY (SELECT ...)` (projection + WHERE)
+/// Plain table COPY and simple `COPY (SELECT...)` (projection + WHERE)
 /// stream in bounded memory over a consistent partition snapshot.
-/// Shapes that need the whole result (ORDER BY, GROUP BY, ...) keep the
+/// Shapes that need the whole result (ORDER BY, GROUP BY,...) keep the
 /// original materialise-then-encode path. Both paths check the statement
 /// cancellation token. Live subscriptions are handed to
 /// [`subscription_response`] before any of this runs.
@@ -8320,7 +8320,7 @@ where
                 let set_owned = set.clone();
                 let engine = inner.engine.clone();
                 let tok = token.clone();
-                // tz9: carry the session zone into the blocking
+                // carry the session zone into the blocking
                 // thread (its thread-local would default to UTC and
                 // mis-read every naive temporal parameter).
                 let zone_name = resolve_session_zone_name(&session);
@@ -8374,7 +8374,7 @@ where
             let hints_owned = d.param_oids.clone();
             let sets_owned = d.sets.clone();
             let tok = token.clone();
-            // tz9: carry the session zone into the coalesced batch
+            // carry the session zone into the coalesced batch
             // thread (see the sequential fallback above).
             let zone_name = resolve_session_zone_name(&session);
             let handle = tokio::task::spawn_blocking(move || {
@@ -10803,7 +10803,7 @@ mod tests {
             )),
             "22023"
         );
-        // review tz5 F4/F5: out-of-range datetime fields / timestamps are
+        // out-of-range datetime fields / timestamps are
         // 22008 (datetime_field_overflow / datetime_value_out_of_range).
         for msg in [
             "timestamp out of range: \"0044-06-15 12:00:00 BC\" (supported range is 1677-09-21 00:12:43.145224193 to 2262-04-11 23:47:16.854775807)",

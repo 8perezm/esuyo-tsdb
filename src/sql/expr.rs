@@ -4,11 +4,11 @@
 //! typed [`Expr`] tree defined here (resolving columns to schema indexes,
 //! checking types, registering aggregates). The executor then calls
 //! [`eval_expr`] per 64Ki-row chunk: column references borrow the
-//! partition's typed slices directly (`&[i64]`, `&[f64]`, `&[u32]`, ...),
+//! partition's typed slices directly (`&[i64]`, `&[f64]`, `&[u32]`,...),
 //! operators loop over those slices producing one owned vector per
 //! intermediate result, and no per-row `Value` boxing or allocation
 //! happens on the hot paths (symbol equality resolves its literal to a
-//! dictionary index once per chunk and compares `u32`s). Scalar helpers
+//! dictionary index once per chunk and compares `u32` s). Scalar helpers
 //! ([`ScalarRef`], [`apply_binary_scalar`], [`apply_function_scalar`])
 //! are shared between vector evaluation and grouped-expression
 //! evaluation ([`eval_group_expr`]).
@@ -245,7 +245,7 @@ impl AggFunc {
         matches!(self, AggFunc::Ext(_))
     }
 
-    /// Ordered-set aggregate (`percentile_* ... WITHIN GROUP`): the
+    /// Ordered-set aggregate (`percentile_*... WITHIN GROUP`): the
     /// primary argument is the `ORDER BY` value and `extra_args[0]`
     /// holds the fraction.
     pub fn is_ordered_set(self) -> bool {
@@ -278,7 +278,7 @@ impl AggFunc {
 pub enum Expr {
     /// A constant literal.
     Literal(Value),
-    /// The SQL `DEFAULT` keyword in an `INSERT ... VALUES` cell. Resolved
+    /// The SQL `DEFAULT` keyword in an `INSERT... VALUES` cell. Resolved
     /// by the ingest builder from the target column's declared default
     /// (including serial `nextval`); never evaluated as a scalar.
     Default,
@@ -349,7 +349,7 @@ pub enum Expr {
         /// Case-insensitive (`ILIKE`).
         case_insensitive: bool,
     },
-    /// `CASE [operand] WHEN ... THEN ... [ELSE ...] END`
+    /// `CASE [operand] WHEN... THEN... [ELSE...] END`
     Case {
         /// Optional simple-case operand.
         operand: Option<Box<Expr>>,
@@ -399,7 +399,7 @@ pub enum Expr {
         /// `true` for `IS NOT DISTINCT FROM` (null-safe equality).
         negated: bool,
     },
-    /// `(SELECT ...)` scalar subquery (uncorrelated; rewritten to a
+    /// `(SELECT...)` scalar subquery (uncorrelated; rewritten to a
     /// literal by the executor before evaluation).
     ScalarSubquery {
         /// Inner query plan.
@@ -407,7 +407,7 @@ pub enum Expr {
         /// Result type (first output column of the inner query).
         ty: SqlType,
     },
-    /// `expr [NOT] IN (SELECT ...)` (uncorrelated; rewritten to an
+    /// `expr [NOT] IN (SELECT...)` (uncorrelated; rewritten to an
     /// [`Expr::InList`] of literals by the executor).
     InSubquery {
         /// Left-hand expression.
@@ -428,7 +428,7 @@ pub enum Expr {
         /// Result type.
         ty: SqlType,
     },
-    /// `left <op> ANY/ALL (SELECT ...)` (uncorrelated; rewritten by
+    /// `left <op> ANY/ALL (SELECT...)` (uncorrelated; rewritten by
     /// the executor to an OR/AND chain of comparisons against the
     /// materialised rows, preserving NULL three-valued logic).
     AnyAllSubquery {
@@ -443,7 +443,7 @@ pub enum Expr {
         /// Element type (the subquery's single output column type).
         elem_ty: SqlType,
     },
-    /// `[NOT] EXISTS (SELECT ...)` (uncorrelated; rewritten to a
+    /// `[NOT] EXISTS (SELECT...)` (uncorrelated; rewritten to a
     /// boolean literal by the executor).
     Exists {
         /// Inner query plan.
@@ -1291,10 +1291,10 @@ pub fn compare_values(a: &Value, b: &Value, dict: &SymSnapshot) -> Ordering {
 }
 
 /// Parse integer input text for a cast to `type_name` (`integer`,
-/// `bigint`, ...), classifying failures exactly like PostgreSQL: a
+/// `bigint`,...), classifying failures exactly like PostgreSQL: a
 /// syntactically valid integer that does not fit `i64` is `22003`
-/// ("value ... is out of range for type ...", via [`Error::Overflow`]);
-/// anything else is `22P02` (`invalid input syntax for type ...`).
+/// ("value... is out of range for type...", via [`Error::Overflow`]);
+/// anything else is `22P02` (`invalid input syntax for type...`).
 /// Range checks against narrower widths happen in the caller via
 /// `checked_int`/`checked_short` (also `22003`).
 pub(crate) fn parse_int_input(t: &str, type_name: &str) -> Result<i64> {
@@ -1880,7 +1880,7 @@ fn cast_expr_scalar(
     }
     // pg_cast allows time -> interval (implicit) and interval -> time
     // (assignment). TIME travels as a Timestamp scalar, so the source
-    // type is the only place that distinction survives (F4).
+    // type is the only place that distinction survives.
     if source == SqlType::Time && target == SqlType::Interval {
         return match s {
             ScalarRef::Null => Ok(Value::Null),
@@ -2758,7 +2758,7 @@ thread_local! {
 
 /// The attnum-th (1-based) column/expression of the index whose
 /// canonical definition SQL is `def`
-/// ("CREATE [UNIQUE] INDEX ... ({cols})"), for
+/// ("CREATE [UNIQUE] INDEX... ({cols})"), for
 /// `pg_get_indexdef(oid, attnum)` — PostgreSQL returns just the
 /// indexed column/expression there, not the full CREATE INDEX
 /// text (pgjdbc's getIndexInfo on pre-17 servers reads
@@ -3100,7 +3100,7 @@ pub fn apply_function_scalar(
                 // PostgreSQL `round(float8)` uses `rint` (ties to
                 // even), matching the float->int cast rule in
                 // `float_to_i64_round`; the long path below keeps
-                // ties-away-from-zero like PG `round(numeric, ...)`.
+                // ties-away-from-zero like PG `round(numeric,...)`.
                 Ok(float_value((xf * factor).round_ties_even() / factor))
             } else if matches!(ty, SqlType::Numeric(_)) || scalar_is_decimal_family(x) {
                 // PG `round(numeric[, s])` rounds half away from zero.
@@ -3521,7 +3521,7 @@ pub fn apply_function_scalar(
             if zone_arg.is_null() || ts.is_null() {
                 return Ok(Value::Null);
             }
-            // Borrowed text view + cached parse (tz4/R6): this arm
+            // Borrowed text view + cached parse: this arm
             // runs per row; `parse_zone` itself caches by name.
             let zone_name = scalar_text_cow(zone_arg, dict).unwrap_or_default();
             let zone = tz::parse_zone_explicit(&zone_name)?;
@@ -3568,7 +3568,7 @@ pub fn apply_function_scalar(
                 return Ok(Value::Null);
             }
             let field_text = scalar_to_text_string(field, dict).unwrap_or_default();
-            // Reject field×type combinations PostgreSQL rejects (F3).
+            // Reject field×type combinations PostgreSQL rejects.
             super::value::validate_extract_unit(
                 &field_text,
                 arg_tys.get(1).copied().unwrap_or(SqlType::Null),
@@ -3590,7 +3590,7 @@ pub fn apply_function_scalar(
             }
             let ns = scalar_to_timestamp(ts)?.unwrap_or(0);
             // TIMESTAMPTZ fields (except `epoch`) read the session-zone
-            // wall clock, as in PostgreSQL (tz4/R5).
+            // wall clock, as in PostgreSQL.
             let is_tstz = matches!(arg_tys.get(1).copied(), Some(SqlType::TimestampTz));
             let float_ns = if is_tstz && !field_text.trim().eq_ignore_ascii_case("epoch") {
                 tz::current_zone().utc_to_wall(ns)
@@ -4538,7 +4538,7 @@ pub fn apply_function_scalar(
         "pg_get_functiondef" => {
             // pg_proc is empty in this engine, so every function lookup
             // misses — the same outcome psql \sf expects for an unknown
-            // function name ("function ... does not exist").
+            // function name ("function... does not exist").
             let x = args.first().copied().unwrap_or(ScalarRef::Null);
             if x.is_null() {
                 return Ok(Value::Null);
@@ -6404,7 +6404,7 @@ pub(crate) fn const_coeff_at_scale(v: &Value, scale: i32) -> ConstCoeff {
 /// Typed comparison producing a tri-state mask (1 = true, 0 = false,
 /// -1 = NULL). Returns `Ok(None)` when no typed kernel applies and the
 /// caller should use the generic scalar path (mixed column-vs-column
-/// numeric types, timestamp-vs-text, symbol ordering, ...).
+/// numeric types, timestamp-vs-text, symbol ordering,...).
 pub(crate) fn cmp_tri(
     op: BinaryOp,
     lv: &Vector<'_>,
@@ -6650,7 +6650,7 @@ fn typed_arith(
     result_ty: SqlType,
     len: usize,
 ) -> Option<Result<Vector<'static>>> {
-    // DATE operands are carried type-erased as midnight `TimestampVec`s, so
+    // DATE operands are carried type-erased as midnight `TimestampVec` s, so
     // `i64_col` would happily feed their nanoseconds to the integer kernel.
     // `date - date` is typed `Int` but means whole *days* (see
     // `apply_binary_scalar`'s `date_diff_days` arm); raw subtraction not
@@ -7448,7 +7448,7 @@ pub fn eval_tri(expr: &Expr, chunk: &ChunkView<'_>) -> Result<Vec<i8>> {
         {
             let lv = eval_expr(left, chunk)?;
             let rv = eval_expr(right, chunk)?;
-            // tz9: the typed kernel compares raw ns, which is only
+            // the typed kernel compares raw ns, which is only
             // sound when both sides share a temporal kind. A mixed
             // TIMESTAMPTZ vs TIMESTAMP/DATE compare must go through
             // the scalar path, which applies the session-zone
@@ -7479,7 +7479,7 @@ pub fn eval_tri(expr: &Expr, chunk: &ChunkView<'_>) -> Result<Vec<i8>> {
             for e in list {
                 elems.push(eval_expr(e, chunk)?);
             }
-            // tz9: mixed TIMESTAMPTZ vs TIMESTAMP/DATE IN lists compare
+            // mixed TIMESTAMPTZ vs TIMESTAMP/DATE IN lists compare
             // through the session zone, not raw ns.
             let mixed_temporal = (expr.ty() == SqlType::TimestampTz
                 && list
@@ -7546,7 +7546,7 @@ pub fn eval_tri(expr: &Expr, chunk: &ChunkView<'_>) -> Result<Vec<i8>> {
             let xv = eval_expr(expr, chunk)?;
             let lov = eval_expr(low, chunk)?;
             let hiv = eval_expr(high, chunk)?;
-            // tz9: mixed TIMESTAMPTZ vs TIMESTAMP/DATE bounds must not
+            // mixed TIMESTAMPTZ vs TIMESTAMP/DATE bounds must not
             // take the raw-ns kernel; force the scalar fallback below
             // (which converts through the session zone).
             let mixed_temporal = (expr.ty() == SqlType::TimestampTz
@@ -8125,7 +8125,7 @@ pub fn eval_expr<'a>(expr: &Expr, chunk: &ChunkView<'a>) -> Result<Vector<'a>> {
             };
             // Vectorised AT TIME ZONE / timezone(zone, ts) with a
             // constant zone and a timestamp column: parse the zone once
-            // per chunk and convert the slice directly (review tz5 perf:
+            // per chunk and convert the slice directly (perf:
             // keep per-row AT TIME ZONE within the per-row budget).
             if (name == "__at_time_zone" || name == "timezone")
                 && arg_vecs.len() == 2
@@ -8260,7 +8260,7 @@ pub fn eval_expr<'a>(expr: &Expr, chunk: &ChunkView<'a>) -> Result<Vector<'a>> {
                     && !field.trim().eq_ignore_ascii_case("timezone")
                 {
                     // `epoch` is the true instant; julian/second/ms/us
-                    // read the session-zone wall clock (tz4/R5).
+                    // read the session-zone wall clock.
                     let use_wall = !field.trim().eq_ignore_ascii_case("epoch");
                     let mut out: Vec<Option<Decimal>> = Vec::with_capacity(chunk.len);
                     for i in 0..chunk.len {
@@ -8667,7 +8667,7 @@ fn eval_binary(
     chunk: &ChunkView<'_>,
 ) -> Result<Vector<'static>> {
     // Typed kernels first: comparisons and arithmetic over typed
-    // columns never build per-row `Value`s. Zoned/interval types skip
+    // columns never build per-row `Value` s. Zoned/interval types skip
     // the kernels (they compare/convert through the session zone);
     // the scalar path below implements their semantics exactly.
     let zoned = matches!(
