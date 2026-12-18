@@ -1,7 +1,0 @@
-F2F4 label=main admin={'F2_table_level_pk_unique_check': ('err', ('0A000', 'unsupported SQL: table constraints in CREATE TABLE')), 'F2_control_column_level_pk': ('ok', None), 'F4_create_in_public': ('ok', None)}
-F2F4 label=main alice={'F2_table_level_pk_unique_check': ('err', ('0A000', 'unsupported SQL: table constraints in CREATE TABLE')), 'F2_control_column_level_pk': ('err', ('42P07', 'table already exists: "cons2"')), 'F4_create_in_public': ('ok', None)}
-F2F4 label=fixed admin={'F2_table_level_pk_unique_check': ('err', ('0A000', 'unsupported SQL: table constraints in CREATE TABLE')), 'F2_control_column_level_pk': ('ok', None), 'F4_create_in_public': ('ok', None)}
-F2F4 label=fixed alice={'F2_table_level_pk_unique_check': ('err', ('0A000', 'unsupported SQL: table constraints in CREATE TABLE')), 'F2_control_column_level_pk': ('err', ('42P07', 'table already exists: "cons2"')), 'F4_create_in_public': ('ok', None)}
-F2F4 label=pgoracle admin={'F2_table_level_pk_unique_check': ('ok', None), 'F2_control_column_level_pk': ('ok', None), 'F4_create_in_public': ('ok', None)}
-F2F4 label=pgoracle alice={'F2_table_level_pk_unique_check': ('err', ('42501', 'permission denied for schema public')), 'F2_control_column_level_pk': ('err', ('42501', 'permission denied for schema public')), 'F4_create_in_public': ('err', ('42501', 'permission denied for schema public'))}
-F2F4 DONE
