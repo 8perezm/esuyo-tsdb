@@ -952,7 +952,10 @@ async fn r11_move_scroll_and_autocommit_errors() {
         .await
         .expect_err("DECLARE outside a transaction must be refused");
     assert!(query_err(&err).contains("25p01"), "{err:?}");
-    assert_eq!(rows(&client, "SELECT 1").await, vec![vec![Some("1".to_string())]]);
+    assert_eq!(
+        rows(&client, "SELECT 1").await,
+        vec![vec![Some("1".to_string())]]
+    );
 
     // An error aborts the block, so each negative case gets a fresh one.
     client.simple_query("BEGIN").await.expect("begin");
