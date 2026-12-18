@@ -14,7 +14,7 @@ Everything the owner changes from time to time is in this table. No other file, 
 
 | Setting | Value | Since | Owner's words / note |
 |---|---|---|---|
-| **Target number of live workers** | **6** | 2026-12-17 | "Increase sub agents to 6. Maintain 6 live sub agents at all times." (was 4) |
+| **Target number of live workers** | **7** | 2026-12-18 | "We will be running with 7 agents until the task [moving developer documents out of ./docs into the private repository] is completed." TEMPORARY: return to 6 when the docs-split job is merged. (was 6) |
 | Main model for building | `opencode-go/muse-ember-1.1` (`#high` normal, `#xhigh` hardest) | 2026-12-17 | "Use Ember for most of the work" |
 | Review model | `opencode-go/hy4-flash` (`#high`) | 2026-12-17 | "Use hy4 for reviews" |
 | Last-resort model | `opencode-go/deepseek-v4.1-flash` (weekday starts only 04-06 and 10-01 UTC; weekends any time) | 2026-12-17 | "Use DeepSeek as a last resort"; not used on 2026-12-17 |
