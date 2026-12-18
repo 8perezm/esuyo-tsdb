@@ -1,4 +1,4 @@
-//! Regression tests for the catalog review (docs/review-catalog.md).
+//! Regression tests for the catalog review .
 //!
 //! Every query here is a verbatim client query (SQLAlchemy 2.x / pgjdbc
 //! 42.x / psql 16) or the exact minimal repro from the review. They run
@@ -180,12 +180,23 @@ async fn pk_backing_index_visible_in_pg_class() {
         "SELECT conname,conindid FROM pg_constraint WHERE conrelid=(SELECT oid FROM pg_class WHERE relname='kk')",
     )
     .await;
-    assert_eq!(r.len(), 1, "pg_constraint row: {r:?}");
-    assert_eq!(r[0][0].as_deref(), Some("kk_pkey"));
+    // PG 18 catalogues a separate NOT NULL constraint row for the
+    // PK column (`kk_id_not_null`, contype 'n') alongside the PK
+    // row; oracle-verified against PG 18.7.
+    assert_eq!(r.len(), 2, "pg_constraint row: {r:?}");
+    let pk = r
+        .iter()
+        .find(|row| row[0].as_deref() == Some("kk_pkey"))
+        .expect("kk_pkey row");
     assert_eq!(
-        r[0][1].as_deref().unwrap_or("").parse::<i64>().ok(),
+        pk[1].as_deref().unwrap_or("").parse::<i64>().ok(),
         Some(idx_oid),
         "conindid must equal the index oid"
+    );
+    assert!(
+        r.iter()
+            .any(|row| row[0].as_deref() == Some("kk_id_not_null")),
+        "kk_id_not_null row: {r:?}"
     );
 }
 
@@ -237,11 +248,22 @@ async fn index_and_constraint_definitions() {
         "SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE conrelid=(SELECT oid FROM pg_class WHERE relname='kk')",
     )
     .await;
-    assert_eq!(r.len(), 1, "constraintdef row: {r:?}");
-    let def = r[0][0].as_deref().unwrap_or("");
+    // Two rows: the PK definition and the separate NOT NULL
+    // definition for the PK column (PG 18 behaviour).
+    assert_eq!(r.len(), 2, "constraintdef row: {r:?}");
+    let defs: Vec<&str> = r
+        .iter()
+        .map(|row| row[0].as_deref().unwrap_or(""))
+        .collect();
     assert!(
-        def.contains("PRIMARY KEY") && def.contains("id"),
-        "constraintdef: {def}"
+        defs.iter()
+            .any(|d| d.contains("PRIMARY KEY") && d.contains("id")),
+        "constraintdefs: {defs:?}"
+    );
+    assert!(
+        defs.iter()
+            .any(|d| d.contains("NOT NULL") && d.contains("id")),
+        "constraintdefs: {defs:?}"
     );
 }
 

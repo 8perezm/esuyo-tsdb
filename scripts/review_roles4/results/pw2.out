@@ -1,0 +1,49 @@
+{
+ "OK": 14,
+ "INFO": 1
+}
+[OK      ] empty password / login with ''
+    PG=['err', '?????', 'connection failed: connection to server at "127.0.0.1", port 19900 failed: fe_sendauth: no password supplied']
+    ES=['err', '?????', 'connection failed: connection to server at "127.0.0.1", port 19910 failed: fe_sendauth: no password supplied']  
+[OK      ] empty password / login with wrong 'x'
+    PG=['err', '?????', 'connection failed: connection to server at "127.0.0.1", port 19900 failed: FATAL:  password authentication failed for user "p_empty"']
+    ES=['err', '?????', 'connection failed: connection to server at "127.0.0.1", port 19910 failed: FATAL:  password authentication failed for user "p_empty"']  
+[OK      ] NULL password / login with 'anything'
+    PG=['err', '?????', 'connection failed: connection to server at "127.0.0.1", port 19900 failed: FATAL:  password authentication failed for user "p_null"']
+    ES=['err', '?????', 'connection failed: connection to server at "127.0.0.1", port 19910 failed: FATAL:  password authentication failed for user "p_null"']  
+[OK      ] 5000-char password / correct
+    PG=['ok', '']
+    ES=['ok', '']  
+[OK      ] 5000-char password / wrong
+    PG=['err', '?????', 'connection failed: connection to server at "127.0.0.1", port 19900 failed: FATAL:  password authentication failed for user "p_long"']
+    ES=['err', '?????', 'connection failed: connection to server at "127.0.0.1", port 19910 failed: FATAL:  password authentication failed for user "p_long"']  
+[OK      ] NFC-stored password / NFD-presented
+    PG=['ok', '']
+    ES=['ok', '']  PG applies SASLprep (NFC normalisation); esuyo has none
+[OK      ] NFC-stored password / NFC-presented
+    PG=['ok', '']
+    ES=['ok', '']  
+[OK      ] NFD-stored password / NFC-presented
+    PG=['ok', '']
+    ES=['ok', '']  PG normalises stored+presented to NFC (SASLprep); esuyo stores raw bytes
+[OK      ] unknown user -> error
+    PG=['err', '?????', 'connection failed: connection to server at "127.0.0.1", port 19900 failed: FATAL:  password authentication failed for user "no_such_user_zz"']
+    ES=['err', '?????', 'connection failed: connection to server at "127.0.0.1", port 19910 failed: FATAL:  password authentication failed for user "no_such_user_zz"']  
+[OK      ] wrong password -> error
+    PG=['err', '?????', 'connection failed: connection to server at "127.0.0.1", port 19900 failed: FATAL:  password authentication failed for user "p_long"']
+    ES=['err', '?????', 'connection failed: connection to server at "127.0.0.1", port 19910 failed: FATAL:  password authentication failed for user "p_long"']  
+[INFO    ] timing ms (PG unknown/wrong, ES unknown/wrong)
+    PG=[]
+    ES=[]  PG 4.65/4.56  ES 3.51/2.51
+[OK      ] expired VALID UNTIL / correct password
+    PG=['err', '?????', 'connection failed: connection to server at "127.0.0.1", port 19900 failed: FATAL:  password authentication failed for user "p_exp"']
+    ES=['err', '?????', 'connection failed: connection to server at "127.0.0.1", port 19910 failed: FATAL:  password authentication failed for user "p_exp"']  
+[OK      ] future VALID UNTIL / correct password
+    PG=['ok', '']
+    ES=['ok', '']  
+[OK      ] NOLOGIN role / login attempt
+    PG=['err', '?????', 'connection failed: connection to server at "127.0.0.1", port 19900 failed: FATAL:  role "p_nologin" is not permitted to log in']
+    ES=['err', '?????', 'connection failed: connection to server at "127.0.0.1", port 19910 failed: FATAL:  password authentication failed for user "p_nologin"']  
+[OK      ] 2nd connection over CONNECTION LIMIT 1
+    PG=['err', '?????', 'connection failed: connection to server at "127.0.0.1", port 19900 failed: FATAL:  too many connections for role "p_limit"']
+    ES=['err', '?????', 'connection failed: connection to server at "127.0.0.1", port 19910 failed: ERROR:  sorry, too many clients already']  

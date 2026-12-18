@@ -577,7 +577,7 @@ fn sql_backup_to_statement_and_refusals() {
     assert!(leader.execute("BACKUP").is_err());
     assert!(leader.execute("BACKUP TO").is_err());
     assert!(leader.execute("BACKUP TO 42").is_err());
-    // Round-5 LOW-3: `ALLOW` without `CORRUPT` is a syntax error,
+    // LOW-3: `ALLOW` without `CORRUPT` is a syntax error,
     // not a query alias — and creates no destination.
     let allow_dest = tmp.path().join("allow-alone");
     assert!(
@@ -1380,7 +1380,7 @@ fn find_named_files_online(root: &Path, name: &str) -> Vec<PathBuf> {
     out
 }
 
-/// Round-3 MED (online half): same-length zeroing of a sealed
+/// MED (online half): same-length zeroing of a sealed
 /// partition's live `qty` bytes must refuse the online backup
 /// (naming `qty`); SQL `BACKUP ... ALLOW CORRUPT` ships a marked
 /// backup whose verify reports the marks and whose strict restore
@@ -1477,7 +1477,7 @@ fn table_column_files(root: &Path, table: &str, name: &str) -> Vec<PathBuf> {
         .collect()
 }
 
-/// Round-5 HIGH A (online half): deleting a whole column file from
+/// HIGH A (online half): deleting a whole column file from
 /// the LIVE tree — sealed clustered, raw keyed, or open — must
 /// refuse the online backup naming the file (never rc=0 with the
 /// column silently absent), leaving no destination. Zero-length
@@ -1627,7 +1627,7 @@ fn online_backup_refuses_missing_and_zero_length_live_columns() {
     assert!(!dest5.exists());
 }
 
-/// Round-5 LOW-1 (online half): a symlinked live column file must
+/// LOW-1 (online half): a symlinked live column file must
 /// refuse the online backup, agreeing with offline.
 #[cfg(unix)]
 #[test]
@@ -1658,7 +1658,7 @@ fn online_backup_refuses_symlinked_live_column() {
     assert!(!dest.exists());
 }
 
-/// Round-5 HIGH A guard: the missing-column refusal must NOT
+/// HIGH A guard: the missing-column refusal must NOT
 /// false-refuse healthy backups while other tables churn through
 /// DELETE + UPDATE + SEAL + DROP/CREATE. The snapshot cut holds
 /// the seal-publish and catalog guards, and generation flips or

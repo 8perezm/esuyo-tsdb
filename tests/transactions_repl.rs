@@ -1,5 +1,4 @@
-//! Explicit transactions over replication (docs/design/TRANSACTIONS.md
-//! §2): COMMIT publishes through the COPY transaction records, so a
+//! Explicit transactions over replication (see the TRANSACTIONS design notes): COMMIT publishes through the COPY transaction records, so a
 //! manual WAL replica and a 3-node Raft cluster converge on exactly
 //! the committed rows — and see nothing (and log nothing) before the
 //! commit marker or after a rollback.
@@ -445,6 +444,80 @@ async fn manual_replica_applies_disk_tx_dml_atomically() {
     assert_eq!(
         engine_text_rows(&follower, "SELECT sym, px FROM trades ORDER BY sym"),
         committed_rows
+    );
+
+    pg.shutdown().await;
+    leader_node.shutdown();
+}
+
+/// slowcpu1 regression: a disk TxDmlCommit whose ONLY effect is an
+/// UPDATE to a symbol the follower has never interned. Planning the
+/// apply interns the new symbol (buffered in the dictionary writer);
+/// the patch files reference its code, so the dictionary line must be
+/// flushed to the `sym` file before the patch/pointer writes publish.
+/// Checked while the follower engine is still alive: without the
+/// flush the file lacks the entry deterministically (the dev-03
+/// "restart lost the update" NULL-symbol failure), regardless of
+/// shutdown/drop timing. The tx deliberately contains no INSERT:
+/// `apply_append` would flush the dictionary incidentally and mask
+/// the missing ordering.
+#[tokio::test(flavor = "multi_thread")]
+async fn tx_dml_update_new_symbol_flushed_before_patch_publish() {
+    let secret = b"tx-dml-sym-secret".to_vec();
+    let ldir = tempfile::tempdir().expect("ldir");
+    let rdir = tempfile::tempdir().expect("rdir");
+
+    let (leader, lstate) = repl_engine(ldir.path(), Role::Leader, "leader");
+    leader.execute(CREATE_TRADES).expect("create");
+    leader
+        .execute(
+            "INSERT INTO trades VALUES \
+             ('2026-12-11 10:00:00', 'AAA', 1.0, 1)",
+        )
+        .expect("seed");
+    let seed_seq = lstate.applied_seq();
+    let leader_node = serve(Arc::clone(&leader), Arc::clone(&lstate), &secret, None).await;
+    let laddr = leader_node.repl_addr().unwrap().to_string();
+
+    let (follower, fstate) = repl_engine(rdir.path(), Role::Replica, "replica");
+    assert!(fstate.set_leader_addr(Some(laddr.clone())).is_ok());
+    let _fnode = serve(
+        Arc::clone(&follower),
+        Arc::clone(&fstate),
+        &secret,
+        Some(laddr),
+    )
+    .await;
+    wait_seq(&fstate, seed_seq, "follower (seed)");
+
+    let pg_cfg = PgConfig {
+        listen: "127.0.0.1:0".parse().expect("listen"),
+        auth: AuthMode::Trust,
+        ..Default::default()
+    };
+    let pg = pg_start(Arc::clone(&leader), pg_cfg)
+        .await
+        .expect("pg start");
+    let writer = connect(pg.local_addr()).await;
+
+    // Update-only tx setting a brand-new symbol on the follower.
+    exec_ok(&writer, "BEGIN").await;
+    exec_ok(&writer, "UPDATE trades SET sym = 'ZZNEW' WHERE sym = 'AAA'").await;
+    exec_ok(&writer, "COMMIT").await;
+    let committed = lstate.applied_seq();
+    wait_seq(&fstate, committed, "follower (tx update)");
+
+    assert_eq!(
+        engine_text_rows(&follower, "SELECT sym FROM trades"),
+        vec![vec![Some("ZZNEW".to_string())]],
+        "follower did not apply the tx update"
+    );
+    // The regression oracle: dictionary FILE must already carry the
+    // new entry while the follower engine is alive (no drop/flush yet).
+    let sym_file = std::fs::read_to_string(rdir.path().join("sym")).expect("follower sym file");
+    assert!(
+        sym_file.lines().any(|l| l == "ZZNEW"),
+        "TxDmlCommit apply published a patch referencing unflushed symbol ZZNEW: {sym_file:?}"
     );
 
     pg.shutdown().await;
@@ -941,9 +1014,14 @@ async fn raft_concurrent_multitable_tx_abort_does_not_deadlock() {
                 let cc = connect(addr).await;
                 exec_ok(&cc, "BEGIN").await;
                 // k = 0 and k = 1 share a key range: exactly one of
-                // the pair wins, the other fails COMMIT with 23505
-                // and synchronously aborts its staged CopyTxState
-                // transactions while the remaining commits run.
+                // the pair wins. The loser fails with 23505 — at the
+                // staging STATEMENT when the winner has already
+                // committed (statement-time UNIQUE validation,
+                // constraints4), otherwise at COMMIT — and
+                // synchronously aborts its staged CopyTxState while
+                // the remaining commits run. Either failure point is
+                // a correct unique violation; this test's invariant
+                // is deadlock-freedom and exactly one winner.
                 let base = if k < 2 {
                     rnd as i64 * 10_000
                 } else {
@@ -953,12 +1031,22 @@ async fn raft_concurrent_multitable_tx_abort_does_not_deadlock() {
                     let a = base + i;
                     let sql1 = format!("INSERT INTO f1 VALUES ({a}, {})", k + 1);
                     let sql2 = format!("INSERT INTO f2 VALUES ({a}, {})", k + 1);
-                    cc.simple_query(&sql1).await.expect("stage f1");
-                    cc.simple_query(&sql2).await.expect("stage f2");
+                    if cc.simple_query(&sql1).await.is_err()
+                        || cc.simple_query(&sql2).await.is_err()
+                    {
+                        // Lost the race to the paired task: the
+                        // winner already committed these keys, so
+                        // statement-time validation rejected us
+                        // (23505) and the block is in the failed
+                        // state. Stop staging; the COMMIT below
+                        // discards the partial block.
+                        break;
+                    }
                 }
                 // The COMMIT result is ignored: the unique loser errors
-                // (23505) while the winners commit. A hang never returns
-                // and is caught by the select deadline below.
+                // (23505, at staging or at COMMIT) while the winners
+                // commit. A hang never returns and is caught by the
+                // select deadline below.
                 let _ = cc.simple_query("COMMIT").await;
             }));
         }

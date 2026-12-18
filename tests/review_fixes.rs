@@ -2,7 +2,7 @@
 //!
 //! Every assertion here fails on the reviewed binary and passes after the
 //! fixes. Expected values come from PostgreSQL / DuckDB documented
-//! semantics (see `docs/review-pivot.md` in the review worktree), never
+//! semantics , never
 //! from this engine.
 
 use esuyo_tsdb::{Engine, QueryResult};

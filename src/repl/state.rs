@@ -294,7 +294,7 @@ struct Inner {
     /// the offending record and fails startup (design §1.7/§8.4.5).
     needs_snapshot_seq: u64,
     needs_snapshot_reason: Option<String>,
-    // --- Manual-write pipeline (group commit, docs/GROUP-COMMIT-DESIGN.md §3) ---
+    // --- Manual-write pipeline (group commit, the group-commit design notes §3) ---
     /// Next positional `start_row` per `(table, date)` handed out by
     /// pipelined INSERT submissions. Seeded lazily from the physical
     /// row count whenever the pipeline is idle (see
@@ -769,11 +769,19 @@ impl ReplState {
             epochs
         );
         {
-            let mut f = OpenOptions::new()
-                .create(true)
-                .write(true)
-                .truncate(true)
-                .open(&tmp)?;
+            let mut opts = OpenOptions::new();
+            opts.create(true).write(true).truncate(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600);
+            }
+            let mut f = opts.open(&tmp)?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                f.set_permissions(fs::Permissions::from_mode(0o600))?;
+            }
             f.write_all(body.as_bytes())?;
             f.sync_all()?;
         }

@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Load the generated trades/quotes CSVs into esuyo-tsdb with psycopg COPY.
 
-    PYTHONPATH=$HOME/bench/pyclient python3 examples/load_ticks.py \
-        --dsn "host=127.0.0.1 port=19650 dbname=esuyo user=esuyo" \
+    python3 examples/load_ticks.py \
+        --dsn "host=127.0.0.1 port=<port> dbname=esuyo user=<user>" \
         --dir ./tickdata
 
 Tables are recreated on each run (--replace is implicit). COPY is

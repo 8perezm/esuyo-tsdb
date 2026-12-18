@@ -4,15 +4,15 @@ This guide is for someone who has never seen esuyo-tsdb. It installs the
 server from source on Linux, runs it, connects with `psql` and with Python
 (psycopg 3), loads data, and works through every query feature — including
 the time-series extensions — then covers replication, Raft, the gateway,
-backup, and the limits of this branch.
+backup, and the limits.
 
 [`README.md`](../README.md) is the project overview; the linked documents
 in [`docs/`](.) are the detailed references. This guide links to them
 instead of repeating them.
 
-> **Not available on this branch** (listed in detail in
+> **Good to know up front** (listed in detail in
 > [Limits and differences from PostgreSQL](#limits-and-differences-from-postgresql)):
-<> `UPDATE` ([Updating rows](#updating-rows)) and `VACUUM` (space
+> `UPDATE` ([Updating rows](#updating-rows)) and `VACUUM` (space
 > reclamation, see [Deleting rows](#deleting-rows)) are supported.
 > `DELETE` is supported with a
 > few limits ([Deleting rows](#deleting-rows)); the
@@ -119,11 +119,12 @@ Column types are `BOOLEAN`, `SMALLINT`, `INTEGER`, `BIGINT`/`LONG`,
 aliases, aggregate result types, and the Raft-mode refusal of serial
 are in [Integer, numeric and serial types](#integer-numeric-and-serial-types).
 `PRIMARY KEY` column/table decorations in `CREATE TABLE` are
-supported — see [Keyed tables](#keyed-tables-primary-key-on-conflict-truncate-ctas-update--from-delete--using-views).
-Other column options such as `NOT NULL` or `DEFAULT` in
-`CREATE TABLE` are not supported (a serial column is implicitly
-`NOT NULL` through its sequence default; use
-`ALTER TABLE ... SET DEFAULT` for defaults).
+supported - see [Keyed tables](#keyed-tables-primary-key-on-conflict-truncate-ctas-update--from-delete--using-views).
+`NOT NULL`, `DEFAULT`, `CHECK` and `GENERATED ALWAYS AS (...) STORED`
+column/table constraints are supported in `CREATE TABLE` and
+`ALTER TABLE` - see
+[Constraints and column defaults](#constraints-and-column-defaults).
+`FOREIGN KEY` / `REFERENCES` are refused with `0A000`.
 
 The first `TIMESTAMP` column is the table's *designated* time column:
 each row is routed to the daily partition named by its UTC date, and
@@ -241,7 +242,7 @@ table remains refused (`0A000`; use `INSERT … ON CONFLICT`), and
 refused/publish-first. Staged and shadow data is bounded by the query
 memory limit (`53200` when exceeded, nothing staged/statement restored).
 Full semantics, including what autocommit-off drivers experience, are in
-[`docs/design/TRANSACTIONS.md`](design/TRANSACTIONS.md). See also
+the transactions section below. See also
 [Limits](#limits-and-differences-from-postgresql).
 
 On disk (standalone layout in [`README.md`](../README.md#on-disk-layout)):
@@ -531,6 +532,8 @@ Text output defaults to PostgreSQL's six fractional digits. To see all
 nine, enable the per-session setting `esuyo_timestamp_precision`:
 
 ```sql
+CREATE TABLE ticks (ts TIMESTAMP, sym SYMBOL, px DOUBLE);
+INSERT INTO ticks VALUES ('2026-12-11 10:00:00.123456789', 'AAPL', 100.0);
 SHOW esuyo_timestamp_precision;            -- 6
 SET esuyo_timestamp_precision = 9;
 SELECT ts FROM ticks;                      -- 2026-12-11 10:00:00.123456789
@@ -562,10 +565,12 @@ The following PostgreSQL client helpers are available (on disk and
 The `information_schema.table_constraints`, `key_column_usage`,
 `constraint_column_usage`, `referential_constraints` and `views`
 relations, and `pg_stat_activity`, are queryable with their canonical
-columns and types but always return **no rows**: this branch does not
-persist constraint or view definitions, so nothing is invented. They
-exist so client tools (SQLAlchemy reflection, JDBC metadata, `psql`
-describe) get a valid result instead of `UndefinedTable`.
+columns and types. They are populated from the engine's declared
+metadata (constraints, user views, live sessions); a table with no
+declared constraints reports no constraint rows, so nothing is
+invented. They exist so client tools (SQLAlchemy reflection, JDBC
+metadata, `psql` describe) get accurate results instead of
+`UndefinedTable`.
 
 ## Integer, numeric and serial types
 
@@ -674,6 +679,7 @@ The explicit `100`/`200` row did not advance either sequence: the next
 omitted row got `3`/`3`. An explicit NULL fails with `23502`:
 
 ```sql
+-- expect-error: 23502
 INSERT INTO events (ts, id, note) VALUES ('2026-12-11 10:04:00', NULL, 'e');
 ```
 
@@ -754,7 +760,7 @@ the **all-zero GUID** is the NULL sentinel: SQL `NULL` is stored as all
 zeros and reads back as `NULL`. This is a deliberate deviation from
 PostgreSQL, where all zeros is an ordinary valid UUID; a genuine all-zero
 value on any write path is rejected with `22003` rather than silently
-turned into NULL. See [`docs/design/UUID.md`](design/UUID.md) for the
+turned into NULL. See [KDB-PARITY.md](KDB-PARITY.md) for the
 full rationale, the replication protocol v5 bump, and the executor notes.
 
 `SYMBOL`/`VARCHAR`/`TEXT` values share one line-per-symbol on-disk
@@ -766,17 +772,18 @@ is the symbol storage format that rejects the value.
 ## Altering a table
 
 `ALTER TABLE` supports `ADD COLUMN [IF NOT EXISTS] <name> <type>
-[DEFAULT <literal>]`, `DROP COLUMN [IF EXISTS] <name>`, `RENAME
-[COLUMN] <col> TO <col>`, `RENAME TO <new-name>`, `ALTER COLUMN <col>
-TYPE <type>` and `ALTER COLUMN <col> SET/DROP DEFAULT`; several
-comma-separated actions in one statement are applied together, but
-`RENAME TO` must stand alone. Column options such as `NOT NULL` stay
-unsupported, and a `BOOLEAN` column added without a `DEFAULT` cannot be
-omitted from later inserts (it has no NULL). `ALTER TABLE` preserves row
-order and count, so it carries any committed DELETE tombstones into the
-rewritten generation: deleted rows stay deleted and live rows stay live
-across an ALTER, on clustered and unclustered tables alike (see
-[Deleting rows](#deleting-rows)).
+[DEFAULT <expr>] [NOT NULL] [CHECK (<expr>)] [GENERATED ALWAYS AS
+(<expr>) STORED]`, `DROP COLUMN [IF EXISTS] <name> [CASCADE]`,
+`RENAME [COLUMN] <col> TO <col>`, `RENAME TO <new-name>`, `ALTER
+COLUMN <col> TYPE <type>`, `ALTER COLUMN <col> SET/DROP DEFAULT`,
+`ALTER COLUMN <col> SET/DROP NOT NULL`, and `ADD/DROP CONSTRAINT`;
+several comma-separated actions in one statement are applied together,
+but `RENAME TO` must stand alone. A `BOOLEAN` column added without a
+`DEFAULT` cannot be omitted from later inserts (it has no NULL).
+`ALTER TABLE` preserves row order and count, so it carries any
+committed DELETE tombstones into the rewritten generation: deleted rows
+stay deleted and live rows stay live across an ALTER, on clustered and
+unclustered tables alike (see [Deleting rows](#deleting-rows)).
 
 ```sql
 CREATE TABLE schema_demo (ts TIMESTAMP, sym SYMBOL, px DOUBLE);
@@ -836,6 +843,7 @@ within the bound at open falls back to exact scan enforcement
 
 ```sql
 INSERT INTO accounts VALUES (1, 100.00);
+-- expect-error: 23505
 INSERT INTO accounts VALUES (1, 50.00);
 -- ERROR: duplicate key value violates unique constraint "accounts_pkey" (23505)
 ```
@@ -958,11 +966,14 @@ wherever the view appears in `FROM`/joins; views over views work
 as WAL kinds 27/28 — **older binaries refuse them as
 `CorruptLog`**, same upgrade rule as keyed tables. Views are
 read-only (`INSERT`/`UPDATE`/`DELETE` naming a view fails),
-explicit view column lists and materialized views are refused,
-and there is no dependency protection: dropping a table under a
-view leaves the view defined but its queries failing until the
-table exists again. `DROP VIEW [IF EXISTS] name[, …]` removes
-definitions.
+explicit view column lists, materialized views and
+`security_invoker`/other view options are refused, and there is no
+dependency protection: dropping a table under a view leaves the view
+defined but its queries failing until the table exists again. Under
+multi-user roles, selecting a view requires `SELECT` on the view and
+the defining query is authorised with the view owner's privileges
+(see [Users, roles and privileges](#users-roles-and-privileges)).
+`DROP VIEW [IF EXISTS] name[, …]` removes definitions.
 
 **User-defined functions.** `CREATE [OR REPLACE] FUNCTION name(args)
 RETURNS type LANGUAGE sql [STRICT] AS $$ body $$` defines a
@@ -1246,7 +1257,7 @@ psql -h 127.0.0.1 -p 5432 -U esuyo -d esuyo \
 ```
 
 The same statement works inline in a psql script (`COPY ... FROM STDIN`,
-data lines, then `\.`). [`docs/INGEST.md`](INGEST.md) documents the
+data lines, then `\.`). The COPY options are documented in this guide: they are the
 options (`FORMAT`, `DELIMITER`, `NULL`, `QUOTE`, `ESCAPE`, `HEADER`,
 `ENCODING` — `UTF8`/`SQLASCII` only — and `HEADER match`, which is for
 `COPY FROM` only) and the old-style `WITH CSV HEADER` spelling.
@@ -1315,11 +1326,11 @@ directory to conflict with.
 With the flag set:
 
 ```sql
-COPY trades FROM '/var/lib/esuyo/import/ticks.csv'
+COPY trades FROM 'ticks.csv'
   WITH (FORMAT csv, HEADER match);          -- COPY 3
-COPY trades FROM 'export/ticks.csv';        -- relative to --copy-dir
+COPY trades FROM 'export/ticks.csv' WITH (FORMAT csv);  -- relative to --copy-dir
 COPY (SELECT * FROM trades WHERE sym = 'A')
-  TO '/var/lib/esuyo/import/out.csv' WITH (FORMAT csv, HEADER);
+  TO 'out.csv' WITH (FORMAT csv, HEADER);
 COPY trades TO 'out.bin' WITH (FORMAT binary);
 ```
 
@@ -1420,15 +1431,6 @@ narrow the predicate or omit `RETURNING`. Set
 cap for a server process. Plain `DELETE` has no such limit and its
 performance is unchanged.
 
-```sql
-DELETE FROM d WHERE sym = 'AAPL'
-  RETURNING sym, px, px * 2 AS doubled;
-```
-```text
-DELETE 2
-[('AAPL', 100.0, 200.0), ('AAPL', 300.0, 600.0)]
-```
-
 The example uses a disk-backed server and a `CLUSTER BY` table (so the
 final `SEAL` is legal). Outputs are psycopg 3 values with
 `autocommit=True`.
@@ -1440,16 +1442,30 @@ INSERT INTO d VALUES
   ('2026-12-11 10:01:00', 'MSFT', 200.0),
   ('2026-12-11 10:02:00', 'AAPL', 300.0);
 SELECT sym, px FROM d ORDER BY ts;
-DELETE FROM d WHERE sym = 'AAPL';
-SELECT sym, px FROM d ORDER BY ts;
-DELETE FROM d WHERE sym = 'AAPL';
 ```
 
 ```text
 'CREATE TABLE'
 'INSERT 0 3'
 [('AAPL', 100.0), ('MSFT', 200.0), ('AAPL', 300.0)]
-'DELETE 2'
+```
+
+```sql
+DELETE FROM d WHERE sym = 'AAPL'
+  RETURNING sym, px, px * 2 AS doubled;
+```
+
+```text
+DELETE 2
+[('AAPL', 100.0, 200.0), ('AAPL', 300.0, 600.0)]
+```
+
+```sql
+SELECT sym, px FROM d ORDER BY ts;
+DELETE FROM d WHERE sym = 'AAPL';
+```
+
+```text
 [('MSFT', 200.0)]
 'DELETE 0'
 ```
@@ -1566,7 +1582,7 @@ they receive the same `rebase:<table>:<seq>` control event as for
 `DELETE` and re-read the affected rows. `SAMPLE BY`, ASOF/WINDOW
 joins, `LATEST ON`, grouped/parted indexes and backup/restore all see
 the new values. Design and proof obligations:
-[`docs/design/UPDATE.md`](design/UPDATE.md).
+the updating-rows section of this guide.
 
 ## Time-series queries
 
@@ -2227,7 +2243,7 @@ bars.close_partition(Date::new(2026, 12, 11)?)?;
 #### Compressing partitions (`COMPRESS TABLE`)
 
 `COMPRESS TABLE <t> [FOR DATE 'YYYY-MM-DD']` rewrites a partition's columns
-into an immutable compressed generation (`docs/design/COMPRESSION.md`).
+into an immutable compressed generation.
 Queries read it transparently and results are byte-identical to the raw
 generation, across restarts. The statement returns a `COMPRESS TABLE` tag
 whose count is the number of partitions it **newly** compressed (0 when
@@ -2335,7 +2351,7 @@ notice says so, and a later `rollback()` repeats a warning listing
 what remains applied; check `conn.pgconn.notices` / your notice
 handler), and `commit()` of a failed block discards all changes and
 reports `ROLLBACK`, as in PostgreSQL. See
-[`docs/design/TRANSACTIONS.md`](design/TRANSACTIONS.md).
+the transactions section of this guide.
 
 ## LISTEN/NOTIFY and SELECT locking clauses
 
@@ -2444,9 +2460,11 @@ PRIMARY KEY columns report `attnotnull=true` / `is_nullable='NO'`, view
 columns appear in `pg_attribute`/`information_schema.columns`, numeric
 precision/scale survives `format_type()`, and `pg_class.relhasindex` is true
 for keyed tables. Nothing is guessed: unavailable values are `NULL`, not
-a plausible zero. Note: `CREATE TABLE`/`ALTER TABLE` accept `NOT NULL` and
-`REFERENCES` column options for client DDL compatibility, but they are not
-enforced and do not create foreign-key metadata.
+a plausible zero. `NOT NULL`, `CHECK`, `DEFAULT` and `GENERATED` are
+enforced and reported through the catalog views (see
+[Constraints and column defaults](#constraints-and-column-defaults));
+`FOREIGN KEY` / `REFERENCES` are refused with `0A000` rather than
+accepted silently.
 
 ```sql
 -- SQLAlchemy inspector / pgjdbc DatabaseMetaData
@@ -2484,10 +2502,9 @@ statement text and start timestamps. An error inside an explicit block puts
 that session into the `(aborted)` state until `COMMIT`/`ROLLBACK`.
 `pg_backend_pid()` returns the same synthetic pid the connection registers
 here, so `pg_cancel_backend(pg_backend_pid())` signals self: the current
-statement is interrupted with SQLSTATE `57014` (`QueryCanceled`), as
-documented here for this engine (the re-review's N11 expected the signal to
-be deferred, but the owner's specified behaviour is to cancel the calling
-statement).
+statement is interrupted with SQLSTATE `57014` (`QueryCanceled`): a
+self-signal cancels the calling statement immediately rather than
+being deferred.
 The row is removed when the connection drops. `pg_cancel_backend(pid)` and
 `pg_terminate_backend(pid)`
 accept a backend of the calling user and return `true` when it was
@@ -2514,8 +2531,8 @@ metrics registry retains no SQL text (see `docs/OPERATIONS.md`).
 
 #### Checking with real clients
 
-`scripts/real_clients/` contains user-space checks that run on the Linux
-benchmark host against a live server (loopback only, one server, always torn
+`scripts/real_clients/` contains user-space checks that run on Linux
+against a live server (loopback only, one server, always torn
 down): `check_psycopg.py` (psycopg 3 type introspection and Describe OIDs),
 `check_sqlalchemy.py` (Inspector plus Core/ORM round trip),
 `check_asyncpg.py` (connect/prepare/fetch and type OID dispatch),
@@ -2536,7 +2553,7 @@ SELECT table_name, designated_timestamp, cluster_by, row_count,
 `designated_timestamp` is the ordinary `TIMESTAMP` column that keys the
 daily partitions (`DATE` columns never do); it is `NULL` for an unpartitioned
 table. (`routines`, `parameters` and `statistics` are truthfully
-empty: this branch has no user-defined routines and no ANALYZE data;
+empty: the engine has no user-defined routines and no ANALYZE data;
 `pg_locks` lists held locking-clause locks — see
 [LISTEN/NOTIFY and SELECT locking clauses](#listennotify-and-select-locking-clauses).)
 User views created with `CREATE VIEW` are queryable
@@ -2548,7 +2565,12 @@ and are reported in `information_schema.views`, `information_schema.tables`
 Keyed tables are supported: `CREATE TABLE ... (id LONG PRIMARY KEY, ...)`
 records real constraints, and `table_constraints`, `key_column_usage`,
 `constraint_column_usage`, `referential_constraints`, `pg_constraint` and
-`pg_index` report them with no guessing — unkeyed tables have no rows. Each
+`pg_index` report them with no guessing - unkeyed tables have no rows.
+Declared `NOT NULL`, `CHECK`, `DEFAULT` and `GENERATED` metadata is
+reported through `information_schema.columns`,
+`information_schema.table_constraints` / `check_constraints`,
+`pg_constraint`, `pg_attrdef` and the generated-column flags in
+`pg_attribute` as described below. Each
 PRIMARY KEY / UNIQUE constraint has a backing index with a matching row in
 `pg_class` (`relkind = 'i'`) and `pg_constraint.conindid`, so the joins used
 by `psql \di`, SQLAlchemy `get_indexes` and pgjdbc `getIndexInfo` agree.
@@ -2573,6 +2595,255 @@ no further change to any view. See the module docs in
 `src/sql/catalog_meta.rs`. Expectations are checked independently by
 `tests/catalog_meta.rs` and the Python model in
 `tests/fixtures/catalog_meta_model.py`.
+
+## Users, roles and privileges
+
+The server is multi-user: alongside the single bootstrap identity it
+supports PostgreSQL-style roles with passwords, role memberships,
+table/column privileges and object ownership. Privileges are enforced
+on every statement shape (simple and extended protocol, `COPY`,
+`INSERT ... SELECT`, `UPDATE ... FROM`, `DELETE ... USING`, joins,
+subqueries, CTEs, views and functions) on the leader **and** on
+replicas, and a denied statement fails with SQLSTATE `42501`
+(`permission denied for table <name>`). Superusers bypass all checks.
+`GRANT`/`REVOKE` take effect on the very next statement of every
+session — no reconnect needed (per-session effective-privilege caches
+are invalidated by the catalog version).
+
+**Bootstrap superuser.** The configured `--user` (default `esuyo`,
+password from `--password-file`/`ESUYO_PASSWORD`) always exists as a
+virtual superuser (oid 10), even when no roles have been created; an
+explicit `ALTER ROLE` on it materialises a real catalog row. With an
+empty role catalog the behaviour is exactly the historical
+single-user one, and unregistered embedded `Engine::execute` callers
+keep bootstrap-superuser semantics. Embedded multi-user callers use
+`Engine::execute_as_user(sql, session_id, user)`, which preserves a
+prior `SET ROLE` for that session.
+
+### Roles and passwords
+
+```sql
+CREATE ROLE alice LOGIN PASSWORD 'Alice!Passw0rd1';
+CREATE USER app SUPERUSER PASSWORD 'App!Passw0rd12'; -- USER defaults to LOGIN
+CREATE ROLE analyst NOLOGIN;                        -- group role, cannot log in
+CREATE ROLE limited LOGIN PASSWORD 'Limited!Pass12' CONNECTION LIMIT 2
+  VALID UNTIL '2027-01-01 00:00:00';
+ALTER ROLE alice PASSWORD 'Newpass!Passw0rd1';      -- or PASSWORD NULL (clears it)
+ALTER ROLE alice NOLOGIN;
+GRANT analyst TO alice;                              -- membership (INHERIT is on by default)
+REVOKE analyst FROM alice;
+ALTER ROLE alice RENAME TO alice2;
+DROP ROLE alice2;
+```
+
+Options: `LOGIN`/`NOLOGIN`, `SUPERUSER`/`NOSUPERUSER`,
+`INHERIT`/`NOINHERIT`, `CREATEROLE`/`NOCREATEROLE`, `CREATEDB`/
+`NOCREATEDB` (parsed; only superuser/CREATEROLE actually gate role
+administration), `CONNECTION LIMIT <n>` (`-1` = unlimited),
+`VALID UNTIL '<timestamp>'`, `PASSWORD '<pw>'` / `PASSWORD NULL`,
+`IN ROLE <r>[, ...]`, and a leading `WITH`. `REPLICATION`/`BYPASSRLS`
+are accepted and ignored. Role administration requires superuser, or
+`CREATEROLE` for non-superuser roles; a role may change its own
+password. Duplicate creation fails with `42710`, unknown roles with
+`42704`.
+
+Role passwords must satisfy the password policy: at least 12
+characters, with at least one letter, one
+digit and one symbol — enforced on `CREATE ROLE ... PASSWORD` and
+`ALTER ROLE ... PASSWORD` (`22023` stating the rule; `PASSWORD NULL`
+is always allowed and means no password login). A pre-supplied
+SCRAM verifier string (`PASSWORD 'SCRAM-SHA-256$...'`) is accepted
+unchanged instead (MD5 login is then unavailable for that role).
+The *configured* server/gateway password is not policy-checked at
+startup: a weak one only logs a warning and startup continues.
+
+Only password *verifiers* are stored — a SCRAM-SHA-256 verifier plus
+the MD5 inner hash used by MD5 authentication — never plaintext
+(`ALTER ROLE ... PASSWORD` replaces them immediately; live sessions
+keep working). All three wire modes (`--auth scram|md5|cleartext`)
+authenticate catalog roles against their stored verifier, exactly as
+`--auth trust` (loopback-only) accepts any existing login role.
+Unknown role, `NOLOGIN` role, expired `VALID UNTIL` and wrong
+password are indistinguishable (`28P01`, same message; dummy SCRAM
+material is used for unknown roles). A role at its `CONNECTION LIMIT`
+is refused new logins with `53300`.
+
+`DROP ROLE` is refused with `2BP01` while the role still owns objects
+or holds table/column privileges (reassign ownership with
+`ALTER TABLE ... OWNER TO` and revoke first), and dropping — or
+removing superuser from — the *last* superuser is refused. Dropping a
+role terminates its live sessions: their next statement fails rather
+than silently continuing under another identity.
+
+### Session identity
+
+```sql
+SELECT current_user, session_user, current_role;
+SET ROLE analyst;        -- any membership (or superuser); RESET ROLE restores
+RESET ROLE;
+SET SESSION AUTHORIZATION esuyo;  -- your own login name (the default --user); allowed for any role
+```
+
+`SET ROLE` requires membership in the target role (or superuser);
+membership is checked transitively and ignoring `INHERIT` flags —
+a `NOINHERIT` role may still `SET ROLE` to any role it is a member
+of, directly or through intermediate memberships (matching
+PostgreSQL); the flag only suppresses automatic inheritance.
+Role attributes (`SUPERUSER`, `CREATEROLE`, `CREATEDB`) belong to
+the role itself and are never inherited through `INHERIT`
+membership: a member of a superuser role must `SET ROLE` to it
+explicitly, and `RESET ROLE` drops the assumed attributes.
+`SET SESSION AUTHORIZATION` to *another* role requires superuser,
+but setting it to your own name is allowed for any role (again as
+in PostgreSQL — a no-op for the identity, but accepted). Treat
+switching to another role as one-way for that session: in this
+version `SET SESSION AUTHORIZATION DEFAULT` does not restore the
+original login user afterwards, and the role you switched to
+usually cannot switch back — reconnect to regain the login
+identity. The
+gateway applies `SET SESSION AUTHORIZATION <role>` on each backend
+connection (see [The gateway](#the-gateway)), and refuses to
+record/replay client-supplied `SET ROLE` / `SET SESSION
+AUTHORIZATION` statements.
+
+### Privileges and ownership
+
+```sql
+CREATE ROLE alice LOGIN PASSWORD 'Alice!Passw0rd1';  -- recreated for these examples
+CREATE TABLE t (a INTEGER, b INTEGER);
+CREATE ROLE bob NOLOGIN;
+GRANT SELECT, INSERT ON t TO alice;
+GRANT SELECT (a, b), UPDATE (a) ON t TO alice;            -- column-level (per privilege)
+GRANT ALL ON ALL TABLES IN SCHEMA public TO analyst;       -- currently-existing tables
+GRANT SELECT ON t TO PUBLIC;
+REVOKE INSERT ON t FROM alice;
+REVOKE SELECT (a) ON t FROM alice;
+ALTER DEFAULT PRIVILEGES FOR ROLE alice IN SCHEMA public
+  GRANT SELECT ON TABLES TO analyst;                       -- tables alice creates later
+ALTER TABLE t OWNER TO bob;                                -- owner or superuser
+```
+
+Privileges are `SELECT`, `INSERT`, `UPDATE`, `DELETE`, `TRUNCATE`
+(`ALL [PRIVILEGES]` = all five) on tables and views; `WITH GRANT
+OPTION` is recorded and honoured (granting otherwise requires
+ownership or superuser). `COPY FROM` requires `INSERT`, `COPY TO`
+requires `SELECT` (including `COPY (SELECT ...)`). The creator of a
+table, view or function owns it and implicitly holds every privilege
+on it; DDL on an existing object (`DROP`/`ALTER`/`RENAME TABLE`,
+`SEAL`, `VACUUM`, `CREATE INDEX` on it, ...) requires ownership or
+superuser. Any login role may `CREATE TABLE`/`VIEW`/`FUNCTION` (it
+becomes the owner) — there is no per-schema `CREATE` privilege.
+
+`REVOKE` follows PostgreSQL's dependency model: the default is
+`RESTRICT` (refused with `2BP01` while another role's grant was made
+using the revoked privilege), `CASCADE` propagates the loss
+transitively, and `REVOKE GRANT OPTION FOR ...` /
+`REVOKE ADMIN OPTION FOR ...` remove only the grant/admin option.
+A non-owner grantor revoking a grant removes only its own record —
+privileges granted by someone else survive; the object owner (or a
+superuser) revoking removes every grantor's record. Membership
+self-grants and cycles are refused with `0LP01`. The `PUBLIC`
+pseudo-role is granted with the bare keyword only; its internal
+sentinel name and the legacy `__esuyo_public__` name cannot be
+created or targeted as role names (`42601`/`42704`), and older
+`.roles` files with `__esuyo_public__` grantee rows are migrated to
+`PUBLIC` on load. Role/privilege/ownership/sequence DDL also works
+over the extended protocol (prepared statements). `PUBLIC` is granted
+with the keyword; the internal sentinel and the legacy
+`__esuyo_public__` role name are reserved and rejected (old catalogs
+migrate their legacy public-grantee rows on load). Role, privilege,
+membership, owner and sequence DDL also works over the extended
+protocol (prepared statements), not only simple queries.
+
+Details and limitations to know before you rely on them:
+
+- **Views run with their owner's rights; SQL functions run as the
+  caller.** Selecting from a view requires `SELECT` on the view
+  itself, and the expanded defining query is checked as the view
+  owner (as in PostgreSQL), so the caller does not need privileges
+  on the base tables — and revoking `SELECT` on the view blocks the
+  caller even if they still hold base-table grants. Keep the view
+  owner's own base-table privileges intact. Nested views apply the
+  same rule per level. Views are read-only, and there is no
+  `security_invoker` option or materialized-view support (both
+  refused); SQL UDF bodies are inlined and run with caller identity.
+- **Column grants are best-effort.** Enforcement uses the columns
+  referenced by the plan; for derived tables/CTEs column attribution
+  degrades to the base tables it can resolve. Use table-level grants
+  where you need a hard guarantee. `DELETE ... WHERE` and
+  `UPDATE ... WHERE`/`SET` require `SELECT` on the columns they read
+  (in addition to the write privilege), matching PostgreSQL. Column
+  lists in a multi-privilege `GRANT`/`REVOKE` apply only to that
+  privilege; mixed forms such as `GRANT SELECT, UPDATE (b)` grant
+  table-level `SELECT` and column-level `UPDATE`.
+- **`VACUUM` requires table ownership.** `VACUUM t` is limited to the
+  table owner (or a superuser), and a bare `VACUUM` (all tables)
+  requires superuser. PostgreSQL additionally lets a role with the
+  `pg_maintain` predefined role — or any role, for its own tables in
+  some configurations — vacuum; esuyo has no maintenance-role
+  concept, so ownership is the only non-superuser path. This is the
+  conservative choice: vacuum reclaims storage and rewrites
+  partitions, so it stays with the owner.
+- **`DROP ROLE` terminates live sessions.** Dropping a role kills
+  its open connections: their next statement fails instead of
+  continuing. PostgreSQL refuses to drop a role with active
+  connections only implicitly (via `pg_terminate_backend` being a
+  manual step); esuyo terminates them deterministically so a dropped
+  identity can never keep acting. Reconnecting requires the role to
+  be re-created.
+- **Standalone sequences have a narrowed option set.** `CREATE
+  SEQUENCE name [START [WITH] n] [INCREMENT [BY] n]` is stored in
+  the role catalog (entities named `[AS type]`, bounds, `CACHE`,
+  `CYCLE`, `OWNED BY` are accepted and ignored — there is no
+  bounds/cycling enforcement), and `nextval`/`currval`/`setval`
+  enforce `USAGE`/`SELECT`/`UPDATE` sequence privileges
+  PostgreSQL-style. Serial-column sequences are unchanged.
+
+### Catalog views and functions
+
+`pg_roles`, `pg_user` and `pg_auth_members` carry real rows, with
+`rolpassword` masked to `NULL` for non-superusers. `pg_authid`
+itself is superuser-only (`42501` for any other role, as in
+PostgreSQL). Also carrying real rows:
+`information_schema.role_table_grants`, `information_schema.table_privileges`,
+`information_schema.role_column_grants` and
+`information_schema.column_privileges` (owner and `PUBLIC` grants
+included). `has_table_privilege(t, 'SELECT')`,
+`has_column_privilege(t, 'a', 'SELECT')` and `pg_has_role('analyst')`
+answer for the current identity (or another named role in the
+three-argument forms). psql `\du` lists roles from `pg_roles`, and
+`\dp`/`\z` show table ACLs from `pg_class.relacl` (owner first, then
+explicit grants; column grants live in `pg_attribute.attacl`). The
+*Column privileges* line of `\dp` may still render blank — that
+correlated-subquery shape is a pre-existing engine limitation, the
+underlying `attacl` values are populated.
+
+### Persistence, replication and the gateway
+
+The catalog lives in `<data-dir>/.roles` (atomic replace, like
+`.views/`/`.functions/`), so restarts, snapshots and backups carry
+it; protect that file like the data itself — it holds password
+verifiers. In a cluster the catalog replicates as WAL record kind
+33 (a whole-catalog snapshot; a new object's owner is piggybacked
+atomically onto its `CREATE TABLE`/`VIEW`/`FUNCTION` batch), in
+both manual leader/replica streaming and Raft, and replicas enforce
+the same grants. Kind 33 records only appear once roles exist
+(pre-roles logs are byte-identical), but **an older binary cannot
+decode kind 33 and will fail to apply it**: upgrade every node
+before creating the first role — there is no rolling upgrade across
+this boundary.
+
+Through `esuyo-gateway`, clients may log in as catalog roles, not
+just `--user`: the gateway fetches the role's verifier from the
+leader over an internal superuser-only channel, terminates
+SCRAM/MD5/cleartext authentication itself, then runs
+`SET SESSION AUTHORIZATION <role>` on the backend connection, where
+the backend re-enforces every grant. A role with no write privilege
+anywhere (including via `PUBLIC` or defaults) and no owned objects
+is read-only: the gateway refuses its writes itself with `42501`
+before routing; roles with some write privilege are checked
+per-table by the backend. With `--auth trust` the gateway still
+requires the role to exist and be `LOGIN`.
 
 ## Replication (manual leader/replica)
 
@@ -2748,11 +3019,11 @@ The same online backup is available in SQL, restricted to the admin
 (superuser) account:
 
 ```sql
-BACKUP TO '/var/backups/esuyo-2026-12-14';
-BACKUP TO '/var/backups/esuyo-2026-12-15' INCREMENTAL FROM '/var/backups/esuyo-2026-12-14' RATE LIMIT 50;
+BACKUP TO 'esuyo-backup-2026-12-14';
+BACKUP TO 'esuyo-backup-2026-12-15' INCREMENTAL FROM 'esuyo-backup-2026-12-14' RATE LIMIT 50;
 ```
 
-It returns one row `(dest, wal_seq, term, files, bytes)`: the backup
+It returns one row `(dest, wal_seq, term, files, bytes, source_corrupt)`: the backup
 is the exact state at that WAL seq, even though writers ran
 throughout. Incremental backups reference unchanged files in their
 parent instead of copying them; verify/restore resolve the chain
@@ -2795,7 +3066,18 @@ curl localhost:9187/ready    # 200 ready when accepting queries
 
 These PostgreSQL query shapes work on disk and in-memory tables,
 across day partitions, and with sealed/unsealed and deleted/updated
-rows:
+rows. The examples use the guide's `trades` and `quotes` tables plus
+an `up` boolean on `trades`, a `bid` price on `quotes`, and a small
+`levels` table — add them once, as here:
+
+```sql
+ALTER TABLE trades ADD COLUMN IF NOT EXISTS up BOOLEAN DEFAULT true;
+ALTER TABLE quotes ADD COLUMN IF NOT EXISTS bid DOUBLE DEFAULT 0;
+CREATE TABLE IF NOT EXISTS levels (ts TIMESTAMP, sym SYMBOL, lvl DOUBLE);
+INSERT INTO levels VALUES
+  ('2026-12-11 09:30:00', 'AAPL', 15),
+  ('2026-12-11 09:30:00', 'MSFT', 3);
+```
 
 - **Aggregate `FILTER (WHERE ...)`** — only rows passing the filter
   (true, three-valued) feed the aggregate, in plain, grouped,
@@ -2988,7 +3270,7 @@ rows:
   joins (sorted per-key lookup, not a nested loop of scans). If two
   inner rows tie on the as-of key but project different values the
   two engines may pick different tied rows: SQL leaves tie order
-  unspecified (review O1). A second, unique ORDER BY key is refused
+  unspecified. A second, unique ORDER BY key is refused
   rather than guessed, and ties projecting the same value agree.
   Non-aggregate scalar subqueries *without* `LIMIT` over equality
   correlation keys are also rewritten, with a per-key row-count
@@ -3049,7 +3331,7 @@ value)`, `jsonb_object_agg(key, value)`. They support `FILTER (WHERE
 …)` and `DISTINCT`, plain and grouped/`SAMPLE BY` aggregation:
 
 ```sql
-SELECT json_agg(v) FROM trades;
+SELECT json_agg(px) FROM trades;
 SELECT jsonb_agg(DISTINCT sym) FROM trades;
 SELECT json_object_agg(sym, qty) FROM trades WHERE qty IS NOT NULL;
 SELECT json_agg(px) FILTER (WHERE up) FROM trades;
@@ -3123,9 +3405,9 @@ add a deterministic `ORDER BY` on the outer query when order matters.
 Malformed JSON/array input is refused (`22P02` / a type error), never
 silently returned as NULL. Expected text in the tests is derived from
 PostgreSQL's documented output rules and an independent Python model
-(`tests/sql/json_model.py`); native psycopg decoding is exercised by
-the review harness in text format, and the binary-format fallback for
-jsonb/arrays is covered by both a wire-level unit test and the harness.
+(`tests/sql/json_model.py`); native psycopg decoding is exercised
+in text format by the client checks, and the binary-format fallback for
+jsonb/arrays is covered by both a wire-level unit test and those checks.
 
 ## Report-style SQL: PIVOT, UNPIVOT, EXPLAIN JSON and compatibility
 
@@ -3151,7 +3433,7 @@ Non-pivot, non-aggregate columns become the implicit `GROUP BY` keys.
 Multiple aggregates are allowed and are named `<value>_<aggregate>`:
 
 ```sql
-SELECT d, "AAPL_sum_qty", "AAPL_count_qty"
+SELECT ts, "AAPL_sum_qty", "AAPL_count_qty"
 FROM trades PIVOT (sum(qty), count(qty) FOR sym IN ('AAPL','MSFT'));
 ```
 
@@ -3159,7 +3441,7 @@ A DuckDB-style statement form is also accepted and rewritten to the
 same plan; it requires an explicit `GROUP BY`:
 
 ```sql
-PIVOT trades ON sym IN ('AAPL','MSFT') USING sum(qty) GROUP BY d;
+PIVOT trades ON sym IN ('AAPL','MSFT') USING sum(qty) GROUP BY ts;
 ```
 
 `PIVOT IN (ANY)` and `IN (SELECT ...)` are refused (`0A000`) — dynamic
@@ -3184,9 +3466,14 @@ on the wire, so `Describe` matches PostgreSQL.
 ### UNPIVOT
 
 `UNPIVOT` is the inverse: it turns columns into rows, one row per
-listed column, with a value column and a name column:
+listed column, with a value column and a name column. Against a
+wide table shaped like this one:
 
 ```sql
+CREATE TABLE IF NOT EXISTS wide (ts TIMESTAMP, sym SYMBOL, aapl LONG, msft LONG);
+INSERT INTO wide VALUES
+  ('2026-12-11 09:30:00', 'IDX', 10, 20),
+  ('2026-12-11 09:31:00', 'IDX', 30, NULL);
 SELECT * FROM wide UNPIVOT (qty FOR sym IN (aapl, msft));
 ```
 
@@ -3257,12 +3544,115 @@ SELECT sym FROM trades FETCH FIRST 2 ROWS ONLY;
 See `tests/report_sql.rs` for examples checked against an independent
 Python model.
 
+## Constraints and column defaults
+
+Table constraints are enforced with PostgreSQL-compatible SQLSTATEs.
+They are declared in `CREATE TABLE` or added with `ALTER TABLE`, are
+persisted in a sidecar (`<table>.constraints`) and replicate with the
+schema, so they survive restart and apply on every replica.
+
+```sql
+CREATE TABLE instruments (
+    ts        TIMESTAMP NOT NULL,
+    symbol    SYMBOL,
+    price     DOUBLE PRECISION CHECK (price > 0),
+    quantity  LONG CHECK (quantity > 0),
+    doubled   LONG GENERATED ALWAYS AS (quantity * 2) STORED,
+    loaded_at TIMESTAMP DEFAULT now(),
+    CONSTRAINT positive_pair CHECK (price > 0 AND quantity > 0)
+);
+```
+
+* **NOT NULL** is enforced on `INSERT`, `INSERT … SELECT`, upserts,
+  `COPY` and `UPDATE`. A violation is `23502`. `ALTER COLUMN SET NOT
+  NULL` scans existing data first (a NULL fails with `23502`);
+  `DROP NOT NULL` is immediate. `ALTER TABLE … ADD COLUMN c T NOT NULL
+  DEFAULT x` backfills the default, while `ADD COLUMN … NOT NULL`
+  without a default on a non-empty table fails with `23502`.
+  **Float NULL sentinel:** `REAL`/`DOUBLE` store NULL as IEEE NaN, so
+  storing `NaN` is treated as NULL: a `NOT NULL` float column rejects
+  both `NULL` and `CAST('NaN' AS DOUBLE)`/`REAL` with `23502`; a
+  nullable float column stores NaN as the NULL sentinel (`IS NULL` is
+  true, `to_text` yields NULL), and CHECK constraints see NULL and pass.
+* **DEFAULT `<expr>`** accepts constants, simple arithmetic, `now()` /
+  `current_timestamp`, `clock_timestamp()`, `random()` and
+  `nextval('<seq>')`. The expression must be assignable to the column
+  type; an invalid literal (for example `'zz'` for `TIMESTAMP`) fails
+  with `22007`, and an incompatible expression type with `42804`.
+  Volatile expressions are evaluated **per row** when the column is
+  omitted or the `DEFAULT` keyword is used; constant expressions are
+  frozen into the schema. `ALTER COLUMN SET/DROP DEFAULT` and `ADD
+  COLUMN … DEFAULT` work as in PostgreSQL. Default expressions cannot
+  reference other columns. An unresolvable sequence in `nextval()` is an
+  error at DDL time.
+* **CHECK** constraints (column or table, named or auto-named) reject
+  rows whose expression evaluates to FALSE with `23514`; NULL passes
+  (PostgreSQL semantics). `ALTER TABLE … ADD CONSTRAINT … CHECK`
+  validates existing data first; `DROP CONSTRAINT` removes a named
+  CHECK (a missing name is `42704`; `IF EXISTS` is a no-op). CHECK
+  expressions must be boolean-typed; volatile functions such as
+  `random()` are allowed, while aggregates and window functions are
+  refused with `42803`. Unnamed CHECKs use PostgreSQL naming
+  (`<table>_<col>_check`, suffixed `_check1`, `_check2`, … or
+  `<table>_check` when several columns are referenced); an explicit
+  name that collides returns `42710`. Dropping a column used by a
+  CHECK is refused with `2BP01` unless `CASCADE` is given.
+  `ADD CONSTRAINT … NOT VALID` and `VALIDATE CONSTRAINT` remain
+  unsupported (`0A000`); every added CHECK validates immediately.
+* **GENERATED ALWAYS AS (…) STORED** computes the column after every
+  INSERT/UPDATE from the other columns. Supplying an explicit
+  non-`DEFAULT` value is refused with `428C9`; `DEFAULT` recomputes.
+  The expression cannot reference itself or another generated column,
+  and must be immutable (volatile functions are refused with `42P17`;
+  aggregates/windows with `42803`). `ALTER TABLE … ADD COLUMN …
+  GENERATED` is supported and computes the value for existing rows.
+* **FOREIGN KEY / REFERENCES are refused with `0A000`** at DDL time —
+  they are never silently accepted as no-ops. Deferrable constraints
+  and parent-side FK actions are not implemented.
+* Reflection: `information_schema.columns` (`is_nullable`,
+  `column_default`, `is_generated`, `generation_expression`),
+  `information_schema.table_constraints` and `check_constraints`,
+  `pg_constraint` (NOT NULL, CHECK rows with definitions, PK/UNIQUE),
+  `pg_attrdef` (defaults and generated expressions) and
+  `pg_attribute` (`attnotnull`, `atthasdef`, `attgenerated`) expose the
+  declared constraints.
+* Tables without constraints keep the original fast paths: a one-time
+  empty-state check per statement plus a cached boolean guard in the row
+  pusher; no expression evaluation or locking. A before/after probe of
+  COPY (5M rows) and single-row INSERT on a constraint-free table showed
+  no regression (differences were within measurement noise).
+* **Explicit transactions check at statement time.** Inside
+  `BEGIN … COMMIT`, a duplicate PRIMARY KEY/UNIQUE (`23505`), a NULL
+  into a NOT NULL or PRIMARY KEY column (`23502`) and a CHECK
+  violation (`23514`) fail at the offending statement — as in
+  PostgreSQL — and the transaction block is aborted (`25P02` on
+  further statements) until `ROLLBACK`/`COMMIT` discards the staged
+  work. `COPY` inside an explicit transaction is all-or-nothing:
+  its rows are validated (NOT NULL / CHECK at the COPY statement,
+  UNIQUE against committed and staged rows) before anything is
+  staged, and a failed statement discards the whole block.
+* **Catalogue visibility.** `pg_attribute` lists the six system
+  columns (`attnum` −6…−1: `tableoid`, `cmax`, `xmax`, `cmin`,
+  `xmin`, `ctid`) before the user columns, as in PostgreSQL.
+  Every NOT NULL column — including PRIMARY KEY columns, matching
+  PostgreSQL 18 — has a named `pg_constraint` row with
+  `contype = 'n'` (e.g. `"trades_id_not_null"`), shown by
+  `psql \d+` under *Not-null constraints*.
+* **Deviations.** Two deliberate differences from PostgreSQL:
+  (1) storing NULL in the designated `TIMESTAMP` partition column
+  is rejected with `42804` (the column is the partition key and
+  cannot be null in this storage model), even where a plain
+  nullable TIMESTAMP column in PostgreSQL would accept it;
+  (2) retyping `LONG` to `TEXT` requires an explicit `USING`
+  expression (`42804` otherwise). `COPY` into a keyed
+  (PRIMARY KEY) table is refused with `0A000` — load such tables
+  with `INSERT` instead.
+
 ## Limits and differences from PostgreSQL
 
-Differences that will bite if you assume stock PostgreSQL behaviour,
-each verified against the code/tests on this branch:
+Differences that will bite if you assume stock PostgreSQL behaviour:
 
-<- `UPDATE` and `VACUUM` are supported. `UPDATE` works on disk and
+- `UPDATE` and `VACUUM` are supported. `UPDATE` works on disk and
   in-memory tables, on open, sealed, clustered and compressed
   partitions, in standalone, manual replication and Raft modes
   ([Updating rows](#updating-rows)); `VACUUM` reclaims space from
@@ -3274,16 +3664,21 @@ each verified against the code/tests on this branch:
   `SMALLINT`/`INTEGER`/`REAL`/`NUMERIC`/`SERIAL` are real column types
   now — see [Integer, numeric and serial types](#integer-numeric-and-serial-types).
 - **`ALTER TABLE` is supported** for `ADD COLUMN [IF NOT EXISTS]
-  <name> <type> [DEFAULT <literal>]`, `DROP COLUMN [IF EXISTS]
-  <name>`, `RENAME TO <new-name>`, `RENAME [COLUMN] <col> TO <col>`,
-  `ALTER COLUMN <col> TYPE <type>` and `ALTER COLUMN <col>
-  SET/DROP DEFAULT`, including multiple comma-separated actions in
-  one statement; `RENAME TO` must stand alone. Deleted rows stay
-  deleted across an ALTER on clustered and unclustered tables: the
-  tombstone bitmaps are carried into the rewritten generation
-  ([Deleting rows](#deleting-rows)). Column options such as `NOT NULL`
-  are unsupported (`0A000`), and serial pseudo-types cannot be added
-  with ALTER. A `BOOLEAN` column added without a `DEFAULT` cannot be
+  <name> <type> [DEFAULT <expr>] [NOT NULL] [CHECK (<expr>)]
+  [GENERATED ALWAYS AS (<expr>) STORED]`, `DROP COLUMN [IF EXISTS]
+  <name> [CASCADE]`, `RENAME TO <new-name>`,
+  `RENAME [COLUMN] <col> TO <col>`, `ALTER COLUMN <col> TYPE <type>`,
+  `ALTER COLUMN <col> SET/DROP DEFAULT`, `ALTER COLUMN <col>
+  SET/DROP NOT NULL`, `ADD CONSTRAINT` and `DROP CONSTRAINT`,
+  including multiple comma-separated actions in one statement;
+  `RENAME TO` must stand alone. Deleted rows stay deleted across an
+  ALTER on clustered and unclustered tables: the tombstone bitmaps are
+  carried into the rewritten generation
+  ([Deleting rows](#deleting-rows)). `NOT NULL`, `DEFAULT`, `CHECK`,
+  `GENERATED` and `SET/DROP NOT NULL` are supported (see [Constraints
+  and column defaults](#constraints-and-column-defaults)); `REFERENCES`
+  / FK and `NOT VALID` / `VALIDATE CONSTRAINT` are refused with `0A000`.
+  Serial pseudo-types cannot be added with ALTER. A `BOOLEAN` column added without a `DEFAULT` cannot be
   omitted from later inserts (it has no NULL — see the types bullet below).
 - **Ties have no fixed order.** Where rows tie (for example equal
   timestamps), results that follow storage order, such as `first()`,
@@ -3293,13 +3688,20 @@ each verified against the code/tests on this branch:
 - **No TLS.** `SSLRequest`/`GSSENCRequest` are refused; the listener is
   plaintext. Terminate TLS in front of it or keep it on a trusted
   network.
-- **One user, no privileges.** `--user` (default `esuyo`) is the only
-  accepted name; nothing per-table. Password required unless
-  `--auth trust`, which is refused on non-loopback listen addresses.
+- **Roles are opt-in; views run with their owner's rights.** The
+  bootstrap `--user` (default `esuyo`) stays a superuser and the
+  behaviour with an empty role catalog is unchanged; see
+  [Users, roles and privileges](#users-roles-and-privileges). A view
+  requires `SELECT` on the view itself and evaluates its defining
+  query as the view owner (no `security_invoker` option or
+  materialized views); SQL functions run as the caller. Column grants
+  are best-effort for complex shapes, and any login role may create
+  objects it then owns (no schema `CREATE` privilege). `--auth trust`
+  is refused on non-loopback listen addresses.
 - **Explicit transactions stage DML on in-memory and disk tables**
   (`INSERT`/`INSERT … SELECT`/`COPY FROM`/`UPDATE`/`DELETE`/`UPDATE …
   FROM`/`DELETE … USING`/`TRUNCATE`; see
-  [`docs/design/TRANSACTIONS.md`](design/TRANSACTIONS.md)): changes
+  the transactions section of this guide): changes
   are invisible to other sessions until `COMMIT` — atomically, across
   day partitions and across several tables in one block —
   `ROLLBACK`/disconnect/crash discard them, savepoints undo
@@ -3311,8 +3713,8 @@ each verified against the code/tests on this branch:
   journal; old binaries refuse kind 38. DDL (`CREATE`/`DROP`/`ALTER`/
   `RENAME TABLE`, `SEAL`, `COMPRESS`, `VACUUM`, …) inside a block
   still runs immediately with a `WARNING` (staged rows publish first;
-  `ROLLBACK` lists what remains applied) — transactional DDL is Phase 2
-  and not yet implemented. `COPY TO`/`SUBSCRIBE` by the owning session
+  `ROLLBACK` lists what remains applied) — transactional DDL is
+  not yet implemented. `COPY TO`/`SUBSCRIBE` by the owning session
   while rows are staged is refused (`0A000`), and `COPY FROM` into
   keyed tables remains unsupported (`0A000`). `BEGIN READ ONLY`
   pinning exists at the gateway, but the engine does not enforce
@@ -3322,10 +3724,8 @@ each verified against the code/tests on this branch:
   query shapes" above (unsupported shapes fail with `0A000` rather
   than returning wrong rows; narrow catalog-query rewrites for
   psql/JDBC also exist — see [`docs/PROTOCOL.md`](PROTOCOL.md)),
-  recursive CTEs, temporary tables, table constraints other than
-  `PRIMARY KEY` and column options other than `PRIMARY KEY`
-  (`NOT NULL`, `DEFAULT`, … in `CREATE TABLE`; use `ALTER` for
-  defaults), server-side cursors (`DECLARE`), `COPY (SELECT …)`, server-side
+  recursive CTEs, temporary tables, `FOREIGN KEY` / `REFERENCES`
+  constraints, server-side cursors (`DECLARE`), `COPY (SELECT …)`, server-side
   `COPY` files unless enabled with `--copy-dir`, `COPY` into keyed tables.
   `PRIMARY KEY`, `ON CONFLICT`, `TRUNCATE`, `CREATE TABLE AS`,
   `UPDATE … FROM`, `DELETE … USING` and views **are** supported — see
@@ -3420,22 +3820,29 @@ each verified against the code/tests on this branch:
   [Sequence functions](#sequence-functions-nextval-currval-setval).
 - **Catalogs are virtual stubs.** `pg_class`, `information_schema`,
   `pg_settings` etc. are generated views over the engine catalog;
-  `pg_proc`/`pg_index`/`pg_constraint` and friends are empty, and some
-  psql describe shapes are best-effort. The client-introspection views
-  `information_schema.table_constraints`, `key_column_usage`,
+  `pg_proc` and some psql describe shapes are best-effort, while
+  declared constraints, indexes, defaults and generated columns are
+  reported through `pg_constraint`, `pg_index`, `pg_attrdef`,
+  `pg_attribute` and `information_schema`. The client-introspection
+  views `information_schema.table_constraints`, `key_column_usage`,
   `constraint_column_usage`, `referential_constraints`, `views` and
-  `pg_stat_activity` are queryable with canonical columns but always
-  empty. See [`docs/PROTOCOL.md`](PROTOCOL.md#catalog-stubs) before
-  scripting against catalog output.
+  `pg_stat_activity` contain real rows for declared metadata, user
+  views and live sessions (and no rows where nothing is declared). See
+  [`docs/PROTOCOL.md`](PROTOCOL.md#catalog-stubs) before scripting
+  against catalog output.
 - **Ordering:** without `ORDER BY`, row order is unspecified (storage
   order, clustered order after sealing, …); float aggregate results
   can differ in the last bit between layouts. One writer per data
   directory: `esuyo-server` refuses to start on a locked directory.
 - **Replication/Raft specifics:** protocol v5 is a stop-all upgrade
-  (no rolling compatibility); without a cluster secret the
-  replication/Raft listener refuses to start unless the explicit
-  `--repl-insecure-loopback` flag is passed (loopback-only, corruption
-  detection only, mutating admin ops still refused). Manual mode
+  (no rolling compatibility) — likewise, once the role catalog has
+  been used, WAL kind 33 records appear and older binaries fail to
+  apply them, so upgrade every node before creating the first role
+  (see [Users, roles and privileges](#users-roles-and-privileges));
+  without a cluster secret the replication/Raft listener refuses to
+  start unless the explicit `--repl-insecure-loopback` flag is passed
+  (loopback-only, corruption detection only, mutating admin ops still
+  refused). Manual mode
   has no automatic failover. Raft (openraft 0.9.26) has no pre-vote and
   no check-quorum step-down — a partitioned ex-leader stays "leader"
   in its own view but never acks (see
@@ -3446,8 +3853,7 @@ each verified against the code/tests on this branch:
 
 The integer/numeric families follow PostgreSQL's visible semantics except
 for the following deliberate, documented deviations (the consolidated list
-is in [`docs/design/NUMERIC-TYPES.md`](design/NUMERIC-TYPES.md#16-deviations-from-postgresql-consolidated),
-§16). Most are already described in
+are listed in the table below. Most are already described in
 [Integer, numeric and serial types](#integer-numeric-and-serial-types) and
 [Sequence functions](#sequence-functions-nextval-currval-setval); they are
 collected here so an application porting from PostgreSQL can see them in
@@ -3456,8 +3862,8 @@ one place.
 | # | Deviation | Consequence |
 |---|---|---|
 | 1 | A signed integer type's minimum (`-32768`, `-2147483648`, `i64::MIN`) is the on-disk NULL sentinel | Writing it fails with `22003`; reading such a byte pattern yields NULL |
-| 2 | Float `NaN` stored to a column becomes NULL | PG keeps `NaN` as a value with its own ordering; `±Infinity` is preserved here |
-| 3 | `NUMERIC(p,s)` with `p > 38` and unconstrained `numeric` columns | **Supported** since N6 (variable offset/blob tier, §5.4); the earlier `0A000` rejection is gone |
+| 2 | Float `NaN` stored to a column becomes the NULL sentinel (and `NOT NULL` rejects it with `23502`) | PG keeps `NaN` as a value with its own ordering; `±Infinity` is preserved here |
+| 3 | `NUMERIC(p,s)` with `p > 38` and unconstrained `numeric` columns | **Supported** (variable offset/blob tier); there is no `0A000` rejection |
 | 4 | `sum(real)` accumulates in `f64` and rounds at finalize | Last-bit differences from PG's float4 accumulation |
 | 5 | `stddev`/`variance` over `numeric` compute in `f64`, return `double precision` | PG returns exact `numeric` |
 | 6 | Serial sequences reserve blocks of 1024 and fsync `<data-root>/.seq` per reserve | Larger gaps than PG's default per-session cache on crash/restart; no `CACHE`/`INCREMENT` DDL, no gapless mode; `ADD COLUMN … SERIAL` unsupported |
@@ -3485,7 +3891,6 @@ against `bigint`); cross-scale and variable-tier work materialises an exact
   library use.
 - [`docs/PROTOCOL.md`](PROTOCOL.md) — wire protocol, flags, type
   mapping, catalog stubs, verified psql meta-command coverage.
-- [`docs/INGEST.md`](INGEST.md) — COPY formats/limits, batched insert.
 - [`docs/CLUSTERING.md`](CLUSTERING.md) — `CLUSTER BY`, sealing,
   parted partitions.
 - [`docs/REPLICATION.md`](REPLICATION.md) · [`docs/RAFT.md`](RAFT.md) ·

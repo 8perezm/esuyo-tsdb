@@ -1,4 +1,4 @@
-//! M-3/M-4 regressions (review-wirefuzz):
+//! M-3/M-4 regressions:
 //!
 //! * SCRAM: an unknown user must run the identical SASL message
 //!   sequence as a real user with a wrong password (mock challenge),
@@ -276,7 +276,7 @@ async fn scram_unknown_user_runs_full_mock_challenge() {
     );
     assert_eq!(code, "28P01");
     assert_eq!(
-        message, "Password authentication failed for user \"ghost_user\"",
+        message, "password authentication failed for user \"ghost_user\"",
         "unknown-user error text must match PG's wrong-password text"
     );
 
@@ -305,7 +305,7 @@ async fn scram_unknown_user_runs_full_mock_challenge() {
     assert_eq!(code_real, "28P01");
     assert_eq!(
         message_real,
-        "Password authentication failed for user \"esuyo\""
+        "password authentication failed for user \"esuyo\""
     );
     // M2-1 salt oracle (limits-batch): the KNOWN user's salt must
     // also be stable across connections. Pre-fix it was re-randomised
@@ -363,7 +363,7 @@ async fn pg_auth_failures_are_throttled_after_threshold() {
 
 #[tokio::test]
 async fn pg_correct_password_not_delayed_after_failures() {
-    // Round 4 (B3 regression): only failing attempts pay the
+    // (B3 regression): only failing attempts pay the
     // throttle delay. After enough wrong attempts to be deep in
     // backoff territory (the 6th wrong attempt itself waits ~1 s),
     // a correct-password login from the same IP succeeds

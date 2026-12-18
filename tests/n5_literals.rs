@@ -1,4 +1,4 @@
-//! Task N5 (design `docs/design/NUMERIC-TYPES.md` §8.2, decision D4):
+//! Task N5 (design the NUMERIC-TYPES design notes, decision D4):
 //! decimal literals (`.*`/`e*`) type as PostgreSQL `numeric` (OID 1700)
 //! while integer literals that fit in `i64` stay `bigint`. This file proves
 //! the observable behaviour: exact numeric arithmetic, PG wire display,

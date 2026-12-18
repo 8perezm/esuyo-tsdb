@@ -237,6 +237,47 @@ pub enum Error {
     #[error("duplicate key value violates unique constraint {0}")]
     UniqueViolation(String),
 
+    /// A CHECK constraint evaluated to FALSE for a row. Surfaced over
+    /// PostgreSQL as SQLSTATE `23514` (`check_violation`); the message
+    /// names the constraint like PostgreSQL's
+    /// `new row for relation "..." violates check constraint "..."`.
+    #[error("{0}")]
+    CheckViolation(String),
+
+    /// A FOREIGN KEY / referential-integrity violation. Surfaced over
+    /// PostgreSQL as SQLSTATE `23503` (`foreign_key_violation`).
+    #[error("{0}")]
+    FkViolation(String),
+
+    /// An explicit value was supplied for a GENERATED ALWAYS AS (...)
+    /// STORED column. Surfaced over PostgreSQL as SQLSTATE `428C9`
+    /// (`generated_always`).
+    #[error("{0}")]
+    GeneratedColumn(String),
+
+    /// A named schema object (constraint, etc.) does not exist.
+    /// Surfaced over PostgreSQL as SQLSTATE `42704` (`undefined_object`).
+    #[error("{0}")]
+    UndefinedObject(String),
+
+    /// An invalid object definition (for example a generated column
+    /// expression that is volatile or references another generated
+    /// column). Surfaced as SQLSTATE `42P17` (`invalid_object_definition`).
+    #[error("{0}")]
+    InvalidObjectDefinition(String),
+
+    /// An aggregate or window function appeared where PostgreSQL
+    /// forbids it (e.g. a CHECK expression). Surfaced as SQLSTATE
+    /// `42803` (`grouping_error`).
+    #[error("{0}")]
+    GroupingError(String),
+
+    /// A column reference invalid in its context (e.g. naming a
+    /// generated column in COPY). Surfaced as SQLSTATE `42P10`
+    /// (`invalid_column_reference`).
+    #[error("{0}")]
+    InvalidColumnReference(String),
+
     /// An `ON CONFLICT` clause named a conflict target (columns or
     /// constraint) that matches no PRIMARY KEY of the target table.
     /// Surfaced as SQLSTATE `42P10`
@@ -270,10 +311,42 @@ pub enum Error {
 
     /// A `RELEASE SAVEPOINT` / `ROLLBACK TO SAVEPOINT` named a
     /// savepoint that does not exist in the current explicit
-    /// transaction block (design `TRANSACTIONS.md`). Surfaced over
+    /// transaction block (design the transactions design notes). Surfaced over
     /// PostgreSQL as SQLSTATE `3B001` (invalid_savepoint_specification).
     #[error("savepoint {0:?} does not exist")]
     InvalidSavepoint(String),
+
+    /// Permission denied for the effective role (multi-user access
+    /// control, see `sql::roles`). The payload is the full
+    /// PostgreSQL-worded message (e.g. `permission denied for table
+    /// "t"`). Surfaced over the wire as SQLSTATE `42501`
+    /// (`insufficient_privilege`).
+    #[error("{0}")]
+    PermissionDenied(String),
+
+    /// A named role does not exist. Surfaced over the wire as
+    /// SQLSTATE `42704` (`undefined_object`), PostgreSQL's code for
+    /// `role "x" does not exist`.
+    #[error("role {0:?} does not exist")]
+    UndefinedRole(String),
+
+    /// A role/object being created already exists. Surfaced over the
+    /// wire as SQLSTATE `42710` (`duplicate_object`).
+    #[error("{0}")]
+    DuplicateObject(String),
+    /// An invalid grant operation: a role-membership grant that would
+    /// create a cycle or a self-membership. Surfaced over PostgreSQL
+    /// as SQLSTATE `0LP01` (`invalid_grant_operation`), as in
+    /// PostgreSQL 18.
+    #[error("{0}")]
+    InvalidGrantOperation(String),
+
+    /// A parameter value is invalid in context (e.g. `SET ROLE` /
+    /// `SET SESSION AUTHORIZATION` naming a role that does not
+    /// exist). Surfaced over PostgreSQL as SQLSTATE `22023`
+    /// (`invalid_parameter_value`), as in PostgreSQL.
+    #[error("{0}")]
+    InvalidParameterValue(String),
 
     /// A `NOTIFY`/`pg_notify` payload exceeded PostgreSQL's 8000-byte
     /// limit (`payload string too long`). Surfaced over PostgreSQL

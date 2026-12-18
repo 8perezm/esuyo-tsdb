@@ -645,7 +645,7 @@ fn ctas_staging_orphan_removed_at_open() {
     ok(&engine, "CREATE TABLE __ctas_999_0 (id LONG)");
 }
 
-/// K1 regression (review-keyed): a multi-row ON CONFLICT DO UPDATE
+/// K1 regression: a multi-row ON CONFLICT DO UPDATE
 /// must persist EVERY conflicting row, not only the last one per
 /// daily partition. RETURNING reported all rows while earlier
 /// same-partition updates were silently lost (disk backend). The

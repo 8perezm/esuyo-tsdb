@@ -1,0 +1,11 @@
+RUN upsert_new fixed 0 ops=14 rows=14000 sec=10.00 ops_per_s=1.4
+RUN upsert_new main 1 ops=15 rows=15000 sec=10.64 ops_per_s=1.4
+RUN upsert_new fixed 2 ops=15 rows=15000 sec=10.66 ops_per_s=1.4
+RUN upsert_new main 3 ops=15 rows=15000 sec=10.48 ops_per_s=1.4
+RUN upsert_new fixed 4 ops=15 rows=15000 sec=10.64 ops_per_s=1.4
+RUN upsert_new main 5 ops=15 rows=15000 sec=10.52 ops_per_s=1.4
+RUN upsert_new fixed 6 ops=15 rows=15000 sec=10.60 ops_per_s=1.4
+RUN upsert_new main 7 ops=15 rows=15000 sec=10.66 ops_per_s=1.4
+RUN upsert_new main 8 ops=15 rows=15000 sec=10.69 ops_per_s=1.4
+RUN upsert_new main 9 ops=15 rows=15000 sec=10.66 ops_per_s=1.4
+SPEED_SUMMARY workload=upsert_new fixed=1.4 main=1.4 delta_pct=-0.63 control_main_main_pct=+0.32 control_adjusted_pct=-0.95

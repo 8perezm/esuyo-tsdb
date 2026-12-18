@@ -1,5 +1,5 @@
 //! Group-commit (pipelined manual/standalone INSERT) tests —
-//! `docs/GROUP-COMMIT-DESIGN.md` §3.
+//! the group-commit design notes
 //!
 //! Concurrent small INSERTs share fsync waves instead of
 //! serialising on `repl_write_lock`: reservation order equals WAL
@@ -528,7 +528,7 @@ fn insert_vs_delete_barrier_exact_count() {
     assert!(state.apply_poison().is_none());
 }
 
-/// Barrier vs COPY commit (`docs/GROUP-COMMIT-DESIGN.md` §3.3):
+/// Barrier vs COPY commit (the group-commit design notes):
 /// inserts racing a streaming COPY on the same date/partition all
 /// land exactly once alongside the COPY rows — streaming touches
 /// only segment files, and the commit takes the barrier before

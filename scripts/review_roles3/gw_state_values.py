@@ -1,0 +1,10 @@
+import psycopg
+GW = dict(host="127.0.0.1", port=19930, dbname="esuyo", connect_timeout=5)
+def c(u): return psycopg.connect(user=u, password=u+"pw", autocommit=True, **GW)
+a = c("writer")
+a.execute("SET DateStyle TO 'German, DMY'")
+print("A DateStyle:", a.execute("SHOW DateStyle").fetchone()[0])
+a.close()
+b = c("reader")
+print("B DateStyle after A disconnect:", b.execute("SHOW DateStyle").fetchone()[0])
+b.close()

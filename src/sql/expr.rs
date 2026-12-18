@@ -81,6 +81,7 @@ pub enum BinaryOp {
 
 /// Aggregate functions recognised by the planner.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[allow(private_interfaces)]
 pub enum AggFunc {
     /// `count(*)` / `count(col)` / `count(DISTINCT col)`
     Count,
@@ -2716,8 +2717,82 @@ fn pg_size_pretty(mut v: i64) -> String {
     format!("{n} {}", UNITS[i.min(UNITS.len() - 1)])
 }
 
+thread_local! {
+    /// Values installed by `set_config(name, value, is_local)` on this
+    /// thread (constraints4 F6; pg_dump calls `set_config` before
+    /// dumping). Keyed by the normalised (lower-cased, trimmed) name
+    /// and consulted before the built-in defaults below, mirroring
+    /// how SET installs into the `tz` thread-locals. The `is_local`
+    /// flag is accepted but not distinguished: there is no separate
+    /// transaction-local GUC stack in the expression evaluator.
+    static SET_CONFIG_VALUES: std::cell::RefCell<std::collections::HashMap<String, String>> =
+        std::cell::RefCell::new(std::collections::HashMap::new());
+}
+
+/// The attnum-th (1-based) column/expression of the index whose
+/// canonical definition SQL is `def`
+/// ("CREATE [UNIQUE] INDEX ... ({cols})"), for
+/// `pg_get_indexdef(oid, attnum)` — PostgreSQL returns just the
+/// indexed column/expression there, not the full CREATE INDEX
+/// text (pgjdbc's getIndexInfo on pre-17 servers reads
+/// COLUMN_NAME from this form). Top-level comma split with
+/// parenthesis/quote awareness; `None` when out of range.
+fn index_column_at(def: &str, attnum: usize) -> Option<String> {
+    let open = def.find('(')?;
+    let close = def.rfind(')')?;
+    if close <= open || attnum == 0 {
+        return None;
+    }
+    let inner = &def[open + 1..close];
+    let bytes = inner.as_bytes();
+    let mut depth = 0i32;
+    let mut in_str = false;
+    let mut in_ident = false;
+    let mut start = 0usize;
+    let mut col = 1usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let c = bytes[i];
+        if in_str {
+            if c == b'\'' {
+                in_str = false;
+            }
+        } else if in_ident {
+            if c == b'"' {
+                in_ident = false;
+            }
+        } else {
+            match c {
+                b'\'' => in_str = true,
+                b'"' => in_ident = true,
+                b'(' => depth += 1,
+                b')' => depth -= 1,
+                b',' if depth == 0 => {
+                    if col == attnum {
+                        return Some(inner[start..i].trim().to_string());
+                    }
+                    col += 1;
+                    start = i + 1;
+                }
+                _ => {}
+            }
+        }
+        i += 1;
+    }
+    if col == attnum {
+        Some(inner[start..].trim().to_string())
+    } else {
+        None
+    }
+}
+
 fn session_setting_value(key: &str) -> String {
-    match key.to_ascii_lowercase().trim() {
+    let normalised = key.to_ascii_lowercase();
+    let normalised = normalised.trim().to_string();
+    if let Some(v) = SET_CONFIG_VALUES.with(|m| m.borrow().get(&normalised).cloned()) {
+        return v;
+    }
+    match normalised.as_str() {
         "server_version" => "16.0 (esuyo-tsdb 0.1)".into(),
         "server_encoding" | "client_encoding" => "UTF8".into(),
         "datestyle" => tz::current_datestyle(),
@@ -3807,6 +3882,35 @@ pub fn apply_function_scalar(
             }
             Ok(Value::Text(super::array_value::format_nested(&node)))
         }
+        "array_remove" => {
+            // array_remove(anyarray, anyelement): drop every
+            // element equal to the second argument (pg_dump strips
+            // check_option entries from reloptions). NULL array ->
+            // NULL; NULL element -> array unchanged.
+            let arr = args.first().copied().unwrap_or(ScalarRef::Null);
+            let elem = args.get(1).copied().unwrap_or(ScalarRef::Null);
+            if arr.is_null() {
+                return Ok(Value::Null);
+            }
+            let mut node = match array_node_arg(arr, dict)? {
+                Some(n) => n,
+                None => return Ok(Value::Null),
+            };
+            if elem.is_null() {
+                return Ok(Value::Text(super::array_value::format_nested(&node)));
+            }
+            let leaf = array_elem_leaf(
+                elem,
+                arg_tys.get(1).copied().unwrap_or(SqlType::Null),
+                array_result_elem_ty(ty),
+                dict,
+            )?;
+            let want = super::array_value::format_nested(&super::array_value::Node::Leaf(leaf));
+            if let super::array_value::Node::List(items) = &mut node {
+                items.retain(|it| super::array_value::format_nested(it) != want);
+            }
+            Ok(Value::Text(super::array_value::format_nested(&node)))
+        }
         "array_upper" | "array_length" => {
             // Over the PG array-literal text form, any dimension:
             // the bound is the shape of that dimension (NULL when
@@ -3853,17 +3957,244 @@ pub fn apply_function_scalar(
                 Some(k) => Ok(Value::Text(session_setting_value(&k))),
             }
         }
+        "set_config" => {
+            // set_config(name, value, is_local): install `value` as
+            // the session setting `name` (consulted by
+            // `session_setting_value`, hence by `current_setting`)
+            // and return it, as PostgreSQL does. A NULL value leaves
+            // the setting unchanged and returns the current value;
+            // a NULL name yields NULL.
+            let name_arg = args.first().copied().unwrap_or(ScalarRef::Null);
+            let value_arg = args.get(1).copied().unwrap_or(ScalarRef::Null);
+            let Some(name) = scalar_to_text_string(name_arg, dict) else {
+                return Ok(Value::Null);
+            };
+            let normalised = name.trim().to_ascii_lowercase();
+            match scalar_to_text_string(value_arg, dict) {
+                None => Ok(Value::Text(session_setting_value(&normalised))),
+                Some(value) => {
+                    SET_CONFIG_VALUES.with(|m| {
+                        m.borrow_mut().insert(normalised, value.clone());
+                    });
+                    Ok(Value::Text(value))
+                }
+            }
+        }
+        "__array_subscript" => {
+            // Internal lowering of `arr[idx]` (plan.rs): arr is an
+            // array-text value ("{2,3}" catalog key vectors reach
+            // here), idx is 1-based. Out-of-range and NULL inputs
+            // yield NULL, as in PostgreSQL. Elements that parse as
+            // integers come back as Long (attnums), others as Text.
+            let base = args.first().copied().unwrap_or(ScalarRef::Null);
+            let idx_arg = args.get(1).copied().unwrap_or(ScalarRef::Null);
+            let Some(text) = scalar_to_text_string(base, dict) else {
+                return Ok(Value::Null);
+            };
+            let Some(idx) = scalar_as_i64(idx_arg) else {
+                return Ok(Value::Null);
+            };
+            if idx < 1 {
+                return Ok(Value::Null);
+            }
+            let inner = text.trim();
+            let inner = inner
+                .strip_prefix('{')
+                .and_then(|s| s.strip_suffix('}'))
+                .unwrap_or(inner);
+            if inner.is_empty() {
+                return Ok(Value::Null);
+            }
+            // Top-level comma split (quoted elements may contain
+            // commas/braces).
+            let mut elems: Vec<String> = Vec::new();
+            let mut cur = String::new();
+            let mut in_str = false;
+            let mut depth = 0i32;
+            for c in inner.chars() {
+                match c {
+                    '"' if !in_str => in_str = true,
+                    '"' if in_str => in_str = false,
+                    '{' if !in_str => {
+                        depth += 1;
+                        cur.push(c);
+                    }
+                    '}' if !in_str => {
+                        depth -= 1;
+                        cur.push(c);
+                    }
+                    ',' if !in_str && depth == 0 => {
+                        elems.push(std::mem::take(&mut cur));
+                    }
+                    _ => cur.push(c),
+                }
+            }
+            elems.push(cur);
+            match elems.get((idx - 1) as usize) {
+                None => Ok(Value::Null),
+                Some(e) => {
+                    let e = e.trim();
+                    let e = e
+                        .strip_prefix('"')
+                        .and_then(|s| s.strip_suffix('"'))
+                        .unwrap_or(e);
+                    Ok(match e.parse::<i64>() {
+                        Ok(n) => Value::Long(n),
+                        Err(_) => Value::Text(e.to_string()),
+                    })
+                }
+            }
+        }
+        "acldefault" => {
+            // acldefault(objtype, owner_oid): pg_dump selects this
+            // for every object class (namespace, table, …). The
+            // value only matters when ACL statements are emitted;
+            // return the owner's default-privilege acltext in
+            // PostgreSQL shape (constraints4 F6 pg_dump path).
+            let owner_arg = args.get(1).copied().unwrap_or(ScalarRef::Null);
+            let ident = super::roles::current_identity();
+            let owner = scalar_as_i64(owner_arg)
+                .and_then(|o| {
+                    ident
+                        .catalog
+                        .roles
+                        .values()
+                        .find(|d| d.oid as i64 == o)
+                        .map(|d| d.name.clone())
+                        .or_else(|| {
+                            if o == 10 {
+                                Some(ident.bootstrap_user.clone())
+                            } else {
+                                None
+                            }
+                        })
+                })
+                .unwrap_or_else(|| ident.bootstrap_user.clone());
+            Ok(Value::Text(format!("{{{owner}=arwdDxt/{owner}}}")))
+        }
+        "tableoid" => {
+            // Internal scalar backing the `alias.tableoid`
+            // substitution in pg_compat: identity over the
+            // substituted oid literal. The call form (vs a bare
+            // literal) keeps the output column named `tableoid`,
+            // which pg_dump looks up by name.
+            let arg = args.first().copied().unwrap_or(ScalarRef::Null);
+            Ok(match scalar_as_i64(arg) {
+                Some(n) => Value::Long(n),
+                None => Value::Null,
+            })
+        }
         "pg_get_userbyid" => {
             let x = args.first().copied().unwrap_or(ScalarRef::Null);
             if x.is_null() {
                 return Ok(Value::Null);
             }
-            Ok(Value::Text("esuyo".into()))
+            let ident = super::roles::current_identity();
+            let oid = scalar_as_i64(x);
+            let name = oid.and_then(|o| {
+                ident
+                    .catalog
+                    .roles
+                    .values()
+                    .find(|d| d.oid as i64 == o)
+                    .map(|d| d.name.clone())
+                    .or_else(|| {
+                        if o == 10 {
+                            Some(ident.bootstrap_user.clone())
+                        } else {
+                            None
+                        }
+                    })
+            });
+            Ok(match name {
+                Some(n) => Value::Text(n),
+                None => Value::Null,
+            })
         }
-        "has_table_privilege"
-        | "has_any_column_privilege"
-        | "has_column_privilege"
-        | "has_database_privilege"
+        "has_table_privilege" | "has_any_column_privilege" | "has_column_privilege" => {
+            // Forms: (table, priv), (table, column, priv),
+            // (user, table, priv), (user, table, column, priv).
+            let text_of = |i: usize| -> Option<String> {
+                args.get(i).and_then(|a| scalar_to_text_string(*a, dict))
+            };
+            let priv_bit_of = |s: &str| -> Option<u8> {
+                use super::roles::*;
+                Some(match s.trim().to_ascii_uppercase().as_str() {
+                    "SELECT" => PRIV_SELECT,
+                    "INSERT" => PRIV_INSERT,
+                    "UPDATE" => PRIV_UPDATE,
+                    "DELETE" => PRIV_DELETE,
+                    "TRUNCATE" => PRIV_TRUNCATE,
+                    "REFERENCES" => PRIV_REFERENCES,
+                    "TRIGGER" => PRIV_TRIGGER,
+                    "ALL" | "ALL PRIVILEGES" => PRIV_ALL,
+                    _ => return None,
+                })
+            };
+            let ident = super::roles::current_identity();
+            let cur = ident.current_user.clone();
+            let unpacked: Option<(String, String, Option<String>, String)> = match args.len() {
+                2 => text_of(0)
+                    .zip(text_of(1))
+                    .map(|(t, p)| (cur.clone(), t, None, p)),
+                3 if name == "has_table_privilege" => {
+                    // (user, table, priv): PG overloads are typed;
+                    // text forms here treat 3-arg as (user, table, priv).
+                    text_of(1)
+                        .zip(text_of(2))
+                        .map(|(t, p)| (text_of(0).unwrap_or_else(|| cur.clone()), t, None, p))
+                }
+                3 => text_of(0)
+                    .zip(text_of(2))
+                    .map(|(t, p)| (cur.clone(), t, text_of(1), p)),
+                4 => text_of(1)
+                    .zip(text_of(3))
+                    .map(|(t, p)| (text_of(0).unwrap_or_else(|| cur.clone()), t, text_of(2), p)),
+                _ => None,
+            };
+            let Some((user, table, column, priv_text)) = unpacked else {
+                return Ok(Value::Null);
+            };
+            let Some(bit) = priv_bit_of(&priv_text) else {
+                return Ok(Value::Null);
+            };
+            let table = table
+                .trim_matches('"')
+                .rsplit('.')
+                .next()
+                .unwrap_or(&table)
+                .to_string();
+            let snap = if user == ident.current_user {
+                (*ident).clone()
+            } else {
+                let (effective, superuser) = ident.catalog.effective_set(&user);
+                super::roles::IdentitySnapshot {
+                    session_user: user.clone(),
+                    current_user: user.clone(),
+                    effective,
+                    superuser,
+                    catalog: ident.catalog.clone(),
+                    bootstrap_user: ident.bootstrap_user.clone(),
+                    registered: ident.registered,
+                }
+            };
+            let cols: Option<Vec<String>> = column.map(|c| vec![c]);
+            let ok = if name == "has_any_column_privilege" && cols.is_none() {
+                // Table-level or any column grant of the privilege.
+                crate::Engine::snapshot_has_table_priv(&snap, &table, bit, None)
+                    || snap
+                        .catalog
+                        .column_grants
+                        .iter()
+                        .any(|((t, _, g), (bits, _))| {
+                            t == &table && snap.effective.contains(g) && bits & bit != 0
+                        })
+            } else {
+                crate::Engine::snapshot_has_table_priv(&snap, &table, bit, cols.as_deref())
+            };
+            Ok(Value::Bool(ok))
+        }
+        "has_database_privilege"
         | "has_schema_privilege"
         | "has_type_privilege"
         | "has_sequence_privilege"
@@ -3887,14 +4218,33 @@ pub fn apply_function_scalar(
             // whose SQL is not retained (e.g. CHECK expressions) stay
             // NULL rather than being guessed.
             let oid = args.first().copied().and_then(scalar_as_i64);
-            Ok(oid
-                .and_then(super::catalog_meta::definition)
-                .map_or(Value::Null, Value::Text))
+            let def = oid.and_then(super::catalog_meta::definition);
+            // pg_get_indexdef(oid, attnum[, pretty]): PostgreSQL
+            // returns the attnum-th indexed column/expression, not
+            // the full CREATE INDEX text (constraints4 F8).
+            if name == "pg_get_indexdef" {
+                if let (Some(def_sql), Some(attnum)) =
+                    (&def, args.get(1).copied().and_then(scalar_as_i64))
+                {
+                    if attnum >= 1 {
+                        if let Some(col) = index_column_at(def_sql, attnum as usize) {
+                            return Ok(Value::Text(col));
+                        }
+                    }
+                }
+            }
+            Ok(def.map_or(Value::Null, Value::Text))
+        }
+        "pg_get_expr" => {
+            // pg_get_expr(node, relid[, pretty]): our pg_attrdef.adbin
+            // carries the expression SQL text directly (defaults and
+            // generated expressions), so return it verbatim.
+            let x = args.first().copied().unwrap_or(ScalarRef::Null);
+            Ok(scalar_text_cow(x, dict).map_or(Value::Null, |cow| Value::Text(cow.into_owned())))
         }
         "obj_description"
         | "col_description"
         | "shobj_description"
-        | "pg_get_expr"
         | "pg_get_function_result"
         | "pg_get_function_arguments"
         | "pg_get_function_identity_arguments"
@@ -3922,10 +4272,48 @@ pub fn apply_function_scalar(
         }
         "pg_has_role" => {
             if args.iter().any(|a| a.is_null()) {
-                Ok(Value::Null)
-            } else {
-                Ok(Value::Bool(true))
+                return Ok(Value::Null);
             }
+            let ident = super::roles::current_identity();
+            let text_of = |i: usize| -> Option<String> {
+                args.get(i).and_then(|a| scalar_to_text_string(*a, dict))
+            };
+            let resolve_user = |s: &str| -> String {
+                if let Ok(oid) = s.trim().parse::<i64>() {
+                    if let Some(d) = ident.catalog.roles.values().find(|d| d.oid as i64 == oid) {
+                        return d.name.clone();
+                    }
+                    if oid == 10 {
+                        return ident.bootstrap_user.clone();
+                    }
+                }
+                s.trim_matches('"').to_string()
+            };
+            let (user, role) = match args.len() {
+                1 => (
+                    ident.current_user.clone(),
+                    text_of(0).map(|s| resolve_user(&s)).unwrap_or_default(),
+                ),
+                _ => (
+                    text_of(0)
+                        .map(|s| resolve_user(&s))
+                        .unwrap_or_else(|| ident.current_user.clone()),
+                    text_of(1).map(|s| resolve_user(&s)).unwrap_or_default(),
+                ),
+            };
+            let user_super = ident
+                .catalog
+                .roles
+                .get(&user)
+                .map(|d| d.superuser)
+                .unwrap_or(
+                    user == ident.bootstrap_user && !ident.catalog.roles.contains_key(&user),
+                );
+            let ok = user_super
+                || user == role
+                || (user == ident.current_user && ident.effective.contains(&role))
+                || ident.catalog.is_member_of(&user, &role);
+            Ok(Value::Bool(ok))
         }
         "pg_cardinality_error" => {
             // Internal helper generated by correlated-subquery
@@ -4178,14 +4566,20 @@ pub fn apply_function_scalar(
                 None => return Ok(Value::Null),
             };
             let reg = super::sessions::registry();
+            let who = super::roles::current_identity().session_user.clone();
             let ok = if name == "pg_cancel_backend" {
-                reg.cancel_as(pid as i32, "esuyo")
+                reg.cancel_as(pid as i32, &who)
             } else {
-                reg.terminate_as(pid as i32, "esuyo")
+                reg.terminate_as(pid as i32, &who)
             };
             Ok(Value::Bool(ok))
         }
-        "current_user" | "session_user" | "user" => Ok(Value::Text("esuyo".into())),
+        "current_user" | "current_role" => Ok(Value::Text(
+            super::roles::current_identity().current_user.clone(),
+        )),
+        "session_user" | "user" => Ok(Value::Text(
+            super::roles::current_identity().session_user.clone(),
+        )),
         "greatest" | "least" => {
             // Postgres semantics: NULL arguments are ignored; the result
             // is NULL only when every argument is NULL.
@@ -8554,7 +8948,7 @@ mod tests {
         assert!(!like_match("aab", "%ac", false));
     }
 
-    /// Round-5 speed fix: the branch-free constant-comparison forms
+    /// speed fix: the branch-free constant-comparison forms
     /// must agree with `cmp_hit(op, cmp_f64_pg(v, c))` for every
     /// operator and every (value, constant) pair over finite, ±Inf,
     /// NaN (several payloads, incl. the canonical NULL bits and the

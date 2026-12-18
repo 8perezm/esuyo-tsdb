@@ -852,7 +852,7 @@ pub(crate) struct CopyInState {
     /// at commit. A cancel discards the whole load (atomic COPY).
     pub cancel_token: Option<Arc<crate::CancelToken>>,
     chunk_rows: u64,
-    /// Explicit-transaction staging (docs/design/TRANSACTIONS.md):
+    /// Explicit-transaction staging (see the TRANSACTIONS design notes):
     /// when set, builder flushes accumulate in `staged_partitions`
     /// and merge into the session's staged buffer only at a
     /// successful CopyDone; the COPY frontend transaction itself
@@ -1206,7 +1206,24 @@ impl CopyInState {
                     .into_iter()
                     .collect();
             let table = self.spec.table.clone();
-            match engine.explicit_tx_stage_with_limit(sid, &table, partitions, self.stage_limit) {
+            // Statement-time NOT NULL / CHECK validation (constraints4):
+            // PostgreSQL rejects a violating COPY row at the COPY
+            // statement, not only at COMMIT. The authoritative
+            // re-check at commit apply stays as the final guard.
+            // (UNIQUE/PK-against-committed is checked by
+            // `explicit_tx_stage_with_limit`; keyed tables refuse
+            // COPY outright before this point.)
+            let dict = engine.symbol_snapshot();
+            let validation = crate::sql::constraints::validate_partitions(
+                engine,
+                &self.handle,
+                &partitions,
+                &dict,
+                crate::sql::exec::wall_now_ns(),
+            );
+            match validation.and_then(|_| {
+                engine.explicit_tx_stage_with_limit(sid, &table, partitions, self.stage_limit)
+            }) {
                 Ok(_) => {
                     self.committed_rows = self.staged_rows;
                 }
@@ -3268,8 +3285,12 @@ mod tests {
         let target_defs: Vec<ColumnDef> =
             target_indexes.iter().map(|&i| schema[i].clone()).collect();
         let designated = handle.designated_ts_index();
-        let builder =
+        let mut builder =
             PartitionedColumns::new_with_sequences(schema, &target_indexes, designated, None);
+        let dict = engine.symbol_snapshot();
+        builder
+            .attach_enforcement(&engine, &handle, &dict, crate::sql::exec::wall_now_ns())
+            .expect("attach enforcement");
         CopyInState::new(
             engine,
             spec,
@@ -3700,7 +3721,7 @@ mod tests {
         // PostgreSQL's CSV defaults are applied to each option the client
         // did not give. Setting NULL alone must NOT leave the text-format
         // TAB delimiter, and setting DELIMITER alone must NOT leave the
-        // text-format `\N` null string (docs/OWN-DATA-ROUGH-EDGES.md #1).
+        // text-format `\N` null string (the CSV NULL-only delimiter default; see docs/LOADING-CSV.md).
         let spec = parse_copy_spec("COPY t FROM STDIN WITH (FORMAT csv, NULL 'x')").unwrap();
         assert_eq!(spec.delimiter, ",");
         assert_eq!(spec.null_str, "x");

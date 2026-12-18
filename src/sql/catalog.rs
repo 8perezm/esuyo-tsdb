@@ -28,7 +28,7 @@ use crate::types::{
     SHORT_NULL, SYMBOL_NULL, TIMESTAMP_NULL,
 };
 
-use super::catalog_meta::{ConstraintStore, TableConstraint, TableStats};
+use super::catalog_meta::{ConstraintStore, EnforcementState, TableConstraint, TableStats};
 use super::value::Value;
 
 /// One partition's sparse UPDATE patches for the in-memory publish
@@ -2049,7 +2049,7 @@ pub struct TableHandle {
     /// generation under the new schema (or vice versa). In-flight
     /// snapshots already acquired keep reading the old generation.
     retired: std::sync::atomic::AtomicBool,
-    /// In-place layout generation (review round 2 N2): bumped by
+    /// In-place layout generation (review N2): bumped by
     /// operations that replace the table's row contents without
     /// swapping the handle (TRUNCATE). Explicit transactions record
     /// this at statement/staging time and reject a COMMIT with
@@ -2400,6 +2400,24 @@ impl TableHandle {
     /// every client-introspection view to report real PRIMARY KEYs.
     pub fn set_constraints(&self, constraints: Vec<TableConstraint>) {
         self.constraints.set_for_table(&self.name, constraints);
+    }
+
+    /// Enforced NOT NULL / CHECK / expression-default / generated
+    /// state of this table (see `catalog_meta::EnforcementState`).
+    pub fn enforcement(&self) -> EnforcementState {
+        self.constraints.enforcement()
+    }
+
+    /// Whether this table carries any enforced constraints or
+    /// expression defaults (the insert/COPY fast-path gate).
+    pub fn has_enforcement(&self) -> bool {
+        self.constraints.has_enforcement()
+    }
+
+    /// Replace the enforcement state (CREATE/ALTER publish, WAL
+    /// apply of kind 37, discovery load from `<table>.constraints`).
+    pub fn set_enforcement_state(&self, state: EnforcementState) {
+        self.constraints.set_enforcement(state);
     }
 
     /// Cumulative tuple counters behind `pg_stat_user_tables`.
@@ -4915,7 +4933,7 @@ impl crate::Engine {
         };
         if let Some(h) = &removed {
             // A removed table is gone for new snapshot acquisitions
-            // (review round 2 N2): in-flight statements racing DROP /
+            // (review N2): in-flight statements racing DROP /
             // CREATE OR REPLACE see a retired handle and fail with
             // retryable SchemaChanged (40001) instead of a schema or
             // lookup error.

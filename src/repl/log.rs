@@ -1233,7 +1233,7 @@ impl Wal {
     /// frame, index it and notify the flusher, then return. The
     /// caller waits afterwards via [`Self::wait_synced_through`],
     /// which is what lets several committers share one fsync wave
-    /// (manual group commit, `docs/GROUP-COMMIT-DESIGN.md` §3.2).
+    /// (manual group commit, the group-commit design notes).
     ///
     /// Failure semantics mirror [`Self::append`]'s append step: an
     /// error from `append_locked` may still have indexed the record

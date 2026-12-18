@@ -1,0 +1,8 @@
+pristine_build_rc=0 pristine_build_wall=1196.98
+split_build_rc=0 split_build_wall=138.79
+total 85268
+-rwxrwxr-x 1 agent agent 43753176 Dec 18 05:34 bin-pristine
+-rwxrwxr-x 1 agent agent 43558168 Dec 18 05:36 bin-split
+2b580ea5a9f40a52c50297c639c6b18b07b477663e7f5d2190f75fd7f1c1be5f  /home/agent/bench/review-b0/perf/bins/bin-pristine
+e3c2d65276345f34540aad0725c352866874b6ba9353b6110761ad8aba09138e  /home/agent/bench/review-b0/perf/bins/bin-split
+PERF_BUILD_DONE

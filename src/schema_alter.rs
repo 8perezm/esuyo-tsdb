@@ -26,11 +26,11 @@
 //! `<root>/.tx/alter-<txid>` (payload = kind byte + encoded kind
 //! 14/15); replicated modes use the WAL/Raft record itself.
 //!
-//! `.layout` hook (docs/design/DELETE.md §4.6): the descriptor
+//! `.layout` hook (see the DELETE design notes): the descriptor
 //! epoch bump must ride the single generation-flip path — here
 //! that is the `flip_current` call site in
 //! [`publish_partition`] (plus the flip writer it should become).
-//! Not implemented (DELETE.md is a separate design); the hook
+//! Not implemented (the delete design notes is a separate design); the hook
 //! point is that one call.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -227,6 +227,9 @@ enum ColAction {
     Link { old_idx: usize },
     /// New column: materialise its default (or NULL sentinel).
     Fill { default: Option<ColumnDefault> },
+    /// New column whose values come from a per-row expression
+    /// (volatile DEFAULT or GENERATED ALWAYS AS (...) STORED).
+    FillEval,
     /// COPY COLUMN: materialise the source column's values.
     Copy { src_old_idx: usize },
     /// Retyped (implicit matrix or USING expression).
@@ -239,6 +242,7 @@ enum ColAction {
 fn classify(old: &[ColumnDef], final_schema: &[ColumnDef], ops: &[AlterOp]) -> Vec<ColAction> {
     let mut retype: HashMap<u32, Option<String>> = HashMap::new();
     let mut copy_src: HashMap<u32, u32> = HashMap::new();
+    let mut fill_eval: HashSet<u32> = HashSet::new();
     for op in ops {
         match op {
             AlterOp::RetypeColumn { id, using_sql } => {
@@ -246,6 +250,9 @@ fn classify(old: &[ColumnDef], final_schema: &[ColumnDef], ops: &[AlterOp]) -> V
             }
             AlterOp::CopyColumn { dst_id, src_id } => {
                 copy_src.insert(*dst_id, *src_id);
+            }
+            AlterOp::AddColumnExprDefault { id, .. } | AlterOp::AddColumnGenerated { id, .. } => {
+                fill_eval.insert(*id);
             }
             _ => {}
         }
@@ -284,6 +291,8 @@ fn classify(old: &[ColumnDef], final_schema: &[ColumnDef], ops: &[AlterOp]) -> V
                     Some(src_old_idx) => ColAction::Copy { src_old_idx },
                     None => ColAction::Fill { default: None },
                 }
+            } else if fill_eval.contains(&f.id) {
+                ColAction::FillEval
             } else {
                 ColAction::Fill {
                     default: f.default.clone(),
@@ -359,6 +368,36 @@ fn build_using_plans(
         {
             let expr = crate::sql::plan::plan_alter_using_sql(planner, old_schema, text)?;
             plans.insert(*id, expr);
+        }
+    }
+    Ok(plans)
+}
+
+/// Per-row fill expressions for ADD COLUMN with a volatile DEFAULT or
+/// a GENERATED ALWAYS AS (...) STORED clause, planned once per ALTER
+/// over the pre-ALTER schema.
+fn build_fill_plans(
+    planner: &crate::Engine,
+    old_schema: &[ColumnDef],
+    ops: &[AlterOp],
+) -> Result<HashMap<u32, crate::sql::expr::Expr>> {
+    let mut plans = HashMap::new();
+    for op in ops {
+        match op {
+            AlterOp::AddColumnExprDefault { id, expr } => {
+                plans.insert(
+                    *id,
+                    crate::sql::constraints::plan_default_expr(planner, expr)?,
+                );
+            }
+            AlterOp::AddColumnGenerated { id, expr } => {
+                let ast = crate::sql::plan::parse_alter_using_text(expr)?;
+                plans.insert(
+                    *id,
+                    crate::sql::plan::plan_generated_expr(planner, old_schema, &ast)?,
+                );
+            }
+            _ => {}
         }
     }
     Ok(plans)
@@ -1854,6 +1893,7 @@ fn append_converted_range(
     start: usize,
     count: usize,
     using_plans: &HashMap<u32, crate::sql::expr::Expr>,
+    fill_plans: &HashMap<u32, crate::sql::expr::Expr>,
 ) -> Result<()> {
     // Zero-row vacuous materialisation: with no rows to convert,
     // no value bytes are produced — in particular a fixed-tier
@@ -1866,6 +1906,47 @@ fn append_converted_range(
         ColAction::Fill { default } => {
             let row = default_row_bytes(final_def, default, &ctx.interner)?;
             write_repeated(out, &row, count)
+        }
+        ColAction::FillEval => {
+            let expr = fill_plans.get(&final_def.id).ok_or_else(|| {
+                Error::TypeError(format!(
+                    "missing fill expression for column {:?}",
+                    final_def.name
+                ))
+            })?;
+            let now_ns = crate::sql::exec::wall_now_ns();
+            let mut pos = start;
+            let end = start + count;
+            while pos < end {
+                let n = CHUNK_ROWS.min(end - pos);
+                let mut chunks: Vec<TypedChunk> = Vec::with_capacity(old_schema.len());
+                for c in old_schema {
+                    chunks.push(read_typed_range(&live_dir.join(&c.name), c, pos, n)?);
+                }
+                let slices: Vec<Option<ChunkCol<'_>>> = chunks
+                    .iter()
+                    .map(|tc| Some(ChunkCol::Storage(tc.as_slice())))
+                    .collect();
+                let chunk = ChunkView {
+                    base_row: 0,
+                    deleted: None,
+                    slices,
+                    len: n,
+                    dict: &ctx.dict,
+                    now_ns,
+                };
+                let vec = eval_expr(expr, &chunk)?;
+                let mut col = empty_column_for_def(final_def);
+                for i in 0..n {
+                    let v = vec.get_value(i, &ctx.dict);
+                    let raw = RawScalar::from_value(&v);
+                    push_typed(&mut col, final_def, &raw)?;
+                }
+                let bytes = column_data_to_bytes(&col, &ctx.interner)?;
+                out.write_all(&bytes)?;
+                pos += n;
+            }
+            Ok(())
         }
         ColAction::Link { .. } => {
             // Only reached for a delta whose hardlink fell back to a
@@ -1999,12 +2080,55 @@ fn variable_values_for_range(
     start: usize,
     count: usize,
     using_plans: &HashMap<u32, crate::sql::expr::Expr>,
+    fill_plans: &HashMap<u32, crate::sql::expr::Expr>,
 ) -> Result<Vec<Option<Decimal>>> {
     if count == 0 {
         return Ok(Vec::new());
     }
     let mut out = Vec::with_capacity(count);
     match action {
+        ColAction::FillEval => {
+            let expr = fill_plans.get(&final_def.id).ok_or_else(|| {
+                Error::TypeError(format!(
+                    "missing fill expression for column {:?}",
+                    final_def.name
+                ))
+            })?;
+            let now_ns = crate::sql::exec::wall_now_ns();
+            let mut pos = start;
+            let end = start + count;
+            while pos < end {
+                let n = CHUNK_ROWS.min(end - pos);
+                let mut chunks: Vec<TypedChunk> = Vec::with_capacity(old_schema.len());
+                for c in old_schema {
+                    chunks.push(read_typed_range(&live_dir.join(&c.name), c, pos, n)?);
+                }
+                let slices: Vec<Option<ChunkCol<'_>>> = chunks
+                    .iter()
+                    .map(|tc| Some(ChunkCol::Storage(tc.as_slice())))
+                    .collect();
+                let chunk = ChunkView {
+                    base_row: 0,
+                    deleted: None,
+                    slices,
+                    len: n,
+                    dict: &ctx.dict,
+                    now_ns,
+                };
+                let vec = eval_expr(expr, &chunk)?;
+                let mut col = ColumnData::NumericVar(Vec::new());
+                for i in 0..n {
+                    let v = vec.get_value(i, &ctx.dict);
+                    let raw = RawScalar::from_value(&v);
+                    push_typed(&mut col, final_def, &raw)?;
+                }
+                let ColumnData::NumericVar(values) = col else {
+                    unreachable!("variable target builds a NumericVar column")
+                };
+                out.extend(values);
+                pos += n;
+            }
+        }
         ColAction::Fill { default } => {
             let value = match default {
                 None => None,
@@ -2122,6 +2246,7 @@ fn build_partition(
     final_schema: &[ColumnDef],
     actions: &[ColAction],
     using_plans: &HashMap<u32, crate::sql::expr::Expr>,
+    fill_plans: &HashMap<u32, crate::sql::expr::Expr>,
     part_root: &Path,
     date: Date,
     handle: Option<&TableHandle>,
@@ -2226,6 +2351,7 @@ fn build_partition(
                         0,
                         rows0,
                         using_plans,
+                        fill_plans,
                     )?;
                     write_var_pair(&dst, &values)?;
                 }
@@ -2261,6 +2387,7 @@ fn build_partition(
                     0,
                     rows0,
                     using_plans,
+                    fill_plans,
                 )?;
                 f.sync_all()?;
             }
@@ -2507,6 +2634,7 @@ fn publish_partition(
     let basis = parsed.columns.clone();
     let actions = classify(&basis, &spec.final_schema, &spec.ops);
     let using_plans = build_using_plans(ctx.planner, &basis, &spec.ops)?;
+    let fill_plans = build_fill_plans(ctx.planner, &basis, &spec.ops)?;
 
     // UPDATE §4.6: refuse shape changes over live sparse patches
     // (unchanged columns carry forward below).
@@ -2570,6 +2698,7 @@ fn publish_partition(
         &spec.final_schema,
         &actions,
         &using_plans,
+        &fill_plans,
         part_root,
         date,
         handle,
@@ -2590,6 +2719,7 @@ fn publish_partition(
             &spec.final_schema,
             &actions,
             &using_plans,
+            &fill_plans,
             part_root,
             date,
             handle,
@@ -2618,6 +2748,7 @@ fn publish_partition(
                     start,
                     count,
                     &using_plans,
+                    &fill_plans,
                 )?;
                 append_var_pair(&built.tmp.join(&fdef.name), start, &values)?;
                 continue;
@@ -2635,6 +2766,7 @@ fn publish_partition(
                 start,
                 count,
                 &using_plans,
+                &fill_plans,
             )?;
             f.sync_all()?;
         }
@@ -3020,7 +3152,7 @@ fn tombstone_live_before_alter(part_root: &Path, basis_schema: &[ColumnDef]) -> 
 }
 
 /// Carry a committed tombstone pointer into the generation an ALTER
-/// just published (DELETE.md §22.2). The bitmap bytes, `txid`,
+/// just published (the delete design notes §22.2). The bitmap bytes, `txid`,
 /// `snapshot_end`, `deleted_count` and CRC are unchanged — ALTER
 /// preserves row order/count — so only the generation binding and
 /// the layout descriptor are rebound. Gated on this ALTER's
@@ -3225,7 +3357,7 @@ fn carry_forward_alter_updated(part_root: &Path, txid: u64) -> Result<()> {
 /// Engine-path ALTER publish: commit_lock + publish gate,
 /// writers flushed+dropped, per-partition publish in ascending
 /// date order, `.cluster` rewrite, catalog handle swap.
-/// NOTE (DELETE.md §4.6 hook): the `.layout` descriptor epoch
+/// NOTE (the delete design notes §4.6 hook): the `.layout` descriptor epoch
 /// bump belongs at the `flip_current` call inside
 /// [`publish_partition`] — the single generation-flip path.
 fn publish_and_swap(
@@ -3341,6 +3473,9 @@ fn publish_and_swap(
     // constructor's physical scan — keeps any unpublished tail
     // invisible exactly as before.
     new_handle.seed_visible_map(old_handle.visible_map_snapshot());
+    // Constraint state is keyed by stable column ids and survives
+    // the handle swap (ALTER that changes it republishes afterwards).
+    new_handle.set_enforcement_state(old_handle.enforcement());
     engine.swap_table_handle(&spec.table, new_handle);
     Ok(())
 }
@@ -3497,6 +3632,7 @@ pub(crate) fn leader_prebuild_alter(
         stable_table_id(table)
     };
     let using_plans = build_using_plans(engine, handle.schema(), ops)?;
+    let fill_plans = build_fill_plans(engine, handle.schema(), ops)?;
     let build_started = std::time::Instant::now();
     for (date, part_root) in scan_partitions(&root, table) {
         build_partition(
@@ -3507,6 +3643,7 @@ pub(crate) fn leader_prebuild_alter(
             final_schema,
             &actions,
             &using_plans,
+            &fill_plans,
             &part_root,
             date,
             Some(&handle),
@@ -3744,6 +3881,7 @@ fn transform_mem_partitions(
     // / `push_typed` all handle them as sources and targets (task N7).
     let actions = classify(old_schema, final_schema, ops);
     let using_plans = build_using_plans(ctx.planner, old_schema, ops)?;
+    let fill_plans = build_fill_plans(ctx.planner, old_schema, ops)?;
     let mut out: BTreeMap<Date, Vec<MemColumn>> = BTreeMap::new();
     for (date, cols) in partitions {
         let n = cols.first().map(MemColumn::len).unwrap_or(0);
@@ -3752,6 +3890,53 @@ fn transform_mem_partitions(
             let col = match action {
                 ColAction::Link { old_idx } => cols[*old_idx].clone(),
                 ColAction::Fill { default } => mem_fill(fdef, default, &ctx.interner, n)?,
+                ColAction::FillEval => {
+                    let expr = fill_plans.get(&fdef.id).ok_or_else(|| {
+                        Error::TypeError(format!(
+                            "missing fill expression for column {:?}",
+                            fdef.name
+                        ))
+                    })?;
+                    let now_ns = crate::sql::exec::wall_now_ns();
+                    let mut accumulated = empty_column_for_def(fdef);
+                    let mut pos = 0usize;
+                    while pos < n {
+                        let len = CHUNK_ROWS.min(n - pos);
+                        let range = pos..pos + len;
+                        let slices: Vec<Option<ChunkCol<'_>>> = cols
+                            .iter()
+                            .map(|c| {
+                                Some(ChunkCol::Storage(crate::sql::expr::sub_slice(
+                                    c.as_slice(),
+                                    range.clone(),
+                                )))
+                            })
+                            .collect();
+                        let chunk = ChunkView {
+                            base_row: 0,
+                            deleted: None,
+                            slices,
+                            len,
+                            dict: &ctx.dict,
+                            now_ns,
+                        };
+                        let vec = eval_expr(expr, &chunk)?;
+                        for i in 0..len {
+                            let v = vec.get_value(i, &ctx.dict);
+                            let raw = RawScalar::from_value(&v);
+                            push_typed(&mut accumulated, fdef, &raw)?;
+                        }
+                        pos += len;
+                    }
+                    crate::sql::catalog::data_to_mem_columns(
+                        std::slice::from_ref(fdef),
+                        vec![accumulated],
+                        mem_symbols,
+                    )?
+                    .into_iter()
+                    .next()
+                    .expect("one column in, one out")
+                }
                 ColAction::Copy { src_old_idx } => {
                     let src_def = &old_schema[*src_old_idx];
                     if src_def.ty != fdef.ty || src_def.typmod != fdef.typmod {
@@ -3969,6 +4154,7 @@ pub(crate) fn apply_alter_table_record(
             Arc::new(new_mem),
             Some(handle.pk_index().clone()),
         )?;
+        new_handle.set_enforcement_state(handle.enforcement());
         engine.swap_table_handle(table, new_handle);
         return Ok(());
     }
@@ -4040,6 +4226,11 @@ pub(crate) fn apply_rename_table_record(
                 )?
             };
             new_handle.seed_visible_map(oh.visible_map_snapshot());
+            // Constraint enforcement state is keyed by stable column ids
+            // and must survive the handle swap just like the schema; the
+            // sidecar file was renamed on disk above, so a restart would
+            // restore it, but the live handle needs it immediately.
+            new_handle.set_enforcement_state(oh.enforcement());
             // Subscription cursor horizon carries over the rename
             // (see `swap_table_handle`): without this a LIVE
             // resubscribe on the new name replays from seq 0.
@@ -4071,6 +4262,11 @@ pub(crate) fn apply_rename_table_record(
                 if let Backend::Disk { db } = engine.backend() {
                     let _ = rename_cluster_file(db.root(), old_name, new_name);
                     let _ = rename_primary_key_file(db.root(), old_name, new_name);
+                    let _ = crate::sql::constraints::rename_constraints_file(
+                        db.root(),
+                        old_name,
+                        new_name,
+                    );
                 }
             }
             Ok(())
@@ -4102,6 +4298,7 @@ pub(crate) fn apply_rename_table_record(
                     oh.remove_disk_partitions(&root)?;
                     let _ = fs::remove_file(root.join(format!("{old_name}.cluster")));
                     let _ = fs::remove_file(root.join(format!("{old_name}.primarykey")));
+                    crate::sql::constraints::remove_constraints_file(&root, old_name);
                     sync_dir_best_effort(&root);
                 }
             }
@@ -4215,6 +4412,10 @@ pub(crate) fn rename_table_fs(root: &Path, old: &str, new: &str) -> Result<()> {
     let pk_new = root.join(format!("{new}.primarykey"));
     let pk_old_before = fs::read(&pk_old).ok();
     let pk_new_before = fs::read(&pk_new).ok();
+    let cons_old = crate::sql::constraints::constraints_path(root, old);
+    let cons_new = crate::sql::constraints::constraints_path(root, new);
+    let cons_old_before = fs::read(&cons_old).ok();
+    let cons_new_before = fs::read(&cons_new).ok();
     let mut renamed_pairs: Vec<(PathBuf, PathBuf)> = Vec::new();
     let mut run = || -> Result<()> {
         let mut renamed_any = false;
@@ -4240,6 +4441,7 @@ pub(crate) fn rename_table_fs(root: &Path, old: &str, new: &str) -> Result<()> {
         }
         rename_cluster_file(root, old, new)?;
         rename_primary_key_file(root, old, new)?;
+        crate::sql::constraints::rename_constraints_file(root, old, new)?;
         if !renamed_any {
             fault_checkpoint(ALTER_FAULT_MID_RENAME)?;
         }
@@ -4280,6 +4482,18 @@ pub(crate) fn rename_table_fs(root: &Path, old: &str, new: &str) -> Result<()> {
                 eprintln!(
                     "[esuyo] RENAME rollback could not restore {} ({rb_err:?})",
                     pk_new.display()
+                );
+            }
+            if let Err(rb_err) = restore_file_bytes(&cons_old, cons_old_before.as_deref()) {
+                eprintln!(
+                    "[esuyo] RENAME rollback could not restore {} ({rb_err:?})",
+                    cons_old.display()
+                );
+            }
+            if let Err(rb_err) = restore_file_bytes(&cons_new, cons_new_before.as_deref()) {
+                eprintln!(
+                    "[esuyo] RENAME rollback could not restore {} ({rb_err:?})",
+                    cons_new.display()
                 );
             }
             Err(e)
@@ -4446,11 +4660,20 @@ fn journal_path(root: &Path, prefix: &str, txid: u64) -> PathBuf {
     root.join(".tx").join(format!("{prefix}-{txid}"))
 }
 
-/// Write + fsync one standalone ALTER/RENAME journal record
-/// (payload = kind byte + `encode_payload`), fsyncing the `.tx`
-/// dir so the marker itself is durable before publish begins.
-pub(crate) fn write_alter_journal(root: &Path, kind: &RecordKind) -> Result<PathBuf> {
-    let (prefix, txid) = match kind {
+/// Write + fsync standalone ALTER/RENAME journal records (each
+/// payload = kind byte + `encode_payload`), fsyncing the `.tx` dir
+/// so the marker itself is durable before publish begins. The
+/// first entry must be the schema change (AlterTable / RenameTable);
+/// trailing entries carry the statement's constraint state
+/// (`SetTableConstraints`) so a crash between schema publish and
+/// the `.constraints` sidecar write is rolled forward coherently.
+pub(crate) fn write_alter_journal(root: &Path, entries: &[RecordKind]) -> Result<PathBuf> {
+    let Some(first) = entries.first() else {
+        return Err(Error::Unsupported(
+            "standalone journal for empty record list".to_string(),
+        ));
+    };
+    let (prefix, txid) = match first {
         RecordKind::AlterTable { txid, .. } => ("alter", *txid),
         RecordKind::RenameTable { txid, .. } => ("rename", *txid),
         _ => {
@@ -4459,18 +4682,27 @@ pub(crate) fn write_alter_journal(root: &Path, kind: &RecordKind) -> Result<Path
             ))
         }
     };
+    for entry in &entries[1..] {
+        if !matches!(entry, RecordKind::SetTableConstraints { .. }) {
+            return Err(Error::Unsupported(
+                "standalone ALTER journal carries only SetTableConstraints companions".to_string(),
+            ));
+        }
+    }
     let tx_dir = root.join(".tx");
     fs::create_dir_all(&tx_dir)?;
     let path = journal_path(root, prefix, txid);
-    let mut payload = vec![kind_byte_of(kind)];
-    payload.extend_from_slice(&encode_payload(kind)?);
     {
         let mut f = OpenOptions::new()
             .create(true)
             .write(true)
             .truncate(true)
             .open(&path)?;
-        journal_append_record(&mut f, &payload)?;
+        for entry in entries {
+            let mut payload = vec![kind_byte_of(entry)];
+            payload.extend_from_slice(&encode_payload(entry)?);
+            journal_append_record(&mut f, &payload)?;
+        }
         f.sync_all()?;
     }
     // F5 (durability audit): strict dir syncs — the marker must be
@@ -4499,23 +4731,42 @@ pub(crate) fn delete_alter_journal(path: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Parse the first framed (len+CRC) record of a journal file we
-/// wrote (single-record journals): torn/bad frames decode as
-/// absent, mirroring the COPY journal rule (§2.2).
-fn parse_alter_journal(bytes: &[u8]) -> Option<RecordKind> {
-    if bytes.len() < 8 {
-        return None;
+/// Parse every framed (len+CRC) record of a journal file we wrote.
+/// A torn/bad frame anywhere decodes the whole journal as absent
+/// (the statement never committed its marker), mirroring the COPY
+/// journal rule (§2.2).
+fn parse_alter_journal(bytes: &[u8]) -> Option<Vec<RecordKind>> {
+    let mut out = Vec::new();
+    let mut pos = 0usize;
+    while pos < bytes.len() {
+        if pos + 8 > bytes.len() {
+            return None;
+        }
+        let len = u32::from_le_bytes([bytes[pos], bytes[pos + 1], bytes[pos + 2], bytes[pos + 3]])
+            as usize;
+        let crc = u32::from_le_bytes([
+            bytes[pos + 4],
+            bytes[pos + 5],
+            bytes[pos + 6],
+            bytes[pos + 7],
+        ]);
+        pos += 8;
+        if len == 0 || len > 1 << 26 || pos + len > bytes.len() {
+            return None;
+        }
+        let payload = &bytes[pos..pos + len];
+        if crate::repl::log::crc32c(payload) != crc {
+            return None;
+        }
+        let record = decode_payload(payload[0], &payload[1..]).ok()?;
+        out.push(record);
+        pos += len;
     }
-    let len = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as usize;
-    let crc = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]);
-    if len > 1 << 26 || 8 + len > bytes.len() || len == 0 {
-        return None;
+    if out.is_empty() {
+        None
+    } else {
+        Some(out)
     }
-    let payload = &bytes[8..8 + len];
-    if crate::repl::log::crc32c(payload) != crc {
-        return None;
-    }
-    decode_payload(payload[0], &payload[1..]).ok()
 }
 
 /// Delete stray `.alter-tmp-<txid>` build dirs (all of them: a
@@ -4574,39 +4825,48 @@ pub(crate) fn recover_alter_and_rename_journals(root: &Path, db: &Database) -> R
         let ctx = AlterCtx::for_database(db, &planner);
         for (_txid, path) in &journals {
             let bytes = fs::read(path)?;
-            match parse_alter_journal(&bytes) {
-                Some(RecordKind::AlterTable {
-                    txid,
-                    table,
-                    expected_version,
-                    final_schema,
-                    final_cluster_by,
-                    ops,
-                }) => {
-                    let spec = AlterSpec {
-                        txid,
-                        table,
-                        expected_version,
-                        final_schema,
-                        final_cluster_by,
-                        ops,
-                    };
-                    publish_fs(root, &ctx, &spec)?;
+            if let Some(records) = parse_alter_journal(&bytes) {
+                for record in &records {
+                    match record {
+                        RecordKind::AlterTable {
+                            txid,
+                            table,
+                            expected_version,
+                            final_schema,
+                            final_cluster_by,
+                            ops,
+                        } => {
+                            let spec = AlterSpec {
+                                txid: *txid,
+                                table: table.clone(),
+                                expected_version: *expected_version,
+                                final_schema: final_schema.clone(),
+                                final_cluster_by: final_cluster_by.clone(),
+                                ops: ops.clone(),
+                            };
+                            publish_fs(root, &ctx, &spec)?;
+                        }
+                        RecordKind::RenameTable {
+                            old_name, new_name, ..
+                        } => {
+                            rename_table_fs(root, old_name, new_name)?;
+                        }
+                        RecordKind::SetTableConstraints { table, payload } => {
+                            let state =
+                                crate::sql::catalog_meta::EnforcementState::from_text(payload);
+                            crate::sql::constraints::write_constraints_file(root, table, &state)?;
+                        }
+                        other => {
+                            return Err(Error::CorruptColumnFile(format!(
+                                "standalone schema journal {} carries unexpected record kind {}",
+                                path.display(),
+                                kind_byte_of(other)
+                            )));
+                        }
+                    }
                 }
-                Some(RecordKind::RenameTable {
-                    old_name, new_name, ..
-                }) => {
-                    rename_table_fs(root, &old_name, &new_name)?;
-                }
-                Some(other) => {
-                    return Err(Error::CorruptColumnFile(format!(
-                        "standalone schema journal {} carries unexpected record kind {}",
-                        path.display(),
-                        kind_byte_of(&other)
-                    )));
-                }
-                None => {} // torn marker: the ALTER never committed; discard
             }
+            // Torn marker: the ALTER never committed; discard (as above).
             let _ = fs::remove_file(path);
         }
         sync_dir_best_effort(&tx_dir);
@@ -4707,5 +4967,171 @@ mod tombstone_carry_tests {
             .expect("state still live");
         assert!(state.is_deleted(0), "deleted row must stay deleted");
         assert!(!state.is_deleted(1), "live row must stay live");
+    }
+
+    fn col_default(
+        name: &str,
+        ty: ColumnType,
+        id: u32,
+        default: Option<ColumnDefault>,
+    ) -> ColumnDef {
+        ColumnDef {
+            name: name.to_string(),
+            ty,
+            id,
+            default,
+            typmod: -1,
+        }
+    }
+
+    fn text_rows(engine: &crate::Engine, sql: &str) -> Vec<Vec<Option<String>>> {
+        match engine.execute(sql).unwrap_or_else(|e| panic!("{sql}: {e}")) {
+            crate::QueryResult::Rows(rs) => rs.to_text_rows(),
+            other => panic!("{sql}: unexpected {other:?}"),
+        }
+    }
+
+    /// H12: a standalone ALTER journal carrying both the schema change
+    /// and the companion `SetTableConstraints` record rolls forward
+    /// both the added column (with its default fill) and the new
+    /// constraint sidecar when the engine reopens.
+    #[test]
+    fn standalone_alter_journal_recovers_schema_and_constraints() {
+        use crate::sql::catalog_meta::{CheckDef, EnforcementState};
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().join("db");
+        {
+            let engine = crate::Engine::open(&root).expect("open");
+            engine
+                .execute("CREATE TABLE t (ts TIMESTAMP, n LONG)")
+                .expect("create");
+            engine
+                .execute("INSERT INTO t VALUES ('2026-12-11 10:00:00', 1)")
+                .expect("insert");
+        }
+        let final_schema = vec![
+            col("ts", ColumnType::Timestamp, 1),
+            col("n", ColumnType::Long, 2),
+            col_default("c", ColumnType::Long, 3, Some(ColumnDefault::Long(7))),
+        ];
+        let mut state = EnforcementState::default();
+        state.not_null.push(3);
+        state.checks.push(CheckDef {
+            name: "t_n_check".to_string(),
+            expr_sql: "n > 0".to_string(),
+            columns: vec!["n".to_string()],
+        });
+        let path = write_alter_journal(
+            &root,
+            &[
+                RecordKind::AlterTable {
+                    txid: 424_242,
+                    table: "t".to_string(),
+                    expected_version: 1,
+                    final_schema,
+                    final_cluster_by: None,
+                    ops: vec![AlterOp::AddColumn { id: 3 }],
+                },
+                RecordKind::SetTableConstraints {
+                    table: "t".to_string(),
+                    payload: state.to_text(),
+                },
+            ],
+        )
+        .expect("write journal");
+        assert_eq!(path, journal_path(&root, "alter", 424_242));
+        assert!(path.exists(), "journal written before reopen");
+
+        {
+            let engine = crate::Engine::open(&root).expect("reopen");
+            assert!(!path.exists(), "journal deleted after recovery");
+            assert_eq!(
+                text_rows(&engine, "SELECT c FROM t"),
+                vec![vec![Some("7".into())]],
+                "added column backfilled from its default"
+            );
+            assert!(matches!(
+                engine.execute("INSERT INTO t (ts, n, c) VALUES ('2026-12-11 11:00:00', 2, NULL)"),
+                Err(Error::NotNull(_))
+            ));
+            assert!(matches!(
+                engine.execute("INSERT INTO t (ts, n, c) VALUES ('2026-12-11 11:00:00', -1, 1)"),
+                Err(Error::CheckViolation(_))
+            ));
+            engine
+                .execute("INSERT INTO t (ts, n) VALUES ('2026-12-11 11:00:00', 2)")
+                .expect("valid insert with default");
+            assert_eq!(
+                text_rows(&engine, "SELECT c FROM t WHERE n = 2"),
+                vec![vec![Some("7".into())]]
+            );
+        }
+    }
+
+    /// H12: a torn standalone ALTER journal (bad trailing frame) is
+    /// discarded as absent: neither the schema change nor its
+    /// constraint sidecar is published.
+    #[test]
+    fn torn_alter_journal_is_discarded_without_publishing() {
+        use crate::sql::catalog_meta::EnforcementState;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().join("db");
+        {
+            let engine = crate::Engine::open(&root).expect("open");
+            engine
+                .execute("CREATE TABLE t (ts TIMESTAMP, n LONG)")
+                .expect("create");
+            engine
+                .execute("INSERT INTO t VALUES ('2026-12-11 10:00:00', 1)")
+                .expect("insert");
+        }
+        let final_schema = vec![
+            col("ts", ColumnType::Timestamp, 1),
+            col("n", ColumnType::Long, 2),
+            col_default("c", ColumnType::Long, 3, Some(ColumnDefault::Long(7))),
+        ];
+        let mut state = EnforcementState::default();
+        state.not_null.push(3);
+        let path = write_alter_journal(
+            &root,
+            &[
+                RecordKind::AlterTable {
+                    txid: 424_243,
+                    table: "t".to_string(),
+                    expected_version: 1,
+                    final_schema,
+                    final_cluster_by: None,
+                    ops: vec![AlterOp::AddColumn { id: 3 }],
+                },
+                RecordKind::SetTableConstraints {
+                    table: "t".to_string(),
+                    payload: state.to_text(),
+                },
+            ],
+        )
+        .expect("write journal");
+        let mut bytes = std::fs::read(&path).expect("read journal");
+        bytes.truncate(bytes.len() - 3);
+        std::fs::write(&path, &bytes).expect("truncate journal");
+
+        {
+            let engine = crate::Engine::open(&root).expect("reopen");
+            assert!(!path.exists(), "torn journal discarded");
+            assert!(
+                engine.execute("SELECT c FROM t").is_err(),
+                "new column must not be published from a torn journal"
+            );
+            assert_eq!(
+                text_rows(&engine, "SELECT n FROM t"),
+                vec![vec![Some("1".into())]],
+                "original rows preserved"
+            );
+            assert!(
+                !root.join("t.constraints").exists(),
+                "no constraint sidecar written from a torn journal"
+            );
+        }
     }
 }

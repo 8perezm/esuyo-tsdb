@@ -901,7 +901,7 @@ pub fn create_snapshot_opts(
             vanish_ok,
         });
     }
-    // Round-5 HIGH A capture check: every column file required by a
+    // HIGH A capture check: every column file required by a
     // partition with visible rows must be in the plan. A file
     // missing here was absent from the live tree at capture (e.g.
     // deleted externally before the backup) — shipping the staged
@@ -911,7 +911,7 @@ pub fn create_snapshot_opts(
     // queued behind the copy cannot false-trigger this.
     let capture_missing: Vec<String> = {
         let planned: HashSet<&str> = plan.iter().map(|i| i.rel_s.as_str()).collect();
-        // Round-5 HIGH A: a required file present but zero-length in
+        // HIGH A: a required file present but zero-length in
         // the live tree (truncated externally) is missing in effect —
         // visible rows cannot live in a 0-byte column file. Required
         // `~var` blobs are only listed when their expected prefix is
@@ -967,8 +967,21 @@ pub fn create_snapshot_opts(
     let mut entries = Vec::new();
     for item in plan {
         crate::sql::cancel::check_token(copy_opts.cancel.as_deref())?;
-        let bytes = match item.bytes {
-            CopyBytes::Captured(b) => b,
+        let vanish_ok = item.vanish_ok;
+        let dest = dest_dir.join(&item.rel);
+        if let Some(parent) = dest.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        // Stream the copy straight to the destination file (snap1):
+        // a capped live file can be GiB-sized, and buffering it whole
+        // made snapshot-build RAM proportional to the largest file.
+        // CRC32C is updated incrementally (values identical to the
+        // one-shot `crc32c_fast` over the same bytes).
+        let copied: Option<(u64, u32)> = match item.bytes {
+            CopyBytes::Captured(b) => {
+                fs::write(&dest, &b)?;
+                Some((b.len() as u64, crate::partition::crc32c_fast(&b)))
+            }
             CopyBytes::Capped(limit) => {
                 // Read at most the captured prefix: concurrent appends
                 // extend the live file past it and are not read. A
@@ -976,55 +989,58 @@ pub fn create_snapshot_opts(
                 // rollback) copies short — the manifest records the
                 // actual bytes, and install replays from `seq`.
                 phase2_vanish_fault_check(&root.join(&item.rel), &item.rel_s);
-                let mut f = match fs::File::open(root.join(&item.rel)) {
-                    Ok(f) => f,
+                let f = match fs::File::open(root.join(&item.rel)) {
+                    Ok(f) => Some(f),
                     // Superseded generation unlinked by the deferred
                     // cleanup sweep after capture: not referenced by
                     // the captured tree, so omit it from the manifest.
-                    Err(e) if item.vanish_ok && e.kind() == std::io::ErrorKind::NotFound => {
-                        continue
-                    }
+                    Err(e) if vanish_ok && e.kind() == std::io::ErrorKind::NotFound => None,
                     Err(e) => {
                         return Err(snap_io_ctx(
                             e.into(),
-                            format!("phase2 open {} (vanish_ok={})", item.rel_s, item.vanish_ok),
+                            format!("phase2 open {} (vanish_ok={})", item.rel_s, vanish_ok),
                         ))
                     }
                 };
-                let mut buf = Vec::with_capacity(limit.min(64 * 1024 * 1024) as usize);
-                // Read in slices and yield between them while an
-                // INSERT stream is flowing (same signal as the gentle
-                // DELETE scan): an unpaced copy of a large tree would
-                // otherwise trade the old lock stall for diffuse
-                // disk/CPU contention on every concurrent INSERT.
-                let mut chunk = vec![0u8; 256 * 1024];
-                let mut remaining = limit;
-                while remaining > 0 {
-                    let want = (remaining.min(chunk.len() as u64)) as usize;
-                    let n = f.read(&mut chunk[..want])?;
-                    if n == 0 {
-                        break;
-                    }
-                    buf.extend_from_slice(&chunk[..n]);
-                    remaining -= n as u64;
-                    if crate::delete_sched::inserts_active() {
-                        std::thread::yield_now();
+                match f {
+                    None => None,
+                    Some(mut f) => {
+                        let mut out =
+                            std::io::BufWriter::with_capacity(256 * 1024, fs::File::create(&dest)?);
+                        let mut hasher = crate::partition::Crc32cStream::new();
+                        // Read in slices and yield between them while an
+                        // INSERT stream is flowing (same signal as the
+                        // gentle DELETE scan): an unpaced copy of a
+                        // large tree would otherwise trade the old lock
+                        // stall for diffuse disk/CPU contention on every
+                        // concurrent INSERT.
+                        let mut chunk = vec![0u8; 256 * 1024];
+                        let mut remaining = limit;
+                        let mut copied_len: u64 = 0;
+                        while remaining > 0 {
+                            let want = (remaining.min(chunk.len() as u64)) as usize;
+                            let n = f.read(&mut chunk[..want])?;
+                            if n == 0 {
+                                break;
+                            }
+                            out.write_all(&chunk[..n])?;
+                            hasher.update(&chunk[..n]);
+                            copied_len += n as u64;
+                            remaining -= n as u64;
+                            if crate::delete_sched::inserts_active() {
+                                std::thread::yield_now();
+                            }
+                        }
+                        out.flush()?;
+                        Some((copied_len, hasher.finish()))
                     }
                 }
-                buf
             }
         };
-        // Hardware-accelerated CRC32C (SSE4.2 where available;
-        // bit-identical values — round-5 HIGH B: the byte-at-a-time
-        // software loop over every copied file dominated online
-        // backup time on multi-GiB trees).
-        let crc = crate::partition::crc32c_fast(&bytes);
-        let dest = dest_dir.join(&item.rel);
-        if let Some(parent) = dest.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        fs::write(&dest, &bytes)?;
-        pace_copied += bytes.len() as u64;
+        let Some((copied_len, crc)) = copied else {
+            continue;
+        };
+        pace_copied += copied_len;
         if copy_opts.rate_limit_bytes_per_sec > 0 {
             let target = Duration::from_secs_f64(
                 pace_copied as f64 / copy_opts.rate_limit_bytes_per_sec as f64,
@@ -1045,7 +1061,7 @@ pub fn create_snapshot_opts(
         }
         entries.push(SnapshotEntry {
             path: item.rel_s,
-            len: bytes.len() as u64,
+            len: copied_len,
             crc,
         });
     }
@@ -1450,21 +1466,37 @@ fn verify_dir_against_manifest(dir: &Path, manifest: &SnapshotManifest) -> Resul
         // manifest paths must never escape `dir` during verify.
         let rel = validate_rel_path(&e.path)?;
         let path = dir.join(&rel);
-        let bytes = fs::read(&path).map_err(|err| {
+        let mut f = fs::File::open(&path).map_err(|err| {
             Error::CorruptLog(format!(
                 "snapshot file {} missing/unreadable: {err}",
                 e.path
             ))
         })?;
-        if bytes.len() as u64 != e.len {
+        // Streamed CRC (snap1): a single column file can exceed RAM
+        // headroom; verdicts are identical to the whole-file check.
+        let mut hasher = crate::partition::Crc32cStream::new();
+        let mut len: u64 = 0;
+        let mut buf = vec![0u8; 256 * 1024];
+        loop {
+            let n = f.read(&mut buf).map_err(|err| {
+                Error::CorruptLog(format!(
+                    "snapshot file {} missing/unreadable: {err}",
+                    e.path
+                ))
+            })?;
+            if n == 0 {
+                break;
+            }
+            hasher.update(&buf[..n]);
+            len += n as u64;
+        }
+        if len != e.len {
             return Err(Error::CorruptLog(format!(
                 "snapshot file {} length {} != manifest {}",
-                e.path,
-                bytes.len(),
-                e.len
+                e.path, len, e.len
             )));
         }
-        if crc32c(&bytes) != e.crc {
+        if hasher.finish() != e.crc {
             return Err(Error::CorruptLog(format!(
                 "snapshot file {} crc mismatch",
                 e.path
@@ -1675,6 +1707,17 @@ pub fn install_snapshot(
             t.table_id,
             t.schema_version,
         )?;
+        // Constraint sidecar: a manifest-registered table with no
+        // partition files has no `<table>.constraints` loaded by file
+        // discovery (nothing to discover it from), yet the snapshot
+        // tree carries the sidecar copied from the leader. Load it on
+        // the fresh handle now so enforcement (NOT NULL/CHECK/
+        // generated/default) is live before replay and promotion.
+        if let Some(root) = engine.root() {
+            if let Some(state) = crate::sql::constraints::read_constraints_file(root, &t.name) {
+                handle.set_enforcement_state(state);
+            }
+        }
         engine.register_table(handle);
     }
     if !manifest.visible.is_empty() {
@@ -1800,6 +1843,65 @@ impl SnapshotReceiver {
             .open(&dest)?;
         f.write_all(bytes)?;
         f.sync_all()?;
+        Ok(())
+    }
+
+    /// Streaming variant of [`Self::receive_file`] (snap1): copies
+    /// exactly the manifest entry's length from `reader` to the
+    /// incoming tree in bounded chunks, verifying length and CRC32C
+    /// against the manifest entry as it goes. The reader is expected
+    /// to be length-limited by the caller (the package parser uses
+    /// `Read::take`); a short stream fails the length check. Memory
+    /// is O(chunk), independent of the file size.
+    pub fn receive_file_streaming<R: Read>(&self, path: &str, mut reader: R) -> Result<()> {
+        let rel = validate_rel_path(path)?;
+        let entry = self
+            .manifest
+            .entries
+            .iter()
+            .find(|e| e.path == path)
+            .ok_or_else(|| Error::CorruptLog(format!("unexpected snapshot file {path:?}")))?
+            .clone();
+        let dest = self.incoming_dir.join(&rel);
+        if let Some(parent) = dest.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let mut out = std::io::BufWriter::with_capacity(256 * 1024, {
+            OpenOptions::new()
+                .create(true)
+                .write(true)
+                .truncate(true)
+                .open(&dest)?
+        });
+        let mut hasher = crate::partition::Crc32cStream::new();
+        let mut len: u64 = 0;
+        let mut buf = vec![0u8; 256 * 1024];
+        loop {
+            let n = reader.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            out.write_all(&buf[..n])?;
+            hasher.update(&buf[..n]);
+            len += n as u64;
+            if len > entry.len {
+                return Err(Error::CorruptLog(format!(
+                    "snapshot file {path:?} exceeds manifest length {}",
+                    entry.len
+                )));
+            }
+        }
+        out.flush()?;
+        if len != entry.len || hasher.finish() != entry.crc {
+            return Err(Error::CorruptLog(format!(
+                "snapshot file {path:?} crc/length mismatch on receive \
+                 (got len {len} crc {:08x}, manifest len {} crc {:08x})",
+                hasher.finish(),
+                entry.len,
+                entry.crc
+            )));
+        }
+        out.get_ref().sync_all()?;
         Ok(())
     }
 

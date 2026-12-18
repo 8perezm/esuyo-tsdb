@@ -56,14 +56,14 @@ pub const KIND_REPAIR_PARTITIONS: u8 = 16;
 /// task report; a single frame keeps crash atomicity and follower
 /// convergence provable for this round.
 pub const KIND_DELETE_COMMIT: u8 = 17;
-/// Serial sequence high-water advance (design `NUMERIC-TYPES.md` §10.4,
+/// Serial sequence high-water advance (design the numeric-types design notes §10.4,
 /// task N4). Kind 17 was taken by `DeleteCommit`; this takes the next free
 /// number. Payload `[seq_id u64][high_water i64]`; apply is absolute
 /// max-set, so replay/re-delivery can never lower a sequence or hand out a
 /// value twice. Written by the leader at block reservation, before the
 /// `Append`/`TX_CHUNK` that carries the block's first values.
 pub const KIND_SEQ_ALLOC: u8 = 18;
-/// Explicit `setval` (design `NUMERIC-TYPES.md` §10.6, decision D8, task
+/// Explicit `setval` (design the numeric-types design notes §10.6, decision D8, task
 /// N4b). Payload `[seq_id u64][value i64][is_called u8]`; unlike `SeqAlloc`
 /// apply is an absolute set (it may lower the high-water) replayed in log
 /// order — `setval` is an operator action, not a block reservation.
@@ -120,6 +120,16 @@ pub const KIND_CREATE_FUNCTION: u8 = 29;
 /// where `signature` is the comma-joined declared argument type
 /// names of the one overload to remove.
 pub const KIND_DROP_FUNCTION: u8 = 30;
+/// Role catalog snapshot (kind 33, multi-user access control): the
+/// whole serialized role/grant catalog (`sql::roles` text format),
+/// replaced atomically on apply. One record per role/grant mutation
+/// (and piggybacked on CREATE TABLE/VIEW/FUNCTION batches to carry
+/// the new object's owner) keeps every node — leader, streaming
+/// replica, Raft follower, restart replay — byte-identical without a
+/// per-operation record family. Payload `[text]`. Older binaries
+/// reject this kind as `CorruptLog` and fence cleanly — see
+/// docs/USER-GUIDE.md ("Upgrading a replicated cluster").
+pub const KIND_ROLE_CATALOG: u8 = 33;
 /// CREATE INDEX (kind 31): payload `[name][definition]` where
 /// `definition` is the canonical `CREATE [UNIQUE] INDEX ...`
 /// statement text. Older binaries reject this kind as
@@ -129,6 +139,12 @@ pub const KIND_CREATE_INDEX: u8 = 31;
 /// DROP INDEX (kind 32): payload `[name]`. Same older-binary
 /// behaviour as `KIND_CREATE_INDEX`.
 pub const KIND_DROP_INDEX: u8 = 32;
+/// SET TABLE CONSTRAINTS (kind 37): payload `[table][payload]` where
+/// `payload` is the serialized `EnforcementState` (NOT NULL / CHECK /
+/// volatile defaults / generated columns). Appended after CREATE /
+/// ALTER TABLE in the same WAL batch so constraints replicate and
+/// survive restart. Older binaries reject this kind as `CorruptLog`.
+pub const KIND_SET_TABLE_CONSTRAINTS: u8 = 37;
 /// One explicit-transaction disk-DML commit (kind 38): every staged
 /// tombstone successor, update patch successor and typed insert for
 /// the whole transaction in ONE record. Apply validates every table
@@ -338,6 +354,12 @@ pub enum AlterOp {
     /// New column `id` appears in `final_schema`; fill existing rows
     /// from that column's default (or the type NULL sentinel).
     AddColumn { id: u32 },
+    /// New column `id` with an expression default (`now()`, `random()`
+    /// ...): fill existing rows by evaluating `expr` per row.
+    AddColumnExprDefault { id: u32, expr: String },
+    /// New column `id` with a GENERATED ALWAYS AS (...) STORED
+    /// expression: compute existing rows by evaluating `expr` per row.
+    AddColumnGenerated { id: u32, expr: String },
     /// Column `id` disappears from `final_schema`.
     DropColumn { id: u32 },
     /// Materialise `src_id`'s values into `dst_id` (COPY COLUMN).
@@ -632,6 +654,12 @@ pub enum RecordKind {
         name: String,
         signature: String,
     },
+    /// Whole role-catalog snapshot (kind 33, `sql::roles`): apply
+    /// replaces the node's catalog with `text` (and persists it to
+    /// `<root>/.roles`). Text is never interpreted as SQL.
+    RoleCatalog {
+        text: String,
+    },
     /// CREATE INDEX (kind 31): `definition` is the canonical
     /// CREATE INDEX statement text. Applied by storing it in the
     /// node's index registry and (disk)
@@ -645,6 +673,13 @@ pub enum RecordKind {
     /// DROP INDEX (kind 32): remove `name` from the index registry.
     DropIndex {
         name: String,
+    },
+    /// SET TABLE CONSTRAINTS (kind 37): replace the table's
+    /// enforcement state with the serialized `payload`
+    /// (`EnforcementState::to_text`).
+    SetTableConstraints {
+        table: String,
+        payload: String,
     },
     /// Atomic explicit-transaction DML commit (kind 38): all staged
     /// inserts, deletes, and updates for every table in one block.
@@ -699,8 +734,10 @@ pub fn kind_byte_of(kind: &RecordKind) -> u8 {
         RecordKind::DropView { .. } => KIND_DROP_VIEW,
         RecordKind::CreateFunction { .. } => KIND_CREATE_FUNCTION,
         RecordKind::DropFunction { .. } => KIND_DROP_FUNCTION,
+        RecordKind::RoleCatalog { .. } => KIND_ROLE_CATALOG,
         RecordKind::CreateIndex { .. } => KIND_CREATE_INDEX,
         RecordKind::DropIndex { .. } => KIND_DROP_INDEX,
+        RecordKind::SetTableConstraints { .. } => KIND_SET_TABLE_CONSTRAINTS,
         RecordKind::TxDmlCommit(_) => KIND_TX_DML_COMMIT,
     }
 }
@@ -1292,6 +1329,16 @@ fn encode_alter_op(out: &mut Vec<u8>, op: &AlterOp) {
             w_u8(out, 0);
             w_u32(out, *id);
         }
+        AlterOp::AddColumnExprDefault { id, expr } => {
+            w_u8(out, 9);
+            w_u32(out, *id);
+            w_str(out, expr);
+        }
+        AlterOp::AddColumnGenerated { id, expr } => {
+            w_u8(out, 10);
+            w_u32(out, *id);
+            w_str(out, expr);
+        }
         AlterOp::DropColumn { id } => {
             w_u8(out, 1);
             w_u32(out, *id);
@@ -1371,6 +1418,16 @@ fn decode_alter_op(r: &mut Reader) -> Result<AlterOp> {
         6 => AlterOp::ClearSortedCol { id: r.u32()? },
         7 => AlterOp::SetGrouped { id: r.u32()? },
         8 => AlterOp::ClearGrouped { id: r.u32()? },
+        9 => {
+            let id = r.u32()?;
+            let expr = r.string()?;
+            AlterOp::AddColumnExprDefault { id, expr }
+        }
+        10 => {
+            let id = r.u32()?;
+            let expr = r.string()?;
+            AlterOp::AddColumnGenerated { id, expr }
+        }
         other => return Err(corrupt(format!("unknown AlterOp tag {other}"))),
     })
 }
@@ -1761,6 +1818,18 @@ pub fn encode_payload(kind: &RecordKind) -> Result<Vec<u8>> {
             w_str(&mut out, name);
             w_str(&mut out, signature);
         }
+        RecordKind::RoleCatalog { text } => {
+            // A catalog is small (roles/grants), but bound it anyway:
+            // a forged record must not force a huge allocation. The
+            // cap (16 MiB) is far above any plausible catalog.
+            if text.len() > 16 * 1024 * 1024 {
+                return Err(corrupt(format!(
+                    "RoleCatalog text length {} out of range",
+                    text.len()
+                )));
+            }
+            w_str(&mut out, text);
+        }
         RecordKind::CreateIndex { name, definition } => {
             check_name(name)?;
             if definition.is_empty() || definition.len() > 1024 * 1024 {
@@ -1862,6 +1931,17 @@ pub fn encode_payload(kind: &RecordKind) -> Result<Vec<u8>> {
                     encode_columns(&mut out, &ins.columns)?;
                 }
             }
+        }
+        RecordKind::SetTableConstraints { table, payload } => {
+            check_name(table)?;
+            if payload.len() > 1024 * 1024 {
+                return Err(corrupt(format!(
+                    "SetTableConstraints payload length {} out of range",
+                    payload.len()
+                )));
+            }
+            w_str(&mut out, table);
+            w_str(&mut out, payload);
         }
         RecordKind::SeqAlloc { seq_id, high_water } => {
             w_u64(&mut out, *seq_id);
@@ -3039,6 +3119,16 @@ pub fn decode_payload(kind_byte: u8, payload: &[u8]) -> Result<RecordKind> {
             }
             RecordKind::DropFunction { name, signature }
         }
+        KIND_ROLE_CATALOG => {
+            let text = r.string()?;
+            if text.len() > 16 * 1024 * 1024 {
+                return Err(corrupt(format!(
+                    "RoleCatalog text length {} out of range",
+                    text.len()
+                )));
+            }
+            RecordKind::RoleCatalog { text }
+        }
         KIND_CREATE_INDEX => {
             let name = r.string()?;
             check_name(&name)?;
@@ -3055,6 +3145,18 @@ pub fn decode_payload(kind_byte: u8, payload: &[u8]) -> Result<RecordKind> {
             let name = r.string()?;
             check_name(&name)?;
             RecordKind::DropIndex { name }
+        }
+        KIND_SET_TABLE_CONSTRAINTS => {
+            let table = r.string()?;
+            check_name(&table)?;
+            let payload = r.string()?;
+            if payload.len() > 1024 * 1024 {
+                return Err(corrupt(format!(
+                    "SetTableConstraints payload length {} out of range",
+                    payload.len()
+                )));
+            }
+            RecordKind::SetTableConstraints { table, payload }
         }
         KIND_SEQ_ALLOC => RecordKind::SeqAlloc {
             seq_id: r.u64()?,
@@ -3112,6 +3214,25 @@ pub fn slice_columns_tail(columns: &[ColumnData], skip: usize) -> Vec<ColumnData
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn set_table_constraints_roundtrips() {
+        let kind = RecordKind::SetTableConstraints {
+            table: "events".to_string(),
+            payload: "ESUYO_CONSTRAINTS_V1\nN:2\n".to_string(),
+        };
+        assert_eq!(kind_byte_of(&kind), KIND_SET_TABLE_CONSTRAINTS);
+        let payload = encode_payload(&kind).expect("encode");
+        let back = decode_payload(KIND_SET_TABLE_CONSTRAINTS, &payload).expect("decode");
+        assert_eq!(format!("{back:?}"), format!("{kind:?}"));
+        // Oversized payloads are refused at encode (forged frames at
+        // decode are refused too).
+        let huge = RecordKind::SetTableConstraints {
+            table: "events".to_string(),
+            payload: "x".repeat(1024 * 1024 + 1),
+        };
+        assert!(encode_payload(&huge).is_err());
+    }
 
     #[test]
     fn append_decode_rejects_rows_beyond_payload() {

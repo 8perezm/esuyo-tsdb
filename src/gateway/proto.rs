@@ -668,6 +668,11 @@ pub fn md5_password_response(user: &str, password: &str, salt: &[u8; 4]) -> Stri
 
 pub struct ScramServerState {
     salted_password: Vec<u8>,
+    /// Verifier-mode key material (stored verbatim SCRAM verifier):
+    /// when present, proof verification and the server signature use
+    /// these directly and `salted_password` is unused.
+    stored_key: Option<Vec<u8>>,
+    server_key: Option<Vec<u8>>,
     server_nonce: String,
     client_first_bare: String,
     gs2_header: String,
@@ -721,7 +726,8 @@ pub fn scram_server_first(
     let server_nonce_part = base64_encode(&random_bytes(18)?);
     let full_nonce = format!("{client_nonce}{server_nonce_part}");
     let mut salted = vec![0u8; 32];
-    pbkdf2_sha256(password.as_bytes(), &salt, SCRAM_ITERATIONS, &mut salted);
+    let normalized = crate::sql::roles::saslprep_password(password);
+    pbkdf2_sha256(normalized.as_bytes(), &salt, SCRAM_ITERATIONS, &mut salted);
     let first = format!(
         "r={full_nonce},s={},i={SCRAM_ITERATIONS}",
         base64_encode(&salt)
@@ -730,6 +736,36 @@ pub fn scram_server_first(
         first,
         ScramServerState {
             salted_password: salted,
+            stored_key: None,
+            server_key: None,
+            server_nonce: full_nonce,
+            client_first_bare: client_first_bare.to_string(),
+            gs2_header: gs2_header.to_string(),
+        },
+    ))
+}
+
+/// Verifier-mode variant of [`scram_server_first`]: the gateway holds
+/// only the stored SCRAM verifier (salt/iterations/stored key/server
+/// key fetched from the leader's role catalog), never the password.
+pub fn scram_server_first_verifier(
+    salt: &[u8],
+    iterations: usize,
+    stored_key: &[u8],
+    server_key: &[u8],
+    client_nonce: &str,
+    client_first_bare: &str,
+    gs2_header: &str,
+) -> GwResult<(String, ScramServerState)> {
+    let server_nonce_part = base64_encode(&random_bytes(18)?);
+    let full_nonce = format!("{client_nonce}{server_nonce_part}");
+    let first = format!("r={full_nonce},s={},i={iterations}", base64_encode(salt));
+    Ok((
+        first,
+        ScramServerState {
+            salted_password: Vec::new(),
+            stored_key: Some(stored_key.to_vec()),
+            server_key: Some(server_key.to_vec()),
             server_nonce: full_nonce,
             client_first_bare: client_first_bare.to_string(),
             gs2_header: gs2_header.to_string(),
@@ -759,23 +795,37 @@ pub fn scram_verify_client_final2(
     if proof.len() != 32 {
         return None;
     }
-    let client_key = hmac_sha256(&state.salted_password, &[b"Client Key"]);
-    let stored_key = sha256(&client_key);
+    let derived_stored_key;
+    let stored_key: &[u8] = match &state.stored_key {
+        Some(k) => k.as_slice(),
+        None => {
+            let client_key = hmac_sha256(&state.salted_password, &[b"Client Key"]);
+            derived_stored_key = sha256(&client_key);
+            &derived_stored_key
+        }
+    };
     let auth_message = format!(
         "{},{},{}",
         state.client_first_bare, server_first, without_proof
     );
-    let client_signature = hmac_sha256(&stored_key, &[auth_message.as_bytes()]);
+    let client_signature = hmac_sha256(stored_key, &[auth_message.as_bytes()]);
     let recovered_client_key: Vec<u8> = proof
         .iter()
         .zip(client_signature.iter())
         .map(|(p, s)| p ^ s)
         .collect();
-    if !crate::rng::constant_time_eq(&sha256(&recovered_client_key), &stored_key) {
+    if !crate::rng::constant_time_eq(&sha256(&recovered_client_key), stored_key) {
         return None;
     }
-    let server_key = hmac_sha256(&state.salted_password, &[b"Server Key"]);
-    let server_signature = hmac_sha256(&server_key, &[auth_message.as_bytes()]);
+    let derived_server_key;
+    let server_key: &[u8] = match &state.server_key {
+        Some(k) => k.as_slice(),
+        None => {
+            derived_server_key = hmac_sha256(&state.salted_password, &[b"Server Key"]);
+            &derived_server_key
+        }
+    };
+    let server_signature = hmac_sha256(server_key, &[auth_message.as_bytes()]);
     Some(format!("v={}", base64_encode(&server_signature)))
 }
 
@@ -838,7 +888,8 @@ pub fn scram_client_final(
         )));
     }
     let mut salted = vec![0u8; 32];
-    pbkdf2_sha256(password.as_bytes(), &salt, iterations, &mut salted);
+    let normalized = crate::sql::roles::saslprep_password(password);
+    pbkdf2_sha256(normalized.as_bytes(), &salt, iterations, &mut salted);
     let client_key = hmac_sha256(&salted, &[b"Client Key"]);
     let stored_key = sha256(&client_key);
     let without_proof = format!("c={},r={}", base64_encode(b"n,,"), full_nonce);
