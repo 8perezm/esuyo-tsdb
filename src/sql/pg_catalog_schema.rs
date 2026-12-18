@@ -187,9 +187,13 @@ pub(crate) fn wire_oid_for_column(column: &str, declared: crate::SqlType) -> Opt
 pub(crate) fn wire_oid_binary_safe(oid: u32) -> bool {
     matches!(
         oid,
-        26 | 23 | 28 | // oid, int4, xid — fixed-width integer
+        26 | 23 | 28 | // oid, int4, xid - fixed-width integer
             700 |     // float4
-            19 | 18 | 25 // name, "char", text — raw bytes
+            19 | 18 | 25 | // name, "char", text - raw bytes
+            114 | 3802 | // json, jsonb (version byte + text)
+            // Arrays with element encoders in `encode_binary_elem`.
+            1000 | 1005 | 1007 | 1009 | 1014 | 1015 | 1016 | 1021 | 1022 | 1028 | 2951
+            | 199 | 3807
     )
 }
 
