@@ -69,6 +69,10 @@ pub enum SqlType {
     /// `text[]`, 1016 for `bigint[]`). Carried as PostgreSQL array-literal
     /// text; the OID tells drivers which element loader to use.
     Array(u32),
+    /// A declared string/JSON/array column carried in Symbol storage,
+    /// preserving its PostgreSQL type OID and typmod for metadata and
+    /// the wire protocol. Values behave like text.
+    TypedText(u32, i32),
     /// The type of the `NULL` literal (unknown until unified with a context)
     Null,
 }
@@ -115,6 +119,7 @@ impl SqlType {
             SqlType::Json => 114,
             SqlType::Jsonb => 3802,
             SqlType::Array(oid) => oid,
+            SqlType::TypedText(oid, _) => oid,
             SqlType::Null => 705,
         }
     }
@@ -159,8 +164,34 @@ impl SqlType {
         }
         match col.ty {
             ColumnType::Numeric => SqlType::Numeric(col.typmod),
+            ColumnType::Symbol => {
+                if col.declared_symbol_type() == crate::types::DeclaredSymbolType::Legacy {
+                    SqlType::Symbol
+                } else {
+                    let (oid, tm) = col.pg_type_typmod();
+                    SqlType::TypedText(oid, tm)
+                }
+            }
             other => Self::from_column_type(other),
         }
+    }
+
+    /// PostgreSQL typmod for declared types (R1); `None` when unknown
+    /// or unconstrained-by-nothing.
+    pub fn pg_typmod(self) -> Option<i32> {
+        match self {
+            SqlType::TypedText(_, tm) => Some(tm),
+            _ => None,
+        }
+    }
+
+    /// Whether this type is a string/JSON/array column backed by Symbol
+    /// storage (or plain text/Symbol).
+    pub fn is_text_like(self) -> bool {
+        matches!(
+            self,
+            SqlType::Symbol | SqlType::Text | SqlType::TypedText(_, _)
+        )
     }
 
     /// PostgreSQL typmod of a numeric SQL type (`-1` unconstrained);
@@ -202,7 +233,7 @@ impl SqlType {
             SqlType::Long => Some(ColumnType::Long),
             SqlType::Real => Some(ColumnType::Real),
             SqlType::Float => Some(ColumnType::Float),
-            SqlType::Symbol | SqlType::Text => Some(ColumnType::Symbol),
+            SqlType::Symbol | SqlType::Text | SqlType::TypedText(_, _) => Some(ColumnType::Symbol),
             SqlType::Timestamp | SqlType::Date | SqlType::Time | SqlType::TimestampTz => {
                 Some(ColumnType::Timestamp)
             }
@@ -239,6 +270,7 @@ impl SqlType {
             SqlType::Json => "json",
             SqlType::Jsonb => "jsonb",
             SqlType::Array(_) => "array",
+            SqlType::TypedText(_, _) => "text",
             SqlType::Null => "null",
         }
     }
@@ -266,6 +298,17 @@ impl SqlType {
             SqlType::Json => "json",
             SqlType::Jsonb => "jsonb",
             SqlType::Array(_) => "ARRAY",
+            SqlType::TypedText(oid, _) => match oid {
+                25 => "text",
+                1043 => "character varying",
+                1042 => "character",
+                19 => "name",
+                114 => "json",
+                3802 => "jsonb",
+                22 => "int2vector",
+                30 => "oidvector",
+                _ => "ARRAY",
+            },
             SqlType::Null => "unknown",
         }
     }
@@ -769,6 +812,7 @@ impl ResultColumn {
             SqlType::Interval => ResultColumn::Interval(Vec::new()),
             SqlType::Symbol
             | SqlType::Text
+            | SqlType::TypedText(_, _)
             | SqlType::Null
             | SqlType::Json
             | SqlType::Jsonb
@@ -784,8 +828,32 @@ impl ResultColumn {
     /// to the detached overlay arena, which a `Symbol` column (with
     /// its arena and watermark) cannot represent — materialise to
     /// owned text via the merged snapshot instead, so no `Symbol`
-    /// column ever carries overlay ids.
+    /// column ever carries overlay ids. Dual snapshots
+    /// stay encoded over the live arena when no cell carries a
+    /// tagged arena id; a tagged cell forces the text path.
     pub fn from_symbol_ids(ids: Vec<Option<u32>>, dict: &SymSnapshot) -> Self {
+        if dict.is_dual() {
+            // A dual snapshot's result stays
+            // dictionary-encoded over the LIVE arena (watermark =
+            // `base_len`, so untagged ids render exactly as the dual
+            // snapshot renders them) unless some cell actually
+            // carries a tagged arena id, which only the overlay can
+            // render — those results materialise to text as before.
+            // `SYMBOL_NULL` (u32::MAX) carries the tag bit but is
+            // the NULL sentinel, not an arena id.
+            let any_tagged = ids
+                .iter()
+                .flatten()
+                .any(|&i| i != u32::MAX && i & crate::sql::catalog::ARENA_TAG != 0);
+            if !any_tagged {
+                return ResultColumn::Symbol {
+                    ids,
+                    symbols: dict.shared_arena(),
+                    len: dict.base_len(),
+                };
+            }
+            return ResultColumn::Text(ids.iter().map(|id| id.and_then(|i| dict.get(i))).collect());
+        }
         if dict.has_overlay() {
             return ResultColumn::Text(ids.iter().map(|id| id.and_then(|i| dict.get(i))).collect());
         }
@@ -1750,10 +1818,25 @@ pub(crate) fn parse_timestamp_ns(text: &str) -> Result<i64> {
     let invalid = || Error::TypeError(format!("invalid input syntax for type timestamp: {text:?}"));
     let range = || Error::TypeError(format!("date/time field value out of range: {text:?}"));
     let text = text.trim();
-    let text = text
+    let mut text = text
         .strip_suffix('Z')
         .or_else(|| text.strip_suffix('z'))
         .unwrap_or(text);
+    // Trailing named UTC/GMT zone (e.g. `'2026-12-15 10:00 UTC'::timestamptz`):
+    // UTC/GMT are fixed offset 0, so strip the name before parsing the wall
+    // clock. Only an uppercase/mixed-case zone token is stripped.
+    {
+        let lower = text.to_ascii_lowercase();
+        if let Some(stripped) = lower
+            .strip_suffix(" utc")
+            .or_else(|| lower.strip_suffix(" gmt"))
+        {
+            let cut = stripped.len();
+            if text.len() >= cut + 4 {
+                text = text[..cut].trim_end();
+            }
+        }
+    }
     if text.is_empty() {
         return Err(invalid());
     }
@@ -1798,8 +1881,12 @@ pub(crate) fn parse_timestamp_ns(text: &str) -> Result<i64> {
         // (PG interval-style). Convert to UTC by subtracting the offset.
         let (time, offset_ns_inner) = {
             let mut found: Option<usize> = None;
+            // A date with a bare numeric offset and no time-of-day
+            // (`'2026-12-15 +00'::timestamptz`): the offset starts the time
+            // field. Also accept the usual time+offset form.
             for (i, b) in time.bytes().enumerate() {
-                if (b == b'+' || b == b'-') && i > 0 {
+                if (b == b'+' || b == b'-') && (i > 0 || time.trim_start().starts_with(['+', '-']))
+                {
                     found = Some(i);
                     break;
                 }
@@ -1852,6 +1939,14 @@ pub(crate) fn parse_timestamp_ns(text: &str) -> Result<i64> {
             }
         };
         offset_ns = offset_ns_inner;
+        // Offset-only time part (`+00`): midnight in that offset.
+        if time.trim().is_empty() {
+            return timestamp_ns_from_parts(days, 0, 0, offset_ns).ok_or_else(|| {
+                Error::TypeError(format!(
+                    "timestamp out of range: {text:?} (supported range is 1677-09-21 to 2262-04-11)"
+                ))
+            });
+        }
         let mut fields = time.split(':');
         let hour: i64 = fields
             .next()
@@ -2186,16 +2281,18 @@ pub(crate) fn text_has_zone_offset(text: &str) -> bool {
     if t.ends_with(['Z', 'z']) {
         return true;
     }
-    // Offset sign must appear after the time separator.
-    let time_start = t
-        .find('T')
-        .or_else(|| t.find(' '))
-        .map(|p| p + 1)
-        .unwrap_or(0);
-    t[time_start..]
-        .bytes()
-        .enumerate()
-        .any(|(i, b)| (b == b'+' || b == b'-') && i > 0)
+    // Named fixed zones accepted by PostgreSQL timestamp input.
+    let lower = t.to_ascii_lowercase();
+    if lower.ends_with(" utc") || lower.ends_with(" gmt") {
+        return true;
+    }
+    // Offset sign must appear after the time separator (or start the
+    // time field, as in `'2026-12-15 +00'`).
+    let Some(start) = t.find('T').or_else(|| t.find(' ')).map(|p| p + 1) else {
+        return false;
+    };
+    let rest = &t[start..];
+    rest.bytes().any(|b| b == b'+' || b == b'-')
 }
 
 /// Parse a TIMESTAMPTZ literal: with an explicit offset/`Z` the
@@ -2818,6 +2915,49 @@ mod tests {
         // The plain (non-overlay) path still carries dictionary ids.
         let plain = ResultColumn::from_symbol_ids(vec![Some(0)], &base);
         assert!(matches!(plain, ResultColumn::Symbol { .. }));
+    }
+
+    /// On a tagged dual snapshot a result with NO tagged
+    /// cells stays dictionary-encoded over the live arena (base
+    /// watermark), while any tagged cell materialises the whole
+    /// column to text with dual-correct rendering.
+    #[test]
+    fn from_symbol_ids_dual_encoded_until_tagged() {
+        let base = SymSnapshot::from_list(vec!["AAA".to_string(), "BBB".to_string()]);
+        let overlay = std::sync::Arc::new(crate::symbol::SharedSymbols::from_list(&[
+            "STAGED".to_string()
+        ]));
+        let dual = SymSnapshot::dual_merged(base.shared_arena(), base.len(), overlay);
+        assert!(dual.is_dual());
+        let tagged = dual
+            .resolve("STAGED")
+            .expect("overlay-only resolves tagged");
+        assert_ne!(tagged, 0);
+        // Untagged-only (incl. NULL sentinel passed as Some(MAX) and
+        // an out-of-watermark untagged id): stays encoded, renders
+        // live texts / NULL exactly like the dual snapshot.
+        let col = ResultColumn::from_symbol_ids(
+            vec![Some(0), Some(1), None, Some(2), Some(u32::MAX)],
+            &dual,
+        );
+        assert!(
+            matches!(col, ResultColumn::Symbol { .. }),
+            "untagged-only dual result stays encoded: {col:?}"
+        );
+        assert_eq!(col.text_at(0), Some("AAA"));
+        assert_eq!(col.text_at(1), Some("BBB"));
+        assert_eq!(col.text_at(2), None);
+        assert_eq!(col.text_at(3), None, "at/above live watermark");
+        assert_eq!(col.text_at(4), None, "NULL sentinel");
+        // One tagged cell forces the text path, still dual-correct.
+        let col = ResultColumn::from_symbol_ids(vec![Some(0), Some(tagged), None], &dual);
+        assert!(
+            matches!(col, ResultColumn::Text(_)),
+            "tagged cell materialises: {col:?}"
+        );
+        assert_eq!(col.text_at(0), Some("AAA"));
+        assert_eq!(col.text_at(1), Some("STAGED"));
+        assert_eq!(col.text_at(2), None);
     }
 
     #[test]

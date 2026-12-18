@@ -1192,12 +1192,12 @@ async fn extended_protocol_params_and_describe_types_in_block() {
     let observer = connect(addr).await;
 
     exec_ok(&client, "BEGIN").await;
-    // Extended protocol with typed parameters stages like literals.
-    // Parameters are described with unknown type; text format is
-    // decoded against the target column types server-side.
+    // Extended protocol with text parameters stages like literals.
+    // Parameter inference infers the target column types for bare
+    // placeholders, so the text-input shape casts explicitly.
     let n = client
         .execute(
-            "INSERT INTO trades VALUES ($1, $2, $3, $4)",
+            "INSERT INTO trades VALUES (CAST($1::text AS timestamp), $2, CAST($3::text AS float8), CAST($4::text AS int8))",
             &[&"2026-12-11 10:00:00", &"AAA", &"1.5", &"10"],
         )
         .await
@@ -1461,17 +1461,17 @@ async fn autocommit_off_driver_script_end_to_end() {
     )
     .await
     .expect("create t2 in block");
-    // Parameters ride as text (described unknown) and decode
-    // against the target column types server-side, as with the
-    // existing extended-protocol test.
+    // Parameters ride as text; inference infers the target
+    // column types for bare placeholders, so the text-input shape
+    // casts explicitly (as with the existing extended-protocol test).
     tx.execute(
-        "INSERT INTO t1 VALUES ($1, $2, $3, $4)",
+        "INSERT INTO t1 VALUES (CAST($1::text AS timestamp), $2, CAST($3::text AS float8), CAST($4::text AS int8))",
         &[&"2026-12-11 10:00:00", &"AAA", &"1.5", &"10"],
     )
     .await
     .expect("insert t1");
     tx.execute(
-        "INSERT INTO t2 VALUES ($1, $2, $3, $4)",
+        "INSERT INTO t2 VALUES (CAST($1::text AS timestamp), $2, CAST($3::text AS float8), CAST($4::text AS int8))",
         &[&"2026-12-11 10:00:00", &"BBB", &"2.5", &"20"],
     )
     .await
