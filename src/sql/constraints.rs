@@ -351,7 +351,7 @@ pub(crate) fn validate_partitions(
         // explicit-tx path that is the block's merged snapshot, so
         // any `Symbol(ids)` cells resolve in the id space they were
         // built in — a fresh live snapshot would alias detached
-        // arena ids to unrelated live symbols (compress3 audit).
+        // arena ids to unrelated live symbols.
         // Insert partitions normally carry `SymbolStr` (immune),
         // but the two must never disagree when they do not.
         for (_, columns) in partitions {

@@ -205,13 +205,13 @@ async fn manual_replica_sees_block_only_at_commit() {
     leader_node.shutdown();
 }
 
-/// compress3: COPY inside an explicit block on a replicated leader
+/// COPY inside an explicit block on a replicated leader
 /// must get the same statement-time UNIQUE verdict as INSERT: a COPY
 /// row duplicating the symbol an in-block UPDATE renamed a committed
 /// row TO (a detached arena id) fails the COPY with 23505, instead
 /// of staging and failing only at COMMIT (PG rejects at the
-/// statement). Negative control: on the pre-fix tree the COPY
-/// succeeds and COMMIT fails, so the 23505-at-COPY assertion fails.
+/// statement). Without the statement-time check the COPY succeeds
+/// and COMMIT fails, so the 23505-at-COPY assertion fails.
 #[tokio::test(flavor = "multi_thread")]
 async fn copy_in_tx_duplicate_of_arena_update_fails_at_copy() {
     use futures::SinkExt as _;
@@ -231,7 +231,7 @@ async fn copy_in_tx_duplicate_of_arena_update_fails_at_copy() {
     }
 
     let ldir = tempfile::tempdir().expect("ldir");
-    let (leader, _lstate) = repl_engine(ldir.path(), Role::Leader, "leader-copycc3");
+    let (leader, _lstate) = repl_engine(ldir.path(), Role::Leader, "leader-copy");
     leader
         .execute("CREATE TABLE ct (id LONG, sym SYMBOL, ts TIMESTAMP)")
         .expect("create ct");
@@ -239,7 +239,7 @@ async fn copy_in_tx_duplicate_of_arena_update_fails_at_copy() {
         .execute("CREATE UNIQUE INDEX ct_sym_uq ON ct (sym)")
         .expect("unique index ct.sym");
     leader
-        .execute("INSERT INTO ct VALUES (1, 'BASEC5', '2026-12-01 10:00:00')")
+        .execute("INSERT INTO ct VALUES (1, 'BASEONE', '2026-12-01 10:00:00')")
         .expect("seed ct");
 
     let pg_cfg = PgConfig {
@@ -253,11 +253,11 @@ async fn copy_in_tx_duplicate_of_arena_update_fails_at_copy() {
     let writer = connect(pg.local_addr()).await;
 
     exec_ok(&writer, "BEGIN").await;
-    exec_ok(&writer, "UPDATE ct SET sym = 'ARENC5' WHERE id = 1").await;
+    exec_ok(&writer, "UPDATE ct SET sym = 'RENAMED' WHERE id = 1").await;
     let err = copy_in(
         &writer,
         "COPY ct (ts, sym, id) FROM STDIN",
-        b"2026-12-01 10:00:00\tARENC5\t2\n",
+        b"2026-12-01 10:00:00\tRENAMED\t2\n",
     )
     .await
     .expect_err("COPY duplicating the in-block rename must fail at COPY");
@@ -273,7 +273,7 @@ async fn copy_in_tx_duplicate_of_arena_update_fails_at_copy() {
     copy_in(
         &writer,
         "COPY ct (ts, sym, id) FROM STDIN",
-        b"2026-12-01 10:00:00\tNEWC5\t2\n",
+        b"2026-12-01 10:00:00\tCOPIED\t2\n",
     )
     .await
     .expect("good COPY staged in tx");
@@ -281,8 +281,8 @@ async fn copy_in_tx_duplicate_of_arena_update_fails_at_copy() {
     assert_eq!(
         engine_text_rows(&leader, "SELECT id, sym FROM ct ORDER BY id"),
         vec![
-            vec![Some("1".into()), Some("BASEC5".into())],
-            vec![Some("2".into()), Some("NEWC5".into())],
+            vec![Some("1".into()), Some("BASEONE".into())],
+            vec![Some("2".into()), Some("COPIED".into())],
         ],
         "failed block discarded, good COPY committed (N=1 interleaving)"
     );

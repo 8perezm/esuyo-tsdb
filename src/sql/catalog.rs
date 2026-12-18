@@ -99,7 +99,7 @@ impl Default for MemSymbols {
 /// O(new symbols); readers never block writers beyond a brief arena
 /// lock, and always see a consistent prefix of the dictionary.
 /// Tag bit marking a detached (arena/overlay) symbol id in a dual
-/// snapshot (compress4, review-cc2 F4). Untagged ids are live database
+/// snapshot. Untagged ids are live database
 /// ids; tagged ids are `ARENA_TAG | overlay_index`. The two id spaces
 /// overlap numerically (`base_len` is where both continue), so without
 /// the tag a single snapshot cannot resolve both correctly — the tag
@@ -113,7 +113,7 @@ pub struct SymSnapshot {
     shared: Arc<crate::symbol::SharedSymbols>,
     /// Database dictionary watermark: ids `< len` are database ids.
     len: usize,
-    /// Dual mode (compress4): untagged ids resolve in `shared` up to
+    /// Dual mode: untagged ids resolve in `shared` up to
     /// `len` (the CURRENT live watermark at snapshot creation, not a
     /// frozen BEGIN base), tagged ids resolve in `overlay`. In
     /// non-dual merged mode, overlay index `i` surfaces as `len + i`.
@@ -174,7 +174,7 @@ impl SymSnapshot {
         }
     }
 
-    /// Dual snapshot (compress4): `shared`/`live_len` are the CURRENT
+    /// Dual snapshot: `shared`/`live_len` are the CURRENT
     /// live dictionary (fresh watermark — rows committed after a
     /// transaction's BEGIN resolve through it), while detached
     /// overlay strings resolve only via tagged ids
@@ -191,15 +191,15 @@ impl SymSnapshot {
     ) -> Self {
         let overlay_len = overlay.len();
         if overlay_len == 0 {
-            // compress5: an empty overlay can mint no tagged ids, so
+            // An empty overlay can mint no tagged ids, so
             // the dual view is semantically identical to the plain
             // live snapshot (`resolve`/`get_str`/`len` all agree) —
             // return the plain snapshot so read paths keep their
             // O(1)/dictionary-encoded fast paths. This is the
             // in-block read case: a transaction that has staged no
-            // new symbols of its own (review-cc3 F-1, measured
-            // 25.4% slower when every in-block read still took the
-            // dual path). Callers that hold a snapshot across
+            // new symbols of its own. (Taking the dual path for every
+            // in-block read in this case is measurably slower.)
+            // Callers that hold a snapshot across
             // statements re-derive it per statement, and an arena
             // that later grows is picked up by the next snapshot;
             // tagged ids minted earlier imply a non-empty overlay
@@ -215,7 +215,7 @@ impl SymSnapshot {
         }
     }
 
-    /// Whether this is a tagged dual snapshot (compress4): untagged
+    /// Whether this is a tagged dual snapshot: untagged
     /// ids are live, tagged ids (`ARENA_TAG | overlay_index`) are
     /// overlay. Dense slot arrays indexed by raw id must decline
     /// when this is true — a tagged id would index out of bounds.
@@ -254,7 +254,7 @@ impl SymSnapshot {
 
     /// O(1) resolvability test for a dictionary index, with exactly
     /// the semantics of `get_str(index).is_some()` but no dictionary
-    /// lock or string touch (compress5): ids are dense in their
+    /// lock or string touch: ids are dense in their
     /// spaces — plain/merged ids below `len + overlay_len`, dual
     /// untagged ids below the live watermark `len`, dual tagged ids
     /// by overlay-relative index — so the tag decode is pure
@@ -293,7 +293,8 @@ impl SymSnapshot {
         if self.dual {
             // Untagged id at/above the live watermark: not resolvable
             // here (a later live snapshot may know it). Never fall
-            // through to the overlay — that was the F4 aliasing bug.
+            // through to the overlay — that would alias the id to an
+            // unrelated overlay string.
             return None;
         }
         let overlay = self.overlay.as_ref()?;
@@ -5527,8 +5528,8 @@ impl crate::Engine {
     /// early interning would make the two dictionaries diverge (the
     /// COMPRESS layout-CRC fail-stop). Strings already in the live
     /// dictionary keep their database ids; overlay-only strings get
-    /// tagged detached ids (`ARENA_TAG | overlay_index`, compress4
-    /// dual snapshot), meaningful only inside the returned snapshot
+    /// tagged detached ids (`ARENA_TAG | overlay_index` in a dual
+    /// snapshot), meaningful only inside the returned snapshot
     /// (or a statement overlay extended append-only from it).
     pub(crate) fn symbol_snapshot_with_overlay(
         &self,
@@ -5643,7 +5644,7 @@ mod tests {
         assert!(SymSnapshot::from_list(vec![]).is_empty());
     }
 
-    /// compress5: `resolves_id` (O(1) tag decode) must agree with
+    /// `resolves_id` (O(1) tag decode) must agree with
     /// `get_str(..).is_some()` on every snapshot kind and id class
     /// (live, merged-overlay, dual untagged, dual tagged, boundary,
     /// out-of-range, NULL sentinel).
@@ -5684,7 +5685,7 @@ mod tests {
         assert!(!snaps[0].resolves_id(u32::MAX));
     }
 
-    /// compress5: `dual_merged` with an empty overlay is the plain
+    /// `dual_merged` with an empty overlay is the plain
     /// live snapshot (no tagged ids can exist), while a non-empty
     /// overlay keeps the dual view.
     #[test]

@@ -7968,8 +7968,7 @@ fn execute_update(
         }
         // RETURNING must resolve brand-new symbols now, but successor
         // interning otherwise happens at commit. Resolution by engine
-        // kind (merge of compress1 + onc1 §3.2 #2 — neither side alone
-        // is correct on all engines):
+        // kind (no single rule is correct on all engines):
         // - replicated explicit-tx block: intern the captured strings
         //   into the block's detached arena and resolve through its
         //   dual snapshot (the live dictionary must not gain
@@ -7977,7 +7976,7 @@ fn execute_update(
         // - replicated autocommit: resolve through a detached overlay
         //   snapshot WITHOUT live interning (execution-time live ids
         //   would precede the commit record's log position and diverge
-        //   node dictionaries — the same hazard Fix B removed from
+        //   node dictionaries — the same hazard avoided in
         //   `publish_captured_successors`).
         // - standalone: intern captured strings live first (append-only;
         //   WAL records carry strings, commit re-interns to same ids).
@@ -8843,8 +8842,8 @@ fn publish_captured_successors(
                     ColumnData::SymbolStr(strings) => {
                         let extra: Vec<String> = strings.iter().flatten().cloned().collect();
                         // ONE statement-wide append-only overlay for
-                        // the whole capture frame (onc1 §3.2 #1,
-                        // compress4): the next inner update decodes
+                        // the whole capture frame: the next inner
+                        // update decodes
                         // this seeded patch through the identical
                         // snapshot, so tagged ids keep their meaning
                         // across inner updates. Falls back to a
@@ -9174,8 +9173,7 @@ fn execute_alter(
         // next id on the leader between the pre-build's interning
         // and the AlterTable record, while followers intern the
         // default only at apply — permanently divergent
-        // dictionaries (proven by scripts/review_compress2/
-        // alter_probe.py). Build errors still abort BEFORE the
+        // dictionaries. Build errors still abort BEFORE the
         // marker is logged/proposed, just under the locks; the
         // tradeoff is that writes wait out the build.
         #[cfg(feature = "server")]
@@ -15469,8 +15467,8 @@ fn execute_insert_on_conflict(
                             "internal: cannot build ON CONFLICT arbiter equality".into(),
                         )
                     });
-                // Dictionary snapshot for this inner UPDATE (onc1
-                // §3.2 #1, compress4): an earlier inner update of
+                // Dictionary snapshot for this inner UPDATE: an
+                // earlier inner update of
                 // THIS statement may have encoded brand-new symbols
                 // into its seeded patch, and the next inner update
                 // decodes that predecessor patch — and evaluates
@@ -15485,7 +15483,7 @@ fn execute_insert_on_conflict(
                 //   `publish_captured_successors`), falling back to
                 //   the live snapshot before the first publish;
                 // - standalone: the live snapshot (append-only
-                //   superset — the original onc1 refresh).
+                //   superset, so a refresh sees every id encoded so far).
                 // A live refresh on a detached engine would either
                 // miss tagged ids (`UPDATE patch symbol id N does
                 // not resolve`) or silently resolve them to an
@@ -15621,7 +15619,7 @@ fn execute_insert_on_conflict(
                 // Under record capture the append above is deferred
                 // (buffered, not yet applied/interned) until the
                 // batch flush below, so brand-new symbols would not
-                // resolve in RETURNING yet (onc1 §3.2 #3, compress4):
+                // resolve in RETURNING yet:
                 // - replicated: resolve through a detached overlay
                 //   snapshot, NEVER live-intern at execution time
                 //   (the flush's apply interns record strings in log
@@ -15641,7 +15639,7 @@ fn execute_insert_on_conflict(
                         })
                         .flatten()
                         .collect();
-                    // Capture overlay FIRST (compress4): a keyed
+                    // Capture overlay FIRST: a keyed
                     // upsert inside an explicit-tx block is diverted
                     // (`explicit_tx_non_tx_statement`) to run as a
                     // non-tx statement under record capture, so its
@@ -20205,11 +20203,12 @@ fn is_nan_bits(bits: u64) -> bool {
 /// Symbol dictionary indexes that are NULL or outside the query's
 /// dictionary snapshot canonicalize to the NULL group (the generic path
 /// resolves missing indexes to NULL values). Resolvability is the
-/// snapshot's O(1) `resolves_id` tag decode (compress5): on a tagged
-/// dual snapshot (compress4) arena ids carry `ARENA_TAG`, so a raw
-/// `< dict_len` bound would canonicalise them to NULL — the F4 GROUP
-/// BY aliasing bug — while a locked `get_str` per row cost ~22x the
-/// bound check when measured (review-cc3 F-1). `resolves_id` has
+/// snapshot's O(1) `resolves_id` tag decode: on a tagged
+/// dual snapshot arena ids carry `ARENA_TAG`, so a raw
+/// `< dict_len` bound would canonicalise them to NULL — grouping
+/// would alias staged and committed symbols — while a locked
+/// `get_str` per row costs far more than the bound check.
+/// `resolves_id` has
 /// exactly `get_str(..).is_some()` semantics for every snapshot
 /// kind, so dual correctness is unchanged at bound-check cost.
 #[inline]
@@ -26303,7 +26302,7 @@ impl SymRank {
         let mut distinct: Vec<u32> = Vec::new();
         for row in 0..total {
             if let DirectKey::Sym(Some(id)) = flat[row * nk + col] {
-                // O(1) tag decode (compress5): tagged dual ids are
+                // O(1) tag decode: tagged dual ids are
                 // >= 2^31 and must not be filtered by a raw bound,
                 // but `resolves_id` is exact for every snapshot kind
                 // without a locked `get_str` per row.
@@ -32368,7 +32367,7 @@ fn compute_window_column_fast(
                         max_id = Some(max_id.map_or(id, |m: u32| m.max(id)));
                     }
                 }
-                // Tagged dual ids (compress4, ARENA_TAG | index)
+                // Tagged dual ids (ARENA_TAG | index)
                 // would size this array at ~2^31 slots. Decline
                 // to the generic window path when tagged ids are
                 // present: the generic path partitions by resolved
@@ -32377,10 +32376,10 @@ fn compute_window_column_fast(
                 // *plain* id range (e.g. one freshly interned symbol
                 // at id ~200k among ids < 1000 after a large-dict
                 // prefix) stays on the typed path via a sort perm
-                // instead — pristine main has no decline gate here
-                // and counting-sorts the full range, so declining
-                // plain ranges would regress typed windows below
-                // main exactly on large-dict tables.
+                // instead — there is no decline gate for plain ids
+                // and the full range is counting-sorted, so declining
+                // plain ranges would regress typed windows exactly
+                // on large-dict tables.
                 if max_id.is_some_and(|m| m >= crate::sql::catalog::ARENA_TAG) {
                     return None;
                 }
@@ -51054,7 +51053,7 @@ mod tests {
         Arc::new(crate::Engine::open_with_options(root, opts).expect("open engine"))
     }
 
-    /// onc1 regression (failing layer): on a WAL-backed engine a
+    /// Regression: on a WAL-backed engine a
     /// multi-row ON CONFLICT DO UPDATE assigning brand-new SYMBOL
     /// values failed at the second inner UPDATE — its predecessor
     /// patch (symbol id interned by the first inner update) was

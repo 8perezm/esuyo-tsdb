@@ -1040,7 +1040,7 @@ pub(crate) enum CaptureUndo {
 pub(crate) struct CaptureFrame {
     pub records: Vec<crate::repl::record::RecordKind>,
     pub undo: Vec<CaptureUndo>,
-    /// Statement-wide detached overlay (compress4, onc1 §3.2 #1):
+    /// Statement-wide detached overlay:
     /// ONE append-only dual snapshot carried across a whole
     /// multi-inner-update statement. `publish_captured_successors`
     /// encodes every inner patch through it and the next inner

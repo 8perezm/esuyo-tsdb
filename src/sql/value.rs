@@ -784,12 +784,12 @@ impl ResultColumn {
     /// to the detached overlay arena, which a `Symbol` column (with
     /// its arena and watermark) cannot represent — materialise to
     /// owned text via the merged snapshot instead, so no `Symbol`
-    /// column ever carries overlay ids. Dual snapshots (compress5)
+    /// column ever carries overlay ids. Dual snapshots
     /// stay encoded over the live arena when no cell carries a
     /// tagged arena id; a tagged cell forces the text path.
     pub fn from_symbol_ids(ids: Vec<Option<u32>>, dict: &SymSnapshot) -> Self {
         if dict.is_dual() {
-            // compress5: a dual snapshot's result stays
+            // A dual snapshot's result stays
             // dictionary-encoded over the LIVE arena (watermark =
             // `base_len`, so untagged ids render exactly as the dual
             // snapshot renders them) unless some cell actually
@@ -2844,7 +2844,7 @@ mod tests {
         assert!(matches!(plain, ResultColumn::Symbol { .. }));
     }
 
-    /// compress5: on a tagged dual snapshot a result with NO tagged
+    /// On a tagged dual snapshot a result with NO tagged
     /// cells stays dictionary-encoded over the live arena (base
     /// watermark), while any tagged cell materialises the whole
     /// column to text with dual-correct rendering.
