@@ -1326,9 +1326,26 @@ pub(crate) fn rewrite_statement(engine: &crate::Engine, stmt: &mut sast::Stateme
     let mut alias_map: std::collections::HashMap<String, String> = std::collections::HashMap::new();
     collect_table_aliases_stmt(stmt, &mut alias_map);
     let catalog_only = statement_is_catalog_only(stmt);
+    let top_bases = statement_top_bases(stmt);
     let tainted_ctes = tainted_cte_names(engine, stmt);
+    // F8 (constraints4): rewrite `_pg_expandarray` metadata shapes
+    // onto `_key_columns` joins BEFORE the degradation walk below
+    // would turn them into NULLs. `expand_map` records derived
+    // aliases whose exported key column carries attnums (with a
+    // sibling ordinality column) for `rewrite_expr` to remap
+    // `(D.K).x` / `(D.K).n` field accesses.
+    let mut expand_map: ExpandMap = std::collections::HashMap::new();
+    rewrite_expandarray_stmt(stmt, &mut expand_map);
     walk_statement_mut(stmt, &mut |expr: &mut sast::Expr| {
-        rewrite_expr(engine, expr, &alias_map, catalog_only, &tainted_ctes);
+        rewrite_expr(
+            engine,
+            expr,
+            &alias_map,
+            catalog_only,
+            &tainted_ctes,
+            &expand_map,
+            &top_bases,
+        );
         Ok(())
     })?;
     // Table-valued functions, SELECT-list SRFs, correlated-subquery
@@ -1339,6 +1356,438 @@ pub(crate) fn rewrite_statement(engine: &crate::Engine, stmt: &mut sast::Stateme
     rewrite_generate_series(stmt);
     rewrite_correlated(stmt);
     Ok(())
+}
+
+/// F8 (constraints4): `(derived_alias, exported_key_column)` ->
+/// `(attnum_column, ordinality_column)` for derived selects whose
+/// bare `_pg_expandarray(...) AS K` item was rewritten onto a
+/// `_key_columns` join (the attnum rides in K itself; a sibling
+/// `__ea_n_K` item carries the ordinality).
+type ExpandMap = std::collections::HashMap<(String, String), (String, String)>;
+
+fn rewrite_expandarray_stmt(stmt: &mut sast::Statement, map: &mut ExpandMap) {
+    match stmt {
+        sast::Statement::Query(q) => {
+            expand_query(q, map);
+        }
+        sast::Statement::Explain { statement, .. } => rewrite_expandarray_stmt(statement, map),
+        _ => {}
+    }
+}
+
+/// Returns the `(key_column_lower, ordinality_column_lower)` pairs
+/// the query's top select exports for bare expandarray items.
+fn expand_query(q: &mut sast::Query, map: &mut ExpandMap) -> Vec<(String, String)> {
+    if let Some(with) = &mut q.with {
+        for cte in with.cte_tables.iter_mut() {
+            expand_query(&mut cte.query, map);
+        }
+    }
+    expand_set_expr(&mut q.body, map)
+}
+
+fn expand_set_expr(se: &mut sast::SetExpr, map: &mut ExpandMap) -> Vec<(String, String)> {
+    match se {
+        sast::SetExpr::Select(sel) => expand_select(sel, map),
+        sast::SetExpr::SetOperation { left, right, .. } => {
+            expand_set_expr(left, map);
+            expand_set_expr(right, map)
+        }
+        sast::SetExpr::Query(q) => expand_query(q, map),
+        _ => Vec::new(),
+    }
+}
+
+fn expand_factor(tf: &mut sast::TableFactor, map: &mut ExpandMap) {
+    if let sast::TableFactor::Derived {
+        subquery: query,
+        alias,
+        ..
+    } = tf
+    {
+        let exported = expand_query(query, map);
+        if let Some(a) = alias {
+            let an = a.name.value.to_ascii_lowercase();
+            for (k, ncol) in exported {
+                map.entry((an.clone(), k.clone())).or_insert((k, ncol));
+            }
+        }
+    }
+}
+
+/// FROM-factor alias (lowercased), if any.
+fn factor_alias_name(tf: &sast::TableFactor) -> Option<String> {
+    match tf {
+        sast::TableFactor::Table { name, alias, .. } => {
+            if let Some(a) = alias {
+                Some(a.name.value.to_ascii_lowercase())
+            } else {
+                name.0.last().and_then(|p| match p {
+                    sast::ObjectNamePart::Identifier(id) => Some(id.value.to_ascii_lowercase()),
+                    _ => None,
+                })
+            }
+        }
+        sast::TableFactor::Derived { alias, .. } => {
+            alias.as_ref().map(|a| a.name.value.to_ascii_lowercase())
+        }
+        _ => None,
+    }
+}
+
+/// FROM-factor relation name (last part, lowercased) for base tables.
+fn factor_rel_name(tf: &sast::TableFactor) -> Option<String> {
+    match tf {
+        sast::TableFactor::Table { name, .. } => name.0.last().and_then(|p| match p {
+            sast::ObjectNamePart::Identifier(id) => Some(id.value.to_ascii_lowercase()),
+            _ => None,
+        }),
+        _ => None,
+    }
+}
+
+fn strip_nested_ref(e: &sast::Expr) -> &sast::Expr {
+    match e {
+        sast::Expr::Nested(inner) => strip_nested_ref(inner),
+        _ => e,
+    }
+}
+
+/// `(qualifier_lower?, column_lower)` of an expandarray argument.
+fn expandarray_arg(arg: &sast::Expr) -> Option<(Option<String>, String)> {
+    match arg {
+        sast::Expr::Identifier(id) => Some((None, id.value.to_ascii_lowercase())),
+        sast::Expr::CompoundIdentifier(parts) if parts.len() >= 2 => Some((
+            Some(parts[parts.len() - 2].value.to_ascii_lowercase()),
+            parts[parts.len() - 1].value.to_ascii_lowercase(),
+        )),
+        sast::Expr::CompoundFieldAccess { root, access_chain } if access_chain.len() == 1 => {
+            match (&**root, &access_chain[0]) {
+                (sast::Expr::Identifier(id), sast::AccessExpr::Dot(f)) => Some((
+                    Some(id.value.to_ascii_lowercase()),
+                    dot_field_name(f).to_ascii_lowercase(),
+                )),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Resolve an expandarray argument against one select's alias map.
+/// Returns `(qualifier_alias_lower, is_constraint)` when the alias
+/// is a `pg_index`/`pg_constraint` factor and the column is its
+/// key vector (`indkey` / `conkey`).
+fn expandarray_resolve(
+    arg: &sast::Expr,
+    alias_rel: &std::collections::HashMap<String, String>,
+) -> Option<(String, bool)> {
+    let (qual, col) = expandarray_arg(arg)?;
+    let (rel, is_constr) = match col.as_str() {
+        "indkey" => ("pg_index", false),
+        "conkey" => ("pg_constraint", true),
+        _ => return None,
+    };
+    let qual = match qual {
+        Some(q) => q,
+        None => {
+            let mut hits: Vec<&String> = alias_rel
+                .iter()
+                .filter(|(_, r)| *r == rel)
+                .map(|(a, _)| a)
+                .collect();
+            if hits.len() != 1 {
+                return None;
+            }
+            hits.pop().unwrap().clone()
+        }
+    };
+    if alias_rel.get(&qual).map(String::as_str) == Some(rel) {
+        Some((qual, is_constr))
+    } else {
+        None
+    }
+}
+
+/// The `_pg_expandarray(...)` call under `e` (through Nested), if
+/// this expression is exactly that call. Returns the resolved
+/// `(qualifier, is_constraint)` against `alias_rel`.
+fn expandarray_call(
+    e: &sast::Expr,
+    alias_rel: &std::collections::HashMap<String, String>,
+) -> Option<(String, bool)> {
+    let sast::Expr::Function(f) = strip_nested_ref(e) else {
+        return None;
+    };
+    if func_last_name(f) != "_pg_expandarray" {
+        return None;
+    }
+    let sast::FunctionArguments::List(list) = &f.args else {
+        return None;
+    };
+    let arg = list.args.first()?;
+    let sast::FunctionArg::Unnamed(sast::FunctionArgExpr::Expr(arg)) = arg else {
+        return None;
+    };
+    expandarray_resolve(arg, alias_rel)
+}
+
+fn ea_compound(qual: &str, col: &str) -> sast::Expr {
+    sast::Expr::CompoundIdentifier(vec![
+        sast::Ident::new(qual.to_string()),
+        sast::Ident::new(col.to_string()),
+    ])
+}
+
+/// Get-or-create the `_key_columns` join alias for `qual` in one
+/// select. `needs` holds `(qualifier, alias, is_constraint)`;
+/// `taken` holds every alias name already used in that select.
+fn ea_join_alias(
+    needs: &mut Vec<(String, String, bool)>,
+    qual: &str,
+    is_constr: bool,
+    taken: &mut Vec<String>,
+) -> String {
+    if let Some((_, u, _)) = needs.iter().find(|(q, _, _)| q == qual) {
+        return u.clone();
+    }
+    let mut cand = "__esuyo_keys".to_string();
+    let mut n = 0;
+    while taken.iter().any(|t| t == &cand) {
+        n += 1;
+        cand = format!("__esuyo_keys{n}");
+    }
+    taken.push(cand.clone());
+    needs.push((qual.to_string(), cand.clone(), is_constr));
+    cand
+}
+
+enum EaHit {
+    None,
+    /// The whole expression was a bare expandarray call for this
+    /// qualifier (already replaced by `U.attnum`).
+    Bare(String),
+    Done,
+}
+
+/// Recursively rewrite expandarray shapes in one expression.
+/// Same-select field accesses `(expandarray(C.indkey)).n/.x`
+/// become `U.ordinality` / `U.attnum`; a bare call becomes
+/// `U.attnum` (reported as [`EaHit::Bare`] only when it is the
+/// whole expression).
+fn expand_expr(
+    e: &mut sast::Expr,
+    alias_rel: &std::collections::HashMap<String, String>,
+    needs: &mut Vec<(String, String, bool)>,
+    taken: &mut Vec<String>,
+    map: &mut ExpandMap,
+) -> EaHit {
+    // Subqueries: transform with their own FROM scope.
+    if let sast::Expr::Subquery(q) = e {
+        expand_query(q, map);
+        return EaHit::Done;
+    }
+    // `(expandarray(...)).x` / `.n` field access.
+    let field_hit: Option<(String, bool, String)> = match &*e {
+        sast::Expr::CompoundFieldAccess { root, access_chain } if access_chain.len() == 1 => {
+            match &access_chain[0] {
+                sast::AccessExpr::Dot(field) => {
+                    let fname = dot_field_name(field).to_ascii_lowercase();
+                    if fname == "x" || fname == "n" {
+                        expandarray_call(root, alias_rel).map(|(q, c)| {
+                            (
+                                q,
+                                c,
+                                if fname == "n" {
+                                    "ordinality".to_string()
+                                } else {
+                                    "attnum".to_string()
+                                },
+                            )
+                        })
+                    } else {
+                        None
+                    }
+                }
+                _ => None,
+            }
+        }
+        _ => None,
+    };
+    if let Some((qual, is_constr, col)) = field_hit {
+        let u = ea_join_alias(needs, &qual, is_constr, taken);
+        *e = ea_compound(&u, &col);
+        return EaHit::Done;
+    }
+    // Bare expandarray call.
+    if let Some((qual, is_constr)) = expandarray_call(e, alias_rel) {
+        let u = ea_join_alias(needs, &qual, is_constr, taken);
+        *e = ea_compound(&u, "attnum");
+        return EaHit::Bare(qual);
+    }
+    // Otherwise descend.
+    let mut hit = EaHit::None;
+    for child in expr_child_ptrs_mut(e) {
+        // SAFETY: expr_child_ptrs_mut returns disjoint child pointers.
+        let child = unsafe { &mut *child };
+        match expand_expr(child, alias_rel, needs, taken, map) {
+            EaHit::Bare(_) => hit = EaHit::Done,
+            EaHit::Done => hit = EaHit::Done,
+            EaHit::None => {}
+        }
+    }
+    hit
+}
+
+fn expand_select(sel: &mut sast::Select, map: &mut ExpandMap) -> Vec<(String, String)> {
+    // Derived factors first: their exports feed `map`.
+    for twj in sel.from.iter_mut() {
+        expand_factor(&mut twj.relation, map);
+        for j in twj.joins.iter_mut() {
+            expand_factor(&mut j.relation, map);
+        }
+    }
+    // alias -> relation (lowercased); derived aliases map to "".
+    let mut alias_rel: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+    let mut taken: Vec<String> = Vec::new();
+    let collect = |tf: &sast::TableFactor,
+                   alias_rel: &mut std::collections::HashMap<String, String>,
+                   taken: &mut Vec<String>| {
+        if let Some(a) = factor_alias_name(tf) {
+            taken.push(a.clone());
+            alias_rel
+                .entry(a)
+                .or_insert_with(|| factor_rel_name(tf).unwrap_or_default());
+        }
+    };
+    for twj in sel.from.iter() {
+        collect(&twj.relation, &mut alias_rel, &mut taken);
+        for j in &twj.joins {
+            collect(&j.relation, &mut alias_rel, &mut taken);
+        }
+    }
+    let mut needs: Vec<(String, String, bool)> = Vec::new();
+    let mut exports: Vec<(String, String)> = Vec::new();
+    let mut extra_items: Vec<sast::SelectItem> = Vec::new();
+    for item in sel.projection.iter_mut() {
+        match item {
+            sast::SelectItem::ExprWithAlias { expr, alias } => {
+                if let EaHit::Bare(qual) =
+                    expand_expr(expr, &alias_rel, &mut needs, &mut taken, map)
+                {
+                    let k = alias.value.to_ascii_lowercase();
+                    let ncol = format!("__ea_n_{k}");
+                    if let Some((_, u, _)) = needs.iter().find(|(q, _, _)| q == &qual).cloned() {
+                        exports.push((k.clone(), ncol.clone()));
+                        extra_items.push(sast::SelectItem::ExprWithAlias {
+                            expr: ea_compound(&u, "ordinality"),
+                            alias: sast::Ident::new(ncol),
+                        });
+                    }
+                }
+            }
+            sast::SelectItem::UnnamedExpr(e) => {
+                expand_expr(e, &alias_rel, &mut needs, &mut taken, map);
+            }
+            _ => {}
+        }
+    }
+    sel.projection.extend(extra_items);
+    if let Some(e) = &mut sel.selection {
+        expand_expr(e, &alias_rel, &mut needs, &mut taken, map);
+    }
+    if let Some(e) = &mut sel.having {
+        expand_expr(e, &alias_rel, &mut needs, &mut taken, map);
+    }
+    if let Some(e) = &mut sel.qualify {
+        expand_expr(e, &alias_rel, &mut needs, &mut taken, map);
+    }
+    // Append one `_key_columns` join per referenced qualifier, in
+    // the TableWithJoins that carries the qualifier's factor.
+    for (qual, u, is_constr) in &needs {
+        let oid_col = if *is_constr { "oid" } else { "indexrelid" };
+        let on = sast::Expr::BinaryOp {
+            left: Box::new(ea_compound(u, "relid")),
+            op: sast::BinaryOperator::Eq,
+            right: Box::new(ea_compound(qual, oid_col)),
+        };
+        let join = sast::Join {
+            relation: sast::TableFactor::Table {
+                name: sast::ObjectName(vec![sast::ObjectNamePart::Identifier(sast::Ident::new(
+                    "_key_columns".to_string(),
+                ))]),
+                alias: Some(sast::TableAlias {
+                    explicit: false,
+                    name: sast::Ident::new(u.clone()),
+                    columns: Vec::new(),
+                    at: None,
+                }),
+                args: None,
+                with_hints: Vec::new(),
+                version: None,
+                with_ordinality: false,
+                partitions: Vec::new(),
+                json_path: None,
+                sample: None,
+                index_directives: Vec::new(),
+                inheritance: None,
+            },
+            global: false,
+            join_operator: sast::JoinOperator::Inner(sast::JoinConstraint::On(on)),
+        };
+        for twj in sel.from.iter_mut() {
+            let here = factor_alias_name(&twj.relation).as_deref() == Some(qual.as_str())
+                || twj
+                    .joins
+                    .iter()
+                    .any(|j| factor_alias_name(&j.relation).as_deref() == Some(qual.as_str()));
+            if here {
+                twj.joins.push(join);
+                break;
+            }
+        }
+    }
+    exports
+}
+
+/// Remap a derived-table expandarray field reference
+/// (`(D.K).x`, `(D.K).n`, in either sqlparser shape) using
+/// `map`; `None` when the expression is not such a reference.
+fn expand_derived_ref(expr: &sast::Expr, map: &ExpandMap) -> Option<sast::Expr> {
+    let sast::Expr::CompoundFieldAccess { root, access_chain } = expr else {
+        return None;
+    };
+    // (alias, key_column, field) from either parse shape.
+    let (a, k, f): (String, String, String) =
+        match (strip_nested_ref(root), access_chain.as_slice()) {
+            (sast::Expr::CompoundIdentifier(parts), [sast::AccessExpr::Dot(field)])
+                if parts.len() >= 2 =>
+            {
+                (
+                    parts[parts.len() - 2].value.to_ascii_lowercase(),
+                    parts[parts.len() - 1].value.to_ascii_lowercase(),
+                    dot_field_name(field).to_ascii_lowercase(),
+                )
+            }
+            (
+                sast::Expr::Identifier(id),
+                [sast::AccessExpr::Dot(kf), sast::AccessExpr::Dot(field)],
+            ) => (
+                id.value.to_ascii_lowercase(),
+                dot_field_name(kf).to_ascii_lowercase(),
+                dot_field_name(field).to_ascii_lowercase(),
+            ),
+            _ => return None,
+        };
+    let (xcol, ncol) = map.get(&(a.clone(), k))?;
+    let col = if f == "x" {
+        xcol
+    } else if f == "n" {
+        ncol
+    } else {
+        return None;
+    };
+    Some(ea_compound(&a, col))
 }
 
 /// Collect `alias -> base table name` (lowercased) for base-table
@@ -1401,6 +1850,71 @@ fn collect_aliases_set_expr(
         }
         _ => {}
     }
+}
+
+/// Distinct base relations of the statement's top-level FROM
+/// (subqueries excluded). Bare `tableoid` in the outer select
+/// refers to the outer relation; the global alias map also
+/// collects relations from scalar subqueries in the select list
+/// (pg_dump's types query reads `pg_class` in one), which would
+/// otherwise make the bare form look ambiguous.
+fn statement_top_bases(stmt: &sast::Statement) -> Vec<String> {
+    fn factor_base(tf: &sast::TableFactor, out: &mut Vec<String>) {
+        match tf {
+            sast::TableFactor::Table { name, .. } => {
+                if let Some(sast::ObjectNamePart::Identifier(id)) = name.0.last() {
+                    out.push(id.value.to_ascii_lowercase());
+                }
+            }
+            sast::TableFactor::NestedJoin {
+                table_with_joins, ..
+            } => twj_bases(table_with_joins, out),
+            _ => {}
+        }
+    }
+    fn twj_bases(tfj: &sast::TableWithJoins, out: &mut Vec<String>) {
+        factor_base(&tfj.relation, out);
+        for j in &tfj.joins {
+            factor_base(&j.relation, out);
+        }
+    }
+    fn set_expr_bases(body: &sast::SetExpr, out: &mut Vec<String>) {
+        match body {
+            sast::SetExpr::Select(sel) => {
+                for tfj in &sel.from {
+                    twj_bases(tfj, out);
+                }
+            }
+            sast::SetExpr::SetOperation { left, right, .. } => {
+                set_expr_bases(left, out);
+                set_expr_bases(right, out);
+            }
+            sast::SetExpr::Query(q) => query_bases(q, out),
+            _ => {}
+        }
+    }
+    fn query_bases(q: &sast::Query, out: &mut Vec<String>) {
+        set_expr_bases(&q.body, out);
+    }
+    fn dedup(mut v: Vec<String>) -> Vec<String> {
+        v.sort();
+        v.dedup();
+        v
+    }
+    let mut out = Vec::new();
+    match stmt {
+        sast::Statement::Query(q) => query_bases(q, &mut out),
+        sast::Statement::Explain { statement, .. } => {
+            out = statement_top_bases(statement);
+        }
+        sast::Statement::Insert(ins) => {
+            if let Some(src) = &ins.source {
+                query_bases(src, &mut out);
+            }
+        }
+        _ => {}
+    }
+    dedup(out)
 }
 
 fn collect_aliases_twj(
@@ -2240,6 +2754,148 @@ pub(crate) fn rewrite_json_existence_ops(sql: &str) -> String {
             }
         }
     }
+    out
+}
+
+/// `OPERATOR(pg_catalog.<op>)` with a native comparison/regex op
+/// (`=`, `<>`, `~`, …) does not tokenise in sqlparser's generic
+/// dialect — the parser stops at the operator character inside the
+/// wrapper (pg_dump 18 emits this spelling in its catalog queries,
+/// which blocked `pg_dump` against this server even after
+/// `set_config` landed, constraints4 F6). Rewrite those spellings
+/// to the bare operator outside string literals/comments/quoted
+/// identifiers. Non-native operators keep their `OPERATOR(...)`
+/// spelling (the planner unwraps `PGCustomBinaryOperator`), and a
+/// non-`pg_catalog` qualifier is left untouched.
+pub(crate) fn rewrite_qualified_operators(sql: &str) -> String {
+    const NATIVE_OPS: [&str; 11] = [
+        "=", "<>", "!=", "<", ">", "<=", ">=", "~", "~*", "!~", "!~*",
+    ];
+    let bytes = sql.as_bytes();
+    let mut out = String::with_capacity(sql.len());
+    let mut i = 0usize;
+    let mut prev_significant: Option<u8> = None;
+    while i < bytes.len() {
+        let b = bytes[i];
+        match b {
+            b'\'' => {
+                let start = i;
+                i += 1;
+                while i < bytes.len() {
+                    if bytes[i] == b'\'' {
+                        if bytes.get(i + 1) == Some(&b'\'') {
+                            i += 2;
+                            continue;
+                        }
+                        i += 1;
+                        break;
+                    }
+                    i += 1;
+                }
+                out.push_str(&sql[start..i]);
+                prev_significant = Some(b'\'');
+            }
+            b'"' => {
+                let start = i;
+                i += 1;
+                while i < bytes.len() && bytes[i] != b'"' {
+                    i += 1;
+                }
+                if i < bytes.len() {
+                    i += 1;
+                }
+                out.push_str(&sql[start..i]);
+                prev_significant = Some(b'"');
+            }
+            b'-' if bytes.get(i + 1) == Some(&b'-') => {
+                let start = i;
+                while i < bytes.len() && bytes[i] != b'\n' {
+                    i += 1;
+                }
+                out.push_str(&sql[start..i]);
+            }
+            b'/' if bytes.get(i + 1) == Some(&b'*') => {
+                let start = i;
+                let mut depth = 0usize;
+                while i < bytes.len() {
+                    if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'*') {
+                        depth += 1;
+                        i += 2;
+                    } else if bytes[i] == b'*' && bytes.get(i + 1) == Some(&b'/') {
+                        depth -= 1;
+                        i += 2;
+                        if depth == 0 {
+                            break;
+                        }
+                    } else {
+                        i += 1;
+                    }
+                }
+                out.push_str(&sql[start..i]);
+            }
+            _ => {
+                // `OPERATOR(` at a word boundary? (immediate byte,
+                // so `x OPERATOR(` qualifies but `xOPERATOR(` not)
+                let word_boundary =
+                    i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_');
+                if word_boundary
+                    && bytes.len().saturating_sub(i) >= 9
+                    && bytes[i..i + 9].eq_ignore_ascii_case(b"OPERATOR(")
+                {
+                    let mut j = i + 9;
+                    while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                        j += 1;
+                    }
+                    let schema_start = j;
+                    while j < bytes.len() && (bytes[j].is_ascii_alphanumeric() || bytes[j] == b'_')
+                    {
+                        j += 1;
+                    }
+                    let (schema, op_start) = if bytes.get(j) == Some(&b'.') {
+                        (&sql[schema_start..j], j + 1)
+                    } else {
+                        ("", schema_start)
+                    };
+                    let mut k = op_start;
+                    while k < bytes.len() && bytes[k] != b')' && !bytes[k].is_ascii_whitespace() {
+                        k += 1;
+                    }
+                    let op = &sql[op_start..k];
+                    while k < bytes.len() && bytes[k].is_ascii_whitespace() {
+                        k += 1;
+                    }
+                    if bytes.get(k) == Some(&b')')
+                        && (schema.is_empty() || schema.eq_ignore_ascii_case("pg_catalog"))
+                        && NATIVE_OPS.contains(&op)
+                    {
+                        out.push(' ');
+                        out.push_str(op);
+                        out.push(' ');
+                        prev_significant = op.bytes().last();
+                        i = k + 1;
+                        continue;
+                    }
+                    // Not a native spelling: copy verbatim through ')'.
+                    let end = if bytes.get(k) == Some(&b')') {
+                        k + 1
+                    } else {
+                        k
+                    };
+                    out.push_str(&sql[i..end]);
+                    prev_significant = Some(b')');
+                    i = end;
+                    continue;
+                }
+                let ch_len = utf8_len(b);
+                out.push_str(&sql[i..i + ch_len]);
+                if !b.is_ascii_whitespace() {
+                    prev_significant = Some(b);
+                }
+                i += ch_len;
+            }
+        }
+    }
+    let _ = prev_significant;
     out
 }
 
@@ -4046,11 +4702,11 @@ fn pg_size_literal(engine: &crate::Engine, fname: &str, arg: &sast::Expr) -> Opt
     // one of them where the name/oid is known.
     let (index_arc, table_handle) = if let Some(oid_s) = raw.strip_prefix("\0oid:") {
         let oid: i64 = oid_s.parse().ok()?;
-        if (600_000..600_000 + engine.all_indexes().len() as i64).contains(&oid) {
-            let arc = engine
-                .all_indexes()
-                .into_iter()
-                .nth((oid - 600_000) as usize)?;
+        if (600_000..690_000).contains(&oid) {
+            let arc = engine.all_indexes().into_iter().find(|i| {
+                secondary_index_oid_of(&i.def.name, &i.def.table, &i.def.columns, i.def.unique)
+                    == oid
+            })?;
             let handle = engine.lookup_table(&arc.def.table).ok()?;
             (Some(arc), Some(handle))
         } else {
@@ -4114,12 +4770,40 @@ fn rewrite_expr(
     alias_map: &std::collections::HashMap<String, String>,
     catalog_only: bool,
     tainted_ctes: &std::collections::HashSet<String>,
+    expand_map: &ExpandMap,
+    top_bases: &[String],
 ) {
     // `alias.tableoid`: PostgreSQL exposes every relation's own oid as
     // the system column `tableoid`, but our virtual catalogs have no
     // such column. When the qualifier maps to a base table, substitute
-    // that table's catalog oid as a literal (describe queries compare
-    // it against pg_description.classoid).
+    // that table's catalog oid (describe queries compare it against
+    // pg_description.classoid). The substitution is a call to the
+    // internal `tableoid(oid)` scalar rather than a bare literal so
+    // the output column keeps the name `tableoid` — pg_dump looks
+    // columns up by name (PQfnumber) and segfaults on a miss.
+    // Bare `tableoid` (pg_dump's types query selects it unqualified
+    // from pg_type): substitute when the top-level FROM has a
+    // single distinct base relation, mirroring the qualified form.
+    // Subquery relations in the global alias map must not make
+    // this look ambiguous (types query reads pg_class in a scalar
+    // subquery).
+    if catalog_only {
+        if let sast::Expr::Identifier(id) = expr {
+            if id.value.eq_ignore_ascii_case("tableoid") && top_bases.len() == 1 {
+                let base = top_bases[0].clone();
+                let oid = if is_virtual_name(base.as_str()) {
+                    real_catalog_oid(base.as_str()).unwrap_or_else(|| virtual_oid(base.as_str()))
+                } else {
+                    table_oid(engine, base.as_str())
+                };
+                *expr = make_one_arg_call(
+                    "tableoid",
+                    sast::Expr::Value(sast::Value::Number(oid.to_string(), false).into()),
+                );
+                return;
+            }
+        }
+    }
     if let sast::Expr::CompoundIdentifier(parts) = expr {
         if parts.len() >= 2
             && parts[parts.len() - 1]
@@ -4129,11 +4813,14 @@ fn rewrite_expr(
             let qual = parts[parts.len() - 2].value.to_ascii_lowercase();
             if let Some(base) = alias_map.get(&qual) {
                 let oid = if is_virtual_name(base.as_str()) {
-                    virtual_oid(base)
+                    real_catalog_oid(base).unwrap_or_else(|| virtual_oid(base))
                 } else {
                     table_oid(engine, base)
                 };
-                *expr = sast::Expr::Value(sast::Value::Number(oid.to_string(), false).into());
+                *expr = make_one_arg_call(
+                    "tableoid",
+                    sast::Expr::Value(sast::Value::Number(oid.to_string(), false).into()),
+                );
                 return;
             }
         }
@@ -4280,6 +4967,13 @@ fn rewrite_expr(
     // `(pg_catalog.current_schemas(true))[1]` and friends: our search path
     // is just "$user", public, so any element resolves to 'public' for the
     // identity comparisons pgjdbc/psql make.
+    // F8 pre-computation (owned replacement; borrows end before the
+    // handler below assigns through `expr`).
+    let ea_repl: Option<sast::Expr> = if expand_map.is_empty() {
+        None
+    } else {
+        expand_derived_ref(expr, expand_map)
+    };
     if let sast::Expr::CompoundFieldAccess { root, access_chain } = expr {
         // Children are rewritten first, so `current_schemas(...)` may
         // already have become ARRAY['pg_catalog','public'] by now.
@@ -4306,6 +5000,15 @@ fn rewrite_expr(
             *expr = sast::Expr::Value(sast::Value::SingleQuotedString("public".to_string()).into());
             return;
         }
+        // F8: `(D.K).x` / `(D.K).n` over a derived select whose bare
+        // `_pg_expandarray(...) AS K` item was rewritten onto real
+        // `_key_columns` columns by the statement pre-pass — remap
+        // to the exported attnum / ordinality columns instead of
+        // degrading to NULL below.
+        if let Some(repl) = ea_repl {
+            *expr = repl;
+            return;
+        }
         // pgjdbc metadata queries subscript / field-access catalog
         // array columns (`con.confkey[pos.n]`,
         // `(information_schema._pg_expandarray(i.indkey)).n`,
@@ -4314,20 +5017,82 @@ fn rewrite_expr(
         // every such row (there are none) — degrade instead of failing
         // with unsupported-expression. A literal array-text subscript
         // with a literal index still resolves to its element.
+        // Qualified key-vector subscript `c.conkey[1]`: sqlparser
+        // gives root=`c`, chain=[Dot(conkey), Index(1)] (len 2),
+        // which the len>1 degradation below would NULL. Normalize
+        // to root=CompoundIdentifier([c, conkey]), chain=[Index]
+        // so the len-1 exemption (and the planner) treat it like
+        // the bare form. Literal index only: column-indexed
+        // subscripts keep the historical degradation.
+        if catalog_only && access_chain.len() == 2 {
+            let normalized = match (&access_chain[0], &access_chain[1]) {
+                (
+                    sast::AccessExpr::Dot(field),
+                    sast::AccessExpr::Subscript(sast::Subscript::Index { index }),
+                ) if literal_int(index).is_some() => {
+                    let col = dot_field_name(field).to_ascii_lowercase();
+                    if matches!(
+                        col.as_str(),
+                        "conkey" | "indkey" | "indoption" | "indclass" | "indcollation"
+                    ) {
+                        let mut parts: Vec<sast::Ident> = match &**root {
+                            sast::Expr::Identifier(id) => vec![id.clone()],
+                            sast::Expr::CompoundIdentifier(ids) => ids.clone(),
+                            _ => Vec::new(),
+                        };
+                        if !parts.is_empty() {
+                            parts.push(sast::Ident::new(col));
+                            Some(sast::Expr::CompoundFieldAccess {
+                                root: Box::new(sast::Expr::CompoundIdentifier(parts)),
+                                access_chain: vec![access_chain[1].clone()],
+                            })
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                }
+                _ => None,
+            };
+            if let Some(n) = normalized {
+                *expr = n;
+                return;
+            }
+        }
         let null_expr = || sast::Expr::Value(sast::Value::Null.into());
         let replacement: Option<sast::Expr> = if !catalog_only {
             None // ordinary query: keep the original Unsupported error
         } else if access_chain.len() == 1 {
             match &access_chain[0] {
                 sast::AccessExpr::Subscript(sast::Subscript::Index { index }) => {
-                    let elem = match (literal_array_elems(root), literal_int(index)) {
-                        (Some(elems), Some(pos)) if pos >= 1 => elems
-                            .get((pos - 1) as usize)
-                            .cloned()
-                            .unwrap_or_else(null_expr),
-                        _ => null_expr(),
+                    // Catalog key-vector subscripts (`conkey[1]` in
+                    // psql \d+, `indoption[i]` in pgjdbc) execute for
+                    // real via the planner's `__array_subscript`
+                    // lowering — leave them untouched (constraints4
+                    // F7/F8). Other subscripts still degrade below.
+                    let root_col = match &**root {
+                        sast::Expr::CompoundIdentifier(parts) => {
+                            parts.last().map(|p| p.value.to_ascii_lowercase())
+                        }
+                        sast::Expr::Identifier(id) => Some(id.value.to_ascii_lowercase()),
+                        _ => None,
                     };
-                    Some(elem)
+                    if matches!(
+                        root_col.as_deref(),
+                        Some("conkey" | "indkey" | "indoption" | "indclass" | "indcollation")
+                    ) {
+                        None
+                    } else {
+                        let elem = match (literal_array_elems(root), literal_int(index)) {
+                            (Some(elems), Some(pos)) if pos >= 1 => elems
+                                .get((pos - 1) as usize)
+                                .cloned()
+                                .unwrap_or_else(null_expr),
+                            _ => null_expr(),
+                        };
+                        Some(elem)
+                    }
                 }
                 sast::AccessExpr::Dot(field) => {
                     let fname = dot_field_name(field);
@@ -4480,7 +5245,13 @@ fn rewrite_expr(
                 if let Some(text) = v.value.clone().into_string() {
                     // Strip any schema qualifier / quotes inside.
                     let name = text.rsplit('.').next().unwrap_or(&text).trim_matches('"');
-                    let oid = table_oid(engine, name);
+                    // Numeric input is the OID itself (psql \d+
+                    // sends `'<oid>'::regclass` after fetching the
+                    // oid); name input resolves via the catalog.
+                    let oid = match name.parse::<i64>() {
+                        Ok(n) if n >= 0 => n,
+                        _ => table_oid(engine, name),
+                    };
                     *expr = sast::Expr::Value(sast::Value::Number(oid.to_string(), false).into());
                     return;
                 }
@@ -7230,6 +8001,9 @@ const VIRTUAL_NAMES: &[&str] = &[
     // Secondary-index statistics (appended after `_key_columns` so
     // every oid above stays stable).
     "pg_stat_user_indexes",
+    // Declared CHECK constraints (appended last so every oid above
+    // stays stable across builds).
+    "check_constraints",
 ];
 
 /// Whether `name` is a virtual catalog/view relation (legacy list or
@@ -7779,6 +8553,64 @@ fn virtual_oid(name: &str) -> i64 {
         .map_or(0, |p| 200_000 + p as i64)
 }
 
+/// Real PostgreSQL catalog OID for `tableoid` purposes. pg_dump
+/// keys catalog objects by (tableoid, oid) and looks namespaces
+/// up under PG_NAMESPACE's oid (2615); our synthetic 100000-range
+/// virtual oids make every such lookup miss ("schema with OID
+/// 2200 does not exist"). Values oracle-verified against PG 18.7.
+fn real_catalog_oid(name: &str) -> Option<i64> {
+    Some(match name {
+        "pg_default_acl" => 826,
+        "pg_tablespace" => 1213,
+        "pg_shdepend" => 1214,
+        "pg_type" => 1247,
+        "pg_attribute" => 1249,
+        "pg_proc" => 1255,
+        "pg_class" => 1259,
+        "pg_authid" | "pg_roles" => 1260,
+        "pg_database" => 1262,
+        "pg_foreign_server" => 1417,
+        "pg_user_mapping" => 1418,
+        "pg_sequence" => 2224,
+        "pg_foreign_data_wrapper" => 2328,
+        "pg_aggregate" => 2600,
+        "pg_am" => 2601,
+        "pg_cast" => 2605,
+        "pg_constraint" => 2606,
+        "pg_conversion" => 2607,
+        "pg_depend" => 2608,
+        "pg_description" => 2609,
+        "pg_index" => 2610,
+        "pg_language" => 2612,
+        "pg_namespace" => 2615,
+        "pg_opclass" => 2616,
+        "pg_operator" => 2617,
+        "pg_rewrite" => 2618,
+        "pg_statistic" => 2619,
+        "pg_trigger" => 2620,
+        "pg_db_role_setting" => 2964,
+        "pg_largeobject_metadata" => 2995,
+        "pg_extension" => 3079,
+        "pg_foreign_table" => 3118,
+        "pg_policy" => 3256,
+        "pg_partitioned_table" => 3350,
+        "pg_statistic_ext" => 3381,
+        "pg_statistic_ext_data" => 3429,
+        "pg_collation" => 3456,
+        "pg_event_trigger" => 3466,
+        "pg_enum" => 3501,
+        "pg_seclabel" => 3596,
+        "pg_ts_dict" => 3600,
+        "pg_ts_parser" => 3601,
+        "pg_ts_config" => 3602,
+        "pg_ts_template" => 3764,
+        "pg_replication_origin" => 6000,
+        "pg_subscription" => 6100,
+        "pg_publication" => 6104,
+        _ => return None,
+    })
+}
+
 /// Refresh virtual catalog tables when `sql` likely references them.
 /// Cheap no-op otherwise (substring scan of the SQL text). On a
 /// refresh, returns the merged snapshot (database ids + detached
@@ -7913,6 +8745,12 @@ fn compat_view_schema(name: &str) -> Option<Vec<ColumnDef>> {
             ("is_deferrable", text),
             ("initially_deferred", text),
             ("enforced", text),
+        ]),
+        "check_constraints" => s(&[
+            ("constraint_catalog", text),
+            ("constraint_schema", text),
+            ("constraint_name", text),
+            ("check_clause", text),
         ]),
         "key_column_usage" => s(&[
             ("constraint_catalog", text),
@@ -8142,6 +8980,50 @@ fn compat_view_schema(name: &str) -> Option<Vec<ColumnDef>> {
 /// All declared constraints, read from the table handles rather than
 /// guessed from column types. Empty until the keyed-table branch calls
 /// `TableHandle::set_constraints` (see `catalog_meta` module docs).
+/// SQL text of a column's volatile expression default (stored in the
+/// table's enforcement state), for `pg_attribute.atthasdef` /
+/// `.attmissingval` and `information_schema.columns.column_default`.
+fn expr_column_default(engine: &crate::Engine, table: &str, col: &str) -> Option<String> {
+    let cat = engine
+        .catalog()
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let (_, handle) = cat.iter().find(|(n, _)| *n == table)?;
+    let state = handle.enforcement();
+    let id = handle
+        .schema()
+        .iter()
+        .find(|c| c.name == col)
+        .map(|c| c.id)?;
+    state
+        .expr_defaults
+        .iter()
+        .find(|(i, _)| *i == id)
+        .map(|(_, sql)| sql.clone())
+}
+
+/// SQL text of a column's GENERATED ALWAYS AS (...) STORED expression
+/// (stored in the table's enforcement state), for pg_attribute,
+/// pg_attrdef and information_schema.columns.
+fn expr_generated(engine: &crate::Engine, table: &str, col: &str) -> Option<String> {
+    let cat = engine
+        .catalog()
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let (_, handle) = cat.iter().find(|(n, _)| *n == table)?;
+    let state = handle.enforcement();
+    let id = handle
+        .schema()
+        .iter()
+        .find(|c| c.name == col)
+        .map(|c| c.id)?;
+    state
+        .generated
+        .iter()
+        .find(|(i, _)| *i == id)
+        .map(|(_, sql)| sql.clone())
+}
+
 fn all_constraints(engine: &crate::Engine) -> Vec<super::catalog_meta::TableConstraint> {
     use super::catalog_meta::TableConstraint;
     let catalog = engine
@@ -8154,6 +9036,37 @@ fn all_constraints(engine: &crate::Engine) -> Vec<super::catalog_meta::TableCons
             continue;
         }
         out.extend(handle.constraints());
+        let state = handle.enforcement();
+        // Declared CHECK constraints (named, with their column list)
+        // live in the table's enforcement state.
+        for check in &state.checks {
+            let mut tc = super::catalog_meta::TableConstraint::new(
+                handle.name().to_string(),
+                super::catalog_meta::ConstraintKind::Check,
+                check.columns.clone(),
+            );
+            tc.name = check.name.clone();
+            out.push(tc);
+        }
+        // PostgreSQL 18 exposes NOT NULL as a named constraint
+        // (`<table>_<col>_not_null`, contype 'n'). Esuyo tracks NOT
+        // NULL columns in the enforcement state (explicit NOT NULL,
+        // PRIMARY KEY columns and SERIAL columns).
+        let mut nn_ids: Vec<u32> = state.not_null.clone();
+        for def in handle.schema() {
+            if matches!(def.default, Some(ColumnDefault::NextVal(_))) && !nn_ids.contains(&def.id) {
+                nn_ids.push(def.id);
+            }
+        }
+        for id in nn_ids {
+            if let Some(def) = handle.schema().iter().find(|c| c.id == id) {
+                out.push(TableConstraint::new(
+                    handle.name().to_string(),
+                    super::catalog_meta::ConstraintKind::NotNull,
+                    vec![def.name.clone()],
+                ));
+            }
+        }
         // Keyed tables (PRIMARY KEY): the key is engine metadata, so the
         // constraint views report it without a separate hook call.
         if handle.is_keyed()
@@ -8210,9 +9123,62 @@ fn build_compat_views(engine: &crate::Engine, users: &[UserInfo]) -> Vec<VDef> {
             .collect(),
     ));
 
+    // --- check_constraints ---
+    defs.push((
+        "check_constraints".into(),
+        compat_view_schema("check_constraints").expect("schema"),
+        {
+            let cat = engine
+                .catalog()
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut rows: Vec<Vec<Value>> = Vec::new();
+            let mut seen: std::collections::HashSet<(String, String)> =
+                std::collections::HashSet::new();
+            for c in constraints
+                .iter()
+                .filter(|c| matches!(c.kind, ConstraintKind::Check | ConstraintKind::NotNull))
+            {
+                let clause = if c.kind == ConstraintKind::NotNull {
+                    c.columns
+                        .first()
+                        .map(|col| format!("{col} IS NOT NULL"))
+                        .unwrap_or_default()
+                } else {
+                    cat.iter()
+                        .find(|(n, _)| **n == c.table)
+                        .and_then(|(_, h)| {
+                            h.enforcement()
+                                .checks
+                                .iter()
+                                .find(|d| d.name == c.name)
+                                .map(|d| format!("({})", d.expr_sql))
+                        })
+                        .unwrap_or_default()
+                };
+                if !seen.insert((c.name.clone(), clause.clone())) {
+                    continue;
+                }
+                rows.push(vec![
+                    txt("esuyo"),
+                    txt("public"),
+                    txt(&c.name),
+                    txt(&clause),
+                ]);
+            }
+            rows
+        },
+    ));
+
     // --- key_column_usage ---
     let mut key_rows: Vec<Vec<Value>> = Vec::new();
     for c in &constraints {
+        if !matches!(
+            c.kind,
+            ConstraintKind::PrimaryKey | ConstraintKind::Unique | ConstraintKind::ForeignKey
+        ) {
+            continue;
+        }
         for (i, column) in c.columns.iter().enumerate() {
             key_rows.push(vec![
                 txt("esuyo"),
@@ -8792,6 +9758,72 @@ fn view_output_columns(engine: &crate::Engine, name: &str) -> Vec<(String, SqlTy
     result.unwrap_or_default()
 }
 
+/// Stable synthetic OID for a catalog object: an FNV-1a hash of the
+/// object's identity parts, mapped into `[base + 1, base + 90_000]`.
+/// Identity-based (not positional) so the same constraint/index in
+/// any engine — and in any refresh ordering — gets the same OID,
+/// while different objects (different table/name/columns) get
+/// different OIDs. This replaces the old positional assignment
+/// (`400_000 + enumeration index`), whose collisions across engines
+/// in one process made the global definition registry in
+/// `catalog_meta` serve another engine's definition for a
+/// `pg_get_constraintdef`/`pg_get_indexdef` call (the flaky
+/// `catalog_reports_constraints_defaults_and_generated_columns`
+/// test). The ranges stay disjoint by base: constraints 400k,
+/// constraint backing indexes 500k, secondary indexes 600k.
+fn synthetic_oid(base: i64, parts: &[String]) -> i64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for part in parts {
+        for b in part.bytes() {
+            h ^= u64::from(b);
+            h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        h ^= 0xff;
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    base + 1 + (h % 90_000) as i64
+}
+
+fn constraint_identity_parts(c: &super::catalog_meta::TableConstraint) -> Vec<String> {
+    vec![
+        c.table.clone(),
+        c.name.clone(),
+        c.kind.pg_code().to_string(),
+        c.columns.join(","),
+        c.ref_table.clone().unwrap_or_default(),
+        c.ref_columns.join(","),
+    ]
+}
+
+/// `pg_constraint.oid` for a constraint (400k range).
+fn constraint_oid_of(c: &super::catalog_meta::TableConstraint) -> i64 {
+    synthetic_oid(400_000, &constraint_identity_parts(c))
+}
+
+/// Backing-index OID for a PRIMARY KEY / UNIQUE constraint (500k
+/// range); 0 for every other kind, as before.
+fn constraint_index_oid_of(c: &super::catalog_meta::TableConstraint) -> i64 {
+    use super::catalog_meta::ConstraintKind;
+    if !matches!(c.kind, ConstraintKind::PrimaryKey | ConstraintKind::Unique) {
+        return 0;
+    }
+    synthetic_oid(500_000, &constraint_identity_parts(c))
+}
+
+/// `pg_index.indexrelid` / `pg_class.oid` for a secondary
+/// (CREATE INDEX) index (600k range).
+fn secondary_index_oid_of(name: &str, table: &str, columns: &[String], unique: bool) -> i64 {
+    synthetic_oid(
+        600_000,
+        &[
+            name.to_string(),
+            table.to_string(),
+            columns.join(","),
+            unique.to_string(),
+        ],
+    )
+}
+
 fn build_virtual_defs(engine: &crate::Engine, users: &[UserInfo]) -> Vec<VDef> {
     use super::catalog_meta::ConstraintKind;
     use super::roles;
@@ -8803,24 +9835,25 @@ fn build_virtual_defs(engine: &crate::Engine, users: &[UserInfo]) -> Vec<VDef> {
         .iter()
         .filter(|c| matches!(c.kind, ConstraintKind::PrimaryKey | ConstraintKind::Unique))
         .collect();
-    let index_oid_of = |c: &super::catalog_meta::TableConstraint| -> i64 {
-        if !matches!(c.kind, ConstraintKind::PrimaryKey | ConstraintKind::Unique) {
-            return 0;
-        }
-        500_000
-            + index_constraints
-                .iter()
-                .position(|x| std::ptr::eq(*x, c))
-                .map_or(0, |p| p as i64)
-    };
+    // Identity-hashed (see `synthetic_oid`), not positional, so the
+    // OID is the same in every engine and refresh.
+    let index_oid_of =
+        |c: &super::catalog_meta::TableConstraint| -> i64 { constraint_index_oid_of(c) };
 
-    // Secondary indexes (CREATE INDEX): synthetic oids
-    // 600_000 + registry position (sorted by name), disjoint from
-    // constraint-index oids (500_000+) and constraint oids
-    // (400_000+). Shared by pg_class / pg_index / pg_indexes below
-    // so every reflection join agrees.
+    // Secondary indexes (CREATE INDEX): synthetic oids hashed from
+    // the index identity (600_000 range, see `synthetic_oid`),
+    // disjoint from constraint-index oids (500_000+) and constraint
+    // oids (400_000+). Shared by pg_class / pg_index / pg_indexes
+    // below so every reflection join agrees.
     let sec_indexes = engine.all_indexes();
-    let sec_oid_of = |pos: usize| -> i64 { 600_000 + pos as i64 };
+    let sec_oid_of = |index: &std::sync::Arc<super::indexes::SecondaryIndex>| {
+        secondary_index_oid_of(
+            &index.def.name,
+            &index.def.table,
+            &index.def.columns,
+            index.def.unique,
+        )
+    };
 
     // --- pg_namespace ---
     defs.push((
@@ -8843,9 +9876,10 @@ fn build_virtual_defs(engine: &crate::Engine, users: &[UserInfo]) -> Vec<VDef> {
         ],
     ));
 
-    // Tables whose columns are NOT NULL (primary keys): used by
-    // pg_attribute.attnotnull and information_schema.columns.is_nullable.
-    let pk_cols: HashSet<(String, String)> = constraints
+    // Tables whose columns are NOT NULL (primary keys + declared
+    // NOT NULL): used by pg_attribute.attnotnull and
+    // information_schema.columns.is_nullable.
+    let mut pk_cols: HashSet<(String, String)> = constraints
         .iter()
         .filter(|c| matches!(c.kind, ConstraintKind::PrimaryKey))
         .flat_map(|c| {
@@ -8855,12 +9889,43 @@ fn build_virtual_defs(engine: &crate::Engine, users: &[UserInfo]) -> Vec<VDef> {
                 .map(move |col| (table.clone(), col.clone()))
         })
         .collect();
+    {
+        let cat = engine
+            .catalog()
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for (name, handle) in cat.iter() {
+            if is_virtual_name(name) {
+                continue;
+            }
+            let state = handle.enforcement();
+            let schema = handle.schema();
+            for id in &state.not_null {
+                if let Some(def) = schema.iter().find(|c| c.id == *id) {
+                    pk_cols.insert((handle.name().to_string(), def.name.clone()));
+                }
+            }
+            for def in schema {
+                if matches!(def.default, Some(crate::types::ColumnDefault::NextVal(_))) {
+                    pk_cols.insert((handle.name().to_string(), def.name.clone()));
+                }
+            }
+        }
+    }
     // Tables with a backing index (PK / UNIQUE): used by
     // pg_class.relhasindex (N15), which psql `\d+` relies on.
     let mut indexed_tables: HashSet<String> =
         index_constraints.iter().map(|c| c.table.clone()).collect();
     for index in &sec_indexes {
         indexed_tables.insert(index.def.table.clone());
+    }
+    // pg_class.relchecks: number of declared CHECK constraints per
+    // table (NOT NULL contype 'n' rows are not counted by PG here).
+    let mut check_counts: std::collections::HashMap<String, i64> = std::collections::HashMap::new();
+    for c in &constraints {
+        if c.kind == ConstraintKind::Check {
+            *check_counts.entry(c.table.clone()).or_insert(0) += 1;
+        }
     }
 
     // All relations (users + virtuals) for pg_class / pg_attribute.
@@ -8919,15 +9984,15 @@ fn build_virtual_defs(engine: &crate::Engine, users: &[UserInfo]) -> Vec<VDef> {
     }
     // Secondary indexes (CREATE INDEX, relkind 'i'): psql `\di`,
     // `\d <table>` and pg_get_indexdef resolve through
-    // pg_index.indexrelid, which is exactly `sec_oid_of(pos)`.
-    for (pos, index) in sec_indexes.iter().enumerate() {
+    // pg_index.indexrelid, which is exactly `sec_oid_of(index)`.
+    for index in sec_indexes.iter() {
         let schema = users
             .iter()
             .find(|u| u.name.eq_ignore_ascii_case(&index.def.table))
             .map_or_else(Vec::new, |u| u.schema.clone());
         rels.push(RelInfo {
             name: index.def.name.clone(),
-            oid: sec_oid_of(pos),
+            oid: sec_oid_of(index),
             namespace: NS_PUBLIC,
             kind: "i",
             schema,
@@ -9096,7 +10161,7 @@ fn build_virtual_defs(engine: &crate::Engine, users: &[UserInfo]) -> Vec<VDef> {
                     txt("p"),
                     txt(r.kind),
                     lng(r.schema.len() as i64),
-                    lng(0),
+                    lng(check_counts.get(&r.name).copied().unwrap_or(0)),
                     boolean(false),
                     boolean(false),
                     boolean(false),
@@ -9118,6 +10183,50 @@ fn build_virtual_defs(engine: &crate::Engine, users: &[UserInfo]) -> Vec<VDef> {
     // --- pg_attribute ---
     let mut attr_rows: Vec<Vec<Value>> = Vec::new();
     for rel in &rels {
+        // System columns (F10, constraints4): PostgreSQL lists
+        // ctid/xmin/cmin/xmax/cmax/tableoid (attnum -1..-6) on
+        // every ordinary table, values verified against the PG
+        // 18.7 oracle (atttypid: tid 27, xid 28, cid 29, oid 26;
+        // all attnotnull). Clients normally filter attnum > 0.
+        if rel.kind == "r" {
+            const SYSTEM_COLS: [(&str, i64, i64, i64, bool, &str); 6] = [
+                ("ctid", -1, 27, 6, false, "p"),
+                ("xmin", -2, 28, 4, true, "i"),
+                ("cmin", -3, 29, 4, true, "i"),
+                ("xmax", -4, 28, 4, true, "i"),
+                ("cmax", -5, 29, 4, true, "i"),
+                ("tableoid", -6, 26, 4, true, "i"),
+            ];
+            for (name, attnum, typid, len, byval, align) in SYSTEM_COLS {
+                attr_rows.push(vec![
+                    lng(rel.oid),
+                    txt(name),
+                    lng(attnum),
+                    boolean(true),
+                    lng(typid),
+                    lng(len),
+                    txt("p"),
+                    boolean(byval),
+                    txt(align),
+                    lng(0),
+                    lng(0),
+                    lng(-1),
+                    nul(),
+                    nul(),
+                    nul(),
+                    nul(),
+                    lng(-1),
+                    lng(0),
+                    txt(""),
+                    txt(""),
+                    txt(""),
+                    boolean(false),
+                    boolean(true),
+                    lng(0),
+                    boolean(false),
+                ]);
+            }
+        }
         for (i, cdef) in rel.schema.iter().enumerate() {
             // attacl: explicit column grants only (NULL = default,
             // owner-implicit), as aclitem[] text for psql \dp.
@@ -9155,6 +10264,8 @@ fn build_virtual_defs(engine: &crate::Engine, users: &[UserInfo]) -> Vec<VDef> {
                     txt(&format!("{{{}}}", elems.join(",")))
                 }
             };
+            let generated = expr_generated(engine, &rel.name, &cdef.name);
+            let has_expr_default = expr_column_default(engine, &rel.name, &cdef.name).is_some();
             attr_rows.push(vec![
                 lng(rel.oid),
                 txt(&cdef.name),
@@ -9180,19 +10291,18 @@ fn build_virtual_defs(engine: &crate::Engine, users: &[UserInfo]) -> Vec<VDef> {
                 attacl_value,
                 nul(),
                 nul(),
-                match &cdef.default {
-                    Some(dflt) => txt(&render_column_default(dflt)),
-                    None => nul(),
-                },
+                // PostgreSQL reports attmissingval NULL for ordinary
+                // defaults and generated columns.
+                nul(),
                 lng(i64::from(cdef.typmod)),
                 lng(0),
                 txt(""),
-                txt(""),
+                txt(if generated.is_some() { "s" } else { "" }),
                 txt(""),
                 boolean(false),
                 boolean(true),
                 lng(0),
-                boolean(cdef.default.is_some()),
+                boolean(cdef.default.is_some() || has_expr_default || generated.is_some()),
             ]);
         }
     }
@@ -9726,7 +10836,7 @@ fn build_virtual_defs(engine: &crate::Engine, users: &[UserInfo]) -> Vec<VDef> {
     // gains no row). pg_get_indexdef resolves via the side-channel
     // definition registry keyed by the same synthetic oid.
     if let Some(def) = defs.iter_mut().find(|(n, _, _)| n == "pg_index") {
-        for (pos, index) in sec_indexes.iter().enumerate() {
+        for index in sec_indexes.iter() {
             let table = &index.def.table;
             let owner = users.iter().find(|u| u.name.eq_ignore_ascii_case(table));
             let relid = owner.map_or(0, |u| u.oid);
@@ -9750,9 +10860,9 @@ fn build_virtual_defs(engine: &crate::Engine, users: &[UserInfo]) -> Vec<VDef> {
                 .map(i64::to_string)
                 .collect::<Vec<_>>()
                 .join(" ");
-            super::catalog_meta::set_definition(sec_oid_of(pos), index.def.definition_sql());
+            super::catalog_meta::set_definition(sec_oid_of(index), index.def.definition_sql());
             def.2.push(vec![
-                lng(sec_oid_of(pos)),
+                lng(sec_oid_of(index)),
                 lng(relid),
                 lng(col_positions.len() as i64),
                 lng(col_positions.len() as i64),
@@ -9799,8 +10909,7 @@ fn build_virtual_defs(engine: &crate::Engine, users: &[UserInfo]) -> Vec<VDef> {
         ],
         constraints
             .iter()
-            .enumerate()
-            .map(|(i, c)| {
+            .map(|c| {
                 let relid = users
                     .iter()
                     .find(|u| u.name == c.table)
@@ -9828,10 +10937,28 @@ fn build_virtual_defs(engine: &crate::Engine, users: &[UserInfo]) -> Vec<VDef> {
                     .iter()
                     .map(i64::to_string)
                     .collect::<Vec<_>>()
-                    .join(" ");
+                    .join(",");
+                let conkey = format!("{{{conkey}}}");
                 // Same definition registry as pg_get_indexdef. CHECK
-                // expressions are not retained by the engine, so no
-                // definition is published for them (NULL, not a guess).
+                // expressions come from the table's enforcement state.
+                let check_def = if c.kind == ConstraintKind::Check {
+                    let cat = engine
+                        .catalog()
+                        .read()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    cat.iter()
+                        .find(|(n, _)| **n == c.table)
+                        .and_then(|(_, h)| {
+                            h.enforcement()
+                                .checks
+                                .iter()
+                                .find(|d| d.name == c.name)
+                                .map(|d| d.expr_sql.clone())
+                        })
+                        .map(|sql| format!("CHECK (({sql}))"))
+                } else {
+                    None
+                };
                 let def = match c.kind {
                     ConstraintKind::PrimaryKey => {
                         format!("PRIMARY KEY ({})", c.columns.join(", "))
@@ -9845,13 +10972,18 @@ fn build_virtual_defs(engine: &crate::Engine, users: &[UserInfo]) -> Vec<VDef> {
                         c.ref_table.as_deref().unwrap_or(""),
                         c.ref_columns.join(", ")
                     ),
-                    ConstraintKind::Check => String::new(),
+                    ConstraintKind::Check => check_def.unwrap_or_default(),
+                    ConstraintKind::NotNull => c
+                        .columns
+                        .first()
+                        .map(|col| format!("NOT NULL {col}"))
+                        .unwrap_or_default(),
                 };
                 if !def.is_empty() {
-                    super::catalog_meta::set_definition(i as i64 + 400_000, def);
+                    super::catalog_meta::set_definition(constraint_oid_of(c), def);
                 }
                 vec![
-                    lng(400_000 + i as i64),
+                    lng(constraint_oid_of(c)),
                     txt(&c.name),
                     lng(NS_PUBLIC),
                     txt(c.kind.pg_code()),
@@ -9868,7 +11000,10 @@ fn build_virtual_defs(engine: &crate::Engine, users: &[UserInfo]) -> Vec<VDef> {
                     txt("s"),
                     boolean(true),
                     lng(0),
-                    boolean(true),
+                    boolean(!matches!(
+                        c.kind,
+                        ConstraintKind::Check | ConstraintKind::NotNull
+                    )),
                     txt(&conkey),
                 ]
             })
@@ -9882,7 +11017,7 @@ fn build_virtual_defs(engine: &crate::Engine, users: &[UserInfo]) -> Vec<VDef> {
     // predicate added by the rewrite. Each key ordinal is published
     // under both its backing-index oid and its constraint oid.
     let mut key_rows: Vec<Vec<Value>> = Vec::new();
-    for (i, c) in constraints.iter().enumerate() {
+    for c in constraints.iter() {
         if c.columns.is_empty() {
             continue;
         }
@@ -9907,7 +11042,7 @@ fn build_virtual_defs(engine: &crate::Engine, users: &[UserInfo]) -> Vec<VDef> {
             if idx_oid != 0 {
                 key_rows.push(vec![lng(pos), lng(ordinality), lng(idx_oid)]);
             }
-            key_rows.push(vec![lng(pos), lng(ordinality), lng(400_000 + i as i64)]);
+            key_rows.push(vec![lng(pos), lng(ordinality), lng(constraint_oid_of(c))]);
         }
     }
     defs.push((
@@ -9970,7 +11105,32 @@ fn build_virtual_defs(engine: &crate::Engine, users: &[UserInfo]) -> Vec<VDef> {
             col("adnum", ColumnType::Long),
             col("adbin", ColumnType::Symbol),
         ],
-        Vec::new(),
+        {
+            let mut rows: Vec<Vec<Value>> = Vec::new();
+            let mut oid = 700_000i64;
+            for u in users {
+                for (i, cdef) in u.schema.iter().enumerate() {
+                    let expr = if let Some(sql) = expr_generated(engine, &u.name, &cdef.name) {
+                        // pg_attrdef holds generated expressions too; PG
+                        // displays them parenthesised.
+                        Some(format!("({sql})"))
+                    } else {
+                        let mut expr = expr_column_default(engine, &u.name, &cdef.name);
+                        if expr.is_none() {
+                            if let Some(default) = cdef.default.as_ref() {
+                                expr = Some(render_column_default(default));
+                            }
+                        }
+                        expr
+                    };
+                    if let Some(sql) = expr {
+                        rows.push(vec![lng(oid), lng(u.oid), lng(i as i64 + 1), txt(&sql)]);
+                        oid += 1;
+                    }
+                }
+            }
+            rows
+        },
     ));
 
     // --- pg_am / pg_tablespace ---
@@ -10133,15 +11293,23 @@ fn build_virtual_defs(engine: &crate::Engine, users: &[UserInfo]) -> Vec<VDef> {
                     | ColumnType::Real
                     | ColumnType::Float
             );
+            let generated = expr_generated(engine, &u.name, &cdef.name);
             column_rows.push(vec![
                 txt("esuyo"),
                 txt("public"),
                 txt(&u.name),
                 txt(&cdef.name),
                 lng(i as i64 + 1),
-                match &cdef.default {
-                    Some(dflt) => txt(&render_column_default(dflt)),
-                    None => nul(),
+                if generated.is_some() {
+                    nul()
+                } else {
+                    match &cdef.default {
+                        Some(dflt) => txt(&render_column_default(dflt)),
+                        None => match expr_column_default(engine, &u.name, &cdef.name) {
+                            Some(sql) => txt(&sql),
+                            None => nul(),
+                        },
+                    }
                 },
                 // Serial columns are NOT NULL (decision D9); primary key
                 // columns are NOT NULL in PostgreSQL (N4).
@@ -10196,8 +11364,15 @@ fn build_virtual_defs(engine: &crate::Engine, users: &[UserInfo]) -> Vec<VDef> {
                 txt(pg_type_name(cdef)),
                 txt("YES"),
                 txt("YES"),
-                txt("NEVER"),
-                nul(),
+                txt(if generated.is_some() {
+                    "ALWAYS"
+                } else {
+                    "NEVER"
+                }),
+                match &generated {
+                    Some(sql) => txt(&format!("({sql})")),
+                    None => nul(),
+                },
                 txt("NO"),
                 txt("NO"),
                 nul(),
@@ -10457,11 +11632,11 @@ fn build_virtual_defs(engine: &crate::Engine, users: &[UserInfo]) -> Vec<VDef> {
     // secondary cache).
     {
         let mut stat_rows: Vec<Vec<Value>> = Vec::new();
-        for (pos, index) in sec_indexes.iter().enumerate() {
+        for index in sec_indexes.iter() {
             let (idx_scan, idx_tup_read) = index.stats();
             stat_rows.push(vec![
                 lng(table_oid(engine, &index.def.table)),
-                lng(sec_oid_of(pos)),
+                lng(sec_oid_of(index)),
                 txt("public"),
                 txt(&index.def.table),
                 txt(&index.def.name),
@@ -11827,7 +13002,10 @@ mod tests {
         ) {
             Ok(QueryResult::Rows(rs)) => {
                 let rows = rs.to_text_rows();
-                assert_eq!(rows.len(), 2);
+                // 6 system columns (attnum -6..-1, F10) + 2 user
+                // columns, ordered by attnum: tableoid first.
+                assert_eq!(rows.len(), 8, "pg_attribute rows: {rows:?}");
+                assert_eq!(rows[0], vec![Some("tableoid".to_string())]);
             }
             other => panic!("expected attribute rows, got {other:?}"),
         }
@@ -12166,6 +13344,289 @@ mod tests {
             rows_of(&e, "SELECT extract(epoch from interval '1 month') FROM t")[0][0].to_text(),
             Some("2592000.000000".to_string())
         );
+    }
+
+    #[test]
+    fn qualified_operator_spelling_executes() {
+        // pg_dump 18 catalog queries spell comparisons as
+        // OPERATOR(pg_catalog.=) / OPERATOR(pg_catalog.~); the
+        // generic-dialect parser cannot tokenise those, so the
+        // pre-parse rewrite lowers them to the bare operators
+        // (constraints4 F6 follow-up).
+        let e = crate::Engine::in_memory();
+        e.execute("CREATE TABLE t (ts TIMESTAMP, x LONG, s SYMBOL)")
+            .expect("create");
+        e.execute("INSERT INTO t VALUES ('2026-12-11 10:00:00', 1, 'abc')")
+            .expect("insert");
+        assert_eq!(
+            rows_of(&e, "SELECT x FROM t WHERE x OPERATOR(pg_catalog.=) 1")[0][0],
+            Value::Long(1)
+        );
+        assert_eq!(
+            rows_of(&e, "SELECT x FROM t WHERE s OPERATOR(pg_catalog.~) 'b'")[0][0],
+            Value::Long(1)
+        );
+        // String literals mentioning OPERATOR( are untouched.
+        assert_eq!(
+            rows_of(&e, "SELECT 'OPERATOR(pg_catalog.=)' FROM t")[0][0].to_text(),
+            Some("OPERATOR(pg_catalog.=)".to_string())
+        );
+    }
+
+    #[test]
+    fn pg_attribute_lists_system_columns() {
+        // F10 (constraints4): PostgreSQL lists
+        // ctid/xmin/cmin/xmax/cmax/tableoid at attnum -1..-6 on
+        // ordinary tables (values verified on the PG 18.7 oracle).
+        let e = crate::Engine::in_memory();
+        e.execute("CREATE TABLE t (ts TIMESTAMP, x LONG PRIMARY KEY)")
+            .expect("create");
+        let rows = rows_of(
+            &e,
+            "SELECT a.attname, a.attnum FROM pg_attribute a \
+             JOIN pg_class c ON a.attrelid = c.oid \
+             WHERE c.relname = 't' ORDER BY a.attnum",
+        );
+        let got: Vec<(String, i64)> = rows
+            .iter()
+            .map(|r| {
+                (
+                    r[0].to_text().unwrap(),
+                    match &r[1] {
+                        Value::Long(n) => *n,
+                        other => panic!("attnum: {other:?}"),
+                    },
+                )
+            })
+            .collect();
+        assert_eq!(
+            got,
+            vec![
+                ("tableoid".to_string(), -6),
+                ("cmax".to_string(), -5),
+                ("xmax".to_string(), -4),
+                ("cmin".to_string(), -3),
+                ("xmin".to_string(), -2),
+                ("ctid".to_string(), -1),
+                ("ts".to_string(), 1),
+                ("x".to_string(), 2),
+            ]
+        );
+    }
+
+    #[test]
+    fn pg_get_indexdef_with_attnum_returns_column() {
+        // F8 (constraints4): pg_get_indexdef(oid, attnum) returns
+        // the indexed column, not the full CREATE INDEX text;
+        // the 1-arg form keeps the full definition.
+        let e = crate::Engine::in_memory();
+        e.execute("CREATE TABLE t (ts TIMESTAMP, id LONG PRIMARY KEY, v LONG)")
+            .expect("create");
+        // Reading pg_index once publishes the definitions.
+        let oid = match &rows_of(&e, "SELECT indexrelid FROM pg_index LIMIT 1")[0][0] {
+            Value::Long(n) => *n,
+            other => panic!("indexrelid: {other:?}"),
+        };
+        assert_eq!(
+            rows_of(&e, &format!("SELECT pg_get_indexdef({oid}, 1)"))[0][0].to_text(),
+            Some("id".to_string())
+        );
+        let full = rows_of(&e, &format!("SELECT pg_get_indexdef({oid})"))[0][0]
+            .to_text()
+            .unwrap();
+        assert!(full.contains("CREATE UNIQUE INDEX"), "{full}");
+    }
+
+    #[test]
+    fn catalog_key_vector_subscript_executes() {
+        // F7 (constraints4): psql \d+ joins pg_attribute on
+        // `a.attnum = c.conkey[1]` for named NOT NULL constraints;
+        // the subscript must execute, not degrade to NULL.
+        let e = crate::Engine::in_memory();
+        e.execute("CREATE TABLE t (ts TIMESTAMP, id LONG PRIMARY KEY, a LONG NOT NULL)")
+            .expect("create");
+        // Bare subscript in projection (PK conkey[1] = attnum of id).
+        let bare = rows_of(
+            &e,
+            "SELECT conkey[1] FROM pg_constraint WHERE contype = 'p'",
+        );
+        assert_eq!(bare[0][0], Value::Long(2), "bare conkey[1]: {bare:?}");
+        let rows = rows_of(
+            &e,
+            "SELECT c.conname, a.attname FROM pg_catalog.pg_constraint c \
+             JOIN pg_catalog.pg_attribute a ON \
+             (a.attrelid = c.conrelid AND a.attnum = c.conkey[1]) \
+             WHERE c.contype = 'n' ORDER BY a.attname",
+        );
+        let got: Vec<String> = rows
+            .iter()
+            .map(|r| format!("{}:{}", r[0].to_text().unwrap(), r[1].to_text().unwrap()))
+            .collect();
+        assert_eq!(
+            got,
+            vec!["t_a_not_null:a".to_string(), "t_id_not_null:id".to_string()]
+        );
+        // psql \d+ form: conrelid compared against the fetched oid
+        // cast through ::regclass (numeric input = the oid itself).
+        let oid = match &rows_of(&e, "SELECT oid FROM pg_class WHERE relname = 't'")[0][0] {
+            Value::Long(n) => *n,
+            other => panic!("oid: {other:?}"),
+        };
+        let rows = rows_of(
+            &e,
+            &format!(
+                "SELECT c.conname, a.attname FROM pg_catalog.pg_constraint c \
+                 JOIN pg_catalog.pg_attribute a ON \
+                 (a.attrelid = c.conrelid AND a.attnum = c.conkey[1]) \
+                 WHERE c.contype = 'n' AND c.conrelid = '{oid}'::pg_catalog.regclass \
+                 ORDER BY a.attnum"
+            ),
+        );
+        assert_eq!(rows.len(), 2, "regclass-cast form: {rows:?}");
+    }
+
+    #[test]
+    fn acldefault_returns_owner_acl() {
+        // pg_dump selects acldefault('n', owner) for namespaces
+        // (constraints4 F6); it must not be an unknown function.
+        let e = crate::Engine::in_memory();
+        let txt = rows_of(&e, "SELECT acldefault('n', 10)")[0][0]
+            .to_text()
+            .unwrap();
+        assert!(txt.starts_with("{esuyo="), "{txt}");
+        assert!(txt.ends_with("/esuyo}"), "{txt}");
+    }
+
+    #[test]
+    fn expandarray_metadata_shapes_execute() {
+        // F8 (constraints4): pgjdbc getPrimaryKeys/getIndexInfo
+        // `_pg_expandarray` shapes must return real key attnums and
+        // ordinals instead of degrading to NULL.
+        let e = crate::Engine::in_memory();
+        e.execute("CREATE TABLE t (ts TIMESTAMP, id LONG PRIMARY KEY, v LONG)")
+            .expect("create");
+        // Same-select (expandarray).n / .x (getIndexInfo
+        // ORDINAL_POSITION).
+        let rows = rows_of(
+            &e,
+            "SELECT (information_schema._pg_expandarray(i.indkey)).n, \
+             (information_schema._pg_expandarray(i.indkey)).x \
+             FROM pg_index i",
+        );
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert_eq!(rows[0][0], Value::Long(1), "ordinality: {rows:?}");
+        assert_eq!(rows[0][1], Value::Long(2), "attnum: {rows:?}");
+        // Derived-table shape (getIndexInfo legacy): `(i.keys).x`
+        // in the outer JOIN ON.
+        let rows = rows_of(
+            &e,
+            "SELECT a.attname FROM pg_catalog.pg_class ct \
+             JOIN pg_catalog.pg_attribute a ON (ct.oid = a.attrelid) \
+             JOIN (SELECT i.indexrelid, i.indrelid, \
+             information_schema._pg_expandarray(i.indkey) AS keys \
+             FROM pg_catalog.pg_index i) i \
+             ON (a.attnum = (i.keys).x AND a.attrelid = i.indrelid) \
+             WHERE ct.relname = 't'",
+        );
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert_eq!(rows[0][0].to_text().as_deref(), Some("id"), "{rows:?}");
+        // getPrimaryKeys wrapper: inner KEY_SEQ + KEYS items,
+        // outer filter on `(result.KEYS).x`.
+        let rows = rows_of(
+            &e,
+            "SELECT result.COLUMN_NAME, result.KEY_SEQ, result.PK_NAME FROM \
+             (SELECT a.attname AS COLUMN_NAME, \
+             (information_schema._pg_expandarray(i.indkey)).n AS KEY_SEQ, \
+             information_schema._pg_expandarray(i.indkey) AS KEYS, \
+             a.attnum AS A_ATTNUM, ci.relname AS PK_NAME \
+             FROM pg_catalog.pg_class ct \
+             JOIN pg_catalog.pg_attribute a ON (ct.oid = a.attrelid) \
+             JOIN pg_catalog.pg_index i ON (a.attrelid = i.indrelid) \
+             JOIN pg_catalog.pg_class ci ON (ci.oid = i.indexrelid) \
+             WHERE i.indisprimary) result \
+             WHERE result.A_ATTNUM = (result.KEYS).x",
+        );
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert_eq!(rows[0][0].to_text().as_deref(), Some("id"), "{rows:?}");
+        assert_eq!(rows[0][1], Value::Long(1), "KEY_SEQ: {rows:?}");
+        assert!(
+            rows[0][2].to_text().unwrap().ends_with("_pkey"),
+            "PK_NAME: {rows:?}"
+        );
+    }
+
+    #[test]
+    fn tableoid_substitution_keeps_column_name() {
+        // `alias.tableoid` on a virtual catalog substitutes the
+        // relation oid; the output column must still be named
+        // `tableoid` (pg_dump looks it up by name and crashes on
+        // a miss).
+        let e = crate::Engine::in_memory();
+        match e.execute("SELECT n.tableoid FROM pg_namespace n ORDER BY n.oid LIMIT 1") {
+            Ok(QueryResult::Rows(rs)) => {
+                assert_eq!(
+                    rs.column_names().first().map(String::as_str),
+                    Some("tableoid")
+                );
+                // Real PG catalog oid (pg_dump keys objects by
+                // (tableoid, oid)).
+                assert_eq!(rs.rows()[0][0], Value::Long(2615));
+            }
+            other => panic!("{other:?}"),
+        }
+        // Bare `tableoid` from a single-relation catalog query
+        // (pg_dump's types query selects it unqualified from
+        // pg_type).
+        match e.execute("SELECT tableoid FROM pg_type LIMIT 1") {
+            Ok(QueryResult::Rows(rs)) => {
+                assert_eq!(
+                    rs.column_names().first().map(String::as_str),
+                    Some("tableoid")
+                );
+                assert_eq!(rs.rows()[0][0], Value::Long(1247));
+            }
+            other => panic!("{other:?}"),
+        }
+        // pg_dump's types-query shape: bare `tableoid` plus a
+        // scalar subquery over a *different* catalog in the select
+        // list. The outer relation (pg_type) still owns the bare
+        // column; subquery relations must not block substitution.
+        match e.execute("SELECT tableoid, (SELECT max(oid) FROM pg_class) FROM pg_type LIMIT 1") {
+            Ok(QueryResult::Rows(rs)) => {
+                assert_eq!(
+                    rs.column_names().first().map(String::as_str),
+                    Some("tableoid")
+                );
+                assert_eq!(rs.rows()[0][0], Value::Long(1247));
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn array_remove_drops_matching_elements() {
+        // pg_dump strips check_option entries from reloptions via
+        // nested array_remove calls (constraints4 F6).
+        let e = crate::Engine::in_memory();
+        let v = rows_of(&e, "SELECT array_remove(ARRAY['a','b','a'], 'a')")[0][0]
+            .to_text()
+            .unwrap();
+        assert_eq!(v, "{b}");
+        let v = rows_of(&e, "SELECT array_remove(NULL, 'a')")[0][0].clone();
+        assert_eq!(v, Value::Null);
+    }
+
+    #[test]
+    fn lock_table_is_accepted_noop() {
+        // pg_dump locks tables (ACCESS SHARE) before COPY; the
+        // statement must succeed as a no-op command.
+        let e = crate::Engine::in_memory();
+        e.execute("CREATE TABLE t (ts TIMESTAMP, x LONG)")
+            .expect("create");
+        match e.execute("LOCK TABLE public.t IN ACCESS SHARE MODE") {
+            Ok(QueryResult::Command { tag, .. }) => assert_eq!(tag, "LOCK TABLE"),
+            other => panic!("{other:?}"),
+        }
     }
 
     #[test]
