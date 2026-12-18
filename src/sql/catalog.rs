@@ -190,6 +190,22 @@ impl SymSnapshot {
         overlay: Arc<crate::symbol::SharedSymbols>,
     ) -> Self {
         let overlay_len = overlay.len();
+        if overlay_len == 0 {
+            // compress5: an empty overlay can mint no tagged ids, so
+            // the dual view is semantically identical to the plain
+            // live snapshot (`resolve`/`get_str`/`len` all agree) —
+            // return the plain snapshot so read paths keep their
+            // O(1)/dictionary-encoded fast paths. This is the
+            // in-block read case: a transaction that has staged no
+            // new symbols of its own (review-cc3 F-1, measured
+            // 25.4% slower when every in-block read still took the
+            // dual path). Callers that hold a snapshot across
+            // statements re-derive it per statement, and an arena
+            // that later grows is picked up by the next snapshot;
+            // tagged ids minted earlier imply a non-empty overlay
+            // here (arenas are append-only), so none can be missed.
+            return SymSnapshot::from_shared(live_shared, live_len);
+        }
         SymSnapshot {
             shared: live_shared,
             len: live_len,
@@ -234,6 +250,31 @@ impl SymSnapshot {
             return rel.checked_add(ARENA_TAG);
         }
         u32::try_from(self.len).ok()?.checked_add(rel)
+    }
+
+    /// O(1) resolvability test for a dictionary index, with exactly
+    /// the semantics of `get_str(index).is_some()` but no dictionary
+    /// lock or string touch (compress5): ids are dense in their
+    /// spaces — plain/merged ids below `len + overlay_len`, dual
+    /// untagged ids below the live watermark `len`, dual tagged ids
+    /// by overlay-relative index — so the tag decode is pure
+    /// arithmetic per row. Hot per-row callers (GROUP BY/SAMPLE BY
+    /// canonicalisation, ORDER BY rank building) use this instead
+    /// of a locked `get_str` per row; text is still fetched through
+    /// `get_str`, once per distinct id.
+    pub fn resolves_id(&self, index: u32) -> bool {
+        if index == SYMBOL_NULL {
+            return false;
+        }
+        if self.dual {
+            if index & ARENA_TAG != 0 {
+                ((index & !ARENA_TAG) as usize) < self.overlay_len
+            } else {
+                (index as usize) < self.len
+            }
+        } else {
+            (index as usize) < self.len + self.overlay_len
+        }
     }
 
     /// Resolve a dictionary index to its string (borrowed).
@@ -5600,6 +5641,74 @@ mod tests {
         assert_eq!(merged.list(), vec!["a", "b", "x", "a"]);
         assert!(!merged.is_empty());
         assert!(SymSnapshot::from_list(vec![]).is_empty());
+    }
+
+    /// compress5: `resolves_id` (O(1) tag decode) must agree with
+    /// `get_str(..).is_some()` on every snapshot kind and id class
+    /// (live, merged-overlay, dual untagged, dual tagged, boundary,
+    /// out-of-range, NULL sentinel).
+    #[test]
+    fn resolves_id_matches_get_str_everywhere() {
+        let base = SymSnapshot::from_list(vec!["a".to_string(), "b".to_string(), "c".to_string()]);
+        let overlay = std::sync::Arc::new(crate::symbol::SharedSymbols::from_list(&[
+            "x".to_string(),
+            "y".to_string(),
+        ]));
+        let snaps = [
+            SymSnapshot::from_list(vec!["a".to_string(), "b".to_string(), "c".to_string()]),
+            SymSnapshot::merged(
+                base.shared_arena(),
+                base.len(),
+                std::sync::Arc::clone(&overlay),
+            ),
+            SymSnapshot::dual_merged(base.shared_arena(), base.len(), overlay),
+        ];
+        let tag = ARENA_TAG;
+        let mut ids: Vec<u32> = (0..8).collect();
+        ids.extend([tag, tag + 1, tag + 2, u32::MAX, 1_000_000]);
+        for snap in &snaps {
+            for id in &ids {
+                assert_eq!(
+                    snap.resolves_id(*id),
+                    snap.get_str(*id).is_some(),
+                    "dual={} id={id}",
+                    snap.is_dual()
+                );
+            }
+        }
+        assert!(snaps[2].resolves_id(tag));
+        assert!(snaps[2].resolves_id(tag + 1));
+        assert!(!snaps[2].resolves_id(tag + 2));
+        assert!(!snaps[2].resolves_id(3), "untagged at live watermark");
+        assert!(snaps[1].resolves_id(4), "merged overlay slot");
+        assert!(!snaps[0].resolves_id(u32::MAX));
+    }
+
+    /// compress5: `dual_merged` with an empty overlay is the plain
+    /// live snapshot (no tagged ids can exist), while a non-empty
+    /// overlay keeps the dual view.
+    #[test]
+    fn dual_merged_empty_overlay_is_plain() {
+        let base = SymSnapshot::from_list(vec!["a".to_string()]);
+        let empty = SymSnapshot::dual_merged(
+            base.shared_arena(),
+            base.len(),
+            std::sync::Arc::new(crate::symbol::SharedSymbols::new()),
+        );
+        assert!(!empty.is_dual());
+        assert!(!empty.has_overlay());
+        assert_eq!(empty.len(), 1);
+        assert_eq!(empty.resolve("a"), Some(0));
+        assert_eq!(empty.resolve("nope"), None);
+        assert_eq!(empty.get_str(ARENA_TAG), None);
+        let overlay =
+            std::sync::Arc::new(crate::symbol::SharedSymbols::from_list(&["x".to_string()]));
+        let dual = SymSnapshot::dual_merged(base.shared_arena(), base.len(), overlay);
+        assert!(dual.is_dual());
+        assert!(dual.has_overlay());
+        assert_eq!(dual.resolve("x"), Some(ARENA_TAG));
+        assert_eq!(dual.get_str(ARENA_TAG), Some("x"));
+        assert_eq!(dual.get_str(0), Some("a"));
     }
 
     /// `list_dates_with_rows` leaves out the empty epoch partition

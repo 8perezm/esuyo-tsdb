@@ -20204,26 +20204,17 @@ fn is_nan_bits(bits: u64) -> bool {
 
 /// Symbol dictionary indexes that are NULL or outside the query's
 /// dictionary snapshot canonicalize to the NULL group (the generic path
-/// resolves missing indexes to NULL values). On a tagged dual
-/// snapshot (compress4) resolvability must go through the snapshot's
-/// single resolver (`get_str`): arena ids carry `ARENA_TAG` and a raw
+/// resolves missing indexes to NULL values). Resolvability is the
+/// snapshot's O(1) `resolves_id` tag decode (compress5): on a tagged
+/// dual snapshot (compress4) arena ids carry `ARENA_TAG`, so a raw
 /// `< dict_len` bound would canonicalise them to NULL — the F4 GROUP
-/// BY aliasing bug. On every non-dual snapshot ids are dense
-/// (`0..len`, overlay ids included), so the raw bound is exact and
-/// O(1) with no dictionary lookup per row (SAMPLE BY/GROUP BY scan
-/// millions of rows through here).
+/// BY aliasing bug — while a locked `get_str` per row cost ~22x the
+/// bound check when measured (review-cc3 F-1). `resolves_id` has
+/// exactly `get_str(..).is_some()` semantics for every snapshot
+/// kind, so dual correctness is unchanged at bound-check cost.
 #[inline]
 fn canon_symbol(idx: u32, dict: &SymSnapshot) -> u32 {
-    if idx == SYMBOL_NULL {
-        return SYMBOL_NULL;
-    }
-    if dict.is_dual() {
-        if dict.get_str(idx).is_some() {
-            idx
-        } else {
-            SYMBOL_NULL
-        }
-    } else if (idx as usize) < dict.len() {
+    if dict.resolves_id(idx) {
         idx
     } else {
         SYMBOL_NULL
@@ -26312,14 +26303,11 @@ impl SymRank {
         let mut distinct: Vec<u32> = Vec::new();
         for row in 0..total {
             if let DirectKey::Sym(Some(id)) = flat[row * nk + col] {
-                // Tagged dual ids are >= 2^31 and must not be filtered
-                // by a raw bound; non-dual ids are dense in 0..len.
-                let ok = if dict.is_dual() {
-                    dict.get_str(id).is_some()
-                } else {
-                    (id as usize) < dict_len
-                };
-                if ok {
+                // O(1) tag decode (compress5): tagged dual ids are
+                // >= 2^31 and must not be filtered by a raw bound,
+                // but `resolves_id` is exact for every snapshot kind
+                // without a locked `get_str` per row.
+                if dict.resolves_id(id) {
                     distinct.push(id);
                 }
             }
@@ -32382,55 +32370,96 @@ fn compute_window_column_fast(
                 }
                 // Tagged dual ids (compress4, ARENA_TAG | index)
                 // would size this array at ~2^31 slots. Decline
-                // to the generic window path when the id range
-                // dwarfs the row count (counting sort is wasteful
-                // there anyway); the generic path partitions by
-                // resolved value.
-                if max_id.is_some_and(|m| (m as usize) > n.saturating_mul(4).saturating_add(8192)) {
+                // to the generic window path when tagged ids are
+                // present: the generic path partitions by resolved
+                // value, merging plain/tagged spellings of one text
+                // that raw-id grouping would split. A merely sparse
+                // *plain* id range (e.g. one freshly interned symbol
+                // at id ~200k among ids < 1000 after a large-dict
+                // prefix) stays on the typed path via a sort perm
+                // instead — pristine main has no decline gate here
+                // and counting-sorts the full range, so declining
+                // plain ranges would regress typed windows below
+                // main exactly on large-dict tables.
+                if max_id.is_some_and(|m| m >= crate::sql::catalog::ARENA_TAG) {
                     return None;
                 }
-                let slots = max_id.map_or(1, |m| m as usize + 2);
-                let mut counts = vec![0usize; slots];
-                let slot_of = |id: u32, slots: usize| -> usize {
-                    if id == SYMBOL_NULL {
-                        slots - 1
+                if max_id.is_some_and(|m| (m as usize) > n.saturating_mul(4).saturating_add(8192))
+                    && ids.len() >= n
+                {
+                    perm.extend(0..n as u32);
+                    if cancel.is_some() {
+                        if merge_sort_cancellable(
+                            &mut perm,
+                            |&a, &b| (ids[a as usize], a).cmp(&(ids[b as usize], b)),
+                            cancel,
+                        )
+                        .is_err()
+                        {
+                            return None;
+                        }
                     } else {
-                        id as usize
+                        perm.sort_unstable_by_key(|&row| (ids[row as usize], row));
                     }
-                };
-                for (i, &id) in ids.iter().take(n).enumerate() {
-                    if i & (CHUNK_ROWS - 1) == 0 && cancel.is_some_and(|t| t.is_cancelled()) {
-                        return None;
+                    let mut segs: Vec<(usize, usize)> = Vec::new();
+                    let mut s = 0usize;
+                    while s < n {
+                        let id = ids[perm[s] as usize];
+                        let mut e = s + 1;
+                        while e < n && ids[perm[e] as usize] == id {
+                            if cancelled_at(e) {
+                                return None;
+                            }
+                            e += 1;
+                        }
+                        segs.push((s, e));
+                        s = e;
                     }
-                    counts[slot_of(id, slots)] += 1;
-                }
-                let mut offsets = vec![0usize; slots];
-                let mut run = 0usize;
-                for i in 0..slots {
-                    if i & (CHUNK_ROWS - 1) == 0 && cancel.is_some_and(|t| t.is_cancelled()) {
-                        return None;
+                    symbol_segments = Some(segs);
+                } else {
+                    let slots = max_id.map_or(1, |m| m as usize + 2);
+                    let mut counts = vec![0usize; slots];
+                    let slot_of = |id: u32, slots: usize| -> usize {
+                        if id == SYMBOL_NULL {
+                            slots - 1
+                        } else {
+                            id as usize
+                        }
+                    };
+                    for (i, &id) in ids.iter().take(n).enumerate() {
+                        if i & (CHUNK_ROWS - 1) == 0 && cancel.is_some_and(|t| t.is_cancelled()) {
+                            return None;
+                        }
+                        counts[slot_of(id, slots)] += 1;
                     }
-                    offsets[i] = run;
-                    run += counts[i];
-                }
-                // Segments = non-empty slots in slot order
-                // (id ascending, NULL group last) — exactly the
-                // boundaries the old packed() scan found.
-                symbol_segments = Some(
-                    (0..slots)
-                        .filter(|&i| counts[i] > 0)
-                        .map(|i| (offsets[i], offsets[i] + counts[i]))
-                        .collect(),
-                );
-                perm.resize(n, 0);
-                let mut cursor = offsets;
-                for (row, &id) in ids.iter().take(n).enumerate() {
-                    if cancelled_at(row) {
-                        return None;
+                    let mut offsets = vec![0usize; slots];
+                    let mut run = 0usize;
+                    for i in 0..slots {
+                        if i & (CHUNK_ROWS - 1) == 0 && cancel.is_some_and(|t| t.is_cancelled()) {
+                            return None;
+                        }
+                        offsets[i] = run;
+                        run += counts[i];
                     }
-                    let slot = slot_of(id, slots);
-                    perm[cursor[slot]] = row as u32;
-                    cursor[slot] += 1;
+                    // Segments = non-empty slots in slot order
+                    // (id ascending, NULL group last) — exactly the
+                    // boundaries the old packed() scan found.
+                    symbol_segments = Some(
+                        (0..slots)
+                            .filter(|&i| counts[i] > 0)
+                            .map(|i| (offsets[i], offsets[i] + counts[i]))
+                            .collect(),
+                    );
+                    perm.resize(n, 0);
+                    let mut cursor = offsets;
+                    for (row, &id) in ids.iter().take(n).enumerate() {
+                        if cancelled_at(row) {
+                            return None;
+                        }
+                        let slot = slot_of(id, slots);
+                        perm[cursor[slot]] = row as u32;
+                        cursor[slot] += 1;
+                    }
                 }
             }
             Some(col) => {

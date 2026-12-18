@@ -349,6 +349,23 @@ impl ExplicitTxState {
     ) -> Option<std::sync::Arc<SymSnapshot>> {
         self.dict_base.as_ref()?;
         let arena = self.dict_arena.as_ref()?;
+        if arena.is_empty() {
+            // compress5 (review-cc3 F-1): this block has staged no
+            // symbol strings into its detached arena, so no tagged
+            // ids exist in this block and every read can use the
+            // plain committed snapshot (fresh live watermark, so
+            // symbols committed after BEGIN still resolve) with
+            // zero overhead — dense grouping, O(1) canonicalisation
+            // and dictionary-encoded result columns all stay on.
+            // Semantically identical to the empty dual snapshot
+            // (`dual_merged` makes the same reduction); the arena
+            // is append-only, so once the block stages a symbol
+            // later snapshots here take the dual path again.
+            return Some(std::sync::Arc::new(SymSnapshot::from_shared(
+                std::sync::Arc::clone(live_shared),
+                live_len,
+            )));
+        }
         Some(std::sync::Arc::new(SymSnapshot::dual_merged(
             std::sync::Arc::clone(live_shared),
             live_len,
@@ -4414,6 +4431,98 @@ mod tests {
         }
     }
 
+    /// compress6: a sparse *plain* id range (one freshly interned
+    /// symbol whose id dwarfs the row count, as the review-cc3
+    /// harness prefix produces) must stay on the typed window path
+    /// via the sort perm — declining it regressed in-block windows
+    /// ~2x below pristine main, which counting-sorts the full
+    /// range. Results must match generic-path semantics exactly,
+    /// including per-partition ordering and the NULL group.
+    #[test]
+    fn c6_window_partition_sparse_plain_ids() {
+        let dir = tempfile::tempdir().expect("dir");
+        let e = tx_repl_leader(dir.path(), "leader-c6w");
+        e.execute("CREATE TABLE t (sym SYMBOL, ts TIMESTAMP, qty LONG) CLUSTER BY (sym)")
+            .expect("create t");
+        e.execute("CREATE TABLE u (sym SYMBOL, qty LONG)")
+            .expect("create u");
+        // Push the shared dict past the counting-sort decline
+        // threshold (n*4 + 8192) for the small `t` below without
+        // adding rows to `t` itself.
+        for chunk in 0..9 {
+            let mut vals = String::new();
+            for i in 0..1000 {
+                if i > 0 {
+                    vals.push(',');
+                }
+                vals.push_str(&format!("('PAD{:05}', {})", chunk * 1000 + i, i));
+            }
+            e.execute(&format!("INSERT INTO u VALUES {vals}"))
+                .expect("pad dict");
+        }
+        e.execute("INSERT INTO t VALUES ('A', '2026-12-01 10:00:00', 2)")
+            .expect("seed A2");
+        e.execute("INSERT INTO t VALUES ('A', '2026-12-01 10:00:00', 1)")
+            .expect("seed A1");
+        e.execute("INSERT INTO t VALUES ('B', '2026-12-01 10:00:00', 5)")
+            .expect("seed B");
+        e.execute("INSERT INTO t VALUES (NULL, '2026-12-01 10:00:00', 9)")
+            .expect("seed NULL");
+        e.explicit_tx_begin(F4_A);
+        e.execute_in_session(
+            "INSERT INTO t VALUES ('LATE6', '2026-12-01 10:00:00', 0)",
+            F4_B,
+        )
+        .expect("B autocommits LATE6 after A BEGIN");
+        let rows = rows_text_in(
+            &e,
+            F4_A,
+            "SELECT sym, qty, row_number() OVER (PARTITION BY sym ORDER BY qty) FROM t",
+        );
+        let mut got: Vec<Vec<Option<String>>> = rows
+            .into_iter()
+            .map(|r| {
+                vec![
+                    r[0].clone().or_else(|| Some("NULL".to_string())),
+                    r[1].clone(),
+                    r[2].clone(),
+                ]
+            })
+            .collect();
+        got.sort();
+        assert_eq!(
+            got,
+            vec![
+                vec![
+                    Some("A".to_string()),
+                    Some("1".to_string()),
+                    Some("1".to_string())
+                ],
+                vec![
+                    Some("A".to_string()),
+                    Some("2".to_string()),
+                    Some("2".to_string())
+                ],
+                vec![
+                    Some("B".to_string()),
+                    Some("5".to_string()),
+                    Some("1".to_string())
+                ],
+                vec![
+                    Some("LATE6".to_string()),
+                    Some("0".to_string()),
+                    Some("1".to_string())
+                ],
+                vec![
+                    Some("NULL".to_string()),
+                    Some("9".to_string()),
+                    Some("1".to_string())
+                ],
+            ],
+            "sparse-plain window partitions/order wrong"
+        );
+    }
+
     #[test]
     fn f4_where_arena_literal_matches_only_staged_row() {
         let (_d, e) = f4_setup();
@@ -4421,6 +4530,93 @@ mod tests {
             rows_text_in(&e, F4_A, "SELECT qty FROM t WHERE sym = 'ARENA4'"),
             vec![vec![Some("3".to_string())]],
             "arena literal must not alias the post-BEGIN committed row"
+        );
+    }
+
+    /// compress5 branch 1 (review-cc3 F-1): a block that staged no
+    /// symbols of its own takes the PLAIN committed snapshot (fresh
+    /// live watermark, so post-BEGIN commits resolve), and its
+    /// WHERE/GROUP BY/window reads render them correctly. Pre-fix
+    /// this snapshot was dual+overlay (measured: in-block reads
+    /// 25.4% slower).
+    #[test]
+    fn c5_no_staged_symbols_uses_plain_snapshot() {
+        let dir = tempfile::tempdir().expect("dir");
+        let e = tx_repl_leader(dir.path(), "leader-c5a");
+        e.execute("CREATE TABLE t (sym SYMBOL, ts TIMESTAMP, qty LONG) CLUSTER BY (sym)")
+            .expect("create");
+        e.execute("INSERT INTO t VALUES ('SEEDA', '2026-12-01 10:00:00', 1)")
+            .expect("seed");
+        e.explicit_tx_begin(F4_A);
+        e.execute_in_session(
+            "INSERT INTO t VALUES ('LATEC5', '2026-12-01 10:00:00', 4)",
+            F4_B,
+        )
+        .expect("B autocommits LATEC5 after A BEGIN");
+        let snap = e
+            .explicit_tx_staged_snapshot(F4_A)
+            .expect("in-block snapshot");
+        assert!(!snap.is_dual(), "no staged symbols -> plain snapshot");
+        assert!(!snap.has_overlay(), "no staged symbols -> no overlay");
+        assert_eq!(
+            rows_text_in(&e, F4_A, "SELECT qty FROM t WHERE sym = 'LATEC5'"),
+            vec![vec![Some("4".to_string())]]
+        );
+        let rows = rows_text_in(
+            &e,
+            F4_A,
+            "SELECT sym, count(*) FROM t GROUP BY sym ORDER BY 1",
+        );
+        assert_eq!(f4_sorted_texts(&rows), vec!["LATEC5", "SEEDA"], "{rows:?}");
+        let rows = rows_text_in(
+            &e,
+            F4_A,
+            "SELECT sym, row_number() OVER (PARTITION BY sym ORDER BY qty) FROM t",
+        );
+        assert_eq!(rows.len(), 2, "{rows:?}");
+        assert_eq!(f4_sorted_texts(&rows), vec!["LATEC5", "SEEDA"], "{rows:?}");
+    }
+
+    /// compress5 branch 2: once the block stages a NEW symbol its
+    /// snapshot is the tagged dual snapshot, and staged vs
+    /// post-BEGIN-committed symbols stay separated on every read
+    /// path (the F4 class, now through the O(1) `resolves_id`
+    /// canonicalisation).
+    #[test]
+    fn c5_staged_new_symbol_uses_dual_snapshot() {
+        let (_d, e) = f4_setup();
+        let snap = e
+            .explicit_tx_staged_snapshot(F4_A)
+            .expect("in-block snapshot");
+        assert!(snap.is_dual(), "staged ARENA4 -> dual snapshot");
+        assert!(snap.has_overlay());
+        let rows = rows_text_in(
+            &e,
+            F4_A,
+            "SELECT sym, count(*) FROM t GROUP BY sym ORDER BY 1",
+        );
+        assert_eq!(rows.len(), 4, "one group per symbol: {rows:?}");
+        assert_eq!(
+            f4_sorted_texts(&rows),
+            vec!["ARENA4", "LATE4", "SEEDA", "SEEDB"]
+        );
+        let rows = rows_text_in(
+            &e,
+            F4_A,
+            "SELECT sym, row_number() OVER (PARTITION BY sym ORDER BY qty) FROM t",
+        );
+        assert_eq!(rows.len(), 4, "{rows:?}");
+        assert_eq!(
+            f4_sorted_texts(&rows),
+            vec!["ARENA4", "LATE4", "SEEDA", "SEEDB"]
+        );
+        assert_eq!(
+            rows_text_in(&e, F4_A, "SELECT qty FROM t WHERE sym = 'ARENA4'"),
+            vec![vec![Some("3".to_string())]]
+        );
+        assert_eq!(
+            rows_text_in(&e, F4_A, "SELECT qty FROM t WHERE sym = 'LATE4'"),
+            vec![vec![Some("4".to_string())]]
         );
     }
 
