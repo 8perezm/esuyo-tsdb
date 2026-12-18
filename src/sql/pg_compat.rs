@@ -238,6 +238,12 @@ impl crate::Engine {
             .collect();
         // asyncpg sends no parameter OIDs: infer typed slots from explicit
         // casts and column comparisons so ParameterDescription is not OID 705.
+        // catalog10 note: param inference is NOT skipped on the
+        // prescan-skip path. Measured cost is ~0.11us/call (catalog9
+        // phase timing), far below the rewrite cost the prescan
+        // removes, while skipping it breaks typed ParameterDescription
+        // for asyncpg/pgjdbc (tz_n9, catalog8 4c: pgjdbc sends OID 0
+        // slots and relies on inference for DATE/TIMESTAMP encoding).
         infer_param_types(&stmt, self, &mut hints);
         // Plan with dummy literals; unknown-typed slots are tried as
         // NULL, then Long, Text and Timestamp so both `WHERE ts > $1`
@@ -306,7 +312,7 @@ impl crate::Engine {
             // trial failures, not immediate Describe failures: a
             // later mode may plan. The first error is reported when
             // no mode plans.
-            if let Err(e) = rewrite_statement(self, &mut attempt) {
+            if let Err(e) = rewrite_statement_maybe(self, &mut attempt, sql) {
                 if first_err.is_none() {
                     first_err = Some(e);
                 }
@@ -521,7 +527,7 @@ impl crate::Engine {
             .map(|i| param_oids.get(i).copied().flatten())
             .collect();
         substitute_params(&mut stmt, params, &hints)?;
-        rewrite_statement(self, &mut stmt)?;
+        rewrite_statement_maybe(self, &mut stmt, sql)?;
         // N4b: the extended protocol has its own parse/execute path, so the
         // sequence-function rewrite and WAL flush must happen here too.
         let touched =
@@ -563,7 +569,7 @@ pub(crate) fn parse_one_with_params(
         .map(|i| hints.get(i).copied().flatten())
         .collect();
     substitute_params(&mut stmt, params, &hints)?;
-    rewrite_statement(engine, &mut stmt)?;
+    rewrite_statement_maybe(engine, &mut stmt, sql)?;
     Ok((stmt, extras))
 }
 
@@ -1780,6 +1786,139 @@ fn format_ts_full(ns: i64) -> String {
         base
     } else {
         format!("{base}{extra:03}")
+    }
+}
+
+/// --- catalog10 prescan ---------------------------------------------------
+/// Cheap case-insensitive SQL-text prescan (catalog10 step 1): when the
+/// text contains none of the trigger tokens below, `rewrite_statement`
+/// is skipped entirely and the parsed statement is used as-is.
+///
+/// Token list derived hunk-by-hunk from every rewrite that
+/// `rewrite_statement` + `sql::tvf::rewrite` + `rewrite_generate_series`
+/// + `rewrite_correlated` can perform:
+/// - `pg_`: every virtual catalog name (`pg_class`, ...), `pg_catalog.`
+///   qualified names, the size-function folds (`pg_relation_size` etc.),
+///   `_pg_expandarray`, and the FROM stubs (`pg_available_extensions`,
+///   `pg_get_keywords`).
+/// - `information_schema` + the unqualified information-schema relation
+///   names in VIRTUAL_NAMES (`from columns`, `join tables`, ...).
+/// - `tableoid`: qualified/bare tableoid folds and projection naming.
+/// - `regclass`/`regtype`/`regproc`: the cast folds in `rewrite_expr`.
+/// - `oid`: catalog oid columns drive several catalog-only shapes.
+/// - `current_`: `current_schemas`/`current_schema`/`current_user`/
+///   `current_role`/`current_catalog` rewrites; `session_user`/`user`:
+///   the bare-keyword identifier rewrites.
+/// - `privilege`/`acldefault`/`description`/`format_type`: brief-listed
+///   catalog functions (scalar stubs, but catalog-shaped queries must
+///   not take the zero-cost path).
+/// - `unnest`/`generate_series`/`generate_subscripts`/`expandarray`:
+///   TVF/SRF expansions in `tvf.rs` and the legacy series rewrite.
+/// - `array`: `ARRAY(SELECT ...)` degradation and `array_upper` fold.
+/// - `any(`/`all(` (+ whitespace variants): ANY/ALL literal folds.
+/// - `extract`/`date_part`: interval-literal extract folds.
+/// - `collate`: the COLLATE-strip rewrite (any collation).
+/// - `exists`/`lateral` + `(`-optional-whitespace-`select`: subquery
+///   shapes for TVF decorrelation, ANY/ALL subqueries and the legacy
+///   correlated rewrite (checked structurally in the scan below).
+/// - `distinct`: the `count(DISTINCT (a,b,...))` TVF transform.
+///
+/// The scan is a single pass over the bytes grouped by first letter
+/// (no allocation, no lowercase copy). A hit is conservative: it only
+/// means "run the full rewrite", never a correctness change.
+fn prescan_starts(b: &[u8], i: usize, tok: &[u8]) -> bool {
+    b.len() >= i + tok.len() && b[i..i + tok.len()].eq_ignore_ascii_case(tok)
+}
+
+pub(crate) fn sql_may_need_rewrite(sql: &str) -> bool {
+    let b = sql.as_bytes();
+    let mut i = 0usize;
+    while i < b.len() {
+        macro_rules! any_tok {
+            ($($t:expr),+ $(,)?) => {
+                if $(prescan_starts(b, i, $t) ||)+ false { return true; }
+            };
+        }
+        match b[i].to_ascii_lowercase() {
+            b'p' => any_tok!(b"pg_", b"privilege"),
+            b'i' => any_tok!(b"information_schema"),
+            b't' => any_tok!(
+                b"tableoid",
+                b"tables",
+                b"table_constraints",
+                b"table_privileges",
+                b"triggers"
+            ),
+            b'r' => any_tok!(
+                b"regclass",
+                b"regtype",
+                b"regproc",
+                b"routines",
+                b"role_table_grants",
+                b"role_column_grants",
+                b"referential_constraints"
+            ),
+            b'o' => any_tok!(b"oid"),
+            b'c' => any_tok!(
+                b"current_",
+                b"collate",
+                b"columns",
+                b"check_constraints",
+                b"constraint_column_usage",
+                b"column_privileges"
+            ),
+            b's' => any_tok!(b"session_user", b"schemata", b"statistics", b"sequences"),
+            b'u' => any_tok!(b"user", b"unnest"),
+            b'a' => any_tok!(
+                b"acldefault",
+                b"array",
+                b"any(",
+                b"any ",
+                b"any\t",
+                b"any\n",
+                b"any\r",
+                b"all(",
+                b"all ",
+                b"all\t",
+                b"all\n",
+                b"all\r"
+            ),
+            b'd' => any_tok!(b"description", b"date_part", b"distinct"),
+            b'f' => any_tok!(b"format_type"),
+            b'e' => any_tok!(b"expandarray", b"extract", b"exists"),
+            b'g' => any_tok!(b"generate_series", b"generate_subscripts"),
+            b'l' => any_tok!(b"lateral"),
+            b'v' => any_tok!(b"views"),
+            b'k' => any_tok!(b"key_column_usage"),
+            b'(' => {
+                // Subquery shape: '(' + optional whitespace + SELECT.
+                let mut j = i + 1;
+                while j < b.len() && b[j].is_ascii_whitespace() {
+                    j += 1;
+                }
+                if prescan_starts(b, j, b"select") {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Run [`rewrite_statement`] only when the prescan says the SQL text
+/// may trigger a rewrite; otherwise the statement is already in its
+/// final form and the rewrite is skipped (zero cost).
+pub(crate) fn rewrite_statement_maybe(
+    engine: &crate::Engine,
+    stmt: &mut sast::Statement,
+    sql: &str,
+) -> Result<()> {
+    if sql_may_need_rewrite(sql) {
+        rewrite_statement(engine, stmt)
+    } else {
+        Ok(())
     }
 }
 
@@ -14016,6 +14155,147 @@ mod tests {
                 other => panic!("{sql}: expected TableNotFound(x), got {other:?}"),
             }
         }
+    }
+
+    /// catalog10 prescan: every trigger family must hit the prescan.
+    /// Removing a token from `sql_may_need_rewrite` fails the matching
+    /// row here (and the differential below), which is the negative
+    /// control for the token list.
+    #[test]
+    fn prescan_hits_every_trigger_family() {
+        for sql in [
+            "SELECT oid FROM pg_class",
+            "SELECT * FROM information_schema.columns",
+            "SELECT * FROM columns",
+            "SELECT tableoid FROM pg_type",
+            "SELECT 't'::regclass",
+            "SELECT 'int4'::regtype::text",
+            "SELECT 'boolin'::regproc",
+            "SELECT current_schema",
+            "SELECT current_schemas(true)",
+            "SELECT current_user",
+            "SELECT session_user",
+            "SELECT user",
+            "SELECT has_table_privilege('t','SELECT')",
+            "SELECT acldefault('r', 10)",
+            "SELECT obj_description(1)",
+            "SELECT col_description(1,1)",
+            "SELECT format_type(20,-1)",
+            "SELECT * FROM unnest(ARRAY[1,2])",
+            "SELECT * FROM generate_series(1,3)",
+            "SELECT generate_subscripts(ARRAY[1],1)",
+            "SELECT * FROM _pg_expandarray(x)",
+            "SELECT array_upper(ARRAY[1],1)",
+            "SELECT ARRAY(SELECT 1)",
+            "SELECT * FROM t WHERE x = ANY(ARRAY[1,2])",
+            "SELECT * FROM t WHERE x <> ALL(ARRAY[1,2])",
+            "SELECT extract(epoch FROM interval '1 day')",
+            "SELECT date_part('epoch', interval '1 day')",
+            "SELECT 'a' COLLATE \"C\"",
+            "SELECT * FROM t WHERE x IN (SELECT x FROM u)",
+            "SELECT * FROM t WHERE EXISTS (SELECT 1 FROM u)",
+            "SELECT * FROM t, LATERAL (SELECT 1) s",
+            "SELECT count(DISTINCT (a,b)) FROM t",
+            "SELECT pg_relation_size('t')",
+            "SELECT * FROM t WHERE x = (SELECT max(y) FROM u)",
+        ] {
+            assert!(sql_may_need_rewrite(sql), "prescan miss: {sql}");
+        }
+        for sql in [
+            "SELECT px FROM trades WHERE ts = $1 AND sym = $2 LIMIT 1",
+            "INSERT INTO insm VALUES ('2026-01-01', 'SYM01', 1.0, 1)",
+            "SELECT sym, count(*), avg(px) FROM trades SAMPLE BY 1h",
+            "SELECT sym, sum(qty) FROM trades GROUP BY sym",
+            "UPDATE t SET x = 1 WHERE y = 2",
+            "DELETE FROM t WHERE x = 3",
+        ] {
+            assert!(!sql_may_need_rewrite(sql), "prescan false hit: {sql}");
+        }
+    }
+
+    /// catalog10 prescan differential: for >=20,000 generated
+    /// statements (deterministic template x parameter grid over plain
+    /// DML plus every trigger shape), whenever the prescan says
+    /// "skip" the full rewrite path must produce byte-identical text.
+    /// Any counterexample is a missing token.
+    #[test]
+    fn prescan_differential_20k() {
+        let e = crate::Engine::in_memory();
+        e.execute("CREATE TABLE t (ts TIMESTAMP, sym SYMBOL, x LONG, amt DOUBLE)")
+            .expect("create t");
+        e.execute("CREATE TABLE u (ts TIMESTAMP, sym SYMBOL, y LONG)")
+            .expect("create u");
+        let templates: &[String] = &[
+            "SELECT x FROM t WHERE ts = $1 AND sym = 'S{n}' LIMIT 1".into(),
+            "SELECT ts, sym, x + {n}, amt * 2 FROM t WHERE x > {n} ORDER BY ts DESC LIMIT 10".into(),
+            "INSERT INTO t VALUES ('2026-01-01 00:00:00','SYM{i}',{n}.5,{n})".into(),
+            "INSERT INTO t VALUES ('2026-01-01','A',{n},1),('2026-01-02','B',{m},2),('2026-01-03','C',{k},3)".into(),
+            "UPDATE t SET x = x + {n} WHERE sym = 'S{i}'".into(),
+            "DELETE FROM t WHERE x BETWEEN {n} AND {m}".into(),
+            "SELECT sym, count(*), sum(x), avg(amt) FROM t GROUP BY sym".into(),
+            "SELECT sym, count(*) FROM t SAMPLE BY 1h".into(),
+            "SELECT x FROM t WHERE sym IN ('A','B','C{i}') AND x <> {n}".into(),
+            "SELECT CASE WHEN x > {n} THEN 'big' ELSE 'small' END FROM t".into(),
+            "SELECT x FROM t WHERE amt >= {n} OR amt IS NULL".into(),
+            "SELECT DISTINCT sym FROM t".into(),
+            "SELECT x FROM t WHERE x = ANY (ARRAY[1,2,{n}])".into(),
+            "SELECT x FROM t WHERE x <> ALL (ARRAY[1,2])".into(),
+            "SELECT extract(epoch FROM interval '1 day') FROM t".into(),
+            "SELECT date_part('day', interval '2 days') FROM t".into(),
+            "SELECT 'a' COLLATE \"C\" FROM t".into(),
+            "SELECT current_schema FROM t".into(),
+            "SELECT current_user FROM t".into(),
+            "SELECT user FROM t".into(),
+            "SELECT 't'::regclass FROM t".into(),
+            "SELECT 'int4'::regtype::text FROM t".into(),
+            "SELECT * FROM generate_series(1,{n})".into(),
+            "SELECT * FROM unnest(ARRAY[1,2,{n}])".into(),
+            "SELECT * FROM t WHERE x IN (SELECT y FROM u WHERE y > {n})".into(),
+            "SELECT * FROM t WHERE EXISTS (SELECT 1 FROM u WHERE u.y = t.x)".into(),
+            "SELECT (SELECT max(y) FROM u WHERE u.sym = t.sym) FROM t".into(),
+            "SELECT count(DISTINCT (sym, x)) FROM t".into(),
+            "SELECT oid, relname FROM pg_class WHERE relname = 't{n}'".into(),
+            "SELECT tableoid, typname FROM pg_type".into(),
+            "SELECT * FROM information_schema.columns WHERE table_name = 't'".into(),
+            "SELECT format_type(20, -1) FROM t".into(),
+            "SELECT pg_relation_size('t') FROM t".into(),
+            "SELECT * FROM t, LATERAL (SELECT 1 AS one) s".into(),
+            "SELECT ARRAY(SELECT 1) FROM t".into(),
+            "SELECT x FROM t WHERE x = (SELECT {n})".into(),
+        ];
+        let total = 20_000usize;
+        let mut skipped = 0usize;
+        let mut checked = 0usize;
+        for idx in 0..total {
+            let n = (idx % 97) + 1;
+            let m = (idx % 89) + 1;
+            let k = (idx % 83) + 1;
+            let i = idx % 1000;
+            let sql = templates[idx % templates.len()]
+                .replace("{n}", &n.to_string())
+                .replace("{m}", &m.to_string())
+                .replace("{k}", &k.to_string())
+                .replace("{i}", &i.to_string());
+            let (mut stmt, _) = match e.parse_one(&sql) {
+                Ok(v) => v,
+                Err(_) => continue,
+            };
+            checked += 1;
+            if sql_may_need_rewrite(&sql) {
+                continue;
+            }
+            skipped += 1;
+            let before = stmt.to_string();
+            rewrite_statement(&e, &mut stmt)
+                .unwrap_or_else(|err| panic!("rewrite failed for skipped sql {sql}: {err}"));
+            let after = stmt.to_string();
+            assert_eq!(
+                before, after,
+                "prescan counterexample (missing token?): {sql}"
+            );
+        }
+        assert!(checked >= 20_000 - templates.len(), "checked={checked}");
+        assert!(skipped > 1000, "too few skipped statements: {skipped}");
     }
 
     #[test]

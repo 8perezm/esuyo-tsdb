@@ -4288,6 +4288,10 @@ struct PgStatement {
     /// Cached so Bind does not re-`classify` the SQL on every execution
     /// (catalog9 F1: per-Bind classify was pure per-execute overhead).
     declare_cursor: Option<(String, String)>,
+    /// catalog10 prescan result for the effective SQL: false means no
+    /// token that can trigger a catalog rewrite is present, so the
+    /// rewrite + param inference were skipped at Parse.
+    needs_rewrite: bool,
 }
 
 struct PgQueryParser {
@@ -4415,32 +4419,41 @@ impl QueryParser for PgQueryParser {
                 param_oids.clone(),
             )
         };
-        let (param_count, param_types) = match &cmd {
-            // Role statements reach here with no parsed form (skipped
-            // above) and DECLARE wraps an inner query: both keep the
-            // sql-text inference path. A parsed Other statement infers
-            // from the AST already in hand — no second parse.
-            SessionCmd::Declare { .. } => self
-                .inner
-                .engine
-                .inferred_param_count_types(&effective, &param_oids)
-                .unwrap_or_else(fallback),
-            SessionCmd::Other => match &parsed_stmt {
-                Some(stmt) => self
-                    .inner
-                    .engine
-                    .inferred_param_count_types_parsed(stmt, &param_oids)
-                    .unwrap_or_else(fallback),
-                None => self
+        // catalog10 prescan (cached on PgStatement below): the rewrite
+        // is skipped for token-free SQL at every rewrite call site.
+        // Param inference still runs on this path (see the note in
+        // `prepare_typed`): it costs ~0.11us/call but typed
+        // ParameterDescription is a correctness requirement for
+        // asyncpg/pgjdbc binary encoding.
+        let needs_rewrite = crate::sql::pg_compat::sql_may_need_rewrite(&effective);
+        let (param_count, param_types) = {
+            match &cmd {
+                // Role statements reach here with no parsed form (skipped
+                // above) and DECLARE wraps an inner query: both keep the
+                // sql-text inference path. A parsed Other statement infers
+                // from the AST already in hand — no second parse.
+                SessionCmd::Declare { .. } => self
                     .inner
                     .engine
                     .inferred_param_count_types(&effective, &param_oids)
                     .unwrap_or_else(fallback),
-            },
-            _ => (
-                placeholder_scan_count(&effective).max(param_oids.len()),
-                param_oids.clone(),
-            ),
+                SessionCmd::Other => match &parsed_stmt {
+                    Some(stmt) => self
+                        .inner
+                        .engine
+                        .inferred_param_count_types_parsed(stmt, &param_oids)
+                        .unwrap_or_else(fallback),
+                    None => self
+                        .inner
+                        .engine
+                        .inferred_param_count_types(&effective, &param_oids)
+                        .unwrap_or_else(fallback),
+                },
+                _ => (
+                    placeholder_scan_count(&effective).max(param_oids.len()),
+                    param_oids.clone(),
+                ),
+            }
         };
         let declare_cursor = match &cmd {
             SessionCmd::Declare { name, query, .. } => Some((name.clone(), query.clone())),
@@ -4452,6 +4465,7 @@ impl QueryParser for PgQueryParser {
             param_types,
             param_count,
             declare_cursor,
+            needs_rewrite,
         }))
     }
 
@@ -9443,6 +9457,7 @@ impl ExtendedQueryHandler for Backend {
                         param_types: portal.statement.statement.param_types.clone(),
                         param_count: portal.statement.statement.param_count,
                         declare_cursor: None,
+                        needs_rewrite: portal.statement.statement.needs_rewrite,
                     };
                     let stored = Arc::new(StoredStatement::new(
                         name.clone(),
