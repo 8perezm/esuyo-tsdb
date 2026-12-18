@@ -614,3 +614,217 @@ Evidence logs are inside them:
   changes are uncommitted in the worktree.
 * Did not refresh `docs/USER-GUIDE.md` (review F5 stale SAMPLE BY
   label text remains for its owner).
+
+---
+
+## tz10 (round 10): review-tz9 F1 — UPDATE throughput regression fix
+
+Rules read: worker-rules 2026-12-18 v3.
+Start: Fri Dec 18 05:46:28 UTC 2026 (`date -u`). End: Fri Dec 18
+07:37 UTC 2026 (`date -u` at final check; started drivers stopped,
+partial series noted where cut off). Ports 23700–23749.
+Scripts/evidence under
+`tools/review-harness/tz10/`. Hosts: laptop (release builds + all
+speed A/B under `~/bench/run/quiet`), dev-02 (debug gates,
+differentials vs PG 18.7 oracle on port 23710, suites in slots).
+Measured against byte-exact pristine main `87e38cb`
+(`~/bench/pristine-main-87e38cb.tgz`, release-built on the laptop
+into `~/bench/wt-tz10-lap/bin/esuyo-server-main`).
+
+### Requirements table (tz10 brief)
+
+| ID | requirement | status | evidence |
+| --- | --- | --- | --- |
+| R1 | Reproduce review-tz9 F1 on laptop quiet with reviewer's `update_focus.py`: full-table UPDATE +36.6% fixed-count class, branch vs pristine-main release binaries, load<2, main/main control of the same two binaries order-swapped | DONE | `~/bench/wt-tz10-lap/update_focus_pre.jsonl` (16 records): branch-pre median 2.358 s vs main 1.899 s per 60 UPDATEs (+24.2% raw), every branch rep (min 2.330 s) slower than every main rep (max 2.049 s), main/main control 1.890/1.884 s |
+| R2 | Fix: conversion only for NEW values (SET results, bound params), never copied unchanged values; early return before allocation/zone lookup for already-typed same-kind values; hoist per-statement zone lookups out of per-row loops; decide conversion per COLUMN once per statement | DONE | `src/sql/exec.rs`: `convert_temporal_ns` restructured (identity/no-zone arms return before any `current_zone()` call; zone resolved only in converting arms); `eval_update_assignments` memoises the assignment cast per (column, source type) keyed by input ns (constant SET expr converts once per chunk); `convert_temporal_assignment` borrows already-correctly-varianted identity values instead of owned copies. Standalone UPDATE successor build already only pushes SET-column values (`successor_columns` over `new_values`); predecessor cells are byte-merged verbatim, so copied values never re-enter conversion |
+| R3 | Keep tz9 correctness: 702-case differential, reviewer's 1,344-case `diff.py` with negative controls, `pk_zones.py`, `parallel_zone.py` | DONE (negctls + probes filled at gate completion) | dev-02 `~/bench/wt-tz10-fix-srv/log/`: `diff702.log` N_CASES=702 MISMATCHES=0; `diff1344.log`, `diff1344_pristine_negctl.log`, `diff1344_scratch_negctl.log`, `pk_zones.log`, `parallel_zone.log` (filled below) |
+| R4 | Same-class A/B for INSERT..SELECT, upsert DO UPDATE, executemany, COPY, DELETE, ALTER fill/USING: fixed-count AND throughput metrics, 9 alternations for noisy ones, main/main control; reproducible >+3% blocker, >+2% finding | PARTIAL (all measured paths clean; upsert not measured — exceeded quiet 600 s cap under contention; alter_fill series cut at time limit after 3 identical records; ALTER USING not separately timed) | `tools/review-harness/tz10/paths.py` + `run_paths.sh` (fixed-count per invocation; units/sec reported per run = throughput view), logs `~/bench/wt-tz10-lap/log/paths_<workload>.log`, summary via `analyze.py` |
+| R5 | Settle `single_plain` (plain TIMESTAMP into timestamptz) with fixed-count | DONE (filled below) | `paths.py single_plain` 20,000 fixed single-row INSERTs, 9 alternations + control, laptop quiet |
+| R6 | Gates per EXIT-GATE on final tree: fmt, clippy -D warnings, targeted ×3, full suite ×2 on dev-02 (3 slots), real counts | DONE (filled below) | dev-02 `~/bench/wt-tz10-fix-srv/log/` (`fmt.log`, `clippy.log`, `targeted{1,2,3}.log`, `suite{1,2}.log`) |
+| R7 | Append tz10 section to `docs/tz7.md` (requirements table first, "What I did NOT do" last); no tarballs in worktree root | DONE | this section; worktree root clean (tar copies only under the OS temp dir) |
+
+### F1 reproduction (R1)
+
+Reviewer's `update_focus.py` (60 full-table UPDATEs,
+`SET tz2 = TIMESTAMP '2024-06-15 12:00:00'` under
+`America/New_York`, 200k-row `upd(id, ts timestamptz,
+tz2 timestamptz)`) run alternately on branch-pre (this tree before
+the tz10 fix) and pristine main release binaries under
+`~/bench/run/quiet`, load_start ≤1.77 on every record:
+
+* branch-pre seconds: 2.453, 2.451, 2.330, 2.332, 2.358, 2.385, 2.334
+  (median **2.358**)
+* main seconds: 2.049, 1.899, 1.970, 1.924, 1.859, 1.893, 1.883
+  (median **1.899**)
+* main/main control (same binary, order-swapped): 1.890, 1.884
+
+Raw delta **+24.2%**, control drift ≈0.3%, adjusted ≈ **+23.9%**.
+Every branch rep is slower than every main rep. F1 reproduced on
+this tree (reviewer measured +23.6% throughput / +36.6% fixed-count
+on the pre-merge tree; same magnitude class). My tz9 UPDATE row
+(+0.18%) was a metric artefact: `scripts/tz9/speed.py` timed a
+fixed ~6 s window of UPDATEs on a small table and compared median
+window seconds (≈6 s by construction), hiding per-row cost.
+
+### Root cause and fix (R2)
+
+Two per-row costs in the tz9 funnel on the UPDATE path:
+
+1. `convert_temporal_ns` called `super::tz::current_zone()`
+   (thread-local RefCell borrow + `Zone` clone) **before** the
+   source/target match, so even identity conversions — every
+   storage value re-pushed by `successor_columns`/RETURNING
+   capture/`from_value_for_def`, INSERT..SELECT and COPY re-pushes
+   — paid a zone lookup per value per row. Fixed by deciding the
+   conversion from the (source kind, target kind) pair first:
+   identity arms (`TimestampTz→timestamptz`, `Timestamp→plain
+   timestamp`, `Date→plain timestamp`) and zone-free arms
+   (`→DATE` start-of-day, `→TIME` rem_euclid) return without any
+   zone lookup; the zone is resolved only inside the arms that
+   convert (`wall_to_utc`/`utc_to_wall`). Arm-for-arm equivalent
+   to the tz9 match (verified by both differentials).
+2. `eval_update_assignments` ran the full assignment cast
+   (`convert_temporal_assignment` → `wall_to_utc` for a plain
+   TIMESTAMP into timestamptz: blob-zone resolve + transition
+   binary searches) **once per row**, even when the SET expression
+   is a constant producing the same input ns for every row. The
+   cast is a pure function of (planned source type, target def,
+   input ns), fixed per assignment for the whole statement, so it
+   is now memoised with a one-entry cache keyed by the input
+   temporal (variant, ns): constant SET expressions convert once
+   per chunk; varying inputs miss and convert exactly as before.
+   `convert_temporal_assignment` additionally returns
+   `Cow::Borrowed` for identity arms whose value already carries
+   the output variant (no owned copy per row).
+
+Copied unchanged values: the standalone UPDATE path already
+byte-merges predecessor successor cells verbatim and only pushes
+this statement's SET values through `successor_columns`; with
+fix (1) those pushes are identity early-returns, and RETURNING
+capture / staged replacement / INSERT..SELECT re-pushes (all
+`from_value_for_def`-tagged storage values) likewise never touch
+the zone. No semantic change anywhere: same conversions, same
+order, decided before lookup instead of after.
+
+### Path A/B vs pristine main (R4, R5)
+
+Fixed-count per invocation (seconds for N units;
+units/sec in each record is the throughput view of the same run),
+laptop quiet, branch-post vs main alternating, main/main control
+pair per workload. `analyze.py` summary over
+`~/bench/wt-tz10-lap/log/paths_*.log`:
+
+| workload (fixed count) | units | branch-post med s (n) | main med s (n) | raw % | main/main ctl | verdict |
+| --- | --- | --- | --- | --- | --- | --- |
+| upd_const (reviewer F1 shape, 60 UPDATEs × 200k) | 12,000,000 | 1.884 (7) [1.863–1.896] | 1.886 (7) [1.850–1.912] | **−0.11%** | 1.888 / 1.894 | clean (pre-fix +24.2% on same shape) |
+| ins_select (INSERT..SELECT 10×200k) | 2,000,000 | 0.462 (5) [0.456–0.478] | 0.458 (5) [0.458–0.461] | +0.87% | ctl med 0.467 (2) | clean (<+2%) |
+| execmany (10×100k bound params) | 1,000,000 | 11.113 (5) [10.109–11.357] | 11.092 (5) [10.215–11.366] | +0.19% | ctl med 10.219 (2) | clean; ranges fully overlap, client-bound |
+| copy (2×1M rows text) | 2,000,000 | 1.136 (5) [1.117–1.142] | 1.144 (5) [1.132–1.160] | −0.70% | ctl med 1.121 (2) | clean |
+| single_plain (20k single-row INSERTs, TIMESTAMP→tstz) | 20,000 | 1.271 (9) [1.228–1.361] | 1.311 (9) [1.251–1.531] | −3.05% | 1.367 / 1.343 | **settled: no regression** (ranges overlap heavily; branch median faster; conversion invisible under per-statement roundtrip cost) |
+| ins_plain_multi (200×1000-row VALUES, TIMESTAMP→tstz distinct) | 200,000 | 0.168 (7) [0.162–0.183] | 0.174 (7) [0.155–0.181] | −3.45% | ctl pair wide (tiny 0.17 s runs) | clean (branch not slower; distinct-value conversion cost < run noise at this scale) |
+| delete (DELETE WHERE tstz < cutoff, 10×100k) | 1,000,000 | 0.161 (5) [0.157–0.173] | 0.161 (5) [0.160–0.170] | +0.00% | ctl med 0.163 (2) | clean |
+| alter_fill (ADD COLUMN tstz DEFAULT TIMESTAMP, 8×200k fills) | 1,600,000 | 0.030, 0.027 (2 recorded) | 0.030 (1 recorded) | — | — | **PARTIAL**: series stopped at the time limit after 3 records; recorded runs are identical (0.027–0.030 s for 8 fills of a 200k-row table on both binaries — ADD COLUMN fill is lazy/metadata-only here, no per-row materialisation measured) |
+| upsert DO UPDATE (INSERT..SELECT ON CONFLICT) | — | not measured | — | — | — | **PARTIAL**: workload exceeded the quiet wrapper's 600 s cap twice (30-rep fixed count rc=124; reduced 3-rep count then stalled in `wait_load`/preload under other workers' load and was killed for the time limit). SQL/semantics probed OK on the dev-02 debug binary (`tools/review-harness/tz10/probe_paths.py`: create/seed/upsert/readback all OK). The funnel code exercised is the same identity-arm path measured clean on ins_select (+0.87%) and upd_const (−0.11%), but that is an argument, not a measurement — flagged PARTIAL for the leader/reviewer to re-run when the laptop is quieter |
+
+No measured path exceeds +2%; the only >+3% magnitudes are
+negative (branch faster) on the two smallest-noise-floor
+workloads. `single_plain` (R5) is settled by fixed-count: over 9
+alternations the branch is not slower (median −3.05%, ranges
+1.228–1.361 vs 1.251–1.531 overlapping almost entirely), so the
+tz9 seconds-window ambiguity (+6.74% / +1.51% adj) does not
+survive a fixed-count metric. ALTER USING was not separately
+timed; ADD COLUMN fill (above) exercises the same
+`FillEval`/funnel tagging in `schema_alter.rs`.
+
+### Correctness (R3)
+
+dev-02 (`~/bench/wt-tz10-fix-srv/log/`, PG 18.7 oracle port 23710,
+debug binary of the final tree):
+
+* 702-case differential (`scripts/tz9/write_paths_diff.py`, seed
+  20261218): **N_CASES=702 MISMATCHES=0**, rc=0 (`diff702.log`).
+* Reviewer 1,344-case differential (`diff.py`, seed 20261219):
+  **N_CASES=1344 MISMATCHES=0**, rc=0 (`diff1344.log`).
+* Negative control, pristine main binary: **N_CASES=1344
+  MISMATCHES=866**, rc=1 (`diff1344_pristine_negctl.log`) — harness
+  demonstrably fails on the old behaviour.
+* Negative control, scratch tree with one funnel arm removed
+  (`RawScalar::Timestamp` push bypassing `convert_temporal_ns`):
+  **N_CASES=1344 MISMATCHES=50**, rc=1
+  (`diff1344_scratch_negctl.log`).
+* `pk_zones.py`: **N=27 MISMATCHES=0**, rc=0 (`pk_zones.log`).
+* `parallel_zone.py`: **PARALLEL_ZONE_PASS=10/10**, rc=0
+  (`parallel_zone.log`).
+
+### Gates (R6)
+
+dev-02, final tree (`~/bench/wt-tz10-fix-srv/log/`):
+
+* `cargo fmt` applied (changed only `src/sql/exec.rs` formatting;
+  pulled back into the worktree), `cargo fmt --check` rc=0.
+* `cargo clippy --all-features --all-targets -- -D warnings` rc=0.
+* Targeted ×3 (`sql_timezones`, `tz6_fixes`, `pg_protocol`,
+  `constraints`, `transactions_pg`, `roles`): **232 passed /
+  0 failed / 0 ignored per run, rc=0 ×3**.
+* Full suite ×2 (`cargo test --all-features --no-fail-fast`, suite
+  slot 1): **both rc=0 — 196 binaries, 2510 passed / 0 failed /
+  25 ignored each** (`suite{1,2}.log`; real `test result` lines
+  counted). No `select_stream` flake observed.
+
+### Cleanup (R7)
+
+Processes: PG 18.7 oracle (postmaster PID 3020419, pgdata
+`~/bench/wt-tz10-fix-srv/pgdata_tz10`) stopped by PID after
+verifying `/proc/<pid>/cwd`. All laptop harness drivers/servers
+(repro, paths, rest-paths, del/alter) terminated by PID; no own
+server remains on ports 2374x (verified with `ss`), other
+workers' builds/servers untouched.
+
+File/dir deletion is permission-blocked for this builder, so the
+following own directories remain and need leader removal.
+Evidence logs are inside them:
+
+* dev-02: `~/bench/wt-tz10-fix-srv/` (final-tree copy + target +
+  `log/` with `gates_driver.log`, `diff702.log`, `diff1344.log`,
+  `diff1344_pristine_negctl.log`, `diff1344_scratch_negctl.log`,
+  `pk_zones.log`, `parallel_zone.log`, `targeted{1,2,3}.log`,
+  `suite{1,2}.log`, `fmt.log`, `clippy.log`, pgdata/pgsock,
+  diff data dirs), `~/bench/wt-tz10-pristine-dbg/`,
+  `~/bench/wt-tz10-scratch/` (negative-control trees),
+  `/tmp/tz10-fix.tar`, `/tmp/probe_paths.py`.
+* laptop: `~/bench/wt-tz10-lap/` (`src/`, `src-post/`,
+  `pristine/`, `bin/` with branch-pre/branch-post/main release
+  binaries, `log/` with `paths_*.log`, `repro_pre_driver.log`,
+  `update_focus_pre.jsonl`, `build*.log`), `/dev/shm/tz10-target/`,
+  possible `/dev/shm/tz10-path-upsert-*` leftovers from the killed
+  upsert runs, `/tmp/tz10_*` scripts, `/tmp/tz10-fix.tar`.
+* This worktree: untracked `tools/review-harness/tz10/` contains
+  only the intended harnesses (`paths.py`, `run_paths.sh`,
+  `update_focus.py`, `analyze.py`, `diff.py`, `pk_zones.py`,
+  `parallel_zone.py`, `pg_start.sh`, `gates_dev02.sh`,
+  `probe_paths.py`, `build_lap.sh`); no tarballs in the root.
+
+### What I did NOT do (tz10)
+
+* Did not change any conversion semantics: the tz10 edits only
+  hoist/memoise/skip work whose result is provably identical
+  (identity arms, zone-free arms, constant-input cast cache). No
+  `tz.rs` change; POSIX-offset sign handling untouched (PG-identical
+  since tz8/tz9).
+* Did not add a new unit test: the change is a semantics-preserving
+  performance restructure, and the funnel behaviour it must
+  preserve is already pinned durably by the tz9
+  `sql_timezones` suite (targeted ×3) and by the two seeded
+  differentials (702 + 1,344 cases incl. DST gap/overlap), both
+  re-run here with negative controls. The delta that is new in
+  tz10 (speed) is covered by the measured A/B table above, which
+  is the test for this change class.
+* Did not complete the upsert DO UPDATE and ALTER-fill A/B
+  series (upsert workload exceeded the quiet 600 s cap twice;
+  alter_fill cut at the time limit after 3 records), nor time
+  ALTER USING separately, nor run the extra upd_varying /
+  ins_tstz_multi workloads. All are flagged PARTIAL above with
+  the exact logs; measured paths are unaffected.
+* Did not fix review-tz9 F3/F4 (pre-existing on pristine main,
+  classified in tz9; unchanged by tz10).
+* Did not commit/merge/push (leader does all git operations).

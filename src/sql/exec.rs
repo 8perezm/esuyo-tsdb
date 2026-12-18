@@ -7249,12 +7249,41 @@ fn eval_update_assignments(
             }
         } else {
             let vector = eval_expr(expr, chunk)?;
+            let src_ty = expr.ty();
+            // tz10 (review-tz9 F1): the assignment cast is decided
+            // per (column, source type) for this whole assignment —
+            // the zone lookup and the wall/instant conversion are
+            // pure functions of (src_ty, def, input ns), so memoise
+            // the converted value keyed by the input temporal ns
+            // (one entry). A constant SET expression (the common
+            // full-table UPDATE shape) then converts once per chunk
+            // instead of once per row; varying inputs simply miss
+            // the one-entry cache and convert exactly as before.
+            let mut conv_cache: Option<(u8, i64, Value)> = None;
             for &li in matched_local {
                 let v = vector.get_scalar(li, dict).to_value(dict);
                 check_update_serial_null(def, &v)?;
                 // Temporal assignment cast (tz8), driven by the planned
                 // source type (the evaluated Value erases it).
-                let v = convert_temporal_assignment(&v, expr.ty(), def).into_owned();
+                let key = match &v {
+                    Value::Timestamp(ns) => Some((0u8, *ns)),
+                    Value::TimestampTz(ns) => Some((1u8, *ns)),
+                    Value::Date(ns) => Some((2u8, *ns)),
+                    Value::Time(ns) => Some((3u8, *ns)),
+                    _ => None,
+                };
+                let v = match key {
+                    Some((disc, ns)) if matches!(&conv_cache, Some((d, n, _)) if *d == disc && *n == ns) => {
+                        conv_cache.as_ref().expect("cache hit checked").2.clone()
+                    }
+                    _ => {
+                        let converted = convert_temporal_assignment(&v, src_ty, def).into_owned();
+                        if let Some((disc, ns)) = key {
+                            conv_cache = Some((disc, ns, converted.clone()));
+                        }
+                        converted
+                    }
+                };
                 values.push(v);
             }
         }
@@ -10993,6 +11022,24 @@ fn convert_temporal_assignment<'v>(
     if *ns == TIMESTAMP_NULL {
         return Cow::Borrowed(v);
     }
+    // tz10 (review-tz9 F1): identity arms whose value already carries
+    // the exact output variant need no re-tagging — borrow instead of
+    // allocating an owned copy per row. Guards mirror the match arms
+    // below one-to-one (same src/target pairs, same output variant).
+    match (src, v) {
+        (SqlType::Timestamp, Value::Timestamp(_))
+            if !def.is_timestamptz() && !def.is_date() && !def.is_time() =>
+        {
+            return Cow::Borrowed(v);
+        }
+        (SqlType::Date, Value::Date(_)) if !def.is_timestamptz() => {
+            return Cow::Borrowed(v);
+        }
+        (SqlType::TimestampTz, Value::TimestampTz(_)) if def.is_timestamptz() => {
+            return Cow::Borrowed(v);
+        }
+        _ => {}
+    }
     // tz9: also normalise the variant to the source type on the
     // identity arms, so a TIMESTAMPTZ source travelling as
     // `Value::Timestamp` (instant) re-tags correctly downstream
@@ -11035,31 +11082,42 @@ fn convert_temporal_ns(src: SqlType, ns: i64, def: &ColumnDef) -> i64 {
     if ns == TIMESTAMP_NULL || def.ty != ColumnType::Timestamp {
         return ns;
     }
-    let zone = super::tz::current_zone();
-    match src {
-        SqlType::Timestamp | SqlType::Date => {
-            if def.is_timestamptz() {
-                zone.wall_to_utc(ns)
-            } else if def.is_date() {
-                crate::sql::value::start_of_day_ns(ns)
-            } else if def.is_time() {
-                ns.rem_euclid(86_400_000_000_000)
-            } else {
-                ns
-            }
+    // tz10 (review-tz9 F1): decide the conversion per (source kind,
+    // target kind) pair BEFORE any session-zone lookup, and resolve
+    // the zone only in the arms that actually convert. Identity
+    // arms (already-typed same-kind values — storage values copied
+    // through `from_value_for_def`, INSERT..SELECT/COPY re-pushes,
+    // successor merges) and the zone-free DATE/TIME arms return
+    // without touching the thread-local zone at all; the tz9 shape
+    // fetched `current_zone()` unconditionally, costing a zone
+    // lookup per value per row even for no-op conversions.
+    if def.is_timestamptz() {
+        match src {
+            SqlType::TimestampTz => ns,
+            SqlType::Timestamp | SqlType::Date => super::tz::current_zone().wall_to_utc(ns),
+            _ => ns,
         }
-        SqlType::TimestampTz => {
-            if def.is_timestamptz() {
-                ns
-            } else if def.is_date() {
-                crate::sql::value::start_of_day_ns(zone.utc_to_wall(ns))
-            } else if def.is_time() {
-                zone.utc_to_wall(ns).rem_euclid(86_400_000_000_000)
-            } else {
-                zone.utc_to_wall(ns)
+    } else if def.is_date() {
+        match src {
+            SqlType::TimestampTz => {
+                crate::sql::value::start_of_day_ns(super::tz::current_zone().utc_to_wall(ns))
             }
+            SqlType::Timestamp | SqlType::Date => crate::sql::value::start_of_day_ns(ns),
+            _ => ns,
         }
-        _ => ns,
+    } else if def.is_time() {
+        match src {
+            SqlType::TimestampTz => super::tz::current_zone()
+                .utc_to_wall(ns)
+                .rem_euclid(86_400_000_000_000),
+            SqlType::Timestamp | SqlType::Date => ns.rem_euclid(86_400_000_000_000),
+            _ => ns,
+        }
+    } else {
+        match src {
+            SqlType::TimestampTz => super::tz::current_zone().utc_to_wall(ns),
+            _ => ns,
+        }
     }
 }
 
