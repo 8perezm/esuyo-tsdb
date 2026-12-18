@@ -23,11 +23,9 @@ outside the repository and is not repeated here.
 
 ## 2. Limits
 
-- **At most 4 workers at once.** More would only compete for the two machines.
-- **Models**: only `muse-ember-1.1` (builds and fixes), `hy4-flash` (reviews,
-  volume work, documentation, gates) and `deepseek-v4.1-flash` (the hardest
-  concurrency and crash problems, and adversarial security reviews). The paid
-  ids, never the `-free` ones. Banned by the owner: Muse Spark, Subq Savant,
+- **Exactly 6 workers live at all times, never more** (owner, 2026-12-17: "Increase sub agents to 6. Maintain 6 live sub agents at all times"; it was 4 before). The leader refills a slot the moment a worker finishes: reviews of finished branches first, then merges of the old feature branches, then bugs. The scarce resource is the server (two full suites at once, disk floor), not the number of workers.
+- **Models** (owner, 2026-12-17, after the upgrade to OpenCode Go Plus): `muse-ember-1.1` does most of the work (builds, fixes, merges, soaks, documentation), `hy4-flash` does the reviews, and `deepseek-v4.1-flash` is a last resort for the hardest problems. The paid
+  ids, never the `-free` ones. **Thinking variants** are chosen with `-m provider/model#variant` (Ember: minimal, low, medium, high, xhigh, max; Hy4: none, high; DeepSeek: low, high, max): Ember `#high` normally and `#xhigh` for root-cause and concurrency work, Hy4 `#high` for reviews. The scorecard records the variant. Banned by the owner: Muse Spark, Subq Savant,
   MiMo, other DeepSeek ids.
 - **DeepSeek hours (owner, 2026-12-16)**: on weekdays do not start or resume a
   DeepSeek worker between 22:30 and 10:00 UTC; use it again from 10:00. Weekends
@@ -94,10 +92,14 @@ Nothing reaches `main` without all of these on the final merged tree:
 
 ## 6. Machines and resources
 
-- Two Linux machines are approved: the **benchmark server** (drained, cordoned and
+- Three Linux machines are approved: the **benchmark server** `dev-02` (miguel@192.168.5.40, 20 cores; drained, cordoned and
   idle, used only by this project; everything lives under one directory; **the free disk floor is exactly
   20 GB and is never lowered**; the leader alerts at 27 GB) and the **benchmark
-  laptop** (a RAM disk for builds; its SSD is spared: no run data there).
+  laptop** (a RAM disk for builds; its SSD is spared: no run data there) and
+  **dev-03** (agent@192.168.5.92, added 2026-12-17: i5-8500T, 6 cores, 30 GB, 256 GB NVMe, no sudo;
+  toolchain and `zig cc` copied from dev-02, psycopg in `~/bench/pyclient`; a quiet host for
+  3-node proofs, soaks and timing, builds in its 16 GB `/dev/shm`; **no full suites**, except the one
+  timing run per job the owner asked for: first data point 1.45x slower than dev-02 in total).
 - Build and test discipline for workers: the standard build environment (no
   debug info, no incremental builds), one target directory per worker, a lock so
   only one cargo build runs at a time, **at most two full suites at once** on the
@@ -116,8 +118,12 @@ Nothing reaches `main` without all of these on the final merged tree:
   disk on both machines. The leader judges each worker (progressing, stuck,
   looping, past its limit) and acts: unblock, redirect, give a deadline, stop or
   leave.
-- Monitors for: a worker leaving the active list, server disk below 27 GB,
-  laptop RAM disk above 90%.
+- Monitors for: a worker leaving the active list (a watcher script, `watch-workers.sh`, polls the
+  active sessions every 45 s and prints one line when a registered worker finishes or never started;
+  workers are detached background processes, so without it nothing triggers the leader and finished
+  workers sat idle up to 30 minutes). Monitor tools expire after 5 to 30 minutes whatever the settings, so the watcher runs as a background shell task that EXITS on the first event (the harness notifies the leader when a background task exits); the leader re-arms it after every event and at every check, server disk below 27 GB, laptop RAM disk above 90%.
+- **After every launch** read the head of the worker's output file within a minute and check that
+  the session is active. A leader refills to 6 live workers at every check.
 - A worker that ends its turn with a run still pending is resumed with a short
   continue brief.
 - **Scorecard**: every finished worker is scored out of 10 for result and for
@@ -190,3 +196,13 @@ Today workers skipped required items in five ways: a reviewer stopped at 0.9 h o
 4. **The leader verifies, not just reads.** Before accepting a report the leader checks (a) the requirements table has an evidence file for each DONE, (b) one or two headline numbers against the saved logs, (c) the real test counts in the gate output, (d) that the claimed new tests exist in `git diff --stat`. A missing item goes back to the same worker (resume) with only the missing items.
 5. **A different model reviews, and the review is told to distrust the proof**, not only the code: the power-loss and roles reviews found what the authors' own evidence hid.
 6. **Hourly check compares progress to the table**, not just to activity: a worker that is busy but has not started items 3 to 5 at the two-thirds mark gets a message with the remaining items and the time left.
+| 2026-12-17 | Four workers launched at once exited immediately with `Failed to change directory`; found 30 minutes later at the next check, because `export MSYS_NO_PATHCONV=1` was set in the same shell call BEFORE the launcher | Launch first, export the path-conversion override only afterwards (for the API calls); read each worker's output head and the active list right after launching |
+| 2026-12-17 | The leader committed with `git add docs` in the main checkout and swept another session's untracked `docs/RESTRUCTURE-PLAN.md` into a docs commit | In the main checkout stage only the specific files changed; `git add -A` is only for worker worktrees |
+| 2026-12-17 | The leader told the owner the benchmark server was a shared node with other tenants, from an unverified guess | Never state facts about the owner's machines that were not read from them; the server is dedicated to this project |
+| 2026-12-17 | Workers cannot run `git merge`/`git archive` in their sessions (permission rule); the time-zone worker finished with the merge undone | The leader merges `main` into the branch before the brief (or hands over a mid-merge tree with the conflicting files named); a byte-exact pristine-main tar is published on every host (`~/bench/pristine-main-<commit>.tgz`) for speed comparisons |
+| 2026-12-17 | Workers finished with the hardest items undone and a short report (round 10, round 2) | The exit gate (above); the leader hands the leftovers to the next round at once and does not call a branch done |
+| 2026-12-17 | A worker's hand-made merge of `main` (git merge blocked for it) looked fine in `src/` and `tests/` but dropped 878 files of docs, scripts and bench, and left 29 `.orig/.rej` files that the leader committed with `git add -A` | After any worker-made merge the leader runs `git diff --numstat main HEAD` summed per top-level directory BEFORE committing (expected: only the feature's files differ), deletes merge leftovers, and rebuilds docs/scripts/bench with a 3-way merge against the old merge base; a manual tree is joined with `git merge -s ours main` only after that check |
+
+## Standing rules live in documents, briefs hold only the task (added 2026-12-18, owner's idea)
+
+A worker brief used to repeat about 9 KB of standing rules (machines, environment line, locks, disk and load, waiting, exit gate), and the repeated copies had drifted into contradicting each other (laptop-only versus server, laptop suites versus never). The standing rules now live in four documents in a folder next to the worktrees, outside the repository (`worker-rules/`: `README-FIRST.md`, `WORKER-RULES.md`, `MACHINES.md`, `EXIT-GATE.md`, each with a version stamp). A brief is a short header, a read-first pointer and the task. The worker's first message must say `Rules read: worker-rules <version>`, which the leader checks. When a rule changes, the leader edits the document once, bumps the version, and tells running workers with one short instruction to re-read it; the lessons table records why. The folder never contains private benchmark material, because workers must not read it. The leader builds briefs with a small generator script from a task file.
