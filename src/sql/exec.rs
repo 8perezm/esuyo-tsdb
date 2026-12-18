@@ -7250,43 +7250,130 @@ fn eval_update_assignments(
         } else {
             let vector = eval_expr(expr, chunk)?;
             let src_ty = expr.ty();
-            // the assignment cast is decided
-            // per (column, source type) for this whole assignment —
-            // the zone lookup and the wall/instant conversion are
-            // pure functions of (src_ty, def, input ns), so memoise
-            // the converted value keyed by the input temporal ns
-            // (one entry). A constant SET expression (the common
-            // full-table UPDATE shape) then converts once per chunk
-            // instead of once per row; varying inputs simply miss
-            // the one-entry cache and convert exactly as before.
-            let mut conv_cache: Option<(u8, i64, Value)> = None;
-            for &li in matched_local {
-                let v = vector.get_scalar(li, dict).to_value(dict);
-                check_update_serial_null(def, &v)?;
-                // Temporal assignment cast, driven by the planned
-                // source type (the evaluated Value erases it).
-                let key = match &v {
-                    Value::Timestamp(ns) => Some((0u8, *ns)),
-                    Value::TimestampTz(ns) => Some((1u8, *ns)),
-                    Value::Date(ns) => Some((2u8, *ns)),
-                    Value::Time(ns) => Some((3u8, *ns)),
-                    _ => None,
-                };
-                let v = match key {
-                    Some((disc, ns)) if matches!(&conv_cache, Some((d, n, _)) if *d == disc && *n == ns) => {
-                        conv_cache.as_ref().expect("cache hit checked").2.clone()
+            // Hoist the temporal assignment-cast decision out of the
+            // per-row loop. The cast is a pure function of the
+            // planned source type and the target column (the arms of
+            // `convert_temporal_assignment`), so decide once per
+            // assignment whether a row can need it at all:
+            //
+            // - `Skip`: the cast borrows every value unchanged. That
+            //   is exact for a source outside {Timestamp, Date,
+            //   TimestampTz} (no cast arm matches it) and for a
+            //   TimestampTz source into a non-temporal column (every
+            //   arm needs a timestamptz/date/time/timestamp target).
+            // - `WallToUtc`: a plain TIMESTAMP or DATE source into a
+            //   TIMESTAMPTZ column — the one arm that converts
+            //   through the session zone. The zone is looked up once
+            //   and the converted value memoised by input ns (one
+            //   entry), so a constant SET expression converts once
+            //   per chunk; varying inputs simply miss and convert
+            //   exactly as before.
+            // - `Generic`: every remaining temporal pairing, still
+            //   applied through `convert_temporal_assignment`.
+            //
+            // Non-temporal runtime values (NULL, text, numbers)
+            // borrow unchanged in every mode, and the NULL sentinel
+            // passes through untouched, exactly as in the cast.
+            #[derive(Clone, Copy, PartialEq)]
+            enum TemporalMode {
+                Skip,
+                WallToUtc,
+                Generic,
+            }
+            let mode = match src_ty {
+                SqlType::Timestamp if def.is_timestamptz() => TemporalMode::WallToUtc,
+                SqlType::Date if def.is_timestamptz() => TemporalMode::WallToUtc,
+                SqlType::Timestamp | SqlType::Date => TemporalMode::Generic,
+                SqlType::TimestampTz
+                    if def.is_timestamptz()
+                        || def.is_date()
+                        || def.is_time()
+                        || def.is_timestamp_column() =>
+                {
+                    TemporalMode::Generic
+                }
+                _ => TemporalMode::Skip,
+            };
+            // The serial NULL check can only fire for a serial
+            // target column; decide that once too.
+            let serial_null_check = matches!(def.default, Some(ColumnDefault::NextVal(_)));
+            let zone = (mode == TemporalMode::WallToUtc).then(super::tz::current_zone);
+            let temporal_ns = |value: &Value| match value {
+                Value::Timestamp(ns)
+                | Value::TimestampTz(ns)
+                | Value::Date(ns)
+                | Value::Time(ns) => Some(*ns),
+                _ => None,
+            };
+            if let Some(scalar) = vector.const_scalar() {
+                // A broadcast vector yields the same scalar on every
+                // row: materialise and convert once, then clone the
+                // result into each row's slot.
+                let v = scalar.to_value(dict);
+                if serial_null_check {
+                    check_update_serial_null(def, &v)?;
+                }
+                let converted = match (mode, temporal_ns(&v)) {
+                    (TemporalMode::WallToUtc, Some(ns)) if ns != TIMESTAMP_NULL => {
+                        Value::TimestampTz(
+                            zone.as_ref()
+                                .expect("wall-to-utc mode holds the zone")
+                                .wall_to_utc(ns),
+                        )
                     }
-                    Some((disc, ns)) => {
-                        let converted = convert_temporal_assignment(&v, src_ty, def).into_owned();
-                        conv_cache = Some((disc, ns, converted.clone()));
-                        converted
+                    (TemporalMode::Generic, Some(ns)) if ns != TIMESTAMP_NULL => {
+                        convert_temporal_assignment(&v, src_ty, def).into_owned()
                     }
-                    // Non-temporal values: the assignment cast is the
-                    // identity borrow (its first match arm), so skip
-                    // the call and the owned clone entirely.
-                    None => v,
+                    _ => v,
                 };
-                values.push(v);
+                values = vec![converted; matched_local.len()];
+            } else if mode == TemporalMode::Skip {
+                for &li in matched_local {
+                    let v = vector.get_scalar(li, dict).to_value(dict);
+                    if serial_null_check {
+                        check_update_serial_null(def, &v)?;
+                    }
+                    values.push(v);
+                }
+            } else if mode == TemporalMode::WallToUtc {
+                let zone = zone.as_ref().expect("wall-to-utc mode holds the zone");
+                // The sentinel doubles as "cache empty": it never
+                // reaches the conversion branch below.
+                let mut cache_ns = TIMESTAMP_NULL;
+                let mut cache_value = Value::Null;
+                for &li in matched_local {
+                    let v = vector.get_scalar(li, dict).to_value(dict);
+                    if serial_null_check {
+                        check_update_serial_null(def, &v)?;
+                    }
+                    match temporal_ns(&v) {
+                        Some(ns) if ns != TIMESTAMP_NULL => {
+                            if ns == cache_ns {
+                                values.push(cache_value.clone());
+                            } else {
+                                let converted = Value::TimestampTz(zone.wall_to_utc(ns));
+                                cache_ns = ns;
+                                cache_value = converted.clone();
+                                values.push(converted);
+                            }
+                        }
+                        _ => values.push(v),
+                    }
+                }
+            } else {
+                for &li in matched_local {
+                    let v = vector.get_scalar(li, dict).to_value(dict);
+                    if serial_null_check {
+                        check_update_serial_null(def, &v)?;
+                    }
+                    let v = match temporal_ns(&v) {
+                        Some(ns) if ns != TIMESTAMP_NULL => {
+                            convert_temporal_assignment(&v, src_ty, def).into_owned()
+                        }
+                        _ => v,
+                    };
+                    values.push(v);
+                }
             }
         }
         out.push((*col_idx, values));

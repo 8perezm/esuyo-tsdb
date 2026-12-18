@@ -493,6 +493,132 @@ fn update_nontemporal_and_temporal_assignment_casts() {
     assert_eq!(rows(&e, "SELECT ts2 FROM a WHERE id = 2"), vec![vec![None]]);
 }
 
+#[test]
+fn update_assignment_temporal_hoist_cases() {
+    // The UPDATE assignment cast is decided once per assignment
+    // from the planned source type and the target column; these
+    // cases pin the outcome for every decision branch (skip,
+    // wall-to-utc, generic) so a wrong per-assignment decision
+    // changes at least one row here. Expected values are the
+    // pre-hoist semantics: a CASE keeps its planned source type,
+    // and a bare text literal is parsed into the target column
+    // type downstream of the assignment cast.
+    let dir = tempdir().expect("tempdir");
+    let e = Engine::open(dir.path()).expect("open disk engine");
+    ok(&e, "SET TIME ZONE 'America/New_York'");
+    ok(
+        &e,
+        "CREATE TABLE u (id LONG, ts TIMESTAMPTZ, ts2 TIMESTAMPTZ, \
+         plain TIMESTAMP, d DATE, n LONG, v DOUBLE)",
+    );
+    ok(
+        &e,
+        "INSERT INTO u VALUES \
+         (1, '2024-01-01 12:00:00+00', '2024-02-01 12:00:00+00', \
+          '2024-06-15 12:00:00', '2024-03-10', 10, 1.5), \
+         (2, '2024-06-15 12:00:00+00', '2024-02-02 12:00:00+00', \
+          '2024-01-01 12:00:00', '2024-06-15', 20, 2.5), \
+         (3, '2024-03-01 12:00:00+00', '2024-02-03 12:00:00+00', \
+          '2024-03-01 12:00:00', '2024-01-01', 30, 3.5)",
+    );
+    // Constant TIMESTAMP literal into TIMESTAMPTZ, every row:
+    // June wall time in New York is EDT (UTC-4).
+    ok(&e, "UPDATE u SET ts2 = TIMESTAMP '2024-06-15 12:00:00'");
+    assert_eq!(
+        rows(&e, "SELECT ts2 FROM u ORDER BY id"),
+        vec![
+            row(&[Some("2024-06-15 12:00:00-04")]),
+            row(&[Some("2024-06-15 12:00:00-04")]),
+            row(&[Some("2024-06-15 12:00:00-04")]),
+        ]
+    );
+    // Column-to-column, plain TIMESTAMP into TIMESTAMPTZ (varying
+    // wall values convert through the session zone).
+    ok(&e, "UPDATE u SET ts2 = plain WHERE id = 2");
+    assert_eq!(
+        one(&e, "SELECT ts2 FROM u WHERE id = 2"),
+        "2024-01-01 12:00:00-05"
+    );
+    // Column-to-column, TIMESTAMPTZ into TIMESTAMPTZ (identity:
+    // the stored instant is preserved, not re-read as wall time).
+    ok(&e, "UPDATE u SET ts2 = ts WHERE id = 1");
+    assert_eq!(
+        one(&e, "SELECT ts2 FROM u WHERE id = 1"),
+        "2024-01-01 07:00:00-05"
+    );
+    // A text literal that parses as a timestamp: the cast leaves
+    // it alone and the target column parses it in the session zone.
+    ok(&e, "UPDATE u SET ts2 = '2024-06-15 12:00:00' WHERE id = 1");
+    assert_eq!(
+        one(&e, "SELECT ts2 FROM u WHERE id = 1"),
+        "2024-06-15 12:00:00-04"
+    );
+    // NULL into a temporal column stays NULL.
+    ok(&e, "UPDATE u SET ts2 = NULL WHERE id = 2");
+    assert_eq!(rows(&e, "SELECT ts2 FROM u WHERE id = 2"), vec![vec![None]]);
+    // CASE whose planned type is TIMESTAMPTZ: the instant branch
+    // keeps its instant (12:00Z reads 07:00 in New York in
+    // January) and the TIMESTAMP branch keeps the planned-type
+    // (instant) reading, exactly as before the hoist.
+    ok(
+        &e,
+        "UPDATE u SET ts2 = CASE WHEN n >= 20 \
+         THEN TIMESTAMP '2024-06-15 12:00:00' WHEN n >= 10 THEN ts ELSE NULL END",
+    );
+    assert_eq!(
+        rows(&e, "SELECT ts2 FROM u ORDER BY id"),
+        vec![
+            row(&[Some("2024-01-01 07:00:00-05")]),
+            row(&[Some("2024-06-15 08:00:00-04")]),
+            row(&[Some("2024-06-15 08:00:00-04")]),
+        ]
+    );
+    // CASE planned as TIMESTAMP (literal and NULL branches): the
+    // wall value converts through the session zone.
+    ok(
+        &e,
+        "UPDATE u SET ts2 = CASE WHEN n >= 30 \
+         THEN TIMESTAMP '2024-01-15 12:00:00' ELSE NULL END",
+    );
+    assert_eq!(
+        rows(&e, "SELECT ts2 FROM u ORDER BY id"),
+        vec![
+            vec![None],
+            vec![None],
+            row(&[Some("2024-01-15 12:00:00-05")]),
+        ]
+    );
+    // TIMESTAMPTZ column into a plain TIMESTAMP column reads the
+    // session-zone wall time (January: UTC-5).
+    ok(&e, "UPDATE u SET plain = ts WHERE id = 1");
+    assert_eq!(
+        one(&e, "SELECT plain FROM u WHERE id = 1"),
+        "2024-01-01 07:00:00"
+    );
+    // TIMESTAMP literal into DATE keeps the calendar day; a
+    // TIMESTAMPTZ column into DATE converts through the zone
+    // first (12:00Z is 08:00 the same day in New York in June).
+    ok(
+        &e,
+        "UPDATE u SET d = TIMESTAMP '2024-06-15 15:30:00' WHERE id = 1",
+    );
+    assert_eq!(one(&e, "SELECT d FROM u WHERE id = 1"), "2024-06-15");
+    ok(&e, "UPDATE u SET d = ts WHERE id = 2");
+    assert_eq!(one(&e, "SELECT d FROM u WHERE id = 2"), "2024-06-15");
+    // Non-temporal assignments are untouched by the cast.
+    ok(&e, "UPDATE u SET v = v + 1");
+    assert_eq!(
+        rows(&e, "SELECT v FROM u ORDER BY id"),
+        vec![
+            row(&[Some("2.5")]),
+            row(&[Some("3.5")]),
+            row(&[Some("4.5")]),
+        ]
+    );
+    ok(&e, "UPDATE u SET n = n + 1 WHERE id = 3");
+    assert_eq!(one(&e, "SELECT n FROM u WHERE id = 3"), "31");
+}
+
 // ---------------------------------------------------------------------------
 // Time-zone defect regressions.
 // Each test names the defect it pins.
