@@ -99,6 +99,38 @@ Sources read for this guide: `docs/USER-GUIDE.md`, `docs/ROADMAP-V1.md` §§1–
   zero violations) — **cluster mode with the unresolved items in §2 is still
   experimental**.
 
+* **Soak2 verdict (2026-12-18, quiet 6-core host, `docs/soak2.md`).** The job-9
+  soak's scary numbers were mostly a *harness* artifact (2 s quiesce against
+  60–240 s in-flight statements on a loaded server). With a Jepsen-style
+  harness (every outcome classified acked / definite-failed / indeterminate,
+  real quiesce before each check), both lanes ran 120 min with kill -9 every
+  20 min and a power-loss kill of everything at minute ~100:
+  * **Proven clean:** 8/8 checks per lane — every acked row present exactly
+    once with correct values, no phantoms/duplicates/split transactions
+    (oracle examined N≈1.17M ids per node at the final check), `admin
+    verify-data` rc=0 on every node, online backup → verify → restore →
+    verify-data rc=0 and the restored tree oracle-clean at every check.
+    **Zero acked rows lost** in either lane.
+  * **Found and fixed on branch `fix/soak2` (unmerged):** readers could see a
+    transient `corrupt column file` error under heavy concurrent append load
+    (the 500 ms torn-length retry in `metadata_row_count` expiring). The
+    reader path now returns the complete-row minimum and relies on the
+    published watermark; exact corruption detection for recovery is
+    unchanged. Do not rely on this fix until it merges.
+  * **Found, not fixed:** after a cluster-wide power loss, Raft writes can
+    block for **67–221 s** while the leader's state machine lags its WAL by
+    one record (`applied_seq < wal_last_seq`, SQLSTATE 40001 "statement not
+    proposed"), and a restarted node may not serve reads for ~4 min until
+    quorum/apply converge. No data was lost; statements either failed
+    retryably (40001) or eventually succeeded. **Plan client retries with
+    backoff around any cluster restart, and expect transient 40001 /
+    25006 leader-quorum errors during failover.**
+  * **Not reproduced on a quiet machine:** job-9's ~130–154 statements over
+    30 s (max 239 s). Soak2 single-node max was 4.3 s; every >30 s raft
+    statement fell in the power-loss recovery window above. Treat very long
+    statements on a heavily loaded host as a real risk, but they did not
+    occur on a quiet host outside fault recovery.
+
 * **Monitoring.** `--metrics-listen` exposes `/health`, `/ready` and `/metrics`;
   verified here:
 
@@ -136,6 +168,8 @@ Open High/Medium items from `docs/ROADMAP-V1.md` §8 that touch data safety:
 | Raft wedge: node stops answering under sustained mixed load (`fix/wedge3` in review) | Open on `main` | Treat 3-node Raft as experimental; monitor `/ready` and latency; restart cures it. |
 | **`COMPRESS` on a 3-node cluster under write load** | Open (H), `docs/wedge3.md`: layout-CRC mismatch and failed-stop within ~30 s | **Never run `COMPRESS` in the cluster lane until `fix/compress1` lands and is proven.** Standalone `COMPRESS` on a plain `CLUSTER BY` table is a different, tested path. |
 | Raft torn-WAL power loss (8–9 of 30 cuts do not converge; `fix/powerloss3` NO-GO on evidence round 1) | Open (H), cluster only | A `kill -9` of all nodes is not the same as a power cut, but **plan for a full rebuild from backup** after a real power loss in a cluster. |
+| Raft power-loss recovery latency (soak2): writes blocked 67–221 s, restarted node not serving reads ~4 min | Open (observed 2026-12-18, `docs/soak2.md`) | Retry writes with backoff after any cluster restart; do not treat the first minutes after a power cut as ready. No acked data was lost. |
+| Transient `corrupt column file` seen by readers under heavy concurrent appends | **Fixed on `fix/soak2`, unmerged** (reader live-count now uses complete-row minimum) | Until merged: readers may get a retryable `corrupt column file` error under extreme append load; retry the read. `admin verify-data` was never affected. |
 | Raft snapshots >256 MiB cannot be streamed; whole DB held in RAM; 200 ms install limit | Open (H), from code | Keep cluster datasets small; watch for snapshot-install failures. |
 | Duplicate key on replicated keyed+clustered table with unique index under 24 sessions | Open (H), unmerged own-data branch | Do not combine `PRIMARY KEY`, `CLUSTER BY` and `SEAL` on a replicated table. |
 | `ADD COLUMN` on a moved partition refuses restart; move guard miss on explicit txns | Open (H), unmerged `fix/tiering2` | Do not use tiering. |

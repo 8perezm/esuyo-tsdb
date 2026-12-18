@@ -7330,7 +7330,61 @@ impl Partition {
         if let Some(msg) = &self.checksum_error {
             return Err(Error::CorruptColumnFile(msg.clone()));
         }
-        self.metadata_row_count()
+        if let Some(plan) = &self.compression.plan {
+            // A compressed generation is sealed/immutable: the manifest
+            // count is authoritative and the exact cross-check in
+            // `metadata_row_count_once` stays (no torn flush possible).
+            let _ = plan;
+            return self.metadata_row_count_once();
+        }
+        if let Some(e) = self.compression.error() {
+            return Err(e);
+        }
+        // Reader path (soak2): a concurrent buffered flush extends the
+        // column files one by one, so lengths disagree transiently. The
+        // 500 ms retry in `metadata_row_count` is still exceeded under
+        // load, and readers then see a spurious `corrupt column file`
+        // error for a healthy partition. Every caller of this fn caps
+        // the rows it actually reads at the PUBLISHED watermark
+        // (`visible_count` seeding and `snapshot_inner`'s
+        // visible<=physical check), so the only safe reader count is
+        // the number of COMPLETE rows every column holds: the minimum
+        // over columns. A column genuinely truncated below the
+        // watermark still fails downstream (`visible rows exceed
+        // physical rows`), and `row_count()` keeps the exact-equality
+        // semantics recovery/replay need to observe torn tails.
+        let mut min_rows: Option<usize> = None;
+        for column in &self.schema {
+            let path = self.storage_dir.join(&column.name);
+            let count = match fs::metadata(&path) {
+                Ok(metadata) => {
+                    if column.is_variable_numeric() {
+                        let olen = metadata.len();
+                        if !olen.is_multiple_of(8) {
+                            return Err(Error::CorruptColumnFile(format!(
+                                "{}: numeric-var offsets length {olen} is not a multiple of 8",
+                                path.display()
+                            )));
+                        }
+                        var_rows_and_partial(olen).0
+                    } else {
+                        let width = column.require_fixed_width()? as u64;
+                        if !metadata.len().is_multiple_of(width) {
+                            return Err(Error::CorruptColumnFile(format!(
+                                "{}: length {} is not a multiple of width {width}",
+                                path.display(),
+                                metadata.len()
+                            )));
+                        }
+                        (metadata.len() / width) as usize
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => 0,
+                Err(e) => return Err(Error::Io(e)),
+            };
+            min_rows = Some(min_rows.map_or(count, |m: usize| m.min(count)));
+        }
+        Ok(min_rows.unwrap_or(0))
     }
 
     /// Row count for snapshot construction: visible (scan)
@@ -8696,6 +8750,36 @@ mod tests {
         );
         assert_eq!(part.row_count().expect("row_count after flush"), 7);
         healer.join().expect("healer thread");
+    }
+
+    /// Soak2 regression: a reader racing a column-by-column buffered
+    /// flush must NEVER see `corrupt column file`. `live_row_count`
+    /// (the scan-snapshot path, capped at the published watermark by
+    /// callers) returns the complete-row minimum instead of erroring,
+    /// while the exact `row_count` below still errors on a persistent
+    /// mismatch — the torn tail stays observable to recovery.
+    #[test]
+    fn live_row_count_uses_complete_rows_during_torn_flush() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        // ts and px flushed 6 rows; sym already flushed its 7th.
+        write_file(dir.path(), "ts", 6 * 8);
+        write_file(dir.path(), "sym", 7 * 4);
+        write_file(dir.path(), "px", 6 * 8);
+        let part = Partition::new(
+            dir.path().to_path_buf(),
+            Date::new(2026, 12, 11).expect("date"),
+            "trades".to_string(),
+            schema(),
+        );
+        assert_eq!(
+            part.live_row_count().expect("live count during torn flush"),
+            6,
+            "reader count must be the complete-row minimum, never an error"
+        );
+        // And once the flush lands the live count sees all 7 rows.
+        append_bytes(dir.path(), "ts", 8);
+        append_bytes(dir.path(), "px", 8);
+        assert_eq!(part.live_row_count().expect("live count after flush"), 7);
     }
 
     /// A persistent length mismatch is real corruption and must
