@@ -1,4 +1,0 @@
-control 1 (corrupt one moved line in core.rs): proof FAILED as required (line N=13522, items N=311)
-control 2 (drop item struct:ResultColumnDesc from core.rs): proof FAILED as required (line N=13522, items N=311)
-uncorrupted tree proof: PASS (N=13522 lines, 311 items)
-NEGATIVE CONTROL OK: both corruptions detected, clean tree passes

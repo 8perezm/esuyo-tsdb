@@ -575,7 +575,7 @@ fn errors_are_reported_not_panicked() {
         "SELECT * FROM t WHERE ROW_NUMBER() OVER (ORDER BY ts) > 1",
         // SUM(DISTINCT ...) is supported (deduped aggregates).
         // UPDATE and DELETE are supported on both backends now (design
-        // task 11; UPDATE per docs/design/UPDATE.md).
+        // task 11; UPDATE per the UPDATE design notes).
     ] {
         match engine.execute(sql) {
             Err(Error::Unsupported(_)) => {}

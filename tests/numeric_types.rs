@@ -1,5 +1,5 @@
 //! NUMERIC fixed tiers (F8/F16) + Decimal (task N3, design
-//! `docs/design/NUMERIC-TYPES.md` §15): PG parity for assignment
+//! the NUMERIC-TYPES design notes): PG parity for assignment
 //! rounding/overflow, cast-created exact arithmetic and division
 //! scale, aggregates, same-scale scan predicates, ALTER execution
 //! is covered in `tests/schema_alter.rs` / `tests/sql_engine.rs`,

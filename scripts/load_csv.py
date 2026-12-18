@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Load a CSV (optionally .gz) into esuyo-tsdb with psycopg 3 only.
 
-Design rules (see docs/GETTING-STARTED.md and docs/OWN-DATA-ROUGH-EDGES.md):
+Design rules (see docs/GETTING-STARTED.md and docs/LOADING-CSV.md):
 
 * No silent value changes.  Integers are BIGINT, decimals are unconstrained
   NUMERIC (no rounding), and a fractional timestamp with non-zero digits

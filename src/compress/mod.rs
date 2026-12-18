@@ -1,5 +1,4 @@
-//! Self-contained column-compression foundation (design `docs/design/COMPRESSION.md` §3/§4,
-//! §15 task 1).
+//! Self-contained column-compression foundation.
 //!
 //! This module deliberately has **no** integration with the read path, sealing,
 //! replication or recovery. It provides pure, deterministic primitives:

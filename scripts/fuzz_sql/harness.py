@@ -1,6 +1,6 @@
 """Harness driver: esuyo-server vs PostgreSQL 18.7, seeded campaigns.
 
-Run on the Linux benchmark host (see docs/fuzz-sql.md):
+Run on the Linux benchmark host:
 
     PYTHONPATH=$HOME/bench/pyclient:$PWD/scripts \
     python3 -m fuzz_sql.harness \
@@ -11,7 +11,7 @@ Run on the Linux benchmark host (see docs/fuzz-sql.md):
 The harness owns (starts/stops) only the esuyo-server process it
 launches, on loopback port 19760, with a fresh data dir per phase
 chunk.  PostgreSQL must already be running (user-space PG 18.7, port
-19751 in the campaign; setup commands are in docs/fuzz-sql.md).
+19751 in the campaign; setup commands are in this package).
 Every query is bounded by an alarm; a server death is recorded as a
 CRASH finding and the esuyo process is restarted.
 """

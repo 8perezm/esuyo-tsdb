@@ -1909,7 +1909,7 @@ pub(crate) fn load_deleted_state_cached(
 }
 
 // ---------------------------------------------------------------------------
-// UPDATE overlay (docs/design/UPDATE.md §4): sparse per-cell patches held
+// UPDATE overlay (see the UPDATE design notes): sparse per-cell patches held
 // above the physical column files, published by one `.updated` pointer
 // per partition exactly like tombstones. The types below mirror the
 // Deleted* family field-for-field; a patch file carries, per patched
@@ -3759,7 +3759,7 @@ pub(crate) fn write_partition_checksums(storage: &Path, schema: &[ColumnDef]) ->
     }
     let trailer = crc32c_fast(content.as_bytes());
     content.push_str(&format!("#end {trailer:08x}\n"));
-    // Unique staging name per writer (review-backup5 F3 root cause):
+    // Unique staging name per writer:
     // this sidecar is published from several CONCURRENT threads with
     // no common lock — the detached periodic-checkpoint worker
     // (`write_all_partition_checksums_best_effort`), synchronous

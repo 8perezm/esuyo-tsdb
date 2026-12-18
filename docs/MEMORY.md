@@ -53,7 +53,7 @@ statement cancellation:
     before window columns are added.
   - `execute_with_windows`: after the base relation and after the window
     column vectors.
-  - `INSERT ... VALUES` literals (limits-batch): the fast-INSERT path
+  - `INSERT ... VALUES` literals: the fast-INSERT path
     checks its parsed literal rows against the effective budget before
     appending (`fast_insert_estimate` in `src/sql/exec.rs`), and the
     planner path charges the same AST cost model as query-shape
@@ -61,12 +61,12 @@ statement cancellation:
     bypassed every guard. The fast path genuinely builds no AST, so
     its estimate is its real retained size (row vectors + cells +
     owned text), not the AST model.
-  - `CREATE UNIQUE INDEX` (limits-batch): `validate_existing_unique`
+  - `CREATE UNIQUE INDEX`: `validate_existing_unique`
     charges its materialised encoded key set (key bytes + per-key
     overhead) like `existing_ordered_keys` already did.
   - TVF/SRF expansion (`generate_series`, `unnest`): the pre-expansion
     check now reads the *effective* limit (session `SET` included)
-    instead of always the engine default (limits-batch).
+    instead of always the engine default.
 - Charges are recorded against the statement and against a global
   total, with compare-and-exchange loops so concurrent statements cannot
   race past either limit. Reservations are released when the statement
@@ -99,7 +99,7 @@ latency is unchanged.
 
 Values are bytes; `SET` and environment values also accept `kb`, `mb`
 and `gb` suffixes (e.g. `'256mb'`, `2gb`). `0` disables the guard —
-on *every* guard, uniformly (limits-batch): the SELECT-side
+on *every* guard, uniformly: the SELECT-side
 materialisation charge, the pre-parse VALUES estimate, the
 `plan_values_query`/`plan_insert` charges, the fast-INSERT check,
 the TVF expansion estimate and the COPY/unique-key staging bounds
@@ -127,7 +127,7 @@ apply on every host size.
 The pre-parse VALUES estimate for a 1,000,000-row single-column
 list is `rows*512 + atoms*4096 + atom bytes` ≈ **4.61 GB**
 (measured cost model, `pg_compat::check_values_row_cap`;
-limits-batch, 2026-12-17, raised the per-atom constant from 3072
+the per-atom constant is 3072
 so the estimate covers the full AST + plan + execution peak —
 re-measured `VmHWM` 3,369,704 kB ≈ 3.2 GiB for the allowed form
 of this query). That estimate exceeds **both** the 16 GiB host's
@@ -165,7 +165,7 @@ privilege gate on the setting; see below).
   shape-dependent; a query that falls back from streaming is charged as
   a normal materialising query.
 - Any authenticated client can raise or disable its own session limit
-  with `SET esuyo_query_memory_limit` (limits-batch: deliberately not
+  with `SET esuyo_query_memory_limit` (deliberately not
   gated — the roles/privilege branch is not merged; owner decision
   pending). An operator-set server default is therefore a guard
   against accidents and unauthenticated exhaustion, not against a

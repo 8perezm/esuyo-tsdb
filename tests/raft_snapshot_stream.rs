@@ -22,7 +22,7 @@
 //!     snapshot really was installed (log replay never advances it).
 //!
 //! Negative controls (run by hand in a scratch copy, recorded in
-//! `docs/snap1.md`): (a) ignoring the chunk-size env (always
+//! snapshot streaming): (a) ignoring the chunk-size env (always
 //! 4 MiB) makes the multi-chunk assertion fail; (b) removing the
 //! receiver CRC check makes the refusal counter stay 0 and the
 //! corrupt-chunk assertion fail; (c) restoring the 200 ms

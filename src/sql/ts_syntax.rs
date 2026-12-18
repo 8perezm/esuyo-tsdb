@@ -5,7 +5,7 @@
 //! * `LATEST ON <ts> [PARTITION BY <col>[, ...]]`
 //! * `ASOF JOIN` / `LT JOIN ... [ON (...)] [TOLERANCE <interval>]`
 //! * `WINDOW JOIN ... [ON (...)] [TIME (l, r)] RANGE BETWEEN <bound>
-//!   AND <bound> [WJ | WJ1]` (see `docs/design/WINDOW-JOIN.md`)
+//!   AND <bound> [WJ | WJ1]` (see the WINDOW-JOIN design notes)
 //!
 //! The SQL text is lexed respectfully — string literals (`''` escapes),
 //! quoted identifiers (`""` escapes), `--` line comments and `/* */`
@@ -86,7 +86,7 @@ pub struct AsofSpec {
     pub strict: bool,
 }
 
-/// One extracted `WINDOW JOIN` occurrence (design `WINDOW-JOIN.md`).
+/// One extracted `WINDOW JOIN` occurrence (design the window-join design notes).
 #[derive(Debug, Clone, PartialEq)]
 pub struct WindowJoinSpec {
     /// Window-start offset from the left time in ns (`None` = −∞).
@@ -1064,7 +1064,7 @@ struct WindowScan {
 
 /// Analyze the tokens after a `WINDOW JOIN` (starting just after the
 /// JOIN keyword) without consuming them. Grammar (design
-/// `WINDOW-JOIN.md` §2): relation `[AS] alias`, then in any order
+/// the window-join design notes §2): relation `[AS] alias`, then in any order
 /// before the statement boundary: `[WJ|WJ1]`, `ON (<keys>)` or a bare
 /// ON expression, `TIME (<l>, <r>)`, `RANGE BETWEEN <b> AND <b>`, and a
 /// trailing mode word.
@@ -2445,7 +2445,7 @@ pub fn preparse(sql: &str) -> Result<Preparsed> {
                             continue;
                         }
                         if is_word(sql, toks.get(j), "ALLOW") {
-                            // Round-5 LOW-3: `ALLOW` alone used to
+                            // LOW-3: `ALLOW` alone used to
                             // fall out of the clause loop and be
                             // re-parsed as a query alias
                             // (`SELECT 1 ALLOW`), silently accepting

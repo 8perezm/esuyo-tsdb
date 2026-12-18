@@ -1,4 +1,4 @@
-//! Task N4b (design `NUMERIC-TYPES.md` §10.6, decision D8): the
+//! Task N4b (design the numeric-types design notes §10.6, decision D8): the
 //! `nextval` / `currval` / `setval` SQL functions.
 //!
 //! These functions need engine state (the durable sequence allocator, the

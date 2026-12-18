@@ -294,7 +294,7 @@ struct Inner {
     /// the offending record and fails startup (design §1.7/§8.4.5).
     needs_snapshot_seq: u64,
     needs_snapshot_reason: Option<String>,
-    // --- Manual-write pipeline (group commit, docs/GROUP-COMMIT-DESIGN.md §3) ---
+    // --- Manual-write pipeline (group commit, the group-commit design notes §3) ---
     /// Next positional `start_row` per `(table, date)` handed out by
     /// pipelined INSERT submissions. Seeded lazily from the physical
     /// row count whenever the pipeline is idle (see

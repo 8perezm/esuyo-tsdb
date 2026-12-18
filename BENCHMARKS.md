@@ -815,7 +815,7 @@ tracking, tiered Raft meta persistence, condvar apply waits, WAL
 `--wal-sync always` group commit). Full design, semantics
 (chunk-prefix COPY commits, deferred-coalescing wire order,
 pipeline poison/reseed + DDL barrier) and the target-by-target
-verdicts are in [`docs/INGEST.md`](docs/INGEST.md); this section
+this section
 records the measured before/after numbers only (this machine:
 Windows laptop, release build, loopback, contended host —
 repeats moved ±30–40%, so ranges are shown).
@@ -852,7 +852,7 @@ trip per row) 5,777 → 8,685 rows/s.
 | raft 3-node, 100-row, 4 clients | 31.48 ms/stmt (3,176 rows/s) | 7.46–7.87 ms/stmt (12,714–13,398 rows/s) |
 | manual `ack=replicas=1`, 100-row, 1 client | 10.22 ms/stmt | 6.24–6.54 ms/stmt |
 
-Reading the results (targets in `docs/INGEST.md`):
+Reading the results:
 
 - COPY text: 2/3 runs ≥1.0M rows/s (target 1.0M partial); COPY
   binary 0.76–1.21M rows/s missed the 1.5M target on this machine.
@@ -874,7 +874,7 @@ Reading the results (targets in `docs/INGEST.md`):
 ## Phase 7d: engine-bug fixes at scale, COPY throughput, read gaps, Raft batching + failover (laptop, loopback)
 
 Phase 7d fixes the bugs found at 1B scale and closes the remaining
-gaps (full design in `docs/INGEST.md`, `docs/RAFT.md`,
+gaps (see `docs/RAFT.md`,
 `docs/CLUSTERING.md`). Same machine class as above (Windows
 laptop, release, loopback, contended — treat absolutes as spot
 numbers; mins/medians of repeats where stated). Ours-only numbers.
@@ -1258,7 +1258,7 @@ that is the one compile-visible addition), `ResultColumn::text_at`
 / `from_symbol_ids`, `SymSnapshot::shared_arena`, and re-exports
 of `SymSnapshot` / `SharedSymbols` from the crate root.
 
-Measured on dev-02 (`miguel@192.168.5.40`), release builds,
+Measured on dev-02 (the benchmark server), release builds,
 threads 4, own generated dataset (10 daily partitions × 15M
 trades + 1.5M quotes = 165M rows, 5,000 symbols;
 `examples/bench_1b.rs gen`, dataset deleted after the runs).
@@ -1324,7 +1324,7 @@ not touch).
 
 ## Raft small-batch write throughput follow-up (raftwrites, dev-02)
 
-Measured on `miguel@192.168.5.40` with three real loopback server
+Measured on the benchmark server with three real loopback server
 processes, psycopg autocommit client threads, and the table shape
 `trades(ts TIMESTAMP, n LONG)`. Old and new release binaries were
 alternated under the same exclusive bench lock; each value below is
@@ -2070,7 +2070,7 @@ released between them.
 
 ### Machine and method
 
-- Host: `agent@192.168.5.56`, Intel Core i5-1135G7 11th Gen @ 2.40 GHz
+- Host: the benchmark laptop, Intel Core i5-1135G7 11th Gen @ 2.40 GHz
   (4 physical / 8 logical cores), 62 GiB RAM, NVMe `/dev/nvme0n1p5`
   (866 GB total, ~716 GB free), Ubuntu 24.04.1, kernel 7.0.0-44-generic,
   Rust/cargo 1.100.1.

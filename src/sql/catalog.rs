@@ -2049,7 +2049,7 @@ pub struct TableHandle {
     /// generation under the new schema (or vice versa). In-flight
     /// snapshots already acquired keep reading the old generation.
     retired: std::sync::atomic::AtomicBool,
-    /// In-place layout generation (review round 2 N2): bumped by
+    /// In-place layout generation (review N2): bumped by
     /// operations that replace the table's row contents without
     /// swapping the handle (TRUNCATE). Explicit transactions record
     /// this at statement/staging time and reject a COMMIT with
@@ -4895,7 +4895,7 @@ impl crate::Engine {
         };
         if let Some(h) = &removed {
             // A removed table is gone for new snapshot acquisitions
-            // (review round 2 N2): in-flight statements racing DROP /
+            // (review N2): in-flight statements racing DROP /
             // CREATE OR REPLACE see a retired handle and fail with
             // retryable SchemaChanged (40001) instead of a schema or
             // lookup error.

@@ -242,7 +242,7 @@ table remains refused (`0A000`; use `INSERT … ON CONFLICT`), and
 refused/publish-first. Staged and shadow data is bounded by the query
 memory limit (`53200` when exceeded, nothing staged/statement restored).
 Full semantics, including what autocommit-off drivers experience, are in
-[`docs/design/TRANSACTIONS.md`](design/TRANSACTIONS.md). See also
+the transactions section below. See also
 [Limits](#limits-and-differences-from-postgresql).
 
 On disk (standalone layout in [`README.md`](../README.md#on-disk-layout)):
@@ -757,7 +757,7 @@ the **all-zero GUID** is the NULL sentinel: SQL `NULL` is stored as all
 zeros and reads back as `NULL`. This is a deliberate deviation from
 PostgreSQL, where all zeros is an ordinary valid UUID; a genuine all-zero
 value on any write path is rejected with `22003` rather than silently
-turned into NULL. See [`docs/design/UUID.md`](design/UUID.md) for the
+turned into NULL. See [KDB-PARITY.md](KDB-PARITY.md) for the
 full rationale, the replication protocol v5 bump, and the executor notes.
 
 `SYMBOL`/`VARCHAR`/`TEXT` values share one line-per-symbol on-disk
@@ -1253,7 +1253,7 @@ psql -h 127.0.0.1 -p 5432 -U esuyo -d esuyo \
 ```
 
 The same statement works inline in a psql script (`COPY ... FROM STDIN`,
-data lines, then `\.`). [`docs/INGEST.md`](INGEST.md) documents the
+data lines, then `\.`). The COPY options are documented in this guide: they are the
 options (`FORMAT`, `DELIMITER`, `NULL`, `QUOTE`, `ESCAPE`, `HEADER`,
 `ENCODING` — `UTF8`/`SQLASCII` only — and `HEADER match`, which is for
 `COPY FROM` only) and the old-style `WITH CSV HEADER` spelling.
@@ -1573,7 +1573,7 @@ they receive the same `rebase:<table>:<seq>` control event as for
 `DELETE` and re-read the affected rows. `SAMPLE BY`, ASOF/WINDOW
 joins, `LATEST ON`, grouped/parted indexes and backup/restore all see
 the new values. Design and proof obligations:
-[`docs/design/UPDATE.md`](design/UPDATE.md).
+the updating-rows section of this guide.
 
 ## Time-series queries
 
@@ -2234,7 +2234,7 @@ bars.close_partition(Date::new(2026, 12, 11)?)?;
 #### Compressing partitions (`COMPRESS TABLE`)
 
 `COMPRESS TABLE <t> [FOR DATE 'YYYY-MM-DD']` rewrites a partition's columns
-into an immutable compressed generation (`docs/design/COMPRESSION.md`).
+into an immutable compressed generation.
 Queries read it transparently and results are byte-identical to the raw
 generation, across restarts. The statement returns a `COMPRESS TABLE` tag
 whose count is the number of partitions it **newly** compressed (0 when
@@ -2342,7 +2342,7 @@ notice says so, and a later `rollback()` repeats a warning listing
 what remains applied; check `conn.pgconn.notices` / your notice
 handler), and `commit()` of a failed block discards all changes and
 reports `ROLLBACK`, as in PostgreSQL. See
-[`docs/design/TRANSACTIONS.md`](design/TRANSACTIONS.md).
+the transactions section of this guide.
 
 ## LISTEN/NOTIFY and SELECT locking clauses
 
@@ -3589,7 +3589,7 @@ CREATE TABLE trades (
   COPY (5M rows) and single-row INSERT on a constraint-free table showed
   no regression (differences were within measurement noise; that probe
   test lived on the constraints feature branch and is not present in
-  the current tree — see `docs/constraints4.md`).
+  the current tree).
 * **Explicit transactions check at statement time.** Inside
   `BEGIN … COMMIT`, a duplicate PRIMARY KEY/UNIQUE (`23505`), a NULL
   into a NOT NULL or PRIMARY KEY column (`23502`) and a CHECK
@@ -3671,7 +3671,7 @@ each verified against the code/tests on this branch:
 - **Explicit transactions stage DML on in-memory and disk tables**
   (`INSERT`/`INSERT … SELECT`/`COPY FROM`/`UPDATE`/`DELETE`/`UPDATE …
   FROM`/`DELETE … USING`/`TRUNCATE`; see
-  [`docs/design/TRANSACTIONS.md`](design/TRANSACTIONS.md)): changes
+  the transactions section of this guide): changes
   are invisible to other sessions until `COMMIT` — atomically, across
   day partitions and across several tables in one block —
   `ROLLBACK`/disconnect/crash discard them, savepoints undo
@@ -3683,8 +3683,8 @@ each verified against the code/tests on this branch:
   journal; old binaries refuse kind 38. DDL (`CREATE`/`DROP`/`ALTER`/
   `RENAME TABLE`, `SEAL`, `COMPRESS`, `VACUUM`, …) inside a block
   still runs immediately with a `WARNING` (staged rows publish first;
-  `ROLLBACK` lists what remains applied) — transactional DDL is Phase 2
-  and not yet implemented. `COPY TO`/`SUBSCRIBE` by the owning session
+  `ROLLBACK` lists what remains applied) — transactional DDL is
+  not yet implemented. `COPY TO`/`SUBSCRIBE` by the owning session
   while rows are staged is refused (`0A000`), and `COPY FROM` into
   keyed tables remains unsupported (`0A000`). `BEGIN READ ONLY`
   pinning exists at the gateway, but the engine does not enforce
@@ -3823,8 +3823,7 @@ each verified against the code/tests on this branch:
 
 The integer/numeric families follow PostgreSQL's visible semantics except
 for the following deliberate, documented deviations (the consolidated list
-is in [`docs/design/NUMERIC-TYPES.md`](design/NUMERIC-TYPES.md#16-deviations-from-postgresql-consolidated),
-§16). Most are already described in
+are listed in the table below. Most are already described in
 [Integer, numeric and serial types](#integer-numeric-and-serial-types) and
 [Sequence functions](#sequence-functions-nextval-currval-setval); they are
 collected here so an application porting from PostgreSQL can see them in
@@ -3834,7 +3833,7 @@ one place.
 |---|---|---|
 | 1 | A signed integer type's minimum (`-32768`, `-2147483648`, `i64::MIN`) is the on-disk NULL sentinel | Writing it fails with `22003`; reading such a byte pattern yields NULL |
 | 2 | Float `NaN` stored to a column becomes the NULL sentinel (and `NOT NULL` rejects it with `23502`) | PG keeps `NaN` as a value with its own ordering; `±Infinity` is preserved here |
-| 3 | `NUMERIC(p,s)` with `p > 38` and unconstrained `numeric` columns | **Supported** since N6 (variable offset/blob tier, §5.4); the earlier `0A000` rejection is gone |
+| 3 | `NUMERIC(p,s)` with `p > 38` and unconstrained `numeric` columns | **Supported** (variable offset/blob tier); there is no `0A000` rejection |
 | 4 | `sum(real)` accumulates in `f64` and rounds at finalize | Last-bit differences from PG's float4 accumulation |
 | 5 | `stddev`/`variance` over `numeric` compute in `f64`, return `double precision` | PG returns exact `numeric` |
 | 6 | Serial sequences reserve blocks of 1024 and fsync `<data-root>/.seq` per reserve | Larger gaps than PG's default per-session cache on crash/restart; no `CACHE`/`INCREMENT` DDL, no gapless mode; `ADD COLUMN … SERIAL` unsupported |
@@ -3862,7 +3861,6 @@ against `bigint`); cross-scale and variable-tier work materialises an exact
   library use.
 - [`docs/PROTOCOL.md`](PROTOCOL.md) — wire protocol, flags, type
   mapping, catalog stubs, verified psql meta-command coverage.
-- [`docs/INGEST.md`](INGEST.md) — COPY formats/limits, batched insert.
 - [`docs/CLUSTERING.md`](CLUSTERING.md) — `CLUSTER BY`, sealing,
   parted partitions.
 - [`docs/REPLICATION.md`](REPLICATION.md) · [`docs/RAFT.md`](RAFT.md) ·

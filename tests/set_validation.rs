@@ -1,5 +1,4 @@
-//! `SET` parameter-name validation (review-wirefuzz2 L2-3,
-//! limits-batch item 3): PostgreSQL rejects an unrecognised
+//! `SET` parameter-name validation: PostgreSQL rejects an unrecognised
 //! configuration parameter with `42704`, except custom variable
 //! classes (any name containing a dot), which are stored. This
 //! server previously accepted and stored every name silently, so
@@ -112,7 +111,7 @@ mod wire {
         }
     }
 
-    /// Round-2 regression (review-limits-batch): the round-1
+    /// regression: the round-1
     /// hand-written allowlist refused 38 PostgreSQL user-settable
     /// GUCs that main and PG 18.7 accept (work_mem, jit, enable_*,
     /// ...), plus the `SET NAMES`/`SET ROLE`/`SET SESSION

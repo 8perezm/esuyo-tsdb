@@ -1,4 +1,4 @@
-//! N8 performance gates (design `NUMERIC-TYPES.md` §15/N8, §9.3).
+//! N8 performance gates (design the numeric-types design notes §15/N8, §9.3).
 //!
 //! All workloads use data on disk (Engine::open / a disk-backed server),
 //! never an in-memory engine, so the numbers reflect the real mmap path.
