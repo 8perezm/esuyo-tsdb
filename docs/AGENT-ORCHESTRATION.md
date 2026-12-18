@@ -8,6 +8,27 @@ is happening right now is `ROADMAP-V1.md`; this file is the rulebook.
 Private material (prices, benchmark numbers, usage figures, credentials) is kept
 outside the repository and is not repeated here.
 
+## 0. Current settings (the one place numbers live; edit here when the owner changes them)
+
+Everything the owner changes from time to time is in this table. No other file, scheduled reminder or brief repeats these numbers: they point here. When the owner says "increase to 8", "drop to 3", "no DeepSeek today", the leader edits this table FIRST (value, date, owner's words), then acts on it, then tells the owner what changed.
+
+| Setting | Value | Since | Owner's words / note |
+|---|---|---|---|
+| **Target number of live workers** | **6** | 2026-12-17 | "Increase sub agents to 6. Maintain 6 live sub agents at all times." (was 4) |
+| Main model for building | `opencode-go/muse-ember-1.1` (`#high` normal, `#xhigh` hardest) | 2026-12-17 | "Use Ember for most of the work" |
+| Review model | `opencode-go/hy4-flash` (`#high`) | 2026-12-17 | "Use hy4 for reviews" |
+| Last-resort model | `opencode-go/deepseek-v4.1-flash` (weekday starts only 04-06 and 10-01 UTC; weekends any time) | 2026-12-17 | "Use DeepSeek as a last resort"; not used on 2026-12-17 |
+| Approved machines | dev-02 (server), the laptop, dev-03 (details in `worker-rules/MACHINES.md`) | 2026-12-17 | |
+| Server disk floor | exactly 20 GB free, never raised | 2026-12-16 | |
+
+**How a change of the worker count works.**
+- **Raising** (for example 6 to 8): the leader launches the extra workers immediately from the queue (reviews of finished branches first, then new jobs), checking that the machines can take them (load, suite slots, disk) and says so if they cannot.
+- **Lowering** (for example 6 to 3): the leader stops refilling. Workers that are running are NOT stopped; they finish their task and report, and slots are not refilled until the live count is under the new target. The leader stops a running worker only if the owner says so.
+- **The scheduled check** (every 30 minutes) tells the leader to read this table for the target. The leader compares the live count with it at every check and every finish, and refills or holds accordingly.
+- The leader records every change in the change log below, and updates the private orchestration notes and the memory index in the same step.
+
+Change log: 2026-12-16 4 workers; 2026-12-17 6 workers; 2026-12-18 settings moved into this table.
+
 ## 1. Roles
 
 - **Owner**: decides scope, trade-offs and anything that changes behaviour a user
@@ -23,7 +44,7 @@ outside the repository and is not repeated here.
 
 ## 2. Limits
 
-- **Exactly 6 workers live at all times, never more** (owner, 2026-12-17: "Increase sub agents to 6. Maintain 6 live sub agents at all times"; it was 4 before). The leader refills a slot the moment a worker finishes: reviews of finished branches first, then merges of the old feature branches, then bugs. The scarce resource is the server (two full suites at once, disk floor), not the number of workers.
+- **The target number of live workers is set in section 0** (currently 6). The leader keeps exactly that many live at all times, never more, and refills a slot the moment a worker finishes: reviews of finished branches first, then merges, then the next most important job; it also keeps the live count equal to the target when the owner changes it. (History: 4 until 2026-12-17, then 6.)
 - **Models** (owner, 2026-12-17, after the upgrade to OpenCode Go Plus): `muse-ember-1.1` does most of the work (builds, fixes, merges, soaks, documentation), `hy4-flash` does the reviews, and `deepseek-v4.1-flash` is a last resort for the hardest problems. The paid
   ids, never the `-free` ones. **Thinking variants** are chosen with `-m provider/model#variant` (Ember: minimal, low, medium, high, xhigh, max; Hy4: none, high; DeepSeek: low, high, max): Ember `#high` normally and `#xhigh` for root-cause and concurrency work, Hy4 `#high` for reviews. The scorecard records the variant. Banned by the owner: Muse Spark, Subq Savant,
   MiMo, other DeepSeek ids.
