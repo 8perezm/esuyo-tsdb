@@ -1,0 +1,25 @@
+START Fri 18 Dec 08:50:37 UTC 2026 load:  08:50:37 up 12:00,  6 users,  load average: 0.33, 0.49, 2.12
+SHIM_RC=0
+MATRIX_FIXED_RC=0
+[verify-data] cut 29 phase 1 node 2 rc=0 heal_truncated=True :: VERIFY-DATA partitions=2 corrupt=0 root=/home/agent/bench/wt-fix-fence1-d3/pl-fixed/recon29-p1/n2
+[verify-data] cut 29 phase 1 node 3 rc=0 heal_truncated=True :: VERIFY-DATA partitions=2 corrupt=0 root=/home/agent/bench/wt-fix-fence1-d3/pl-fixed/recon29-p1/n3
+recon logs mentioning snapshot install: 0
+oracle total aged-ack checks: 314
+
+FAILURES: 0
+oracle total aged-ack checks: 314
+FAILURES: 0
+patched unsafe vote-any into /home/agent/bench/wt-fix-fence1-d3/unsafe-src/src/repl/raft.rs
+BUILD_UNSAFE_RC=0
+MATRIX_UNSAFE_RC=0
+cut 29 phase 1: converged rows=290 oracle_checked=24
+[verify-data] cut 29 phase 1 node 1 rc=0 heal_truncated=True :: VERIFY-DATA partitions=2 corrupt=0 root=/home/agent/bench/wt-fix-fence1-d3/pl-unsafe/recon29-p1/n1
+[verify-data] cut 29 phase 1 node 2 rc=0 heal_truncated=True :: VERIFY-DATA partitions=2 corrupt=0 root=/home/agent/bench/wt-fix-fence1-d3/pl-unsafe/recon29-p1/n2
+[verify-data] cut 29 phase 1 node 3 rc=0 heal_truncated=True :: VERIFY-DATA partitions=2 corrupt=0 root=/home/agent/bench/wt-fix-fence1-d3/pl-unsafe/recon29-p1/n3
+recon logs mentioning snapshot install: 0
+oracle total aged-ack checks: 313
+
+FAILURES: 0
+oracle total aged-ack checks: 313
+FAILURES: 0
+DONE_MATRIX Fri 18 Dec 08:56:33 UTC 2026
