@@ -610,7 +610,7 @@ impl RaftMeta {
 pub(crate) struct RaftMetaFile {
     path: PathBuf,
     inner: Mutex<RaftMeta>,
-    /// Serializes disk persists (wedge3 round 3). The fsync wave in
+    /// Serializes disk persists. The fsync wave in
     /// `persist_locked` runs WITHOUT `inner` held (see
     /// `persist_latest`); this lock only orders persisters against
     /// each other so a stale snapshot can never overwrite a newer
@@ -631,11 +631,17 @@ pub(crate) struct RaftMetaFile {
 #[cfg(test)]
 static TEST_PERSIST_DELAY_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-/// Serializes the three delay-injector tests against each other:
+/// Serializes the delay-injector tests against each other:
 /// the injector is process-global, so parallel tests would clobber
-/// each other's delay (observed round 4: ticker N=0 false failure).
+/// each other's delay.
 #[cfg(test)]
 static TEST_PERSIST_GATE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Test-only count of blocking-pool submissions made by
+/// `save_committed`. A not-due commit must not submit at all.
+#[cfg(test)]
+static TEST_SAVE_COMMITTED_BLOCKING_SPAWNS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
 
 impl RaftMetaFile {
     fn open(state: &ReplState) -> std::io::Result<Arc<Self>> {
@@ -722,7 +728,7 @@ impl RaftMetaFile {
     }
 
     /// Persist the latest meta WITHOUT holding `inner` across the
-    /// fsync wave (wedge3 round 3): under io saturation the
+    /// fsync wave: under io saturation the
     /// `sync_all` + rename + dir-sync in `persist_locked` can park
     /// in D-state (`jbd2_log_wait_commit`) for minutes, and every
     /// `snapshot()` / `committed_index()` / storage caller then
@@ -738,7 +744,7 @@ impl RaftMetaFile {
             Ok(g) => g,
             Err(p) => p.into_inner(),
         };
-        // Test-only injected persist latency (wedge3 round 4):
+        // Test-only injected persist latency:
         // simulates a minutes-long fsync park so the regression
         // tests can prove readers/writers do not block behind it.
         // Zero in every non-test build (the symbol does not compile).
@@ -769,35 +775,40 @@ impl RaftMetaFile {
         res
     }
 
-    /// Tiered `save_committed` (Phase 7b): update the in-memory value
-    /// on every call; persist to disk every 128 calls (or when the
-    /// committed index clears). Vote/term-leader updates still persist
-    /// immediately via [`Self::update`].
-    fn update_committed(&self, committed: Option<LogId<u64>>) -> std::io::Result<()> {
-        let due = {
-            let mut g = match self.inner.lock() {
-                Ok(g) => g,
-                Err(p) => p.into_inner(),
-            };
-            g.committed = committed;
-            let n = self
-                .committed_since_persist
-                .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-                + 1;
-            committed.is_none() || n.is_multiple_of(128)
+    /// Tiered `save_committed` (Phase 7b), in-memory half: update
+    /// the value and the since-persist counter, and report whether
+    /// a disk persist is due (every 128th call, or when the
+    /// committed index clears). This half touches no disk: it
+    /// holds `inner` only for the assignment, and `inner` is never
+    /// held across an fsync (`persist_latest` clones the snapshot
+    /// and drops `inner` before `persist_locked`), so it is safe
+    /// to run inline on an async worker. Vote/term-leader updates
+    /// still persist immediately via [`Self::update`].
+    fn note_committed(&self, committed: Option<LogId<u64>>) -> bool {
+        let mut g = match self.inner.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
         };
-        if due {
-            // Off-lock persist (see `persist_latest`): the tiered
-            // every-128th save is exactly the persist that parks
-            // under io saturation.
-            let res = self.persist_latest();
-            if res.is_ok() {
-                self.committed_since_persist
-                    .store(0, std::sync::atomic::Ordering::Relaxed);
-            }
-            return res;
+        g.committed = committed;
+        drop(g);
+        let n = self
+            .committed_since_persist
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            + 1;
+        committed.is_none() || n.is_multiple_of(128)
+    }
+
+    /// Tiered `save_committed`, disk half: persist the latest meta
+    /// (off-lock, see `persist_latest`). The since-persist counter
+    /// is reset only after a successful persist, so a failed
+    /// persist leaves the count intact for the next due save.
+    fn persist_committed_due(&self) -> std::io::Result<()> {
+        let res = self.persist_latest();
+        if res.is_ok() {
+            self.committed_since_persist
+                .store(0, std::sync::atomic::Ordering::Relaxed);
         }
-        Ok(())
+        res
     }
 }
 
@@ -1318,9 +1329,9 @@ impl RaftLogStorage<TypeConfig> for RaftLogStore {
         let v = *vote;
         let term = v.leader_id().term;
         let node = v.leader_id().node_id;
-        // Off the async worker (wedge3 round 3): the meta persist
-        // fsyncs, and under io saturation parks in D-state — on a
-        // runtime worker that starves the Raft core itself.
+        // Off the async worker: the meta persist fsyncs, and under
+        // io saturation parks in D-state — on a runtime worker that
+        // starves the Raft core itself.
         let meta = Arc::clone(&self.meta);
         tokio::task::spawn_blocking(move || {
             meta.update(|m| {
@@ -1357,10 +1368,20 @@ impl RaftLogStorage<TypeConfig> for RaftLogStore {
         &mut self,
         committed: Option<LogId<u64>>,
     ) -> std::result::Result<(), StorageError<u64>> {
-        // Off the async worker (wedge3 round 3): tiered meta
-        // persists fsync; see `save_vote`.
+        // Tiered persistence (see `RaftMetaFile::note_committed`):
+        // most calls are a brief in-memory update with no disk
+        // work, so they return inline without a blocking-pool hop.
+        // Only a due persist (every 128th call, or a clear) fsyncs,
+        // and that runs on a blocking thread via `spawn_blocking`
+        // so the fsync parks off the async worker; the caller
+        // still awaits it before returning.
+        if !self.meta.note_committed(committed) {
+            return Ok(());
+        }
+        #[cfg(test)]
+        TEST_SAVE_COMMITTED_BLOCKING_SPAWNS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let meta = Arc::clone(&self.meta);
-        tokio::task::spawn_blocking(move || meta.update_committed(committed))
+        tokio::task::spawn_blocking(move || meta.persist_committed_due())
             .await
             .map_err(|e| {
                 StorageError::from_io_error(
@@ -1409,8 +1430,8 @@ impl RaftLogStorage<TypeConfig> for RaftLogStore {
                 }
             }
             if !additions.is_empty() {
-                // Off the async worker (wedge3 round 3): the meta
-                // persist fsyncs; see `save_vote`.
+                // Off the async worker: the meta persist fsyncs;
+                // see `save_vote`.
                 let meta = Arc::clone(&self.meta);
                 let persist = tokio::task::spawn_blocking(move || {
                     meta.update(|m| {
@@ -1574,7 +1595,7 @@ impl RaftLogStorage<TypeConfig> for RaftLogStore {
         // in wal-seq terms; log_id.index == 0 clears the whole log.
         // Blocking WAL fs work runs on a blocking thread: running it
         // inline parks an async worker (the Raft core task) for the
-        // full unlink/fsync duration (wedge3 audit).
+        // full unlink/fsync duration.
         let joined = tokio::task::spawn_blocking(move || wal.truncate_after(log_id.index)).await;
         match joined {
             Ok(r) => r.map_err(|e| {
@@ -1636,7 +1657,7 @@ impl RaftLogStorage<TypeConfig> for RaftLogStore {
         // Blocking side effects (state fsync, meta fsync, WAL
         // compaction unlinks) on a blocking thread, in the same
         // order: inline they park the Raft core's async worker for
-        // the full fsync duration (wedge3 audit).
+        // the full fsync duration.
         let state = Arc::clone(&self.state);
         let meta = Arc::clone(&self.meta);
         let joined = tokio::task::spawn_blocking(move || {
@@ -3902,7 +3923,7 @@ fn raft_write_batch_max() -> usize {
 /// latency per write under load (nothing when idle past the
 /// first arrival). `ESUYO_RAFT_WRITE_BATCH_MS=0` = drain-only.
 ///
-/// Default 0.5 ms (round-2 small-insert retune, was 2 ms): on the
+/// Default 0.5 ms (small-insert retune, was 2 ms): on the
 /// bench host the 2 ms cap was hit on almost every round (writers
 /// trickle in >0.5 ms apart, so the quiet period below rarely
 /// fired), putting ~2 ms of pure collection latency on a ~4.5 ms
@@ -3938,7 +3959,7 @@ fn raft_write_batch_window() -> Duration {
 /// burst goes quiet the round is complete and waiting out the rest
 /// of the fixed window is pure added latency on every round (the
 /// old fixed 2 ms wait cost ~2 ms of every ~5 ms commit round at
-/// 8 clients). Default 0.1 ms (round-2 retune, was 0.5 ms — see
+/// 8 clients). Default 0.1 ms (retuned, was 0.5 ms — see
 /// `raft_write_batch_window`): with the 0.5 ms hard window the
 /// quiet period is the usual stop, keeping collection latency
 /// near the burst-arrival spacing. A straggler arriving after the quiet gap simply
@@ -4927,7 +4948,7 @@ fn preserve_damaged_log(wal_dir: &std::path::Path) -> Result<std::path::PathBuf>
 /// smallest-id bootstrap node's `initialize()` call is skipped —
 /// and a node with no membership is a learner that neither
 /// campaigns nor counts votes, so no election ever happens (the
-/// round-3 review's `raft-new-cluster-from-backup` failure: the
+/// `raft-new-cluster-from-backup` failure this fixes: the
 /// base was seeded, `membership` stayed null, and no leader was
 /// elected). The configured peer set is exactly what
 /// `initialize()` would have installed, so seeding it (at the base
@@ -5540,7 +5561,7 @@ mod tests {
         // node with a log id as already initialized, so without a
         // persisted membership the bootstrap `initialize()` is
         // skipped and the node (a learner with no voters) can never
-        // campaign — the round-3 new-cluster deadlock.
+        // campaign — the new-cluster-from-backup deadlock.
         let seeded = snap.membership.expect("membership must be seeded");
         assert_eq!(seeded.log_id(), &Some(lid));
         let voters: Vec<u64> = seeded.voter_ids().collect();
@@ -5632,7 +5653,7 @@ mod tests {
             .expect("persist after disarm");
     }
 
-    /// RAII guard for the injected persist delay (round-4 tests).
+    /// RAII guard for the injected persist delay.
     #[cfg(test)]
     struct PersistDelayGuard;
     #[cfg(test)]
@@ -5649,7 +5670,7 @@ mod tests {
         }
     }
 
-    /// Round-4 regression (a): while a persist is parked in its
+    /// Regression (a): while a persist is parked in its
     /// (injected) fsync, `snapshot()`/`committed_index()` must not
     /// block behind the meta mutex. N = reader iterations measured.
     #[test]
@@ -5686,7 +5707,7 @@ mod tests {
         );
     }
 
-    /// Round-4 regression (b): concurrent updates serialize; the
+    /// Regression (b): concurrent updates serialize; the
     /// LAST applied value wins in the persisted file (no lost
     /// update, no stale overwrite). N = total updates.
     #[test]
@@ -5726,7 +5747,7 @@ mod tests {
         assert_eq!(purged.index, 199, "last update must win (no lost update)");
     }
 
-    /// Round-4 regression (c): `save_vote` on a current-thread
+    /// Regression (c): `save_vote` on a current-thread
     /// runtime must not occupy the worker during its persist — a
     /// 10 ms ticker task keeps advancing while the persist sleeps.
     /// N = ticker ticks during save_vote.
@@ -5772,6 +5793,111 @@ mod tests {
         let snap = meta.snapshot();
         assert_eq!(snap.vote, Some(Vote::new_committed(9, 1)));
         assert_eq!(snap.term_leaders.get(&9), Some(&1));
+    }
+
+    /// Regression (d): a not-due `save_committed` must not enter
+    /// the blocking pool. With a 1.5 s injected persist delay, 127
+    /// not-due calls return inline (committed visible immediately,
+    /// nothing persisted, zero blocking submissions); the 128th
+    /// (due) call goes through the blocking persist and is awaited
+    /// to completion. N = not-due calls examined.
+    #[test]
+    fn save_committed_not_due_skips_blocking_pool() {
+        let _gate = TEST_PERSIST_GATE.lock().unwrap_or_else(|p| p.into_inner());
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().join("data");
+        std::fs::create_dir_all(&root).expect("root");
+        let (_engine, state) = make_engine_and_state(&root, 1);
+        let meta = RaftMetaFile::open(&state).expect("meta open");
+        let mut store = RaftLogStore::new(Arc::clone(&state), Arc::clone(&meta));
+        TEST_SAVE_COMMITTED_BLOCKING_SPAWNS.store(0, std::sync::atomic::Ordering::Relaxed);
+        let _delay = PersistDelayGuard::set(1500);
+        use openraft::storage::RaftLogStorage as _;
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
+        let (
+            not_due_elapsed,
+            spawns_after_not_due,
+            persisted_after_not_due,
+            due_elapsed,
+            spawns_after_due,
+        ) = rt.block_on(async {
+            let t0 = std::time::Instant::now();
+            for i in 1..=127u64 {
+                store
+                    .save_committed(Some(make_log_id(1, 1, i)))
+                    .await
+                    .expect("not-due save_committed");
+            }
+            let not_due_elapsed = t0.elapsed();
+            let spawns_after_not_due =
+                TEST_SAVE_COMMITTED_BLOCKING_SPAWNS.load(std::sync::atomic::Ordering::Relaxed);
+            let persisted_after_not_due = RaftMetaFile::open(&state)
+                .expect("meta reopen")
+                .snapshot()
+                .committed;
+            let t1 = std::time::Instant::now();
+            store
+                .save_committed(Some(make_log_id(1, 1, 128)))
+                .await
+                .expect("due save_committed");
+            let due_elapsed = t1.elapsed();
+            let spawns_after_due =
+                TEST_SAVE_COMMITTED_BLOCKING_SPAWNS.load(std::sync::atomic::Ordering::Relaxed);
+            (
+                not_due_elapsed,
+                spawns_after_not_due,
+                persisted_after_not_due,
+                due_elapsed,
+                spawns_after_due,
+            )
+        });
+        // The 127 not-due calls changed only memory: visible
+        // immediately, nothing on disk, no blocking submission —
+        // and all of it far under the 1.5 s persist delay.
+        assert_eq!(meta.committed_index(), 128, "128th (due) call applied");
+        assert_eq!(
+            spawns_after_not_due, 0,
+            "not-due save_committed entered the blocking pool"
+        );
+        assert!(
+            not_due_elapsed < Duration::from_millis(500),
+            "127 not-due calls took {not_due_elapsed:?} (persist delay is 1.5 s)"
+        );
+        assert_eq!(
+            persisted_after_not_due, None,
+            "a not-due save_committed must not persist"
+        );
+        // The due call submitted exactly once and was awaited
+        // through the injected persist delay.
+        assert_eq!(
+            spawns_after_due, 1,
+            "due save_committed must submit exactly one blocking persist"
+        );
+        assert!(
+            due_elapsed >= Duration::from_millis(1000),
+            "due save_committed returned after {due_elapsed:?}, before its 1.5 s persist"
+        );
+        // The persisted file now holds the due value, and the
+        // since-persist counter reset after that successful persist.
+        let reopened = RaftMetaFile::open(&state).expect("meta reopen");
+        assert_eq!(
+            reopened.snapshot().committed,
+            Some(make_log_id(1, 1, 128)),
+            "due persist must be durable"
+        );
+        assert_eq!(
+            meta.committed_since_persist
+                .load(std::sync::atomic::Ordering::Relaxed),
+            0,
+            "counter must reset only after a successful persist"
+        );
+        println!(
+            "save_committed not-due: N=127 elapsed={not_due_elapsed:?} spawns={spawns_after_not_due}; \
+             due elapsed={due_elapsed:?} spawns_total={spawns_after_due}"
+        );
     }
 
     /// Regression (killed-node restart, exact field signature):
