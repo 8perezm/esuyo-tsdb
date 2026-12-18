@@ -332,7 +332,7 @@ impl Drop for LimitOverride {
 }
 
 /// The per-statement limit currently installed on this thread, if
-/// any. Explicit-transaction staging (design `TRANSACTIONS.md`) reads
+/// any. Explicit-transaction staging (design the transactions design notes) reads
 /// this to bound its retained buffer by the same budget a single
 /// statement would get; `None` outside a guarded statement.
 pub(crate) fn current_limit() -> Option<u64> {
@@ -380,7 +380,7 @@ mod tests {
 
     #[test]
     fn default_limits_are_capped_at_4gib() {
-        // Round 4 (B2): defaults are min(RAM/8, 4 GiB) per query and
+        // (B2): defaults are min(RAM/8, 4 GiB) per query and
         // min(RAM/4, 4 GiB) in total - never the old RAM/2 / 3RAM/4.
         assert!(default_query_limit() <= 4 * 1024 * 1024 * 1024);
         assert!(default_total_limit() <= 4 * 1024 * 1024 * 1024);

@@ -1246,7 +1246,7 @@ async fn transactions_pinning_and_aborted_state() {
     )
     .await
     .expect("tx insert");
-    // Real transactions (docs/design/TRANSACTIONS.md): the block's
+    // Real transactions (see the TRANSACTIONS design notes): the block's
     // own session reads its staged rows back — the count includes
     // the staged insert (2 seeded + 1 staged) — while the row is
     // still invisible outside the block until COMMIT.

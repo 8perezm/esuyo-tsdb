@@ -1,4 +1,4 @@
-//! Leader-side serial sequence allocation (design `NUMERIC-TYPES.md` §10).
+//! Leader-side serial sequence allocation (design the numeric-types design notes §10).
 //!
 //! A serial column's `ColumnDefault::NextVal(seq_id)` is materialised into a
 //! concrete value on the leader *before* rows are built. The allocator keeps

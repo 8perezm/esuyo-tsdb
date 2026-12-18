@@ -1,5 +1,0 @@
-source: C:\Users\miguel\AppData\Local\Temp\opencode\dryrun-fix3\pg_compat\src\sql\pg_compat.rs  module: crate::sql::pg_compat
-files written under: C:\Users\miguel\AppData\Local\Temp\opencode\dryrun-fix3\pg_compat\src\sql\pg_compat
-unmapped items -> rest: 60 (listed in C:\Users\miguel\AppData\Local\Temp\opencode\dryrun-fix3\pg_compat\src\sql\pg_compat.proof.json manifest / edits)
-LINE-MULTISET proof: PASS N=13522 source non-blank lines, 13697 after, added=178 removed=3 visibility_edits=133 path_rewrites=47
-ITEM-SET proof: PASS N=311 items before, 311 after

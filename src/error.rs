@@ -311,7 +311,7 @@ pub enum Error {
 
     /// A `RELEASE SAVEPOINT` / `ROLLBACK TO SAVEPOINT` named a
     /// savepoint that does not exist in the current explicit
-    /// transaction block (design `TRANSACTIONS.md`). Surfaced over
+    /// transaction block (design the transactions design notes). Surfaced over
     /// PostgreSQL as SQLSTATE `3B001` (invalid_savepoint_specification).
     #[error("savepoint {0:?} does not exist")]
     InvalidSavepoint(String),

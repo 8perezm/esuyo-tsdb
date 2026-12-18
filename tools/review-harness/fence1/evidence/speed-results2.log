@@ -1,0 +1,17 @@
+RESULT label=fixed-1 bin=release secs=5.214 rows/s=3836.0 count=20000 load1=1.63 load_ok=True run=0
+RESULT label=main-1 bin=release secs=5.122 rows/s=3905.1 count=20000 load1=1.58 load_ok=True run=1
+RESULT label=fixed-2 bin=release secs=5.172 rows/s=3867.0 count=20000 load1=1.50 load_ok=True run=2
+RESULT label=main-2 bin=release secs=5.133 rows/s=3896.6 count=20000 load1=1.46 load_ok=True run=3
+RESULT label=fixed-3 bin=release secs=5.076 rows/s=3940.3 count=20000 load1=1.50 load_ok=True run=4
+RESULT label=main-3 bin=release secs=5.101 rows/s=3921.1 count=20000 load1=1.46 load_ok=True run=5
+RESULT label=fixed-4 bin=release secs=5.125 rows/s=3902.8 count=20000 load1=1.42 load_ok=True run=6
+RESULT label=main-4 bin=release secs=5.200 rows/s=3846.1 count=20000 load1=1.63 load_ok=True run=7
+RESULT label=fixed-5 bin=release secs=5.105 rows/s=3917.8 count=20000 load1=1.58 load_ok=True run=8
+RESULT label=main-5 bin=release secs=5.140 rows/s=3890.7 count=20000 load1=1.53 load_ok=True run=9
+RESULT label=fixed-6 bin=release secs=5.123 rows/s=3904.0 count=20000 load1=1.62 load_ok=True run=10
+RESULT label=main-6 bin=release secs=5.097 rows/s=3924.1 count=20000 load1=1.65 load_ok=True run=11
+RESULT label=fixed-7 bin=release secs=5.117 rows/s=3908.9 count=20000 load1=1.60 load_ok=True run=12
+RESULT label=main-7 bin=release secs=5.142 rows/s=3889.2 count=20000 load1=1.55 load_ok=True run=13
+RESULT label=ctl-main-a bin=release secs=5.138 rows/s=3892.4 count=20000 load1=1.50 load_ok=True run=14
+RESULT label=ctl-main-b bin=release secs=5.226 rows/s=3827.0 count=20000 load1=1.46 load_ok=True run=15
+SPEED_DONE

@@ -2298,7 +2298,7 @@ fn copy_file_crc_impl(
     set_file_mode_0600(dst);
     let mut hasher = Crc32c::new();
     let mut prefix_hasher = Crc32c::new();
-    // Round-5 HIGH B: when the recorded prefix covers the whole file
+    // HIGH B: when the recorded prefix covers the whole file
     // (the overwhelmingly common case — sidecar recorded length ==
     // actual length), the prefix CRC *is* the full-file CRC: skip the
     // second CRC pass over every byte. Only a recorded prefix
@@ -2606,7 +2606,7 @@ struct FileOutcome {
 /// Verdict of one column file against its sidecar entry (if any),
 /// with the online live re-check for staged-short/missing files.
 ///
-/// Round-5 HIGH A: a missing/short staged file whose generation is
+/// HIGH A: a missing/short staged file whose generation is
 /// *unchanged* in the live tree is corruption (the live re-check
 /// finds the same absence, or the live file itself is short/bad) —
 /// never silently shipped. The live re-check only rescues a staged
@@ -2628,7 +2628,7 @@ fn check_source_file(job: &SourceFileJob) -> OpsResult<FileOutcome> {
     let Some((recorded_len, recorded_crc)) = job.entry else {
         // No sidecar entry covers this file.
         return match (actual_len, job.compressed) {
-            // Round-5 HIGH A: a zero-length schema column in a
+            // HIGH A: a zero-length schema column in a
             // data-bearing partition is truncation, not an empty
             // placeholder — the sibling columns prove rows exist.
             // (`~var` blobs exempt: all-empty variable values
@@ -2765,7 +2765,7 @@ fn check_source_file(job: &SourceFileJob) -> OpsResult<FileOutcome> {
     }
 }
 
-/// Worker count for backup/verify parallelism (review-backup5 F2).
+/// Worker count for backup/verify parallelism.
 ///
 /// The round-5 parallelization used rayon's global pool, which
 /// defaults to one thread per core: on a live node an online backup
@@ -3033,7 +3033,7 @@ pub fn backup_data_dir_allow_corrupt(
         let name = rel.rsplit('/').next().unwrap_or(rel.as_str());
         !crate::partition::is_checksums_staging_name(name)
     });
-    // Round-3 MED / round-5 HIGH B: refuse to silently ship a source
+    // MED / round-5 HIGH B: refuse to silently ship a source
     // whose column files fail their `.checksums` sidecars — but do
     // it without a second read pass. Sidecar/schema *metadata* is
     // collected up front (MISSING files and malformed sidecars are
@@ -3108,7 +3108,7 @@ pub fn backup_data_dir_allow_corrupt(
                     .map(|m| m.len() == 0)
                     .unwrap_or(false)
             {
-                // Round-5 HIGH A: present-but-zero-length schema
+                // HIGH A: present-but-zero-length schema
                 // column with no sidecar entry, beside data-bearing
                 // siblings — truncation. Refused pre-copy (strict) or
                 // marked (allow-corrupt) exactly like a missing file.
@@ -3148,7 +3148,7 @@ pub fn backup_data_dir_allow_corrupt(
         unverified_partitions,
         ..SourceCheck::default()
     };
-    // Round-5 HIGH B: copy files in parallel. The fused
+    // HIGH B: copy files in parallel. The fused
     // copy+prefix-verify pass is CPU-bound (CRC32C + SHA-256 per
     // byte) and the file set is independent per file; sequential
     // copying left every core but one idle on multi-GiB trees.
@@ -3915,7 +3915,7 @@ fn verify_tree(data_root: &Path, manifest: &Manifest) -> OpsResult<()> {
         }
         hash_jobs.push((f, p));
     }
-    // Round-5 HIGH B: hash files in parallel (the post-write verify
+    // HIGH B: hash files in parallel (the post-write verify
     // of a multi-GiB backup otherwise re-reads the whole tree
     // CRC+SHA256-serially, dominating backup wall time). Verdicts
     // are still rendered in manifest order: the first error or
@@ -4044,7 +4044,7 @@ fn scan_effective_missing_columns(resolved: &ResolvedBackup) -> OpsResult<Vec<St
                         "{rel_file} (missing from backup; listed in .schema)"
                     ));
                 }
-                // Round-5 HIGH A: a zero-length column is truncation
+                // HIGH A: a zero-length column is truncation
                 // when its sidecar entry records bytes, or (with no
                 // entry covering it) when sibling evidence proves the
                 // partition carries rows. A recorded 0 is decisive
@@ -4081,7 +4081,7 @@ fn scan_effective_missing_columns(resolved: &ResolvedBackup) -> OpsResult<Vec<St
 pub fn verify_backup(backup_dir: &Path) -> OpsResult<VerifyReport> {
     let resolved = resolve_chain(backup_dir)?;
     verify_resolved(&resolved)?;
-    // Round-5 HIGH A: a backup whose effective set lacks a
+    // HIGH A: a backup whose effective set lacks a
     // schema-listed column file is refused even when it carries no
     // `source_corrupt` mark (pre-fix online backups). Missing
     // columns already covered by a mark keep the marked-backup
@@ -4177,7 +4177,7 @@ fn restore_backup_inner(
         )));
     }
     verify_resolved(&resolved)?;
-    // Round-5 HIGH A: refuse an unmarked backup missing a
+    // HIGH A: refuse an unmarked backup missing a
     // schema-listed column file before the target is touched
     // (marked backups are refused above unless allow-corrupt).
     if !allow_corrupt {
@@ -4382,7 +4382,7 @@ fn table_stats_for(
             }
             Ok(_) => (0, crc32c(b"")),
             Err(e) if strict => {
-                // Round-5 HIGH A: a failed scan (e.g. a missing
+                // HIGH A: a failed scan (e.g. a missing
                 // column file in the tree being measured) must fail
                 // loudly in deep verify — recording (0, empty-CRC)
                 // there let a backup missing a whole column
@@ -4526,7 +4526,7 @@ pub fn backup_online(
             // HIGH-1/HIGH-4: a backup ships committed state only —
             // no open-transaction staging (see snapshot.rs).
             exclude_open_tx_staging: true,
-            // Round-5 HIGH A: strict backups fail at capture when a
+            // HIGH A: strict backups fail at capture when a
             // required column file is missing from the live tree;
             // ALLOW CORRUPT records them instead and the marks
             // below turn them into manifest `source_corrupt` lines.
@@ -4541,13 +4541,13 @@ pub fn backup_online(
         sync_tree_files(&staging)?;
         tighten_tree_modes(&staging);
 
-        // Round-3 MED: check the staged snapshot against the
+        // MED: check the staged snapshot against the
         // `.checksums` sidecars it shipped with (live-root fallback
         // for staged-short files; see `scan_tree_source`). Refuses
         // before any destination bytes are written unless
         // allow-corrupt, in which case the manifest marks the files.
         let mut source_check = scan_tree_source(&staging, Some(&root))?;
-        // Round-5 HIGH A: column files missing at capture (distinct
+        // HIGH A: column files missing at capture (distinct
         // from the staged scan above, which also sees them absent)
         // belong in the same marks — merged and deduped so the
         // manifest/report name each file once.

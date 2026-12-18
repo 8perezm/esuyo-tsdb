@@ -445,7 +445,7 @@ impl crate::Engine {
         // substitution path below (which produces the proper error).
         // Inside an explicit transaction block the fast path is
         // skipped so the statement stages instead of appending
-        // (TRANSACTIONS.md); autocommit pays one relaxed atomic load.
+        // (the transactions design notes); autocommit pays one relaxed atomic load.
         let fast_insert = if self.explicit_tx_is_active_current() {
             None
         } else {
@@ -5875,7 +5875,7 @@ where
 /// overflowed a 2 MiB thread stack); release builds were measured to
 /// handle 255 links on the same stack. (Set-operation legs were
 /// once allowed to 1024 in release; a 1000-leg UNION ALL aborted a
-/// tokio worker on its 2 MiB stack - review-wirefuzz H-1 - so the
+/// tokio worker on its 2 MiB stack - so the
 /// leg bound below is now the same in every profile.)
 pub(crate) const MAX_EXPR_DEPTH: usize = if cfg!(debug_assertions) { 64 } else { 256 };
 /// Absolute nesting limit (counting every AND/OR link), bounding
@@ -7021,8 +7021,7 @@ fn shape_tokens(sql: &str) -> Vec<ShapeTok<'_>> {
 
 /// Measured parser-AST cost model for query-shape `VALUES` lists
 /// (round 4, B2). A 1M-row single-column list peaks at ~3.3 GB RSS
-/// (review-wirefuzz4 matrix: 100k rows ~330 MB, 1M rows ~3.3 GB;
-/// re-measured 2026-12-17: VmHWM 3,369,704 kB for 1M rows),
+///,
 /// i.e. ~3.3 kB per row/cell for narrow literal rows - the
 /// `Vec<Vec<Expr>>` sqlparser AST, which the old flat-plan charge
 /// (~40 B/cell) missed entirely. The estimate is
@@ -7072,7 +7071,7 @@ fn check_values_row_cap(toks: &[ShapeTok]) -> Result<u64> {
     let mut base: i64 = 0;
     let mut in_row = false;
     let mut rows: usize = 0;
-    // Round-4 AST estimate accumulators, summed over all lists.
+    // AST estimate accumulators, summed over all lists.
     let mut total_rows_all: u64 = 0;
     let mut total_atoms: u64 = 0;
     let mut total_atom_bytes: u64 = 0;
@@ -12710,7 +12709,7 @@ mod tests {
 
     #[test]
     fn values_ast_estimate_matches_measured_cost_model() {
-        // Round 4 (B2): the pre-parse estimate must be in the
+        // (B2): the pre-parse estimate must be in the
         // measured ballpark (limits-batch raised the per-atom
         // constant to 4096 to cover AST + plan + execution peak:
         // rows*512 + atoms*4096 + atom bytes = ~4609 B/row here) so

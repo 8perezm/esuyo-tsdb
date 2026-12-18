@@ -470,7 +470,7 @@ fn sealed_stopped_tree(tmp: &Path) -> std::path::PathBuf {
     data
 }
 
-/// Round-3 MED (reviewer repro): truncating a sealed `qty` column
+/// MED (reviewer repro): truncating a sealed `qty` column
 /// file to 16 zero bytes must refuse the offline backup (naming the
 /// file) instead of silently shipping damaged data as valid;
 /// `--allow-corrupt` ships a manifest-marked backup that plain
@@ -561,7 +561,7 @@ fn offline_backup_refuses_bit_flipped_column() {
     assert!(!dest.exists());
 }
 
-/// Round-5 HIGH A (offline half): deleting a whole column file —
+/// HIGH A (offline half): deleting a whole column file —
 /// sealed, raw keyed or open — must refuse the offline backup
 /// naming the file, and `--allow-corrupt` ships it only marked
 /// (plain verify reports the mark + missing column, deep verify
@@ -654,7 +654,7 @@ fn nonempty_files(root: &Path, name: &str) -> Vec<PathBuf> {
         .collect()
 }
 
-/// Round-5 HIGH A: raw keyed and open partitions — missing and
+/// HIGH A: raw keyed and open partitions — missing and
 /// zero-length column files refuse the offline backup identically.
 #[test]
 fn offline_backup_refuses_missing_and_zero_columns_keyed_and_open() {
@@ -735,7 +735,7 @@ fn offline_backup_refuses_missing_and_zero_columns_keyed_and_open() {
     assert!(!dest4.exists());
 }
 
-/// Round-5 MED-2: prefix-only verification must be reported
+/// MED-2: prefix-only verification must be reported
 /// honestly. Extending a column past its recorded length (stale
 /// sidecar tail) and dropping a sidecar entry (stale sidecar
 /// missing a schema column) both ship — recorded bytes still
@@ -798,7 +798,7 @@ fn offline_backup_reports_partial_coverage_for_stale_sidecar() {
     );
 }
 
-/// Round-5 LOW-1 (offline half, pinned): a symlinked column file
+/// LOW-1 (offline half, pinned): a symlinked column file
 /// refuses the offline backup (the online half is covered in
 /// `backup_online.rs`).
 #[cfg(unix)]

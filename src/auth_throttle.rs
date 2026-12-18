@@ -1,5 +1,4 @@
-//! Authentication attempt throttling (review-wirefuzz M-4, redesigned
-//! in rounds 4-6 - see `docs/design/AUTH-THROTTLE.md`).
+//! Authentication attempt throttling.
 //!
 //! Every password-bearing door (PostgreSQL wire, gateway, replication
 //! handshake) shares this tracker. The invariant is: **only a verified
@@ -26,7 +25,7 @@
 //!   Registered only after a verified failure, for the presented
 //!   username whether or not it exists (no enumeration oracle).
 //!
-//! Round 6 parked-socket design (review-wirefuzz6):
+//! Parked-socket design:
 //!
 //! * A delayed failure releases the connection's `max_connections`
 //!   permit **before** sleeping (see callers), so parked sockets do not
@@ -218,7 +217,7 @@ pub fn config_from_env() -> ThrottleConfig {
             cfg.enabled = false;
         }
     }
-    // Round 6 (LOW): never truncate a u64 through a cast. Every knob
+    // (LOW): never truncate a u64 through a cast. Every knob
     // is bounded before conversion; an absurd (out-of-range or
     // unparsable) value is rejected with a log line and the compiled
     // default is kept.
@@ -272,7 +271,7 @@ pub fn config_from_env() -> ThrottleConfig {
 }
 
 /// Legacy too-many-attempts message (rounds 3-5 immediate refusal).
-/// Round 6 never returns an immediate refusal after a verified failure
+/// never returns an immediate refusal after a verified failure
 /// (`DropAfter` closes silently at the horizon instead); kept only so
 /// external callers/tests importing the constant still compile.
 pub const TOO_MANY_ATTEMPTS_MESSAGE: &str = "too many authentication attempts; retry later";
@@ -304,7 +303,7 @@ struct GlobalFailState {
     /// Parked failures for this global key, across all source IPs.
     outstanding: u32,
     last_seen: Instant,
-    /// Round 6 GCRA slot time: time of the last scheduled parked
+    /// GCRA slot time: time of the last scheduled parked
     /// failure answer. The next parked failure is answered one
     /// interval later (clamped to the horizon).
     next_slot: Instant,
@@ -577,7 +576,7 @@ impl AuthThrottle {
     /// Scoped claim used by the replication door: delays/queues are
     /// keyed by the source address (`global_key`), with the
     /// unauthenticated `node_id` only an additional pair dimension -
-    /// never the sole key (round 6 MEDIUM fix).
+    /// never the sole key (MEDIUM fix).
     pub fn claim_failure_scoped(
         &self,
         ip: IpAddr,
@@ -1461,7 +1460,7 @@ mod tests {
 
     #[test]
     fn env_values_are_bounded_before_cast() {
-        // 2^32 must not truncate to 0 (round 6 LOW).
+        // 2^32 must not truncate to 0 (LOW).
         assert_eq!(
             parse_bounded_env_value("X", "4294967296", 1, 1_000_000),
             None

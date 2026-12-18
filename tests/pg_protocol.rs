@@ -1094,7 +1094,7 @@ async fn transaction_status_bytes_and_failed_transaction() {
     assert_eq!(ready_status(&msgs), Some(b'T'));
 
     // A write inside the transaction stages invisibly (real
-    // transactions, docs/design/TRANSACTIONS.md).
+    // transactions, the TRANSACTIONS design notes).
     let msgs = raw_simple(
         &mut stream,
         "INSERT INTO trades VALUES ('2026-12-11 14:00:00', 'NVDA', 100.0, 1, true)",
@@ -1114,7 +1114,7 @@ async fn transaction_status_bytes_and_failed_transaction() {
     assert_eq!(ready_status(&msgs), Some(b'E'));
 
     // ROLLBACK ends the block -> 'I' and discards the staged INSERT
-    // (real transactions, docs/design/TRANSACTIONS.md).
+    // (real transactions, the TRANSACTIONS design notes).
     let msgs = raw_simple(&mut stream, "ROLLBACK").await;
     assert_eq!(ready_status(&msgs), Some(b'I'), "{msgs:?}");
     let msgs = raw_simple(

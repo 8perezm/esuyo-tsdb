@@ -84,14 +84,14 @@
 //!   `LIMIT n > 1` is *not* a first-row lookup: as in PostgreSQL a
 //!   scalar subquery returning more than one row raises `21000`, so
 //!   it is handled by the cardinality planner (`plan_scalar_cardinality`)
-//!   with or without an ORDER BY (see D3 in `docs/review-correlated.md`).
+//!   with or without an ORDER BY.
 //! * `EXISTS` accepts a *single* mixed comparison conjunct
 //!   (`q.bid > t.px`, `q.bid <> t.px`): the inner side is aggregated
 //!   extremally per key and the comparison moves to the join `ON`.
 //!   Two or more non-equality mixed conjuncts cannot be decided from
 //!   independent per-column extrema (different inner rows could satisfy
 //!   each one), so they are refused with `0A000` rather than answering
-//!   wrongly (see D2 in `docs/review-correlated.md`).
+//!   wrongly.
 //! * Correlated subqueries in `HAVING`, `ORDER BY` and inner
 //!   `JOIN ... ON` decorrelate like the SELECT-list/WHERE positions
 //!   (grouped outer selects require the correlation keys in
@@ -106,7 +106,7 @@
 //!   projection is the exception: it always yields exactly one row
 //!   even over an empty group, so the decorrelated join is a LEFT join
 //!   and a bare `count(...)` is coalesced to `0` on the null-extended
-//!   row (see D1 in `docs/review-correlated.md`).
+//!   row.
 //!
 //! The pg_compat catalog-only rewrite that remains after this pass
 //! keeps its older, uniqueness-assuming behaviour for virtual-catalog
@@ -2253,7 +2253,7 @@ fn plan_exists(
     // one row has `v = NULL` and another `d = NULL`), so combining
     // independent MIN/MAX summaries would silently answer TRUE where
     // PostgreSQL answers FALSE. Decline instead: the post-pass refuses
-    // with 0A000, which is safe (D2 in docs/review-correlated.md).
+    // with 0A000, which is safe.
     if info.mixed.len() > 1 {
         return None;
     }
@@ -2480,7 +2480,7 @@ fn plan_scalar(
 /// `LIMIT n > 1` with offset 0 is handled here by counting rows:
 /// when at most one row qualifies the limit cannot change the value,
 /// and when more qualify PostgreSQL raises 21000 regardless of `n`
-/// (with or without ORDER BY — D3 in docs/review-correlated.md).
+/// (with or without ORDER BY).
 fn plan_scalar_cardinality(
     cand: &sast::Expr,
     sel: &sast::Select,

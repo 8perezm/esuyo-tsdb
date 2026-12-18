@@ -1,5 +1,0 @@
-source: C:\Users\miguel\AppData\Local\Temp\opencode\dryrun-fix1\exec\src\sql\exec.rs  module: crate::sql::exec
-files written under: C:\Users\miguel\AppData\Local\Temp\opencode\dryrun-fix1\exec\src\sql\exec
-unmapped items -> rest: 120 (listed in C:\Users\miguel\AppData\Local\Temp\opencode\dryrun-fix1\exec\src\sql\exec.proof.json manifest / edits)
-LINE-MULTISET proof: PASS N=52812 source non-blank lines, 53449 after, added=640 removed=3 visibility_edits=695 path_rewrites=296
-ITEM-SET proof: PASS N=1005 items before, 1005 after

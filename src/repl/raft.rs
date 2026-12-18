@@ -582,6 +582,17 @@ struct RaftMeta {
     /// or let it lead on divergent data.
     #[serde(default)]
     fenced: bool,
+    /// Highest log id this node had provably committed (or covered
+    /// by purge/snapshot) before a damaged-log reset fenced it.
+    /// `committed` itself is cleared by the reset (Openraft must
+    /// not seed a commit index its empty log cannot back), so the
+    /// remembered commit point lives here while fenced: it is the
+    /// threshold a candidate's log must cover before this node may
+    /// grant it a vote (see `fenced_may_vote`). Cleared when the
+    /// fence lifts. Absent on nodes fenced by older binaries
+    /// (legacy: such a node never votes, exactly as before).
+    #[serde(default)]
+    fenced_committed: Option<LogId<u64>>,
     /// term -> leader node id, recorded on every log append BEFORE
     /// the WAL write. WAL records carry only the term, but Openraft
     /// `LogId`s also carry the proposing leader's node id and must
@@ -1562,7 +1573,7 @@ impl RaftLogStorage<TypeConfig> for RaftLogStore {
 /// replication task finished, install finished). This replaces the
 /// whole-database `Vec<u8>` snapshot data: memory is bounded by the
 /// chunk size, never by the data set (see
-/// `docs/design/RAFT-SNAPSHOT-STREAMING.md`).
+/// the RAFT-SNAPSHOT-STREAMING design notes).
 #[derive(Debug, Clone)]
 pub struct FileSnapshotData {
     inner: Arc<FileSnapshotFile>,
@@ -3682,7 +3693,10 @@ impl RaftRuntime {
                 && fence_can_lift(leader_term, leader_commit, matched)
             {
                 self.meta
-                    .update(|m| m.fenced = false)
+                    .update(|m| {
+                        m.fenced = false;
+                        m.fenced_committed = None;
+                    })
                     .map_err(|e| format!("persist fence lift: {e}"))?;
                 self.raft.runtime_config().elect(true);
             }
@@ -3691,22 +3705,46 @@ impl RaftRuntime {
         } else if ty == net::MSG_RAFT_VOTE_REQ {
             let rpc: openraft::raft::VoteRequest<u64> =
                 serde_json::from_slice(body).map_err(|e| format!("bad vote rpc: {e}"))?;
-            if self.meta.snapshot().fenced {
-                // Fenced (damaged-log reset): never grant a vote.
-                // With an empty log this node would grant to any
-                // candidate, and in a 3-node cluster that vote can
-                // be the majority-maker for a stale candidate
-                // missing committed entries (the node that held a
-                // committed copy is exactly the one whose disk was
-                // damaged). AppendEntries/snapshot RPCs still flow
-                // so the leader can heal the node; the fence lifts
-                // once its log reaches the leader's commit index.
-                let vote = self.meta.snapshot().vote.unwrap_or_default();
+            let meta_snap = self.meta.snapshot();
+            if meta_snap.fenced
+                && !fenced_may_vote(
+                    meta_snap.fenced_committed,
+                    meta_snap.vote,
+                    rpc.last_log_id,
+                    rpc.vote,
+                )
+            {
+                // Fenced (damaged-log reset): refuse the vote unless
+                // the candidate's log covers this node's remembered
+                // commit point (`fenced_may_vote`). With an empty log
+                // this node would otherwise grant to any candidate,
+                // and in a 3-node cluster that vote can be the
+                // majority-maker for a stale candidate missing
+                // committed entries (the node that held a committed
+                // copy is exactly the one whose disk was damaged).
+                // AppendEntries/snapshot RPCs still flow so the
+                // leader can heal the node; the fence lifts once its
+                // log reaches the leader's commit index.
+                //
+                // The covering-candidate exception is what breaks
+                // the 2-node circular deadlock: the survivor needs
+                // this node's vote to elect itself leader, and this
+                // node needs that leader's AppendEntries to unfence.
+                // A candidate whose log covers the fence point
+                // provably contains every entry this node committed
+                // before the damage, so its election cannot lose
+                // committed data (see `fenced_may_vote`).
+                let vote = meta_snap.vote.unwrap_or_default();
                 let res: std::result::Result<openraft::raft::VoteResponse<u64>, RaftError<u64>> =
                     Ok(openraft::raft::VoteResponse::new(vote, None, false));
                 let payload = serde_json::to_vec(&res).map_err(|e| e.to_string())?;
                 return Ok((net::MSG_RAFT_VOTE_RESP, payload));
             }
+            // Unfenced, or fenced-but-covering-candidate: fall
+            // through to the Raft core, which applies its own term /
+            // never-vote-twice / log-comparison rules. Granting
+            // here does not lift the fence (no campaigning until
+            // healed via AppendEntries, above).
             let res = self.raft.vote(rpc).await;
             let payload = serde_json::to_vec(&res).map_err(|e| e.to_string())?;
             Ok((net::MSG_RAFT_VOTE_RESP, payload))
@@ -4586,6 +4624,88 @@ fn fence_can_lift(
     }
 }
 
+/// Whether a fenced (damaged-log reset) node may grant its vote to
+/// this candidate. The node's own log is empty, so the ordinary
+/// election restriction ("candidate log at least as up-to-date as
+/// mine") is vacuous and must not be consulted: the remembered
+/// fence commit point (`fenced_committed`, the highest entry this
+/// node provably committed before the damage) takes its place.
+///
+/// Grant-eligible iff ALL of:
+///
+/// * the fence commit point is known — a node fenced by an older
+///   binary recorded none and never votes (unchanged behaviour);
+/// * the candidate presents a last log covering the point in BOTH
+///   dimensions: `index >= point.index` (its log is long enough to
+///   contain the committed entry at all) and
+///   `leader_id.term >= point.leader_id.term` (its tail is not from
+///   an older branch that predates the commit). The term condition
+///   is NOT implied by the index condition: an old, long log from
+///   before the commit point's term can be longer yet lack the
+///   committed entry, and openraft's lexicographic (term, index)
+///   comparison alone would wrongly admit a shorter log from a
+///   newer term. Component-wise coverage is strictly stronger
+///   than the standard restriction applied to the point;
+/// * the candidate's election term is not stale for this voter:
+///   newer than our recorded vote, or equal only if we already
+///   voted for this candidate (never vote twice in a term).
+///
+/// Safety: a candidate meeting the coverage test contains every
+/// entry committed up to the point. Same-term tail: log matching
+/// makes its entry at `point.index` the committed entry itself.
+/// Newer-term tail with covering index: that log was built by
+/// replication from leaders elected after the point's term; by
+/// the usual Leader Completeness induction each such leader (and
+/// hence every prefix it propagated) already contained the
+/// committed entry — the first leader lacking it could not have
+/// won an election against the majority that held it (that
+/// majority also intersects this node's committed set). So
+/// electing this candidate cannot lose a committed entry, which
+/// is exactly the failure the blanket fence refusal guards.
+/// Conversely a candidate that does not cover the point is
+/// refused, so a fenced node can never be the majority-making
+/// vote for a stale leader in 2- or 3-node (incl. joint) configs.
+///
+/// Both-fenced clusters stay deadlocked by design: neither node
+/// campaigns (outbound votes refused, `enable_elect` off), and an
+/// empty/short candidate log never covers the other's point, so
+/// no vote is ever granted — with both logs wiped there is no
+/// majority copy of committed data to elect on, and recovery is
+/// an operator action (restore one node's data/meta from backup,
+/// or re-bootstrap), never an automatic election.
+///
+/// When this returns true the caller forwards the request to the
+/// Raft core (`Raft::vote`), which re-applies its own term and
+/// never-vote-twice rules against the node's (empty) log; the
+/// coverage test above is the additional guard the empty log
+/// cannot provide. Granting a vote does NOT lift the fence: the
+/// node still cannot campaign until `fence_can_lift` via the new
+/// leader's AppendEntries.
+fn fenced_may_vote(
+    fence_point: Option<openraft::LogId<u64>>,
+    own_vote: Option<openraft::Vote<u64>>,
+    candidate_last: Option<openraft::LogId<u64>>,
+    candidate_vote: openraft::Vote<u64>,
+) -> bool {
+    let (Some(point), Some(last)) = (fence_point, candidate_last) else {
+        return false;
+    };
+    if last.index < point.index || last.leader_id.term < point.leader_id.term {
+        return false;
+    }
+    if let Some(own) = own_vote {
+        let cand_term = candidate_vote.leader_id().term;
+        let own_term = own.leader_id().term;
+        if cand_term < own_term {
+            return false;
+        }
+        if cand_term == own_term && own.leader_id().node_id != candidate_vote.leader_id().node_id {
+            return false;
+        }
+    }
+    true
+}
+
 /// Copy the log segments into `<wal>/damaged-<unix seconds>/` before
 /// they are discarded, so an operator can still recover from them.
 /// The directory lives under `wal/`, which snapshots exclude and
@@ -4648,11 +4768,18 @@ fn preserve_damaged_log(wal_dir: &std::path::Path) -> Result<std::path::PathBuf>
 /// whereas a `None` log id is exactly how pristine nodes are
 /// seeded (and join via AppendEntries) in the first place.
 /// While fenced the node
-/// neither grants nor solicits votes (see `RaftNetworkImpl::vote`
-/// and `RaftRuntime::raft_rpc`), so its empty log can never make
-/// a stale candidate electable or let it lead: election safety
-/// only ever relies on votes from nodes whose logs are true
-/// prefixes, and a fenced node contributes none until healed.
+/// never solicits votes and grants one only to a candidate whose
+/// log covers the remembered fence commit point (see
+/// `fenced_may_vote`, `RaftNetworkImpl::vote` and
+/// `RaftRuntime::raft_rpc`), so its empty log can never make a
+/// stale candidate electable or let it lead: the one exception is
+/// the covering candidate, whose log provably contains everything
+/// this node committed before the damage. The covering exception
+/// breaks the 2-node circular deadlock (survivor needs this vote
+/// to lead; this node needs its AppendEntries to unfence) without
+/// weakening that argument. A fenced node with no recorded fence
+/// point (fenced by an older binary) still contributes no votes
+/// until healed.
 /// Acknowledged data is never at risk from the reset itself:
 /// committed entries live on a quorum, and this node's copies
 /// beyond the leader's snapshot point are by construction the
@@ -4853,6 +4980,22 @@ fn reconcile_damaged_log_at_startup(state: &ReplState, meta_file: &RaftMetaFile)
         .membership
         .as_ref()
         .map(|sm| StoredMembership::new(None, sm.membership().clone()));
+    // Remember the highest provably-committed log id before it is
+    // cleared below: while fenced, this is the coverage threshold
+    // a candidate must meet to earn this node's vote
+    // (`fenced_may_vote`). Every candidate source was, at some
+    // point, a majority-committed entry on this node. A point
+    // recorded by an earlier fence survives a re-trigger.
+    let fence_point = [
+        meta.committed,
+        meta.purged,
+        meta.snapshot,
+        meta.snapshot_installed,
+        meta.fenced_committed,
+    ]
+    .into_iter()
+    .flatten()
+    .max_by(|a, b| (a.index, a.leader_id.term).cmp(&(b.index, b.leader_id.term)));
     meta_file.update(|m| {
         m.committed = None;
         m.purged = None;
@@ -4860,6 +5003,7 @@ fn reconcile_damaged_log_at_startup(state: &ReplState, meta_file: &RaftMetaFile)
         m.snapshot_installed = None;
         m.membership = membership.clone();
         m.fenced = true;
+        m.fenced_committed = fence_point;
     })?;
     Ok(())
 }
@@ -5528,6 +5672,10 @@ mod tests {
 
         let after = meta.snapshot();
         assert!(after.fenced, "reset must fence the node");
+        // fence1: the pre-damage committed point (index 9 > purged
+        // 5) is remembered separately even though `committed` is
+        // cleared for Openraft seeding.
+        assert_eq!(after.fenced_committed, Some(make_log_id(1, 1, 9)));
         assert_eq!(after.committed, None);
         assert_eq!(after.purged, None);
         assert_eq!(after.snapshot, None);
@@ -5633,6 +5781,128 @@ mod tests {
         assert!(!super::fence_can_lift(3, Some(id(3, 100)), None));
     }
 
+    /// fence1: the fenced-node vote decision. Point = remembered
+    /// commit (term 2, index 100) unless stated otherwise; the
+    /// voter itself is node 2, already voted in term 5 for node 1
+    /// unless stated otherwise.
+    #[test]
+    fn fenced_may_vote_only_for_covering_candidate() {
+        use openraft::Vote;
+        let id = |term, node, index| {
+            openraft::LogId::new(openraft::CommittedLeaderId::new(term, node), index)
+        };
+        let point = Some(id(2, 1, 100));
+        let own = Some(Vote::new(5, 1));
+        let cand = |term, node| Vote::new(term, node);
+        // Covering: same term, at/above the point -> grant-eligible.
+        assert!(super::fenced_may_vote(
+            point,
+            own,
+            Some(id(2, 1, 100)),
+            cand(6, 1)
+        ));
+        assert!(super::fenced_may_vote(
+            point,
+            own,
+            Some(id(2, 1, 150)),
+            cand(6, 1)
+        ));
+        // Covering: newer term tail at/above the point index (the
+        // 2-node deadlock survivor: long log, later leader terms).
+        assert!(super::fenced_may_vote(
+            point,
+            own,
+            Some(id(3, 1, 100)),
+            cand(6, 1)
+        ));
+        assert!(super::fenced_may_vote(
+            point,
+            own,
+            Some(id(7, 3, 5000)),
+            cand(6, 1)
+        ));
+        // Not covering: shorter than the point, same term.
+        assert!(!super::fenced_may_vote(
+            point,
+            own,
+            Some(id(2, 1, 99)),
+            cand(6, 1)
+        ));
+        // Not covering: newer term but SHORTER index — the trap a
+        // plain lexicographic (term, index) comparison falls into.
+        assert!(!super::fenced_may_vote(
+            point,
+            own,
+            Some(id(3, 1, 50)),
+            cand(6, 1)
+        ));
+        // Not covering: longer index but OLDER term (pre-commit
+        // branch that cannot contain the committed entry).
+        assert!(!super::fenced_may_vote(
+            point,
+            own,
+            Some(id(1, 1, 10_000)),
+            cand(6, 1)
+        ));
+        // Empty candidate log covers nothing (both-fenced case).
+        assert!(!super::fenced_may_vote(point, own, None, cand(6, 1)));
+        assert!(!super::fenced_may_vote(point, own, None, cand(6, 2)));
+        // Unknown fence point (legacy fenced node): never votes.
+        assert!(!super::fenced_may_vote(
+            None,
+            own,
+            Some(id(9, 1, 10_000)),
+            cand(6, 1)
+        ));
+        // Stale election term: candidate term behind our vote.
+        assert!(!super::fenced_may_vote(
+            point,
+            own,
+            Some(id(2, 1, 150)),
+            cand(4, 1)
+        ));
+        // Same term, but we already voted for a different candidate.
+        assert!(!super::fenced_may_vote(
+            point,
+            own,
+            Some(id(2, 1, 150)),
+            cand(5, 3)
+        ));
+        // Same term, same candidate as our recorded vote: eligible.
+        assert!(super::fenced_may_vote(
+            point,
+            own,
+            Some(id(2, 1, 150)),
+            cand(5, 1)
+        ));
+        // No recorded own vote: term rules vacuous, coverage decides.
+        assert!(super::fenced_may_vote(
+            point,
+            None,
+            Some(id(2, 1, 150)),
+            cand(1, 1)
+        ));
+        assert!(!super::fenced_may_vote(
+            point,
+            None,
+            Some(id(2, 1, 50)),
+            cand(1, 1)
+        ));
+        // Point at index 0: a present log at 0 covers it, empty doesn't.
+        assert!(super::fenced_may_vote(
+            Some(id(1, 1, 0)),
+            own,
+            Some(id(1, 1, 0)),
+            cand(6, 1)
+        ));
+        assert!(!super::fenced_may_vote(
+            Some(id(1, 1, 0)),
+            own,
+            None,
+            cand(6, 1)
+        ));
+    }
+
     #[test]
     fn raft_data_serde_roundtrip_and_legacy_form() {
         // New form: base64 string, compact on the wire.
@@ -5708,7 +5978,7 @@ mod tests {
 
     #[test]
     fn raft_write_batch_defaults_match_measured_retune() {
-        // Round-2 retune (see `raft_write_batch_window`): 0.5 ms
+        // retune (see `raft_write_batch_window`): 0.5 ms
         // hard window / 0.1 ms quiet. Guarded on the env knobs
         // being unset — an operator-provided override legitimately
         // changes the values (and OnceLock caching means the first

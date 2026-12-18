@@ -1,4 +1,4 @@
-//! Regression tests for the OWN-DATA rough-edges fixes:
+//! Regression tests for the CSV loading rough-edge fixes:
 //! #14 variable-tier NUMERIC projections in the gathered paths,
 //! #15 keyed+clustered INSERT/DDL deadlocks with background seals and
 //!     cancellation/lock release while waiting,

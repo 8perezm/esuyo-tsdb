@@ -1,0 +1,46 @@
+STALL_START Fri 18 Dec 10:21:42 UTC 2026
+--- fixed Fri 18 Dec 10:21:42 UTC 2026
+ARM1 leader pid=793144 pg_ready=True
+ARM1 loaded 2000/6000 elapsed=64s
+ARM1 loaded 4000/6000 elapsed=113s
+ARM1 loaded 6000/6000 elapsed=177s
+ARM1 load done leader_count=6000 elapsed=177s
+ARM1 follower pid=796758 pg_ready=True
+ARM1 add-node rc=1 'esuyo-server admin: replication error: admin timeout'
+ARM1 initial catchup ok=False elapsed=300s follower=ERR UndefinedTable: table not found: "wide"
+ARM1_RESULT phase=initial-catchup FAILED (cannot proceed)
+DIAG[initial] follower pid=796758
+DIAG[initial] tid=796758 comm=rfence1-fixed-b wchan=0
+DIAG[initial] strace rc=1
+DIAG[initial] strace_lines=0
+DIAG[initial] n1.log: esuyo-server listening on 127.0.0.1:24006 (user esuyo, auth trust, data /home/agent/bench/wt-review-fence1-d3/stall-fixed/n1)
+DIAG[initial] n2.log: esuyo-server: cannot start replication node: io error: Address already in use (os error 98)
+RC fixed=0 Fri 18 Dec 10:30:11 UTC 2026
+--- main8204 Fri 18 Dec 10:30:11 UTC 2026
+ARM1 leader pid=798793 pg_ready=True
+ARM1 loaded 2000/6000 elapsed=43s
+ARM1 loaded 4000/6000 elapsed=125s
+ARM1 loaded 6000/6000 elapsed=171s
+ARM1 load done leader_count=6000 elapsed=171s
+ARM1 follower pid=800104 pg_ready=True
+ARM1 add-node rc=1 'esuyo-server admin: replication error: admin timeout'
+ARM1 initial catchup ok=False elapsed=300s follower=ERR UndefinedTable: table not found: "wide"
+ARM1_RESULT phase=initial-catchup FAILED (cannot proceed)
+DIAG[initial] follower pid=800104
+DIAG[initial] tid=800104 comm=rfence1-main820 wchan=0
+DIAG[initial] strace rc=1
+DIAG[initial] strace_lines=0
+DIAG[initial] n1.log: esuyo-server listening on 127.0.0.1:24006 (user esuyo, auth trust, data /home/agent/bench/wt-review-fence1-d3/stall-main8204/n1)
+DIAG[initial] n1.log: [repl] REFUSING mixed-version peer: expected replication protocol v5 challenge, got protocol version 6; peers on another protocol version are refused (stop-all upgrade: upgrade every node together)
+DIAG[initial] n2.log: esuyo-server: cannot start replication node: io error: Address already in use (os error 98)
+RC main8204=0 Fri 18 Dec 10:38:34 UTC 2026
+--- presnap1 Fri 18 Dec 10:38:34 UTC 2026
+ARM1 leader pid=800185 pg_ready=True
+ARM1 loaded 2000/6000 elapsed=56s
+ARM1 loaded 4000/6000 elapsed=107s
+ARM1 loaded 6000/6000 elapsed=157s
+ARM1 load done leader_count=6000 elapsed=157s
+ARM1 follower pid=800221 pg_ready=True
+ARM1 add-node rc=1 'esuyo-server admin: replication error: admin timeout'
+RC presnap1=137 Fri 18 Dec 10:44:41 UTC 2026
+STALL_DONE Fri 18 Dec 10:44:41 UTC 2026

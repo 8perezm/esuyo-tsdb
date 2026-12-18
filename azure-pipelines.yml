@@ -29,7 +29,7 @@
 #   bench    - benchmark regression gate (see below).
 #
 # Benchmark regression gate (bench job):
-#   Shared hosted runners are noisy: BENCHMARKS.md records the same
+#   Shared hosted runners are noisy: earlier benchmark runs recorded the same
 #   scan varying 422-613 ms (~1.45x) between repeats on one contended
 #   machine, so a naive "fail if slower than last run" gate would
 #   flake constantly. The gate therefore requires ALL of:

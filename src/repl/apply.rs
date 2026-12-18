@@ -1235,7 +1235,7 @@ impl crate::Engine {
                 s.persist_state()?;
             }
         }
-        // Round-3 heal-marker lifecycle: rewrite records
+        // heal-marker lifecycle: rewrite records
         // (vacuum/seal/compress/close) expire the partition's
         // heal provenance — full checks from now on.
         self.clear_heal_proof_for_kind(&record.kind);
@@ -3557,7 +3557,7 @@ impl crate::Engine {
         Ok(())
     }
 
-    /// Round-3 heal-marker lifecycle, append side: this Append
+    /// heal-marker lifecycle, append side: this Append
     /// just landed (or was verified as already landed) ending at
     /// `end_row`. If its partition carries a heal marker and this
     /// record is above the marker floor:
@@ -3608,7 +3608,7 @@ impl crate::Engine {
         }
     }
 
-    /// Round-3 heal-marker lifecycle, rewrite side: a
+    /// heal-marker lifecycle, rewrite side: a
     /// vacuum/seal/compress/close record rewrites the partition
     /// wholesale, so any heal provenance for it expires here and
     /// the partition verifies with full checks from now on.
@@ -5636,7 +5636,7 @@ impl crate::Engine {
     }
 
     /// Submit one pipelined INSERT statement to the WAL
-    /// (`docs/GROUP-COMMIT-DESIGN.md` §3.2 steps 1–2): reserve
+    /// (the group-commit design notes steps 1–2): reserve
     /// positional `start_row`s, preflight, prepend pending `SeqAlloc`
     /// marks and append the frame WITHOUT waiting for the fsync.
     /// The caller MUST hold the pipeline submit lock (so WAL seq
@@ -5773,7 +5773,7 @@ impl crate::Engine {
     }
 
     /// Finish one pipelined INSERT submitted by
-    /// [`Self::pipeline_submit_insert`] (`docs/GROUP-COMMIT-DESIGN.md`
+    /// [`Self::pipeline_submit_insert`] (`the group-commit design notes`
     /// §3.2 steps 2–4): wait for the shared group fsync, wait for the
     /// apply turn, then apply under `repl_write_lock` in WAL order.
     /// Holds NO submit lock, so concurrent submitters keep feeding
@@ -7063,7 +7063,7 @@ mod tests {
             );
         }
 
-        // Round-3 marker lifecycle: heal with the second Append
+        // marker lifecycle: heal with the second Append
         // still in the surviving WAL (keep_seq=3, horizon=3,
         // floor=2). Catch-up apply of seq 3 ADVANCES the marker
         // to (3, 4, 3); the first fresh append (seq 4 > horizon)

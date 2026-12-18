@@ -691,7 +691,7 @@ pub enum JoinType {
     Window,
 }
 
-/// Resolved `WINDOW JOIN` parameters (design `WINDOW-JOIN.md`).
+/// Resolved `WINDOW JOIN` parameters (design the window-join design notes).
 /// Time expressions are planned over the join's combined
 /// `left ++ right` column space (right-side indexes already shifted
 /// past `left_width`), matching the `ON` expression convention.
@@ -772,7 +772,7 @@ pub enum SourcePlan {
         /// ASOF/LT tolerance in nanoseconds, when given.
         tolerance_ns: Option<i64>,
         /// `Some` iff this is a `WINDOW JOIN` node (design
-        /// `WINDOW-JOIN.md`): window bounds, mode and time expressions
+        /// the window-join design notes): window bounds, mode and time expressions
         /// (planned over the combined `left ++ right` columns).
         window: Option<WindowJoinPlan>,
         /// `true` for `LT JOIN` (strictly earlier match).
@@ -16493,7 +16493,7 @@ impl<'a> ExprPlanner<'a> {
                 // column under a non-UTC zone stored instant+offset).
                 SqlType::TimestampTz
             }
-            // Client-introspection helpers (docs/KDB-GAPS.md 1.3).
+            // Client-introspection helpers .
             "chr" => {
                 arity((1, 1))?;
                 if !arg_tys[0].is_integer() && arg_tys[0] != SqlType::Null {

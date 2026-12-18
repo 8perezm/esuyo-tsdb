@@ -852,7 +852,7 @@ pub(crate) struct CopyInState {
     /// at commit. A cancel discards the whole load (atomic COPY).
     pub cancel_token: Option<Arc<crate::CancelToken>>,
     chunk_rows: u64,
-    /// Explicit-transaction staging (docs/design/TRANSACTIONS.md):
+    /// Explicit-transaction staging (see the TRANSACTIONS design notes):
     /// when set, builder flushes accumulate in `staged_partitions`
     /// and merge into the session's staged buffer only at a
     /// successful CopyDone; the COPY frontend transaction itself
@@ -3796,7 +3796,7 @@ mod tests {
         // PostgreSQL's CSV defaults are applied to each option the client
         // did not give. Setting NULL alone must NOT leave the text-format
         // TAB delimiter, and setting DELIMITER alone must NOT leave the
-        // text-format `\N` null string (docs/OWN-DATA-ROUGH-EDGES.md #1).
+        // text-format `\N` null string (the CSV NULL-only delimiter default; see docs/LOADING-CSV.md).
         let spec = parse_copy_spec("COPY t FROM STDIN WITH (FORMAT csv, NULL 'x')").unwrap();
         assert_eq!(spec.delimiter, ",");
         assert_eq!(spec.null_str, "x");

@@ -596,7 +596,7 @@ fn randomized_battery_parallel_threshold() {
     });
 }
 
-/// LOW-3 regression (review-perf3): the sequential window
+/// LOW-3 regression: the sequential window
 /// already-ordered skip omitted the row-id tiebreak that the
 /// parallel branch has. The skip is only sound when every perm
 /// segment is row-id-ascending within equal keys; the fix mirrors

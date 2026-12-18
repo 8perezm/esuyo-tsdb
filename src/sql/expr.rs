@@ -9234,7 +9234,7 @@ mod tests {
         assert!(!like_match("aab", "%ac", false));
     }
 
-    /// Round-5 speed fix: the branch-free constant-comparison forms
+    /// speed fix: the branch-free constant-comparison forms
     /// must agree with `cmp_hit(op, cmp_f64_pg(v, c))` for every
     /// operator and every (value, constant) pair over finite, ±Inf,
     /// NaN (several payloads, incl. the canonical NULL bits and the

@@ -1,4 +1,4 @@
-//! Task N4b (design `NUMERIC-TYPES.md` §10.6, decision D8): `nextval`,
+//! Task N4b (design the numeric-types design notes §10.6, decision D8): `nextval`,
 //! `currval`, `setval` in SELECT and INSERT, per-session currval, and the
 //! durability guarantees across failures, restarts and replica promotion.
 //!
