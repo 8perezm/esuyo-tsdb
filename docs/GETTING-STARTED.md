@@ -1,18 +1,15 @@
 # Getting started with your own tick data
 
 This is the shortest path from a CSV on your disk to real queries over the
-PostgreSQL wire protocol. Every command and query below was executed against
-the release build of this tree on **2026-12-15** with psycopg 3.3.10 and
-`psql` 16.16. Rough edges found along the way are recorded in
-[OWN-DATA-ROUGH-EDGES.md](OWN-DATA-ROUGH-EDGES.md); a runnable 10M-row version
+PostgreSQL wire protocol. The commands below were run with psycopg 3.3.10 and
+`psql` 16.16. Known traps when loading your own CSV (delimiter defaults,
+timestamp precision, type inference) are listed in
+[LOADING-CSV.md](LOADING-CSV.md); a runnable 10M-row version
 of this guide is in [`examples/`](../examples/).
 
 If you think in q, start with [MIGRATING-FROM-KDB.md](MIGRATING-FROM-KDB.md).
 
-**Platform:** v1 builds and runs on **Linux only**. The verification host was
-`agent@192.168.5.56` (Ubuntu 24.04, x86_64); it uses port **19650** because
-5432 is taken on that shared box, so substitute `19650` wherever you see
-`5432` if you reproduce there. On your own machine the defaults are correct.
+**Platform:** v1 builds and runs on **Linux only**.
 
 ## 1. Install and build (Ubuntu 24.04)
 
@@ -420,16 +417,15 @@ and [CLUSTERING.md](CLUSTERING.md). Optional HTTP health/metrics:
 | `ON CONFLICT DO UPDATE requires a conflict target` | Write `ON CONFLICT (sym, ts) DO UPDATE ...`. |
 | `FOR DATE expects a date string literal` | Quote the date: `FOR DATE '2026-01-05'`. |
 | Connection refused after starting in background | Bind failed (often port in use); check `server.log`. Redirect all three streams with `nohup ... >log 2>&1 < /dev/null &`. |
-| DDL hangs after a client was killed mid-`SEAL` | The lock survives the disconnect; restart the server (bug #15 area). |
+| DDL hangs after a client was killed mid-`SEAL` | The lock survives the disconnect; restart the server. |
 | `sum(qty)` is a `Decimal` | Exact numeric sums are intentional; cast to float in Python if needed. |
 
 ## 10. Verification record
 
-On 2026-12-15 on `agent@192.168.5.56` the server/loader/query/backup/restore
-and client commands marked "Verified" above were executed against
-`~/bench/wt-fix-docs/target/release/esuyo-server` on port 19650. The Ubuntu
+The server/loader/query/backup/restore and client commands marked "Verified"
+above were executed against a release build of `esuyo-server` on Linux. The Ubuntu
 install, pandas and JDBC recipes are standard client setup and were not run
-on that shared host. The ten queries were also run over a generated
+on that machine. The ten queries were also run over a generated
 10M-trade / 2M-quote dataset
 (`examples/gen_ticks.py`, `examples/load_ticks.py`, `examples/run_queries.py`):
 

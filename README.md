@@ -117,14 +117,13 @@ query message. Supported:
 - Keyed tables: `PRIMARY KEY (...)` with `INSERT ... ON CONFLICT (<key>) DO
   UPDATE SET ... = excluded.<col>` (the conflict target is mandatory). Do not
   combine `PRIMARY KEY` with `CLUSTER BY` on one table in this build — see
-  [`docs/OWN-DATA-ROUGH-EDGES.md`](docs/OWN-DATA-ROUGH-EDGES.md) #15.
+  [`docs/LOADING-CSV.md`](docs/LOADING-CSV.md).
 - Live feed: `COPY <table> TO STDOUT WITH (FORMAT binary, SUBSCRIBE
   [, FROM_SEQ n [, FROM_ORDINAL n]])` — see [`docs/KDB-PARITY.md`](docs/KDB-PARITY.md).
 
 `FILL` generates the missing buckets between a key's first and last
 observed bucket (never outside them; check the emitted range when combining
-it with a `WHERE` filter — see [OWN-DATA-ROUGH-EDGES.md](docs/OWN-DATA-ROUGH-EDGES.md)
-#16): `NULL` fills counts with 0
+it with a `WHERE` filter — see [LOADING-CSV.md](docs/LOADING-CSV.md)): `NULL` fills counts with 0
 and other aggregates with NULL, a numeric literal does the same
 with that constant, `PREV` carries the previous bucket's values,
 and `LINEAR` interpolates each numeric aggregate linearly (by
@@ -203,8 +202,8 @@ expression refuses until the partition is sealed.
 Updates replicate as one WAL record (kind 22) in manual mode and Raft;
 older binaries reject that kind and fence cleanly. Live subscribers are
 not sent updated rows as new ticks — they receive the same
-`rebase:<table>:<seq>` control event as for `DELETE`. Design, semantics
-and proof obligations are in [`docs/design/UPDATE.md`](docs/design/UPDATE.md).
+`rebase:<table>:<seq>` control event as for `DELETE`. Semantics are
+summarised in [`docs/USER-GUIDE.md`](docs/USER-GUIDE.md).
 
 Not supported (reported as `Error::Unsupported`, SQLSTATE `0A000` over
 the wire): `MERGE`, `RIGHT`/`FULL` joins, correlated
@@ -233,7 +232,7 @@ do not advance it, implicitly `NOT NULL`); they are refused in Raft
 mode and cannot be added with `ALTER TABLE`.
 
 **`COMPRESS TABLE`** encodes a partition's columns into an immutable
-compressed generation (`docs/design/COMPRESSION.md`). It requires a
+compressed generation (see [`docs/USER-GUIDE.md`](docs/USER-GUIDE.md)). It requires a
 *closed* partition (`SEAL TABLE` is not enough), and the statement closes
 older-than-newest open partitions itself as part of the command (a logged
 `ClosePartition` on a leader, ahead of the `CompressPartition` record),
@@ -481,8 +480,7 @@ agents only: fmt, clippy (`--all-features --all-targets
 engine-only compile check, `cargo audit`, a psycopg real-client
 check, and a benchmark regression gate.
 Container/systemd packaging files (not installed by the build) live
-in `packaging/`; see the headers there for build/install notes, and
-[`BENCHMARKS.md`](BENCHMARKS.md) for recorded benchmark runs.
+in `packaging/`; see the headers there for build/install notes.
 
 Dependencies: core `file-id`, `memmap2`, `rayon`, `sqlparser`,
 `thiserror`, `regex` (for the PostgreSQL `~` operators); the default
@@ -509,8 +507,8 @@ single writer per database root.
   consistency modes
 - [`docs/CLUSTERING.md`](docs/CLUSTERING.md) — symbol-clustered
   ("parted") sealed partitions
-- [`docs/INGEST.md`](docs/INGEST.md) — COPY, batched INSERT,
-  pipelining, and recorded ingest measurements
+- [`docs/LOADING-CSV.md`](docs/LOADING-CSV.md) — loading your own CSV:
+  COPY traps, timestamp precision, and type-inference limits
 - [`docs/OPERATIONS.md`](docs/OPERATIONS.md) — `/health`/`/ready`/
   `/metrics` endpoints and offline backup/restore
 

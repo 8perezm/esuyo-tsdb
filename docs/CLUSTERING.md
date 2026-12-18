@@ -1,4 +1,4 @@
-# Symbol-clustered ("parted") partitions (Phase 7a)
+# Symbol-clustered ("parted") partitions
 
 A table declared with `CLUSTER BY (sym)` stores each *sealed* daily
 partition sorted by `(sym, ts)` instead of by `ts` alone, with a small
@@ -97,7 +97,7 @@ flips an atomic marker:
   inputs (asserted in tests for standalone seals and for
   leader/replica replication). The generation *number* (directory
   name only) depends on seal history.
-- Sealing is **streaming** (Phase 7d item 2, fixing peak-RSS Bug
+- Sealing is **streaming** (it bounds peak memory; see the
   #19): the offline/server seal path (`compute_perm_streaming` in
   `src/cluster.rs`) memory-maps one column at a time (dropping each
   mmap after use), builds the symbol ordering with a two-pass
@@ -113,14 +113,14 @@ flips an atomic marker:
   `cluster::tests`); the in-memory catalog seal path still uses
   `compute_perm`. Because the total order is unchanged, sealed
   generations remain byte-identical across nodes and re-seals.
-  Phase 7f refinement: the SQL `SEAL TABLE` disk path now also
+  The SQL `SEAL TABLE` disk path also
   invalidates the partition's cached template *before* sealing —
   on a scan-warmed server the cached column mmaps + grouped
   indexes stayed resident while the seal re-mmap'd the same files,
   double-counting resident pages toward peak RSS (WSL 20M-row
   clustered table: warm-scan SQL seal VmHWM 746,660 kB before vs
   503,636 kB after — the seal adds ~0 MB over the warm watermark —
-  with byte-identical sealed output; see `BENCHMARKS.md`).
+  with byte-identical sealed output).
 - `.parted` format (`src/attributes.rs`): magic `ESUYOPD1`, 64-byte
   header (format version 1, body row count, symbol count), then
   `num_symbols + 2` little-endian `u64` offsets: slice `i` is
@@ -157,7 +157,7 @@ partitions qualify even without table-level `CLUSTER BY` config):
 | `cluster_col = const` / `IN (..)` | per-symbol slice ranges; per-slice binary search when a ts window is present; tail rows filtered and unioned |
 | ts-window only, fully sealed body | per-slice ranges over all slices (contiguous scan, no gather) |
 | `GROUP BY sym[, bucket]` | slices are already grouped: dense accumulator slots per symbol id (≤ ~1M ids), no hashing; `sym × bucket` dense when the product fits the dense budget |
-| `SAMPLE BY .. BY sym` (no `FILL`) | per-slice bucketing in parallel over symbols; a `sym =`/`IN` conjunct restricts the slices touched; requires an empty tail, else the streaming path. When every WHERE conjunct is discharged by pruning/slice selection, a direct typed-slice kernel gallops bucket boundaries and aggregates each run without per-chunk chunk-building or per-row dispatch (Phase 7c); anything else keeps the fused masked path |
+| `SAMPLE BY .. BY sym` (no `FILL`) | per-slice bucketing in parallel over symbols; a `sym =`/`IN` conjunct restricts the slices touched; requires an empty tail, else the streaming path. When every WHERE conjunct is discharged by pruning/slice selection, a direct typed-slice kernel gallops bucket boundaries and aggregates each run without per-chunk chunk-building or per-row dispatch; anything else keeps the fused masked path |
 | `LATEST ON ts PARTITION BY sym` | seek to each slice's tail (walk backwards within the slice, mask-aware) |
 | `ORDER BY ts DESC LIMIT k` | top-k trim per segment with boundary-tie extension, slice tails for parted full scans |
 | windows `PARTITION BY sym ORDER BY ts` | per-slice ranges in storage order |
@@ -165,10 +165,9 @@ partitions qualify even without table-level `CLUSTER BY` config):
 
 Unclustered partitions keep their existing paths (grouped index with
 mmap-backed positions, ts-sorted streaming, gallop-advanced ASOF
-cursors over sorted+gidx right sides — see BENCHMARKS.md Phase 7a
-notes for the B1–B4 fixes that also apply to the plain layout).
+cursors over sorted+gidx right sides; the same fixes also apply to the plain layout).
 
-Phase 7c executor notes (same guarantees, faster plumbing):
+Executor notes (same guarantees, faster plumbing):
 
 - Parted attribute selection only opens the `ts` column when a ts
   bound actually needs it; symbol-only and unfiltered scans on

@@ -300,7 +300,7 @@ pub struct Engine {
     /// records. Shared with WAL apply/replay for max-set convergence.
     pub(crate) sequences: Arc<sequences::SequenceAllocator>,
     /// Open explicit transaction blocks keyed by pgwire session id
-    /// (design `TRANSACTIONS.md`): rows staged in memory, invisible
+    /// (design the transactions design notes): rows staged in memory, invisible
     /// to every other session until `explicit_tx_commit` publishes
     /// them through the atomic-COPY substrate. Empty — and the
     /// atomic below false — whenever no session is inside BEGIN, so
@@ -1588,7 +1588,7 @@ impl Engine {
         // Shapes outside the template grammar fall back below. Inside
         // an explicit transaction block the fast path is skipped
         // entirely: the statement must stage, not append
-        // (TRANSACTIONS.md). Autocommit pays one relaxed atomic load.
+        // (the transactions design notes). Autocommit pays one relaxed atomic load.
         let fast_insert = if self.explicit_tx_is_active_current() {
             None
         } else {
@@ -2141,7 +2141,7 @@ impl Engine {
         let preparsed = ts_syntax::preparse(sql)?;
         ast_estimate =
             ast_estimate.max(pg_compat::validate_sql_text_shape_estimate(&preparsed.sql)?);
-        // Round 4 (B2): refuse BEFORE building the parser AST when
+        // (B2): refuse BEFORE building the parser AST when
         // the estimated AST cost alone exceeds the effective
         // per-query memory limit. A 1M-row VALUES list estimated
         // ~3.6 GB at a 1 MiB budget previously allocated the full
@@ -2304,7 +2304,7 @@ impl Engine {
         };
         stats.check_cancel()?;
         let mut extras = extras;
-        // Explicit transaction blocks (TRANSACTIONS.md): the
+        // Explicit transaction blocks (the transactions design notes): the
         // pre-parser extras below (SEAL/COMPRESS/VACUUM/ALTER) are
         // DDL/layout statements that cannot stage — they run
         // immediately as in autocommit, after publishing any staged
@@ -2392,7 +2392,7 @@ impl Engine {
         let plan = plan::plan_statement(self, stmt, std::sync::Arc::clone(&ts_cursor))?;
         ts_syntax::lock_cursor(&ts_cursor).finish()?;
         self.check_plan_privileges(&plan)?;
-        // Explicit transaction blocks (docs/design/TRANSACTIONS.md):
+        // Explicit transaction blocks (see the TRANSACTIONS design notes):
         // when the calling session is inside BEGIN, INSERT stages
         // invisibly instead of appending (INSERT ... SELECT stages
         // its result too, sourcing through the read-your-own

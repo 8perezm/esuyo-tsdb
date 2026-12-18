@@ -641,7 +641,7 @@ async fn streamed_select_respects_session_and_transaction_gates() {
 
     // (2) Rows staged in the open transaction ARE readable by the
     // block's own session (read-your-own-writes,
-    // docs/design/TRANSACTIONS.md): the "streamed" arm falls back to
+    // the TRANSACTIONS design notes): the "streamed" arm falls back to
     // the materialised overlay path while rows are staged and
     // returns the staged row rather than silently omitting it.
     let _ = raw.simple_query("BEGIN").await;

@@ -1,4 +1,4 @@
-//! Regression tests for the catalog review (docs/review-catalog.md).
+//! Regression tests for the catalog review .
 //!
 //! Every query here is a verbatim client query (SQLAlchemy 2.x / pgjdbc
 //! 42.x / psql 16) or the exact minimal repro from the review. They run

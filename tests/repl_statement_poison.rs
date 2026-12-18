@@ -525,7 +525,7 @@ fn wait_for_seq_returns_bool_and_rejects_mixed_selects() {
 
 /// Mid-apply I/O failure (simulated ENOSPC via the column-write fault
 /// hook) halfway through a multi-partition INSERT, on the pipelined
-/// group-commit path (docs/GROUP-COMMIT-DESIGN.md §3.2 step 4,
+/// group-commit path (the group-commit design notes §3.2 step 4,
 /// decided PostgreSQL-style): the record is already logged and later
 /// frames may follow it, so positional rollback/truncation is
 /// unsafe. The statement returns `OutcomeUnknown`, the node is

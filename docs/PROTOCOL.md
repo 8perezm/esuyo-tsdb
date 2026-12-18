@@ -1,4 +1,4 @@
-# PostgreSQL wire protocol (Phase 4)
+# PostgreSQL wire protocol
 
 `esuyo-server` speaks just enough of the PostgreSQL frontend/backend
 protocol (3.0) for psql, JDBC (pgjdbc), psycopg 3 and Grafana's
@@ -83,7 +83,7 @@ answered `N` (no TLS — see deviations).
   delivery at protocol sync points and while idle; commit-time
   semantics in `docs/USER-GUIDE.md`). psycopg server-side cursors
   (`DECLARE`) are rejected with `0A000`.
-- `COPY t [(cols)] FROM STDIN|TO STDOUT` (Phase 7b): text, CSV and
+- `COPY t [(cols)] FROM STDIN|TO STDOUT`: text, CSV and
   binary formats, both `WITH (FORMAT …, DELIMITER, NULL, QUOTE,
   ESCAPE, HEADER …, ENCODING …)` and old-style `WITH CSV HEADER`
   syntaxes. Rows stream in chunks of `--copy-chunk-rows` (default
@@ -95,7 +95,7 @@ answered `N` (no TLS — see deviations).
   (`0A000` for `TO`), and `HEADER` with binary format is a syntax
   error (`42601`). Unsupported (`0A000`): server-side files,
   `FORCE_NULL`/`FORCE_NOT_NULL` and other options. Details and
-  limits in `docs/INGEST.md`.
+  chunking limits as described in [USER-GUIDE.md](USER-GUIDE.md).
 - `COPY … TO STDOUT WITH (…, SUBSCRIBE [, FROM_SEQ n [, FROM_ORDINAL k]])`
   (pub/sub v1): a long-lived live feed. Each row is a binary/text COPY row
   whose first four columns are `esuyo_seq` (i64), `esuyo_ordinal` (i64),
@@ -108,15 +108,15 @@ answered `N` (no TLS — see deviations).
   100000), `subscription_lag_secs` (30), `subscription_max_producers` (16).
   The feed itself does not use out-of-band `NoticeResponse` or
   `LISTEN`/`NOTIFY` delivery (those exist as a separate feature);
-  see `docs/design/PUBSUB.md` §17.
-- Pipelined `executemany` (Phase 7b): consecutive Bind/Execute pairs
+  see the publish/subscribe description in [USER-GUIDE.md](USER-GUIDE.md).
+- Pipelined `executemany`: consecutive Bind/Execute pairs
   for one fast INSERT on the unnamed portal are deferred and
   coalesced into a single append at Flush/Sync, then answered in
   order. An error at execute *s* commits the prefix `< s` and
   discards the rest of the pipeline until Sync. See
-  `docs/INGEST.md` for the exact wire-order semantics.
+  the COPY section of [USER-GUIDE.md](USER-GUIDE.md) for the exact wire-order semantics.
 - Engine SQL extensions pass through unchanged on both protocols,
-  including Phase 7a clustering DDL: `CREATE TABLE t (...) CLUSTER BY
+  including clustering DDL: `CREATE TABLE t (...) CLUSTER BY
   (sym)` and `SEAL TABLE t [FOR DATE 'YYYY-MM-DD']` (see
   `docs/CLUSTERING.md`). `SEAL` on a replicated leader is logged and
   applied like any other statement (record kind 9).
@@ -392,7 +392,7 @@ the fixture set.
   (column lists, `*`, expressions and aliases) over the simple and
   extended protocols, each keeping its DML command tag.
 - **Explicit transactions are real for `INSERT`/`COPY FROM`/
-  `INSERT … SELECT`** (docs/design/TRANSACTIONS.md): inside
+  `INSERT … SELECT`**: inside
   `BEGIN`, writes stage in the session buffer (several tables per
   block), invisible to others — visible to the owning session's own
   reads — until `COMMIT` publishes them all-or-nothing through the

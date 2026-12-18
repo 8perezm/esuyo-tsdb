@@ -696,7 +696,7 @@ fn drop_column_cascade_drops_dependent_generated_and_checks() {
 }
 
 // ---------------------------------------------------------------------------
-// Round-3 reviewer findings F2–F5 (fail before, pass after)
+// reviewer findings F2–F5 (fail before, pass after)
 // ---------------------------------------------------------------------------
 
 /// F2 (MED): `INSERT` with no column list on a table with a GENERATED

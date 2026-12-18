@@ -9,7 +9,7 @@ Classes:
   CRASH esuyo connection/server died (not a SQL error)
 
 Float comparison uses relative tolerance 1e-9 (statement in
-docs/fuzz-sql.md): last-bit float drift from aggregate ordering is
+fuzzing notes): last-bit float drift from aggregate ordering is
 benign, anything larger is a wrong answer.  Raw text comparison is
 exact (after row sorting when the query order is unspecified).
 """

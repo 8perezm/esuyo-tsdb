@@ -42,7 +42,7 @@ pub const FLOAT_NULL: f64 = f64::NAN;
 /// relation columns (`RelCol::Float`) use exactly this pattern for
 /// NULL and an escaped payload for a *computed* NaN, so only the
 /// canonical pattern reads as NULL there (see
-/// `docs/design/FLOAT-NULL-VS-NAN.md`).
+/// the FLOAT-NULL-VS-NAN design notes).
 pub const FLOAT_NULL_BITS: u64 = 0x7ff8_0000_0000_0000;
 /// Null sentinel for `Short` columns (`i16::MIN`).
 pub const SHORT_NULL: i16 = i16::MIN;
@@ -58,7 +58,7 @@ pub const NUMERIC16_NULL: i128 = i128::MIN;
 /// Null sentinel for `Uuid` columns: the all-zero GUID, matching kdb+.
 /// PostgreSQL treats all-zero as an ordinary UUID value; this engine
 /// reserves it for NULL and rejects it on value-bearing writes (see
-/// [`docs/design/UUID.md`](../../docs/design/UUID.md)).
+/// `docs/KDB-PARITY.md`).
 pub const UUID_NULL: crate::uuid::Uuid = crate::uuid::Uuid::from_bytes([0u8; 16]);
 
 /// Storage byte for a NULL boolean. `0`/`1` are false/true; `2` is NULL.

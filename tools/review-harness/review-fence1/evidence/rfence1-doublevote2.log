@@ -1,0 +1,2 @@
+PHASE1 vote=(t2,n1,committed=True) fenced=False point=None
+RESULT T=2 double_vote_committed_same_term=False final_n2_vote={'leader_id': {'term': 3, 'node_id': 3}, 'committed': True} votes_seen=[(2, 1, True), (2, 1, True), (3, 3, True), (3, 3, True), (3, 3, True), (3, 3, True)] n2_rows=60 verdict=SAFE

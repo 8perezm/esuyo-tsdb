@@ -1,14 +1,14 @@
-# Replication and write-ahead log (Phases 5a–5b)
+# Replication and write-ahead log
 
-Phase 5a adds a write-ahead log (WAL), single-leader replication over a
-Tokio TCP transport, snapshots for catch-up, and manual failover. Phase
-5b hardens the log/ack path: **one WAL record per statement** (a `Batch`
+This document describes a write-ahead log (WAL), single-leader replication over a
+Tokio TCP transport, snapshots for catch-up, and manual failover. The
+log/ack path works as follows: **one WAL record per statement** (a `Batch`
 frame under a single CRC, so a torn tail truncates the whole statement,
 never half of it), **true WAL group commit** under `--wal-sync batch`
 (the first committer starts fsync immediately; appends return only once
 their seq is durable), and a leader streamer that wakes on append
 notification instead of polling, so replica acks reach the leader within
-a few ms on loopback (see `BENCHMARKS.md`). It is a
+a few ms on loopback. It is a
 Raft-*compatible ordered log* (`seq` + `term`, suffix truncation, prefix
 compaction, positional idempotent apply) but deliberately does **not**
 implement Raft leader election: promotion/demotion is manual (admin
@@ -19,7 +19,7 @@ commands / SQL role changes are the operator's responsibility).
 Node roles are `Leader`, `Replica`, `Standalone`, and `Fenced`
 (`src/repl/state.rs`). Role, term, node id, leader address, applied seq
 and last-write seq are persisted atomically in `<root>/.repl_state`
-(write temp file + rename). Since Phase 5b the state file is persisted
+(write temp file + rename). The state file is persisted
 **tiered**: `set_applied`/`note_write` advance only in memory (the WAL
 is authoritative and replay on startup is idempotent, so no per-record
 state-file fsync is needed); the file is written on role/term/node/
@@ -41,7 +41,7 @@ cursor (it would duplicate rows across a baseline/replay boundary). A
 subscriber that reconnects with `FROM_SEQ`/`FROM_ORDINAL` re-reads records from
 the WAL and drops the already-delivered ordinal prefix, giving exactly-once
 replay across disconnect and listener restart (`tests/pubsub_replay.rs`). See
-`docs/design/PUBSUB.md` §5.1/§17.
+the publish/subscribe description in [USER-GUIDE.md](USER-GUIDE.md).
 
 Manual failover:
 
@@ -95,12 +95,12 @@ starting at 1 and a `term`. Frame format (all little-endian):
 ```
 
 - `len` = byte count after the length field (= `4 + 8 + 8 + 1 + payload`).
-- **Frame version 2** (Phase 5b): bit 7 (`0x80`, `FRAME_VERSION_V2_FLAG`
+- **Frame version 2**: bit 7 (`0x80`, `FRAME_VERSION_V2_FLAG`
   in `src/repl/log.rs`) of the kind byte is set on every frame written by
   this version. Readers mask it (`kind & 0x7F`), so version-1 segments
-  written by Phase 5a remain readable; the payload change in that
-  revision was the new `Batch` kind (7) below. Kinds 8 (`RaftMembership`,
-  Phase 6) and 9 (`SealPartition`, Phase 7a) were added later in the
+  written by older builds remain readable; the payload change in that
+  revision was the new `Batch` kind (7) below. Kinds 8 (`RaftMembership`)
+  and 9 (`SealPartition`) were added later in the
   same framing.
 - CRC32C (Castagnoli, reflected, poly `0x82F63B78`, hand-rolled table in
   `src/repl/log.rs`) covers `term..payload` (everything after the CRC
@@ -116,7 +116,7 @@ starting at 1 and a `term`. Frame format (all little-endian):
 Record kinds (`src/repl/record.rs`): `Noop` (1), `TermStart{term}` (2),
 `CreateTable{name,schema,cluster_by}` (3), `DropTable{name}` (4),
 `Append{table,date,start_row,columns}` (5), `ClosePartition{table,date}`
-(6), `Batch{entries}` (7), `RaftMembership{bytes}` (8, Phase 6; an
+(6), `Batch{entries}` (7), `RaftMembership{bytes}` (8; an
 Openraft membership log entry — `[u32 len][serde_json(Membership)
 bytes]`, applying it to the column store is a no-op), and
 `SealPartition{table,date,target_rows?,expected_epoch?}` (9, Phase
@@ -162,7 +162,7 @@ high-water advance) and `SeqSetVal` (19, explicit `setval`). Two Phase
   on the development laptop) is paid on each node's apply path. A `Batch` payload is
 `[u32 count][kind u8][len u32][payload]*…` with raw (unflagged) sub-kind
 bytes; nested batches are rejected at encode, decode and apply. Since
-Phase 5b every client statement is logged as **one record**: a
+Every client statement is logged as **one record**: a
 multi-partition `INSERT` is one `Batch` of `Append` entries,
 `CREATE OR REPLACE TABLE` is one `Batch` of `DropTable`+`CreateTable`,
 and multi-table `DROP` is one `Batch` of `DropTable` entries (a
@@ -185,7 +185,7 @@ or garbage bytes become `Error::CorruptLog`, never a panic.
 ### Sync policies (`--wal-sync`)
 
 - `always` — fsync the segment inline before the append call returns.
-- `batch` (default) — **true group commit** (Phase 5b): the flusher
+- `batch` (default) — **true group commit**: the flusher
   starts an fsync *immediately* when `dirty_seq > synced_seq` and no
   fsync is in flight (no coalescing timer), fsyncs via a cloned file
   handle without holding the WAL lock, and committers that arrive while
@@ -363,14 +363,14 @@ when caught up), records replica acks by node id, and serves snapshots
 when the requested seq is no longer retained (or the follower forces
 one). Snapshot downloads are pinned/re resumable per node: a follower
 that disconnects mid-snapshot can resume the same snapshot transfer.
-Since Phase 5b the leader streamer is event-driven: a dedicated reader
+The leader streamer is event-driven: a dedicated reader
 task feeds acks through a bounded channel and `Wal::append_notify()`
 (a Tokio `Notify`, `server` feature) wakes the streamer the moment a
 record lands (enable-before-recheck, so no lost wakeups; a 100 ms
 heartbeat remains only as the idle cadence). Followers ack immediately
 after applying each `Entries` frame. Together these removed the old
 100 ms poll + 30 ms drain cadence from the `ack=replicas=N` path
-(~100 ms/stmt → single-digit ms/stmt on loopback; see `BENCHMARKS.md`).
+(~100 ms/stmt → single-digit ms/stmt on loopback).
 
 ### Ack modes (`--ack-mode`, `--ack-timeout-ms`)
 
@@ -465,7 +465,7 @@ in time. It holds the repl write lock and the snapshot gate for the
 whole copy (writers are flushed and the WAL synced first), so the
 seq/term in the manifest match the files exactly and CRCs are computed
 over the copied bytes while those locks are held — not unlocked.
-Phase 7a clustered layout files (`CURRENT`, `gen-*/` column files,
+Clustered layout files (`CURRENT`, `gen-*/` column files,
 `.parted`, `<table>.cluster`) are ordinary tree files and are included
 verbatim; sealing holds the repl write gate, so a copy never straddles
 a seal flip. Excluded from the copy are `wal/`, `.repl_state`,
@@ -606,7 +606,7 @@ Library use (Rust): set `EngineOptions.replication =
 Some(Arc<ReplState>)` and drive `esuyo_tsdb::repl::net::start_node`
 with a `NodeConfig { secret, listen_addr, follow_addr }`.
 
-## Raft mode (Phase 6a, opt-in)
+## Raft mode (opt-in)
 
 `--raft-id <n>` swaps manual `--role`/`--follow` operation for
 automatic leader election and quorum-committed writes (Openraft;

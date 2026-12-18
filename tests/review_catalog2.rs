@@ -1,4 +1,4 @@
-//! Regression tests for the real-client re-review (docs/review-catalog2.md).
+//! Regression tests for the real-client re-review .
 //!
 //! Every query is the verbatim minimal repro from N1–N16/D7. They run
 //! against the in-process pgwire server with a tokio-postgres client so the

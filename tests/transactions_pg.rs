@@ -1,4 +1,4 @@
-//! Explicit transactions over pgwire (docs/design/TRANSACTIONS.md):
+//! Explicit transactions over pgwire (see the TRANSACTIONS design notes):
 //! staged INSERT/COPY FROM invisible to other sessions until COMMIT,
 //! atomic publish across day partitions and tables, ROLLBACK /
 //! disconnect discard, failed-block 25P02 and failed-COMMIT discard

@@ -944,7 +944,7 @@ pub fn execute_plan<'a>(
     };
     let writer_sid = super::sequences::current_session_id();
     let writer_in_tx = writer_sid != 0 && engine.explicit_tx_is_active(writer_sid);
-    // Review round 2 N2: capture the writer's target handle identity
+    // Review N2: capture the writer's target handle identity
     // and layout generation before execution. A racing ALTER/DROP/
     // RENAME/TRUNCATE invalidates it; the statement fails with
     // retryable SchemaChanged (40001) instead of returning a
@@ -1396,7 +1396,7 @@ pub fn execute_plan<'a>(
             "SELECT is dispatched by the engine entry point".into(),
         )),
     };
-    // Review round 2 N2: if DDL raced this writer statement, surface
+    // Review N2: if DDL raced this writer statement, surface
     // a retryable 40001 in every case — before the fix a DROP/RENAME
     // produced 42P01, DROP COLUMN 42804, and ALTER/SEAL could return
     // success after retrying internally. Cancellation keeps its own
@@ -1490,7 +1490,7 @@ fn ddl_lock_tables(engine: &crate::Engine, plan: &LogicalPlan) -> Vec<String> {
                 push_existing(n, &mut out);
             }
         }
-        // Review round 2 N6: CREATE OR REPLACE replaces/drops an
+        // Review N6: CREATE OR REPLACE replaces/drops an
         // existing table (same effect as DROP TABLE) and SEAL /
         // COMPRESS rewrite the table's partition layout; all take
         // ACCESS EXCLUSIVE against explicit FOR UPDATE/SHARE holders.
@@ -2833,7 +2833,7 @@ fn execute_backup(
         super::value::SqlType::Long,
         super::value::SqlType::Text,
     ];
-    // Round-5 LOW-2: an ALLOW CORRUPT backup's SQL result must
+    // LOW-2: an ALLOW CORRUPT backup's SQL result must
     // carry a visible corrupt marker, not just the manifest mark.
     // Empty when the source verified clean; otherwise
     // `source_corrupt:<count>` followed by the offending files.
@@ -4137,7 +4137,7 @@ fn delete_scan_pool() -> Option<&'static rayon::ThreadPool> {
         if cores <= 2 {
             return None;
         }
-        // Tuning hooks (documented in BENCHMARKS.md): allow A/B of the
+        // Tuning hooks: allow A/B of the
         // INSERT-interference mitigation without a rebuild. Defaults
         // are the shipped choice; invalid values fall back to defaults.
         let threads = std::env::var("ESUYO_DELETE_THREADS")
@@ -5209,7 +5209,7 @@ fn execute_delete(
         stats.rows_skipped_by_ts_search += skipped_ts;
         stats.rows_skipped_by_group_index += skipped_index;
         let tasks = mutation_tasks(&sel, snapshot_end);
-        // A/B hook for the INSERT-interference gate (BENCHMARKS.md):
+        // A/B hook for the INSERT-interference gate:
         // yield the OS thread between chunk tasks so a concurrent
         // INSERT can run. Always on for the gentle pool (live INSERT
         // stream); for the fast pool it is an optional A/B knob.
@@ -9766,7 +9766,7 @@ fn execute_truncate(
         };
         let schema = handle.schema().to_vec();
         // Signal in-flight writers that the table contents are being
-        // replaced (review round 2 N2): their commit recheck observes
+        // replaced (review N2): their commit recheck observes
         // the generation bump and aborts with retryable 40001.
         handle.bump_layout_generation();
         let result = execute_delete(
@@ -9787,7 +9787,7 @@ fn execute_truncate(
         // the delete lock inside execute_delete (standalone) or by the
         // delete apply path (replicated); no post-return clear is
         // needed and clearing here would race concurrent keyed appends.
-        // In-place content replacement (review round 2 N2): an
+        // In-place content replacement (review N2): an
         // explicit block that wrote this table before the TRUNCATE
         // must not COMMIT silently against the truncated state, so the
         // layout generation is bumped again now that the contents have
@@ -11950,7 +11950,7 @@ pub(crate) fn append_partitioned(
         if handle.cluster_by().is_some() {
             repl_auto_seal_preflight(engine, handle, &touched, &[], cancel)?;
         }
-        // Pipelined group commit (docs/GROUP-COMMIT-DESIGN.md §3.2):
+        // Pipelined group commit (the group-commit design notes §3.2):
         // reserve + append to the WAL under the short submit lock,
         // then fsync (shared wave) and apply (WAL order) off-lock.
         // A streaming COPY lands only segment files, never live
@@ -13659,7 +13659,7 @@ impl CopyTxState {
         // wait out only this window — never streaming, which held
         // no token at all.
         let t_lock_wait = std::time::Instant::now();
-        // Global lock order (HIGH-1 deadlock fix, review-perf4): the
+        // Global lock order (HIGH-1 deadlock fix, ): the
         // table delete -> commit guards ALWAYS come before any
         // pipeline barrier / repl write lock / Raft gate. INSERT
         // takes delete -> commit first and holds them across its
@@ -14225,7 +14225,7 @@ impl CopyTxState {
 /// appended: typed per-date partitions plus the RETURNING capture.
 /// The autocommit path appends it immediately
 /// ([`append_partitioned`]); an explicit transaction block stages
-/// it in memory instead (design `TRANSACTIONS.md`).
+/// it in memory instead (design the transactions design notes).
 pub(crate) struct BuiltInsert {
     pub(crate) handle: Arc<TableHandle>,
     pub(crate) schema: Vec<ColumnDef>,
@@ -14819,7 +14819,7 @@ pub(crate) fn build_insert_partitions(
             // Inside an explicit block (`staged`) the source SELECT
             // reads through the scan overlay, so staged rows of the
             // source table are visible here exactly as committed
-            // ones are (TRANSACTIONS.md read-your-own-writes); the
+            // ones are (the transactions design notes read-your-own-writes); the
             // result then stages invisibly like any other INSERT.
             // Full SELECT first so INSERT INTO t SELECT ... FROM t reads
             // a consistent snapshot. The SELECT runs under the same
@@ -16783,8 +16783,8 @@ fn fast_insert_estimate(parsed: &FastInsert) -> u64 {
 
 /// Retained-bytes estimate for one set of bound parameter values:
 /// one `Value` cell per parameter plus owned text payload bytes
-/// (the only heap-carrying `Value` variant). Round-2 fix
-/// (review-limits-batch): extended-protocol payloads were counted
+/// (the only heap-carrying `Value` variant). fix
+///: extended-protocol payloads were counted
 /// nowhere — `fast_insert_estimate` runs before `push_fast_row`
 /// resolves `params`, so a Bind with megabyte-scale string
 /// parameters sailed past a small session limit while the same
@@ -40111,7 +40111,7 @@ enum RelCol {
 /// carry this payload into a relation: load sites normalise any
 /// stored NaN to the canonical pattern ([`storage_float_to_rel`]),
 /// preserving the accepted parity choice that a *stored* NaN
-/// reads as NULL. See `docs/design/FLOAT-NULL-VS-NAN.md`.
+/// reads as NULL. See the FLOAT-NULL-VS-NAN design notes.
 const REL_FLOAT_NAN_BITS: u64 = 0x7ff8_0000_0000_0001;
 
 /// A `RelCol::Float` cell is NULL iff it holds the canonical
@@ -44848,7 +44848,7 @@ fn collect_bare_left_columns(plan: &SelectPlan, lwidth: usize) -> Result<Vec<Exp
     Ok(out)
 }
 
-/// Execute a `WINDOW JOIN` select (design `WINDOW-JOIN.md`): one
+/// Execute a `WINDOW JOIN` select (design the window-join design notes): one
 /// output row per left row, aggregates over the right rows in the
 /// time window around it (plus the prevailing row for `WJ`).
 fn execute_window_join(
@@ -53625,7 +53625,7 @@ mod tests {
         }
     }
 
-    // ── perf4 (review-perf3) regression tests ───────────────────
+    // ── perf4 regression tests ───────────────────
 
     /// Serializes the COPY-commit race tests: the fault-inject
     /// pause state is process-global, so the deterministic test
@@ -53691,7 +53691,7 @@ mod tests {
         }
     }
 
-    /// HIGH-1 regression (review-perf3): two COPYs landing the same
+    /// HIGH-1 regression: two COPYs landing the same
     /// UNIQUE keys must not both publish. The fault-inject barrier
     /// pauses the first committer after its flush/fsync — exactly
     /// the old check→publish window — while the competing COPY
@@ -53806,7 +53806,7 @@ mod tests {
         }
     }
 
-    /// HIGH-1 deadlock regression (review-perf4): concurrent COPY
+    /// HIGH-1 deadlock regression: concurrent COPY
     /// commits vs multi-row INSERTs into a UNIQUE-indexed table must
     /// all terminate (the pre-fix ABBA — COPY held pipeline
     /// barrier/repl write lock wanting the table commit guard that
@@ -53909,8 +53909,7 @@ mod tests {
         }
     }
 
-    /// HIGH-1 deadlock regression (review-perf5, Manual/local-WAL
-    /// path): a COPY abort must take the table delete -> commit
+    /// HIGH-1 deadlock regression: a COPY abort must take the table delete -> commit
     /// guards before the pipeline barrier + repl write lock
     /// (`manual_abort_tx`), the same order COPY commits and unique
     /// INSERTs use. Run barrier-started concurrent COPY commits,
@@ -54059,7 +54058,7 @@ mod tests {
         }
     }
 
-    /// MED-1 regression (review-perf3): the COPY's retained UNIQUE
+    /// MED-1 regression: the COPY's retained UNIQUE
     /// key set is charged against the COPY's captured per-statement
     /// memory limit at `land` time. A land that would retain more
     /// than the limit fails with the 53200 `ResultTooLarge` shape

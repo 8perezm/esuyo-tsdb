@@ -1,4 +1,0 @@
-control 1 (corrupt one moved line in auth.rs): proof FAILED as required (line N=11599, items N=364)
-control 2 (drop item const:SCRAM_ITERATIONS from auth.rs): proof FAILED as required (line N=11599, items N=364)
-uncorrupted tree proof: PASS (N=11599 lines, 364 items)
-NEGATIVE CONTROL OK: both corruptions detected, clean tree passes

@@ -1520,7 +1520,7 @@ struct SessionState {
     /// (current-token registration cleared at CopyDone/CopyFail).
     copy_shared: Option<Arc<CancelShared>>,
     /// True once the first extended-protocol message of the current
-    /// Sync cycle pumped pending NOTIFYs (review round 2 N4: pending
+    /// Sync cycle pumped pending NOTIFYs (review N4: pending
     /// notifications precede the cycle's first response, while
     /// mid-cycle pumps stay suppressed).
     ext_notify_pumped: bool,
@@ -1595,7 +1595,7 @@ fn end_tx_params(session: &std::sync::Mutex<SessionState>, restore: bool) {
 impl Drop for SessionState {
     fn drop(&mut self) {
         // Connection teardown inside an explicit transaction block
-        // discards everything staged (TRANSACTIONS.md): the rows
+        // discards everything staged (the transactions design notes): the rows
         // were never landed, so nothing else is owed.
         if let Some(engine) = &self.engine {
             let _ = engine.explicit_tx_rollback(self.seq_session_id);
@@ -1661,7 +1661,7 @@ enum SessionCmd {
     Commit,
     Rollback,
     /// `SAVEPOINT <name>`: snapshots the session's staged buffer in
-    /// the engine (docs/design/TRANSACTIONS.md).
+    /// the engine (see the TRANSACTIONS design notes).
     Savepoint(String),
     ReleaseSavepoint(String),
     RollbackToSavepoint(String),
@@ -4908,7 +4908,7 @@ where
 /// ('user','superuser') on the PG 18.7 oracle in ~/bench/tools/pgserver
 /// (scripts/review_limits7/pg_settings_dump.py), lower-cased and sorted;
 /// the same names (original case) are in tests/pg_user_settable.txt.
-/// Round-2 fix (review-limits-batch): the round-1 hand list missed 38
+/// fix: the round-1 hand list missed 38
 /// of these (work_mem, jit, enable_*, ...) — a compatibility regression
 /// vs main/PG. Accepted-but-unimplemented names are stored for SHOW
 /// with no effect, exactly as on main.
@@ -5117,8 +5117,8 @@ const PG_USER_SETTABLE_NAMES: &[&str] = &[
 ];
 
 /// Whether a `SET` parameter name is recognised (limits-batch,
-/// review-wirefuzz2 L2-3; allowlist widened in round 2 per
-/// review-limits-batch): PostgreSQL rejects unknown names with
+///  L2-3; allowlist widened in per
+/// ): PostgreSQL rejects unknown names with
 /// `42704`, except custom variable classes (any name containing a
 /// dot, e.g. `myapp.x`, `esuyo.consistency`), which are stored
 /// verbatim. Accepted: every PG 18.7 user/superuser-settable GUC
@@ -5982,7 +5982,7 @@ const SCHEMA_CHANGED_RETRIES: u32 = 16;
 /// inside the server (review fix 2: live INSERT storms during ALTER).
 /// UPDATE/DELETE racing ALTER/DROP/RENAME/TRUNCATE must surface the
 /// documented retryable `40001` to the client instead of silently
-/// re-running against the new handle (review round 2 N2).
+/// re-running against the new handle (review N2).
 fn schema_changed_retry_allowed(sql: &str) -> bool {
     let s = strip_leading_comments(sql);
     let word_end = s
@@ -6716,7 +6716,7 @@ where
                 .await;
             } else {
                 // Open the engine-side staging buffer for this
-                // session (TRANSACTIONS.md). Writes now stage
+                // session (the transactions design notes). Writes now stage
                 // invisibly until COMMIT.
                 let mut guard = lock_session(&session);
                 let sid = guard.seq_session_id;
@@ -6835,7 +6835,7 @@ where
             return Response::TransactionEnd(Tag::new("ROLLBACK"));
         }
         // Savepoints snapshot the staged buffer's row lengths in the
-        // engine (TRANSACTIONS.md); ROLLBACK TO truncates back to
+        // engine (the transactions design notes); ROLLBACK TO truncates back to
         // the snapshot, RELEASE forgets it. Unknown names are
         // SQLSTATE 3B001, as in PostgreSQL.
         SessionCmd::Savepoint(name) => {
@@ -7091,7 +7091,7 @@ where
     // streaming scanner reads committed state only and would
     // silently omit the pending rows. Falling through to the engine
     // path makes SELECT read its own writes through the scan
-    // overlay and INSERT stage, both correctly (TRANSACTIONS.md).
+    // overlay and INSERT stage, both correctly (the transactions design notes).
     let tx_sid = lock_session(&session).seq_session_id;
     if session_zone == crate::sql::tz::Zone::utc()
         && session_iv_style == crate::sql::tz::IntervalStyle::Postgres
@@ -7300,7 +7300,7 @@ fn start_copy_in(
     let format_code = spec.format.wire_code();
     // Inside an explicit transaction block the COPY stages into the
     // session buffer and publishes at COMMIT, all-or-nothing with
-    // any other tables staged in the same block (TRANSACTIONS.md).
+    // any other tables staged in the same block (the transactions design notes).
     let mut spec = spec;
     let sid = lock_session(session).seq_session_id;
     let stage_session = if inner.engine.explicit_tx_is_active(sid) {
@@ -8096,7 +8096,7 @@ where
     let session = session_state(client, &inner.engine);
     // COPY TO (including SUBSCRIBE) reads committed state only:
     // while this session holds staged rows it must fail loudly
-    // rather than omit them (TRANSACTIONS.md). Other sessions'
+    // rather than omit them (the transactions design notes). Other sessions'
     // subscriptions are unaffected — they only ever see commits.
     {
         let sid = lock_session(&session).seq_session_id;
@@ -8490,7 +8490,7 @@ impl CopyHandler for EsuyoCopyHandler {
                 client
                     .send(PgWireBackendMessage::CommandComplete(tag.into()))
                     .await?;
-                // Review round 2 N4: pending notifications are delivered
+                // Review N4: pending notifications are delivered
                 // after CopyDone's CommandComplete and before the
                 // ReadyForQuery pgwire sends for a simple-protocol COPY
                 // (never while COPY IN is still in progress).
@@ -8588,7 +8588,7 @@ impl SimpleQueryHandler for Backend {
             }
             let mut transaction_status = client.transaction_status();
             client.set_state(pgwire::api::PgWireConnectionState::QueryInProgress);
-            // Review round 2 N4: notifications queued before this
+            // Review N4: notifications queued before this
             // simple query precede its first response in PostgreSQL
             // (A, T, D, C, E/Z); self-NOTIFYs generated by this query
             // are still delivered after CommandComplete below.
@@ -8903,7 +8903,7 @@ where
     let trailing = binds.saturating_sub(sets_len);
     let binds_sent = d.binds_sent;
     let timeout_ms = resolve_statement_timeout(inner, &session);
-    // Round-2 fix: the deferred-insert sub-paths below run the fast
+    // fix: the deferred-insert sub-paths below run the fast
     // INSERT machinery on blocking threads; without installing the
     // session limit as a `LimitOverride` they only ever saw the
     // engine default, so a session `SET esuyo_query_memory_limit`
@@ -8928,7 +8928,7 @@ where
     // forbidden: it writes directly and would bypass session
     // staging (rows visible before COMMIT, immune to ROLLBACK).
     // The sequential fallback runs each set through the normal
-    // engine path, which stages it (TRANSACTIONS.md).
+    // engine path, which stages it (the transactions design notes).
     let coalesce = !inner.engine.explicit_tx_is_active(seq_session_id)
         && crate::sql::exec::parse_fast_insert(&d.sql)
             .is_some_and(|p| d.sets.iter().all(|s| s.len() == p.param_count));
@@ -10395,7 +10395,7 @@ where
 }
 
 /// Pump pending notifications once at the start of an extended-protocol
-/// cycle, before its first response (review round 2 N4: queued `A`
+/// cycle, before its first response (review N4: queued `A`
 /// precedes `ParseComplete`/`ErrorResponse`). Later messages in the
 /// same Sync cycle do not pump here.
 async fn pump_notifications_at_ext_start<C>(
@@ -10425,7 +10425,7 @@ where
 
 /// Set PostgreSQL's aborted-transaction status and release the failed
 /// statement's locks/notifications immediately on an extended-protocol
-/// error path (review round 2 N1). Handlers that return `PgWireError`
+/// error path (review N1). Handlers that return `PgWireError`
 /// directly bypass `handle_sql`'s cleanup, so every such path calls this.
 fn mark_extended_error<C>(client: &mut C, inner: &Arc<ServerInner>)
 where
@@ -10778,7 +10778,7 @@ mod tests {
 
     #[test]
     fn pg_user_settable_names_are_all_accepted_and_sorted() {
-        // Round-2 regression (review-limits-batch): every PG 18.7
+        // regression: every PG 18.7
         // user/superuser-settable GUC must be accepted by SET
         // validation (the round-1 hand list refused 38 of them).
         // The table must stay sorted for the binary search, and

@@ -1,0 +1,48 @@
+A early snapshot: n1 meta committed=1 fenced=False fenced_committed=None
+B acked 300 rows: n1 committed=230 fenced=False fenced_committed=None n2 committed=230 fenced=False fenced_committed=None
+C restored stale n1 (committed=1 fenced=False fenced_committed=None); wiped n2 data, kept meta (committed=230 fenced=False fenced_committed=None)
+write on 23610 failed: ReadOnlySqlTransaction
+write on 23612 failed: UndefinedTable
+write on 23610 failed: ReadOnlySqlTransaction
+write on 23612 failed: UndefinedTable
+write on 23610 failed: ReadOnlySqlTransaction
+write on 23612 failed: UndefinedTable
+write on 23610 failed: ReadOnlySqlTransaction
+write on 23612 failed: UndefinedTable
+write on 23610 failed: ReadOnlySqlTransaction
+write on 23612 failed: UndefinedTable
+write on 23610 failed: ReadOnlySqlTransaction
+write on 23612 failed: UndefinedTable
+write on 23610 failed: ReadOnlySqlTransaction
+write on 23612 failed: UndefinedTable
+write on 23610 failed: ReadOnlySqlTransaction
+write on 23612 failed: UndefinedTable
+write on 23610 failed: ReadOnlySqlTransaction
+write on 23612 failed: UndefinedTable
+write on 23610 failed: ReadOnlySqlTransaction
+write on 23612 failed: UndefinedTable
+write on 23610 failed: ReadOnlySqlTransaction
+write on 23612 failed: UndefinedTable
+write on 23610 failed: ReadOnlySqlTransaction
+write on 23612 failed: UndefinedTable
+write on 23610 failed: ReadOnlySqlTransaction
+write on 23612 failed: UndefinedTable
+write on 23610 failed: ReadOnlySqlTransaction
+write on 23612 failed: UndefinedTable
+write on 23610 failed: ReadOnlySqlTransaction
+write on 23612 failed: UndefinedTable
+write on 23610 failed: ReadOnlySqlTransaction
+write on 23612 failed: UndefinedTable
+write on 23610 failed: ReadOnlySqlTransaction
+write on 23612 failed: UndefinedTable
+write on 23610 failed: ReadOnlySqlTransaction
+write on 23612 failed: UndefinedTable
+write on 23610 failed: ReadOnlySqlTransaction
+write on 23612 failed: UndefinedTable
+write on 23610 failed: ReadOnlySqlTransaction
+write on 23612 failed: UndefinedTable
+SAFE_NO_STALE_LEADER: no write acked in 60s; n1=100 n2=ERR UndefinedTable
+post n1 committed=1 fenced=False fenced_committed=None
+post n2 committed=None fenced=True fenced_committed=230
+RESULT unsafe=False safe=True
+STALE_DONE

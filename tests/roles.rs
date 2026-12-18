@@ -1333,7 +1333,7 @@ async fn gateway_catalog_failures_throttled_and_indistinguishable() {
 }
 
 // ---------------------------------------------------------------------
-// Regression tests for docs/review-roles.md security defects (Part 1)
+// Regression tests for the roles security defects
 // and Part 2 hardening checks.
 // ---------------------------------------------------------------------
 
@@ -1870,7 +1870,7 @@ async fn wire_connection_limit_concurrent_logins() {
 }
 
 // ---------------------------------------------------------------------
-// Round-2 security review regressions (N1-N8)
+// security review regressions (N1-N8)
 // ---------------------------------------------------------------------
 
 /// N1/N2: ALTER TABLE OWNER TO requires membership in the new owner;
@@ -2172,7 +2172,7 @@ fn round2_roles_file_permissions() {
 }
 
 // ---------------------------------------------------------------------
-// Round-3 runtime findings (R3-1/R3-2/R3-3)
+// runtime findings (R3-1/R3-2/R3-3)
 // ---------------------------------------------------------------------
 
 /// R3-1: a live subscription is revalidated against the role catalog;
@@ -2460,7 +2460,7 @@ async fn round3_auth_failure_message_names_startup_user() {
 }
 
 // ---------------------------------------------------------------------
-// Round-4 review regressions (R4-2 .. R4-8)
+// review regressions (R4-2 .. R4-8)
 // ---------------------------------------------------------------------
 
 /// R4-2: column lists are per privilege, not overwritten by the last
@@ -2782,7 +2782,7 @@ async fn round4_extended_protocol_role_ddl() {
 }
 
 // ---------------------------------------------------------------------
-// Round-5 review regressions (R5-1 .. R5-4)
+// review regressions (R5-1 .. R5-4)
 // ---------------------------------------------------------------------
 
 /// Role with column-level SELECT(a) on t plus the write grants the
@@ -3263,7 +3263,7 @@ fn r5_concurrent_role_ddl_disk_engine_no_lost_updates() {
 }
 
 // ---------------------------------------------------------------------
-// Round-6 review regressions (R6-1 .. R6-4)
+// review regressions (R6-1 .. R6-4)
 // ---------------------------------------------------------------------
 
 /// R6-1 (HIGH): a FROM-clause column-alias list must not disguise an

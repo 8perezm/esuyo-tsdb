@@ -1,7 +1,7 @@
 //! `.compression` manifest: strict text format, checksums and file I/O.
 //!
 //! Normative form (design §4.2), with a correction documented in
-//! `docs/design/COMPRESSION.md`: `header_crc32c` covers the C1 *fields* as
+//! the COMPRESSION design notes: `header_crc32c` covers the C1 *fields* as
 //! well as every C line, so a flipped digit in the declared suite, block size,
 //! row count or column count is detected rather than silently reinterpreted.
 //!

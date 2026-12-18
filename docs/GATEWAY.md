@@ -1,4 +1,4 @@
-# PostgreSQL read gateway (`esuyo-gateway`, Phase 5b)
+# PostgreSQL read gateway (`esuyo-gateway`)
 
 `esuyo-gateway` is a message-level PostgreSQL proxy in front of an
 esuyo-tsdb cluster (1 leader + N replicas). Clients connect to the
@@ -58,7 +58,7 @@ are never chosen. After an operator promotes a replica
 (`esuyo-server admin … promote`), the gateway switches writes to the
 new leader within ~2 poll intervals, with no restart and no client
 reconnect. Unhealthy/no-status nodes are excluded from routing.
-Against a Raft cluster (Phase 6a, `--raft-id` nodes) the same polling
+Against a Raft cluster (`--raft-id` nodes) the same polling
 works unchanged: the Raft watcher mirrors Leader→`role=Leader`
 (everything else `Replica`) plus `raft_state`/`term` into admin
 status, so after an automatic election the gateway likewise switches
@@ -67,7 +67,7 @@ within ~2 polls — no operator promote involved. See
 `scripts/real_client_gateway_check.py --raft` (psycopg + pgjdbc
 through the gateway against a 3-node Raft cluster).
 
-Phase 7f failover fast-path: a leader-bound batch that fails
+Failover fast-path: a leader-bound batch that fails
 *before any of its bytes were sent to a backend* (backend
 connection refused, prelude failure) or is definitively refused
 with `25006` (read-only replica / not leader — the error is
@@ -117,7 +117,7 @@ Eligible replicas are healthy and within `--max-lag-records` (and
 over eligible replicas. A suspended portal or an open transaction pin
 overrides classification (below). Relayed output is buffered and
 flushed in 64 KiB chunks / at portal suspension / at `ReadyForQuery`,
-so streamed fetches cost ~1.1× direct (see `BENCHMARKS.md`). Backend
+so streamed fetches cost ~1.1× direct. Backend
 `ParameterStatus` chatter is stripped except `esuyo_last_write_seq`,
 which is forwarded and tracked per session.
 
@@ -125,7 +125,7 @@ Failures mid-batch: a backend dying mid-batch surfaces to the client
 as SQLSTATE **`08006`** (connection failure). Exactly **one**
 transparent retry is attempted, only for read-class, unpinned batches
 where nothing was forwarded to the client yet. Writes follow the
-provably-not-executed rule (Phase 7f): an unpinned leader-bound
+provably-not-executed rule: an unpinned leader-bound
 batch is retried on the newly discovered leader only when **none
 of its bytes were sent to a backend** (connection/prelude
 failure), or when the backend's `25006` refusal was intercepted
@@ -167,7 +167,7 @@ makes the DELETE retryable with zero rows removed; replicated mode
 fences a follower whose layout diverged until it installs a leader
 snapshot (see [`docs/REPLICATION.md`](REPLICATION.md)).
 
-### COPY pass-through (Phase 7b)
+### COPY pass-through
 
 `COPY … FROM STDIN` / `TO STDOUT` are write-class and therefore
 leader-bound. A COPY batch terminates at `Flush` rather than `Sync`
@@ -195,7 +195,7 @@ client disconnects or is cut off for lag. The subscriber's durable
 `(esuyo_seq, esuyo_ordinal)` cursor is supplied by the client via
 `FROM_SEQ`/`FROM_ORDINAL`; on backend death it reconnects to the new leader
 with that cursor (a node whose applied seq is behind the cursor must not be
-used). See `docs/design/PUBSUB.md` §10/§17. The cluster/failover tests for
+used). The cluster/failover tests for
 this path are still a v1 follow-up.
 
 **COPY failover:** once a COPY stream has started — the backend sent
@@ -238,7 +238,7 @@ Client session `SET`/`RESET` statements are likewise kept in sync on
 **every** backend connection the session uses: a fresh connection
 replays the recorded sets, and an already-connected backend receives
 the missing tail, in order, before the next client batch runs on it
-(Phase 7e — previously only fresh connections were synced, so a
+(previously only fresh connections were synced, so a
 `SHOW` read-routed to a pre-existing backend could return that
 backend's startup default instead of the client's `SET` value).
 `Describe`-before-`Bind` and error-at-`Sync` recovery behave as a

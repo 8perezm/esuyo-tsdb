@@ -1,0 +1,93 @@
+START Fri 18 Dec 08:46:32 UTC 2026 load:  08:46:32 up 11:56,  6 users,  load average: 0.15, 0.76, 2.69
+=== RUN pristine-2node Fri 18 Dec 08:46:32 UTC 2026
+RUN_pristine-2node_RC=1
+pre-kill n2 meta: committed_index=1 fenced=False fenced_committed=None vote_term=2
+wiped n2 data dir; meta kept committed_index=1
+RESULT nodes=2 recovered=False rows=300 restart_to_heal_s=94.2 n1=300 n2=ERR UndefinedTable 
+post n1 meta: committed_index=1 fenced=False fenced_committed=None vote_term=84
+post n2 meta: committed_index=None fenced=True fenced_committed=None vote_term=2
+=== RUN pristine-3node Fri 18 Dec 08:48:11 UTC 2026
+RUN_pristine-3node_RC=0
+pre-kill n2 meta: committed_index=1 fenced=False fenced_committed=None vote_term=2
+wiped n2 data dir; meta kept committed_index=1
+RESULT nodes=3 recovered=True rows=300 restart_to_heal_s=4.6 n1=301 n2=301 n3=301 
+post n1 meta: committed_index=1 fenced=False fenced_committed=None vote_term=4
+post n2 meta: committed_index=9 fenced=False fenced_committed=None vote_term=4
+=== RUN fixed-3node Fri 18 Dec 08:48:22 UTC 2026
+RUN_fixed-3node_RC=0
+pre-kill n2 meta: committed_index=1 fenced=False fenced_committed=None vote_term=2
+wiped n2 data dir; meta kept committed_index=1
+RESULT nodes=3 recovered=True rows=300 restart_to_heal_s=4.5 n1=301 n2=301 n3=301 
+post n1 meta: committed_index=1 fenced=False fenced_committed=None vote_term=4
+post n2 meta: committed_index=9 fenced=False fenced_committed=None vote_term=4
+=== RUN fixed-2node-x1 Fri 18 Dec 08:48:32 UTC 2026
+RUN_fixed-2node-x1_RC=0
+pre-kill n2 meta: committed_index=1 fenced=False fenced_committed=None vote_term=2
+wiped n2 data dir; meta kept committed_index=1
+RESULT nodes=2 recovered=True rows=300 restart_to_heal_s=6.0 n1=301 n2=301 
+post n1 meta: committed_index=1 fenced=False fenced_committed=None vote_term=7
+post n2 meta: committed_index=9 fenced=False fenced_committed=None vote_term=7
+=== RUN fixed-2node-x2 Fri 18 Dec 08:48:44 UTC 2026
+RUN_fixed-2node-x2_RC=0
+pre-kill n2 meta: committed_index=1 fenced=False fenced_committed=None vote_term=2
+wiped n2 data dir; meta kept committed_index=1
+RESULT nodes=2 recovered=True rows=300 restart_to_heal_s=6.0 n1=301 n2=301 
+post n1 meta: committed_index=1 fenced=False fenced_committed=None vote_term=7
+post n2 meta: committed_index=9 fenced=False fenced_committed=None vote_term=7
+=== RUN fixed-2node-x3 Fri 18 Dec 08:48:55 UTC 2026
+RUN_fixed-2node-x3_RC=0
+pre-kill n2 meta: committed_index=1 fenced=False fenced_committed=None vote_term=2
+wiped n2 data dir; meta kept committed_index=1
+RESULT nodes=2 recovered=True rows=300 restart_to_heal_s=6.0 n1=301 n2=301 
+post n1 meta: committed_index=1 fenced=False fenced_committed=None vote_term=7
+post n2 meta: committed_index=9 fenced=False fenced_committed=None vote_term=7
+=== RUN fixed-2node-x4 Fri 18 Dec 08:49:07 UTC 2026
+RUN_fixed-2node-x4_RC=0
+pre-kill n2 meta: committed_index=1 fenced=False fenced_committed=None vote_term=2
+wiped n2 data dir; meta kept committed_index=1
+RESULT nodes=2 recovered=True rows=300 restart_to_heal_s=6.1 n1=301 n2=301 
+post n1 meta: committed_index=1 fenced=False fenced_committed=None vote_term=7
+post n2 meta: committed_index=9 fenced=False fenced_committed=None vote_term=7
+=== RUN fixed-2node-x5 Fri 18 Dec 08:49:18 UTC 2026
+RUN_fixed-2node-x5_RC=0
+pre-kill n2 meta: committed_index=1 fenced=False fenced_committed=None vote_term=2
+wiped n2 data dir; meta kept committed_index=1
+RESULT nodes=2 recovered=True rows=300 restart_to_heal_s=6.0 n1=301 n2=301 
+post n1 meta: committed_index=1 fenced=False fenced_committed=None vote_term=7
+post n2 meta: committed_index=9 fenced=False fenced_committed=None vote_term=7
+=== RUN fixed-2node-x6 Fri 18 Dec 08:49:30 UTC 2026
+RUN_fixed-2node-x6_RC=0
+pre-kill n2 meta: committed_index=1 fenced=False fenced_committed=None vote_term=2
+wiped n2 data dir; meta kept committed_index=1
+RESULT nodes=2 recovered=True rows=300 restart_to_heal_s=6.1 n1=301 n2=301 
+post n1 meta: committed_index=1 fenced=False fenced_committed=None vote_term=8
+post n2 meta: committed_index=9 fenced=False fenced_committed=None vote_term=8
+=== RUN fixed-2node-x7 Fri 18 Dec 08:49:41 UTC 2026
+RUN_fixed-2node-x7_RC=0
+pre-kill n2 meta: committed_index=1 fenced=False fenced_committed=None vote_term=2
+wiped n2 data dir; meta kept committed_index=1
+RESULT nodes=2 recovered=True rows=300 restart_to_heal_s=6.1 n1=301 n2=301 
+post n1 meta: committed_index=1 fenced=False fenced_committed=None vote_term=7
+post n2 meta: committed_index=9 fenced=False fenced_committed=None vote_term=7
+=== RUN fixed-2node-x8 Fri 18 Dec 08:49:53 UTC 2026
+RUN_fixed-2node-x8_RC=0
+pre-kill n2 meta: committed_index=1 fenced=False fenced_committed=None vote_term=2
+wiped n2 data dir; meta kept committed_index=1
+RESULT nodes=2 recovered=True rows=300 restart_to_heal_s=6.0 n1=301 n2=301 
+post n1 meta: committed_index=1 fenced=False fenced_committed=None vote_term=7
+post n2 meta: committed_index=9 fenced=False fenced_committed=None vote_term=7
+=== RUN fixed-2node-x9 Fri 18 Dec 08:50:04 UTC 2026
+RUN_fixed-2node-x9_RC=0
+pre-kill n2 meta: committed_index=1 fenced=False fenced_committed=None vote_term=2
+wiped n2 data dir; meta kept committed_index=1
+RESULT nodes=2 recovered=True rows=300 restart_to_heal_s=6.0 n1=301 n2=301 
+post n1 meta: committed_index=1 fenced=False fenced_committed=None vote_term=8
+post n2 meta: committed_index=9 fenced=False fenced_committed=None vote_term=8
+=== RUN fixed-2node-x10 Fri 18 Dec 08:50:16 UTC 2026
+RUN_fixed-2node-x10_RC=0
+pre-kill n2 meta: committed_index=1 fenced=False fenced_committed=None vote_term=2
+wiped n2 data dir; meta kept committed_index=1
+RESULT nodes=2 recovered=True rows=300 restart_to_heal_s=6.0 n1=301 n2=301 
+post n1 meta: committed_index=1 fenced=False fenced_committed=None vote_term=7
+post n2 meta: committed_index=9 fenced=False fenced_committed=None vote_term=7
+DONE_REPRO2 Fri 18 Dec 08:50:27 UTC 2026

@@ -1,6 +1,0 @@
-source: src/ops.rs  module: crate::ops
-files written under: src/ops
-unmapped items -> rest: 4 (listed in src/ops.proof.json manifest / edits)
-LINE-MULTISET proof: PASS N=5434 source non-blank lines, 5514 after, added=86 removed=6 visibility_edits=25 path_rewrites=0
-ITEM-SET proof: PASS N=185 items before, 185 after
-split_wall=0.58

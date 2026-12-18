@@ -1,5 +1,5 @@
 //! PostgreSQL-style `UPDATE` over the library API (standalone disk and
-//! in-memory backends), per `docs/design/UPDATE.md`: snapshot semantics
+//! in-memory backends), per the UPDATE design notes: snapshot semantics
 //! (SET sees the old row, rows inserted mid-statement are untouched),
 //! atomic aborts on type/overflow errors, `RETURNING` post-images, and
 //! updates over sealed/clustered/compressed partitions.
