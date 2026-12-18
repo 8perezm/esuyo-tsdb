@@ -54,8 +54,13 @@ use crate::LogRecord;
 /// them at apply time, but the version check now refuses the peer at
 /// the handshake so no mixed-version session ever starts. Peers on
 /// any other version are refused outright — no negotiation, no
-/// downgrade.
-pub const PROTO_VERSION: u32 = 5;
+/// downgrade. v6 (snap1) replaces the single-frame Raft snapshot RPC
+/// (whole package in one frame, capped at 256 MiB) with a chunked,
+/// file-streamed transfer (frame types 26/27, package format v2): a
+/// v5 peer cannot receive or send a snapshot the new way, so the
+/// handshake refuses it in both directions instead of erroring
+/// mid-transfer. Peers on any other version are refused outright.
+pub const PROTO_VERSION: u32 = 6;
 
 /// Domain-separation labels for handshake proofs and session-key
 /// derivation. Every derived value binds the full transcript
@@ -94,8 +99,13 @@ pub const MSG_RAFT_APPEND_REQ: u8 = 20;
 pub const MSG_RAFT_APPEND_RESP: u8 = 21;
 pub const MSG_RAFT_VOTE_REQ: u8 = 22;
 pub const MSG_RAFT_VOTE_RESP: u8 = 23;
+/// Legacy single-frame snapshot RPCs (24/25), replaced by the chunked
+/// transfer (26/27) in protocol v6. Kept assigned so stale peers/tools
+/// fail with a dispatch error instead of type confusion.
 pub const MSG_RAFT_SNAPSHOT_REQ: u8 = 24;
 pub const MSG_RAFT_SNAPSHOT_RESP: u8 = 25;
+pub const MSG_RAFT_SNAPSHOT_CHUNK_REQ: u8 = 26;
+pub const MSG_RAFT_SNAPSHOT_CHUNK_RESP: u8 = 27;
 
 const MAX_FRAME: usize = 256 * 1024 * 1024;
 /// Limit for handshake frames, which are read from peers that have
@@ -410,7 +420,11 @@ const MAX_MANIFEST_FRAME: usize = 16 * 1024 * 1024;
 
 fn frame_type_cap(ty: u8) -> usize {
     match ty {
-        MSG_ENTRIES | MSG_SNAPSHOT_FILE | MSG_RAFT_APPEND_REQ | MSG_RAFT_SNAPSHOT_REQ => MAX_FRAME,
+        MSG_ENTRIES
+        | MSG_SNAPSHOT_FILE
+        | MSG_RAFT_APPEND_REQ
+        | MSG_RAFT_SNAPSHOT_REQ
+        | MSG_RAFT_SNAPSHOT_CHUNK_REQ => MAX_FRAME,
         MSG_SNAPSHOT_MANIFEST => MAX_MANIFEST_FRAME,
         _ => MAX_SMALL_FRAME,
     }
@@ -1133,7 +1147,10 @@ async fn handle_conn(
     // reply still closes the connection (garbage in, drop out).
     while matches!(
         ty,
-        MSG_RAFT_APPEND_REQ | MSG_RAFT_VOTE_REQ | MSG_RAFT_SNAPSHOT_REQ
+        MSG_RAFT_APPEND_REQ
+            | MSG_RAFT_VOTE_REQ
+            | MSG_RAFT_SNAPSHOT_REQ
+            | MSG_RAFT_SNAPSHOT_CHUNK_REQ
     ) {
         let runtime = engine.raft_runtime();
         match runtime {
