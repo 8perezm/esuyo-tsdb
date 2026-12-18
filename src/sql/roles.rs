@@ -6601,6 +6601,30 @@ fn priv_walk_source(
                 let mut idxs = std::collections::BTreeSet::new();
                 on_expr.collect_columns(&mut idxs);
                 priv_attribute_against(&combined, &idxs, c);
+                // Defense in depth (R6-1 regression): also attribute by
+                // the column's *output* name as written in ON. Index
+                // attribution alone can miss a FROM-alias rename when
+                // the planner resolves the reference by output name but
+                // reports the physical position (or vice versa); the
+                // output name maps back to exactly one physical column
+                // per side, and reading it needs that column's grant.
+                let mut refs: Vec<(usize, String)> = Vec::new();
+                collect_on_column_refs(on_expr, &mut refs);
+                for (idx, name) in refs {
+                    let side: &[(Option<String>, String, String)] = if idx < left_cols.len() {
+                        &left_cols
+                    } else {
+                        &right_cols
+                    };
+                    for (table, physical, output) in side {
+                        if output.eq_ignore_ascii_case(&name) {
+                            if let Some(t) = table {
+                                c.add_col(t, physical);
+                            }
+                            break;
+                        }
+                    }
+                }
                 priv_walk_expr(eng, on_expr, c, depth + 1);
             }
             for u in using {
@@ -6814,6 +6838,83 @@ fn collect_subqueries(expr: &crate::sql::expr::Expr, out: &mut Vec<QueryPlan>) {
                 }
                 stack.push(body);
             }
+        }
+    }
+}
+
+/// Collect `(index, output name)` for every `Expr::Column` in an
+/// expression (join-ON attribution by written name; see the JOIN arm
+/// of `priv_walk_source`).
+fn collect_on_column_refs(expr: &crate::sql::expr::Expr, out: &mut Vec<(usize, String)>) {
+    use crate::sql::expr::Expr;
+    let mut stack: Vec<&Expr> = vec![expr];
+    while let Some(e) = stack.pop() {
+        match e {
+            Expr::Column { idx, name, .. } => out.push((*idx, name.clone())),
+            Expr::Literal(_) | Expr::Default | Expr::Window { .. } | Expr::Aggregate { .. } => {}
+            Expr::Unary { expr, .. } => stack.push(expr),
+            Expr::Binary { left, right, .. } => {
+                stack.push(left);
+                stack.push(right);
+            }
+            Expr::IsNull { expr, .. } => stack.push(expr),
+            Expr::InList { expr, list, .. } => {
+                stack.push(expr);
+                for x in list {
+                    stack.push(x);
+                }
+            }
+            Expr::Between {
+                expr, low, high, ..
+            } => {
+                stack.push(expr);
+                stack.push(low);
+                stack.push(high);
+            }
+            Expr::Like { expr, pattern, .. } => {
+                stack.push(expr);
+                stack.push(pattern);
+            }
+            Expr::Case {
+                operand,
+                whens,
+                else_result,
+                ..
+            } => {
+                if let Some(op) = operand {
+                    stack.push(op);
+                }
+                for (cond, res) in whens {
+                    stack.push(cond);
+                    stack.push(res);
+                }
+                if let Some(x) = else_result {
+                    stack.push(x);
+                }
+            }
+            Expr::Cast { expr, .. } => stack.push(expr),
+            Expr::Function { args, .. } => {
+                for a in args {
+                    stack.push(a);
+                }
+            }
+            Expr::Extract { expr, .. } => stack.push(expr),
+            Expr::IsDistinctFrom { left, right, .. } => {
+                stack.push(left);
+                stack.push(right);
+            }
+            Expr::StrictNull { args, body, .. } => {
+                for a in args {
+                    stack.push(a);
+                }
+                stack.push(body);
+            }
+            // Subquery plans have their own scopes; their columns are
+            // attributed by the recursive `priv_walk_query`.
+            Expr::ScalarSubquery { .. }
+            | Expr::InSubquery { .. }
+            | Expr::AnyAllSubquery { .. }
+            | Expr::Exists { .. } => {}
         }
     }
 }

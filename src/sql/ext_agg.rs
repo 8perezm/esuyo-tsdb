@@ -360,11 +360,16 @@ impl ExtAggState {
 
     /// Add one row. `args[0]` is the primary SQL argument; `args[1]` the
     /// second operand (key / price / X), where applicable.
-    pub(crate) fn update(&mut self, args: &[Option<&Value>], dict: &SymSnapshot) -> Result<()> {
+    pub(crate) fn update(
+        &mut self,
+        args: &[Option<&Value>],
+        order_vals: &[Value],
+        dict: &SymSnapshot,
+    ) -> Result<()> {
         let first = args.first().copied().flatten();
         let second = args.get(1).copied().flatten();
         match self {
-            ExtAggState::Json(st) => st.update(args)?,
+            ExtAggState::Json(st) => st.update(args, order_vals)?,
             ExtAggState::Bool {
                 n,
                 any_true,
@@ -755,7 +760,7 @@ impl ExtAggState {
         dict: &SymSnapshot,
     ) -> Result<Value> {
         match self {
-            ExtAggState::Json(st) => st.finalize(),
+            ExtAggState::Json(st) => st.finalize(dict),
             ExtAggState::Bool {
                 n,
                 any_true,
