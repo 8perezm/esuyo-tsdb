@@ -20220,6 +20220,42 @@ fn canon_symbol(idx: u32, dict: &SymSnapshot) -> u32 {
     }
 }
 
+/// Effective (merged) key for a symbol id under a possibly-dual
+/// snapshot: untagged ids keep their live id, a tagged id whose text
+/// also exists live maps to that live id (the plain/tagged twin
+/// merge), and a tagged-only id maps to `base_len + overlay_index`
+/// in the merged id space. Unresolvable and NULL ids canonicalise
+/// to `SYMBOL_NULL`, exactly as the generic value path resolves a
+/// missing index to NULL. Callers pass a per-statement cache keyed
+/// by the raw tagged id, so the text resolution runs once per
+/// distinct tagged id, never per row. The result is always
+/// `< dict.len()` (or `SYMBOL_NULL`), so dense slot arrays sized by
+/// the dictionary stay in bounds and plain/tagged spellings of one
+/// text share one slot.
+fn effective_symbol_id(idx: u32, dict: &SymSnapshot, cache: &mut FxHashMap<u32, u32>) -> u32 {
+    if idx == SYMBOL_NULL || !dict.resolves_id(idx) {
+        return SYMBOL_NULL;
+    }
+    if !(dict.is_dual() && idx & crate::sql::catalog::ARENA_TAG != 0) {
+        return idx;
+    }
+    if let Some(&eff) = cache.get(&idx) {
+        return eff;
+    }
+    let eff = match dict.get_str(idx).and_then(|s| dict.resolve(s)) {
+        Some(live) if live & crate::sql::catalog::ARENA_TAG == 0 => live,
+        _ => match dict
+            .base_len()
+            .checked_add((idx & !crate::sql::catalog::ARENA_TAG) as usize)
+        {
+            Some(v) if v < u32::MAX as usize => v as u32,
+            _ => SYMBOL_NULL,
+        },
+    };
+    cache.insert(idx, eff);
+    eff
+}
+
 /// SoA-friendly per-group accumulator for the typed path. First/Last
 /// hold a chunk row index during accumulation and are materialized to
 /// `Val` once per distinct group at chunk end.
@@ -30659,8 +30695,14 @@ fn compute_window_columns(
     let mut identity_cache = WindowIdentityCache::new();
     for (wi, def) in plan.windows.iter().enumerate() {
         let t0 = exec_profile_enabled().then(std::time::Instant::now);
-        let col =
-            compute_window_column_fast(def, rel, &mut perm_cache, &mut identity_cache, cancel);
+        let col = compute_window_column_fast(
+            def,
+            rel,
+            dict,
+            &mut perm_cache,
+            &mut identity_cache,
+            cancel,
+        );
         // The fast path reports cancellation as a decline (`None`);
         // surface it here instead of falling through to generic.
         check_token(cancel)?;
@@ -31717,6 +31759,7 @@ fn window_sliding_rows_sum<F: FnMut(usize, WVal)>(
 fn compute_window_column_fast(
     def: &WindowDef,
     rel: &Relation,
+    dict: &SymSnapshot,
     perm_cache: &mut WindowPermCache,
     identity_cache: &mut WindowIdentityCache,
     cancel: Option<&CancelToken>,
@@ -31867,7 +31910,15 @@ fn compute_window_column_fast(
     // generic path's prefix-sum arithmetic (no permutation
     // build/clone, no per-row enum dispatch). Any shape or ordering
     // mismatch falls through to the generic code below.
-    if def.ty == SqlType::Float && default_col.is_none() {
+    // A dual snapshot's tagged ids would split a plain/tagged twin
+    // pair of one text into two storage-order segments here, so
+    // the identity path declines whenever tagged partition ids are
+    // present; the counting-sort arm below merges them through
+    // [`effective_symbol_id`] instead.
+    let part_tagged = dict.is_dual()
+        && matches!(&part_col, Some(WinCol::S(ids))
+            if ids.iter().take(n).any(|&id| id & crate::sql::catalog::ARENA_TAG != 0));
+    if def.ty == SqlType::Float && default_col.is_none() && !part_tagged {
         let float_arg: Option<&[f64]> = match &arg_col {
             Some(WinCol::F(v)) if v.len() >= n => Some(*v),
             _ => None,
@@ -32357,6 +32408,36 @@ fn compute_window_column_fast(
         match &part_col {
             None => perm.extend(0..n as u32),
             Some(WinCol::S(ids)) => {
+                // Tagged dual ids (ARENA_TAG | index) would size
+                // the counting array at ~2^31 slots, and grouping
+                // by raw id would split a plain/tagged pair of one
+                // text into two partitions. Remap the column to
+                // effective ids first (twins merge on the live id,
+                // tagged-only texts take their merged-space slot;
+                // resolution is cached per distinct tagged id), and
+                // let the plain counting/sparse arms below run on
+                // the remapped slice unchanged. A merely sparse
+                // *plain* id range keeps the sort-perm arm as before.
+                let eff_ids: Vec<u32>;
+                let ids: &[u32] = if dict.is_dual()
+                    && ids
+                        .iter()
+                        .take(n)
+                        .any(|&id| id & crate::sql::catalog::ARENA_TAG != 0)
+                {
+                    let mut cache = fx_map_with_capacity(64);
+                    let mut eff = Vec::with_capacity(n);
+                    for (i, &id) in ids.iter().take(n).enumerate() {
+                        if i & (CHUNK_ROWS - 1) == 0 && cancel.is_some_and(|t| t.is_cancelled()) {
+                            return None;
+                        }
+                        eff.push(effective_symbol_id(id, dict, &mut cache));
+                    }
+                    eff_ids = eff;
+                    &eff_ids
+                } else {
+                    ids
+                };
                 // Counting sort by symbol id (NULL group last).
                 let mut max_id: Option<u32> = None;
                 for (i, &id) in ids.iter().take(n).enumerate() {
@@ -32367,19 +32448,10 @@ fn compute_window_column_fast(
                         max_id = Some(max_id.map_or(id, |m: u32| m.max(id)));
                     }
                 }
-                // Tagged dual ids (ARENA_TAG | index)
-                // would size this array at ~2^31 slots. Decline
-                // to the generic window path when tagged ids are
-                // present: the generic path partitions by resolved
-                // value, merging plain/tagged spellings of one text
-                // that raw-id grouping would split. A merely sparse
-                // *plain* id range (e.g. one freshly interned symbol
-                // at id ~200k among ids < 1000 after a large-dict
-                // prefix) stays on the typed path via a sort perm
-                // instead — there is no decline gate for plain ids
-                // and the full range is counting-sorted, so declining
-                // plain ranges would regress typed windows exactly
-                // on large-dict tables.
+                // Safety decline: a tagged id reaching here was not
+                // remapped (non-dual snapshot), so counting-sort
+                // would allocate ~2^31 slots. The generic path
+                // partitions by resolved value instead.
                 if max_id.is_some_and(|m| m >= crate::sql::catalog::ARENA_TAG) {
                     return None;
                 }
@@ -50719,6 +50791,122 @@ mod tests {
         // No rows kept (large dict): sparse; saturating_mul avoids wrap.
         assert!(!dense_slot_path_worth_prefix(0, 0, 5001));
         assert!(dense_slot_path_worth_prefix(usize::MAX, 256, 5001));
+    }
+
+    /// Issue #111: the typed window kernel on a dual snapshot must
+    /// merge a plain/tagged twin pair (same text, committed id and
+    /// `ARENA_TAG | overlay_index`) into one partition, keep a
+    /// tagged-only symbol as its own partition, and keep NULL as
+    /// its own partition. Grouping by raw id would split the twin
+    /// (two `row_number` 1s for AAA) — the regression this guards.
+    /// The `lag` shape additionally covers the identity-order
+    /// kernel, which must also not split the twin.
+    #[test]
+    fn window_fast_dual_snapshot_merges_tagged_twin() {
+        let live = Arc::new(crate::symbol::SharedSymbols::from_list(&[
+            "AAA".to_string(),
+            "BBB".to_string(),
+            "CCC".to_string(),
+        ]));
+        let overlay = Arc::new(crate::symbol::SharedSymbols::from_list(&[
+            "AAA".to_string(),
+            "ZZZ".to_string(),
+        ]));
+        let dict = SymSnapshot::dual_merged(live, 3, overlay);
+        assert!(dict.is_dual());
+        let tag = crate::sql::catalog::ARENA_TAG;
+        let col = |idx: usize, name: &str, ty: SqlType| Expr::Column {
+            idx,
+            name: name.to_string(),
+            ty,
+        };
+        // Rows: AAA(id0) qty10 px1.0, BBB(id1) qty30 px3.0,
+        // AAA twin(TAG|0) qty15 px1.5, ZZZ only(TAG|1) qty5 px0.5,
+        // AAA(id0) qty20 px2.0, NULL qty1 px9.9.
+        let rel = Relation {
+            cols: vec![
+                RelCol::Symbol(vec![0, 1, tag, tag | 1, 0, SYMBOL_NULL]),
+                RelCol::Long(vec![10, 30, 15, 5, 20, 1]),
+                RelCol::Float(vec![1.0, 3.0, 1.5, 0.5, 2.0, 9.9]),
+            ],
+            len: 6,
+        };
+        let order = vec![crate::sql::plan::WindowOrder {
+            expr: col(1, "qty", SqlType::Long),
+            desc: false,
+            nulls_first: None,
+        }];
+        let rn_def = WindowDef {
+            func: WindowFunc::RowNumber,
+            arg: None,
+            star: false,
+            offset: 0,
+            default: None,
+            partition_by: vec![col(0, "sym", SqlType::Symbol)],
+            order_by: order.clone(),
+            frame: None,
+            ty: SqlType::Long,
+        };
+        let mut perm_cache = WindowPermCache::new();
+        let mut identity_cache = WindowIdentityCache::new();
+        let out = compute_window_column_fast(
+            &rn_def,
+            &rel,
+            &dict,
+            &mut perm_cache,
+            &mut identity_cache,
+            None,
+        )
+        .expect("row_number must stay on the typed kernel for a dual snapshot");
+        match out {
+            RelCol::Long(v) => {
+                assert_eq!(v, vec![1, 1, 2, 1, 3, 1], "twin row_number partitions")
+            }
+            _ => panic!("expected Long row_number column"),
+        }
+
+        // Identity-order shape (float lag): storage order here is
+        // plain AAA, twin AAA, tagged-only ZZZ — non-decreasing raw
+        // ids, so the identity kernel would split AAA at the twin
+        // boundary if it ran; it must decline and merge instead.
+        let rel2 = Relation {
+            cols: vec![
+                RelCol::Symbol(vec![0, tag, tag | 1]),
+                RelCol::Long(vec![10, 15, 5]),
+                RelCol::Float(vec![1.0, 1.5, 0.5]),
+            ],
+            len: 3,
+        };
+        let lag_def = WindowDef {
+            func: WindowFunc::Lag,
+            arg: Some(col(2, "px", SqlType::Float)),
+            star: false,
+            offset: 1,
+            default: None,
+            partition_by: vec![col(0, "sym", SqlType::Symbol)],
+            order_by: order,
+            frame: None,
+            ty: SqlType::Float,
+        };
+        let mut perm_cache = WindowPermCache::new();
+        let mut identity_cache = WindowIdentityCache::new();
+        let out = compute_window_column_fast(
+            &lag_def,
+            &rel2,
+            &dict,
+            &mut perm_cache,
+            &mut identity_cache,
+            None,
+        )
+        .expect("lag must stay on the typed kernel for a dual snapshot");
+        match out {
+            RelCol::Float(v) => {
+                assert!(v[0].is_nan(), "first AAA row lag is NULL, got {v:?}");
+                assert_eq!(v[1], 1.0, "twin row lag is the committed predecessor");
+                assert!(v[2].is_nan(), "ZZZ lag is NULL, got {v:?}");
+            }
+            _ => panic!("expected Float lag column"),
+        }
     }
 
     /// Dense single-symbol merge (perf-queries Q6): groups come out in
