@@ -1,0 +1,1 @@
+RESULT acked_during_partition=False healed_after_CONT=True rows_n2_n3=[61, 61]/61 verdict=SAFE
