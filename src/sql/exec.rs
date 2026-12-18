@@ -3628,6 +3628,55 @@ fn validate_captured_records(
         }
     }
 
+    // Seal-before-layout-fenced-commit on one partition is refused: batch apply
+    // has no settle between entries. Commit-before-seal stays accepted.
+    fn seal_order_violation(entries: &[RecordKind]) -> Option<(String, Date)> {
+        fn walk(
+            entries: &[RecordKind],
+            sealed: &mut HashSet<(String, Date)>,
+        ) -> Option<(String, Date)> {
+            for entry in entries {
+                match entry {
+                    RecordKind::Batch { entries } => {
+                        if let Some(hit) = walk(entries, sealed) {
+                            return Some(hit);
+                        }
+                    }
+                    RecordKind::SealPartition { table, date, .. } => {
+                        sealed.insert((table.clone(), *date));
+                    }
+                    _ => {
+                        let (table, dates) = match entry {
+                            RecordKind::UpdateCommit {
+                                table, partitions, ..
+                            } => (table, partitions.iter().map(|p| p.date).collect::<Vec<_>>()),
+                            RecordKind::DeleteCommit {
+                                table, partitions, ..
+                            } => (table, partitions.iter().map(|p| p.date).collect::<Vec<_>>()),
+                            RecordKind::DeleteCommitMarker {
+                                table, partitions, ..
+                            } => (table, partitions.iter().map(|p| p.date).collect::<Vec<_>>()),
+                            _ => continue,
+                        };
+                        for date in dates {
+                            if sealed.contains(&(table.clone(), date)) {
+                                return Some((table.clone(), date));
+                            }
+                        }
+                    }
+                }
+            }
+            None
+        }
+        walk(entries, &mut HashSet::new())
+    }
+    if let Some((table, date)) = seal_order_violation(entries) {
+        return Err(Error::SchemaChanged(format!(
+            "captured statement holds a SealPartition before a layout-fenced commit \
+             for table {table:?} date {date}; retry the statement"
+        )));
+    }
+
     // UpdateCommit schema-version consistency within one captured batch.
     let mut update_versions: HashMap<String, u64> = HashMap::new();
     for entry in entries {
@@ -54091,9 +54140,18 @@ mod tests {
         validate_captured_records(&engine, std::slice::from_ref(&seal), &[])
             .expect("live SealPartition expected epoch accepted");
         assert_schema_changed(
-            validate_captured_records(&engine, &[seal, append(physical, append_cols())], &[]),
+            validate_captured_records(
+                &engine,
+                &[seal.clone(), append(physical, append_cols())],
+                &[],
+            ),
             "SealPartition + Append same partition",
         );
+        let bad_order = [seal.clone(), commit(live, vec![patch.clone()], physical)];
+        let res = validate_captured_records(&engine, &bad_order, &[]);
+        assert_schema_changed(res, "SealPartition before UpdateCommit same partition");
+        let ok_order = [commit(live, vec![patch.clone()], physical), seal];
+        validate_captured_records(&engine, &ok_order, &[]).expect("commit-before-seal ok");
         assert_schema_changed(
             validate_captured_records(
                 &engine,
