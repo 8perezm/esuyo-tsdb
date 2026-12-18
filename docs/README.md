@@ -2,9 +2,8 @@
 
 Everything in this folder is written for **end users** of esuyo-tsdb:
 how to install, configure, operate, secure, upgrade and back up the
-application, and how to use its SQL and wire protocol. Development
-material (roadmaps, design notes, job reports, reviews and benchmarks of
-our own work) is not kept here.
+application, and how to use its SQL and wire protocol. Internal
+development material is not kept here.
 
 ## Read in this order
 

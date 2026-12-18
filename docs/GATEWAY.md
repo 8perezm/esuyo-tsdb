@@ -76,8 +76,8 @@ provably did not execute) triggers **immediate on-demand
 re-discovery** instead of waiting for the next poll tick: the
 gateway polls node status right away (serialized across sessions
 through a poll lock, so concurrent sessions share one in-flight
-round) with bounded backoff, within a 3 s per-batch budget (soft by
-one poll round, since a round snapshots state at issue and can
+poll) with bounded backoff, within a 3 s per-batch budget (soft by
+one poll cycle, since a poll snapshots state at issue and can
 straddle the election), and retries the batch on the new leader.
 Batches pinned to a node (open transaction or suspended portal)
 never move, and a batch whose outcome is unknown is never
@@ -107,14 +107,14 @@ them with `25006` and must never hand out an unallocated value.
 All three are therefore leader-bound even when spelled as ordinary
 `SELECT` expressions (including inside CTEs, comments-prefixed, mixed
 case, and via Parse/Bind/Execute). Classification is deliberately
-conservative: a false positive only costs a leader round trip. DELETE
+conservative: a false positive only costs an extra visit to the leader. DELETE
 (including on in-memory and symbol-clustered tables), ALTER, SEAL,
 COPY and multi-statement batches are likewise leader-bound regardless
 of case or leading comments.
 
 Eligible replicas are healthy and within `--max-lag-records` (and
-`--max-lag-ms`) of the leader's last seq. Reads spread round-robin
-over eligible replicas. A suspended portal or an open transaction pin
+`--max-lag-ms`) of the leader's last seq. Reads rotate over
+eligible replicas in turn. A suspended portal or an open transaction pin
 overrides classification (below). Relayed output is buffered and
 flushed in 64 KiB chunks / at portal suspension / at `ReadyForQuery`,
 so streamed fetches cost ~1.1× direct. Backend
@@ -308,7 +308,8 @@ gateway kills/pauses/restarts); the harness records each write as `acked`,
 `rejected` or `unknown` and verifies the converged table against that history.
 
 1. **Reads are always safe to retry.** A `SELECT` that fails mid-flight
-   (`08006`, `08003`, `08000`, `08007`, a dropped connection) may be replayed
+   (`08006` from the gateway, or a dropped connection your driver reports
+   without a SQLSTATE) may be replayed
    immediately on a fresh connection. Honour the chosen consistency mode:
    - `leader` and `read_your_writes` (the default) must never return a stale
      image; `read_your_writes` verifies the session's last write seq and falls
@@ -322,9 +323,9 @@ gateway kills/pauses/restarts); the harness records each write as `acked`,
 2. **Classify every write error before retrying.** The following mean "the
    outcome is unknown — it may have committed"; they are retryable only after
    the client has ruled out a committed effect:
-   - `08006` / `08003` / `08000` / `08007` — connection failure / closed
-     connection / connection exception (including a backend dying *after*
-     applying a write but before replying);
+   - `08006` — connection failure (including a backend dying *after*
+     applying a write but before replying); your driver may instead report
+     the same drop as a local connection error with no SQLSTATE;
    - `25006` — read-only / "not leader" refusal (route changed mid-batch);
    - `40001` — serialization / schema-change retry;
    - any `OperationalError` / `InterfaceError` from the driver, and any
@@ -368,11 +369,12 @@ gateway kills/pauses/restarts); the harness records each write as `acked`,
    "compacted"/"fell out of WAL" error) is a documented terminal condition:
    the client must fall back to a table scan rather than retry the stream.
 
-Run the end-to-end check with (Linux server, shared lock):
+Run the end-to-end check on Linux with a Python client library
+(psycopg) on `PYTHONPATH`, holding a shared lock file of your
+choice so checks do not run concurrently:
 
 ```sh
-PYTHONPATH=$HOME/bench/pyclient \
-flock -s -w 1800 ~/bench/bench.lock timeout 300 \
+flock -s -w 1800 /path/to/checks.lock timeout 300 \
   python3 scripts/gateway_failover_load.py --mode raft --duration 60 --clients 4
 # use --mode manual for the leader/replica pair
 ```

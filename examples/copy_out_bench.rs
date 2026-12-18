@@ -10,8 +10,8 @@
 //! A sampling thread reads /proc/self/statm during the measurement
 //! window and records peak resident set size.
 //!
-//! Run (release, under the shared bench lock):
-//!   flock -x ~/bench/bench.lock ./copy_out_bench --rows 20000000
+//! Run (release build):
+//!   ./copy_out_bench --rows 20000000
 //!
 //! All output is a small markdown table on stdout; one line per format
 //! unless --format is given.

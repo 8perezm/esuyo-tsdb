@@ -14,6 +14,18 @@ session is 09:30–16:00 `America/New_York`, i.e. 14:30–21:00 UTC in EST and
 ## 1. Per-symbol aggregates
 
 ```sql
+-- setup: CREATE TABLE trades (ts TIMESTAMP, sym SYMBOL, px DOUBLE, qty LONG, venue SYMBOL, side SYMBOL);
+-- setup: INSERT INTO trades VALUES ('2026-03-02 14:30:00','AAPL',100.0,10,'XNAS','B'), ('2026-03-02 14:31:00','AAPL',101.0,20,'XNAS','S'), ('2026-03-02 14:30:00','MSFT',200.0,5,'XNYS','B'), ('2026-03-06 14:30:00','AAPL',110.0,7,'XNAS','B');
+-- setup: CREATE TABLE quotes (ts TIMESTAMP, sym SYMBOL, bid DOUBLE, ask DOUBLE, bsz LONG, asz LONG);
+-- setup: INSERT INTO quotes VALUES ('2026-03-02 14:29:30','AAPL',99.0,99.5,100,200), ('2026-03-02 14:31:30','AAPL',100.5,101.0,50,60), ('2026-03-02 14:30:30','MSFT',199.0,199.5,10,10);
+-- setup: CREATE TABLE orders (ts TIMESTAMP, order_id LONG, sym SYMBOL, side SYMBOL, venue SYMBOL, qty LONG, px DOUBLE);
+-- setup: INSERT INTO orders VALUES ('2026-03-02 14:30:00',1,'AAPL','B','XNAS',100,100.0), ('2026-03-02 14:30:10',2,'AAPL','S','XNYS',50,101.0);
+-- setup: CREATE TABLE fills (ts TIMESTAMP, order_id LONG, px DOUBLE, qty LONG);
+-- setup: INSERT INTO fills VALUES ('2026-03-02 14:30:05',1,100.0,40), ('2026-03-02 14:30:20',1,100.2,60), ('2026-03-02 14:30:15',2,101.0,50);
+-- setup: CREATE TABLE calendar (ts TIMESTAMP, is_open BOOLEAN);
+-- setup: INSERT INTO calendar VALUES ('2026-03-02', true), ('2026-03-07', false), ('2026-03-09', true);
+-- setup: CREATE TABLE corp_actions (ts TIMESTAMP, sym SYMBOL, kind SYMBOL, factor DOUBLE);
+-- setup: INSERT INTO corp_actions VALUES ('2026-03-02','AAPL','SPLIT',2.0), ('2026-03-03','MSFT','SPLIT',3.0);
 -- trade count and volume per symbol
 SELECT sym, count(*), sum(qty) FROM trades GROUP BY sym ORDER BY sym;
 

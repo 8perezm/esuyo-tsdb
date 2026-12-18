@@ -302,7 +302,7 @@ java -cp postgresql-42.7.4.jar:classes JdbcCheck 127.0.0.1 5433 esuyo esuyo-test
 # SAMPLE BY, Grafana query, 42P01 via getSQLState, recovery.
 ```
 
-`scripts/check_psql.sh` runs the reviewer fixtures
+`scripts/check_psql.sh` runs the psql test fixtures
 `tests/fixtures/psql16/session.sql` + `meta.sql` + `meta2.sql` +
 `meta3.sql` verbatim under real psql 16 (`-f`, no `ON_ERROR_STOP`),
 asserts the key rendered lines (`List of relations`,
@@ -324,7 +324,7 @@ the captured SQL.
 
 ### psql meta-command coverage
 
-Verified against real psql 16.16 SQL (reviewer fixtures in
+Verified against real psql 16.16 SQL (test fixtures in
 `tests/fixtures/psql16/`, replayed in order with live-oid
 substitution by `tests/pg_psql16_meta.rs`):
 from `meta_commands_with_E.txt` + `meta_commands_stage2_with_E.txt`:

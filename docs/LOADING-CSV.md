@@ -20,9 +20,10 @@ backup behaviour see [SAFE-USE.md](SAFE-USE.md) and
   all-or-nothing, and a type error is reported at `CopyDone` with no row
   index or column context. Validate the file first (the loader does, with
   physical line numbers) and never start a COPY if any row is bad.
-- **No server-side COPY file paths.** `COPY t FROM '/path/file.csv'` is not
-  supported (`0A000`); stream the file from the client (`\copy` or
-  `cur.copy()`), in bounded chunks.
+- **Server-side COPY file paths are off by default.** `COPY t FROM '/path/file.csv'`
+  is refused with `42501` unless the server is started with `--copy-dir`;
+  stream the file from the client (`\copy` or `cur.copy()`), in bounded
+  chunks, or enable the copy dir (see the user guide's COPY section).
 - **`HEADER match` needs an explicit column list.** Without one, header
   names are compared positionally and the error is
   `column name mismatch in header line field N`.
@@ -59,15 +60,6 @@ backup behaviour see [SAFE-USE.md](SAFE-USE.md) and
 
 ## Query surprises on loaded data
 
-- **`LATEST ON` returns NULL for projected `NUMERIC` columns.** With
-  `px NUMERIC`, `SELECT ... LATEST ON ts PARTITION BY sym` can return NULL
-  for `px` even though the row is present (the same query with `px DOUBLE`
-  returns the price). Declare tick prices as `DOUBLE`, or re-query the
-  winning `(sym, ts)` rows.
-- **Do not combine `PRIMARY KEY` and `CLUSTER BY` on one table.** The
-  first `INSERT` can hang and wedge the server until restart. Choose one
-  layout: a keyed table without `CLUSTER BY`, or a `CLUSTER BY` table
-  without a key.
 - **`FILL` bucket ranges are not bounded by `WHERE`.** `SAMPLE BY ... FILL`
   can generate buckets between a key's first and last observed bucket even
   when a filter selects fewer rows. Verify FILL row counts rather than
