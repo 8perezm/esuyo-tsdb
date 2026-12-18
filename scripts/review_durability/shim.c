@@ -453,29 +453,53 @@ void sync(void) {
 }
 
 /* dup family: cloned fds (e.g. File::try_clone for WAL sync waves)
- * must inherit the path so fsync/write on the clone is tracked. */
+ * must inherit the path so fsync/write on the clone is tracked.
+ * Each clone is ALSO logged as a "dup" op (fd=new fd, off=old fd,
+ * path=old fd's path) so the power-loss model can alias the new fd
+ * to the same open file description / inode as the old fd. Without
+ * the log line the model never learns the alias (round-2 F2). */
+static void log_dup_locked(int newfd, int oldfd, const char *path) {
+    init_locked();
+    log_op_locked("dup", path, "-", newfd, oldfd, 0, NULL, 0, 0);
+}
 int dup(int oldfd) {
     resolve();
     int r = real_dup_ ? real_dup_(oldfd) : -1;
-    if (r >= 0 && oldfd >= 0 && oldfd < 65536 && fd_path[oldfd]) { pthread_mutex_lock(&LOCK); note_fd(r, fd_path[oldfd]); pthread_mutex_unlock(&LOCK); }
+    if (r >= 0 && oldfd >= 0 && oldfd < 65536 && fd_path[oldfd]) {
+        pthread_mutex_lock(&LOCK); note_fd(r, fd_path[oldfd]);
+        if (under_root(fd_path[oldfd]) && !in_hook) log_dup_locked(r, oldfd, fd_path[oldfd]);
+        pthread_mutex_unlock(&LOCK);
+    }
     return r;
 }
 int dup2(int oldfd, int newfd) {
     resolve();
     int r = real_dup2_ ? real_dup2_(oldfd, newfd) : -1;
-    if (r >= 0 && oldfd >= 0 && oldfd < 65536 && fd_path[oldfd]) { pthread_mutex_lock(&LOCK); note_fd(newfd, fd_path[oldfd]); pthread_mutex_unlock(&LOCK); }
+    if (r >= 0 && oldfd >= 0 && oldfd < 65536 && fd_path[oldfd]) {
+        pthread_mutex_lock(&LOCK); note_fd(newfd, fd_path[oldfd]);
+        if (under_root(fd_path[oldfd]) && !in_hook) log_dup_locked(newfd, oldfd, fd_path[oldfd]);
+        pthread_mutex_unlock(&LOCK);
+    }
     return r;
 }
 int dup3(int oldfd, int newfd, int flags) {
     resolve();
     int r = real_dup3_ ? real_dup3_(oldfd, newfd, flags) : -1;
-    if (r >= 0 && oldfd >= 0 && oldfd < 65536 && fd_path[oldfd]) { pthread_mutex_lock(&LOCK); note_fd(newfd, fd_path[oldfd]); pthread_mutex_unlock(&LOCK); }
+    if (r >= 0 && oldfd >= 0 && oldfd < 65536 && fd_path[oldfd]) {
+        pthread_mutex_lock(&LOCK); note_fd(newfd, fd_path[oldfd]);
+        if (under_root(fd_path[oldfd]) && !in_hook) log_dup_locked(newfd, oldfd, fd_path[oldfd]);
+        pthread_mutex_unlock(&LOCK);
+    }
     return r;
 }
 int fcntl(int fd, int cmd, ...) {
     resolve();
     va_list a; va_start(a, cmd); void *arg = va_arg(a, void *); va_end(a);
     int r = ((int (*)(int, int, void *))dlsym(RTLD_NEXT, "fcntl"))(fd, cmd, arg);
-    if (r >= 0 && (cmd == F_DUPFD || cmd == F_DUPFD_CLOEXEC) && fd >= 0 && fd < 65536 && fd_path[fd]) { pthread_mutex_lock(&LOCK); note_fd(r, fd_path[fd]); pthread_mutex_unlock(&LOCK); }
+    if (r >= 0 && (cmd == F_DUPFD || cmd == F_DUPFD_CLOEXEC) && fd >= 0 && fd < 65536 && fd_path[fd]) {
+        pthread_mutex_lock(&LOCK); note_fd(r, fd_path[fd]);
+        if (under_root(fd_path[fd]) && !in_hook) log_dup_locked(r, fd, fd_path[fd]);
+        pthread_mutex_unlock(&LOCK);
+    }
     return r;
 }
