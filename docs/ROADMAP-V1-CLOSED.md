@@ -6,7 +6,7 @@ accepted or decided it, or when it was proven not a bug. One line per closed
 item: date closed, short title, severity, evidence. No open finding is moved
 here. Process notes that are now rules are logged the same way.
 
-## Closed findings (81)
+## Closed findings (87)
 
 | Date closed | Short title | Sev | Evidence |
 |---|---|---|---|
@@ -91,6 +91,12 @@ here. Process notes that are now rules are logged the same way.
 | 2026-12-17 | Role DDL inside an explicit transaction not rolled back by `ROLLBACK` | M | `de40a24`; publish-first with WARNING and ROLLBACK recap (documented deviation), `tests/transactions_pg.rs` `role_ddl_in_block_warns_and_survives_rollback`; psql, psycopg (24 cases), tokio-postgres checked |
 | 2026-12-17 | Roles merged to `main` (rounds 7-10, password policy, four independent reviews) | M | `de40a24`; suite 2,427/0 (195 binaries), fmt and clippy clean, e2e clean |
 | 2026-12-17 | Owner decision: dependencies are the leader's call; `stringprep` accepted as a direct dependency (already in `Cargo.lock` via `pgwire`) | - | owner message 2026-12-17 |
+| 2026-12-18 | Raft torn WAL after a power cut: 8 to 9 of 30 cuts did not converge; follower with a torn WAL tail failed stop on catch-up; committed self-vote revived a leader with the shortest log; surplus rows beyond the log-proven end; no append proof above the applied log | H | `ef08f1e`; `docs/powerloss3.md`, reviews `docs/review-powerloss3.md`, `review-powerloss4.md`, `review-powerloss6.md` (GO); matrix on the final binary: seeds 1-5 x 30, 1234 x 100, double, cut node 1-3, two nodes, snapshot variant, N 275-69,967, 0 failures; suite 2,431/0, e2e clean |
+| 2026-12-18 | `verify-data` rc=1 on a healed node, then the `.healproof` marker disabled the WAL cross-check for the healed partition for good (round 2 review F1, HIGH) | H | `ef08f1e`; bounded marker exemption with live lifecycle; tamper test rc=1, lifecycle, 9 SIGKILL heal phases, negative control fails (`docs/powerloss3.md`, `docs/review-powerloss6.md`) |
+| 2026-12-18 | Raft power loss on the unfixed and on the earlier fixed binary: 9 of 30 and 4 of 30 cuts did not converge | M | `ef08f1e`; superseded by the final-binary matrix above (0 failures) |
+| 2026-12-18 | One simulated Raft power-loss cut did not converge in 45 s, "probably a model artifact" | L | `ef08f1e`; the model was repaired (per-inode durability, non-vacuous oracle with selftest) and the cut converges (`docs/review-powerloss4.md`) |
+| 2026-12-18 | Constraints (PRIMARY KEY, UNIQUE, NOT NULL, CHECK, DEFAULT/generated columns): round 3 fixes (INSERT without column list on generated columns, `ALTER TYPE` of a generated expression, `DROP COLUMN` that empties the table) and round 4 statement-time checks in explicit transactions and COPY-in-tx | M | `7a5d283`; reviews `docs/review-constraints3.md`, `docs/review-constraints4.md` (GO: 1,559 PG 18.7 probes with negative control, Raft 6/6, race 5/5, speed A/B within +2%); suite 2,475/0, e2e clean |
+| 2026-12-18 | Constraints: NULL into timestamp refused (deliberate), `catalog_reports_constraints_defaults_and_generated_columns` flake, clean back-to-back suite | M | `7a5d283`; the flake did not recur in 4 suites (2,471/0 x2 review, 2,475/0 gate) |
 
 ## Finished job history (moved from the ROADMAP-V1 job table)
 
