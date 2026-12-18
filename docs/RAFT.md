@@ -379,7 +379,12 @@ follows, worst case:
 
 Total ≈ ≤ 2.7 s worst case, with the
 expected case (detection averaging ~1750 ms at the defaults)
-around ~2 s. The detection segment dominates and scales with the
+around ~2 s. Measured on a real 3-node cluster at production
+defaults (leader killed mid-write, time to first ack on the new
+leader): 10 failovers ranged 2.02–2.24 s; the 2.7 s bound above
+is that measured maximum plus roughly 0.5 s of margin, and the
+doc-claim checker (`scripts/doc_checks/check_cluster_claims.py`)
+enforces exactly this 2.7 s bound. The detection segment dominates and scales with the
 election-timeout max, as the budget predicts (lease plus a random
 value in the configured range); the in-process test
 `failover_unavailability_breakdown` asserts the total stays

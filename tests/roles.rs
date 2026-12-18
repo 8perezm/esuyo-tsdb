@@ -1514,6 +1514,51 @@ fn session_authorization_default_and_reset_restore_login_user() {
     assert_eq!(sqlstate(&err), "42501", "{err}");
 }
 
+/// The FLOOR form rebases the session login (floor) user: a
+/// superuser session that floors to a non-superuser role can
+/// afterwards only restore that role via DEFAULT / RESET SESSION
+/// AUTHORIZATION, never the original login user. This is the form
+/// the gateway applies on backend connections logged in as the
+/// backend user, so client identity statements can never restore
+/// the backend identity, whatever their spelling.
+#[test]
+fn session_authorization_floor_rebases_login_user() {
+    let e = seeded();
+    e.execute("CREATE ROLE floored LOGIN PASSWORD 'Str0ng!Passw0rd'")
+        .unwrap();
+    let sid = 19911;
+    // Superuser session floors the login user to the client role.
+    e.execute_as_user("SET SESSION AUTHORIZATION FLOOR floored", sid, "esuyo")
+        .unwrap();
+    assert_eq!(e.role_session_user(sid).as_deref(), Some("floored"));
+    // DEFAULT and RESET now restore the floored user, not esuyo.
+    e.execute_as_user("SET SESSION AUTHORIZATION DEFAULT", sid, "floored")
+        .unwrap();
+    assert_eq!(
+        e.role_session_user(sid).as_deref(),
+        Some("floored"),
+        "DEFAULT must restore the floored login user, not the backend user"
+    );
+    e.execute_as_user("RESET SESSION AUTHORIZATION", sid, "floored")
+        .unwrap();
+    assert_eq!(e.role_session_user(sid).as_deref(), Some("floored"));
+    // Comment spellings of DEFAULT behave the same.
+    e.execute_as_user("SET SESSION AUTHORIZATION /*x*/ DEFAULT", sid, "floored")
+        .unwrap();
+    assert_eq!(e.role_session_user(sid).as_deref(), Some("floored"));
+    // Naming the backend user (any spelling) is refused, and the
+    // non-superuser session cannot move its own floor.
+    for sql in [
+        "SET SESSION AUTHORIZATION esuyo",
+        "SET SESSION AUTHORIZATION /*x*/ esuyo",
+        "SET SESSION AUTHORIZATION FLOOR esuyo",
+    ] {
+        let err = e.execute_as_user(sql, sid, "floored").unwrap_err();
+        assert_eq!(sqlstate(&err), "42501", "{sql}: {err}");
+    }
+    assert_eq!(e.role_session_user(sid).as_deref(), Some("floored"));
+}
+
 /// M1: membership cycles and self-grants are 0LP01 (grant side only).
 #[test]
 fn membership_cycles_are_0lp01() {

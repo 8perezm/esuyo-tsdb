@@ -996,11 +996,15 @@ def main():
             print(f"missing binary {b}")
             return 2
 
-    expect = {"failover_max_s": 20.0, "no_leader_code": "57P03"}
+    # Bound enforced is the documented RAFT.md worst case (2.7s at
+    # production defaults); measured max over 10 failovers on a real
+    # 3-node cluster plus margin is stated in RAFT.md.
+    expect = {"failover_max_s": 2.7, "no_leader_code": "57P03"}
     ctx_expect_proto = "wrong"  # placeholder for readability
     if args.wrong_claim:
-        # Deliberately wrong claims: failover in 1ms, no-leader code 99999.
-        expect = {"failover_max_s": 0.001, "no_leader_code": "99999"}
+        # Deliberately wrong claim: only the failover bound, so the
+        # negative control fails through that bound assertion.
+        expect = {"failover_max_s": 0.001, "no_leader_code": "57P03"}
 
     root = tempfile.mkdtemp(prefix="docex2-claims-")
     secret = os.path.join(root, "secret.txt")

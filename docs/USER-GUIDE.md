@@ -2706,13 +2706,18 @@ switched (non-superuser) session too. Switching to any third
 role still requires superuser. `SET ROLE` is separate and
 unchanged: `RESET ROLE` only drops the assumed role, back to the
 current session user. The
-gateway applies `SET SESSION AUTHORIZATION <role>` on each backend
-connection (see [The gateway](#the-gateway)), refuses to
+gateway applies your authenticated role on each backend
+connection (see [The gateway](#the-gateway)) in a way that makes
+your gateway login the session's floor identity: on a gateway
+backend connection, identity restores (`SET SESSION
+AUTHORIZATION DEFAULT`, `RESET SESSION AUTHORIZATION`) can only
+ever restore *your* gateway login, never the gateway's own
+backend user. The gateway refuses to
 record/replay client-supplied `SET ROLE` / `SET SESSION
 AUTHORIZATION` statements, and refuses a client
 `SET SESSION AUTHORIZATION` naming anyone other than the
-gateway-authenticated user (including `DEFAULT`/`RESET` forms
-that would restore the gateway's backend login user) with
+gateway-authenticated user (including `DEFAULT`/`RESET` forms it
+cannot attribute to your login, and `DISCARD ALL`) with
 `42501`.
 
 ### Privileges and ownership

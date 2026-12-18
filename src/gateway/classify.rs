@@ -583,67 +583,43 @@ pub fn parse_set_assignment(sql: &str) -> Option<(String, String)> {
 }
 
 /// A client-supplied session-identity statement
-/// (`SET SESSION AUTHORIZATION ...` / `RESET SESSION AUTHORIZATION`).
-/// The gateway owns client identity (it applies the authenticated
-/// role itself on each backend connection), so these are never
-/// blindly forwarded: on a backend connection the engine's login
-/// user is the *backend* user, and `... DEFAULT` / naming that user
-/// would escalate the client session to the backend identity.
+/// (`SET SESSION AUTHORIZATION ...` / `RESET SESSION
+/// AUTHORIZATION` / `DISCARD ALL`). The gateway owns client
+/// identity (it applies the authenticated role itself, with the
+/// engine's FLOOR form, on each backend connection), so these are
+/// never blindly forwarded.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SessionAuthorization {
-    /// `SET SESSION AUTHORIZATION <name>`
+    /// `SET SESSION AUTHORIZATION <name>` (the FLOOR form maps
+    /// here too: the name is what the identity check applies).
     Named(String),
     /// `SET SESSION AUTHORIZATION DEFAULT` /
     /// `RESET SESSION AUTHORIZATION` (restore the login user)
     DefaultRestore,
+    /// `DISCARD ALL`
+    DiscardAll,
+    /// Opens like an identity change but the shared tokenizer
+    /// cannot reduce it to exactly one form above; the gateway
+    /// fails closed and refuses it.
+    Malformed,
 }
 
-/// Classify a single statement as a session-authorization statement,
-/// or `None` if it is not one.
+/// Classify a single statement as a session-authorization
+/// statement, or `None` if it is not one. Tokenization is the
+/// engine's own (`crate::sql::roles::session_authorization_form`
+/// over the same `lex` the engine executes with), so comment,
+/// quoting or whitespace placements cannot make the gateway see a
+/// different statement than the engine will run.
 pub fn session_authorization_target(sql: &str) -> Option<SessionAuthorization> {
-    let s = strip_leading_comments(sql.trim().trim_end_matches(';'));
-    let (word, rest) = first_word(s);
-    // first_word uppercases its result (gateway convention).
-    match word.as_str() {
-        "SET" => {
-            let (w1, a1) = first_word(rest.trim_start());
-            if w1 != "SESSION" {
-                return None;
-            }
-            let (w2, a2) = first_word(a1.trim_start());
-            if w2 != "AUTHORIZATION" {
-                return None;
-            }
-            let rest = a2.trim_start();
-            // A double-quoted (case-sensitive) identifier is not a
-            // `next_token` word: take it verbatim between the quotes.
-            let (name, _) = if let Some(quoted) = rest.strip_prefix('"') {
-                let end = quoted.find('"').unwrap_or(quoted.len());
-                (quoted[..end].to_string(), &quoted[end..])
-            } else {
-                next_token(rest)
-            };
-            if name.eq_ignore_ascii_case("default") {
-                Some(SessionAuthorization::DefaultRestore)
-            } else if name.is_empty() {
-                None
-            } else {
-                Some(SessionAuthorization::Named(name))
-            }
+    use crate::sql::roles::SsaForm;
+    match crate::sql::roles::session_authorization_form(sql) {
+        Ok(Some(SsaForm::Named(name))) | Ok(Some(SsaForm::Floored(name))) => {
+            Some(SessionAuthorization::Named(name))
         }
-        "RESET" => {
-            let (w1, a1) = first_word(rest.trim_start());
-            if w1 != "SESSION" {
-                return None;
-            }
-            let (w2, _) = first_word(a1.trim_start());
-            if w2 == "AUTHORIZATION" {
-                Some(SessionAuthorization::DefaultRestore)
-            } else {
-                None
-            }
-        }
-        _ => None,
+        Ok(Some(SsaForm::DefaultRestore)) => Some(SessionAuthorization::DefaultRestore),
+        Ok(Some(SsaForm::DiscardAll)) => Some(SessionAuthorization::DiscardAll),
+        Ok(None) => None,
+        Err(()) => Some(SessionAuthorization::Malformed),
     }
 }
 
@@ -900,6 +876,90 @@ mod tests {
         assert_eq!(session_authorization_target("RESET ROLE"), None);
         assert_eq!(session_authorization_target("SET x = 1"), None);
         assert_eq!(session_authorization_target("SELECT 1"), None);
+        // Comment/whitespace/case placements must classify exactly
+        // as the engine tokenizes them (shared lexer).
+        let named_esuyo = Some(SessionAuthorization::Named("esuyo".to_string()));
+        for sql in [
+            "SET SESSION AUTHORIZATION /*x*/ esuyo",
+            "SET SESSION AUTHORIZATION --x\n esuyo",
+            "SET SESSION AUTHORIZATION/*x*/esuyo",
+            "SET /*x*/ SESSION AUTHORIZATION esuyo",
+            "SET SESSION /*x*/ AUTHORIZATION esuyo",
+            "SET --x\n SESSION AUTHORIZATION esuyo",
+            "SET SESSION --x\n AUTHORIZATION esuyo",
+            "set session authorization /*x*/ esuyo",
+            "SET   SESSION\tAUTHORIZATION\tesuyo",
+            "/* lead */ SET SESSION AUTHORIZATION esuyo",
+            "-- lead\nSET SESSION AUTHORIZATION esuyo",
+            "SET SESSION AUTHORIZATION esuyo;",
+        ] {
+            assert_eq!(
+                session_authorization_target(sql),
+                named_esuyo,
+                "sql={sql:?}"
+            );
+        }
+        for sql in [
+            "SET SESSION AUTHORIZATION /*x*/ DEFAULT",
+            "SET SESSION AUTHORIZATION/*x*/DEFAULT",
+            "SET SESSION AUTHORIZATION --x\n DEFAULT",
+            "SET SESSION AUTHORIZATION /*x*/ default",
+            "RESET SESSION AUTHORIZATION /*x*/",
+            "RESET /*x*/ SESSION /*x*/ AUTHORIZATION",
+        ] {
+            assert_eq!(
+                session_authorization_target(sql),
+                Some(SessionAuthorization::DefaultRestore),
+                "sql={sql:?}"
+            );
+        }
+        assert_eq!(
+            session_authorization_target("DISCARD ALL"),
+            Some(SessionAuthorization::DiscardAll)
+        );
+        assert_eq!(
+            session_authorization_target("DISCARD /*x*/ ALL"),
+            Some(SessionAuthorization::DiscardAll)
+        );
+        // Forms that open like an identity change but do not reduce
+        // to one exact form fail closed.
+        for sql in [
+            "SET SESSION AUTHORIZATION",
+            "SET SESSION AUTHORIZATION E'esuyo'",
+            "SET SESSION AUTHORIZATION $$esuyo$$",
+            "SET SESSION AUTHORIZATION \"esuyo\".\"x\"",
+            "SET SESSION AUTHORIZATION public.esuyo",
+            "SET LOCAL SESSION AUTHORIZATION esuyo",
+            "SET SESSION AUTHORIZATION esuyo extra",
+            "RESET SESSION AUTHORIZATION esuyo",
+        ] {
+            assert_eq!(
+                session_authorization_target(sql),
+                Some(SessionAuthorization::Malformed),
+                "sql={sql:?}"
+            );
+        }
+        // The FLOOR form maps to its target name (the session-layer
+        // identity check then applies); a role literally named
+        // floor must be quoted to stay a plain Named form.
+        assert_eq!(
+            session_authorization_target("SET SESSION AUTHORIZATION FLOOR writer"),
+            Some(SessionAuthorization::Named("writer".to_string()))
+        );
+        assert_eq!(
+            session_authorization_target("SET SESSION AUTHORIZATION \"floor\""),
+            Some(SessionAuthorization::Named("floor".to_string()))
+        );
+        // Non-identity statements that share prefixes stay None.
+        for sql in [
+            "SET SESSION CHARACTERISTICS AS TRANSACTION READ ONLY",
+            "RESET ALL",
+            "RESET SESSION AUTHORIZATIONX",
+            "INSERT INTO t VALUES (1)",
+            "SET timezone = 'UTC'",
+        ] {
+            assert_eq!(session_authorization_target(sql), None, "sql={sql:?}");
+        }
     }
 
     #[test]

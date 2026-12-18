@@ -502,10 +502,15 @@ impl Session {
         // backend connection logged in as the (superuser) backend
         // user, so SET SESSION AUTHORIZATION is permitted there and
         // the backend then enforces this role's privileges on every
-        // statement of this connection. Fail closed on refusal.
+        // statement of this connection. The FLOOR form also rebases
+        // the backend session's login (floor) user to the client
+        // identity, so a later client `... DEFAULT` /
+        // `RESET SESSION AUTHORIZATION` on this connection can
+        // only restore the client identity, never the backend
+        // user. Fail closed on refusal.
         if let Some(user) = &self.auth_user {
             if user != &self.cfg.backend_user {
-                let sql = format!("SET SESSION AUTHORIZATION {}", quote_ident(user));
+                let sql = format!("SET SESSION AUTHORIZATION FLOOR {}", quote_ident(user));
                 match conn
                     .internal_simple_query(&sql, Duration::from_secs(5))
                     .await
@@ -1540,13 +1545,18 @@ impl Session {
                     Some(name)
                 }
             }
-            SessionAuthorization::DefaultRestore => {
+            SessionAuthorization::DefaultRestore | SessionAuthorization::DiscardAll => {
                 if self.cfg.backend_user.eq_ignore_ascii_case(&client_user) {
                     None
                 } else {
                     Some("DEFAULT".to_string())
                 }
             }
+            // Opens like an identity change but the shared
+            // tokenizer cannot reduce it to one exact form: fail
+            // closed (the engine would tokenize it the same way,
+            // but no client statement needs this shape).
+            SessionAuthorization::Malformed => Some("DEFAULT".to_string()),
         }
     }
 
@@ -1573,7 +1583,16 @@ impl Session {
         // SET ROLE / SET SESSION AUTHORIZATION would replay a forged
         // identity onto fresh backends after that auth step; the
         // backend also refuses forgeries, but fail closed here too
-        // and never replay client identity changes.
+        // and never replay client identity changes. The shared
+        // engine-tokenizer classification decides (covers comment
+        // placements the hand scan below would miss); anything it
+        // flags, or cannot reduce to one exact form, is never
+        // recorded.
+        match crate::sql::roles::session_authorization_form(trimmed) {
+            Ok(Some(_)) => return,
+            Err(()) => return,
+            Ok(None) => {}
+        }
         {
             let rest = trimmed[word_end..].trim_start();
             let rest_end = rest

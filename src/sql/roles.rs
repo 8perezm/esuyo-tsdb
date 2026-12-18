@@ -2015,6 +2015,135 @@ fn lex(sql: &str) -> Vec<Tok> {
     out
 }
 
+/// Session-identity form of one statement, as decided by this
+/// module's own tokenizer ([`lex`]). The gateway classifies client
+/// statements with this same function (see
+/// `crate::gateway::classify::session_authorization_target`), so
+/// the gateway's view of "is this an identity change, and to whom"
+/// can never diverge from what the engine executes: comments,
+/// quoting and whitespace are tokenized identically on both sides.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum SsaForm {
+    /// `SET SESSION AUTHORIZATION <name>` (unquoted names are
+    /// already lowercased by `lex`, quoted names keep their case).
+    Named(String),
+    /// `SET SESSION AUTHORIZATION FLOOR <name>`: also rebase the
+    /// session's login (floor) user to `<name>`. Only a session
+    /// that is itself superuser may set the floor; the gateway
+    /// uses this form when it applies the client identity on a
+    /// backend connection logged in as the backend user, so a
+    /// later client `... DEFAULT` / `RESET SESSION
+    /// AUTHORIZATION` restores the client identity, never the
+    /// backend login user.
+    Floored(String),
+    /// `SET SESSION AUTHORIZATION DEFAULT` or
+    /// `RESET SESSION AUTHORIZATION`.
+    DefaultRestore,
+    /// `DISCARD ALL`.
+    DiscardAll,
+}
+
+/// Classify one statement (already split at `;` by the caller, or a
+/// single statement) as a session-identity statement using [`lex`].
+/// `Ok(None)` = not an identity statement. `Err(())` = the
+/// statement opens like an identity change but cannot be tokenized
+/// into exactly one of the forms above; callers that must fail
+/// closed (the gateway) refuse it.
+pub(crate) fn session_authorization_form(sql: &str) -> std::result::Result<Option<SsaForm>, ()> {
+    // Cheap prefix gate (same scan the role dispatch uses): only
+    // SET/RESET/DISCARD-led statements can be identity changes, and
+    // the hot path (SELECT/INSERT/...) never pays for a full lex.
+    let (first, _) = first_two_words(sql);
+    if !matches!(first.as_str(), "set" | "reset" | "discard") {
+        return Ok(None);
+    }
+    let toks = lex(sql);
+    // Trailing semicolons carry no meaning here.
+    let mut end = toks.len();
+    while end > 0 && toks[end - 1] == Tok::Sym(';') {
+        end -= 1;
+    }
+    let toks = &toks[..end];
+    let word = |i: usize| -> Option<&str> {
+        match toks.get(i) {
+            Some(Tok::Word(w)) => Some(w.as_str()),
+            _ => None,
+        }
+    };
+    let ident_at = |i: usize| -> Option<String> {
+        match toks.get(i) {
+            Some(Tok::Word(w)) => Some(w.clone()),
+            Some(Tok::Ident(s)) => Some(s.clone()),
+            _ => None,
+        }
+    };
+    match first.as_str() {
+        "discard" => {
+            if word(1) == Some("all") {
+                if toks.len() == 2 {
+                    Ok(Some(SsaForm::DiscardAll))
+                } else {
+                    Err(())
+                }
+            } else {
+                Ok(None)
+            }
+        }
+        "set" => {
+            // SET SESSION AUTHORIZATION ...
+            if word(1) == Some("session") && word(2) == Some("authorization") {
+                let mut i = 3;
+                let floored = word(i) == Some("floor");
+                if floored {
+                    i += 1;
+                }
+                if toks.len() != i + 1 {
+                    return Err(());
+                }
+                return match ident_at(i) {
+                    Some(name) if name == "default" && !floored => {
+                        Ok(Some(SsaForm::DefaultRestore))
+                    }
+                    Some(name) if name == "default" => Err(()),
+                    Some(name) => Ok(Some(if floored {
+                        SsaForm::Floored(name)
+                    } else {
+                        SsaForm::Named(name)
+                    })),
+                    None => Err(()),
+                };
+            }
+            // SET LOCAL SESSION AUTHORIZATION ... opens like an
+            // identity change: fail closed.
+            if word(1) == Some("local")
+                && word(2) == Some("session")
+                && word(3) == Some("authorization")
+            {
+                return Err(());
+            }
+            // SET AUTHORIZATION <name> (no SESSION): the pg layer
+            // routes it here; fail closed rather than guess.
+            if word(1) == Some("authorization") {
+                return Err(());
+            }
+            Ok(None)
+        }
+        "reset" => {
+            // RESET SESSION AUTHORIZATION
+            if word(1) == Some("session") && word(2) == Some("authorization") {
+                return if toks.len() == 3 {
+                    Ok(Some(SsaForm::DefaultRestore))
+                } else {
+                    Err(())
+                };
+            }
+            // RESET SESSION <not AUTHORIZATION> is a plain GUC reset.
+            Ok(None)
+        }
+        _ => Ok(None),
+    }
+}
+
 /// First two `Word` tokens of `sql` (lowercased), scanning only the
 /// statement prefix (whitespace/comments skipped, mirroring `lex`).
 /// Empty string when the token is absent or not a word. This is the
@@ -3058,6 +3187,34 @@ impl crate::Engine {
     /// or naming the login user directly) stays possible. For a
     /// session with no registered entry (embedded callers), the
     /// entry is created with `login_fallback` as the login user.
+    /// `SET SESSION AUTHORIZATION FLOOR <target>`: like
+    /// [`Self::set_session_authorization`] but also rebases the
+    /// session's login (floor) user to `target`. The caller
+    /// (`stmt_set_role`) only allows this when the current session
+    /// identity is superuser, which is exactly the moment the
+    /// gateway applies a client identity on a backend connection
+    /// logged in as the backend user: from then on, `DEFAULT` /
+    /// `RESET SESSION AUTHORIZATION` on that connection restore
+    /// the client, never the backend user.
+    pub fn set_session_authorization_floored(&self, sid: u64, target: &str) {
+        let mut sessions = self.role_sessions.lock().unwrap_or_else(|p| p.into_inner());
+        sessions.insert(
+            sid,
+            SessionRole {
+                login_user: target.to_string(),
+                session_user: target.to_string(),
+                current_user: target.to_string(),
+                cached_version: u64::MAX,
+                effective: BTreeSet::new(),
+                superuser: false,
+            },
+        );
+        self.terminated_role_sessions
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(&sid);
+    }
+
     pub fn set_session_authorization(&self, sid: u64, target: &str, login_fallback: &str) {
         let mut sessions = self.role_sessions.lock().unwrap_or_else(|p| p.into_inner());
         match sessions.get_mut(&sid) {
@@ -4851,8 +5008,19 @@ impl crate::Engine {
             // SET SESSION AUTHORIZATION user | DEFAULT. DEFAULT
             // restores the authenticated login user (PostgreSQL),
             // not the current session_user, which a previous
-            // superuser switch may have changed.
+            // superuser switch may have changed. The FLOOR form
+            // additionally rebases the login user (see
+            // `set_session_authorization_floored`); it is refused
+            // unless the current session identity is superuser,
+            // so a switched-to (non-superuser) session can never
+            // move its own floor.
+            let floored = cur.eat_word("floor");
             let target = if cur.eat_word("default") {
+                if floored {
+                    return Err(parse_error(
+                        "SET SESSION AUTHORIZATION FLOOR requires a user name",
+                    ));
+                }
                 ident.login_user.clone()
             } else if cur.eat_word("none") {
                 return Err(permission_denied(
@@ -4884,6 +5052,11 @@ impl crate::Engine {
                     "role \"{target}\" does not exist"
                 )));
             }
+            if floored && !ident.superuser {
+                return Err(permission_denied(
+                    "permission denied to set the session authorization floor",
+                ));
+            }
             if self.enforcement_active(ident)
                 && !ident.superuser
                 && target != ident.session_user
@@ -4894,7 +5067,11 @@ impl crate::Engine {
                 )));
             }
             let sid = crate::sql::sequences::current_session_id();
-            self.set_session_authorization(sid, &target, &ident.login_user);
+            if floored {
+                self.set_session_authorization_floored(sid, &target);
+            } else {
+                self.set_session_authorization(sid, &target, &ident.login_user);
+            }
             return command("SET");
         }
         if !cur.eat_word("role") {
