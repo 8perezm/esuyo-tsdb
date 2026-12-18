@@ -229,7 +229,10 @@ fn manual_leader_multirow_upsert_new_symbols() {
             vals.join(",")
         ),
     );
-    let got = rows(&leader, "SELECT qty, sym FROM kt WHERE qty < 20 ORDER BY qty");
+    let got = rows(
+        &leader,
+        "SELECT qty, sym FROM kt WHERE qty < 20 ORDER BY qty",
+    );
     let want: Vec<Vec<Value>> = (0..20)
         .map(|i| vec![l(i), Value::Text(format!("NEW{i}"))])
         .collect();
@@ -241,9 +244,15 @@ fn manual_leader_multirow_upsert_new_symbols() {
          ('2026-12-08 12:00:00','DUP2',1.0,0) \
          ON CONFLICT (qty) DO UPDATE SET sym=EXCLUDED.sym",
     );
-    assert!(dup.is_err(), "duplicate arbiter key in one statement must error");
+    assert!(
+        dup.is_err(),
+        "duplicate arbiter key in one statement must error"
+    );
     assert_eq!(
-        rows(&leader, "SELECT qty, sym FROM kt WHERE qty < 20 ORDER BY qty"),
+        rows(
+            &leader,
+            "SELECT qty, sym FROM kt WHERE qty < 20 ORDER BY qty"
+        ),
         want,
         "rejected duplicate statement must not change stored rows"
     );
