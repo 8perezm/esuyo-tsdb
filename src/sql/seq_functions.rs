@@ -402,6 +402,12 @@ fn resolve_full(
     Err(Error::TableNotFound(format!("sequence \"{name}\"")))
 }
 
+/// Two-tuple sequence resolution for callers that only need the id
+/// and width (DEFAULT `nextval('<seq>')` classification in plan.rs).
+pub(crate) fn resolve(engine: &Engine, expr: &sast::Expr) -> Result<(u64, ColumnType)> {
+    resolve_full(engine, expr).map(|(id, ty, _)| (id, ty))
+}
+
 fn type_for_id(engine: &Engine, id: u64) -> ColumnType {
     let catalog = engine.catalog();
     let guard = catalog
