@@ -237,6 +237,47 @@ pub enum Error {
     #[error("duplicate key value violates unique constraint {0}")]
     UniqueViolation(String),
 
+    /// A CHECK constraint evaluated to FALSE for a row. Surfaced over
+    /// PostgreSQL as SQLSTATE `23514` (`check_violation`); the message
+    /// names the constraint like PostgreSQL's
+    /// `new row for relation "..." violates check constraint "..."`.
+    #[error("{0}")]
+    CheckViolation(String),
+
+    /// A FOREIGN KEY / referential-integrity violation. Surfaced over
+    /// PostgreSQL as SQLSTATE `23503` (`foreign_key_violation`).
+    #[error("{0}")]
+    FkViolation(String),
+
+    /// An explicit value was supplied for a GENERATED ALWAYS AS (...)
+    /// STORED column. Surfaced over PostgreSQL as SQLSTATE `428C9`
+    /// (`generated_always`).
+    #[error("{0}")]
+    GeneratedColumn(String),
+
+    /// A named schema object (constraint, etc.) does not exist.
+    /// Surfaced over PostgreSQL as SQLSTATE `42704` (`undefined_object`).
+    #[error("{0}")]
+    UndefinedObject(String),
+
+    /// An invalid object definition (for example a generated column
+    /// expression that is volatile or references another generated
+    /// column). Surfaced as SQLSTATE `42P17` (`invalid_object_definition`).
+    #[error("{0}")]
+    InvalidObjectDefinition(String),
+
+    /// An aggregate or window function appeared where PostgreSQL
+    /// forbids it (e.g. a CHECK expression). Surfaced as SQLSTATE
+    /// `42803` (`grouping_error`).
+    #[error("{0}")]
+    GroupingError(String),
+
+    /// A column reference invalid in its context (e.g. naming a
+    /// generated column in COPY). Surfaced as SQLSTATE `42P10`
+    /// (`invalid_column_reference`).
+    #[error("{0}")]
+    InvalidColumnReference(String),
+
     /// An `ON CONFLICT` clause named a conflict target (columns or
     /// constraint) that matches no PRIMARY KEY of the target table.
     /// Surfaced as SQLSTATE `42P10`
