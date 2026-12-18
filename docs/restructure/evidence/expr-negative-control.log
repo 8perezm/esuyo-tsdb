@@ -1,0 +1,4 @@
+control 1 (corrupt one moved line in core.rs): proof FAILED as required (line N=8929, items N=151)
+control 2 (drop item fn:value_scalar from core.rs): proof FAILED as required (line N=8929, items N=151)
+uncorrupted tree proof: PASS (N=8929 lines, 151 items)
+NEGATIVE CONTROL OK: both corruptions detected, clean tree passes
