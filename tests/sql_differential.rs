@@ -3314,7 +3314,7 @@ fn queries_for(ds: &Dataset, case: u64) -> Vec<Query> {
     if case.is_multiple_of(7) {
         out.push(template_global_agg(ds, &mut rng));
     }
-    // Round-2 surface: joins, subqueries, CTEs, DISTINCT, HAVING,
+    // surface: joins, subqueries, CTEs, DISTINCT, HAVING,
     // mixed-type expressions and explicit NULL ordering.
     if case % 5 == 2 {
         out.push(template_join(ds, &mut rng));

@@ -3,8 +3,7 @@
 This is a short orientation for someone who already thinks in q and wants to
 do the same work in esuyo-tsdb. It maps familiar task names to the SQL in this
 repository; it is not a language reference and makes no performance claims.
-The time-series and maintenance statements below were exercised against this
-build on 2026-12-15; rows that are conceptual storage mappings are marked as
+Rows that are conceptual storage mappings are marked as
 such in Notes. See [`examples/`](../examples/) for runnable versions and
 [GETTING-STARTED.md](GETTING-STARTED.md) for the setup and the exact list of
 commands that were run. For capability status, see [KDB-PARITY.md](KDB-PARITY.md).
@@ -21,7 +20,7 @@ commands that were run. For capability status, see [KDB-PARITY.md](KDB-PARITY.md
 | `wavg`/VWAP | `wavg(qty, px)` / `vwap(px, qty)` | Weighted aggregates; exact-decimal accumulators for `NUMERIC` inputs. |
 | `mavg`/`msum`/`mcount` | `mavg(px, 20) OVER (PARTITION BY sym ORDER BY ts)` | Named moving window functions; `ROWS n PRECEDING` frames also work. |
 | Running `sums`/`deltas`/`fills` | `sum(px) OVER (ORDER BY ts)`, `deltas(px) OVER (...)`, `fills(px) OVER (...)` | Window functions over the designated timestamp order. |
-| `select last ... by sym` | `LATEST ON ts PARTITION BY sym` | `WHERE` goes after the clause. Use `DOUBLE` prices: NUMERIC columns currently project as NULL (see [OWN-DATA-ROUGH-EDGES.md](OWN-DATA-ROUGH-EDGES.md) #14). |
+| `select last ... by sym` | `LATEST ON ts PARTITION BY sym` | `WHERE` goes after the clause. Use `DOUBLE` prices: NUMERIC columns currently project as NULL (see [LOADING-CSV.md](LOADING-CSV.md)). |
 | `percentile` | `percentile_cont(0.95) WITHIN GROUP (ORDER BY px)` | `percentile_disc` returns an actual stored value. |
 | `piv` | `GROUP BY` plus conditional aggregation | No pivot operator. |
 
@@ -56,4 +55,4 @@ commands that were run. For capability status, see [KDB-PARITY.md](KDB-PARITY.md
 - [GETTING-STARTED.md](GETTING-STARTED.md) — install, load your own CSV, ten queries.
 - [examples/](../examples/) — generator, loader and query scripts to run end to end.
 - [USER-GUIDE.md](USER-GUIDE.md) — full SQL reference and time-series features.
-- [KDB-PARITY.md](KDB-PARITY.md) · [KDB-GAPS.md](KDB-GAPS.md) — detailed capability status.
+- [KDB-PARITY.md](KDB-PARITY.md) — detailed capability status.

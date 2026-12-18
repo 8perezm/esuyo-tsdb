@@ -1,9 +1,9 @@
-# Raft consensus (Phase 6a)
+# Raft consensus
 
 Raft mode (`--raft-id`) replaces manual `--role leader|replica --follow`
 failover with automatic leader election and quorum-committed writes.
 No operator `promote` is needed — or accepted — in this mode. Manual
-Phases 1–5b behaviour is unchanged, and the two modes are never mixable
+failover behaviour is unchanged, and the two modes are never mixable
 on one data directory: `.repl_state` records `mode=manual|raft`, a Raft
 directory opened manually (or a manual directory with data opened as
 Raft) is refused at startup.
@@ -14,46 +14,16 @@ Raft/replication listener refuses to start unless the explicit
 WARNING; see `docs/REPLICATION.md`). All run examples below pass a
 secret file.
 
-Library, transport, storage, safety properties, failure behaviour,
+Transport, storage, safety properties, failure behaviour,
 exact run commands, membership operations, observability and known
-gaps are documented below. Test harnesses:
-`tests/raft_cluster.rs` (in-process), `scripts/raft_chaos.py`
-(real processes + adversarial network) and
-`examples/raft_bench.rs` (ingest numbers, see §Benchmarks in
-`BENCHMARKS.md`).
+gaps are documented below.
 
-## Library decision
+## Implementation
 
-**`openraft` 0.9.26**, features `serde`, `storage-v2`,
-`generic-snapshot-data` (plus direct `serde`/`serde_json` under the
-`server` feature). Step-0 spike: crates.io was checked for `openraft`
-and TiKV `raft`; the 0.9.26 sources were read in the local registry and
-the first compile + single-node milestone proved it builds and runs on
-Windows with cargo/rustc 1.98, over our WAL-backed log store and TCP
-network, before the rest of the integration proceeded. No throwaway
-spike crate was kept (file deletion is not permitted in this
-environment, and a repo spike file could not have been removed
-afterwards anyway); the retained proof is the committed code path
-itself plus `single_node_raft_and_restart` in `tests/raft_cluster.rs`.
-
-Rejected alternatives:
-
-- **TiKV `raft` 0.7.0** — a raw `Ready`-driven state machine. Campaign,
-  tick, transport, conf-change handling, ReadIndex and check-quorum
-  would all have to be hand-driven around it, plus protobuf
-  dependencies. That is effectively hand-rolling half of consensus.
-- **`openraft` 0.10.2** — latest at decision time, but its V2
-  network/streaming API was brand new (churn risk). 0.9.26 is the
-  mature line and provides everything needed: joint-consensus
-  membership changes, snapshot policy, `ensure_linearizable`
-  (ReadIndex) and metrics/watch state. (Correction, Phase 7d:
-  0.9.26 has **no pre-vote** and no check-quorum — verified in its
-  sources; see the limitations below. An earlier version of this
-  document incorrectly credited it with pre-vote.)
-
-Hand-rolling Raft was not considered: election safety, log matching
-and membership changes are exactly the parts not to improvise when a
-proven library exists.
+Raft mode is implemented with **`openraft` 0.9.26** (features `serde`,
+`storage-v2`, `generic-snapshot-data`) over the WAL-backed log store
+and a TCP network. Note that 0.9.26 has **no pre-vote** and no
+check-quorum; see the limitations below.
 
 ## Architecture
 
@@ -66,7 +36,7 @@ esuyo-server (--raft-id N)
 │   ├── RaftSM                           state machine → engine apply
 │   ├── RaftNetwork                      RPCs over repl TCP framing
 │   ├── bridge task                      ordered client_write_ff issue,
-│   │                                    per-write reply tasks (Phase 7b
+│   │                                    per-write reply tasks (
 │   │                                    pipelining; see Leader writes)
 │   ├── write gate                       std Mutex, serialises DDL
 │   │                                    proposals (appends pipeline)
@@ -179,7 +149,7 @@ interval.
 
 ### Leader writes: reserve → propose (pipelined) → commit → apply → ack
 
-Append writes pipeline since Phase 7b; DDL still goes through the
+Append writes pipeline; DDL still goes through the
 serial gate. The invariant that makes pipelining safe is that
 **reservation order == log order**, so positional `start_row`s stay
 exact under concurrency:
@@ -229,12 +199,12 @@ Measured effect (contended laptop, `raft_bench`): 3-node 100-row
 per statement than 1 client (7.5 ms/stmt effective, 12.7–13.4k
 rows/s aggregate) where the serial gate gave ≈1.0×. Absolute
 targets (≤8 ms/stmt single-client) were missed on this machine —
-see `docs/INGEST.md` for the honest table. Legacy
+see the gateway and protocol documentation for write behaviour. Legacy
 `--ack-mode`/`replicas=N` are refused in Raft mode if non-`local`,
 and `--role`/`--follow`/`--wal-sync none` are refused outright
 (exit 2).
 
-### Leader write batching (Phase 7d item 6)
+### Leader write batching
 
 Pipelining removed head-of-line blocking, but every statement still
 cost one log entry — hence one leader WAL fsync + one
@@ -351,7 +321,7 @@ everywhere.
 - **Election safety**: randomized election timeouts (default
   500–1000 ms, `--raft-election-timeout-ms <min>-<max>`; a single
   value `v` means `v–2v`). The defaults were halved from
-  (1000, 2000) in Phase 7f: openraft 0.9.26 derives
+  (1000, 2000): openraft 0.9.26 derives
   `leader_lease = election_timeout_max` and
   `smaller_log_timeout = 2 × max`, and a follower campaigns only
   after `last-AE + lease + rand(min..max)`, so the old defaults put
@@ -360,7 +330,7 @@ everywhere.
   is ≈1.5–2.0 s and the lease is still 1000 ms ≈ 6.7 heartbeats
   (150 ms default), preserving the margin against spurious
   elections from a merely slow (not dead) leader. There is **no pre-vote** in openraft
-  0.9.26 (verified in source, Phase 7d): a node partitioned away
+  0.9.26: a node partitioned away
   from the quorum campaigns alone and inflates its term (observed
   1 → 6 over 2.5s at 300–600ms scaled timeouts). While partitioned
   the healthy leader is undisturbed and quorum writes keep acking;
@@ -415,7 +385,7 @@ literal step-down. Operators should read `raft_state` together with
 `millis_since_quorum_ack`-derived health (peer match/commit progress),
 not role alone, when diagnosing a partitioned ex-leader.
 
-### Failover latency budget (Phase 7d item 6)
+### Failover latency budget
 
 Production defaults bound automatic failover unavailability
 (last ack on the old leader → first ack on the new leader) as
@@ -426,11 +396,11 @@ follows, worst case:
 | failure detection | 1500–2000 ms | openraft lease math: followers campaign at `last-AE + leader_lease (= max, 1000 ms) + rand(min..max)` |
 | election | ~one vote round | randomized timeouts avoid split votes; heartbeats 150 ms |
 | role mirror (watcher) | ~100 ms | metrics change wakes the watcher immediately (100 ms tick, ~300 ms periodic refresh) |
-| gateway leader switch | ~one poll round | on conn error / `25006`, a leader-bound batch triggers immediate on-demand re-discovery (Phase 7f, 3 s budget) instead of waiting for the next 250 ms poll tick |
+| gateway leader switch | ~one poll round | on conn error / `25006`, a leader-bound batch triggers immediate on-demand re-discovery (3 s budget) instead of waiting for the next 250 ms poll tick |
 
 Total ≈ ≤ 2.7 s worst case — inside the 3 s budget, with the
 expected case (detection averaging ~1750 ms at the defaults)
-around ~2 s. (Phase 7f corrected the pre-7f table, which assumed
+around ~2 s. (An earlier estimate assumed
 detection ≈ election-timeout max and put production detection at
 ≈3–4 s under the old (1000, 2000) defaults.)
 
@@ -556,8 +526,7 @@ Chaos/verification harnesses:
 
 ```sh
 # in-process Rust tests (26 tests: 24 run by default + 2 ignored
-# soaks, incl. 4 Phase 7b pipelining safety tests and the 2 Phase 7d
-# item-6 tests — failover breakdown + heal convergence)
+# soaks, incl. pipelining safety tests and failover/heal tests)
 cargo test --test raft_cluster
 cargo test --test raft_cluster -- --ignored   # soak variants
 
@@ -685,15 +654,15 @@ gateway polling sees elections promptly without a restart.
 
 ## Known gaps
 
-- **Appends pipeline; DDL still serialises** (Phase 7b): append
+- **Appends pipeline; DDL still serialises**: append
   writes reserve positional counters under the submit lock and are
   issued to openraft concurrently (see Leader writes). DDL takes a
   pipeline barrier + the write gate and proposes serially, which is
   deliberate (plan→propose→ack serialisation avoids the SM apply
   lock deadlock and keeps DDL ordering trivially correct). Absolute
-  3-node latency on the contended Phase 7b laptop was ~18 ms/stmt
+  3-node latency on a contended laptop was ~18 ms/stmt
   single-client (baseline 32.56 ms) — the ≤8 ms target was missed
-  there; 4-client parallelism is proven (see `docs/INGEST.md`).
+  there; 4-client parallelism also works in this mode.
 - **No check-quorum step-down** in openraft 0.9.26 (see above):
   partitioned ex-leaders stay `Leader` but never ack; reads fail or
   are gated. Behaviour is safe, role reporting lags reality.

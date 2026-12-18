@@ -875,7 +875,7 @@ pub fn create_snapshot_opts(
             vanish_ok,
         });
     }
-    // Round-5 HIGH A capture check: every column file required by a
+    // HIGH A capture check: every column file required by a
     // partition with visible rows must be in the plan. A file
     // missing here was absent from the live tree at capture (e.g.
     // deleted externally before the backup) — shipping the staged
@@ -885,7 +885,7 @@ pub fn create_snapshot_opts(
     // queued behind the copy cannot false-trigger this.
     let capture_missing: Vec<String> = {
         let planned: HashSet<&str> = plan.iter().map(|i| i.rel_s.as_str()).collect();
-        // Round-5 HIGH A: a required file present but zero-length in
+        // HIGH A: a required file present but zero-length in
         // the live tree (truncated externally) is missing in effect —
         // visible rows cannot live in a 0-byte column file. Required
         // `~var` blobs are only listed when their expected prefix is

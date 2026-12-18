@@ -4,13 +4,12 @@ This file is the operational contract for moving a database across builds.
 It is a **stop-all upgrade**: every node that shares data or a replication
 stream must run the same build. There is no rolling upgrade and no downgrade.
 
-## What changed between the two builds used for the compatibility check
+## Version guards
 
-| | earlier build (`e256738`, "merge subscription hardening") | this build |
-|---|---|---|
-| Replication protocol (`PROTO_VERSION`) | 4 | **5** |
-| WAL record kinds | 1–19 | 1–22 (adds 20 compress, 21 vacuum, 22 update) |
-| `.schema` format marker | absent (v1) | `ESUYO-FORMAT-2-REQUIRES-V2-OR-NEWER` (disk format v2) |
+Older builds used replication protocol 4, WAL record kinds 1–19 and no
+`.schema` format marker. This build uses protocol **5**, WAL kinds 1–22
+(20 compress, 21 vacuum, 22 update) and writes
+`ESUYO-FORMAT-2-REQUIRES-V2-OR-NEWER` (disk format v2).
 
 Two guards make a mixed-version deployment fail closed:
 
@@ -35,8 +34,7 @@ Two guards make a mixed-version deployment fail closed:
    unsupported`); that is the last line of defence if versions ever match
    while a payload does not.
 
-Verified on the Linux test node with the real `e256738` and current
-binaries: an old data directory + WAL opens in the new build with identical
+An old data directory + WAL opens in this build with identical
 query answers and the new build keeps writing to it; an old binary opening
 a new directory is refused; an old follower joining a new leader, a new
 follower joining an old leader, and an old node joining a new Raft cluster

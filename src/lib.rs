@@ -206,8 +206,7 @@ pub(crate) fn lock<T>(mutex: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, 
     }
 }
 
-/// INSERT-path fsync counter for the §9 P2 perf gate
-/// (`docs/design/ATOMIC-COPY-AND-SCHEMA-CHANGES.md` §2.7/§9): counts
+/// INSERT-path fsync counter: counts
 /// successful fsync operations at the INSERT-path sync sites (symbol
 /// dictionary flush, partition-writer column `sync_all`, WAL flusher
 /// and `Wal::sync`) so tests can prove a change adds no fsync to the

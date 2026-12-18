@@ -7,7 +7,7 @@
 //! notification when caught up. A bounded channel applies backpressure to
 //! the client socket only; a lagging subscriber is cut off with a clean
 //! end-of-COPY (an in-band `X` control row carries the Notice text — see
-//! the design correction in docs/design/PUBSUB.md) rather than ever
+//! the design correction in the PUBSUB design notes) rather than ever
 //! stalling a writer.
 
 use std::collections::HashSet;

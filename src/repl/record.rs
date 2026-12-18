@@ -56,14 +56,14 @@ pub const KIND_REPAIR_PARTITIONS: u8 = 16;
 /// task report; a single frame keeps crash atomicity and follower
 /// convergence provable for this round.
 pub const KIND_DELETE_COMMIT: u8 = 17;
-/// Serial sequence high-water advance (design `NUMERIC-TYPES.md` §10.4,
+/// Serial sequence high-water advance (design the numeric-types design notes §10.4,
 /// task N4). Kind 17 was taken by `DeleteCommit`; this takes the next free
 /// number. Payload `[seq_id u64][high_water i64]`; apply is absolute
 /// max-set, so replay/re-delivery can never lower a sequence or hand out a
 /// value twice. Written by the leader at block reservation, before the
 /// `Append`/`TX_CHUNK` that carries the block's first values.
 pub const KIND_SEQ_ALLOC: u8 = 18;
-/// Explicit `setval` (design `NUMERIC-TYPES.md` §10.6, decision D8, task
+/// Explicit `setval` (design the numeric-types design notes §10.6, decision D8, task
 /// N4b). Payload `[seq_id u64][value i64][is_called u8]`; unlike `SeqAlloc`
 /// apply is an absolute set (it may lower the high-water) replayed in log
 /// order — `setval` is an operator action, not a block reservation.

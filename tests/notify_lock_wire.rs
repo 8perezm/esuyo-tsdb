@@ -1730,7 +1730,7 @@ async fn listen_on_replica_local_only_and_gateway_to_leader() {
 }
 
 // ---------------------------------------------------------------------------
-// Review round 2 regressions (N1, N2, N4, N5, N6)
+// Review regressions (N1, N2, N4, N5, N6)
 // ---------------------------------------------------------------------------
 
 fn bind_frame_params(portal: &str, stmt: &str, params: &[Option<&str>]) -> Vec<u8> {

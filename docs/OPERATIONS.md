@@ -698,7 +698,7 @@ backup (`<dest-parent>/.<name>.staging-<pid>-…`) are swept on the
 next backup when their pid is dead. The offline path is unchanged and
 still requires a stopped directory (data-dir lock enforced);
 restore/verify accept v1 (offline), v2 and v3
-(online/incremental) manifests. See `docs/design/ONLINE-BACKUP.md`.
+(online/incremental) manifests.
 
 ## 4. Upgrades: data written by an earlier build
 
@@ -793,8 +793,8 @@ will be refused until it is upgraded.
 ### Serial sequences: gaps are normal (no gapless mode)
 
 A `SERIAL` / `BIGSERIAL` / `SMALLSERIAL` column is backed by an owned
-sequence whose durable high-water lives in `<data-root>/.seq` (design
-`NUMERIC-TYPES.md` §10, decision D7). The leader allocates in blocks of
+sequence whose durable high-water lives in `<data-root>/.seq`. The
+leader allocates in blocks of
 **1024**: reserving a block advances the persisted high-water and fsyncs
 `.seq` (temp file + fsync + rename + parent-dir sync) **before** any value
 from that block is handed to a client. WAL `SeqAlloc` records then apply
@@ -971,7 +971,7 @@ crash loses a just-created catalog object (view/index definition)
 while its data survives — recreate the object; table data is not
 affected.
 
-Checkpoint syncs (round 2): the checkpoint that advances the
+Checkpoint syncs: the checkpoint that advances the
 `synced_seq` watermark syncs **exactly the data tree** (every
 regular file under the data root, then directories deepest-first)
 instead of `syncfs`-ing the whole filesystem — a whole-filesystem
@@ -981,8 +981,7 @@ COPY. The throttled *periodic* checkpoint (the replay-tail bound
 on the leader write path) runs on a detached thread and certifies
 at most the `applied_seq` sampled when it started, so INSERTs
 never wait on it; apply-time durability checkpoints (schema
-epochs, DELETE/UPDATE commits, drops) remain synchronous. See
-`docs/durability-perf.md` for the measurements, including the
+epochs, DELETE/UPDATE commits, drops) remain synchronous. This includes the
 inherent one-follower-fsync-per-row cost of
 `--ack-mode replicas=1` for synchronous clients.
 

@@ -1,4 +1,0 @@
-control 1 (corrupt one moved line in backup.rs): proof FAILED as required (line N=5434, items N=185)
-control 2 (drop item fn:set_backup_sync_fault from backup.rs): proof FAILED as required (line N=5434, items N=185)
-uncorrupted tree proof: PASS (N=5434 lines, 185 items)
-NEGATIVE CONTROL OK: both corruptions detected, clean tree passes

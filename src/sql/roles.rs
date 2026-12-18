@@ -2,7 +2,7 @@
 //! privileges, ownership, and per-session effective identity.
 //!
 //! Model (PostgreSQL semantics, deliberately a subset — see
-//! docs/SECURITY.md and docs/USER-GUIDE.md):
+//! docs/USER-GUIDE.md):
 //!
 //! * A [`RoleCatalog`] holds roles (login/superuser flags, SCRAM-SHA-256
 //!   verifiers only — never plaintext — optional MD5 verifier, connection

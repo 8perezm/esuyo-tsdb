@@ -1702,7 +1702,7 @@ fn unique_secondary_with_on_conflict_do_nothing_and_update() {
     });
 }
 
-/// MED-2 (review-perf3): `ON CONFLICT DO NOTHING` without a target
+/// MED-2: `ON CONFLICT DO NOTHING` without a target
 /// must catch conflicts on ANY unique index (PostgreSQL semantics,
 /// verified against PG 18.7), on keyed and unkeyed tables alike.
 #[test]

@@ -1,5 +1,5 @@
 //! First-class UUID/GUID column type (docs/KDB-PARITY.md item 5,
-//! design `docs/design/UUID.md`).
+//! design the UUID design notes).
 //!
 //! Covers the full integration surface: SQL literals/casts, the
 //! all-zero NULL sentinel (including rejection of genuine all-zero

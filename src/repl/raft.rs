@@ -1562,7 +1562,7 @@ impl RaftLogStorage<TypeConfig> for RaftLogStore {
 /// replication task finished, install finished). This replaces the
 /// whole-database `Vec<u8>` snapshot data: memory is bounded by the
 /// chunk size, never by the data set (see
-/// `docs/design/RAFT-SNAPSHOT-STREAMING.md`).
+/// the RAFT-SNAPSHOT-STREAMING design notes).
 #[derive(Debug, Clone)]
 pub struct FileSnapshotData {
     inner: Arc<FileSnapshotFile>,
@@ -5708,7 +5708,7 @@ mod tests {
 
     #[test]
     fn raft_write_batch_defaults_match_measured_retune() {
-        // Round-2 retune (see `raft_write_batch_window`): 0.5 ms
+        // retune (see `raft_write_batch_window`): 0.5 ms
         // hard window / 0.1 ms quiet. Guarded on the env knobs
         // being unset — an operator-provided override legitimately
         // changes the values (and OnceLock caching means the first

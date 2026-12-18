@@ -1,5 +1,5 @@
 //! Regression tests for the differential SQL fuzz campaign
-//! (`docs/fuzz-sql.md` clusters H1–H7, M1–M3, M8, M9, L1, L2, L4).
+//! (fuzzing clusters H1–H7, M1–M3, M8, M9, L1, L2, L4).
 //! Expected values are PostgreSQL 18.7 semantics (C locale oracle).
 
 use esuyo_tsdb::{Engine, Error, QueryResult, SqlType, Value};
@@ -1110,7 +1110,7 @@ fn parallel_chunk_error_precedence() {
     }
 }
 
-/// Round-3 F2: variance aggregates over a NaN input return NaN
+/// F2: variance aggregates over a NaN input return NaN
 /// (aggregate and window forms, from VALUES/subquery inputs, NULLs
 /// ignored); a sliding frame recovers a finite result once the NaN
 /// row leaves. PostgreSQL 18.7.
@@ -1170,7 +1170,7 @@ fn f2_variance_over_nan_values_and_window() {
     );
 }
 
-/// Round-3 F3: variance that overflows float8 errors 22003 (not a
+/// F3: variance that overflows float8 errors 22003 (not a
 /// NaN result); scaled-but-finite variance succeeds.
 #[test]
 fn f3_variance_overflow_is_22003() {
@@ -1224,7 +1224,7 @@ fn f3_variance_overflow_is_22003() {
     ));
 }
 
-/// Round-3 F1: every EXCLUDE form parses and matches PG — inline
+/// F1: every EXCLUDE form parses and matches PG — inline
 /// `EXCLUDE NO OTHERS` (ROWS/RANGE/GROUPS) and exclusions carried
 /// by named windows (all modes, bare `OVER w`, chained, inline
 /// additions over a named base).
@@ -1302,7 +1302,7 @@ fn f1_exclude_no_others_and_named_windows() {
         .is_err());
 }
 
-/// Round-3 F4: SAMPLE BY over a timestamptz column keeps the
+/// F4: SAMPLE BY over a timestamptz column keeps the
 /// timestamptz type (OID 1184) and renders the bucket in the
 /// session zone; a plain timestamp column stays naive.
 #[test]
@@ -1352,7 +1352,7 @@ fn f4_sample_by_timestamptz_keeps_type_and_zone() {
     assert_eq!(rs.column_types[0], SqlType::Timestamp);
 }
 
-/// Round-3 residual 1: computed NaN survives window/subquery
+/// residual 1: computed NaN survives window/subquery
 /// materialisation (mavg over ±Inf, avg over a VALUES-computed NaN,
 /// GROUP BY on a computed-NaN key); stored NaN still reads NULL.
 #[test]
@@ -1423,7 +1423,7 @@ fn computed_nan_survives_window_and_subquery() {
     );
 }
 
-/// Round-3 F5: signed-zero text follows PostgreSQL — a negated
+/// F5: signed-zero text follows PostgreSQL — a negated
 /// numeric zero converts to +0 float8, while genuine float8 -0
 /// (parsed text, unary minus on float8) prints `-0`.
 #[test]
@@ -1440,7 +1440,7 @@ fn f5_signed_zero_text() {
     assert_eq!(one_text(&engine, "SELECT 0.0::float8"), some("0"));
 }
 
-/// Round-4 F2: PostgreSQL float ordering (NaN = NaN, NaN greatest)
+/// F2: PostgreSQL float ordering (NaN = NaN, NaN greatest)
 /// in the vector/relation comparison kernels — `CASE`, `WHERE`,
 /// `IN`, fused aggregate predicates, and long-vs-NaN constants.
 /// Stored NaN is still the NULL sentinel (accepted parity), so the
@@ -1590,7 +1590,7 @@ fn f4_pg_nan_comparisons_in_vector_paths() {
     );
 }
 
-/// Round-4 F1: a computed NaN window result stays NaN (never NULL)
+/// F1: a computed NaN window result stays NaN (never NULL)
 /// on the direct chunk path — any outer sort, frame mode, EXCLUDE,
 /// or PARTITION BY. NULL frame results stay NULL.
 #[test]
@@ -1718,7 +1718,7 @@ fn f4_window_computed_nan_survives_sorts_frames_partition() {
     );
 }
 
-/// Round-4 SPEED lane: large sliding-window segments run the
+/// SPEED lane: large sliding-window segments run the
 /// plain-f64 lane, but a cancellation-risk row (1, 1e300, -1e300, 3)
 /// must still produce the exact compensated total (4.0), and benign
 /// large trailing frames stay exact.
@@ -1773,7 +1773,7 @@ fn f4_window_plain_lane_large_segment_exactness() {
     );
 }
 
-/// Round-6 F-5-1: float division by zero (22012) is raised only when
+/// F-5-1: float division by zero (22012) is raised only when
 /// the division actually executes for a row that reaches the result.
 /// Expected values are hardcoded from PostgreSQL 18.7 (C locale)
 /// (`scripts/divzero6.py`, 59 shapes; the same list is run against PG
@@ -2020,7 +2020,7 @@ fn float_division_by_zero_only_on_executed_rows() {
     );
 }
 
-/// Round-6 signed zero: a bare numeric `-0.0` literal stores as
+/// signed zero: a bare numeric `-0.0` literal stores as
 /// unsigned `+0.0` in a float column (PostgreSQL's numeric-to-float8
 /// cast), while a string-cast `'-0'::float8` keeps its sign; grouping
 /// folds the two zeros into one group whose output is the first-seen

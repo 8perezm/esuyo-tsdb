@@ -1,4 +1,0 @@
-control 1 (corrupt one moved line in apply_core.rs): proof FAILED as required (line N=8200, items N=117)
-control 2 (drop item type:PublishTarget from core.rs): proof FAILED as required (line N=8200, items N=117)
-uncorrupted tree proof: PASS (N=8200 lines, 117 items)
-NEGATIVE CONTROL OK: both corruptions detected, clean tree passes

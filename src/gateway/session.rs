@@ -2834,7 +2834,7 @@ impl Session {
 
         let infos = self.cluster.snapshot().await;
         let leader = self.leader(&infos);
-        // Review round 2 HIGH: invalidate a LISTEN pin whose node is
+        // Review HIGH: invalidate a LISTEN pin whose node is
         // no longer a healthy leader/standalone node (e.g. an old
         // leader resumed as a Raft follower). Its backend session's
         // LISTEN registration can no longer receive the new leader's

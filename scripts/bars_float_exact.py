@@ -71,7 +71,7 @@ def check(got, exact, label, fails):
 
 
 def d1a_rows():
-    """The 16-row D1a cancellation repro from docs/review-bars.md."""
+    """The 16-row cancellation repro."""
     return [
         (8, 6, 43, 831645, 776.8077, 179949),
         (8, 43, 23, 100997, 791.702, 611982),

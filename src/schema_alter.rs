@@ -26,11 +26,11 @@
 //! `<root>/.tx/alter-<txid>` (payload = kind byte + encoded kind
 //! 14/15); replicated modes use the WAL/Raft record itself.
 //!
-//! `.layout` hook (docs/design/DELETE.md §4.6): the descriptor
+//! `.layout` hook (see the DELETE design notes): the descriptor
 //! epoch bump must ride the single generation-flip path — here
 //! that is the `flip_current` call site in
 //! [`publish_partition`] (plus the flip writer it should become).
-//! Not implemented (DELETE.md is a separate design); the hook
+//! Not implemented (the delete design notes is a separate design); the hook
 //! point is that one call.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -3152,7 +3152,7 @@ fn tombstone_live_before_alter(part_root: &Path, basis_schema: &[ColumnDef]) -> 
 }
 
 /// Carry a committed tombstone pointer into the generation an ALTER
-/// just published (DELETE.md §22.2). The bitmap bytes, `txid`,
+/// just published (the delete design notes §22.2). The bitmap bytes, `txid`,
 /// `snapshot_end`, `deleted_count` and CRC are unchanged — ALTER
 /// preserves row order/count — so only the generation binding and
 /// the layout descriptor are rebound. Gated on this ALTER's
@@ -3357,7 +3357,7 @@ fn carry_forward_alter_updated(part_root: &Path, txid: u64) -> Result<()> {
 /// Engine-path ALTER publish: commit_lock + publish gate,
 /// writers flushed+dropped, per-partition publish in ascending
 /// date order, `.cluster` rewrite, catalog handle swap.
-/// NOTE (DELETE.md §4.6 hook): the `.layout` descriptor epoch
+/// NOTE (the delete design notes §4.6 hook): the `.layout` descriptor epoch
 /// bump belongs at the `flip_current` call inside
 /// [`publish_partition`] — the single generation-flip path.
 fn publish_and_swap(

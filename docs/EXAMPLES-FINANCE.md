@@ -1,11 +1,8 @@
 # Finance examples — 30 verified queries
 
-Every query below was executed against the synthetic tick dataset from
-`scripts/finance_accept/gen.py` (seeded; 50 symbols, 20 trading days,
-58,389 trades at the correctness scale) and checked row-for-row against an
-independent pandas oracle. The full catalogue (168 queries) and verdicts
-are in [`finance-acceptance.md`](finance-acceptance.md); the generator and
-runner are in [`scripts/finance_accept/`](../scripts/finance_accept/).
+Every query below runs against a synthetic tick dataset (50 symbols,
+20 trading days, 58,389 trades at the correctness scale) and the expected
+results were checked row-for-row against an independent pandas oracle.
 
 Conventions: timestamps are UTC wall-clock (`TIMESTAMP`); the trading
 session is 09:30–16:00 `America/New_York`, i.e. 14:30–21:00 UTC in EST and

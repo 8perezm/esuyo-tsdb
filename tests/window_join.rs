@@ -1,5 +1,5 @@
 //! WINDOW JOIN (`wj`/`wj1`) differential test against a naive
-//! nested-loop reference (design `docs/design/WINDOW-JOIN.md` §6).
+//! nested-loop reference (design the WINDOW-JOIN design notes).
 //!
 //! The reference is deliberately simple: for each trade (in storage
 //! order) it scans every quote, keeps the same-key rows inside

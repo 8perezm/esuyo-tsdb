@@ -58,7 +58,7 @@ shared verification host. `gen_ticks.py` accepts `--days`, `--start-date`,
 
 `ASOF`/`WINDOW JOIN` stream one output row per trade, so their ~16–18 s is
 mostly Python row conversion of 10M rows, not scanning. Timings were taken
-with `~/bench/run/quiet` on `agent@192.168.5.56` so no cargo build or test was
+with `~/bench/run/quiet` on the benchmark laptop so no cargo build or test was
 competing; treat them as spot measurements on that host, not guarantees.
 
 ## Expected shapes
@@ -71,4 +71,4 @@ Query 10 returns five rows, newest first. Exact numbers depend on
 Prices are `DOUBLE` here, so query 7 really returns the last price. With
 `NUMERIC` prices (the default inference of `scripts/load_csv.py`), `LATEST ON`
 currently returns `NULL` for the price — see
-[`docs/OWN-DATA-ROUGH-EDGES.md`](../docs/OWN-DATA-ROUGH-EDGES.md) #14.
+[`docs/LOADING-CSV.md`](../docs/LOADING-CSV.md).
