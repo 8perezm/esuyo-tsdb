@@ -784,8 +784,32 @@ impl ResultColumn {
     /// to the detached overlay arena, which a `Symbol` column (with
     /// its arena and watermark) cannot represent — materialise to
     /// owned text via the merged snapshot instead, so no `Symbol`
-    /// column ever carries overlay ids.
+    /// column ever carries overlay ids. Dual snapshots
+    /// stay encoded over the live arena when no cell carries a
+    /// tagged arena id; a tagged cell forces the text path.
     pub fn from_symbol_ids(ids: Vec<Option<u32>>, dict: &SymSnapshot) -> Self {
+        if dict.is_dual() {
+            // A dual snapshot's result stays
+            // dictionary-encoded over the LIVE arena (watermark =
+            // `base_len`, so untagged ids render exactly as the dual
+            // snapshot renders them) unless some cell actually
+            // carries a tagged arena id, which only the overlay can
+            // render — those results materialise to text as before.
+            // `SYMBOL_NULL` (u32::MAX) carries the tag bit but is
+            // the NULL sentinel, not an arena id.
+            let any_tagged = ids
+                .iter()
+                .flatten()
+                .any(|&i| i != u32::MAX && i & crate::sql::catalog::ARENA_TAG != 0);
+            if !any_tagged {
+                return ResultColumn::Symbol {
+                    ids,
+                    symbols: dict.shared_arena(),
+                    len: dict.base_len(),
+                };
+            }
+            return ResultColumn::Text(ids.iter().map(|id| id.and_then(|i| dict.get(i))).collect());
+        }
         if dict.has_overlay() {
             return ResultColumn::Text(ids.iter().map(|id| id.and_then(|i| dict.get(i))).collect());
         }
@@ -2818,6 +2842,49 @@ mod tests {
         // The plain (non-overlay) path still carries dictionary ids.
         let plain = ResultColumn::from_symbol_ids(vec![Some(0)], &base);
         assert!(matches!(plain, ResultColumn::Symbol { .. }));
+    }
+
+    /// On a tagged dual snapshot a result with NO tagged
+    /// cells stays dictionary-encoded over the live arena (base
+    /// watermark), while any tagged cell materialises the whole
+    /// column to text with dual-correct rendering.
+    #[test]
+    fn from_symbol_ids_dual_encoded_until_tagged() {
+        let base = SymSnapshot::from_list(vec!["AAA".to_string(), "BBB".to_string()]);
+        let overlay = std::sync::Arc::new(crate::symbol::SharedSymbols::from_list(&[
+            "STAGED".to_string()
+        ]));
+        let dual = SymSnapshot::dual_merged(base.shared_arena(), base.len(), overlay);
+        assert!(dual.is_dual());
+        let tagged = dual
+            .resolve("STAGED")
+            .expect("overlay-only resolves tagged");
+        assert_ne!(tagged, 0);
+        // Untagged-only (incl. NULL sentinel passed as Some(MAX) and
+        // an out-of-watermark untagged id): stays encoded, renders
+        // live texts / NULL exactly like the dual snapshot.
+        let col = ResultColumn::from_symbol_ids(
+            vec![Some(0), Some(1), None, Some(2), Some(u32::MAX)],
+            &dual,
+        );
+        assert!(
+            matches!(col, ResultColumn::Symbol { .. }),
+            "untagged-only dual result stays encoded: {col:?}"
+        );
+        assert_eq!(col.text_at(0), Some("AAA"));
+        assert_eq!(col.text_at(1), Some("BBB"));
+        assert_eq!(col.text_at(2), None);
+        assert_eq!(col.text_at(3), None, "at/above live watermark");
+        assert_eq!(col.text_at(4), None, "NULL sentinel");
+        // One tagged cell forces the text path, still dual-correct.
+        let col = ResultColumn::from_symbol_ids(vec![Some(0), Some(tagged), None], &dual);
+        assert!(
+            matches!(col, ResultColumn::Text(_)),
+            "tagged cell materialises: {col:?}"
+        );
+        assert_eq!(col.text_at(0), Some("AAA"));
+        assert_eq!(col.text_at(1), Some("STAGED"));
+        assert_eq!(col.text_at(2), None);
     }
 
     #[test]
