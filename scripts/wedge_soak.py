@@ -466,7 +466,16 @@ class WedgeSoak:
                             state = stat[2] if len(stat) > 2 else "?"
                         except Exception:
                             state = "?"
-                        tasks.append({"tid": t.name, "state": state, "wchan": wchan})
+                        try:
+                            comm = (t / "comm").read_text(errors="replace").strip()
+                        except Exception:
+                            comm = "?"
+                        try:
+                            stack = (t / "stack").read_text(errors="replace").splitlines()[:8]
+                        except Exception as e:
+                            stack = [f"<unreadable: {e}>"]
+                        tasks.append({"tid": t.name, "state": state, "wchan": wchan,
+                                      "comm": comm, "stack": stack})
                 except Exception as e:
                     diag["task_error"] = str(e)
                 diag["tasks"] = tasks
@@ -481,6 +490,19 @@ class WedgeSoak:
                 pass
             self.log_event("stall_capture", node=nid, file=out.name,
                            thread_count=diag.get("thread_count"))
+            # Bounded strace on the silent process: which syscall are
+            # the runtime workers actually parked in?
+            if p and p.poll() is None:
+                strace_out = self.root / f"stall-{stamp}-node{nid}.strace"
+                try:
+                    subprocess.Popen(
+                        ["timeout", "45", "strace", "-f", "-p", str(p.pid),
+                         "-e", "trace=fsync,fdatasync,syncfs,futex,sync_file_range",
+                         "-T", "-o", str(strace_out)],
+                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                    self.log_event("stall_strace", node=nid, file=strace_out.name)
+                except Exception as e:
+                    self.log_event("stall_strace_error", node=nid, error=str(e))
 
     # -- run ---------------------------------------------------------------
     def run(self):

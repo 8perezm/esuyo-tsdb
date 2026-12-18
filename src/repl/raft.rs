@@ -610,6 +610,12 @@ impl RaftMeta {
 pub(crate) struct RaftMetaFile {
     path: PathBuf,
     inner: Mutex<RaftMeta>,
+    /// Serializes disk persists (wedge3 round 3). The fsync wave in
+    /// `persist_locked` runs WITHOUT `inner` held (see
+    /// `persist_latest`); this lock only orders persisters against
+    /// each other so a stale snapshot can never overwrite a newer
+    /// meta file.
+    persist_mu: Mutex<()>,
     counter: std::sync::atomic::AtomicU64,
     /// `save_committed` calls since the last durable persist (tiered
     /// persistence, Phase 7b): committed index advances on every
@@ -620,6 +626,16 @@ pub(crate) struct RaftMetaFile {
     /// idempotently through the positional apply.
     committed_since_persist: std::sync::atomic::AtomicU64,
 }
+
+/// Test-only persist-latency injector (see `persist_latest`).
+#[cfg(test)]
+static TEST_PERSIST_DELAY_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Serializes the three delay-injector tests against each other:
+/// the injector is process-global, so parallel tests would clobber
+/// each other's delay (observed round 4: ticker N=0 false failure).
+#[cfg(test)]
+static TEST_PERSIST_GATE: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 impl RaftMetaFile {
     fn open(state: &ReplState) -> std::io::Result<Arc<Self>> {
@@ -634,6 +650,7 @@ impl RaftMetaFile {
         Ok(Arc::new(RaftMetaFile {
             path,
             inner: Mutex::new(meta),
+            persist_mu: Mutex::new(()),
             counter: std::sync::atomic::AtomicU64::new(0),
             committed_since_persist: std::sync::atomic::AtomicU64::new(0),
         }))
@@ -704,13 +721,47 @@ impl RaftMetaFile {
         Ok(())
     }
 
-    fn update<F: FnOnce(&mut RaftMeta)>(&self, f: F) -> std::io::Result<()> {
-        let mut g = match self.inner.lock() {
+    /// Persist the latest meta WITHOUT holding `inner` across the
+    /// fsync wave (wedge3 round 3): under io saturation the
+    /// `sync_all` + rename + dir-sync in `persist_locked` can park
+    /// in D-state (`jbd2_log_wait_commit`) for minutes, and every
+    /// `snapshot()` / `committed_index()` / storage caller then
+    /// convoys behind the meta mutex — observed cluster-wide
+    /// applied freeze with all tokio workers futex-parked.
+    /// Persists are serialized by `persist_mu`, and each persister
+    /// re-snapshots under it, so the file always ends with the
+    /// newest meta any completed callers produced; a caller still
+    /// only returns `Ok` after a persist covering its own update
+    /// has completed (its update was applied before it snapshot).
+    fn persist_latest(&self) -> std::io::Result<()> {
+        let _p = match self.persist_mu.lock() {
             Ok(g) => g,
             Err(p) => p.into_inner(),
         };
-        f(&mut g);
-        let res = self.persist_locked(&g.clone());
+        // Test-only injected persist latency (wedge3 round 4):
+        // simulates a minutes-long fsync park so the regression
+        // tests can prove readers/writers do not block behind it.
+        // Zero in every non-test build (the symbol does not compile).
+        #[cfg(test)]
+        {
+            let ms = TEST_PERSIST_DELAY_MS.load(std::sync::atomic::Ordering::Relaxed);
+            if ms > 0 {
+                std::thread::sleep(std::time::Duration::from_millis(ms));
+            }
+        }
+        let meta = self.snapshot();
+        self.persist_locked(&meta)
+    }
+
+    fn update<F: FnOnce(&mut RaftMeta)>(&self, f: F) -> std::io::Result<()> {
+        {
+            let mut g = match self.inner.lock() {
+                Ok(g) => g,
+                Err(p) => p.into_inner(),
+            };
+            f(&mut g);
+        }
+        let res = self.persist_latest();
         if res.is_ok() {
             self.committed_since_persist
                 .store(0, std::sync::atomic::Ordering::Relaxed);
@@ -723,17 +774,23 @@ impl RaftMetaFile {
     /// committed index clears). Vote/term-leader updates still persist
     /// immediately via [`Self::update`].
     fn update_committed(&self, committed: Option<LogId<u64>>) -> std::io::Result<()> {
-        let mut g = match self.inner.lock() {
-            Ok(g) => g,
-            Err(p) => p.into_inner(),
+        let due = {
+            let mut g = match self.inner.lock() {
+                Ok(g) => g,
+                Err(p) => p.into_inner(),
+            };
+            g.committed = committed;
+            let n = self
+                .committed_since_persist
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                + 1;
+            committed.is_none() || n.is_multiple_of(128)
         };
-        g.committed = committed;
-        let n = self
-            .committed_since_persist
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-            + 1;
-        if committed.is_none() || n.is_multiple_of(128) {
-            let res = self.persist_locked(&g.clone());
+        if due {
+            // Off-lock persist (see `persist_latest`): the tiered
+            // every-128th save is exactly the persist that parks
+            // under io saturation.
+            let res = self.persist_latest();
             if res.is_ok() {
                 self.committed_since_persist
                     .store(0, std::sync::atomic::Ordering::Relaxed);
@@ -1261,8 +1318,12 @@ impl RaftLogStorage<TypeConfig> for RaftLogStore {
         let v = *vote;
         let term = v.leader_id().term;
         let node = v.leader_id().node_id;
-        self.meta
-            .update(|m| {
+        // Off the async worker (wedge3 round 3): the meta persist
+        // fsyncs, and under io saturation parks in D-state — on a
+        // runtime worker that starves the Raft core itself.
+        let meta = Arc::clone(&self.meta);
+        tokio::task::spawn_blocking(move || {
+            meta.update(|m| {
                 m.vote = Some(v);
                 // Only a committed vote identifies the term's leader.
                 // Pre-votes (committed=false) are probes for candidates
@@ -1274,13 +1335,18 @@ impl RaftLogStorage<TypeConfig> for RaftLogStore {
                     m.term_leaders.insert(term, node);
                 }
             })
-            .map_err(|e| {
-                StorageError::from_io_error(
-                    openraft::ErrorSubject::Vote,
-                    openraft::ErrorVerb::Write,
-                    e,
-                )
-            })
+        })
+        .await
+        .map_err(|e| {
+            StorageError::from_io_error(
+                openraft::ErrorSubject::Vote,
+                openraft::ErrorVerb::Write,
+                std::io::Error::other(format!("meta persist task panicked: {e}")),
+            )
+        })?
+        .map_err(|e| {
+            StorageError::from_io_error(openraft::ErrorSubject::Vote, openraft::ErrorVerb::Write, e)
+        })
     }
 
     async fn read_vote(&mut self) -> std::result::Result<Option<Vote<u64>>, StorageError<u64>> {
@@ -1291,13 +1357,25 @@ impl RaftLogStorage<TypeConfig> for RaftLogStore {
         &mut self,
         committed: Option<LogId<u64>>,
     ) -> std::result::Result<(), StorageError<u64>> {
-        self.meta.update_committed(committed).map_err(|e| {
-            StorageError::from_io_error(
-                openraft::ErrorSubject::Store,
-                openraft::ErrorVerb::Write,
-                e,
-            )
-        })
+        // Off the async worker (wedge3 round 3): tiered meta
+        // persists fsync; see `save_vote`.
+        let meta = Arc::clone(&self.meta);
+        tokio::task::spawn_blocking(move || meta.update_committed(committed))
+            .await
+            .map_err(|e| {
+                StorageError::from_io_error(
+                    openraft::ErrorSubject::Store,
+                    openraft::ErrorVerb::Write,
+                    std::io::Error::other(format!("meta persist task panicked: {e}")),
+                )
+            })?
+            .map_err(|e| {
+                StorageError::from_io_error(
+                    openraft::ErrorSubject::Store,
+                    openraft::ErrorVerb::Write,
+                    e,
+                )
+            })
     }
 
     async fn read_committed(
@@ -1331,11 +1409,21 @@ impl RaftLogStorage<TypeConfig> for RaftLogStore {
                 }
             }
             if !additions.is_empty() {
-                let persist = self.meta.update(|m| {
-                    for (t, n) in &additions {
-                        m.term_leaders.insert(*t, *n);
-                    }
-                });
+                // Off the async worker (wedge3 round 3): the meta
+                // persist fsyncs; see `save_vote`.
+                let meta = Arc::clone(&self.meta);
+                let persist = tokio::task::spawn_blocking(move || {
+                    meta.update(|m| {
+                        for (t, n) in &additions {
+                            m.term_leaders.insert(*t, *n);
+                        }
+                    })
+                })
+                .await
+                .map_err(|e| {
+                    std::io::Error::other(format!("term-leader persist task panicked: {e}"))
+                })
+                .and_then(|r| r);
                 if let Err(e) = persist {
                     let se = StorageError::from_io_error(
                         openraft::ErrorSubject::Store,
@@ -5542,6 +5630,148 @@ mod tests {
         );
         meta.update(|m| m.purged = Some(make_log_id(1, 1, 5)))
             .expect("persist after disarm");
+    }
+
+    /// RAII guard for the injected persist delay (round-4 tests).
+    #[cfg(test)]
+    struct PersistDelayGuard;
+    #[cfg(test)]
+    impl PersistDelayGuard {
+        fn set(ms: u64) -> Self {
+            TEST_PERSIST_DELAY_MS.store(ms, std::sync::atomic::Ordering::Relaxed);
+            PersistDelayGuard
+        }
+    }
+    #[cfg(test)]
+    impl Drop for PersistDelayGuard {
+        fn drop(&mut self) {
+            TEST_PERSIST_DELAY_MS.store(0, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    /// Round-4 regression (a): while a persist is parked in its
+    /// (injected) fsync, `snapshot()`/`committed_index()` must not
+    /// block behind the meta mutex. N = reader iterations measured.
+    #[test]
+    fn meta_readers_do_not_block_during_slow_persist() {
+        let _gate = TEST_PERSIST_GATE.lock().unwrap_or_else(|p| p.into_inner());
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().join("data");
+        std::fs::create_dir_all(&root).expect("root");
+        let (_engine, state) = make_engine_and_state(&root, 1);
+        let meta = RaftMetaFile::open(&state).expect("meta open");
+        let _delay = PersistDelayGuard::set(400);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let m2 = Arc::clone(&meta);
+        let writer = std::thread::spawn(move || {
+            tx.send(()).expect("signal");
+            m2.update(|m| m.purged = Some(make_log_id(1, 1, 7)))
+                .expect("slow persist");
+        });
+        rx.recv().expect("writer started");
+        std::thread::sleep(Duration::from_millis(100)); // writer is inside persist
+        let mut max_us = 0u128;
+        let n = 100;
+        for _ in 0..n {
+            let t0 = std::time::Instant::now();
+            let _snap = meta.snapshot();
+            let _idx = meta.committed_index();
+            max_us = max_us.max(t0.elapsed().as_micros());
+        }
+        writer.join().expect("writer done");
+        println!("meta snapshot/committed_index max latency over N={n}: {max_us} us (injected persist 400 ms)");
+        assert!(
+            max_us < 200_000,
+            "readers blocked behind persist: max {max_us} us >= 200 ms over N={n}"
+        );
+    }
+
+    /// Round-4 regression (b): concurrent updates serialize; the
+    /// LAST applied value wins in the persisted file (no lost
+    /// update, no stale overwrite). N = total updates.
+    #[test]
+    fn meta_concurrent_updates_last_wins() {
+        let _gate = TEST_PERSIST_GATE.lock().unwrap_or_else(|p| p.into_inner());
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().join("data");
+        std::fs::create_dir_all(&root).expect("root");
+        let (_engine, state) = make_engine_and_state(&root, 1);
+        let meta = RaftMetaFile::open(&state).expect("meta open");
+        let _delay = PersistDelayGuard::set(5);
+        let seq = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let mut joins = Vec::new();
+        for _ in 0..8 {
+            let m = Arc::clone(&meta);
+            let s = Arc::clone(&seq);
+            joins.push(std::thread::spawn(move || {
+                for _ in 0..25 {
+                    let v = s.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    m.update(|mm| mm.purged = Some(make_log_id(1, 1, v)))
+                        .expect("update");
+                }
+            }));
+        }
+        for j in joins {
+            j.join().expect("writer");
+        }
+        drop(_delay);
+        // One final persist flushes the latest snapshot.
+        meta.update(|_| {}).expect("final persist");
+        let reopened = RaftMetaFile::open(&state).expect("reopen");
+        let purged = reopened.snapshot().purged.expect("purged persisted");
+        println!(
+            "meta concurrent updates N=200 final purged index={}",
+            purged.index
+        );
+        assert_eq!(purged.index, 199, "last update must win (no lost update)");
+    }
+
+    /// Round-4 regression (c): `save_vote` on a current-thread
+    /// runtime must not occupy the worker during its persist — a
+    /// 10 ms ticker task keeps advancing while the persist sleeps.
+    /// N = ticker ticks during save_vote.
+    #[test]
+    fn save_vote_does_not_occupy_current_thread_worker() {
+        let _gate = TEST_PERSIST_GATE.lock().unwrap_or_else(|p| p.into_inner());
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().join("data");
+        std::fs::create_dir_all(&root).expect("root");
+        let (_engine, state) = make_engine_and_state(&root, 1);
+        let meta = RaftMetaFile::open(&state).expect("meta open");
+        let mut store = RaftLogStore::new(Arc::clone(&state), Arc::clone(&meta));
+        let _delay = PersistDelayGuard::set(400);
+        use openraft::storage::RaftLogStorage as _;
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
+        let ticks = rt.block_on(async {
+            let counter = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+            let c2 = Arc::clone(&counter);
+            let ticker = tokio::spawn(async move {
+                loop {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                    c2.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
+            });
+            let before = counter.load(std::sync::atomic::Ordering::Relaxed);
+            store
+                .save_vote(&Vote::new_committed(9, 1))
+                .await
+                .expect("save_vote");
+            let during = counter.load(std::sync::atomic::Ordering::Relaxed) - before;
+            ticker.abort();
+            during
+        });
+        println!("save_vote current-thread ticker ticks during persist: N={ticks}");
+        assert!(
+            ticks >= 20,
+            "worker occupied by persist: only {ticks} ticks during 400 ms save_vote"
+        );
+        // And the vote really persisted.
+        let snap = meta.snapshot();
+        assert_eq!(snap.vote, Some(Vote::new_committed(9, 1)));
+        assert_eq!(snap.term_leaders.get(&9), Some(&1));
     }
 
     /// Regression (killed-node restart, exact field signature):
