@@ -852,7 +852,7 @@ async fn run_online_backup_cli(
         sql.push_str(" ALLOW CORRUPT");
     }
     let rows = client.query(&sql, &[]).await.map_err(|e| {
-        // Round-5 MED-1: `Display` for a Db-kind error prints only
+        // MED-1: `Display` for a Db-kind error prints only
         // "db error"; surface the server's full message/detail/hint
         // and SQLSTATE so operators can tell a corrupt source from
         // a permission or I/O failure (psycopg sees all of it).
@@ -1080,7 +1080,7 @@ async fn run_offline_backup_restore(argv: &[String]) -> ExitCode {
                                 bytes
                             );
                         } else {
-                            // Round-5 LOW-2: the primary success line
+                            // LOW-2: the primary success line
                             // itself must carry the corrupt marker.
                             println!(
                                 "BACKUP-ONLINE dest={} wal_seq={} term={} files={} bytes={} {}",

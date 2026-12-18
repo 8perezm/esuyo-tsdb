@@ -425,7 +425,7 @@ fn timestamptz_column_updates_and_patch_overlay() {
 }
 
 // ---------------------------------------------------------------------------
-// Review-tz defect regressions (docs/review-tz.md in the review tree).
+// Time-zone defect regressions.
 // Each test names the defect it pins.
 // ---------------------------------------------------------------------------
 
@@ -1108,7 +1108,7 @@ fn set_time_zone_interval_form_and_canonical_show() {
 }
 
 // ---------------------------------------------------------------------------
-// Round-2 review (review-tz2) regressions
+// review regressions
 // ---------------------------------------------------------------------------
 
 /// N1: `GROUP BY sym, date_trunc('day', tstz)` on a TIMESTAMPTZ

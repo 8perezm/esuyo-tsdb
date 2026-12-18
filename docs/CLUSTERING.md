@@ -1,4 +1,4 @@
-# Symbol-clustered ("parted") partitions (Phase 7a)
+# Symbol-clustered ("parted") partitions
 
 A table declared with `CLUSTER BY (sym)` stores each *sealed* daily
 partition sorted by `(sym, ts)` instead of by `ts` alone, with a small
@@ -55,8 +55,8 @@ SEAL TABLE trades FOR DATE '2026-01-02';        -- one partition
   else `sym`. Library equivalent:
   `esuyo_tsdb::cluster::seal_table_dir(data_root, table, column)`.
   The converter is crash-safe and idempotent and prints per-partition
-  throughput. `bench_1b gen --clustered` generates already-clustered
-  datasets directly.
+  progress. The `bench_1b` example generator can also generate
+  already-clustered datasets directly (`--clustered`).
 
 ## On-disk layout
 
@@ -80,7 +80,7 @@ flips an atomic marker:
   directory. Sealing does not copy `.gidx` files into the new
   generation (the parted slices are the index; a grouped index is
   rebuilt lazily in memory only if a generic path asks), and
-  `bench_1b gen --clustered` correspondingly skips persisting one.
+  the `bench_1b` example generator correspondingly skips persisting one.
   `Partition::storage_dir` resolves the live
   generation at open; a snapshot clone taken before a seal flip keeps
   reading the old generation.
@@ -97,30 +97,22 @@ flips an atomic marker:
   inputs (asserted in tests for standalone seals and for
   leader/replica replication). The generation *number* (directory
   name only) depends on seal history.
-- Sealing is **streaming** (Phase 7d item 2, fixing peak-RSS Bug
-  #19): the offline/server seal path (`compute_perm_streaming` in
+- Sealing is **streaming**, so it bounds peak memory: the
+  offline/server seal path (`compute_perm_streaming` in
   `src/cluster.rs`) memory-maps one column at a time (dropping each
   mmap after use), builds the symbol ordering with a two-pass
   stable counting sort by symbol id, and sorts each slice by
   `(ts, old_pos)` only when the ts column is not already globally
   ascending. Peak seal memory is therefore O(rows) small integers
-  plus one column mmap, not whole-partition materialisation: on
-  this laptop a 100M-row day sealed at **peak RSS 1,158 MB,
-  8.15M rows/s** (target was ≤ ~1.2GB at ≥5M rows/s), with sealed
-  sums/counts matching the generation checks. Output bytes are
-  identical to the previous in-memory algorithm (differential
-  tests against `compute_perm`, including tail re-seal, in
-  `cluster::tests`); the in-memory catalog seal path still uses
-  `compute_perm`. Because the total order is unchanged, sealed
-  generations remain byte-identical across nodes and re-seals.
-  Phase 7f refinement: the SQL `SEAL TABLE` disk path now also
-  invalidates the partition's cached template *before* sealing —
-  on a scan-warmed server the cached column mmaps + grouped
-  indexes stayed resident while the seal re-mmap'd the same files,
-  double-counting resident pages toward peak RSS (WSL 20M-row
-  clustered table: warm-scan SQL seal VmHWM 746,660 kB before vs
-  503,636 kB after — the seal adds ~0 MB over the warm watermark —
-  with byte-identical sealed output; see `BENCHMARKS.md`).
+  plus one column mmap, not whole-partition materialisation.
+  Output bytes are identical to the in-memory algorithm
+  (`compute_perm`, including tail re-seal); the in-memory catalog
+  seal path still uses `compute_perm`. Because the total order is
+  unchanged, sealed generations remain byte-identical across nodes
+  and re-seals. The SQL `SEAL TABLE` disk path also invalidates
+  the partition's cached template *before* sealing, so a
+  scan-warmed server does not double-count resident pages toward
+  peak RSS while the seal re-maps the same files.
 - `.parted` format (`src/attributes.rs`): magic `ESUYOPD1`, 64-byte
   header (format version 1, body row count, symbol count), then
   `num_symbols + 2` little-endian `u64` offsets: slice `i` is
@@ -157,7 +149,7 @@ partitions qualify even without table-level `CLUSTER BY` config):
 | `cluster_col = const` / `IN (..)` | per-symbol slice ranges; per-slice binary search when a ts window is present; tail rows filtered and unioned |
 | ts-window only, fully sealed body | per-slice ranges over all slices (contiguous scan, no gather) |
 | `GROUP BY sym[, bucket]` | slices are already grouped: dense accumulator slots per symbol id (≤ ~1M ids), no hashing; `sym × bucket` dense when the product fits the dense budget |
-| `SAMPLE BY .. BY sym` (no `FILL`) | per-slice bucketing in parallel over symbols; a `sym =`/`IN` conjunct restricts the slices touched; requires an empty tail, else the streaming path. When every WHERE conjunct is discharged by pruning/slice selection, a direct typed-slice kernel gallops bucket boundaries and aggregates each run without per-chunk chunk-building or per-row dispatch (Phase 7c); anything else keeps the fused masked path |
+| `SAMPLE BY .. BY sym` (no `FILL`) | per-slice bucketing in parallel over symbols; a `sym =`/`IN` conjunct restricts the slices touched; requires an empty tail, else the streaming path. When every WHERE conjunct is discharged by pruning/slice selection, a direct typed-slice kernel gallops bucket boundaries and aggregates each run without per-chunk chunk-building or per-row dispatch; anything else keeps the fused masked path |
 | `LATEST ON ts PARTITION BY sym` | seek to each slice's tail (walk backwards within the slice, mask-aware) |
 | `ORDER BY ts DESC LIMIT k` | top-k trim per segment with boundary-tie extension, slice tails for parted full scans |
 | windows `PARTITION BY sym ORDER BY ts` | per-slice ranges in storage order |
@@ -165,10 +157,9 @@ partitions qualify even without table-level `CLUSTER BY` config):
 
 Unclustered partitions keep their existing paths (grouped index with
 mmap-backed positions, ts-sorted streaming, gallop-advanced ASOF
-cursors over sorted+gidx right sides — see BENCHMARKS.md Phase 7a
-notes for the B1–B4 fixes that also apply to the plain layout).
+cursors over sorted+gidx right sides; the same fixes also apply to the plain layout).
 
-Phase 7c executor notes (same guarantees, faster plumbing):
+Executor notes (same guarantees, faster plumbing):
 
 - Parted attribute selection only opens the `ts` column when a ts
   bound actually needs it; symbol-only and unfiltered scans on
@@ -204,8 +195,8 @@ Sealing is a replicated state-machine command:
   makes apply byte-identical and idempotent on every node (missing
   table/partition applies as a no-op).
 - `CreateTable` (kind 3) gains a trailing optional `cluster_by`
-  field (flag byte + name). Old logs without the trailing bytes
-  decode as `None`, so pre-Phase-7a logs remain readable; the column
+  field (flag byte + name). Older logs without the trailing bytes
+  decode as `None`, so they remain readable; the column
   is validated to exist and be `SYMBOL` at encode and decode.
 - Because every layout flip is a log entry, `DELETE` works on
   `CLUSTER BY` tables in manual mode and Raft mode: the leader's
@@ -220,10 +211,10 @@ Sealing is a replicated state-machine command:
   by construction and cleaned by recovery).
 
 Trade-off to know: replica apply is synchronous, so a seal's rewrite
-cost is paid on the apply path of every node (measured ~6.5–7.8M
-rows/s per 50M-row partition on the development laptop). Sealing is
-infrequent (daily partitions), but a `SEAL TABLE` over many large
-partitions will visibly stall following/applies while it runs.
+cost is paid on the apply path of every node, in proportion to the
+partition size. Sealing is infrequent (daily partitions), but a
+`SEAL TABLE` over many large partitions will visibly stall
+following/applies while it runs.
 
 ## Limitations
 
@@ -243,20 +234,3 @@ partitions will visibly stall following/applies while it runs.
   sealing and cleaned up by recovery at open.
 - `SAMPLE BY ... FILL (...)` does not use the parted path (streaming
   fallback); semantics are identical.
-
-## Tests
-
-- `tests/cluster_storage.rs` (seal/tail/determinism/corruption)
-- `tests/cluster_crash.rs` (fault injection at every seal checkpoint)
-- `tests/cluster_sql.rs` (SQL surface on both backends incl. SAMPLE
-  BY/LATEST ON/ASOF, the dates-cache/closed fast path, and
-  no-`ts`-open column pruning on sealed partitions)
-- `tests/layout_differential.rs` (fixed query battery over
-  {memory, disk} × {ts-ordered, clustered+sealed} against the
-  {memory, ts-ordered} reference, plus a ≥5,000-case randomized
-  differential of plain vs clustered+sealed in-memory engines)
-- `tests/bench_1b_gen.rs` (generator core for `examples/bench_1b.rs`,
-  included directly; CLI validation: `--help`/unknown arguments
-  rejected, clustered gen seals without a redundant `sym.gidx`)
-- `tests/repl_replication.rs::seal_replicates_byte_identical`
-  (leader/replica byte-identical sealed files)

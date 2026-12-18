@@ -2,7 +2,7 @@
 //! what the bigint kernels return for the same rows, including NULLs,
 //! out-of-range constants, filters and grouping. These pin the kernel
 //! shape change that closes the "int2/int4 scan rows/s >= int8" gate
-//! (design `NUMERIC-TYPES.md` §9.3/§15-N8).
+//! (design the numeric-types design notes §9.3/§15-N8).
 
 use esuyo_tsdb::{Engine, QueryResult};
 

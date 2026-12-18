@@ -1,5 +1,5 @@
 //! Regression tests for the PostgreSQL-oracle differential campaign
-//! (`docs/review-pgoracle.md`): typing of integer literals and
+//! : typing of integer literals and
 //! aggregates, SQLSTATE-classified cast errors (message level; the
 //! wire codes are asserted in `src/pg/mod.rs`), DISTINCT aggregates,
 //! ANY/ALL, numeric `to_char`, EXTRACT-as-numeric, timestamp text

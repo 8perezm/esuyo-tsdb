@@ -35,7 +35,7 @@ fn text_rows(engine: &Engine, sql: &str) -> Vec<Vec<Option<String>>> {
     }
 }
 
-/// L2-6 (review-wirefuzz2, limits-batch): `VACUUM` followed by `(`
+/// L2-6: `VACUUM` followed by `(`
 /// with no closing paren panicked the parser (`slice index starts
 /// at 2 but ends at 1` in `skip_balanced` handling) — found by
 /// coverage-guided fuzzing. The wire contained it per-connection

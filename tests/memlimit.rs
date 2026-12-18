@@ -169,7 +169,7 @@ fn large_values_list_is_charged_against_query_memory_limit() {
 
 #[test]
 fn tiny_budget_refuses_values_before_ast_is_built() {
-    // Round 4 (B2): with a 1 MiB per-query budget, a 200k-row
+    // (B2): with a 1 MiB per-query budget, a 200k-row
     // VALUES list (parser AST ~700 MB by the measured cost model)
     // is refused with ResultTooLarge from the pre-parse token
     // scan - the error names the VALUES-list estimate, proving
@@ -431,7 +431,7 @@ mod wire {
         assert_eq!(n, 20_000);
     }
 
-    /// Round-2 fix (review-limits-batch): extended-protocol bound
+    /// fix: extended-protocol bound
     /// parameter payload must be charged in the fast-INSERT paths.
     /// A single Bind carrying a 200 KB text parameter under a
     /// 100 KiB session limit was previously admitted (the literal
@@ -479,7 +479,7 @@ mod wire {
     }
 }
 
-/// MED-1 (review-perf3): the dense SAMPLE BY kernel's slot arrays
+/// MED-1: the dense SAMPLE BY kernel's slot arrays
 /// must be charged to the query-memory budget. A 25ms bucket over
 /// one day sizes `3.456M buckets x 5 accumulators` of slot arrays
 /// (~138 MB) and must fail with 53200 under a 32 MB per-query

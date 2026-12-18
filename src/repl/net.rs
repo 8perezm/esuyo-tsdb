@@ -1567,7 +1567,7 @@ async fn execute_admin(engine: &crate::Engine, state: &ReplState, op: &str, arg:
             }
             None => "error: wal not open".to_string(),
         },
-        // Limits-batch (review-wirefuzz2 L2-5): the CLI help lists
+        // Limits-batch: the CLI help lists
         // `snapshot`/`add-node`/`remove-node`, but they are raft-mode
         // operations (the help says so). In manual mode they used to
         // fall into "unknown admin operation", which reads as a

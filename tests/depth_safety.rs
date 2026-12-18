@@ -1,4 +1,4 @@
-//! H-1 regression (review-wirefuzz): user-controlled nesting and
+//! H-1 regression: user-controlled nesting and
 //! chaining depth must never overflow a worker stack and abort the
 //! process. Every syntactic form is generated to a hostile depth
 //! (up to 100k) and executed on a deliberately tiny 2 MiB thread

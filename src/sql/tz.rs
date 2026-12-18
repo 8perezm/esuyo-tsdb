@@ -1127,7 +1127,7 @@ pub fn date_trunc_in_zone(unit: &str, instant_ns: i64, zone: Zone) -> Result<i64
 pub fn date_trunc_in_zone_fast(unit: &str, instant_ns: i64, zone: Zone) -> Result<Option<i64>> {
     // UTC is Named (for abbreviation/canonical-name fidelity) but its
     // offset is identically zero, so it takes the Fixed euclid path.
-    // (Round-3 perf recheck: the Named arm's per-row blob lookups made
+    // (perf recheck: the Named arm's per-row blob lookups made
     // zoned GROUP BY truncation ~30x slower than the tz2 baseline.)
     let zone = match zone {
         Zone::Named(chrono_tz::Tz::UTC) => Zone::Fixed(0),

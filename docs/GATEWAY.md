@@ -1,4 +1,4 @@
-# PostgreSQL read gateway (`esuyo-gateway`, Phase 5b)
+# PostgreSQL read gateway (`esuyo-gateway`)
 
 `esuyo-gateway` is a message-level PostgreSQL proxy in front of an
 esuyo-tsdb cluster (1 leader + N replicas). Clients connect to the
@@ -58,7 +58,7 @@ are never chosen. After an operator promotes a replica
 (`esuyo-server admin … promote`), the gateway switches writes to the
 new leader within ~2 poll intervals, with no restart and no client
 reconnect. Unhealthy/no-status nodes are excluded from routing.
-Against a Raft cluster (Phase 6a, `--raft-id` nodes) the same polling
+Against a Raft cluster (`--raft-id` nodes) the same polling
 works unchanged: the Raft watcher mirrors Leader→`role=Leader`
 (everything else `Replica`) plus `raft_state`/`term` into admin
 status, so after an automatic election the gateway likewise switches
@@ -67,7 +67,7 @@ within ~2 polls — no operator promote involved. See
 `scripts/real_client_gateway_check.py --raft` (psycopg + pgjdbc
 through the gateway against a 3-node Raft cluster).
 
-Phase 7f failover fast-path: a leader-bound batch that fails
+Failover fast-path: a leader-bound batch that fails
 *before any of its bytes were sent to a backend* (backend
 connection refused, prelude failure) or is definitively refused
 with `25006` (read-only replica / not leader — the error is
@@ -76,8 +76,8 @@ provably did not execute) triggers **immediate on-demand
 re-discovery** instead of waiting for the next poll tick: the
 gateway polls node status right away (serialized across sessions
 through a poll lock, so concurrent sessions share one in-flight
-round) with bounded backoff, within a 3 s per-batch budget (soft by
-one poll round, since a round snapshots state at issue and can
+poll) with bounded backoff, within a 3 s per-batch budget (soft by
+one poll cycle, since a poll snapshots state at issue and can
 straddle the election), and retries the batch on the new leader.
 Batches pinned to a node (open transaction or suspended portal)
 never move, and a batch whose outcome is unknown is never
@@ -107,17 +107,17 @@ them with `25006` and must never hand out an unallocated value.
 All three are therefore leader-bound even when spelled as ordinary
 `SELECT` expressions (including inside CTEs, comments-prefixed, mixed
 case, and via Parse/Bind/Execute). Classification is deliberately
-conservative: a false positive only costs a leader round trip. DELETE
+conservative: a false positive only costs an extra visit to the leader. DELETE
 (including on in-memory and symbol-clustered tables), ALTER, SEAL,
 COPY and multi-statement batches are likewise leader-bound regardless
 of case or leading comments.
 
 Eligible replicas are healthy and within `--max-lag-records` (and
-`--max-lag-ms`) of the leader's last seq. Reads spread round-robin
-over eligible replicas. A suspended portal or an open transaction pin
+`--max-lag-ms`) of the leader's last seq. Reads rotate over
+eligible replicas in turn. A suspended portal or an open transaction pin
 overrides classification (below). Relayed output is buffered and
 flushed in 64 KiB chunks / at portal suspension / at `ReadyForQuery`,
-so streamed fetches cost ~1.1× direct (see `BENCHMARKS.md`). Backend
+so streamed fetches cost ~1.1× direct. Backend
 `ParameterStatus` chatter is stripped except `esuyo_last_write_seq`,
 which is forwarded and tracked per session.
 
@@ -125,7 +125,7 @@ Failures mid-batch: a backend dying mid-batch surfaces to the client
 as SQLSTATE **`08006`** (connection failure). Exactly **one**
 transparent retry is attempted, only for read-class, unpinned batches
 where nothing was forwarded to the client yet. Writes follow the
-provably-not-executed rule (Phase 7f): an unpinned leader-bound
+provably-not-executed rule: an unpinned leader-bound
 batch is retried on the newly discovered leader only when **none
 of its bytes were sent to a backend** (connection/prelude
 failure), or when the backend's `25006` refusal was intercepted
@@ -167,7 +167,7 @@ makes the DELETE retryable with zero rows removed; replicated mode
 fences a follower whose layout diverged until it installs a leader
 snapshot (see [`docs/REPLICATION.md`](REPLICATION.md)).
 
-### COPY pass-through (Phase 7b)
+### COPY pass-through
 
 `COPY … FROM STDIN` / `TO STDOUT` are write-class and therefore
 leader-bound. A COPY batch terminates at `Flush` rather than `Sync`
@@ -195,7 +195,7 @@ client disconnects or is cut off for lag. The subscriber's durable
 `(esuyo_seq, esuyo_ordinal)` cursor is supplied by the client via
 `FROM_SEQ`/`FROM_ORDINAL`; on backend death it reconnects to the new leader
 with that cursor (a node whose applied seq is behind the cursor must not be
-used). See `docs/design/PUBSUB.md` §10/§17. The cluster/failover tests for
+used). The cluster/failover tests for
 this path are still a v1 follow-up.
 
 **COPY failover:** once a COPY stream has started — the backend sent
@@ -238,7 +238,7 @@ Client session `SET`/`RESET` statements are likewise kept in sync on
 **every** backend connection the session uses: a fresh connection
 replays the recorded sets, and an already-connected backend receives
 the missing tail, in order, before the next client batch runs on it
-(Phase 7e — previously only fresh connections were synced, so a
+(previously only fresh connections were synced, so a
 `SHOW` read-routed to a pre-existing backend could return that
 backend's startup default instead of the client's `SET` value).
 `Describe`-before-`Bind` and error-at-`Sync` recovery behave as a
@@ -308,7 +308,8 @@ gateway kills/pauses/restarts); the harness records each write as `acked`,
 `rejected` or `unknown` and verifies the converged table against that history.
 
 1. **Reads are always safe to retry.** A `SELECT` that fails mid-flight
-   (`08006`, `08003`, `08000`, `08007`, a dropped connection) may be replayed
+   (`08006` from the gateway, or a dropped connection your driver reports
+   without a SQLSTATE) may be replayed
    immediately on a fresh connection. Honour the chosen consistency mode:
    - `leader` and `read_your_writes` (the default) must never return a stale
      image; `read_your_writes` verifies the session's last write seq and falls
@@ -322,9 +323,9 @@ gateway kills/pauses/restarts); the harness records each write as `acked`,
 2. **Classify every write error before retrying.** The following mean "the
    outcome is unknown — it may have committed"; they are retryable only after
    the client has ruled out a committed effect:
-   - `08006` / `08003` / `08000` / `08007` — connection failure / closed
-     connection / connection exception (including a backend dying *after*
-     applying a write but before replying);
+   - `08006` — connection failure (including a backend dying *after*
+     applying a write but before replying); your driver may instead report
+     the same drop as a local connection error with no SQLSTATE;
    - `25006` — read-only / "not leader" refusal (route changed mid-batch);
    - `40001` — serialization / schema-change retry;
    - any `OperationalError` / `InterfaceError` from the driver, and any
@@ -368,11 +369,12 @@ gateway kills/pauses/restarts); the harness records each write as `acked`,
    "compacted"/"fell out of WAL" error) is a documented terminal condition:
    the client must fall back to a table scan rather than retry the stream.
 
-Run the end-to-end check with (Linux server, shared lock):
+Run the end-to-end check on Linux with a Python client library
+(psycopg) on `PYTHONPATH`, holding a shared lock file of your
+choice so checks do not run concurrently:
 
 ```sh
-PYTHONPATH=$HOME/bench/pyclient \
-flock -s -w 1800 ~/bench/bench.lock timeout 300 \
+flock -s -w 1800 /path/to/checks.lock timeout 300 \
   python3 scripts/gateway_failover_load.py --mode raft --duration 60 --clients 4
 # use --mode manual for the leader/replica pair
 ```

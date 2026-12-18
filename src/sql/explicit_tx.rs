@@ -1,6 +1,6 @@
 //! Explicit transaction blocks (`BEGIN` … `COMMIT`/`ROLLBACK`).
 //!
-//! Design: `docs/design/TRANSACTIONS.md`. Rows written inside an
+//! Design: the TRANSACTIONS design notes. Rows written inside an
 //! explicit block are *staged* in memory, keyed by the pgwire
 //! session id, and never touch the column store, WAL, or other
 //! sessions until `COMMIT`. The commit publishes the whole buffer
@@ -226,7 +226,7 @@ pub(crate) struct StagedTable {
     /// the wrong schema (review D1).
     schema_version: u64,
     /// Target table identity + layout generation captured when rows
-    /// were staged (review round 2 N2): DROP+CREATE / CREATE OR
+    /// were staged (review N2): DROP+CREATE / CREATE OR
     /// REPLACE / ALTER swap the catalog handle and TRUNCATE bumps the
     /// layout generation, so COMMIT rejects the stale buffer with
     /// retryable `SchemaChanged` (40001) instead of silently losing it.
@@ -316,7 +316,7 @@ pub(crate) struct ExplicitTxState {
     /// Tables touched by immediate statements (UPDATE/DELETE/keyed
     /// INSERT) in this block, with the table handle identity and
     /// layout generation captured at statement start. COMMIT validates
-    /// they still match the catalog (review round 2 N2).
+    /// they still match the catalog (review N2).
     touched: Vec<(String, Arc<TableHandle>, u64)>,
     /// Replicated-only detached dictionary for this block: frozen
     /// live base (shared arena + watermark at BEGIN) plus a tx-local
@@ -471,20 +471,18 @@ pub(crate) fn merge_partitions(
 /// The message for the one read shape that still cannot include
 /// staged rows: COPY TO / SUBSCRIBE streams read committed state
 /// only, so while the session holds staged rows they refuse loudly
-/// instead of omitting them (TRANSACTIONS.md). Plain SELECTs read
+/// instead of omitting them (the transactions design notes). Plain SELECTs read
 /// their own writes through the scan overlay and never see this.
 pub(crate) fn read_own_writes_message(table: Option<&str>) -> String {
     match table {
         Some(t) => format!(
             "cannot COPY out of table {t:?} inside this transaction block: it has \
              uncommitted staged rows and COPY TO/SUBSCRIBE reads committed \
-             state only; COMMIT or ROLLBACK first \
-             (see docs/design/TRANSACTIONS.md)"
+             state only; COMMIT or ROLLBACK first"
         ),
         None => "cannot run this COPY inside this transaction block: it has \
              uncommitted staged rows and COPY TO/SUBSCRIBE reads committed \
-             state only; COMMIT or ROLLBACK first \
-             (see docs/design/TRANSACTIONS.md)"
+             state only; COMMIT or ROLLBACK first"
             .to_string(),
     }
 }
@@ -2264,7 +2262,7 @@ impl crate::Engine {
         match mode {
             crate::sql::exec::CopyTxMode::Standalone => {
                 // Same guard order as the Raft group commit
-                // (docs/design/RAFT-COMMIT-GUARDS.md): per-table
+                // (see the RAFT-COMMIT-GUARDS design notes): per-table
                 // delete guards first (serializes the commit-time
                 // PK/UNIQUE revalidation in build_tx_dml_commit
                 // against concurrent INSERT/COPY check-then-append),
@@ -2302,7 +2300,7 @@ impl crate::Engine {
                 let state = self
                     .replication()
                     .ok_or_else(|| Error::Repl("replication not configured".into()))?;
-                // Guard order (docs/design/RAFT-COMMIT-GUARDS.md):
+                // Guard order (see the RAFT-COMMIT-GUARDS design notes):
                 // delete guards (sorted) -> pipeline barrier ->
                 // repl write lock -> targeted bg settle -> commit
                 // guards (sorted) -> precheck/submit -> DROP commit
@@ -2368,8 +2366,7 @@ impl crate::Engine {
                         .raft_runtime()
                         .ok_or_else(|| Error::Repl("raft runtime missing".into()))?;
                     rt.ensure_leader_for_write()?;
-                    // Guard order (docs/design/RAFT-COMMIT-GUARDS.md,
-                    // mirrored from commit_txs_group_raft): per-table
+                    // Guard order (see the RAFT-COMMIT-GUARDS design notes): per-table
                     // delete guards (sorted by table name) -> write
                     // gate -> pipeline barrier -> per-table commit
                     // guards (sorted) -> precheck/submit -> drop

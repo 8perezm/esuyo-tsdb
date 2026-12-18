@@ -1,5 +1,4 @@
-//! Explicit transactions over replication (docs/design/TRANSACTIONS.md
-//! §2): COMMIT publishes through the COPY transaction records, so a
+//! Explicit transactions over replication (see the TRANSACTIONS design notes): COMMIT publishes through the COPY transaction records, so a
 //! manual WAL replica and a 3-node Raft cluster converge on exactly
 //! the committed rows — and see nothing (and log nothing) before the
 //! commit marker or after a rollback.

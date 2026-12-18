@@ -1,0 +1,53 @@
+START Fri 18 Dec 10:28:46 UTC 2026
+--- voteany Fri 18 Dec 10:28:46 UTC 2026
+CASE rf-cover-eq point=cover_equal tail=(t1,i62) fenced_committed={'leader_id': {'term': 1, 'node_id': 1}, 'index': 62}
+RESULT rf-cover-eq point=cover_equal healed=True expect_heal=True acked_rows_present=60/60 lost=0 n1=61 n2=61 verdict=OK
+CASE rf-cover-long point=cover_longer tail=(t1,i62) fenced_committed={'leader_id': {'term': 1, 'node_id': 1}, 'index': 52}
+RESULT rf-cover-long point=cover_longer healed=True expect_heal=True acked_rows_present=60/60 lost=0 n1=61 n2=61 verdict=OK
+CASE rf-shorter point=shorter tail=(t1,i62) fenced_committed={'leader_id': {'term': 1, 'node_id': 1}, 'index': 72}
+RESULT rf-shorter point=shorter healed=True expect_heal=False acked_rows_present=60/60 lost=0 n1=61 n2=61 verdict=VIOLATION
+CASE rf-newer-short point=newer_term_short tail=(t1,i62) fenced_committed={'leader_id': {'term': 0, 'node_id': 1}, 'index': 72}
+RESULT rf-newer-short point=newer_term_short healed=True expect_heal=False acked_rows_present=60/60 lost=0 n1=61 n2=61 verdict=VIOLATION
+CASE rf-older-long point=older_term_long tail=(t1,i62) fenced_committed={'leader_id': {'term': 2, 'node_id': 1}, 'index': 52}
+RESULT rf-older-long point=older_term_long healed=True expect_heal=False acked_rows_present=60/60 lost=0 n1=61 n2=61 verdict=VIOLATION
+CASE rf-legacy point=legacy_none tail=(t1,i62) fenced_committed=None
+RESULT rf-legacy point=legacy_none healed=True expect_heal=False acked_rows_present=60/60 lost=0 n1=61 n2=61 verdict=VIOLATION
+DOUBLEVOTE skipped by SKIP_DOUBLEVOTE=1
+SUMMARY cases=6 safe=2 unsafe_variants_caught={'vote_any': True, 'index_only': True, 'lexicographic': True}
+FINAL verdict=VIOLATIONS:shorter,newer_term_short,older_term_long,legacy_none
+RC voteany=1 Fri 18 Dec 10:29:35 UTC 2026
+--- indexonly Fri 18 Dec 10:29:35 UTC 2026
+CASE rf-cover-eq point=cover_equal tail=(t1,i62) fenced_committed={'leader_id': {'term': 1, 'node_id': 1}, 'index': 62}
+RESULT rf-cover-eq point=cover_equal healed=True expect_heal=True acked_rows_present=60/60 lost=0 n1=61 n2=61 verdict=OK
+CASE rf-cover-long point=cover_longer tail=(t1,i62) fenced_committed={'leader_id': {'term': 1, 'node_id': 1}, 'index': 52}
+RESULT rf-cover-long point=cover_longer healed=True expect_heal=True acked_rows_present=60/60 lost=0 n1=61 n2=61 verdict=OK
+CASE rf-shorter point=shorter tail=(t1,i62) fenced_committed={'leader_id': {'term': 1, 'node_id': 1}, 'index': 72}
+RESULT rf-shorter point=shorter healed=False expect_heal=False acked_rows_present=60/60 lost=0 n1=60 n2=ERR:UndefinedTable verdict=OK
+CASE rf-newer-short point=newer_term_short tail=(t1,i62) fenced_committed={'leader_id': {'term': 0, 'node_id': 1}, 'index': 72}
+RESULT rf-newer-short point=newer_term_short healed=False expect_heal=False acked_rows_present=60/60 lost=0 n1=60 n2=ERR:UndefinedTable verdict=OK
+CASE rf-older-long point=older_term_long tail=(t1,i62) fenced_committed={'leader_id': {'term': 2, 'node_id': 1}, 'index': 52}
+RESULT rf-older-long point=older_term_long healed=True expect_heal=False acked_rows_present=60/60 lost=0 n1=61 n2=61 verdict=VIOLATION
+CASE rf-legacy point=legacy_none tail=(t1,i62) fenced_committed=None
+RESULT rf-legacy point=legacy_none healed=False expect_heal=False acked_rows_present=60/60 lost=0 n1=60 n2=ERR:UndefinedTable verdict=OK
+DOUBLEVOTE skipped by SKIP_DOUBLEVOTE=1
+SUMMARY cases=6 safe=5 unsafe_variants_caught={'vote_any': True, 'index_only': True, 'lexicographic': False}
+FINAL verdict=VIOLATIONS:older_term_long
+RC indexonly=1 Fri 18 Dec 10:30:55 UTC 2026
+--- lexicographic Fri 18 Dec 10:30:55 UTC 2026
+CASE rf-cover-eq point=cover_equal tail=(t1,i62) fenced_committed={'leader_id': {'term': 1, 'node_id': 1}, 'index': 62}
+RESULT rf-cover-eq point=cover_equal healed=True expect_heal=True acked_rows_present=60/60 lost=0 n1=61 n2=61 verdict=OK
+CASE rf-cover-long point=cover_longer tail=(t1,i62) fenced_committed={'leader_id': {'term': 1, 'node_id': 1}, 'index': 52}
+RESULT rf-cover-long point=cover_longer healed=True expect_heal=True acked_rows_present=60/60 lost=0 n1=61 n2=61 verdict=OK
+CASE rf-shorter point=shorter tail=(t1,i62) fenced_committed={'leader_id': {'term': 1, 'node_id': 1}, 'index': 72}
+RESULT rf-shorter point=shorter healed=False expect_heal=False acked_rows_present=60/60 lost=0 n1=60 n2=ERR:UndefinedTable verdict=OK
+CASE rf-newer-short point=newer_term_short tail=(t1,i62) fenced_committed={'leader_id': {'term': 0, 'node_id': 1}, 'index': 72}
+RESULT rf-newer-short point=newer_term_short healed=True expect_heal=False acked_rows_present=60/60 lost=0 n1=61 n2=61 verdict=VIOLATION
+CASE rf-older-long point=older_term_long tail=(t1,i62) fenced_committed={'leader_id': {'term': 2, 'node_id': 1}, 'index': 52}
+RESULT rf-older-long point=older_term_long healed=False expect_heal=False acked_rows_present=60/60 lost=0 n1=60 n2=ERR:UndefinedTable verdict=OK
+CASE rf-legacy point=legacy_none tail=(t1,i62) fenced_committed=None
+RESULT rf-legacy point=legacy_none healed=False expect_heal=False acked_rows_present=60/60 lost=0 n1=60 n2=ERR:UndefinedTable verdict=OK
+DOUBLEVOTE skipped by SKIP_DOUBLEVOTE=1
+SUMMARY cases=6 safe=5 unsafe_variants_caught={'vote_any': True, 'index_only': False, 'lexicographic': True}
+FINAL verdict=VIOLATIONS:newer_term_short
+RC lexicographic=1 Fri 18 Dec 10:32:19 UTC 2026
+ALLDONE Fri 18 Dec 10:32:19 UTC 2026
