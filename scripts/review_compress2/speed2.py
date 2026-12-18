@@ -2,14 +2,13 @@
 """7-alternation speed comparison, standalone workloads, each run >=5 s.
 Run under ~/bench/run/quiet on the laptop. Data dirs /dev/shm."""
 import os, shutil, subprocess, sys, time, statistics, pathlib
-PORT = 22517
+PORT = 22885
 BASE = "/dev/shm/rc2-speed"
-H = pathlib.Path.home()
-BINARIES = [("main", str(H / "bench/wt-review-compress1/bin/esuyo-main-rel")),
-            ("fix", str(H / "bench/wt-review-compress1/bin/esuyo-fix-rel"))]
+# argv: speed2.py <main-binary> <fix-binary>
+BINARIES = [("main", sys.argv[1]), ("fix", sys.argv[2])]
 ROUNDS = 7
 MIN = 5.0
-WORKLOADS = ("insert", "multirow", "extx", "copy", "executemany")
+WORKLOADS = ("insert", "multirow", "extx", "txdelete", "copy", "executemany")
 
 def start(binary, datadir):
     os.makedirs(datadir, exist_ok=True)
@@ -53,15 +52,26 @@ def measure(binary, tag, rnd):
                           [x for i in range(50) for x in (f"M{(n+i) % 997}", float(i), n+i)])
                 n += 50
             out["multirow"] = n / (time.time() - t0)
-            # 3: explicit-tx INSERT + UPDATE (the changed path)
+            # 3: explicit-tx INSERT + UPDATE of committed rows (changed path)
+            c.execute("CREATE TABLE u (ts TIMESTAMP, sym SYMBOL, px DOUBLE, qty LONG)")
+            c.execute("INSERT INTO u VALUES ('2026-12-11 12:00:00','U0',0.0,0)")
             n = 0; t0 = time.time()
             while time.time() - t0 < MIN:
                 with c.transaction():
                     c.execute("INSERT INTO t VALUES ('2026-12-11 12:00:00',%s,%s,%s)",
                               (f"X{n % 997}", float(n), n))
-                    c.execute("UPDATE t SET px=px+1 WHERE qty < 0")
-                n += 1
+                    c.execute("UPDATE u SET px=px+1 WHERE qty=0")
+                n += 5
             out["extx"] = n / (time.time() - t0)
+            # 3b: explicit-tx DELETE of staged rows
+            n = 0; t0 = time.time()
+            while time.time() - t0 < MIN:
+                with c.transaction():
+                    c.execute("INSERT INTO u VALUES ('2026-12-11 13:00:00',%s,1.0,%s)",
+                              (f"D{n % 997}", 500000 + n))
+                    c.execute("DELETE FROM u WHERE qty=%s", (500000 + n,))
+                n += 1
+            out["txdelete"] = n / (time.time() - t0)
             # 4: COPY 1000-row blocks
             rows = [(f"2026-12-12 10:{i%60:02d}:{(i*7)%60:02d}", f"C{i%997}", float(i), i)
                     for i in range(1000)]

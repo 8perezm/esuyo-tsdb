@@ -1,0 +1,16 @@
+cycle 9 ok total=10
+cycle 19 ok total=20
+FAILOVER: terminated leader 1
+FAILOVER: new leader 3
+FAILOVER: restarted old leader 1
+cycle 29 ok total=30
+cycle 39 ok total=40
+SIGKILL follower 1 mid-COMPRESS
+RESTART follower 1
+cycle 49 ok total=50
+cycle 59 ok total=60
+FINAL events COMPRESS done
+N cycles=60 ops={'tx': 261, 'auto': 707, 'copy': 251} events=['failover:1', 'sigkill:1']
+sym=[8568, 8568, 8568] seq={1: '1934', 2: '1934', 3: '1934'} counts={1: (8501, Decimal('2394396')), 2: (8501, Decimal('2394396')), 3: (8501, Decimal('2394396'))}
+sym_identical=True layouts=True seq_ok=True counts_ok=True verify={1: 0, 2: 0, 3: 0} failed={1: False, 2: False, 3: False} harness_fail=[]
+RESULT PASS

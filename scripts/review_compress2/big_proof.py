@@ -11,8 +11,8 @@ import chaos_util as cu
 import psycopg
 
 N = (1, 2, 3)
-PG = {n: 22500 + n for n in N}
-RAFT = {n: 22503 + n for n in N}
+PG = {n: 22850 + n for n in N}
+RAFT = {n: 22853 + n for n in N}
 
 
 def kv(t):
@@ -40,6 +40,7 @@ class W:
         self.ops = {"tx": 0, "auto": 0, "copy": 0}
         self.events = []
         self.lock = threading.Lock()
+        self.in_compress = threading.Event()
 
     def build_args(self, n):
         a = [self.a.binary, "--data-dir", str(self.dirs[n]), "--listen", f"127.0.0.1:{PG[n]}",
@@ -79,6 +80,17 @@ class W:
                 return n
         return None
 
+    def wait_leader(self, timeout=120, exclude=None, check_stop=True):
+        """Poll for a leader with a deadline (harness churn fix: the
+        reviewer version gave up / connected to port None)."""
+        end = time.time() + timeout
+        while time.time() < end and not (check_stop and self.stop.is_set()):
+            l = self.leader()
+            if l is not None and l != exclude:
+                return l
+            time.sleep(0.5)
+        return None
+
     def note(self, m):
         with self.lock:
             if not self.failed:
@@ -98,7 +110,13 @@ class W:
         while not self.stop.is_set():
             k += 1
             try:
-                if c is None or c.closed: c = self.conn(self.leader())
+                if c is None or c.closed:
+                    l = self.wait_leader(timeout=90)
+                    if l is None:
+                        if not self.stop.is_set() and not self.churn.is_set():
+                            self.note(f"writer {mode}: no leader within 90s")
+                        return
+                    c = self.conn(l)
                 sym = f"{mode.upper()}{k}"
                 px = rnd.random() * 500
                 if mode == "tx":
@@ -129,7 +147,13 @@ class W:
         od, mt = "2026-11-14", "wedge_maint"
         while not self.stop.is_set() and r < self.a.cycles:
             try:
-                if c is None or c.closed: c = self.conn(self.leader())
+                if c is None or c.closed:
+                    l = self.wait_leader(timeout=90)
+                    if l is None:
+                        if not self.churn.is_set():
+                            self.note("maint: no leader within 90s")
+                        return
+                    c = self.conn(l)
                 c.execute(f"CREATE TABLE IF NOT EXISTS {mt} (ts TIMESTAMP, sym SYMBOL, px DOUBLE, qty LONG) CLUSTER BY (sym)")
                 if r % 3 == 2:
                     c.execute(f"INSERT INTO {mt} VALUES ('{od} 10:00:00','AAPL',%s,%s),('{od} 10:01:00','MSFT',%s,%s),('{od} 10:02:00','AAPL',%s,%s)" % (
@@ -141,7 +165,11 @@ class W:
                 c.execute(f"INSERT INTO {mt} VALUES ('2026-11-15 10:00:00','AAPL',%s,%s)" % (rnd.random()*500, rnd.randint(1,1000)))
                 c.execute(f"SEAL TABLE {mt}")
                 c.execute(f"VACUUM TABLE {mt} FOR DATE '{od}'")
-                c.execute(f"COMPRESS TABLE {mt} FOR DATE '{od}'")
+                self.in_compress.set()
+                try:
+                    c.execute(f"COMPRESS TABLE {mt} FOR DATE '{od}'")
+                finally:
+                    self.in_compress.clear()
                 c.execute(f"SELECT COUNT(*) FROM {mt}").fetchone()
                 c.execute(f"DROP TABLE IF EXISTS {mt}")
                 with self.lock: self.cycles += 1
@@ -170,12 +198,9 @@ class W:
         except Exception: p.kill()
         with self.lock: self.events.append(f"failover:{l}")
         print(f"FAILOVER: terminated leader {l}", flush=True)
-        end = time.time() + 60; new = None
-        while time.time() < end and not self.stop.is_set():
-            new = self.leader()
-            if new not in (None, l):
-                print(f"FAILOVER: new leader {new}", flush=True); break
-            time.sleep(0.5)
+        new = self.wait_leader(timeout=120, exclude=l)
+        if new is not None:
+            print(f"FAILOVER: new leader {new}", flush=True)
         self.start(l)  # restart old leader on same data dir
         print(f"FAILOVER: restarted old leader {l}", flush=True)
         self.churn.clear()
@@ -186,6 +211,9 @@ class W:
         f = next((n for n in N if n != l and self.procs[n] and self.procs[n].poll() is None), None)
         if f is None: self.note("no follower to kill"); return
         self.churn.set()
+        # SIGKILL mid-COMPRESS: wait (bounded) for the maint lane to
+        # be inside its COMPRESS statement before killing.
+        self.in_compress.wait(timeout=60)
         self.procs[f].kill(); self.procs[f].wait(timeout=20)
         with self.lock: self.events.append(f"sigkill:{f}")
         print(f"SIGKILL follower {f} mid-COMPRESS", flush=True)
@@ -235,6 +263,22 @@ class W:
                 done.add("sk"); self.kill_follower()
         self.stop.set()
         for t in ts: t.join(timeout=10)
+        # Final SEAL/VACUUM/COMPRESS over the mixed-writer events
+        # table so the layout comparison covers compressed writer
+        # data (maint table is dropped every cycle).
+        try:
+            l = self.wait_leader(timeout=120, check_stop=False)
+            if l is None: raise RuntimeError("no leader for final compress")
+            with self.conn(l) as c:
+                c.execute("INSERT INTO events VALUES ('2026-12-06 10:00:00','SENTINEL2',1.0,999998)")
+                c.execute("SEAL TABLE events")
+                c.execute("VACUUM TABLE events FOR DATE '2026-12-05'")
+                self.in_compress.set()
+                try: c.execute("COMPRESS TABLE events FOR DATE '2026-12-05'")
+                finally: self.in_compress.clear()
+            print("FINAL events COMPRESS done", flush=True)
+        except Exception as e:
+            self.note(f"final compress: {type(e).__name__}: {e}")
         d = self.collect()
         # wait convergence after interventions
         end = time.time() + 60

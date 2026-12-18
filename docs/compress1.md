@@ -244,5 +244,211 @@ INSERT/COPY paths changed. No >+2 % regression to fix or explain.
 - Local worktree scratch: `bench-run/esuyo-fixed`, `bench-run/esuyo-pristine`
   (33 MB each) and `wedge3.diff` deleted. Remaining untracked `bench-run/`
   holds only the small harness scripts (`compress_repro1.py`, `proofs1.py`,
-  `speed1.py`, runners; copies also in server `src/scripts/`) — safe for the
+  `speed1.py`, runners; copies also in server `src/scripts/`) - safe for the
   leader to delete or keep.
+
+---
+
+# Round 2 — residuals from `docs/review-compress1.md` (builder, 2026-12-17)
+
+Scope: items 1–6 of the round-2 brief on worktree `fix-compress1`. All
+harnesses in `scripts/review_compress2/`; evidence runs on dev-03
+(`~/bench/wt-fix-compress1/run/`), gates on the server
+(`~/bench/wt-fix-compress1-srv/`), timing on the laptop. Pristine-main
+control = tar of the main checkout (only `catalog.rs`, `exec.rs`,
+`explicit_tx.rs`, `mod.rs` differ from the fix tree).
+
+## Item 1 — alleged UPDATE-in-explicit-tx hang: NO hang; different bug found & fixed
+
+Deadline-bounded reproducers (`tx_update_repro.py`, `tx_upd_only.py`) with
+gdb/`/proc` stack dumps armed ran UPDATE-in-block on standalone, manual and
+Raft, fix and pristine-main binaries, fresh-conn and the reviewer's
+reused-conn probe (`tx_probe.py`): **no hang reproduced anywhere** (the
+reviewer's 200 s probe ran on the loaded server, load 60–90; not reproduced
+on quiet dev-03 — reported as such, not claimed "fixed").
+
+Instead a real fix-only regression was found and fixed: UPDATE of a
+same-block staged row read back the OLD symbol in-block (`UPD0` instead of
+`UPDNEW`; correct after commit; standalone-disk/manual/Raft all affected).
+Root cause: replacement strings from the staged-row UPDATE rewrite were
+never arena-interned, so `staged_columns_to_mem` fell through to live
+interning whose ids do not exist in the frozen detached snapshot. (Note:
+`replication().is_some()` is true even for standalone *disk* servers — local
+WAL — so the detached path runs there too.)
+**Fix A** (`explicit_tx.rs`): arena-intern replacement SymbolStrs in
+`explicit_tx_replace_staged_partitions_current`, mirroring
+`explicit_tx_stage`. New Rust regression test
+`update_of_staged_row_visible_in_block_on_replicated_engine` passes
+(in-block read, savepoint rollback, replica convergence, rollback leaves no
+live-dict entries); pre-fix binary is the failing control (`UPD0` ×3 modes).
+
+## Item 2 — 60-cycle big proof + negative control
+
+`big_proof.py` (ports 22851–22856, mid-COMPRESS SIGKILL via `in_compress`
+event, failover restart of old leader): **RESULT PASS** on the fix binary —
+N cycles=60, ops tx=261/auto=707/copy=251, events failover:1 + sigkill:1,
+sym=[8568,8568,8568] identical, seq 1934×3, counts (8501, 2394396)×3,
+verify-data={1:0,2:0,3:0}, identical layouts. Negative control: same
+harness, 15 cycles, pristine-main binary: **RESULT FAIL** (sym_identical=
+False, seq 534 vs 533, followers failed-stop at collect) — the proof can
+fail, and does on main.
+
+## Item 3 — tx-visibility matrix vs PG 18.7
+
+`tx_matrix.py`, 14 cases (+ identical-dict/counts check in replicated
+modes): read-your-writes, RETURNING insert/update, update/delete of staged
+rows in-block, rollback incl. dict-cleanliness, savepoints (insert+update),
+failed-commit dict unchanged, concurrent opposite-order, 100k-symbols-one-
+block, big-rollback dict-clean.
+- standalone: **PASS 14/14**; manual: **PASS 15/15** (dicts identical).
+- PostgreSQL 18.7 oracle (server `pgserver` tools, `pg_config --version`
+  = PostgreSQL 18.7): **PASS 14/14** — esuyo matches PG on every case.
+- Raft: 14/15 — only `100k-symbols-one-block` fails to complete: the
+  leader rotates 1→3→1→2 on each of 3 attempts (debug followers applying the
+  huge commit miss elections; counts stay (10,113)×3, dicts identical, no
+  hang/divergence). Accepted as a debug-scale **PARTIAL** (standalone +
+  manual 100k pass; release-binary retry not done).
+
+## Item 4a — `publish_captured_successors`: hazard proven by inspection, fixed (Fix B)
+
+Under record capture `pipeline_submit` returns a dummy `Ok(0)`
+(`raft.rs` capture path), so `propose_blocking` does NOT imply local apply;
+the old code then live-interned successor symbols on the leader before the
+flush applied them — the same divergence class.
+**Fix B** (`exec.rs`): on replicated engines, encode seeded patch cells via
+`symbol_snapshot_with_overlay` (detached ids resolved at apply) instead of
+live `intern_successor_symbols`. Compiles, clippy-clean, all targeted
+rounds pass. Honest gap: no dedicated 3-node capture-mode divergence test
+was isolated this round (the big proof's keyed-upsert lane exercises the
+path without diverging on the fix, but a targeted reproducer was not
+written).
+
+## Item 4b — schema-alter default interning: HIGH bug DECIDED — diverged on fix AND main; fixed
+
+Leader-mandated decision test `alter_probe.py`: 3-node Raft, 60 000 seeded
+rows, `ALTER TABLE t ADD COLUMN sN SYMBOL DEFAULT '<brand-new>'` while three
+writers insert/tx-insert/update brand-new symbols concurrently, then
+SEAL/VACUUM/COMPRESS; compare `sym` dicts + `.layout` files + seq +
+verify-data on all nodes, N printed.
+- **Pristine main**: FAIL at cycle 0 — `ALTERNEW0` at id 52 on leader, id 56
+  on both followers (followers interned `W1NEW2..5` first). Mechanism:
+  `leader_prebuild_alter` interns DEFAULT/USING symbols into the LIVE
+  dictionary (`Interner::Db` → `db.intern_symbol`) before the AlterTable
+  record is proposed, and publish reuses the baked tmp generation; a
+  concurrent new-symbol write logging in between takes the next id on the
+  leader but precedes the default on followers → permanently divergent
+  dictionaries → COMPRESS layout fence on followers. **Pre-existing HIGH on
+  main.**
+- **Fix tree before this round's ALTER fix**: identical displacement
+  (leader@54, followers@56).
+- **Fix** (`exec.rs::execute_alter`): the leader prebuild now runs INSIDE
+  the quiesced write path — Raft: write gate + pipeline barrier +
+  applied-through-log + version recheck → prebuild → propose; manual:
+  barrier + repl write lock → prebuild → log_and_apply. Standalone already
+  prebuilt under the repl write lock, unchanged. Tradeoff: writes wait out
+  the ALTER build on replicated engines (data-priority sacrificed for
+  correctness; build errors still abort before anything is logged).
+- **After fix**: `alter_probe.py` **PASS** — 4/4 cycles, 816 writer ops,
+  dicts/layouts identical every cycle, verify-data 0×3. The probe stays as
+  the regression proof.
+Residual (documented, narrowed): if the leader steps down *during* the
+gated prebuild (quorum loss mid-build), symbols interned by the aborted
+prebuild remain in that node's live dict at ids the new leader's log never
+assigned — the same orphan-intern class, pre-existing, now confined to the
+step-down window. A full cure needs a detached interner + publish-time
+rebuild (invasive; not done). The demonstrated common case (concurrent
+writers during ALTER) is fixed and proven.
+
+## Item 4c — snapshot install over COMPRESS
+
+`snapshot_probe.py`: COMPRESS on leader; follower 3 stopped; more writes +
+new symbols + second COMPRESS; `admin snapshot` + `admin compact` forced on
+leader; follower restarted. Result **PASS** on convergence: sym=[190,190,190]
+identical, layouts identical, seq 88×3, verify-data 0×3. Honest gap: node3's
+log contains no explicit snapshot-install line (3 "snapshot" hits, all
+startup paths); the follower most likely caught up by log replay from the
+leader's retained log rather than a true install. The install mechanics
+themselves are covered by `snapshot_two_phase` (50 tests, passing below);
+a forced true-install (log-purged follower with nextIndex before the
+snapshot) was not isolated this round.
+
+## Item 5 — gates
+
+- `cargo fmt --check`: clean (after one `cargo fmt`).
+- `cargo clippy --all-features --all-targets -- -D warnings`: RC=0
+  (re-run after the ALTER fix).
+- Targeted ×3 (server, test executables deleted after each run; cargo
+  prints per-binary result lines in completion order, so only totals —
+  sums of the printed `test result: ok` lines — are claimed here):
+  round 1 (compression_sql, raft_cluster, repl_apply, snapshot_two_phase,
+  backup_online, transactions_pg, transactions_repl) =
+  **209 passed / 0 failed**, RC=0;
+  round 2 (schema_alter, alter_after_delete, compression_sql, raft_cluster
+  + lib `update_of_staged_row_visible_in_block_on_replicated_engine`) =
+  **114 passed / 0 failed** (113 integration + 1 new lib test), RC=0;
+  round 3 (repl_apply, snapshot_two_phase, backup_online, transactions_pg,
+  transactions_repl — post-ALTER-fix) = **132 passed / 0 failed**, RC=0.
+- Full suite `--all-features --no-fail-fast`: both server slots were busy
+  for ~40 min; a slot-waiter acquired slot 1 at ≈23:24 UTC and suite #1 is
+  running on the server (`suite1.log`). A laptop fallback started at 23:14
+  was STOPPED by leader order at 23:20 UTC (full suites never run on the
+  laptop; PIDs killed, `/dev/shm/fix-compress1-target` deleted) — its
+  partial log is not evidence. **Suite #1 (server slot 1): RC=0 —
+  2429 passed / 0 failed / 25 ignored** (`suite1.log`). **Suite #2
+  (server slot 2): RC=0 — 2429 passed / 0 failed / 25 ignored**
+  (`suite2.log`), identical totals. The known pre-existing flake
+  `select_stream::stalled_stream_statement_timeout_frees_blocking_thread`
+  did not appear in either run.
+
+## Item 6 — speed vs pristine main
+
+`speed2.py`, laptop under `~/bench/run/quiet` (load 0.31), 7 alternations,
+≥5 s runs, debug-vs-debug binaries (both built `CARGO_PROFILE_DEV_DEBUG=0`;
+disclosed deviation from round-1 release binaries — deltas are directional):
+
+| workload | main/s | fix/s | delta |
+|---|---|---|---|
+| single INSERT | 3095 | 3082 | −0.42 % |
+| multi-row INSERT | 43362 | 43740 | +0.87 % |
+| explicit-tx INSERT+UPDATE | 703 | 694 | −1.22 % |
+| explicit-tx DELETE | 554 | 543 | −1.99 % |
+| COPY | 215080 | 214634 | −0.21 % |
+| executemany | 27648 | 27271 | −1.36 % |
+
+All within ±2 % (per-round spread reaches ±15 % on multirow, so these are
+noise-level). No speed finding.
+
+## Round-2 exit-gate table
+
+| Req | Item | Verdict | Evidence |
+|---|---|---|---|
+| R2-1 | UPDATE-in-tx hang decided | DONE (no hang; stale-read bug fixed) | `tx_update_repro.py`, `tx_upd_only.py`; Fix A + Rust regression test |
+| R2-2 | 60-cycle 3-node big proof | DONE PASS | `big-proof-fix3`: N=60, failover+SIGKILL, identical, verify 0×3 |
+| R2-3 | Negative control (proof can fail) | DONE FAIL-on-main | `big-proof-main-negco`: N=15, sym_identical=False |
+| R2-4 | Tx matrix standalone/manual/Raft/PG18.7 | DONE (Raft 100k PARTIAL) | `tx_matrix.py`: 14/14, 15/15, 14/15, PG 14/14 |
+| R2-5 | `publish_captured_successors` residual | DONE (fixed; no dedicated reproducer) | Fix B in `exec.rs` |
+| R2-6 | Schema-alter default residual decided | DONE — HIGH on main, fixed & proven | `alter_probe.py` PASS 4/4 post-fix; FAIL main+prefix |
+| R2-7 | Snapshot-install over COMPRESS | DONE (convergence PASS; true install not isolated) | `snapshot_probe.py` ×2 |
+| R2-8 | fmt + clippy -D warnings | DONE | server, RC=0 both |
+| R2-9 | Targeted ×3 | DONE | 209 + 114 + 132 passed, 0 failed |
+| R2-10 | Full suite ×2 | DONE PASS ×2 (2429/0/25 each) | `suite1.log`, `suite2.log` (server `~/bench/wt-fix-compress1-srv/`) |
+| R2-11 | Speed vs pristine main | DONE | table above, all within ±2 % |
+| R2-12 | Cleanup | DONE at end of round | server PG stopped, own targets/executables/data deleted (listed in final report) |
+
+## What I did NOT do (round 2)
+
+- Did not reproduce the reviewer's UPDATE-in-block hang (quiet machines,
+  deadline-bounded probes, stack dumps armed but never triggered). The
+  hang claim is neither confirmed nor refuted under load; the
+  stale-read defect actually present was fixed instead.
+- Did not close the Raft 100k-symbols-one-block matrix case (leader
+  rotation under debug apply) nor retry it with release binaries.
+- Did not write a dedicated capture-mode reproducer for Fix B
+  (`publish_captured_successors`); the fix is inspection-proven + the big
+  proof stays green.
+- Did not cure the step-down-during-ALTER orphan-intern residual (4b) —
+  needs detached-interner plumbing; documented with the mechanism.
+- Did not force a true snapshot INSTALL event (4c); convergence over a
+  COMPRESSed table after snapshot+compact is proven, the install line is
+  not.
+- No commits made (leader commits).

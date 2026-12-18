@@ -8536,7 +8536,47 @@ fn publish_captured_successors(
         let mut patches: Vec<UpdatedColumnPatch> = Vec::with_capacity(s.successor.len());
         for (col_idx, positions, values) in &s.successor {
             let def = &schema[*col_idx];
-            let symbol_ids = intern_successor_symbols(engine, def, values)?;
+            // Replicated engines: NEVER intern live here. This runs
+            // under record capture, where `pipeline_submit` buffers
+            // the entries and returns a dummy Ok(0) — `propose_blocking`
+            // has NOT proposed or applied anything yet (the flush
+            // proposes the whole batch later), so a live intern here
+            // assigns dictionary ids ahead of the batch's log
+            // position. A concurrent new-symbol write logging in
+            // between capture and flush would then take the next id
+            // on the leader but an earlier id on followers (which
+            // intern the batch strings only at flush apply, in log
+            // order) — the same dictionary divergence that fences
+            // COMPRESS. Encode the seeded cells through a detached
+            // overlay snapshot instead: strings already live keep
+            // their live ids; new strings get overlay ids that are
+            // meaningful only for this in-capture seeded state,
+            // which the flush's apply republishes from the durable
+            // records with real ids. (Standalone engines intern
+            // live: single node, capture order == apply order.)
+            let symbol_ids = if engine.replication().is_some() {
+                match values {
+                    ColumnData::SymbolStr(strings) => {
+                        let extra: Vec<String> = strings.iter().flatten().cloned().collect();
+                        let snap = engine.symbol_snapshot_with_overlay(&extra);
+                        let mut ids = Vec::with_capacity(strings.len());
+                        for s in strings {
+                            match s {
+                                Some(text) => ids.push(snap.resolve(text).ok_or_else(|| {
+                                    Error::InvalidSymbol(format!(
+                                        "overlay snapshot failed to resolve successor symbol {text:?}"
+                                    ))
+                                })?),
+                                None => ids.push(SYMBOL_NULL),
+                            }
+                        }
+                        Some(ids)
+                    }
+                    _ => None,
+                }
+            } else {
+                intern_successor_symbols(engine, def, values)?
+            };
             let (width, cells) =
                 crate::partition::patch_cells_from_values(def, values, symbol_ids.as_deref())?;
             patches.push(UpdatedColumnPatch::new(
@@ -8817,9 +8857,20 @@ fn execute_alter(
         let state = engine
             .replication()
             .ok_or_else(|| Error::Repl("replication not configured".into()))?;
-        // Unlocked pre-build (data-priority: INSERTs flow); build
-        // errors abort BEFORE the marker is logged/proposed.
-        prebuild(engine)?;
+        // The leader pre-build interns materialised symbols
+        // (DEFAULT / USING outputs) into the LIVE dictionary and
+        // the tmp generations it bakes are reused verbatim at
+        // publish, on every node. It must therefore run with the
+        // write path quiesced (gate + barrier on Raft, barrier +
+        // repl write lock on manual replication): an unlocked
+        // pre-build lets a concurrent new-symbol write take the
+        // next id on the leader between the pre-build's interning
+        // and the AlterTable record, while followers intern the
+        // default only at apply — permanently divergent
+        // dictionaries (proven by scripts/review_compress2/
+        // alter_probe.py). Build errors still abort BEFORE the
+        // marker is logged/proposed, just under the locks; the
+        // tradeoff is that writes wait out the build.
         #[cfg(feature = "server")]
         if let Some(rt) = engine.raft_runtime() {
             let _gate = rt.lock_write_gate();
@@ -8827,6 +8878,7 @@ fn execute_alter(
             rt.wait_applied_through_log(&state)?;
             check_alter_version(engine, &plan.table, plan.expected_version)?;
             check_token(cancel)?;
+            prebuild(engine)?;
             rt.propose_blocking(vec![kind])?;
             return Ok(alter_command());
         }
@@ -8837,6 +8889,7 @@ fn execute_alter(
         let _lock = lock_repl_write_cancellable(engine, cancel)?;
         check_alter_version(engine, &plan.table, plan.expected_version)?;
         check_token(cancel)?;
+        prebuild(engine)?;
         let rec = engine.log_and_apply_batch_locked(vec![kind])?;
         engine.wait_ack_mode(rec.seq)?;
         return Ok(alter_command());

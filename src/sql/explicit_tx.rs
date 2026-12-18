@@ -2929,6 +2929,36 @@ impl crate::Engine {
                  esuyo_query_memory_limit"
             )));
         }
+        // Replicated blocks: intern replacement symbol strings into
+        // the tx-local arena NOW (mirroring `explicit_tx_stage`), so
+        // later in-block snapshots resolve UPDATE-of-staged-row
+        // successors at their staged strings. Without this the
+        // replacement strings (e.g. `SET sym='UPDNEW'` applied to a
+        // row inserted earlier in the same block) are absent from
+        // the detached snapshot: `staged_columns_to_mem` then falls
+        // through to live interning, whose ids do not exist in the
+        // frozen-base snapshot the statement resolves through, and
+        // in-block reads show the pre-update value (the post-commit
+        // value, carried as strings in the commit record, was
+        // correct). Live interning here would also reintroduce the
+        // execution-time dictionary divergence.
+        let arena_strings: Vec<String> = if st.dict_arena.is_some() {
+            let mut v = Vec::new();
+            for (_, new_cols) in &changes {
+                if let Some(cols) = new_cols {
+                    for col in cols {
+                        if let ColumnData::SymbolStr(values) = col {
+                            for s in values.iter().flatten() {
+                                v.push(s.clone());
+                            }
+                        }
+                    }
+                }
+            }
+            v
+        } else {
+            Vec::new()
+        };
         let entry = st.tables.entry(table.to_string()).or_default();
         for (date, new_cols) in changes {
             match new_cols {
@@ -2950,6 +2980,11 @@ impl crate::Engine {
         }
         st.rows = st.tables.values().map(|t| t.rows).sum::<u64>();
         st.bytes = new_total;
+        if let Some(arena) = &st.dict_arena {
+            for s in &arena_strings {
+                let _ = arena.intern(s);
+            }
+        }
         Ok(())
     }
 
@@ -3559,5 +3594,187 @@ mod tests {
         eprintln!(
             "compress_after_explicit_tx_new_symbols: {cases} cases examined, all applied cleanly"
         );
+    }
+
+    /// Regression (compress round 2): UPDATE of a row inserted
+    /// earlier in the same explicit block must be visible to
+    /// in-block reads on a replicated (disk/WAL) engine. The
+    /// replacement strings produced by the staged-row rewrite were
+    /// never interned into the block's detached arena, so in-block
+    /// SELECTs resolved them through a snapshot that did not carry
+    /// them and showed the pre-update symbol (verified live:
+    /// standalone-disk, manual and Raft all returned the old value
+    /// in-block while the post-commit value was correct; pristine
+    /// main returned the new value). Deadline-bounded syncs only —
+    /// this test can never hang the suite.
+    #[test]
+    fn update_of_staged_row_visible_in_block_on_replicated_engine() {
+        use crate::repl::state::Role;
+        use std::sync::Arc as StdArc;
+
+        fn repl_engine(
+            root: &std::path::Path,
+            role: Role,
+            node: &str,
+        ) -> (StdArc<crate::Engine>, StdArc<crate::repl::ReplState>) {
+            let rcfg = crate::repl::ReplConfig {
+                node_id: node.to_string(),
+                initial_role: Some(role),
+                ..Default::default()
+            };
+            let state = crate::repl::ReplState::new(root.to_path_buf(), rcfg).expect("repl state");
+            if role == Role::Leader {
+                let _ = state.set_role(Role::Leader);
+            }
+            let opts = crate::EngineOptions {
+                replication: Some(StdArc::clone(&state)),
+                ..Default::default()
+            };
+            let engine = crate::Engine::open_with_options(root, opts).expect("open repl engine");
+            (StdArc::new(engine), state)
+        }
+
+        fn sync(lstate: &crate::repl::ReplState, replica: &crate::Engine, cursor: &mut u64) {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+            loop {
+                let target = lstate.last_write_seq();
+                if *cursor >= target {
+                    return;
+                }
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "sync deadline exceeded (cursor={cursor}, target={target})"
+                );
+                let wal = lstate.wal().expect("leader wal");
+                let records = wal.read_from(*cursor, 10_000).expect("read leader wal");
+                assert!(
+                    !records.is_empty() || *cursor >= target,
+                    "no records at cursor {cursor} but target {target}"
+                );
+                for rec in &records {
+                    replica
+                        .apply_log_record(rec)
+                        .expect("replica apply must succeed");
+                    *cursor = rec.seq;
+                }
+            }
+        }
+
+        fn sym_where_qty(engine: &crate::Engine, sid: u64, qty: i64) -> Option<String> {
+            match engine
+                .execute_in_session(&format!("SELECT sym FROM t WHERE qty = {qty}"), sid)
+                .expect("select by qty")
+            {
+                crate::QueryResult::Rows(rs) => match rs.rows().first() {
+                    Some(r) => match &r[0] {
+                        crate::Value::Text(s) => Some(s.clone()),
+                        other => panic!("unexpected sym value {other:?}"),
+                    },
+                    None => None,
+                },
+                other => panic!("unexpected result {other:?}"),
+            }
+        }
+
+        fn count_where_sym(engine: &crate::Engine, sid: u64, sym: &str) -> i64 {
+            match engine
+                .execute_in_session(&format!("SELECT count(*) FROM t WHERE sym = '{sym}'"), sid)
+                .expect("count by sym")
+            {
+                crate::QueryResult::Rows(rs) => match &rs.rows()[0][0] {
+                    crate::Value::Long(n) => *n,
+                    other => panic!("unexpected count value {other:?}"),
+                },
+                other => panic!("unexpected result {other:?}"),
+            }
+        }
+
+        let ldir = tempfile::tempdir().expect("leader dir");
+        let rdir = tempfile::tempdir().expect("replica dir");
+        let (leader, lstate) = repl_engine(ldir.path(), Role::Leader, "leader-txupd");
+        let (replica, _rstate) = repl_engine(rdir.path(), Role::Replica, "replica-txupd");
+        let mut cursor: u64 = 0;
+        leader
+            .execute(
+                "CREATE TABLE t (ts TIMESTAMP, sym SYMBOL, px DOUBLE, qty LONG) CLUSTER BY (sym)",
+            )
+            .expect("create t");
+        sync(&lstate, &replica, &mut cursor);
+
+        const A: u64 = 9201;
+        const B: u64 = 9202;
+        // Happy path: insert + update in one block, read-your-writes.
+        leader.explicit_tx_begin(A);
+        leader
+            .execute_in_session(
+                "INSERT INTO t VALUES ('2026-12-11 10:00:00', 'UPD0', 1.0, 3)",
+                A,
+            )
+            .expect("staged insert");
+        assert_eq!(sym_where_qty(&leader, A, 3).as_deref(), Some("UPD0"));
+        leader
+            .execute_in_session("UPDATE t SET sym = 'UPDNEW' WHERE qty = 3", A)
+            .expect("update of staged row");
+        assert_eq!(
+            sym_where_qty(&leader, A, 3).as_deref(),
+            Some("UPDNEW"),
+            "in-block read must see the UPDATE of the staged row"
+        );
+        assert_eq!(count_where_sym(&leader, A, "UPDNEW"), 1);
+        assert_eq!(count_where_sym(&leader, A, "UPD0"), 0);
+        // Neither staged string may enter the live dictionary
+        // before COMMIT applies (execution-time interning diverges
+        // node dictionaries on replicated engines).
+        let live_before_commit = leader.symbol_snapshot().list();
+        assert!(
+            !live_before_commit
+                .iter()
+                .any(|s| s == "UPDNEW" || s == "UPD0"),
+            "staged symbols leaked into live dict before commit: {live_before_commit:?}"
+        );
+        // Savepoint: a second update, rolled back to the savepoint,
+        // restores the first update's value for in-block reads.
+        leader.explicit_tx_savepoint(A, "sp1").expect("savepoint");
+        leader
+            .execute_in_session("UPDATE t SET sym = 'UPDSP' WHERE qty = 3", A)
+            .expect("second update of staged row");
+        assert_eq!(sym_where_qty(&leader, A, 3).as_deref(), Some("UPDSP"));
+        leader
+            .explicit_tx_rollback_to_savepoint(A, "sp1")
+            .expect("rollback to savepoint");
+        assert_eq!(
+            sym_where_qty(&leader, A, 3).as_deref(),
+            Some("UPDNEW"),
+            "ROLLBACK TO SAVEPOINT must restore the pre-savepoint staged value"
+        );
+        leader.explicit_tx_commit(A, None).expect("commit A");
+        sync(&lstate, &replica, &mut cursor);
+        assert_eq!(sym_where_qty(&replica, 0, 3).as_deref(), Some("UPDNEW"));
+        assert_eq!(count(&replica, "t"), 1);
+
+        // Failure/rollback path: update of a staged row inside a
+        // block that rolls back leaves no row and no live-dict
+        // entries (the detached arena dies with the block state).
+        leader.explicit_tx_begin(B);
+        leader
+            .execute_in_session(
+                "INSERT INTO t VALUES ('2026-12-11 10:00:00', 'ROL0', 1.0, 4)",
+                B,
+            )
+            .expect("staged insert B");
+        leader
+            .execute_in_session("UPDATE t SET sym = 'ROLNEW' WHERE qty = 4", B)
+            .expect("update of staged row B");
+        assert_eq!(sym_where_qty(&leader, B, 4).as_deref(), Some("ROLNEW"));
+        leader.explicit_tx_rollback(B);
+        assert_eq!(sym_where_qty(&leader, 0, 4), None);
+        let live_after_rollback = leader.symbol_snapshot().list();
+        assert!(
+            !live_after_rollback
+                .iter()
+                .any(|s| s == "ROLNEW" || s == "ROL0"),
+            "rolled-back staged symbols leaked into live dict: {live_after_rollback:?}"
+        );
+        assert_eq!(count(&leader, "t"), 1, "only the committed row remains");
     }
 }
