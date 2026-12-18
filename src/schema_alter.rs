@@ -99,6 +99,56 @@ pub fn alter_fault_armed() -> bool {
     ALTER_FAULT_POINT.load(Ordering::SeqCst) != 0
 }
 
+/// Deterministic pause at the end of the leader ALTER prebuild
+/// (all partitions built, nothing proposed yet): the kill point
+/// tests exercise without timing luck. Armed only by the
+/// `ESUYO_ALTER_PAUSE_FILE` environment variable and only in
+/// test/fault-inject builds — production binaries compile this to
+/// a no-op. While armed the hook creates the named file, then
+/// blocks until the file is removed (or 10 minutes pass).
+#[cfg(any(test, feature = "fault-inject"))]
+fn alter_prebuild_pause_hook() {
+    let Ok(path) = std::env::var("ESUYO_ALTER_PAUSE_FILE") else {
+        return;
+    };
+    let path = PathBuf::from(path);
+    if fs::write(&path, b"alter prebuild paused\n").is_err() {
+        return;
+    }
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(600);
+    while path.exists() && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+}
+
+#[cfg(not(any(test, feature = "fault-inject")))]
+fn alter_prebuild_pause_hook() {}
+
+/// Deterministic pause inside ALTER publish, after the
+/// `.alter-complete` marker is durable and before the tmp→gen
+/// rename/flip (the post-commit crash window). Armed only by the
+/// `ESUYO_ALTER_PUBLISH_PAUSE_FILE` environment variable and only
+/// in test/fault-inject builds: while the named file exists the
+/// hook blocks (10-minute cap); deleting it releases the publish.
+/// Production binaries compile this to a no-op.
+#[cfg(any(test, feature = "fault-inject"))]
+fn alter_publish_pause_hook() {
+    let Ok(path) = std::env::var("ESUYO_ALTER_PUBLISH_PAUSE_FILE") else {
+        return;
+    };
+    let path = PathBuf::from(path);
+    if !path.exists() {
+        return;
+    }
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(600);
+    while path.exists() && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+}
+
+#[cfg(not(any(test, feature = "fault-inject")))]
+fn alter_publish_pause_hook() {}
+
 fn fault_checkpoint(point: u32) -> Result<()> {
     #[cfg(any(test, feature = "fault-inject"))]
     {
@@ -160,21 +210,194 @@ impl AlterSpec {
     }
 }
 
+/// File a staged ALTER build writes into its tmp generation (and
+/// which travels with the rename into the published generation):
+/// the new symbols the build materialised, in provisional-id order,
+/// so a crash-replay can flush exactly those ids after the flip.
+pub(crate) const ALTER_SYMBOLS_FILE: &str = ".alter-symbols";
+
+/// State of a staged (detached) disk interner: `base` is the live
+/// dictionary length when the build started; `pending[i]` is the
+/// symbol provisionally assigned id `base + i`. Nothing here touches
+/// the live dictionary until [`Interner::flush_staged`] runs at
+/// publish time (after the raft/WAL entry has committed), in the
+/// same order on every node, so a leader killed during the prebuild
+/// leaves no dictionary entry behind.
+pub(crate) struct StagedInternState {
+    base: usize,
+    pending: Vec<String>,
+    by_symbol: HashMap<String, u32>,
+}
+
 /// Symbol interning for values a build materialises (symbol
 /// defaults, USING outputs): the disk dictionary when the engine
-/// is disk-backed, the mem dictionary otherwise.
+/// is disk-backed, the mem dictionary otherwise. Replicated disk
+/// backends use the staged variant (see [`StagedInternState`]);
+/// standalone engines keep the live variants unchanged.
 pub(crate) enum Interner<'a> {
     Db(&'a Database),
     Mem(Arc<MemSymbols>),
+    StagedDb {
+        db: &'a Database,
+        state: std::sync::Arc<std::sync::Mutex<StagedInternState>>,
+    },
 }
 
-impl Interner<'_> {
+impl<'a> Interner<'a> {
+    /// A staged interner over `db` with provisional base `base`
+    /// (the live dictionary length at build start).
+    fn staged(db: &'a Database, base: usize) -> Self {
+        Interner::StagedDb {
+            db,
+            state: Arc::new(std::sync::Mutex::new(StagedInternState {
+                base,
+                pending: Vec::new(),
+                by_symbol: HashMap::new(),
+            })),
+        }
+    }
+
     pub fn intern(&self, symbol: &str) -> Result<u32> {
         match self {
             Interner::Db(db) => db.intern_symbol(symbol),
             Interner::Mem(mem) => mem.intern(symbol),
+            Interner::StagedDb { db, state } => {
+                if symbol.contains('\n') || symbol.contains('\r') {
+                    return Err(Error::InvalidSymbol(symbol.to_string()));
+                }
+                if let Some(existing) = db.resolve_symbol(symbol) {
+                    return Ok(existing);
+                }
+                let mut st = state.lock().unwrap_or_else(|p| p.into_inner());
+                if let Some(&existing) = st.by_symbol.get(symbol) {
+                    return Ok(existing);
+                }
+                let idx = u32::try_from(st.base + st.pending.len()).map_err(|_| {
+                    Error::InvalidSymbol("symbol dictionary exceeds u32 indexes".to_string())
+                })?;
+                st.by_symbol.insert(symbol.to_string(), idx);
+                st.pending.push(symbol.to_string());
+                Ok(idx)
+            }
         }
     }
+
+    /// `(base, pending symbols in provisional order)` for a staged
+    /// interner; `None` for the live variants.
+    fn staged_snapshot(&self) -> Option<(usize, Vec<String>)> {
+        match self {
+            Interner::StagedDb { state, .. } => {
+                let st = state.lock().unwrap_or_else(|p| p.into_inner());
+                Some((st.base, st.pending.clone()))
+            }
+            _ => None,
+        }
+    }
+
+    /// Merge symbols restored from a build marker file (tmp reuse /
+    /// crash replay) into the staged state. Provisional ids come
+    /// from the marker's base; a base clash with symbols already
+    /// staged here is a hard error, never a silent remap.
+    fn restore_staged(&self, base: usize, symbols: &[String]) -> Result<()> {
+        let Interner::StagedDb { state, .. } = self else {
+            return Ok(());
+        };
+        let mut st = state.lock().unwrap_or_else(|p| p.into_inner());
+        if !st.pending.is_empty() && st.base != base {
+            return Err(Error::CorruptLog(format!(
+                "staged ALTER symbols base {} != marker base {base}",
+                st.base
+            )));
+        }
+        st.base = base;
+        for (i, symbol) in symbols.iter().enumerate() {
+            if st.by_symbol.contains_key(symbol) {
+                continue;
+            }
+            let idx = u32::try_from(base + i)
+                .map_err(|_| Error::CorruptLog("staged ALTER symbols base overflow".to_string()))?;
+            st.by_symbol.insert(symbol.clone(), idx);
+            st.pending.push(symbol.clone());
+        }
+        Ok(())
+    }
+
+    /// Intern every staged symbol into the live dictionary, in
+    /// provisional order, verifying each lands on its provisional
+    /// id. Idempotent: a symbol flushed by an earlier (crashed)
+    /// attempt resolves to the same id. No-op for live interners.
+    pub fn flush_staged(&self) -> Result<()> {
+        let Interner::StagedDb { db, state } = self else {
+            return Ok(());
+        };
+        let (base, pending) = {
+            let st = state.lock().unwrap_or_else(|p| p.into_inner());
+            (st.base, st.pending.clone())
+        };
+        for (i, symbol) in pending.iter().enumerate() {
+            let expected = u32::try_from(base + i)
+                .map_err(|_| Error::CorruptLog("staged ALTER symbols base overflow".to_string()))?;
+            let got = db.intern_symbol(symbol)?;
+            if got != expected {
+                return Err(Error::CorruptLog(format!(
+                    "staged ALTER symbol {symbol:?} interned at {got}, expected \
+                     provisional id {expected} (dictionary diverged before publish)"
+                )));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Parse an `.alter-symbols` marker (`base=<n>` line, then one
+/// symbol per line). A missing file parses as `None`.
+fn read_alter_symbols_marker(path: &Path) -> Result<Option<(usize, Vec<String>)>> {
+    let text = match fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(Error::Io(e)),
+    };
+    let mut lines = text.lines();
+    let first = lines.next().unwrap_or_default();
+    let base: usize = first
+        .strip_prefix("base=")
+        .and_then(|v| v.trim().parse().ok())
+        .ok_or_else(|| {
+            Error::CorruptLog(format!(
+                "bad staged ALTER symbols marker {}: first line {first:?}",
+                path.display()
+            ))
+        })?;
+    Ok(Some((base, lines.map(str::to_string).collect())))
+}
+
+/// Write the ctx's staged pending list as `<dir>/.alter-symbols`
+/// (fsynced). No-op for live interners.
+fn write_alter_symbols_marker(dir: &Path, interner: &Interner) -> Result<()> {
+    let Some((base, pending)) = interner.staged_snapshot() else {
+        return Ok(());
+    };
+    let mut text = format!("base={base}\n");
+    for symbol in &pending {
+        text.push_str(symbol);
+        text.push('\n');
+    }
+    let mut f = File::create(dir.join(ALTER_SYMBOLS_FILE))?;
+    f.write_all(text.as_bytes())?;
+    f.sync_all()?;
+    Ok(())
+}
+
+/// Flush a published generation's staged-symbol marker into the
+/// live dictionary (crash replay of a flipped partition whose
+/// publish died before the flush). No-op when the ctx interner is
+/// live or the generation carries no marker.
+fn flush_alter_symbols_from_gen(ctx: &AlterCtx, live_dir: &Path) -> Result<()> {
+    if let Some((base, symbols)) = read_alter_symbols_marker(&live_dir.join(ALTER_SYMBOLS_FILE))? {
+        ctx.interner.restore_staged(base, &symbols)?;
+        ctx.interner.flush_staged()?;
+    }
+    Ok(())
 }
 
 /// Everything a build needs beyond the spec: an engine to plan
@@ -189,9 +412,19 @@ pub(crate) struct AlterCtx<'a> {
 
 impl<'a> AlterCtx<'a> {
     /// Context over a live engine (apply/pre-build paths).
+    /// Replicated disk engines stage new-symbol interning (nothing
+    /// reaches the live dictionary until publish flushes it, after
+    /// the entry committed — see [`StagedInternState`]); standalone
+    /// engines keep live interning exactly as before.
     pub fn for_engine(engine: &'a crate::Engine) -> AlterCtx<'a> {
         let interner = match engine.backend() {
-            Backend::Disk { db } => Interner::Db(db),
+            Backend::Disk { db } => {
+                if engine.replication().is_some() {
+                    Interner::staged(db, db.symbol_count())
+                } else {
+                    Interner::Db(db)
+                }
+            }
             Backend::Mem { symbols } => Interner::Mem(Arc::clone(symbols)),
         };
         AlterCtx {
@@ -2309,6 +2542,12 @@ fn build_partition(
             if let Some(mirror) = &decoded_mirror {
                 let _ = fs::remove_dir_all(mirror);
             }
+            // Restore the staged symbols this tmp was baked with, so
+            // publish flushes exactly the provisional ids in its files.
+            if let Some((base, symbols)) = read_alter_symbols_marker(&tmp.join(ALTER_SYMBOLS_FILE))?
+            {
+                ctx.interner.restore_staged(base, &symbols)?;
+            }
             fault_checkpoint(ALTER_FAULT_MID_BUILD)?;
             return Ok(built);
         }
@@ -2483,6 +2722,10 @@ fn build_partition(
         let mut m = File::create(tmp.join(".alter-built"))?;
         m.write_all(format!("rows0={rows0}\ngen={live_gen}\nlinked={linked_str}\n").as_bytes())?;
         m.sync_all()?;
+        // Staged symbols baked into this tmp (replicated builds):
+        // persisted beside the reuse markers so tmp reuse and
+        // crash replay flush the same provisional ids.
+        write_alter_symbols_marker(&tmp, &ctx.interner)?;
     }
     // Durability (fix 3), paid HERE while unlocked: fsync every
     // hardlinked column file (shared inode — its contents may
@@ -2547,6 +2790,10 @@ fn publish_partition(
     let final_version = spec.final_version();
 
     if parsed.version == final_version && parsed.columns == spec.final_schema {
+        // Crash replay of a publish that died before its staged
+        // flush: the live generation's marker named the symbols its
+        // files reference — flush them before anything reads them.
+        flush_alter_symbols_from_gen(ctx, &resolve_storage_dir(part_root))?;
         let actions = classify(&parsed.columns, &spec.final_schema, &spec.ops);
         write_attrs_for(
             part_root,
@@ -2592,6 +2839,10 @@ fn publish_partition(
         .iter()
         .all(|c| live_dir.join(&c.name).exists());
     if flipped_pending {
+        // Same staged-flush replay as the already-final branch: the
+        // flipped generation's files may reference symbols the live
+        // dictionary does not have yet.
+        flush_alter_symbols_from_gen(ctx, &live_dir)?;
         write_schema_file_with_header(
             &part_root.join(".schema"),
             &spec.final_schema,
@@ -2780,6 +3031,10 @@ fn publish_partition(
             }
         }
     }
+    // Refresh the staged-symbols marker with any symbols the delta
+    // copy materialised, so the renamed generation carries the full
+    // pending list its files reference.
+    write_alter_symbols_marker(&built.tmp, &ctx.interner)?;
     // Completion marker INSIDE the tmp gen (it travels with the
     // rename, so a flipped-but-schema-pending partition is
     // recognisable after a crash — see the branch above). The
@@ -2810,6 +3065,9 @@ fn publish_partition(
     // whole generation on power loss after ENOSPC.
     crate::partition::sync_dir(&built.tmp)?;
     fault_checkpoint(ALTER_FAULT_AFTER_MARKER)?;
+    // Deterministic post-commit kill point (test/fault-inject
+    // only): marker durable, rename/flip not yet done.
+    alter_publish_pause_hook();
     let delta_elapsed = seg.elapsed();
     seg = std::time::Instant::now();
 
@@ -3468,6 +3726,12 @@ fn publish_and_swap(
             }
         }
     }
+    // Publish committed on every partition: flush the staged
+    // symbols into the live dictionary (replicated builds) BEFORE
+    // the handle swap makes the new columns readable. Each symbol
+    // must land on the provisional id its tmp files were baked
+    // with; a mismatch is a loud divergence error, never a remap.
+    ctx.interner.flush_staged()?;
     // Visible watermarks carry over verbatim (row counts never
     // change under ALTER); seeding from the old handle — not the
     // constructor's physical scan — keeps any unpublished tail
@@ -3477,6 +3741,23 @@ fn publish_and_swap(
     // the handle swap (ALTER that changes it republishes afterwards).
     new_handle.set_enforcement_state(old_handle.enforcement());
     engine.swap_table_handle(&spec.table, new_handle);
+    // The publish is complete and visible: drop the superseded
+    // pre-ALTER generations deterministically (the seal/vacuum
+    // post-publish GC pattern), so every node that applied this
+    // ALTER — restarted or not — holds the same generation set
+    // (and the same `.layout` sidecars). Best-effort like seal:
+    // a generation a live reader still mmaps is left for the
+    // next recovery cleanup. Captured-at-publish generations
+    // only: nothing created during publish is touched.
+    for snap in &snaps {
+        let live = resolve_storage_dir(&snap.part_root);
+        for gen in &snap.gens {
+            if *gen != live {
+                let _ = fs::remove_dir_all(gen);
+            }
+        }
+        sync_dir_best_effort(&snap.part_root);
+    }
     Ok(())
 }
 
@@ -3649,6 +3930,9 @@ pub(crate) fn leader_prebuild_alter(
             Some(&handle),
         )?;
     }
+    // Deterministic kill-point hook (test/fault-inject only): the
+    // build is complete and durable, the ALTER is not yet proposed.
+    alter_prebuild_pause_hook();
     if alter_timing_enabled() {
         eprintln!(
             "[esuyo-alter-timing] prebuild table={table} txid={txid} elapsed={:?}",
@@ -4081,9 +4365,29 @@ pub(crate) fn apply_alter_table_record(
             // leaves its marker in the superseded generation (no match).
             if !handle.is_in_memory() {
                 if let Backend::Disk { db } = engine.backend() {
+                    let ctx = AlterCtx::for_engine(engine);
                     for (_, part_root) in scan_partitions(db.root(), table) {
                         carry_forward_alter_tombstones(&part_root, _txid)?;
                         carry_forward_alter_updated(&part_root, _txid)?;
+                        // A publish that crashed after the flips but
+                        // before its staged flush / superseded-gen GC
+                        // completes both here, so replay converges to
+                        // the same dictionary and `.layout` set.
+                        flush_alter_symbols_from_gen(&ctx, &resolve_storage_dir(&part_root))?;
+                        let live = resolve_storage_dir(&part_root);
+                        if let Ok(rd) = fs::read_dir(&part_root) {
+                            for entry in rd.flatten() {
+                                let path = entry.path();
+                                let is_gen = path
+                                    .file_name()
+                                    .and_then(|n| n.to_str())
+                                    .is_some_and(crate::partition::is_generation_name);
+                                if is_gen && path != live {
+                                    let _ = fs::remove_dir_all(&path);
+                                }
+                            }
+                        }
+                        sync_dir_best_effort(&part_root);
                     }
                 }
             }
@@ -5133,5 +5437,221 @@ mod tombstone_carry_tests {
                 "no constraint sidecar written from a torn journal"
             );
         }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Staged (detached) ALTER symbol interning: a replicated leader
+// killed during the gated prebuild must leave no dictionary entry
+// behind; the symbols flush only at publish, in provisional order.
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod staged_symbol_tests {
+    use super::*;
+    use crate::repl::record::AlterOp;
+    use crate::types::{ColumnDef, ColumnType};
+
+    #[test]
+    fn staged_interner_never_touches_live_dict_until_flush() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db = Database::open(dir.path()).expect("open db");
+        assert_eq!(db.intern_symbol("AAPL").expect("live intern"), 0);
+        db.flush().expect("flush");
+
+        let staged = Interner::staged(&db, db.symbol_count());
+        assert_eq!(staged.intern("NEW1").expect("staged"), 1);
+        assert_eq!(staged.intern("NEW2").expect("staged"), 2);
+        assert_eq!(staged.intern("NEW1").expect("dedup"), 1);
+        assert_eq!(staged.intern("AAPL").expect("live resolve"), 0);
+        assert!(staged.intern("BAD\nSYM").is_err(), "newline rejected");
+        // Nothing reached the live dictionary or its file.
+        assert_eq!(db.symbols(), ["AAPL"], "live dict untouched by staging");
+        db.flush().expect("flush");
+        assert_eq!(
+            fs::read_to_string(dir.path().join("sym")).expect("read sym"),
+            "AAPL\n",
+            "sym file untouched by staging"
+        );
+
+        staged.flush_staged().expect("flush staged");
+        assert_eq!(db.symbols(), ["AAPL", "NEW1", "NEW2"]);
+        assert_eq!(db.resolve_symbol("NEW2"), Some(2));
+        // Idempotent: a replayed flush resolves to the same ids.
+        staged.flush_staged().expect("reflush staged");
+        assert_eq!(db.symbols(), ["AAPL", "NEW1", "NEW2"]);
+    }
+
+    #[test]
+    fn staged_flush_rejects_a_base_mismatch() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db = Database::open(dir.path()).expect("open db");
+        assert_eq!(db.intern_symbol("A").expect("live intern"), 0);
+        // Provisional base ahead of the live dictionary: the flush
+        // would land the symbol on a different id than the baked
+        // files reference — a loud error, never a silent remap.
+        let staged = Interner::staged(&db, 5);
+        assert_eq!(staged.intern("XN").expect("staged"), 5);
+        assert!(
+            matches!(staged.flush_staged(), Err(Error::CorruptLog(_))),
+            "base mismatch must fail the flush"
+        );
+    }
+
+    #[test]
+    fn staged_marker_replay_flushes_without_the_original_ctx() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().to_path_buf();
+        let db = Database::open(&root).expect("open db");
+        assert_eq!(db.intern_symbol("A").expect("live intern"), 0);
+        let gen = root.join("gen-000001");
+        fs::create_dir_all(&gen).expect("gen dir");
+        {
+            let staged = Interner::staged(&db, db.symbol_count());
+            assert_eq!(staged.intern("NEWDEF").expect("staged"), 1);
+            write_alter_symbols_marker(&gen, &staged).expect("write marker");
+        }
+        // Simulated kill: the staging ctx is gone, nothing flushed.
+        assert_eq!(db.symbols(), ["A"], "crash left no dictionary entry");
+
+        let replay = Interner::staged(&db, db.symbol_count());
+        let (base, symbols) = read_alter_symbols_marker(&gen.join(ALTER_SYMBOLS_FILE))
+            .expect("read marker")
+            .expect("marker present");
+        assert_eq!(base, 1);
+        assert_eq!(symbols, ["NEWDEF"]);
+        replay.restore_staged(base, &symbols).expect("restore");
+        replay.flush_staged().expect("flush after replay");
+        assert_eq!(db.symbols(), ["A", "NEWDEF"]);
+        assert_eq!(db.resolve_symbol("NEWDEF"), Some(1));
+    }
+
+    /// The kill-point property end to end at the fs level: a staged
+    /// build that is abandoned (leader kill -9 after the prebuild,
+    /// before any propose) leaves the live dictionary byte-identical,
+    /// while its tmp generation references the provisional ids the
+    /// marker names.
+    #[test]
+    fn abandoned_staged_build_leaves_live_dict_untouched() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().join("db");
+        let engine = crate::Engine::open(&root).expect("open engine");
+        engine
+            .execute("CREATE TABLE t (ts TIMESTAMP, sym SYMBOL, n LONG)")
+            .expect("create");
+        engine
+            .execute(
+                "INSERT INTO t VALUES ('2026-12-11 10:00:00', 'A', 1), \
+                 ('2026-12-11 11:00:00', 'B', 2)",
+            )
+            .expect("insert");
+        let handle = engine.lookup_table("t").expect("handle");
+        let db = match engine.backend() {
+            Backend::Disk { db } => db,
+            Backend::Mem { .. } => panic!("disk engine expected"),
+        };
+        let dict_before: Vec<String> = db.symbols();
+        let base = dict_before.len();
+        let ctx = AlterCtx {
+            planner: &engine,
+            dict: engine.symbol_snapshot(),
+            interner: Interner::staged(db, base),
+        };
+        let mut final_schema = handle.schema().to_vec();
+        final_schema.push(ColumnDef {
+            name: "d".to_string(),
+            ty: ColumnType::Symbol,
+            id: 4,
+            default: Some(ColumnDefault::Symbol("NEWDEF".to_string())),
+            typmod: -1,
+        });
+        let spec = AlterSpec {
+            txid: 777_001,
+            table: "t".to_string(),
+            expected_version: handle.schema_version(),
+            final_schema: final_schema.clone(),
+            final_cluster_by: None,
+            ops: vec![AlterOp::AddColumn { id: 4 }],
+        };
+        let actions = classify(handle.schema(), &final_schema, &spec.ops);
+        let using_plans = build_using_plans(&engine, handle.schema(), &spec.ops).expect("plans");
+        let fill_plans = build_fill_plans(&engine, handle.schema(), &spec.ops).expect("plans");
+        let partitions = scan_partitions(&root, "t");
+        assert!(!partitions.is_empty(), "at least one partition");
+        // Build against the populated partition (scan order may
+        // surface an empty date dir first).
+        let (date, part_root) = partitions
+            .iter()
+            .max_by_key(|(_, p)| {
+                rows_in_storage(&resolve_storage_dir(p), handle.schema()).unwrap_or(0)
+            })
+            .expect("partition");
+        let built = build_partition(
+            &ctx,
+            &spec,
+            handle.table_id(),
+            handle.schema(),
+            &final_schema,
+            &actions,
+            &using_plans,
+            &fill_plans,
+            part_root,
+            *date,
+            Some(&handle),
+        )
+        .expect("build");
+        // Abandoned build (kill before propose): live dict untouched.
+        assert_eq!(
+            db.symbols(),
+            dict_before,
+            "prebuild must not publish dictionary entries"
+        );
+        assert!(
+            db.resolve_symbol("NEWDEF").is_none(),
+            "new default symbol must not be live before publish"
+        );
+        // The tmp references the provisional id the marker records.
+        let provisional = u32::try_from(base).expect("base fits u32");
+        let col_bytes = fs::read(built.tmp.join("d")).expect("read baked column");
+        assert_eq!(col_bytes.len(), 8, "two rows fill the default");
+        assert_eq!(
+            col_bytes,
+            [provisional.to_le_bytes(), provisional.to_le_bytes()].concat(),
+            "baked rows carry the provisional id (N=2 rows)"
+        );
+        let (mbase, msymbols) = read_alter_symbols_marker(&built.tmp.join(ALTER_SYMBOLS_FILE))
+            .expect("read marker")
+            .expect("marker present");
+        assert_eq!(mbase, base);
+        assert_eq!(msymbols, ["NEWDEF"]);
+        // Publish-side flush lands the symbol on its provisional id.
+        ctx.interner.flush_staged().expect("flush");
+        assert_eq!(db.resolve_symbol("NEWDEF"), Some(provisional));
+    }
+
+    /// Standalone (non-replicated) engines keep live interning: the
+    /// SQL path is unchanged end to end.
+    #[test]
+    fn standalone_alter_still_interns_live() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().join("db");
+        let engine = crate::Engine::open(&root).expect("open engine");
+        engine
+            .execute("CREATE TABLE t (ts TIMESTAMP, sym SYMBOL, n LONG)")
+            .expect("create");
+        engine
+            .execute("INSERT INTO t VALUES ('2026-12-11 10:00:00', 'A', 1)")
+            .expect("insert");
+        engine
+            .execute("ALTER TABLE t ADD COLUMN d SYMBOL DEFAULT 'SADEF' NOT NULL")
+            .expect("alter");
+        match engine.execute("SELECT d FROM t") {
+            Ok(crate::QueryResult::Rows(rs)) => {
+                assert_eq!(rs.to_text_rows(), vec![vec![Some("SADEF".into())]]);
+            }
+            other => panic!("unexpected result: {other:?}"),
+        }
+        let sym = fs::read_to_string(root.join("sym")).expect("read sym");
+        assert!(sym.contains("SADEF\n"), "standalone interns live: {sym:?}");
     }
 }
