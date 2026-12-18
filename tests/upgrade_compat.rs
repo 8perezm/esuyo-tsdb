@@ -192,10 +192,12 @@ fn future_disk_format_directory_cannot_be_read() {
 fn replication_protocol_covers_layout_record_kinds() {
     // v4 peers cannot decode record kinds 20/21/22; the handshake must
     // demand v5 so a mixed-version session never starts (Raft uses the
-    // same Challenge/Hello/Welcome handshake).
+    // same Challenge/Hello/Welcome handshake). v6 (snap1) replaces the
+    // single-frame Raft snapshot transport with chunked streaming; a
+    // v5 peer cannot speak it, so the handshake must demand v6.
     assert_eq!(
         esuyo_tsdb::repl::net::PROTO_VERSION,
-        5,
-        "bump PROTO_VERSION whenever a new WAL kind/tag is added"
+        6,
+        "bump PROTO_VERSION whenever a new WAL kind/tag is added or the wire transport changes incompatibly"
     );
 }

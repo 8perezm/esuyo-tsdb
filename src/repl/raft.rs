@@ -17,7 +17,7 @@
 //! the membership), a column-apply no-op.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::io::{Cursor, Write};
+use std::io::{Read, Write};
 use std::ops::Bound;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -37,6 +37,7 @@ use openraft::{
 };
 
 use super::snapshot::{create_snapshot, SnapshotReceiver};
+use futures::FutureExt as _;
 
 // ---------------------------------------------------------------------
 // Env-gated write-path stage timers (`ESUYO_RAFT_PROFILE=1`).
@@ -330,6 +331,7 @@ openraft::declare_raft_types!(
     pub TypeConfig:
         D = RaftData,
         R = u64,
+        SnapshotData = FileSnapshotData,
 );
 
 pub type RaftHandle = openraft::Raft<TypeConfig>;
@@ -380,11 +382,34 @@ pub struct FaultControl {
     edges: Mutex<HashMap<(u64, u64), EdgeFault>>,
     apply_paused: AtomicBool,
     fail_next_apply: AtomicBool,
+    /// Test-only (snap1): artificial delay inside SM
+    /// `install_snapshot`, simulating a slow-disk follower. A 1 s+
+    /// install must not look failed to the leader (the old 200 ms
+    /// `install_snapshot_timeout` made exactly that happen).
+    snapshot_install_delay_ms: AtomicU64,
+    /// Test-only (snap1): flip one byte in the next snapshot chunk
+    /// payload after its CRC is computed, simulating in-flight
+    /// corruption. One-shot: the retry must succeed.
+    corrupt_next_snapshot_chunk: AtomicBool,
 }
 
 impl FaultControl {
     pub fn new() -> Self {
-        Self::default()
+        let fc = Self::default();
+        // Binary-level proof hooks (snap1 proofs f/g): the same knobs
+        // the in-process tests flip programmatically can be seeded
+        // from the environment so a running `esuyo-server` can be a
+        // slow follower / corrupt sender without a code change.
+        // Unset in production and in ordinary tests.
+        if let Ok(ms) = std::env::var("ESUYO_SNAPSHOT_INSTALL_DELAY_MS") {
+            if let Ok(ms) = ms.trim().parse::<u64>() {
+                fc.set_snapshot_install_delay_ms(ms);
+            }
+        }
+        if std::env::var_os("ESUYO_SNAPSHOT_CORRUPT_CHUNK_ONCE").is_some() {
+            fc.corrupt_next_snapshot_chunk();
+        }
+        fc
     }
 
     /// Set a fault on the directed edge `from -> to`.
@@ -445,6 +470,24 @@ impl FaultControl {
     }
     fn take_fail_next_apply(&self) -> bool {
         self.fail_next_apply.swap(false, Ordering::SeqCst)
+    }
+
+    /// Test-only: delay every snapshot install on this node by `ms`.
+    pub fn set_snapshot_install_delay_ms(&self, ms: u64) {
+        self.snapshot_install_delay_ms.store(ms, Ordering::SeqCst);
+    }
+    fn snapshot_install_delay(&self) -> Duration {
+        Duration::from_millis(self.snapshot_install_delay_ms.load(Ordering::SeqCst))
+    }
+
+    /// Test-only: corrupt the next outgoing snapshot chunk once.
+    pub fn corrupt_next_snapshot_chunk(&self) {
+        self.corrupt_next_snapshot_chunk
+            .store(true, Ordering::SeqCst);
+    }
+    fn take_corrupt_next_snapshot_chunk(&self) -> bool {
+        self.corrupt_next_snapshot_chunk
+            .swap(false, Ordering::SeqCst)
     }
 }
 
@@ -1483,6 +1526,114 @@ impl RaftLogStorage<TypeConfig> for RaftLogStore {
 // State machine
 // ---------------------------------------------------------------------
 
+/// Snapshot data on disk (snap1): the package file streamed by
+/// `package_snapshot_file`. Cloning is an `Arc` clone; the file is
+/// unlinked when the last handle drops (snapshot cache replaced,
+/// replication task finished, install finished). This replaces the
+/// whole-database `Vec<u8>` snapshot data: memory is bounded by the
+/// chunk size, never by the data set (see
+/// `docs/design/RAFT-SNAPSHOT-STREAMING.md`).
+#[derive(Debug, Clone)]
+pub struct FileSnapshotData {
+    inner: Arc<FileSnapshotFile>,
+}
+
+#[derive(Debug)]
+struct FileSnapshotFile {
+    path: PathBuf,
+    len: u64,
+}
+
+impl Drop for FileSnapshotFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+impl FileSnapshotData {
+    /// Take ownership of an existing package file (leader-built).
+    fn from_file(path: PathBuf, len: u64) -> Self {
+        FileSnapshotData {
+            inner: Arc::new(FileSnapshotFile { path, len }),
+        }
+    }
+
+    /// Create a fresh empty receive file for an incoming snapshot
+    /// (follower side, `begin_receiving_snapshot`).
+    fn new_recv(root: Option<&Path>) -> Result<Self> {
+        let nonce = net::random_nonce().map_err(|e| {
+            Error::Io(std::io::Error::other(format!(
+                "snapshot receive nonce: {e}"
+            )))
+        })?;
+        let dir = match root {
+            Some(r) => r.join(".snapshots"),
+            None => std::env::temp_dir(),
+        };
+        std::fs::create_dir_all(&dir)?;
+        let path = dir.join(format!(
+            "recv-{}-{}.pkg",
+            std::process::id(),
+            hex_suffix(&nonce)
+        ));
+        std::fs::File::create(&path)?;
+        Ok(FileSnapshotData::from_file(path, 0))
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.inner.path
+    }
+
+    pub fn len(&self) -> u64 {
+        self.inner.len
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.inner.len == 0
+    }
+
+    fn set_len(&mut self, len: u64) {
+        // At receive time this handle is unique (no clone has been
+        // handed out yet), so mutate in place. If that ever stops
+        // being true, leak the old handle rather than letting its
+        // Drop unlink the live package file.
+        if let Some(inner) = Arc::get_mut(&mut self.inner) {
+            inner.len = len;
+        } else {
+            let path = self.inner.path.clone();
+            let old = std::mem::replace(&mut self.inner, Arc::new(FileSnapshotFile { path, len }));
+            std::mem::forget(old);
+        }
+    }
+}
+
+/// Snapshot transfer chunk size in bytes: Openraft's
+/// `snapshot_max_chunk_size` (fed from `ESUYO_SNAPSHOT_CHUNK_BYTES` at
+/// node start) wins when the replication layer supplies one; otherwise
+/// the env var / default applies. Clamped to [64 KiB, 32 MiB] so one
+/// chunk is always a small, bounded allocation and always fits a
+/// secure frame with room to spare.
+fn snapshot_chunk_bytes() -> usize {
+    let raw = std::env::var("ESUYO_SNAPSHOT_CHUNK_BYTES")
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .unwrap_or(4 * 1024 * 1024);
+    raw.clamp(64 * 1024, 32 * 1024 * 1024)
+}
+
+/// `install_snapshot_timeout` in ms (snap1): covers one chunk RPC and,
+/// for the final chunk, package validation + the follower's root-swap
+/// install. Default 120 s (`ESUYO_INSTALL_SNAPSHOT_TIMEOUT_MS`,
+/// clamped 1 s..600 s). The previous Openraft default of 200 ms was
+/// shorter than most real installs and caused drop/resend loops.
+fn install_snapshot_timeout_ms() -> u64 {
+    let raw = std::env::var("ESUYO_INSTALL_SNAPSHOT_TIMEOUT_MS")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .unwrap_or(120_000);
+    raw.clamp(1_000, 600_000)
+}
+
 type SnapshotCache = Arc<RwLock<Option<Snapshot<TypeConfig>>>>;
 
 pub struct RaftSM {
@@ -1708,23 +1859,30 @@ impl RaftStateMachine<TypeConfig> for RaftSM {
 
     async fn begin_receiving_snapshot(
         &mut self,
-    ) -> std::result::Result<Box<Cursor<Vec<u8>>>, StorageError<u64>> {
-        Ok(Box::new(Cursor::new(Vec::new())))
+    ) -> std::result::Result<Box<FileSnapshotData>, StorageError<u64>> {
+        let root = self.engine.root().map(|r| r.to_path_buf());
+        let data = FileSnapshotData::new_recv(root.as_deref()).map_err(|e| {
+            map_storage_err(
+                e,
+                openraft::ErrorSubject::Snapshot(None),
+                openraft::ErrorVerb::Write,
+            )
+        })?;
+        Ok(Box::new(data))
     }
 
     async fn install_snapshot(
         &mut self,
         meta: &SnapshotMeta<u64, BasicNode>,
-        snapshot: Box<Cursor<Vec<u8>>>,
+        snapshot: Box<FileSnapshotData>,
     ) -> std::result::Result<(), StorageError<u64>> {
-        let bytes = snapshot.into_inner();
-        let (manifest, files) = unpackage_snapshot(&bytes).map_err(|e| {
-            io_subject(
-                openraft::ErrorSubject::Snapshot(Some(meta.signature())),
-                openraft::ErrorVerb::Read,
-                format!("bad raft snapshot package: {e}"),
-            )
-        })?;
+        // Test-only slow-install hook (snap1 proof (f)): a follower
+        // whose install takes seconds must not look failed.
+        let delay = self.faults.snapshot_install_delay();
+        if !delay.is_zero() {
+            tokio::time::sleep(delay).await;
+        }
+        let data = *snapshot;
         // Persist snapshot identity/membership before the root swap so
         // a crash mid-install still recovers the snapshot membership;
         // purged is recorded after the swap completes.
@@ -1743,13 +1901,22 @@ impl RaftStateMachine<TypeConfig> for RaftSM {
             })?;
         let engine = Arc::clone(&self.engine);
         let state = Arc::clone(&self.state);
-        let install_res: Result<()> = (move || {
-            let receiver = SnapshotReceiver::new(engine, state, manifest.clone(), false)?;
-            for (path, data) in &files {
-                receiver.receive_file(path, data)?;
-            }
-            receiver.finish()
-        })();
+        let data_file = data.clone();
+        // Blocking install (streamed file writes + root swap +
+        // barrier/lock waits) on a blocking thread, mirroring
+        // build_snapshot: inline it parked a tokio worker for the
+        // whole install. The package is streamed from disk file by
+        // file (snap1) — never held whole in RAM.
+        let joined = tokio::task::spawn_blocking(move || {
+            install_from_package_file(&engine, &state, &data_file)
+        })
+        .await;
+        let install_res: Result<()> = match joined {
+            Ok(r) => r,
+            Err(e) => Err(Error::Io(std::io::Error::other(format!(
+                "install_snapshot task failed: {e}"
+            )))),
+        };
         install_res.map_err(|e| {
             map_storage_err(
                 e,
@@ -1776,7 +1943,7 @@ impl RaftStateMachine<TypeConfig> for RaftSM {
             })?;
         self.cache_write(Snapshot {
             meta: meta.clone(),
-            snapshot: Box::new(Cursor::new(bytes)),
+            snapshot: Box::new(data),
         });
         Ok(())
     }
@@ -1825,7 +1992,7 @@ impl RaftSnapshotBuilder<TypeConfig> for SnapshotBuilderImpl {
         // surfaces as a storage error. The failed attempt's
         // snapshot dir is always cleaned up.
         let mut attempt = 0u32;
-        let (manifest, pkg) = loop {
+        let (manifest, pkg_data) = loop {
             attempt += 1;
             let nonce = net::random_nonce().map_err(|e| {
                 io_subject(
@@ -1839,14 +2006,24 @@ impl RaftSnapshotBuilder<TypeConfig> for SnapshotBuilderImpl {
                 std::process::id(),
                 hex_suffix(&nonce)
             ));
+            // The package lives in a file beside the staging dir
+            // (snap1): streaming it in bounded chunks keeps leader
+            // RSS independent of the data-set size. The RAII handle
+            // unlinks it when the last snapshot clone drops.
+            let pkg_path = root.join(".snapshots").join(format!(
+                "raft-{}-{}.pkg",
+                std::process::id(),
+                hex_suffix(&nonce)
+            ));
             let dir_clone = snap_dir.clone();
+            let pkg_clone = pkg_path.clone();
             let engine_retry = Arc::clone(&engine);
             let state_retry = Arc::clone(&state);
-            let built: Result<(crate::repl::snapshot::SnapshotManifest, Vec<u8>)> =
+            let built: Result<(crate::repl::snapshot::SnapshotManifest, FileSnapshotData)> =
                 tokio::task::spawn_blocking(move || {
                     let manifest = create_snapshot(&engine_retry, &state_retry, &dir_clone)?;
-                    let pkg = package_snapshot(&dir_clone, &manifest)?;
-                    Ok((manifest, pkg))
+                    let len = package_snapshot_file(&dir_clone, &manifest, &pkg_clone)?;
+                    Ok((manifest, FileSnapshotData::from_file(pkg_clone, len)))
                 })
                 .await
                 .map_err(|e| {
@@ -1863,6 +2040,7 @@ impl RaftSnapshotBuilder<TypeConfig> for SnapshotBuilderImpl {
                 }
                 Err(e) => {
                     let _ = std::fs::remove_dir_all(&snap_dir);
+                    let _ = std::fs::remove_file(&pkg_path);
                     let transient =
                         matches!(&e, Error::Io(io) if io.kind() == std::io::ErrorKind::NotFound);
                     if transient && attempt < 3 {
@@ -1924,7 +2102,7 @@ impl RaftSnapshotBuilder<TypeConfig> for SnapshotBuilderImpl {
         }
         let snap = Snapshot {
             meta,
-            snapshot: Box::new(Cursor::new(pkg)),
+            snapshot: Box::new(pkg_data),
         };
         match self.cache.write() {
             Ok(mut g) => *g = Some(snap.clone()),
@@ -1938,93 +2116,284 @@ fn hex_suffix(bytes: &[u8]) -> String {
     bytes.iter().take(8).map(|b| format!("{b:02x}")).collect()
 }
 
-// Snapshot package: [u32 manifest_text_len][manifest text][u32 count]
-// then per file [u32 path_len][path bytes][u64 len][bytes]. The
-// manifest text format matches `snapshot::write_manifest_file`.
-fn package_snapshot(
+// Snapshot package v2 (snap1), streamed to/from a file:
+//
+//   magic "ESYOSNP2" | version u32 = 2 | total_len u64
+//   | manifest_len u32 | manifest_crc u32 | manifest text
+//   | file_count u32
+//   | per file: path_len u32 | path bytes | len u64 | crc u32 | bytes
+//
+// The manifest text format matches `snapshot::write_manifest_file`
+// (including the §5.4 visible/open_tx/tables sections). Per-file
+// len/crc duplicate the manifest entries: the writer asserts they
+// agree with the staged files, and both readers (validate + install)
+// cross-check them, so a flipped byte anywhere is detected. The old
+// v1 in-memory package (`[u32 text_len][text][u32 count][path][u64
+// len][bytes]`, whole set in one `Vec`) is gone: v1 peers are refused
+// at the replication handshake (PROTO_VERSION 6), and a v1 package
+// file is refused here by magic/version. Memory is O(chunk) in every
+// direction.
+
+/// Wire version byte of one snapshot chunk RPC payload (snap1).
+const SNAPSHOT_CHUNK_VERSION: u8 = 1;
+
+const SNAPSHOT_PACKAGE_MAGIC: &[u8; 8] = b"ESYOSNP2";
+const SNAPSHOT_PACKAGE_VERSION: u32 = 2;
+const SNAPSHOT_IO_BUF: usize = 256 * 1024;
+
+fn corrupt(msg: impl Into<String>) -> Error {
+    Error::CorruptLog(msg.into())
+}
+
+struct PackageHeader {
+    total_len: u64,
+    manifest: crate::repl::snapshot::SnapshotManifest,
+}
+
+/// Read the fixed package header + manifest text from `f` (positioned
+/// at 0), validating magic, version byte, manifest length bound and
+/// manifest CRC. Leaves `f` positioned at the file-count field.
+fn read_package_header<R: Read>(f: &mut R) -> Result<PackageHeader> {
+    let mut head = [0u8; 8 + 4 + 8 + 4 + 4];
+    f.read_exact(&mut head)
+        .map_err(|e| corrupt(format!("snapshot package truncated at header: {e}")))?;
+    if &head[0..8] != SNAPSHOT_PACKAGE_MAGIC {
+        return Err(corrupt(format!(
+            "bad raft snapshot package magic {:?} (expected ESYOSNP2); \
+             refusing unknown snapshot format",
+            &head[0..8]
+        )));
+    }
+    let version = u32::from_le_bytes(head[8..12].try_into().unwrap_or([0; 4]));
+    if version != SNAPSHOT_PACKAGE_VERSION {
+        return Err(corrupt(format!(
+            "unsupported raft snapshot package version {version} \
+             (expected {SNAPSHOT_PACKAGE_VERSION}); stop-all upgrade required"
+        )));
+    }
+    let total_len = u64::from_le_bytes(head[12..20].try_into().unwrap_or([0; 8]));
+    let manifest_len = u32::from_le_bytes(head[20..24].try_into().unwrap_or([0; 4])) as usize;
+    let manifest_crc = u32::from_le_bytes(head[24..28].try_into().unwrap_or([0; 4]));
+    if manifest_len > 16 * 1024 * 1024 {
+        return Err(corrupt("snapshot manifest length out of range"));
+    }
+    if total_len < 28 + manifest_len as u64 + 4 {
+        return Err(corrupt("snapshot package total length out of range"));
+    }
+    let mut text_bytes = vec![0u8; manifest_len];
+    f.read_exact(&mut text_bytes)
+        .map_err(|e| corrupt(format!("snapshot package truncated at manifest: {e}")))?;
+    if crate::partition::crc32c_fast(&text_bytes) != manifest_crc {
+        return Err(corrupt("snapshot manifest crc mismatch"));
+    }
+    let text = String::from_utf8(text_bytes).map_err(|_| corrupt("snapshot manifest not utf8"))?;
+    let manifest = crate::repl::snapshot::parse_manifest(&text)?;
+    Ok(PackageHeader {
+        total_len,
+        manifest,
+    })
+}
+
+fn read_package_file_header<R: Read>(f: &mut R) -> Result<(String, u64, u32)> {
+    let mut len_buf = [0u8; 4];
+    f.read_exact(&mut len_buf)
+        .map_err(|e| corrupt(format!("snapshot package truncated at file header: {e}")))?;
+    let plen = u32::from_le_bytes(len_buf) as usize;
+    if plen == 0 || plen > 4096 {
+        return Err(corrupt("snapshot path length out of range"));
+    }
+    let mut path_bytes = vec![0u8; plen];
+    f.read_exact(&mut path_bytes)
+        .map_err(|e| corrupt(format!("snapshot package truncated at file path: {e}")))?;
+    let path = String::from_utf8(path_bytes).map_err(|_| corrupt("snapshot path not utf8"))?;
+    let mut rest = [0u8; 12];
+    f.read_exact(&mut rest)
+        .map_err(|e| corrupt(format!("snapshot package truncated at file len/crc: {e}")))?;
+    let len = u64::from_le_bytes(rest[0..8].try_into().unwrap_or([0; 8]));
+    let crc = u32::from_le_bytes(rest[8..12].try_into().unwrap_or([0; 4]));
+    Ok((path, len, crc))
+}
+
+/// Stream the staged snapshot tree in `dir` into one package file at
+/// `out_path`, returning the package length. Bounded memory: one
+/// 256 KiB buffer regardless of file sizes.
+fn package_snapshot_file(
     dir: &Path,
     manifest: &crate::repl::snapshot::SnapshotManifest,
-) -> Result<Vec<u8>> {
+    out_path: &Path,
+) -> Result<u64> {
     // Shared text encoding (includes the §5.4 visible/open_tx
     // sections; task A4).
     let text = crate::repl::snapshot::manifest_text(manifest);
-    let mut out = Vec::new();
-    out.extend_from_slice(&(text.len() as u32).to_le_bytes());
-    out.extend_from_slice(text.as_bytes());
-    out.extend_from_slice(&(manifest.entries.len() as u32).to_le_bytes());
+    let mut total: u64 = 28 + text.len() as u64 + 4;
     for e in &manifest.entries {
-        let bytes = std::fs::read(dir.join(&e.path))?;
-        out.extend_from_slice(&(e.path.len() as u32).to_le_bytes());
-        out.extend_from_slice(e.path.as_bytes());
-        out.extend_from_slice(&(bytes.len() as u64).to_le_bytes());
-        out.extend_from_slice(&bytes);
+        total += 4 + e.path.len() as u64 + 8 + 4 + e.len;
     }
-    Ok(out)
+    if let Some(parent) = out_path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let file = std::fs::File::create(out_path)?;
+    let mut out = std::io::BufWriter::with_capacity(SNAPSHOT_IO_BUF, file);
+    out.write_all(SNAPSHOT_PACKAGE_MAGIC)?;
+    out.write_all(&SNAPSHOT_PACKAGE_VERSION.to_le_bytes())?;
+    out.write_all(&total.to_le_bytes())?;
+    out.write_all(&(text.len() as u32).to_le_bytes())?;
+    out.write_all(&crate::partition::crc32c_fast(text.as_bytes()).to_le_bytes())?;
+    out.write_all(text.as_bytes())?;
+    out.write_all(&(manifest.entries.len() as u32).to_le_bytes())?;
+    let mut buf = vec![0u8; SNAPSHOT_IO_BUF];
+    for e in &manifest.entries {
+        out.write_all(&(e.path.len() as u32).to_le_bytes())?;
+        out.write_all(e.path.as_bytes())?;
+        out.write_all(&e.len.to_le_bytes())?;
+        out.write_all(&e.crc.to_le_bytes())?;
+        let src_path = dir.join(&e.path);
+        let mut src = std::fs::File::open(&src_path).map_err(|err| {
+            corrupt(format!(
+                "snapshot package: staged file {} unreadable: {err}",
+                e.path
+            ))
+        })?;
+        let mut copied: u64 = 0;
+        loop {
+            let n = src.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            out.write_all(&buf[..n])?;
+            copied += n as u64;
+        }
+        if copied != e.len {
+            return Err(corrupt(format!(
+                "snapshot package: staged file {} length {copied} != manifest {}",
+                e.path, e.len
+            )));
+        }
+    }
+    out.flush()?;
+    out.get_ref().sync_all()?;
+    Ok(total)
 }
 
-type SnapshotPackage = (
-    crate::repl::snapshot::SnapshotManifest,
-    Vec<(String, Vec<u8>)>,
-);
+/// Fully validate a received package file without installing it:
+/// header, manifest CRC, every per-file CRC/length against both the
+/// package file headers and the manifest, and exact EOF at
+/// `total_len`. Runs on the follower before `install_full_snapshot`
+/// so a corrupt transfer is refused with a retryable error instead of
+/// a Fatal that would stop the Raft core.
+fn validate_package_file(path: &Path) -> Result<()> {
+    let mut f = std::fs::File::open(path)?;
+    let file_len = f.metadata()?.len();
+    let header = read_package_header(&mut f)?;
+    if header.total_len != file_len {
+        return Err(corrupt(format!(
+            "snapshot package length {} != header total {}",
+            file_len, header.total_len
+        )));
+    }
+    let manifest = &header.manifest;
+    let mut count_buf = [0u8; 4];
+    f.read_exact(&mut count_buf)
+        .map_err(|e| corrupt(format!("snapshot package truncated at file count: {e}")))?;
+    let count = u32::from_le_bytes(count_buf) as usize;
+    if count != manifest.entries.len() {
+        return Err(corrupt(format!(
+            "snapshot package file count {count} != manifest {}",
+            manifest.entries.len()
+        )));
+    }
+    let mut buf = vec![0u8; SNAPSHOT_IO_BUF];
+    for entry in &manifest.entries {
+        let (path, len, crc) = read_package_file_header(&mut f)?;
+        if path != entry.path || len != entry.len || crc != entry.crc {
+            return Err(corrupt(format!(
+                "snapshot package file header {path:?}/{len}/{crc:08x} \
+                 disagrees with manifest {}/{}/{:08x}",
+                entry.path, entry.len, entry.crc
+            )));
+        }
+        let mut hasher = crate::partition::Crc32cStream::new();
+        let mut remaining = len;
+        while remaining > 0 {
+            let want = (remaining.min(buf.len() as u64)) as usize;
+            let n = f
+                .read(&mut buf[..want])
+                .map_err(|e| corrupt(format!("snapshot package truncated in {path}: {e}")))?;
+            if n == 0 {
+                return Err(corrupt(format!(
+                    "snapshot package truncated in file {path} \
+                     ({remaining} bytes missing)"
+                )));
+            }
+            hasher.update(&buf[..n]);
+            remaining -= n as u64;
+        }
+        if hasher.finish() != crc {
+            return Err(corrupt(format!(
+                "snapshot file {path:?} crc mismatch in package"
+            )));
+        }
+    }
+    // Exact consumption: no trailing bytes past the last file body.
+    let mut extra = [0u8; 1];
+    if f.read(&mut extra)? != 0 {
+        return Err(corrupt("snapshot package has trailing bytes"));
+    }
+    Ok(())
+}
 
-fn unpackage_snapshot(bytes: &[u8]) -> Result<SnapshotPackage> {
-    let mut pos = 0usize;
-    let take_u32 = |pos: &mut usize| -> Result<u32> {
-        if bytes.len().saturating_sub(*pos) < 4 {
-            return Err(Error::CorruptLog("snapshot package truncated".into()));
-        }
-        let v = u32::from_le_bytes(bytes[*pos..*pos + 4].try_into().unwrap_or([0; 4]));
-        *pos += 4;
-        Ok(v)
-    };
-    let text_len = take_u32(&mut pos)? as usize;
-    if text_len > 16 * 1024 * 1024 || bytes.len().saturating_sub(pos) < text_len {
-        return Err(Error::CorruptLog(
-            "snapshot manifest length out of range".into(),
-        ));
+/// Stream-install a validated package file: parse, feed each file
+/// body through the streaming `SnapshotReceiver`, then run the
+/// existing root-swap install. Runs on a blocking thread.
+fn install_from_package_file(
+    engine: &Arc<crate::Engine>,
+    state: &Arc<ReplState>,
+    data: &FileSnapshotData,
+) -> Result<()> {
+    let mut f = std::fs::File::open(data.path())?;
+    let file_len = f.metadata()?.len();
+    if file_len != data.len() {
+        return Err(corrupt(format!(
+            "snapshot package file length {file_len} != received {}",
+            data.len()
+        )));
     }
-    let text = std::str::from_utf8(&bytes[pos..pos + text_len])
-        .map_err(|_| Error::CorruptLog("snapshot manifest not utf8".into()))?
-        .to_string();
-    pos += text_len;
-    let manifest = crate::repl::snapshot::parse_manifest(&text)?;
-    let count = take_u32(&mut pos)? as usize;
-    if count > 1_000_000 {
-        return Err(Error::CorruptLog("snapshot file count out of range".into()));
+    let header = read_package_header(&mut f)?;
+    if header.total_len != file_len {
+        return Err(corrupt(format!(
+            "snapshot package length {} != header total {}",
+            file_len, header.total_len
+        )));
     }
-    // Each entry needs at least 13 bytes (path-len u32 + path + len
-    // u64); reject counts that cannot fit before allocating.
-    if count > bytes.len().saturating_sub(pos) / 13 {
-        return Err(Error::CorruptLog(
-            "snapshot file count exceeds package".into(),
-        ));
+    let manifest = header.manifest;
+    let mut count_buf = [0u8; 4];
+    f.read_exact(&mut count_buf)
+        .map_err(|e| corrupt(format!("snapshot package truncated at file count: {e}")))?;
+    let count = u32::from_le_bytes(count_buf) as usize;
+    if count != manifest.entries.len() {
+        return Err(corrupt("snapshot package file count != manifest"));
     }
-    let mut files = Vec::with_capacity(count);
-    for _ in 0..count {
-        let plen = take_u32(&mut pos)? as usize;
-        if plen == 0 || plen > 4096 || bytes.len().saturating_sub(pos) < plen {
-            return Err(Error::CorruptLog(
-                "snapshot path length out of range".into(),
-            ));
+    let receiver = SnapshotReceiver::new(
+        Arc::clone(engine),
+        Arc::clone(state),
+        manifest.clone(),
+        false,
+    )?;
+    for entry in &manifest.entries {
+        let (path, len, crc) = read_package_file_header(&mut f)?;
+        if path != entry.path || len != entry.len || crc != entry.crc {
+            return Err(corrupt(format!(
+                "snapshot package file header {path:?} disagrees with manifest"
+            )));
         }
-        let path = std::str::from_utf8(&bytes[pos..pos + plen])
-            .map_err(|_| Error::CorruptLog("snapshot path not utf8".into()))?
-            .to_string();
-        pos += plen;
-        if bytes.len().saturating_sub(pos) < 8 {
-            return Err(Error::CorruptLog("snapshot package truncated".into()));
-        }
-        let len = u64::from_le_bytes(bytes[pos..pos + 8].try_into().unwrap_or([0; 8])) as usize;
-        pos += 8;
-        if len > 512 * 1024 * 1024 || bytes.len().saturating_sub(pos) < len {
-            return Err(Error::CorruptLog(
-                "snapshot file length out of range".into(),
-            ));
-        }
-        files.push((path, bytes[pos..pos + len].to_vec()));
-        pos += len;
+        receiver.receive_file_streaming(&path, (&f).take(len))?;
     }
-    Ok((manifest, files))
+    let mut extra = [0u8; 1];
+    if f.read(&mut extra)? != 0 {
+        receiver.abort();
+        return Err(corrupt("snapshot package has trailing bytes"));
+    }
+    receiver.finish()
 }
 
 // ---------------------------------------------------------------------
@@ -2189,6 +2558,151 @@ impl RaftNetworkImpl {
             }
         }
     }
+
+    /// One full chunked snapshot transfer attempt (snap1): stream
+    /// the package file chunk by chunk over the cached session.
+    /// Binary chunk payload (see `handle_snapshot_chunk`):
+    /// `[ver u8][flags u8][vote][meta][tl (first only)][offset u64]
+    /// [total u64][data_len u32][chunk_crc u32][data]`, lengths u32 LE.
+    #[allow(clippy::too_many_arguments)]
+    // The StreamingError return type is dictated by openraft's
+    // RaftNetwork::full_snapshot signature.
+    #[allow(clippy::result_large_err)]
+    async fn send_snapshot_stream(
+        &mut self,
+        vote: Vote<u64>,
+        meta: &SnapshotMeta<u64, BasicNode>,
+        data: &FileSnapshotData,
+        tl_json: &[u8],
+        chunk_size: usize,
+        ttl: Duration,
+        cancel: &mut std::pin::Pin<
+            Box<dyn std::future::Future<Output = openraft::error::ReplicationClosed> + Send>,
+        >,
+    ) -> std::result::Result<
+        openraft::raft::SnapshotResponse<u64>,
+        StreamingError<TypeConfig, Fatal<u64>>,
+    > {
+        type SnapRes = std::result::Result<openraft::raft::SnapshotResponse<u64>, Fatal<u64>>;
+        let vote_json = serde_json::to_vec(&vote).unwrap_or_default();
+        let meta_json = serde_json::to_vec(meta).unwrap_or_default();
+        let total = data.len();
+        let mut file = std::fs::File::open(data.path())
+            .map_err(|e| StreamingError::Unreachable(Unreachable::new(&e)))?;
+        let mut offset: u64 = 0;
+        let mut buf: Vec<u8> = vec![0u8; chunk_size];
+        let mut buf_len;
+        loop {
+            if let Some(err) = cancel.as_mut().now_or_never() {
+                return Err(err.into());
+            }
+            // Read one chunk (bounded by chunk_size; never the file).
+            // Std (blocking) read: tokio `fs` feature is not enabled in
+            // this crate; a sequential <=chunk read is brief and the
+            // sender task is the replication driver anyway.
+            buf_len = 0;
+            while buf_len < chunk_size {
+                let n = file
+                    .read(&mut buf[buf_len..])
+                    .map_err(|e| StreamingError::Unreachable(Unreachable::new(&e)))?;
+                if n == 0 {
+                    break;
+                }
+                buf_len += n;
+            }
+            let buf = &buf[..buf_len];
+            let done = offset + buf.len() as u64 >= total;
+            let first = offset == 0;
+            let flags: u8 = (if first { 1 } else { 0 }) | (if done { 2 } else { 0 });
+            // Chunk CRC over offset||total||flags||data (snap1).
+            let mut hasher = crate::partition::Crc32cStream::new();
+            hasher.update(&offset.to_le_bytes());
+            hasher.update(&total.to_le_bytes());
+            hasher.update(&[flags]);
+            hasher.update(buf);
+            let chunk_crc = hasher.finish();
+            let mut payload = Vec::with_capacity(
+                2 + 12 + vote_json.len() + meta_json.len() + tl_json.len() + 20 + buf.len(),
+            );
+            payload.push(SNAPSHOT_CHUNK_VERSION);
+            payload.push(flags);
+            payload.extend_from_slice(&(vote_json.len() as u32).to_le_bytes());
+            payload.extend_from_slice(&vote_json);
+            payload.extend_from_slice(&(meta_json.len() as u32).to_le_bytes());
+            payload.extend_from_slice(&meta_json);
+            if first {
+                payload.extend_from_slice(&(tl_json.len() as u32).to_le_bytes());
+                payload.extend_from_slice(tl_json);
+            } else {
+                payload.extend_from_slice(&0u32.to_le_bytes());
+            }
+            payload.extend_from_slice(&offset.to_le_bytes());
+            payload.extend_from_slice(&total.to_le_bytes());
+            payload.extend_from_slice(&(buf.len() as u32).to_le_bytes());
+            payload.extend_from_slice(&chunk_crc.to_le_bytes());
+            payload.extend_from_slice(buf);
+            // Test-only fault hook: corrupt one data byte after its
+            // CRC was computed. The frame HMAC still verifies (it is
+            // computed over the corrupted payload by send_frame); the
+            // chunk CRC is what catches this. One-shot.
+            if self.faults.take_corrupt_next_snapshot_chunk() && !buf.is_empty() {
+                let last = payload.len() - 1;
+                payload[last] ^= 0xFF;
+            }
+            let res: SnapRes = self
+                .roundtrip(
+                    net::MSG_RAFT_SNAPSHOT_CHUNK_REQ,
+                    net::MSG_RAFT_SNAPSHOT_CHUNK_RESP,
+                    &payload,
+                    ttl,
+                    RPCTypes::InstallSnapshot,
+                )
+                .await
+                .map_err(|e| match e {
+                    RPCError::Timeout(t) => StreamingError::Timeout(t),
+                    RPCError::Unreachable(u) => StreamingError::Unreachable(u),
+                    RPCError::Network(n) => StreamingError::Network(n),
+                    RPCError::PayloadTooLarge(p) => StreamingError::Unreachable(Unreachable::new(
+                        &std::io::Error::other(p.to_string()),
+                    )),
+                    RPCError::RemoteError(r) => StreamingError::RemoteError(RemoteError {
+                        target: r.target,
+                        target_node: r.target_node,
+                        source: match r.source {
+                            RaftError::Fatal(f) => f,
+                            RaftError::APIError(_) => Fatal::Stopped,
+                        },
+                    }),
+                })?;
+            // Snapshot install errors are Fatal by type: peer core
+            // dead; drop the cached session (see append_entries).
+            let resp = match res {
+                Ok(r) => r,
+                Err(f) => {
+                    self.session = None;
+                    return Err(StreamingError::RemoteError(RemoteError::new(
+                        self.target,
+                        f,
+                    )));
+                }
+            };
+            if resp.vote > vote {
+                // A higher vote means we are no longer leader; the
+                // replication layer handles the rest (Chunked does
+                // the same).
+                return Ok(resp);
+            }
+            if done {
+                return Ok(resp);
+            }
+            offset += buf.len() as u64;
+            if buf.is_empty() {
+                return Err(StreamingError::Unreachable(Unreachable::new(
+                    &std::io::Error::other("snapshot package file truncated during send"),
+                )));
+            }
+        }
+    }
 }
 
 impl RaftNetwork<TypeConfig> for RaftNetworkImpl {
@@ -2262,61 +2776,60 @@ impl RaftNetwork<TypeConfig> for RaftNetworkImpl {
         &mut self,
         vote: Vote<u64>,
         snapshot: Snapshot<TypeConfig>,
-        _cancel: impl std::future::Future<Output = openraft::error::ReplicationClosed> + Send + 'static,
+        cancel: impl std::future::Future<Output = openraft::error::ReplicationClosed> + Send + 'static,
         option: RPCOption,
     ) -> std::result::Result<
         openraft::raft::SnapshotResponse<u64>,
         StreamingError<TypeConfig, Fatal<u64>>,
     > {
+        // Chunked streaming transfer from the on-disk package (snap1):
+        // one bounded chunk per RPC round trip, restarting at offset 0
+        // on any failure. Openraft's replication layer retries this
+        // whole method too, so a corrupt chunk (fault hook) or a
+        // dropped session is retried, never fatal to progress.
         let meta = snapshot.meta.clone();
-        let data = snapshot.snapshot.into_inner();
-        let mut payload = Vec::with_capacity(data.len() + 1024);
-        let vote_json = serde_json::to_vec(&vote).unwrap_or_default();
-        let meta_json = serde_json::to_vec(&meta).unwrap_or_default();
-        payload.extend_from_slice(&(vote_json.len() as u32).to_le_bytes());
-        payload.extend_from_slice(&vote_json);
-        payload.extend_from_slice(&(meta_json.len() as u32).to_le_bytes());
-        payload.extend_from_slice(&meta_json);
+        let data = *snapshot.snapshot;
         // Sender's term->leader map: the installer's WAL will hold
         // entries from terms it may never have appended itself, and
         // it must fabricate identical LogIds for them (including if
-        // it later becomes leader and replicates them).
+        // it later becomes leader and replicates them). Sent once, on
+        // the first chunk.
         let tl_json = serde_json::to_vec(&self.meta.snapshot().term_leaders).unwrap_or_default();
-        payload.extend_from_slice(&(tl_json.len() as u32).to_le_bytes());
-        payload.extend_from_slice(&tl_json);
-        payload.extend_from_slice(&data);
-        type SnapRes = std::result::Result<openraft::raft::SnapshotResponse<u64>, Fatal<u64>>;
-        let res: SnapRes = self
-            .roundtrip(
-                net::MSG_RAFT_SNAPSHOT_REQ,
-                net::MSG_RAFT_SNAPSHOT_RESP,
-                &payload,
-                option.hard_ttl(),
-                RPCTypes::InstallSnapshot,
-            )
-            .await
-            .map_err(|e| match e {
-                RPCError::Timeout(t) => StreamingError::Timeout(t),
-                RPCError::Unreachable(u) => StreamingError::Unreachable(u),
-                RPCError::Network(n) => StreamingError::Network(n),
-                RPCError::PayloadTooLarge(p) => StreamingError::Unreachable(Unreachable::new(
-                    &std::io::Error::other(p.to_string()),
-                )),
-                RPCError::RemoteError(r) => StreamingError::RemoteError(RemoteError {
-                    target: r.target,
-                    target_node: r.target_node,
-                    source: match r.source {
-                        RaftError::Fatal(f) => f,
-                        RaftError::APIError(_) => Fatal::Stopped,
-                    },
-                }),
-            })?;
-        // Snapshot install errors are Fatal by type: peer core dead;
-        // drop the cached session (see append_entries).
-        if res.is_err() {
-            self.session = None;
+        let chunk_size = option
+            .snapshot_chunk_size()
+            .filter(|&n| n > 0)
+            .unwrap_or_else(snapshot_chunk_bytes)
+            .clamp(64 * 1024, 32 * 1024 * 1024);
+        let ttl = option.hard_ttl();
+        let mut cancel: std::pin::Pin<
+            Box<dyn std::future::Future<Output = openraft::error::ReplicationClosed> + Send>,
+        > = Box::pin(cancel);
+        let mut last_err: Option<StreamingError<TypeConfig, Fatal<u64>>> = None;
+        for attempt in 0..3u32 {
+            if let Some(err) = cancel.as_mut().now_or_never() {
+                return Err(err.into());
+            }
+            match self
+                .send_snapshot_stream(vote, &meta, &data, &tl_json, chunk_size, ttl, &mut cancel)
+                .await
+            {
+                Ok(resp) => return Ok(resp),
+                Err(e) => {
+                    eprintln!(
+                        "snap1: snapshot stream attempt {} to node {} failed: {e:?}; \
+                         restarting transfer from offset 0",
+                        attempt + 1,
+                        self.target
+                    );
+                    self.session = None;
+                    last_err = Some(e);
+                    if attempt < 2 {
+                        tokio::time::sleep(Duration::from_millis(100 * (attempt as u64 + 1))).await;
+                    }
+                }
+            }
         }
-        res.map_err(|f| StreamingError::RemoteError(RemoteError::new(self.target, f)))
+        Err(last_err.expect("at least one attempt"))
     }
 
     fn backoff(&self) -> Backoff {
@@ -2421,6 +2934,20 @@ pub struct RaftRuntime {
     /// at tens of thousands per second when the watcher asked the core
     /// for the commit index on every iteration.
     watcher_iters: Arc<AtomicU64>,
+    /// In-flight chunked snapshot receive (snap1): at most one
+    /// transfer at a time (only the leader sends snapshots). The
+    /// receive file is a sibling package file, never the live root,
+    /// so an aborted/killed transfer leaves no half-installed state.
+    snapshot_recv: Mutex<Option<SnapshotRecvState>>,
+}
+
+/// Receiver state for one chunked snapshot transfer (snap1).
+struct SnapshotRecvState {
+    snapshot_id: String,
+    total_len: u64,
+    offset: u64,
+    data: FileSnapshotData,
+    writer: std::fs::File,
 }
 
 impl RaftRuntime {
@@ -2914,6 +3441,191 @@ impl RaftRuntime {
         let _ = self.raft.shutdown().await;
     }
 
+    /// Follower side of the chunked snapshot transfer (snap1): one
+    /// chunk per RPC. Returns the response frame like `raft_rpc`.
+    /// Errors are plain strings (the connection closes with an error
+    /// frame and the leader retries the whole transfer): a corrupt
+    /// chunk or package must never become a Fatal storage error that
+    /// stops this node's Raft core — only a fully validated package
+    /// reaches `install_full_snapshot`.
+    async fn handle_snapshot_chunk(
+        &self,
+        body: &[u8],
+    ) -> std::result::Result<(u8, Vec<u8>), String> {
+        type SnapRes = std::result::Result<openraft::raft::SnapshotResponse<u64>, Fatal<u64>>;
+        let mut r = net::Reader::new(body);
+        let ver = r.u8().map_err(|e| e.to_string())?;
+        if ver != SNAPSHOT_CHUNK_VERSION {
+            return Err(format!(
+                "unsupported raft snapshot chunk version {ver} \
+                 (expected {SNAPSHOT_CHUNK_VERSION}); stop-all upgrade required"
+            ));
+        }
+        let flags = r.u8().map_err(|e| e.to_string())?;
+        let done = flags & 2 != 0;
+        let vote_len = r.u32().map_err(|e| e.to_string())? as usize;
+        let vote_bytes = r.take(vote_len).map_err(|e| e.to_string())?;
+        let vote: Vote<u64> =
+            serde_json::from_slice(vote_bytes).map_err(|e| format!("bad snapshot vote: {e}"))?;
+        let meta_len = r.u32().map_err(|e| e.to_string())? as usize;
+        let meta_bytes = r.take(meta_len).map_err(|e| e.to_string())?;
+        let meta: SnapshotMeta<u64, BasicNode> =
+            serde_json::from_slice(meta_bytes).map_err(|e| format!("bad snapshot meta: {e}"))?;
+        let tl_len = r.u32().map_err(|e| e.to_string())? as usize;
+        let tl_bytes = r.take(tl_len).map_err(|e| e.to_string())?;
+        let offset = r.u64().map_err(|e| e.to_string())?;
+        let total_len = r.u64().map_err(|e| e.to_string())?;
+        let data_len = r.u32().map_err(|e| e.to_string())? as usize;
+        let chunk_crc = r.u32().map_err(|e| e.to_string())?;
+        let data = r.rest().to_vec();
+        if data.len() != data_len {
+            return Err(format!(
+                "snapshot chunk length mismatch (header {data_len}, frame {})",
+                data.len()
+            ));
+        }
+        // Chunk CRC over offset||total||flags||data.
+        let mut hasher = crate::partition::Crc32cStream::new();
+        hasher.update(&offset.to_le_bytes());
+        hasher.update(&total_len.to_le_bytes());
+        hasher.update(&[flags]);
+        hasher.update(&data);
+        if hasher.finish() != chunk_crc {
+            eprintln!(
+                "snap1: snapshot chunk crc mismatch at offset {offset} \
+                 (computed {:08x} != header {chunk_crc:08x}); transfer aborted",
+                hasher.finish()
+            );
+            // Abort any in-flight receive; the leader restarts the
+            // whole transfer on a fresh connection.
+            if let Ok(mut g) = self.snapshot_recv.lock() {
+                *g = None;
+            }
+            return Err(format!(
+                "snapshot chunk crc mismatch at offset {offset} \
+                 (computed {:08x} != header {chunk_crc:08x}); transfer aborted",
+                hasher.finish()
+            ));
+        }
+        let my_vote = self.raft.metrics().borrow().vote;
+        if vote < my_vote {
+            // Stale leader: reply with our higher vote; the sender
+            // aborts the transfer.
+            let res: SnapRes = Ok(openraft::raft::SnapshotResponse::new(my_vote));
+            let payload = serde_json::to_vec(&res).map_err(|e| e.to_string())?;
+            return Ok((net::MSG_RAFT_SNAPSHOT_CHUNK_RESP, payload));
+        }
+        // Fresh receive state at offset 0 (also aborts any previous
+        // transfer — its receive file is unlinked on drop).
+        if offset == 0 {
+            if tl_len > 0 {
+                let sender_term_leaders: std::collections::BTreeMap<u64, u64> =
+                    serde_json::from_slice(tl_bytes)
+                        .map_err(|e| format!("bad snapshot term_leaders: {e}"))?;
+                // Merge BEFORE installing: the installed WAL holds
+                // entries whose terms this node may never have
+                // appended; the sender's map is authoritative for
+                // fabricating their LogIds. Persist failure aborts
+                // the RPC (fail-stop).
+                self.meta
+                    .update(|m| {
+                        for (t, n) in &sender_term_leaders {
+                            m.term_leaders.insert(*t, *n);
+                        }
+                    })
+                    .map_err(|e| format!("persist snapshot term_leaders: {e}"))?;
+            }
+            let boxed = self
+                .raft
+                .begin_receiving_snapshot()
+                .await
+                .map_err(|e| e.to_string())?;
+            let data_file = *boxed;
+            let writer = std::fs::OpenOptions::new()
+                .write(true)
+                .open(data_file.path())
+                .map_err(|e| format!("open snapshot receive file: {e}"))?;
+            let mut g = match self.snapshot_recv.lock() {
+                Ok(g) => g,
+                Err(p) => p.into_inner(),
+            };
+            *g = Some(SnapshotRecvState {
+                snapshot_id: meta.snapshot_id.clone(),
+                total_len,
+                offset: 0,
+                data: data_file,
+                writer,
+            });
+        }
+        // Append this chunk under the lock (bounded sync write).
+        let mut finished: Option<(FileSnapshotData, u64)> = None;
+        {
+            let mut g = match self.snapshot_recv.lock() {
+                Ok(g) => g,
+                Err(p) => p.into_inner(),
+            };
+            let st = match g.as_mut() {
+                Some(st) => st,
+                None => {
+                    return Err(
+                        "snapshot chunk without a preceding first chunk; transfer aborted"
+                            .to_string(),
+                    )
+                }
+            };
+            if st.snapshot_id != meta.snapshot_id
+                || st.offset != offset
+                || st.total_len != total_len
+            {
+                let msg = format!(
+                    "snapshot chunk mismatch (state id={} offset={} total={} vs chunk id={} offset={offset} total={total_len}); transfer aborted",
+                    st.snapshot_id, st.offset, st.total_len, meta.snapshot_id
+                );
+                *g = None;
+                return Err(msg);
+            }
+            st.writer
+                .write_all(&data)
+                .map_err(|e| format!("write snapshot chunk: {e}"))?;
+            st.offset += data.len() as u64;
+            if done {
+                let st = g.take().expect("receive state present");
+                finished = Some((st.data, st.offset));
+                // `st.writer` drops here, closing the file.
+            }
+        }
+        if !done {
+            let res: SnapRes = Ok(openraft::raft::SnapshotResponse::new(my_vote));
+            let payload = serde_json::to_vec(&res).map_err(|e| e.to_string())?;
+            return Ok((net::MSG_RAFT_SNAPSHOT_CHUNK_RESP, payload));
+        }
+        let (mut data_file, received) = finished.expect("done chunk finishes receive");
+        if received != total_len {
+            return Err(format!(
+                "snapshot transfer truncated: received {received} of {total_len} bytes"
+            ));
+        }
+        data_file.set_len(received);
+        // Full streaming validation before install (snap1): a bad
+        // package is refused retryably, never installed, never Fatal.
+        validate_package_file(data_file.path())
+            .map_err(|e| format!("snapshot package validation failed: {e}; refusing install"))?;
+        let snap_id = meta.snapshot_id.clone();
+        let snapshot = Snapshot {
+            meta,
+            snapshot: Box::new(data_file),
+        };
+        let res = self.raft.install_full_snapshot(vote, snapshot).await;
+        if res.is_ok() {
+            eprintln!(
+                "snap1: snapshot transfer complete and installed ({received} bytes, \
+                 snapshot {snap_id})"
+            );
+        }
+        let payload = serde_json::to_vec(&res).map_err(|e| e.to_string())?;
+        Ok((net::MSG_RAFT_SNAPSHOT_CHUNK_RESP, payload))
+    }
+
     /// Server-side Raft RPC dispatch (one RPC per connection). Returns
     /// `(response_frame_type, payload)`; payload is the serde JSON of
     /// the openraft `Result<_, RaftError/Fatal>`.
@@ -2965,57 +3677,8 @@ impl RaftRuntime {
             let res = self.raft.vote(rpc).await;
             let payload = serde_json::to_vec(&res).map_err(|e| e.to_string())?;
             Ok((net::MSG_RAFT_VOTE_RESP, payload))
-        } else if ty == net::MSG_RAFT_SNAPSHOT_REQ {
-            if body.len() < 8 {
-                return Err("snapshot rpc too short".to_string());
-            }
-            let vote_len = u32::from_le_bytes(body[0..4].try_into().unwrap_or([0; 4])) as usize;
-            if body.len() < 4 + vote_len + 4 {
-                return Err("snapshot rpc truncated".to_string());
-            }
-            let vote: Vote<u64> = serde_json::from_slice(&body[4..4 + vote_len])
-                .map_err(|e| format!("bad snapshot vote: {e}"))?;
-            let meta_off = 4 + vote_len;
-            let meta_len =
-                u32::from_le_bytes(body[meta_off..meta_off + 4].try_into().unwrap_or([0; 4]))
-                    as usize;
-            if body.len() < meta_off + 4 + meta_len {
-                return Err("snapshot rpc truncated meta".to_string());
-            }
-            let meta: SnapshotMeta<u64, BasicNode> =
-                serde_json::from_slice(&body[meta_off + 4..meta_off + 4 + meta_len])
-                    .map_err(|e| format!("bad snapshot meta: {e}"))?;
-            let tl_off = meta_off + 4 + meta_len;
-            if body.len() < tl_off + 4 {
-                return Err("snapshot rpc truncated term_leaders".to_string());
-            }
-            let tl_len =
-                u32::from_le_bytes(body[tl_off..tl_off + 4].try_into().unwrap_or([0; 4])) as usize;
-            if body.len() < tl_off + 4 + tl_len {
-                return Err("snapshot rpc truncated term_leaders body".to_string());
-            }
-            let sender_term_leaders: std::collections::BTreeMap<u64, u64> =
-                serde_json::from_slice(&body[tl_off + 4..tl_off + 4 + tl_len])
-                    .map_err(|e| format!("bad snapshot term_leaders: {e}"))?;
-            // Merge BEFORE installing: the installed WAL holds entries
-            // whose terms this node may never have appended; the
-            // sender's map is authoritative for fabricating their
-            // LogIds. Persist failure aborts the RPC (fail-stop).
-            self.meta
-                .update(|m| {
-                    for (t, n) in &sender_term_leaders {
-                        m.term_leaders.insert(*t, *n);
-                    }
-                })
-                .map_err(|e| format!("persist snapshot term_leaders: {e}"))?;
-            let data = body[tl_off + 4 + tl_len..].to_vec();
-            let snapshot = Snapshot {
-                meta,
-                snapshot: Box::new(Cursor::new(data)),
-            };
-            let res = self.raft.install_full_snapshot(vote, snapshot).await;
-            let payload = serde_json::to_vec(&res).map_err(|e| e.to_string())?;
-            Ok((net::MSG_RAFT_SNAPSHOT_RESP, payload))
+        } else if ty == net::MSG_RAFT_SNAPSHOT_CHUNK_REQ {
+            self.handle_snapshot_chunk(body).await
         } else {
             Err(format!("unknown raft rpc frame type {ty}"))
         }
@@ -4249,6 +4912,21 @@ pub async fn start_raft_node(
     if let Some(wal) = state.wal() {
         wal.sync()?;
     }
+    // Snap1: sweep orphaned snapshot package files from a crashed
+    // previous process (`<root>/.snapshots/*.pkg`). No transfer can
+    // be in flight yet (this process owns the root, Raft not started),
+    // and live packages are held by this process's RAII handles only.
+    if let Some(root) = engine.root() {
+        let snap_dir = root.join(".snapshots");
+        if let Ok(rd) = std::fs::read_dir(&snap_dir) {
+            for entry in rd.flatten() {
+                let path = entry.path();
+                if path.extension().is_some_and(|x| x == "pkg") {
+                    let _ = std::fs::remove_file(&path);
+                }
+            }
+        }
+    }
     // Design §2.4 step 4 (Raft form): truncate still-open tx tails
     // above the persisted blocked `applied_seq` before visible
     // seeding / SM re-apply, and pin the blocked watermark so no
@@ -4316,6 +4994,14 @@ pub async fn start_raft_node(
         // sizes and keeps log-based follower catch-up available
         // longer (purge is snapshot-gated).
         snapshot_policy: SnapshotPolicy::LogsSinceLast(5000),
+        // Snap1: the old Openraft default (200 ms) was shorter than
+        // most real installs (package validation + root swap happen
+        // inside the final chunk's RPC), so slow followers looked
+        // failed and the leader resent the whole snapshot in a loop.
+        // 120 s covers a multi-GiB install on a slow disk with large
+        // headroom while remaining far below operator timescales.
+        install_snapshot_timeout: install_snapshot_timeout_ms(),
+        snapshot_max_chunk_size: snapshot_chunk_bytes() as u64,
         replication_lag_threshold: 1000,
         max_in_snapshot_log_to_keep: 100,
         max_payload_entries: 300,
@@ -4368,6 +5054,7 @@ pub async fn start_raft_node(
         failed_reason: Arc::clone(&failed_reason),
         meta: Arc::clone(&meta),
         watcher_iters: Arc::clone(&watcher_iters),
+        snapshot_recv: Mutex::new(None),
     });
     engine.set_raft_runtime(Arc::clone(&runtime));
     bridge_loop(
@@ -5502,5 +6189,125 @@ mod tests {
             2,
             "the applied prefix must be noted before the failure"
         );
+    }
+
+    // ---- snap1: snapshot package v2 framing (fail-closed) ----
+
+    fn snap1_test_manifest(
+        entries: Vec<crate::repl::snapshot::SnapshotEntry>,
+    ) -> crate::repl::snapshot::SnapshotManifest {
+        crate::repl::snapshot::SnapshotManifest {
+            seq: 1,
+            term: 1,
+            entries,
+            visible: Vec::new(),
+            open_tx: Vec::new(),
+            tables: Vec::new(),
+            base_record_crc: None,
+            missing_columns: Vec::new(),
+        }
+    }
+
+    fn snap1_write_pkg(dir: &Path) -> PathBuf {
+        let staged = dir.join("staged");
+        std::fs::create_dir_all(&staged).expect("staged dir");
+        // Boundary cases: an empty file and a multi-buffer file.
+        let big: Vec<u8> = (0..700_000u32).map(|i| (i % 251) as u8).collect();
+        std::fs::write(staged.join("empty.bin"), b"").expect("write empty");
+        std::fs::write(staged.join("big.bin"), &big).expect("write big");
+        let manifest = snap1_test_manifest(vec![
+            crate::repl::snapshot::SnapshotEntry {
+                path: "empty.bin".into(),
+                len: 0,
+                crc: crate::partition::crc32c_fast(b""),
+            },
+            crate::repl::snapshot::SnapshotEntry {
+                path: "big.bin".into(),
+                len: big.len() as u64,
+                crc: crate::partition::crc32c_fast(&big),
+            },
+        ]);
+        let pkg = dir.join("pkg.esyosnp2");
+        let total = package_snapshot_file(&staged, &manifest, &pkg).expect("package");
+        assert_eq!(total, std::fs::metadata(&pkg).expect("pkg meta").len());
+        pkg
+    }
+
+    #[test]
+    fn snap1_package_roundtrip_validates() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let pkg = snap1_write_pkg(dir.path());
+        validate_package_file(&pkg).expect("fresh package must validate");
+    }
+
+    #[test]
+    fn snap1_package_truncated_is_refused() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let pkg = snap1_write_pkg(dir.path());
+        let len = std::fs::metadata(&pkg).expect("meta").len();
+        let f = std::fs::OpenOptions::new()
+            .write(true)
+            .open(&pkg)
+            .expect("open");
+        f.set_len(len - 1).expect("truncate");
+        assert!(
+            validate_package_file(&pkg).is_err(),
+            "truncated package must be refused"
+        );
+    }
+
+    #[test]
+    fn snap1_package_corrupt_byte_is_refused() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let pkg = snap1_write_pkg(dir.path());
+        let mut bytes = std::fs::read(&pkg).expect("read pkg");
+        let last = bytes.len() - 1;
+        bytes[last] ^= 0xFF;
+        std::fs::write(&pkg, &bytes).expect("rewrite pkg");
+        assert!(
+            validate_package_file(&pkg).is_err(),
+            "corrupted file body must fail its CRC check"
+        );
+    }
+
+    #[test]
+    fn snap1_package_bad_version_and_magic_are_refused() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let pkg = snap1_write_pkg(dir.path());
+        let orig = std::fs::read(&pkg).expect("read pkg");
+        // Version mismatch (bytes 8..12).
+        let mut bad = orig.clone();
+        bad[8] = 99;
+        std::fs::write(&pkg, &bad).expect("rewrite");
+        assert!(validate_package_file(&pkg).is_err(), "bad version refused");
+        // Bad magic (bytes 0..8) — e.g. a v1 package file.
+        let mut bad = orig;
+        bad[0] = b'X';
+        std::fs::write(&pkg, &bad).expect("rewrite");
+        assert!(validate_package_file(&pkg).is_err(), "bad magic refused");
+    }
+
+    #[test]
+    fn snap1_chunk_crc_detects_flipped_data_byte() {
+        // Mirror of the wire chunk CRC (offset||total||flags||data):
+        // the sender's fault hook flips a byte after computing it and
+        // the receiver must see a mismatch.
+        let offset: u64 = 0;
+        let total: u64 = 10;
+        let flags: u8 = 3;
+        let mut data = b"0123456789".to_vec();
+        let mut h = crate::partition::Crc32cStream::new();
+        h.update(&offset.to_le_bytes());
+        h.update(&total.to_le_bytes());
+        h.update(&[flags]);
+        h.update(&data);
+        let good = h.finish();
+        data[9] ^= 0xFF;
+        let mut h2 = crate::partition::Crc32cStream::new();
+        h2.update(&offset.to_le_bytes());
+        h2.update(&total.to_le_bytes());
+        h2.update(&[flags]);
+        h2.update(&data);
+        assert_ne!(h2.finish(), good, "flipped chunk byte must change CRC");
     }
 }
