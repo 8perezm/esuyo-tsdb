@@ -556,7 +556,7 @@ impl MemColumn {
     /// ALTER ADD COLUMN / missing-column fill for mem tables (§4.6).
     pub(crate) fn filled(def: &ColumnDef, n: usize, symbol_idx: Option<u32>) -> Self {
         match def.ty {
-            ColumnType::Bool => MemColumn::Bool(vec![0; n]),
+            ColumnType::Bool => MemColumn::Bool(vec![crate::types::BOOL_NULL; n]),
             ColumnType::Short => MemColumn::Short(vec![crate::types::SHORT_NULL; n]),
             ColumnType::Int => MemColumn::Int(vec![crate::types::INT_NULL; n]),
             ColumnType::Long => MemColumn::Long(vec![crate::types::LONG_NULL; n]),
@@ -4421,11 +4421,8 @@ pub(crate) fn build_disk_columns(
             ColumnType::Bool => ColumnData::Bool(
                 rows.iter()
                     .map(|row| match &row[idx] {
-                        Value::Bool(b) => Ok(if *b { 1 } else { 0 }),
-                        Value::Null => Err(Error::TypeError(format!(
-                            "cannot insert NULL into BOOLEAN column {:?}",
-                            def.name
-                        ))),
+                        Value::Bool(b) => Ok(crate::types::bool_to_stored(Some(*b))),
+                        Value::Null => Ok(crate::types::BOOL_NULL),
                         other => Err(Error::TypeError(format!(
                             "cannot insert {} into BOOLEAN column {:?}",
                             value_desc(other),
@@ -4610,11 +4607,8 @@ fn build_mem_columns_interner(
             ColumnType::Bool => MemColumn::Bool(
                 rows.iter()
                     .map(|row| match &row[idx] {
-                        Value::Bool(b) => Ok(if *b { 1 } else { 0 }),
-                        Value::Null => Err(Error::TypeError(format!(
-                            "cannot insert NULL into BOOLEAN column {:?}",
-                            def.name
-                        ))),
+                        Value::Bool(b) => Ok(crate::types::bool_to_stored(Some(*b))),
+                        Value::Null => Ok(crate::types::BOOL_NULL),
                         other => Err(Error::TypeError(format!(
                             "cannot insert {} into BOOLEAN column {:?}",
                             value_desc(other),

@@ -394,6 +394,88 @@ fn catalog_views_have_real_rows() {
     assert!(attacl.contains("colr=r/esuyo"), "attacl: {attacl}");
 }
 
+/// A restricted role must see only
+/// its granted tables in `information_schema.tables` /
+/// `information_schema.columns`, matching PG, while `pg_class` /
+/// `pg_attribute` stay world-readable there too. Before the fix the
+/// restricted role saw the ungranted table `secret_t` (and its
+/// `secret_col` column) in both information_schema views.
+#[test]
+fn information_schema_filtered_for_restricted_role() {
+    let e = seeded();
+    e.execute("CREATE TABLE secret_t (id LONG, secret_col TEXT)")
+        .unwrap();
+    e.execute("CREATE ROLE alice LOGIN PASSWORD 'Str0ng!Passw0rd'")
+        .unwrap();
+    e.execute("GRANT SELECT ON t TO alice").unwrap();
+
+    // restricted role: granted table visible, ungranted hidden
+    let r = e
+        .execute_as_user(
+            "SELECT table_name FROM information_schema.tables WHERE table_schema = 'public' ORDER BY table_name",
+            9701,
+            "alice",
+        )
+        .unwrap();
+    let names: Vec<Option<String>> = rows_text(&r)
+        .into_iter()
+        .map(|row| row[0].clone())
+        .collect();
+    assert!(
+        names.iter().any(|n| n.as_deref() == Some("t")),
+        "granted table t visible: {names:?}"
+    );
+    assert!(
+        !names.iter().any(|n| n.as_deref() == Some("secret_t")),
+        "ungranted table secret_t must be hidden: {names:?}"
+    );
+
+    let r = e
+        .execute_as_user(
+            "SELECT table_name, column_name FROM information_schema.columns WHERE table_schema = 'public' ORDER BY table_name, ordinal_position",
+            9701,
+            "alice",
+        )
+        .unwrap();
+    let rows = rows_text(&r);
+    assert!(
+        rows.iter().any(|row| row[0].as_deref() == Some("t")),
+        "granted columns visible: {rows:?}"
+    );
+    assert!(
+        !rows.iter().any(|row| row[0].as_deref() == Some("secret_t")),
+        "ungranted columns must be hidden: {rows:?}"
+    );
+
+    // pg_class / pg_attribute remain world-readable, as in PostgreSQL
+    let r = e
+        .execute_as_user(
+            "SELECT relname FROM pg_class WHERE relname = 'secret_t'",
+            9701,
+            "alice",
+        )
+        .unwrap();
+    let rows = rows_text(&r);
+    assert_eq!(
+        rows[0][0].as_deref(),
+        Some("secret_t"),
+        "pg_class stays readable: {rows:?}"
+    );
+
+    // the bootstrap superuser still sees everything
+    let r = e
+        .execute("SELECT table_name FROM information_schema.tables WHERE table_schema = 'public' ORDER BY table_name")
+        .unwrap();
+    let names: Vec<Option<String>> = rows_text(&r)
+        .into_iter()
+        .map(|row| row[0].clone())
+        .collect();
+    assert!(
+        names.iter().any(|n| n.as_deref() == Some("secret_t")),
+        "superuser sees secret_t: {names:?}"
+    );
+}
+
 #[test]
 fn persistence_across_restart() {
     let dir = tempfile::tempdir().unwrap();

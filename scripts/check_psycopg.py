@@ -304,16 +304,28 @@ def main():
     conn.commit()
     conn.autocommit = True
 
-    # --- server-side cursors need DECLARE, which we reject (0A000) -------
-    # psycopg's conn.cursor(name=...) issues DECLARE ... CURSOR FOR ...;
-    # streaming is instead done via fetchmany / portal suspension.
+    # --- server-side cursors: DECLARE works inside a transaction block ---
+    # psycopg's conn.cursor(name=...) issues DECLARE ... CURSOR FOR ...; in
+    # autocommit mode PostgreSQL refuses it with 25P01, and so do we.
     try:
         with conn.cursor(name="srv") as scur:
             scur.execute("SELECT qty FROM trades ORDER BY ts")
             scur.fetchone()
-        check("DECLARE rejected 0A000", False)
-    except psycopg.errors.FeatureNotSupported as e:
-        check("DECLARE rejected 0A000", e.sqlstate == "0A000", f"sqlstate={e.sqlstate}")
+        check("DECLARE outside a transaction rejected 25P01", False)
+    except psycopg.errors.NoActiveSqlTransaction as e:
+        check(
+            "DECLARE outside a transaction rejected 25P01",
+            e.sqlstate == "25P01",
+            f"sqlstate={e.sqlstate}",
+        )
+    conn.autocommit = False
+    with conn.cursor(name="srv_tx") as scur:
+        scur.execute("SELECT qty FROM trades ORDER BY ts")
+        first = scur.fetchone()
+        rest = scur.fetchmany(2)
+    check("named cursor inside a transaction", first[0] == 100 and len(rest) >= 1)
+    conn.commit()
+    conn.autocommit = True
     cur.execute("SELECT qty FROM trades ORDER BY ts LIMIT 1")
     check("client cursor after DECLARE error", cur.fetchone()[0] == 100)
 
