@@ -19,7 +19,8 @@ Everything the owner changes from time to time is in this table. No other file, 
 | Review model | `opencode-go/hy4-flash` (`#high`) | 2026-12-17 | "Use hy4 for reviews" |
 | Last-resort model | `opencode-go/deepseek-v4.1-flash` (weekday starts only 04-06 and 10-01 UTC; weekends any time) | 2026-12-17 | "Use DeepSeek as a last resort"; not used on 2026-12-17 |
 | Approved machines | dev-02 (server), the laptop, dev-03 (details in `worker-rules/MACHINES.md`) | 2026-12-17 | |
-| Server disk floor | exactly 20 GB free, never raised | 2026-12-16 | |
+| Server disk floor | exactly 20 GB free, never raised | 2026-12-16 | About 154 GB free on 2026-12-18 after the owner agreed old generated comparison data could go |
+| **Full test suites at once on the server** | **3** | 2026-12-18 | Was 2 because each build takes about 9 GB and the disk was tight; raised when the old comparison data (112 GB) was deleted. Not more than 3: the timing-sensitive tests flake above about 20 test threads on 20 cores |
 
 **How a change of the worker count works.**
 - **Raising** (for example 6 to 8): the leader launches the extra workers immediately from the queue (reviews of finished branches first, then new jobs), checking that the machines can take them (load, suite slots, disk) and says so if they cannot.
@@ -27,7 +28,7 @@ Everything the owner changes from time to time is in this table. No other file, 
 - **The scheduled check** (every 30 minutes) tells the leader to read this table for the target. The leader compares the live count with it at every check and every finish, and refills or holds accordingly.
 - The leader records every change in the change log below, and updates the private orchestration notes and the memory index in the same step.
 
-Change log: 2026-12-16 4 workers; 2026-12-17 6 workers; 2026-12-18 settings moved into this table.
+Change log: 2026-12-16 4 workers; 2026-12-17 6 workers; 2026-12-18 settings moved into this table; 2026-12-18 server suite slots 2 to 3 (disk space freed).
 
 ## 1. Roles
 
