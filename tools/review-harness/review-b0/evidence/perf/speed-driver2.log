@@ -1,0 +1,42 @@
+load at start: 4.21 4.99 4.10
+=== insert1 ===
+  s-insert1-1 {"shape": "insert1", "tag": "s-insert1-1", "binary": "bin-split", "seconds": 5.5, "iterations": 57553, "rate": 10464.0}
+  m-insert1-2 {"shape": "insert1", "tag": "m-insert1-2", "binary": "bin-pristine", "seconds": 5.5, "iterations": 57910, "rate": 10529.1}
+  s-insert1-3 {"shape": "insert1", "tag": "s-insert1-3", "binary": "bin-split", "seconds": 5.5, "iterations": 57186, "rate": 10397.4}
+  m-insert1-4 {"shape": "insert1", "tag": "m-insert1-4", "binary": "bin-pristine", "seconds": 5.5, "iterations": 53254, "rate": 9682.4}
+  s-insert1-5 {"shape": "insert1", "tag": "s-insert1-5", "binary": "bin-split", "seconds": 5.5, "iterations": 57273, "rate": 10413.3}
+  m-insert1-6 {"shape": "insert1", "tag": "m-insert1-6", "binary": "bin-pristine", "seconds": 5.5, "iterations": 57709, "rate": 10492.5}
+  s-insert1-7 {"shape": "insert1", "tag": "s-insert1-7", "binary": "bin-split", "seconds": 5.5, "iterations": 77912, "rate": 14165.7}
+=== copy1m ===
+  s-copy1m-1 {"shape": "copy1m", "tag": "s-copy1m-1", "binary": "bin-split", "seconds": 6.494, "iterations": 600000, "rate": 92390.7}
+  m-copy1m-2 {"shape": "copy1m", "tag": "m-copy1m-2", "binary": "bin-pristine", "seconds": 7.299, "iterations": 600000, "rate": 82201.5}
+  s-copy1m-3 {"shape": "copy1m", "tag": "s-copy1m-3", "binary": "bin-split", "seconds": 7.526, "iterations": 600000, "rate": 79718.4}
+  m-copy1m-4 {"shape": "copy1m", "tag": "m-copy1m-4", "binary": "bin-pristine", "seconds": 5.976, "iterations": 600000, "rate": 100405.4}
+  s-copy1m-5 {"shape": "copy1m", "tag": "s-copy1m-5", "binary": "bin-split", "seconds": 7.196, "iterations": 800000, "rate": 111166.0}
+  m-copy1m-6 {"shape": "copy1m", "tag": "m-copy1m-6", "binary": "bin-pristine", "seconds": 6.922, "iterations": 800000, "rate": 115579.0}
+  s-copy1m-7 {"shape": "copy1m", "tag": "s-copy1m-7", "binary": "bin-split", "seconds": 5.544, "iterations": 600000, "rate": 108230.7}
+=== point_simple ===
+  s-point_simple-1 {"shape": "point_simple", "tag": "s-point_simple-1", "binary": "bin-split", "seconds": 5.5, "iterations": 6009, "rate": 1092.5}
+  m-point_simple-2 {"shape": "point_simple", "tag": "m-point_simple-2", "binary": "bin-pristine", "seconds": 5.501, "iterations": 5982, "rate": 1087.5}
+  s-point_simple-3 {"shape": "point_simple", "tag": "s-point_simple-3", "binary": "bin-split", "seconds": 5.5, "iterations": 5631, "rate": 1023.8}
+  m-point_simple-4 {"shape": "point_simple", "tag": "m-point_simple-4", "binary": "bin-pristine", "seconds": 5.5, "iterations": 6079, "rate": 1105.3}
+  s-point_simple-5 {"shape": "point_simple", "tag": "s-point_simple-5", "binary": "bin-split", "seconds": 5.501, "iterations": 5983, "rate": 1087.7}
+  m-point_simple-6 {"shape": "point_simple", "tag": "m-point_simple-6", "binary": "bin-pristine", "seconds": 5.5, "iterations": 5984, "rate": 1087.9}
+  s-point_simple-7 {"shape": "point_simple", "tag": "s-point_simple-7", "binary": "bin-split", "seconds": 5.5, "iterations": 6080, "rate": 1105.4}
+=== agg ===
+  s-agg-1 {"shape": "agg", "tag": "s-agg-1", "binary": "bin-split", "seconds": 5.503, "iterations": 866, "rate": 157.4}
+  m-agg-2 {"shape": "agg", "tag": "m-agg-2", "binary": "bin-pristine", "seconds": 5.502, "iterations": 908, "rate": 165.0}
+  s-agg-3 {"shape": "agg", "tag": "s-agg-3", "binary": "bin-split", "seconds": 5.501, "iterations": 910, "rate": 165.4}
+  m-agg-4 {"shape": "agg", "tag": "m-agg-4", "binary": "bin-pristine", "seconds": 5.502, "iterations": 931, "rate": 169.2}
+  s-agg-5 {"shape": "agg", "tag": "s-agg-5", "binary": "bin-split", "seconds": 5.503, "iterations": 907, "rate": 164.8}
+  m-agg-6 {"shape": "agg", "tag": "m-agg-6", "binary": "bin-pristine", "seconds": 5.504, "iterations": 898, "rate": 163.2}
+  s-agg-7 {"shape": "agg", "tag": "s-agg-7", "binary": "bin-split", "seconds": 5.502, "iterations": 861, "rate": 156.5}
+=== control: pristine vs pristine, insert1 ===
+  ctrl-1 {"shape": "insert1", "tag": "ctrl-1", "binary": "bin-pristine", "seconds": 5.5, "iterations": 80153, "rate": 14573.2}
+  ctrl-2 {"shape": "insert1", "tag": "ctrl-2", "binary": "bin-pristine", "seconds": 5.5, "iterations": 78651, "rate": 14300.1}
+  ctrl-3 {"shape": "insert1", "tag": "ctrl-3", "binary": "bin-pristine", "seconds": 5.5, "iterations": 80274, "rate": 14595.2}
+  ctrl-4 {"shape": "insert1", "tag": "ctrl-4", "binary": "bin-pristine", "seconds": 5.5, "iterations": 80882, "rate": 14705.7}
+  ctrl-5 {"shape": "insert1", "tag": "ctrl-5", "binary": "bin-pristine", "seconds": 5.5, "iterations": 79631, "rate": 14478.2}
+  ctrl-6 {"shape": "insert1", "tag": "ctrl-6", "binary": "bin-pristine", "seconds": 5.5, "iterations": 82099, "rate": 14927.0}
+  ctrl-7 {"shape": "insert1", "tag": "ctrl-7", "binary": "bin-pristine", "seconds": 5.5, "iterations": 79752, "rate": 14500.2}
+SPEED_DONE

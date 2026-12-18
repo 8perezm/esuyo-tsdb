@@ -148,8 +148,16 @@ struct Cluster {
 impl Cluster {
     /// Start `n` pristine nodes (ids 1..=n) as one Raft cluster whose
     /// initial membership is exactly those nodes.
+    ///
+    /// Ports are allocated by binding port 0 (slowcpu1): every repl
+    /// listener is started FIRST on `127.0.0.1:0`, the OS-assigned
+    /// address is learned from the handle, and only then are the Raft
+    /// runtimes started with the real peer addresses. The previous
+    /// bind-probe-drop-rebind scheme (`free_addr`) raced itself when
+    /// two suites ran on one machine: the probed port was released,
+    /// another suite could take it, and this node's listener then
+    /// failed (or, worse, the retry loop waited out its 15s).
     async fn start(n: usize) -> Cluster {
-        let mut peers: Vec<(u64, String)> = Vec::new();
         let mut nodes: Vec<Node> = Vec::new();
         for i in 0..n {
             let id = (i + 1) as u64;
@@ -157,15 +165,14 @@ impl Cluster {
             let root = dir.path().join("data");
             std::fs::create_dir_all(&root).expect("root");
             let (engine, state) = make_engine(&root, id);
-            let raft_addr = free_addr();
-            peers.push((id, raft_addr.clone()));
             nodes.push(Node {
                 id,
                 _dir: dir,
                 root,
                 engine: Some(engine),
                 state: Some(state),
-                raft_addr,
+                // Filled in by `start_listener` from the port-0 bind.
+                raft_addr: String::new(),
                 secret: Some(SECRET.to_vec()),
                 node_handle: None,
                 runtime: None,
@@ -173,46 +180,53 @@ impl Cluster {
         }
         let mut cluster = Cluster { nodes };
         for idx in 0..cluster.nodes.len() {
-            cluster.start_runtime(idx, &peers).await;
+            cluster.start_listener(idx).await;
+        }
+        let peers: Vec<(u64, String)> = cluster
+            .nodes
+            .iter()
+            .map(|node| (node.id, node.raft_addr.clone()))
+            .collect();
+        for idx in 0..cluster.nodes.len() {
+            cluster.start_raft(idx, &peers).await;
         }
         cluster
     }
 
-    async fn start_runtime(&mut self, idx: usize, peers: &[(u64, String)]) {
-        // (Re)bind the repl listener (retry: a socket we just aborted
-        // may linger in TIME_WAIT for a moment), then start Raft.
+    /// Bind this node's repl listener on port 0 and record the
+    /// OS-assigned address as its Raft address. Binding port 0 can
+    /// never collide with another suite's listener (slowcpu1: the
+    /// old probe-drop-rebind scheme could, when two suites ran on
+    /// one machine).
+    async fn start_listener(&mut self, idx: usize) {
+        let node = &self.nodes[idx];
+        let handle = start_node(
+            node.eng(),
+            node.st(),
+            NodeConfig {
+                allow_insecure_loopback: false,
+                secret: node.secret.clone(),
+                listen_addr: Some("127.0.0.1:0".to_string()),
+                follow_addr: None,
+            },
+        )
+        .await
+        .expect("repl listener on port 0");
+        let addr = handle
+            .repl_addr()
+            .expect("listener bound address")
+            .to_string();
+        let node = &mut self.nodes[idx];
+        node.raft_addr = addr;
+        node.node_handle = Some(handle);
+    }
+
+    async fn start_raft(&mut self, idx: usize, peers: &[(u64, String)]) {
         let peers: Vec<(u64, String)> = peers.to_vec();
-        let (mut handle, id, raft_addr, secret) = {
+        let (id, secret) = {
             let node = &self.nodes[idx];
-            (None, node.id, node.raft_addr.clone(), node.secret.clone())
+            (node.id, node.secret.clone())
         };
-        let mut last_err = String::new();
-        for _attempt in 0..150 {
-            let node = &self.nodes[idx];
-            let res = start_node(
-                node.eng(),
-                node.st(),
-                NodeConfig {
-                    allow_insecure_loopback: false,
-                    secret: secret.clone(),
-                    listen_addr: Some(raft_addr.clone()),
-                    follow_addr: None,
-                },
-            )
-            .await;
-            match res {
-                Ok(h) => {
-                    handle = Some(h);
-                    break;
-                }
-                Err(e) => {
-                    last_err = e.to_string();
-                    tokio::time::sleep(Duration::from_millis(100)).await;
-                }
-            }
-        }
-        let handle =
-            handle.unwrap_or_else(|| panic!("repl listener start addr={raft_addr}: {last_err}"));
         let node = &self.nodes[idx];
         let rcfg = RaftConfig {
             raft_id: id,
@@ -232,7 +246,6 @@ impl Cluster {
             .await
             .expect("start raft node");
         let node = &mut self.nodes[idx];
-        node.node_handle = Some(handle);
         node.runtime = Some(runtime);
     }
 
@@ -248,26 +261,27 @@ impl Cluster {
         let root = dir.path().join("data");
         std::fs::create_dir_all(&root).expect("root");
         let (engine, state) = make_engine(&root, id);
-        let raft_addr = free_addr();
         self.nodes.push(Node {
             id,
             _dir: dir,
             root,
             engine: Some(engine),
             state: Some(state),
-            raft_addr: raft_addr.clone(),
+            // Filled in by `start_listener` from the port-0 bind.
+            raft_addr: String::new(),
             secret: Some(SECRET.to_vec()),
             node_handle: None,
             runtime: None,
         });
         let idx = self.nodes.len() - 1;
+        self.start_listener(idx).await;
         let mut peers: Vec<(u64, String)> = self
             .nodes
             .iter()
             .map(|n| (n.id, n.raft_addr.clone()))
             .collect();
         peers.sort_by_key(|(id, _)| *id);
-        self.start_runtime(idx, &peers).await;
+        self.start_raft(idx, &peers).await;
         idx
     }
 

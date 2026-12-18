@@ -141,6 +141,51 @@ impl RawConn {
         self.stream.write_all(&bytes).await.expect("send");
     }
 
+    /// Cap the client receive buffer well below the autotuned
+    /// maximum (slowcpu1). The stalled-stream tests stop reading and rely on
+    /// the producer blocking in `send_chunk` once in-flight capacity
+    /// (8-chunk channel + socket buffers) is exhausted. With the
+    /// default autotuned receive buffer (up to 32 MB via
+    /// `tcp_rmem` on some hosts) a 100k-row result fits entirely in
+    /// buffers and the producer *completes* before the 200 ms
+    /// statement timeout fires — observed on dev-02 as a full
+    /// successful SELECT where 57014 was expected. An explicit
+    /// `SO_RCVBUF` also disables autotuning. Combined with the wide
+    /// `seed_padded` rows, in-flight capacity (~channel 32768 rows +
+    /// ~4 MB send buffer + ~1-2 MB receive buffer) is structurally
+    /// far below the result size, so the producer must stall and
+    /// poll the cancel token — on any machine speed. The cap is
+    /// 1 MiB rather than the kernel minimum because a sub-MSS
+    /// window makes the post-stall drain crawl under delayed ACKs
+    /// (observed: 20 s drain timeout on dev-02 at 4096).
+    fn shrink_recv_buffer(&self) {
+        #[cfg(unix)]
+        {
+            use std::os::fd::AsRawFd;
+            let size: libc::c_int = 1 << 20;
+            let rc = unsafe {
+                libc::setsockopt(
+                    self.stream.as_raw_fd(),
+                    libc::SOL_SOCKET,
+                    libc::SO_RCVBUF,
+                    (&size as *const libc::c_int).cast::<libc::c_void>(),
+                    std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+                )
+            };
+            assert_eq!(
+                rc,
+                0,
+                "SO_RCVBUF shrink failed: {}",
+                std::io::Error::last_os_error()
+            );
+        }
+        #[cfg(not(unix))]
+        {
+            // No setsockopt here; the wide seed rows still keep the
+            // result far larger than channel + default buffers.
+        }
+    }
+
     /// Read until ReadyForQuery, returning every message.
     async fn drain(&mut self) -> Vec<(u8, Vec<u8>)> {
         let mut out = Vec::new();
@@ -161,6 +206,43 @@ impl RawConn {
 
     async fn simple_query(&mut self, sql: &str) -> Vec<(u8, Vec<u8>)> {
         self.roundtrip(&[frame(b'Q', &cstr(sql))]).await
+    }
+}
+
+/// Read until the stream is provably running: RowDescription (`T`)
+/// is sent only after the backend has read the Query message, armed
+/// the statement's cancel/timeout token and created the stream, so
+/// its receipt proves the token is registered. Returns the instant
+/// `T` arrived (statement-start anchor). Tests below used fixed
+/// sleeps from Query-send instead, which race statement start on a
+/// loaded machine: a CancelRequest fired before the backend reads
+/// the Query is dropped (no token registered, cycle not yet in
+/// flight), and a 200ms statement timeout measured from send may
+/// not have fired at all by drain time (observed on the server:
+/// full SELECT 100000 success where 57014 was expected). Only `T`
+/// is required, not a DataRow: under load the timeout may legitimately
+/// fire before the first chunk, and that error must stay buffered
+/// for the drain assertion.
+async fn wait_stream_started(reader: &mut RawConn) -> Instant {
+    assert_eq!(
+        reader.read_msg().await.0,
+        b'T',
+        "RowDescription proves statement started"
+    );
+    Instant::now()
+}
+
+/// Wait until `dur` has elapsed since `anchor` (polling, so the
+/// bound is a deadline on a condition — the server-side timeout
+/// clock, which starts at arming, i.e. before `anchor` — never a
+/// sleep measured from client-side Query send).
+async fn wait_elapsed_since(anchor: Instant, dur: Duration) {
+    loop {
+        let remaining = dur.saturating_sub(anchor.elapsed());
+        if remaining.is_zero() {
+            return;
+        }
+        tokio::time::sleep(remaining.min(Duration::from_millis(10))).await;
     }
 }
 
@@ -217,6 +299,16 @@ fn error_code(msgs: &[(u8, Vec<u8>)]) -> Option<String> {
 }
 
 fn seed(engine: &Arc<Engine>, table: &str, rows: usize) {
+    seed_padded(engine, table, rows, 0);
+}
+
+/// Like `seed`, but each row's `pad` is `pad_len` filler chars plus
+/// the row index (the plain `pad-{i}` form when `pad_len == 0`).
+/// The stalled-stream tests use wide rows (~175 wire bytes/row at
+/// pad_len 128) so the result is structurally larger than every
+/// in-flight buffer combined — see `shrink_recv_buffer`.
+fn seed_padded(engine: &Arc<Engine>, table: &str, rows: usize, pad_len: usize) {
+    let filler = "x".repeat(pad_len);
     engine
         .execute(&format!("CREATE TABLE {table} (ts TIMESTAMP, sym SYMBOL, px DOUBLE, qty LONG, pad TEXT) CLUSTER BY (sym)"))
         .expect("create");
@@ -224,13 +316,17 @@ fn seed(engine: &Arc<Engine>, table: &str, rows: usize) {
         let end = (base + 5000).min(rows);
         let vals = (base..end)
             .map(|i| {
+                let pad = if pad_len > 0 {
+                    format!("{filler}-{i}")
+                } else {
+                    format!("pad-{i}")
+                };
                 format!(
-                    "('2026-12-11 10:{:02}:{:02}', 'S{}', {}.0, {}, 'pad-{}')",
+                    "('2026-12-11 10:{:02}:{:02}', 'S{}', {}.0, {}, '{pad}')",
                     (i / 60) % 60,
                     i % 60,
                     i % 4,
                     i % 4,
-                    i,
                     i
                 )
             })
@@ -609,7 +705,13 @@ async fn stalled_stream_statement_timeout_frees_blocking_thread() {
     let _slots = STREAM_SLOTS.lock().await;
     let dir = tempfile::tempdir().expect("tempdir");
     let engine = Arc::new(Engine::open(dir.path()).expect("open disk engine"));
-    seed(&engine, "s_tmo", 100_000);
+    // Wide rows (~175 wire bytes each, ~26 MB total): with the
+    // reader's receive buffer capped below, in-flight capacity
+    // (32768-row channel + ~4 MB send buffer + ~1-2 MB receive
+    // buffer ≈ 65k rows) is far below the result size, so the
+    // producer must stall in `send_chunk` polling the token. The
+    // stall is structural, not a race against the 200 ms timeout.
+    seed_padded(&engine, "s_tmo", 150_000, 128);
     let server = start(
         engine,
         PgConfig {
@@ -623,6 +725,7 @@ async fn stalled_stream_statement_timeout_frees_blocking_thread() {
     let addr = server.local_addr();
 
     let mut reader = RawConn::connect(addr).await;
+    reader.shrink_recv_buffer();
     let set = reader.simple_query("SET statement_timeout = '200ms'").await;
     assert!(error_code(&set).is_none(), "{set:?}");
     reader
@@ -631,10 +734,17 @@ async fn stalled_stream_statement_timeout_frees_blocking_thread() {
             &cstr("SELECT ts, pad FROM s_tmo WHERE qty >= 0"),
         )])
         .await;
-    // Deliberately do not read: the 8-deep bounded channel fills and
-    // the producer waits for the client.
-
-    tokio::time::sleep(Duration::from_millis(700)).await;
+    // Wait until the statement is provably running (arming precedes
+    // RowDescription), then deliberately stop reading: the 8-deep
+    // bounded channel fills and the producer waits for the client.
+    let started = wait_stream_started(&mut reader).await;
+    // The 200ms statement_timeout clock started at arming (before
+    // `started`); the producer polls the token every 2ms while
+    // blocked on the full channel, and its exit is not observable
+    // without reading (which would un-stall it). So the condition
+    // waited on is elapsed-since-statement-start with a 10x margin
+    // over the timeout, not a fixed sleep from Query send.
+    wait_elapsed_since(started, Duration::from_secs(2)).await;
 
     // A fresh connection must be able to write while the timed-out
     // stream's producer has exited and released its blocking slot.
@@ -663,7 +773,10 @@ async fn cancel_request_aborts_stalled_stream() {
     let _slots = STREAM_SLOTS.lock().await;
     let dir = tempfile::tempdir().expect("tempdir");
     let engine = Arc::new(Engine::open(dir.path()).expect("open disk engine"));
-    seed(&engine, "s_cancel", 100_000);
+    // Same structural stall guarantee as the timeout test above:
+    // wide rows + shrunk receive buffer mean the producer cannot
+    // finish before the cancel lands, however fast the machine is.
+    seed_padded(&engine, "s_cancel", 150_000, 128);
     let server = start(
         engine,
         PgConfig {
@@ -677,6 +790,7 @@ async fn cancel_request_aborts_stalled_stream() {
     let addr = server.local_addr();
 
     let mut reader = RawConn::connect(addr).await;
+    reader.shrink_recv_buffer();
     let (pid, secret) = (reader.pid, reader.secret);
     reader
         .send(&[frame(
@@ -684,9 +798,18 @@ async fn cancel_request_aborts_stalled_stream() {
             &cstr("SELECT ts, pad FROM s_cancel WHERE qty >= 0"),
         )])
         .await;
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    // Cancel only once the statement is provably running (token
+    // registered): a CancelRequest sent before the backend reads the
+    // Query is dropped, which is exactly how this test failed under
+    // load (drain returned a full successful SELECT 100000). Then
+    // stop reading so the producer stalls on the full channel.
+    let _started = wait_stream_started(&mut reader).await;
     send_cancel_request(addr, pid, secret).await;
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    // Cancel delivery to the backend's watcher has no ack; give the
+    // watcher a bounded interval anchored at the cancel send, then
+    // let the writer insert and the drain (both deadline-bounded
+    // conditions) gate the outcome.
+    wait_elapsed_since(Instant::now(), Duration::from_secs(1)).await;
 
     let mut writer = RawConn::connect(addr).await;
     let msgs = tokio::time::timeout(
@@ -710,7 +833,11 @@ async fn many_stalled_streams_do_not_stall_writers() {
     let _slots = STREAM_SLOTS.lock().await;
     let dir = tempfile::tempdir().expect("tempdir");
     let engine = Arc::new(Engine::open(dir.path()).expect("open disk engine"));
-    seed(&engine, "s_pool", 200_000);
+    // Wide-ish rows (~175 wire bytes each, ~26 MB total) plus a
+    // shrunk receive buffer per reader: producers stall
+    // structurally (~55k rows of in-flight capacity) instead of
+    // racing their 300 ms timeouts against buffer space.
+    seed_padded(&engine, "s_pool", 150_000, 128);
     let server = start(
         engine,
         PgConfig {
@@ -728,6 +855,7 @@ async fn many_stalled_streams_do_not_stall_writers() {
     let mut readers = Vec::new();
     for _ in 0..24 {
         let mut r = RawConn::connect(addr).await;
+        r.shrink_recv_buffer();
         let set = r.simple_query("SET statement_timeout = '300ms'").await;
         assert!(error_code(&set).is_none(), "{set:?}");
         r.send(&[frame(
@@ -735,9 +863,15 @@ async fn many_stalled_streams_do_not_stall_writers() {
             &cstr("SELECT ts, pad FROM s_pool WHERE qty >= 0"),
         )])
         .await;
+        // Prove each statement started (token armed) before the
+        // anchored wait below; a fixed sleep from Query send races
+        // statement start on a loaded machine.
+        assert_eq!(r.read_msg().await.0, b'T', "statement started");
         readers.push(r);
     }
-    tokio::time::sleep(Duration::from_millis(900)).await;
+    // 300ms statement_timeout arms before each RowDescription; wait
+    // 10x that from the last start anchor (deadline condition).
+    wait_elapsed_since(Instant::now(), Duration::from_secs(3)).await;
 
     // A query arriving while every producer slot is held by a stalled
     // reader is still answered.

@@ -1,0 +1,15 @@
+=== allfeat : cargo check --all-features --all-targets ===
+allfeat rc=0      Finished `dev` profile [unoptimized] target(s) in 54.71s
+=== default : cargo check --all-targets ===
+default rc=0      Finished `dev` profile [unoptimized] target(s) in 0.09s
+=== nodefault : cargo check --no-default-features --all-targets ===
+nodefault rc=0      Finished `dev` profile [unoptimized] target(s) in 0.09s
+=== nd_server : cargo check --no-default-features --features server --all-targets ===
+nd_server rc=0      Finished `dev` profile [unoptimized] target(s) in 0.09s
+=== nd_pgclient : cargo check --no-default-features --features pg-client --all-targets ===
+nd_pgclient rc=0      Finished `dev` profile [unoptimized] target(s) in 0.10s
+=== nd_fault : cargo check --no-default-features --features fault-inject --all-targets ===
+nd_fault rc=0      Finished `dev` profile [unoptimized] target(s) in 0.10s
+=== nd_server_fault : cargo check --no-default-features --features server,fault-inject --all-targets ===
+nd_server_fault rc=0      Finished `dev` profile [unoptimized] target(s) in 0.09s
+ALL_CHECKS_DONE

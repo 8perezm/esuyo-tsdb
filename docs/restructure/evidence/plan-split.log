@@ -1,0 +1,5 @@
+source: C:\Users\miguel\AppData\Local\Temp\opencode\dryrun-fix3\plan\src\sql\plan.rs  module: crate::sql::plan
+files written under: C:\Users\miguel\AppData\Local\Temp\opencode\dryrun-fix3\plan\src\sql\plan
+unmapped items -> rest: 82 (listed in C:\Users\miguel\AppData\Local\Temp\opencode\dryrun-fix3\plan\src\sql\plan.proof.json manifest / edits)
+LINE-MULTISET proof: PASS N=17914 source non-blank lines, 18099 after, added=190 removed=5 visibility_edits=138 path_rewrites=137
+ITEM-SET proof: PASS N=303 items before, 303 after
