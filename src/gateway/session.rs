@@ -27,8 +27,8 @@ use super::backend::{
     filter_options, BackendConn, BackendStartParams, CopyPump, PumpError, ReplayError,
 };
 use super::classify::{
-    classify_one, detect_virtual, extract_hint, split_statements, strip_leading_comments, Class,
-    Consistency, Hint, VirtualQuery,
+    classify_one, detect_virtual, extract_hint, session_authorization_target, split_statements,
+    strip_leading_comments, Class, Consistency, Hint, SessionAuthorization, VirtualQuery,
 };
 use super::proto::{
     self, md5_password_response, parse_bind, parse_close, parse_describe, parse_execute,
@@ -250,6 +250,12 @@ struct BatchPlan {
     /// Batch executes a write-class statement while the session's
     /// role is read-only (refused at the gateway with 42501).
     write_violation: bool,
+    /// Client-supplied `SET SESSION AUTHORIZATION` naming a user
+    /// other than the gateway-authenticated user, or a
+    /// DEFAULT/reset form that would restore the *backend* login
+    /// user (refused at the gateway with 42501; the gateway owns
+    /// client identity). Holds the offending target label.
+    identity_violation: Option<String>,
 }
 
 fn hash_str(s: &str) -> u64 {
@@ -1513,6 +1519,37 @@ fn combine(acc: RouteDecision, class: Class) -> RouteDecision {
 }
 
 impl Session {
+    /// Whether executing `sql` would change the client session's
+    /// identity to someone other than the gateway-authenticated
+    /// user. The gateway applies the authenticated role itself on
+    /// every backend connection (whose engine login user is the
+    /// backend user), so a forwarded `SET SESSION AUTHORIZATION
+    /// <backend-user>` / `... DEFAULT` / `RESET SESSION
+    /// AUTHORIZATION` would escalate the client to the backend
+    /// identity. Returns the offending target label when refused.
+    fn identity_violation_for(&self, sql: &str) -> Option<String> {
+        let client_user = self
+            .auth_user
+            .clone()
+            .unwrap_or_else(|| self.cfg.user.clone());
+        match session_authorization_target(sql)? {
+            SessionAuthorization::Named(name) => {
+                if name.eq_ignore_ascii_case(&client_user) {
+                    None
+                } else {
+                    Some(name)
+                }
+            }
+            SessionAuthorization::DefaultRestore => {
+                if self.cfg.backend_user.eq_ignore_ascii_case(&client_user) {
+                    None
+                } else {
+                    Some("DEFAULT".to_string())
+                }
+            }
+        }
+    }
+
     fn record_session_set(&mut self, sql: &str) {
         let trimmed = sql.trim().trim_end_matches(';').trim();
         if trimmed.is_empty() {
@@ -1698,6 +1735,9 @@ impl Session {
                         }
                         match self.statements.get(&stmt_name) {
                             Some(rec) => {
+                                if plan.identity_violation.is_none() {
+                                    plan.identity_violation = self.identity_violation_for(&rec.sql);
+                                }
                                 if matches!(
                                     rec.class,
                                     Class::Write | Class::Begin { read_only: false }
@@ -1751,6 +1791,9 @@ impl Session {
                         plan.decision = combine(plan.decision, Class::Read);
                     }
                     for piece in &pieces {
+                        if plan.identity_violation.is_none() {
+                            plan.identity_violation = self.identity_violation_for(piece);
+                        }
                         let c = classify_one(piece);
                         if matches!(c, Class::Write | Class::Begin { read_only: false }) {
                             saw_write = true;
@@ -2752,6 +2795,20 @@ impl Session {
         W: tokio::io::AsyncWrite + Unpin,
     {
         let plan = self.plan_batch(msgs);
+        if let Some(target) = &plan.identity_violation {
+            let _ = self
+                .respond_error(
+                    write,
+                    "42501",
+                    "ERROR",
+                    &format!(
+                        "permission denied to set session authorization \"{target}\" \
+                         (the gateway owns client identity)"
+                    ),
+                )
+                .await;
+            return;
+        }
         if plan.write_violation {
             let who = self
                 .auth_user

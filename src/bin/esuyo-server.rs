@@ -75,10 +75,11 @@ Options:
 
 Password: --password-file, else $ESUYO_PASSWORD. Required unless --auth trust.
 
-Admin: esuyo-server admin [--addr host:port] <status|promote|demote|compact|snapshot|add-node|remove-node> [arg]
+Admin: esuyo-server admin [--addr host:port] <status|promote|demote|compact|snapshot|add-node|remove-node|backup|restore|verify|verify-data|cluster> [arg]
        [--cluster-secret-file <path>] [--node-id <id>]
        (raft mode: promote/demote disabled; add-node takes <id>=<raft-addr>, remove-node takes <id>;
-        snapshot, add-node and remove-node are raft mode only)
+        snapshot, add-node and remove-node are raft mode only;
+        backup/restore/verify/verify-data/cluster are offline commands, detailed below)
 
 Offline clustering converter (Phase 7a; no running node needed — stop the
 server first; see docs/CLUSTERING.md):
@@ -118,6 +119,140 @@ Backup/restore (see docs/OPERATIONS.md):
        is behind the WAL). Partitions without a sidecar report
        unverified.
 ";
+
+/// Every working `admin` subcommand (online ops against a running
+/// node plus the offline backup/restore/verify/cluster commands).
+/// The unknown-subcommand error lists all of them.
+const ADMIN_SUBCOMMANDS: &str = "status|promote|demote|compact|snapshot|add-node|remove-node|backup|restore|verify|verify-data|cluster";
+
+const ADMIN_OPS: [&str; 12] = [
+    "status",
+    "promote",
+    "demote",
+    "compact",
+    "snapshot",
+    "add-node",
+    "remove-node",
+    "backup",
+    "restore",
+    "verify",
+    "verify-data",
+    "cluster",
+];
+
+/// Focused help for one `admin` subcommand (`admin <op> --help`).
+/// Deliberately NOT the whole top-level usage: each text stands on
+/// its own and mentions only that subcommand.
+fn admin_subcommand_help(op: &str) -> String {
+    match op {
+        "backup" => "\
+Usage: esuyo-server admin backup <data-dir> <dest> [--allow-corrupt]
+       esuyo-server admin backup --online <dest> [--addr host:port] [--user name]
+           [--password-file path] [--incremental-from <parent-backup>]
+           [--rate-limit-mb-s <n>] [--prefer-follower] [--allow-corrupt]
+Offline backup (server stopped; enforced via the data-dir lock). dest must
+not exist or be empty. --online backs up a RUNNING server over the wire
+(SQL BACKUP TO '<dest>'); <dest> is then a server-side path.
+"
+        .to_string(),
+        "restore" => "\
+Usage: esuyo-server admin restore <backup-dir> <data-dir> [--until <wal_seq> --wal-dir <archive>] [--allow-corrupt]
+Restore requires the target empty/absent and verifies first. --until
+replays archived WAL records base_seq+1..=<wal_seq> (numeric seq only)
+from --wal-dir onto the restored base backup.
+"
+        .to_string(),
+        "verify" => "\
+Usage: esuyo-server admin verify <backup-dir> [--deep]
+Verify a backup-directory manifest (read-only). --deep additionally
+restores into a scratch tree, opens it, and compares per-table row
+counts and content CRCs against the manifest.
+"
+        .to_string(),
+        "verify-data" => "\
+Usage: esuyo-server admin verify-data <data-dir>
+Verifies every partition's column files against their .checksums
+sidecars (read-only; exit 1 on any mismatch or malformed sidecar).
+Partitions without a sidecar report unverified.
+"
+        .to_string(),
+        "cluster" => "\
+Usage: esuyo-server admin cluster <data-dir> --table <name> [--column <sym-col>]
+Rewrites every partition of the table into symbol-clustered (parted)
+layout, in place (server stopped). --column defaults to the table's
+persisted CLUSTER BY column (<data-dir>/<table>.cluster), else `sym`.
+Crash-safe and idempotent; prints per-partition throughput.
+"
+        .to_string(),
+        "status" => "\
+Usage: esuyo-server admin [--addr host:port] [--cluster-secret-file <path>] status
+Ask a running node (over its replication listener) for its status:
+role, term, applied seq, peers and lag. Mutating ops need the secret.
+"
+        .to_string(),
+        "promote" => "\
+Usage: esuyo-server admin [--addr host:port] [--cluster-secret-file <path>] promote
+Manual mode only: bump the persisted term, write a TermStart record
+and become Leader on the addressed node. Refused in Raft mode (the
+leader is elected automatically).
+"
+        .to_string(),
+        "demote" => "\
+Usage: esuyo-server admin [--addr host:port] [--cluster-secret-file <path>] demote [<leader-addr>]
+Manual mode only: become Replica and follow <leader-addr> (persisted;
+the follower loop re-resolves it on every poll cycle). Refused in
+Raft mode.
+"
+        .to_string(),
+        "compact" => "\
+Usage: esuyo-server admin [--addr host:port] [--cluster-secret-file <path>] compact
+Manual mode: compact WAL segments before the applied seq (no
+snapshot). Raft mode: maps to the snapshot bridge operation.
+"
+        .to_string(),
+        "snapshot" => "\
+Usage: esuyo-server admin [--addr host:port] [--cluster-secret-file <path>] snapshot
+Raft mode only: trigger a snapshot on the addressed node.
+"
+        .to_string(),
+        "add-node" => "\
+Usage: esuyo-server admin [--addr host:port] [--cluster-secret-file <path>] add-node <id>=<raft-addr>
+Raft mode only: add a learner node and then voter <id> at <raft-addr>
+via joint consensus; the new node catches up by replication/snapshot.
+"
+        .to_string(),
+        "remove-node" => "\
+Usage: esuyo-server admin [--addr host:port] [--cluster-secret-file <path>] remove-node <id>
+Raft mode only: remove node <id> from the membership via joint
+consensus.
+"
+        .to_string(),
+        _ => format!(
+            "Usage: esuyo-server admin <{ADMIN_SUBCOMMANDS}> [args]\n\
+             Run `esuyo-server admin <subcommand> --help` for one subcommand.\n"
+        ),
+    }
+}
+
+/// If `argv` is `admin ... -h|--help`, print the help for the first
+/// recognised subcommand token (or the admin overview when there is
+/// none) and return the exit code to use.
+fn admin_help_exit(argv: &[String]) -> Option<ExitCode> {
+    if argv.get(1).map(|s| s.as_str()) != Some("admin") {
+        return None;
+    }
+    if !argv[2..].iter().any(|t| t == "-h" || t == "--help") {
+        return None;
+    }
+    match argv[2..].iter().find(|t| ADMIN_OPS.contains(&t.as_str())) {
+        Some(op) => print!("{}", admin_subcommand_help(op)),
+        None => print!(
+            "Usage: esuyo-server admin <{ADMIN_SUBCOMMANDS}> [args]\n\
+             Run `esuyo-server admin <subcommand> --help` for one subcommand.\n"
+        ),
+    }
+    Some(ExitCode::SUCCESS)
+}
 
 struct Args {
     data_dir: Option<String>,
@@ -682,7 +817,7 @@ fn run_offline_cluster(argv: &[String]) -> ExitCode {
                 }
             }
         } else if tok == "-h" || tok == "--help" {
-            print!("{USAGE}");
+            print!("{}", admin_subcommand_help("cluster"));
             return ExitCode::SUCCESS;
         } else if tok.starts_with('-') {
             eprintln!("esuyo-server admin cluster: unknown option {tok}\n{USAGE}");
@@ -941,7 +1076,7 @@ async fn run_offline_backup_restore(argv: &[String]) -> ExitCode {
     while i < argv.len() {
         let tok = argv[i].clone();
         if tok == "-h" || tok == "--help" {
-            print!("{USAGE}");
+            print!("{}", admin_subcommand_help(op));
             return ExitCode::SUCCESS;
         }
         let (name, inline_val): (String, Option<String>) =
@@ -1278,7 +1413,7 @@ fn run_offline_verify_data(argv: &[String]) -> ExitCode {
     let mut positional: Vec<String> = Vec::new();
     for tok in &argv[3..] {
         if tok == "-h" || tok == "--help" {
-            print!("{USAGE}");
+            print!("{}", admin_subcommand_help("verify-data"));
             return ExitCode::SUCCESS;
         } else if tok.starts_with('-') {
             eprintln!("esuyo-server admin verify-data: unknown option {tok}\n{USAGE}");
@@ -1442,7 +1577,7 @@ fn parse_admin(argv: &[String]) -> Result<AdminArgs, String> {
     let op_idx = positional.iter().position(|p| ops.contains(&p.as_str()));
     let Some(op_idx) = op_idx else {
         return Err(format!(
-            "admin expects one of status|promote|demote|compact|snapshot|add-node|remove-node, got {:?}",
+            "admin expects one of {ADMIN_SUBCOMMANDS}, got {:?}",
             positional.first().unwrap_or(&String::new())
         ));
     };
@@ -1509,6 +1644,9 @@ fn main() -> ExitCode {
 async fn run() -> ExitCode {
     esuyo_tsdb::raise_open_files_limit();
     let argv: Vec<String> = std::env::args().collect();
+    if let Some(code) = admin_help_exit(&argv) {
+        return code;
+    }
     if argv.get(1).map(|s| s.as_str()) == Some("admin")
         && argv.get(2).map(|s| s.as_str()) == Some("cluster")
     {

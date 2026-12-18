@@ -154,7 +154,8 @@ NULL is length −1 in both formats. Timestamps render in text format as
 nanoseconds are truncated toward −∞ to microseconds). Binary results
 are offered for int2/int4/int8/float4/float8/numeric/bool/text/varchar/
 timestamp; other types are always sent as text. Command tags: `SELECT n`,
-`INSERT 0 n`, `DELETE n` (even at zero rows), `CREATE TABLE`,
+`INSERT 0 n`, `DELETE n` (even at zero rows), `COPY n` (rows copied, for
+both `COPY FROM` and `COPY TO`), `CREATE TABLE`,
 `DROP TABLE`, `ALTER TABLE`, `SEAL TABLE`, `SET`,
 `BEGIN`/`COMMIT`/`ROLLBACK`.
 

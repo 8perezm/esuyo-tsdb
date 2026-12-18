@@ -742,6 +742,59 @@ fn admin_cmd(args: &[&str]) -> (ExitStatus, String, String) {
     )
 }
 
+/// D3 (docex): `admin <subcommand> --help` prints that
+/// subcommand's own help (not the whole top-level server usage),
+/// and the unknown-subcommand error lists every working
+/// subcommand, including backup|restore|verify|verify-data|cluster.
+#[test]
+fn admin_subcommand_help_and_unknown_subcommand_listing() {
+    for (sub, needle) in [
+        ("backup", "admin backup <data-dir> <dest>"),
+        ("restore", "admin restore <backup-dir> <data-dir>"),
+        ("verify", "admin verify <backup-dir>"),
+        ("verify-data", "admin verify-data <data-dir>"),
+        ("cluster", "admin cluster <data-dir>"),
+        ("status", "admin [--addr host:port]"),
+        ("add-node", "add-node <id>=<raft-addr>"),
+        ("remove-node", "remove-node <id>"),
+    ] {
+        let (status, stdout, stderr) = admin_cmd(&["admin", sub, "--help"]);
+        assert!(status.success(), "{sub} --help rc={status} err={stderr}");
+        assert!(
+            stdout.contains(needle),
+            "{sub} help lacks {needle:?}: {stdout}"
+        );
+        assert!(
+            !stdout.contains("--data-dir <path>        Data directory"),
+            "{sub} --help must not print top-level server usage: {stdout}"
+        );
+        assert!(
+            !stdout.contains("Usage: esuyo-server --data-dir"),
+            "{sub} --help printed top-level usage line: {stdout}"
+        );
+    }
+    let (status, _stdout, stderr) = admin_cmd(&["admin", "nonsense-subcommand"]);
+    assert!(!status.success(), "unknown subcommand must fail");
+    for sub in [
+        "status",
+        "promote",
+        "demote",
+        "compact",
+        "snapshot",
+        "add-node",
+        "remove-node",
+        "backup",
+        "restore",
+        "verify-data",
+        "cluster",
+    ] {
+        assert!(
+            stderr.contains(sub),
+            "unknown-subcommand error must list {sub:?}: {stderr}"
+        );
+    }
+}
+
 #[test]
 fn running_server_lock_blocks_backup_and_restore() {
     let tmp = tempfile::tempdir().unwrap();

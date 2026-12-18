@@ -1733,6 +1733,12 @@ pub fn md5_wire_response(_md5_hex: &str, _salt: &[u8]) -> String {
 /// version — the O(1)-per-statement check).
 #[derive(Debug, Clone)]
 pub struct SessionRole {
+    /// The authenticated login identity for this connection; fixed at
+    /// registration. `SET SESSION AUTHORIZATION DEFAULT` and
+    /// `RESET SESSION AUTHORIZATION` restore this user, as in
+    /// PostgreSQL. Distinct from `session_user`, which a superuser
+    /// `SET SESSION AUTHORIZATION <other>` changes.
+    pub login_user: String,
     pub session_user: String,
     pub current_user: String,
     pub cached_version: u64,
@@ -1745,6 +1751,11 @@ pub struct SessionRole {
 /// without an engine reference.
 #[derive(Debug, Clone)]
 pub struct IdentitySnapshot {
+    /// Authenticated login user (see `SessionRole::login_user`):
+    /// the target of `SET SESSION AUTHORIZATION DEFAULT` /
+    /// `RESET SESSION AUTHORIZATION`, and a user a switched session
+    /// may always switch back to without superuser.
+    pub login_user: String,
     pub session_user: String,
     pub current_user: String,
     pub effective: BTreeSet<String>,
@@ -1788,6 +1799,7 @@ pub fn identity_snapshot() -> Option<Arc<IdentitySnapshot>> {
 /// historical single-user behaviour.
 pub fn default_identity() -> IdentitySnapshot {
     IdentitySnapshot {
+        login_user: "esuyo".to_string(),
         session_user: "esuyo".to_string(),
         current_user: "esuyo".to_string(),
         effective: BTreeSet::from(["esuyo".to_string()]),
@@ -2196,7 +2208,7 @@ pub(crate) fn is_role_statement_sql(sql: &str) -> bool {
         || first == "grant"
         || first == "revoke"
         || (first == "set" && (second == "role" || second == "session"))
-        || (first == "reset" && second == "role")
+        || (first == "reset" && (second == "role" || second == "session"))
         || (first == "alter" && second == "default")
     {
         return true;
@@ -3025,6 +3037,7 @@ impl crate::Engine {
         sessions.insert(
             sid,
             SessionRole {
+                login_user: user.to_string(),
                 session_user: user.to_string(),
                 current_user: user.to_string(),
                 cached_version: u64::MAX,
@@ -3032,6 +3045,41 @@ impl crate::Engine {
                 superuser: false,
             },
         );
+        self.terminated_role_sessions
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(&sid);
+    }
+
+    /// `SET SESSION AUTHORIZATION <target>` on an existing session:
+    /// updates `session_user`/`current_user` but preserves the
+    /// authenticated `login_user`, so a later switch back to the
+    /// login user (`... DEFAULT` / `RESET SESSION AUTHORIZATION`,
+    /// or naming the login user directly) stays possible. For a
+    /// session with no registered entry (embedded callers), the
+    /// entry is created with `login_fallback` as the login user.
+    pub fn set_session_authorization(&self, sid: u64, target: &str, login_fallback: &str) {
+        let mut sessions = self.role_sessions.lock().unwrap_or_else(|p| p.into_inner());
+        match sessions.get_mut(&sid) {
+            Some(s) => {
+                s.session_user = target.to_string();
+                s.current_user = target.to_string();
+                s.cached_version = u64::MAX;
+            }
+            None => {
+                sessions.insert(
+                    sid,
+                    SessionRole {
+                        login_user: login_fallback.to_string(),
+                        session_user: target.to_string(),
+                        current_user: target.to_string(),
+                        cached_version: u64::MAX,
+                        effective: BTreeSet::new(),
+                        superuser: false,
+                    },
+                );
+            }
+        }
         self.terminated_role_sessions
             .lock()
             .unwrap_or_else(|p| p.into_inner())
@@ -3101,6 +3149,7 @@ impl crate::Engine {
                     s.cached_version = cat.version;
                 }
                 IdentitySnapshot {
+                    login_user: s.login_user.clone(),
                     session_user: s.session_user.clone(),
                     current_user: s.current_user.clone(),
                     effective: s.effective.clone(),
@@ -3111,6 +3160,7 @@ impl crate::Engine {
                 }
             }
             None => IdentitySnapshot {
+                login_user: bootstrap.clone(),
                 session_user: bootstrap.clone(),
                 current_user: bootstrap.clone(),
                 effective: BTreeSet::new(),
@@ -3860,7 +3910,7 @@ impl crate::Engine {
             || first == "grant"
             || first == "revoke"
             || (first == "set" && (second == "role" || second == "session"))
-            || (first == "reset" && second == "role")
+            || (first == "reset" && (second == "role" || second == "session"))
             || (first == "alter" && second == "default");
         // Internal gateway channel: SELECT esuyo_role_verifier('x')
         if !is_role_stmt {
@@ -4798,9 +4848,12 @@ impl crate::Engine {
             if !cur.eat_word("authorization") {
                 return Err(parse_error("expected AUTHORIZATION after SET SESSION"));
             }
-            // SET SESSION AUTHORIZATION user | DEFAULT
+            // SET SESSION AUTHORIZATION user | DEFAULT. DEFAULT
+            // restores the authenticated login user (PostgreSQL),
+            // not the current session_user, which a previous
+            // superuser switch may have changed.
             let target = if cur.eat_word("default") {
-                ident.session_user.clone()
+                ident.login_user.clone()
             } else if cur.eat_word("none") {
                 return Err(permission_denied(
                     "SET SESSION AUTHORIZATION NONE is not supported",
@@ -4822,20 +4875,26 @@ impl crate::Engine {
             }
             // PostgreSQL: a nonexistent role is 22023 (checked for
             // superusers too); setting the session authorization to
-            // one's own name is allowed for any role (A2); anything
-            // else requires superuser.
+            // one's own name is allowed for any role (A2), as is
+            // switching back to the authenticated login user (how a
+            // session a superuser switched to another role regains
+            // its login identity); anything else requires superuser.
             if self.role_def(&target).is_none() && target != ident.bootstrap_user {
                 return Err(Error::InvalidParameterValue(format!(
                     "role \"{target}\" does not exist"
                 )));
             }
-            if self.enforcement_active(ident) && !ident.superuser && target != ident.session_user {
+            if self.enforcement_active(ident)
+                && !ident.superuser
+                && target != ident.session_user
+                && target != ident.login_user
+            {
                 return Err(permission_denied(format!(
                     "permission denied to set session authorization \"{target}\""
                 )));
             }
             let sid = crate::sql::sequences::current_session_id();
-            self.register_role_session(sid, &target);
+            self.set_session_authorization(sid, &target, &ident.login_user);
             return command("SET");
         }
         if !cur.eat_word("role") {
@@ -4858,6 +4917,7 @@ impl crate::Engine {
         {
             let mut sessions = self.role_sessions.lock().unwrap_or_else(|p| p.into_inner());
             sessions.entry(sid).or_insert_with(|| SessionRole {
+                login_user: ident.login_user.clone(),
                 session_user: ident.session_user.clone(),
                 current_user: ident.session_user.clone(),
                 cached_version: u64::MAX,
@@ -4907,6 +4967,25 @@ impl crate::Engine {
 
     fn stmt_reset_role(&self, cur: &mut Cursor, ident: &IdentitySnapshot) -> Result<QueryResult> {
         cur.eat_word("reset");
+        if cur.eat_word("session") {
+            // RESET SESSION AUTHORIZATION: restore the authenticated
+            // login user (PostgreSQL; equivalent to
+            // SET SESSION AUTHORIZATION DEFAULT). Always allowed:
+            // it can only regain the identity this connection
+            // authenticated as, never escalate.
+            if !cur.eat_word("authorization") {
+                return Err(parse_error("expected AUTHORIZATION after RESET SESSION"));
+            }
+            if !cur.at_end() {
+                return Err(parse_error(
+                    "unexpected tokens in RESET SESSION AUTHORIZATION",
+                ));
+            }
+            let sid = crate::sql::sequences::current_session_id();
+            let login = ident.login_user.clone();
+            self.set_session_authorization(sid, &login, &login);
+            return command("RESET");
+        }
         if !cur.eat_word("role") {
             return Err(parse_error("expected ROLE after RESET"));
         }
@@ -6933,6 +7012,7 @@ impl crate::Engine {
             superuser = true;
         }
         IdentitySnapshot {
+            login_user: owner.to_string(),
             session_user: owner.to_string(),
             current_user: owner.to_string(),
             effective,

@@ -2682,6 +2682,8 @@ SELECT current_user, session_user, current_role;
 SET ROLE analyst;        -- any membership (or superuser); RESET ROLE restores
 RESET ROLE;
 SET SESSION AUTHORIZATION esuyo;  -- your own login name (the default --user); allowed for any role
+SET SESSION AUTHORIZATION DEFAULT;  -- restore the authenticated login user
+RESET SESSION AUTHORIZATION;        -- same restore, PostgreSQL spelling
 ```
 
 `SET ROLE` requires membership in the target role (or superuser);
@@ -2695,16 +2697,23 @@ membership: a member of a superuser role must `SET ROLE` to it
 explicitly, and `RESET ROLE` drops the assumed attributes.
 `SET SESSION AUTHORIZATION` to *another* role requires superuser,
 but setting it to your own name is allowed for any role (again as
-in PostgreSQL — a no-op for the identity, but accepted). Treat
-switching to another role as one-way for that session: in this
-version `SET SESSION AUTHORIZATION DEFAULT` does not restore the
-original login user afterwards, and the role you switched to
-usually cannot switch back — reconnect to regain the login
-identity. The
+in PostgreSQL — a no-op for the identity, but accepted). A
+superuser may switch a session to another role, and the session
+can switch back afterwards: `SET SESSION AUTHORIZATION DEFAULT`
+and `RESET SESSION AUTHORIZATION` restore the authenticated login
+user, and naming that login user directly is allowed for the
+switched (non-superuser) session too. Switching to any third
+role still requires superuser. `SET ROLE` is separate and
+unchanged: `RESET ROLE` only drops the assumed role, back to the
+current session user. The
 gateway applies `SET SESSION AUTHORIZATION <role>` on each backend
-connection (see [The gateway](#the-gateway)), and refuses to
+connection (see [The gateway](#the-gateway)), refuses to
 record/replay client-supplied `SET ROLE` / `SET SESSION
-AUTHORIZATION` statements.
+AUTHORIZATION` statements, and refuses a client
+`SET SESSION AUTHORIZATION` naming anyone other than the
+gateway-authenticated user (including `DEFAULT`/`RESET` forms
+that would restore the gateway's backend login user) with
+`42501`.
 
 ### Privileges and ownership
 
@@ -3196,7 +3205,8 @@ INSERT INTO levels VALUES
   Expansion is bounded *before* any row is built: a spine whose row
   count exceeds 100,000 rows, or whose estimated size exceeds the
   per-query memory limit, is refused with `53200` (query memory
-  exceeded) — a billion-point spine is never allocated. A single
+  exceeded) — the error message names whichever limit bound first
+  (the 100,000-row cap, the memory limit, or both) — a billion-point spine is never allocated. A single
   constant SRF may also appear in the SELECT list
   (`SELECT generate_series(1, 3)`); multiple constant SRFs, SRFs
   over many `unnest` columns, and SRFs depending on row columns are

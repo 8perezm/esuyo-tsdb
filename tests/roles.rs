@@ -1455,6 +1455,65 @@ fn noinherit_set_role_and_session_authorization() {
     assert_eq!(sqlstate(&err), "22023", "{err}");
 }
 
+/// D1 (docex): `SET SESSION AUTHORIZATION DEFAULT` and
+/// `RESET SESSION AUTHORIZATION` restore the authenticated login
+/// user even after a superuser switched the session to another
+/// role, and that switched (non-superuser) session may itself
+/// switch back to the login user by name — PostgreSQL semantics.
+/// `SET ROLE` behaviour is unchanged (covered elsewhere).
+#[test]
+fn session_authorization_default_and_reset_restore_login_user() {
+    let e = seeded();
+    e.execute("CREATE ROLE dxanalyst LOGIN PASSWORD 'Str0ng!Passw0rd'")
+        .unwrap();
+    let sid = 19901;
+    // Superuser switches the session to another role.
+    e.execute_as_user("SET SESSION AUTHORIZATION dxanalyst", sid, "esuyo")
+        .unwrap();
+    assert_eq!(
+        e.role_session_user(sid).as_deref(),
+        Some("dxanalyst"),
+        "switch to analyst"
+    );
+    // DEFAULT as the switched non-superuser restores the login user.
+    // (execute_as_user's user arg must be the *current* session user
+    // here so it does not re-register the session.)
+    e.execute_as_user("SET SESSION AUTHORIZATION DEFAULT", sid, "dxanalyst")
+        .unwrap();
+    assert_eq!(
+        e.role_session_user(sid).as_deref(),
+        Some("esuyo"),
+        "SET SESSION AUTHORIZATION DEFAULT must restore the login user"
+    );
+    let r = e
+        .execute_as_user("SELECT current_user, session_user", sid, "esuyo")
+        .unwrap();
+    assert_eq!(rows_text(&r)[0][0].as_deref(), Some("esuyo"));
+    assert_eq!(rows_text(&r)[0][1].as_deref(), Some("esuyo"));
+    // Switch again, then switch back by naming the login user.
+    e.execute_as_user("SET SESSION AUTHORIZATION dxanalyst", sid, "esuyo")
+        .unwrap();
+    e.execute_as_user("SET SESSION AUTHORIZATION esuyo", sid, "dxanalyst")
+        .unwrap();
+    assert_eq!(e.role_session_user(sid).as_deref(), Some("esuyo"));
+    // Switch again; RESET SESSION AUTHORIZATION restores the login user.
+    e.execute_as_user("SET SESSION AUTHORIZATION dxanalyst", sid, "esuyo")
+        .unwrap();
+    e.execute_as_user("RESET SESSION AUTHORIZATION", sid, "dxanalyst")
+        .unwrap();
+    assert_eq!(
+        e.role_session_user(sid).as_deref(),
+        Some("esuyo"),
+        "RESET SESSION AUTHORIZATION must restore the login user"
+    );
+    // A plain session whose login user is dxanalyst still cannot
+    // switch to a third party (esuyo): only back to its login user.
+    let err = e
+        .execute_as_user("SET SESSION AUTHORIZATION esuyo", 19902, "dxanalyst")
+        .unwrap_err();
+    assert_eq!(sqlstate(&err), "42501", "{err}");
+}
+
 /// M1: membership cycles and self-grants are 0LP01 (grant side only).
 #[test]
 fn membership_cycles_are_0lp01() {

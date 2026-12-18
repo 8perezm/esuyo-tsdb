@@ -1059,7 +1059,25 @@ fn check_points(count: u128, limit_bytes: u64, what: &str) -> Result<()> {
         u128::from(limit_bytes)
     };
     let est = count.saturating_mul(TVF_ROW_BYTES);
-    if count > MAX_TVF_POINTS || est > eff {
+    if count > MAX_TVF_POINTS && est > eff {
+        return Err(Error::ResultTooLarge(format!(
+            "{what} would produce {count} rows (about {est} bytes), exceeding both \
+             the {MAX_TVF_POINTS}-row expansion cap and the per-query memory \
+             limit of {eff} bytes"
+        )));
+    }
+    if count > MAX_TVF_POINTS {
+        let qualifier = if limit_bytes == 0 {
+            String::new()
+        } else {
+            format!(" (per-query memory limit {eff} bytes was not the binding limit)")
+        };
+        return Err(Error::ResultTooLarge(format!(
+            "{what} would produce {count} rows (about {est} bytes), exceeding the \
+             {MAX_TVF_POINTS}-row expansion cap{qualifier}"
+        )));
+    }
+    if est > eff {
         return Err(Error::ResultTooLarge(format!(
             "{what} would produce {count} rows (about {est} bytes), exceeding the \
              per-query memory limit of {eff} bytes"
@@ -1313,7 +1331,7 @@ fn gen_series(
             check_points(rows.len() as u128 + 1, limit, "generate_series")?;
             return Err(Error::ResultTooLarge(format!(
                 "generate_series would produce more than {MAX_TVF_POINTS} rows, \
-                 exceeding the per-query memory limit"
+                 exceeding the {MAX_TVF_POINTS}-row expansion cap"
             )));
         }
         rows.push(vec![const_to_expr(&mk(cur)).expect("ts")]);

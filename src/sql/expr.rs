@@ -4169,6 +4169,7 @@ pub fn apply_function_scalar(
             } else {
                 let (effective, superuser) = ident.catalog.effective_set(&user);
                 super::roles::IdentitySnapshot {
+                    login_user: user.clone(),
                     session_user: user.clone(),
                     current_user: user.clone(),
                     effective,

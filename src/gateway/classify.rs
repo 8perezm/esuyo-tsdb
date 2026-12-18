@@ -582,6 +582,71 @@ pub fn parse_set_assignment(sql: &str) -> Option<(String, String)> {
     Some((name.to_ascii_lowercase(), unquoted))
 }
 
+/// A client-supplied session-identity statement
+/// (`SET SESSION AUTHORIZATION ...` / `RESET SESSION AUTHORIZATION`).
+/// The gateway owns client identity (it applies the authenticated
+/// role itself on each backend connection), so these are never
+/// blindly forwarded: on a backend connection the engine's login
+/// user is the *backend* user, and `... DEFAULT` / naming that user
+/// would escalate the client session to the backend identity.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SessionAuthorization {
+    /// `SET SESSION AUTHORIZATION <name>`
+    Named(String),
+    /// `SET SESSION AUTHORIZATION DEFAULT` /
+    /// `RESET SESSION AUTHORIZATION` (restore the login user)
+    DefaultRestore,
+}
+
+/// Classify a single statement as a session-authorization statement,
+/// or `None` if it is not one.
+pub fn session_authorization_target(sql: &str) -> Option<SessionAuthorization> {
+    let s = strip_leading_comments(sql.trim().trim_end_matches(';'));
+    let (word, rest) = first_word(s);
+    // first_word uppercases its result (gateway convention).
+    match word.as_str() {
+        "SET" => {
+            let (w1, a1) = first_word(rest.trim_start());
+            if w1 != "SESSION" {
+                return None;
+            }
+            let (w2, a2) = first_word(a1.trim_start());
+            if w2 != "AUTHORIZATION" {
+                return None;
+            }
+            let rest = a2.trim_start();
+            // A double-quoted (case-sensitive) identifier is not a
+            // `next_token` word: take it verbatim between the quotes.
+            let (name, _) = if let Some(quoted) = rest.strip_prefix('"') {
+                let end = quoted.find('"').unwrap_or(quoted.len());
+                (quoted[..end].to_string(), &quoted[end..])
+            } else {
+                next_token(rest)
+            };
+            if name.eq_ignore_ascii_case("default") {
+                Some(SessionAuthorization::DefaultRestore)
+            } else if name.is_empty() {
+                None
+            } else {
+                Some(SessionAuthorization::Named(name))
+            }
+        }
+        "RESET" => {
+            let (w1, a1) = first_word(rest.trim_start());
+            if w1 != "SESSION" {
+                return None;
+            }
+            let (w2, _) = first_word(a1.trim_start());
+            if w2 == "AUTHORIZATION" {
+                Some(SessionAuthorization::DefaultRestore)
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
 // ---------------------------------------------------------------------
 // Gateway-answered virtual queries
 // ---------------------------------------------------------------------
@@ -811,6 +876,30 @@ mod tests {
         assert_eq!(Consistency::parse("leader"), Some(Consistency::Leader));
         assert_eq!(Consistency::parse("bogus"), None);
         assert_eq!(Consistency::Seq(5).required_seq(9), 9);
+    }
+
+    #[test]
+    fn session_authorization_detection() {
+        assert_eq!(
+            session_authorization_target("SET SESSION AUTHORIZATION writer"),
+            Some(SessionAuthorization::Named("writer".to_string()))
+        );
+        assert_eq!(
+            session_authorization_target("set session authorization \"Esuyo\";"),
+            Some(SessionAuthorization::Named("Esuyo".to_string()))
+        );
+        assert_eq!(
+            session_authorization_target("SET SESSION AUTHORIZATION DEFAULT"),
+            Some(SessionAuthorization::DefaultRestore)
+        );
+        assert_eq!(
+            session_authorization_target("RESET SESSION AUTHORIZATION"),
+            Some(SessionAuthorization::DefaultRestore)
+        );
+        assert_eq!(session_authorization_target("SET ROLE writer"), None);
+        assert_eq!(session_authorization_target("RESET ROLE"), None);
+        assert_eq!(session_authorization_target("SET x = 1"), None);
+        assert_eq!(session_authorization_target("SELECT 1"), None);
     }
 
     #[test]

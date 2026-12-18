@@ -2009,7 +2009,10 @@ fn classify(sql: &str) -> SessionCmd {
             }
             if name.eq_ignore_ascii_case("ALL") || name.is_empty() {
                 SessionCmd::Reset(None)
-            } else if name.eq_ignore_ascii_case("ROLE") {
+            } else if name.eq_ignore_ascii_case("ROLE")
+                || name.eq_ignore_ascii_case("AUTHORIZATION")
+            {
+                // RESET ROLE / RESET SESSION AUTHORIZATION: engine-owned.
                 SessionCmd::RoleSet(sql.to_string())
             } else {
                 SessionCmd::Reset(Some(name.to_ascii_lowercase()))
