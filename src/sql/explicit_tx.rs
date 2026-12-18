@@ -318,6 +318,61 @@ pub(crate) struct ExplicitTxState {
     /// layout generation captured at statement start. COMMIT validates
     /// they still match the catalog (review N2).
     touched: Vec<(String, Arc<TableHandle>, u64)>,
+    /// Replicated-only detached dictionary for this block: frozen
+    /// live base (shared arena + watermark at BEGIN) plus a tx-local
+    /// overlay arena holding every symbol string staged by this
+    /// block, interned at staging time. Statement snapshots, staged
+    /// overlay conversions and staged UPDATE patch cells all resolve
+    /// through the dual snapshot (`dict_snapshot`: current live for
+    /// untagged ids, TAGGED arena ids for staged strings),
+    /// whose arena ids are stable for the block's whole life — the leader never assigns
+    /// live ids ahead of the commit record's log position, so node
+    /// dictionaries cannot diverge (COMPRESS layout-CRC fail-stop).
+    /// `None` on standalone engines; the commit record carries raw
+    /// strings and apply interns them in log order on every node.
+    dict_base: Option<(std::sync::Arc<crate::symbol::SharedSymbols>, usize)>,
+    dict_arena: Option<std::sync::Arc<crate::symbol::SharedSymbols>>,
+}
+
+impl ExplicitTxState {
+    /// Dual snapshot: CURRENT live dictionary (caller
+    /// supplies its parts, taken fresh per statement) for untagged
+    /// committed ids + this block's tx arena for tagged detached
+    /// ids, or `None` when this block has no detached dictionary.
+    /// The frozen `dict_base` is retained only to test base
+    /// membership in `explicit_tx_dict_ids`; it is no longer the
+    /// snapshot's live part (using the frozen base there would alias
+    /// staged ids to unrelated live symbols).
+    fn dict_snapshot(
+        &self,
+        live_shared: &std::sync::Arc<crate::symbol::SharedSymbols>,
+        live_len: usize,
+    ) -> Option<std::sync::Arc<SymSnapshot>> {
+        self.dict_base.as_ref()?;
+        let arena = self.dict_arena.as_ref()?;
+        if arena.is_empty() {
+            // This block has staged no
+            // symbol strings into its detached arena, so no tagged
+            // ids exist in this block and every read can use the
+            // plain committed snapshot (fresh live watermark, so
+            // symbols committed after BEGIN still resolve) with
+            // zero overhead — dense grouping, O(1) canonicalisation
+            // and dictionary-encoded result columns all stay on.
+            // Semantically identical to the empty dual snapshot
+            // (`dual_merged` makes the same reduction); the arena
+            // is append-only, so once the block stages a symbol
+            // later snapshots here take the dual path again.
+            return Some(std::sync::Arc::new(SymSnapshot::from_shared(
+                std::sync::Arc::clone(live_shared),
+                live_len,
+            )));
+        }
+        Some(std::sync::Arc::new(SymSnapshot::dual_merged(
+            std::sync::Arc::clone(live_shared),
+            live_len,
+            std::sync::Arc::clone(arena),
+        )))
+    }
 }
 
 /// Normalise a savepoint name the way PostgreSQL folds identifiers:
@@ -482,7 +537,8 @@ pub(crate) fn shadow_table_lookup(name: &str) -> Option<Arc<TableHandle>> {
 fn tx_dml_effective_disk_rows(
     handle: &TableHandle,
     schema: &[ColumnDef],
-    symbols: &SymSnapshot,
+    live_symbols: &SymSnapshot,
+    staged_symbols: Option<&SymSnapshot>,
     ov: Option<&DiskTableOverlay>,
 ) -> Result<Vec<Vec<Value>>> {
     let mut dates = handle.list_dates()?;
@@ -519,6 +575,46 @@ fn tx_dml_effective_disk_rows(
             row_count: snap.row_count,
             deleted: deleted.clone(),
         };
+        // Dual id-space resolution: cells this session
+        // patched carry DETACHED arena ids (or frozen-base ids) in
+        // the overlay patch bytes, while untouched committed cells
+        // carry LIVE ids — and both spaces start at the same numeric
+        // range (`base_len` at BEGIN), so no single snapshot resolves
+        // both correctly. Patched cells are overridden with the
+        // session's typed successor values (strings verbatim; raw ids
+        // resolved through the block snapshot), falling back to
+        // resolving the patch bytes through the block snapshot;
+        // every other cell resolves through the live dictionary.
+        let mut patched_overrides: HashMap<(usize, usize), Value> = HashMap::new();
+        let mut patched_cells: std::collections::HashSet<(usize, u32)> =
+            std::collections::HashSet::new();
+        if let Some(u) = ov.and_then(|o| o.updated.get(&date)) {
+            for patch in &u.state.patches {
+                if let Some(idx) = schema.iter().position(|d| d.name == patch.name) {
+                    for &p in patch.positions.iter() {
+                        patched_cells.insert((idx, p));
+                    }
+                }
+            }
+            let snap = staged_symbols.unwrap_or(live_symbols);
+            for (col_name, positions, values) in &u.typed {
+                let Some(idx) = schema.iter().position(|d| d.name == *col_name) else {
+                    continue;
+                };
+                let def = &schema[idx];
+                if let Ok(vals) = crate::sql::keyed::column_data_rows(
+                    std::slice::from_ref(def),
+                    std::slice::from_ref(values),
+                    snap,
+                ) {
+                    for (i, &p) in positions.iter().enumerate() {
+                        if let Some(v) = vals.get(i).and_then(|r| r.first()) {
+                            patched_overrides.insert((idx, p as usize), v.clone());
+                        }
+                    }
+                }
+            }
+        }
         let row_count = source.row_count();
         let mut slices = Vec::with_capacity(schema.len());
         for idx in 0..schema.len() {
@@ -530,12 +626,19 @@ fn tx_dml_effective_disk_rows(
             }
             let mut row = Vec::with_capacity(schema.len());
             for (idx, def) in schema.iter().enumerate() {
-                row.push(crate::sql::exec::slice_value_at(
-                    slices[idx],
-                    pos,
-                    symbols,
-                    def,
-                ));
+                let v = if let Some(ov_val) = patched_overrides.get(&(idx, pos)) {
+                    ov_val.clone()
+                } else if patched_cells.contains(&(idx, pos as u32)) {
+                    match staged_symbols {
+                        Some(s) => crate::sql::exec::slice_value_at(slices[idx], pos, s, def),
+                        None => {
+                            crate::sql::exec::slice_value_at(slices[idx], pos, live_symbols, def)
+                        }
+                    }
+                } else {
+                    crate::sql::exec::slice_value_at(slices[idx], pos, live_symbols, def)
+                };
+                row.push(v);
             }
             rows.push(row);
         }
@@ -552,7 +655,8 @@ fn tx_dml_validate_unique(
     engine: &crate::Engine,
     handle: &TableHandle,
     schema: &[ColumnDef],
-    symbols: &SymSnapshot,
+    live_symbols: &SymSnapshot,
+    staged_symbols: Option<&SymSnapshot>,
     staged: Option<&StagedTable>,
     ov: Option<&DiskTableOverlay>,
 ) -> Result<()> {
@@ -578,7 +682,9 @@ fn tx_dml_validate_unique(
                 continue;
             }
             staged_rows.extend(crate::sql::keyed::column_data_rows(
-                schema, columns, symbols,
+                schema,
+                columns,
+                staged_symbols.unwrap_or(live_symbols),
             )?);
         }
     }
@@ -624,7 +730,7 @@ fn tx_dml_validate_unique(
     if !disk_rows_needed {
         return Ok(());
     }
-    let disk_rows = tx_dml_effective_disk_rows(handle, schema, symbols, ov)?;
+    let disk_rows = tx_dml_effective_disk_rows(handle, schema, live_symbols, staged_symbols, ov)?;
 
     if full_pk_needed {
         let mut seen: HashSet<Vec<u8>> =
@@ -1106,8 +1212,25 @@ impl crate::Engine {
     /// BEGIN inside a block is a no-op here — the wire layer owns
     /// the “already in progress” notice, as in PostgreSQL).
     pub(crate) fn explicit_tx_begin(&self, session_id: u64) {
+        // Replicated engines freeze the dictionary base and open a
+        // tx-local overlay arena (see `ExplicitTxState::dict_base`);
+        // captured before the tx lock so lock ordering stays simple.
+        let dict_init = if self.replication().is_some() {
+            Some((
+                self.symbol_snapshot_parts(),
+                std::sync::Arc::new(crate::symbol::SharedSymbols::new()),
+            ))
+        } else {
+            None
+        };
         let mut map = self.explicit_txs_lock();
-        map.entry(session_id).or_default();
+        let st = map.entry(session_id).or_default();
+        if st.dict_base.is_none() {
+            if let Some((base, arena)) = dict_init {
+                st.dict_base = Some(base);
+                st.dict_arena = Some(arena);
+            }
+        }
         drop(map);
         self.notify_hub.tx_begin(session_id);
         self.explicit_tx_any_active.store(true, Ordering::Relaxed);
@@ -1283,30 +1406,11 @@ impl crate::Engine {
     /// simply stay unused, exactly as for a failed autocommit
     /// INSERT. No-op outside a block.
     pub(crate) fn explicit_tx_preintern_staged(&self, session_id: u64) {
-        if !self.explicit_tx_any_active.load(Ordering::Relaxed) {
+        let Some(pending) = self.explicit_tx_staged_symbol_strings(session_id) else {
             return;
-        }
-        // Collect the strings under the lock, intern outside it.
-        let mut pending: Vec<(String, String)> = Vec::new();
-        {
-            let map = self.explicit_txs_lock();
-            let Some(st) = map.get(&session_id) else {
-                return;
-            };
-            for (table, staged) in &st.tables {
-                for cols in staged.partitions.values() {
-                    for col in cols {
-                        if let ColumnData::SymbolStr(values) = col {
-                            for v in values.iter().flatten() {
-                                pending.push((table.clone(), v.clone()));
-                            }
-                        }
-                    }
-                }
-            }
-        }
+        };
         let mem_symbols = self.mem_symbols();
-        for (table, symbol) in &pending {
+        for symbol in &pending {
             match &mem_symbols {
                 Some(ms) => {
                     let _ = ms.intern(symbol);
@@ -1315,10 +1419,131 @@ impl crate::Engine {
                     if let Backend::Disk { db } = self.backend() {
                         let _ = db.intern_symbol(symbol);
                     }
-                    let _ = table;
                 }
             }
         }
+    }
+
+    /// Every symbol string held in the session's staged rows, or
+    /// `None` outside a block. Shared by the standalone preintern
+    /// above and the replicated detached-overlay snapshot below.
+    fn explicit_tx_staged_symbol_strings(&self, session_id: u64) -> Option<Vec<String>> {
+        if !self.explicit_tx_any_active.load(Ordering::Relaxed) {
+            return None;
+        }
+        let mut pending: Vec<String> = Vec::new();
+        {
+            let map = self.explicit_txs_lock();
+            let st = map.get(&session_id)?;
+            for staged in st.tables.values() {
+                for cols in staged.partitions.values() {
+                    for col in cols {
+                        if let ColumnData::SymbolStr(values) = col {
+                            for v in values.iter().flatten() {
+                                pending.push(v.clone());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Some(pending)
+    }
+
+    /// Dict snapshot resolving this session's staged symbol strings
+    /// WITHOUT interning them into the live dictionary: staged
+    /// strings missing from the live dictionary ride in a detached
+    /// overlay (see `Engine::symbol_snapshot_with_overlay`).
+    ///
+    /// On a replicated node the leader must never intern at
+    /// execution time: followers assign dictionary ids only at apply,
+    /// in log order, so an early leader-side intern (ahead of the
+    /// commit record's log position) permanently diverges the two
+    /// dictionaries and every later seal permutes rows by different
+    /// ids, failing the CompressPartition layout fence. The commit
+    /// record carries the raw strings, so apply re-interns them in
+    /// log order on every node; the overlay ids are read-only and
+    /// never reach disk. `None` outside a block.
+    pub(crate) fn explicit_tx_staged_snapshot(
+        &self,
+        session_id: u64,
+    ) -> Option<std::sync::Arc<SymSnapshot>> {
+        // Preferred: the block's frozen-base merged snapshot (ids
+        // stable for the block's life; staged strings were interned
+        // into the tx arena at staging time).
+        {
+            let (live_shared, live_len) = self.symbol_snapshot_parts();
+            let map = self.explicit_txs_lock();
+            if let Some(snap) = map
+                .get(&session_id)
+                .and_then(|st| st.dict_snapshot(&live_shared, live_len))
+            {
+                return Some(snap);
+            }
+        }
+        // Fallback (block begun before replication attached): build
+        // a one-shot overlay from the currently staged strings.
+        let strings = self.explicit_tx_staged_symbol_strings(session_id)?;
+        Some(self.symbol_snapshot_with_overlay(&strings))
+    }
+
+    /// Resolve `values` (a successor SymbolStr column being staged
+    /// by an explicit-tx UPDATE) to cell ids in this block's
+    /// detached dictionary: live-base ids for strings already in
+    /// the frozen base, otherwise `ARENA_TAG | arena_index` after
+    /// interning into the tx arena. The tagged ids live in a
+    /// separate numeric space from live ids, so a staged id cannot
+    /// alias a live id assigned after BEGIN. Returns `None` when the block
+    /// has no detached dictionary (standalone, or begun before
+    /// replication attached) — the caller then interns live, which
+    /// is safe exactly on those engines.
+    pub(crate) fn explicit_tx_dict_ids(
+        &self,
+        session_id: u64,
+        values: &ColumnData,
+    ) -> Result<Option<Vec<u32>>> {
+        let ColumnData::SymbolStr(strings) = values else {
+            return Ok(None);
+        };
+        let (base_shared, base_len, arena) = {
+            let map = self.explicit_txs_lock();
+            let Some(st) = map.get(&session_id) else {
+                return Ok(None);
+            };
+            let (Some((shared, len)), Some(arena)) = (&st.dict_base, &st.dict_arena) else {
+                return Ok(None);
+            };
+            (
+                std::sync::Arc::clone(shared),
+                *len,
+                std::sync::Arc::clone(arena),
+            )
+        };
+        let mut ids = Vec::with_capacity(strings.len());
+        for s in strings {
+            match s {
+                Some(text) => {
+                    if let Some(id) = base_shared.resolve_within(text, base_len) {
+                        ids.push(id);
+                    } else {
+                        // Tagged detached id: arena rel
+                        // index under ARENA_TAG, so it can never alias
+                        // a live id assigned after BEGIN. Decoded only
+                        // through a dual snapshot (see `dict_snapshot`).
+                        let rel = arena.intern(text)?;
+                        ids.push(rel.checked_add(crate::sql::catalog::ARENA_TAG).ok_or_else(
+                            || {
+                                Error::InvalidSymbol(
+                                    "symbol dictionary exceeds u32 indexes".to_string(),
+                                )
+                            },
+                        )?);
+                    }
+                }
+                None => ids.push(SYMBOL_NULL),
+            }
+        }
+        Ok(Some(ids))
     }
 
     /// The effective staged-bytes bound for this engine/thread: the
@@ -1392,6 +1617,11 @@ impl crate::Engine {
                 ))
             }
         };
+        // Block snapshot for statement-time validation, taken before
+        // `entry` mutably borrows `st.tables` (the arena is interned
+        // into only after validation, so the watermark is stable).
+        let (live_shared, live_len) = self.symbol_snapshot_parts();
+        let block_dict_snapshot = st.dict_snapshot(&live_shared, live_len);
         let limit = limit_override.unwrap_or_else(|| self.explicit_tx_limit());
         let new_bytes = st.bytes.saturating_add(added_bytes);
         if limit > 0 && new_bytes > limit {
@@ -1448,6 +1678,25 @@ impl crate::Engine {
                 entry.schema_version = current_version;
             }
         }
+        // Replicated blocks: intern the just-staged symbol strings
+        // into the tx-local arena NOW (staging time), so every later
+        // snapshot/conversion in this block resolves them at stable
+        // detached ids without touching the live dictionary.
+        let arena_strings: Vec<String> = if st.dict_arena.is_some() {
+            let mut v = Vec::new();
+            for (_, cols) in &partitions {
+                for col in cols {
+                    if let ColumnData::SymbolStr(values) = col {
+                        for s in values.iter().flatten() {
+                            v.push(s.clone());
+                        }
+                    }
+                }
+            }
+            v
+        } else {
+            Vec::new()
+        };
         // Statement-time PRIMARY KEY / UNIQUE validation (constraints4):
         // PostgreSQL rejects a duplicate key at the INSERT/COPY statement
         // when it can be detected then, not only at COMMIT. Validate a
@@ -1472,12 +1721,21 @@ impl crate::Engine {
                 let ov_clone = crate::lock(&st.disk)
                     .get(&table.to_ascii_lowercase())
                     .cloned();
-                let symbols = self.symbol_snapshot();
+                // Dual-space validation: committed rows
+                // resolve through the LIVE dictionary; this block's
+                // staged UPDATE patches carry detached arena ids and
+                // resolve through the block snapshot (typed overlay
+                // values override the patch bytes). Using either
+                // snapshot alone aliases the other space (false or
+                // missed 23505).
+                let live_symbols = self.symbol_snapshot();
+                let staged_symbols = block_dict_snapshot.clone();
                 tx_dml_validate_unique(
                     self,
                     &handle,
                     handle.schema(),
-                    &symbols,
+                    &live_symbols,
+                    staged_symbols.as_deref(),
                     Some(&candidate),
                     ov_clone.as_ref(),
                 )?;
@@ -1487,6 +1745,11 @@ impl crate::Engine {
         entry.rows += added_rows;
         st.rows += added_rows;
         st.bytes = new_bytes;
+        if let Some(arena) = &st.dict_arena {
+            for s in &arena_strings {
+                let _ = arena.intern(s);
+            }
+        }
         Ok(added_rows)
     }
 
@@ -1700,6 +1963,7 @@ impl crate::Engine {
         handles: &[(String, Arc<TableHandle>)],
         tables: &BTreeMap<String, StagedTable>,
         disk: &BTreeMap<String, DiskTableOverlay>,
+        dict_snapshot: &Option<std::sync::Arc<SymSnapshot>>,
     ) -> Result<(crate::repl::record::TxDmlCommit, u64)> {
         use crate::partition::{
             current_layout_desc, live_generation_name, DeletedPointer, UpdatedPointer,
@@ -1894,8 +2158,24 @@ impl crate::Engine {
                 .iter()
                 .any(|i| i.def.unique);
             if staged.is_some() || has_unique_indexes {
-                let symbols = self.symbol_snapshot();
-                tx_dml_validate_unique(self, handle, schema, &symbols, staged, ov)?;
+                // Staged UPDATE patch cells carry detached-dictionary
+                // ids on replicated blocks; validate through the
+                // block's merged snapshot so they resolve to the
+                // strings this session staged.
+                // Dual-space validation: live dictionary
+                // for committed cells, the block's merged snapshot
+                // for staged patch cells (see the statement-time
+                // call in `explicit_tx_stage_with_limit`).
+                let live_symbols = self.symbol_snapshot();
+                tx_dml_validate_unique(
+                    self,
+                    handle,
+                    schema,
+                    &live_symbols,
+                    dict_snapshot.as_deref(),
+                    staged,
+                    ov,
+                )?;
             }
 
             if !deletes.is_empty() || !updates.is_empty() || !inserts.is_empty() {
@@ -1936,6 +2216,7 @@ impl crate::Engine {
         tables: &BTreeMap<String, StagedTable>,
         disk: &BTreeMap<String, DiskTableOverlay>,
         cancel: Option<&CancelToken>,
+        dict_snapshot: &Option<std::sync::Arc<SymSnapshot>>,
     ) -> Result<u64> {
         if tables.is_empty() && disk.is_empty() {
             return Ok(0);
@@ -1995,7 +2276,8 @@ impl crate::Engine {
                     .map(|(_, h)| h.delete_guard(cancel))
                     .collect::<Result<Vec<_>>>()?;
                 let _guards: Vec<_> = handles.iter().map(|(_, h)| h.commit_guard()).collect();
-                let (commit, rows) = self.build_tx_dml_commit(&handles, tables, disk)?;
+                let (commit, rows) =
+                    self.build_tx_dml_commit(&handles, tables, disk, dict_snapshot)?;
                 if commit.tables.is_empty() {
                     return Ok(0);
                 }
@@ -2061,7 +2343,8 @@ impl crate::Engine {
                 }
                 let mut _commit_guards: Vec<_> =
                     handles.iter().map(|(_, h)| h.commit_guard()).collect();
-                let (commit, rows) = self.build_tx_dml_commit(&handles, tables, disk)?;
+                let (commit, rows) =
+                    self.build_tx_dml_commit(&handles, tables, disk, dict_snapshot)?;
                 if commit.tables.is_empty() {
                     return Ok(0);
                 }
@@ -2120,7 +2403,8 @@ impl crate::Engine {
                     for (_, h) in &handles {
                         _commit_guards.push(h.commit_guard());
                     }
-                    let (commit, rows) = self.build_tx_dml_commit(&handles, tables, disk)?;
+                    let (commit, rows) =
+                        self.build_tx_dml_commit(&handles, tables, disk, dict_snapshot)?;
                     if commit.tables.is_empty() {
                         return Ok(0);
                     }
@@ -2332,6 +2616,7 @@ impl crate::Engine {
         tables: BTreeMap<String, StagedTable>,
         disk_overlay: BTreeMap<String, DiskTableOverlay>,
         cancel: Option<&CancelToken>,
+        dict_snapshot: Option<std::sync::Arc<SymSnapshot>>,
     ) -> Result<u64> {
         let (disk_tables, mem_tables) = self.split_staged_tables(tables)?;
         let mut total = 0u64;
@@ -2340,6 +2625,7 @@ impl crate::Engine {
                 &disk_tables,
                 &disk_overlay,
                 cancel,
+                &dict_snapshot,
             )?);
         }
         if !mem_tables.is_empty() {
@@ -2509,12 +2795,14 @@ impl crate::Engine {
                     }
                 }
             }
+            let (live_shared, live_len) = self.symbol_snapshot_parts();
+            let dict_snapshot = st.dict_snapshot(&live_shared, live_len);
             let disk_overlay = std::mem::take(&mut *crate::lock(&st.disk));
             let tables = std::mem::take(&mut st.tables);
             let disk_rows = if tables.is_empty() && disk_overlay.is_empty() {
                 0
             } else {
-                self.commit_staged_write_sets(tables, disk_overlay, cancel)?
+                self.commit_staged_write_sets(tables, disk_overlay, cancel, dict_snapshot)?
             };
             if !shadow_handles.is_empty() {
                 let mut meta = std::mem::take(&mut st.shadow_meta);
@@ -2598,10 +2886,12 @@ impl crate::Engine {
                 }
             }
         }
+        let (live_shared, live_len) = self.symbol_snapshot_parts();
+        let dict_snapshot = st.dict_snapshot(&live_shared, live_len);
         let disk_result = if tables.is_empty() && disk_overlay.is_empty() {
             Ok(0)
         } else {
-            self.commit_staged_write_sets(tables, disk_overlay, cancel)
+            self.commit_staged_write_sets(tables, disk_overlay, cancel, dict_snapshot)
         };
         let result = match disk_result {
             Ok(disk_rows) => {
@@ -2783,6 +3073,36 @@ impl crate::Engine {
                  esuyo_query_memory_limit"
             )));
         }
+        // Replicated blocks: intern replacement symbol strings into
+        // the tx-local arena NOW (mirroring `explicit_tx_stage`), so
+        // later in-block snapshots resolve UPDATE-of-staged-row
+        // successors at their staged strings. Without this the
+        // replacement strings (e.g. `SET sym='UPDNEW'` applied to a
+        // row inserted earlier in the same block) are absent from
+        // the detached snapshot: `staged_columns_to_mem` then falls
+        // through to live interning, whose ids do not exist in the
+        // frozen-base snapshot the statement resolves through, and
+        // in-block reads show the pre-update value (the post-commit
+        // value, carried as strings in the commit record, was
+        // correct). Live interning here would also reintroduce the
+        // execution-time dictionary divergence.
+        let arena_strings: Vec<String> = if st.dict_arena.is_some() {
+            let mut v = Vec::new();
+            for (_, new_cols) in &changes {
+                if let Some(cols) = new_cols {
+                    for col in cols {
+                        if let ColumnData::SymbolStr(values) = col {
+                            for s in values.iter().flatten() {
+                                v.push(s.clone());
+                            }
+                        }
+                    }
+                }
+            }
+            v
+        } else {
+            Vec::new()
+        };
         let entry = st.tables.entry(table.to_string()).or_default();
         for (date, new_cols) in changes {
             match new_cols {
@@ -2804,6 +3124,11 @@ impl crate::Engine {
         }
         st.rows = st.tables.values().map(|t| t.rows).sum::<u64>();
         st.bytes = new_total;
+        if let Some(arena) = &st.dict_arena {
+            for s in &arena_strings {
+                let _ = arena.intern(s);
+            }
+        }
         Ok(())
     }
 
@@ -2817,6 +3142,49 @@ impl crate::Engine {
         columns: Vec<ColumnData>,
     ) -> Result<Vec<MemColumn>> {
         let schema = handle.schema();
+        // Replicated blocks: resolve staged strings through this
+        // block's detached snapshot (frozen base + tx arena) instead
+        // of interning into the live dictionary — live interning at
+        // scan time assigns ids ahead of the commit's log position
+        // and diverges node dictionaries (see `dict_base`). Any
+        // string the detached snapshot cannot resolve (a staging
+        // path that missed the arena) falls through to the legacy
+        // live-intern conversion below, keeping reads correct.
+        if self.replication().is_some() {
+            let sid = crate::sql::sequences::current_session_id();
+            if let Some(snap) = self.explicit_tx_staged_snapshot(sid) {
+                let mut converted: Vec<ColumnData> = Vec::with_capacity(columns.len());
+                let mut all_resolved = true;
+                for col in &columns {
+                    match col {
+                        ColumnData::SymbolStr(values) => {
+                            let mut ids = Vec::with_capacity(values.len());
+                            for v in values {
+                                match v {
+                                    Some(s) => match snap.resolve(s) {
+                                        Some(id) => ids.push(id),
+                                        None => {
+                                            all_resolved = false;
+                                            break;
+                                        }
+                                    },
+                                    None => ids.push(SYMBOL_NULL),
+                                }
+                            }
+                            if !all_resolved {
+                                break;
+                            }
+                            converted.push(ColumnData::Symbol(ids));
+                        }
+                        other => converted.push(other.clone()),
+                    }
+                }
+                if all_resolved {
+                    let dummy = MemSymbols::new();
+                    return crate::sql::catalog::data_to_mem_columns(schema, converted, &dummy);
+                }
+            }
+        }
         if let Some(ms) = self.mem_symbols() {
             return crate::sql::catalog::data_to_mem_columns(schema, columns, &ms);
         }
@@ -3166,5 +3534,1332 @@ mod tests {
         let engine = crate::Engine::open(&root).expect("reopen with torn journal");
         assert_eq!(txdml_rows(&engine), expected, "torn journal must not apply");
         assert!(!torn.exists(), "torn journal must be removed");
+    }
+
+    /// COMPRESS layout-CRC fail-stop regression: a
+    /// replicated leader must never intern symbols into its live
+    /// dictionary at statement-execution time. Two execution-time
+    /// interning sites existed inside explicit transaction blocks:
+    /// `explicit_tx_preintern_staged` (staged INSERT symbols) and
+    /// the tx UPDATE staging path's successor interning. Either
+    /// makes the leader dictionary diverge from followers' (which
+    /// intern at apply in log order) when another session's
+    /// new-symbol INSERT logs in between; the next SEAL permutes
+    /// rows by different ids per node and the CompressPartition
+    /// fence fail-stops followers (observed live: leader dict
+    /// `[AAPL, COPYNEW, NVDA, MSFT, ...]` vs follower
+    /// `[COPYNEW, NVDA, MSFT, AAPL, ...]`).
+    ///
+    /// Deterministic manual leader/replica pair, no sleeps: session
+    /// A stages brand-new symbols, session B's autocommit INSERTs
+    /// log before A commits, then SEAL+VACUUM+COMPRESS must apply
+    /// cleanly on the replica. Syncs are deadline-bounded (60s) so
+    /// the test can never hang the suite.
+    #[test]
+    fn compress_after_explicit_tx_new_symbols_applies_on_replica() {
+        use crate::repl::state::Role;
+        use std::sync::Arc as StdArc;
+
+        fn repl_engine(
+            root: &std::path::Path,
+            role: Role,
+            node: &str,
+        ) -> (StdArc<crate::Engine>, StdArc<crate::repl::ReplState>) {
+            let rcfg = crate::repl::ReplConfig {
+                node_id: node.to_string(),
+                initial_role: Some(role),
+                ..Default::default()
+            };
+            let state = crate::repl::ReplState::new(root.to_path_buf(), rcfg).expect("repl state");
+            if role == Role::Leader {
+                let _ = state.set_role(Role::Leader);
+            }
+            let opts = crate::EngineOptions {
+                replication: Some(StdArc::clone(&state)),
+                ..Default::default()
+            };
+            let engine = crate::Engine::open_with_options(root, opts).expect("open repl engine");
+            (StdArc::new(engine), state)
+        }
+
+        fn sync(
+            lstate: &crate::repl::ReplState,
+            replica: &crate::Engine,
+            cursor: &mut u64,
+            ctx: &str,
+        ) {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+            loop {
+                let target = lstate.last_write_seq();
+                if *cursor >= target {
+                    return;
+                }
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "sync deadline exceeded at {ctx} (cursor={cursor}, target={target})"
+                );
+                let wal = lstate.wal().expect("leader wal");
+                let records = wal.read_from(*cursor, 10_000).expect("read leader wal");
+                assert!(
+                    !records.is_empty() || *cursor >= target,
+                    "no records at cursor {cursor} but target {target} at {ctx}"
+                );
+                for rec in &records {
+                    replica
+                        .apply_log_record(rec)
+                        .unwrap_or_else(|e| panic!("replica apply at {ctx} seq {}: {e}", rec.seq));
+                    *cursor = rec.seq;
+                }
+            }
+        }
+
+        fn sym_counts(engine: &crate::Engine, table: &str) -> Vec<(String, i64)> {
+            let rs = match engine
+                .execute(&format!(
+                    "SELECT sym, COUNT(*) FROM {table} GROUP BY sym ORDER BY sym"
+                ))
+                .expect("sym counts")
+            {
+                crate::QueryResult::Rows(rs) => rs,
+                other => panic!("unexpected result {other:?}"),
+            };
+            rs.rows()
+                .iter()
+                .map(|r| match (&r[0], &r[1]) {
+                    (crate::Value::Text(s), crate::Value::Long(n)) => (s.clone(), *n),
+                    other => panic!("unexpected count row {other:?}"),
+                })
+                .collect()
+        }
+
+        const A: u64 = 9101;
+        const B: u64 = 9102;
+        // 30 rounds: doubles as the manual-leader proof run (30
+        // SEAL+VACUUM+COMPRESS rounds under raced explicit-tx
+        // writes, replica converges every round).
+        let cases = 30usize;
+        for case in 0..cases {
+            let ldir = tempfile::tempdir().expect("leader dir");
+            let rdir = tempfile::tempdir().expect("replica dir");
+            let (leader, lstate) = repl_engine(ldir.path(), Role::Leader, "leader-txcompress");
+            let (replica, _rstate) = repl_engine(rdir.path(), Role::Replica, "replica-txcompress");
+            let mut cursor: u64 = 0;
+            let ctx = format!("case {case}");
+
+            leader
+                .execute(
+                    "CREATE TABLE maint (ts TIMESTAMP, sym SYMBOL, px DOUBLE) CLUSTER BY (sym)",
+                )
+                .expect("create maint");
+            leader
+                .execute("INSERT INTO maint VALUES ('2026-12-11 10:00:00', 'MSFT', 400.0)")
+                .expect("seed MSFT");
+            sync(&lstate, &replica, &mut cursor, &ctx);
+
+            // Phase 1: staged-INSERT preintern site.
+            let staged_sym = format!("AAPL{case}");
+            let raced_sym = format!("ZZRACE{case}");
+            leader.explicit_tx_begin(A);
+            leader
+                .execute_in_session(
+                    &format!(
+                        "INSERT INTO maint VALUES ('2026-12-11 10:01:00', '{staged_sym}', 191.0)"
+                    ),
+                    A,
+                )
+                .expect("A staged insert");
+            leader
+                .execute_in_session("SELECT COUNT(*) FROM maint", A)
+                .expect("A read-your-own-writes");
+            leader
+                .execute_in_session(
+                    &format!(
+                        "INSERT INTO maint VALUES ('2026-12-11 10:02:00', '{raced_sym}', 55.0)"
+                    ),
+                    B,
+                )
+                .expect("B racing insert");
+            leader.explicit_tx_commit(A, None).expect("commit A");
+            sync(&lstate, &replica, &mut cursor, &ctx);
+
+            // Phase 2: explicit-tx UPDATE staging site.
+            let upd_sym = format!("TXUPD{case}");
+            let raced2_sym = format!("ZZUPD{case}");
+            leader.explicit_tx_begin(A);
+            leader
+                .execute_in_session(
+                    &format!("UPDATE maint SET sym = '{upd_sym}' WHERE px = 191.0"),
+                    A,
+                )
+                .expect("A tx update");
+            leader
+                .execute_in_session(
+                    &format!(
+                        "INSERT INTO maint VALUES ('2026-12-11 10:03:00', '{raced2_sym}', 66.0)"
+                    ),
+                    B,
+                )
+                .expect("B racing insert 2");
+            leader.explicit_tx_commit(A, None).expect("commit A2");
+            sync(&lstate, &replica, &mut cursor, &ctx);
+
+            // Phase 3: SEAL + VACUUM + COMPRESS over every raced
+            // symbol; a diverged dictionary fences the replica here.
+            leader
+                .execute("INSERT INTO maint VALUES ('2026-12-11 10:04:00', 'MSFT', 401.0)")
+                .expect("tail insert");
+            // A newer-dated row makes 2026-12-11 an older partition
+            // (COMPRESS never auto-closes the newest open one).
+            leader
+                .execute("INSERT INTO maint VALUES ('2026-12-12 10:04:00', 'MSFT', 402.0)")
+                .expect("newer-date insert");
+            leader
+                .execute("SEAL TABLE maint FOR DATE '2026-12-11'")
+                .expect("seal");
+            leader
+                .execute("VACUUM TABLE maint FOR DATE '2026-12-11'")
+                .expect("vacuum");
+            leader
+                .execute("COMPRESS TABLE maint FOR DATE '2026-12-11'")
+                .expect("compress");
+            sync(&lstate, &replica, &mut cursor, &ctx);
+
+            assert_eq!(
+                sym_counts(&leader, "maint"),
+                sym_counts(&replica, "maint"),
+                "leader/replica contents must converge in case {case}"
+            );
+            assert_eq!(
+                count(&leader, "maint"),
+                count(&replica, "maint"),
+                "row counts must converge in case {case}"
+            );
+        }
+        eprintln!(
+            "compress_after_explicit_tx_new_symbols: {cases} cases examined, all applied cleanly"
+        );
+    }
+
+    /// Regression: UPDATE of a row inserted
+    /// earlier in the same explicit block must be visible to
+    /// in-block reads on a replicated (disk/WAL) engine. The
+    /// replacement strings produced by the staged-row rewrite were
+    /// never interned into the block's detached arena, so in-block
+    /// SELECTs resolved them through a snapshot that did not carry
+    /// them and showed the pre-update symbol (standalone-disk,
+    /// manual and Raft all returned the old value in-block while
+    /// the post-commit value was correct). Deadline-bounded syncs only —
+    /// this test can never hang the suite.
+    #[test]
+    fn update_of_staged_row_visible_in_block_on_replicated_engine() {
+        use crate::repl::state::Role;
+        use std::sync::Arc as StdArc;
+
+        fn repl_engine(
+            root: &std::path::Path,
+            role: Role,
+            node: &str,
+        ) -> (StdArc<crate::Engine>, StdArc<crate::repl::ReplState>) {
+            let rcfg = crate::repl::ReplConfig {
+                node_id: node.to_string(),
+                initial_role: Some(role),
+                ..Default::default()
+            };
+            let state = crate::repl::ReplState::new(root.to_path_buf(), rcfg).expect("repl state");
+            if role == Role::Leader {
+                let _ = state.set_role(Role::Leader);
+            }
+            let opts = crate::EngineOptions {
+                replication: Some(StdArc::clone(&state)),
+                ..Default::default()
+            };
+            let engine = crate::Engine::open_with_options(root, opts).expect("open repl engine");
+            (StdArc::new(engine), state)
+        }
+
+        fn sync(lstate: &crate::repl::ReplState, replica: &crate::Engine, cursor: &mut u64) {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+            loop {
+                let target = lstate.last_write_seq();
+                if *cursor >= target {
+                    return;
+                }
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "sync deadline exceeded (cursor={cursor}, target={target})"
+                );
+                let wal = lstate.wal().expect("leader wal");
+                let records = wal.read_from(*cursor, 10_000).expect("read leader wal");
+                assert!(
+                    !records.is_empty() || *cursor >= target,
+                    "no records at cursor {cursor} but target {target}"
+                );
+                for rec in &records {
+                    replica
+                        .apply_log_record(rec)
+                        .expect("replica apply must succeed");
+                    *cursor = rec.seq;
+                }
+            }
+        }
+
+        fn sym_where_qty(engine: &crate::Engine, sid: u64, qty: i64) -> Option<String> {
+            match engine
+                .execute_in_session(&format!("SELECT sym FROM t WHERE qty = {qty}"), sid)
+                .expect("select by qty")
+            {
+                crate::QueryResult::Rows(rs) => match rs.rows().first() {
+                    Some(r) => match &r[0] {
+                        crate::Value::Text(s) => Some(s.clone()),
+                        other => panic!("unexpected sym value {other:?}"),
+                    },
+                    None => None,
+                },
+                other => panic!("unexpected result {other:?}"),
+            }
+        }
+
+        fn count_where_sym(engine: &crate::Engine, sid: u64, sym: &str) -> i64 {
+            match engine
+                .execute_in_session(&format!("SELECT count(*) FROM t WHERE sym = '{sym}'"), sid)
+                .expect("count by sym")
+            {
+                crate::QueryResult::Rows(rs) => match &rs.rows()[0][0] {
+                    crate::Value::Long(n) => *n,
+                    other => panic!("unexpected count value {other:?}"),
+                },
+                other => panic!("unexpected result {other:?}"),
+            }
+        }
+
+        let ldir = tempfile::tempdir().expect("leader dir");
+        let rdir = tempfile::tempdir().expect("replica dir");
+        let (leader, lstate) = repl_engine(ldir.path(), Role::Leader, "leader-txupd");
+        let (replica, _rstate) = repl_engine(rdir.path(), Role::Replica, "replica-txupd");
+        let mut cursor: u64 = 0;
+        leader
+            .execute(
+                "CREATE TABLE t (ts TIMESTAMP, sym SYMBOL, px DOUBLE, qty LONG) CLUSTER BY (sym)",
+            )
+            .expect("create t");
+        sync(&lstate, &replica, &mut cursor);
+
+        const A: u64 = 9201;
+        const B: u64 = 9202;
+        // Happy path: insert + update in one block, read-your-writes.
+        leader.explicit_tx_begin(A);
+        leader
+            .execute_in_session(
+                "INSERT INTO t VALUES ('2026-12-11 10:00:00', 'UPD0', 1.0, 3)",
+                A,
+            )
+            .expect("staged insert");
+        assert_eq!(sym_where_qty(&leader, A, 3).as_deref(), Some("UPD0"));
+        leader
+            .execute_in_session("UPDATE t SET sym = 'UPDNEW' WHERE qty = 3", A)
+            .expect("update of staged row");
+        assert_eq!(
+            sym_where_qty(&leader, A, 3).as_deref(),
+            Some("UPDNEW"),
+            "in-block read must see the UPDATE of the staged row"
+        );
+        assert_eq!(count_where_sym(&leader, A, "UPDNEW"), 1);
+        assert_eq!(count_where_sym(&leader, A, "UPD0"), 0);
+        // Neither staged string may enter the live dictionary
+        // before COMMIT applies (execution-time interning diverges
+        // node dictionaries on replicated engines).
+        let live_before_commit = leader.symbol_snapshot().list();
+        assert!(
+            !live_before_commit
+                .iter()
+                .any(|s| s == "UPDNEW" || s == "UPD0"),
+            "staged symbols leaked into live dict before commit: {live_before_commit:?}"
+        );
+        // Savepoint: a second update, rolled back to the savepoint,
+        // restores the first update's value for in-block reads.
+        leader.explicit_tx_savepoint(A, "sp1").expect("savepoint");
+        leader
+            .execute_in_session("UPDATE t SET sym = 'UPDSP' WHERE qty = 3", A)
+            .expect("second update of staged row");
+        assert_eq!(sym_where_qty(&leader, A, 3).as_deref(), Some("UPDSP"));
+        leader
+            .explicit_tx_rollback_to_savepoint(A, "sp1")
+            .expect("rollback to savepoint");
+        assert_eq!(
+            sym_where_qty(&leader, A, 3).as_deref(),
+            Some("UPDNEW"),
+            "ROLLBACK TO SAVEPOINT must restore the pre-savepoint staged value"
+        );
+        leader.explicit_tx_commit(A, None).expect("commit A");
+        sync(&lstate, &replica, &mut cursor);
+        assert_eq!(sym_where_qty(&replica, 0, 3).as_deref(), Some("UPDNEW"));
+        assert_eq!(count(&replica, "t"), 1);
+
+        // Failure/rollback path: update of a staged row inside a
+        // block that rolls back leaves no row and no live-dict
+        // entries (the detached arena dies with the block state).
+        leader.explicit_tx_begin(B);
+        leader
+            .execute_in_session(
+                "INSERT INTO t VALUES ('2026-12-11 10:00:00', 'ROL0', 1.0, 4)",
+                B,
+            )
+            .expect("staged insert B");
+        leader
+            .execute_in_session("UPDATE t SET sym = 'ROLNEW' WHERE qty = 4", B)
+            .expect("update of staged row B");
+        assert_eq!(sym_where_qty(&leader, B, 4).as_deref(), Some("ROLNEW"));
+        leader.explicit_tx_rollback(B);
+        assert_eq!(sym_where_qty(&leader, 0, 4), None);
+        let live_after_rollback = leader.symbol_snapshot().list();
+        assert!(
+            !live_after_rollback
+                .iter()
+                .any(|s| s == "ROLNEW" || s == "ROL0"),
+            "rolled-back staged symbols leaked into live dict: {live_after_rollback:?}"
+        );
+        assert_eq!(count(&leader, "t"), 1, "only the committed row remains");
+    }
+
+    // --- Statement-time UNIQUE/PK vs detached arena ids ---
+    //
+    // On replicated engines a block's staged UPDATE patch cells carry
+    // DETACHED arena ids (`ARENA_TAG | arena_index`) while concurrently
+    // committed rows carry LIVE ids continuing from the frozen
+    // `base_len`. The tagged ids live in a separate numeric space, so
+    // they cannot alias live ids. Resolving both spaces through ONE
+    // snapshot still goes wrong: through the live snapshot a tagged
+    // arena id either misses (a real duplicate is only caught at
+    // COMMIT) or, decoded untagged, aliases a different live symbol
+    // (a false 23505); through the merged snapshot a post-BEGIN
+    // committed live id can alias an arena string (a real duplicate
+    // vs that committed row is missed). The validator must resolve
+    // patched cells through the block snapshot and committed cells
+    // through the live dictionary (compare by string).
+
+    fn tx_repl_leader(root: &std::path::Path, node: &str) -> Arc<crate::Engine> {
+        use crate::repl::state::Role;
+        let rcfg = crate::repl::ReplConfig {
+            node_id: node.to_string(),
+            initial_role: Some(Role::Leader),
+            ..Default::default()
+        };
+        let state = crate::repl::ReplState::new(root.to_path_buf(), rcfg).expect("repl state");
+        let _ = state.set_role(Role::Leader);
+        let opts = crate::EngineOptions {
+            replication: Some(state),
+            ..Default::default()
+        };
+        Arc::new(crate::Engine::open_with_options(root, opts).expect("open repl leader"))
+    }
+
+    fn select_text(engine: &crate::Engine, sql: &str) -> Vec<Vec<Option<String>>> {
+        match engine.execute(sql).expect("select") {
+            crate::QueryResult::Rows(rs) => rs.to_text_rows(),
+            other => panic!("unexpected result {other:?}"),
+        }
+    }
+
+    fn wd_engine() -> (tempfile::TempDir, Arc<crate::Engine>) {
+        let dir = tempfile::tempdir().expect("leader dir");
+        let engine = tx_repl_leader(dir.path(), "leader-a");
+        engine
+            .execute(
+                "CREATE TABLE wd (id LONG PRIMARY KEY, sym SYMBOL, \
+                 ts TIMESTAMP)",
+            )
+            .expect("create wd");
+        engine
+            .execute("CREATE UNIQUE INDEX wd_sym_uq ON wd (sym)")
+            .expect("unique index wd.sym");
+        engine
+            .execute("CREATE TABLE other (sym SYMBOL, ts TIMESTAMP)")
+            .expect("create other");
+        engine
+            .execute("INSERT INTO wd VALUES (1, 'BASE', '2026-12-01 10:00:00')")
+            .expect("seed wd");
+        (dir, engine)
+    }
+
+    /// Session A renames row1 to a brand-new symbol (a tagged arena
+    /// id). Session B then interns a DIFFERENT symbol into the live
+    /// dictionary, at the next live id after the frozen base
+    /// (autocommit insert into another table, so no wd row
+    /// duplicates). A's INSERT of B's symbol into wd is valid and
+    /// must NOT be rejected: the tagged arena id and the live id
+    /// are in separate numeric spaces and compare by string.
+    #[test]
+    fn tx_unique_no_false_23505_when_live_id_collides_with_arena() {
+        let (_dir, engine) = wd_engine();
+        const A: u64 = 9301;
+        const B: u64 = 9302;
+        engine.explicit_tx_begin(A);
+        engine
+            .execute_in_session("UPDATE wd SET sym = 'ARENAONE' WHERE id = 1", A)
+            .expect("A renames row1 (arena id)");
+        engine
+            .execute_in_session(
+                "INSERT INTO other VALUES ('LIVEONE', '2026-12-01 10:00:00')",
+                B,
+            )
+            .expect("B interns LIVEONE at the arena id numerically");
+        engine
+            .execute_in_session(
+                "INSERT INTO wd VALUES (2, 'LIVEONE', '2026-12-01 10:00:00')",
+                A,
+            )
+            .expect("A insert of LIVEONE must not false-23505 against the arena rename");
+        engine.explicit_tx_commit(A, None).expect("commit A");
+        assert_eq!(
+            select_text(&engine, "SELECT id, sym FROM wd ORDER BY id"),
+            vec![
+                vec![Some("1".into()), Some("ARENAONE".into())],
+                vec![Some("2".into()), Some("LIVEONE".into())],
+            ],
+            "final contents (single interleaving)"
+        );
+    }
+
+    /// With no concurrent writer, inserting the symbol a row was
+    /// renamed TO inside the same block is a duplicate detected at
+    /// the INSERT statement (23505), not deferred to COMMIT.
+    #[test]
+    fn tx_unique_catches_duplicate_of_arena_update_at_statement() {
+        let (_dir, engine) = wd_engine();
+        engine
+            .execute("INSERT INTO wd VALUES (2, 'OTHER', '2026-12-01 10:00:00')")
+            .expect("seed row2");
+        const A: u64 = 9311;
+        engine.explicit_tx_begin(A);
+        engine
+            .execute_in_session("UPDATE wd SET sym = 'UNIQUEONE' WHERE id = 1", A)
+            .expect("A renames row1");
+        let err = engine
+            .execute_in_session(
+                "INSERT INTO wd VALUES (3, 'UNIQUEONE', '2026-12-01 10:00:00')",
+                A,
+            )
+            .expect_err("duplicate of the in-block rename must fail at the statement");
+        assert!(
+            matches!(err, Error::UniqueViolation(_)),
+            "expected UniqueViolation (23505) at statement, got {err:?}"
+        );
+        engine.explicit_tx_rollback(A);
+        assert_eq!(
+            select_text(&engine, "SELECT id, sym FROM wd ORDER BY id"),
+            vec![
+                vec![Some("1".into()), Some("BASE".into())],
+                vec![Some("2".into()), Some("OTHER".into())],
+            ],
+            "rollback leaves committed rows untouched (N=1 interleaving)"
+        );
+    }
+
+    /// Dual-space guard: a duplicate against a row B COMMITTED after
+    /// A began (live id in the collision range) must also be caught
+    /// at the statement. Resolving committed rows through the merged
+    /// snapshot (the naive one-line fix) aliases that live id to A's
+    /// arena string and misses it.
+    #[test]
+    fn tx_unique_catches_duplicate_of_post_begin_committed_row() {
+        let (_dir, engine) = wd_engine();
+        const A: u64 = 9321;
+        const B: u64 = 9322;
+        engine.explicit_tx_begin(A);
+        engine
+            .execute_in_session("UPDATE wd SET sym = 'RENAMEDONE' WHERE id = 1", A)
+            .expect("A renames row1 (arena id)");
+        engine
+            .execute_in_session(
+                "INSERT INTO wd VALUES (9, 'POSTCOMMITTED', '2026-12-01 10:00:00')",
+                B,
+            )
+            .expect("B commits POSTCOMMITTED after A began");
+        let err = engine
+            .execute_in_session(
+                "INSERT INTO wd VALUES (3, 'POSTCOMMITTED', '2026-12-01 10:00:00')",
+                A,
+            )
+            .expect_err("duplicate of B's post-BEGIN committed row must fail at statement");
+        assert!(
+            matches!(err, Error::UniqueViolation(_)),
+            "expected UniqueViolation (23505) at statement, got {err:?}"
+        );
+        engine.explicit_tx_rollback(A);
+        assert_eq!(
+            select_text(&engine, "SELECT id, sym FROM wd ORDER BY id"),
+            vec![
+                vec![Some("1".into()), Some("BASE".into())],
+                vec![Some("9".into()), Some("POSTCOMMITTED".into())],
+            ],
+            "only B's committed row survives A's rollback (N=1 interleaving)"
+        );
+    }
+
+    /// Composite SYMBOL keys: (a) a composite UNIQUE index — an
+    /// in-block rename frees the old composite key for re-insert and
+    /// occupies the new one, both judged at statement time through
+    /// the arena-id patch; (b) a composite PRIMARY KEY (key columns
+    /// are immutable, so the rename is DELETE + re-INSERT) — the
+    /// deleted key is freed and its duplicate caught at statement.
+    #[test]
+    fn tx_composite_symbol_pk_update_frees_old_key() {
+        let dir = tempfile::tempdir().expect("leader dir");
+        let engine = tx_repl_leader(dir.path(), "leader-pk");
+        engine
+            .execute("CREATE TABLE cu (id LONG, sym SYMBOL, sub LONG, v LONG)")
+            .expect("create cu");
+        engine
+            .execute("CREATE UNIQUE INDEX cu_key ON cu (sym, sub)")
+            .expect("composite unique index");
+        engine
+            .execute("INSERT INTO cu VALUES (1, 'K1', 1, 10), (2, 'K1', 2, 20), (3, 'K2', 1, 30)")
+            .expect("seed cu");
+        engine
+            .execute(
+                "CREATE TABLE cpk (sym SYMBOL, sub LONG, v LONG, \
+                 PRIMARY KEY (sym, sub))",
+            )
+            .expect("create cpk");
+        engine
+            .execute("INSERT INTO cpk VALUES ('K1', 1, 10), ('K1', 2, 20), ('K2', 1, 30)")
+            .expect("seed cpk");
+        const A: u64 = 9331;
+        // (a) composite UNIQUE via arena-id UPDATE patch.
+        engine.explicit_tx_begin(A);
+        engine
+            .execute_in_session("UPDATE cu SET sym = 'K3' WHERE id = 1", A)
+            .expect("A renames (K1,1) -> (K3,1)");
+        engine
+            .execute_in_session("INSERT INTO cu VALUES (4, 'K1', 1, 11)", A)
+            .expect("old composite key is freed by the rename");
+        let err = engine
+            .execute_in_session("INSERT INTO cu VALUES (5, 'K3', 1, 12)", A)
+            .expect_err("new composite key is taken by the rename");
+        assert!(
+            matches!(err, Error::UniqueViolation(_)),
+            "expected UniqueViolation (23505) at statement, got {err:?}"
+        );
+        engine.explicit_tx_rollback(A);
+        // (b) composite PK via DELETE + re-INSERT in one block.
+        engine.explicit_tx_begin(A);
+        engine
+            .execute_in_session("DELETE FROM cpk WHERE sym = 'K1' AND sub = 1", A)
+            .expect("A deletes (K1,1)");
+        engine
+            .execute_in_session("INSERT INTO cpk VALUES ('K1', 1, 11)", A)
+            .expect("deleted composite PK is freed");
+        let err = engine
+            .execute_in_session("INSERT INTO cpk VALUES ('K1', 1, 12)", A)
+            .expect_err("re-inserted composite PK duplicate must fail");
+        assert!(
+            matches!(err, Error::UniqueViolation(_)),
+            "expected UniqueViolation (23505) at statement, got {err:?}"
+        );
+        engine.explicit_tx_rollback(A);
+        assert_eq!(
+            select_text(&engine, "SELECT sym, sub FROM cpk ORDER BY sym, sub"),
+            vec![
+                vec![Some("K1".into()), Some("1".into())],
+                vec![Some("K1".into()), Some("2".into())],
+                vec![Some("K2".into()), Some("1".into())],
+            ],
+            "rollback restores the seed (N=1 interleaving)"
+        );
+    }
+
+    /// ROLLBACK TO SAVEPOINT restores the overlay the statement-time
+    /// validator sees: after rolling back a rename, its symbol is
+    /// free again and the pre-savepoint rename is enforced again.
+    #[test]
+    fn tx_unique_statement_time_after_rollback_to_savepoint() {
+        let (_dir, engine) = wd_engine();
+        const A: u64 = 9341;
+        engine.explicit_tx_begin(A);
+        engine
+            .execute_in_session("UPDATE wd SET sym = 'KEPTNAME' WHERE id = 1", A)
+            .expect("A renames row1 -> KEPTNAME");
+        engine.explicit_tx_savepoint(A, "s1").expect("savepoint");
+        engine
+            .execute_in_session("UPDATE wd SET sym = 'ROLLEDBACK' WHERE id = 1", A)
+            .expect("A renames row1 -> ROLLEDBACK inside savepoint");
+        engine
+            .explicit_tx_rollback_to_savepoint(A, "s1")
+            .expect("rollback to savepoint");
+        // ROLLEDBACK was rolled back: inserting it succeeds.
+        engine
+            .execute_in_session(
+                "INSERT INTO wd VALUES (2, 'ROLLEDBACK', '2026-12-01 10:00:00')",
+                A,
+            )
+            .expect("rolled-back rename frees ROLLEDBACK");
+        // KEPTNAME (pre-savepoint rename) is still taken: 23505 now.
+        let err = engine
+            .execute_in_session(
+                "INSERT INTO wd VALUES (3, 'KEPTNAME', '2026-12-01 10:00:00')",
+                A,
+            )
+            .expect_err("pre-savepoint rename still enforced after rollback-to");
+        assert!(
+            matches!(err, Error::UniqueViolation(_)),
+            "expected UniqueViolation (23505) at statement, got {err:?}"
+        );
+        engine.explicit_tx_rollback(A);
+        assert_eq!(
+            select_text(&engine, "SELECT id, sym FROM wd ORDER BY id"),
+            vec![vec![Some("1".into()), Some("BASE".into())]],
+            "full rollback leaves only the seed (N=1 interleaving)"
+        );
+    }
+
+    // --- In-block read paths vs post-BEGIN committed symbols
+    // (tagged dual snapshot) ---
+    //
+    // Deterministic aliasing shape: session A
+    // BEGINs and stages 'ARENAS' (first arena id); session B autocommits
+    // 'LATES', whose LIVE id is numerically the same first detached id.
+    // Every in-block read path must render/filter/group the committed
+    // row as LATES and the staged row as ARENAS. Pre-fix (merged
+    // snapshot) the committed row rendered as ARENAS and vanished from
+    // `WHERE sym='LATES'` (10/11 paths wrong).
+
+    fn rows_text_in(engine: &crate::Engine, sid: u64, sql: &str) -> Vec<Vec<Option<String>>> {
+        match engine
+            .execute_in_session(sql, sid)
+            .expect("in-session query")
+        {
+            crate::QueryResult::Rows(rs) => rs.to_text_rows(),
+            other => panic!("unexpected result for {sql}: {other:?}"),
+        }
+    }
+
+    const SESA: u64 = 9501;
+    const SESB: u64 = 9502;
+
+    fn dual_snapshot_setup() -> (tempfile::TempDir, Arc<crate::Engine>) {
+        let dir = tempfile::tempdir().expect("leader dir");
+        let engine = tx_repl_leader(dir.path(), "leader-dual");
+        engine
+            .execute("CREATE TABLE t (sym SYMBOL, ts TIMESTAMP, qty LONG) CLUSTER BY (sym)")
+            .expect("create t");
+        engine
+            .execute("CREATE TABLE committed (sym SYMBOL, qty LONG) CLUSTER BY (sym)")
+            .expect("create committed");
+        engine
+            .execute("INSERT INTO t VALUES ('SEEDA', '2026-12-01 10:00:00', 1)")
+            .expect("seed A");
+        engine
+            .execute("INSERT INTO t VALUES ('SEEDB', '2026-12-01 10:00:00', 2)")
+            .expect("seed B");
+        engine
+            .execute("INSERT INTO committed VALUES ('JOINME', 7)")
+            .expect("seed committed");
+        engine.explicit_tx_begin(SESA);
+        engine
+            .execute_in_session(
+                "INSERT INTO t VALUES ('ARENAS', '2026-12-01 10:00:00', 3)",
+                SESA,
+            )
+            .expect("A stages ARENAS (first arena id)");
+        engine
+            .execute_in_session(
+                "INSERT INTO t VALUES ('LATES', '2026-12-01 10:00:00', 4)",
+                SESB,
+            )
+            .expect("B autocommits LATES (live id == first arena id numerically)");
+        (dir, engine)
+    }
+
+    fn sorted_texts(rows: &[Vec<Option<String>>]) -> Vec<String> {
+        let mut v: Vec<String> = rows
+            .iter()
+            .filter_map(|r| r.first().and_then(|c| c.clone()))
+            .collect();
+        v.sort();
+        v
+    }
+
+    #[test]
+    fn where_literal_finds_post_begin_committed_row() {
+        let (_d, e) = dual_snapshot_setup();
+        assert_eq!(
+            rows_text_in(&e, SESA, "SELECT qty FROM t WHERE sym = 'LATES'"),
+            vec![vec![Some("4".to_string())]]
+        );
+    }
+
+    #[test]
+    fn where_count_finds_post_begin_committed_row() {
+        let (_d, e) = dual_snapshot_setup();
+        assert_eq!(
+            rows_text_in(&e, SESA, "SELECT count(*) FROM t WHERE sym = 'LATES'"),
+            vec![vec![Some("1".to_string())]]
+        );
+    }
+
+    #[test]
+    fn distinct_renders_staged_and_committed_symbols() {
+        let (_d, e) = dual_snapshot_setup();
+        let rows = rows_text_in(&e, SESA, "SELECT DISTINCT sym FROM t ORDER BY 1");
+        assert_eq!(
+            sorted_texts(&rows),
+            vec!["ARENAS", "LATES", "SEEDA", "SEEDB"]
+        );
+    }
+
+    #[test]
+    fn group_by_separates_staged_and_committed_symbols() {
+        let (_d, e) = dual_snapshot_setup();
+        let rows = rows_text_in(
+            &e,
+            SESA,
+            "SELECT sym, count(*) FROM t GROUP BY sym ORDER BY 1",
+        );
+        assert_eq!(rows.len(), 4, "one group per symbol: {rows:?}");
+        for r in &rows {
+            assert_eq!(r.get(1).and_then(|c| c.as_deref()), Some("1"), "{rows:?}");
+        }
+        assert_eq!(
+            sorted_texts(&rows),
+            vec!["ARENAS", "LATES", "SEEDA", "SEEDB"]
+        );
+    }
+
+    #[test]
+    fn order_by_renders_text_with_qty() {
+        let (_d, e) = dual_snapshot_setup();
+        let rows = rows_text_in(&e, SESA, "SELECT sym, qty FROM t ORDER BY sym");
+        let mut pairs: Vec<(String, String)> = rows
+            .iter()
+            .map(|r| (r[0].clone().expect("sym"), r[1].clone().expect("qty")))
+            .collect();
+        pairs.sort();
+        assert_eq!(
+            pairs,
+            vec![
+                ("ARENAS".into(), "3".into()),
+                ("LATES".into(), "4".into()),
+                ("SEEDA".into(), "1".into()),
+                ("SEEDB".into(), "2".into()),
+            ]
+        );
+    }
+
+    #[test]
+    fn join_in_block_reads_staged_and_committed() {
+        let (_d, e) = dual_snapshot_setup();
+        let rows = rows_text_in(
+            &e,
+            SESA,
+            "SELECT t.qty, committed.qty FROM t JOIN committed ON t.sym = committed.sym ORDER BY 1",
+        );
+        assert_eq!(rows.len(), 0, "JOINME is not a t.sym value: {rows:?}");
+    }
+
+    #[test]
+    fn for_update_finds_post_begin_committed_row() {
+        let (_d, e) = dual_snapshot_setup();
+        assert_eq!(
+            rows_text_in(&e, SESA, "SELECT qty FROM t WHERE sym = 'LATES' FOR UPDATE"),
+            vec![vec![Some("4".to_string())]]
+        );
+    }
+
+    #[test]
+    fn window_over_post_begin_rows() {
+        let (_d, e) = dual_snapshot_setup();
+        let rows = rows_text_in(
+            &e,
+            SESA,
+            "SELECT sym, row_number() OVER (ORDER BY sym) FROM t",
+        );
+        assert_eq!(rows.len(), 4, "{rows:?}");
+        assert_eq!(
+            sorted_texts(&rows),
+            vec!["ARENAS", "LATES", "SEEDA", "SEEDB"]
+        );
+        let mut rns: Vec<String> = rows.iter().filter_map(|r| r[1].clone()).collect();
+        rns.sort();
+        assert_eq!(rns, vec!["1", "2", "3", "4"]);
+    }
+
+    #[test]
+    fn sample_by_in_block_reads_both_symbols() {
+        let (_d, e) = dual_snapshot_setup();
+        let rows = rows_text_in(
+            &e,
+            SESA,
+            "SELECT sym, count(*) FROM t SAMPLE BY 1d ORDER BY 1",
+        );
+        assert_eq!(rows.len(), 4, "{rows:?}");
+        assert_eq!(
+            sorted_texts(&rows),
+            vec!["ARENAS", "LATES", "SEEDA", "SEEDB"]
+        );
+    }
+
+    #[test]
+    fn latest_on_in_block_reads_both_symbols() {
+        let (_d, e) = dual_snapshot_setup();
+        let rows = rows_text_in(&e, SESA, "SELECT sym FROM t LATEST ON ts PARTITION BY sym");
+        assert_eq!(
+            sorted_texts(&rows),
+            vec!["ARENAS", "LATES", "SEEDA", "SEEDB"]
+        );
+    }
+
+    #[test]
+    fn window_partition_by_sym_in_block() {
+        // PARTITION BY sym exercises the window counting-sort fast
+        // path, which sizes its slot array by max raw id: a tagged
+        // arena id (~2^31) must decline to the generic path instead
+        // of attempting a ~2^31-slot allocation.
+        let (_d, e) = dual_snapshot_setup();
+        let rows = rows_text_in(
+            &e,
+            SESA,
+            "SELECT sym, row_number() OVER (PARTITION BY sym ORDER BY qty) FROM t",
+        );
+        assert_eq!(rows.len(), 4, "{rows:?}");
+        assert_eq!(
+            sorted_texts(&rows),
+            vec!["ARENAS", "LATES", "SEEDA", "SEEDB"]
+        );
+        for r in &rows {
+            assert_eq!(
+                r.get(1).and_then(|c| c.as_deref()),
+                Some("1"),
+                "one row per partition: {rows:?}"
+            );
+        }
+    }
+
+    /// A sparse *plain* id range (one freshly interned symbol whose
+    /// id dwarfs the row count, e.g. after interning many symbols
+    /// into other tables) must stay on the typed window path via
+    /// the sort perm — declining it would slow in-block windows
+    /// about twofold, since the generic path counting-sorts the
+    /// full range. Results must match generic-path semantics
+    /// exactly, including per-partition ordering and the NULL group.
+    #[test]
+    fn window_partition_sparse_plain_ids() {
+        let dir = tempfile::tempdir().expect("dir");
+        let e = tx_repl_leader(dir.path(), "leader-window");
+        e.execute("CREATE TABLE t (sym SYMBOL, ts TIMESTAMP, qty LONG) CLUSTER BY (sym)")
+            .expect("create t");
+        e.execute("CREATE TABLE u (sym SYMBOL, qty LONG)")
+            .expect("create u");
+        // Push the shared dict past the counting-sort decline
+        // threshold (n*4 + 8192) for the small `t` below without
+        // adding rows to `t` itself.
+        for chunk in 0..9 {
+            let mut vals = String::new();
+            for i in 0..1000 {
+                if i > 0 {
+                    vals.push(',');
+                }
+                vals.push_str(&format!("('PAD{:05}', {})", chunk * 1000 + i, i));
+            }
+            e.execute(&format!("INSERT INTO u VALUES {vals}"))
+                .expect("pad dict");
+        }
+        e.execute("INSERT INTO t VALUES ('A', '2026-12-01 10:00:00', 2)")
+            .expect("seed A2");
+        e.execute("INSERT INTO t VALUES ('A', '2026-12-01 10:00:00', 1)")
+            .expect("seed A1");
+        e.execute("INSERT INTO t VALUES ('B', '2026-12-01 10:00:00', 5)")
+            .expect("seed B");
+        e.execute("INSERT INTO t VALUES (NULL, '2026-12-01 10:00:00', 9)")
+            .expect("seed NULL");
+        e.explicit_tx_begin(SESA);
+        e.execute_in_session(
+            "INSERT INTO t VALUES ('COMMITSYM', '2026-12-01 10:00:00', 0)",
+            SESB,
+        )
+        .expect("B autocommits COMMITSYM after A BEGIN");
+        let rows = rows_text_in(
+            &e,
+            SESA,
+            "SELECT sym, qty, row_number() OVER (PARTITION BY sym ORDER BY qty) FROM t",
+        );
+        let mut got: Vec<Vec<Option<String>>> = rows
+            .into_iter()
+            .map(|r| {
+                vec![
+                    r[0].clone().or_else(|| Some("NULL".to_string())),
+                    r[1].clone(),
+                    r[2].clone(),
+                ]
+            })
+            .collect();
+        got.sort();
+        assert_eq!(
+            got,
+            vec![
+                vec![
+                    Some("A".to_string()),
+                    Some("1".to_string()),
+                    Some("1".to_string())
+                ],
+                vec![
+                    Some("A".to_string()),
+                    Some("2".to_string()),
+                    Some("2".to_string())
+                ],
+                vec![
+                    Some("B".to_string()),
+                    Some("5".to_string()),
+                    Some("1".to_string())
+                ],
+                vec![
+                    Some("COMMITSYM".to_string()),
+                    Some("0".to_string()),
+                    Some("1".to_string())
+                ],
+                vec![
+                    Some("NULL".to_string()),
+                    Some("9".to_string()),
+                    Some("1".to_string())
+                ],
+            ],
+            "sparse-plain window partitions/order wrong"
+        );
+    }
+
+    #[test]
+    fn where_staged_literal_matches_only_staged_row() {
+        let (_d, e) = dual_snapshot_setup();
+        assert_eq!(
+            rows_text_in(&e, SESA, "SELECT qty FROM t WHERE sym = 'ARENAS'"),
+            vec![vec![Some("3".to_string())]],
+            "arena literal must not alias the post-BEGIN committed row"
+        );
+    }
+
+    /// A block that staged no symbols of its own takes the PLAIN
+    /// committed snapshot (fresh live watermark, so post-BEGIN
+    /// commits resolve), and its WHERE/GROUP BY/window reads render
+    /// them correctly. With a dual+overlay snapshot instead,
+    /// in-block reads take the slower dual path unnecessarily.
+    #[test]
+    fn no_staged_symbols_uses_plain_snapshot() {
+        let dir = tempfile::tempdir().expect("dir");
+        let e = tx_repl_leader(dir.path(), "leader-plain");
+        e.execute("CREATE TABLE t (sym SYMBOL, ts TIMESTAMP, qty LONG) CLUSTER BY (sym)")
+            .expect("create");
+        e.execute("INSERT INTO t VALUES ('SEEDA', '2026-12-01 10:00:00', 1)")
+            .expect("seed");
+        e.explicit_tx_begin(SESA);
+        e.execute_in_session(
+            "INSERT INTO t VALUES ('LATEX', '2026-12-01 10:00:00', 4)",
+            SESB,
+        )
+        .expect("B autocommits LATEX after A BEGIN");
+        let snap = e
+            .explicit_tx_staged_snapshot(SESA)
+            .expect("in-block snapshot");
+        assert!(!snap.is_dual(), "no staged symbols -> plain snapshot");
+        assert!(!snap.has_overlay(), "no staged symbols -> no overlay");
+        assert_eq!(
+            rows_text_in(&e, SESA, "SELECT qty FROM t WHERE sym = 'LATEX'"),
+            vec![vec![Some("4".to_string())]]
+        );
+        let rows = rows_text_in(
+            &e,
+            SESA,
+            "SELECT sym, count(*) FROM t GROUP BY sym ORDER BY 1",
+        );
+        assert_eq!(sorted_texts(&rows), vec!["LATEX", "SEEDA"], "{rows:?}");
+        let rows = rows_text_in(
+            &e,
+            SESA,
+            "SELECT sym, row_number() OVER (PARTITION BY sym ORDER BY qty) FROM t",
+        );
+        assert_eq!(rows.len(), 2, "{rows:?}");
+        assert_eq!(sorted_texts(&rows), vec!["LATEX", "SEEDA"], "{rows:?}");
+    }
+
+    /// Once the block stages a NEW symbol its snapshot is the
+    /// tagged dual snapshot, and staged vs post-BEGIN-committed
+    /// symbols stay separated on every read path (through the O(1)
+    /// `resolves_id` canonicalisation).
+    #[test]
+    fn staged_new_symbol_uses_dual_snapshot() {
+        let (_d, e) = dual_snapshot_setup();
+        let snap = e
+            .explicit_tx_staged_snapshot(SESA)
+            .expect("in-block snapshot");
+        assert!(snap.is_dual(), "staged ARENAS -> dual snapshot");
+        assert!(snap.has_overlay());
+        let rows = rows_text_in(
+            &e,
+            SESA,
+            "SELECT sym, count(*) FROM t GROUP BY sym ORDER BY 1",
+        );
+        assert_eq!(rows.len(), 4, "one group per symbol: {rows:?}");
+        assert_eq!(
+            sorted_texts(&rows),
+            vec!["ARENAS", "LATES", "SEEDA", "SEEDB"]
+        );
+        let rows = rows_text_in(
+            &e,
+            SESA,
+            "SELECT sym, row_number() OVER (PARTITION BY sym ORDER BY qty) FROM t",
+        );
+        assert_eq!(rows.len(), 4, "{rows:?}");
+        assert_eq!(
+            sorted_texts(&rows),
+            vec!["ARENAS", "LATES", "SEEDA", "SEEDB"]
+        );
+        assert_eq!(
+            rows_text_in(&e, SESA, "SELECT qty FROM t WHERE sym = 'ARENAS'"),
+            vec![vec![Some("3".to_string())]]
+        );
+        assert_eq!(
+            rows_text_in(&e, SESA, "SELECT qty FROM t WHERE sym = 'LATES'"),
+            vec![vec![Some("4".to_string())]]
+        );
+    }
+
+    // --- Merge-condition hunks for detached-symbol resolution
+    // (each test fails if its hunk is reverted) ---
+
+    fn upsert_engine() -> (tempfile::TempDir, Arc<crate::Engine>) {
+        let dir = tempfile::tempdir().expect("leader dir");
+        let engine = tx_repl_leader(dir.path(), "leader-upsert");
+        engine
+            .execute(
+                "CREATE TABLE kt (ts TIMESTAMP, sym SYMBOL, qty LONG, \
+                 PRIMARY KEY (qty)) CLUSTER BY (sym)",
+            )
+            .expect("create kt");
+        for q in 0..3 {
+            engine
+                .execute(&format!(
+                    "INSERT INTO kt VALUES ('2026-12-08 10:00:00', 'BASE', {q})"
+                ))
+                .expect("seed kt");
+        }
+        (dir, engine)
+    }
+
+    /// Multi-row ON CONFLICT DO UPDATE in an explicit-tx block,
+    /// assigning brand-new symbols per row. Inner updates must
+    /// decode predecessor patches through the block's stable tagged
+    /// snapshot — a live refresh would miss tagged ids (XX001) or
+    /// resolve them to unrelated live symbols.
+    #[test]
+    fn explicit_tx_new_symbols_detached_arena() {
+        let (_d, e) = upsert_engine();
+        const A: u64 = 9601;
+        e.explicit_tx_begin(A);
+        e.execute_in_session(
+            "INSERT INTO kt VALUES \
+             ('2026-12-08 11:00:00','UPN0',0),\
+             ('2026-12-08 11:00:00','UPN1',1),\
+             ('2026-12-08 11:00:00','UPN2',2),\
+             ('2026-12-08 11:00:00','INSN9',9) \
+             ON CONFLICT (qty) DO UPDATE SET sym = EXCLUDED.sym",
+            A,
+        )
+        .expect("in-block multirow upsert with new symbols");
+        assert_eq!(
+            rows_text_in(&e, A, "SELECT qty, sym FROM kt ORDER BY qty"),
+            vec![
+                vec![Some("0".into()), Some("UPN0".into())],
+                vec![Some("1".into()), Some("UPN1".into())],
+                vec![Some("2".into()), Some("UPN2".into())],
+                vec![Some("9".into()), Some("INSN9".into())],
+            ],
+            "in-block upsert results (mis-decoded predecessor = wrong text)"
+        );
+        e.explicit_tx_commit(A, None).expect("commit");
+        assert_eq!(
+            select_text(&e, "SELECT qty, sym FROM kt ORDER BY qty"),
+            vec![
+                vec![Some("0".into()), Some("UPN0".into())],
+                vec![Some("1".into()), Some("UPN1".into())],
+                vec![Some("2".into()), Some("UPN2".into())],
+                vec![Some("9".into()), Some("INSN9".into())],
+            ],
+        );
+    }
+
+    /// Disk UPDATE RETURNING on a replicated engine: the
+    /// explicit-tx branch resolves the new symbol through the
+    /// detached arena WITHOUT live-interning before commit;
+    /// replicated autocommit resolves through an overlay. A live
+    /// intern loop would leak the string into the live dict
+    /// pre-commit (first assertion); resolving only through a
+    /// HEAD-only snapshot would render NULL (RETURNING assertion).
+    #[test]
+    fn disk_update_returning_resolves_detached_symbol() {
+        let (_d, e) = wd_engine();
+        const A: u64 = 9602;
+        e.explicit_tx_begin(A);
+        let rows = rows_text_in(
+            &e,
+            A,
+            "UPDATE wd SET sym = 'RETNEW' WHERE id = 1 RETURNING sym",
+        );
+        assert_eq!(rows, vec![vec![Some("RETNEW".to_string())]]);
+        assert!(
+            !e.symbol_snapshot().list().iter().any(|s| s == "RETNEW"),
+            "replicated explicit-tx RETURNING must not live-intern pre-commit"
+        );
+        e.explicit_tx_commit(A, None).expect("commit");
+        // Autocommit replicated arm (fresh block-less engine state):
+        let rows = rows_text_in(
+            &e,
+            0,
+            "UPDATE wd SET sym = 'RETAUTO' WHERE id = 1 RETURNING sym",
+        );
+        assert_eq!(rows, vec![vec![Some("RETAUTO".to_string())]]);
+    }
+
+    /// Upsert inserted-row RETURNING: in an explicit-tx
+    /// upsert, the INSERTED row's brand-new symbol must resolve in
+    /// RETURNING through the detached path (capture overlay first —
+    /// the diverted statement never enters the tx arena, so the
+    /// staged snapshot alone renders it NULL). Success arm: the
+    /// diverted statement applies immediately, so the inserted
+    /// row's symbol is live after the statement (append applied at
+    /// flush) while the updated row's successor stays detached
+    /// until block commit. Failure arm (the revert-sensitive
+    /// observable): a RETURNING expression error aborts the
+    /// statement after resolution but before flush; main's live
+    /// intern loop would leave the inserted symbol stray-interned
+    /// in the live dictionary (followers never see it — dictionary
+    /// divergence), the detached path must not.
+    #[test]
+    fn upsert_insert_returning_no_live_intern() {
+        let (_d, e) = upsert_engine();
+        const A: u64 = 9603;
+        e.explicit_tx_begin(A);
+        let rows = rows_text_in(
+            &e,
+            A,
+            "INSERT INTO kt VALUES \
+             ('2026-12-08 11:00:00','UPR0',0),\
+             ('2026-12-08 11:00:00','INR9',9) \
+             ON CONFLICT (qty) DO UPDATE SET sym = EXCLUDED.sym RETURNING qty, sym",
+        );
+        let texts: Vec<String> = rows
+            .iter()
+            .filter_map(|r| r.get(1).and_then(|c| c.clone()))
+            .collect();
+        assert!(
+            texts.iter().any(|t| t == "UPR0") && texts.iter().any(|t| t == "INR9"),
+            "RETURNING must resolve both new symbols: {rows:?}"
+        );
+        let live = e.symbol_snapshot().list();
+        assert!(
+            live.iter().any(|s| s == "INR9"),
+            "diverted append applies at flush: {live:?}"
+        );
+        assert!(
+            !live.iter().any(|s| s == "UPR0"),
+            "updated-row successor must stay detached until commit: {live:?}"
+        );
+        e.explicit_tx_commit(A, None).expect("commit");
+        assert_eq!(
+            select_text(
+                &e,
+                "SELECT qty, sym FROM kt WHERE qty IN (0, 9) ORDER BY qty"
+            ),
+            vec![
+                vec![Some("0".into()), Some("UPR0".into())],
+                vec![Some("9".into()), Some("INR9".into())],
+            ],
+            "both symbols resolve from the live dictionary after commit"
+        );
+
+        // Failure arm: RETURNING eval error after resolution, before
+        // flush — no stray live interning may survive the abort.
+        let (_d2, e2) = upsert_engine();
+        const B: u64 = 9604;
+        e2.explicit_tx_begin(B);
+        let failed = e2.execute_in_session(
+            "INSERT INTO kt VALUES \
+             ('2026-12-08 11:00:00','UPR0B',0),\
+             ('2026-12-08 11:00:00','INR9B',9) \
+             ON CONFLICT (qty) DO UPDATE SET sym = EXCLUDED.sym \
+             RETURNING qty, CAST(sym AS LONG)",
+            B,
+        );
+        assert!(
+            failed.is_err(),
+            "CAST of a symbol to LONG must fail: {failed:?}"
+        );
+        let live = e2.symbol_snapshot().list();
+        assert!(
+            !live.iter().any(|s| s == "INR9B" || s == "UPR0B"),
+            "aborted upsert live-interned RETURNING symbols: {live:?}"
+        );
+        e2.explicit_tx_rollback(B);
+        assert_eq!(
+            select_text(&e2, "SELECT qty, sym FROM kt ORDER BY qty"),
+            vec![
+                vec![Some("0".into()), Some("BASE".into())],
+                vec![Some("1".into()), Some("BASE".into())],
+                vec![Some("2".into()), Some("BASE".into())],
+            ],
+            "aborted upsert left no rows behind"
+        );
+
+        // Log-order arm (autocommit): the capture flush applies
+        // records in log order — the inner UPDATE's successor
+        // (UPR0A) must enter the live dictionary BEFORE the inserted
+        // row's symbol (INR9A). Main's live RETURNING loop interns
+        // the inserted strings at resolution time, ahead of the
+        // flush, flipping that order and diverging leader/follower
+        // dictionary ids (followers intern strictly in log order).
+        let (_d3, e3) = upsert_engine();
+        let rows = match e3
+            .execute(
+                "INSERT INTO kt VALUES \
+                 ('2026-12-08 11:00:00','UPR0A',0),\
+                 ('2026-12-08 11:00:00','INR9A',9) \
+                 ON CONFLICT (qty) DO UPDATE SET sym = EXCLUDED.sym RETURNING qty, sym",
+            )
+            .expect("autocommit upsert")
+        {
+            crate::QueryResult::Rows(rs) => rs.to_text_rows(),
+            other => panic!("unexpected {other:?}"),
+        };
+        let texts: Vec<String> = rows
+            .iter()
+            .filter_map(|r| r.get(1).and_then(|c| c.clone()))
+            .collect();
+        assert!(
+            texts.iter().any(|t| t == "UPR0A") && texts.iter().any(|t| t == "INR9A"),
+            "autocommit RETURNING must resolve both new symbols: {rows:?}"
+        );
+        let live = e3.symbol_snapshot().list();
+        let pos = |s: &str| live.iter().position(|x| x == s);
+        assert!(
+            pos("UPR0A") < pos("INR9A"),
+            "live interning must follow log order (update successor before insert): {live:?}"
+        );
+    }
+
+    /// Mem-engine UPDATE RETURNING resolves a brand-new symbol
+    /// through the detached path; resolving only through the
+    /// pre-update snapshot would render NULL here.
+    #[test]
+    fn mem_update_returning_detached_symbol() {
+        let e = crate::Engine::in_memory();
+        e.execute("CREATE TABLE mt (sym SYMBOL, qty LONG)")
+            .expect("create mt");
+        e.execute("INSERT INTO mt VALUES ('OLDSYM', 1)")
+            .expect("seed mt");
+        let rows = match e
+            .execute("UPDATE mt SET sym = 'NEWMEM' WHERE qty = 1 RETURNING sym")
+            .expect("mem update returning")
+        {
+            crate::QueryResult::Rows(rs) => rs.to_text_rows(),
+            other => panic!("unexpected {other:?}"),
+        };
+        assert_eq!(rows, vec![vec![Some("NEWMEM".to_string())]]);
     }
 }
