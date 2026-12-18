@@ -1,0 +1,1 @@
+# N items (incl impl methods): 823 top-level, 993 rows total

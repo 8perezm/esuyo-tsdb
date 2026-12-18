@@ -1,0 +1,30 @@
+=== README step 2: inventory ===
+# N items (incl impl methods): 823 top-level, 993 rows total
+=== README step 3/4: split (timed) ===
+source: src/sql/exec.rs  module: crate::sql::exec
+files written under: src/sql/exec
+unmapped items -> rest: 120 (listed in src/sql/exec.proof.json manifest / edits)
+LINE-MULTISET proof: PASS N=52812 source non-blank lines, 53464 after, added=655 removed=3 visibility_edits=709 path_rewrites=296
+ITEM-SET proof: PASS N=1005 items before, 1005 after
+split_wall=26.74
+=== README step 5: negative control ===
+control 1 (corrupt one moved line in agg_exec.rs): proof FAILED as required (line N=52812, items N=1005)
+control 2 (drop item fn:finalize_agg from agg_exec.rs): proof FAILED as required (line N=52812, items N=1005)
+uncorrupted tree proof: PASS (N=52812 lines, 1005 items)
+NEGATIVE CONTROL OK: both corruptions detected, clean tree passes
+=== README step 6: cargo check + test-list (timed) ===
+check_rc=0 check_wall=72.45
+list_rc=0 tests=2500
+=== changed-file test (fresh second tree) ===
+changed: added b0_review_new_item, renamed finalize_agg -> finalize_agg_renamed
+# N items (incl impl methods): 824 top-level, 994 rows total
+-- new/old names in inventory --
+1
+0
+1
+change split rc=0 LINE-MULTISET proof: PASS N=52813 source non-blank lines, 53466 after, added=656 removed=3 visibility_edits=709 path_rewrites=296
+-- unmapped list contains new names --
+-- names present in output --
+src/sql/exec/mod.rs
+src/sql/exec/core.rs
+READINESS_DONE

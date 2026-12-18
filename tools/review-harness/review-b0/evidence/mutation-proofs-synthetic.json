@@ -1,0 +1,61 @@
+{
+ "source": "synthetic",
+ "split_proof": {
+  "pass": true,
+  "line_multiset": {
+   "pass": true,
+   "n_source_nonblank_lines": 18,
+   "n_after_nonblank_lines": 23,
+   "added_design_lines": 8,
+   "removed_design_lines": 3,
+   "visibility_edits": 0,
+   "path_rewrites": 0,
+   "unexpected_extra_lines": 0,
+   "missing_lines": 0,
+   "extra_sample": [],
+   "missing_sample": [],
+   "problems": []
+  },
+  "item_set": {
+   "pass": true,
+   "n_items_before": 10,
+   "n_items_after": 10,
+   "extra_sample": [],
+   "missing_sample": []
+  }
+ },
+ "results": [
+  {
+   "caught_by_builtin_proofs": false,
+   "tags": [],
+   "line_extra": 0,
+   "line_missing": 0,
+   "item_extra_sample": [],
+   "item_missing_sample": [],
+   "case": "D0-baseline",
+   "note": "synthetic baseline"
+  },
+  {
+   "caught_by_builtin_proofs": false,
+   "tags": [],
+   "line_extra": 0,
+   "line_missing": 0,
+   "item_extra_sample": [],
+   "item_missing_sample": [],
+   "case": "D-swap-macro",
+   "note": "(a) swap two macro_rules definition lines"
+  },
+  {
+   "caught_by_builtin_proofs": true,
+   "tags": [
+    "LINE-MULTISET FAIL"
+   ],
+   "line_extra": 0,
+   "line_missing": 1,
+   "item_extra_sample": [],
+   "item_missing_sample": [],
+   "case": "D-ungate-tests",
+   "note": "(j) drop #[cfg(test)] from the tests module wrapper"
+  }
+ ]
+}

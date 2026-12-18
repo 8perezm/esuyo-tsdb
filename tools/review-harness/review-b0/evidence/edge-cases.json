@@ -1,0 +1,158 @@
+{
+ "proof_pass": true,
+ "line_multiset": {
+  "pass": true,
+  "n_source_nonblank_lines": 35,
+  "n_after_nonblank_lines": 38,
+  "added_design_lines": 6,
+  "removed_design_lines": 3,
+  "visibility_edits": 0,
+  "path_rewrites": 0,
+  "unexpected_extra_lines": 0,
+  "missing_lines": 0,
+  "extra_sample": [],
+  "missing_sample": [],
+  "problems": []
+ },
+ "item_set": {
+  "pass": true,
+  "n_items_before": 14,
+  "n_items_after": 14,
+  "extra_sample": [],
+  "missing_sample": []
+ },
+ "items": [
+  {
+   "kind": "use",
+   "name": "max",
+   "impl_target": "",
+   "trait": "",
+   "cfg": false,
+   "line": 3,
+   "attrs": [],
+   "n_methods": 0
+  },
+  {
+   "kind": "fn",
+   "name": "raw",
+   "impl_target": "",
+   "trait": "",
+   "cfg": false,
+   "line": 3,
+   "attrs": [],
+   "n_methods": 0
+  },
+  {
+   "kind": "fn",
+   "name": "nested_comment",
+   "impl_target": "",
+   "trait": "",
+   "cfg": false,
+   "line": 9,
+   "attrs": [],
+   "n_methods": 0
+  },
+  {
+   "kind": "fn",
+   "name": "chars",
+   "impl_target": "",
+   "trait": "",
+   "cfg": false,
+   "line": 14,
+   "attrs": [],
+   "n_methods": 0
+  },
+  {
+   "kind": "fn",
+   "name": "lifetimes",
+   "impl_target": "",
+   "trait": "",
+   "cfg": false,
+   "line": 22,
+   "attrs": [],
+   "n_methods": 0
+  },
+  {
+   "kind": "macro_rules",
+   "name": "weird",
+   "impl_target": "",
+   "trait": "",
+   "cfg": false,
+   "line": 24,
+   "attrs": [],
+   "n_methods": 0
+  },
+  {
+   "kind": "struct",
+   "name": "AttrBracket",
+   "impl_target": "",
+   "trait": "",
+   "cfg": false,
+   "line": 28,
+   "attrs": [
+    "#[doc = \"a ] bracket in a string\"]",
+    "#[cfg_attr(feature = \"x\", allow(dead_code))]"
+   ],
+   "n_methods": 0
+  },
+  {
+   "kind": "impl",
+   "name": "",
+   "impl_target": "AttrBracket",
+   "trait": "Send",
+   "cfg": false,
+   "line": 32,
+   "attrs": [],
+   "n_methods": 0
+  },
+  {
+   "kind": "trait",
+   "name": "Tr",
+   "impl_target": "",
+   "trait": "",
+   "cfg": false,
+   "line": 34,
+   "attrs": [],
+   "n_methods": 0
+  },
+  {
+   "kind": "impl",
+   "name": "",
+   "impl_target": "AttrBracket",
+   "trait": "Tr",
+   "cfg": false,
+   "line": 36,
+   "attrs": [],
+   "n_methods": 1
+  },
+  {
+   "kind": "fn",
+   "name": "cf",
+   "impl_target": "",
+   "trait": "",
+   "cfg": false,
+   "line": 37,
+   "attrs": [],
+   "n_methods": 0
+  },
+  {
+   "kind": "mod",
+   "name": "tests",
+   "impl_target": "",
+   "trait": "",
+   "cfg": true,
+   "line": 39,
+   "attrs": [
+    "#[cfg(test)]"
+   ],
+   "n_methods": 0
+  }
+ ],
+ "output_files": [
+  "all.rs",
+  "mod.rs",
+  "tests.rs"
+ ],
+ "tests_file": "\n    #[test]\n    fn t() { assert_eq!(1, 1); }\n",
+ "parent_file": "//! inner crate doc\n#![allow(dead_code)]\nuse std::cmp::max;\n\n\nmacro_rules! weird {\n    ($($t:tt)*) => { { $($t)* } };\n}\n#[cfg(test)]\nmod tests;\nmod all;\npub use self::all::raw;\npub use self::all::cf;\n\n"
+}
