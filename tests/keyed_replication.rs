@@ -264,7 +264,13 @@ fn manual_leader_multirow_upsert_new_symbols() {
             vals.join(",")
         ),
     );
-    assert_eq!(rows(&leader, "SELECT qty, sym FROM kt WHERE qty < 20 ORDER BY qty"), want);
+    assert_eq!(
+        rows(
+            &leader,
+            "SELECT qty, sym FROM kt WHERE qty < 20 ORDER BY qty"
+        ),
+        want
+    );
 }
 
 /// Manual failover: the promoted follower's PRIMARY KEY index —
