@@ -7951,6 +7951,14 @@ fn execute_update(
                 }
             }
         }
+        // RETURNING must resolve brand-new symbols now, but successor
+        // interning otherwise happens at commit — intern the captured
+        // strings first (append-only; WAL records carry strings, and
+        // the commit path re-interns to the same ids). Without this a
+        // new symbol resolves to NULL in RETURNING.
+        for (def, col) in schema.iter().zip(captured.iter()) {
+            let _ = intern_successor_symbols(engine, def, col)?;
+        }
         update_returning_rows = Some(returning_result(
             engine,
             schema,
@@ -8511,6 +8519,12 @@ fn execute_update_mem(
                     push_typed(&mut captured[idx], def, &RawScalar::from_value(&v))?;
                 }
             }
+        }
+        // Intern captured brand-new symbols before resolving
+        // RETURNING (commit-time interning is still ahead; see the
+        // disk-path twin above).
+        for (def, col) in schema.iter().zip(captured.iter()) {
+            let _ = intern_successor_symbols(engine, def, col)?;
         }
         update_returning_rows = Some(returning_result(
             engine,
@@ -15277,6 +15291,20 @@ fn execute_insert_on_conflict(
                             "internal: cannot build ON CONFLICT arbiter equality".into(),
                         )
                     });
+                // Refresh the dictionary snapshot for each inner
+                // UPDATE: an earlier inner update of THIS statement
+                // may have interned brand-new symbols into its patch
+                // (capture publish / staged commit intern live), and
+                // the next inner update decodes that predecessor patch
+                // — and evaluates WHERE/assignments against rows it
+                // touched — against the snapshot it is handed. The
+                // statement-start snapshot cannot resolve those ids
+                // (`UPDATE patch symbol id N does not resolve`). The
+                // dictionary is append-only, so a fresh snapshot is a
+                // superset of the statement one. (If staged symbols
+                // are ever detached from the live dictionary, this
+                // refresh must come from the staged snapshot instead.)
+                let fresh_dict = engine.symbol_snapshot();
                 // Release the commit guard around execute_update
                 // (seal-settle deadlock — see decl comment).
                 _commit_guard = None;
@@ -15306,7 +15334,7 @@ fn execute_insert_on_conflict(
                         Some(&full_where),
                         &referenced_cols,
                         &insert.returning,
-                        dict,
+                        &fresh_dict,
                         now_ns,
                         stats,
                     )?;
@@ -15393,6 +15421,15 @@ fn execute_insert_on_conflict(
                 stats.cancel_token(),
             )?;
             if !insert.returning.is_empty() {
+                // Under record capture the append above is deferred
+                // (buffered, not yet applied/interned) until the
+                // batch flush below, so brand-new symbols would not
+                // resolve in RETURNING yet. Intern the captured
+                // strings first (the flush's apply re-interns the
+                // record strings to the same ids).
+                for (def, col) in schema.iter().zip(ins_cols.iter()) {
+                    let _ = intern_successor_symbols(engine, def, col)?;
+                }
                 let rs = returning_result(
                     engine,
                     schema,
@@ -50670,6 +50707,70 @@ mod tests {
             ..crate::EngineOptions::default()
         };
         Arc::new(crate::Engine::open_with_options(root, opts).expect("open engine"))
+    }
+
+    /// onc1 regression (failing layer): on a WAL-backed engine a
+    /// multi-row ON CONFLICT DO UPDATE assigning brand-new SYMBOL
+    /// values failed at the second inner UPDATE — its predecessor
+    /// patch (symbol id interned by the first inner update) was
+    /// decoded against the statement-start dictionary snapshot
+    /// (`UPDATE patch symbol id N does not resolve`). The apply loop
+    /// now refreshes the snapshot per inner update.
+    #[test]
+    fn onconflict_multirow_new_symbols_replicated() {
+        let stamp = u64::try_from(
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos(),
+        )
+        .unwrap_or(0);
+        let root =
+            std::env::temp_dir().join(format!("esuyo-onc1-test-{}-{stamp}", std::process::id()));
+        std::fs::create_dir_all(&root).expect("root");
+        let engine = repl_test_engine(&root);
+        let run = |sql: &str| match engine.execute(sql) {
+            Ok(r) => r,
+            Err(e) => panic!("statement failed: {sql}\nerror: {e}"),
+        };
+        run(
+            "CREATE TABLE kt (ts TIMESTAMP, sym SYMBOL, px DOUBLE, qty LONG, \
+             PRIMARY KEY(qty)) CLUSTER BY (sym)",
+        );
+        for q in 0..40 {
+            run(&format!(
+                "INSERT INTO kt VALUES ('2026-12-08 10:00:00','BASE',1.0,{q})"
+            ));
+        }
+        let vals: Vec<String> = (0..20)
+            .map(|i| format!("('2026-12-08 11:00:00','NEW{i}',1.0,{i})"))
+            .collect();
+        run(&format!(
+            "INSERT INTO kt VALUES {} ON CONFLICT (qty) DO UPDATE SET sym=EXCLUDED.sym",
+            vals.join(",")
+        ));
+        let got = match run("SELECT qty, sym FROM kt WHERE qty < 20 ORDER BY qty") {
+            QueryResult::Rows(rs) => rs.rows(),
+            other => panic!("expected rows, got {other:?}"),
+        };
+        let want: Vec<Vec<Value>> = (0..20)
+            .map(|i| vec![Value::Long(i), Value::Text(format!("NEW{i}"))])
+            .collect();
+        assert_eq!(got, want, "every conflicting row must take its new symbol");
+        // Edge: NULL new symbol multi-row must also apply cleanly.
+        let nulls: Vec<String> = (0..5)
+            .map(|i| format!("('2026-12-08 12:00:00',NULL,2.0,{i})"))
+            .collect();
+        run(&format!(
+            "INSERT INTO kt VALUES {} ON CONFLICT (qty) DO UPDATE SET sym=EXCLUDED.sym",
+            nulls.join(",")
+        ));
+        let got = match run("SELECT sym FROM kt WHERE qty = 0") {
+            QueryResult::Rows(rs) => rs.rows(),
+            other => panic!("expected rows, got {other:?}"),
+        };
+        assert_eq!(got, vec![vec![Value::Null]]);
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     /// Finding 7 (review2): replicated DDL checks the cancel token

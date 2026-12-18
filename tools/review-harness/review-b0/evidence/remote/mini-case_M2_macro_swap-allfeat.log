@@ -1,0 +1,17 @@
+    Checking minicase v0.1.0 (/home/miguel/bench/review-b0-evidence/cases3/case_M2_macro_swap)
+warning: unused import: `super::*`
+ --> src/api.rs:1:5
+  |
+1 | use super::*;
+  |     ^^^^^^^^
+  |
+  = note: `#[warn(unused_imports)]` (part of `#[warn(unused)]`) on by default
+
+warning: unused import: `super::*`
+ --> src/impls.rs:1:5
+  |
+1 | use super::*;
+  |     ^^^^^^^^
+
+warning: `minicase` (lib) generated 2 warnings (run `cargo fix --lib -p minicase` to apply 2 suggestions)
+    Finished `dev` profile [unoptimized] target(s) in 0.05s

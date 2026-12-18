@@ -1,0 +1,4 @@
+control 1 (corrupt one moved line in integrity.rs): proof FAILED as required (line N=11093, items N=410)
+control 2 (drop item fn:crc32c_fast from integrity.rs): proof FAILED as required (line N=11093, items N=410)
+uncorrupted tree proof: PASS (N=11093 lines, 410 items)
+NEGATIVE CONTROL OK: both corruptions detected, clean tree passes

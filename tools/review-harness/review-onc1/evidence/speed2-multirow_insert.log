@@ -1,0 +1,12 @@
+Traceback (most recent call last):
+  File "/home/agent/bench/review-onc1/tools/review-harness/review-onc1/speed.py", line 148, in <module>
+    r = one_run(binary, label, i)
+        ^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/home/agent/bench/review-onc1/tools/review-harness/review-onc1/speed.py", line 132, in one_run
+    ops, rows = run_workload(c, a.workload, start, a.seconds, None)
+                ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/home/agent/bench/review-onc1/tools/review-harness/review-onc1/speed.py", line 78, in run_workload
+    c.execute("INSERT INTO t VALUES " + vals)
+  File "/home/agent/bench/pyclient/psycopg/connection.py", line 316, in execute
+    raise ex.with_traceback(None)
+psycopg.errors.ConfigurationLimitExceeded: primary-key index limit exceeded: table "t" PRIMARY KEY index bound exceeded (4001000 keys / 52013000 bytes; limits 4000000 keys / 268435456 bytes)

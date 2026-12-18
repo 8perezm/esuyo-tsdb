@@ -1,0 +1,5 @@
+source: C:\Users\miguel\AppData\Local\Temp\opencode\dryrun-fix3\apply\src\repl\apply.rs  module: crate::repl::apply
+files written under: C:\Users\miguel\AppData\Local\Temp\opencode\dryrun-fix3\apply\src\repl\apply
+unmapped items -> rest: 44 (listed in C:\Users\miguel\AppData\Local\Temp\opencode\dryrun-fix3\apply\src\repl\apply.proof.json manifest / edits)
+LINE-MULTISET proof: PASS N=8200 source non-blank lines, 8248 after, added=53 removed=5 visibility_edits=46 path_rewrites=7
+ITEM-SET proof: PASS N=117 items before, 117 after

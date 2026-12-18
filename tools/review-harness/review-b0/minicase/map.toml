@@ -1,0 +1,7 @@
+rest = "impls"
+
+[modules.api]
+items = ["fn:gated", "fn:plain", "fn:call_a", "fn:call_b"]
+
+[modules.impls]
+items = ["struct:Foo", "impl:Foo", "struct:Bar", "impl:Bar"]
