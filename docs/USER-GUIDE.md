@@ -119,11 +119,12 @@ Column types are `BOOLEAN`, `SMALLINT`, `INTEGER`, `BIGINT`/`LONG`,
 aliases, aggregate result types, and the Raft-mode refusal of serial
 are in [Integer, numeric and serial types](#integer-numeric-and-serial-types).
 `PRIMARY KEY` column/table decorations in `CREATE TABLE` are
-supported — see [Keyed tables](#keyed-tables-primary-key-on-conflict-truncate-ctas-update--from-delete--using-views).
-Other column options such as `NOT NULL` or `DEFAULT` in
-`CREATE TABLE` are not supported (a serial column is implicitly
-`NOT NULL` through its sequence default; use
-`ALTER TABLE ... SET DEFAULT` for defaults).
+supported - see [Keyed tables](#keyed-tables-primary-key-on-conflict-truncate-ctas-update--from-delete--using-views).
+`NOT NULL`, `DEFAULT`, `CHECK` and `GENERATED ALWAYS AS (...) STORED`
+column/table constraints are supported in `CREATE TABLE` and
+`ALTER TABLE` - see
+[Constraints and column defaults](#constraints-and-column-defaults).
+`FOREIGN KEY` / `REFERENCES` are refused with `0A000`.
 
 The first `TIMESTAMP` column is the table's *designated* time column:
 each row is routed to the daily partition named by its UTC date, and
@@ -562,10 +563,12 @@ The following PostgreSQL client helpers are available (on disk and
 The `information_schema.table_constraints`, `key_column_usage`,
 `constraint_column_usage`, `referential_constraints` and `views`
 relations, and `pg_stat_activity`, are queryable with their canonical
-columns and types but always return **no rows**: this branch does not
-persist constraint or view definitions, so nothing is invented. They
-exist so client tools (SQLAlchemy reflection, JDBC metadata, `psql`
-describe) get a valid result instead of `UndefinedTable`.
+columns and types. They are populated from the engine's declared
+metadata (constraints, user views, live sessions); a table with no
+declared constraints reports no constraint rows, so nothing is
+invented. They exist so client tools (SQLAlchemy reflection, JDBC
+metadata, `psql` describe) get accurate results instead of
+`UndefinedTable`.
 
 ## Integer, numeric and serial types
 
@@ -766,17 +769,18 @@ is the symbol storage format that rejects the value.
 ## Altering a table
 
 `ALTER TABLE` supports `ADD COLUMN [IF NOT EXISTS] <name> <type>
-[DEFAULT <literal>]`, `DROP COLUMN [IF EXISTS] <name>`, `RENAME
-[COLUMN] <col> TO <col>`, `RENAME TO <new-name>`, `ALTER COLUMN <col>
-TYPE <type>` and `ALTER COLUMN <col> SET/DROP DEFAULT`; several
-comma-separated actions in one statement are applied together, but
-`RENAME TO` must stand alone. Column options such as `NOT NULL` stay
-unsupported, and a `BOOLEAN` column added without a `DEFAULT` cannot be
-omitted from later inserts (it has no NULL). `ALTER TABLE` preserves row
-order and count, so it carries any committed DELETE tombstones into the
-rewritten generation: deleted rows stay deleted and live rows stay live
-across an ALTER, on clustered and unclustered tables alike (see
-[Deleting rows](#deleting-rows)).
+[DEFAULT <expr>] [NOT NULL] [CHECK (<expr>)] [GENERATED ALWAYS AS
+(<expr>) STORED]`, `DROP COLUMN [IF EXISTS] <name> [CASCADE]`,
+`RENAME [COLUMN] <col> TO <col>`, `RENAME TO <new-name>`, `ALTER
+COLUMN <col> TYPE <type>`, `ALTER COLUMN <col> SET/DROP DEFAULT`,
+`ALTER COLUMN <col> SET/DROP NOT NULL`, and `ADD/DROP CONSTRAINT`;
+several comma-separated actions in one statement are applied together,
+but `RENAME TO` must stand alone. A `BOOLEAN` column added without a
+`DEFAULT` cannot be omitted from later inserts (it has no NULL).
+`ALTER TABLE` preserves row order and count, so it carries any
+committed DELETE tombstones into the rewritten generation: deleted rows
+stay deleted and live rows stay live across an ALTER, on clustered and
+unclustered tables alike (see [Deleting rows](#deleting-rows)).
 
 ```sql
 CREATE TABLE schema_demo (ts TIMESTAMP, sym SYMBOL, px DOUBLE);
@@ -2447,9 +2451,11 @@ PRIMARY KEY columns report `attnotnull=true` / `is_nullable='NO'`, view
 columns appear in `pg_attribute`/`information_schema.columns`, numeric
 precision/scale survives `format_type()`, and `pg_class.relhasindex` is true
 for keyed tables. Nothing is guessed: unavailable values are `NULL`, not
-a plausible zero. Note: `CREATE TABLE`/`ALTER TABLE` accept `NOT NULL` and
-`REFERENCES` column options for client DDL compatibility, but they are not
-enforced and do not create foreign-key metadata.
+a plausible zero. `NOT NULL`, `CHECK`, `DEFAULT` and `GENERATED` are
+enforced and reported through the catalog views (see
+[Constraints and column defaults](#constraints-and-column-defaults));
+`FOREIGN KEY` / `REFERENCES` are refused with `0A000` rather than
+accepted silently.
 
 ```sql
 -- SQLAlchemy inspector / pgjdbc DatabaseMetaData
@@ -2551,7 +2557,12 @@ and are reported in `information_schema.views`, `information_schema.tables`
 Keyed tables are supported: `CREATE TABLE ... (id LONG PRIMARY KEY, ...)`
 records real constraints, and `table_constraints`, `key_column_usage`,
 `constraint_column_usage`, `referential_constraints`, `pg_constraint` and
-`pg_index` report them with no guessing — unkeyed tables have no rows. Each
+`pg_index` report them with no guessing - unkeyed tables have no rows.
+Declared `NOT NULL`, `CHECK`, `DEFAULT` and `GENERATED` metadata is
+reported through `information_schema.columns`,
+`information_schema.table_constraints` / `check_constraints`,
+`pg_constraint`, `pg_attrdef` and the generated-column flags in
+`pg_attribute` as described below. Each
 PRIMARY KEY / UNIQUE constraint has a backing index with a matching row in
 `pg_class` (`relkind = 'i'`) and `pg_constraint.conindid`, so the joins used
 by `psql \di`, SQLAlchemy `get_indexes` and pgjdbc `getIndexInfo` agree.
@@ -3500,6 +3511,112 @@ SELECT sym FROM trades FETCH FIRST 2 ROWS ONLY;
 See `tests/report_sql.rs` for examples checked against an independent
 Python model.
 
+## Constraints and column defaults
+
+Table constraints are enforced with PostgreSQL-compatible SQLSTATEs.
+They are declared in `CREATE TABLE` or added with `ALTER TABLE`, are
+persisted in a sidecar (`<table>.constraints`) and replicate with the
+schema, so they survive restart and apply on every replica.
+
+```sql
+CREATE TABLE trades (
+    ts        TIMESTAMP NOT NULL,
+    symbol    SYMBOL,
+    price     DOUBLE PRECISION CHECK (price > 0),
+    quantity  LONG CHECK (quantity > 0),
+    doubled   LONG GENERATED ALWAYS AS (quantity * 2) STORED,
+    loaded_at TIMESTAMP DEFAULT now(),
+    CONSTRAINT positive_pair CHECK (price > 0 AND quantity > 0)
+);
+```
+
+* **NOT NULL** is enforced on `INSERT`, `INSERT … SELECT`, upserts,
+  `COPY` and `UPDATE`. A violation is `23502`. `ALTER COLUMN SET NOT
+  NULL` scans existing data first (a NULL fails with `23502`);
+  `DROP NOT NULL` is immediate. `ALTER TABLE … ADD COLUMN c T NOT NULL
+  DEFAULT x` backfills the default, while `ADD COLUMN … NOT NULL`
+  without a default on a non-empty table fails with `23502`.
+  **Float NULL sentinel:** `REAL`/`DOUBLE` store NULL as IEEE NaN, so
+  storing `NaN` is treated as NULL: a `NOT NULL` float column rejects
+  both `NULL` and `CAST('NaN' AS DOUBLE)`/`REAL` with `23502`; a
+  nullable float column stores NaN as the NULL sentinel (`IS NULL` is
+  true, `to_text` yields NULL), and CHECK constraints see NULL and pass.
+* **DEFAULT `<expr>`** accepts constants, simple arithmetic, `now()` /
+  `current_timestamp`, `clock_timestamp()`, `random()` and
+  `nextval('<seq>')`. The expression must be assignable to the column
+  type; an invalid literal (for example `'zz'` for `TIMESTAMP`) fails
+  with `22007`, and an incompatible expression type with `42804`.
+  Volatile expressions are evaluated **per row** when the column is
+  omitted or the `DEFAULT` keyword is used; constant expressions are
+  frozen into the schema. `ALTER COLUMN SET/DROP DEFAULT` and `ADD
+  COLUMN … DEFAULT` work as in PostgreSQL. Default expressions cannot
+  reference other columns. An unresolvable sequence in `nextval()` is an
+  error at DDL time.
+* **CHECK** constraints (column or table, named or auto-named) reject
+  rows whose expression evaluates to FALSE with `23514`; NULL passes
+  (PostgreSQL semantics). `ALTER TABLE … ADD CONSTRAINT … CHECK`
+  validates existing data first; `DROP CONSTRAINT` removes a named
+  CHECK (a missing name is `42704`; `IF EXISTS` is a no-op). CHECK
+  expressions must be boolean-typed; volatile functions such as
+  `random()` are allowed, while aggregates and window functions are
+  refused with `42803`. Unnamed CHECKs use PostgreSQL naming
+  (`<table>_<col>_check`, suffixed `_check1`, `_check2`, … or
+  `<table>_check` when several columns are referenced); an explicit
+  name that collides returns `42710`. Dropping a column used by a
+  CHECK is refused with `2BP01` unless `CASCADE` is given.
+  `ADD CONSTRAINT … NOT VALID` and `VALIDATE CONSTRAINT` remain
+  unsupported (`0A000`); every added CHECK validates immediately.
+* **GENERATED ALWAYS AS (…) STORED** computes the column after every
+  INSERT/UPDATE from the other columns. Supplying an explicit
+  non-`DEFAULT` value is refused with `428C9`; `DEFAULT` recomputes.
+  The expression cannot reference itself or another generated column,
+  and must be immutable (volatile functions are refused with `42P17`;
+  aggregates/windows with `42803`). `ALTER TABLE … ADD COLUMN …
+  GENERATED` is supported and computes the value for existing rows.
+* **FOREIGN KEY / REFERENCES are refused with `0A000`** at DDL time —
+  they are never silently accepted as no-ops. Deferrable constraints
+  and parent-side FK actions are not implemented.
+* Reflection: `information_schema.columns` (`is_nullable`,
+  `column_default`, `is_generated`, `generation_expression`),
+  `information_schema.table_constraints` and `check_constraints`,
+  `pg_constraint` (NOT NULL, CHECK rows with definitions, PK/UNIQUE),
+  `pg_attrdef` (defaults and generated expressions) and
+  `pg_attribute` (`attnotnull`, `atthasdef`, `attgenerated`) expose the
+  declared constraints.
+* Tables without constraints keep the original fast paths: a one-time
+  empty-state check per statement plus a cached boolean guard in the row
+  pusher; no expression evaluation or locking. A before/after probe of
+  COPY (5M rows) and single-row INSERT on a constraint-free table showed
+  no regression (differences were within measurement noise; that probe
+  test lived on the constraints feature branch and is not present in
+  the current tree — see `docs/constraints4.md`).
+* **Explicit transactions check at statement time.** Inside
+  `BEGIN … COMMIT`, a duplicate PRIMARY KEY/UNIQUE (`23505`), a NULL
+  into a NOT NULL or PRIMARY KEY column (`23502`) and a CHECK
+  violation (`23514`) fail at the offending statement — as in
+  PostgreSQL — and the transaction block is aborted (`25P02` on
+  further statements) until `ROLLBACK`/`COMMIT` discards the staged
+  work. `COPY` inside an explicit transaction is all-or-nothing:
+  its rows are validated (NOT NULL / CHECK at the COPY statement,
+  UNIQUE against committed and staged rows) before anything is
+  staged, and a failed statement discards the whole block.
+* **Catalogue visibility.** `pg_attribute` lists the six system
+  columns (`attnum` −6…−1: `tableoid`, `cmax`, `xmax`, `cmin`,
+  `xmin`, `ctid`) before the user columns, as in PostgreSQL.
+  Every NOT NULL column — including PRIMARY KEY columns, matching
+  PostgreSQL 18 — has a named `pg_constraint` row with
+  `contype = 'n'` (e.g. `"trades_id_not_null"`), shown by
+  `psql \d+` under *Not-null constraints*.
+* **Deviations.** Two deliberate differences from PostgreSQL:
+  (1) storing NULL in the designated `TIMESTAMP` partition column
+  is rejected with `42804` (the column is the partition key and
+  cannot be null in this storage model), even where a plain
+  nullable TIMESTAMP column in PostgreSQL would accept it;
+  (2) retyping `LONG` to `TEXT` requires an explicit `USING`
+  expression (`42804` otherwise). `COPY` into a keyed
+  (PRIMARY KEY) table is refused with `0A000` — load such tables
+  with `INSERT` instead.
+
 ## Limits and differences from PostgreSQL
 
 Differences that will bite if you assume stock PostgreSQL behaviour,
@@ -3517,16 +3634,21 @@ each verified against the code/tests on this branch:
   `SMALLINT`/`INTEGER`/`REAL`/`NUMERIC`/`SERIAL` are real column types
   now — see [Integer, numeric and serial types](#integer-numeric-and-serial-types).
 - **`ALTER TABLE` is supported** for `ADD COLUMN [IF NOT EXISTS]
-  <name> <type> [DEFAULT <literal>]`, `DROP COLUMN [IF EXISTS]
-  <name>`, `RENAME TO <new-name>`, `RENAME [COLUMN] <col> TO <col>`,
-  `ALTER COLUMN <col> TYPE <type>` and `ALTER COLUMN <col>
-  SET/DROP DEFAULT`, including multiple comma-separated actions in
-  one statement; `RENAME TO` must stand alone. Deleted rows stay
-  deleted across an ALTER on clustered and unclustered tables: the
-  tombstone bitmaps are carried into the rewritten generation
-  ([Deleting rows](#deleting-rows)). Column options such as `NOT NULL`
-  are unsupported (`0A000`), and serial pseudo-types cannot be added
-  with ALTER. A `BOOLEAN` column added without a `DEFAULT` cannot be
+  <name> <type> [DEFAULT <expr>] [NOT NULL] [CHECK (<expr>)]
+  [GENERATED ALWAYS AS (<expr>) STORED]`, `DROP COLUMN [IF EXISTS]
+  <name> [CASCADE]`, `RENAME TO <new-name>`,
+  `RENAME [COLUMN] <col> TO <col>`, `ALTER COLUMN <col> TYPE <type>`,
+  `ALTER COLUMN <col> SET/DROP DEFAULT`, `ALTER COLUMN <col>
+  SET/DROP NOT NULL`, `ADD CONSTRAINT` and `DROP CONSTRAINT`,
+  including multiple comma-separated actions in one statement;
+  `RENAME TO` must stand alone. Deleted rows stay deleted across an
+  ALTER on clustered and unclustered tables: the tombstone bitmaps are
+  carried into the rewritten generation
+  ([Deleting rows](#deleting-rows)). `NOT NULL`, `DEFAULT`, `CHECK`,
+  `GENERATED` and `SET/DROP NOT NULL` are supported (see [Constraints
+  and column defaults](#constraints-and-column-defaults)); `REFERENCES`
+  / FK and `NOT VALID` / `VALIDATE CONSTRAINT` are refused with `0A000`.
+  Serial pseudo-types cannot be added with ALTER. A `BOOLEAN` column added without a `DEFAULT` cannot be
   omitted from later inserts (it has no NULL — see the types bullet below).
 - **Ties have no fixed order.** Where rows tie (for example equal
   timestamps), results that follow storage order, such as `first()`,
@@ -3572,10 +3694,8 @@ each verified against the code/tests on this branch:
   query shapes" above (unsupported shapes fail with `0A000` rather
   than returning wrong rows; narrow catalog-query rewrites for
   psql/JDBC also exist — see [`docs/PROTOCOL.md`](PROTOCOL.md)),
-  recursive CTEs, temporary tables, table constraints other than
-  `PRIMARY KEY` and column options other than `PRIMARY KEY`
-  (`NOT NULL`, `DEFAULT`, … in `CREATE TABLE`; use `ALTER` for
-  defaults), server-side cursors (`DECLARE`), `COPY (SELECT …)`, server-side
+  recursive CTEs, temporary tables, `FOREIGN KEY` / `REFERENCES`
+  constraints, server-side cursors (`DECLARE`), `COPY (SELECT …)`, server-side
   `COPY` files unless enabled with `--copy-dir`, `COPY` into keyed tables.
   `PRIMARY KEY`, `ON CONFLICT`, `TRUNCATE`, `CREATE TABLE AS`,
   `UPDATE … FROM`, `DELETE … USING` and views **are** supported — see
@@ -3670,13 +3790,16 @@ each verified against the code/tests on this branch:
   [Sequence functions](#sequence-functions-nextval-currval-setval).
 - **Catalogs are virtual stubs.** `pg_class`, `information_schema`,
   `pg_settings` etc. are generated views over the engine catalog;
-  `pg_proc`/`pg_index`/`pg_constraint` and friends are empty, and some
-  psql describe shapes are best-effort. The client-introspection views
-  `information_schema.table_constraints`, `key_column_usage`,
+  `pg_proc` and some psql describe shapes are best-effort, while
+  declared constraints, indexes, defaults and generated columns are
+  reported through `pg_constraint`, `pg_index`, `pg_attrdef`,
+  `pg_attribute` and `information_schema`. The client-introspection
+  views `information_schema.table_constraints`, `key_column_usage`,
   `constraint_column_usage`, `referential_constraints`, `views` and
-  `pg_stat_activity` are queryable with canonical columns but always
-  empty. See [`docs/PROTOCOL.md`](PROTOCOL.md#catalog-stubs) before
-  scripting against catalog output.
+  `pg_stat_activity` contain real rows for declared metadata, user
+  views and live sessions (and no rows where nothing is declared). See
+  [`docs/PROTOCOL.md`](PROTOCOL.md#catalog-stubs) before scripting
+  against catalog output.
 - **Ordering:** without `ORDER BY`, row order is unspecified (storage
   order, clustered order after sealing, …); float aggregate results
   can differ in the last bit between layouts. One writer per data
@@ -3710,7 +3833,7 @@ one place.
 | # | Deviation | Consequence |
 |---|---|---|
 | 1 | A signed integer type's minimum (`-32768`, `-2147483648`, `i64::MIN`) is the on-disk NULL sentinel | Writing it fails with `22003`; reading such a byte pattern yields NULL |
-| 2 | Float `NaN` stored to a column becomes NULL | PG keeps `NaN` as a value with its own ordering; `±Infinity` is preserved here |
+| 2 | Float `NaN` stored to a column becomes the NULL sentinel (and `NOT NULL` rejects it with `23502`) | PG keeps `NaN` as a value with its own ordering; `±Infinity` is preserved here |
 | 3 | `NUMERIC(p,s)` with `p > 38` and unconstrained `numeric` columns | **Supported** since N6 (variable offset/blob tier, §5.4); the earlier `0A000` rejection is gone |
 | 4 | `sum(real)` accumulates in `f64` and rounds at finalize | Last-bit differences from PG's float4 accumulation |
 | 5 | `stddev`/`variance` over `numeric` compute in `f64`, return `double precision` | PG returns exact `numeric` |

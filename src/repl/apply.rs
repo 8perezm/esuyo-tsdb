@@ -370,6 +370,8 @@ fn fold_proven_rows(
         | RecordKind::DropFunction { .. }
         | RecordKind::CreateIndex { .. }
         | RecordKind::RoleCatalog { .. }
+        // Constraint metadata (kind 37) changes no physical rows.
+        | RecordKind::SetTableConstraints { .. }
         | RecordKind::DropIndex { .. } => {}
     }
 }
@@ -566,7 +568,8 @@ fn record_table_names<'a>(kind: &'a RecordKind, out: &mut Vec<&'a str>) {
         | RecordKind::VacuumPartition { table: name, .. }
         | RecordKind::TxBegin { table: name, .. }
         | RecordKind::TxCommit { table: name, .. }
-        | RecordKind::CreateView { name, .. } => out.push(name),
+        | RecordKind::CreateView { name, .. }
+        | RecordKind::SetTableConstraints { table: name, .. } => out.push(name),
         RecordKind::RenameTable {
             old_name, new_name, ..
         } => {
@@ -596,8 +599,8 @@ fn record_table_names<'a>(kind: &'a RecordKind, out: &mut Vec<&'a str>) {
         | RecordKind::DropFunction { .. }
         | RecordKind::RoleCatalog { .. }
         | RecordKind::CreateIndex { .. }
-        | RecordKind::DropIndex { .. }
-        | RecordKind::RaftMembership { .. } => {}
+        | RecordKind::DropIndex { .. } => {}
+        RecordKind::RaftMembership { .. } => {}
     }
 }
 
@@ -1732,6 +1735,7 @@ impl crate::Engine {
                         if let Some(root) = self.root() {
                             let root = root.to_path_buf();
                             handle.remove_disk_partitions(&root)?;
+                            crate::sql::constraints::remove_constraints_file(&root, name);
                         }
                     }
                     self.remove_table(name);
@@ -1830,6 +1834,20 @@ impl crate::Engine {
             }
             RecordKind::DropIndex { name } => {
                 self.remove_index(name);
+            }
+            RecordKind::SetTableConstraints { table, payload } => {
+                // Kind 33: install the enforcement state on every node
+                // from the serialized payload. The matching CreateTable /
+                // AlterTable entry precedes this one in the same batch,
+                // so the table exists when replay applies it. Leaders
+                // validate before logging; fail softly on a stale or
+                // hand-corrupted record so replay never bricks a node.
+                let state = crate::sql::catalog_meta::EnforcementState::from_text(payload);
+                if let Err(e) = crate::sql::constraints::publish_enforcement(self, table, state) {
+                    eprintln!(
+                        "warning: skipping unappliable SetTableConstraints record for {table:?}: {e}"
+                    );
+                }
             }
             RecordKind::Append {
                 table,
@@ -5495,6 +5513,7 @@ impl crate::Engine {
                         if let Err(e) = handle.remove_disk_partitions(&root) {
                             remove_err = Some(e);
                         }
+                        crate::sql::constraints::remove_constraints_file(&root, name);
                     }
                 }
             }
