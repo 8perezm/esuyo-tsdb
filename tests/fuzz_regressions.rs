@@ -1718,6 +1718,132 @@ fn f4_window_computed_nan_survives_sorts_frames_partition() {
     );
 }
 
+/// A computed NaN fed *into* a window function stays NaN in moving
+/// (financial) windows too: `mavg`/`msum`/`mdev`/`ema`/`deltas`/
+/// `ratios` over a NaN-producing expression return NaN, never NULL
+/// or a silently finite count. A NaN *stored* in a table column
+/// keeps the documented stored-value choice (it reads as NULL).
+#[test]
+fn computed_nan_input_stays_nan_in_moving_windows() {
+    let engine = Engine::in_memory();
+    ok(
+        &engine,
+        "CREATE TABLE w (id INT, b INT, f8 DOUBLE PRECISION, f4 REAL)",
+    );
+    ok(
+        &engine,
+        "INSERT INTO w VALUES \
+         (1, 1, 'Infinity'::double precision, 'Infinity'::real), \
+         (2, 1, '-Infinity'::double precision, '-Infinity'::real), \
+         (3, 1, 1.0, 1.0), \
+         (4, 2, 2.0, 2.0), \
+         (5, 2, 4.0, 4.0)",
+    );
+    let is_nan = |v: &Value| matches!(v, Value::Float(x) if x.is_nan());
+    let rows_of = |sql: &str| -> Vec<Value> {
+        value_rows(&engine, sql)
+            .into_iter()
+            .map(|r| r[1].clone())
+            .collect()
+    };
+    // Moving average/sum over computed NaN (`f8 * 0` is NaN for the
+    // first two rows, 0 after): frames containing a NaN are NaN,
+    // never NULL; finite frames recover once NaN leaves the frame.
+    for sql in [
+        "SELECT id, mavg(f8 * 0, 2) OVER (ORDER BY id) FROM w ORDER BY id",
+        "SELECT id, msum(f8 * 0, 2) OVER (ORDER BY id) FROM w ORDER BY id",
+    ] {
+        let got = rows_of(sql);
+        assert_eq!(got.len(), 5, "{sql}: {got:?}");
+        assert!(
+            got[..3].iter().all(is_nan),
+            "{sql}: want NaN frames, got {got:?}"
+        );
+        assert_eq!(got[3], Value::Float(0.0), "{sql}: {got:?}");
+        assert_eq!(got[4], Value::Float(0.0), "{sql}: {got:?}");
+    }
+    // EMA seeded with a computed NaN stays NaN forever.
+    let got = rows_of("SELECT id, ema(f8 * 0, 2) OVER (ORDER BY id) FROM w ORDER BY id");
+    assert!(got.iter().all(is_nan), "ema: want all NaN, got {got:?}");
+    // Moving sample stddev: single-value frame is NULL (below 2
+    // values), frames containing a computed NaN are NaN.
+    let got = rows_of("SELECT id, mdev(f8 * 0, 2) OVER (ORDER BY id) FROM w ORDER BY id");
+    assert_eq!(got[0], Value::Null, "mdev first row: {got:?}");
+    assert!(
+        is_nan(&got[1]) && is_nan(&got[2]),
+        "mdev NaN frame: {got:?}"
+    );
+    assert_eq!(got[3], Value::Float(0.0), "mdev finite frame: {got:?}");
+    assert_eq!(got[4], Value::Float(0.0), "mdev finite frame: {got:?}");
+    // Plain-column moving stddev still computes finite values once
+    // the infinities leave the frame.
+    let got = rows_of("SELECT id, mdev(f8, 2) OVER (ORDER BY id) FROM w ORDER BY id");
+    assert_eq!(got[0], Value::Null, "mdev plain: {got:?}");
+    assert!(is_nan(&got[1]) && is_nan(&got[2]), "mdev plain: {got:?}");
+    assert_eq!(got[3], Value::Float(0.5_f64.sqrt()), "mdev plain: {got:?}");
+    assert_eq!(got[4], Value::Float(2.0_f64.sqrt()), "mdev plain: {got:?}");
+    // Deltas of a computed-NaN series (`NaN, NaN, 0, 0, 0`) are NaN
+    // while a NaN is involved and 0 once both neighbours are finite.
+    // Ratios are NaN while a NaN is involved; 0/0 keeps the ratios
+    // extension's NULL-on-zero-divisor behaviour.
+    let got = rows_of("SELECT id, deltas(f8 * 0) OVER (ORDER BY id) FROM w ORDER BY id");
+    assert_eq!(got[0], Value::Null, "deltas: {got:?}");
+    assert!(is_nan(&got[1]) && is_nan(&got[2]), "deltas: {got:?}");
+    assert_eq!(got[3], Value::Float(0.0), "deltas: {got:?}");
+    assert_eq!(got[4], Value::Float(0.0), "deltas: {got:?}");
+    let got = rows_of("SELECT id, ratios(f8 * 0) OVER (ORDER BY id) FROM w ORDER BY id");
+    assert_eq!(got[0], Value::Null, "ratios: {got:?}");
+    assert!(is_nan(&got[1]) && is_nan(&got[2]), "ratios: {got:?}");
+    assert_eq!(got[3], Value::Null, "ratios: {got:?}");
+    assert_eq!(got[4], Value::Null, "ratios: {got:?}");
+    // Standard windows over `x / x` (NaN for the infinite rows):
+    // sliding frames recover finite values once NaN leaves the frame.
+    let got = rows_of(
+        "SELECT id, avg(f8 / f8) OVER (ORDER BY id ROWS BETWEEN 1 PRECEDING \
+         AND CURRENT ROW) FROM w ORDER BY id",
+    );
+    assert!(
+        is_nan(&got[0]) && is_nan(&got[1]) && is_nan(&got[2]),
+        "{got:?}"
+    );
+    assert_eq!(got[3], Value::Float(1.0), "{got:?}");
+    let got = rows_of("SELECT id, lag(f8 / f8) OVER (ORDER BY id) FROM w ORDER BY id");
+    assert_eq!(got[0], Value::Null, "{got:?}");
+    assert!(is_nan(&got[1]) && is_nan(&got[2]), "{got:?}");
+    assert_eq!(got[3], Value::Float(1.0), "{got:?}");
+    // REAL (FLOAT4) windows over a computed NaN stay NaN too.
+    let got = rows_of(
+        "SELECT id, avg(f4 * 0) OVER (ORDER BY id ROWS BETWEEN 1 PRECEDING \
+         AND CURRENT ROW) FROM w ORDER BY id",
+    );
+    assert!(
+        got[..3].iter().all(is_nan) && got[3] == Value::Float(0.0) && got[4] == Value::Float(0.0),
+        "real avg: {got:?}"
+    );
+    let got = rows_of("SELECT id, lag(f4 / f4) OVER (ORDER BY id) FROM w ORDER BY id");
+    assert!(is_nan(&got[1]) && is_nan(&got[2]), "real lag: {got:?}");
+    // Stored NaN keeps the documented stored-value choice: it reads
+    // as NULL, window aggregates skip it like any NULL.
+    ok(&engine, "CREATE TABLE s (id INT, v DOUBLE PRECISION)");
+    ok(
+        &engine,
+        "INSERT INTO s VALUES (1, 'NaN'::double precision), (2, 1.0)",
+    );
+    assert_eq!(
+        value_rows(&engine, "SELECT v IS NULL FROM s WHERE id = 1")[0][0],
+        Value::Bool(true)
+    );
+    let got = rows_of("SELECT id, sum(v) OVER (ORDER BY id ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) FROM s ORDER BY id");
+    assert_eq!(got[0], Value::Null, "stored NaN sum: {got:?}");
+    assert_eq!(got[1], Value::Float(1.0), "stored NaN sum: {got:?}");
+    let got = rows_of("SELECT id, lag(v) OVER (ORDER BY id) FROM s ORDER BY id");
+    assert_eq!(
+        got,
+        vec![Value::Null, Value::Null],
+        "stored NaN lag: {got:?}"
+    );
+}
+
 /// SPEED lane: large sliding-window segments run the
 /// plain-f64 lane, but a cancellation-risk row (1, 1e300, -1e300, 3)
 /// must still produce the exact compensated total (4.0), and benign
