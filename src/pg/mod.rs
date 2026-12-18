@@ -2377,6 +2377,11 @@ fn map_engine_error(e: &EngineError) -> ErrorInfo {
         {
             "22008"
         }
+        EngineError::TypeError(msg) if msg.starts_with("invalid timestamp literal") => {
+            // PostgreSQL reports malformed timestamp literals as
+            // 22007 (invalid_datetime_format).
+            "22007"
+        }
         // PostgreSQL: `cannot cast type X to Y` is 42846
         // (cannot_coerce); float domain errors are 2201E/2201F.
         EngineError::TypeError(msg) if msg.starts_with("cannot cast") => "42846",
@@ -2421,13 +2426,20 @@ fn map_engine_error(e: &EngineError) -> ErrorInfo {
         EngineError::DependentColumn(_) => "2BP01",
         EngineError::NotNull(_) => "23502",
         EngineError::UniqueViolation(_) => "23505",
+        EngineError::CheckViolation(_) => "23514",
+        EngineError::FkViolation(_) => "23503",
+        EngineError::GeneratedColumn(_) => "428C9",
+        EngineError::UndefinedObject(_) => "42704",
+        EngineError::DuplicateObject(_) => "42710",
+        EngineError::InvalidObjectDefinition(_) => "42P17",
+        EngineError::GroupingError(_) => "42803",
+        EngineError::InvalidColumnReference(_) => "42P10",
         EngineError::ConflictTargetMismatch(_) => "42P10",
         EngineError::PkIndexLimit(_) => "53400",
         EngineError::InvalidGrantOperation(_) => "0LP01",
         EngineError::InvalidParameterValue(_) => "22023",
         EngineError::PermissionDenied(_) => "42501",
         EngineError::UndefinedRole(_) => "42704",
-        EngineError::DuplicateObject(_) => "42710",
         EngineError::SeqUndefined(_) => "55000",
         EngineError::PartitionClosed(_) => "55000",
         EngineError::SchemaMismatch(_) => "55000",
@@ -6583,15 +6595,29 @@ fn start_copy_in(
             Ok(v) => v,
             Err(e) => return Response::Error(Box::new(map_engine_error(&e))),
         };
+    if let Err(e) =
+        crate::sql::exec::reject_generated_copy_targets(&handle, &schema, &target_indexes)
+    {
+        return Response::Error(Box::new(map_engine_error(&e)));
+    }
     let target_defs: Vec<crate::types::ColumnDef> =
         target_indexes.iter().map(|&i| schema[i].clone()).collect();
     let designated = handle.designated_ts_index();
-    let builder = crate::sql::exec::PartitionedColumns::new_with_sequences(
+    let mut builder = crate::sql::exec::PartitionedColumns::new_with_sequences(
         schema,
         &target_indexes,
         designated,
         Some(inner.engine.sequences()),
     );
+    let dict = inner.engine.symbol_snapshot();
+    if let Err(e) = builder.attach_enforcement(
+        &inner.engine,
+        &handle,
+        &dict,
+        crate::sql::exec::wall_now_ns(),
+    ) {
+        return Response::Error(Box::new(map_engine_error(&e)));
+    }
     let ncols = target_defs.len();
     let format_code = spec.format.wire_code();
     // Inside an explicit transaction block the COPY stages into the
@@ -6711,15 +6737,31 @@ where
                 return Response::Error(Box::new(map_engine_error(&e)));
             }
         };
+    if let Err(e) =
+        crate::sql::exec::reject_generated_copy_targets(&handle, &schema, &target_indexes)
+    {
+        arming.abort();
+        return Response::Error(Box::new(map_engine_error(&e)));
+    }
     let target_defs: Vec<crate::types::ColumnDef> =
         target_indexes.iter().map(|&i| schema[i].clone()).collect();
     let designated = handle.designated_ts_index();
-    let builder = crate::sql::exec::PartitionedColumns::new_with_sequences(
+    let mut builder = crate::sql::exec::PartitionedColumns::new_with_sequences(
         schema,
         &target_indexes,
         designated,
         Some(inner.engine.sequences()),
     );
+    let dict = inner.engine.symbol_snapshot();
+    if let Err(e) = builder.attach_enforcement(
+        &inner.engine,
+        &handle,
+        &dict,
+        crate::sql::exec::wall_now_ns(),
+    ) {
+        arming.abort();
+        return Response::Error(Box::new(map_engine_error(&e)));
+    }
     // A file load lands rows immediately; inside an explicit
     // transaction block that would silently break the block's
     // all-or-nothing contract, so it is refused there.
