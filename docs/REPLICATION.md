@@ -8,7 +8,7 @@ never half of it), **true WAL group commit** under `--wal-sync batch`
 (the first committer starts fsync immediately; appends return only once
 their seq is durable), and a leader streamer that wakes on append
 notification instead of polling, so replica acks reach the leader within
-a few ms on loopback (see `BENCHMARKS.md`). It is a
+a few ms on loopback. It is a
 Raft-*compatible ordered log* (`seq` + `term`, suffix truncation, prefix
 compaction, positional idempotent apply) but deliberately does **not**
 implement Raft leader election: promotion/demotion is manual (admin
@@ -370,7 +370,7 @@ record lands (enable-before-recheck, so no lost wakeups; a 100 ms
 heartbeat remains only as the idle cadence). Followers ack immediately
 after applying each `Entries` frame. Together these removed the old
 100 ms poll + 30 ms drain cadence from the `ack=replicas=N` path
-(~100 ms/stmt → single-digit ms/stmt on loopback; see `BENCHMARKS.md`).
+(~100 ms/stmt → single-digit ms/stmt on loopback).
 
 ### Ack modes (`--ack-mode`, `--ack-timeout-ms`)
 

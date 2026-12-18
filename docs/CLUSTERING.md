@@ -120,7 +120,7 @@ flips an atomic marker:
   double-counting resident pages toward peak RSS (WSL 20M-row
   clustered table: warm-scan SQL seal VmHWM 746,660 kB before vs
   503,636 kB after — the seal adds ~0 MB over the warm watermark —
-  with byte-identical sealed output; see `BENCHMARKS.md`).
+  with byte-identical sealed output).
 - `.parted` format (`src/attributes.rs`): magic `ESUYOPD1`, 64-byte
   header (format version 1, body row count, symbol count), then
   `num_symbols + 2` little-endian `u64` offsets: slice `i` is
@@ -165,8 +165,7 @@ partitions qualify even without table-level `CLUSTER BY` config):
 
 Unclustered partitions keep their existing paths (grouped index with
 mmap-backed positions, ts-sorted streaming, gallop-advanced ASOF
-cursors over sorted+gidx right sides — see BENCHMARKS.md
-notes for the B1–B4 fixes that also apply to the plain layout).
+cursors over sorted+gidx right sides; the same fixes also apply to the plain layout).
 
 Executor notes (same guarantees, faster plumbing):
 

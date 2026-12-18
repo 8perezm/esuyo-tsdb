@@ -4133,7 +4133,7 @@ fn delete_scan_pool() -> Option<&'static rayon::ThreadPool> {
         if cores <= 2 {
             return None;
         }
-        // Tuning hooks (documented in BENCHMARKS.md): allow A/B of the
+        // Tuning hooks: allow A/B of the
         // INSERT-interference mitigation without a rebuild. Defaults
         // are the shipped choice; invalid values fall back to defaults.
         let threads = std::env::var("ESUYO_DELETE_THREADS")
@@ -5205,7 +5205,7 @@ fn execute_delete(
         stats.rows_skipped_by_ts_search += skipped_ts;
         stats.rows_skipped_by_group_index += skipped_index;
         let tasks = mutation_tasks(&sel, snapshot_end);
-        // A/B hook for the INSERT-interference gate (BENCHMARKS.md):
+        // A/B hook for the INSERT-interference gate:
         // yield the OS thread between chunk tasks so a concurrent
         // INSERT can run. Always on for the gentle pool (live INSERT
         // stream); for the fast pool it is an optional A/B knob.

@@ -480,8 +480,7 @@ agents only: fmt, clippy (`--all-features --all-targets
 engine-only compile check, `cargo audit`, a psycopg real-client
 check, and a benchmark regression gate.
 Container/systemd packaging files (not installed by the build) live
-in `packaging/`; see the headers there for build/install notes, and
-[`BENCHMARKS.md`](BENCHMARKS.md) for recorded benchmark runs.
+in `packaging/`; see the headers there for build/install notes.
 
 Dependencies: core `file-id`, `memmap2`, `rayon`, `sqlparser`,
 `thiserror`, `regex` (for the PostgreSQL `~` operators); the default

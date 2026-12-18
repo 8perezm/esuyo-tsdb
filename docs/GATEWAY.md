@@ -117,7 +117,7 @@ Eligible replicas are healthy and within `--max-lag-records` (and
 over eligible replicas. A suspended portal or an open transaction pin
 overrides classification (below). Relayed output is buffered and
 flushed in 64 KiB chunks / at portal suspension / at `ReadyForQuery`,
-so streamed fetches cost ~1.1× direct (see `BENCHMARKS.md`). Backend
+so streamed fetches cost ~1.1× direct. Backend
 `ParameterStatus` chatter is stripped except `esuyo_last_write_seq`,
 which is forwarded and tracked per session.
 

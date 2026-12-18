@@ -239,8 +239,7 @@ round at 8 clients, 10-row statements); 0.5 ms / 0.1 ms measured
 medians of ≥3 alternating reps on the bench host — raft3,
 10-row: 8 clients 15.5k → 22.1k rows/s, 16 clients 33.7k →
 39.3k rows/s, 4 clients 9.5k → 10.6k rows/s, 1 client unchanged
-(adaptive window off), 1-row × 8 clients +22%. `BENCHMARKS.md`
-has the full small-insert matrix and the stage breakdown.
+(adaptive window off), 1-row × 8 clients +22%.
 Coalescing splices the already-encoded payload bytes (the
 `Batch` frame format is `[kind][len][payload]` per entry) instead
 of decoding and re-encoding every statement's columns on the

@@ -88,7 +88,7 @@ see [UPGRADING.md](UPGRADING.md) and for backup/restore and monitoring see
   `always`: an append returns only once synced. `--ack-mode local` acks after the
   leader's append; `replicas=N` additionally waits for N replicas. Single-node
   power-loss recovery was proven (542 cuts, 0 failures). Long soaks are
-  reported in `SOAK_REPORT.md` (95 min standalone + 95 min manual-replica,
+  were completed (95 min standalone + 95 min manual-replica,
   zero unexpected errors) and a 65.91 min 3-node Raft soak (exact-once,
   byte-identical nodes, zero violations) — **cluster mode with the
   unresolved items in §2 is still experimental**.
