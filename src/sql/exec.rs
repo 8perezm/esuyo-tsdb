@@ -11447,6 +11447,121 @@ pub(crate) fn push_typed(col: &mut ColumnData, def: &ColumnDef, v: &RawScalar<'_
     Ok(())
 }
 
+/// tz12 chunk-level temporal append plan: decided ONCE per column
+/// per INSERT..SELECT statement from (source kind, target kind),
+/// mirroring `convert_temporal_ns` arm-for-arm. The memo in
+/// `convert_temporal_ns` stays for the scalar paths (VALUES
+/// literals, bound params, defaults); the bulk path resolves the
+/// zone once and converts with a register-cached tight loop
+/// (constant columns convert once per run of equal values).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TemporalPlan {
+    Identity,
+    WallToUtc,
+    UtcToWall,
+    UtcToWallDate,
+    StartOfDay,
+    UtcToWallTime,
+    RemEuclid,
+}
+
+fn temporal_plan(src: SqlType, def: &ColumnDef) -> Option<TemporalPlan> {
+    if def.ty != ColumnType::Timestamp {
+        return None;
+    }
+    Some(if def.is_timestamptz() {
+        match src {
+            SqlType::TimestampTz => TemporalPlan::Identity,
+            SqlType::Timestamp | SqlType::Date => TemporalPlan::WallToUtc,
+            _ => TemporalPlan::Identity,
+        }
+    } else if def.is_date() {
+        match src {
+            SqlType::TimestampTz => TemporalPlan::UtcToWallDate,
+            SqlType::Timestamp | SqlType::Date => TemporalPlan::StartOfDay,
+            _ => TemporalPlan::Identity,
+        }
+    } else if def.is_time() {
+        match src {
+            SqlType::TimestampTz => TemporalPlan::UtcToWallTime,
+            SqlType::Timestamp | SqlType::Date => TemporalPlan::RemEuclid,
+            _ => TemporalPlan::Identity,
+        }
+    } else {
+        match src {
+            SqlType::TimestampTz => TemporalPlan::UtcToWall,
+            _ => TemporalPlan::Identity,
+        }
+    })
+}
+
+fn apply_temporal_plan(
+    plan: TemporalPlan,
+    ns: i64,
+    zone: &crate::sql::tz::Zone,
+    cache: &mut (i64, i64, bool),
+) -> i64 {
+    if ns == TIMESTAMP_NULL {
+        return TIMESTAMP_NULL;
+    }
+    match plan {
+        TemporalPlan::Identity => ns,
+        TemporalPlan::StartOfDay => crate::sql::value::start_of_day_ns(ns),
+        TemporalPlan::RemEuclid => ns.rem_euclid(86_400_000_000_000),
+        TemporalPlan::WallToUtc
+        | TemporalPlan::UtcToWall
+        | TemporalPlan::UtcToWallDate
+        | TemporalPlan::UtcToWallTime => {
+            if cache.2 && cache.0 == ns {
+                return cache.1;
+            }
+            let out = match plan {
+                TemporalPlan::WallToUtc => zone.wall_to_utc(ns),
+                TemporalPlan::UtcToWall => zone.utc_to_wall(ns),
+                TemporalPlan::UtcToWallDate => {
+                    crate::sql::value::start_of_day_ns(zone.utc_to_wall(ns))
+                }
+                _ => zone.utc_to_wall(ns).rem_euclid(86_400_000_000_000),
+            };
+            *cache = (ns, out, true);
+            out
+        }
+    }
+}
+
+fn append_temporal_slice(
+    out: &mut Vec<i64>,
+    vals: &[Option<i64>],
+    plan: TemporalPlan,
+    zone: &crate::sql::tz::Zone,
+) {
+    if plan == TemporalPlan::Identity {
+        out.extend(vals.iter().map(|v| v.unwrap_or(TIMESTAMP_NULL)));
+        return;
+    }
+    let mut cache = (0i64, 0i64, false);
+    for v in vals {
+        out.push(match v {
+            None => TIMESTAMP_NULL,
+            Some(ns) => apply_temporal_plan(plan, *ns, zone, &mut cache),
+        });
+    }
+}
+
+/// Temporal source slice + ingest source kind for a result column,
+/// mirroring `RawScalar::from_result_column` tagging (TIME travels
+/// as `Timestamp`). `None` for non-temporal result columns.
+fn result_temporal_src(col: &crate::ResultColumn) -> Option<(SqlType, &[Option<i64>])> {
+    use crate::ResultColumn as RC;
+    match col {
+        RC::Timestamp(v) => Some((SqlType::Timestamp, v)),
+        RC::TimestampTz(v) => Some((SqlType::TimestampTz, v)),
+        RC::Date(v) => Some((SqlType::Date, v)),
+        RC::Time(v) => Some((SqlType::Timestamp, v)),
+        _ => None,
+    }
+}
+
 fn column_len(col: &ColumnData) -> usize {
     match col {
         ColumnData::Bool(v) => v.len(),
@@ -12084,6 +12199,143 @@ impl PartitionedColumns {
             .into_iter()
             .filter_map(|d| self.by_date.remove(&d).map(|cols| (d, cols)))
             .collect()
+    }
+
+    /// tz12: bulk INSERT..SELECT eligibility. The per-row
+    /// `push_row` loop remains the fallback unless every schema
+    /// column is targeted by a source column, there are no
+    /// generated columns and no RETURNING capture, and every
+    /// temporal target column reads a temporal source slice.
+    /// Defaults/serial/GENERATED/RETURNING semantics therefore
+    /// stay on the untouched per-row path.
+    pub(crate) fn bulk_eligible(&self, cols: &[crate::ResultColumn], nrows: usize) -> bool {
+        if self.capture.is_some() || self.has_generated {
+            return false;
+        }
+        self.schema.iter().enumerate().all(|(j, def)| {
+            let Some(pos) = self.target_map.get(j).copied().flatten() else {
+                return false;
+            };
+            let Some(col) = cols.get(pos) else {
+                return false;
+            };
+            if def.ty == ColumnType::Timestamp {
+                match result_temporal_src(col) {
+                    Some((_, slice)) => slice.len() >= nrows,
+                    None => false,
+                }
+            } else {
+                true
+            }
+        })
+    }
+
+    /// tz12: append a whole INSERT..SELECT result set through
+    /// per-column temporal plans decided once (zone resolved
+    /// once), instead of per-row `push_row` + `push_typed` +
+    /// memo lookup. Rows are appended in same-date runs into the
+    /// same partitioned columns `push_row` builds; designated
+    /// routing uses the same converted ns and `date_of` as
+    /// `partition_date`. On error the builder is discarded by
+    /// the caller before anything is appended to the table
+    /// (the INSERT..SELECT build is all-or-nothing), so no
+    /// per-run rollback is needed here.
+    pub(crate) fn push_rows_bulk(
+        &mut self,
+        cols: &[crate::ResultColumn],
+        nrows: usize,
+        cancel: Option<&crate::CancelToken>,
+    ) -> Result<()> {
+        enum ColPlan {
+            Temporal(TemporalPlan, usize),
+            Other(usize),
+        }
+        let mut plans: Vec<ColPlan> = Vec::with_capacity(self.schema.len());
+        let mut needs_zone = false;
+        for (j, def) in self.schema.iter().enumerate() {
+            let pos = self.target_map[j].expect("bulk eligibility: targeted");
+            if def.ty == ColumnType::Timestamp {
+                let (src, _) = result_temporal_src(&cols[pos]).expect("bulk eligibility: temporal");
+                let plan = temporal_plan(src, def).expect("temporal def");
+                needs_zone |= matches!(
+                    plan,
+                    TemporalPlan::WallToUtc
+                        | TemporalPlan::UtcToWall
+                        | TemporalPlan::UtcToWallDate
+                        | TemporalPlan::UtcToWallTime
+                );
+                plans.push(ColPlan::Temporal(plan, pos));
+            } else {
+                plans.push(ColPlan::Other(pos));
+            }
+        }
+        let zone = if needs_zone {
+            super::tz::current_zone()
+        } else {
+            super::tz::Zone::utc()
+        };
+        let desig_plan: Option<(usize, TemporalPlan)> = self.designated.map(|d| match plans[d] {
+            ColPlan::Temporal(p, pos) => (pos, p),
+            ColPlan::Other(_) => unreachable!("designated is a timestamp column"),
+        });
+        let mut cache = (0i64, 0i64, false);
+        let date_at = |ri: usize, cache: &mut (i64, i64, bool)| -> Result<Date> {
+            match desig_plan {
+                None => Ok(Date::new(1970, 1, 1)?),
+                Some((pos, plan)) => {
+                    let (_, slice) = result_temporal_src(&cols[pos])
+                        .expect("bulk eligibility: designated temporal");
+                    match slice.get(ri) {
+                        Some(Some(x)) => {
+                            let stored = apply_temporal_plan(plan, *x, &zone, cache);
+                            date_of_timestamp_ns(stored)
+                        }
+                        _ => Err(Error::TypeError(
+                            "cannot insert NULL into the designated timestamp column".to_string(),
+                        )),
+                    }
+                }
+            }
+        };
+        let mut ri = 0usize;
+        while ri < nrows {
+            check_token(cancel)?;
+            let date = date_at(ri, &mut cache)?;
+            let mut end = ri + 1;
+            while end < nrows && date_at(end, &mut cache)? == date {
+                end += 1;
+            }
+            let cols_out = match self.by_date.get_mut(&date) {
+                Some(c) => c,
+                None => {
+                    self.ordered_dates.push(date);
+                    let c: Vec<ColumnData> = self.schema.iter().map(empty_column_for_def).collect();
+                    self.by_date.insert(date, c);
+                    self.by_date.get_mut(&date).expect("just inserted")
+                }
+            };
+            for (j, plan) in plans.iter().enumerate() {
+                let def = &self.schema[j];
+                match plan {
+                    ColPlan::Temporal(tp, pos) => {
+                        let (_, slice) =
+                            result_temporal_src(&cols[*pos]).expect("bulk eligibility");
+                        if let ColumnData::Timestamp(out) = &mut cols_out[j] {
+                            append_temporal_slice(out, &slice[ri..end], *tp, &zone);
+                        }
+                    }
+                    ColPlan::Other(pos) => {
+                        for k in ri..end {
+                            let s = RawScalar::from_result_column(&cols[*pos], k);
+                            push_typed(&mut cols_out[j], def, &s)?;
+                        }
+                    }
+                }
+            }
+            self.total_rows += (end - ri) as u64;
+            ri = end;
+        }
+        Ok(())
     }
 }
 
@@ -15262,19 +15514,27 @@ pub(crate) fn build_insert_partitions(
             // cell per row (50M allocations for a 10M-row INSERT..SELECT).
             // One reusable scratch vector borrows each cell instead.
             let nrows = rs.row_count();
-            let mut scalars: Vec<RawScalar<'_>> = Vec::with_capacity(rs.columns.len());
-            for ri in 0..nrows {
-                if ri & (CHUNK_ROWS - 1) == 0 {
-                    stats.check_cancel()?;
+            // tz12: chunk-level append when eligible (per-column
+            // temporal plans decided once, zone resolved once);
+            // per-row `push_row` otherwise (defaults, GENERATED,
+            // RETURNING capture, non-temporal sources).
+            if builder.bulk_eligible(&rs.columns, nrows) {
+                builder.push_rows_bulk(&rs.columns, nrows, stats.cancel_token())?;
+            } else {
+                let mut scalars: Vec<RawScalar<'_>> = Vec::with_capacity(rs.columns.len());
+                for ri in 0..nrows {
+                    if ri & (CHUNK_ROWS - 1) == 0 {
+                        stats.check_cancel()?;
+                    }
+                    scalars.clear();
+                    for col in rs.columns.iter() {
+                        // tz9: `from_result_column` tags temporal cells by
+                        // result-column kind; the ingest funnel applies
+                        // the assignment cast centrally in `push_typed`.
+                        scalars.push(RawScalar::from_result_column(col, ri));
+                    }
+                    builder.push_row(&scalars)?;
                 }
-                scalars.clear();
-                for col in rs.columns.iter() {
-                    // tz9: `from_result_column` tags temporal cells by
-                    // result-column kind; the ingest funnel applies
-                    // the assignment cast centrally in `push_typed`.
-                    scalars.push(RawScalar::from_result_column(col, ri));
-                }
-                builder.push_row(&scalars)?;
             }
         }
     }
@@ -51170,6 +51430,151 @@ mod tests {
         // Converting pairs under EDT (-4): wall 12:00 -> 16:00Z instant.
         assert_eq!(pushed(&tstz, RawScalar::Timestamp(ns)), ns + 4 * hour);
         assert_eq!(pushed(&tstz, RawScalar::Date(ns)), ns + 4 * hour);
+        crate::sql::tz::set_current_zone("UTC").expect("zone reset");
+    }
+
+    /// tz12: the bulk INSERT..SELECT append (`push_rows_bulk`)
+    /// must produce byte-identical partitions to the per-row
+    /// `push_row` loop for every (source kind × target kind)
+    /// temporal plan, with nulls, sentinel values and
+    /// DST-adjacent instants, under several session zones
+    /// (incl. DST transitions and POSIX offsets). Values are
+    /// storage-ns, so BC/infinity shapes reduce to range-edge
+    /// ns (this engine stores no BC or infinite timestamps).
+    /// Negative control: a mutated plan must NOT match the
+    /// per-value funnel output.
+    #[test]
+    fn tz12_bulk_append_matches_push_row() {
+        use crate::ResultColumn as RC;
+        fn tdef(name: &str, typmod: i32) -> ColumnDef {
+            let mut d = ColumnDef::new(name, ColumnType::Timestamp).expect("def");
+            d.typmod = typmod;
+            d
+        }
+        struct Lcg(u64);
+        impl Lcg {
+            fn next(&mut self) -> u64 {
+                let mut x = self.0;
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                self.0 = x;
+                x
+            }
+        }
+        let schema = vec![
+            ColumnDef::new("id", ColumnType::Long).expect("def"),
+            tdef("ts", crate::types::TIMESTAMPTZ_TYPMOD),
+            ColumnDef::new("wall", ColumnType::Timestamp).expect("def"),
+            tdef("d", crate::types::DATE_TYPMOD),
+            tdef("t", crate::types::TIME_TYPMOD),
+            tdef("w2c", crate::types::TIMESTAMPTZ_TYPMOD),
+            ColumnDef::new("p2w", ColumnType::Timestamp).expect("def"),
+            tdef("d2w", crate::types::DATE_TYPMOD),
+            tdef("t2w", crate::types::TIME_TYPMOD),
+            tdef("d3", crate::types::DATE_TYPMOD),
+        ];
+        let n = 100_000usize;
+        let dst_bases = [
+            parse_timestamp_ns("2024-03-10 07:00:00").expect("dst spring"),
+            parse_timestamp_ns("2024-11-03 06:00:00").expect("dst fall"),
+            parse_timestamp_ns("2024-04-07 14:00:00").expect("apia edge"),
+        ];
+        let mut lcg = Lcg(0x2545_F491_4F6C_DD1D);
+        let gen = |lcg: &mut Lcg| -> Vec<Option<i64>> {
+            (0..n)
+                .map(|_| {
+                    let r = lcg.next() % 100;
+                    if r < 5 {
+                        None
+                    } else if r < 6 {
+                        Some(TIMESTAMP_NULL)
+                    } else if r < 16 {
+                        let base = dst_bases[(lcg.next() % 3) as usize];
+                        let span = 6 * 86_400_000_000_000i64;
+                        Some(base + (lcg.next() % (2 * span as u64)) as i64 - span)
+                    } else {
+                        let v =
+                            (lcg.next() % 16_000_000_000_000_000) as i64 - 8_000_000_000_000_000;
+                        Some(v)
+                    }
+                })
+                .collect()
+        };
+        // Designated column must never be NULL/sentinel-out-of-date:
+        // keep the same generator but force in-range present values.
+        let mk_cols = |lcg: &mut Lcg| -> Vec<crate::ResultColumn> {
+            let ts: Vec<Option<i64>> = (0..n)
+                .map(|_| {
+                    let v = (lcg.next() % 16_000_000_000_000_000) as i64 - 8_000_000_000_000_000;
+                    Some(v)
+                })
+                .collect();
+            vec![
+                RC::Long((0..n as i64).map(Some).collect()),
+                RC::TimestampTz(ts),
+                RC::Timestamp(gen(lcg)),
+                RC::Date(gen(lcg)),
+                RC::Time(gen(lcg)),
+                RC::Timestamp(gen(lcg)),
+                RC::TimestampTz(gen(lcg)),
+                RC::TimestampTz(gen(lcg)),
+                RC::TimestampTz(gen(lcg)),
+                RC::Timestamp(gen(lcg)),
+            ]
+        };
+        for zone_name in [
+            "America/New_York",
+            "Asia/Kathmandu",
+            "Pacific/Apia",
+            "+05:30",
+            "UTC",
+        ] {
+            crate::sql::tz::set_current_zone(zone_name).expect("zone");
+            let cols = mk_cols(&mut lcg);
+            let targets: Vec<usize> = (0..schema.len()).collect();
+            let mut a =
+                PartitionedColumns::new_with_sequences(schema.clone(), &targets, Some(1), None);
+            let mut b =
+                PartitionedColumns::new_with_sequences(schema.clone(), &targets, Some(1), None);
+            for ri in 0..n {
+                let scalars: Vec<RawScalar<'_>> = cols
+                    .iter()
+                    .map(|c| RawScalar::from_result_column(c, ri))
+                    .collect();
+                a.push_row(&scalars).expect("push_row");
+            }
+            assert!(
+                b.bulk_eligible(&cols, n),
+                "bulk must be eligible ({zone_name})"
+            );
+            b.push_rows_bulk(&cols, n, None).expect("bulk");
+            assert_eq!(
+                format!("{:?}", a.take_partitions()),
+                format!("{:?}", b.take_partitions()),
+                "bulk != per-row under {zone_name}"
+            );
+        }
+        // Negative control: mutated plan (Identity instead of
+        // WallToUtc) must differ from the funnel under a DST zone;
+        // the correct plan must match it exactly.
+        crate::sql::tz::set_current_zone("America/New_York").expect("zone");
+        let zone = crate::sql::tz::current_zone();
+        let tstz = tdef("ts", crate::types::TIMESTAMPTZ_TYPMOD);
+        let base = parse_timestamp_ns("2024-06-15 12:00:00").expect("parse");
+        let wall_slice: Vec<Option<i64>> = (0..1_000)
+            .map(|i| Some(base + i * 60_000_000_000))
+            .collect();
+        let mut expect = Vec::new();
+        for v in &wall_slice {
+            expect.push(convert_temporal_ns(SqlType::Timestamp, v.unwrap(), &tstz));
+        }
+        let mut mutated = Vec::new();
+        append_temporal_slice(&mut mutated, &wall_slice, TemporalPlan::Identity, &zone);
+        assert_ne!(mutated, expect, "mutated plan must differ under NY");
+        let mut correct = Vec::new();
+        append_temporal_slice(&mut correct, &wall_slice, TemporalPlan::WallToUtc, &zone);
+        assert_eq!(correct, expect);
         crate::sql::tz::set_current_zone("UTC").expect("zone reset");
     }
 

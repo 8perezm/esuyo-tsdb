@@ -878,6 +878,15 @@ pub(crate) struct CopyInState {
     /// Sub-timer inside `parse_ns`: time in `builder.push_row`
     /// (typed conversion + column pushes) vs frame splitting.
     push_ns: u64,
+    /// tz12: session zone resolved once per COPY statement (lazily
+    /// on first timestamptz text field) for `push_row_fields`
+    /// pre-parsing. A session zone cannot change mid-COPY (the
+    /// session is busy streaming), so one resolution is exact.
+    zone: Option<crate::sql::tz::Zone>,
+    /// tz12: number of timestamptz target columns (precomputed in
+    /// `new`); ≥2 selects the error-context-preserving capture in
+    /// `push_row_fields` without any per-row scan.
+    tstz_def_count: usize,
 }
 
 use std::sync::Arc;
@@ -1013,6 +1022,7 @@ impl CopyInState {
                 trailer_bytes: 0,
             }),
         };
+        let tstz_def_count = target_defs.iter().filter(|d| d.is_timestamptz()).count();
         Ok(CopyInState {
             spec,
             handle,
@@ -1034,6 +1044,8 @@ impl CopyInState {
             parse_ns: 0,
             flush_ns: 0,
             push_ns: 0,
+            zone: None,
+            tstz_def_count,
         })
     }
 
@@ -1394,7 +1406,7 @@ fn copy_line_context(state: &CopyInState, fields: &[RawScalar<'_>]) -> String {
     joined
 }
 
-fn push_row_fields(state: &mut CopyInState, fields: &[RawScalar<'_>]) -> Result<(), ErrorInfo> {
+fn push_row_fields(state: &mut CopyInState, fields: &mut [RawScalar<'_>]) -> Result<(), ErrorInfo> {
     if fields.len() != state.target_defs.len() {
         let (msg, column) = if fields.len() < state.target_defs.len() {
             let idx = fields.len();
@@ -1405,6 +1417,59 @@ fn push_row_fields(state: &mut CopyInState, fields: &[RawScalar<'_>]) -> Result<
         };
         let line = copy_line_context(state, fields);
         return Err(located_copy_err(state, &data_err(msg), column, Some(&line)));
+    }
+    // tz12 (COPY lazy zone + single parse): timestamptz text fields
+    // are parsed ONCE here with the session zone resolved once per
+    // COPY statement, replaced IN PLACE by typed `TimestampTz`
+    // scalars (no per-row allocation, no per-row scan: the variant
+    // match rejects binary COPY's already-typed fields at once).
+    // Previously each such field was parsed twice per row
+    // (partition_date for the designated column, then push_typed),
+    // each time re-fetching `current_zone()`. Stored ns is
+    // identical: same parser, same text, and the zone cannot
+    // change mid-COPY. For tables with ≥2 timestamptz columns the
+    // error line context is captured just before the first
+    // replacement, so a later field's parse failure still reports
+    // the original line byte-identically (with ≤1 timestamptz
+    // column the failing field is replaced only after its own
+    // parse succeeds, so its context is likewise untouched).
+    if state.tstz_def_count > 0 {
+        let mut err_line: Option<String> = None;
+        for i in 0..fields.len() {
+            let text: &str = match &fields[i] {
+                RawScalar::Text(t) => t,
+                RawScalar::OwnedText(t) => t.as_str(),
+                _ => continue,
+            };
+            if !state.target_defs[i].is_timestamptz() {
+                continue;
+            }
+            let zone = state
+                .zone
+                .get_or_insert_with(crate::sql::tz::current_zone)
+                .clone();
+            match crate::sql::value::parse_timestamptz_ns(text, zone) {
+                Ok(ns) => {
+                    if state.tstz_def_count >= 2 && err_line.is_none() {
+                        err_line = Some(copy_line_context(state, fields));
+                    }
+                    fields[i] = RawScalar::TimestampTz(ns);
+                }
+                Err(e) => {
+                    let mapped = super::map_engine_error(&e);
+                    let line = match err_line {
+                        Some(l) => l,
+                        None => copy_line_context(state, fields),
+                    };
+                    return Err(located_copy_err(
+                        state,
+                        &mapped,
+                        Some(state.target_defs[i].name.as_str()),
+                        Some(&line),
+                    ));
+                }
+            }
+        }
     }
     let started = copy_profile_enabled().then(std::time::Instant::now);
     let result = state.builder.push_row(fields);
@@ -1769,7 +1834,7 @@ impl CsvParser {
                 fields.push(RawScalar::Text(s));
             }
         }
-        let result = push_row_fields(state, &fields);
+        let result = push_row_fields(state, &mut fields);
         self.clear_row_buffers();
         result
     }
@@ -2275,7 +2340,7 @@ impl BinaryParser {
                     }
                 }
             }
-            let result = push_row_fields(state, &fields);
+            let result = push_row_fields(state, &mut fields);
             pos = offset;
             if let Err(e) = result {
                 self.buffer.drain(..pos);

@@ -2269,29 +2269,92 @@ fn parse_iso_offset_token_ns(tok: &str) -> Option<i64> {
 /// (`00:00:00 UTC+3` is UTC−03, `00:00:00 America/New_York` reads
 /// the wall time in that zone). Attached numeric offsets keep the
 /// existing east reading via [`parse_timestamp_ns`].
-pub(crate) fn parse_timestamptz_ns(text: &str, zone: crate::sql::tz::Zone) -> Result<i64> {
+/// tz12: single-pass attached-offset classifier for the tz11
+/// fast path. Returns true exactly when the tz11 condition held:
+/// `text_has_zone_offset(trimmed)` and the last whitespace token
+/// is not a standalone `+`/`-` designator or `Z`/`z`. One forward
+/// byte pass collects first-`T`, first-` `, last-whitespace and
+/// sign-after-time-start — the facts `text_has_zone_offset` and
+/// the `rfind` token probe derived from separate scans.
+/// Non-ASCII text keeps the tz11 two-scan logic verbatim
+/// (unicode whitespace handling); equivalence of the ASCII pass
+/// is pinned by the 200k-case differential fuzz in `mod tests`.
+fn attached_offset_fast(text: &str) -> bool {
     let trimmed = text.trim();
-    // tz11 (review-tz10 F4/F5): attached-offset fast path. Text COPY
-    // and multi-row VALUES literals carry the offset attached to the
-    // time (`... 12:00:00+00`); the spaced-token scan below (rfind +
-    // offset/abbrev token probes) cost ~28 ns/row there vs pristine
-    // main, which checked `text_has_zone_offset` first. When an
-    // explicit offset is present and the last whitespace token is not
-    // a standalone designator (does not start with `+`/`-`, not
-    // `Z`/`z`), the token scan can only fall through to
-    // `parse_timestamp_ns(text)` — take it directly. Standalone
-    // tokens (`...+05:30`, `... Z`, `... PST`, `... BC`) keep the
-    // full scan below unchanged.
-    if text_has_zone_offset(trimmed) {
-        match trimmed.rfind(|c: char| c.is_whitespace()) {
+    if !trimmed.is_ascii() {
+        if !text_has_zone_offset(trimmed) {
+            return false;
+        }
+        return match trimmed.rfind(|c: char| c.is_whitespace()) {
             Some(sp) => {
                 let tok = trimmed[sp..].trim_start();
-                if !(tok.starts_with(['+', '-']) || tok.eq_ignore_ascii_case("z")) {
-                    return parse_timestamp_ns(text);
+                !(tok.starts_with(['+', '-']) || tok.eq_ignore_ascii_case("z"))
+            }
+            None => true,
+        };
+    }
+    let b = trimmed.as_bytes();
+    let ends_z = matches!(b.last(), Some(b'Z' | b'z'));
+    let mut first_t: Option<usize> = None;
+    let mut first_space: Option<usize> = None;
+    let mut last_ws: Option<usize> = None;
+    for (i, &c) in b.iter().enumerate() {
+        match c {
+            b'T' => {
+                if first_t.is_none() {
+                    first_t = Some(i);
                 }
             }
-            None => return parse_timestamp_ns(text),
+            b' ' => {
+                if first_space.is_none() {
+                    first_space = Some(i);
+                }
+                last_ws = Some(i);
+            }
+            b'\t' | b'\n' | 0x0b | 0x0c | b'\r' => {
+                last_ws = Some(i);
+            }
+            _ => {}
         }
+    }
+    let time_start = match first_t {
+        Some(p) => p + 1,
+        None => match first_space {
+            Some(p) => p + 1,
+            None => 0,
+        },
+    };
+    let has_sign = b
+        .iter()
+        .enumerate()
+        .any(|(i, &c)| i > time_start && (c == b'+' || c == b'-'));
+    if !(ends_z || has_sign) {
+        return false;
+    }
+    match last_ws {
+        None => true,
+        Some(sp) => {
+            let tok = &b[sp + 1..];
+            !(tok.first() == Some(&b'+')
+                || tok.first() == Some(&b'-')
+                || tok.eq_ignore_ascii_case(b"z"))
+        }
+    }
+}
+
+pub(crate) fn parse_timestamptz_ns(text: &str, zone: crate::sql::tz::Zone) -> Result<i64> {
+    let trimmed = text.trim();
+    // tz11 (review-tz10 F4/F5) attached-offset fast path, tz12
+    // classifier single-pass: text COPY and multi-row VALUES
+    // literals carry the offset attached to the time
+    // (`... 12:00:00+00`). When an explicit offset is present and
+    // the last whitespace token is not a standalone designator
+    // (does not start with `+`/`-`, not `Z`/`z`), the token scan
+    // below can only fall through to `parse_timestamp_ns(text)` —
+    // take it directly. Standalone tokens (`...+05:30`, `... Z`,
+    // `... PST`, `... BC`) keep the full scan below unchanged.
+    if attached_offset_fast(text) {
+        return parse_timestamp_ns(text);
     }
     if let Some(sp) = trimmed.rfind(|c: char| c.is_whitespace()) {
         let (head, tok) = (&trimmed[..sp], trimmed[sp..].trim_start());
@@ -3349,5 +3412,162 @@ mod tests {
         );
         assert!(parse_timestamptz_ns("2024-01-01 12:00:00+00 BC", zone.clone()).is_err());
         assert!(parse_timestamptz_ns("2024-01-01 12:00:00 BC", zone).is_err());
+    }
+
+    /// tz12: the single-pass classifier must be decision-identical
+    /// to the tz11 two-scan fast path + slow scan on 200k generated
+    /// timestamp strings (all shapes) across four zones: same ns
+    /// or same error. The reference below is the tz11 body verbatim.
+    #[test]
+    fn tz12_parse_timestamptz_fuzz_vs_old() {
+        use crate::sql::tz::Zone;
+        fn old_parse(text: &str, zone: Zone) -> Result<i64> {
+            let trimmed = text.trim();
+            if text_has_zone_offset(trimmed) {
+                match trimmed.rfind(|c: char| c.is_whitespace()) {
+                    Some(sp) => {
+                        let tok = trimmed[sp..].trim_start();
+                        if !(tok.starts_with(['+', '-']) || tok.eq_ignore_ascii_case("z")) {
+                            return parse_timestamp_ns(text);
+                        }
+                    }
+                    None => return parse_timestamp_ns(text),
+                }
+            }
+            if let Some(sp) = trimmed.rfind(|c: char| c.is_whitespace()) {
+                let (head, tok) = (&trimmed[..sp], trimmed[sp..].trim_start());
+                if !head.is_empty() && !tok.is_empty() {
+                    if tok.eq_ignore_ascii_case("BC") {
+                        return Err(Error::TypeError(format!(
+                            "timestamp out of range: {trimmed:?} (supported range is 1677-09-21 00:12:43.145224193 to 2262-04-11 23:47:16.854775807)"
+                        )));
+                    }
+                    if let Some(off_ns) = parse_iso_offset_token_ns(tok) {
+                        if let Ok(wall) = parse_timestamp_ns(head) {
+                            return Ok(wall.saturating_sub(off_ns));
+                        }
+                    } else if tok == "Z" || tok == "z" {
+                        if let Ok(wall) = parse_timestamp_ns(head) {
+                            return Ok(wall);
+                        }
+                    } else if (tok.as_bytes()[0].is_ascii_alphabetic() || tok.starts_with('<'))
+                        && !text_has_zone_offset(head)
+                    {
+                        if let Ok(wall) = parse_timestamp_ns(head) {
+                            let z = crate::sql::tz::parse_zone_explicit(tok)?;
+                            return Ok(z.wall_to_utc(wall));
+                        }
+                    }
+                }
+            }
+            if text_has_zone_offset(text) {
+                return parse_timestamp_ns(text);
+            }
+            let wall = parse_timestamp_ns(text)?;
+            Ok(zone.wall_to_utc(wall))
+        }
+        struct Lcg(u64);
+        impl Lcg {
+            fn next(&mut self) -> u64 {
+                let mut x = self.0;
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                self.0 = x;
+                x
+            }
+            fn pick<'a, T>(&mut self, xs: &'a [T]) -> &'a T {
+                &xs[(self.next() % xs.len() as u64) as usize]
+            }
+        }
+        let zones = [
+            Zone::utc(),
+            crate::sql::tz::parse_zone("America/New_York").expect("ny"),
+            crate::sql::tz::parse_zone("Asia/Kathmandu").expect("ktm"),
+            crate::sql::tz::parse_zone("+05:30").expect("pos"),
+        ];
+        let years = [
+            0i64, 1, 999, 1677, 1678, 1900, 1969, 1999, 2023, 2024, 2025, 2262, 2263, 9999,
+        ];
+        let offs = [
+            "+00", "-05:30", "+05:30", "Z", "z", "+0000", "-0500", "+14:00", "-12", "+5", "",
+            "+25:00",
+        ];
+        let toks = [
+            "UTC",
+            "PST",
+            "EST",
+            "GMT",
+            "America/New_York",
+            "Asia/Tokyo",
+            "UTC+3",
+            "<-03>3",
+            "XYZ",
+            "BC",
+            "AD",
+            "UTC-3",
+        ];
+        let garbage = "0123456789-:TZz+/. abcXYZ<>PSTBC\t";
+        let gchars: Vec<char> = garbage.chars().collect();
+        let mut lcg = Lcg(0x9E37_79B9_7F4A_7C15);
+        let mut cases = 0u64;
+        for i in 0..200_000u64 {
+            let y = *lcg.pick(&years);
+            let mo = lcg.next() % 15;
+            let d = lcg.next() % 33;
+            let h = lcg.next() % 26;
+            let mi = lcg.next() % 61;
+            let s = lcg.next() % 62;
+            let sep = if lcg.next().is_multiple_of(4) {
+                'T'
+            } else {
+                ' '
+            };
+            let frac = if lcg.next().is_multiple_of(3) {
+                format!(".{:09}", lcg.next() % 1_000_000_000)
+            } else {
+                String::new()
+            };
+            let core = format!("{y:04}-{mo:02}-{d:02}{sep}{h:02}:{mi:02}:{s:02}{frac}");
+            let text = match lcg.next() % 10 {
+                0 => format!("{core}{}", lcg.pick(&offs)),
+                1 => format!("{core} {}", lcg.pick(&offs)),
+                2 => format!("{core} {}", lcg.pick(&toks)),
+                3 => {
+                    if lcg.next().is_multiple_of(2) {
+                        format!("  {core}  ")
+                    } else {
+                        core
+                    }
+                }
+                4 => format!("{y:04}-{mo:02}-{d:02}"),
+                5 => format!("{core} {}", lcg.pick(&["X", "+", "-", ".", "UTC+3x", "Zz"])),
+                6 => {
+                    let len = 1 + (lcg.next() % 28) as usize;
+                    (0..len)
+                        .map(|_| gchars[(lcg.next() % gchars.len() as u64) as usize])
+                        .collect()
+                }
+                7 => format!("{core}{}", lcg.pick(&offs)),
+                8 => format!("{core} {} {}", lcg.pick(&offs), lcg.pick(&toks)),
+                _ => format!("{core}{} {}", lcg.pick(&offs), lcg.pick(&toks)),
+            };
+            let zone = &zones[(i % 4) as usize];
+            cases += 1;
+            let a = parse_timestamptz_ns(&text, zone.clone());
+            let b = old_parse(&text, zone.clone());
+            match (a, b) {
+                (Ok(x), Ok(y)) => assert_eq!(x, y, "ns mismatch for {text:?}"),
+                (Err(e1), Err(e2)) => {
+                    assert_eq!(
+                        format!("{e1:?}"),
+                        format!("{e2:?}"),
+                        "error mismatch for {text:?}"
+                    )
+                }
+                (a, b) => panic!("result kind mismatch for {text:?}: new={a:?} old={b:?}"),
+            }
+        }
+        assert_eq!(cases, 200_000);
     }
 }
