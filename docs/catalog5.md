@@ -254,3 +254,155 @@ already cover getPrimaryKeys); not duplicated here.
 - pg_dump restore gaps (`\restrict` lines, standalone ADD CONSTRAINT
   PRIMARY KEY) not fixed.
 - No commits made.
+
+## catalog7
+
+Rules read: worker-rules 2026-12-18 v1
+Start: 2026-12-18 02:04 UTC (`date -u` on laptop). End: see final
+message. Hosts: laptop agent@192.168.5.56 (builds, benches),
+dev-02 miguel@192.168.5.40 (suites, targeted). Measured against:
+pristine main tarball `~/bench/pristine-main-7491fff.tgz` (7491fff),
+extracted fresh to `~/bench/catalog7/src-main` on the laptop; branch
+tree = HEAD `0ab705a` (round 6) synced as `cat7sync.tar.gz`, fixed
+tree as `cat7fix.tar.gz`. All release builds used the identical
+environment (`cat7_build.sh`: `CC=$HOME/bench/run/ccwrap.sh`,
+`CARGO_PROFILE_DEV_DEBUG=0 CARGO_INCREMENTAL=0`,
+`CARGO_TARGET_DIR=/dev/shm/catalog7-target`, flock bench.lock).
+Ports 23350–23399 used (23351–23353, 23361, 23371–23383).
+
+### Requirements table
+
+| ID | Requirement | Status | Evidence (file + key number) |
+|----|-------------|--------|------------------------------|
+| R1a | Bisect point_select regression by hunk (no perf): scratch variants, point SELECT ≥5 s runs, 7 alternations, quiet, main/main control | DONE (bisect executed; attribution partial) | Laptop `~/bench/catalog7/pt-head.tsv`: HEAD ext_param mean 3,852/s vs main 3,970/s vs main2 control 3,995/s (n=7 each, load1_at_start 1.5–1.9). Variants built: main / branch-HEAD / v3 (Parse-reuse only) / fixed (A+B). Phase instrumentation (scratch, load ~7 so directional only): parse main 175.5µs vs fixed 178.9µs; prepare-in-Describe main 210.7µs vs fixed 188.1µs (`instr-main.log`, `instr-fixed.log`, N=40,000) |
+| R1b | Fix root cause; point SELECT simple AND extended (psycopg `%s` + prepared) within +2% of pristine main | PARTIAL — gate NOT met for extended | Laptop `~/bench/catalog7/pt-fixed.tsv` (n=7, ≥5 s, quiet, loads 1.0–1.4): fixed ext_param 3,784/s vs main 3,907/s = −3.1% ops; ext_prepared 3,821 vs 3,920 = −2.5%; simple 7,812 vs 7,787 = +0.3% (PASS). Control main vs main2: 3,907 vs 3,926 (−0.5%). Fix A+B (below) did not close the extended gap; residual (~8µs/execute) not root-caused in remaining time |
+| R2 | Full suites ×2 on final tree (dev-02 suite slots), real counts | PARTIAL | Suite #2 is the only full run on the exact final tree; suite #1 was the find-failures run on HEAD (MACHINES.md allows find+final, the brief's wording asks twice on final) | Suite #1 (HEAD tree, slot acquired 02:14): 2469/2/25, 196 binaries (`full1.log`). Suite #2 (final tree, slot acquired 03:38:35, elapsed 1581 s): **2471 passed / 1 failed / 25 ignored, 196 binaries** (`full2.log`, rc=101). The 1 failure (`ddl_and_dml_mutations_are_clean`, hang-detector 22.9 s under load 16.9) passes alone in 4.59 s — rerun evidence below. Targeted ×3 final tree all green |
+| R2b | Real clients (psql, psycopg, SQLAlchemy, asyncpg, pgjdbc) rerun after fix | DONE | Laptop `~/bench/catalog7/realclients7.log`: `ALL CLIENTS DONE` with fixed binary (PORT=23361); only ERR lines are the 2 pre-existing asyncpg `int2[]`/`oid[]` pg_type gaps from catalog5 R7 |
+| R3 | Negative controls + N for executemany coalescing fix and information_schema role filter | NOT DONE | Pass-side only this round: final-tree targeted rounds include `roles` 61/61 (incl. `information_schema_filtered_for_restricted_role`) and `pg_protocol` 39/39 (incl. both pipelined-coalescing tests) ×3 rounds. Broken-tree probes were prepared (`~/bench/catalog7/cat7_negctrl.py`, `cat7_make_broken.py`: both faults in one scratch tree) but the broken build + probe run did not happen (cargo-slot starvation + time limit) — no broken-tree failure demonstrated this round, so per EXIT-GATE this item is NOT DONE |
+| R4 | Optional pg_dump restore gaps (`\restrict`, standalone ADD CONSTRAINT PK, GRANT to absent role) | NOT DONE | Brief makes this conditional on R1–R3 DONE; they are not |
+| R5 | Report: catalog7 section in docs/catalog5.md, requirements table first | DONE | This section |
+
+### R1 detail: what was built, measured, changed
+
+Same-environment rebuild first: round 6's −9.20% was measured with
+differently-built binaries (main 43.1 MB vs branch 34.6 MB).
+Rebuilt both ways here (identical env): HEAD ext_param −3.0% vs main
+(mean of 7), main/main control −0.6%. So the regression is real but
+smaller than round 6's figure; the brief's +2% gate still fails.
+
+Bisect variants (all release, one shared /dev/shm target; source
+trees touched before each build — tar-preserved mtimes otherwise
+make cargo skip rebuilds, which bit twice and was caught by md5):
+
+- `esuyo-branch-head` (0ab705a): ext_param 3,852/s (−3.0%).
+- `esuyo-v3` (HEAD + Fix A only: Parse reuses its parsed statement
+  for inference): built, not benched (time/slots ran out).
+- `esuyo-fixed` (Fix A + Fix B): ext_param −3.1%, prepared −2.5%,
+  simple +0.3%.
+
+Fix A (kept): `pg/mod.rs` `parse_sql` keeps the `parse_one` result
+and calls new `Engine::inferred_param_count_types_parsed` — kills
+the second full sqlparser pass per Parse that the round-6
+Parse-time inference added. Fix B (kept): `pg_compat.rs`
+`infer_param_types` gathers only referenced tables
+(`referenced_table_names` + `gather_named_users`, virtual catalogs
+still excluded, row_count/oid unused by inference) instead of
+cloning every user table's schema + assigning OIDs per Parse.
+Semantics preserved; new unit test
+`catalog7_inferred_types_parsed_matches_sql_version` (N=10 cases:
+point-select shape, unreferenced-conflict, JOIN ambiguity,
+cast, no-context, INSERT target, UPDATE target, unknown table,
+virtual catalog, explicit-hint-wins) passes in all 3 targeted
+rounds (lib suite 633 passed).
+
+Instrumentation (scratch copies of main and fixed, identical
+counters; run at load ~7, so absolute µs inflated — directional
+only): Parse phase equal (branch +3.4µs), Describe-prepare cheaper
+in branch (−22.6µs, consistent with round 6's removal of the
+with-stats gather from Describe), Execute-engine cheaper in
+branch. The residual ~8µs/execute therefore sits outside those
+three phases (Bind/portal bookkeeping), but I did not isolate it:
+`strace -c` attempt lost its summary (SIGTERM handling), and no
+time remained for a second instrumented build. Honest status:
+root cause NOT fully found; Fix A+B are correct hygiene (they
+remove real per-Parse work) but do not meet the +2% gate.
+
+### Suites and gates (dev-02)
+
+- Suite #1 (HEAD `0ab705a` tree, find-failures run): slot acquired
+  02:14:11, elapsed 1366 s, **2469 passed / 2 failed / 25 ignored,
+  196 binaries**. Failures, both in `select_stream`:
+  `cancel_request_aborts_stalled_stream`,
+  `stalled_stream_statement_timeout_frees_blocking_thread`.
+  On the final tree `select_stream` alone passed 8/8 three times
+  (dev-02 load 16.9 at suite #2 start; suite #1 ran under heavy
+  multi-worker load) — judged load flakes, rerun evidence in
+  `selectstream-{1,2,3}.log`.
+- Targeted ×3 on final tree (dev-02, `targeted-{1,2,3}.log`):
+  lib 633 passed / 3 ignored, pg_protocol 39/39, review_catalog2
+  23/23, roles 61/61, transactions_pg 34/34 — all rounds rc=0.
+- Suite #2 (final tree, dev-02): slot acquired 03:38:35 after a
+  36 min wait, elapsed 1581 s, **2471 passed / 1 failed / 25
+  ignored, 196 binaries** (`full2.log`). Failure:
+  `sql_robust_fuzz::ddl_and_dml_mutations_are_clean` — hang
+  detector tripped at 22.86 s on `UPDATE t SET qty = 1 / 0`
+  (disk/ddl category) while dev-02 load was 16.9. Rerun alone on
+  dev-02: passes in 4.59 s (1 passed, 9 filtered). Load flake;
+  the seeded test in the same binary passed even under load.
+  Net vs suite #1: +2 passed (new unit test + select_stream
+  flakes green under suite #2's slot, −1 ddl flake).
+- `cargo fmt --check --all`: clean (rc=0, dev-02, `fmt7.log`).
+- `cargo clippy --all-features --all-targets -- -D warnings`:
+  clean (rc=0, `clippy7b.log`) after adding a targeted
+  `#[allow(clippy::type_complexity)]` to the new unit test (first
+  clippy run flagged exactly that, `clippy7.log` rc=101; the allow
+  touches test code only and landed after suite #2).
+
+### Real clients (R2b)
+
+`scripts/real_clients/run_checks.sh` over the fixed binary
+(PORT=23361, scratch copy under `~/bench/catalog7/real_clients`;
+its hard-coded data dir `~/bench/wt-catalog-fix` on the shared
+laptop home was reused as-is): completed with `ALL CLIENTS DONE`
+— psql meta-commands, psycopg, SQLAlchemy, asyncpg (`ASYNCPG
+DONE`, incl. N9 ParameterDescription OIDs 1184/1082/1083/1186) and
+pgjdbc (`JDBC DONE`, getTables/getColumns/getIndexInfo/
+getTypeInfo OK; getPrimaryKeys still 0 rows — owned by
+`fix/constraints3` per catalog6). Only ERR lines: the 2 known
+asyncpg `int2[]`/`oid[]` pg_type gaps (catalog5 R7, unchanged).
+
+### Cleanup
+
+- Laptop: servers all terminated by harness `finally` blocks (own
+  PIDs only); `/dev/shm/catalog7-target` and bench data dirs
+  deleted at end of round; logs/binaries/src copies retained
+  under `~/bench/catalog7/` for Hy4 inspection (`pt-head.tsv`,
+  `pt-fixed.tsv`, `instr-*.log`, build logs, `pgdiff.txt`).
+  One strace-launched server (own PID 499385, data
+  `/dev/shm/catalog7-strace-main`) was killed by PID after its
+  summary was lost; verified gone before report.
+- dev-02: suite scripts delete test executables after each run;
+  tree + logs retained under `~/bench/wt-fix-catalog4-srv/`
+  (`full1.log`, `full2.log`, `targeted-*.log`, `selectstream-*.log`).
+- Local worktree root: `cat7sync.tar.gz`, `cat7fix.tar.gz`
+  (sync tarballs) still present — deletion is tool-blocked;
+  leader please remove.
+
+### What I did NOT do
+
+- R1 gate not met: extended-protocol point SELECT is still
+  −3.1% (unnamed) / −2.5% (prepared) ops vs pristine main with
+  Fix A+B; simple protocol is at parity (+0.3%). The residual
+  per-execute cost was not isolated (instrumentation pointed at
+  Bind/portal bookkeeping outside Parse/Describe/Execute-engine,
+  but no second instrumented round was run).
+- V3 (Fix A only) binary built but never benched — A-vs-B
+  attribution of the (small) Parse-side gain is unmeasured.
+- Suite #2 counts landed before report close (above); both
+  suites' failures were load flakes with passing alone-reruns
+  (`select_stream` ×3, `ddl_and_dml_mutations_are_clean` ×1).
+- Negative controls (R3) not executed on a broken tree.
+- fmt/clippy gates run after suite #2 (see Suites section);
+  release-build warning parity with main (5) also observed.
+- pg_dump restore gaps (R4) not assessed (conditional item).
+- No commits made (leader commits).

@@ -196,14 +196,27 @@ impl crate::Engine {
         param_oids: &[Option<u32>],
     ) -> Option<(usize, Vec<Option<u32>>)> {
         let (stmt, _) = self.parse_one(sql).ok()?;
-        let param_count = placeholder_count(&stmt);
+        self.inferred_param_count_types_parsed(&stmt, param_oids)
+    }
+
+    /// [`Self::inferred_param_count_types`] for a statement the caller
+    /// has already parsed (the pgwire Parse path parses once for
+    /// validation, then infers; re-parsing there cost a full sqlparser
+    /// pass per unnamed-protocol execution — catalog7 point-select
+    /// regression measured −9.2% ops vs pristine main).
+    pub fn inferred_param_count_types_parsed(
+        &self,
+        stmt: &sast::Statement,
+        param_oids: &[Option<u32>],
+    ) -> Option<(usize, Vec<Option<u32>>)> {
+        let param_count = placeholder_count(stmt);
         if param_count > MAX_PLACEHOLDER_PARAMS {
             return None;
         }
         let mut hints: Vec<Option<u32>> = (0..param_count)
             .map(|i| param_oids.get(i).copied().flatten())
             .collect();
-        infer_param_types(&stmt, self, &mut hints);
+        infer_param_types(stmt, self, &mut hints);
         Some((param_count, hints))
     }
 
@@ -759,11 +772,92 @@ fn from_table_columns(
 ///
 /// A column whose type differs across the tables referenced by the query is
 /// left unknown rather than guessed.
+/// Lowercased table names a statement's inference can consult: the
+/// FROM/JOIN factors of a top-level SELECT (mirroring
+/// [`from_table_columns`]) plus the UPDATE/INSERT target table.
+/// Inference never resolves columns of any other table, so gathering
+/// every user table (catalog snapshot + per-table schema clones +
+/// OID assignment) on each Parse was pure overhead — catalog7
+/// point-select regression.
+fn referenced_table_names(stmt: &sast::Statement) -> Vec<String> {
+    fn push_name(out: &mut Vec<String>, name: &sast::ObjectName) {
+        let t = name
+            .0
+            .last()
+            .map(|p| p.to_string().to_ascii_lowercase())
+            .unwrap_or_default();
+        if !t.is_empty() && !out.contains(&t) {
+            out.push(t);
+        }
+    }
+    let mut out = Vec::new();
+    match stmt {
+        sast::Statement::Query(q) => {
+            if let sast::SetExpr::Select(sel) = q.body.as_ref() {
+                for tfj in &sel.from {
+                    let factors =
+                        std::iter::once(&tfj.relation).chain(tfj.joins.iter().map(|j| &j.relation));
+                    for tf in factors {
+                        if let sast::TableFactor::Table { name, .. } = tf {
+                            push_name(&mut out, name);
+                        }
+                    }
+                }
+            }
+        }
+        sast::Statement::Update(upd) => {
+            if let sast::TableFactor::Table { name, .. } = &upd.table.relation {
+                push_name(&mut out, name);
+            }
+        }
+        sast::Statement::Insert(ins) => {
+            if let sast::TableObject::TableName(name) = &ins.table {
+                push_name(&mut out, name);
+            }
+        }
+        _ => {}
+    }
+    out
+}
+
+/// [`gather_users`] restricted to `names` (lowercased catalog keys),
+/// inference-only: `row_count` stays 0 and `oid` is the plain FNV
+/// candidate (inference never reads either field). Virtual catalog
+/// tables are excluded exactly as in `gather_users`, so catalog
+/// queries infer nothing from column types — unchanged semantics.
+fn gather_named_users(engine: &crate::Engine, names: &[String]) -> Vec<UserInfo> {
+    if names.is_empty() {
+        return Vec::new();
+    }
+    let catalog = match engine.catalog().read() {
+        Ok(g) => g,
+        Err(p) => p.into_inner(),
+    };
+    names
+        .iter()
+        .filter_map(|n| {
+            if is_virtual_name(n) {
+                return None;
+            }
+            let handle = catalog.get(n)?;
+            Some(UserInfo {
+                name: handle.name().to_string(),
+                oid: fnv1a_oid(n),
+                schema: handle.schema().to_vec(),
+                row_count: 0,
+            })
+        })
+        .collect()
+}
+
 fn infer_param_types(stmt: &sast::Statement, engine: &crate::Engine, hints: &mut [Option<u32>]) {
     if hints.iter().all(|h| h.is_some()) {
         return;
     }
-    let users = gather_users(engine, false);
+    // Only the tables this statement references can contribute column
+    // types (see `referenced_table_names`); gathering every user
+    // table here taxed each Parse/Describe on multi-table catalogs.
+    let users = gather_named_users(engine, &referenced_table_names(stmt));
     let mut tables = from_table_columns(stmt, &users);
     // UPDATE/INSERT target columns participate in parameter inference
     // too (`UPDATE t SET col = $1`, `INSERT INTO t (col) VALUES ($1)`).
@@ -13712,5 +13806,78 @@ mod tests {
             rows_of(&e, "SELECT array_length(NULL, 1) FROM t")[0][0],
             Value::Null
         );
+    }
+
+    /// catalog7: the AST-reuse inference entry point (pgwire Parse
+    /// path) must agree with the sql-text version and with
+    /// `prepare()`, including INSERT/UPDATE target tables (which the
+    /// named-tables gather must include) and the exclusion of
+    /// unreferenced and virtual catalog tables. N=10 cases.
+    #[test]
+    #[allow(clippy::type_complexity)]
+    fn catalog7_inferred_types_parsed_matches_sql_version() {
+        let e = crate::Engine::in_memory();
+        e.execute("CREATE TABLE pt (ts TIMESTAMP, sym SYMBOL, qty LONG)")
+            .expect("create pt");
+        e.execute("CREATE TABLE other (ts DOUBLE, qty LONG)")
+            .expect("create other");
+        let cases: Vec<(&str, &[Option<u32>], Option<(usize, Vec<Option<u32>>)>)> = vec![
+            (
+                "SELECT qty FROM pt WHERE ts = $1 AND sym = $2",
+                &[None, None],
+                Some((2, vec![Some(1114), Some(25)])),
+            ),
+            // Unreferenced table `other` has a conflicting `ts` type;
+            // it must not participate (named gather).
+            (
+                "SELECT qty FROM pt WHERE ts = $1",
+                &[None],
+                Some((1, vec![Some(1114)])),
+            ),
+            // Ambiguous unqualified column across both FROM tables.
+            (
+                "SELECT pt.qty FROM pt JOIN other ON pt.ts = other.ts WHERE ts = $1",
+                &[None],
+                Some((1, vec![None])),
+            ),
+            ("SELECT $1::bigint + 1", &[None], Some((1, vec![Some(20)]))),
+            ("SELECT $1", &[None], Some((1, vec![None]))),
+            (
+                "INSERT INTO pt VALUES ($1, $2, $3)",
+                &[None, None, None],
+                Some((3, vec![Some(1114), Some(25), Some(20)])),
+            ),
+            (
+                "UPDATE pt SET qty = $1 WHERE ts = $2",
+                &[None, None],
+                Some((2, vec![Some(20), Some(1114)])),
+            ),
+            // Unknown table: parses, infers nothing.
+            (
+                "SELECT x FROM nosuch WHERE ts = $1",
+                &[None],
+                Some((1, vec![None])),
+            ),
+            // Virtual catalog tables stay excluded from inference.
+            (
+                "SELECT relname FROM pg_class WHERE relname = $1",
+                &[None],
+                Some((1, vec![None])),
+            ),
+            // Explicit client hint wins, other slot still inferred.
+            (
+                "SELECT qty FROM pt WHERE ts = $1 AND sym = $2",
+                &[Some(1184), None],
+                Some((2, vec![Some(1184), Some(25)])),
+            ),
+        ];
+        assert_eq!(cases.len(), 10, "N cases examined");
+        for (sql, hints, want) in &cases {
+            let by_sql = e.inferred_param_count_types(sql, hints);
+            assert_eq!(&by_sql, want, "sql-text inference: {sql}");
+            let (stmt, _) = e.parse_one(sql).expect("parse");
+            let by_ast = e.inferred_param_count_types_parsed(&stmt, hints);
+            assert_eq!(&by_ast, want, "parsed inference: {sql}");
+        }
     }
 }

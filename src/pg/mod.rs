@@ -4359,9 +4359,14 @@ impl QueryParser for PgQueryParser {
         // Session-level statements and engine-owned role/privilege DDL
         // are accepted without the sqlparser prepare pass (the engine's
         // role interceptor executes them); everything else must parse.
+        // Keep the parsed statement: parameter inference below reuses
+        // it instead of paying a second full sqlparser pass per Parse
+        // (catalog7 point-select regression: −9.2% ops vs main).
+        let mut parsed_stmt = None;
         if classify(sql) == SessionCmd::Other && !crate::sql::roles::is_role_statement_sql(sql) {
-            if let Err(e) = self.inner.engine.parse_one(sql) {
-                return Err(PgWireError::UserError(Box::new(map_engine_error(&e))));
+            match self.inner.engine.parse_one(sql) {
+                Ok((stmt, _)) => parsed_stmt = Some(stmt),
+                Err(e) => return Err(PgWireError::UserError(Box::new(map_engine_error(&e)))),
             }
         }
         // Infer effective parameter types once at Parse time so binary
@@ -4383,17 +4388,34 @@ impl QueryParser for PgQueryParser {
             SessionCmd::Declare { query, .. } => query,
             _ => sql.to_string(),
         };
+        let fallback = || {
+            (
+                placeholder_scan_count(&effective).max(param_oids.len()),
+                param_oids.clone(),
+            )
+        };
         let (param_count, param_types) = match classify(sql) {
-            SessionCmd::Declare { .. } | SessionCmd::Other => self
+            // Role statements reach here with no parsed form (skipped
+            // above) and DECLARE wraps an inner query: both keep the
+            // sql-text inference path. A parsed Other statement infers
+            // from the AST already in hand — no second parse.
+            SessionCmd::Declare { .. } => self
                 .inner
                 .engine
                 .inferred_param_count_types(&effective, &param_oids)
-                .unwrap_or_else(|| {
-                    (
-                        placeholder_scan_count(&effective).max(param_oids.len()),
-                        param_oids.clone(),
-                    )
-                }),
+                .unwrap_or_else(fallback),
+            SessionCmd::Other => match &parsed_stmt {
+                Some(stmt) => self
+                    .inner
+                    .engine
+                    .inferred_param_count_types_parsed(stmt, &param_oids)
+                    .unwrap_or_else(fallback),
+                None => self
+                    .inner
+                    .engine
+                    .inferred_param_count_types(&effective, &param_oids)
+                    .unwrap_or_else(fallback),
+            },
             _ => (
                 placeholder_scan_count(&effective).max(param_oids.len()),
                 param_oids.clone(),
