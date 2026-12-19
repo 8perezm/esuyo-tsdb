@@ -1683,6 +1683,32 @@ pub fn date_trunc_in_zone(unit: &str, instant_ns: i64, zone: &Zone) -> Result<i6
         return Ok(v);
     }
     let wall = zone.utc_to_wall(instant_ns);
+    // Edge window: within one zone offset of either range end the
+    // wall reading itself falls outside the i64 instant range and
+    // `utc_to_wall` saturates it, which would truncate the wrong
+    // wall time (or error where the true result is representable,
+    // e.g. a negative-zone microsecond truncation at the first
+    // representable instant). Truncate the exact i128 wall reading
+    // and range-check the converted-back instant instead.
+    let off128 = i128::from(zone.offset_at(instant_ns)) * 1_000_000_000;
+    let wall128 = i128::from(instant_ns) + off128;
+    if wall128 != i128::from(wall) {
+        let trunc128 = crate::sql::value::date_trunc_i128(unit, wall128)?;
+        let cand128 = trunc128 - off128;
+        if cand128 <= i128::from(i64::MIN) || cand128 > i128::from(i64::MAX) {
+            return Err(Error::TypeError(format!(
+                "timestamp out of range: date_trunc({unit:?}, {})",
+                crate::sql::value::format_timestamp_ns(instant_ns)
+            )));
+        }
+        let cand = cand128 as i64;
+        let cand_wall128 = i128::from(cand) + i128::from(zone.offset_at(cand)) * 1_000_000_000;
+        if cand_wall128 == trunc128 && cand <= instant_ns {
+            return Ok(cand);
+        }
+        // Offset differs at the candidate (a transition inside the
+        // edge window): fall through to the saturated-wall path.
+    }
     let trunc = date_trunc_ns(unit, wall)?;
     let mut best: Option<i64> = None;
     for cand in zone.wall_candidates(trunc) {
@@ -1693,10 +1719,22 @@ pub fn date_trunc_in_zone(unit: &str, instant_ns: i64, zone: &Zone) -> Result<i6
             });
         }
     }
-    Ok(match best {
+    let out = match best {
         Some(b) => b,
         None => zone.wall_to_utc(trunc),
-    })
+    };
+    // Wall candidates saturate at i64::MIN when the truncated wall
+    // reading converts back below the representable instant range;
+    // that is the same out-of-range outcome `date_trunc_ns` reports
+    // for a plain timestamp (22008), never the MIN sentinel (NULL)
+    // or a clamped edge instant.
+    if out == i64::MIN {
+        return Err(Error::TypeError(format!(
+            "timestamp out of range: date_trunc({unit:?}, {})",
+            crate::sql::value::format_timestamp_ns(instant_ns)
+        )));
+    }
+    Ok(out)
 }
 
 /// Cheap `date_trunc` kernel: `Some(result)` when the obvious
@@ -1721,6 +1759,11 @@ pub fn date_trunc_in_zone_fast(unit: &str, instant_ns: i64, zone: &Zone) -> Resu
         Zone::Fixed(off) => {
             let off_ns = i64::from(*off) * 1_000_000_000;
             let shifted = instant_ns.saturating_add(off_ns);
+            if i128::from(instant_ns) + i128::from(off_ns) != i128::from(shifted) {
+                // Wall reading saturated at a range edge: the full
+                // path truncates the exact i128 wall reading.
+                return Ok(None);
+            }
             // Sub-day units (and days, which are epoch-aligned) are
             // pure euclid divisions in the shifted frame — no civil
             // conversion needed. This is the hot GROUP BY path.
@@ -1733,17 +1776,43 @@ pub fn date_trunc_in_zone_fast(unit: &str, instant_ns: i64, zone: &Zone) -> Resu
                 "microsecond" | "microseconds" => Some(1_000),
                 _ => None,
             };
-            let trunc = match span {
-                Some(span) => shifted.div_euclid(span) * span,
-                None => date_trunc_ns(unit, shifted)?,
+            // Span arithmetic in i128: truncating a shifted wall
+            // reading near i64::MIN (e.g. the first representable
+            // instant at day/second width) mathematically lands
+            // below MIN, and i64 multiplication would wrap that to
+            // a positive near-MAX value instead of erroring.
+            let out128 = match span {
+                Some(span) => {
+                    let s = i128::from(shifted);
+                    let sp = i128::from(span);
+                    s.div_euclid(sp) * sp - i128::from(off_ns)
+                }
+                None => i128::from(date_trunc_ns(unit, shifted)?) - i128::from(off_ns),
             };
-            Ok(Some(trunc.saturating_sub(off_ns)))
+            if out128 <= i128::from(i64::MIN) || out128 > i128::from(i64::MAX) {
+                return Err(Error::TypeError(format!(
+                    "timestamp out of range: date_trunc({unit:?}, {})",
+                    crate::sql::value::format_timestamp_ns(instant_ns)
+                )));
+            }
+            Ok(Some(out128 as i64))
         }
         Zone::Named(_) | Zone::Posix(_) => {
             let wall = zone.utc_to_wall(instant_ns);
+            if i128::from(instant_ns) + i128::from(zone.offset_at(instant_ns)) * 1_000_000_000
+                != i128::from(wall)
+            {
+                return Ok(None);
+            }
             let trunc = date_trunc_ns(unit, wall)?;
             let off_ns = i64::from(zone.offset_at(instant_ns)) * 1_000_000_000;
             let cand = trunc.saturating_sub(off_ns);
+            if cand == i64::MIN {
+                return Err(Error::TypeError(format!(
+                    "timestamp out of range: date_trunc({unit:?}, {})",
+                    crate::sql::value::format_timestamp_ns(instant_ns)
+                )));
+            }
             if cand <= instant_ns && zone.utc_to_wall(cand) == trunc {
                 Ok(Some(cand))
             } else {
@@ -3225,6 +3294,54 @@ mod tests {
         let t2 = parse_timestamp_ns("2024-01-15 12:00:00+00:00").expect("instant");
         let trunc2 = date_trunc_in_zone("day", t2, &z).expect("trunc");
         assert_eq!(format_timestamp_ns(trunc2), "2024-01-15 05:00:00");
+    }
+
+    #[test]
+    fn date_trunc_in_zone_out_of_range_is_error() {
+        // Zoned truncation agrees with the plain path: a result
+        // below the representable range is an out-of-range error in
+        // every zone shape (UTC, fixed offset, named zone), never a
+        // clamped edge instant or the NULL sentinel; representable
+        // results are unchanged.
+        let instant = parse_timestamp_ns("1999-06-15 12:00:00+00:00").expect("instant");
+        for zone in [
+            Zone::utc(),
+            parse_zone("+05:30").expect("fixed"),
+            parse_zone("America/New_York").expect("ny"),
+            parse_zone("Asia/Kolkata").expect("kolkata"),
+        ] {
+            let err = date_trunc_in_zone("millennium", instant, &zone)
+                .expect_err("millennium of 1999 is out of range");
+            assert!(
+                format!("{err:?}").contains("timestamp out of range"),
+                "{zone:?}: {err:?}"
+            );
+            let ok = date_trunc_in_zone("century", instant, &zone).expect("century in range");
+            assert!(ok > i64::MIN, "{zone:?}");
+        }
+        // The first representable instant truncates by microsecond
+        // in a fixed positive zone only via an error-free path when
+        // the wall result stays in range (1677-10-01 in Kolkata).
+        let oct = parse_timestamp_ns("1677-10-01 12:34:56.123456+00:00").expect("instant");
+        let kolkata = parse_zone("Asia/Kolkata").expect("kolkata");
+        let trunc = date_trunc_in_zone("month", oct, &kolkata).expect("october in range");
+        assert!(trunc > i64::MIN);
+        // Edge window: the wall reading leaves the i64 range within
+        // one offset of an end. A negative-zone instant at the
+        // first representable microseconds truncates exactly (its
+        // wall reading is the previous day), and a positive-zone
+        // instant near the maximum truncates to its local day.
+        let ny = parse_zone("America/New_York").expect("ny");
+        let first = parse_timestamp_ns("1677-09-21 00:12:43.145225+00:00").expect("first instant");
+        assert_eq!(
+            date_trunc_in_zone("microsecond", first, &ny).expect("edge trunc"),
+            first
+        );
+        let last = parse_timestamp_ns("2262-04-11 23:47:16.854775+00:00").expect("last instant");
+        assert_eq!(
+            format_timestamp_ns(date_trunc_in_zone("day", last, &kolkata).expect("edge day")),
+            "2262-04-11 18:30:00"
+        );
     }
 
     #[test]
