@@ -3623,26 +3623,45 @@ mod tests {
 
         fn sync(
             lstate: &crate::repl::ReplState,
+            rstate: &crate::repl::ReplState,
             replica: &crate::Engine,
             cursor: &mut u64,
             ctx: &str,
         ) {
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
             loop {
-                let target = lstate.last_write_seq();
+                // The real condition is "the replica has applied
+                // every record the leader has written". The leader's
+                // write seq and the WAL tail can briefly disagree
+                // (a write is numbered before its record lands in
+                // the WAL), so take the max of both and retry empty
+                // reads until the deadline instead of failing on a
+                // transiently empty read under load.
+                let wal_last = lstate.wal().map(|w| w.last_seq()).unwrap_or(0);
+                let target = lstate.last_write_seq().max(wal_last);
                 if *cursor >= target {
+                    assert!(
+                        rstate.applied_seq() >= *cursor,
+                        "replica applied_seq {} behind sync cursor {cursor} at {ctx} \
+                         (target={target}, wal_last={wal_last})",
+                        rstate.applied_seq()
+                    );
                     return;
                 }
                 assert!(
                     std::time::Instant::now() < deadline,
-                    "sync deadline exceeded at {ctx} (cursor={cursor}, target={target})"
+                    "sync deadline exceeded at {ctx} (cursor={cursor}, target={target}, \
+                     wal_last={wal_last}, replica_applied={})",
+                    rstate.applied_seq()
                 );
                 let wal = lstate.wal().expect("leader wal");
                 let records = wal.read_from(*cursor, 10_000).expect("read leader wal");
-                assert!(
-                    !records.is_empty() || *cursor >= target,
-                    "no records at cursor {cursor} but target {target} at {ctx}"
-                );
+                if records.is_empty() {
+                    // Record not yet visible in the WAL: bounded
+                    // retry on the same condition, never a bare sleep.
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                    continue;
+                }
                 for rec in &records {
                     replica
                         .apply_log_record(rec)
@@ -3681,7 +3700,7 @@ mod tests {
             let ldir = tempfile::tempdir().expect("leader dir");
             let rdir = tempfile::tempdir().expect("replica dir");
             let (leader, lstate) = repl_engine(ldir.path(), Role::Leader, "leader-txcompress");
-            let (replica, _rstate) = repl_engine(rdir.path(), Role::Replica, "replica-txcompress");
+            let (replica, rstate) = repl_engine(rdir.path(), Role::Replica, "replica-txcompress");
             let mut cursor: u64 = 0;
             let ctx = format!("case {case}");
 
@@ -3693,7 +3712,7 @@ mod tests {
             leader
                 .execute("INSERT INTO maint VALUES ('2026-12-11 10:00:00', 'MSFT', 400.0)")
                 .expect("seed MSFT");
-            sync(&lstate, &replica, &mut cursor, &ctx);
+            sync(&lstate, &rstate, &replica, &mut cursor, &ctx);
 
             // Phase 1: staged-INSERT preintern site.
             let staged_sym = format!("AAPL{case}");
@@ -3719,7 +3738,7 @@ mod tests {
                 )
                 .expect("B racing insert");
             leader.explicit_tx_commit(A, None).expect("commit A");
-            sync(&lstate, &replica, &mut cursor, &ctx);
+            sync(&lstate, &rstate, &replica, &mut cursor, &ctx);
 
             // Phase 2: explicit-tx UPDATE staging site.
             let upd_sym = format!("TXUPD{case}");
@@ -3740,7 +3759,7 @@ mod tests {
                 )
                 .expect("B racing insert 2");
             leader.explicit_tx_commit(A, None).expect("commit A2");
-            sync(&lstate, &replica, &mut cursor, &ctx);
+            sync(&lstate, &rstate, &replica, &mut cursor, &ctx);
 
             // Phase 3: SEAL + VACUUM + COMPRESS over every raced
             // symbol; a diverged dictionary fences the replica here.
@@ -3761,12 +3780,33 @@ mod tests {
             leader
                 .execute("COMPRESS TABLE maint FOR DATE '2026-12-11'")
                 .expect("compress");
-            sync(&lstate, &replica, &mut cursor, &ctx);
+            sync(&lstate, &rstate, &replica, &mut cursor, &ctx);
 
+            // Bounded wait on the real condition (replica contents
+            // equal leader contents): applied rows become visible
+            // through the replica's publish path, which can lag the
+            // apply under suite load. The final assert_eq below is
+            // unchanged in strength — still exact equality — and its
+            // message dumps both sides plus seq state so a genuine
+            // divergence is diagnosable from the failure alone.
+            let converge_deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+            loop {
+                if sym_counts(&leader, "maint") == sym_counts(&replica, "maint") {
+                    break;
+                }
+                if std::time::Instant::now() >= converge_deadline {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(250));
+            }
             assert_eq!(
                 sym_counts(&leader, "maint"),
                 sym_counts(&replica, "maint"),
-                "leader/replica contents must converge in case {case}"
+                "leader/replica contents must converge in case {case} \
+                 (cursor={cursor}, target={}, wal_last={}, replica_applied={})",
+                lstate.last_write_seq(),
+                lstate.wal().map(|w| w.last_seq()).unwrap_or(0),
+                rstate.applied_seq()
             );
             assert_eq!(
                 count(&leader, "maint"),

@@ -14126,11 +14126,28 @@ static COPY_COMMIT_PAUSE_STATE: std::sync::atomic::AtomicU32 = std::sync::atomic
 #[cfg(any(test, feature = "fault-inject"))]
 static COPY_COMMIT_PAUSE_RELEASE: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
+/// Tx that the armed pause applies to (`0` = any committer, the
+/// legacy global behaviour). Scoping the one-shot pause to the
+/// intended transaction keeps an unrelated COPY commit running
+/// concurrently in the same test binary (the full lib suite runs
+/// tests on multiple threads) from consuming the pause and
+/// parking its own thread instead of the intended committer —
+/// that steal made the deterministic race test nondeterministic
+/// under suite load.
+#[cfg(any(test, feature = "fault-inject"))]
+static COPY_COMMIT_PAUSE_TXID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 #[cfg(any(test, feature = "fault-inject"))]
 #[allow(dead_code)] // test-only surface; unused in fault-inject lib builds
 pub(crate) fn fault_copy_commit_pause_arm() {
+    fault_copy_commit_pause_arm_for_txid(0);
+}
+
+#[cfg(any(test, feature = "fault-inject"))]
+#[allow(dead_code)] // test-only surface; unused in fault-inject lib builds
+pub(crate) fn fault_copy_commit_pause_arm_for_txid(txid: u64) {
     COPY_COMMIT_PAUSE_RELEASE.store(false, std::sync::atomic::Ordering::SeqCst);
+    COPY_COMMIT_PAUSE_TXID.store(txid, std::sync::atomic::Ordering::SeqCst);
     COPY_COMMIT_PAUSE_STATE.store(1, std::sync::atomic::Ordering::SeqCst);
 }
 
@@ -14154,11 +14171,13 @@ pub(crate) fn fault_copy_commit_pause_release() {
 }
 
 #[cfg(any(test, feature = "fault-inject"))]
-fn copy_commit_pause_checkpoint() {
+fn copy_commit_pause_checkpoint(txid: u64) {
     use std::sync::atomic::Ordering;
-    if COPY_COMMIT_PAUSE_STATE
-        .compare_exchange(1, 2, Ordering::SeqCst, Ordering::SeqCst)
-        .is_ok()
+    let armed_txid = COPY_COMMIT_PAUSE_TXID.load(Ordering::SeqCst);
+    if (armed_txid == 0 || armed_txid == txid)
+        && COPY_COMMIT_PAUSE_STATE
+            .compare_exchange(1, 2, Ordering::SeqCst, Ordering::SeqCst)
+            .is_ok()
     {
         let start = std::time::Instant::now();
         while !COPY_COMMIT_PAUSE_RELEASE.load(Ordering::SeqCst) {
@@ -14172,7 +14191,7 @@ fn copy_commit_pause_checkpoint() {
 }
 
 #[cfg(not(any(test, feature = "fault-inject")))]
-fn copy_commit_pause_checkpoint() {}
+fn copy_commit_pause_checkpoint(_txid: u64) {}
 
 /// Best-effort manual-mode COPY abort: log+apply `TX_ABORT` in the
 /// global lock order (HIGH-1): the table's delete -> commit guards
@@ -15158,7 +15177,7 @@ impl CopyTxState {
         // pause below is only allocation + journal + merge +
         // publish — live-file fsyncs are deferred past unlock.
         self.fsync_segment_files(engine, handle)?;
-        copy_commit_pause_checkpoint();
+        copy_commit_pause_checkpoint(self.txid);
         // Prepare the landed-key sort OUTSIDE the commit guard so
         // the serialized window is only membership + publish
         // (HIGH-1; parse/convert/land were never serialized).
@@ -15436,7 +15455,7 @@ impl CopyTxState {
         let state = engine
             .replication()
             .ok_or_else(|| Error::Repl("replication not configured".into()))?;
-        copy_commit_pause_checkpoint();
+        copy_commit_pause_checkpoint(self.txid);
         // Landed-key sort prepared before the barrier (outside the
         // serialization); membership verification runs under the
         // repl write lock below, before the TxCommit record
@@ -15558,7 +15577,7 @@ impl CopyTxState {
             // applied log with no INSERT able to interleave
             // between allocation and merge. INSERTs wait only for
             // this short window — streaming held nothing.
-            copy_commit_pause_checkpoint();
+            copy_commit_pause_checkpoint(self.txid);
             // Landed-key sort prepared before the write gate;
             // membership verification under gate+barrier, before
             // the TxCommit proposal (HIGH-1).
@@ -56069,7 +56088,13 @@ mod tests {
         let tx_a = copytx_test_make(&engine, &handle, &keys, 0, 0);
         let mut tx_b = copytx_test_make(&engine, &handle, &keys, 100_000, 1);
 
-        fault_copy_commit_pause_arm();
+        // Arm the pause for THIS transaction only: the pause state
+        // is process-global, and an unrelated COPY commit running
+        // concurrently in the same test binary could otherwise
+        // consume the one-shot park (and release it) before the
+        // intended committer arrives, turning this deterministic
+        // interleaving into a race under suite load.
+        fault_copy_commit_pause_arm_for_txid(tx_a.txid);
         let engine_a = Arc::clone(&engine);
         let handle_a = Arc::clone(&handle);
         let first = std::thread::spawn(move || {
@@ -56080,10 +56105,12 @@ mod tests {
             }
             result
         });
-        assert!(
-            fault_copy_commit_pause_wait_reached(Duration::from_secs(30)),
-            "first committer never reached the pause checkpoint"
-        );
+        if !fault_copy_commit_pause_wait_reached(Duration::from_secs(30)) {
+            // Release before failing so a late-parking committer
+            // can never linger parked into other tests.
+            fault_copy_commit_pause_release();
+            panic!("first committer never reached the pause checkpoint");
+        }
         // Competing COPY publishes completely inside the window.
         // Release BEFORE asserting on its result so a failure here
         // can never leave the first committer parked at the barrier.

@@ -1891,8 +1891,18 @@ async fn txdml3_scenario(
     }
 }
 
+/// Serializes the txdml3 kinds: the bg-seal pause hooks are
+/// process-global one-shots, so two txdml3 tests running
+/// concurrently in this binary could steal each other's parked
+/// publish (one test's `wait_pause` observes the other's park,
+/// its `release_pause` releases the wrong publish) and turn the
+/// deterministic interleaving into a race under suite load.
+#[cfg(feature = "fault-inject")]
+static TXDML3_PAUSE_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 #[cfg(feature = "fault-inject")]
 async fn txdml3_one_kind(replicated: bool, kind: &str) {
+    let _pause_guard = TXDML3_PAUSE_LOCK.lock().await;
     use esuyo_tsdb::bg_seal;
     use esuyo_tsdb::pg::{start as pg_start, AuthMode, PgConfig};
 
@@ -1928,7 +1938,11 @@ async fn txdml3_one_kind(replicated: bool, kind: &str) {
         &leader,
         "INSERT INTO t (ts, sym, px, qty) VALUES ('2026-12-13 10:00:00', 'M', 9.5, 901)",
     );
-    let parked = tokio::task::spawn_blocking(|| bg_seal::wait_pause(3, Duration::from_secs(15)))
+    // Bounded wait on the real condition (worker parked at the
+    // publish point). The deadline must stay generous: under
+    // suite load the parked worker's thread can take far longer
+    // than its quiet-machine build time to reach the checkpoint.
+    let parked = tokio::task::spawn_blocking(|| bg_seal::wait_pause(3, Duration::from_secs(120)))
         .await
         .expect("wait_pause task");
     assert!(parked, "bg seal never parked at publish for kind {kind}");
@@ -1957,8 +1971,18 @@ async fn txdml3_one_kind(replicated: bool, kind: &str) {
     // Let the scenario reach its blocking point, then release the
     // parked publish. Pre-fix the commit thread held the commit
     // guard the publish needs: releasing changed nothing and the
-    // scenario hung past the deadline.
-    tokio::time::sleep(Duration::from_secs(1)).await;
+    // scenario hung past the deadline. Release timing is not
+    // load-bearing post-fix in either direction (publish first:
+    // the COMMIT's settle finds it done; COMMIT first: the
+    // release unblocks the settle) — the bounded poll below only
+    // avoids releasing under a scenario that already finished
+    // (refused kinds take the clean second commit, which does
+    // not touch the parked partition). The 60 s outcome timeout
+    // below is the bound that judges a genuine hang.
+    let release_deadline = std::time::Instant::now() + Duration::from_secs(1);
+    while !scenario.is_finished() && std::time::Instant::now() < release_deadline {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
     bg_seal::release_pause();
     let outcome = tokio::time::timeout(Duration::from_secs(60), scenario).await;
     let outcome = outcome
