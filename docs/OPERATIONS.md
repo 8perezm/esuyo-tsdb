@@ -178,7 +178,19 @@ backup — it runs to completion on the server; treat client kill as
 written with tightened permissions (`0700` directories, `0600`
 files) regardless of the server umask, because a backup is a full
 data copy. Concurrent backups to the *same* destination are
-serialised: exactly one succeeds and the destination stays valid.
+exclusive: the first backup holds the destination (in-process and,
+via a sibling `.<dest-name>.backup-lock` file next to the
+destination, across processes); every other attempt is refused
+immediately with a clear "backup destination … is already in use …
+wait for it to finish or choose a different destination" error and
+writes/deletes nothing, so a failing sibling can never delete a
+completed backup. The lock file is intentionally left behind (it is
+never unlinked: removing a held lock file would let a third backup
+lock a fresh inode concurrently). A backup killed mid-run has no
+manifest — the manifest is the completion marker, renamed in last
+after every data file was fsynced — and is refused by
+verify/restore as incomplete; its staging/destination leftovers are
+removed by the next run under the destination lock.
 In SQL directly:
 
 ```sql
@@ -193,10 +205,13 @@ exactly their published visible row counts. Writers keep running
 during the copy phase; the result is the state at exactly the
 recorded `wal_seq`/term in the manifest — never a torn mix. The
 statement returns one row `(dest, wal_seq, term, files, bytes,
-source_corrupt)`: the last column is empty for a clean source and
-carries a visible `source_corrupt:<count>:<files>` marker on an
-`ALLOW CORRUPT` backup (the `admin backup --online` success line
-prints the same marker).
+source_corrupt, manifest_sha256)`: `source_corrupt` is empty for a
+clean source and carries a visible `source_corrupt:<count>:<files>`
+marker on an `ALLOW CORRUPT` backup (the `admin backup --online`
+success line prints the same marker). `manifest_sha256` is the
+SHA-256 of the manifest file bytes: pin it outside the backup
+directory (monitoring, ticket, printed log) — it is the anchor a
+later `admin verify` output can be compared against.
 `--rate-limit-mb-s` throttles the copy (MiB/s, server-side). Progress
 is reported by the library API (`OnlineBackupOptions::progress`),
 not streamed over the wire. A backup killed mid-run has no manifest
@@ -457,15 +472,38 @@ Guarantees:
    plain file I/O; cross-filesystem works too):
    `esuyo-server admin backup /var/lib/esuyo/data /mnt/backups/esuyo-2026-12-13`
 3. Verify independently at any time: `esuyo-server admin verify
-   /mnt/backups/esuyo-2026-12-13` → `VERIFY files=N bytes=M ...`,
-   exit 0. Any CRC/size/manifest mismatch exits 1 naming the file.
+   /mnt/backups/esuyo-2026-12-13` → `VERIFY files=N bytes=M src=…
+   integrity=sha256 manifest_sha256=<hex>`, exit 0. Plain verify
+   checks every file's recorded SHA-256 and the manifest digest
+   (when recorded) in addition to CRC32C, so a content change that
+   also rewrites the recorded CRC32C still fails (`SHA-256 mismatch`
+   / `manifest SHA-256 mismatch`). Any digest/size/manifest mismatch
+   exits 1 naming the file. Compare `manifest_sha256` with the value
+   printed/recorded at backup time: digests stored *inside* the
+   backup directory are unkeyed, so anyone who can rewrite the whole
+   directory can recompute them — the pinned external value is what
+   anchors the backup. Backups taken before per-file SHA-256 existed
+   (v1/v2 manifests) still verify and restore, but print a
+   `VERIFY-LEGACY-CRC-ONLY` notice and `integrity=legacy_crc_only`:
+   for those, integrity rests on CRC32C alone, which detects
+   accidental corruption but not a rewrite that fixes the CRCs.
 4. Restore into a **new, non-existent or empty** directory:
    `esuyo-server admin restore /mnt/backups/esuyo-2026-12-13 /var/lib/esuyo/data-restored`
    A non-empty target is refused unchanged.
 5. Start the server on the restored dir, then sanity-check:
    `/health` and `/ready` (with `--metrics-listen`), a `SELECT
    COUNT(*)` per table, and `SHOW esuyo_status`. Only then point
-   traffic at it and retire the old directory.
+   traffic at it and retire the old directory. A restore of an
+   online/incremental backup reports its position honestly:
+   `admin restore` prints `applied_seq=<wal_seq>` (the backup's cut
+   point) and the restored tree's seeded `.repl_state` carries that
+   applied/synced/last-write sequence, so the node reports
+   `SHOW esuyo_applied_seq` at the backup seq — not 0 — before any
+   further replication (and a follower/seed bootstrapped from it
+   resumes from that base instead of re-pulling the whole log).
+   An offline restore is a faithful copy of the stopped directory
+   (including its own `.repl_state`/WAL), prints `applied_seq=-`,
+   and replay on open advances `applied_seq` from the copied state.
 
 ### Consistency under concurrent writes (verified limits)
 
@@ -512,7 +550,8 @@ Limits, pinned by those tests:
   bootstrap follower promoted to leader continues the sequence;
   Raft mode refuses serial DDL/ingest outright (`0A000`).
 - An interrupted/tampered offline backup is detected by the manifest
-  CRC / per-file size checks; `restore` refuses a corrupt backup and
+  digest / per-file SHA-256 and size checks (legacy manifests: CRC
+  only, reported as such); `restore` refuses a corrupt backup and
   leaves a non-empty target untouched, and removes a partial tree it
   created. A failed snapshot install rolls back to the old root
   (reopening engine + WAL) and a retry succeeds; a corrupt incoming

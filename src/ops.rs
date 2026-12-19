@@ -1697,14 +1697,47 @@ pub fn sha256_hex(data: &[u8]) -> String {
 // modes (LOW-3)
 // ---------------------------------------------------------------------------
 
-/// Scoped per-destination lock (MED-1): concurrent backups to the
-/// same destination serialise (keyed by resolved-lexical path in a
-/// process-global map whose entries live forever), so a failing
-/// sibling's cleanup can never delete a completed backup.
-#[allow(dead_code)] // guard held for its Drop side effect (unlock)
-struct DestLock<'a>(std::sync::MutexGuard<'a, ()>);
+/// Scoped per-destination backup lock: concurrent backups to the
+/// same destination are **refused** with a clear error (never queued
+/// behind the winner, never allowed to run alongside it), both
+/// within this process (a process-global mutex map keyed by
+/// resolved-lexical path, entries live forever) and across
+/// processes (an OS file lock on the sibling lock file
+/// `.<dest-name>.backup-lock`, taken non-blocking). A refused
+/// backup writes nothing and deletes nothing, so a failing sibling
+/// can never delete a completed backup — the failure cleanups in
+/// the backup paths only ever remove trees this run created while
+/// holding the lock.
+///
+/// The sibling lock file is deliberately never deleted on release:
+/// unlinking a flock file while a contender holds an open fd on it
+/// would let a third process lock a freshly created inode
+/// concurrently with the contender. It is a small empty file next
+/// to the backup directory.
+struct DestLock<'a> {
+    #[allow(dead_code)] // held for the Drop side effect (unlock)
+    guard: std::sync::MutexGuard<'a, ()>,
+    #[allow(dead_code)] // held for the OS lock; closing releases it
+    file: fs::File,
+}
 
-fn lock_backup_dest(dest: &Path) -> DestLock<'static> {
+/// Sibling lock-file path guarding backups to `dest` across
+/// processes: `.<dest-name>.backup-lock` in the destination's
+/// parent directory (created on demand).
+fn backup_dest_lock_path(dest: &Path) -> PathBuf {
+    let parent = dest
+        .parent()
+        .map(|p| p.to_path_buf())
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| PathBuf::from("."));
+    let name = dest
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "backup".to_string());
+    parent.join(format!(".{name}.backup-lock"))
+}
+
+fn lock_backup_dest(dest: &Path) -> OpsResult<DestLock<'static>> {
     // SAFETY of the 'static transmute: the per-destination
     // `Arc<Mutex<()>>` is stored in the global map forever (entries
     // are never removed), so the lock it points to outlives every
@@ -1721,13 +1754,90 @@ fn lock_backup_dest(dest: &Path) -> DestLock<'static> {
             .or_insert_with(|| Arc::new(std::sync::Mutex::new(())))
             .clone()
     };
-    let guard = arc.lock().unwrap_or_else(|p| p.into_inner());
+    let guard = match arc.try_lock() {
+        Ok(g) => g,
+        Err(std::sync::TryLockError::WouldBlock) => {
+            return Err(invalid(format!(
+                "backup destination {} is already in use by another backup in this process; \
+                 wait for it to finish or choose a different destination",
+                dest.display()
+            )));
+        }
+        Err(std::sync::TryLockError::Poisoned(p)) => p.into_inner(),
+    };
+    // Cross-process half: flock the sibling lock file. A separate
+    // server/CLI process backing up to the same destination gets a
+    // refusal here instead of interleaving writes into the tree (and
+    // its failure cleanup deleting the winner's output).
+    let lock_path = backup_dest_lock_path(dest);
+    if let Some(parent) = lock_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        fs::create_dir_all(parent)?;
+    }
+    let file = fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(&lock_path)?;
+    match file.try_lock() {
+        Ok(()) => {}
+        Err(std::fs::TryLockError::WouldBlock) => {
+            return Err(invalid(format!(
+                "backup destination {} is already in use by another backup process \
+                 (destination lock {}); wait for it to finish or choose a different \
+                 destination",
+                dest.display(),
+                lock_path.display()
+            )));
+        }
+        Err(std::fs::TryLockError::Error(e)) => return Err(OpsError::Io(e)),
+    }
     let guard: std::sync::MutexGuard<'static, ()> = unsafe {
         std::mem::transmute::<std::sync::MutexGuard<'_, ()>, std::sync::MutexGuard<'static, ()>>(
             guard,
         )
     };
-    DestLock(guard)
+    Ok(DestLock { guard, file })
+}
+
+/// Removes a partially built offline-backup destination on any exit
+/// that is not a verified success: a backup that fails (or unwinds)
+/// after creating `dest` must not leave a manifest-less tree that a
+/// later run refuses as a non-empty target. A pre-existing empty
+/// destination directory is emptied again (its lone root `.lock`
+/// file, if any, is kept); a destination this run created is
+/// removed outright. Disarm on success.
+struct PartialDestGuard {
+    dest: PathBuf,
+    existed: bool,
+    armed: bool,
+}
+
+impl PartialDestGuard {
+    fn new(dest: &Path, existed: bool) -> Self {
+        PartialDestGuard {
+            dest: dest.to_path_buf(),
+            existed,
+            armed: true,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for PartialDestGuard {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        if self.existed {
+            cleanup_failed_restore(&self.dest);
+        } else {
+            let _ = fs::remove_dir_all(&self.dest);
+        }
+    }
 }
 
 /// Unique suffix for temp names (manifest tmp, archive tmp): pid +
@@ -1887,6 +1997,13 @@ pub struct BackupReport {
     /// was cut at; `None` for offline backups.
     pub wal_seq: Option<u64>,
     pub term: Option<u64>,
+    /// SHA-256 hex of the manifest file bytes as written (the
+    /// completion marker renamed in last). Pin this value outside
+    /// the backup directory: it is the reference a later `verify`
+    /// output can be compared against, because every digest stored
+    /// *inside* the backup directory is recomputable by anyone who
+    /// can rewrite the whole directory.
+    pub manifest_sha256: String,
     /// Column files verified against their `.checksums` sidecar at
     /// backup time (prefix CRC matched the recorded checkpointed
     /// length).
@@ -1920,6 +2037,15 @@ pub struct RestoreReport {
     pub dest: PathBuf,
     pub files: usize,
     pub bytes: u64,
+    /// WAL position the backup was cut at (manifest `wal_seq`):
+    /// the restored tree's applied/synced sequence. `None` for
+    /// offline backups, whose tree is a faithful copy of a stopped
+    /// directory (its own `.repl_state`/WAL come along and replay
+    /// on open advances `applied_seq` from there).
+    pub wal_seq: Option<u64>,
+    /// Manifest SHA-256 of the source backup's leaf manifest, as
+    /// recomputed at restore time (see [`BackupReport::manifest_sha256`]).
+    pub manifest_sha256: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1930,6 +2056,20 @@ pub struct VerifyReport {
     pub wal_seq: Option<u64>,
     pub term: Option<u64>,
     pub kind: String,
+    /// Integrity level plain verify actually enforced:
+    /// `"sha256"` when every file was checked against a recorded
+    /// SHA-256 (per-file digests, plus the manifest digest below
+    /// when the manifest carries one), `"legacy_crc_only"` when the
+    /// backup predates per-file SHA-256 (v1/v2 manifests, or any
+    /// effective file without a recorded digest) and CRC32C alone
+    /// was checked. Legacy backups still verify and restore; the
+    /// level is reported so the weaker guarantee is never silent.
+    pub integrity: String,
+    /// SHA-256 hex of the leaf manifest file bytes as read. For a
+    /// manifest carrying a recorded manifest digest this is the
+    /// value that digest was checked against; pin it outside the
+    /// backup directory to anchor later verifies.
+    pub manifest_sha256: String,
     /// Source-corruption marks recorded in the manifest chain at
     /// backup time (`source_corrupt` lines). Non-empty means the
     /// backup was taken allow-corrupt over a source whose column
@@ -1990,6 +2130,12 @@ struct Manifest {
     incr_from_crc: Option<u32>,
     /// CRC of this manifest itself (from its `end` line).
     crc: u32,
+    /// SHA-256 of every manifest line before `end` (v4 `end` line;
+    /// empty in v1–v3 manifests, whose integrity rests on the
+    /// per-file SHA-256 digests and this CRC). Verify recomputes
+    /// it whenever present: a rewrite that fixes only the CRC32C
+    /// (the cheap tamper) fails here even before per-file checks.
+    manifest_sha256: String,
     /// Source-corruption marks (`source_corrupt` lines, v3): column
     /// files that failed their `.checksums` sidecar check at backup
     /// time. Only present on allow-corrupt backups; verify reports
@@ -3014,8 +3160,9 @@ pub fn backup_data_dir_allow_corrupt(
         )));
     }
     check_no_overlap(src, dest, "backup source", "backup destination")?;
-    // MED-1: serialise concurrent backups to this destination.
-    let _dest_lock = lock_backup_dest(dest);
+    // Exclusive destination lock (in-process + cross-process):
+    // a concurrent backup to this destination is refused here.
+    let _dest_lock = lock_backup_dest(dest)?;
     if let Some(parent) = dest.parent().filter(|p| !p.as_os_str().is_empty()) {
         cleanup_orphan_backup_staging(parent);
     }
@@ -3131,6 +3278,11 @@ pub fn backup_data_dir_allow_corrupt(
     };
     refuse_corrupt_source(&pre_check, allow_corrupt)?;
     let dest_existed = dest.exists();
+    // Any failure from here on (copy error, manifest write, the
+    // post-write verify) removes the partial destination instead
+    // of leaving a manifest-less tree behind; disarmed only after
+    // the written backup verifies.
+    let mut partial_guard = PartialDestGuard::new(dest, dest_existed);
     let data_root = dest.join(BACKUP_DATA_DIR);
     create_dir_0700(&data_root)?;
     set_dir_mode_0700(dest);
@@ -3139,7 +3291,7 @@ pub fn backup_data_dir_allow_corrupt(
     }
 
     let mut manifest = Manifest {
-        version: 3,
+        version: 4,
         kind: "offline".to_string(),
         dirs,
         ..Manifest::default()
@@ -3267,12 +3419,14 @@ pub fn backup_data_dir_allow_corrupt(
     tighten_tree_modes(dest);
     // Verify what we just wrote before reporting success.
     let verify = verify_backup(dest)?;
+    partial_guard.disarm();
     Ok(BackupReport {
         dest: dest.to_path_buf(),
         files: verify.files,
         bytes: verify.bytes,
         wal_seq: None,
         term: None,
+        manifest_sha256: verify.manifest_sha256.clone(),
         source_verified_files: source.verified_files,
         source_unverified_partitions: source.unverified_partitions,
         source_partially_verified_files: source.partially_verified_files,
@@ -3298,7 +3452,9 @@ fn write_manifest(backup_dir: &Path, manifest: &Manifest) -> OpsResult<()> {
     let mut body = String::new();
     body.push_str(&format!(
         "esuyo-backup\t{}\n",
-        if v3 {
+        if manifest.version >= 4 {
+            4
+        } else if v3 {
             3
         } else if v2 {
             2
@@ -3390,14 +3546,34 @@ fn write_manifest(backup_dir: &Path, manifest: &Manifest) -> OpsResult<()> {
         }
     }
     let manifest_crc = crc32c(body.as_bytes());
-    body.push_str(&format!(
-        "end\t{}\t{}\t{:08x}\n",
-        manifest.files.len(),
-        manifest.total_bytes,
-        manifest_crc
-    ));
+    if manifest.version >= 4 {
+        // v4: the end line also carries a SHA-256 manifest digest
+        // over every preceding line, so a rewrite that fixes only
+        // the CRC32C fails verify here (per-file SHA-256 digests
+        // remain the primary content check).
+        let manifest_sha256 = sha256_hex(body.as_bytes());
+        body.push_str(&format!(
+            "end\t{}\t{}\t{:08x}\t{}\n",
+            manifest.files.len(),
+            manifest.total_bytes,
+            manifest_crc,
+            manifest_sha256
+        ));
+    } else {
+        body.push_str(&format!(
+            "end\t{}\t{}\t{:08x}\n",
+            manifest.files.len(),
+            manifest.total_bytes,
+            manifest_crc
+        ));
+    }
     // Write-then-rename: a backup killed mid-write has no manifest
-    // at all and is recognised as incomplete by verify/restore.
+    // at all and is recognised as incomplete by verify/restore. The
+    // manifest is the completion marker: it is renamed in last,
+    // after every data file was fsynced, and the directory entries
+    // are synced after the rename so a crash cannot resurrect a
+    // state where the marker exists but its directory entry was
+    // never durable (or vice versa for the backup directory).
     let path = backup_dir.join(BACKUP_MANIFEST_NAME);
     let tmp = backup_dir.join(format!(
         "{BACKUP_MANIFEST_NAME}.tmp-{}",
@@ -3412,6 +3588,10 @@ fn write_manifest(backup_dir: &Path, manifest: &Manifest) -> OpsResult<()> {
     }
     fs::rename(&tmp, &path)?;
     set_file_mode_0600(&path);
+    crate::partition::sync_dir_best_effort(backup_dir);
+    if let Some(parent) = backup_dir.parent().filter(|p| !p.as_os_str().is_empty()) {
+        crate::partition::sync_dir_best_effort(parent);
+    }
     Ok(())
 }
 
@@ -3428,6 +3608,7 @@ fn parse_manifest(text: &str) -> OpsResult<Manifest> {
         Some("1") => 1,
         Some("2") => 2,
         Some("3") => 3,
+        Some("4") => 4,
         _ => return Err(corrupt(format!("bad manifest header {header:?}"))),
     };
     manifest.version = version;
@@ -3585,7 +3766,7 @@ fn parse_manifest(text: &str) -> OpsResult<Manifest> {
                 crc_hasher.update(line.as_bytes());
                 crc_hasher.update(b"\n");
             }
-            Some("end") if fields.len() == 4 => {
+            Some("end") if fields.len() == 4 || fields.len() == 5 => {
                 let nfiles: usize = fields[1].parse().map_err(|_| {
                     corrupt(format!("bad file count in manifest end line {line:?}"))
                 })?;
@@ -3600,6 +3781,26 @@ fn parse_manifest(text: &str) -> OpsResult<Manifest> {
                 manifest.crc = want_crc;
                 if nfiles != manifest.files.len() || total != manifest.total_bytes {
                     return Err(corrupt("manifest end totals do not match entries"));
+                }
+                if fields.len() == 5 {
+                    // Recorded SHA-256 manifest digest (v4; accepted
+                    // on any version so a CRC-fixed rewrite that
+                    // kept the digest field is still caught): it
+                    // covers every byte before this end line, the
+                    // same bytes the CRC above covers.
+                    let want_sha = fields[4];
+                    if want_sha.len() != 64 || !want_sha.chars().all(|c| c.is_ascii_hexdigit()) {
+                        return Err(corrupt(format!("bad manifest sha256 in end line {line:?}")));
+                    }
+                    let body_end = text.rfind("\nend\t").map(|i| i + 1).unwrap_or(0);
+                    let computed = sha256_hex(&text.as_bytes()[..body_end]);
+                    if computed != want_sha {
+                        return Err(corrupt(
+                            "manifest SHA-256 mismatch: manifest body does not match \
+                             its recorded digest",
+                        ));
+                    }
+                    manifest.manifest_sha256 = want_sha.to_string();
                 }
                 end_seen = true;
             }
@@ -3661,6 +3862,7 @@ impl ResolvedBackup {
             incr_from: self.leaf.incr_from.clone(),
             incr_from_crc: self.leaf.incr_from_crc,
             crc: self.leaf.crc,
+            manifest_sha256: self.leaf.manifest_sha256.clone(),
             source_corrupt: self.source_corrupt.clone(),
             dirs: self.dirs.clone(),
             files: self
@@ -4110,12 +4312,43 @@ pub fn verify_backup(backup_dir: &Path) -> OpsResult<VerifyReport> {
                 .join("; ")
         )));
     }
+    // Integrity level actually enforced above: SHA-256 only when
+    // every effective file carries a recorded digest and every
+    // chain link's physically held files do too. Anything else
+    // (v1/v2 manifests, a v3 entry shipped with `-` for its digest,
+    // a legacy parent link in an incremental chain) verified on
+    // CRC32C alone and is reported as such, never silently.
+    let mut sha256_all =
+        resolved.leaf.version >= 3 && resolved.files.iter().all(|f| !f.sha256.is_empty());
+    if sha256_all {
+        for link in &resolved.chain {
+            let link_manifest = read_manifest(link)?;
+            if link_manifest
+                .files
+                .iter()
+                .filter(|f| !f.referenced)
+                .any(|f| f.sha256.is_empty())
+            {
+                sha256_all = false;
+                break;
+            }
+        }
+    }
+    let manifest_sha256 = fs::read(backup_dir.join(BACKUP_MANIFEST_NAME))
+        .map(|b| sha256_hex(&b))
+        .unwrap_or_default();
     Ok(VerifyReport {
         src: backup_dir.to_path_buf(),
         files: resolved.files.len(),
         bytes: resolved.total_bytes,
         wal_seq: resolved.leaf.wal_seq,
         term: resolved.leaf.term,
+        integrity: if sha256_all {
+            "sha256".to_string()
+        } else {
+            "legacy_crc_only".to_string()
+        },
+        manifest_sha256,
         kind: if resolved.leaf.kind.is_empty() {
             "offline".to_string()
         } else {
@@ -4284,10 +4517,15 @@ fn restore_backup_inner(
         )?;
         tighten_tree_modes(dest);
     }
+    let manifest_sha256 = fs::read(src_backup.join(BACKUP_MANIFEST_NAME))
+        .map(|b| sha256_hex(&b))
+        .unwrap_or_default();
     Ok(RestoreReport {
         dest: dest.to_path_buf(),
         files: manifest.files.len(),
         bytes: manifest.total_bytes,
+        wal_seq: manifest.wal_seq,
+        manifest_sha256,
     })
 }
 
@@ -4464,9 +4702,11 @@ pub fn backup_online(
         )
     })?;
     check_no_overlap(&root, dest, "online backup source", "backup destination")?;
-    // MED-1: serialise concurrent backups to this destination, so a
-    // failing sibling's cleanup cannot delete a completed backup.
-    let _dest_lock = lock_backup_dest(dest);
+    // Exclusive destination lock (in-process + cross-process): a
+    // concurrent backup to this destination — from this server or
+    // from another process — is refused here, so this run's failure
+    // cleanup can never delete a sibling's completed backup.
+    let _dest_lock = lock_backup_dest(dest)?;
     if let Some(parent) = dest.parent().filter(|p| !p.as_os_str().is_empty()) {
         cleanup_orphan_backup_staging(parent);
     }
@@ -4594,7 +4834,7 @@ pub fn backup_online(
             create_dir_0700(&data_root.join(rel_path_from_slash(rel)?))?;
         }
         let mut manifest = Manifest {
-            version: 3,
+            version: 4,
             kind: if opts.incremental_from.is_some() {
                 "incremental".to_string()
             } else {
@@ -4689,6 +4929,7 @@ pub fn backup_online(
             bytes: verify.bytes,
             wal_seq: Some(snap.seq),
             term: Some(snap.term),
+            manifest_sha256: verify.manifest_sha256.clone(),
             source_verified_files: source_check.verified_files,
             source_unverified_partitions: source_check.unverified_partitions,
             source_partially_verified_files: source_check.partially_verified_files,
@@ -5204,7 +5445,13 @@ pub fn restore_backup_until_allow_corrupt(
         cleanup(dest, dest_existed);
         return Err(e);
     }
-    Ok(report)
+    // The tree now reports the recovered position, not the base
+    // backup's (the plain restore inside seeded the base seq and
+    // the replay re-seeded at `until_seq`).
+    Ok(RestoreReport {
+        wal_seq: Some(until_seq),
+        ..report
+    })
 }
 
 /// Remove every entry a restore created under `dest` except the
@@ -5598,6 +5845,196 @@ mod tests {
         // Once released, both operations work again.
         assert!(backup_data_dir(&src, &dest).is_ok());
         assert!(restore_backup(&backup, &target).is_ok());
+    }
+
+    /// Recompute a manifest's end-line CRC32C from its body lines
+    /// (the cheap tamper a CRC-only verify cannot distinguish),
+    /// preserving any fifth end-line field untouched.
+    fn fix_manifest_end_crc(lines: &mut [String]) {
+        let end_idx = lines
+            .iter()
+            .position(|l| l.starts_with("end\t"))
+            .expect("manifest end line");
+        let body: String = lines[..end_idx].iter().map(|l| format!("{l}\n")).collect();
+        let new_crc = crc32c(body.as_bytes());
+        let mut fields: Vec<&str> = lines[end_idx].split('\t').collect();
+        fields[3] = Box::leak(format!("{new_crc:08x}").into_boxed_str());
+        lines[end_idx] = fields.join("\t");
+    }
+
+    fn read_manifest_lines(backup: &Path) -> Vec<String> {
+        fs::read_to_string(backup.join(BACKUP_MANIFEST_NAME))
+            .unwrap()
+            .lines()
+            .map(|l| l.to_string())
+            .collect()
+    }
+
+    fn write_manifest_lines(backup: &Path, lines: &[String]) {
+        fs::write(backup.join(BACKUP_MANIFEST_NAME), lines.join("\n") + "\n").unwrap();
+    }
+
+    #[test]
+    fn backup_dest_lock_refuses_second_holder() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dest = tmp.path().join("dest");
+        let first = lock_backup_dest(&dest).unwrap();
+        let lock_path = backup_dest_lock_path(&dest);
+        assert!(lock_path.is_file(), "sibling lock file created");
+        assert_eq!(lock_path.parent(), Some(tmp.path()));
+        // In-process second holder: refused, not queued.
+        let err = match lock_backup_dest(&dest) {
+            Ok(_) => panic!("second in-process holder must be refused"),
+            Err(e) => e,
+        };
+        assert!(err.to_string().contains("already in use"), "{err}");
+        // Cross-process mechanics: a fresh fd on the same lock file
+        // cannot take the OS lock while the first guard holds it.
+        let other = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&lock_path)
+            .unwrap();
+        assert!(other.try_lock().is_err());
+        drop(first);
+        // After release the destination is lockable again.
+        let again = lock_backup_dest(&dest).unwrap();
+        drop(again);
+    }
+
+    #[test]
+    fn verify_reports_sha256_integrity_and_manifest_digest() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("data");
+        fs::create_dir_all(&src).unwrap();
+        write_tree(&src);
+        let backup = tmp.path().join("backup");
+        let report = backup_data_dir(&src, &backup).unwrap();
+        let manifest_bytes = fs::read(backup.join(BACKUP_MANIFEST_NAME)).unwrap();
+        let want_sha = sha256_hex(&manifest_bytes);
+        assert_eq!(report.manifest_sha256, want_sha);
+        let verify = verify_backup(&backup).unwrap();
+        assert_eq!(verify.integrity, "sha256");
+        assert_eq!(verify.manifest_sha256, want_sha);
+        assert!(manifest_bytes.starts_with(b"esuyo-backup\t4\n"));
+    }
+
+    #[test]
+    fn crc_only_rewrite_tamper_caught_by_manifest_digest() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("data");
+        fs::create_dir_all(&src).unwrap();
+        write_tree(&src);
+        let backup = tmp.path().join("backup");
+        backup_data_dir(&src, &backup).unwrap();
+
+        // Tamper 1 (manifest only): change a recorded mtime and fix
+        // only the end-line CRC32C, leaving the recorded manifest
+        // SHA-256 stale. Verify must fail on the manifest digest.
+        let mut lines = read_manifest_lines(&backup);
+        for line in lines.iter_mut() {
+            if line.starts_with("file\t") {
+                let mut fields: Vec<String> = line.split('\t').map(|s| s.to_string()).collect();
+                fields[3] = "9999999999999".to_string();
+                *line = fields.join("\t");
+                break;
+            }
+        }
+        fix_manifest_end_crc(&mut lines);
+        write_manifest_lines(&backup, &lines);
+        let err = verify_backup(&backup).unwrap_err();
+        assert!(err.to_string().contains("manifest SHA-256"), "{err}");
+    }
+
+    #[test]
+    fn crc_rewrite_tamper_caught_by_per_file_sha256() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("data");
+        fs::create_dir_all(&src).unwrap();
+        write_tree(&src);
+        let backup = tmp.path().join("backup");
+        backup_data_dir(&src, &backup).unwrap();
+
+        // Flip a data byte and rewrite its recorded CRC32C (and the
+        // manifest end CRC) to match, leaving the recorded SHA-256
+        // stale: the exact negative control for CRC-only verify.
+        let victim = backup.join(BACKUP_DATA_DIR).join("sym");
+        let mut bytes = fs::read(&victim).unwrap();
+        bytes[0] ^= 0xFF;
+        fs::write(&victim, &bytes).unwrap();
+        let new_crc = crc32c(&bytes);
+        let mut lines = read_manifest_lines(&backup);
+        let mut fixed = false;
+        for line in lines.iter_mut() {
+            if line.starts_with("file\t") && line.ends_with("\tsym") {
+                let mut fields: Vec<String> = line.split('\t').map(|s| s.to_string()).collect();
+                assert_eq!(fields.len(), 6, "v4 file line keeps its sha field");
+                fields[1] = format!("{new_crc:08x}");
+                // Also refresh the recorded manifest digest, so this
+                // tamper isolates the per-file SHA-256 check (it is
+                // still an unkeyed digest: a full rewrite that fixes
+                // every digest is indistinguishable by construction,
+                // which is why the digest is printed for pinning).
+                *line = fields.join("\t");
+                fixed = true;
+            }
+        }
+        assert!(fixed, "sym file line found");
+        fix_manifest_end_crc(&mut lines);
+        // Refresh the end-line manifest digest over the tampered body:
+        // this models the tamperer who fixes every manifest-internal
+        // digest; per-file SHA-256 must still catch the data change.
+        let end_idx = lines
+            .iter()
+            .position(|l| l.starts_with("end\t"))
+            .expect("end line");
+        let body: String = lines[..end_idx].iter().map(|l| format!("{l}\n")).collect();
+        let digest = sha256_hex(body.as_bytes());
+        let mut fields: Vec<String> = lines[end_idx].split('\t').map(|s| s.to_string()).collect();
+        assert_eq!(fields.len(), 5);
+        fields[4] = digest;
+        lines[end_idx] = fields.join("\t");
+        write_manifest_lines(&backup, &lines);
+
+        let err = verify_backup(&backup).unwrap_err();
+        assert!(err.to_string().contains("SHA-256"), "{err}");
+    }
+
+    #[test]
+    fn legacy_crc_only_backup_verifies_and_restores_with_notice() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("data");
+        fs::create_dir_all(&src).unwrap();
+        write_tree(&src);
+        let backup = tmp.path().join("backup");
+        backup_data_dir(&src, &backup).unwrap();
+
+        // Downgrade the manifest to the legacy v2 shape: header 2,
+        // file lines without the SHA-256 field, end line without a
+        // manifest digest, end CRC recomputed. (Offline manifests
+        // carry no v3-only lines to strip.)
+        let mut lines = read_manifest_lines(&backup);
+        lines[0] = "esuyo-backup\t2".to_string();
+        for line in lines.iter_mut() {
+            if line.starts_with("file\t") || line.starts_with("reffile\t") {
+                let fields: Vec<&str> = line.split('\t').collect();
+                assert_eq!(fields.len(), 6);
+                *line = [fields[0], fields[1], fields[2], fields[3], fields[5]].join("\t");
+            } else if line.starts_with("end\t") {
+                let fields: Vec<&str> = line.split('\t').collect();
+                *line = fields[..4].join("\t");
+            }
+        }
+        fix_manifest_end_crc(&mut lines);
+        write_manifest_lines(&backup, &lines);
+
+        let verify = verify_backup(&backup).unwrap();
+        assert_eq!(verify.integrity, "legacy_crc_only");
+        assert!(!verify.manifest_sha256.is_empty());
+        let restored = tmp.path().join("restored-legacy");
+        let report = restore_backup(&backup, &restored).unwrap();
+        assert_eq!(report.wal_seq, None);
+        assert_eq!(tree_map(&restored), tree_map(&src));
     }
 
     #[test]
