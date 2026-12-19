@@ -1230,17 +1230,27 @@ impl crate::Engine {
         };
         // Snapshot logical live counts so a later ROLLBACK can restore the
         // estimate even though non-tx UPDATE/DELETE were applied in place.
-        let mut live_at_begin = BTreeMap::new();
-        {
+        // Collect the handles under the catalog lock, then count WITHOUT
+        // holding it: `row_count_total` takes the per-table publish gate
+        // (read), while an ALTER publish holds that gate (write) across
+        // `swap_table_handle`, which takes the catalog write lock last.
+        // Holding the catalog read across the count inverted that order
+        // (catalog -> publish vs publish -> catalog) and wedged the
+        // engine when a BEGIN raced an ALTER publish.
+        let handles: Vec<(String, std::sync::Arc<crate::sql::catalog::TableHandle>)> = {
             let catalog = self
                 .catalog()
                 .read()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            for (name, handle) in catalog.iter() {
-                if !crate::sql::pg_compat::is_virtual_name(name) {
-                    live_at_begin.insert(name.clone(), handle.row_count_total());
-                }
-            }
+            catalog
+                .iter()
+                .filter(|(name, _)| !crate::sql::pg_compat::is_virtual_name(name))
+                .map(|(name, handle)| (name.clone(), std::sync::Arc::clone(handle)))
+                .collect()
+        };
+        let mut live_at_begin = BTreeMap::new();
+        for (name, handle) in handles {
+            live_at_begin.insert(name, handle.row_count_total());
         }
         let mut map = self.explicit_txs_lock();
         let st = map.entry(session_id).or_default();

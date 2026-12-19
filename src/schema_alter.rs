@@ -118,6 +118,70 @@ fn fault_checkpoint(point: u32) -> Result<()> {
     Ok(())
 }
 
+// Deterministic pause point for the unit regression proving an ALTER
+// publish (done holding the commit lock + publish gate, ending in the
+// catalog-locked handle swap) cannot deadlock against a concurrent
+// `BEGIN` whose live-count snapshot takes the publish gate (read):
+// the pause fires right after the publish gate is taken, so the test
+// can run the BEGIN to its blocking point deterministically.
+#[cfg(test)]
+static ALTER_PUBLISH_PAUSE_ARMED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+#[cfg(test)]
+static ALTER_PUBLISH_PAUSE_REACHED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+#[cfg(test)]
+static ALTER_PUBLISH_PAUSE_RELEASE: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+#[cfg(test)]
+static ALTER_PUBLISH_PAUSE_TABLE: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+#[cfg(test)]
+pub(crate) fn arm_alter_publish_pause_for(table: &str) {
+    ALTER_PUBLISH_PAUSE_RELEASE.store(false, Ordering::SeqCst);
+    ALTER_PUBLISH_PAUSE_REACHED.store(false, Ordering::SeqCst);
+    *crate::lock(&ALTER_PUBLISH_PAUSE_TABLE) = Some(table.to_string());
+    ALTER_PUBLISH_PAUSE_ARMED.store(true, Ordering::SeqCst);
+}
+
+#[cfg(test)]
+pub(crate) fn alter_publish_pause_reached() -> bool {
+    ALTER_PUBLISH_PAUSE_REACHED.load(Ordering::SeqCst)
+}
+
+#[cfg(test)]
+pub(crate) fn release_alter_publish_pause() {
+    ALTER_PUBLISH_PAUSE_RELEASE.store(true, Ordering::SeqCst);
+}
+
+#[cfg(test)]
+fn alter_publish_pause_after_gate(table: &str) {
+    if !ALTER_PUBLISH_PAUSE_ARMED.load(Ordering::SeqCst) {
+        return;
+    }
+    {
+        let armed_for = crate::lock(&ALTER_PUBLISH_PAUSE_TABLE);
+        if armed_for.as_deref() != Some(table) {
+            return;
+        }
+    }
+    if !ALTER_PUBLISH_PAUSE_ARMED.swap(false, Ordering::SeqCst) {
+        return;
+    }
+    ALTER_PUBLISH_PAUSE_REACHED.store(true, Ordering::SeqCst);
+    let started = std::time::Instant::now();
+    while !ALTER_PUBLISH_PAUSE_RELEASE.load(Ordering::SeqCst) {
+        if started.elapsed() > std::time::Duration::from_secs(60) {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    ALTER_PUBLISH_PAUSE_REACHED.store(false, Ordering::SeqCst);
+}
+
+#[cfg(not(test))]
+fn alter_publish_pause_after_gate(_table: &str) {}
+
 // ---------------------------------------------------------------------------
 // txid allocation (process-wide; ALTERs are rare vs COPY txids)
 // ---------------------------------------------------------------------------
@@ -3368,6 +3432,7 @@ fn publish_and_swap(
 ) -> Result<()> {
     let _commit = old_handle.commit_guard();
     let _gate = old_handle.publish_write_guard();
+    alter_publish_pause_after_gate(old_handle.name());
     let table_id = if old_handle.table_id() != 0 {
         old_handle.table_id()
     } else {
@@ -5167,5 +5232,95 @@ mod tombstone_carry_tests {
                 "no constraint sidecar written from a torn journal"
             );
         }
+    }
+
+    /// Regression: an ALTER publish (commit lock + publish gate held,
+    /// catalog write lock taken last for the handle swap) must not
+    /// deadlock against a concurrent BEGIN whose live-count snapshot
+    /// needs the publish gate (read). The BEGIN side used to hold the
+    /// catalog read lock across `row_count_total`, inverting the
+    /// publish -> catalog order: publish waited for the catalog write
+    /// lock, BEGIN waited for the publish gate, forever. Deterministic
+    /// via the publish pause hook: N = catalog `try_write` polls while
+    /// the BEGIN thread sits at its blocking point.
+    #[test]
+    fn alter_publish_vs_begin_catalog_publish_order_no_deadlock() {
+        use std::sync::Arc;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().join("db");
+        let engine = Arc::new(crate::Engine::open(&root).expect("open"));
+        engine
+            .execute("CREATE TABLE t (ts TIMESTAMP, n LONG)")
+            .expect("create");
+        engine
+            .execute("INSERT INTO t VALUES ('2026-12-11 10:00:00', 1), ('2026-12-11 11:00:00', 2)")
+            .expect("insert");
+
+        arm_alter_publish_pause_for("t");
+        let alter_engine = Arc::clone(&engine);
+        let (alter_tx, alter_rx) = std::sync::mpsc::channel();
+        let alter_thread = std::thread::spawn(move || {
+            let r = alter_engine.execute("ALTER TABLE t ADD COLUMN c LONG");
+            let _ = alter_tx.send(r.map(|_| ()));
+        });
+        // Wait (bounded) until the publish holds commit + publish gate.
+        let waited = std::time::Instant::now();
+        while !alter_publish_pause_reached() {
+            assert!(
+                waited.elapsed() < std::time::Duration::from_secs(20),
+                "ALTER publish pause never reached"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+
+        let begin_engine = Arc::clone(&engine);
+        let (begin_tx, begin_rx) = std::sync::mpsc::channel();
+        let begin_thread = std::thread::spawn(move || {
+            begin_engine.explicit_tx_begin(424_242);
+            let _ = begin_tx.send(());
+        });
+        // Let the BEGIN thread reach its blocking point, then probe the
+        // catalog lock: with the inversion it holds the catalog read
+        // lock for the whole probe window; fixed, it dropped the lock
+        // before counting and `try_write` succeeds at once.
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        let mut polls: u64 = 0;
+        let mut catalog_free = false;
+        let probe_start = std::time::Instant::now();
+        while probe_start.elapsed() < std::time::Duration::from_secs(2) {
+            polls += 1;
+            match engine.catalog().try_write() {
+                Ok(_guard) => {
+                    catalog_free = true;
+                    break;
+                }
+                Err(_) => std::thread::sleep(std::time::Duration::from_millis(10)),
+            }
+        }
+        eprintln!(
+            "alter_publish_vs_begin: catalog try_write polls N={polls} catalog_free={catalog_free}"
+        );
+
+        release_alter_publish_pause();
+        let alter_result = alter_rx
+            .recv_timeout(std::time::Duration::from_secs(20))
+            .expect("ALTER publish deadlocked against BEGIN (catalog/publish lock inversion)");
+        alter_result.expect("ALTER executes after release");
+        begin_rx
+            .recv_timeout(std::time::Duration::from_secs(20))
+            .expect("BEGIN deadlocked against ALTER publish (catalog/publish lock inversion)");
+        let _ = alter_thread.join();
+        let _ = begin_thread.join();
+        assert!(
+            catalog_free,
+            "BEGIN held the catalog lock across the publish-gate wait (N={polls} polls)"
+        );
+        engine.explicit_tx_rollback(424_242);
+        assert_eq!(
+            text_rows(&engine, "SELECT n, c FROM t ORDER BY n"),
+            vec![vec![Some("1".into()), None], vec![Some("2".into()), None],],
+            "ALTER published exactly once, rows intact"
+        );
     }
 }
