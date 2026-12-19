@@ -2675,15 +2675,24 @@ impl Engine {
                         .map(|h| !h.is_in_memory())
                         .unwrap_or(false) =>
                 {
-                    if self
-                        .lookup_table(&insert.table)
-                        .is_ok_and(|h| h.is_keyed() && insert.on_conflict.is_some())
-                    {
-                        self.explicit_tx_non_tx_statement(
-                            sid,
-                            "INSERT ... ON CONFLICT",
-                            token.as_deref(),
-                        )?;
+                    // ON CONFLICT on a keyed table (or one with a
+                    // UNIQUE secondary index) runs the conflict-aware
+                    // executor, which stages BOTH halves inside the
+                    // block: updates land in the disk overlay and
+                    // accepted inserts land in the staged buffer
+                    // (`execute_insert_on_conflict`, issue #125). It
+                    // must NOT take the publish-first non-tx path:
+                    // that applied the insert half immediately, so
+                    // rolled-back rows survived ROLLBACK.
+                    let upsert_mode = insert.on_conflict.is_some()
+                        && self.lookup_table(&insert.table).is_ok_and(|h| {
+                            h.is_keyed()
+                                || self
+                                    .indexes_for_table(h.name())
+                                    .iter()
+                                    .any(|i| i.def.unique)
+                        });
+                    if upsert_mode {
                         let result = exec::execute_plan(self, &plan, &dict, now_ns, &mut stats)?;
                         return Ok((result, stats));
                     }

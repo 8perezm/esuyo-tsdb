@@ -3093,6 +3093,25 @@ impl crate::Engine {
             .map_or_else(BTreeMap::new, |t| t.partitions.clone())
     }
 
+    /// Whether the calling session's disk overlay holds any staged
+    /// UPDATE/DELETE for `table`. In-block upsert classification
+    /// consults it: a non-empty overlay can change which live row a
+    /// proposed key matches, so classification must scan the
+    /// overlaid live rows instead of probing the committed index.
+    pub(crate) fn explicit_tx_disk_overlay_nonempty_current(&self, table: &str) -> bool {
+        if !self.explicit_tx_any_active.load(Ordering::Relaxed) {
+            return false;
+        }
+        let sid = crate::sql::sequences::current_session_id();
+        let key = table.to_ascii_lowercase();
+        let map = self.explicit_txs_lock();
+        map.get(&sid).is_some_and(|st| {
+            let disk = crate::lock(&st.disk);
+            disk.get(&key)
+                .is_some_and(|e| !e.deleted.is_empty() || !e.updated.is_empty())
+        })
+    }
+
     /// Replace/remove staged insert partitions for the current session
     /// (in-block disk UPDATE/DELETE acting on the session's staged rows).
     /// Statement-atomic: validates the memory bound before mutating.
@@ -4826,13 +4845,11 @@ mod tests {
 
     /// Upsert inserted-row RETURNING: in an explicit-tx
     /// upsert, the INSERTED row's brand-new symbol must resolve in
-    /// RETURNING through the detached path (capture overlay first —
-    /// the diverted statement never enters the tx arena, so the
-    /// staged snapshot alone renders it NULL). Success arm: the
-    /// diverted statement applies immediately, so the inserted
-    /// row's symbol is live after the statement (append applied at
-    /// flush) while the updated row's successor stays detached
-    /// until block commit. Failure arm (the revert-sensitive
+    /// RETURNING through the detached path (the in-block upsert
+    /// stages its inserted rows in the tx arena, issue #125, so
+    /// the staged snapshot resolves them). Success arm: NEITHER
+    /// symbol is live after the statement — both halves stay
+    /// detached until block commit. Failure arm (the revert-sensitive
     /// observable): a RETURNING expression error aborts the
     /// statement after resolution but before flush; main's live
     /// intern loop would leave the inserted symbol stray-interned
@@ -4861,8 +4878,8 @@ mod tests {
         );
         let live = e.symbol_snapshot().list();
         assert!(
-            live.iter().any(|s| s == "INR9"),
-            "diverted append applies at flush: {live:?}"
+            !live.iter().any(|s| s == "INR9"),
+            "inserted-row symbol must stay detached (staged) until commit: {live:?}"
         );
         assert!(
             !live.iter().any(|s| s == "UPR0"),
@@ -5206,5 +5223,321 @@ mod tests {
             ],
             "committed contents (N=1 interleaving)"
         );
+    }
+
+    // --- Issue #125: the INSERT half of an in-block keyed upsert
+    // must roll back with the transaction (disk tables). On
+    // pristine main these fail: the upsert was diverted to the
+    // publish-first non-tx path, so accepted inserts applied
+    // immediately and survived ROLLBACK (N cases asserted below).
+
+    fn disk_keyed_engine() -> (tempfile::TempDir, Arc<crate::Engine>) {
+        let dir = tempfile::tempdir().expect("dir");
+        let engine = Arc::new(crate::Engine::open(dir.path()).expect("disk engine"));
+        (dir, engine)
+    }
+
+    #[test]
+    fn keyed_upsert_insert_half_rolls_back_disk() {
+        let (_d, e) = disk_keyed_engine();
+        let mut cases = 0usize;
+        for (idx, n_ins) in [1usize, 5, 16, 17, 1000].into_iter().enumerate() {
+            for do_update in [true, false] {
+                let a = 9700 + idx as u64 * 2 + u64::from(!do_update);
+                e.execute("DROP TABLE IF EXISTS t").expect("drop");
+                e.execute("CREATE TABLE t(id LONG PRIMARY KEY, v LONG)")
+                    .expect("create");
+                e.execute("INSERT INTO t VALUES (1, 10), (2, 20), (3, 30)")
+                    .expect("seed");
+                let mut vals = String::from("(1, 101), (2, 102), (3, 103)");
+                for i in 0..n_ins {
+                    vals.push_str(&format!(", ({}, {})", 100 + i, i));
+                }
+                let action = if do_update {
+                    "DO UPDATE SET v = EXCLUDED.v"
+                } else {
+                    "DO NOTHING"
+                };
+                e.explicit_tx_begin(a);
+                e.execute_in_session(
+                    &format!("INSERT INTO t VALUES {vals} ON CONFLICT (id) {action}"),
+                    a,
+                )
+                .expect("in-block upsert");
+                // Read-your-own-writes inside the block.
+                let inside = rows_text_in(&e, a, "SELECT id, v FROM t ORDER BY id");
+                assert_eq!(inside.len(), 3 + n_ins, "in-block view (N={n_ins})");
+                let effects = e.explicit_tx_rollback(a);
+                assert!(
+                    effects.is_empty(),
+                    "upsert must be fully transactional, no non-tx effects: {effects:?}"
+                );
+                assert_eq!(
+                    select_text(&e, "SELECT id, v FROM t ORDER BY id"),
+                    vec![
+                        vec![Some("1".into()), Some("10".into())],
+                        vec![Some("2".into()), Some("20".into())],
+                        vec![Some("3".into()), Some("30".into())],
+                    ],
+                    "rolled-back upsert must leave only seed rows (n_ins={n_ins}, do_update={do_update}, N=1 case)"
+                );
+                cases += 1;
+            }
+        }
+        assert_eq!(cases, 10, "N=10 rollback cases examined");
+        eprintln!("keyed_upsert_insert_half_rolls_back_disk N={cases}");
+    }
+
+    #[test]
+    fn keyed_upsert_savepoint_and_error_roll_back_disk() {
+        let (_d, e) = disk_keyed_engine();
+        e.execute("CREATE TABLE t(id LONG PRIMARY KEY, v LONG)")
+            .expect("create");
+        e.execute("INSERT INTO t VALUES (1, 10)").expect("seed");
+        // Savepoint: the post-savepoint upsert (update + insert)
+        // must vanish at ROLLBACK TO SAVEPOINT; the pre-savepoint
+        // upsert's insert must survive to COMMIT.
+        const A: u64 = 9750;
+        e.explicit_tx_begin(A);
+        e.execute_in_session(
+            "INSERT INTO t VALUES (2, 20) ON CONFLICT (id) DO UPDATE SET v = EXCLUDED.v",
+            A,
+        )
+        .expect("pre-savepoint upsert");
+        e.explicit_tx_savepoint(A, "s1").expect("savepoint");
+        e.execute_in_session(
+            "INSERT INTO t VALUES (1, 111), (3, 30) ON CONFLICT (id) DO UPDATE SET v = EXCLUDED.v",
+            A,
+        )
+        .expect("post-savepoint upsert");
+        e.explicit_tx_rollback_to_savepoint(A, "s1")
+            .expect("rollback to savepoint");
+        e.explicit_tx_commit(A, None).expect("commit");
+        assert_eq!(
+            select_text(&e, "SELECT id, v FROM t ORDER BY id"),
+            vec![
+                vec![Some("1".into()), Some("10".into())],
+                vec![Some("2".into()), Some("20".into())],
+            ],
+            "savepoint rollback must undo the later upsert entirely (N=1 case)"
+        );
+
+        // Statement error mid-transaction, then full rollback.
+        const B: u64 = 9751;
+        e.explicit_tx_begin(B);
+        e.execute_in_session(
+            "INSERT INTO t VALUES (1, 111), (4, 40) ON CONFLICT (id) DO UPDATE SET v = EXCLUDED.v",
+            B,
+        )
+        .expect("upsert before error");
+        let dup = e.execute_in_session("INSERT INTO t VALUES (1, 999)", B);
+        assert!(dup.is_err(), "duplicate plain insert must fail: {dup:?}");
+        e.explicit_tx_rollback(B);
+        assert_eq!(
+            select_text(&e, "SELECT id, v FROM t ORDER BY id"),
+            vec![
+                vec![Some("1".into()), Some("10".into())],
+                vec![Some("2".into()), Some("20".into())],
+            ],
+            "error-then-rollback must leave only committed rows (N=1 case)"
+        );
+        eprintln!("keyed_upsert_savepoint_and_error_roll_back_disk N=2");
+    }
+
+    #[test]
+    fn keyed_upsert_commit_control_and_staged_then_upsert_disk() {
+        let (_d, e) = disk_keyed_engine();
+        e.execute("CREATE TABLE t(id LONG PRIMARY KEY, v LONG)")
+            .expect("create");
+        e.execute("INSERT INTO t VALUES (1, 10)").expect("seed");
+        // COMMIT control: mixed upsert lands both halves.
+        const A: u64 = 9760;
+        e.explicit_tx_begin(A);
+        e.execute_in_session(
+            "INSERT INTO t VALUES (1, 111), (2, 20) ON CONFLICT (id) DO UPDATE SET v = EXCLUDED.v",
+            A,
+        )
+        .expect("upsert");
+        e.explicit_tx_commit(A, None).expect("commit");
+        assert_eq!(
+            select_text(&e, "SELECT id, v FROM t ORDER BY id"),
+            vec![
+                vec![Some("1".into()), Some("111".into())],
+                vec![Some("2".into()), Some("20".into())],
+            ],
+            "commit control (N=1 case)"
+        );
+        // A row staged by a plain INSERT earlier in the same block
+        // is a conflict for a later upsert: DO UPDATE rewrites it.
+        const B: u64 = 9761;
+        e.explicit_tx_begin(B);
+        e.execute_in_session("INSERT INTO t VALUES (5, 50)", B)
+            .expect("stage 5");
+        e.execute_in_session(
+            "INSERT INTO t VALUES (5, 55), (6, 60) ON CONFLICT (id) DO UPDATE SET v = EXCLUDED.v",
+            B,
+        )
+        .expect("upsert of staged row");
+        e.explicit_tx_commit(B, None).expect("commit");
+        assert_eq!(
+            select_text(&e, "SELECT id, v FROM t ORDER BY id"),
+            vec![
+                vec![Some("1".into()), Some("111".into())],
+                vec![Some("2".into()), Some("20".into())],
+                vec![Some("5".into()), Some("55".into())],
+                vec![Some("6".into()), Some("60".into())],
+            ],
+            "staged-then-upsert commit (N=1 case)"
+        );
+        // Same shape rolled back: neither staged row survives.
+        const C: u64 = 9762;
+        e.explicit_tx_begin(C);
+        e.execute_in_session("INSERT INTO t VALUES (7, 70)", C)
+            .expect("stage 7");
+        e.execute_in_session(
+            "INSERT INTO t VALUES (7, 77), (8, 80) ON CONFLICT (id) DO UPDATE SET v = EXCLUDED.v",
+            C,
+        )
+        .expect("upsert of staged row");
+        e.explicit_tx_rollback(C);
+        assert_eq!(
+            select_text(&e, "SELECT id, v FROM t ORDER BY id"),
+            vec![
+                vec![Some("1".into()), Some("111".into())],
+                vec![Some("2".into()), Some("20".into())],
+                vec![Some("5".into()), Some("55".into())],
+                vec![Some("6".into()), Some("60".into())],
+            ],
+            "staged-then-upsert rollback (N=1 case)"
+        );
+        eprintln!("keyed_upsert_commit_control_and_staged_then_upsert_disk N=3");
+    }
+
+    #[test]
+    fn keyed_upsert_in_tx_single_key_avoids_full_scan_disk() {
+        let (_d, e) = disk_keyed_engine();
+        e.execute("CREATE TABLE t(id LONG PRIMARY KEY, v LONG)")
+            .expect("create");
+        const N: u64 = 200_000;
+        let mut start = 1u64;
+        while start <= N {
+            let end = (start + 9_999).min(N);
+            let mut vals = String::new();
+            for i in start..=end {
+                if i > start {
+                    vals.push_str(", ");
+                }
+                vals.push_str(&format!("({i}, {i})"));
+            }
+            e.execute(&format!("INSERT INTO t VALUES {vals}"))
+                .expect("seed batch");
+            start = end + 1;
+        }
+        // Warm-up: one in-block upsert commits, proving the shape.
+        const A: u64 = 9780;
+        e.explicit_tx_begin(A);
+        e.execute_in_session(
+            "INSERT INTO t VALUES (100000, 999) ON CONFLICT (id) \
+             DO UPDATE SET v = EXCLUDED.v",
+            A,
+        )
+        .expect("warm upsert");
+        e.explicit_tx_commit(A, None).expect("warm commit");
+        assert_eq!(
+            select_text(&e, "SELECT v FROM t WHERE id = 100000"),
+            vec![vec![Some("999".into())]],
+            "warm-up upsert landed (N=1 case)"
+        );
+        // Best of 5 rolled-back in-block single-key upserts.
+        let mut best = std::time::Duration::MAX;
+        let mut reps = 0usize;
+        for rep in 0..5u64 {
+            let s = 9781 + rep;
+            let t0 = std::time::Instant::now();
+            e.explicit_tx_begin(s);
+            e.execute_in_session(
+                "INSERT INTO t VALUES (100000, 1000) ON CONFLICT (id) \
+                 DO UPDATE SET v = EXCLUDED.v",
+                s,
+            )
+            .expect("timed upsert");
+            e.explicit_tx_rollback(s);
+            best = best.min(t0.elapsed());
+            reps += 1;
+        }
+        assert_eq!(reps, 5, "N=5 timed reps examined");
+        // Autocommit single-key upsert floor on the same table.
+        let mut auto_best = std::time::Duration::MAX;
+        for _ in 0..3 {
+            let t0 = std::time::Instant::now();
+            e.execute(
+                "INSERT INTO t VALUES (100000, 1001) ON CONFLICT (id) \
+                 DO UPDATE SET v = EXCLUDED.v",
+            )
+            .expect("autocommit upsert");
+            auto_best = auto_best.min(t0.elapsed());
+        }
+        eprintln!(
+            "keyed_upsert_in_tx_single_key_avoids_full_scan_disk N={N} reps={reps} \
+             in_tx_best={best:?} autocommit_best={auto_best:?}"
+        );
+        assert!(
+            best < std::time::Duration::from_millis(100),
+            "in-block single-key upsert on a {N}-row keyed table took {best:?} \
+             (best of {reps}); a full-table scan classification costs far more \
+             (autocommit best {auto_best:?})"
+        );
+    }
+
+    #[test]
+    fn composite_and_secondary_upsert_rollback_disk() {
+        let (_d, e) = disk_keyed_engine();
+        // Composite PRIMARY KEY.
+        e.execute("CREATE TABLE ct(a LONG, b LONG, v LONG, PRIMARY KEY (a, b))")
+            .expect("create ct");
+        e.execute("INSERT INTO ct VALUES (1, 1, 10), (2, 2, 20)")
+            .expect("seed ct");
+        const A: u64 = 9770;
+        e.explicit_tx_begin(A);
+        e.execute_in_session(
+            "INSERT INTO ct VALUES (1, 1, 111), (3, 3, 33) \
+             ON CONFLICT (a, b) DO UPDATE SET v = EXCLUDED.v",
+            A,
+        )
+        .expect("composite upsert");
+        e.explicit_tx_rollback(A);
+        assert_eq!(
+            select_text(&e, "SELECT a, b, v FROM ct ORDER BY a, b"),
+            vec![
+                vec![Some("1".into()), Some("1".into()), Some("10".into())],
+                vec![Some("2".into()), Some("2".into()), Some("20".into())],
+            ],
+            "composite-pk rollback (N=1 case)"
+        );
+        // Secondary UNIQUE arbiter on a keyed table.
+        e.execute("CREATE TABLE st(id LONG PRIMARY KEY, code LONG, v LONG)")
+            .expect("create st");
+        e.execute("CREATE UNIQUE INDEX st_code_uq ON st (code)")
+            .expect("unique index");
+        e.execute("INSERT INTO st VALUES (1, 10, 100), (2, 20, 200)")
+            .expect("seed st");
+        const B: u64 = 9771;
+        e.explicit_tx_begin(B);
+        e.execute_in_session(
+            "INSERT INTO st VALUES (9, 10, 999), (3, 30, 300) \
+             ON CONFLICT (code) DO UPDATE SET v = EXCLUDED.v",
+            B,
+        )
+        .expect("secondary-arbiter upsert");
+        e.explicit_tx_rollback(B);
+        assert_eq!(
+            select_text(&e, "SELECT id, code, v FROM st ORDER BY id"),
+            vec![
+                vec![Some("1".into()), Some("10".into()), Some("100".into())],
+                vec![Some("2".into()), Some("20".into()), Some("200".into())],
+            ],
+            "secondary-arbiter rollback (N=1 case)"
+        );
+        eprintln!("composite_and_secondary_upsert_rollback_disk N=2");
     }
 }
