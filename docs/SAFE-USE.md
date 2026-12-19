@@ -108,7 +108,12 @@ see [UPGRADING.md](UPGRADING.md) and for backup/restore and monitoring see
     while the leader's state machine catches up with its WAL, and a
     restarted node may not serve reads until quorum and apply
     converge. A `40001` here means the write was **not** proposed
-    and did not land — retry it. **Plan client retries with backoff
+    and did not land — retry it. If the session sets
+    `statement_timeout` (or the client sends a cancel request), a
+    write waiting for apply catch-up instead fails at the client's
+    own deadline with SQLSTATE `57014` — likewise not proposed, so
+    retrying is safe; with no statement timeout the server-side
+    bound is unchanged. **Plan client retries with backoff
     for at least a minute around any cluster restart (longer after
     a real power loss with a large WAL tail), and expect transient
     `40001` / `25006` leader-quorum errors during failover.**
