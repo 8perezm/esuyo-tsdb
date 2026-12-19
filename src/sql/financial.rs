@@ -460,11 +460,21 @@ impl FinAggState {
                         }
                         let cxx = *sxx - *sx * *sx / nf;
                         let cyy = *syy - *sy * *sy / nf;
-                        let denom = (cxx * cyy).max(0.0).sqrt();
-                        if denom == 0.0 || !denom.is_finite() {
+                        let prod = cxx * cyy;
+                        let denom = if prod.is_finite() {
+                            prod.max(0.0).sqrt()
+                        } else {
+                            prod.sqrt()
+                        };
+                        if denom == 0.0 {
                             return Ok(Value::Null);
                         }
-                        Ok(float_value((cxy / denom).clamp(-1.0, 1.0)))
+                        let corr = cxy / denom;
+                        Ok(float_value(if corr.is_finite() {
+                            corr.clamp(-1.0, 1.0)
+                        } else {
+                            corr
+                        }))
                     }
                 }
             }
@@ -584,11 +594,9 @@ fn interp_temporal_pair(a: &Value, b: &Value, frac: f64) -> Option<Value> {
 }
 
 fn float_value(f: f64) -> Value {
-    if f.is_nan() {
-        Value::Null
-    } else {
-        Value::Float(f)
-    }
+    // Computed results carry genuine NaN (PostgreSQL semantics); only
+    // storage slices use NaN as their NULL sentinel.
+    Value::Float(f)
 }
 
 fn as_f64(value: &Value) -> Result<f64> {
@@ -649,7 +657,12 @@ pub(crate) fn compute_window_generic(
     let num = |v: &Value| -> Option<f64> {
         match v {
             Value::Long(x) => Some(*x as f64),
-            Value::Float(x) if !x.is_nan() => Some(*x),
+            // A computed NaN is a genuine numeric input here (it can
+            // only arrive as a `Value`, never as a storage sentinel):
+            // moving sums/averages over it are NaN, as in PostgreSQL,
+            // instead of silently skipping the row. Stored NaNs never
+            // reach this kernel — storage loads map them to NULL.
+            Value::Float(x) => Some(*x),
             Value::Numeric(d) if !d.is_special() => Some(d.to_f64()),
             Value::Timestamp(ns) => Some(*ns as f64),
             _ => None,
@@ -710,7 +723,7 @@ pub(crate) fn compute_window_generic(
                         }
                         if pos >= win {
                             if let Some(x) = num(value_at(pos - win)) {
-                                acc.push(-x);
+                                acc.remove(x);
                                 c -= 1;
                             }
                         }
@@ -785,16 +798,29 @@ pub(crate) fn compute_window_generic(
                 }
             }
             AggFunc::StddevSamp => {
-                let shift = (0..m).find_map(|i| num(value_at(i))).unwrap_or(0.0);
+                // Shift by the first finite input (a leading NaN/Inf
+                // must not poison finite frames after it leaves the
+                // window); non-finite inputs count toward `cnt` but
+                // contribute 0 to the prefix sums, and any frame
+                // containing one is NaN — the typed kernel's rule.
+                let shift = (0..m)
+                    .find_map(|i| num(value_at(i)).filter(|x| x.is_finite()))
+                    .unwrap_or(0.0);
                 let mut s1 = vec![0f64; m + 1];
                 let mut s2 = vec![0f64; m + 1];
                 let mut cnt = vec![0u64; m + 1];
+                let mut nfin = vec![0u64; m + 1];
                 for i in 0..m {
                     checked(base + i)?;
-                    let (v, c) = num(value_at(i)).map_or((0.0, 0), |x| (x - shift, 1));
+                    let raw = num(value_at(i));
+                    let v = match raw {
+                        Some(x) if x.is_finite() => x - shift,
+                        _ => 0.0,
+                    };
                     s1[i + 1] = s1[i] + v;
                     s2[i + 1] = s2[i] + v * v;
-                    cnt[i + 1] = cnt[i] + c;
+                    cnt[i + 1] = cnt[i] + u64::from(raw.is_some());
+                    nfin[i + 1] = nfin[i] + u64::from(raw.is_some_and(|x| !x.is_finite()));
                 }
                 for pos in 0..m {
                     checked(base + pos)?;
@@ -802,10 +828,17 @@ pub(crate) fn compute_window_generic(
                     let c = cnt[pos + 1] - cnt[l];
                     result[sorted[pos]] = if c < 2 {
                         Value::Null
+                    } else if nfin[pos + 1] > nfin[l] {
+                        Value::Float(f64::NAN)
                     } else {
                         let a = s1[pos + 1] - s1[l];
                         let b = s2[pos + 1] - s2[l];
-                        let var = ((b - a * a / c as f64) / (c - 1) as f64).max(0.0);
+                        let var_raw = (b - a * a / c as f64) / (c - 1) as f64;
+                        let var = if var_raw.is_finite() {
+                            var_raw.max(0.0)
+                        } else {
+                            var_raw
+                        };
                         Value::Float(var.sqrt())
                     };
                 }

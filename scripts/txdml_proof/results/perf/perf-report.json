@@ -1,0 +1,85 @@
+{
+  "csv_gen_s": 0.0,
+  "reps": [
+    {
+      "rep": 0,
+      "order": [
+        "new",
+        "old"
+      ],
+      "new": {
+        "insert_100k_s": 1.215,
+        "copy_5m_s": 1.952,
+        "scan_agg_s": 0.004,
+        "groupby_s": 0.029
+      },
+      "old": {
+        "insert_100k_s": 1.261,
+        "copy_5m_s": 2.078,
+        "scan_agg_s": 0.004,
+        "groupby_s": 0.032
+      }
+    },
+    {
+      "rep": 1,
+      "order": [
+        "old",
+        "new"
+      ],
+      "old": {
+        "insert_100k_s": 1.184,
+        "copy_5m_s": 2.042,
+        "scan_agg_s": 0.004,
+        "groupby_s": 0.029
+      },
+      "new": {
+        "insert_100k_s": 1.175,
+        "copy_5m_s": 2.065,
+        "scan_agg_s": 0.003,
+        "groupby_s": 0.032
+      }
+    },
+    {
+      "rep": 2,
+      "order": [
+        "new",
+        "old"
+      ],
+      "new": {
+        "insert_100k_s": 1.185,
+        "copy_5m_s": 2.116,
+        "scan_agg_s": 0.003,
+        "groupby_s": 0.03
+      },
+      "old": {
+        "insert_100k_s": 1.207,
+        "copy_5m_s": 2.086,
+        "scan_agg_s": 0.004,
+        "groupby_s": 0.03
+      }
+    }
+  ],
+  "status": "passed",
+  "summary": {
+    "insert_100k_s": {
+      "new_median_s": 1.185,
+      "old_median_s": 1.207,
+      "regression_pct": -1.82
+    },
+    "copy_5m_s": {
+      "new_median_s": 2.065,
+      "old_median_s": 2.078,
+      "regression_pct": -0.63
+    },
+    "scan_agg_s": {
+      "new_median_s": 0.003,
+      "old_median_s": 0.004,
+      "regression_pct": -25.0
+    },
+    "groupby_s": {
+      "new_median_s": 0.03,
+      "old_median_s": 0.03,
+      "regression_pct": 0.0
+    }
+  }
+}

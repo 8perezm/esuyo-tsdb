@@ -1,14 +1,14 @@
-# Replication and write-ahead log (Phases 5a–5b)
+# Replication and write-ahead log
 
-Phase 5a adds a write-ahead log (WAL), single-leader replication over a
-Tokio TCP transport, snapshots for catch-up, and manual failover. Phase
-5b hardens the log/ack path: **one WAL record per statement** (a `Batch`
+This document describes a write-ahead log (WAL), single-leader replication over a
+Tokio TCP transport, snapshots for catch-up, and manual failover. The
+log/ack path works as follows: **one WAL record per statement** (a `Batch`
 frame under a single CRC, so a torn tail truncates the whole statement,
 never half of it), **true WAL group commit** under `--wal-sync batch`
 (the first committer starts fsync immediately; appends return only once
 their seq is durable), and a leader streamer that wakes on append
 notification instead of polling, so replica acks reach the leader within
-a few ms on loopback (see `BENCHMARKS.md`). It is a
+a few ms on loopback. It is a
 Raft-*compatible ordered log* (`seq` + `term`, suffix truncation, prefix
 compaction, positional idempotent apply) but deliberately does **not**
 implement Raft leader election: promotion/demotion is manual (admin
@@ -19,7 +19,7 @@ commands / SQL role changes are the operator's responsibility).
 Node roles are `Leader`, `Replica`, `Standalone`, and `Fenced`
 (`src/repl/state.rs`). Role, term, node id, leader address, applied seq
 and last-write seq are persisted atomically in `<root>/.repl_state`
-(write temp file + rename). Since Phase 5b the state file is persisted
+(write temp file + rename). The state file is persisted
 **tiered**: `set_applied`/`note_write` advance only in memory (the WAL
 is authoritative and replay on startup is idempotent, so no per-record
 state-file fsync is needed); the file is written on role/term/node/
@@ -41,7 +41,7 @@ cursor (it would duplicate rows across a baseline/replay boundary). A
 subscriber that reconnects with `FROM_SEQ`/`FROM_ORDINAL` re-reads records from
 the WAL and drops the already-delivered ordinal prefix, giving exactly-once
 replay across disconnect and listener restart (`tests/pubsub_replay.rs`). See
-`docs/design/PUBSUB.md` §5.1/§17.
+the publish/subscribe description in [USER-GUIDE.md](USER-GUIDE.md).
 
 Manual failover:
 
@@ -55,7 +55,7 @@ Manual failover:
   operator's.
 - `demote <leader-addr>` — become `Replica`, persist the leader
   address, and start following it (the follower loop re-resolves the
-  persisted leader address every round, so this also works on a node
+  persisted leader address on every poll cycle, so this also works on a node
   restarted without `--follow`; equivalently, restart the ex-leader
   with `--role replica --follow <new-leader>`).
 - A node whose log diverges force-resubscribes, installs a snapshot,
@@ -95,12 +95,12 @@ starting at 1 and a `term`. Frame format (all little-endian):
 ```
 
 - `len` = byte count after the length field (= `4 + 8 + 8 + 1 + payload`).
-- **Frame version 2** (Phase 5b): bit 7 (`0x80`, `FRAME_VERSION_V2_FLAG`
+- **Frame version 2**: bit 7 (`0x80`, `FRAME_VERSION_V2_FLAG`
   in `src/repl/log.rs`) of the kind byte is set on every frame written by
   this version. Readers mask it (`kind & 0x7F`), so version-1 segments
-  written by Phase 5a remain readable; the payload change in that
-  revision was the new `Batch` kind (7) below. Kinds 8 (`RaftMembership`,
-  Phase 6) and 9 (`SealPartition`, Phase 7a) were added later in the
+  written by older builds remain readable; the payload change in that
+  revision was the new `Batch` kind (7) below. Kinds 8 (`RaftMembership`)
+  and 9 (`SealPartition`) were added later in the
   same framing.
 - CRC32C (Castagnoli, reflected, poly `0x82F63B78`, hand-rolled table in
   `src/repl/log.rs`) covers `term..payload` (everything after the CRC
@@ -116,7 +116,7 @@ starting at 1 and a `term`. Frame format (all little-endian):
 Record kinds (`src/repl/record.rs`): `Noop` (1), `TermStart{term}` (2),
 `CreateTable{name,schema,cluster_by}` (3), `DropTable{name}` (4),
 `Append{table,date,start_row,columns}` (5), `ClosePartition{table,date}`
-(6), `Batch{entries}` (7), `RaftMembership{bytes}` (8, Phase 6; an
+(6), `Batch{entries}` (7), `RaftMembership{bytes}` (8; an
 Openraft membership log entry — `[u32 len][serde_json(Membership)
 bytes]`, applying it to the column store is a no-op), and
 `SealPartition{table,date,target_rows?,expected_epoch?}` (9, Phase
@@ -158,11 +158,11 @@ high-water advance) and `SeqSetVal` (19, explicit `setval`). Two Phase
   (`CorruptLog` + durable layout fence) for snapshot resync rather
   than guessing. Seals deferred behind an open in-place transaction
   carry the same record fence into the background build.
-  Apply is synchronous: the rewrite cost (~6.5–7.8M rows/s measured
-  on the development laptop) is paid on each node's apply path. A `Batch` payload is
+  Apply is synchronous: the rewrite cost, which grows with the
+  partition size, is paid on each node's apply path. A `Batch` payload is
 `[u32 count][kind u8][len u32][payload]*…` with raw (unflagged) sub-kind
 bytes; nested batches are rejected at encode, decode and apply. Since
-Phase 5b every client statement is logged as **one record**: a
+Every client statement is logged as **one record**: a
 multi-partition `INSERT` is one `Batch` of `Append` entries,
 `CREATE OR REPLACE TABLE` is one `Batch` of `DropTable`+`CreateTable`,
 and multi-table `DROP` is one `Batch` of `DropTable` entries (a
@@ -185,7 +185,7 @@ or garbage bytes become `Error::CorruptLog`, never a panic.
 ### Sync policies (`--wal-sync`)
 
 - `always` — fsync the segment inline before the append call returns.
-- `batch` (default) — **true group commit** (Phase 5b): the flusher
+- `batch` (default) — **true group commit**: the flusher
   starts an fsync *immediately* when `dirty_seq > synced_seq` and no
   fsync is in flight (no coalescing timer), fsyncs via a cloned file
   handle without holding the WAL lock, and committers that arrive while
@@ -247,16 +247,26 @@ ride `admin_command`) is authenticated:
 `[len u32 LE][seq u64 LE][type u8][payload][mac 32]`, where the MAC
 is HMAC-SHA256 under a per-connection, per-direction key (below)
 over `seq || len || type || payload`, compared in constant time.
-`len ≤ 256 MiB` (`MAX_FRAME` in `src/repl/net.rs`), checked *before*
-allocating the frame buffer (and, for secure frames, a
-minimum-length check first); handshake frames, read from peers that
+`len ≤ 256 MiB` (`MAX_FRAME` in `src/repl/net.rs`) is the absolute
+bound, checked from the header *before* allocating anything; the
+receiver additionally caps each frame by message type (control
+frames - heartbeat/ack/admin/vote/subscribe/error - at 1 MiB, the
+snapshot manifest at 16 MiB; only Entries / SnapshotFile / Raft
+AppendEntries / Raft InstallSnapshot may approach 256 MiB). The
+body is then streamed in 8 KiB chunks with an incremental MAC and
+the buffer grows only as bytes actually arrive, so a peer that
+declares a huge frame and stalls cannot pin a declared-length
+allocation before MAC verification. Handshake frames, read from peers that
 have not authenticated yet, are capped at 64 KiB
 (`MAX_HANDSHAKE_FRAME`). Sequence numbers start at 0 per direction
-and increase by exactly one per frame. `PROTO_VERSION = 5`. All multi-byte integers in payloads
-are LE. **Protocol v5 is a stop-all upgrade from v4** (v4 was itself a stop-all upgrade from v3, which was
-itself a stop-all upgrade from v2, which was a stop-all upgrade from
+and increase by exactly one per frame. `PROTO_VERSION = 6`. All multi-byte integers in payloads
+are LE. **Protocol v6 is a stop-all upgrade from v5** (v5 was itself a stop-all upgrade from v4, v4 from v3, v3 from v2, and v2 from
 v1, where only the client was authenticated and frames relied on the
-WAL CRC). v3 followers cannot decode the UUID column data tag 12 or
+WAL CRC). v6 replaces the single-frame Raft snapshot RPC (the whole
+package in one frame, capped at 256 MiB) with a chunked,
+file-streamed transfer (frame types 26/27, package format v2), so a
+v5 peer is refused at the handshake in both directions instead of
+erroring mid-transfer. v3 followers cannot decode the UUID column data tag 12 or
 the UUID default schema tag 11; an old follower would silently skip
 UUID WAL records and diverge while ACKing, so v4 refuses those peers
 at the handshake. Likewise v2 followers silently skipped WAL record
@@ -285,6 +295,10 @@ admin clients together.
 | 12 | AdminRequest | `op str, arg str` (arg is empty when the operation takes none) |
 | 13 | AdminResponse | `message str` |
 | 14 | Fetch | (empty; pull hint) |
+| 20 / 21 | RaftAppendReq / RaftAppendResp | Openraft AppendEntries RPC (serde JSON) |
+| 22 / 23 | RaftVoteReq / RaftVoteResp | Openraft RequestVote RPC (serde JSON) |
+| 24 / 25 | RaftSnapshotReq / RaftSnapshotResp | legacy single-frame InstallSnapshot (kept assigned; stale peers fail with a dispatch error) |
+| 26 / 27 | RaftSnapshotChunkReq / RaftSnapshotChunkResp | chunked InstallSnapshot transfer (protocol v6, package format v2) |
 
 (`str` = `[u32 len][utf8]`; frame bytes are exactly the WAL frame from
 the previous section.)
@@ -311,51 +325,50 @@ connection. That covers snapshot manifests/files and Raft
 AppendEntries/Vote/InstallSnapshot RPCs exactly like ordinary
 Entries — there is no unauthenticated post-handshake path.
 
-With no secret configured anywhere the server still accepts only
-loopback peers and refuses to start a non-loopback listener, and
-the same framing/sequence checks run over keys derived from the
-(public) transcript alone: that detects accidental corruption, it
-is *not* authentication, and it is loopback-only by construction.
-A node **with** a secret never accepts it: its proof checks fail
+With no secret configured the server **refuses to enable the
+replication/Raft listener (or a follower dial-out) at all** unless
+the operator passes the explicit `--repl-insecure-loopback` flag
+(`NodeConfig::allow_insecure_loopback` in-process), which starts
+the listener on loopback only and logs a startup WARNING: in that
+mode the handshake proof is public knowledge (session keys derive
+from the transcript alone), so *any local process* can read the
+replication stream - the checks detect accidental corruption,
+they are *not* authentication. Even in that mode the mutating
+admin operations (`promote`, `demote`, `compact`, `add-node`,
+`remove-node`) are refused without a secret; only `status` stays
+available for local diagnostics. A non-loopback bind without a
+secret is refused regardless of the flag. A node
+**with** a secret never accepts no-secret peers: its proof checks fail
 for a no-secret peer on either side. Wrong secrets, wrong
 protocol versions and garbage frames are rejected with an `Error`
 frame (or connection close) — never a panic. The MITM attacks
 (bit-flip with recomputed WAL CRC, replay, reorder, rogue-leader
 impersonation, admin-response tamper) are covered end-to-end by
 `tests/repl_auth_mitm.rs` (plus framing unit tests in
-`src/repl/net.rs`); each was accepted on the v1 protocol and is
+`src/repl/net.rs`); each was accepted on the oldest protocol and is
 rejected — connection closed, genuine stream resumed after
-reconnect — on the current v4 protocol.
+reconnect — on the current protocol.
 
-Performance (measured on the shared dev server, release builds,
-old/new bench binaries alternated run-by-run; medians over runs,
-ranges overlap throughout — treat as "no regression beyond noise
-detectable", not as precise deltas): Raft commit latency
-(`raft_bench`, 3-node, 100-row statements, 1 client) median
-0.68 ms/stmt on v1 vs 0.53 ms/stmt on v2 over 5 alternating rounds
-(paired adjacent-run deltas within ±0.1 ms); Raft 3-node 8-client
-throughput median ~162k vs ~156k rows/s; manual follower catch-up
-(`repl_bench`, `ack=replicas=1`) median 237k vs 243k rows/s over
-15 alternating rounds each. The MAC adds one HMAC-SHA256 pass over
-each frame's payload (sub-microsecond for RPC-sized frames, vs
-fsync + network rounds on the commit path); the read path drops
-the old second payload copy (the verified buffer, minus its MAC
-trailer, is returned as-is), and the write path still copies the
-payload exactly once into its single wire buffer.
+Performance note: the MAC adds one HMAC-SHA256 pass over each
+frame's payload, which is small next to the fsync and network
+costs on the commit path; the read path returns the verified
+buffer as-is (minus its MAC trailer), and the write path copies
+the payload exactly once into its single wire buffer. No
+throughput figures are quoted here: measure against your own
+workload and hardware.
 
 The leader streams records from the follower's `from_seq` (heartbeats
 when caught up), records replica acks by node id, and serves snapshots
 when the requested seq is no longer retained (or the follower forces
 one). Snapshot downloads are pinned/re resumable per node: a follower
 that disconnects mid-snapshot can resume the same snapshot transfer.
-Since Phase 5b the leader streamer is event-driven: a dedicated reader
+The leader streamer is event-driven: a dedicated reader
 task feeds acks through a bounded channel and `Wal::append_notify()`
 (a Tokio `Notify`, `server` feature) wakes the streamer the moment a
 record lands (enable-before-recheck, so no lost wakeups; a 100 ms
 heartbeat remains only as the idle cadence). Followers ack immediately
-after applying each `Entries` frame. Together these removed the old
-100 ms poll + 30 ms drain cadence from the `ack=replicas=N` path
-(~100 ms/stmt → single-digit ms/stmt on loopback; see `BENCHMARKS.md`).
+after applying each `Entries` frame, so the `ack=replicas=N` path is
+no longer bound by a poll-and-drain cadence.
 
 ### Ack modes (`--ack-mode`, `--ack-timeout-ms`)
 
@@ -450,7 +463,7 @@ in time. It holds the repl write lock and the snapshot gate for the
 whole copy (writers are flushed and the WAL synced first), so the
 seq/term in the manifest match the files exactly and CRCs are computed
 over the copied bytes while those locks are held — not unlocked.
-Phase 7a clustered layout files (`CURRENT`, `gen-*/` column files,
+Clustered layout files (`CURRENT`, `gen-*/` column files,
 `.parted`, `<table>.cluster`) are ordinary tree files and are included
 verbatim; sealing holds the repl write gate, so a copy never straddles
 a seal flip. Excluded from the copy are `wal/`, `.repl_state`,
@@ -542,8 +555,10 @@ Over SQL (engine and PostgreSQL wire):
   after each write; also visible via `SHOW esuyo_last_write_seq`.
 
 Admin commands run over the replication listener (mutually
-HMAC-authenticated handshake plus per-frame MACs when a cluster
-secret is configured; loopback-only without one). After
+HMAC-authenticated handshake plus per-frame MACs under the cluster
+secret; without a secret the listener does not start unless
+`--repl-insecure-loopback` is passed, and the mutating operations
+below then stay refused). After
 `cargo build --release --bin esuyo-server`:
 
 ```sh
@@ -567,6 +582,7 @@ unknown admin operation). In Raft mode `compact` instead maps to the
 --repl-listen <addr|off>             (default 127.0.0.1:5433 for leader/replica)
 --follow <addr>                      (implies replica)
 --cluster-secret-file <path>
+--repl-insecure-loopback            (allow no-secret repl/Raft listener, loopback only; WARNING logged)
 --node-id <id>
 --wal-sync <always|batch|none>       (default batch)
 --wal-dir <path>                     (default <data-dir>/wal)
@@ -588,7 +604,7 @@ Library use (Rust): set `EngineOptions.replication =
 Some(Arc<ReplState>)` and drive `esuyo_tsdb::repl::net::start_node`
 with a `NodeConfig { secret, listen_addr, follow_addr }`.
 
-## Raft mode (Phase 6a, opt-in)
+## Raft mode (opt-in)
 
 `--raft-id <n>` swaps manual `--role`/`--follow` operation for
 automatic leader election and quorum-committed writes (Openraft;

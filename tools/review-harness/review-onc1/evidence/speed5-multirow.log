@@ -1,0 +1,11 @@
+RUN multirow_insert fixed 0 ops=8727 rows=8727000 sec=10.00 ops_per_s=872.7
+RUN multirow_insert main 1 ops=8513 rows=8513000 sec=10.00 ops_per_s=851.2
+RUN multirow_insert fixed 2 ops=8437 rows=8437000 sec=10.00 ops_per_s=843.7
+RUN multirow_insert main 3 ops=8486 rows=8486000 sec=10.00 ops_per_s=848.5
+RUN multirow_insert fixed 4 ops=8551 rows=8551000 sec=10.00 ops_per_s=855.0
+RUN multirow_insert main 5 ops=8660 rows=8660000 sec=10.00 ops_per_s=865.9
+RUN multirow_insert fixed 6 ops=9118 rows=9118000 sec=10.00 ops_per_s=911.8
+RUN multirow_insert main 7 ops=8701 rows=8701000 sec=10.00 ops_per_s=870.0
+RUN multirow_insert main 8 ops=8733 rows=8733000 sec=10.00 ops_per_s=873.2
+RUN multirow_insert main 9 ops=8574 rows=8574000 sec=10.00 ops_per_s=857.4
+SPEED_SUMMARY workload=multirow_insert fixed=863.8 main=858.6 delta_pct=+0.61 control_main_main_pct=-1.81 control_adjusted_pct=+2.43

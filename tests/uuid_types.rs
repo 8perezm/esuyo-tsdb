@@ -1,5 +1,5 @@
 //! First-class UUID/GUID column type (docs/KDB-PARITY.md item 5,
-//! design `docs/design/UUID.md`).
+//! design the UUID design notes).
 //!
 //! Covers the full integration surface: SQL literals/casts, the
 //! all-zero NULL sentinel (including rejection of genuine all-zero
@@ -470,10 +470,11 @@ async fn uuid_wire_roundtrip_and_binary_copy() {
         vec![vec![some(A), some("first")]]
     );
 
-    // Typed parameter (OID 2950 hint on the wire) and RowDescription OID.
+    // Text parameter cast to uuid: inference infers the cast
+    // target for bare placeholders, so spell the text input cast.
     client
         .execute(
-            "INSERT INTO t VALUES ('2026-12-11 10:01:00', $1::uuid, 'param')",
+            "INSERT INTO t VALUES ('2026-12-11 10:01:00', CAST($1::text AS uuid), 'param')",
             &[&B],
         )
         .await

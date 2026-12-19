@@ -1,5 +1,5 @@
 //! Regression tests for the PostgreSQL-oracle differential campaign
-//! (`docs/review-pgoracle.md`): typing of integer literals and
+//! : typing of integer literals and
 //! aggregates, SQLSTATE-classified cast errors (message level; the
 //! wire codes are asserted in `src/pg/mod.rs`), DISTINCT aggregates,
 //! ANY/ALL, numeric `to_char`, EXTRACT-as-numeric, timestamp text
@@ -434,7 +434,7 @@ fn any_all_over_subqueries() {
 }
 
 #[test]
-fn timestamp_text_trims_fraction_and_negative_zero_is_zero() {
+fn timestamp_text_trims_fraction_and_negative_zero_sign() {
     let e = Engine::in_memory();
     assert_eq!(
         one(&e, "SELECT timestamp '2024-01-02 03:04:05.123400'"),
@@ -444,6 +444,11 @@ fn timestamp_text_trims_fraction_and_negative_zero_is_zero() {
         one(&e, "SELECT timestamp '2024-01-02 03:04:05'"),
         vec![some("2024-01-02 03:04:05")]
     );
+    // PG 18.7 (probed 2026-12-16): a parenthesised `-0.0` is a
+    // numeric-domain constant — numeric zero has no sign — so the
+    // cast yields `+0` for both float8 and real. (The `-0` forms
+    // are `-0.0::float8` and `-(0.0::float8)`, where the cast binds
+    // before the unary minus; round-3 F5 covers those.)
     assert_eq!(one(&e, "SELECT (-0.0)::double precision"), vec![some("0")]);
     assert_eq!(one(&e, "SELECT (-0.0)::real"), vec![some("0")]);
 }

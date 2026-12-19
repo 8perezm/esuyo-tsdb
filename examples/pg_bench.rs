@@ -4,7 +4,7 @@
 //! in-memory engine, then times client-visible operations through
 //! `tokio-postgres`: prepared INSERT throughput, a full aggregate scan,
 //! a prepared point query, and streamed row fetch. Prints a markdown
-//! table suitable for pasting into BENCHMARKS.md.
+//! table suitable for pasting into a benchmark report.
 //!
 //! Usage: `cargo run --release --example pg_bench [-- <rows>]`
 //! Default rows: 20,000. Debug builds are dominated by engine debug

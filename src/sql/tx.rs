@@ -526,6 +526,22 @@ impl crate::Engine {
         self.delete_registry_lock().txs.get(&txid).cloned()
     }
 
+    /// Install staging rebuilt from the WAL by startup recovery (used
+    /// when replay starts at the `DeleteCommitMarker` because the
+    /// persisted watermark split `DeleteBegin`/`DeleteChunk` below the
+    /// replay floor). Keeps the blocked watermark pinned to the
+    /// original `DeleteBegin` seq until the marker's checkpoint lands.
+    pub(crate) fn install_reconstructed_delete_staging(&self, txid: u64, staging: DeleteStaging) {
+        {
+            let mut reg = self.delete_registry_lock();
+            if reg.resolved.contains(&txid) || reg.txs.contains_key(&txid) {
+                return;
+            }
+            reg.txs.insert(txid, staging);
+        }
+        self.tx_rebuild_blocked();
+    }
+
     pub(crate) fn delete_is_resolved(&self, txid: u64) -> bool {
         self.delete_registry_lock().resolved.contains(&txid)
     }
@@ -2683,8 +2699,13 @@ impl CopyJournal {
         let CopyJournal { file, path, .. } = self;
         drop(file);
         std::fs::remove_file(&path)?;
+        // F2 (durability audit): STRICT dir sync (was best-effort,
+        // contradicting this fn's own contract). If the unlink is
+        // lost in a power failure, a discarded journal resurrects
+        // and its COMMIT redoes over the rollback the client was
+        // told about — the outcome must be decided by this sync.
         if let Some(dir) = path.parent() {
-            partition::sync_dir_best_effort(dir);
+            partition::sync_dir(dir)?;
         }
         Ok(())
     }
@@ -2756,6 +2777,27 @@ pub(crate) fn remove_tx_group_files(root: &Path, gid: u64) {
 mod tests {
     use super::*;
     use crate::partition::{journal_parse, CopyJournalRecord};
+
+    /// F2 (durability audit): `discard` must STRICT-sync the journal
+    /// dir. Best-effort let a discarded COMMIT resurrect after power
+    /// loss and redo over the rollback; the injected dir-sync fault
+    /// must now surface as an Err (before the fix it was swallowed).
+    #[test]
+    fn copy_journal_discard_surfaces_dir_sync_failure() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let journal = CopyJournal::create(dir.path(), 99, "trades", 1).expect("create");
+        crate::partition::set_sync_dir_fault(true);
+        let res = journal.discard();
+        crate::partition::set_sync_dir_fault(false);
+        assert!(
+            res.is_err(),
+            "discard must fail when the strict dir sync fails, got {res:?}"
+        );
+        assert!(
+            !copy_journal_path(dir.path(), 99).exists(),
+            "unlink happens before the dir sync"
+        );
+    }
 
     #[test]
     fn copy_journal_writer_roundtrip_and_discard() {
@@ -3492,5 +3534,75 @@ mod tests {
             })
             .unwrap_or_default();
         assert!(journals.is_empty(), "no journal left: {journals:?}");
+    }
+
+    /// A tier MOVE is a node-local layout change that never enters
+    /// the WAL, so it cannot run inside an explicit transaction:
+    /// executing it mid-block would move files under the
+    /// transaction's staged rows (the poison-replay hazard). The
+    /// statement must be refused with a clear error, the partition
+    /// must stay put, and the same MOVE must work once the block
+    /// has rolled back.
+    #[test]
+    fn move_partition_inside_explicit_transaction_is_refused() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let hot = dir.path().join("hot");
+        let warm = dir.path().join("warm");
+        let engine = crate::Engine::open_with_options(
+            &hot,
+            crate::EngineOptions {
+                tiers: vec![("warm".to_string(), warm.clone())],
+                ..Default::default()
+            },
+        )
+        .expect("open tiered engine");
+        engine
+            .execute("CREATE TABLE trades (ts TIMESTAMP, sym SYMBOL, px DOUBLE, qty LONG)")
+            .expect("create");
+        engine
+            .execute("INSERT INTO trades VALUES ('2026-12-12 10:00:00', 'S0', 1.0, 1000)")
+            .expect("seed");
+        let sid = 77002u64;
+        let date = Date::new(2026, 12, 12).expect("date");
+        engine.explicit_tx_begin(sid);
+        engine
+            .explicit_tx_stage(
+                sid,
+                "trades",
+                vec![(
+                    date,
+                    vec![
+                        ColumnData::Timestamp(vec![1_796_947_200_000_000_000]),
+                        ColumnData::SymbolStr(vec![Some("TX".to_string())]),
+                        ColumnData::Float(vec![2.0]),
+                        ColumnData::Long(vec![4242]),
+                    ],
+                )],
+            )
+            .expect("stage insert");
+        let err = engine
+            .execute_in_session("MOVE PARTITION '2026-12-12' TO TIER warm", sid)
+            .expect_err("MOVE inside an explicit transaction must be refused");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("cannot run inside an explicit transaction"),
+            "refusal must be clear: {msg}"
+        );
+        assert!(
+            hot.join("2026.12.12").join("trades").is_dir(),
+            "partition must stay in hot after the refused MOVE"
+        );
+        assert!(
+            !warm.join("2026.12.12").exists(),
+            "nothing may land in warm after the refused MOVE"
+        );
+        let _ = engine.explicit_tx_rollback(sid);
+        engine
+            .execute("MOVE PARTITION '2026-12-12' TO TIER warm")
+            .expect("MOVE outside a transaction works");
+        assert!(
+            warm.join("2026.12.12").join("trades").is_dir(),
+            "move landed in warm after rollback"
+        );
     }
 }

@@ -452,6 +452,33 @@ pub fn wait_all_settled(root: &Path) {
     }
 }
 
+/// Wait until every in-flight vacuum on the specific `(table, date)`
+/// partitions in `targets` has settled (published or failed),
+/// including jobs scheduled while waiting. Mirrors
+/// `bg_seal::wait_partitions_settled`; `root` is the engine data
+/// root and partition keys are `root/<date>/<table>`.
+pub(crate) fn wait_partitions_settled(root: &Path, targets: &[(String, Date)]) {
+    loop {
+        let signals: Vec<DoneSignal> = {
+            let state = coord().state.lock().expect("bg-vacuum state");
+            targets
+                .iter()
+                .filter_map(|(table, date)| {
+                    let part = root.join(date.to_string()).join(table);
+                    state.slots.get(&(part, *date)).map(|s| Arc::clone(&s.done))
+                })
+                .filter(|sig| !signal_done(sig))
+                .collect()
+        };
+        if signals.is_empty() {
+            return;
+        }
+        for signal in &signals {
+            let _ = settle_signal(signal, Duration::from_secs(30), &|| Ok(()));
+        }
+    }
+}
+
 /// Wait out pending vacuums on `targets` that will shrink row counts.
 pub fn wait_pending_vacuum(root: &Path, targets: &[(String, Date)]) {
     let _ = wait_pending_vacuum_cancellable(root, targets, &|| Ok(()));

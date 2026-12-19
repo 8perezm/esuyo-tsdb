@@ -1,4 +1,4 @@
-//! A1 (docs/design/ATOMIC-COPY-AND-SCHEMA-CHANGES.md §10): a
+//! A1 (see the ATOMIC-COPY-AND-SCHEMA-CHANGES design notes): a
 //! single-statement multi-partition INSERT must never be partially
 //! visible to a concurrent reader — in standalone mode here, and in
 //! manual-replication / Raft modes in `tests/repl_replication.rs` /

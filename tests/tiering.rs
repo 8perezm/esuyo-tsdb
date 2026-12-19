@@ -1952,6 +1952,140 @@ fn n1_startup_repairs_stale_tier_schema_from_authoritative() {
     assert_eq!(count_of(&engine), 36);
 }
 
+/// Reproduce the pre-fix stale-tier state for an arbitrary ALTER:
+/// move the 2026-12-12 partition to warm, hide its date dir, run
+/// `alter` (which then only rebuilds the visible hot partition),
+/// drop the engine, restore the stale warm date, and reopen.
+/// Returns the reopened engine plus the tier roots (and the tempdir
+/// guard keeping them alive).
+fn stale_tier_reopen(alter: &str) -> (Engine, PathBuf, PathBuf, tempfile::TempDir) {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let hot = tmp.path().join("hot");
+    let warm = tmp.path().join("warm");
+    let tiers = [("warm".to_string(), warm.clone())];
+    let saved_warm_date = tmp.path().join("stale-warm-date");
+    {
+        let engine = tiered_engine(&hot, &tiers);
+        ok(&engine, CREATE);
+        seed(&engine, "2026-12-11", 0, 20, 0);
+        seed(&engine, "2026-12-12", 100, 15, 1000);
+        ok(&engine, "MOVE PARTITION '2026-12-12' TO TIER warm");
+        assert_eq!(tier_of_date(&engine, "2026.12.12"), "warm");
+        fs::rename(warm.join("2026.12.12"), &saved_warm_date).expect("hide warm date");
+        ok(&engine, alter);
+    }
+    wait_data_dir_unlocked(&hot);
+    fs::rename(&saved_warm_date, warm.join("2026.12.12")).expect("restore stale warm date");
+    let engine = tiered_engine(&hot, &tiers);
+    (engine, hot, warm, tmp)
+}
+
+fn warm_schema_text(warm: &Path) -> String {
+    fs::read_to_string(warm.join("2026.12.12").join("trades").join(".schema")).expect("warm schema")
+}
+
+#[test]
+fn startup_repairs_stale_tier_after_drop_column() {
+    let (engine, _hot, warm, _tmp) = stale_tier_reopen("ALTER TABLE trades DROP COLUMN qty");
+    assert_eq!(count_of(&engine), 35);
+    assert_eq!(tier_of_date(&engine, "2026.12.12"), "warm");
+    let repaired = warm_schema_text(&warm);
+    assert!(
+        !repaired.contains("qty") && repaired.contains("#version 2"),
+        "startup repair must drop the stale column from the warm schema: {repaired:?}"
+    );
+    ok(
+        &engine,
+        "INSERT INTO trades VALUES ('2026-12-12 11:00:00', 'Z', 1.0)",
+    );
+    assert_eq!(count_of(&engine), 36);
+}
+
+#[test]
+fn startup_repairs_stale_tier_after_rename_column() {
+    let (engine, _hot, warm, _tmp) =
+        stale_tier_reopen("ALTER TABLE trades RENAME COLUMN qty TO quantity");
+    assert_eq!(count_of(&engine), 35);
+    assert_eq!(tier_of_date(&engine, "2026.12.12"), "warm");
+    let rows = text_rows(
+        &engine,
+        "SELECT MIN(quantity) FROM trades WHERE quantity >= 1000",
+    );
+    // The old name must no longer resolve.
+    assert!(engine.execute("SELECT MIN(qty) FROM trades").is_err());
+    let repaired = warm_schema_text(&warm);
+    assert!(
+        repaired.contains("quantity") && repaired.contains("#version 2"),
+        "startup repair must rename the stale warm column: {repaired:?}"
+    );
+    assert_eq!(rows[0][0].as_deref(), Some("1000"));
+    ok(
+        &engine,
+        "INSERT INTO trades VALUES ('2026-12-12 11:00:00', 'Z', 1.0, 9003)",
+    );
+    assert_eq!(count_of(&engine), 36);
+}
+
+#[test]
+fn startup_repairs_stale_tier_after_alter_type() {
+    let (engine, _hot, warm, _tmp) =
+        stale_tier_reopen("ALTER TABLE trades ALTER COLUMN qty SET DATA TYPE DOUBLE");
+    assert_eq!(count_of(&engine), 35);
+    assert_eq!(tier_of_date(&engine, "2026.12.12"), "warm");
+    let repaired = warm_schema_text(&warm);
+    assert!(
+        repaired.contains("#version 2"),
+        "startup repair must rewrite the stale warm schema: {repaired:?}"
+    );
+    ok(
+        &engine,
+        "INSERT INTO trades VALUES ('2026-12-12 11:00:00', 'Z', 1.0, 9003.5)",
+    );
+    assert_eq!(count_of(&engine), 36);
+    let rows = text_rows(&engine, "SELECT COUNT(*) FROM trades WHERE qty > 9000");
+    assert_eq!(rows[0][0].as_deref(), Some("1"));
+}
+
+#[test]
+fn restart_after_drop_and_add_column_replays_cleanly() {
+    // Regression: DROP COLUMN then ADD COLUMN of the same type (in
+    // either order) leaves a final schema whose positional
+    // count/types match the pre-ALTER WAL Appends, so replay used to
+    // verify old-shape rows against converted rows, diverge on the
+    // replaced column, and refuse every restart. The moved variant
+    // is the reported tiering shape; the unmoved variant proves the
+    // poison is in replay, not in placement.
+    for moved in [false, true] {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let hot = tmp.path().join("hot");
+        let warm = tmp.path().join("warm");
+        let tiers = [("warm".to_string(), warm.clone())];
+        {
+            let engine = tiered_engine(&hot, &tiers);
+            ok(&engine, CREATE);
+            seed(&engine, "2026-12-11", 0, 20, 0);
+            seed(&engine, "2026-12-12", 100, 15, 1000);
+            if moved {
+                ok(&engine, "MOVE PARTITION '2026-12-12' TO TIER warm");
+            }
+            ok(&engine, "ALTER TABLE trades DROP COLUMN qty");
+            ok(
+                &engine,
+                "ALTER TABLE trades ADD COLUMN extra LONG DEFAULT 7",
+            );
+        }
+        wait_data_dir_unlocked(&hot);
+        let engine = tiered_engine(&hot, &tiers);
+        assert_eq!(count_of(&engine), 35, "moved={moved}");
+        let rows = text_rows(&engine, "SELECT MIN(extra), MAX(extra) FROM trades");
+        assert_eq!(rows[0][0].as_deref(), Some("7"), "moved={moved}");
+        assert_eq!(rows[0][1].as_deref(), Some("7"), "moved={moved}");
+        if moved {
+            assert_eq!(tier_of_date(&engine, "2026.12.12"), "warm");
+        }
+    }
+}
+
 #[test]
 fn r1_inserts_continue_during_rate_limited_copy_without_stall() {
     let tmp = tempfile::tempdir().expect("tempdir");
@@ -2578,6 +2712,118 @@ fn soak_64_writers_moves_readers_match_model() {
     let (total, inserted, _) = soak_tiered_64_writers(Some(4), Duration::ZERO, false);
     assert_eq!(inserted, 64 * 4);
     assert_eq!(total, 200 + 64 * 4);
+}
+
+/// Regression (ABBA deadlock): a catalog writer holds the table lock
+/// while `begin_write` waits on a move's finalization fence, and the
+/// mover's buffer-drop hook used to take that same table lock from
+/// inside the fence — both sides wedged (the soak/h1/r1 hangers).
+/// The hook now drops the cached writer via the writer-cache lock
+/// only. Writers run until the mover finishes its fixed move count;
+/// the joins run under a timeout so a regression fails fast instead
+/// of hanging the suite.
+#[test]
+fn fenced_writers_and_move_finalization_do_not_deadlock() {
+    use std::sync::atomic::AtomicI64;
+    const WRITERS: usize = 32;
+    const MOVES: usize = 40;
+    const SEED_ROWS: usize = 200;
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let hot = tmp.path().join("hot");
+    let warm = tmp.path().join("warm");
+    let engine = Arc::new(
+        Engine::open_with_options(
+            &hot,
+            EngineOptions {
+                tiers: vec![("warm".to_string(), warm.clone())],
+                tier_move_rate_bytes_per_sec: 2_000_000,
+                ..Default::default()
+            },
+        )
+        .expect("open tiered engine"),
+    );
+    ok(&engine, CREATE);
+    seed(&engine, "2026-12-11", 0, SEED_ROWS, 0);
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let next_qty = Arc::new(AtomicI64::new(1_000_000));
+    let inserted = Arc::new(AtomicUsize::new(0));
+    let mut writers = Vec::with_capacity(WRITERS);
+    for t in 0..WRITERS {
+        let engine = Arc::clone(&engine);
+        let stop = Arc::clone(&stop);
+        let next_qty = Arc::clone(&next_qty);
+        let inserted = Arc::clone(&inserted);
+        writers.push(std::thread::spawn(move || -> Result<(), String> {
+            while !stop.load(Ordering::Relaxed) {
+                let qty = next_qty.fetch_add(1, Ordering::SeqCst);
+                engine
+                    .execute(&format!(
+                        "INSERT INTO trades VALUES ('2026-12-11 10:00:00', 'W{t}', 1.5, {qty})"
+                    ))
+                    .map_err(|e| format!("writer {t} insert qty {qty}: {e}"))?;
+                inserted.fetch_add(1, Ordering::SeqCst);
+            }
+            Ok(())
+        }));
+    }
+    let mover = {
+        let engine = Arc::clone(&engine);
+        std::thread::spawn(move || -> Result<usize, String> {
+            let mut i = 0usize;
+            while i < MOVES {
+                let target = if i.is_multiple_of(2) { "warm" } else { "hot" };
+                engine
+                    .execute(&format!("MOVE PARTITION '2026-12-11' TO TIER {target}"))
+                    .map_err(|e| format!("mover iter {i} -> {target}: {e}"))?;
+                i += 1;
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            Ok(i)
+        })
+    };
+
+    // Join under a timeout: a fence/table-lock ABBA regression must
+    // fail this test, not hang the whole suite. The mover leads (it
+    // stops on its own after MOVES); writers stop once it lands.
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut first_err: Option<String> = None;
+        let mut moves = 0usize;
+        match mover.join() {
+            Ok(Ok(n)) => moves = n,
+            Ok(Err(e)) => first_err = Some(e),
+            Err(_) => first_err = Some("mover thread panicked".to_string()),
+        }
+        stop.store(true, Ordering::SeqCst);
+        for w in writers {
+            match w.join() {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => {
+                    if first_err.is_none() {
+                        first_err = Some(e);
+                    }
+                }
+                Err(_) => {
+                    if first_err.is_none() {
+                        first_err = Some("writer thread panicked".to_string());
+                    }
+                }
+            }
+        }
+        let _ = tx.send((moves, inserted.load(Ordering::SeqCst), first_err));
+    });
+    let (moves, n_inserted, first_err) = rx
+        .recv_timeout(Duration::from_secs(90))
+        .expect("writers + mover wedged for 90s: finalization-fence deadlock regression");
+    assert!(first_err.is_none(), "concurrent run failed: {first_err:?}");
+    assert_eq!(moves, MOVES);
+    assert!(n_inserted > 0, "writers must insert while moves run");
+    assert_eq!(
+        count_of(&engine),
+        (SEED_ROWS + n_inserted) as i64,
+        "every fenced insert must land exactly once"
+    );
 }
 
 #[test]

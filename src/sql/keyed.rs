@@ -53,7 +53,8 @@ pub(crate) fn write_primary_key_file(root: &Path, table: &str, ids: &[u32]) -> R
     let path = primary_key_path(root, table);
     if ids.is_empty() {
         let _ = std::fs::remove_file(&path);
-        crate::partition::sync_dir_best_effort(root);
+        // F5: strict — a lost unlink resurrects a stale primary key.
+        crate::partition::sync_dir(root)?;
         return Ok(());
     }
     use std::io::Write as _;
@@ -75,7 +76,7 @@ pub(crate) fn write_primary_key_file(root: &Path, table: &str, ids: &[u32]) -> R
         f.sync_all()?;
     }
     std::fs::rename(&tmp, &path)?;
-    crate::partition::sync_dir_best_effort(root);
+    crate::partition::sync_dir(root)?;
     Ok(())
 }
 
@@ -311,7 +312,9 @@ pub(crate) fn column_data_rows(
             (ColumnType::Bool, ColumnData::Bool(v)) => {
                 for (r, row) in rows.iter_mut().enumerate() {
                     row.push(match v.get(r) {
-                        Some(b) => Value::Bool(*b != 0),
+                        Some(b) => crate::types::bool_from_stored(*b)
+                            .map(Value::Bool)
+                            .unwrap_or(Value::Null),
                         None => Value::Null,
                     });
                 }
@@ -840,13 +843,6 @@ impl PkIndex {
         }
     }
 
-    pub(crate) fn clear(&self) {
-        let mut inner = self.inner.lock();
-        inner.set.clear();
-        inner.bytes = 0;
-        inner.overflowed = false;
-    }
-
     /// Degrade to scan enforcement (empty set, overflow flag set) —
     /// used when a rebuild scan itself fails.
     pub(crate) fn mark_overflowed(&self) {
@@ -1046,6 +1042,17 @@ pub(crate) enum CaptureUndo {
 pub(crate) struct CaptureFrame {
     pub records: Vec<crate::repl::record::RecordKind>,
     pub undo: Vec<CaptureUndo>,
+    /// Statement-wide detached overlay:
+    /// ONE append-only dual snapshot carried across a whole
+    /// multi-inner-update statement. `publish_captured_successors`
+    /// encodes every inner patch through it and the next inner
+    /// update decodes predecessors through the identical snapshot,
+    /// so a tagged id can never silently change meaning between
+    /// inner updates (per-call overlays could). Strings are appended
+    /// in first-seen order; existing tagged ids never move.
+    pub overlay_base: Option<(std::sync::Arc<crate::symbol::SharedSymbols>, usize)>,
+    pub overlay_strings: Vec<String>,
+    pub overlay_snap: Option<std::sync::Arc<super::catalog::SymSnapshot>>,
 }
 
 impl CaptureFrame {
@@ -1078,6 +1085,9 @@ pub(crate) fn capture_begin() {
         c.borrow_mut().push(CaptureFrame {
             records: Vec::new(),
             undo: Vec::new(),
+            overlay_base: None,
+            overlay_strings: Vec::new(),
+            overlay_snap: None,
         })
     });
 }
@@ -1121,8 +1131,64 @@ pub(crate) fn capture_take() -> CaptureFrame {
         c.borrow_mut().pop().unwrap_or(CaptureFrame {
             records: Vec::new(),
             undo: Vec::new(),
+            overlay_base: None,
+            overlay_strings: Vec::new(),
+            overlay_snap: None,
         })
     })
+}
+
+/// Intern `strings` into the innermost capture frame's statement
+/// overlay (append-only; see [`CaptureFrame`]) and return its dual
+/// snapshot. Strings already resolvable (live at the frame's frozen
+/// live watermark, or already overlay-appended) keep their ids.
+pub(crate) fn capture_overlay_intern(
+    engine: &crate::Engine,
+    strings: &[String],
+) -> std::sync::Arc<super::catalog::SymSnapshot> {
+    RECORD_CAPTURE.with(|c| {
+        let mut stack = c.borrow_mut();
+        let frame = stack.last_mut().expect("capture frame");
+        if frame.overlay_snap.is_none() {
+            frame.overlay_base = Some(engine.symbol_snapshot_parts());
+        }
+        let (base_shared, base_len) = frame.overlay_base.clone().unwrap();
+        if frame.overlay_snap.is_none() {
+            let overlay = std::sync::Arc::new(crate::symbol::SharedSymbols::from_list(
+                &frame.overlay_strings,
+            ));
+            frame.overlay_snap = Some(std::sync::Arc::new(
+                super::catalog::SymSnapshot::dual_merged(
+                    std::sync::Arc::clone(&base_shared),
+                    base_len,
+                    overlay,
+                ),
+            ));
+        }
+        let mut grew = false;
+        for s in strings {
+            let snap = frame.overlay_snap.as_ref().unwrap();
+            if snap.resolve(s).is_none() && !frame.overlay_strings.iter().any(|x| x == s) {
+                frame.overlay_strings.push(s.clone());
+                grew = true;
+            }
+        }
+        if grew {
+            let overlay = std::sync::Arc::new(crate::symbol::SharedSymbols::from_list(
+                &frame.overlay_strings,
+            ));
+            frame.overlay_snap = Some(std::sync::Arc::new(
+                super::catalog::SymSnapshot::dual_merged(base_shared, base_len, overlay),
+            ));
+        }
+        std::sync::Arc::clone(frame.overlay_snap.as_ref().unwrap())
+    })
+}
+
+/// The innermost capture frame's statement-overlay snapshot, if one
+/// has been built by an earlier inner update of this statement.
+pub(crate) fn capture_overlay_snapshot() -> Option<std::sync::Arc<super::catalog::SymSnapshot>> {
+    RECORD_CAPTURE.with(|c| c.borrow().last().and_then(|f| f.overlay_snap.clone()))
 }
 
 /// Pop the innermost capture frame (abort path): drop its records
@@ -1232,7 +1298,7 @@ mod tests {
         idx.replace(over);
         assert!(idx.is_overflowed());
         assert_eq!(idx.len(), 0);
-        idx.clear();
+        idx.replace(Default::default());
         assert!(!idx.is_overflowed());
     }
 

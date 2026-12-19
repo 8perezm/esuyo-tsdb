@@ -13,12 +13,12 @@
 //! **not** reserve any bit pattern — the all-zero UUID is an ordinary,
 //! storable value — so this engine cannot be byte-for-byte compatible
 //! with both. Following the project's in-band-sentinel convention for
-//! every other fixed-width type (design §5.1 of `NUMERIC-TYPES.md`),
+//! every other fixed-width type (design §5.1 of the numeric-types design notes),
 //! v1 chooses **the all-zero UUID as the NULL sentinel**, matching kdb+
 //! and costing one otherwise-representable value. A genuine all-zero
 //! UUID is rejected on every value-bearing write path with SQLSTATE
 //! `22003` (`Error::Overflow`), never silently turned into NULL. This
-//! deviation from PostgreSQL is recorded in `docs/design/UUID.md`.
+//! deviation from PostgreSQL is recorded in the UUID design notes.
 
 use std::fmt;
 #[cfg(not(feature = "server"))]

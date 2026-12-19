@@ -1,0 +1,33 @@
+{
+ "M0_baseline": {
+  "verify": {
+   "rc": 0,
+   "out": "LINE-MULTISET proof: PASS N=31 source non-blank lines, 41 after\nITEM-SET proof: PASS N=16 items before, 16 after"
+  }
+ },
+ "M1_cfg_move": {
+  "verify": {
+   "rc": 0,
+   "out": "LINE-MULTISET proof: PASS N=31 source non-blank lines, 41 after\nITEM-SET proof: PASS N=16 items before, 16 after"
+  }
+ },
+ "M2_macro_swap": {
+  "verify": {
+   "rc": 0,
+   "out": "LINE-MULTISET proof: PASS N=31 source non-blank lines, 41 after\nITEM-SET proof: PASS N=16 items before, 16 after"
+  }
+ },
+ "M3_method_swap": {
+  "verify": {
+   "rc": 0,
+   "out": "LINE-MULTISET proof: PASS N=31 source non-blank lines, 41 after\nITEM-SET proof: PASS N=16 items before, 16 after"
+  }
+ },
+ "M4_peek_swap_untested": {
+  "verify": {
+   "rc": 0,
+   "out": "LINE-MULTISET proof: PASS N=31 source non-blank lines, 41 after\nITEM-SET proof: PASS N=16 items before, 16 after"
+  }
+ },
+ "pristine": {}
+}

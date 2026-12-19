@@ -1,18 +1,15 @@
 # Getting started with your own tick data
 
 This is the shortest path from a CSV on your disk to real queries over the
-PostgreSQL wire protocol. Every command and query below was executed against
-the release build of this tree on **2026-12-15** with psycopg 3.3.10 and
-`psql` 16.16. Rough edges found along the way are recorded in
-[OWN-DATA-ROUGH-EDGES.md](OWN-DATA-ROUGH-EDGES.md); a runnable 10M-row version
+PostgreSQL wire protocol. The commands below were run with psycopg 3.3.10 and
+`psql` 16.16. Known traps when loading your own CSV (delimiter defaults,
+timestamp precision, type inference) are listed in
+[LOADING-CSV.md](LOADING-CSV.md); a runnable 10M-row version
 of this guide is in [`examples/`](../examples/).
 
 If you think in q, start with [MIGRATING-FROM-KDB.md](MIGRATING-FROM-KDB.md).
 
-**Platform:** v1 builds and runs on **Linux only**. The verification host was
-`agent@192.168.5.56` (Ubuntu 24.04, x86_64); it uses port **19650** because
-5432 is taken on that shared box, so substitute `19650` wherever you see
-`5432` if you reproduce there. On your own machine the defaults are correct.
+**Platform:** v1 builds and runs on **Linux only**.
 
 ## 1. Install and build (Ubuntu 24.04)
 
@@ -39,9 +36,9 @@ python3 -m pip install --user 'psycopg[binary]'
 python3 -c 'import psycopg; print(psycopg.__version__)'
 ```
 
-On the shared verification box psycopg lives in `$HOME/bench/pyclient`, so
-every Python command below is prefixed with `PYTHONPATH=$HOME/bench/pyclient`.
-On your machine you can omit that prefix.
+If psycopg is already installed somewhere else on your machine,
+put that location on `PYTHONPATH` (or install it as above) so
+`import psycopg` works in the commands below.
 
 ## 2. First run: start the server, connect, and understand persistence
 
@@ -57,7 +54,7 @@ nohup ./esuyo-server --data-dir ./db --listen 127.0.0.1:5432 \
     > server.log 2>&1 < /dev/null &
 echo $! > server.pid
 sleep 1
-PYTHONPATH=$HOME/bench/pyclient python3 -c 'import psycopg; c = psycopg.connect("host=127.0.0.1 port=5432 dbname=esuyo user=esuyo password=change-me", autocommit=True); print(c.execute("select version()").fetchone())'
+python3 -c 'import psycopg; c = psycopg.connect("host=127.0.0.1 port=5432 dbname=esuyo user=esuyo password=change-me", autocommit=True); print(c.execute("select version()").fetchone())'
 ```
 
 Verified output:
@@ -89,7 +86,7 @@ column. Types that matter for tick data:
 | `TIMESTAMP` | event time | UTC wall clock; no `TIMESTAMPTZ` type exists. |
 | `SYMBOL` | `sym`, venue, side | Dictionary-encoded, fast equality and `CLUSTER BY`. Cannot contain `\n`/`\r`. |
 | `DOUBLE` | price, size | Fast vectorised aggregates; float arithmetic (expected rounding). |
-| `NUMERIC` | exact decimal price | Unconstrained means no rounding; exact VWAP. ⚠ `LATEST ON` currently returns NULL for NUMERIC columns — see rough edge #14. |
+| `NUMERIC` | exact decimal price | Unconstrained means no rounding; exact VWAP. |
 | `LONG` / `BIGINT` | quantity, sequence | `sum()` returns a Python `Decimal` (exact). |
 | `BOOL` | flags | No NULL sentinel. |
 
@@ -105,8 +102,8 @@ CREATE TABLE trades (
 ```
 
 `CLUSTER BY (sym)` keeps sealed partitions sorted by symbol with a slice
-index, which speeds up per-symbol buckets and `LATEST ON`. If you need keyed
-upserts, declare a key on a table **without** `CLUSTER BY` for now:
+index, which speeds up per-symbol buckets and `LATEST ON`. For keyed
+upserts, declare a primary key:
 
 ```sql
 CREATE TABLE keyed (ts TIMESTAMP, sym SYMBOL, px DOUBLE,
@@ -115,8 +112,7 @@ INSERT INTO keyed VALUES ('2026-01-05 09:30:00','AAPL',100.0)
   ON CONFLICT (sym, ts) DO UPDATE SET px = excluded.px;
 ```
 
-The conflict target is mandatory. Combining `PRIMARY KEY` and `CLUSTER BY` on
-one table hangs on the first `INSERT` in this build — rough edge #15.
+The conflict target is mandatory.
 
 ## 4. Load your data
 
@@ -126,10 +122,10 @@ From the repository root, with the two CSVs from §4.2 in the current
 directory:
 
 ```sh
-PYTHONPATH=$HOME/bench/pyclient python3 scripts/load_csv.py trades.csv \
+python3 scripts/load_csv.py trades.csv \
     --table trades --replace --yes \
     --dsn "host=127.0.0.1 port=5432 dbname=esuyo user=esuyo password=change-me"
-PYTHONPATH=$HOME/bench/pyclient python3 scripts/load_csv.py quotes.csv \
+python3 scripts/load_csv.py quotes.csv \
     --table quotes --replace --yes \
     --dsn "host=127.0.0.1 port=5432 dbname=esuyo user=esuyo password=change-me"
 ```
@@ -152,7 +148,7 @@ Because decimal prices infer as `NUMERIC`, pass `--ddl` for tick tables if you
 want the fast `DOUBLE` path shown in §3:
 
 ```sh
-PYTHONPATH=$HOME/bench/pyclient python3 scripts/load_csv.py trades.csv \
+python3 scripts/load_csv.py trades.csv \
   --table trades --replace --yes \
   --ddl "CREATE TABLE trades (ts TIMESTAMP, sym SYMBOL, px DOUBLE, qty LONG) CLUSTER BY (sym)" \
   --dsn "host=127.0.0.1 port=5432 dbname=esuyo user=esuyo password=change-me"
@@ -205,13 +201,13 @@ CSV
 ### 4.3 Large files: streaming COPY, batching, partial loads
 
 `COPY ... FROM STDIN` streams from the client; server-side file paths are
-refused (`0A000`) unless the server is started with `--copy-dir`. psycopg's
+refused (`42501`) unless the server is started with `--copy-dir`. psycopg's
 `cur.copy()` is the reliable path. `examples/load_ticks.py` is a complete,
 verified loader that recreates the tables and streams in 1 MiB blocks:
 
 ```sh
 python3 examples/gen_ticks.py --out-dir ./tickdata --trades 1000000 --quotes 200000
-PYTHONPATH=$HOME/bench/pyclient python3 examples/load_ticks.py \
+python3 examples/load_ticks.py \
     --dsn "host=127.0.0.1 port=5432 dbname=esuyo user=esuyo password=change-me" \
     --dir ./tickdata
 ```
@@ -266,7 +262,7 @@ Run all ten against the tiny CSVs above; see
 same ten query shapes against the 10M-row dataset.
 
 ```sh
-PYTHONPATH=$HOME/bench/pyclient python3 - <<'PY'
+python3 - <<'PY'
 import psycopg
 conn = psycopg.connect(
     "host=127.0.0.1 port=5432 dbname=esuyo user=esuyo password=change-me",
@@ -310,14 +306,11 @@ Verified output (8 trades / 6 quotes, prices inferred as NUMERIC):
 4  30-minute OHLC-style bars (SAMPLE BY) -> 5 rows, e.g. (datetime.datetime(2026, 12, 11, 9, 30), 'AAPL', Decimal('101.0000000000000000'), 3, Decimal('60'))
 5  VWAP inside each bar -> 5 rows, e.g. (datetime.datetime(2026, 12, 11, 9, 30), 'AAPL', Decimal('101.3333333333333333'))
 6  emit empty bars with FILL(NULL) -> 6 rows, e.g. (datetime.datetime(2026, 12, 11, 9, 45), 'AAPL', None, 0)
-7  last trade per symbol -> [('AAPL', datetime.datetime(2026, 12, 12, 9, 30), None, 50), ('MSFT', datetime.datetime(2026, 12, 11, 10, 5), None, 7)]
+7  last trade per symbol -> [('AAPL', datetime.datetime(2026, 12, 12, 9, 30), Decimal('120.0'), 50), ('MSFT', datetime.datetime(2026, 12, 11, 10, 5), Decimal('220.0'), 7)]
 8  last quote at or before each trade (ASOF JOIN) -> 8 rows; AAPL 09:30 matched q.px = 99.0
 9  VWAP of quotes in a window around each trade (WINDOW JOIN) -> 8 rows; AAPL 09:30 = Decimal('101.1333333333333333')
 10  recent trades in a time range -> 5 rows, newest first
 ```
-
-Note the `None` in query 7: that is the NUMERIC-column bug in rough edge #14,
-not your data. With `px DOUBLE` it returns the real price.
 
 ### Rules that save time
 
@@ -398,12 +391,10 @@ and [CLUSTERING.md](CLUSTERING.md). Optional HTTP health/metrics:
 |---|---|---|
 | Linux only | No Windows/macOS v1 build | Use a Linux host or container. |
 | No `TIMESTAMPTZ` | Offsets normalised to UTC, naïve stored verbatim | Pick one convention; convert in the client. |
-| `LATEST ON` + NUMERIC | Projected NUMERIC columns return NULL (bug #14) | Use `DOUBLE` for prices, or re-query the rows by `ts`. |
-| `PRIMARY KEY` + `CLUSTER BY` | First INSERT hangs and wedges the server (bug #15) | Choose one; restart to clear. |
 | `FILL(...)` on a filtered query | Emits buckets across a wider range than the filter suggests | Verify row counts; compute gaps in SQL if needed. |
-| Server-side `COPY ... FROM '/path'` | Rejected `0A000` by default | Stream via `cur.copy()` / `\copy`, or start with `--copy-dir`. |
+| Server-side `COPY ... FROM '/path'` | Rejected `42501` by default | Stream via `cur.copy()` / `\copy`, or start with `--copy-dir`. |
 | Transactions | `ROLLBACK` is advisory; savepoints are no-ops | Use `autocommit=True` and rely on atomic COPY. |
-| `MERGE`, right/full joins, correlated and recursive SQL | `0A000` unsupported | Rewrite as supported joins/CTEs. |
+| `MERGE`, recursive CTEs, unsupported correlated shapes | `0A000` refused | Rewrite as supported joins/CTEs. |
 | `last(px) OVER (...)` | Unsupported window aggregate | `LATEST ON` or `WINDOW JOIN ... LAST(q.px)`. |
 | Backup is offline | Live data dir is locked | Stop the server first. |
 | Minimum BIGINT / TIMESTAMP | Reserved as NULL sentinels | Avoid the exact minimum value. |
@@ -413,32 +404,33 @@ and [CLUSTERING.md](CLUSTERING.md). Optional HTTP health/metrics:
 
 | Symptom | Cause / fix |
 |---|---|
-| `missing data for column "s"` on a comma CSV | `NULL` was given without `DELIMITER ','` — spell out both (rough edge #1). |
+| `missing data for column "s"` on a comma CSV | `NULL` was given without `DELIMITER ','` — spell out both. |
 | Loader reports one bad row but zero rows loaded | COPY is atomic; fix the reported CSV line and reload. |
 | Prices have fewer digits than the source | `NUMERIC(p,s)` rounds; use unconstrained `NUMERIC` or `DOUBLE`. |
 | A query with `SAMPLE BY` fails about `GROUP BY` | `SAMPLE BY` replaces `GROUP BY`; remove the clause. |
 | `ON CONFLICT DO UPDATE requires a conflict target` | Write `ON CONFLICT (sym, ts) DO UPDATE ...`. |
 | `FOR DATE expects a date string literal` | Quote the date: `FOR DATE '2026-01-05'`. |
 | Connection refused after starting in background | Bind failed (often port in use); check `server.log`. Redirect all three streams with `nohup ... >log 2>&1 < /dev/null &`. |
-| DDL hangs after a client was killed mid-`SEAL` | The lock survives the disconnect; restart the server (bug #15 area). |
+| Client killed mid-`SEAL` | Verified (400k-row table, client killed ~0.15 s into `SEAL`): the `SEAL` outcome is unknown to the dead client, but follow-up DDL completed promptly (0.15 s) and the server stayed healthy — no restart needed. If DDL does hang on a much larger seal, restart the server (the lock is process-local). |
 | `sum(qty)` is a `Decimal` | Exact numeric sums are intentional; cast to float in Python if needed. |
 
-## 10. Verification record
+## 10. Running the ten-query example yourself
 
-On 2026-12-15 on `agent@192.168.5.56` the server/loader/query/backup/restore
-and client commands marked "Verified" above were executed against
-`~/bench/wt-fix-docs/target/release/esuyo-server` on port 19650. The Ubuntu
-install, pandas and JDBC recipes are standard client setup and were not run
-on that shared host. The ten queries were also run over a generated
-10M-trade / 2M-quote dataset
-(`examples/gen_ticks.py`, `examples/load_ticks.py`, `examples/run_queries.py`):
+The example scripts generate a trades/quotes dataset, load it with
+`COPY`, and run the ten queries in §5–§6:
 
-- generation: 10,000,000 trades (377.7 MB) + 2,000,000 quotes (73.6 MB) in 111 s
-- COPY load: 10M trades in 7.31 s (~1,367k rows/s), 2M quotes in 1.46 s (~1,370k rows/s)
-- queries: group-by 0.023 s, VWAP 0.056 s, bars 0.058 s, VWAP-in-bar 0.327 s,
-  FILL 0.172 s, `LATEST ON` 0.017 s, ASOF JOIN 15.98 s, WINDOW JOIN 17.76 s,
-  range+LIMIT 0.406 s
+```sh
+python3 examples/gen_ticks.py --out-dir ./tickdata
+python3 examples/load_ticks.py \
+  --dsn "host=127.0.0.1 port=<port> dbname=esuyo user=<user>" \
+  --dir ./tickdata
+python3 examples/run_queries.py \
+  --dsn "host=127.0.0.1 port=<port> dbname=esuyo user=<user>"
+```
 
-See [`examples/README.md`](../examples/README.md) for shapes and how to
-reproduce. Timings were taken with `~/bench/run/quiet` so no cargo build or
-test was competing for CPU.
+Absolute timings depend on the machine, dataset size and whether
+other work is competing for CPU, so this guide does not quote
+throughput numbers for them; run the scripts on your own hardware
+to get figures that apply to your deployment. See
+[`examples/README.md`](../examples/README.md) for the shapes and
+options.

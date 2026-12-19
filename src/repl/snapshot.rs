@@ -1,5 +1,11 @@
 //! Snapshot creation, transfer bookkeeping and installation.
 //!
+//! Not gated behind the `server` feature (round-5 INFO): the
+//! module is pure filesystem/engine work with no tokio/pg
+//! dependencies, and `ops::backup_online` (compiled in every
+//! feature combination) builds on it. Gating it broke
+//! `--no-default-features` builds with 6 E0433 errors.
+//!
 //! A snapshot is a point-in-time copy of the data files (everything under
 //! the root except `wal/`, `.repl_state` and stray temp dirs) plus a
 //! manifest of `(path, len, crc32c)` entries at a given applied seq.
@@ -45,6 +51,17 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use super::log::{crc32c, Wal};
 use super::state::ReplState;
 use crate::error::{Error, Result};
+
+/// Re-wrap an error with snapshot-capture context, preserving the
+/// io error kind (NotFound stays NotFound) so a vanished-file race
+/// names the exact site instead of a bare "No such file or
+/// directory" in the node log.
+fn snap_io_ctx(e: Error, ctx: String) -> Error {
+    match e {
+        Error::Io(io) => Error::Io(std::io::Error::new(io.kind(), format!("{ctx}: {io}"))),
+        other => Error::Io(std::io::Error::other(format!("{ctx}: {other}"))),
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SnapshotEntry {
@@ -117,6 +134,16 @@ pub struct SnapshotManifest {
     /// snapshot's. `None` for v1 manifests and when the creator's
     /// WAL no longer retained the base record.
     pub base_record_crc: Option<u32>,
+    /// Column files required by visible partitions but absent from
+    /// the live tree at capture (round-5 HIGH A), recorded only
+    /// when the copy was taken with `allow_missing_columns`
+    /// (online backup `ALLOW CORRUPT`): the online-backup layer
+    /// turns these into manifest `source_corrupt` marks. Empty for
+    /// every strict snapshot (a missing required file fails the
+    /// capture instead) and never serialized into the manifest
+    /// text — it is in-memory bookkeeping between
+    /// `create_snapshot_opts` and its caller.
+    pub missing_columns: Vec<String>,
 }
 
 /// One catalog table carried in the manifest (§5.4 `table` lines).
@@ -213,6 +240,17 @@ fn is_skipped_rel(rel: &Path, open_txids: &HashSet<u64>) -> bool {
     //   of an *unlisted* tx avoids resurrecting crashed payloads).
     rel.components().any(|c| {
         let s = c.as_os_str().to_string_lossy();
+        // Derived-index sidecar temp files: background sidx/gidx
+        // builds write `<name>.sidx.tmp` / `<col>.gidx.tmp` and
+        // rename into place, so the temp name seen by the walk can
+        // vanish before the capture read (Io NotFound aborting the
+        // whole snapshot). The temp bytes are never snapshot data,
+        // and the renamed sidecar is a derived cache the follower
+        // rebuilds from the `.indexes/*.sql` definition (or finds
+        // already renamed in the same walk) — always skipped.
+        if s.ends_with(".sidx.tmp") || s.ends_with(".gidx.tmp") {
+            return true;
+        }
         if s == ".tx"
             || s.starts_with(".seal-")
             || s.starts_with(".compress-tmp-")
@@ -247,10 +285,23 @@ fn walk_files(root: &Path) -> Result<Vec<PathBuf>> {
         for entry in rd {
             let entry = entry?;
             let path = entry.path();
-            if path.is_dir() {
-                visit(&path, out, false)?;
-            } else if path.is_file() {
-                out.push(path);
+            // Use the dir-entry file type (does not follow links):
+            // a symlinked directory must not be recursed into, and a
+            // symlinked *file* is pushed as a candidate so the copy
+            // plan can refuse it explicitly (round-5 LOW-1: online
+            // backups must agree with offline, which refuses
+            // symlinks) instead of silently following it.
+            match entry.file_type() {
+                Ok(ft) if ft.is_dir() => visit(&path, out, false)?,
+                Ok(ft) if ft.is_file() || ft.is_symlink() => out.push(path),
+                Ok(_) => {}
+                Err(_) => {
+                    if path.is_dir() {
+                        visit(&path, out, false)?;
+                    } else if path.is_file() {
+                        out.push(path);
+                    }
+                }
             }
         }
         Ok(())
@@ -289,15 +340,73 @@ fn rel_string(root: &Path, path: &Path) -> String {
 ///    therefore exactly the tree at the captured seq while INSERTs
 ///    keep flowing (their records sit after `seq` and replay on the
 ///    follower after install, as with any post-snapshot write).
+///
+/// Copy pacing options for [`create_snapshot_opts`] (online backup).
+#[derive(Default)]
+pub struct SnapshotCopyOptions {
+    /// Maximum copy throughput in bytes/second for the phase-2 copy
+    /// (0 = unlimited). Pacing sleeps between chunks; INSERTs are
+    /// never blocked by it beyond normal disk contention.
+    pub rate_limit_bytes_per_sec: u64,
+    /// `(bytes_copied, planned_bytes)` progress callback, invoked
+    /// after each copied file.
+    pub progress: Option<std::sync::Arc<dyn Fn(u64, u64) + Send + Sync>>,
+    /// Cooperative cancellation checked between files/chunks.
+    pub cancel: Option<std::sync::Arc<crate::sql::CancelToken>>,
+    /// Online-backup mode: exclude ALL open-transaction staging
+    /// (`.seg-<txid>--*`, `.copy-tmp-<txid>`) instead of copying the
+    /// staging of transactions listed in the `open_tx` section. A
+    /// backup must contain committed state only: staging copied into
+    /// a backup tree would be published as committed rows when the
+    /// restored tree is opened (HIGH-4), and races the publishing
+    /// transaction's rename during the copy (HIGH-1). Replication
+    /// snapshots keep the default (`false`): the follower replays
+    /// the log after install and redo-truncates staging.
+    pub exclude_open_tx_staging: bool,
+    /// Online-backup `ALLOW CORRUPT` mode: a column file required
+    /// by a visible partition but missing from the live tree at
+    /// capture is recorded in [`SnapshotManifest::missing_columns`]
+    /// instead of failing the snapshot (round-5 HIGH A). Strict
+    /// snapshots (replication, plain online backup) leave this
+    /// false and fail loud.
+    pub allow_missing_columns: bool,
+}
+
 pub fn create_snapshot(
     engine: &crate::Engine,
     state: &ReplState,
     dest_dir: &Path,
 ) -> Result<SnapshotManifest> {
+    create_snapshot_opts(engine, state, dest_dir, &SnapshotCopyOptions::default())
+}
+
+/// Like [`create_snapshot`] with copy pacing (rate limit / progress /
+/// cancellation) for online backup. The consistency cut is identical.
+pub fn create_snapshot_opts(
+    engine: &crate::Engine,
+    state: &ReplState,
+    dest_dir: &Path,
+    copy_opts: &SnapshotCopyOptions,
+) -> Result<SnapshotManifest> {
     let root = engine
         .root()
         .ok_or_else(|| Error::Repl("snapshots require an on-disk engine".into()))?
         .to_path_buf();
+    // Best-effort pre-drain BEFORE taking the barrier/write lock
+    // (wedge3): the locked settle below waits for the single
+    // bg-seal/bg-vacuum workers to publish every queued job, and
+    // while it waits it holds `repl_write_lock`, freezing SM apply
+    // (and every statement waiting on an apply reply) for the whole
+    // drain — under sustained load that queue makes snapshot phase 1
+    // a multi-second apply freeze, the wedge signature.  Draining
+    // first with no locks held lets applies/publishes flow normally;
+    // the locked settle then only covers jobs scheduled in the small
+    // window between this drain and lock acquisition.  Correctness
+    // is unchanged: the locked drain below is still authoritative.
+    let pre_settle_t0 = std::time::Instant::now();
+    crate::bg_seal::wait_all_settled(&root);
+    crate::bg_vacuum::wait_all_settled(&root);
+    let pre_settle_ms = pre_settle_t0.elapsed().as_millis();
     // Drain pipelined INSERTs first: the snapshot copies at
     // `applied_seq`, and an appended-but-unapplied record must not
     // sit ahead of that point (its rows would be neither in the
@@ -317,6 +426,7 @@ pub fn create_snapshot(
     // from being scheduled, and the publish path never takes
     // either lock (nor `seal_publish`, taken below only AFTER the
     // drain, so the worker cannot be blocked on it while we wait).
+    let locked_settle_t0 = std::time::Instant::now();
     crate::bg_seal::wait_all_settled(&root);
     // Same drain for background VACUUM publishes: a `VacuumPartition`
     // record advances `applied_seq` at schedule time, so capturing seq
@@ -324,6 +434,16 @@ pub fn create_snapshot(
     // seq that already includes the record (the follower would then
     // skip the record on replay and miss the publish entirely).
     crate::bg_vacuum::wait_all_settled(&root);
+    let locked_settle_ms = locked_settle_t0.elapsed().as_millis();
+    // Phase-1 timing (wedge3): the locked settle is the only phase-1
+    // step whose duration scales with bg-worker queue depth while
+    // `repl_write_lock` is held; log slow snapshots so a recurrence
+    // is attributable from the node log alone.
+    if pre_settle_ms > 1000 || locked_settle_ms > 1000 {
+        eprintln!(
+            "esuyo-server: snapshot settle pre_ms={pre_settle_ms} locked_ms={locked_settle_ms}"
+        );
+    }
     // Also block generation flips from the background seal/vacuum
     // workers: their publishes do not take `repl_write_lock`, so
     // without this guard they could rename/delete generation files
@@ -367,6 +487,15 @@ pub fn create_snapshot(
     // tx's tail), and only the visible prefix may be copied, or the
     // follower would expose uncommitted rows it can never truncate.
     let mut trunc_limits: HashMap<String, u64> = HashMap::new();
+    // Column files that MUST be present in the capture walk because
+    // the partition publishes visible rows (round-5 HIGH A): a file
+    // deleted from the live tree before the backup starts is absent
+    // from the walk, and without this check the staged tree (and
+    // the backup shipped from it) silently lacks a whole column
+    // while its `.schema`/sidecar still list it. Checked against
+    // the finished plan below, still under the capture locks, so
+    // post-cut generation flips/DROPs cannot false-trigger it.
+    let mut required_files: HashSet<String> = HashSet::new();
     // Storage dirs whose generation is compressed (immutable while
     // the seal-publish guard above is held): their files are copied
     // in phase 2 capped at their captured lengths.
@@ -379,7 +508,9 @@ pub fn create_snapshot(
             Err(p) => p.into_inner(),
         };
         for handle in catalog.values() {
-            handle.flush_disk()?;
+            handle
+                .flush_disk()
+                .map_err(|e| snap_io_ctx(e, format!("flush_disk({})", handle.name())))?;
             if handle.is_in_memory() {
                 continue;
             }
@@ -406,11 +537,16 @@ pub fn create_snapshot(
             // still-open COPY may have a map entry before it shows
             // in list_dates): the manifest `visible` section must
             // describe every partition the copy truncates.
-            let mut dates: BTreeSet<crate::types::Date> =
-                handle.list_dates()?.into_iter().collect();
+            let mut dates: BTreeSet<crate::types::Date> = handle
+                .list_dates()
+                .map_err(|e| snap_io_ctx(e, format!("list_dates({})", handle.name())))?
+                .into_iter()
+                .collect();
             dates.extend(handle.visible_map_snapshot().keys().copied());
             for date in dates {
-                let visible = handle.row_count_for_date(date)? as u64;
+                let visible = handle.row_count_for_date(date).map_err(|e| {
+                    snap_io_ctx(e, format!("row_count_for_date({},{date})", handle.name()))
+                })? as u64;
                 visible_section.push(SnapshotVisible {
                     table: handle.name().to_string(),
                     date: date.to_string(),
@@ -461,18 +597,37 @@ pub fn create_snapshot(
                             offsets_rel.clone(),
                             visible.saturating_add(1).saturating_mul(8),
                         );
+                        if visible > 0 {
+                            required_files.insert(offsets_rel.clone());
+                        }
+                        // Tier-aware absolute paths (`storage` may sit in a
+                        // warm/cold root); canonical rels stay hot-shaped.
                         let offsets_abs = storage.join(&def.name);
                         let blob_abs = std::path::PathBuf::from(crate::types::var_blob_file_name(
                             &offsets_abs.to_string_lossy(),
                         ));
+                        let blob_rel = crate::types::var_blob_file_name(&offsets_rel);
                         let blob_limit = if visible == 0 && !offsets_abs.exists() {
                             0
                         } else {
-                            crate::partition::var_blob_len_at(&offsets_abs, &blob_abs, visible)?
+                            crate::partition::var_blob_len_at(&offsets_abs, &blob_abs, visible)
+                                .map_err(|e| {
+                                    snap_io_ctx(
+                                        e,
+                                        format!(
+                                            "snapshot plan: variable-numeric offsets {offsets_rel}"
+                                        ),
+                                    )
+                                })?
                         };
-                        trunc_limits
-                            .insert(crate::types::var_blob_file_name(&offsets_rel), blob_limit);
+                        if visible > 0 && blob_limit > 0 {
+                            required_files.insert(blob_rel.clone());
+                        }
+                        trunc_limits.insert(blob_rel, blob_limit);
                     } else {
+                        if visible > 0 {
+                            required_files.insert(offsets_rel.clone());
+                        }
                         trunc_limits
                             .insert(offsets_rel, visible * def.require_fixed_width()? as u64);
                     }
@@ -487,7 +642,14 @@ pub fn create_snapshot(
     // `seq + 1`). Captured under the same repl write lock, so the
     // list matches the files being copied.
     let open_tx_section = engine.snapshot_open_txs();
-    let open_txids: HashSet<u64> = open_tx_section.iter().map(|t| t.txid).collect();
+    // Backup mode (HIGH-1/HIGH-4): no transaction staging is copied
+    // at all, so the plan's skip set is empty regardless of which
+    // transactions are open at the cut.
+    let open_txids: HashSet<u64> = if copy_opts.exclude_open_tx_staging {
+        HashSet::new()
+    } else {
+        open_tx_section.iter().map(|t| t.txid).collect()
+    };
     visible_section.sort_by(|a, b| (&a.table, &a.date).cmp(&(&b.table, &b.date)));
     tables_section.sort_by(|a, b| a.name.cmp(&b.name));
     if let Some(wal) = state.wal() {
@@ -497,7 +659,8 @@ pub fn create_snapshot(
         fs::remove_dir_all(dest_dir)?;
     }
     fs::create_dir_all(dest_dir)?;
-    let hot_files = walk_files(&root)?;
+    let hot_files =
+        walk_files(&root).map_err(|e| snap_io_ctx(e, "walk_files(snapshot root)".to_string()))?;
     // Tier-aware file list: (absolute source, canonical rel, from_hot).
     // A tiered date contributes its LIVE tier copy under the same
     // <date>/... rel the hot tree would have used (snapshot install
@@ -526,7 +689,9 @@ pub fn create_snapshot(
             if !ddir.is_dir() {
                 continue;
             }
-            for f in walk_files(&ddir)? {
+            for f in walk_files(&ddir)
+                .map_err(|e| snap_io_ctx(e, "walk_files(tier date dir)".to_string()))?
+            {
                 let rel = f.strip_prefix(&troot).unwrap_or(&f).to_path_buf();
                 file_pairs.push((f, rel, false));
             }
@@ -608,6 +773,37 @@ pub fn create_snapshot(
         /// install a tree missing visible rows).
         vanish_ok: bool,
     }
+    // Live generation dirs at the capture instant (HIGH-1/HIGH-2):
+    // for every partition carrying a `CURRENT` pointer, resolve its
+    // storage dir under the same locks that freeze generation flips
+    // (seal-publish guard + catalog read guard), so the set is
+    // pinned atomically with respect to segment publish/roll and
+    // compaction. Files under any other `gen-*` dir belong to a
+    // superseded (or not-yet-published) generation: the deferred
+    // cleanup sweep unlinks them outside the seal-publish guard at
+    // any moment, and a snapshot/backup that listed them would
+    // either race that unlink or ship dead generations the
+    // restored engine must then clean up. Install resolves storage
+    // exclusively through `CURRENT`, so superseded generations are
+    // never needed in the copy.
+    let mut live_gen_dirs: HashSet<String> = HashSet::new();
+    for f in &files {
+        if f.file_name()
+            .is_some_and(|n| n == crate::partition::CURRENT_FILE)
+        {
+            if let Some(part_root) = f.parent() {
+                let storage = crate::partition::resolve_storage_dir(part_root);
+                if let Ok(rel) = storage.strip_prefix(&root) {
+                    let rel_s = rel
+                        .components()
+                        .map(|c| c.as_os_str().to_string_lossy().into_owned())
+                        .collect::<Vec<_>>()
+                        .join("/");
+                    live_gen_dirs.insert(rel_s);
+                }
+            }
+        }
+    }
     let mut plan: Vec<CopyItem> = Vec::new();
     for (file, rel, from_hot) in &file_pairs {
         let file = file.clone();
@@ -640,14 +836,81 @@ pub fn create_snapshot(
         if crate::tiering::is_tier_state_rel(&rel_s_tiercheck) {
             continue;
         }
+        // Superseded / unpublished generation (see `live_gen_dirs`
+        // above): not referenced by the captured tree and subject
+        // to the outside-guard cleanup sweep — never list it.
+        {
+            let mut prefix = String::new();
+            let mut superseded = false;
+            for comp in rel.components() {
+                if !prefix.is_empty() {
+                    prefix.push('/');
+                }
+                prefix.push_str(&comp.as_os_str().to_string_lossy());
+                if comp.as_os_str().to_string_lossy().starts_with("gen-")
+                    && !live_gen_dirs.contains(&prefix)
+                {
+                    superseded = true;
+                    break;
+                }
+            }
+            if superseded {
+                continue;
+            }
+        }
+        // Symlinked source file (round-5 LOW-1): refuse, matching
+        // offline backup (`collect_tree` refuses symlinks). The
+        // walk does not follow links, so a symlinked column file
+        // arrives here as a candidate; copying it would silently
+        // ship the target's bytes under the link's name.
+        if fs::symlink_metadata(&file)
+            .map(|m| m.file_type().is_symlink())
+            .unwrap_or(false)
+        {
+            return Err(Error::CorruptLog(format!(
+                "symlink {} is not supported in a snapshot/backup source",
+                file.display()
+            )));
+        }
         let fname = file
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_default();
-        if fname.ends_with(".bm.tmp")
-            || fname == ".deleted.tmp"
-            || fname.ends_with(".bin.tmp")
-            || fname == ".updated.tmp"
+        let rel_s = if *from_hot {
+            rel_string(&root, &file)
+        } else {
+            rel_s_tiercheck.clone()
+        };
+        // Transient atomic-write staging files are never snapshot
+        // content: the writers (`write_sidecar` for `.sidx`,
+        // group-index persistence for `.gidx`, partitioned-index
+        // persistence for `.parted`) publish by tmp+rename OUTSIDE
+        // the snapshot locks (lazy/background index builds), so a
+        // staging file listed here can be renamed away before the
+        // captured read below — the ENOENT that permanently
+        // fail-stopped Raft nodes. Skip the known staging suffixes
+        // at walk time. A trunc-capped live file is never skipped:
+        // a validated column name may legitimately end in one of
+        // these suffixes, and its visible prefix is snapshot data.
+        if !trunc_limits.contains_key(&rel_s)
+            && (fname.ends_with(".bm.tmp")
+                || fname == ".deleted.tmp"
+                || fname.ends_with(".bin.tmp")
+                || fname == ".updated.tmp"
+                || fname.ends_with(".sidx.tmp")
+                || fname.ends_with(".gidx.tmp")
+                // `.checksums` staging: per-writer unique names
+                // (`.checksums-<pid>-<n>.tmp`, see
+                // `write_partition_checksums`) published concurrently
+                // outside the snapshot locks; also skip the legacy
+                // fixed `.checksums.tmp` from older binaries in a
+                // rolling upgrade.
+                || (fname.starts_with(".checksums") && fname.ends_with(".tmp"))
+                || fname.ends_with(".parted.tmp")
+                // Index definition publishes (`.sql.tmp`) are renamed
+                // into place the same way; the follower rebuilds the
+                // derived sidecars from `.indexes/<name>.sql`.
+                || fname.ends_with(".sql.tmp"))
         {
             continue;
         }
@@ -663,11 +926,6 @@ pub fn create_snapshot(
         {
             continue;
         }
-        let rel_s = if *from_hot {
-            rel_string(&root, &file)
-        } else {
-            rel_s_tiercheck.clone()
-        };
         let is_pointer_or_payload = fname == crate::partition::DELETED_POINTER_FILE
             || fname == crate::partition::UPDATED_POINTER_FILE
             || fname.starts_with(".del-")
@@ -698,10 +956,33 @@ pub fn create_snapshot(
                     Err(e) => return Err(e.into()),
                 }
             } else {
-                CopyBytes::Captured(fs::read(&file)?)
+                match fs::read(&file) {
+                    Ok(bytes) => CopyBytes::Captured(bytes),
+                    // Transient staging file whose writer renamed it
+                    // away between the walk and this read (sidecar
+                    // tmp+rename publishers run outside the snapshot
+                    // locks). Unpublished staging is not snapshot
+                    // content, so skipping it is exact; any other
+                    // vanished file stays a hard error. Deliberately
+                    // NOT a blanket `*.tmp` skip at plan time: live
+                    // column files may end in `.tmp` (dotted names
+                    // are valid) and ride the trunc-capped path.
+                    Err(e)
+                        if e.kind() == std::io::ErrorKind::NotFound && rel_s.ends_with(".tmp") =>
+                    {
+                        eprintln!(
+                            "esuyo-server: snapshot plan: skipping vanished staging file {rel_s}"
+                        );
+                        continue;
+                    }
+                    Err(e) => return Err(snap_io_ctx(e.into(), format!("captured read {rel_s}"))),
+                }
             }
         } else {
-            CopyBytes::Captured(fs::read(&file)?)
+            CopyBytes::Captured(
+                fs::read(&file)
+                    .map_err(|e| snap_io_ctx(e.into(), format!("captured read {rel_s}")))?,
+            )
         };
         plan.push(CopyItem {
             rel,
@@ -711,6 +992,42 @@ pub fn create_snapshot(
             vanish_ok,
         });
     }
+    // HIGH A capture check: every column file required by a
+    // partition with visible rows must be in the plan. A file
+    // missing here was absent from the live tree at capture (e.g.
+    // deleted externally before the backup) — shipping the staged
+    // tree without it would produce a backup missing a whole
+    // column. Still under the capture locks (seal-publish guard +
+    // catalog read + snapshot gate), so generation flips and DROPs
+    // queued behind the copy cannot false-trigger this.
+    let capture_missing: Vec<String> = {
+        let planned: HashSet<&str> = plan.iter().map(|i| i.rel_s.as_str()).collect();
+        // HIGH A: a required file present but zero-length in
+        // the live tree (truncated externally) is missing in effect —
+        // visible rows cannot live in a 0-byte column file. Required
+        // `~var` blobs are only listed when their expected prefix is
+        // non-empty, so this cannot false-trigger on empty values.
+        let mut missing: Vec<String> = required_files
+            .iter()
+            .filter(|rel_s| {
+                !planned.contains(rel_s.as_str())
+                    || fs::metadata(root.join(rel_s.as_str()))
+                        .map(|m| m.len() == 0)
+                        .unwrap_or(false)
+            })
+            .cloned()
+            .collect();
+        missing.sort();
+        if !missing.is_empty() && !copy_opts.allow_missing_columns {
+            return Err(Error::CorruptLog(format!(
+                "snapshot capture: column file(s) missing from the live tree ({}): \
+                 partition publishes visible rows but the file is absent; \
+                 refusing to ship a snapshot missing a column",
+                missing.join(", ")
+            )));
+        }
+        missing
+    };
     // Phase 1 complete: the manifest seq, visible limits, file list
     // and captured bytes all describe the same instant. Release the
     // barrier and repl write lock so INSERTs resume; `_gate`
@@ -728,10 +1045,34 @@ pub fn create_snapshot(
     // path also takes.
     drop(_wlock);
     drop(_barrier);
+    // Copy pacing (online backup): planned bytes + rate + progress.
+    let planned_bytes: u64 = plan
+        .iter()
+        .map(|i| match &i.bytes {
+            CopyBytes::Captured(b) => b.len() as u64,
+            CopyBytes::Capped(limit) => *limit,
+        })
+        .sum();
+    let pace_start = std::time::Instant::now();
+    let mut pace_copied: u64 = 0;
     let mut entries = Vec::new();
     for item in plan {
-        let bytes = match item.bytes {
-            CopyBytes::Captured(b) => b,
+        crate::sql::cancel::check_token(copy_opts.cancel.as_deref())?;
+        let vanish_ok = item.vanish_ok;
+        let dest = dest_dir.join(&item.rel);
+        if let Some(parent) = dest.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        // Stream the copy straight to the destination file (snap1):
+        // a capped live file can be GiB-sized, and buffering it whole
+        // made snapshot-build RAM proportional to the largest file.
+        // CRC32C is updated incrementally (values identical to the
+        // one-shot `crc32c_fast` over the same bytes).
+        let copied: Option<(u64, u32)> = match item.bytes {
+            CopyBytes::Captured(b) => {
+                fs::write(&dest, &b)?;
+                Some((b.len() as u64, crate::partition::crc32c_fast(&b)))
+            }
             CopyBytes::Capped(limit) => {
                 // Read at most the captured prefix: concurrent appends
                 // extend the live file past it and are not read. A
@@ -739,48 +1080,79 @@ pub fn create_snapshot(
                 // rollback) copies short — the manifest records the
                 // actual bytes, and install replays from `seq`.
                 phase2_vanish_fault_check(&item.src, &item.rel_s);
-                let mut f = match fs::File::open(&item.src) {
-                    Ok(f) => f,
+                let f = match fs::File::open(&item.src) {
+                    Ok(f) => Some(f),
                     // Superseded generation unlinked by the deferred
                     // cleanup sweep after capture: not referenced by
                     // the captured tree, so omit it from the manifest.
-                    Err(e) if item.vanish_ok && e.kind() == std::io::ErrorKind::NotFound => {
-                        continue
+                    Err(e) if vanish_ok && e.kind() == std::io::ErrorKind::NotFound => None,
+                    Err(e) => {
+                        return Err(snap_io_ctx(
+                            e.into(),
+                            format!("phase2 open {} (vanish_ok={})", item.rel_s, vanish_ok),
+                        ))
                     }
-                    Err(e) => return Err(e.into()),
                 };
-                let mut buf = Vec::new();
-                // Read in slices and yield between them while an
-                // INSERT stream is flowing (same signal as the gentle
-                // DELETE scan): an unpaced copy of a large tree would
-                // otherwise trade the old lock stall for diffuse
-                // disk/CPU contention on every concurrent INSERT.
-                let mut chunk = vec![0u8; 256 * 1024];
-                let mut remaining = limit;
-                while remaining > 0 {
-                    let want = (remaining.min(chunk.len() as u64)) as usize;
-                    let n = f.read(&mut chunk[..want])?;
-                    if n == 0 {
-                        break;
-                    }
-                    buf.extend_from_slice(&chunk[..n]);
-                    remaining -= n as u64;
-                    if crate::delete_sched::inserts_active() {
-                        std::thread::yield_now();
+                match f {
+                    None => None,
+                    Some(mut f) => {
+                        let mut out =
+                            std::io::BufWriter::with_capacity(256 * 1024, fs::File::create(&dest)?);
+                        let mut hasher = crate::partition::Crc32cStream::new();
+                        // Read in slices and yield between them while an
+                        // INSERT stream is flowing (same signal as the
+                        // gentle DELETE scan): an unpaced copy of a
+                        // large tree would otherwise trade the old lock
+                        // stall for diffuse disk/CPU contention on every
+                        // concurrent INSERT.
+                        let mut chunk = vec![0u8; 256 * 1024];
+                        let mut remaining = limit;
+                        let mut copied_len: u64 = 0;
+                        while remaining > 0 {
+                            let want = (remaining.min(chunk.len() as u64)) as usize;
+                            let n = f.read(&mut chunk[..want])?;
+                            if n == 0 {
+                                break;
+                            }
+                            out.write_all(&chunk[..n])?;
+                            hasher.update(&chunk[..n]);
+                            copied_len += n as u64;
+                            remaining -= n as u64;
+                            if crate::delete_sched::inserts_active() {
+                                std::thread::yield_now();
+                            }
+                        }
+                        out.flush()?;
+                        Some((copied_len, hasher.finish()))
                     }
                 }
-                buf
             }
         };
-        let crc = crc32c(&bytes);
-        let dest = dest_dir.join(&item.rel);
-        if let Some(parent) = dest.parent() {
-            fs::create_dir_all(parent)?;
+        let Some((copied_len, crc)) = copied else {
+            continue;
+        };
+        pace_copied += copied_len;
+        if copy_opts.rate_limit_bytes_per_sec > 0 {
+            let target = Duration::from_secs_f64(
+                pace_copied as f64 / copy_opts.rate_limit_bytes_per_sec as f64,
+            );
+            let elapsed = pace_start.elapsed();
+            if target > elapsed {
+                // Sleep in slices so cancellation stays responsive.
+                let mut remaining = target - elapsed;
+                while remaining > Duration::from_millis(5) {
+                    crate::sql::cancel::check_token(copy_opts.cancel.as_deref())?;
+                    std::thread::sleep(Duration::from_millis(5));
+                    remaining = target.saturating_sub(pace_start.elapsed());
+                }
+            }
         }
-        fs::write(&dest, &bytes)?;
+        if let Some(cb) = &copy_opts.progress {
+            cb(pace_copied, planned_bytes);
+        }
         entries.push(SnapshotEntry {
             path: item.rel_s,
-            len: bytes.len() as u64,
+            len: copied_len,
             crc,
         });
     }
@@ -807,6 +1179,7 @@ pub fn create_snapshot(
         open_tx: open_tx_section,
         tables: tables_section,
         base_record_crc,
+        missing_columns: capture_missing,
     };
     write_manifest_file(dest_dir, &manifest)?;
     Ok(manifest)
@@ -1034,6 +1407,7 @@ pub fn parse_manifest(text: &str) -> Result<SnapshotManifest> {
         open_tx,
         tables,
         base_record_crc,
+        missing_columns: Vec::new(),
     })
 }
 
@@ -1183,21 +1557,37 @@ fn verify_dir_against_manifest(dir: &Path, manifest: &SnapshotManifest) -> Resul
         // manifest paths must never escape `dir` during verify.
         let rel = validate_rel_path(&e.path)?;
         let path = dir.join(&rel);
-        let bytes = fs::read(&path).map_err(|err| {
+        let mut f = fs::File::open(&path).map_err(|err| {
             Error::CorruptLog(format!(
                 "snapshot file {} missing/unreadable: {err}",
                 e.path
             ))
         })?;
-        if bytes.len() as u64 != e.len {
+        // Streamed CRC (snap1): a single column file can exceed RAM
+        // headroom; verdicts are identical to the whole-file check.
+        let mut hasher = crate::partition::Crc32cStream::new();
+        let mut len: u64 = 0;
+        let mut buf = vec![0u8; 256 * 1024];
+        loop {
+            let n = f.read(&mut buf).map_err(|err| {
+                Error::CorruptLog(format!(
+                    "snapshot file {} missing/unreadable: {err}",
+                    e.path
+                ))
+            })?;
+            if n == 0 {
+                break;
+            }
+            hasher.update(&buf[..n]);
+            len += n as u64;
+        }
+        if len != e.len {
             return Err(Error::CorruptLog(format!(
                 "snapshot file {} length {} != manifest {}",
-                e.path,
-                bytes.len(),
-                e.len
+                e.path, len, e.len
             )));
         }
-        if crc32c(&bytes) != e.crc {
+        if hasher.finish() != e.crc {
             return Err(Error::CorruptLog(format!(
                 "snapshot file {} crc mismatch",
                 e.path
@@ -1408,6 +1798,17 @@ pub fn install_snapshot(
             t.table_id,
             t.schema_version,
         )?;
+        // Constraint sidecar: a manifest-registered table with no
+        // partition files has no `<table>.constraints` loaded by file
+        // discovery (nothing to discover it from), yet the snapshot
+        // tree carries the sidecar copied from the leader. Load it on
+        // the fresh handle now so enforcement (NOT NULL/CHECK/
+        // generated/default) is live before replay and promotion.
+        if let Some(root) = engine.root() {
+            if let Some(state) = crate::sql::constraints::read_constraints_file(root, &t.name) {
+                handle.set_enforcement_state(state);
+            }
+        }
         engine.register_table(handle);
     }
     if !manifest.visible.is_empty() {
@@ -1536,6 +1937,65 @@ impl SnapshotReceiver {
         Ok(())
     }
 
+    /// Streaming variant of [`Self::receive_file`] (snap1): copies
+    /// exactly the manifest entry's length from `reader` to the
+    /// incoming tree in bounded chunks, verifying length and CRC32C
+    /// against the manifest entry as it goes. The reader is expected
+    /// to be length-limited by the caller (the package parser uses
+    /// `Read::take`); a short stream fails the length check. Memory
+    /// is O(chunk), independent of the file size.
+    pub fn receive_file_streaming<R: Read>(&self, path: &str, mut reader: R) -> Result<()> {
+        let rel = validate_rel_path(path)?;
+        let entry = self
+            .manifest
+            .entries
+            .iter()
+            .find(|e| e.path == path)
+            .ok_or_else(|| Error::CorruptLog(format!("unexpected snapshot file {path:?}")))?
+            .clone();
+        let dest = self.incoming_dir.join(&rel);
+        if let Some(parent) = dest.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let mut out = std::io::BufWriter::with_capacity(256 * 1024, {
+            OpenOptions::new()
+                .create(true)
+                .write(true)
+                .truncate(true)
+                .open(&dest)?
+        });
+        let mut hasher = crate::partition::Crc32cStream::new();
+        let mut len: u64 = 0;
+        let mut buf = vec![0u8; 256 * 1024];
+        loop {
+            let n = reader.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            out.write_all(&buf[..n])?;
+            hasher.update(&buf[..n]);
+            len += n as u64;
+            if len > entry.len {
+                return Err(Error::CorruptLog(format!(
+                    "snapshot file {path:?} exceeds manifest length {}",
+                    entry.len
+                )));
+            }
+        }
+        out.flush()?;
+        if len != entry.len || hasher.finish() != entry.crc {
+            return Err(Error::CorruptLog(format!(
+                "snapshot file {path:?} crc/length mismatch on receive \
+                 (got len {len} crc {:08x}, manifest len {} crc {:08x})",
+                hasher.finish(),
+                entry.len,
+                entry.crc
+            )));
+        }
+        out.get_ref().sync_all()?;
+        Ok(())
+    }
+
     pub fn finish(self) -> Result<()> {
         let dir = self.incoming_dir.clone();
         let manifest = self.manifest.clone();
@@ -1586,6 +2046,7 @@ mod tests {
             open_tx: Vec::new(),
             tables: Vec::new(),
             base_record_crc: None,
+            missing_columns: Vec::new(),
         };
         assert!(verify_dir_against_manifest(&inside, &manifest).is_err());
         std::fs::write(inside.join("a.txt"), outside_bytes).expect("write inside");
@@ -1601,6 +2062,7 @@ mod tests {
             open_tx: Vec::new(),
             tables: Vec::new(),
             base_record_crc: None,
+            missing_columns: Vec::new(),
         };
         verify_dir_against_manifest(&inside, &ok).expect("valid manifest verifies");
     }
@@ -1649,6 +2111,7 @@ mod tests {
                 ],
             }],
             base_record_crc: Some(0x1234_5678),
+            missing_columns: Vec::new(),
             tables: vec![
                 SnapshotTable {
                     name: "trades".to_string(),
@@ -1723,6 +2186,17 @@ mod tests {
             "cluster alter tmp skipped"
         );
         assert!(is_skipped_rel(journal, &open), "standalone journal skipped");
+        // Derived-index sidecar temps (background sidx/gidx builds,
+        // write tmp + rename): never snapshot data, and the temp can
+        // vanish between walk and capture.
+        let sidx_tmp = Path::new("2026.12.11/trades/ix_sym.sidx.tmp");
+        let gidx_tmp = Path::new("2026.12.11/trades/sym.gidx.tmp");
+        let sidx_final = Path::new("2026.12.11/trades/ix_sym.sidx");
+        let gidx_final = Path::new("2026.12.11/trades/sym.gidx");
+        assert!(is_skipped_rel(sidx_tmp, &open), "sidx tmp skipped");
+        assert!(is_skipped_rel(gidx_tmp, &open), "gidx tmp skipped");
+        assert!(!is_skipped_rel(sidx_final, &open), "sidx final included");
+        assert!(!is_skipped_rel(gidx_final, &open), "gidx final included");
         assert!(!is_skipped_rel(live, &open), "live column file included");
         assert!(
             is_skipped_rel(seg, &HashSet::new()),

@@ -5,7 +5,7 @@
 //! * `LATEST ON <ts> [PARTITION BY <col>[, ...]]`
 //! * `ASOF JOIN` / `LT JOIN ... [ON (...)] [TOLERANCE <interval>]`
 //! * `WINDOW JOIN ... [ON (...)] [TIME (l, r)] RANGE BETWEEN <bound>
-//!   AND <bound> [WJ | WJ1]` (see `docs/design/WINDOW-JOIN.md`)
+//!   AND <bound> [WJ | WJ1]` (see the WINDOW-JOIN design notes)
 //!
 //! The SQL text is lexed respectfully — string literals (`''` escapes),
 //! quoted identifiers (`""` escapes), `--` line comments and `/* */`
@@ -86,7 +86,7 @@ pub struct AsofSpec {
     pub strict: bool,
 }
 
-/// One extracted `WINDOW JOIN` occurrence (design `WINDOW-JOIN.md`).
+/// One extracted `WINDOW JOIN` occurrence (design the window-join design notes).
 #[derive(Debug, Clone, PartialEq)]
 pub struct WindowJoinSpec {
     /// Window-start offset from the left time in ns (`None` = −∞).
@@ -142,6 +142,23 @@ pub struct VacuumSpec {
     pub full: bool,
 }
 
+/// One extracted whole-statement `BACKUP TO '<dir>'` (online backup):
+/// `BACKUP TO '<dest>' [INCREMENTAL FROM '<parent>'] [RATE LIMIT <mb/s>]`.
+/// Parsed only at statement start; the statement text is replaced by
+/// a dummy `SELECT 1` for the sqlparser pass, exactly like VACUUM.
+#[derive(Debug, Clone, PartialEq)]
+pub struct BackupSpec {
+    /// Server-side destination directory.
+    pub dest: String,
+    /// Previous backup directory for an incremental backup.
+    pub incremental_from: Option<String>,
+    /// Copy-rate ceiling in MiB/s (0 = unlimited).
+    pub rate_limit_mb_s: u64,
+    /// Ship a backup of a corrupt source, marked `source_corrupt`,
+    /// instead of refusing it (`ALLOW CORRUPT`).
+    pub allow_corrupt: bool,
+}
+
 /// One whole-statement custom `ALTER TABLE` extension form
 /// (design §4.2, task B3), extracted by [`preparse`] exactly like
 /// `SEAL TABLE`: the statement text is replaced by a dummy
@@ -193,6 +210,9 @@ pub struct TsExtras {
     /// `VACUUM …` whole statement (DELETE design §9); likewise
     /// replaced by a dummy `SELECT 1`. Statement-start only.
     pub vacuum: Option<VacuumSpec>,
+    /// `BACKUP TO '<dir>' …` whole statement (online backup); likewise
+    /// replaced by a dummy `SELECT 1`. Statement-start only.
+    pub backup: Option<BackupSpec>,
     /// Whole-statement custom `ALTER TABLE …` extension (design
     /// §4.2, task B3); likewise replaced by a dummy `SELECT 1`.
     pub alter: Option<AlterSpec>,
@@ -1044,7 +1064,7 @@ struct WindowScan {
 
 /// Analyze the tokens after a `WINDOW JOIN` (starting just after the
 /// JOIN keyword) without consuming them. Grammar (design
-/// `WINDOW-JOIN.md` §2): relation `[AS] alias`, then in any order
+/// the window-join design notes §2): relation `[AS] alias`, then in any order
 /// before the statement boundary: `[WJ|WJ1]`, `ON (<keys>)` or a bare
 /// ON expression, `TIME (<l>, <r>)`, `RANGE BETWEEN <b> AND <b>`, and a
 /// trailing mode word.
@@ -2346,6 +2366,119 @@ pub fn preparse(sql: &str) -> Result<Preparsed> {
                     i = j;
                     continue;
                 }
+                // ---- BACKUP TO '<dir>' … (online backup; statement-start only) ----
+                if upper == "BACKUP" && depth == 0 && i == 0 && extras.backup.is_none() {
+                    // BACKUP TO '<dest>' [INCREMENTAL FROM '<parent>'] [RATE LIMIT <n>]
+                    if !is_word(sql, toks.get(i + 1), "TO") {
+                        return Err(Error::Parse("BACKUP expects TO '<directory>'".to_string()));
+                    }
+                    let dest_tok = toks.get(i + 2).copied().ok_or_else(|| {
+                        Error::Parse("BACKUP TO expects a destination directory string".to_string())
+                    })?;
+                    if dest_tok.kind != TokKind::Str {
+                        return Err(Error::Parse(
+                            "BACKUP TO expects a destination directory string literal".to_string(),
+                        ));
+                    }
+                    let dest = unquote_string_token(tok_text(sql, &dest_tok));
+                    if dest.trim().is_empty() {
+                        return Err(Error::Parse(
+                            "BACKUP TO destination must not be empty".to_string(),
+                        ));
+                    }
+                    let mut j = i + 3;
+                    let mut incremental_from: Option<String> = None;
+                    let mut rate_limit_mb_s: u64 = 0;
+                    let mut allow_corrupt = false;
+                    loop {
+                        if is_word(sql, toks.get(j), "INCREMENTAL") {
+                            if !is_word(sql, toks.get(j + 1), "FROM") {
+                                return Err(Error::Parse(
+                                    "BACKUP ... INCREMENTAL must be followed by FROM '<parent>'"
+                                        .to_string(),
+                                ));
+                            }
+                            let ptok = toks.get(j + 2).copied().ok_or_else(|| {
+                                Error::Parse(
+                                    "INCREMENTAL FROM expects a backup directory string"
+                                        .to_string(),
+                                )
+                            })?;
+                            if ptok.kind != TokKind::Str {
+                                return Err(Error::Parse(
+                                    "INCREMENTAL FROM expects a backup directory string literal"
+                                        .to_string(),
+                                ));
+                            }
+                            incremental_from = Some(unquote_string_token(tok_text(sql, &ptok)));
+                            j += 3;
+                            continue;
+                        }
+                        if is_word(sql, toks.get(j), "RATE")
+                            && is_word(sql, toks.get(j + 1), "LIMIT")
+                        {
+                            let ntok = toks.get(j + 2).copied().ok_or_else(|| {
+                                Error::Parse("RATE LIMIT expects a number (MiB/s)".to_string())
+                            })?;
+                            if ntok.kind != TokKind::Number && ntok.kind != TokKind::Interval {
+                                return Err(Error::Parse(
+                                    "RATE LIMIT expects a number (MiB/s)".to_string(),
+                                ));
+                            }
+                            let raw = tok_text(sql, &ntok);
+                            let digits: String =
+                                raw.chars().take_while(|c| c.is_ascii_digit()).collect();
+                            rate_limit_mb_s = digits.parse::<u64>().map_err(|_| {
+                                Error::Parse(format!("invalid RATE LIMIT {raw:?} (expected MiB/s)"))
+                            })?;
+                            j += 3;
+                            // Tolerate an explicit `MB/S` unit.
+                            if is_word(sql, toks.get(j), "MB") {
+                                j += 1;
+                                if is_sym(toks.get(j), b'/') {
+                                    j += 1;
+                                }
+                                if is_word(sql, toks.get(j), "S") {
+                                    j += 1;
+                                }
+                            }
+                            continue;
+                        }
+                        if is_word(sql, toks.get(j), "ALLOW") {
+                            // LOW-3: `ALLOW` alone used to
+                            // fall out of the clause loop and be
+                            // re-parsed as a query alias
+                            // (`SELECT 1 ALLOW`), silently accepting
+                            // the junk word. It is a syntax error.
+                            if !is_word(sql, toks.get(j + 1), "CORRUPT") {
+                                return Err(Error::Parse(
+                                    "BACKUP ... ALLOW must be followed by CORRUPT".to_string(),
+                                ));
+                            }
+                            allow_corrupt = true;
+                            j += 2;
+                            continue;
+                        }
+                        break;
+                    }
+                    let end = toks
+                        .get(j.saturating_sub(1))
+                        .map(|t| t.end)
+                        .unwrap_or(tok.end);
+                    extras.backup = Some(BackupSpec {
+                        dest,
+                        incremental_from,
+                        rate_limit_mb_s,
+                        allow_corrupt,
+                    });
+                    edits.push(Edit {
+                        start: tok.start,
+                        end,
+                        replacement: "SELECT 1".to_string(),
+                    });
+                    i = j;
+                    continue;
+                }
                 // ---- VACUUM … (DELETE design §9; statement-start only) ----
                 if upper == "VACUUM" && depth == 0 && i == 0 && extras.vacuum.is_none() {
                     let mut j = i + 1;
@@ -2355,7 +2488,17 @@ pub fn preparse(sql: &str) -> Result<Preparsed> {
                     // group for FULL (PostgreSQL 16+ option form).
                     if is_sym(toks.get(j), b'(') {
                         let group_end = skip_balanced(&toks, j);
-                        if group_end > toks.len() {
+                        // `skip_balanced` returns `toks.len()` when the
+                        // group is unbalanced — which is also the
+                        // legitimate end of a group closing on the last
+                        // token. Distinguish by the closing token: an
+                        // unterminated group (e.g. `VACUUM (`) must
+                        // error here, not slice `toks[j+1..end-1]` with
+                        // start > end (L2-6 fuzz panic).
+                        if group_end > toks.len()
+                            || group_end <= j + 1
+                            || !is_sym(toks.get(group_end - 1), b')')
+                        {
                             return Err(Error::Parse("unterminated VACUUM options".to_string()));
                         }
                         if toks[j + 1..group_end.saturating_sub(1)]

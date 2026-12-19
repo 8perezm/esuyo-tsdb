@@ -1573,6 +1573,7 @@ impl ListenCluster {
             Arc::clone(&leader.engine),
             Arc::clone(&leader.state),
             NodeConfig {
+                allow_insecure_loopback: false,
                 secret: Some(secret.clone()),
                 listen_addr: Some("127.0.0.1:0".into()),
                 follow_addr: None,
@@ -1592,6 +1593,7 @@ impl ListenCluster {
             Arc::clone(&replica.engine),
             Arc::clone(&replica.state),
             NodeConfig {
+                allow_insecure_loopback: false,
                 secret: Some(secret.clone()),
                 listen_addr: Some("127.0.0.1:0".into()),
                 follow_addr: Some(leader_repl),
@@ -1728,7 +1730,7 @@ async fn listen_on_replica_local_only_and_gateway_to_leader() {
 }
 
 // ---------------------------------------------------------------------------
-// Review round 2 regressions (N1, N2, N4, N5, N6)
+// Review regressions (N1, N2, N4, N5, N6)
 // ---------------------------------------------------------------------------
 
 fn bind_frame_params(portal: &str, stmt: &str, params: &[Option<&str>]) -> Vec<u8> {

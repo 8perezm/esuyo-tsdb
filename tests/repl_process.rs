@@ -12,10 +12,24 @@ use std::process::{Child, Command, Stdio};
 use std::time::Duration;
 
 fn free_port() -> u16 {
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
-    let port = listener.local_addr().expect("addr").port();
-    drop(listener);
-    port
+    use std::collections::HashSet;
+    use std::sync::Mutex;
+    // Children in this binary run concurrently, and the OS happily hands
+    // back a just-closed ephemeral port to another test's bind before the
+    // first child has bound it. Never hand out the same port twice within
+    // this process (restarts that intentionally reuse a repl port pass it
+    // explicitly instead of calling free_port).
+    static USED_PORTS: Mutex<Option<HashSet<u16>>> = Mutex::new(None);
+    let mut guard = USED_PORTS.lock().unwrap_or_else(|e| e.into_inner());
+    let used = guard.get_or_insert_with(HashSet::new);
+    loop {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        drop(listener);
+        if port != 0 && used.insert(port) {
+            return port;
+        }
+    }
 }
 
 struct ChildProc {
@@ -114,17 +128,21 @@ fn spawn_node_opts(
         cmd.stderr(Stdio::null());
     }
     let child = cmd.spawn().expect("spawn esuyo-server");
-    let proc = ChildProc {
+    let mut proc = ChildProc {
         child,
         pg_port,
         repl_port,
     };
-    // Wait for the PG port.
+    // Wait for the PG port, surfacing an early child exit instead of
+    // waiting out the full deadline on a port nothing will ever bind.
     let addr: SocketAddr = format!("127.0.0.1:{pg_port}").parse().expect("addr");
     let deadline = std::time::Instant::now() + Duration::from_secs(30);
     loop {
         if std::net::TcpStream::connect(addr).is_ok() {
             break;
+        }
+        if let Ok(Some(status)) = proc.child.try_wait() {
+            panic!("server on {pg_port} exited before accepting PG connections: {status}");
         }
         assert!(
             std::time::Instant::now() < deadline,
@@ -136,16 +154,33 @@ fn spawn_node_opts(
 }
 
 async fn pg_connect(port: u16) -> tokio_postgres::Client {
-    let (client, conn) = tokio_postgres::connect(
-        &format!("host=127.0.0.1 port={port} user=esuyo dbname=esuyo"),
-        tokio_postgres::NoTls,
-    )
-    .await
-    .expect("pg connect");
-    tokio::spawn(async move {
-        let _ = conn.await;
-    });
-    client
+    let conn_str = format!("host=127.0.0.1 port={port} user=esuyo dbname=esuyo");
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        match tokio_postgres::connect(&conn_str, tokio_postgres::NoTls).await {
+            Ok((client, conn)) => {
+                tokio::spawn(async move {
+                    let _ = conn.await;
+                });
+                return client;
+            }
+            Err(e) => {
+                // A DbError means the server answered and rejected us
+                // (auth/database/config) — retrying cannot fix that.
+                if e.as_db_error().is_some() {
+                    panic!("pg connect rejected by server on {port}: {e}");
+                }
+                // Transport errors (connection refused/reset while the
+                // child restarts or between readiness probe and accept)
+                // are transient: retry until the deadline.
+                assert!(
+                    tokio::time::Instant::now() < deadline,
+                    "pg connect on {port} failed: {e}"
+                );
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        }
+    }
 }
 
 async fn pg_count(port: u16, table: &str) -> Option<i64> {
@@ -678,7 +713,13 @@ fn tree_files(root: &Path) -> std::collections::BTreeMap<String, Vec<u8>> {
                 visit(base, &path, out);
             } else if path.is_file() {
                 // `.gidx` is a lazily-built derived cache, not layout.
-                if path.to_string_lossy().ends_with(".gidx") {
+                // `.checksums` likewise records this node's publish-
+                // time column lengths/CRCs (prefix semantics cover
+                // later tail appends), so its bytes legitimately
+                // differ with publish/checkpoint timing per node.
+                if path.to_string_lossy().ends_with(".gidx")
+                    || path.file_name().is_some_and(|n| n == ".checksums")
+                {
                     continue;
                 }
                 let rel = path

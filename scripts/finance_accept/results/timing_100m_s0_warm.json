@@ -1,0 +1,306 @@
+{
+ "phase": "timing",
+ "scale": "100M",
+ "entries": [
+  {
+   "id": "A01",
+   "cat": "aggregates",
+   "desc": "trade count and volume per symbol",
+   "times": {
+    "warm": 0.183
+   },
+   "rows": 200,
+   "error": null,
+   "sql": "SELECT sym, count(*), sum(qty) FROM trades GROUP BY sym ORDER BY sym",
+   "rss_mb": 1163.5546875
+  },
+  {
+   "id": "A05",
+   "cat": "aggregates",
+   "desc": "weighted sum (notional) per symbol",
+   "times": {
+    "warm": 0.47
+   },
+   "rows": 200,
+   "error": null,
+   "sql": "SELECT sym, weighted_sum(qty, px) FROM trades GROUP BY sym ORDER BY sym",
+   "rss_mb": 1908.41015625
+  },
+  {
+   "id": "A09",
+   "cat": "aggregates",
+   "desc": "daily trade count (all symbols)",
+   "times": {
+    "warm": 1.213
+   },
+   "rows": 20,
+   "error": null,
+   "sql": "SELECT date_trunc('day', ts) AS d, count(*) FROM trades GROUP BY d ORDER BY d",
+   "rss_mb": 2653.515625
+  },
+  {
+   "id": "B-5m",
+   "cat": "bars_sample_by",
+   "desc": "OHLCV bars SAMPLE BY 5m",
+   "times": {
+    "warm": 0.984
+   },
+   "rows": 305682,
+   "error": null,
+   "sql": "SELECT ts, sym, first(px), max(px), min(px), last(px), sum(qty), count(*) FROM trades SAMPLE BY 5m ORDER BY ts, sym",
+   "rss_mb": 2812.7890625
+  },
+  {
+   "id": "B-vwap-5m",
+   "cat": "bars_sample_by",
+   "desc": "VWAP inside each 5m bar",
+   "times": {
+    "warm": 4.469
+   },
+   "rows": 305682,
+   "error": null,
+   "sql": "SELECT ts, sym, vwap(px, qty) FROM trades SAMPLE BY 5m ORDER BY ts, sym",
+   "rss_mb": 2828.91015625
+  },
+  {
+   "id": "C02",
+   "cat": "latest_on",
+   "desc": "last quote (bid/ask) per symbol",
+   "times": {
+    "warm": 0.026
+   },
+   "rows": 200,
+   "error": null,
+   "sql": "SELECT sym, ts, bid, ask FROM quotes LATEST ON ts PARTITION BY sym ORDER BY sym",
+   "rss_mb": 3105.2265625
+  },
+  {
+   "id": "G03",
+   "cat": "returns_vol",
+   "desc": "daily return from first to last trade per symbol",
+   "times": {
+    "warm": 0.255
+   },
+   "rows": 3919,
+   "error": null,
+   "sql": "SELECT sym, date_trunc('day', ts) AS d, last(px) / first(px) - 1 FROM trades GROUP BY sym, d ORDER BY sym, d",
+   "rss_mb": 3137.234375
+  },
+  {
+   "id": "H-pc95",
+   "cat": "percentiles",
+   "desc": "percentile_cont(0.95) trade px per sym",
+   "times": {
+    "warm": 1.058
+   },
+   "rows": 200,
+   "error": null,
+   "sql": "SELECT sym, percentile_cont(0.95) WITHIN GROUP (ORDER BY px) FROM trades GROUP BY sym ORDER BY sym",
+   "rss_mb": 3333.99609375
+  },
+  {
+   "id": "H-spread",
+   "cat": "percentiles",
+   "desc": "mean/median quoted spread (ask-bid) per symbol",
+   "times": {
+    "warm": 17.905
+   },
+   "rows": 200,
+   "error": null,
+   "sql": "SELECT sym, avg(ask - bid), median(ask - bid) FROM quotes GROUP BY sym ORDER BY sym",
+   "rss_mb": 8106.5703125
+  },
+  {
+   "id": "I03",
+   "cat": "topn",
+   "desc": "10 largest single trades",
+   "times": {
+    "warm": 1.658
+   },
+   "rows": 10,
+   "error": null,
+   "sql": "SELECT ts, sym, px, qty FROM trades ORDER BY qty DESC, ts, sym LIMIT 10",
+   "rss_mb": 8173.9921875
+  },
+  {
+   "id": "I07",
+   "cat": "topn",
+   "desc": "OFFSET: symbols ranked 11-15 by volume",
+   "times": {
+    "warm": 0.191
+   },
+   "rows": 5,
+   "error": null,
+   "sql": "SELECT sym, sum(qty) AS v FROM trades GROUP BY sym ORDER BY v DESC, sym LIMIT 5 OFFSET 10",
+   "rss_mb": 8080.9453125
+  },
+  {
+   "id": "J04",
+   "cat": "orders_fills",
+   "desc": "slippage vs limit price by side (fills joined orders)",
+   "times": {
+    "warm": 0.122
+   },
+   "rows": 2,
+   "error": null,
+   "sql": "SELECT o.side, avg(f.px - o.px) FROM fills f JOIN orders o ON f.order_id = o.order_id GROUP BY o.side ORDER BY o.side",
+   "rss_mb": 8126.34375
+  },
+  {
+   "id": "J08",
+   "cat": "orders_fills",
+   "desc": "avg parent order qty by venue",
+   "times": {
+    "warm": 0.007
+   },
+   "rows": 5,
+   "error": null,
+   "sql": "SELECT venue, avg(qty) FROM orders WHERE parent_id = order_id GROUP BY venue ORDER BY venue",
+   "rss_mb": 8147.88671875
+  },
+  {
+   "id": "K05",
+   "cat": "calendar_corp_tz",
+   "desc": "trades by America/New_York hour (AT TIME ZONE)",
+   "times": {
+    "warm": 35.874
+   },
+   "rows": 7,
+   "error": null,
+   "sql": "SELECT extract(hour from ((ts::timestamptz) AT TIME ZONE 'America/New_York')) AS h, count(*) FROM trades GROUP BY h ORDER BY h",
+   "rss_mb": 8108.66796875
+  },
+  {
+   "id": "K09",
+   "cat": "calendar_corp_tz",
+   "desc": "split-adjusted VWAP trick: exp(sum(ln(factor)))",
+   "times": {
+    "warm": 0.016
+   },
+   "rows": 30,
+   "error": null,
+   "sql": "SELECT sym, exp(sum(ln(factor))) FROM corp_actions WHERE kind = 'SPLIT' GROUP BY sym ORDER BY sym",
+   "rss_mb": 7920.36328125
+  },
+  {
+   "id": "L03",
+   "cat": "scalars",
+   "desc": "extract dow/month/minute buckets",
+   "times": {
+    "warm": 11.249
+   },
+   "rows": 5,
+   "error": null,
+   "sql": "SELECT extract(dow from ts) AS dow, count(*) FROM trades GROUP BY dow ORDER BY dow",
+   "rss_mb": 7922.4375
+  },
+  {
+   "id": "L07",
+   "cat": "scalars",
+   "desc": "round(px) distribution (price rounding probe)",
+   "times": {
+    "warm": 0.025
+   },
+   "rows": 1,
+   "error": null,
+   "sql": "SELECT round(avg(px)) FROM trades WHERE sym = 'AAPL'",
+   "rss_mb": 7922.55078125
+  },
+  {
+   "id": "M02",
+   "cat": "cte_subquery",
+   "desc": "IN subquery: symbols traded on day 1 at XNYS",
+   "times": {
+    "warm": 0.982
+   },
+   "rows": 199,
+   "error": null,
+   "sql": "SELECT sym FROM symbols WHERE sym IN (SELECT sym FROM trades WHERE venue = 'XNYS' AND ts >= '2026-03-02' AND ts < '2026-03-03') ORDER BY sym",
+   "rss_mb": 8012.59375
+  },
+  {
+   "id": "O01",
+   "cat": "edges",
+   "desc": "empty result: trades above any price (filter)",
+   "times": {
+    "warm": 0.269
+   },
+   "rows": 0,
+   "error": null,
+   "sql": "SELECT sym, count(*) FROM trades WHERE px > 100000 GROUP BY sym ORDER BY sym",
+   "rss_mb": 8012.59765625
+  },
+  {
+   "id": "O05",
+   "cat": "edges",
+   "desc": "group by sector via symbols join",
+   "times": {
+    "warm": 0.045
+   },
+   "rows": 8,
+   "error": null,
+   "sql": "SELECT s.sector, count(*) FROM trades t JOIN symbols s ON t.sym = s.sym WHERE t.ts >= '2026-03-02' AND t.ts < '2026-03-03' GROUP BY s.sector ORDER BY s.sector",
+   "rss_mb": 8012.6015625
+  },
+  {
+   "id": "P-vwapb-15m",
+   "cat": "bars_sample_by",
+   "desc": "VWAP in each 15m bar",
+   "times": {
+    "warm": 3.629
+   },
+   "rows": 101894,
+   "error": null,
+   "sql": "SELECT ts, sym, vwap(px, qty) FROM trades SAMPLE BY 15m ORDER BY ts, sym",
+   "rss_mb": 8015.05078125
+  },
+  {
+   "id": "P-daily-vwap",
+   "cat": "aggregates",
+   "desc": "daily VWAP per symbol",
+   "times": {
+    "warm": 3.242
+   },
+   "rows": 3919,
+   "error": null,
+   "sql": "SELECT sym, date_trunc('day', ts) AS d, vwap(px, qty) FROM trades GROUP BY sym, d ORDER BY sym, d",
+   "rss_mb": 8015.05078125
+  },
+  {
+   "id": "P-cal-join",
+   "cat": "calendar_corp_tz",
+   "desc": "trades per open calendar day (day join)",
+   "times": {
+    "warm": 26.653
+   },
+   "rows": 20,
+   "error": null,
+   "sql": "SELECT c.ts, count(t.sym) FROM calendar c LEFT JOIN trades t ON date_trunc('day', t.ts) = c.ts WHERE c.is_open GROUP BY c.ts ORDER BY c.ts",
+   "rss_mb": 10920.3125
+  },
+  {
+   "id": "P-concat",
+   "cat": "scalars",
+   "desc": "concatenated sym||sector labels (one row/sym)",
+   "times": {
+    "warm": 78.735
+   },
+   "rows": 3,
+   "error": null,
+   "sql": "SELECT DISTINCT t.sym || ':' || s.sector FROM trades t JOIN symbols s ON t.sym = s.sym ORDER BY 1 LIMIT 3",
+   "rss_mb": 27524.4296875
+  },
+  {
+   "id": "P-fillpx-status",
+   "cat": "orders_fills",
+   "desc": "avg fill px vs order px by order status",
+   "times": {
+    "warm": 1.665
+   },
+   "rows": 2,
+   "error": null,
+   "sql": "SELECT o.status, avg(f.px - o.px) FROM fills f JOIN orders o ON f.order_id = o.order_id GROUP BY o.status ORDER BY o.status",
+   "rss_mb": 26888.88671875
+  }
+ ]
+}

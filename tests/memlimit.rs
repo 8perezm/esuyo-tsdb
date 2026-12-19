@@ -111,6 +111,105 @@ fn offending_query_does_not_stop_writes_or_small_reads() {
 }
 
 #[test]
+fn large_values_list_is_charged_against_query_memory_limit() {
+    // B2: a query-shape VALUES list charges its (compact, flat)
+    // plan storage against `esuyo_query_memory_limit` at planning
+    // time, so an over-limit list fails with ResultTooLarge (53200)
+    // instead of materialising unbounded rows; a small list on the
+    // same engine still works, and the budget is released after the
+    // rejection (the small list works again afterwards).
+    let engine = Engine::in_memory_with_options(EngineOptions {
+        query_memory_limit_bytes: 64 * 1024,
+        total_memory_limit_bytes: 0,
+        ..EngineOptions::default()
+    });
+    let mut big = String::from("VALUES ");
+    for i in 0..20_000 {
+        if i > 0 {
+            big.push(',');
+        }
+        big.push_str(&format!("({i})"));
+    }
+    let err = engine
+        .execute(&big)
+        .expect_err("20k-row VALUES must exceed a 64 KiB query budget");
+    assert!(matches!(err, Error::ResultTooLarge(_)), "{err:?}");
+    assert!(err.to_string().contains("per-query limit"), "{err}");
+
+    // Small VALUES (literal + non-literal cells) still works, and
+    // the rejected statement released its budget.
+    match engine.execute("VALUES (1, 'a'), (1 + 2, 'b'), (4, 'c')") {
+        Ok(QueryResult::Rows(rs)) => {
+            assert_eq!(rs.row_count(), 3);
+            assert_eq!(
+                rs.to_text_rows(),
+                vec![
+                    vec![Some("1".to_string()), Some("a".to_string())],
+                    vec![Some("3".to_string()), Some("b".to_string())],
+                    vec![Some("4".to_string()), Some("c".to_string())],
+                ]
+            );
+        }
+        other => panic!("small VALUES must work under the limit: {other:?}"),
+    }
+
+    // Under a generous limit the same shape runs and counts right.
+    let roomy = Engine::in_memory_with_options(EngineOptions {
+        query_memory_limit_bytes: 64 * 1024 * 1024,
+        total_memory_limit_bytes: 0,
+        ..EngineOptions::default()
+    });
+    match roomy.execute("SELECT count(*) FROM (VALUES (1), (2), (3)) AS v(a)") {
+        Ok(QueryResult::Rows(rs)) => {
+            assert_eq!(rs.to_text_rows(), vec![vec![Some("3".to_string())]]);
+        }
+        other => panic!("VALUES under generous limit: {other:?}"),
+    }
+}
+
+#[test]
+fn tiny_budget_refuses_values_before_ast_is_built() {
+    // (B2): with a 1 MiB per-query budget, a 200k-row
+    // VALUES list (parser AST ~700 MB by the measured cost model)
+    // is refused with ResultTooLarge from the pre-parse token
+    // scan - the error names the VALUES-list estimate, proving
+    // the refusal happened before `Parser::parse_sql` built the
+    // AST (the old behaviour allocated the whole AST and failed
+    // only on the small flat-plan charge). A small VALUES list on
+    // the same engine still works afterwards.
+    let engine = Engine::in_memory_with_options(EngineOptions {
+        query_memory_limit_bytes: 1024 * 1024,
+        total_memory_limit_bytes: 0,
+        ..EngineOptions::default()
+    });
+    let mut big = String::from("WITH v(a) AS (VALUES ");
+    for i in 0..200_000 {
+        if i > 0 {
+            big.push(',');
+        }
+        big.push_str("(1)");
+    }
+    big.push_str(") SELECT count(*) FROM v");
+    let err = engine
+        .execute(&big)
+        .expect_err("200k-row VALUES must exceed a 1 MiB query budget pre-parse");
+    match &err {
+        Error::ResultTooLarge(msg) => {
+            assert!(
+                msg.contains("VALUES lists"),
+                "refusal must come from the pre-parse estimate: {msg}"
+            );
+            assert!(msg.contains("per-query limit"), "{msg}");
+        }
+        other => panic!("expected ResultTooLarge, got {other:?}"),
+    }
+    assert_eq!(
+        scalar(&engine, "SELECT count(*) FROM (VALUES (1), (2)) AS v(a)"),
+        2
+    );
+}
+
+#[test]
 fn high_cardinality_group_by_is_rejected_but_small_group_by_is_not() {
     let engine = Engine::in_memory_with_options(EngineOptions {
         query_memory_limit_bytes: 200_000,
@@ -296,4 +395,233 @@ mod wire {
             "expected data rows with the guard disabled"
         );
     }
+
+    /// Limits-batch (item 4): the TVF/SRF expansion guard must honour
+    /// the per-session `SET esuyo_query_memory_limit` exactly like
+    /// the execution guards (0 = unlimited). It previously always
+    /// read the engine default, so raising the session limit could
+    /// not admit a larger `generate_series`, and lowering it did
+    /// not shrink the expansion budget.
+    #[tokio::test]
+    async fn tvf_expansion_honours_session_memory_limit() {
+        let (client, _server) = setup(100_000).await;
+
+        // Server default is 100 KiB: a 20k-row expansion (est.
+        // 20_000 * 256 = 5.12 MB) is refused with 53200.
+        let err = client
+            .query_one("SELECT count(*) FROM generate_series(1, 20000)", &[])
+            .await
+            .expect_err("tvf expansion over server default must fail");
+        assert_eq!(
+            err.code().map(|c| c.code()),
+            Some("53200"),
+            "unexpected error: {err:?}"
+        );
+
+        // Raising the session limit admits the same expansion.
+        client
+            .simple_query("SET esuyo_query_memory_limit = '16777216'")
+            .await
+            .expect("SET raise");
+        let row = client
+            .query_one("SELECT count(*) FROM generate_series(1, 20000)", &[])
+            .await
+            .expect("tvf expansion under raised session limit");
+        let n: i64 = row.get(0);
+        assert_eq!(n, 20_000);
+    }
+
+    /// fix: extended-protocol bound
+    /// parameter payload must be charged in the fast-INSERT paths.
+    /// A single Bind carrying a 200 KB text parameter under a
+    /// 100 KiB session limit was previously admitted (the literal
+    /// template is tiny); it must now be refused with 53200 before
+    /// appending, on the single-execute path. With the guard
+    /// disabled (`SET ... = '0'`) the same Bind succeeds.
+    #[tokio::test]
+    async fn bound_parameter_payload_is_charged_to_memory_limit() {
+        let (client, _server) = setup(100_000).await;
+        client
+            .simple_query("CREATE TABLE bp (s TEXT)")
+            .await
+            .expect("create bp");
+        let big = "x".repeat(200_000);
+        let err = client
+            .execute("INSERT INTO bp VALUES ($1)", &[&big])
+            .await
+            .expect_err("oversized bound parameter must return 53200");
+        assert_eq!(
+            err.code().map(|c| c.code()),
+            Some("53200"),
+            "unexpected error: {err:?}"
+        );
+        let count = client
+            .query_one("SELECT count(*) FROM bp", &[])
+            .await
+            .expect("count after refusal");
+        let n: i64 = count.get(0);
+        assert_eq!(n, 0, "refused INSERT must not append");
+
+        client
+            .simple_query("SET esuyo_query_memory_limit = '0'")
+            .await
+            .expect("SET disable");
+        client
+            .execute("INSERT INTO bp VALUES ($1)", &[&big])
+            .await
+            .expect("insert with guard disabled");
+        let count = client
+            .query_one("SELECT count(*) FROM bp", &[])
+            .await
+            .expect("count after insert");
+        let n: i64 = count.get(0);
+        assert_eq!(n, 1);
+    }
+}
+
+/// MED-1: the dense SAMPLE BY kernel's slot arrays
+/// must be charged to the query-memory budget. A 25ms bucket over
+/// one day sizes `3.456M buckets x 5 accumulators` of slot arrays
+/// (~138 MB) and must fail with 53200 under a 32 MB per-query
+/// limit, while a 1s bucket (~3.5 MB of slots) still fits. The
+/// dense kernel serves disk tables only, hence the disk engine.
+#[test]
+fn dense_sample_by_slot_arrays_are_charged_to_query_memory_limit() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let engine = Engine::open_with_options(
+        dir.path(),
+        EngineOptions {
+            query_memory_limit_bytes: 32 * 1024 * 1024,
+            total_memory_limit_bytes: 0,
+            ..EngineOptions::default()
+        },
+    )
+    .expect("open disk engine");
+    engine
+        .execute("CREATE TABLE s (ts TIMESTAMP, px DOUBLE)")
+        .expect("create");
+    engine
+        .execute(
+            "INSERT INTO s VALUES \
+             ('2024-03-01 00:00:00.001', 1.0), \
+             ('2024-03-01 00:00:00.002', 2.0), \
+             ('2024-03-01 12:34:56.789', 3.0)",
+        )
+        .expect("insert");
+
+    // Coarse buckets fit the budget and answer correctly.
+    assert_eq!(
+        rows(
+            &engine,
+            "SELECT ts, first(px), last(px), min(px), max(px), count(*) FROM s SAMPLE BY 1s"
+        ),
+        2
+    );
+
+    // Dense buckets blow the budget while being built: 53200,
+    // same shape as every other over-limit materialisation.
+    let err = engine
+        .execute(
+            "SELECT ts, first(px), last(px), min(px), max(px), count(*) \
+             FROM s SAMPLE BY 25ms",
+        )
+        .expect_err("dense SAMPLE BY slot arrays must be charged to the limit");
+    match &err {
+        Error::ResultTooLarge(msg) => {
+            assert!(msg.contains("per-query limit"), "unexpected message: {msg}");
+        }
+        other => panic!("expected ResultTooLarge, got {other:?}"),
+    }
+
+    // The engine keeps serving afterwards (charges released).
+    assert_eq!(scalar(&engine, "SELECT count(*) FROM s"), 3);
+}
+
+/// Limits-batch (item 5): `INSERT ... VALUES` literals bypassed the
+/// parser memory budget entirely — the fast-INSERT path appends
+/// typed columns without ever building (or charging) the parser
+/// AST, and `plan_insert` charged nothing. A 50k-row literal INSERT
+/// under a 1 MiB budget must now fail with `ResultTooLarge`
+/// (53200 over the wire) before appending; small inserts and the
+/// same statement under `0 = unlimited` still work.
+#[test]
+fn insert_values_literals_are_charged_to_query_memory_limit() {
+    let engine = Engine::in_memory_with_options(EngineOptions {
+        query_memory_limit_bytes: 1024 * 1024,
+        total_memory_limit_bytes: 0,
+        ..EngineOptions::default()
+    });
+    engine.execute("CREATE TABLE ins (k LONG)").expect("create");
+    let mut big = String::from("INSERT INTO ins VALUES ");
+    for i in 0..50_000i64 {
+        if i > 0 {
+            big.push(',');
+        }
+        big.push_str(&format!("({i})"));
+    }
+    let err = engine
+        .execute(&big)
+        .expect_err("50k-row literal INSERT must exceed a 1 MiB budget");
+    assert!(
+        matches!(err, Error::ResultTooLarge(_)),
+        "expected ResultTooLarge, got {err:?}"
+    );
+    // Nothing was appended, and the engine keeps serving.
+    assert_eq!(scalar(&engine, "SELECT count(*) FROM ins"), 0);
+    engine
+        .execute("INSERT INTO ins VALUES (1), (2), (3)")
+        .expect("small insert under the limit");
+    assert_eq!(scalar(&engine, "SELECT count(*) FROM ins"), 3);
+
+    // 0 = unlimited on this guard too: the same literal size fits.
+    let unguarded = Engine::in_memory_with_options(EngineOptions {
+        query_memory_limit_bytes: 0,
+        total_memory_limit_bytes: 0,
+        ..EngineOptions::default()
+    });
+    unguarded
+        .execute("CREATE TABLE ins (k LONG)")
+        .expect("create");
+    let mut big = String::from("INSERT INTO ins VALUES ");
+    for i in 0..50_000i64 {
+        if i > 0 {
+            big.push(',');
+        }
+        big.push_str(&format!("({i})"));
+    }
+    unguarded.execute(&big).expect("insert with guard disabled");
+    assert_eq!(scalar(&unguarded, "SELECT count(*) FROM ins"), 50_000);
+}
+
+/// Limits-batch (item 5): `CREATE UNIQUE INDEX` retained the whole
+/// encoded key set (`Vec<Vec<u8>>` + sort) uncharged. The inner
+/// scan's charge alone (~640 KB for 20k one-column rows) fits a
+/// 1 MiB budget, so this passed before the fix; scan + keys
+/// (~1.9 MB) must now refuse with `ResultTooLarge`. Under a
+/// generous budget the same index builds (and really is unique).
+#[test]
+fn create_unique_index_key_materialisation_is_charged() {
+    let engine = Engine::in_memory_with_options(EngineOptions {
+        query_memory_limit_bytes: 1024 * 1024,
+        total_memory_limit_bytes: 0,
+        ..EngineOptions::default()
+    });
+    load(&engine, 20_000);
+    let err = engine
+        .execute("CREATE UNIQUE INDEX ml_k_uq ON ml(k)")
+        .expect_err("unique-index key set must exceed a 1 MiB budget");
+    assert!(
+        matches!(err, Error::ResultTooLarge(_)),
+        "expected ResultTooLarge, got {err:?}"
+    );
+
+    let roomy = Engine::in_memory_with_options(EngineOptions {
+        query_memory_limit_bytes: 64 * 1024 * 1024,
+        total_memory_limit_bytes: 0,
+        ..EngineOptions::default()
+    });
+    load(&roomy, 20_000);
+    roomy
+        .execute("CREATE UNIQUE INDEX ml_k_uq ON ml(k)")
+        .expect("unique index under generous budget");
 }

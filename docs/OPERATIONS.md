@@ -117,19 +117,253 @@ sanitised to `[a-z0-9_-]` before rendering.
   writability probe) are O(partitions). Scrape at normal Prometheus
   intervals (≥15 s), not in a tight loop.
 
-## 2. Backup and restore (stopped data directory)
+## 2. Backup and restore (offline, online, incremental, PITR)
 
 Commands (`backup`/`restore` refuse while a server holds the
 data-dir lock — see below; `verify` is read-only):
 
 ```
-esuyo-server admin backup  <data-dir> <dest>
-esuyo-server admin restore <backup-dir> <data-dir>
-esuyo-server admin verify  <backup-dir>
+esuyo-server admin backup  <data-dir> <dest> [--allow-corrupt]
+esuyo-server admin backup  --online <dest> [--addr host:port] [--user name]
+       [--password-file path] [--incremental-from <parent>] [--rate-limit-mb-s <n>]
+       [--allow-corrupt]
+esuyo-server admin restore <backup-dir> <data-dir> [--until <wal_seq> --wal-dir <archive>]
+       [--allow-corrupt]
+esuyo-server admin verify  <backup-dir> [--deep]
 ```
 
 Library equivalents: `esuyo_tsdb::ops::{backup_data_dir,
-restore_backup, verify_backup}`.
+backup_data_dir_allow_corrupt, backup_online, restore_backup,
+restore_backup_allow_corrupt, restore_backup_until,
+restore_backup_until_allow_corrupt, verify_backup, verify_backup_deep,
+archive_wal_segments}`.
+
+`admin backup --online` additionally needs the `pg-client` Cargo
+feature (tokio-postgres wire client; **on by default**). A minimal
+server built with `--no-default-features --features server` excludes
+the client stack and still builds/runs everything else — that one
+command then fails with a clear "built without the pg-client
+feature" error (offline backup/restore/verify and server-side SQL
+`BACKUP TO` are unaffected).
+
+Feature sets verified to compile: the default set
+(`server,pg-client`), `--no-default-features --features server`
+(server without the wire client), `--no-default-features
+--features pg-client` (library only; the client dependency is
+unused without `server`, since the only wire-client call site is
+the server binary), and bare `--no-default-features` (library
+only, no frontends). The shipped `esuyo-server`/`esuyo-gateway`
+binaries require the `server` feature in all cases.
+
+### Online backup (running server)
+
+`admin backup --online <dest>` sends the admin-only SQL statement
+`BACKUP TO '<dest>'` to a running server (`--addr` defaults to
+`127.0.0.1:5432`, `--user` to `esuyo`, password from `--password-file`
+or `ESUYO_PASSWORD`). `<dest>` is a **server-side** path; the backup
+lands on the server host. The statement is node-local and never
+replicated: it works on a follower too (point `--addr` at the
+follower's pg listener; `BACKUP` is leader-bound through the
+gateway, so a gateway address always lands on the leader). Over the
+wire it is authorized against the configured admin user (`42501`
+otherwise) on both the simple and extended protocols. `BACKUP` is
+refused inside an explicit transaction block
+(`BEGIN` … `BACKUP TO` → SQLSTATE `25001`, "BACKUP cannot run inside
+a transaction block", as in PostgreSQL): a backup ships committed
+state only and never staged rows a later `ROLLBACK` would erase;
+the refusal also aborts the enclosing block. Killing the
+`admin backup --online` client does **not** cancel the server-side
+backup — it runs to completion on the server; treat client kill as
+"backup may still appear", not as an abort. Backup trees are
+written with tightened permissions (`0700` directories, `0600`
+files) regardless of the server umask, because a backup is a full
+data copy. Concurrent backups to the *same* destination are
+serialised: exactly one succeeds and the destination stays valid.
+In SQL directly:
+
+```sql
+BACKUP TO 'esuyo-backup-2026-12-13';
+BACKUP TO 'esuyo-backup-ops-2026-12-14' INCREMENTAL FROM 'esuyo-backup-2026-12-13' RATE LIMIT 50;
+```
+
+The cut reuses the replication snapshot (`repl::snapshot`): a brief
+fence picks the blocked-durable WAL seq, sealed/immutable files are
+copied whole, and append-only column files are copied truncated to
+exactly their published visible row counts. Writers keep running
+during the copy phase; the result is the state at exactly the
+recorded `wal_seq`/term in the manifest — never a torn mix. The
+statement returns one row `(dest, wal_seq, term, files, bytes,
+source_corrupt)`: the last column is empty for a clean source and
+carries a visible `source_corrupt:<count>:<files>` marker on an
+`ALLOW CORRUPT` backup (the `admin backup --online` success line
+prints the same marker).
+`--rate-limit-mb-s` throttles the copy (MiB/s, server-side). Progress
+is reported by the library API (`OnlineBackupOptions::progress`),
+not streamed over the wire. A backup killed mid-run has no manifest
+(it is renamed in last) and is refused by `verify`/`restore` as
+incomplete; a failed backup removes everything it created.
+
+Library engines need replication state for the cut: every
+`esuyo-server` disk engine has it; a library engine opened without
+`EngineOptions::replication` gets a clear refusal.
+
+### Corrupt sources: backup refuses, or ships explicitly marked
+
+Before copying, both backup paths check every partition's column
+files against its `.checksums` sidecar (§7.3): each recorded file
+must reach its recorded (checkpointed) length with a matching
+prefix CRC32C. Manifest CRCs alone are self-consistent — they are
+computed from whatever bytes were copied — so without this check a
+damaged source (truncated/zeroed/bit-rotted column file) would be
+backed up silently and even pass `verify --deep`.
+
+- **Offline** (`admin backup`, server stopped) is strict: a recorded
+  file that is shorter, missing, prefix-mismatching, or whose
+  sidecar is malformed refuses the backup **before any destination
+  bytes are written**, naming every offending file, e.g.
+  `backup refused: 1 source column file(s) failed their .checksums
+  sidecar check (2026.12.11/t/qty (shorter than recorded …))`.
+- **Online** checks the staged snapshot bytes with the same rules,
+  and the snapshot capture itself refuses (naming the file) when a
+  column file required by a partition with visible rows is absent
+  from the live tree at the cut. A staged file shorter than
+  recorded is re-checked against the live source file *in the same
+  generation* (append-only prefixes are immutable, so post-cut
+  growth to the recorded length proves a race, while a live file
+  still missing/short/mismatching in that generation is
+  corruption — a column file deleted from the live tree is never
+  silently shipped absent). A live file whose generation was
+  *replaced* after the cut (seal/vacuum flipped `CURRENT`, or the
+  table was dropped) is unverified, never corrupt, so concurrent
+  VACUUM/compaction/DROP of other tables cannot false-refuse a
+  healthy backup. Plain `verify` and `restore` additionally scan
+  the backup's effective file set: a schema-listed column file
+  missing from the backup (e.g. taken before this fix) refuses
+  both, even with no `source_corrupt` mark.
+- Partitions with **no sidecar** (never checkpointed/sealed, pre-F3
+  trees) ship as *unverified* — counted in the offline summary
+  (`source_unverified_partitions=N`) and the server's online-backup
+  source-check log line — never refused for absence alone. A
+  schema-listed column file missing from a partition that carries
+  data (any non-empty column or recorded entry) **is** refused.
+- Verification is prefix-scoped, and the reports say so: a file
+  whose recorded prefix matched but which extends past the
+  recorded checkpoint length (stale sidecar tail / post-cut
+  appends), or which has no sidecar entry at all, counts as
+  **partially verified** (`source_partially_verified_files=N`),
+  with `source_verified_bytes` (bytes actually CRC-verified)
+  against `source_total_bytes` (column bytes examined) in the
+  offline summary, the online source-check log line, and
+  `BackupReport`. `source_verified_files` alone never means the
+  whole file was covered.
+
+To ship a backup of a known-damaged source anyway, pass
+`--allow-corrupt` (offline/online CLI, SQL `BACKUP TO … ALLOW
+CORRUPT`, library `*_allow_corrupt` / `OnlineBackupOptions::allow_corrupt`).
+The backup then completes but is **marked**: the manifest gains one
+`source_corrupt\t<rel> (<detail>)` line per failing file, and
+downstream handling refuses by default — plain `admin verify`
+prints `VERIFY-SOURCE-CORRUPT …` lines and exits 1, `verify --deep`
+fails, and `admin restore` refuses (target untouched) unless
+`--allow-corrupt` is given there too. The offline summary reports
+`source_verified_files=N source_unverified_partitions=N
+source_corrupt_files=K` so scripts can gate on K. Restoring a
+marked backup with `--allow-corrupt` copies the damaged bytes
+exactly as backed up; `admin verify-data` on the restored tree
+(§7.3) then names the same files against their sidecars.
+
+#### Backup parallelism is bounded (`ESUYO_BACKUP_THREADS`)
+
+The parallel source scan, the copy+prefix-verify pass and the
+post-write deep verify run on a dedicated bounded thread pool,
+never on rayon's global all-cores pool: by default
+`min(8, cores/2)` workers (at least 2 on hosts with ≥2 cores), so
+an online backup on a live node cannot saturate every core with
+CRC/SHA-256/copy work and starve foreground INSERTs. Set
+`ESUYO_BACKUP_THREADS=<n>` to override (positive integer, clamped
+to 1..=64; invalid values fall back to the default). Raising it
+speeds large offline backups on an otherwise idle stopped node;
+lowering it (e.g. `2`) minimises interference on a busy live node.
+
+#### Known limit: all-zero columns with no sealed row record
+
+A partition whose every column file is zero-length is
+indistinguishable from an honestly empty partition from the column
+bytes alone, so freshness of the `.checksums` sidecar is what
+normally proves damage (a file shorter than recorded is refused,
+above). One case is now refused explicitly: a **sealed**
+generation whose `.layout` records `body_rows > 0` while no column
+file carries any bytes (e.g. every column zeroed and the sidecar
+removed or regenerated over the emptiness) — an honest empty seal
+records `body_rows = 0` and is never refused. The residual gap,
+documented rather than silently shipped: an **unsealed** (or
+plain-sealed without a `.layout` row record) partition whose every
+column file is zeroed *and* whose sidecar is absent or regenerated
+over the emptiness still verifies as an empty partition, because
+the tree carries no other surviving row-count evidence to refuse
+it by without also refusing legitimately empty partitions. Keep
+sidecars (let checkpoints/seals run) and treat any external
+zeroing of a whole partition's columns as data loss to investigate,
+not as an empty-table signal.
+
+### Incremental backups
+
+`--incremental-from <previous backup>` (or the SQL form) references
+files unchanged since the parent — same size, same source mtime,
+same CRC and (v3 manifests) same SHA-256 — instead of copying them.
+The effective file set of a chain is exactly the **leaf** manifest's
+files, with `reffile` entries resolved to the holding ancestor;
+files that exist only in an ancestor (e.g. a dropped table's
+generation) are never copied on restore. The child manifest carries
+`reffile` entries and an `incr_from` pointer (absolute parent path +
+parent manifest CRC) and the bytes stay in the parent's `data/`.
+Keep the whole chain together; copy/move chains as a unit (a
+sibling-relocation fallback by directory name exists, still
+CRC-checked). Verify/restore resolve the chain and refuse loudly
+(`broken incremental chain …`) on a missing parent, a parent CRC
+mismatch, a referenced file the chain does not hold, or a cycle —
+before touching any target. Anything changed or new is copied.
+
+### Point-in-time recovery (WAL archiving + `--until`)
+
+Run the server with `--archive-wal <dir>` to continuously archive
+WAL segments (sealed segments are immutable; the active segment's
+*valid frame prefix* is re-copied on every cycle as it grows — the
+active segment file is preallocated, so its physical length never
+changes while it grows; each archived copy is length- and
+CRC-checked and published tmp+rename). The archiver records the
+source timeline's lineage id in the archive
+(`.esuyo-wal-lineage`). PITR **refuses a foreign timeline**: if the
+archive's lineage id differs from the base backup's, or the archived
+record at the base seq does not carry the payload CRC the backup
+recorded (`base_crc`), the restore is refused before touching the
+target. (Legacy v2 base backups carry neither lineage nor anchor
+and replay unchecked — a documented limitation; new backups always
+carry both.) Then:
+
+```
+esuyo-server admin restore <online-backup> <new-data-dir> --until <wal_seq> --wal-dir <archive>
+```
+
+restores the base backup and replays archived WAL records
+`base_seq+1 ..= until_seq` through the replication apply path.
+Replay is transaction-atomic: it stops exactly at `until_seq`, and
+an uncommitted transaction's staged rows stay invisible. A missing
+archived record (archive gap) refuses loudly and leaves no
+half-restored tree. `--until` takes a numeric WAL seq only —
+archived WAL records carry no wall-clock commit timestamp, so the
+timestamp form of PITR is not supported. The base backup must
+record `wal_seq` (online/incremental backups do; offline v1 backups
+do not).
+
+### Deep verify
+
+`admin verify --deep` verifies sizes/CRCs/chain as usual, then
+restores into a scratch tree, opens it read-only, and compares
+per-table row counts and content CRCs against the v2 manifest's
+`table` lines. It catches a backup that is CRC-clean but logically
+wrong (e.g. files from two different cuts). The scratch tree is
+removed afterwards.
 
 ### Layout and manifest
 
@@ -140,15 +374,33 @@ A backup is a directory containing:
 <dest>/data/...                   # byte copy of the source tree
 ```
 
-The manifest is tab-separated text:
+The manifest is tab-separated text. Offline backups write v1;
+online/incremental backups write the additive v3 (v1/v2 backups
+still restore and verify in this build; v2 file lines carry no
+SHA-256 and are judged by CRC+size+mtime only):
 
 ```
-esuyo-backup\t1
+esuyo-backup\t1|2|3
 created_unix_ms\t<milliseconds>
-dir\t<escaped relative path>            (one per directory)
-file\t<crc32c hex>\t<bytes>\t<escaped relative path>   (one per file)
+kind\tonline|incremental|offline                  (v2+ only)
+wal_seq\t<n>   term\t<n>                           (v2+ only, online/incr)
+lineage\t<wal lineage id>                          (v3 only, online/incr)
+base_crc\t<crc32c hex of payload of record wal_seq> (v3 only, online/incr)
+mode\t<manual|raft>   node\t<node id>              (v3 only, online/incr)
+table\t<name>\t<rows>\t<content crc32c>            (v2+ only, per table)
+incr_from\t<absolute parent path>\t<parent manifest crc32c>   (incremental only)
+source_corrupt\t<escaped "rel (detail)">        (v3, allow-corrupt backups only)
+dir\t<escaped relative path>                       (one per directory)
+file\t<crc32c hex>\t<bytes>\t<escaped relative path>   (one per file, v1)
+file|reffile\t<crc32c hex>\t<bytes>\t<source mtime ms>\t<escaped path>   (v2)
+file|reffile\t<crc>\t<size>\t<mtime ms>\t<sha256>\t<path>     (v3)
 end\t<file count>\t<total bytes>\t<manifest crc32c>
 ```
+
+v3 plain `verify`/`restore` check the per-file **SHA-256** whenever
+recorded, so a same-size/same-CRC32C content patch (CRC32C is
+linearly patchable) is caught on the default path, not only by
+`--deep`.
 
 The trailing CRC covers every preceding line, so a tampered or
 truncated manifest is detected as well as tampered data files.
@@ -188,17 +440,19 @@ Guarantees:
 
 ### Runbook
 
-1. **Stop the server** serving the data dir (graceful shutdown;
-   confirm the process is gone and the pg port is closed). This is
-   enforced, not just advised: `backup` (source) and `restore`
-   (target) hold the data directory's advisory lock
-   (`<data-dir>/.lock`) for the whole run, and refuse with exit 1
-   while a server holds it. Do not work around the lock (e.g. with
-   a raw file copy against a live dir): column files, the symbol
-   dictionary and WAL segments are updated in place, so a live copy
-   can tear across files and silently produce a backup that
-   verifies (it is self-consistent CRC-wise) yet mixes states.
-   There is no online file-copy backup; see §3.
+1. Pick the path. For a **live** server use `--online` (above) —
+   it never stops writers and cuts at a recorded WAL seq. For a
+   **stopped** directory, stop the server serving the data dir
+   (graceful shutdown; confirm the process is gone and the pg port
+   is closed). The offline path is enforced, not just advised:
+   `backup` (source) and `restore` (target) hold the data
+   directory's advisory lock (`<data-dir>/.lock`) for the whole
+   run, and refuse with exit 1 while a server holds it. Do not work
+   around the lock (e.g. with a raw file copy against a live dir):
+   column files, the symbol dictionary and WAL segments are
+   updated in place, so a live copy can tear across files and
+   silently produce a backup that verifies (it is self-consistent
+   CRC-wise) yet mixes states. Use `--online` for live servers.
 2. Take the backup on the same filesystem if possible (the copy is
    plain file I/O; cross-filesystem works too):
    `esuyo-server admin backup /var/lib/esuyo/data /mnt/backups/esuyo-2026-12-13`
@@ -217,9 +471,9 @@ Guarantees:
 
 The offline `backup`/`restore` path is stopped-directory only: it
 holds the source/target advisory lock and refuses a live directory
-(§2 runbook step 1, §3). There is deliberately **no online file-copy
-backup**. A "backup under load" is therefore produced in one of two
-ways, both covered by `tests/backup_offline.rs` and
+(§2 runbook step 1). A "backup under load" is produced by the
+online path (or the equivalent replication snapshot), covered by
+`tests/backup_online.rs`, `tests/backup_offline.rs` and
 `tests/backup_snapshot.rs`:
 
 1. **Standalone / stopped directory.** Run the mixed load
@@ -229,7 +483,13 @@ ways, both covered by `tests/backup_offline.rs` and
    *prefix* of the committed statement history. A raw copy of the
    live tree is **not** supported and can tear across column files,
    the symbol dictionary and the WAL even when its own CRC passes.
-2. **Replication leader (online).** `repl::snapshot::create_snapshot`
+2. **Online backup (running server).** `admin backup --online`
+   (SQL `BACKUP TO`) reuses the replication snapshot cut below and
+   ships it as a v3 backup at a recorded `wal_seq`: writers keep
+   running, append-only files are copied only to their visible
+   prefixes, and the restored tree equals exactly the WAL prefix
+   state at that seq (see the limits below).
+3. **Replication leader (snapshot).** `repl::snapshot::create_snapshot`
    takes the snapshot gate + repl write lock, so it cuts at a
    statement boundary while writes continue. Its manifest `seq` is
    the *blocked-durable* applied seq (never past an open COPY's first
@@ -320,9 +580,16 @@ do not edit it in place.
 
 ### Raft / replication cautions
 
-The backup contains everything in the data dir except the `.lock`
-file, including `.repl_state`, the WAL directory and any Raft state
-files. Restoring
+An **offline** backup contains everything in the data dir except
+the `.lock` file, including `.repl_state`, the WAL directory and
+any Raft state files. An **online** backup ships the data tree
+only (committed state at `wal_seq`; no WAL), and restore seeds a
+fresh `.repl_state` with `applied_seq`/`synced_seq`/`last_write_seq`
+= the backup `wal_seq`, the snapshot base (`snap_base_*`) at the
+same seq, and the source WAL lineage — deliberately without copied
+`mode`/`node_id` lines, so the restored tree reports the recovered
+position instead of seq 0 and joins under its own configured
+identity. Restoring
 is therefore "rewind this node to the backed-up state", perfect for
 disaster recovery of a whole cluster taken while stopped. For
 re-joining a *live* cluster, prefer a fresh data dir and let
@@ -332,20 +599,106 @@ lineage, which Raft/mode discipline may (rightly) reject or, worse,
 diverge. When in doubt: whole-cluster stop → backup → whole-cluster
 restore.
 
-## 3. Why there is no online backup
+### Restoring one cluster node from an online backup
 
-The replication snapshot machinery (`repl::snapshot`) exists to
-install a leader snapshot *over* a follower's root under the
-snapshot gate — it swaps the directory tree wholesale. It is not a
-safe or simple "copy the live tree" primitive: column files are
-memory-mapped and appended in place, and no existing code path
-produces a consistent live file copy. Rather than improvise one,
-backup is defined strictly for stopped directories, where the copy
-is trivially consistent — and the data-dir advisory lock enforces
-that definition: `backup`/`restore` refuse to run against a
-directory a server currently holds. If downtime must shrink, stop
-writers, stop the server, backup, restart — the copy is fast local
-file I/O.
+An online backup ships the data tree only; restore seeds a
+`.repl_state` anchored at the backup's `wal_seq` (applied seq =
+snapshot base, carrying the source lineage id but no copied
+mode/node identity), so a restored tree is that node's data *as of*
+`wal_seq` under its own configured identity. To rebuild one
+member without stopping the cluster:
+
+1. Take (or reuse) an online backup from any live node — prefer a
+   follower (`--online --addr <follower-pg>`), so the leader is not
+   the one paying the copy. The manifest records `wal_seq`/`term`.
+2. Stop only the node being rebuilt. Restore the backup into its
+   (emptied) data dir, or into a fresh dir if the old one is
+   corrupt: `admin restore <backup> <data-dir>`.
+3. Start the node with its normal replication flags (`--follow
+   <leader-repl>` for manual mode, or its usual `--raft-peer`
+   set). Its persisted applied seq is the backup's `wal_seq`; the
+   normal snapshot/WAL catch-up replays everything after it and
+   the node converges. If the leader has already compacted past
+   `wal_seq + 1`, catch-up falls back to a fresh snapshot, as usual.
+4. Verify convergence (`SHOW esuyo_status`, applied seq == leader,
+   row counts) before returning the node to service.
+
+**Bootstrapping a brand-new Raft cluster from an online backup.**
+Exact supported procedure (all steps with the server stopped on the
+new nodes; fresh node ids are fine — identity comes from the new
+nodes' Raft configuration, never from the backup):
+
+1. Take an online backup from any node of the old cluster (leader or
+   follower; verify it without `--allow-corrupt` marks, §2 above).
+2. Restore it into each new node's fresh data dir
+   (`admin restore <backup> <data-dir>`); or restore into just the
+   first node and start the others empty — both converge (step 4).
+3. Start all nodes with the **new** peer set (their usual
+   `--raft-peer` flags / Raft config, e.g. ids 21/22/23). The
+   restored node recognizes the restored-backup shape (empty WAL,
+   `applied_seq` == the seeded snapshot base, no Raft meta coverage
+   yet) and seeds its log base at `wal_seq`: WAL floor reset to
+   `wal_seq`, base log id recorded as purged/snapshot/committed —
+   **and** the configured peer set persisted as its voting
+   membership plus an uncommitted vote for itself in the backup
+   term. (Membership seeding is load-bearing: Openraft treats any
+   node carrying a log id as already initialized, so the normal
+   bootstrap `initialize()` is skipped; without a persisted
+   membership the restored node would be a voteless learner that can
+   never campaign and no leader would ever be elected.)
+4. The restored node campaigns at `term + 1`, wins over empty peers
+   (longer log), and heals followers that cannot match the base by
+   snapshot install; new entries append at `wal_seq + 1` everywhere.
+   In manual (non-Raft) mode the same shape is handled at engine
+   startup: an empty WAL whose `applied_seq` equals its snapshot
+   base has its floor reset to that base, so the leader's tail
+   records starting at `wal_seq + 1` append normally instead of
+   failing as a log gap forever (follower-backup restores must not
+   freeze at the backup seq).
+5. Verify before trusting it: a leader is elected, a probe write
+   replicates to all nodes, `SHOW esuyo_status` applied seqs agree,
+   and a table dump equals the backup's state (plus the probe).
+   Kill and restart one node: it rejoins from the same base/tail
+   without operator action.
+
+This seeding runs only for that exact shape — a node that already
+has log history or Raft meta coverage is untouched.
+
+Do **not** start the restored copy *beside* its still-live original
+as an additional node: it shares node identity/lineage. Replace
+the original node with the restored copy, or give it a fresh
+identity and let it bootstrap empty.
+
+## 3. How online backup stays consistent
+
+A running server's column files are memory-mapped and appended in
+place, so a naive file copy can tear across files and mix states
+that never coexisted. The online path therefore does not copy the
+live tree directly: `backup_online` reuses the replication
+snapshot cut (`repl::snapshot::create_snapshot_opts`). A brief
+fence (snapshot gate + repl write lock) picks the blocked-durable
+WAL seq; sealed partitions are immutable and copied whole;
+append-only files are copied truncated to exactly their published
+visible row counts at that seq. For a *backup* (unlike a replication
+snapshot meant for replay) open-transaction staging is excluded
+entirely: the ship loop takes only committed state, and superseded
+layout generations (`gen-*` dirs no longer pointed to by `CURRENT`
+at the cut) are skipped rather than treated as corruption — so
+backups under mixed load, and after `ALTER TABLE` on clustered
+tables, succeed instead of failing on transient files. The copy
+phase then runs
+with writers live (only the seal-publish guard + catalog read
+guard held), is paceable (`--rate-limit-mb-s`) and cancellable, and
+the shipped bytes are re-CRC'd (and SHA-256'd) into a v3 manifest
+recording `wal_seq`/`term`, the WAL lineage id and base record
+CRC, and per-table logical stats. The manifest is
+renamed in last, so an interrupted backup is detectably incomplete
+rather than silently wrong. Orphan staging trees left by a killed
+backup (`<dest-parent>/.<name>.staging-<pid>-…`) are swept on the
+next backup when their pid is dead. The offline path is unchanged and
+still requires a stopped directory (data-dir lock enforced);
+restore/verify accept v1 (offline), v2 and v3
+(online/incremental) manifests.
 
 ## 4. Upgrades: data written by an earlier build
 
@@ -408,6 +761,10 @@ marker; a marker this build cannot read is a hard refusal. See
 - Column files, symbol dictionaries, `CURRENT`/generation directories,
   `.attrs`, sealed clustered partitions, `.deleted` bitmaps and
   `.layout` descriptors are read unchanged.
+- `.checksums` sidecars (§7.3): an older directory has none and is
+  treated as unverified (bit-rot detection simply inactive) until
+  the next checkpoint/publish/sync writes one. No migration step;
+  see `UPGRADING.md`.
 - `.repl_state`: unknown keys are ignored and missing keys take their
   zero/default value. An old state has no `synced_seq`, so the new
   build starts with `replay_floor = 0` and replays the whole WAL;
@@ -436,8 +793,8 @@ will be refused until it is upgraded.
 ### Serial sequences: gaps are normal (no gapless mode)
 
 A `SERIAL` / `BIGSERIAL` / `SMALLSERIAL` column is backed by an owned
-sequence whose durable high-water lives in `<data-root>/.seq` (design
-`NUMERIC-TYPES.md` §10, decision D7). The leader allocates in blocks of
+sequence whose durable high-water lives in `<data-root>/.seq`. The
+leader allocates in blocks of
 **1024**: reserving a block advances the persisted high-water and fsyncs
 `.seq` (temp file + fsync + rename + parent-dir sync) **before** any value
 from that block is handed to a client. WAL `SeqAlloc` records then apply
@@ -467,50 +824,33 @@ with absolute max-set semantics. Consequences for operators:
   (§4): an older binary cannot decode the numeric typmods, the newer WAL
   record kinds, or the `.seq` state.
 
-### Verification performed
+### Checking this yourself after an upgrade
 
-The matrix above was exercised on the Linux test node against
-binaries built from commits `937cef7`, `1c789a0` and `59c4117`: each
-created a directory with SQL and COPY (all fixed types, clustered
-and sealed tables, DELETEs, ALTER/RENAME, serial/numeric where the
-build supported them, and a transaction left open at an unclean
-`kill -9`), the current build reopened it and every row compared
-equal, and writes continued and survived a second restart. Both
-mixed-version leader/follower directions were checked: with the v3
-handshake bump they refuse the peer at connect time (the follower
-applies no records at all) instead of the v2 behaviour where an old
-follower silently skipped new-kind records and diverged.
-`tests/upgrade_compat.rs` and the
-`undecodable_record_poisons_node_and_explains_upgrade` unit test
-guard the on-disk contract and the refusal behaviour.
+Stop every node, install the new build everywhere, then (per
+[UPGRADING.md](UPGRADING.md)): start the new build on the old
+directory, confirm row counts and a representative ordered
+`SELECT` match your pre-upgrade snapshot, run
+`admin verify-data`, and only then resume writes. A peer on a
+different replication protocol version is refused at connect time
+(the follower applies no records), and a record this build cannot
+decode poisons the follower with an explanation instead of being
+silently skipped.
 
 ## 5. Allocator / RSS tuning
 
-`esuyo-server` does **not** set a glibc arena limit by default. A
-30-minute soak against the same workload showed that a startup
-`mallopt(M_ARENA_MAX, 2)` cut anonymous RSS about 4x (287 MB vs
-1.17 GB at 30 min, with the same ~59 MB dataset), so arena retention
-is real: glibc keeps a heap of freed pages per concurrently
-allocating thread. Column-file pages are file-backed (mmap), count
-in RSS but are reclaimable, and are not part of this effect.
+`esuyo-server` does **not** set a glibc arena limit by default.
+Arena retention is real: glibc keeps a heap of freed pages per
+concurrently allocating thread, so anonymous RSS can stay well
+above the live working set after a peak. Column-file pages are
+file-backed (mmap), count in RSS but are reclaimable, and are not
+part of this effect.
 
-However, a cap is **not applied** because it costs throughput where
-it matters. Through the PG wire on a 20M-row `trades` / 2M-row
-`quotes` dataset, six query shapes at 1 and 8 clients plus 32-client
-INSERTs were measured for caps 2/4/8/16 and uncapped, three
-alternating repetitions, `flock -x`, medians relative to uncapped:
-
-| cap | worst shape | throughput vs uncapped |
-|---|---|---|
-| 2 | window, 8 clients | 0.18x |
-| 4 | window, 8 clients | 0.39x |
-| 8 | window, 8 clients | 0.64x |
-| 16 | SAMPLE BY, 1 client | 0.87x |
-
-No cap kept every shape within 3% of uncapped, so capping is not
-recommended: two arenas serialise allocation across the 8 client /
-32 insert threads. The earlier claim that the cap was free was based
-on a small fixed dataset without parallel scans and is withdrawn.
+A cap is **not applied** because it costs throughput where it
+matters: with few arenas, allocation serialises across the many
+concurrently running client/insert threads, and parallel scan
+shapes suffer most. Capping is therefore an operator trade-off
+(lower RSS, lower peak throughput), not a free win; measure it
+against your own workload before adopting it.
 
 **Operator override.** `MALLOC_ARENA_MAX` is still honoured natively
 by glibc, so an operator who prefers lower RSS over peak throughput
@@ -578,5 +918,185 @@ Operational rules:
   vanished still lists with 0 bytes so the damage stays visible.
 - Journal recovery at open rolls interrupted moves forward (COMMIT
   journal present) or back (no COMMIT); a corrupt journal refuses the
-  open with the exact file named — repair by restoring the recorded
+open with the exact file named — repair by restoring the recorded
   tier roots, then restart (recovery is idempotent).
+
+## 7. Durability guarantees
+
+This section is the contract for what a client acknowledgement
+(or an apparently successful query) means under power loss. It
+covers the WAL modes (`--wal-sync`), the manual-replication ack
+modes (`--ack-mode`), Raft, the no-WAL standalone paths, directory
+fsyncs at publish points, and bit-rot detection in checkpointed
+column files.
+
+### 7.1 What an ack means: `--wal-sync` × `--ack-mode`
+
+`--wal-sync` sets when WAL appends reach stable storage. `always`
+fsyncs per append. `batch` (the default) is group commit: the
+first committer that finds no fsync in flight starts one
+immediately (no coalescing delay); committers arriving during the
+wave wait and are released only when their sequence is durable —
+an append still returns only once its bytes are synced, so `batch`
+has the **same** guarantee as `always`, with better throughput
+under concurrency. `none` writes without fsyncing.
+
+`--ack-mode local` (default) acks the client once the leader's own
+append returns. `--ack-mode replicas=N` additionally waits until
+N manual replicas have acked progress; a replica acks only after
+its WAL append has been synced through (same group-commit wait)
+and applied — a replica never acks bytes that are merely written
+to its OS. If the WAL layer records a genuine fsync failure
+(sticky sync error), further appends are **refused** with an error
+until the sync succeeds or the node restarts: the node stops
+acking rather than acking unsynced data.
+
+| `--wal-sync` | `--ack-mode` | Power-loss guarantee for an acked statement |
+|---|---|---|
+| `always` | `local` | **Durable.** Survives on the leader. |
+| `batch` | `local` | **Durable.** Same as `always` (group commit). |
+| `none` | `local` | **None.** Acked after `write()` only; statements may be lost or torn (recovery truncates a torn WAL tail by CRC/length, so loss is silent). Do not use where durability matters. |
+| `always` / `batch` | `replicas=N` | **Durable on N+1 nodes**, provided every counted replica also runs `always`/`batch`. A replica running `none` acks unsynced bytes and silently downgrades the guarantee to its row above — keep replica `--wal-sync` at `batch` or `always`. |
+| `none` | `replicas=N` | **None**, despite N: neither side fsyncs before acking. |
+| Raft (manual ack modes refused) | — | **Quorum-durable.** `--wal-sync none` and `--ack-mode replicas=N` are refused at startup in Raft mode. Under `always` and `batch` alike, entries are fsynced before they count toward a quorum, so an acked statement is committed by a majority and survives minority loss. |
+
+Unacked statements have no guarantee in any mode: they may or may
+not be present after recovery, but a single statement is never
+partially applied (WAL frames are CRC-framed and statement batches
+are crash-atomic).
+
+Standalone (no-WAL) COPY follows the journal path: segment fsyncs
+plus a journal COMMIT fsync precede the ack, and a deferred
+live-file sync failure after that point reports *committed* (the
+journal is retained for redo on restart and writes are banned
+until then) rather than erroring a statement that will in fact
+survive. In **library mode without a WAL**, `Table::append` alone
+does not fsync column files — acked rows can be lost or torn on
+power loss (torn tails reconcile by length on reopen). Call
+`Table::sync()` (alias of `flush()`) after appends whose survival
+matters; see the crate-level docs in `src/lib.rs`.
+
+### 7.2 Directory fsyncs at publish points
+
+A file rename/truncate is only power-loss durable once its parent
+directory is fsynced. Outcome-deciding publish points therefore
+fsync the directory **strictly** (errors propagate; the operation
+fails loud or bans writes rather than reporting success): schema
+and attribute atomic writes, ALTER journal write and removal,
+cluster-config and `CURRENT` generation flips, primary-key file
+publishes, segment publish after segment fsync, COPY journal
+discard, DROP config removals, view/index stores, generation
+removal on rollback, and the live-partition deferred sync
+(including the `.checksums` sidecar write in §7.3).
+
+A few sites remain best-effort by design; each is idempotent or
+covered by a strict sync elsewhere, so a lost directory update
+cannot change an outcome:
+
+- **Recovery cleanup** (journal deletes, orphan/generation GC,
+  withdrawn-segment cleanup): whatever the crash resurrects is
+  re-collected at the next open.
+- **Post-publish journal removals**: the publish itself was
+  strict-synced first; a resurrected journal replays as an
+  idempotent roll-forward/redo to the same outcome.
+- **Merge zero-copy renames**: covered by the strict deferred
+  sync/checkpoint that follows, plus the redo journal.
+- **`.layout` descriptors**: re-derivable from the generation
+  directories; inconsistency is healed by derivation.
+
+Residual risk, stated plainly: a small number of catalog-metadata
+writes still use best-effort directory syncs. In the worst case a
+crash loses a just-created catalog object (view/index definition)
+while its data survives — recreate the object; table data is not
+affected.
+
+Checkpoint syncs: the checkpoint that advances the
+`synced_seq` watermark syncs **exactly the data tree** (every
+regular file under the data root, then directories deepest-first)
+instead of `syncfs`-ing the whole filesystem — a whole-filesystem
+sync flushes unrelated processes' dirty pages on a shared host
+and can stall a writer after a large
+COPY. The throttled *periodic* checkpoint (the replay-tail bound
+on the leader write path) runs on a detached thread and certifies
+at most the `applied_seq` sampled when it started, so INSERTs
+never wait on it; apply-time durability checkpoints (schema
+epochs, DELETE/UPDATE commits, drops) remain synchronous. This includes the
+inherent one-follower-fsync-per-row cost of
+`--ack-mode replicas=1` for synchronous clients.
+
+### 7.3 Bit-rot detection in checkpointed column files
+
+Torn writes are reconciled by length/CRC framing, but silent
+bit rot inside an already-checkpointed (closed) partition's
+column files has no framing to catch it. Each raw partition
+generation therefore carries a `.checksums` sidecar in its
+storage directory: a `# esuyo-checksums v1` header, one
+`<name> <len> <crc32c-hex>` line per fixed/variable column file
+(including `~var` blob files; tombstone `.del-*.bm` files are
+excluded — they are already CRC-checked via the `.deleted`
+pointer), and a `#end <crc>` trailer over all preceding bytes so
+sidecar corruption itself is detected. The sidecar is written
+atomically (temp + fsync + rename + directory fsync) at
+checkpoint, at generation publish, and at deferred live sync.
+Compressed partitions keep their container CRCs instead and need
+no sidecar. Pre-existing directories without a sidecar are
+*unverified* (no format-version bump; the file is purely
+additive — see `UPGRADING.md`).
+
+Enforcement, in order:
+
+1. **Recovery** verifies the sidecar before truncating files to
+   their shortest column length. A CRC mismatch over the recorded
+   length refuses the partition: it is skipped byte-for-byte
+   untouched (with a startup warning) while every other partition
+   opens normally. A file *longer* than recorded (live appends
+   after the checkpoint) verifies its recorded prefix; the tail
+   is the live append region. A file *shorter* than recorded is
+   treated as stale-from-truncation (recovery truncation plus WAL
+   replay re-land the rows). A malformed sidecar (bad trailer,
+   unparseable line) is a hard refusal.
+2. **Scans** refuse instead of serving wrong bytes: the partition
+   carries its recovery-time verdict, and a failed CRC surfaces
+   as `CorruptColumnFile` (SQLSTATE `XX001`; WAL corruption is
+   `XX002`, `CorruptLog`) on the read path. Bit rot that occurs
+   *while the server is running* is not re-checked per query —
+   use the two verifiers below.
+3. **`VERIFY TABLE <name>`** (SQL, always fresh): per-partition,
+   per-column status — `ok`, `ok-prefix` (longer than recorded,
+   prefix verified), `mismatch`, `shorter-than-recorded`,
+   `unverified` (no sidecar), `missing-file`, `sidecar-corrupt`,
+   or `in-memory`. Read-only; modifies nothing.
+4. **`esuyo-server admin verify-data <data-dir>`**: the same check
+   offline over the whole tree, pure read (no lock, no recovery).
+   Exit 0 = clean (sidecar-less partitions report `NO-SIDECAR
+   unverified`), 1 = any mismatch or corrupt sidecar, 2 = usage
+   error. Run it after suspected media errors and before trusting
+   a restored directory.
+
+Torn-tail healing (startup replay only): when WAL overlap
+verification finds a divergently torn append tail above the
+replay floor, replay truncates the partition to the record start
+and re-lands the record from the WAL. The live replication stream
+never heals silently — divergence there refuses loudly. One
+corner remains boot-refusing by design: corruption inside the
+checkpointed prefix of a partition *with* a sidecar. Remedy: stop
+the server, delete the affected partition's `.checksums`, and
+restart — recovery falls back to unverified length-based
+truncation and WAL replay heals the tail (a new sidecar is
+written at the next checkpoint). Prefer restoring from backup:
+deleting the sidecar trades detection for availability, and
+prefix rot would then pass silently.
+
+Tombstone/update pointer deferral: a live pointer whose
+`snapshot_end` exceeds the recovered physical rows is normally a
+hard boot refusal — silently dropping it would resurrect acked
+deletions. One crash shape is exempted when a WAL sits beside
+the data root: a power loss mid-DROP (`remove_dir_all` of the
+partition directories, before the drop is journaled) can leave
+`.deleted` behind after the column files are gone. In that case
+recovery *defers* validation to WAL replay, which re-applies the
+resolving DROP/DELETE record; handle seeding likewise skips the
+pointer with a warning, so the boot succeeds and access to the
+affected partition fences loudly per-query if replay never
+resolves it. WAL-less standalone directories keep the hard
+refusal unchanged.

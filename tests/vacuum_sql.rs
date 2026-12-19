@@ -35,6 +35,30 @@ fn text_rows(engine: &Engine, sql: &str) -> Vec<Vec<Option<String>>> {
     }
 }
 
+/// L2-6: `VACUUM` followed by `(`
+/// with no closing paren panicked the parser (`slice index starts
+/// at 2 but ends at 1` in `skip_balanced` handling) — found by
+/// coverage-guided fuzzing. The wire contained it per-connection
+/// (`XX000`), but the build aborts on panic, so it had to be a clean
+/// parse error. All unterminated shapes must error with `42601`
+/// and the engine must keep serving afterwards.
+#[test]
+fn unterminated_vacuum_options_error_cleanly() {
+    let engine = Engine::in_memory();
+    for sql in ["VACUUM\n(", "VACUUM (", "VACUUM (FULL", "\nVACUUM("] {
+        let err = engine.execute(sql).expect_err(&format!(
+            "{sql:?} must be a parse error, not a panic/success"
+        ));
+        assert!(
+            matches!(err, esuyo_tsdb::Error::Parse(_)),
+            "{sql:?}: expected Parse error, got {err:?}"
+        );
+    }
+    // Engine still alive and well-formed VACUUM works.
+    assert_eq!(text_rows(&engine, "SELECT 1 AS one").len(), 1);
+    let _ = ok(&engine, "VACUUM");
+}
+
 fn live_gen(root: &Path, date: &str, table: &str) -> PathBuf {
     let part = root.join(date).join(table);
     // Open (never sealed/vacuumed) partitions have no generation
@@ -488,6 +512,32 @@ fn vacuum_insert_during_build_tail_merges() {
     assert_eq!(rows.len(), 51, "50 survivors + tail-merged insert");
     assert_eq!(rows.last().expect("last")[0].as_deref(), Some("1000"));
     assert!(!root.join("2026.12.11").join("t").join(".deleted").exists());
+}
+
+/// L2-6: malformed `VACUUM (` must be a clean parse error, not the
+/// `slice index starts at 2 but ends at 1` panic the sql_parser fuzz
+/// target found (which aborts the process under panic=abort). The
+/// balanced forms stay accepted.
+#[test]
+fn vacuum_unterminated_options_error_cleanly() {
+    let _g = hook_lock();
+    let engine = Engine::in_memory();
+    ok(&engine, "CREATE TABLE t (ts TIMESTAMP, n LONG)");
+    for sql in ["VACUUM\n(", "VACUUM (", "VACUUM (FULL", "\nVACUUM("] {
+        let err = engine
+            .execute(sql)
+            .expect_err(&format!("{sql:?} must error, not panic/succeed"));
+        assert!(
+            format!("{err}")
+                .to_lowercase()
+                .contains("unterminated vacuum"),
+            "{sql:?}: got {err:?}"
+        );
+    }
+    // Balanced option groups still parse (in-memory vacuum is a no-op).
+    ok(&engine, "VACUUM (FULL) t");
+    ok(&engine, "VACUUM (ANALYZE) t");
+    ok(&engine, "VACUUM t");
 }
 
 #[test]

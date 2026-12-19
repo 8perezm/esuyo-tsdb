@@ -1,0 +1,57 @@
+SPEED_START Fri Dec 18 10:41:47 AM UTC 2026 load: 10:41:47 up 3 days, 13:12, 11 users,  load average: 2.33, 3.18, 2.88
+RESULT label=fixed-1 bin=bench secs=5.250 rows/s=3809.4 count=20000 load1=1.33 load_ok=True run=0
+RESULT label=main-1 bin=bench secs=5.089 rows/s=3929.9 count=20000 load1=1.55 load_ok=True run=1
+RESULT label=fixed-2 bin=bench secs=5.161 rows/s=3875.3 count=20000 load1=1.46 load_ok=True run=2
+RESULT label=main-2 bin=bench secs=5.285 rows/s=3784.5 count=20000 load1=1.75 load_ok=True run=3
+RESULT label=fixed-3 bin=bench secs=5.193 rows/s=3851.0 count=20000 load1=1.69 load_ok=True run=4
+RESULT label=main-3 bin=bench secs=5.115 rows/s=3910.2 count=20000 load1=1.63 load_ok=True run=5
+RESULT label=fixed-4 bin=bench secs=5.169 rows/s=3869.1 count=20000 load1=1.58 load_ok=True run=6
+RESULT label=main-4 bin=bench secs=5.128 rows/s=3899.8 count=20000 load1=1.61 load_ok=True run=7
+RESULT label=fixed-5 bin=bench secs=5.171 rows/s=3867.5 count=20000 load1=1.64 load_ok=True run=8
+RESULT label=main-5 bin=bench secs=5.134 rows/s=3895.5 count=20000 load1=1.47 load_ok=True run=9
+RESULT label=fixed-6 bin=bench secs=5.188 rows/s=3855.1 count=20000 load1=1.51 load_ok=True run=10
+RESULT label=main-6 bin=bench secs=5.245 rows/s=3813.5 count=20000 load1=1.71 load_ok=True run=11
+RESULT label=fixed-7 bin=bench secs=5.140 rows/s=3890.9 count=20000 load1=1.74 load_ok=True run=12
+RESULT label=main-7 bin=bench secs=5.130 rows/s=3899.0 count=20000 load1=1.68 load_ok=True run=13
+RESULT label=ctl-main-a bin=bench secs=5.121 rows/s=3905.4 count=20000 load1=1.70 load_ok=True run=14
+RESULT label=ctl-main-b bin=bench secs=5.105 rows/s=3917.7 count=20000 load1=1.73 load_ok=True run=15
+SPEED_DONE
+RC replicas2=0 Fri Dec 18 10:47:22 AM UTC 2026
+RESULT label=fixed-1 bin=bench secs=2.651 rows/s=7543.0 count=20000 load1=1.24 load_ok=True run=0
+RESULT label=main-1 bin=bench secs=2.716 rows/s=7364.2 count=20000 load1=1.30 load_ok=True run=1
+RESULT label=fixed-2 bin=bench secs=2.585 rows/s=7735.5 count=20000 load1=1.30 load_ok=True run=2
+RESULT label=main-2 bin=bench secs=2.653 rows/s=7538.9 count=20000 load1=1.28 load_ok=True run=3
+RESULT label=fixed-3 bin=bench secs=2.561 rows/s=7809.9 count=20000 load1=1.28 load_ok=True run=4
+RESULT label=main-3 bin=bench secs=2.664 rows/s=7506.9 count=20000 load1=1.25 load_ok=True run=5
+RESULT label=fixed-4 bin=bench secs=2.568 rows/s=7788.9 count=20000 load1=1.39 load_ok=True run=6
+RESULT label=main-4 bin=bench secs=2.586 rows/s=7733.8 count=20000 load1=1.39 load_ok=True run=7
+RESULT label=fixed-5 bin=bench secs=2.630 rows/s=7604.6 count=20000 load1=1.44 load_ok=True run=8
+RESULT label=main-5 bin=bench secs=2.685 rows/s=7449.6 count=20000 load1=1.49 load_ok=True run=9
+RESULT label=fixed-6 bin=bench secs=2.625 rows/s=7618.3 count=20000 load1=1.49 load_ok=True run=10
+RESULT label=main-6 bin=bench secs=2.636 rows/s=7587.3 count=20000 load1=1.45 load_ok=True run=11
+RESULT label=fixed-7 bin=bench secs=2.551 rows/s=7839.5 count=20000 load1=1.45 load_ok=True run=12
+RESULT label=main-7 bin=bench secs=2.594 rows/s=7709.3 count=20000 load1=1.41 load_ok=True run=13
+RESULT label=ctl-main-a bin=bench secs=2.609 rows/s=7666.7 count=20000 load1=1.46 load_ok=True run=14
+RESULT label=ctl-main-b bin=bench secs=2.639 rows/s=7579.1 count=20000 load1=1.46 load_ok=True run=15
+SPEED_DONE
+RC replicas1=0 Fri Dec 18 10:52:09 AM UTC 2026
+SPEED_DONE2 Fri Dec 18 10:52:09 AM UTC 2026
+START Fri Dec 18 10:52:24 AM UTC 2026 load: 10:52:24 up 3 days, 13:23, 12 users,  load average: 1.41, 1.58, 2.11
+RESULT label=fixed-1 bin=bench secs=6.030 rows/s=7462.8 count=45000 load1=1.42 load_ok=True run=0
+RESULT label=main-1 bin=bench secs=5.885 rows/s=7646.2 count=45000 load1=1.46 load_ok=True run=1
+RESULT label=fixed-2 bin=bench secs=6.185 rows/s=7275.5 count=45000 load1=1.43 load_ok=True run=2
+RESULT label=main-2 bin=bench secs=6.112 rows/s=7362.2 count=45000 load1=1.36 load_ok=True run=3
+RESULT label=fixed-3 bin=bench secs=6.132 rows/s=7338.2 count=45000 load1=1.33 load_ok=True run=4
+RESULT label=main-3 bin=bench secs=6.036 rows/s=7455.2 count=45000 load1=1.30 load_ok=True run=5
+RESULT label=fixed-4 bin=bench secs=5.937 rows/s=7579.5 count=45000 load1=1.26 load_ok=True run=6
+RESULT label=main-4 bin=bench secs=5.941 rows/s=7574.6 count=45000 load1=1.24 load_ok=True run=7
+RESULT label=fixed-5 bin=bench secs=6.000 rows/s=7500.6 count=45000 load1=1.22 load_ok=True run=8
+RESULT label=main-5 bin=bench secs=6.122 rows/s=7351.1 count=45000 load1=1.20 load_ok=True run=9
+RESULT label=fixed-6 bin=bench secs=5.962 rows/s=7547.2 count=45000 load1=1.24 load_ok=True run=10
+RESULT label=main-6 bin=bench secs=5.814 rows/s=7740.2 count=45000 load1=1.22 load_ok=True run=11
+RESULT label=fixed-7 bin=bench secs=5.874 rows/s=7660.5 count=45000 load1=1.21 load_ok=True run=12
+RESULT label=main-7 bin=bench secs=5.940 rows/s=7576.1 count=45000 load1=1.25 load_ok=True run=13
+RESULT label=ctl-main-a bin=bench secs=6.127 rows/s=7344.6 count=45000 load1=1.23 load_ok=True run=14
+RESULT label=ctl-main-b bin=bench secs=6.068 rows/s=7415.7 count=45000 load1=1.29 load_ok=True run=15
+SPEED_DONE
+RC replicas1b=0 Fri Dec 18 10:57:52 AM UTC 2026

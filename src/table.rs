@@ -31,7 +31,7 @@ use crate::types::{
 
 /// Buffered append handles for one partition being written.
 #[derive(Debug)]
-struct PartitionWriter {
+pub(crate) struct PartitionWriter {
     columns: Vec<BufWriter<File>>,
     /// Blob writer for variable numeric columns (`None` for fixed
     /// columns); paired with `columns[i]` = offsets file (design §5.4).
@@ -152,7 +152,7 @@ impl PartitionWriter {
     /// Blob bytes go first: an offsets entry that becomes visible before
     /// its record would make a reader map a blob shorter than the span
     /// the offsets claim (design §5.4).
-    fn flush_buffers(&mut self) -> Result<()> {
+    pub(crate) fn flush_buffers(&mut self) -> Result<()> {
         for blob in self.var_blobs.iter_mut().flatten() {
             blob.flush()?;
         }
@@ -567,7 +567,7 @@ fn read_ts_tail(path: &std::path::Path) -> Option<Vec<i64>> {
 /// `Table::flush` fsyncs them even though no handle is cached
 /// (eviction itself deliberately does not fsync — see there).
 #[derive(Debug, Default)]
-struct WritersState {
+pub(crate) struct WritersState {
     map: HashMap<Date, PartitionWriter>,
     last_used: HashMap<Date, u64>,
     clock: u64,
@@ -618,7 +618,7 @@ impl WritersState {
         self.touch(date);
     }
 
-    fn remove(&mut self, date: Date) -> Option<PartitionWriter> {
+    pub(crate) fn remove(&mut self, date: Date) -> Option<PartitionWriter> {
         let writer = self.map.remove(&date)?;
         self.open_files = self.open_files.saturating_sub(writer.file_count());
         OPEN_WRITER_FILES.fetch_sub(writer.file_count(), Ordering::SeqCst);
@@ -629,7 +629,7 @@ impl WritersState {
     /// Mark `date` as flushed-but-unsynced after eviction (or after a
     /// best-effort sync elsewhere failed): `Table::flush` owes it an
     /// fsync of its column files.
-    fn mark_dirty(&mut self, date: Date) {
+    pub(crate) fn mark_dirty(&mut self, date: Date) {
         self.dirty_evicted.insert(date);
     }
 
@@ -798,6 +798,15 @@ impl Table {
     /// The tier registry attached to this handle, if any.
     pub fn tier_registry(&self) -> Option<&Arc<crate::tiering::TierRegistry>> {
         self.tiers.as_ref()
+    }
+
+    /// Shared writer-cache state. Move finalization drops a date's
+    /// cached writer through this Arc without taking the owning
+    /// `Mutex<Table>` (see `DiskMoveBufferHook` in the catalog): a
+    /// writer fenced by an in-flight move may hold that mutex while
+    /// it waits, so the mover must never block on it.
+    pub(crate) fn writers_state(&self) -> Arc<Mutex<WritersState>> {
+        Arc::clone(&self.writers)
     }
 
     /// Stable table id (design §4.1).
@@ -1003,6 +1012,16 @@ impl Table {
             .map(|w| w.rows as usize)
     }
 
+    /// Whether a writer for `date` is currently cached. The catalog
+    /// snapshots the negation before an append to learn whether this
+    /// batch is "first for date" — the only appends that can trigger
+    /// an auto-seal of older partitions (see `append_inner`), and
+    /// therefore the only ones that need the post-append watermark
+    /// reconciliation sweep.
+    pub(crate) fn has_writer(&self, date: Date) -> bool {
+        crate::lock(&self.writers).contains(date)
+    }
+
     /// Whether the live generation for `date` is column-compressed
     /// (carries a `.compression` manifest). Independent of `.closed`:
     /// a compressed generation must refuse writers even if its
@@ -1093,7 +1112,7 @@ impl Table {
     }
 
     /// Validate a raw batch against the schema without side effects: column
-    /// count, per-column type, equal lengths, bool values in {0,1}, raw symbol
+    /// count, per-column type, equal lengths, bool values in {0,1,2} (2=NULL), raw symbol
     /// indexes known, symbol strings free of newlines.
     fn validate_batch(&self, columns: &[ColumnData]) -> Result<()> {
         if columns.len() != self.schema.len() {
@@ -1120,7 +1139,7 @@ impl Table {
             }
             match data {
                 ColumnData::Bool(values) => {
-                    if let Some(&bad) = values.iter().find(|&&v| v > 1) {
+                    if let Some(&bad) = values.iter().find(|&&v| v > crate::types::BOOL_NULL) {
                         return Err(Error::InvalidBoolValue(bad));
                     }
                 }
@@ -1412,7 +1431,8 @@ impl Table {
             let mut file = OpenOptions::new()
                 .create(true)
                 .append(true)
-                .open(&col_path)?;
+                .open(&col_path)
+                .map_err(|e| crate::error::io_path(e, &col_path))?;
             let mut offsets_len = file.metadata().map(|m| m.len()).unwrap_or(0);
             if definition.is_variable_numeric() {
                 let blob_path = PathBuf::from(crate::types::var_blob_file_name(
@@ -2320,6 +2340,22 @@ impl Table {
         Ok(())
     }
 
+    /// Make every append so far power-loss durable: flush + fsync
+    /// the symbol dictionary, every open column file, and any
+    /// evicted-but-unsynced partition (exactly [`Table::flush`]).
+    ///
+    /// Durability contract (audit F6): in library mode WITHOUT a
+    /// WAL attached, [`Table::append`] alone does NOT fsync the
+    /// column files — an acknowledged append can still be lost or
+    /// torn by power loss (torn tails reconcile by length on
+    /// reopen, i.e. silent loss of acked rows). Call `sync()`
+    /// after appends whose survival matters. (With a WAL attached
+    /// — server mode — acks ride the WAL fsync and replay
+    /// reconstructs the columns, so this is not needed per append.)
+    pub fn sync(&self) -> Result<()> {
+        self.flush()
+    }
+
     /// Flush and drop every cached partition writer (ALTER/RENAME
     /// publish flushes writers, then drops them before generation
     /// flips / directory renames so no stale writer can append into
@@ -2722,6 +2758,45 @@ mod tests {
             "second flush must not re-sync the already-synced evicted partition"
         );
         set_writer_file_budget_override(0);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// F6 durability contract (library mode, no WAL attached):
+    /// `append` alone must NOT fsync the column files (documented
+    /// non-durability — silent loss of acked rows on power loss),
+    /// and `sync()` must fsync every column file of the partition.
+    #[test]
+    fn append_is_not_synced_until_sync() {
+        let _budget_guard = crate::lock(&BUDGET_TEST_LOCK);
+        let (mut table, root) = test_table();
+        let base_ts = 1_767_225_600_000_000_000i64;
+        let date = date_at(0);
+        set_sync_recording(true);
+        let _ = take_synced_files();
+        table
+            .append_columns(date, batch(base_ts, 1.5))
+            .expect("append");
+        let after_append = take_synced_files();
+        set_sync_recording(false);
+        for col in ["ts", "sym", "px", "qty"] {
+            let p = table.partition_path(date).join(col);
+            assert!(
+                !after_append.contains(&p),
+                "append must not fsync column file {p:?} (F6: call sync()); synced={after_append:?}"
+            );
+        }
+        set_sync_recording(true);
+        let _ = take_synced_files();
+        table.sync().expect("sync");
+        let after_sync = take_synced_files();
+        set_sync_recording(false);
+        for col in ["ts", "sym", "px", "qty"] {
+            let p = table.partition_path(date).join(col);
+            assert!(
+                after_sync.contains(&p),
+                "sync() must fsync column file {p:?}; synced={after_sync:?}"
+            );
+        }
         let _ = fs::remove_dir_all(&root);
     }
 

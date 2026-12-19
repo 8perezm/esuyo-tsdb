@@ -19,6 +19,27 @@
 //! exotic multi-key grouping) fall back to the generic per-row
 //! accumulator path, which shares the same merge/finalize pipeline.
 
+// --- Lock order (must never be inverted) ------------------------------
+// `delete_guard -> commit_guard -> seal_publish_guard ->
+//  publish_write_gate -> table.writers`.
+//
+// Background seal/vacuum publishes take `commit_guard`,
+// `seal_publish_guard`, `publish_write_gate` and `writers`, never
+// `delete_guard`, the replication write lock/gate, or the pipeline
+// barriers. Leader commit paths that must wait for in-flight
+// layout publishes to settle (`bg_seal::wait_all_settled` /
+// `bg_vacuum::wait_all_settled`) therefore never hold
+// `commit_guard` while waiting (an upsert releases/reacquires it
+// around inner calls and drops it before the append/flush). After
+// settling, the layout recheck + log write run under the transport
+// serialization (manual: pipeline barrier + repl write lock; Raft:
+// write gate + pipeline barrier + applied-through-log), so no new
+// seal/vacuum can be logged and applied between the recheck and the
+// record becoming durable. `commit_update_replicated`,
+// `commit_delete_chunked` and `flush_record_capture` follow this
+// discipline — keep new leader paths on it.
+// ----------------------------------------------------------------------
+
 use std::collections::hash_map::Entry as MapEntry;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::hash::{BuildHasherDefault, Hasher};
@@ -30,17 +51,18 @@ use crate::decimal::{Decimal, FixedCoeff, MAX_COEFF_DIGITS, MAX_DIGITS_BEFORE_PO
 use crate::error::{Error, Result};
 use crate::types::{
     checked_int, checked_long, checked_short, numeric_precision, numeric_scale, ColumnData,
-    ColumnDef, ColumnDefault, ColumnSlice, ColumnType, Date, FLOAT_NULL, INT_NULL, LONG_NULL,
-    NUMERIC16_NULL, NUMERIC8_NULL, REAL_NULL, SHORT_NULL, SYMBOL_NULL, TIMESTAMP_NULL, UUID_NULL,
+    ColumnDef, ColumnDefault, ColumnSlice, ColumnType, Date, FLOAT_NULL, FLOAT_NULL_BITS, INT_NULL,
+    LONG_NULL, NUMERIC16_NULL, NUMERIC8_NULL, REAL_NULL, SHORT_NULL, SYMBOL_NULL, TIMESTAMP_NULL,
+    UUID_NULL,
 };
 
 use super::cancel::{check_token, CancelToken};
 use super::catalog::{MemUpdateChanges, PartitionSource, SymSnapshot, TableHandle};
 use super::compensated::CompensatedSum;
 use super::expr::{
-    bool_col, compare_values, eval_expr, eval_group_expr, eval_tri, f64_col, i64_col, sub_slice,
-    AggFunc, BinaryOp, BoolCol, ChunkCol, ChunkView, Expr, F64Col, I64Col, ScalarRef, UnaryOp,
-    Vector,
+    bool_col, compare_values, eval_expr, eval_expr_for_rows, eval_group_expr, eval_tri,
+    eval_tri_for_rows, f64_col, i64_col, is_division_by_zero, sub_slice, AggFunc, BinaryOp,
+    BoolCol, ChunkCol, ChunkView, Expr, F64Col, I64Col, ScalarRef, UnaryOp, Vector,
 };
 use super::ext_agg::{ExtAggFunc, ExtAggState};
 use super::financial::{compute_window_generic, FinAggState};
@@ -75,10 +97,10 @@ pub(crate) fn note_bars_fastpath_hit() {
 }
 
 use super::plan::{
-    AggregateDef, AlterPlan, CombinedColumn, FrameBound, InsertPlan, InsertSource, JoinType,
-    LogicalPlan, OnConflictActionPlan, OrderItem, ProjectionItem, QueryPlan, SamplePlan,
-    SelectPlan, SetOpKind, SetOpPlan, SourcePlan, UnionPlan, WindowDef, WindowFrame, WindowFunc,
-    WindowJoinPlan,
+    sample_linear_float_agg_flags, AggregateDef, AlterPlan, CombinedColumn, FrameBound, InsertPlan,
+    InsertSource, JoinType, LogicalPlan, OnConflictActionPlan, OrderItem, ProjectionItem,
+    QueryPlan, SamplePlan, SelectPlan, SetOpKind, SetOpPlan, SourcePlan, UnionPlan, ValuesPlan,
+    WindowDef, WindowExclude, WindowFrame, WindowFunc, WindowJoinPlan,
 };
 use super::sequences::SequenceAllocator;
 use super::ts_syntax::FillSpec;
@@ -177,7 +199,10 @@ fn merge_sort_cancellable<T: Copy>(
 fn where_mask(expr: Option<&Expr>, chunk: &ChunkView<'_>) -> Result<Vec<bool>> {
     let mut mask = match expr {
         None => vec![true; chunk.len],
-        Some(expr) => eval_tri(expr, chunk)?.into_iter().map(|t| t == 1).collect(),
+        Some(expr) => eval_tri_for_rows(expr, chunk, &|i| !chunk.deleted_at(i))?
+            .into_iter()
+            .map(|t| t == 1)
+            .collect(),
     };
     // Tombstones AND into every mask (§10.2 generic path): a deleted
     // row is invisible even when the WHERE clause keeps it. No state
@@ -245,15 +270,12 @@ impl FusedPred<'_> {
     fn test(&self, i: usize) -> bool {
         match self {
             FusedPred::CmpF64(s, c, op) => match (s.get(i), c) {
-                (Some(&v), Some(c)) if !v.is_nan() => match op {
-                    BinaryOp::Eq => v == *c,
-                    BinaryOp::NotEq => v != *c,
-                    BinaryOp::Lt => v < *c,
-                    BinaryOp::LtEq => v <= *c,
-                    BinaryOp::Gt => v > *c,
-                    BinaryOp::GtEq => v >= *c,
-                    _ => false,
-                },
+                // PostgreSQL float ordering, branch-free form (see
+                // `cmp_f64_const_hit`): identical to round-4
+                // `cmp_f64_pg` semantics for every v/c pair.
+                (Some(&v), Some(c)) if !rel_float_is_null(v) => {
+                    super::expr::cmp_f64_const_hit(v, *c, *op)
+                }
                 _ => false,
             },
             FusedPred::CmpI64(s, c, op) => match (s.get(i), c) {
@@ -313,8 +335,10 @@ impl FusedPred<'_> {
                 _ => false,
             },
             FusedPred::CmpBool(s, c, op) => match (s.get(i), c) {
-                (Some(&v), Some(c)) => {
-                    let v = v != 0;
+                (Some(&raw), Some(c)) => {
+                    let Some(v) = crate::types::bool_from_stored(raw) else {
+                        return false;
+                    };
                     match op {
                         BinaryOp::Eq => v == *c,
                         BinaryOp::NotEq => v != *c,
@@ -556,7 +580,15 @@ fn where_mask_pred<'a>(expr: Option<&Expr>, chunk: &ChunkView<'a>) -> Result<Mas
                 op, left, right, ..
             } = expr
             {
-                if let Some(pred) = fused_cmp_pred(*op, left, right, chunk)? {
+                // A division by zero while probing for a fused form
+                // declines the fusion (the tri path below re-evaluates
+                // per surviving row and raises there, as PostgreSQL).
+                let fused = match fused_cmp_pred(*op, left, right, chunk) {
+                    Ok(p) => p,
+                    Err(e) if is_division_by_zero(&e) => None,
+                    Err(e) => return Err(e),
+                };
+                if let Some(pred) = fused {
                     return Ok(MaskPred::PredDeleted(
                         pred,
                         std::sync::Arc::clone(state),
@@ -567,7 +599,7 @@ fn where_mask_pred<'a>(expr: Option<&Expr>, chunk: &ChunkView<'a>) -> Result<Mas
         }
         let mut tri = match expr {
             None => vec![1i8; chunk.len],
-            Some(expr) => eval_tri(expr, chunk)?,
+            Some(expr) => eval_tri_for_rows(expr, chunk, &|i| !chunk.deleted_at(i))?,
         };
         for (i, t) in tri.iter_mut().enumerate() {
             if chunk.deleted_at(i) {
@@ -583,11 +615,18 @@ fn where_mask_pred<'a>(expr: Option<&Expr>, chunk: &ChunkView<'a>) -> Result<Mas
         op, left, right, ..
     } = expr
     {
-        if let Some(pred) = fused_cmp_pred(*op, left, right, chunk)? {
+        let fused = match fused_cmp_pred(*op, left, right, chunk) {
+            Ok(p) => p,
+            Err(e) if is_division_by_zero(&e) => None,
+            Err(e) => return Err(e),
+        };
+        if let Some(pred) = fused {
             return Ok(MaskPred::Pred(pred));
         }
     }
-    Ok(MaskPred::Tri(eval_tri(expr, chunk)?))
+    Ok(MaskPred::Tri(eval_tri_for_rows(expr, chunk, &|i| {
+        !chunk.deleted_at(i)
+    })?))
 }
 
 /// Predicate hits for one DELETE chunk as raw bitmap bytes (row
@@ -654,16 +693,10 @@ fn delete_chunk_pred_bytes(mask: &MaskPred<'_>, len: usize) -> Vec<u8> {
                     pack(
                         &mut bytes,
                         s.iter().take(len).map(move |&v| {
-                            !v.is_nan()
-                                && c.is_some_and(|c| match op {
-                                    BinaryOp::Eq => v == c,
-                                    BinaryOp::NotEq => v != c,
-                                    BinaryOp::Lt => v < c,
-                                    BinaryOp::LtEq => v <= c,
-                                    BinaryOp::Gt => v > c,
-                                    BinaryOp::GtEq => v >= c,
-                                    _ => false,
-                                })
+                            // PostgreSQL float ordering, branch-free
+                            // form, mirroring `FusedPred::test`.
+                            !rel_float_is_null(v)
+                                && c.is_some_and(|c| super::expr::cmp_f64_const_hit(v, c, op))
                         }),
                     );
                 }
@@ -757,8 +790,10 @@ fn delete_chunk_pred_bytes(mask: &MaskPred<'_>, len: usize) -> Vec<u8> {
                     let (c, op) = (*c, *op);
                     pack(
                         &mut bytes,
-                        s.iter().take(len).map(move |&v| {
-                            let v = v != 0;
+                        s.iter().take(len).map(move |&raw| {
+                            let Some(v) = crate::types::bool_from_stored(raw) else {
+                                return false;
+                            };
                             c.is_some_and(|c| match op {
                                 BinaryOp::Eq => v == c,
                                 BinaryOp::NotEq => v != c,
@@ -888,27 +923,64 @@ pub fn execute_plan<'a>(
     // behind it — DDL racing a writer statement is reconciled
     // by the storage layer's optimistic publish checks (schema
     // generation), not by lock blocking (see `LockMode`).
-    let writer_table: Option<&str> = match plan {
+    // (Merge: this branch keeps the plural `writer_tables` so a
+    // multi-table TRUNCATE locks every target; main's singular
+    // `writer_table` is the same set for UPDATE/DELETE.)
+    let writer_tables: Vec<&str> = match plan {
         LogicalPlan::Update { table, .. }
         | LogicalPlan::Delete { table, .. }
         | LogicalPlan::UpdateFrom { table, .. }
-        | LogicalPlan::DeleteUsing { table, .. } => Some(table.as_str()),
-        _ => None,
+        | LogicalPlan::DeleteUsing { table, .. } => vec![table.as_str()],
+        // (Merge: TRUNCATE is deliberately NOT a WriterUpdate target,
+        // as on main. It takes the ACCESS EXCLUSIVE ddl lock below,
+        // which does not wait behind a held WriterUpdate; racing
+        // writers/blocks are instead invalidated by the layout
+        // generation bump in execute_truncate and, for staged disk
+        // deletes, by base-txid/layout revalidation at COMMIT.
+        // Taking WriterUpdate here would block a TRUNCATE behind an
+        // open block's writer lock until block end — a deadlock for
+        // sequential clients and the opposite of main's N2 design.)
+        _ => Vec::new(),
     };
     let writer_sid = super::sequences::current_session_id();
     let writer_in_tx = writer_sid != 0 && engine.explicit_tx_is_active(writer_sid);
-    // Review round 2 N2: capture the writer's target handle identity
+    // Review N2: capture the writer's target handle identity
     // and layout generation before execution. A racing ALTER/DROP/
     // RENAME/TRUNCATE invalidates it; the statement fails with
     // retryable SchemaChanged (40001) instead of returning a
     // downstream schema/lookup error or "ok", and an explicit block
     // records the touch so COMMIT re-validates it.
-    let touch_table: Option<&str> = writer_table.or(match plan {
+    // (Merge: TRUNCATE is excluded from touch tracking — inside an
+    // explicit block it is staged in the disk overlay and validated
+    // by layout/base-txid checks at COMMIT, and execute_truncate
+    // itself bumps the layout generation, so recording a
+    // pre-truncate touch would spuriously fail its own COMMIT.)
+    let touch_table: Option<&str> = match plan {
+        LogicalPlan::Update { table, .. }
+        | LogicalPlan::Delete { table, .. }
+        | LogicalPlan::UpdateFrom { table, .. }
+        | LogicalPlan::DeleteUsing { table, .. } => Some(table.as_str()),
         LogicalPlan::Insert(ins) => Some(ins.table.as_str()),
         _ => None,
-    });
-    let touched_handle: Option<Arc<TableHandle>> = if writer_in_tx || writer_table.is_some() {
-        touch_table.and_then(|t| engine.lookup_table(t).ok())
+    };
+    let touched_handle: Option<Arc<TableHandle>> = if writer_in_tx || !writer_tables.is_empty() {
+        // Merge: resolve the REAL catalog handle, bypassing this
+        // session's in-memory shadow view — touch identity/generation
+        // must describe the catalog table. If the statement resolved
+        // to a private shadow (in-memory table inside a block), skip
+        // touch tracking entirely: the shadow commit precheck
+        // (base handle + rewrite generation + row counts) already
+        // fails COMMIT with 40001 if the real table changed under
+        // the block, and recording the real generation here would
+        // spuriously fail same-session publish-first ALTERs, which
+        // are ordered statements in the block, not races.
+        touch_table.and_then(|t| {
+            let real = engine.lookup_table_real(t).ok()?;
+            match engine.lookup_table(t) {
+                Ok(view) if Arc::ptr_eq(&view, &real) => Some(real),
+                _ => None,
+            }
+        })
     } else {
         None
     };
@@ -916,15 +988,17 @@ pub fn execute_plan<'a>(
         .as_ref()
         .map(|h| h.layout_generation())
         .unwrap_or(0);
-    let mut writer_new = false;
-    if let Some(table) = writer_table {
+    let mut writer_new: Vec<&str> = Vec::new();
+    for table in &writer_tables {
         if let super::locks::AcquireOutcome::Granted { preexisting } = engine.acquire_current_lock(
             table,
             super::locks::LockMode::WriterUpdate,
             super::locks::LockWait::Wait,
             stats.cancel_token(),
         )? {
-            writer_new = !preexisting;
+            if !preexisting {
+                writer_new.push(table);
+            }
         }
     }
     // DDL side (review N6): `DROP TABLE` / `TRUNCATE` / `ALTER
@@ -979,6 +1053,7 @@ pub fn execute_plan<'a>(
             or_replace,
             cluster_by,
             primary_key,
+            enforcement,
         } => {
             // Raft cannot allocate serial values safely (review issue 1).
             reject_serial_in_raft(engine, schema)?;
@@ -991,6 +1066,7 @@ pub fn execute_plan<'a>(
                     *or_replace,
                     cluster_by.as_deref(),
                     primary_key,
+                    enforcement,
                     stats.cancel_token(),
                 )
             } else {
@@ -1002,6 +1078,7 @@ pub fn execute_plan<'a>(
                     *or_replace,
                     cluster_by.as_deref(),
                     primary_key,
+                    enforcement,
                 )
             }
         }
@@ -1040,8 +1117,16 @@ pub fn execute_plan<'a>(
         LogicalPlan::CreateView {
             name,
             query_sql,
+            columns,
             or_replace,
-        } => execute_create_view(engine, name, query_sql, *or_replace, stats.cancel_token()),
+        } => execute_create_view(
+            engine,
+            name,
+            query_sql,
+            columns,
+            *or_replace,
+            stats.cancel_token(),
+        ),
         LogicalPlan::DropView { names, if_exists } => {
             execute_drop_view(engine, names, *if_exists, stats.cancel_token())
         }
@@ -1081,26 +1166,16 @@ pub fn execute_plan<'a>(
             source_table,
             where_expr,
             returning,
-        } => {
-            let result = execute_delete_using(
-                engine,
-                table,
-                source_table,
-                where_expr.as_ref(),
-                returning,
-                dict,
-                now_ns,
-                stats,
-            );
-            // Standalone deletes maintain the PRIMARY KEY index by
-            // rebuild (replicated deletes rebuild in apply).
-            if result.is_ok() && !repl_wal_ready(engine).unwrap_or(false) {
-                if let Ok(h) = engine.lookup_table(table) {
-                    super::keyed::rebuild_pk_index(engine, &h);
-                }
-            }
-            result
-        }
+        } => execute_delete_using(
+            engine,
+            table,
+            source_table,
+            where_expr.as_ref(),
+            returning,
+            dict,
+            now_ns,
+            stats,
+        ),
         LogicalPlan::Seal { table, date } => {
             if repl_wal_ready(engine)? {
                 repl_seal(engine, table, *date, stats.cancel_token())
@@ -1130,6 +1205,19 @@ pub fn execute_plan<'a>(
             }
             result
         }
+        LogicalPlan::Backup {
+            dest,
+            incremental_from,
+            rate_limit_mb_s,
+            allow_corrupt,
+        } => execute_backup(
+            engine,
+            dest,
+            incremental_from.as_deref(),
+            *rate_limit_mb_s,
+            *allow_corrupt,
+            stats.cancel_token.clone(),
+        ),
         LogicalPlan::Drop { names, if_exists } => {
             if repl_wal_ready(engine)? {
                 repl_drop(engine, names, *if_exists, stats.cancel_token())
@@ -1156,19 +1244,13 @@ pub fn execute_plan<'a>(
                 dict,
                 now_ns,
                 stats,
+                true,
             );
             // Auto-vacuum sweep trigger (DELETE design §9.6): a
             // successful DELETE may have pushed partitions over the
             // waste thresholds. Best-effort — never fails the DELETE.
             if result.is_ok() {
                 run_auto_vacuum_sweep_table(engine, table);
-                // Standalone deletes maintain the PRIMARY KEY index
-                // by rebuild (replicated deletes rebuild in apply).
-                if !repl_wal_ready(engine).unwrap_or(false) {
-                    if let Ok(h) = engine.lookup_table(table) {
-                        super::keyed::rebuild_pk_index(engine, &h);
-                    }
-                }
             }
             result
         }
@@ -1188,6 +1270,7 @@ pub fn execute_plan<'a>(
             dict,
             now_ns,
             stats,
+            None,
         ),
         // ALTER execution (task B5): leader pre-builds unlocked
         // (INSERTs keep flowing), then the kind-14/15/16 marker
@@ -1314,7 +1397,7 @@ pub fn execute_plan<'a>(
             "SELECT is dispatched by the engine entry point".into(),
         )),
     };
-    // Review round 2 N2: if DDL raced this writer statement, surface
+    // Review N2: if DDL raced this writer statement, surface
     // a retryable 40001 in every case — before the fix a DROP/RENAME
     // produced 42P01, DROP COLUMN 42804, and ALTER/SEAL could return
     // success after retrying internally. Cancellation keeps its own
@@ -1324,7 +1407,7 @@ pub fn execute_plan<'a>(
             handle.is_retired()
                 || handle.layout_generation() != touched_layout_generation
                 || !engine
-                    .lookup_table(table)
+                    .lookup_table_real(table)
                     .is_ok_and(|cur| Arc::ptr_eq(&cur, handle))
         }
         _ => false,
@@ -1351,8 +1434,11 @@ pub fn execute_plan<'a>(
             );
         }
     }
-    if writer_new && !writer_in_tx {
-        if let Some(table) = writer_table {
+    // (Merge: release every newly acquired writer lock — the plural
+    // form covers multi-table TRUNCATE; main's singular release is
+    // the one-table case of this loop.)
+    if !writer_new.is_empty() && !writer_in_tx {
+        for table in &writer_new {
             engine
                 .lock_manager()
                 .release(super::locks::current_lock_key(), table);
@@ -1405,7 +1491,7 @@ fn ddl_lock_tables(engine: &crate::Engine, plan: &LogicalPlan) -> Vec<String> {
                 push_existing(n, &mut out);
             }
         }
-        // Review round 2 N6: CREATE OR REPLACE replaces/drops an
+        // Review N6: CREATE OR REPLACE replaces/drops an
         // existing table (same effect as DROP TABLE) and SEAL /
         // COMPRESS rewrite the table's partition layout; all take
         // ACCESS EXCLUSIVE against explicit FOR UPDATE/SHARE holders.
@@ -1467,6 +1553,80 @@ fn repl_wal_ready(engine: &crate::Engine) -> Result<bool> {
     }
 }
 
+/// Cancellation probe re-exported for the roles commit sequencer
+/// (R5-4), which polls the token while waiting for its proposal turn.
+pub(crate) fn check_token_pub(cancel: Option<&CancelToken>) -> Result<()> {
+    check_token(cancel)
+}
+
+/// Commit a whole role-catalog mutation (multi-user access control):
+/// replicated nodes log one `RoleCatalog` record (kind 31) and apply
+/// it locally through the shared apply path; standalone engines
+/// persist `<root>/.roles` directly. Mirrors the CreateView shape.
+///
+/// R5-4: the catalog is already installed in memory by
+/// `mutate_catalog` (optimistic install with `base` retained for
+/// rollback) and `ticket` orders replicated proposals. No catalog
+/// lock is held across proposal/ack waits or the `.roles` fsync:
+/// standalone commits group-commit the persist, replicated commits
+/// wait for their sequencer turn (the guard advances the turn on
+/// every exit path) and roll the in-memory install back on failure.
+pub(crate) fn commit_role_catalog(
+    engine: &crate::Engine,
+    cat: super::roles::RoleCatalog,
+    base: &super::roles::RoleCatalog,
+    ticket: u64,
+    tag: &str,
+    cancel: Option<&CancelToken>,
+) -> Result<QueryResult> {
+    let text = cat.serialize();
+    let version = cat.version;
+    if repl_wal_ready(engine)? {
+        let turn = match engine.wait_roles_proposal_turn(ticket, cancel) {
+            Ok(turn) => turn,
+            Err(e) => {
+                engine.rollback_role_install(base, version);
+                return Err(e);
+            }
+        };
+        let state = engine
+            .replication()
+            .ok_or_else(|| Error::Repl("replication not configured".into()))?;
+        let record = crate::repl::RecordKind::RoleCatalog { text };
+        #[allow(unused_variables)]
+        let committed: Result<()> = (|| {
+            #[cfg(feature = "server")]
+            if let Some(rt) = engine.raft_runtime() {
+                let _gate = rt.lock_write_gate();
+                let _barrier = rt.pipeline_barrier_begin(&state)?;
+                rt.wait_applied_through_log(&state)?;
+                check_token(cancel)?;
+                rt.propose_blocking(vec![record])?;
+                return Ok(());
+            }
+            if !state.is_write_allowed() {
+                return Err(state.read_only_error());
+            }
+            let _barrier = state.pipeline_barrier_begin_cancellable(&|| check_token(cancel))?;
+            let _lock = lock_repl_write_cancellable(engine, cancel)?;
+            let rec = engine.log_and_apply_batch_locked(vec![record])?;
+            engine.wait_ack_mode(rec.seq)?;
+            Ok(())
+        })();
+        drop(turn);
+        committed.inspect_err(|_e| {
+            engine.rollback_role_install(base, version);
+        })?;
+    } else if let Err(e) = engine.persist_roles_coalesced(&cat) {
+        engine.rollback_role_install(base, version);
+        return Err(e);
+    }
+    Ok(QueryResult::Command {
+        tag: tag.to_string(),
+        rows_affected: 0,
+    })
+}
+
 /// Raft mode cannot allocate serial values safely: `SeqAlloc` is not a
 /// proposed Raft command, so after a leader change the new leader would
 /// count from its own state and hand out ids already handed out by the old
@@ -1488,6 +1648,30 @@ pub(crate) fn reject_serial_in_raft(engine: &crate::Engine, schema: &[ColumnDef]
     Ok(())
 }
 
+/// Reject a COPY column list that names a generated column
+/// (PostgreSQL `42P10`: "column g is a generated column"). Omitted
+/// generated columns are filled by the builder's generated pass.
+pub(crate) fn reject_generated_copy_targets(
+    handle: &TableHandle,
+    schema: &[ColumnDef],
+    target_indexes: &[usize],
+) -> Result<()> {
+    let state = handle.enforcement();
+    if state.generated.is_empty() {
+        return Ok(());
+    }
+    for &idx in target_indexes {
+        let def = &schema[idx];
+        if state.generated.iter().any(|(id, _)| *id == def.id) {
+            return Err(Error::InvalidColumnReference(format!(
+                "column {} is a generated column",
+                def.name
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// Acquire `repl_write_lock` cancellably: wait for the lock in 1 ms
 /// slices, checking the token between slices, plus a final check
 /// after acquisition: a statement cancelled while queued on the lock
@@ -1495,7 +1679,7 @@ pub(crate) fn reject_serial_in_raft(engine: &crate::Engine, schema: &[ColumnDef]
 /// as the holder releases; sleeping between `try_lock` polls instead
 /// quantised every contended wakeup to 1 ms (4-connection INSERT
 /// fell from ~99k to ~73k rows/s).
-fn lock_repl_write_cancellable<'a>(
+pub(crate) fn lock_repl_write_cancellable<'a>(
     engine: &'a crate::Engine,
     cancel: Option<&CancelToken>,
 ) -> Result<parking_lot::MutexGuard<'a, ()>> {
@@ -1537,6 +1721,7 @@ fn repl_create(
     or_replace: bool,
     cluster_by: Option<&str>,
     primary_key: &[String],
+    enforcement: &super::catalog_meta::EnforcementState,
     cancel: Option<&CancelToken>,
 ) -> Result<QueryResult> {
     let state = engine
@@ -1582,6 +1767,15 @@ fn repl_create(
             cluster_by: cluster_by.map(str::to_string),
             primary_key: pk_ids.clone(),
         });
+        if let Some(rec) = engine.object_created_record(name) {
+            entries.push(rec);
+        }
+        if !enforcement.is_empty() {
+            entries.push(crate::repl::RecordKind::SetTableConstraints {
+                table: name.to_string(),
+                payload: enforcement.to_text(),
+            });
+        }
         check_token(cancel)?;
         rt.propose_blocking(entries)?;
         return Ok(QueryResult::Command {
@@ -1620,6 +1814,15 @@ fn repl_create(
         cluster_by: cluster_by.map(str::to_string),
         primary_key: pk_ids,
     });
+    if let Some(rec) = engine.object_created_record(name) {
+        entries.push(rec);
+    }
+    if !enforcement.is_empty() {
+        entries.push(crate::repl::RecordKind::SetTableConstraints {
+            table: name.to_string(),
+            payload: enforcement.to_text(),
+        });
+    }
     let rec = engine.log_and_apply_batch_locked(entries)?;
     engine.wait_ack_mode(rec.seq)?;
     Ok(QueryResult::Command {
@@ -2013,6 +2216,22 @@ fn raft_post_append_auto_seal(
     raft_seal_targets_now(engine, handle, newest, &[], cancel)
 }
 
+/// Wait for every in-flight background partition-shape publish
+/// (seal and vacuum) on this engine's data root to settle.
+///
+/// Must be called WITHOUT holding `commit_guard` (a publish needs
+/// that guard) and BEFORE revalidating a statement's layout-dependent
+/// plan under the transport write gate / repl write lock. Once all
+/// pending publishes have settled, newly logged layout records
+/// cannot apply while the caller holds the same gate/lock, so the
+/// recheck that follows remains valid through the log write.
+fn wait_layout_settled(engine: &crate::Engine) {
+    if let Some(root) = engine.root() {
+        crate::bg_seal::wait_all_settled(root);
+        crate::bg_vacuum::wait_all_settled(root);
+    }
+}
+
 /// Wait for the background builds that `SealPartition` apply scheduled.
 /// Explicit `SEAL TABLE` is a user command (not the INSERT path), so it
 /// waits for completion and keeps its historical "sealed on return"
@@ -2316,6 +2535,20 @@ fn compress_entries(
     table_name: &str,
     dates: &[crate::types::Date],
 ) -> Result<Vec<crate::repl::RecordKind>> {
+    // Settle in-flight background vacuums before capturing any
+    // source descriptor: followers settle seal+vacuum at the apply
+    // barrier before applying CompressPartition, so a vacuum still
+    // publishing here would make the recorded descriptor name the
+    // pre-vacuum layout while followers apply against the
+    // post-vacuum one (layout fence). Seals are settled by the
+    // caller before planning; the closes logged since then apply
+    // synchronously and schedule no new seal, but settle vacuums
+    // late enough to cover any job an earlier apply scheduled.
+    if let Some(root) = engine.root() {
+        let targets: Vec<(String, crate::types::Date)> =
+            dates.iter().map(|d| (table_name.to_string(), *d)).collect();
+        crate::bg_vacuum::wait_partitions_settled(root, &targets);
+    }
     let handle = engine.lookup_table(table)?;
     let mut entries = Vec::new();
     for d in dates {
@@ -2585,6 +2818,93 @@ fn execute_vacuum(
         tag: "VACUUM".to_string(),
         rows_affected: 0,
     })
+}
+
+/// `BACKUP TO '<dir>'`: a node-local online backup of this (running)
+/// engine. Deliberately NOT logged/replicated and NOT gated by the
+/// replicate-write check above: it is a read of local files (works on
+/// followers) whose consistency comes from the replication snapshot
+/// cut. Authorization (superuser/admin only) is enforced in the pg
+/// layer before dispatch; the library path still requires an
+/// on-disk, replication-carrying engine (enforced in `backup_online`).
+fn execute_backup(
+    engine: &crate::Engine,
+    dest: &str,
+    incremental_from: Option<&str>,
+    rate_limit_mb_s: u64,
+    allow_corrupt: bool,
+    cancel: Option<Arc<CancelToken>>,
+) -> Result<QueryResult> {
+    // HIGH-4 defence in depth (the `sql/mod.rs` funnel refuses
+    // first, before any staging publish): never ship a backup from
+    // inside an explicit transaction block.
+    if engine.explicit_tx_is_active_current() {
+        return Err(Error::InExplicitTransaction(
+            "BACKUP cannot run inside a transaction block".to_string(),
+        ));
+    }
+    let opts = crate::ops::OnlineBackupOptions {
+        incremental_from: incremental_from.map(std::path::PathBuf::from),
+        rate_limit_mb_s,
+        allow_corrupt,
+        progress: None,
+        cancel,
+    };
+    let report = crate::ops::backup_online(engine, std::path::Path::new(dest), &opts).map_err(
+        |e| match e {
+            crate::ops::OpsError::Io(ioe) => Error::Io(ioe),
+            crate::ops::OpsError::Corrupt(msg) => Error::CorruptLog(msg),
+            crate::ops::OpsError::Invalid(msg) => Error::TypeError(msg),
+        },
+    )?;
+    let names = vec![
+        "dest".to_string(),
+        "wal_seq".to_string(),
+        "term".to_string(),
+        "files".to_string(),
+        "bytes".to_string(),
+        "source_corrupt".to_string(),
+    ];
+    let types = [
+        super::value::SqlType::Text,
+        super::value::SqlType::Long,
+        super::value::SqlType::Long,
+        super::value::SqlType::Long,
+        super::value::SqlType::Long,
+        super::value::SqlType::Text,
+    ];
+    // LOW-2: an ALLOW CORRUPT backup's SQL result must
+    // carry a visible corrupt marker, not just the manifest mark.
+    // Empty when the source verified clean; otherwise
+    // `source_corrupt:<count>` followed by the offending files.
+    let corrupt_marker = if report.source_corrupt_files.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "source_corrupt:{}:{}",
+            report.source_corrupt_files.len(),
+            report.source_corrupt_files.join("; ")
+        )
+    };
+    let row = vec![
+        super::value::Value::Text(report.dest.to_string_lossy().into_owned()),
+        report
+            .wal_seq
+            .map(|v| super::value::Value::Long(v as i64))
+            .unwrap_or(super::value::Value::Null),
+        report
+            .term
+            .map(|v| super::value::Value::Long(v as i64))
+            .unwrap_or(super::value::Value::Null),
+        super::value::Value::Long(report.files as i64),
+        super::value::Value::Long(report.bytes as i64),
+        super::value::Value::Text(corrupt_marker),
+    ];
+    Ok(QueryResult::Rows(ResultSet::from_rows(
+        names,
+        &types,
+        vec![row],
+    )?))
 }
 
 /// Publish `last_vacuum` / `vacuum_count` for every table a VACUUM
@@ -2885,6 +3205,67 @@ fn delete_pause_after_snapshot(cancel: Option<&CancelToken>, table: &str) {
 #[cfg(not(any(test, feature = "fault-inject")))]
 fn delete_pause_after_snapshot(_cancel: Option<&CancelToken>, _table: &str) {}
 
+// Deterministic pause point for the unit regression proving the
+// standalone DELETE rebuilds the PRIMARY KEY index while still
+// holding the delete lock (before the rebuild scan swaps its set in).
+#[cfg(test)]
+static DELETE_PK_PAUSE_ARMED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+#[cfg(test)]
+static DELETE_PK_PAUSE_REACHED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+#[cfg(test)]
+static DELETE_PK_PAUSE_RELEASE: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+#[cfg(test)]
+static DELETE_PK_PAUSE_TABLE: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+#[cfg(test)]
+fn arm_delete_pk_pause_for(table: &str) {
+    DELETE_PK_PAUSE_RELEASE.store(false, std::sync::atomic::Ordering::SeqCst);
+    DELETE_PK_PAUSE_REACHED.store(false, std::sync::atomic::Ordering::SeqCst);
+    *crate::lock(&DELETE_PK_PAUSE_TABLE) = Some(table.to_string());
+    DELETE_PK_PAUSE_ARMED.store(true, std::sync::atomic::Ordering::SeqCst);
+}
+
+#[cfg(test)]
+fn delete_pk_pause_reached() -> bool {
+    DELETE_PK_PAUSE_REACHED.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+#[cfg(test)]
+fn release_delete_pk_pause() {
+    DELETE_PK_PAUSE_RELEASE.store(true, std::sync::atomic::Ordering::SeqCst);
+}
+
+#[cfg(test)]
+fn delete_pause_before_pk_rebuild(table: &str) {
+    if !DELETE_PK_PAUSE_ARMED.load(std::sync::atomic::Ordering::SeqCst) {
+        return;
+    }
+    {
+        let armed_for = crate::lock(&DELETE_PK_PAUSE_TABLE);
+        if armed_for.as_deref() != Some(table) {
+            return;
+        }
+    }
+    if !DELETE_PK_PAUSE_ARMED.swap(false, std::sync::atomic::Ordering::SeqCst) {
+        return;
+    }
+    DELETE_PK_PAUSE_REACHED.store(true, std::sync::atomic::Ordering::SeqCst);
+    let started = std::time::Instant::now();
+    while !DELETE_PK_PAUSE_RELEASE.load(std::sync::atomic::Ordering::SeqCst) {
+        if started.elapsed() > std::time::Duration::from_secs(60) {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    DELETE_PK_PAUSE_REACHED.store(false, std::sync::atomic::Ordering::SeqCst);
+}
+
+#[cfg(not(test))]
+fn delete_pause_before_pk_rebuild(_table: &str) {}
+
 // UPDATE deterministic pause point (mirrors the DELETE pause above):
 // snapshot + holds in place, scan not started.
 #[cfg(any(test, feature = "fault-inject"))]
@@ -3149,6 +3530,445 @@ pub(crate) fn batch_fault_after_log() -> Result<()> {
     })
 }
 
+/// Whether `values` is a wire-valid representation for a column of
+/// `def` shape (mirrors the apply path's variant acceptance).
+/// `allow_raw_symbol` is true for UPDATE patch columns (apply accepts
+/// raw dictionary indexes there); Append records only carry
+/// `SymbolStr` (raw indexes are node-local and rejected).
+fn column_data_variant_matches_def(
+    def: &ColumnDef,
+    values: &ColumnData,
+    allow_raw_symbol: bool,
+) -> bool {
+    if def.is_variable_numeric() {
+        return matches!(values, ColumnData::NumericVar(_));
+    }
+    match (def.ty, values) {
+        (ColumnType::Bool, ColumnData::Bool(_))
+        | (ColumnType::Short, ColumnData::Short(_))
+        | (ColumnType::Int, ColumnData::Int(_))
+        | (ColumnType::Long, ColumnData::Long(_))
+        | (ColumnType::Real, ColumnData::Real(_))
+        | (ColumnType::Float, ColumnData::Float(_))
+        | (ColumnType::Timestamp, ColumnData::Timestamp(_))
+        | (ColumnType::Numeric, ColumnData::Numeric8(_) | ColumnData::Numeric16(_))
+        | (ColumnType::Uuid, ColumnData::Uuid(_)) => true,
+        (ColumnType::Symbol, ColumnData::SymbolStr(_)) => true,
+        (ColumnType::Symbol, ColumnData::Symbol(_)) => allow_raw_symbol,
+        _ => false,
+    }
+}
+
+/// Validate one captured UPDATE patch against the live schema and its
+/// partition's `snapshot_end`/layout contract.
+fn validate_captured_update_patch(
+    table: &str,
+    date: Date,
+    schema: &[ColumnDef],
+    patch: &crate::repl::record::UpdateColumnPatch,
+    snapshot_end: u64,
+) -> Result<()> {
+    let Some(def) = schema.iter().find(|d| d.name == patch.column) else {
+        return Err(Error::SchemaChanged(format!(
+            "captured UPDATE on table {table:?} date {date} names unknown column {:?} \
+             (schema changed); retry the statement",
+            patch.column
+        )));
+    };
+    if patch.values.len() != patch.positions.len() {
+        return Err(Error::SchemaChanged(format!(
+            "captured UPDATE on table {table:?} column {:?} has {} values vs {} positions; \
+             retry the statement",
+            patch.column,
+            patch.values.len(),
+            patch.positions.len()
+        )));
+    }
+    if !column_data_variant_matches_def(def, &patch.values, true) {
+        return Err(Error::SchemaChanged(format!(
+            "captured UPDATE on table {table:?} column {:?} value variant does not match \
+             the live schema; retry the statement",
+            patch.column
+        )));
+    }
+    let mut prev: Option<u32> = None;
+    for &pos in &patch.positions {
+        if u64::from(pos) >= snapshot_end {
+            return Err(Error::SchemaChanged(format!(
+                "captured UPDATE on table {table:?} column {:?} position {pos} is outside \
+                 snapshot_end {snapshot_end}; retry the statement",
+                patch.column
+            )));
+        }
+        if prev.is_some_and(|p| pos <= p) {
+            return Err(Error::SchemaChanged(format!(
+                "captured UPDATE on table {table:?} column {:?} positions are not \
+                 strictly increasing; retry the statement",
+                patch.column
+            )));
+        }
+        prev = Some(pos);
+    }
+    Ok(())
+}
+
+/// Revalidate the records buffered by a statement under capture before
+/// they are logged/applied as one `Batch` frame.
+///
+/// The captured plan (layout descriptors, `snapshot_end`s, reserved
+/// `start_row`s and auto-seal epochs) was computed while other threads
+/// could still publish a background seal/vacuum. Callers invoke this
+/// after `wait_layout_settled` under the transport's write gate/repl
+/// write lock, so any mismatch here means a layout event raced the
+/// plan before the settle: abort pre-log with a retryable
+/// `SchemaChanged` (the capture undo restores local-only successor
+/// overlays) instead of logging positions computed under a stale
+/// layout — which would fence or poison the node at apply.
+fn validate_captured_records(
+    engine: &crate::Engine,
+    entries: &[crate::repl::record::RecordKind],
+    undo: &[super::keyed::CaptureUndo],
+) -> Result<()> {
+    use crate::partition::{current_layout_desc, LayoutDesc, UpdatedPointer};
+    use crate::repl::record::RecordKind;
+
+    // Expected predecessor txid per `(table, date)` before the first
+    // captured update published its local-only successor overlay.
+    // `CaptureUndo::Updated.prev` has the shape returned by
+    // `TableHandle::updated_entry`: `None` means the map had no entry
+    // (mem tables / unseeded) and the check is skipped; `Some(entry)`
+    // yields `entry.map(|st| st.txid)`.
+    let mut expected_prev: HashMap<(String, Date), Option<u64>> = HashMap::new();
+    for undo in undo {
+        match undo {
+            super::keyed::CaptureUndo::Updated { handle, date, prev } => {
+                let Some(entry) = prev else { continue };
+                expected_prev
+                    .entry((handle.name().to_string(), *date))
+                    .or_insert_with(|| entry.as_ref().map(|st| st.txid));
+            }
+        }
+    }
+    let root = engine_disk_root(engine);
+
+    // Captured SealPartition + Append targeting the same partition
+    // cannot apply together: the seal is ordered first (it was pushed
+    // during the append preflight), yet the Append's `start_row` was
+    // reserved against the pre-seal layout/count.
+    let mut sealed_targets: HashSet<(String, Date)> = HashSet::new();
+    for entry in entries {
+        if let RecordKind::SealPartition { table, date, .. } = entry {
+            sealed_targets.insert((table.clone(), *date));
+        }
+    }
+    for entry in entries {
+        if let RecordKind::Append { table, date, .. } = entry {
+            if sealed_targets.contains(&(table.clone(), *date)) {
+                return Err(Error::SchemaChanged(format!(
+                    "captured statement holds a SealPartition and an Append for table \
+                     {table:?} date {date}; retry the statement"
+                )));
+            }
+        }
+    }
+
+    // Seal-before-layout-fenced-commit on one partition is refused: batch apply
+    // has no settle between entries. Commit-before-seal stays accepted.
+    fn seal_order_violation(entries: &[RecordKind]) -> Option<(String, Date)> {
+        fn walk(
+            entries: &[RecordKind],
+            sealed: &mut HashSet<(String, Date)>,
+        ) -> Option<(String, Date)> {
+            for entry in entries {
+                match entry {
+                    RecordKind::Batch { entries } => {
+                        if let Some(hit) = walk(entries, sealed) {
+                            return Some(hit);
+                        }
+                    }
+                    RecordKind::SealPartition { table, date, .. } => {
+                        sealed.insert((table.clone(), *date));
+                    }
+                    _ => {
+                        let (table, dates) = match entry {
+                            RecordKind::UpdateCommit {
+                                table, partitions, ..
+                            } => (table, partitions.iter().map(|p| p.date).collect::<Vec<_>>()),
+                            RecordKind::DeleteCommit {
+                                table, partitions, ..
+                            } => (table, partitions.iter().map(|p| p.date).collect::<Vec<_>>()),
+                            RecordKind::DeleteCommitMarker {
+                                table, partitions, ..
+                            } => (table, partitions.iter().map(|p| p.date).collect::<Vec<_>>()),
+                            _ => continue,
+                        };
+                        for date in dates {
+                            if sealed.contains(&(table.clone(), date)) {
+                                return Some((table.clone(), date));
+                            }
+                        }
+                    }
+                }
+            }
+            None
+        }
+        walk(entries, &mut HashSet::new())
+    }
+    if let Some((table, date)) = seal_order_violation(entries) {
+        return Err(Error::SchemaChanged(format!(
+            "captured statement holds a SealPartition before a layout-fenced commit \
+             for table {table:?} date {date}; retry the statement"
+        )));
+    }
+
+    // UpdateCommit schema-version consistency within one captured batch.
+    let mut update_versions: HashMap<String, u64> = HashMap::new();
+    for entry in entries {
+        if let RecordKind::UpdateCommit {
+            table,
+            schema_version,
+            ..
+        } = entry
+        {
+            update_versions
+                .entry(table.clone())
+                .and_modify(|v| {
+                    if *v != *schema_version {
+                        *v = u64::MAX;
+                    }
+                })
+                .or_insert(*schema_version);
+        }
+    }
+
+    let mut prev_checked: HashSet<(String, Date)> = HashSet::new();
+    let mut appends_seen: HashMap<(String, Date), u64> = HashMap::new();
+    for entry in entries {
+        match entry {
+            RecordKind::UpdateCommit {
+                table,
+                schema_version,
+                partitions,
+                ..
+            } => {
+                if update_versions.get(table).copied() == Some(u64::MAX) {
+                    return Err(Error::SchemaChanged(format!(
+                        "captured statement mixes UpdateCommit schema versions for table \
+                         {table:?}; retry the statement"
+                    )));
+                }
+                let Ok(handle) = engine.lookup_table(table) else {
+                    return Err(Error::SchemaChanged(format!(
+                        "table {table:?} disappeared during captured statement; \
+                         retry the statement"
+                    )));
+                };
+                if handle.is_retired() {
+                    return Err(Error::SchemaChanged(format!(
+                        "table {table:?} changed during captured statement; retry the statement"
+                    )));
+                }
+                if handle.schema_version() != *schema_version {
+                    return Err(Error::SchemaChanged(format!(
+                        "table {table:?} is at schema version {} (captured UPDATE planned \
+                         against {schema_version}); retry the statement",
+                        handle.schema_version()
+                    )));
+                }
+                let schema = handle.schema().to_vec();
+                for part in partitions {
+                    if handle.is_in_memory() {
+                        if part.layout != LayoutDesc::default() {
+                            return Err(Error::SchemaChanged(format!(
+                                "captured UPDATE on table {table:?} date {} carries a disk \
+                                 layout for an in-memory table; retry the statement",
+                                part.date
+                            )));
+                        }
+                        let physical = handle.row_count_for_date(part.date)? as u64;
+                        if part.snapshot_end > physical {
+                            return Err(Error::SchemaChanged(format!(
+                                "captured UPDATE on table {table:?} date {} snapshot_end {} \
+                                 > rows {physical}; retry the statement",
+                                part.date, part.snapshot_end
+                            )));
+                        }
+                    } else {
+                        let Some(root) = &root else {
+                            return Err(Error::SchemaChanged(format!(
+                                "table {table:?} lost its data root during captured statement; \
+                                 retry the statement"
+                            )));
+                        };
+                        let part_root = root.join(part.date.to_string()).join(table);
+                        let live_layout = current_layout_desc(&part_root).map_err(|e| {
+                            Error::SchemaChanged(format!(
+                                "table {table:?} partition {} layout unreadable during \
+                                 captured statement ({e}); retry the statement",
+                                part.date
+                            ))
+                        })?;
+                        if live_layout != part.layout {
+                            return Err(Error::SchemaChanged(format!(
+                                "table {table:?} partition {} changed layout during captured \
+                                 UPDATE (seal/ALTER/VACUUM raced the statement); retry the \
+                                 statement",
+                                part.date
+                            )));
+                        }
+                        let physical = handle.row_count_for_date(part.date)? as u64;
+                        if part.snapshot_end > physical {
+                            return Err(Error::SchemaChanged(format!(
+                                "captured UPDATE on table {table:?} date {} snapshot_end {} \
+                                 > visible rows {physical}; retry the statement",
+                                part.date, part.snapshot_end
+                            )));
+                        }
+                        if prev_checked.insert((table.clone(), part.date)) {
+                            if let Some(expected) = expected_prev.get(&(table.clone(), part.date)) {
+                                let current = UpdatedPointer::read_from(&part_root)
+                                    .map_err(|e| {
+                                        Error::SchemaChanged(format!(
+                                            "table {table:?} partition {} `.updated` \
+                                             unreadable during captured statement ({e}); \
+                                             retry the statement",
+                                            part.date
+                                        ))
+                                    })?
+                                    .map(|p| p.txid);
+                                if current != *expected {
+                                    return Err(Error::SchemaChanged(format!(
+                                        "table {table:?} partition {} changed during captured \
+                                         UPDATE (predecessor txid moved); retry the statement",
+                                        part.date
+                                    )));
+                                }
+                            }
+                        }
+                    }
+                    for patch in &part.patches {
+                        validate_captured_update_patch(
+                            table,
+                            part.date,
+                            &schema,
+                            patch,
+                            part.snapshot_end,
+                        )?;
+                    }
+                }
+            }
+            RecordKind::Append {
+                table,
+                date,
+                start_row,
+                columns,
+            } => {
+                let Ok(handle) = engine.lookup_table(table) else {
+                    return Err(Error::SchemaChanged(format!(
+                        "table {table:?} disappeared during captured statement; \
+                         retry the statement"
+                    )));
+                };
+                if handle.is_retired() {
+                    return Err(Error::SchemaChanged(format!(
+                        "table {table:?} changed during captured statement; retry the statement"
+                    )));
+                }
+                let schema = handle.schema();
+                if columns.len() != schema.len() {
+                    return Err(Error::SchemaChanged(format!(
+                        "captured Append to table {table:?} has {} columns, schema has {}; \
+                         retry the statement",
+                        columns.len(),
+                        schema.len()
+                    )));
+                }
+                let rows = columns.first().map_or(0usize, ColumnData::len) as u64;
+                for (def, col) in schema.iter().zip(columns.iter()) {
+                    if col.len() as u64 != rows {
+                        return Err(Error::SchemaChanged(format!(
+                            "captured Append to table {table:?} column {:?} has {} rows, \
+                             expected {rows}; retry the statement",
+                            def.name,
+                            col.len()
+                        )));
+                    }
+                    if matches!(col, ColumnData::Symbol(_)) {
+                        return Err(Error::SchemaChanged(format!(
+                            "captured Append to table {table:?} carries raw symbol indexes; \
+                             retry the statement"
+                        )));
+                    }
+                    if col.column_type() != def.ty
+                        || !column_data_variant_matches_def(def, col, false)
+                    {
+                        return Err(Error::SchemaChanged(format!(
+                            "captured Append to table {table:?} column {:?} type does not \
+                             match schema; retry the statement",
+                            def.name
+                        )));
+                    }
+                }
+                if handle.is_closed(*date) {
+                    return Err(Error::SchemaChanged(format!(
+                        "captured Append to table {table:?} partition {date} is closed; \
+                         retry the statement"
+                    )));
+                }
+                let key = (table.clone(), *date);
+                let physical = handle.physical_row_count_for_date(*date)? as u64;
+                let prior = appends_seen.get(&key).copied().unwrap_or(0);
+                let expected = physical + prior;
+                if *start_row != expected {
+                    return Err(Error::SchemaChanged(format!(
+                        "captured Append to table {table:?} partition {date} start_row \
+                         {start_row} != expected physical start {expected}; retry the statement"
+                    )));
+                }
+                appends_seen.insert(key, prior + rows);
+            }
+            RecordKind::SealPartition {
+                table,
+                date,
+                expected_epoch,
+                ..
+            } => {
+                let Ok(handle) = engine.lookup_table(table) else {
+                    return Err(Error::SchemaChanged(format!(
+                        "table {table:?} disappeared during captured statement; \
+                         retry the statement"
+                    )));
+                };
+                if handle.is_retired() {
+                    return Err(Error::SchemaChanged(format!(
+                        "table {table:?} changed during captured statement; retry the statement"
+                    )));
+                }
+                if let Some(expected) = expected_epoch {
+                    let live_epoch = handle
+                        .current_layout_desc_for_date(*date)
+                        .map_err(|e| {
+                            Error::SchemaChanged(format!(
+                                "table {table:?} partition {date} layout unreadable during \
+                                 captured statement ({e}); retry the statement"
+                            ))
+                        })?
+                        .epoch;
+                    if live_epoch < *expected && live_epoch + 1 != *expected {
+                        return Err(Error::SchemaChanged(format!(
+                            "table {table:?} partition {date} layout epoch {live_epoch} \
+                             cannot accept captured SealPartition expected epoch {expected}; \
+                             retry the statement"
+                        )));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
 /// Flush the thread-local record capture (see
 /// `keyed::capture_begin`) as ONE atomic `Batch` frame (manual WAL)
 /// or one Raft entry. Caller must have begun capture and pushed the
@@ -3161,6 +3981,7 @@ fn flush_record_capture(engine: &crate::Engine, cancel: Option<&CancelToken>) ->
     let super::keyed::CaptureFrame {
         records: entries,
         undo,
+        ..
     } = super::keyed::capture_take();
     if entries.is_empty() {
         return Ok(());
@@ -3181,7 +4002,9 @@ fn flush_record_capture(engine: &crate::Engine, cancel: Option<&CancelToken>) ->
             let _gate = rt.lock_write_gate();
             let _barrier = rt.pipeline_barrier_begin(&state)?;
             rt.wait_applied_through_log(&state)?;
+            wait_layout_settled(engine);
             check_token(cancel)?;
+            validate_captured_records(engine, &entries, &undo)?;
             rt.propose_blocking(entries)?;
             committed = true;
             batch_fault_after_log()?;
@@ -3192,7 +4015,9 @@ fn flush_record_capture(engine: &crate::Engine, cancel: Option<&CancelToken>) ->
             .ok_or_else(|| Error::Repl("replication not configured".into()))?;
         let _barrier = state.pipeline_barrier_begin_cancellable(&|| check_token(cancel))?;
         let _lock = lock_repl_write_cancellable(engine, cancel)?;
+        wait_layout_settled(engine);
         check_token(cancel)?;
+        validate_captured_records(engine, &entries, &undo)?;
         let rec = engine.log_and_apply_batch_locked(entries)?;
         committed = true;
         engine.wait_ack_mode(rec.seq)?;
@@ -3402,7 +4227,7 @@ fn delete_scan_pool() -> Option<&'static rayon::ThreadPool> {
         if cores <= 2 {
             return None;
         }
-        // Tuning hooks (documented in BENCHMARKS.md): allow A/B of the
+        // Tuning hooks: allow A/B of the
         // INSERT-interference mitigation without a rebuild. Defaults
         // are the shipped choice; invalid values fall back to defaults.
         let threads = std::env::var("ESUYO_DELETE_THREADS")
@@ -3594,6 +4419,55 @@ fn empty_column_data(ct: ColumnType) -> ColumnData {
         ColumnType::Timestamp => ColumnData::Timestamp(Vec::new()),
         ColumnType::Numeric => ColumnData::NumericVar(Vec::new()),
         ColumnType::Uuid => ColumnData::Uuid(Vec::new()),
+    }
+}
+
+/// Empty column with the same variant as `col` (staged insert columns
+/// use e.g. `SymbolStr`/`NumericVar` variants that differ from
+/// `empty_column_data`'s defaults).
+fn empty_like_column_data(col: &ColumnData) -> ColumnData {
+    match col {
+        ColumnData::Bool(_) => ColumnData::Bool(Vec::new()),
+        ColumnData::Short(_) => ColumnData::Short(Vec::new()),
+        ColumnData::Int(_) => ColumnData::Int(Vec::new()),
+        ColumnData::Long(_) => ColumnData::Long(Vec::new()),
+        ColumnData::Real(_) => ColumnData::Real(Vec::new()),
+        ColumnData::Float(_) => ColumnData::Float(Vec::new()),
+        ColumnData::Symbol(_) => ColumnData::Symbol(Vec::new()),
+        ColumnData::SymbolStr(_) => ColumnData::SymbolStr(Vec::new()),
+        ColumnData::Timestamp(_) => ColumnData::Timestamp(Vec::new()),
+        ColumnData::Numeric8(_) => ColumnData::Numeric8(Vec::new()),
+        ColumnData::Numeric16(_) => ColumnData::Numeric16(Vec::new()),
+        ColumnData::NumericVar(_) => ColumnData::NumericVar(Vec::new()),
+        ColumnData::Uuid(_) => ColumnData::Uuid(Vec::new()),
+    }
+}
+
+/// Keep only `keep` row positions in a staged-insert column vector.
+fn filter_column_data_rows(col: &ColumnData, keep: &[usize]) -> ColumnData {
+    macro_rules! filt {
+        ($v:expr) => {
+            keep.iter()
+                .filter_map(|&p| $v.get(p).cloned())
+                .collect::<Vec<_>>()
+        };
+    }
+    match col {
+        ColumnData::Bool(v) => {
+            ColumnData::Bool(keep.iter().filter_map(|&p| v.get(p).copied()).collect())
+        }
+        ColumnData::Short(v) => ColumnData::Short(filt!(v)),
+        ColumnData::Int(v) => ColumnData::Int(filt!(v)),
+        ColumnData::Long(v) => ColumnData::Long(filt!(v)),
+        ColumnData::Real(v) => ColumnData::Real(filt!(v)),
+        ColumnData::Float(v) => ColumnData::Float(filt!(v)),
+        ColumnData::Symbol(v) => ColumnData::Symbol(filt!(v)),
+        ColumnData::SymbolStr(v) => ColumnData::SymbolStr(filt!(v)),
+        ColumnData::Timestamp(v) => ColumnData::Timestamp(filt!(v)),
+        ColumnData::Numeric8(v) => ColumnData::Numeric8(filt!(v)),
+        ColumnData::Numeric16(v) => ColumnData::Numeric16(filt!(v)),
+        ColumnData::NumericVar(v) => ColumnData::NumericVar(filt!(v)),
+        ColumnData::Uuid(v) => ColumnData::Uuid(filt!(v)),
     }
 }
 
@@ -3948,6 +4822,275 @@ where
     eval(&chunk, &phys)
 }
 
+struct StagedDeleteScan {
+    matched: Vec<usize>,
+    replacement: Vec<ColumnData>,
+    captured: Option<Vec<ColumnData>>,
+}
+
+struct StagedUpdateScan {
+    matched: Vec<u32>,
+    new_values: BTreeMap<usize, BTreeMap<u32, Value>>,
+    old_columns: Vec<ColumnData>,
+    replacement: Vec<ColumnData>,
+    captured: Option<Vec<ColumnData>>,
+}
+
+/// Scan one staged-insert partition for an in-block UPDATE on a disk
+/// table, evaluate SET assignments over its Mem rows, and build both the
+/// rewritten staged column image and (when RETURNING is present) the
+/// captured post-update row values.
+#[allow(clippy::too_many_arguments)]
+fn scan_staged_update_partition(
+    engine: &crate::Engine,
+    handle: &TableHandle,
+    schema: &[ColumnDef],
+    cols: &[ColumnData],
+    assignments: &[(usize, Expr)],
+    where_expr: Option<&Expr>,
+    referenced_cols: &BTreeSet<usize>,
+    capture_cols: &BTreeSet<usize>,
+    dict: &SymSnapshot,
+    now_ns: i64,
+    cancel: Option<&CancelToken>,
+    batch: Option<&BatchConflictUpdate>,
+) -> Result<Option<StagedUpdateScan>> {
+    let n = cols.first().map_or(0, ColumnData::len);
+    if n == 0 {
+        return Ok(None);
+    }
+    let mem_cols = engine.staged_columns_to_mem(handle, cols.to_vec())?;
+    let source = PartitionSource::Mem {
+        columns: &mem_cols,
+        row_count: n,
+    };
+    let mut matched: Vec<u32> = Vec::new();
+    let mut new_values: BTreeMap<usize, BTreeMap<u32, Value>> = BTreeMap::new();
+    let mut start = 0usize;
+    // GENERATED recompute reads arbitrary source columns: widen to
+    // every column when the table has generated columns (mirrors
+    // execute_update); otherwise keep the narrow referenced set.
+    let widen_all = !handle.enforcement().generated.is_empty();
+    while start < n {
+        check_token(cancel)?;
+        let end = (start + CHUNK_ROWS).min(n);
+        let mut slices: Vec<Option<ChunkCol<'_>>> = (0..schema.len()).map(|_| None).collect();
+        let slice_cols: Vec<usize> = if widen_all {
+            (0..schema.len()).collect()
+        } else {
+            referenced_cols.iter().copied().collect()
+        };
+        for idx in slice_cols {
+            let slice = source.column_slice(schema, idx)?;
+            slices[idx] = Some(ChunkCol::Storage(sub_slice(slice, start..end)));
+        }
+        let chunk = ChunkView {
+            slices,
+            len: end - start,
+            deleted: None,
+            base_row: start,
+            dict,
+            now_ns,
+        };
+        let (matched_local, per_assignment): (Vec<usize>, Vec<(usize, Vec<Value>)>) =
+            if let Some(batch) = batch {
+                let phys: Vec<u32> = (start as u32..end as u32).collect();
+                match batch_chunk_hits(batch, &chunk, schema, dict, &phys, &|_| false)? {
+                    None => {
+                        start = end;
+                        continue;
+                    }
+                    Some((phys_matched, per_assignment)) => (
+                        phys_matched
+                            .iter()
+                            .map(|p| (*p - start as u32) as usize)
+                            .collect(),
+                        per_assignment,
+                    ),
+                }
+            } else {
+                let tri = match where_expr {
+                    None => vec![1i8; end - start],
+                    Some(expr) => eval_tri(expr, &chunk)?,
+                };
+                let matched_local: Vec<usize> = tri
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, t)| **t == 1)
+                    .map(|(i, _)| i)
+                    .collect();
+                if matched_local.is_empty() {
+                    start = end;
+                    continue;
+                }
+                let per_assignment = eval_update_assignments(
+                    engine,
+                    schema,
+                    handle,
+                    assignments,
+                    &chunk,
+                    &matched_local,
+                    dict,
+                    now_ns,
+                )?;
+                (matched_local, per_assignment)
+            };
+        let phys_matched: Vec<u32> = matched_local.iter().map(|&i| (start + i) as u32).collect();
+        for (col_idx, values) in &per_assignment {
+            let map = new_values.entry(*col_idx).or_default();
+            for (&pos, v) in phys_matched.iter().zip(values.iter()) {
+                map.insert(pos, v.clone());
+            }
+        }
+        matched.extend(phys_matched);
+        start = end;
+    }
+    if matched.is_empty() {
+        return Ok(None);
+    }
+    let mut replacement = cols.to_vec();
+    for (&col_idx, map) in &new_values {
+        let def = &schema[col_idx];
+        let slice = source.column_slice(schema, col_idx)?;
+        let mut new_col = empty_like_column_data(&cols[col_idx]);
+        for row in 0..n {
+            let v = match map.get(&(row as u32)) {
+                Some(v) => v.clone(),
+                None => slice_value_at(slice, row, dict, def),
+            };
+            push_typed(&mut new_col, def, &RawScalar::from_value(&v))?;
+        }
+        replacement[col_idx] = new_col;
+    }
+    // Constraints x transactional DML: a staged UPDATE's post-rows in
+    // an explicit block obey NOT NULL / CHECK exactly like a committed
+    // UPDATE (validate_post_update), at statement time.
+    if !handle.enforcement().is_empty() {
+        let post_rows: Vec<Vec<Value>> = matched
+            .iter()
+            .map(|&pos| {
+                schema
+                    .iter()
+                    .enumerate()
+                    .map(|(i, def)| {
+                        super::constraints::column_data_value_at(
+                            &replacement[i],
+                            def,
+                            pos as usize,
+                            dict,
+                        )
+                    })
+                    .collect()
+            })
+            .collect();
+        super::constraints::validate_post_update(engine, schema, handle, &post_rows, dict, now_ns)?;
+    }
+    let captured = if capture_cols.is_empty() {
+        None
+    } else {
+        let mut captured: Vec<ColumnData> = schema.iter().map(empty_column_for_def).collect();
+        for &idx in capture_cols {
+            let def = &schema[idx];
+            let slice = source.column_slice(schema, idx)?;
+            for &pos in &matched {
+                let p = pos as usize;
+                let v = match new_values.get(&idx).and_then(|m| m.get(&pos)) {
+                    Some(v) => v.clone(),
+                    None => slice_value_at(slice, p, dict, def),
+                };
+                push_typed(&mut captured[idx], def, &RawScalar::from_value(&v))?;
+            }
+        }
+        Some(captured)
+    };
+    Ok(Some(StagedUpdateScan {
+        matched,
+        new_values,
+        old_columns: cols.to_vec(),
+        replacement,
+        captured,
+    }))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn scan_staged_delete_partition(
+    engine: &crate::Engine,
+    handle: &TableHandle,
+    schema: &[ColumnDef],
+    cols: &[ColumnData],
+    where_expr: Option<&Expr>,
+    referenced_cols: &BTreeSet<usize>,
+    capture_cols: &BTreeSet<usize>,
+    dict: &SymSnapshot,
+    now_ns: i64,
+    cancel: Option<&CancelToken>,
+) -> Result<Option<StagedDeleteScan>> {
+    let n = cols.first().map_or(0, ColumnData::len);
+    if n == 0 {
+        return Ok(None);
+    }
+    let mem_cols = engine.staged_columns_to_mem(handle, cols.to_vec())?;
+    let source = PartitionSource::Mem {
+        columns: &mem_cols,
+        row_count: n,
+    };
+    let mut matched = Vec::new();
+    let mut start = 0usize;
+    while start < n {
+        check_token(cancel)?;
+        let end = (start + CHUNK_ROWS).min(n);
+        let mut slices: Vec<Option<ChunkCol<'_>>> = (0..schema.len()).map(|_| None).collect();
+        for &idx in referenced_cols {
+            let slice = source.column_slice(schema, idx)?;
+            slices[idx] = Some(ChunkCol::Storage(sub_slice(slice, start..end)));
+        }
+        let chunk = ChunkView {
+            slices,
+            len: end - start,
+            deleted: None,
+            base_row: start,
+            dict,
+            now_ns,
+        };
+        let tri = match where_expr {
+            None => vec![1i8; end - start],
+            Some(expr) => eval_tri(expr, &chunk)?,
+        };
+        for (i, t) in tri.iter().enumerate() {
+            if *t == 1 {
+                matched.push(start + i);
+            }
+        }
+        start = end;
+    }
+    if matched.is_empty() {
+        return Ok(None);
+    }
+    let keep: Vec<usize> = (0..n)
+        .filter(|p| matched.binary_search(p).is_err())
+        .collect();
+    let replacement = cols
+        .iter()
+        .map(|col| filter_column_data_rows(col, &keep))
+        .collect();
+    let captured = if capture_cols.is_empty() {
+        None
+    } else {
+        let mut captured: Vec<ColumnData> =
+            schema.iter().map(|d| empty_column_data(d.ty)).collect();
+        for &idx in capture_cols {
+            let slice = source.column_slice(schema, idx)?;
+            captured[idx] = gather_column(Some(slice), &matched, schema[idx].ty);
+        }
+        Some(captured)
+    };
+    Ok(Some(StagedDeleteScan {
+        matched,
+        replacement,
+        captured,
+    }))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn execute_delete(
     engine: &crate::Engine,
@@ -3958,6 +5101,7 @@ fn execute_delete(
     dict: &Arc<SymSnapshot>,
     now_ns: i64,
     stats: &mut ExecStats,
+    maintain_pk_index: bool,
 ) -> Result<QueryResult> {
     use crate::partition::{
         current_layout_desc, deleted_bitmap_file_name, live_generation_name, write_deleted_bitmap,
@@ -3997,6 +5141,7 @@ fn execute_delete(
             dict,
             now_ns,
             stats,
+            maintain_pk_index,
         );
     }
     // Own the token so `stats` can be updated with pruning counters
@@ -4017,12 +5162,22 @@ fn execute_delete(
     if pruning.unknown_symbol {
         return delete_zero_result(engine, schema, returning, now_ns);
     }
+    let explicit_tx_active_early = engine.explicit_tx_is_active_current();
+    let staged_tx_partitions: Vec<(Date, Vec<ColumnData>)> = if explicit_tx_active_early {
+        engine
+            .explicit_tx_staged_columns_current(handle.name())
+            .into_iter()
+            .filter(|(d, _)| date_in_pruning(*d, &pruning))
+            .collect()
+    } else {
+        Vec::new()
+    };
     let dates: Vec<Date> = handle
         .list_dates()?
         .into_iter()
         .filter(|d| date_in_pruning(*d, &pruning))
         .collect();
-    if dates.is_empty() {
+    if dates.is_empty() && staged_tx_partitions.is_empty() {
         return delete_zero_result(engine, schema, returning, now_ns);
     }
 
@@ -4175,7 +5330,7 @@ fn execute_delete(
         stats.rows_skipped_by_ts_search += skipped_ts;
         stats.rows_skipped_by_group_index += skipped_index;
         let tasks = mutation_tasks(&sel, snapshot_end);
-        // A/B hook for the INSERT-interference gate (BENCHMARKS.md):
+        // A/B hook for the INSERT-interference gate:
         // yield the OS thread between chunk tasks so a concurrent
         // INSERT can run. Always on for the gentle pool (live INSERT
         // stream); for the fast pool it is an optional A/B knob.
@@ -4297,6 +5452,36 @@ fn execute_delete(
         total_newly += newly;
     }
 
+    // In-block DELETE must also see and act on rows this session staged
+    // with INSERT (staged inserts are not in the disk partition files
+    // yet). Their deletion removes/changes the staged buffer itself, not
+    // the disk tombstone overlay.
+    let mut staged_tx_changes: Vec<(Date, Option<Vec<ColumnData>>)> = Vec::new();
+    let mut staged_returning: Vec<Vec<ColumnData>> = Vec::new();
+    for (date, cols) in &staged_tx_partitions {
+        check_token(cancel)?;
+        let Some(scan) = scan_staged_delete_partition(
+            engine,
+            &handle,
+            schema,
+            cols,
+            where_expr,
+            referenced_cols,
+            &capture_cols,
+            dict,
+            now_ns,
+            cancel,
+        )?
+        else {
+            continue;
+        };
+        total_newly += scan.matched.len() as u64;
+        staged_tx_changes.push((*date, Some(scan.replacement)));
+        if let Some(c) = scan.captured {
+            staged_returning.push(c);
+        }
+    }
+
     // Memory bound (RETURNING only): reject an oversized result BEFORE the
     // commit marker, so the statement deletes nothing and writes no files.
     check_delete_returning_limit(returning, total_newly)?;
@@ -4354,6 +5539,11 @@ fn execute_delete(
                 );
             }
         }
+        for extra in &staged_returning {
+            for (idx, src) in extra.iter().enumerate() {
+                extend_column_data(&mut captured[idx], src);
+            }
+        }
         let returned = returning_result(
             engine,
             schema,
@@ -4366,6 +5556,35 @@ fn execute_delete(
         // statement. The captured rows are exactly the ones the bitmaps
         // will delete, so we can return them after a successful commit.
         delete_returning_rows = Some(returned);
+    }
+
+    // Explicit transaction block: stage the absolute tombstone
+    // successors in the session's disk overlay; nothing is written to
+    // the partition files, journal, or WAL until COMMIT publishes the
+    // whole block atomically.
+    if engine.explicit_tx_is_active_current() {
+        let sid = super::sequences::current_session_id();
+        let items: Vec<crate::sql::explicit_tx::DiskDeleteStage> = staged
+            .iter()
+            .map(|s| crate::sql::explicit_tx::DiskDeleteStage {
+                date: s.date,
+                state: Arc::new(s.state.clone()),
+                gen_name: s.pointer.gen_name.clone(),
+                layout: s.pointer.layout,
+                base_txid: s.prev_txid,
+                base_had_bitmap: s.prev_had_bitmap,
+            })
+            .collect();
+        if !items.is_empty() {
+            engine.explicit_tx_stage_disk_deletes(
+                sid,
+                &handle.name().to_ascii_lowercase(),
+                schema_version,
+                items,
+            )?;
+        }
+        engine.explicit_tx_replace_staged_partitions_current(handle.name(), staged_tx_changes)?;
+        return Ok(delete_final_result(delete_returning_rows, total_newly));
     }
 
     // Replicated commit plumbing (§7/§8): a single WAL `DeleteCommit`
@@ -4398,6 +5617,22 @@ fn execute_delete(
                 cleanup_delete_bitmaps(&staged, txid);
                 return Err(e);
             }
+        }
+    }
+    // F7 ordering: sync live column files before the journal
+    // marker below can become durable — a durable tombstone
+    // pointer must imply durable columns up to snapshot_end
+    // (recovery hard-refuses snapshot_end past physical rows).
+    for s in &staged {
+        // Flush writer buffers first (userspace bytes are
+        // invisible to a path fsync), then sync the files.
+        if let Err(e) = handle.flush_disk_date(s.date) {
+            cleanup_delete_bitmaps(&staged, txid);
+            return Err(e);
+        }
+        if let Err(e) = crate::partition::sync_live_partition(&s.part_root, schema) {
+            cleanup_delete_bitmaps(&staged, txid);
+            return Err(e);
         }
     }
     delete_fault_checkpoint(DELETE_FAULT_AFTER_STAGING)?;
@@ -4546,6 +5781,17 @@ fn execute_delete(
         }
     }
 
+    // Standalone DELETE maintains the PRIMARY KEY index by rebuilding
+    // from the post-commit live rows. Keep the rebuild under the
+    // statement's delete lock (still held here): keyed appends take
+    // that same guard across their PK check and append, so a rebuild
+    // running after the guard drops could replace the index with a
+    // scan snapshot that missed a concurrent append's newly inserted
+    // key, letting a later INSERT duplicate that key.
+    if maintain_pk_index {
+        delete_pause_before_pk_rebuild(table);
+        super::keyed::rebuild_pk_index(engine, &handle);
+    }
     Ok(delete_final_result(delete_returning_rows, total_newly))
 }
 
@@ -4572,6 +5818,7 @@ fn execute_delete_mem(
     dict: &Arc<SymSnapshot>,
     now_ns: i64,
     stats: &ExecStats,
+    maintain_pk_index: bool,
 ) -> Result<QueryResult> {
     use crate::partition::DeletedBitmap;
     use crate::sql::catalog::MemColumn;
@@ -4656,7 +5903,7 @@ fn execute_delete_mem(
             };
             let tri = match where_expr {
                 None => vec![1; end - start],
-                Some(expr) => eval_tri(expr, &chunk)?,
+                Some(expr) => eval_tri_for_rows(expr, &chunk, &|_| true)?,
             };
             for (i, t) in tri.iter().enumerate() {
                 if *t == 1 {
@@ -4775,6 +6022,12 @@ fn execute_delete_mem(
     if mem.publish_delete(schema, Some(gen), 0, &changes, verify)? {
         #[cfg(feature = "server")]
         handle.publish_live_kind(crate::sql::subscription::TickKind::Delete, Vec::new());
+        // Maintain the PK index under the delete lock (still held), for
+        // the same reason as the disk standalone path above.
+        if maintain_pk_index {
+            delete_pause_before_pk_rebuild(table);
+            super::keyed::rebuild_pk_index(engine, handle);
+        }
         Ok(delete_final_result(delete_returning_rows, total_newly))
     } else {
         Err(Error::SchemaChanged(format!(
@@ -5193,6 +6446,7 @@ where
             let _gate = rt.lock_write_gate();
             let _barrier = rt.pipeline_barrier_begin(&state)?;
             rt.wait_applied_through_log(&state)?;
+            wait_layout_settled(engine);
             match recheck() {
                 Ok(()) => match check_token(cancel) {
                     Ok(()) => {
@@ -5237,6 +6491,7 @@ where
     let marker_record = {
         let _barrier = state.pipeline_barrier_begin_cancellable(&|| check_token(cancel))?;
         let _lock = lock_repl_write_cancellable(engine, cancel)?;
+        wait_layout_settled(engine);
         let precheck = (|| -> Result<()> {
             recheck()?;
             check_token(cancel)?;
@@ -5503,7 +6758,7 @@ fn raw_scalar_to_value(v: RawScalar<'_>) -> Value {
 
 /// Old-row value at `idx` of a storage slice as a [`Value`] (RETURNING
 /// capture; symbol ids resolve through `dict`).
-fn slice_value_at(
+pub(crate) fn slice_value_at(
     slice: ColumnSlice<'_>,
     idx: usize,
     dict: &SymSnapshot,
@@ -5511,7 +6766,9 @@ fn slice_value_at(
 ) -> Value {
     match slice {
         ColumnSlice::Bool(v) => match v.get(idx) {
-            Some(b) => Value::Bool(*b != 0),
+            Some(b) => crate::types::bool_from_stored(*b)
+                .map(Value::Bool)
+                .unwrap_or(Value::Null),
             None => Value::Null,
         },
         ColumnSlice::Short(v) => match v.get(idx) {
@@ -5630,7 +6887,9 @@ fn raw_cell_value(def: &ColumnDef, cell: &[u8], dict: &SymSnapshot) -> Result<Va
         })
     };
     Ok(match def.ty {
-        ColumnType::Bool => Value::Bool(take(1)?[0] != 0),
+        ColumnType::Bool => crate::types::bool_from_stored(take(1)?[0])
+            .map(Value::Bool)
+            .unwrap_or(Value::Null),
         ColumnType::Short => {
             let x = i16::from_le_bytes(take(2)?.try_into().expect("2 bytes"));
             if x == SHORT_NULL {
@@ -6033,22 +7292,35 @@ fn check_update_serial_null(def: &ColumnDef, v: &Value) -> Result<()> {
 }
 
 /// Evaluate every SET expression over one chunk's matched rows:
-/// returns, per assignment, the new [`Value`]s aligned with
+/// returns, per target column, the new [`Value`]s aligned with
 /// `matched_local`. `Expr::Default` resolves the column default per
-/// row (serial allocation included).
+/// row (serial allocation included). GENERATED ALWAYS AS (...) STORED
+/// columns are recomputed here from the post-assignment row and
+/// appended to the result, exactly like an assignment.
 #[allow(clippy::too_many_arguments)]
 fn eval_update_assignments(
     engine: &crate::Engine,
     schema: &[ColumnDef],
+    handle: &TableHandle,
     assignments: &[(usize, Expr)],
     chunk: &ChunkView<'_>,
     matched_local: &[usize],
     dict: &SymSnapshot,
-) -> Result<Vec<Vec<Value>>> {
+    now_ns: i64,
+) -> Result<Vec<(usize, Vec<Value>)>> {
     let sequences = engine.sequences();
-    let mut out = Vec::with_capacity(assignments.len());
+    let mut out: Vec<(usize, Vec<Value>)> = Vec::with_capacity(assignments.len());
+    let generated_ids = handle.enforcement().generated_col_ids();
     for (col_idx, expr) in assignments {
         let def = &schema[*col_idx];
+        // `SET <generated col> = DEFAULT` is accepted (execute_update
+        // rejects any non-DEFAULT assignment) and means "recompute":
+        // skip the assignment output so the recompute block below
+        // appends exactly one fresh value per row. Emitting a NULL
+        // output here would prepend a bogus assignment vector.
+        if generated_ids.contains(&def.id) {
+            continue;
+        }
         let mut values = Vec::with_capacity(matched_local.len());
         if matches!(expr, Expr::Default) {
             for _ in matched_local {
@@ -6068,7 +7340,48 @@ fn eval_update_assignments(
                 values.push(v);
             }
         }
-        out.push(values);
+        out.push((*col_idx, values));
+    }
+    if handle.enforcement().generated.is_empty() {
+        return Ok(out);
+    }
+    // Recompute every generated column from the post-assignment row.
+    // `referenced_cols` has been widened by the caller so every column
+    // the generated expressions read is present in `chunk.slices`.
+    let state = handle.enforcement();
+    let compiled = super::constraints::compile_enforcement(engine, schema, &state)?;
+    for (j, &li) in matched_local.iter().enumerate() {
+        let mut row_values: Vec<Value> = (0..schema.len())
+            .map(|i| match chunk.slices.get(i).and_then(|s| s.as_ref()) {
+                Some(super::expr::ChunkCol::Storage(slice)) => {
+                    slice_value_at(*slice, li, dict, &schema[i])
+                }
+                _ => Value::Null,
+            })
+            .collect();
+        for (col_idx, values) in &out {
+            if let Some(v) = values.get(j) {
+                row_values[*col_idx] = v.clone();
+            }
+        }
+        super::constraints::compute_generated_row(
+            &compiled.generated,
+            &mut row_values,
+            dict,
+            now_ns,
+        )?;
+        for (i, gen) in compiled.generated.iter().enumerate() {
+            if gen.is_some() {
+                // Initialise this generated column's output vector on
+                // the first matched row, then append one value per row.
+                if j == 0 {
+                    out.push((i, Vec::with_capacity(matched_local.len())));
+                }
+                if let Some((_, values)) = out.iter_mut().find(|(idx, _)| *idx == i) {
+                    values.push(row_values[i].clone());
+                }
+            }
+        }
     }
     Ok(out)
 }
@@ -6079,7 +7392,7 @@ type UpdateMatchedByDate = Vec<(Date, Vec<u32>, BTreeMap<usize, BTreeMap<u32, Va
 
 /// One UPDATE chunk task's matched physical rows and, per assignment,
 /// their new values (aligned with the positions).
-type UpdateTaskHits = Option<(Vec<u32>, Vec<Vec<Value>>)>;
+type UpdateTaskHits = Option<(Vec<u32>, Vec<(usize, Vec<Value>)>)>;
 
 /// Per-partition output of an UPDATE scan, before commit staging.
 struct UpdatePartitionScan {
@@ -6119,6 +7432,8 @@ fn scan_update_partition(
     designated: Option<usize>,
     pruning: &Pruning,
     conjuncts: &[Expr],
+    explicit_tx_active: bool,
+    batch: Option<&BatchConflictUpdate>,
 ) -> Result<Option<UpdatePartitionScan>> {
     use crate::partition::{current_layout_desc, live_generation_name};
 
@@ -6138,8 +7453,11 @@ fn scan_update_partition(
     // for the WAL record (built from the decoded `Value` merge);
     // standalone commits merge predecessor patch bytes verbatim in
     // `successor_patches_standalone` below, so the predecessor is
-    // never decoded to `Value`s.
-    let replicated = engine.replication().is_some();
+    // never decoded to `Value`s. Explicit transactions always build
+    // the typed successor over the overlay predecessor so a second
+    // UPDATE in the same block merges cleanly and COMMIT can ship
+    // portable values.
+    let replicated = engine.replication().is_some() || explicit_tx_active;
     // Successor merge map seeded from the predecessor overlay
     // (replicated path only).
     let mut merged: BTreeMap<usize, BTreeMap<u32, Value>> = match (&prev_updated, replicated) {
@@ -6178,9 +7496,14 @@ fn scan_update_partition(
             dict,
             now_ns,
             |chunk, phys| {
+                if let Some(batch) = batch {
+                    return batch_chunk_hits(batch, chunk, schema, dict, phys, &|pos| {
+                        deleted.as_ref().is_some_and(|d| d.is_deleted(pos as usize))
+                    });
+                }
                 let tri = match where_expr {
                     None => vec![1i8; chunk.len],
-                    Some(expr) => eval_tri(expr, chunk)?,
+                    Some(expr) => eval_tri_for_rows(expr, chunk, &|_| true)?,
                 };
                 let matched_local: Vec<usize> = tri
                     .iter()
@@ -6199,10 +7522,12 @@ fn scan_update_partition(
                 let per_assignment = eval_update_assignments(
                     engine,
                     schema,
+                    handle,
                     assignments,
                     chunk,
                     &matched_local,
                     dict,
+                    now_ns,
                 )?;
                 let phys_matched: Vec<u32> = matched_local.iter().map(|&i| phys[i]).collect();
                 Ok(Some((phys_matched, per_assignment)))
@@ -6221,8 +7546,7 @@ fn scan_update_partition(
     };
     let hits: Vec<UpdateTaskHits> = tasks.iter().map(scan_task).collect::<Result<Vec<_>>>()?;
     for (phys_matched, per_assignment) in hits.into_iter().flatten() {
-        for (assignment, values) in assignments.iter().zip(per_assignment.iter()) {
-            let col_idx = assignment.0;
+        for (col_idx, values) in per_assignment {
             let col_new = new_values.entry(col_idx).or_default();
             let mut col_merged = if replicated {
                 Some(merged.entry(col_idx).or_default())
@@ -6365,6 +7689,7 @@ fn execute_update(
     dict: &Arc<SymSnapshot>,
     now_ns: i64,
     stats: &mut ExecStats,
+    batch: Option<&BatchConflictUpdate>,
 ) -> Result<QueryResult> {
     use crate::partition::{
         current_layout_desc, encode_updated_patches, live_generation_name, updated_patch_file_name,
@@ -6373,6 +7698,37 @@ fn execute_update(
     };
 
     let handle = engine.lookup_table(table)?;
+    // A generated column cannot be assigned an explicit value
+    // (PostgreSQL 428C9); `SET col = DEFAULT` recomputes it.
+    {
+        let state = handle.enforcement();
+        if !state.generated.is_empty() {
+            let schema = handle.schema();
+            for (idx, expr) in assignments {
+                let def = &schema[*idx];
+                if state.generated.iter().any(|(id, _)| *id == def.id)
+                    && !matches!(expr, Expr::Default)
+                {
+                    return Err(Error::GeneratedColumn(format!(
+                        "cannot assign to generated column \"{}\"",
+                        def.name
+                    )));
+                }
+            }
+        }
+    }
+    // Generated expressions read their source columns through the
+    // chunk slices, so widen the referenced set to every column when
+    // any generated column exists. Constraint-free tables keep the
+    // original pruned set (no extra work).
+    let expanded_refs: Option<BTreeSet<usize>> = if handle.enforcement().generated.is_empty() {
+        None
+    } else {
+        let mut s = referenced_cols.clone();
+        s.extend(0..handle.schema().len());
+        Some(s)
+    };
+    let referenced_cols = expanded_refs.as_ref().unwrap_or(referenced_cols);
     if handle.is_in_memory() {
         return execute_update_mem(
             engine,
@@ -6385,6 +7741,7 @@ fn execute_update(
             dict,
             now_ns,
             stats,
+            batch,
         );
     }
     let schema = handle.schema();
@@ -6404,12 +7761,22 @@ fn execute_update(
     if pruning.unknown_symbol {
         return update_zero_result(engine, schema, returning, now_ns);
     }
+    let explicit_tx_active = engine.explicit_tx_is_active_current();
+    let staged_tx_partitions: Vec<(Date, Vec<ColumnData>)> = if explicit_tx_active {
+        engine
+            .explicit_tx_staged_columns_current(handle.name())
+            .into_iter()
+            .filter(|(d, _)| date_in_pruning(*d, &pruning))
+            .collect()
+    } else {
+        Vec::new()
+    };
     let dates: Vec<Date> = handle
         .list_dates()?
         .into_iter()
         .filter(|d| date_in_pruning(*d, &pruning))
         .collect();
-    if dates.is_empty() {
+    if dates.is_empty() && staged_tx_partitions.is_empty() {
         return update_zero_result(engine, schema, returning, now_ns);
     }
     if let Some(root) = engine.root() {
@@ -6471,6 +7838,8 @@ fn execute_update(
     let seq_sensitive = assignments.iter().any(|(_, e)| expr_uses_sequence(e))
         || where_expr.is_some_and(expr_uses_sequence);
     let parallel_parts = !mutation_legacy_scan() && !seq_sensitive && parts.len() > 1;
+    // The session thread-local does not propagate into the parallel scan
+    // pool; `explicit_tx_active` was resolved on this thread above.
     let scan_part = |(date, snap): &(Date, super::catalog::DiskSnapshot)| {
         scan_update_partition(
             engine,
@@ -6488,6 +7857,8 @@ fn execute_update(
             designated,
             &pruning,
             &conjuncts,
+            explicit_tx_active,
+            batch,
         )
     };
     let scans: Vec<Result<Option<UpdatePartitionScan>>> = if parallel_parts {
@@ -6528,11 +7899,81 @@ fn execute_update(
         matched_by_date.push((scan.date, scan.matched, scan.new_values));
     }
 
+    // In-block UPDATE also acts on rows this session staged with INSERT
+    // (staged rows are not in the disk partition files yet). Rewriting
+    // them mutates the session's staged buffer, not the disk overlay.
+    let mut staged_tx_changes: Vec<(Date, Option<Vec<ColumnData>>)> = Vec::new();
+    let mut staged_tx_updates: Vec<(Date, StagedUpdateScan)> = Vec::new();
+    for (date, cols) in &staged_tx_partitions {
+        check_token(cancel)?;
+        let Some(scan) = scan_staged_update_partition(
+            engine,
+            &handle,
+            schema,
+            cols,
+            assignments,
+            where_expr,
+            referenced_cols,
+            &capture_cols,
+            dict,
+            now_ns,
+            cancel,
+            batch,
+        )?
+        else {
+            continue;
+        };
+        total_matched += scan.matched.len() as u64;
+        staged_tx_changes.push((*date, Some(scan.replacement.clone())));
+        staged_tx_updates.push((*date, scan));
+    }
+
     check_update_returning_limit(returning, total_matched)?;
     if total_matched == 0 {
         return update_zero_result(engine, schema, returning, now_ns);
     }
     check_token(cancel)?;
+
+    // NOT NULL / CHECK validation of the post-update rows (before
+    // anything is staged). Constraint-free tables skip this block.
+    if !handle.enforcement().is_empty() {
+        let mut post_rows: Vec<Vec<Value>> = Vec::new();
+        for (date, positions, new_values) in &matched_by_date {
+            let Some((_, snap)) = parts.iter().find(|(d, _)| d == date) else {
+                continue;
+            };
+            let snapshot_end = staged
+                .iter()
+                .find(|s| s.date == *date)
+                .map_or(snap.row_count, |s| s.snapshot_end);
+            let source = PartitionSource::Disk {
+                partition: &snap.partition,
+                row_count: snapshot_end,
+                deleted: None,
+            };
+            let slices: Vec<ColumnSlice<'_>> = (0..schema.len())
+                .map(|i| source.column_slice(schema, i))
+                .collect::<Result<_>>()?;
+            for &pos in positions {
+                let mut row: Vec<Value> = Vec::with_capacity(schema.len());
+                for (idx, def) in schema.iter().enumerate() {
+                    row.push(
+                        new_values
+                            .get(&idx)
+                            .and_then(|m| m.get(&pos))
+                            .cloned()
+                            .unwrap_or_else(|| {
+                                slice_value_at(slices[idx], pos as usize, dict, def)
+                            }),
+                    );
+                }
+                post_rows.push(row);
+            }
+        }
+        super::constraints::validate_post_update(
+            engine, schema, &handle, &post_rows, dict, now_ns,
+        )?;
+    }
 
     // UNIQUE secondary-index enforcement, before anything is
     // staged: old keys from the pinned snapshots, new keys with
@@ -6567,6 +8008,34 @@ fn execute_update(
                 for (slot, &idx) in col_idxs.iter().enumerate() {
                     let old_v = slice_value_at(slices[slot], pos as usize, dict, &schema[idx]);
                     let new_v = new_values
+                        .get(&idx)
+                        .and_then(|m| m.get(&pos))
+                        .cloned()
+                        .unwrap_or_else(|| old_v.clone());
+                    old.push(old_v);
+                    new.push(new_v);
+                }
+                pairs.push((old, new));
+            }
+        }
+        for (_, scan) in &staged_tx_updates {
+            let mem_cols = engine.staged_columns_to_mem(&handle, scan.old_columns.clone())?;
+            let row_count = mem_cols.first().map_or(0, |c| c.len());
+            let source = PartitionSource::Mem {
+                columns: &mem_cols,
+                row_count,
+            };
+            let mut slices: Vec<ColumnSlice<'_>> = Vec::with_capacity(col_idxs.len());
+            for &idx in &col_idxs {
+                slices.push(source.column_slice(schema, idx)?);
+            }
+            for &pos in &scan.matched {
+                let mut old: Vec<Value> = Vec::with_capacity(col_idxs.len());
+                let mut new: Vec<Value> = Vec::with_capacity(col_idxs.len());
+                for (slot, &idx) in col_idxs.iter().enumerate() {
+                    let old_v = slice_value_at(slices[slot], pos as usize, dict, &schema[idx]);
+                    let new_v = scan
+                        .new_values
                         .get(&idx)
                         .and_then(|m| m.get(&pos))
                         .cloned()
@@ -6623,14 +8092,172 @@ fn execute_update(
                 }
             }
         }
-        update_returning_rows = Some(returning_result(
-            engine,
-            schema,
-            returning,
-            &captured,
-            total_matched as usize,
-            now_ns,
-        )?);
+        for (_, scan) in &staged_tx_updates {
+            if let Some(caps) = &scan.captured {
+                for &idx in &capture_cols {
+                    extend_column_data(&mut captured[idx], &caps[idx]);
+                }
+            }
+        }
+        // RETURNING must resolve brand-new symbols now, but successor
+        // interning otherwise happens at commit. Resolution by engine
+        // kind (no single rule is correct on all engines):
+        // - replicated explicit-tx block: intern the captured strings
+        //   into the block's detached arena and resolve through its
+        //   dual snapshot (the live dictionary must not gain
+        //   execution-time ids; see `explicit_tx_dict_ids`).
+        // - replicated autocommit: resolve through a detached overlay
+        //   snapshot WITHOUT live interning (execution-time live ids
+        //   would precede the commit record's log position and diverge
+        //   node dictionaries — the same hazard avoided in
+        //   `publish_captured_successors`).
+        // - standalone: intern captured strings live first (append-only;
+        //   WAL records carry strings, commit re-interns to same ids).
+        update_returning_rows = Some(
+            if engine.explicit_tx_is_active_current() && engine.replication().is_some() {
+                let sid = super::sequences::current_session_id();
+                for col in &captured {
+                    if matches!(col, ColumnData::SymbolStr(_)) {
+                        let _ = engine.explicit_tx_dict_ids(sid, col)?;
+                    }
+                }
+                match engine.explicit_tx_staged_snapshot(sid) {
+                    Some(snap) => returning_result_in(
+                        engine,
+                        schema,
+                        returning,
+                        &captured,
+                        total_matched as usize,
+                        now_ns,
+                        &snap,
+                    )?,
+                    None => returning_result(
+                        engine,
+                        schema,
+                        returning,
+                        &captured,
+                        total_matched as usize,
+                        now_ns,
+                    )?,
+                }
+            } else if engine.replication().is_some() {
+                let mut strings: Vec<String> = Vec::new();
+                for col in &captured {
+                    if let ColumnData::SymbolStr(values) = col {
+                        for v in values.iter().flatten() {
+                            strings.push(v.clone());
+                        }
+                    }
+                }
+                let snap = engine.symbol_snapshot_with_overlay(&strings);
+                returning_result_in(
+                    engine,
+                    schema,
+                    returning,
+                    &captured,
+                    total_matched as usize,
+                    now_ns,
+                    &snap,
+                )?
+            } else {
+                for (def, col) in schema.iter().zip(captured.iter()) {
+                    let _ = intern_successor_symbols(engine, def, col)?;
+                }
+                returning_result(
+                    engine,
+                    schema,
+                    returning,
+                    &captured,
+                    total_matched as usize,
+                    now_ns,
+                )?
+            },
+        );
+    }
+
+    // Explicit transaction block: encode the absolute successor
+    // patches into a synthetic UpdatedState and stage them in the
+    // session overlay; no file, journal, or WAL write happens until
+    // COMMIT.
+    if engine.explicit_tx_is_active_current() {
+        let sid = super::sequences::current_session_id();
+        let mut items = Vec::with_capacity(staged.len());
+        for s in &staged {
+            let mut patches: Vec<UpdatedColumnPatch> = if s.successor_patches.is_empty() {
+                Vec::with_capacity(s.successor.len())
+            } else {
+                s.successor_patches.clone()
+            };
+            if s.successor_patches.is_empty() {
+                for (col_idx, positions, values) in &s.successor {
+                    let def = &schema[*col_idx];
+                    // Replicated blocks: encode cells with detached
+                    // tx-dictionary ids (frozen base + tx arena), never
+                    // live ids assigned at execution time — the commit
+                    // record ships typed strings and apply interns
+                    // them in log order on every node, so live
+                    // interning here would diverge node dictionaries.
+                    let symbol_ids = if engine.replication().is_some() {
+                        match engine.explicit_tx_dict_ids(sid, values)? {
+                            Some(ids) => Some(ids),
+                            None => intern_successor_symbols(engine, def, values)?,
+                        }
+                    } else {
+                        intern_successor_symbols(engine, def, values)?
+                    };
+                    let (width, cells) = crate::partition::patch_cells_from_values(
+                        def,
+                        values,
+                        symbol_ids.as_deref(),
+                    )?;
+                    patches.push(UpdatedColumnPatch::new(
+                        def.name.clone(),
+                        width,
+                        positions.clone(),
+                        cells,
+                    ));
+                }
+            }
+            let bytes = encode_updated_patches(&patches);
+            let pointer = UpdatedPointer::from_patches(
+                txid,
+                s.gen_name.clone(),
+                s.layout,
+                s.snapshot_end as u64,
+                &patches,
+                &bytes,
+            );
+            let state = UpdatedState::from_validated(&pointer, patches);
+            let typed = s
+                .successor
+                .iter()
+                .map(|(col_idx, positions, values)| {
+                    (
+                        schema[*col_idx].name.clone(),
+                        positions.clone(),
+                        values.clone(),
+                    )
+                })
+                .collect();
+            items.push(crate::sql::explicit_tx::DiskUpdateStage {
+                date: s.date,
+                state: Arc::new(state),
+                gen_name: s.gen_name.clone(),
+                layout: s.layout,
+                base_txid: s.prev_txid,
+                typed,
+            });
+        }
+        if !items.is_empty() {
+            engine.explicit_tx_stage_disk_updates(
+                sid,
+                &handle.name().to_ascii_lowercase(),
+                schema_version,
+                items,
+            )?;
+        }
+        engine.explicit_tx_replace_staged_partitions_current(handle.name(), staged_tx_changes)?;
+        return Ok(update_final_result(update_returning_rows, total_matched));
     }
 
     // Replicated: one UpdateCommit is the marker; apply owns the files.
@@ -6668,6 +8295,12 @@ fn execute_update(
             let _ = std::fs::remove_file(s.part_root.join(updated_patch_staging_name(txid)));
         }
     };
+    // F7 ordering (see the DELETE twin): sync live column files
+    // before patch/pointer files become durable.
+    for s in &staged {
+        handle.flush_disk_date(s.date)?;
+        crate::partition::sync_live_partition(&s.part_root, schema)?;
+    }
     for s in &staged {
         // Byte-merged successor patches (the normal standalone
         // path); the typed successor is only a defensive fallback.
@@ -6886,6 +8519,7 @@ fn execute_update_mem(
     dict: &Arc<SymSnapshot>,
     now_ns: i64,
     stats: &ExecStats,
+    batch: Option<&BatchConflictUpdate>,
 ) -> Result<QueryResult> {
     use crate::sql::catalog::MemColumn;
 
@@ -6956,27 +8590,48 @@ fn execute_update_mem(
                 dict,
                 now_ns,
             };
-            let tri = match where_expr {
-                None => vec![1i8; end - start],
-                Some(expr) => eval_tri(expr, &chunk)?,
-            };
-            let matched_local: Vec<usize> = tri
-                .iter()
-                .enumerate()
-                .filter(|(_, t)| **t == 1)
-                .map(|(i, _)| i)
-                .collect();
+            let (matched_local, per_assignment): (Vec<usize>, Vec<(usize, Vec<Value>)>) =
+                if let Some(batch) = batch {
+                    let phys: Vec<u32> = (start as u32..end as u32).collect();
+                    match batch_chunk_hits(batch, &chunk, schema, dict, &phys, &|_| false)? {
+                        None => (Vec::new(), Vec::new()),
+                        Some((phys_matched, per_assignment)) => (
+                            phys_matched
+                                .iter()
+                                .map(|p| (*p - start as u32) as usize)
+                                .collect(),
+                            per_assignment,
+                        ),
+                    }
+                } else {
+                    let tri = match where_expr {
+                        None => vec![1i8; end - start],
+                        Some(expr) => eval_tri_for_rows(expr, &chunk, &|_| true)?,
+                    };
+                    let matched_local: Vec<usize> = tri
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, t)| **t == 1)
+                        .map(|(i, _)| i)
+                        .collect();
+                    let per_assignment = if matched_local.is_empty() {
+                        Vec::new()
+                    } else {
+                        eval_update_assignments(
+                            engine,
+                            schema,
+                            handle,
+                            assignments,
+                            &chunk,
+                            &matched_local,
+                            dict,
+                            now_ns,
+                        )?
+                    };
+                    (matched_local, per_assignment)
+                };
             if !matched_local.is_empty() {
-                let per_assignment = eval_update_assignments(
-                    engine,
-                    schema,
-                    assignments,
-                    &chunk,
-                    &matched_local,
-                    dict,
-                )?;
-                for (assignment, values) in assignments.iter().zip(per_assignment.iter()) {
-                    let col_idx = assignment.0;
+                for (col_idx, values) in per_assignment {
                     let col_new = new_values.entry(col_idx).or_default();
                     let col_merged = merged.entry(col_idx).or_default();
                     for (li, v) in matched_local.iter().zip(values.iter()) {
@@ -7003,6 +8658,42 @@ fn execute_update_mem(
         return update_zero_result(engine, schema, returning, now_ns);
     }
     check_token(cancel)?;
+
+    // NOT NULL / CHECK validation of the post-update rows (mem
+    // mirror of the disk seam above). Constraint-free tables skip
+    // this block.
+    if !handle.enforcement().is_empty() {
+        let mut post_rows: Vec<Vec<Value>> = Vec::new();
+        for (date, positions, new_values) in &matched_by_date {
+            let Some(cols) = snapshot.get(date) else {
+                continue;
+            };
+            let snapshot_end = cols.first().map_or(0, MemColumn::len);
+            let source = PartitionSource::Mem {
+                columns: cols,
+                row_count: snapshot_end,
+            };
+            let slices: Vec<ColumnSlice<'_>> = (0..schema.len())
+                .map(|i| source.column_slice(schema, i))
+                .collect::<Result<_>>()?;
+            for &pos in positions {
+                let mut row: Vec<Value> = Vec::with_capacity(schema.len());
+                for (idx, def) in schema.iter().enumerate() {
+                    row.push(
+                        new_values
+                            .get(&idx)
+                            .and_then(|m| m.get(&pos))
+                            .cloned()
+                            .unwrap_or_else(|| {
+                                slice_value_at(slices[idx], pos as usize, dict, def)
+                            }),
+                    );
+                }
+                post_rows.push(row);
+            }
+        }
+        super::constraints::validate_post_update(engine, schema, handle, &post_rows, dict, now_ns)?;
+    }
 
     // UNIQUE secondary-index enforcement (mem mirror of the disk
     // path in `execute_update`): old values from the cloned
@@ -7068,6 +8759,12 @@ fn execute_update_mem(
                     push_typed(&mut captured[idx], def, &RawScalar::from_value(&v))?;
                 }
             }
+        }
+        // Intern captured brand-new symbols before resolving
+        // RETURNING (commit-time interning is still ahead; see the
+        // disk-path twin above).
+        for (def, col) in schema.iter().zip(captured.iter()) {
+            let _ = intern_successor_symbols(engine, def, col)?;
         }
         update_returning_rows = Some(returning_result(
             engine,
@@ -7276,7 +8973,59 @@ fn publish_captured_successors(
         let mut patches: Vec<UpdatedColumnPatch> = Vec::with_capacity(s.successor.len());
         for (col_idx, positions, values) in &s.successor {
             let def = &schema[*col_idx];
-            let symbol_ids = intern_successor_symbols(engine, def, values)?;
+            // Replicated engines: NEVER intern live here. This runs
+            // under record capture, where `pipeline_submit` buffers
+            // the entries and returns a dummy Ok(0) — `propose_blocking`
+            // has NOT proposed or applied anything yet (the flush
+            // proposes the whole batch later), so a live intern here
+            // assigns dictionary ids ahead of the batch's log
+            // position. A concurrent new-symbol write logging in
+            // between capture and flush would then take the next id
+            // on the leader but an earlier id on followers (which
+            // intern the batch strings only at flush apply, in log
+            // order) — the same dictionary divergence that fences
+            // COMPRESS. Encode the seeded cells through a detached
+            // overlay snapshot instead: strings already live keep
+            // their live ids; new strings get overlay ids that are
+            // meaningful only for this in-capture seeded state,
+            // which the flush's apply republishes from the durable
+            // records with real ids. (Standalone engines intern
+            // live: single node, capture order == apply order.)
+            let symbol_ids = if engine.replication().is_some() {
+                match values {
+                    ColumnData::SymbolStr(strings) => {
+                        let extra: Vec<String> = strings.iter().flatten().cloned().collect();
+                        // ONE statement-wide append-only overlay for
+                        // the whole capture frame: the next inner
+                        // update decodes
+                        // this seeded patch through the identical
+                        // snapshot, so tagged ids keep their meaning
+                        // across inner updates. Falls back to a
+                        // one-shot overlay only if capture state is
+                        // somehow absent (publish is capture-only).
+                        let snap = if super::keyed::capture_active() {
+                            super::keyed::capture_overlay_intern(engine, &extra)
+                        } else {
+                            engine.symbol_snapshot_with_overlay(&extra)
+                        };
+                        let mut ids = Vec::with_capacity(strings.len());
+                        for s in strings {
+                            match s {
+                                Some(text) => ids.push(snap.resolve(text).ok_or_else(|| {
+                                    Error::InvalidSymbol(format!(
+                                        "overlay snapshot failed to resolve successor symbol {text:?}"
+                                    ))
+                                })?),
+                                None => ids.push(SYMBOL_NULL),
+                            }
+                        }
+                        Some(ids)
+                    }
+                    _ => None,
+                }
+            } else {
+                intern_successor_symbols(engine, def, values)?
+            };
             let (width, cells) =
                 crate::partition::patch_cells_from_values(def, values, symbol_ids.as_deref())?;
             patches.push(UpdatedColumnPatch::new(
@@ -7407,6 +9156,7 @@ fn commit_update_replicated(
         let _gate = rt.lock_write_gate();
         let _barrier = rt.pipeline_barrier_begin(&state)?;
         rt.wait_applied_through_log(&state)?;
+        wait_layout_settled(engine);
         recheck()?;
         check_token(cancel)?;
         update_fault_checkpoint(UPDATE_FAULT_BEFORE_LOG)?;
@@ -7426,6 +9176,7 @@ fn commit_update_replicated(
         .ok_or_else(|| Error::Repl("replication not configured".into()))?;
     let _barrier = state.pipeline_barrier_begin_cancellable(&|| check_token(cancel))?;
     let _lock = lock_repl_write_cancellable(engine, cancel)?;
+    wait_layout_settled(engine);
     recheck()?;
     check_token(cancel)?;
     update_fault_checkpoint(UPDATE_FAULT_BEFORE_LOG)?;
@@ -7515,6 +9266,8 @@ fn execute_alter(
     // tombstones are carried into the rewritten generation by the
     // publish path (schema_alter.rs) — no refusal needed here.
     check_alter_version(engine, &plan.table, plan.expected_version)?;
+    let old_enforcement = handle.enforcement();
+    let enforcement_changed = plan.enforcement != old_enforcement;
     let txid = crate::schema_alter::next_alter_txid();
     let final_cluster_by = plan
         .final_cluster_by
@@ -7550,22 +9303,46 @@ fn execute_alter(
             u64::MAX, // leader/standalone: preflight already proved the table exists
         )
     };
+    // Constraint changes ride the SAME batch as the schema change so
+    // they apply atomically on the leader, on replay, and on followers.
+    let mut entries = vec![kind.clone()];
+    if enforcement_changed {
+        entries.push(crate::repl::RecordKind::SetTableConstraints {
+            table: plan.table.clone(),
+            payload: plan.enforcement.to_text(),
+        });
+    }
 
     if repl_wal_ready(engine)? {
         let state = engine
             .replication()
             .ok_or_else(|| Error::Repl("replication not configured".into()))?;
-        // Unlocked pre-build (data-priority: INSERTs flow); build
-        // errors abort BEFORE the marker is logged/proposed.
-        prebuild(engine)?;
+        // The leader pre-build interns materialised symbols
+        // (DEFAULT / USING outputs) into the LIVE dictionary and
+        // the tmp generations it bakes are reused verbatim at
+        // publish, on every node. It must therefore run with the
+        // write path quiesced (gate + barrier on Raft, barrier +
+        // repl write lock on manual replication): an unlocked
+        // pre-build lets a concurrent new-symbol write take the
+        // next id on the leader between the pre-build's interning
+        // and the AlterTable record, while followers intern the
+        // default only at apply — permanently divergent
+        // dictionaries. Build errors still abort BEFORE the
+        // marker is logged/proposed, just under the locks; the
+        // tradeoff is that writes wait out the build.
         #[cfg(feature = "server")]
         if let Some(rt) = engine.raft_runtime() {
             let _gate = rt.lock_write_gate();
             let _barrier = rt.pipeline_barrier_begin(&state)?;
             rt.wait_applied_through_log(&state)?;
             check_alter_version(engine, &plan.table, plan.expected_version)?;
+            // H1: validate under the write gate + barrier so no
+            // concurrent writer can commit a violating row between
+            // validation and enforcement becoming visible.
+            super::constraints::validate_existing_alter(engine, &handle, plan)?;
             check_token(cancel)?;
-            rt.propose_blocking(vec![kind])?;
+            prebuild(engine)?;
+            rt.propose_blocking(entries)?;
             return Ok(alter_command());
         }
         if !state.is_write_allowed() {
@@ -7574,8 +9351,13 @@ fn execute_alter(
         let _barrier = state.pipeline_barrier_begin_cancellable(&|| check_token(cancel))?;
         let _lock = lock_repl_write_cancellable(engine, cancel)?;
         check_alter_version(engine, &plan.table, plan.expected_version)?;
+        // H1: barrier + repl_write_lock drain all pipelined INSERTs and
+        // hold new submissions until the ALTER's SetTableConstraints
+        // has applied, so validating here is serialized with writes.
+        super::constraints::validate_existing_alter(engine, &handle, plan)?;
         check_token(cancel)?;
-        let rec = engine.log_and_apply_batch_locked(vec![kind])?;
+        prebuild(engine)?;
+        let rec = engine.log_and_apply_batch_locked(entries)?;
         engine.wait_ack_mode(rec.seq)?;
         return Ok(alter_command());
     }
@@ -7587,13 +9369,65 @@ fn execute_alter(
     let _lock = lock_repl_write_cancellable(engine, cancel)?;
     check_alter_version(engine, &plan.table, plan.expected_version)?;
     prebuild(engine)?;
+    // H1: hold the table's commit lock across validation, enforcement
+    // publication and the handle swap. Concurrent standalone INSERTs
+    // hold the same lock for their whole statement; one that validated
+    // before the swap wakes up to a retired handle and fails
+    // SchemaChanged, while a new statement sees either the new
+    // enforcement on the old handle or the swapped handle that already
+    // carries it.
+    let _commit = handle.commit_guard();
+    if handle.is_retired() {
+        return Err(Error::SchemaChanged(format!(
+            "table {:?} schema changed; retry the statement",
+            handle.name()
+        )));
+    }
+    check_alter_version(engine, &plan.table, plan.expected_version)?;
+    super::constraints::validate_existing_alter(engine, &handle, plan)?;
+    check_token(cancel)?;
     if handle.is_in_memory() {
-        apply_now(engine)?;
+        if enforcement_changed {
+            super::constraints::publish_enforcement(engine, &plan.table, plan.enforcement.clone())?;
+        }
+        if let Err(e) = apply_now(engine) {
+            if enforcement_changed {
+                let _ = super::constraints::publish_enforcement(
+                    engine,
+                    &plan.table,
+                    old_enforcement.clone(),
+                );
+            }
+            return Err(e);
+        }
         return Ok(alter_command());
     }
     let root = engine_disk_root(engine)
         .ok_or_else(|| Error::Unsupported("disk ALTER without a database root".into()))?;
-    let journal = crate::schema_alter::write_alter_journal(&root, &kind)?;
+    let journal = crate::schema_alter::write_alter_journal(&root, &entries)?;
+    // Apply the constraint state to the old handle (and its sidecar)
+    // BEFORE the swap so the replacement handle inherits it atomically;
+    // any failure restores the sidecar and removes the journal.
+    if enforcement_changed {
+        if let Err(e) =
+            super::constraints::publish_enforcement(engine, &plan.table, plan.enforcement.clone())
+        {
+            let restored = if enforcement_changed {
+                super::constraints::publish_enforcement(
+                    engine,
+                    &plan.table,
+                    old_enforcement.clone(),
+                )
+                .is_ok()
+            } else {
+                true
+            };
+            if restored {
+                let _ = crate::schema_alter::delete_alter_journal(&journal);
+            }
+            return Err(e);
+        }
+    }
     // The journal is for crashes. A statement that REPORTS failure must
     // not take effect at the next open (a failed DROP COLUMN would
     // discard data written since), so once the publish rollback is
@@ -7605,11 +9439,17 @@ fn execute_alter(
             &plan.table,
             plan.expected_version,
         ) {
-            crate::schema_alter::delete_alter_journal(&journal);
+            if let Err(je) = crate::schema_alter::delete_alter_journal(&journal) {
+                engine.ban_writes(format!(
+                    "failed ALTER rollback: journal delete failed: {je}"
+                ));
+            }
         }
         return Err(e);
     }
-    crate::schema_alter::delete_alter_journal(&journal);
+    if let Err(je) = crate::schema_alter::delete_alter_journal(&journal) {
+        engine.ban_writes(format!("ALTER journal delete failed: {je}"));
+    }
     Ok(alter_command())
 }
 
@@ -7750,12 +9590,13 @@ fn execute_rename(
             new,
             u64::MAX, // standalone: preflight already proved the table exists
         )?;
+        engine.catalog_object_renamed(&canonical_old, new)?;
         engine.record_direct_schema_epochs(&kind)?;
         return Ok(alter_command());
     }
     let root = engine_disk_root(engine)
         .ok_or_else(|| Error::Unsupported("disk RENAME without a database root".into()))?;
-    let journal = crate::schema_alter::write_alter_journal(&root, &kind)?;
+    let journal = crate::schema_alter::write_alter_journal(&root, std::slice::from_ref(&kind))?;
     // Retarget index definitions before the rename apply (see the
     // in-memory branch above for why the order matters).
     engine.rename_indexes_for_table(&canonical_old, new);
@@ -7776,15 +9617,22 @@ fn execute_rename(
             ) {
                 // As for ALTER: a reported failure must not replay.
                 if crate::schema_alter::rename_fully_undone(&root, new_name) {
-                    crate::schema_alter::delete_alter_journal(&journal);
+                    if let Err(je) = crate::schema_alter::delete_alter_journal(&journal) {
+                        engine.ban_writes(format!(
+                            "failed RENAME rollback: journal delete failed: {je}"
+                        ));
+                    }
                 }
                 return Err(e);
             }
         }
         _ => unreachable!("rename kind by construction"),
     }
+    engine.catalog_object_renamed(&canonical_old, new)?;
     engine.record_direct_schema_epochs(&kind)?;
-    crate::schema_alter::delete_alter_journal(&journal);
+    if let Err(je) = crate::schema_alter::delete_alter_journal(&journal) {
+        engine.ban_writes(format!("RENAME journal delete failed: {je}"));
+    }
     Ok(alter_command())
 }
 
@@ -7857,6 +9705,7 @@ fn repl_drop(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn execute_create(
     engine: &crate::Engine,
     name: &str,
@@ -7865,6 +9714,7 @@ fn execute_create(
     or_replace: bool,
     cluster_by: Option<&str>,
     primary_key: &[String],
+    enforcement: &super::catalog_meta::EnforcementState,
 ) -> Result<QueryResult> {
     if engine.table_exists(name) {
         if or_replace {
@@ -7935,12 +9785,22 @@ fn execute_create(
             name: name.to_string(),
         })?;
     }
+    // Publish the enforcement state (live handle + `<table>.constraints`
+    // sidecar) before acknowledging the CREATE, with the same rollback
+    // discipline as the PK file write.
+    if !enforcement.is_empty() {
+        if let Err(e) = super::constraints::publish_enforcement(engine, name, enforcement.clone()) {
+            let _ = remove_table_everywhere(engine, &handle);
+            return Err(e);
+        }
+    }
     engine.record_direct_schema_epochs(&crate::repl::RecordKind::CreateTable {
         name: name.to_string(),
         schema: schema.to_vec(),
         cluster_by: cluster_by.map(str::to_string),
         primary_key: pk_ids,
     })?;
+    engine.note_object_created(name)?;
     Ok(QueryResult::Command {
         tag: "CREATE TABLE".to_string(),
         rows_affected: 0,
@@ -7954,6 +9814,9 @@ fn remove_table_everywhere(engine: &crate::Engine, handle: &TableHandle) -> Resu
             handle.remove_disk_partitions(&root)?;
         }
     }
+    if let Some(root) = engine.root() {
+        super::constraints::remove_constraints_file(root, handle.name());
+    }
     engine.remove_table(handle.name());
     Ok(())
 }
@@ -7963,6 +9826,7 @@ fn execute_drop(engine: &crate::Engine, names: &[String], if_exists: bool) -> Re
         match engine.lookup_table(name) {
             Ok(handle) => {
                 remove_table_everywhere(engine, &handle)?;
+                engine.catalog_object_dropped(name)?;
                 engine.record_direct_schema_epochs(&crate::repl::RecordKind::DropTable {
                     name: name.to_string(),
                 })?;
@@ -8079,10 +9943,20 @@ fn execute_create_table_as(
             false,
             cluster_by,
             &[],
+            &super::catalog_meta::EnforcementState::default(),
             stats.cancel_token(),
         )?;
     } else {
-        execute_create(engine, &staging, &schema, false, false, cluster_by, &[])?;
+        execute_create(
+            engine,
+            &staging,
+            &schema,
+            false,
+            false,
+            cluster_by,
+            &[],
+            &super::catalog_meta::EnforcementState::default(),
+        )?;
     }
     let handle = engine.lookup_table(&staging)?;
     let target_indexes: Vec<usize> = (0..schema.len()).collect();
@@ -8188,7 +10062,7 @@ fn execute_truncate(
         };
         let schema = handle.schema().to_vec();
         // Signal in-flight writers that the table contents are being
-        // replaced (review round 2 N2): their commit recheck observes
+        // replaced (review N2): their commit recheck observes
         // the generation bump and aborts with retryable 40001.
         handle.bump_layout_generation();
         let result = execute_delete(
@@ -8200,17 +10074,21 @@ fn execute_truncate(
             dict,
             now_ns,
             stats,
+            true,
         )?;
         if let QueryResult::Command { rows_affected, .. } = result {
             total += rows_affected;
         }
-        // The keyed index must forget every key TRUNCATE removed.
-        // (Replicated applies rebuild it too; on the leader this
-        // clear is exact because the delete just committed.)
-        handle.pk_index().clear();
-        // In-place content replacement (review round 2 N2): an
+        // The keyed index was rebuilt from the post-delete rows under
+        // the delete lock inside execute_delete (standalone) or by the
+        // delete apply path (replicated); no post-return clear is
+        // needed and clearing here would race concurrent keyed appends.
+        // In-place content replacement (review N2): an
         // explicit block that wrote this table before the TRUNCATE
-        // must not COMMIT silently against the truncated state.
+        // must not COMMIT silently against the truncated state, so the
+        // layout generation is bumped again now that the contents have
+        // really been replaced (merge of fix/owndata2 with main: main's
+        // post-delete bump kept, main's pk_index().clear() dropped).
         handle.bump_layout_generation();
         if restart_identity {
             for def in &schema {
@@ -8234,6 +10112,7 @@ fn execute_create_view(
     engine: &crate::Engine,
     name: &str,
     query_sql: &str,
+    columns: &[String],
     or_replace: bool,
     cancel: Option<&CancelToken>,
 ) -> Result<QueryResult> {
@@ -8243,21 +10122,28 @@ fn execute_create_view(
     if engine.view_exists(name) && !or_replace {
         return Err(Error::TableExists(name.to_string()));
     }
+    // R5-3: the explicit column list rides along as a leading
+    // comment header in the stored/replicated SQL text.
+    let stored_sql = crate::Engine::encode_view_columns_sql(columns, query_sql);
     if repl_wal_ready(engine)? {
         let state = engine
             .replication()
             .ok_or_else(|| Error::Repl("replication not configured".into()))?;
         let record = crate::repl::RecordKind::CreateView {
             name: name.to_string(),
-            query: query_sql.to_string(),
+            query: stored_sql.clone(),
         };
+        let mut records = vec![record];
+        if let Some(rec) = engine.object_created_record(name) {
+            records.push(rec);
+        }
         #[cfg(feature = "server")]
         if let Some(rt) = engine.raft_runtime() {
             let _gate = rt.lock_write_gate();
             let _barrier = rt.pipeline_barrier_begin(&state)?;
             rt.wait_applied_through_log(&state)?;
             check_token(cancel)?;
-            rt.propose_blocking(vec![record])?;
+            rt.propose_blocking(records)?;
             return Ok(QueryResult::Command {
                 tag: "CREATE VIEW".to_string(),
                 rows_affected: 0,
@@ -8268,10 +10154,11 @@ fn execute_create_view(
         }
         let _barrier = state.pipeline_barrier_begin_cancellable(&|| check_token(cancel))?;
         let _lock = lock_repl_write_cancellable(engine, cancel)?;
-        let rec = engine.log_and_apply_batch_locked(vec![record])?;
+        let rec = engine.log_and_apply_batch_locked(records)?;
         engine.wait_ack_mode(rec.seq)?;
     } else {
-        engine.store_view(name, query_sql)?;
+        engine.store_view(name, &stored_sql)?;
+        engine.note_object_created(name)?;
     }
     Ok(QueryResult::Command {
         tag: "CREATE VIEW".to_string(),
@@ -8331,6 +10218,7 @@ fn execute_drop_view(
     } else {
         for name in &existing {
             engine.remove_view(name);
+            engine.catalog_object_dropped(name)?;
         }
     }
     Ok(QueryResult::Command {
@@ -8379,13 +10267,17 @@ fn execute_create_function(
             name: func.name.clone(),
             definition: func.definition_sql.clone(),
         };
+        let mut records = vec![record];
+        if let Some(rec) = engine.object_created_record(&format!("func:{}", func.name)) {
+            records.push(rec);
+        }
         #[cfg(feature = "server")]
         if let Some(rt) = engine.raft_runtime() {
             let _gate = rt.lock_write_gate();
             let _barrier = rt.pipeline_barrier_begin(&state)?;
             rt.wait_applied_through_log(&state)?;
             check_token(cancel)?;
-            rt.propose_blocking(vec![record])?;
+            rt.propose_blocking(records)?;
             return Ok(QueryResult::Command {
                 tag: "CREATE FUNCTION".to_string(),
                 rows_affected: 0,
@@ -8396,10 +10288,11 @@ fn execute_create_function(
         }
         let _barrier = state.pipeline_barrier_begin_cancellable(&|| check_token(cancel))?;
         let _lock = lock_repl_write_cancellable(engine, cancel)?;
-        let rec = engine.log_and_apply_batch_locked(vec![record])?;
+        let rec = engine.log_and_apply_batch_locked(records)?;
         engine.wait_ack_mode(rec.seq)?;
     } else {
         engine.store_user_function(func)?;
+        engine.note_object_created(&format!("func:{}", func.name))?;
     }
     Ok(QueryResult::Command {
         tag: "CREATE FUNCTION".to_string(),
@@ -8504,6 +10397,7 @@ fn execute_drop_function(
     } else {
         for func in &resolved {
             engine.remove_user_function(&func.name, &func.arg_types());
+            engine.catalog_object_dropped(&format!("func:{}", func.name))?;
         }
     }
     Ok(QueryResult::Command {
@@ -8592,6 +10486,12 @@ fn execute_create_index(
         super::indexes::validate_existing_unique(engine, def)?;
     }
     if repl_wal_ready(engine)? {
+        // The apply of CreateIndex is non-append and therefore waits
+        // for background seals to settle; the seal worker's publish
+        // needs this commit guard, so holding it across the log apply
+        // (or Raft proposal) would deadlock (seal publish <-> settle
+        // wait). The delete guard stays held, fencing writers.
+        drop(_commit_guard);
         let state = engine
             .replication()
             .ok_or_else(|| Error::Repl("replication not configured".into()))?;
@@ -8831,6 +10731,7 @@ fn execute_update_from(
             dict,
             now_ns,
             stats,
+            None,
         );
         _commit_guard = Some(handle.commit_guard());
         let result = result?;
@@ -8929,12 +10830,21 @@ fn execute_delete_using(
             dict,
             now_ns,
             stats,
+            false,
         );
         _commit_guard = Some(handle.commit_guard());
         let result = result?;
         let (affected, rows) = rows_affected_and_rows(result)?;
         total += affected;
         returning_rows.extend(rows);
+    }
+    // Rebuild once for the whole statement while the delete guard is
+    // still held (inner execute_delete calls above skipped their own
+    // rebuild): a concurrent keyed append can then neither interleave
+    // with the scan nor have its key lost when the rebuilt set is
+    // swapped in. Replicated deletes rebuild in apply instead.
+    if !repl_wal_ready(engine).unwrap_or(false) {
+        super::keyed::rebuild_pk_index(engine, &handle);
     }
     if returning.is_empty() {
         Ok(QueryResult::Command {
@@ -9254,18 +11164,13 @@ fn push_numeric16(out: &mut Vec<i128>, def: &ColumnDef, v: &RawScalar<'_>) -> Re
 pub(crate) fn push_typed(col: &mut ColumnData, def: &ColumnDef, v: &RawScalar<'_>) -> Result<()> {
     match (def.ty, col) {
         (ColumnType::Bool, ColumnData::Bool(out)) => match v {
-            RawScalar::Null => {
-                return Err(Error::TypeError(format!(
-                    "cannot insert NULL into BOOLEAN column {:?}",
-                    def.name
-                )))
-            }
-            RawScalar::Bool(b) => out.push(u8::from(*b)),
-            RawScalar::Long(n) => out.push(u8::from(*n != 0)),
+            RawScalar::Null => out.push(crate::types::BOOL_NULL),
+            RawScalar::Bool(b) => out.push(crate::types::bool_to_stored(Some(*b))),
+            RawScalar::Long(n) => out.push(crate::types::bool_to_stored(Some(*n != 0))),
             RawScalar::Text(_) | RawScalar::OwnedText(_) => {
                 let t = v.as_str().unwrap_or_default();
                 match parse_bool_text(t) {
-                    Some(b) => out.push(u8::from(b)),
+                    Some(b) => out.push(crate::types::bool_to_stored(Some(b))),
                     None => {
                         return Err(Error::TypeError(format!(
                             "invalid boolean literal: {:?}",
@@ -9537,6 +11442,69 @@ fn resolve_default_scalar(
     }
 }
 
+pub(crate) fn wall_now_ns() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos() as i64)
+        .unwrap_or(0)
+}
+
+/// Evaluate a column-independent expression default (no column
+/// references) over a synthetic one-row chunk.
+fn eval_row_default(
+    expr: &super::expr::Expr,
+    dict: &super::SymSnapshot,
+    now_ns: i64,
+) -> Result<Value> {
+    let chunk = ChunkView {
+        slices: Vec::new(),
+        len: 1,
+        deleted: None,
+        base_row: 0,
+        dict,
+        now_ns,
+    };
+    let vector = eval_expr(expr, &chunk)?;
+    Ok(vector.get_value(0, dict))
+}
+
+/// Evaluate the per-row expression default for `idx`, when one is
+/// attached (returns `None` on the constraint-free fast path). A
+/// free function over disjoint fields keeps `push_row`'s mutable
+/// borrow of `by_date` intact.
+fn eval_row_default_for(
+    expr_defaults: &[Option<super::expr::Expr>],
+    eval_dict: Option<&Arc<super::SymSnapshot>>,
+    idx: usize,
+    now_ns: i64,
+) -> Result<Option<RawScalar<'static>>> {
+    if let (Some(expr), Some(dict)) = (expr_defaults.get(idx).and_then(|e| e.as_ref()), eval_dict) {
+        Ok(Some(value_to_owned_scalar(eval_row_default(
+            expr, dict, now_ns,
+        )?)))
+    } else {
+        Ok(None)
+    }
+}
+
+/// Owned counterpart of `RawScalar::from_value` for computed
+/// VOLATILE DEFAULT / GENERATED values that must outlive a local.
+fn value_to_owned_scalar(v: Value) -> RawScalar<'static> {
+    match v {
+        Value::Null => RawScalar::Null,
+        Value::Bool(b) => RawScalar::Bool(b),
+        Value::Long(n) => RawScalar::Long(n),
+        Value::Float(f) => RawScalar::Float(f),
+        Value::Text(s) => RawScalar::OwnedText(s),
+        Value::Timestamp(ns) | Value::Date(ns) | Value::Time(ns) | Value::TimestampTz(ns) => {
+            RawScalar::Timestamp(ns)
+        }
+        Value::Interval(iv) => RawScalar::OwnedText(super::tz::format_interval_postgres(iv)),
+        Value::Numeric(d) => RawScalar::Numeric(d),
+        Value::Uuid(u) => RawScalar::Uuid(u),
+    }
+}
+
 /// Accumulates rows into per-date typed columns for one table.
 /// Rows are supplied in target-column order; untargeted schema
 /// columns receive NULL sentinels. All validation happens here,
@@ -9557,6 +11525,24 @@ pub(crate) struct PartitionedColumns {
     /// `nextval`) are resolved inside `push_row`, so the returned values
     /// must be captured there rather than from the caller's input row.
     capture: Option<Vec<ColumnData>>,
+    /// Per-schema-index volatile DEFAULT expressions (compiled once per
+    /// statement by `attach_enforcement`).
+    expr_defaults: Vec<Option<super::expr::Expr>>,
+    /// Per-schema-index GENERATED expressions with their distinct column
+    /// nodes (compiled once per statement).
+    generated: Vec<Option<(super::expr::Expr, Vec<super::expr::Expr>)>>,
+    /// Cached "any generated column" flag. Keeps `push_row`'s per-row
+    /// hot path free of Vec scans on constraint-free tables.
+    has_generated: bool,
+    /// Dictionary snapshot + statement `now()` for expression evaluation.
+    eval_dict: Option<Arc<super::SymSnapshot>>,
+    eval_now_ns: i64,
+    /// True for INSERTs with no explicit column list. PostgreSQL lets
+    /// such a statement supply fewer values than the table has columns:
+    /// the values map to the first N columns and the rest take their
+    /// defaults (a trailing GENERATED column is recomputed). COPY and
+    /// explicit column lists keep the exact-count rule (F2).
+    allow_fewer_values: bool,
 }
 
 impl PartitionedColumns {
@@ -9582,7 +11568,48 @@ impl PartitionedColumns {
             total_rows: 0,
             sequences,
             capture: None,
+            expr_defaults: Vec::new(),
+            generated: Vec::new(),
+            has_generated: false,
+            eval_dict: None,
+            eval_now_ns: 0,
+            allow_fewer_values: false,
         }
+    }
+
+    /// Permit a value tuple shorter than the target list (PostgreSQL's
+    /// no-column-list INSERT rule). Only the INSERT builders set this;
+    /// COPY and explicit column lists remain exact-count.
+    pub(crate) fn allow_fewer_values(&mut self) {
+        self.allow_fewer_values = true;
+    }
+
+    /// Attach compiled constraint expressions from `handle`. On a
+    /// constraint-free table this is a single empty-state check: no
+    /// allocations beyond two empty vecs and the pre-existing fast
+    /// path is unchanged.
+    pub(crate) fn attach_enforcement(
+        &mut self,
+        engine: &crate::Engine,
+        handle: &TableHandle,
+        dict: &Arc<super::SymSnapshot>,
+        now_ns: i64,
+    ) -> Result<()> {
+        let state = handle.enforcement();
+        if state.is_empty() {
+            return Ok(());
+        }
+        let compiled = super::constraints::compile_enforcement(engine, self.schema(), &state)?;
+        self.expr_defaults = compiled.expr_defaults;
+        self.has_generated = compiled.generated.iter().any(|g| g.is_some());
+        self.generated = compiled.generated;
+        self.eval_dict = Some(dict.clone());
+        self.eval_now_ns = now_ns;
+        Ok(())
+    }
+
+    fn schema(&self) -> &[ColumnDef] {
+        &self.schema
     }
 
     /// Capture the materialised (default-resolved) row of every subsequent
@@ -9623,7 +11650,15 @@ impl PartitionedColumns {
                 // `DEFAULT` cell) falls back to its schema default for
                 // routing; an explicitly targeted NULL still errors.
                 let default_owned = if targeted.is_none() || explicit_default {
-                    resolve_default_scalar(&self.schema, self.sequences.as_ref(), didx)?
+                    match resolve_default_scalar(&self.schema, self.sequences.as_ref(), didx)? {
+                        d @ Some(_) => d,
+                        None => eval_row_default_for(
+                            &self.expr_defaults,
+                            self.eval_dict.as_ref(),
+                            didx,
+                            self.eval_now_ns,
+                        )?,
+                    }
                 } else {
                     None
                 };
@@ -9681,7 +11716,12 @@ impl PartitionedColumns {
     }
 
     pub(crate) fn push_row(&mut self, row: &[RawScalar<'_>]) -> Result<()> {
-        if row.len() != self.target_count {
+        // With no explicit column list PostgreSQL maps the supplied
+        // values to the first N columns and defaults the rest (F2);
+        // an explicit list and COPY keep the exact-count rule.
+        if row.len() > self.target_count
+            || (!self.allow_fewer_values && row.len() != self.target_count)
+        {
             return Err(Error::TypeError(format!(
                 "INSERT supplies {} values for {} target columns",
                 row.len(),
@@ -9730,6 +11770,25 @@ impl PartitionedColumns {
                     }
                 }
             }
+            let target_pos = self.target_map[idx];
+            // A missing cell means a trailing column of a no-column-list
+            // INSERT with fewer values than columns: treat it exactly
+            // like an explicit DEFAULT (F2).
+            let cell = target_pos.and_then(|pos| row.get(pos));
+            let explicit_default = matches!(cell, Some(RawScalar::Default));
+            // GENERATED ALWAYS AS (...) STORED columns are computed by
+            // the post-pass below. An explicit non-DEFAULT value is
+            // refused with 428C9 (DEFAULT is allowed and recomputed).
+            if self.has_generated && self.generated.get(idx).is_some_and(|g| g.is_some()) {
+                if cell.is_some() && !explicit_default {
+                    push_result = Err(Error::GeneratedColumn(format!(
+                        "cannot insert a non-DEFAULT value into generated column \"{}\"",
+                        def.name
+                    )));
+                    break;
+                }
+                continue;
+            }
             // Omission fill (design §4.1): an untargeted column takes
             // its schema default when it has one, else the NULL
             // sentinel — the single point covering VALUES column
@@ -9739,18 +11798,27 @@ impl PartitionedColumns {
             // (design §10.3). An explicit NULL into a serial column is
             // rejected at ingest (decision D9, SQLSTATE 23502).
             let is_serial = matches!(def.default, Some(ColumnDefault::NextVal(_)));
-            let target_pos = self.target_map[idx];
-            let explicit_default = target_pos
-                .and_then(|pos| row.get(pos))
-                .is_some_and(|v| matches!(v, RawScalar::Default));
-            let (default_owned, use_row) = if target_pos.is_some() && !explicit_default {
+            let (default_owned, use_row) = if cell.is_some() && !explicit_default {
                 (None, true)
             } else {
                 // Untargeted column or explicit `DEFAULT`: one shared
                 // resolver so a serial default allocates a fresh id in
-                // both cases (design §10.3).
+                // both cases (design §10.3). Volatile expression
+                // defaults are evaluated per row here.
                 match resolve_default_scalar(&self.schema, self.sequences.as_ref(), idx) {
-                    Ok(d) => (d, false),
+                    Ok(Some(d)) => (Some(d), false),
+                    Ok(None) => match eval_row_default_for(
+                        &self.expr_defaults,
+                        self.eval_dict.as_ref(),
+                        idx,
+                        self.eval_now_ns,
+                    ) {
+                        Ok(d) => (d, false),
+                        Err(e) => {
+                            push_result = Err(e);
+                            break;
+                        }
+                    },
                     Err(e) => {
                         push_result = Err(e);
                         break;
@@ -9758,15 +11826,15 @@ impl PartitionedColumns {
                 }
             };
             let scalar: &RawScalar<'_> = if use_row {
-                let pos = target_pos.expect("use_row");
-                if is_serial && matches!(row[pos], RawScalar::Null) {
+                let cell = cell.expect("use_row implies a present cell");
+                if is_serial && matches!(cell, RawScalar::Null) {
                     push_result = Err(Error::NotNull(format!(
                         "null value in column {:?} violates not-null constraint",
                         def.name
                     )));
                     break;
                 }
-                &row[pos]
+                cell
             } else {
                 default_owned.as_ref().unwrap_or(&RawScalar::Null)
             };
@@ -9783,6 +11851,50 @@ impl PartitionedColumns {
                     push_result = Err(e);
                     break;
                 }
+            }
+        }
+        // GENERATED post-pass: materialise the just-pushed row,
+        // recompute every generated column (in schema order, so an
+        // earlier generated column's fresh value is visible), then
+        // push exactly one value into each generated column (which
+        // the main loop skipped) and its RETURNING capture mirror.
+        if push_result.is_ok() && self.has_generated {
+            let dict = self.eval_dict.as_ref().ok_or_else(|| {
+                Error::Unsupported("internal: GENERATED column without an eval dictionary".into())
+            })?;
+            let mut row_values: Vec<Value> = self
+                .schema
+                .iter()
+                .enumerate()
+                .map(|(i, def)| {
+                    super::constraints::column_data_value_at(&cols[i], def, base_len, dict)
+                })
+                .collect();
+            let now_ns = self.eval_now_ns;
+            match super::constraints::compute_generated_row(
+                &self.generated,
+                &mut row_values,
+                dict,
+                now_ns,
+            ) {
+                Ok(()) => {
+                    for (i, def) in self.schema.iter().enumerate() {
+                        if self.generated[i].is_some() {
+                            let v = value_to_owned_scalar(row_values[i].clone());
+                            if let Err(e) = push_typed(&mut cols[i], def, &v) {
+                                push_result = Err(e);
+                                break;
+                            }
+                            if let Some(rc) = self.capture.as_mut() {
+                                if let Err(e) = push_typed(&mut rc[i], def, &v) {
+                                    push_result = Err(e);
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+                Err(e) => push_result = Err(e),
             }
         }
         if let Err(e) = push_result {
@@ -9934,26 +12046,37 @@ pub(crate) fn append_partitioned(
     if total_rows == 0 {
         return Ok(0);
     }
+    // NOT NULL / CHECK enforcement (declared constraints; PK/serial
+    // are handled by the blocks below). Constraint-free tables pay
+    // one empty-state check and take no locks or allocations.
+    {
+        let dict = engine.symbol_snapshot();
+        super::constraints::validate_partitions(engine, handle, &partitions, &dict, wall_now_ns())?;
+    }
     // PRIMARY KEY enforcement (keyed tables only; unkeyed tables pay
     // one empty-vec check and take no new locks — inserts stay at
-    // full speed). The table's delete+commit locks are held across
-    // the check and the whole append below (lock order always
-    // delete -> commit, matching UPDATE/DELETE) so no concurrent
-    // writer can slip a duplicate key between the check and the
-    // append. The check consults the in-memory live-key index
-    // (O(batch), independent of table size); only an overflowed
-    // index (bound exceeded at rebuild) falls back to scanning the
-    // live keys through the SELECT executor. NULL keys are 23502,
-    // duplicates 23505, bound overflow 53400 — all before anything
-    // is logged. On success the batch keys join the index (the
-    // replicated apply path maintains it too; insertion is
-    // idempotent per key).
-    let mut _pk_delete_guard: Option<parking_lot::ReentrantMutexGuard<'_, ()>> = None;
-    let mut _pk_commit_guard: Option<parking_lot::ReentrantMutexGuard<'_, ()>> = None;
+    // full speed). The table's delete lock is held across the check
+    // and the whole append below (lock order always delete ->
+    // commit, matching UPDATE/DELETE) so no concurrent SQL writer
+    // can slip a duplicate key between the check and the append.
+    // The commit guard is NOT held here: the replicated/standalone
+    // paths below may log and apply a SealPartition record or wait
+    // for a background seal to settle, and the seal worker's
+    // publish needs that same commit guard (seal publish <-> settle
+    // wait deadlock). Standalone whole-statement serialization
+    // takes the guard at the append itself; DELETE/UPDATE/keyed
+    // writers are already serialized by the delete lock. The check
+    // consults the in-memory live-key index (O(batch), independent
+    // of table size); only an overflowed index (bound exceeded at
+    // rebuild) falls back to scanning the live keys through the
+    // SELECT executor. NULL keys are 23502, duplicates 23505, bound
+    // overflow 53400 — all before anything is logged. On success
+    // the batch keys join the index (the replicated apply path
+    // maintains it too; insertion is idempotent per key).
+    let mut _pk_delete_guard: Option<crate::sql::catalog::TrackedGuard<'_>> = None;
     let mut pk_new_keys: Vec<Vec<u8>> = Vec::new();
     if handle.is_keyed() {
         _pk_delete_guard = Some(handle.delete_guard(cancel)?);
-        _pk_commit_guard = Some(handle.commit_guard());
         check_token(cancel)?;
         let pk_names = handle.primary_key().to_vec();
         let pk_indexes = handle.primary_key_indexes();
@@ -9993,11 +12116,13 @@ pub(crate) fn append_partitioned(
     // when absent — lock order delete -> commit) and stay held
     // across the check and the append below, so no concurrent
     // writer can slip a duplicate key between check and append.
-    // Scan-based (v1): live keys are scanned through the SELECT
-    // executor once per unique index; each proposed
-    // non-NULL-component key is compared against them and against
-    // the rest of its batch. Duplicates are 23505 before anything
-    // is logged, so the statement is atomic.
+    // Batch keys are encoded once (order-preserving form, straight
+    // from the typed columns), sorted, and merge-checked against
+    // the rest of the batch and the built index runs; while an
+    // index is still building the check falls back to a sorted
+    // merge against live keys scanned through the SELECT executor.
+    // Duplicates are 23505 before anything is logged, so the
+    // statement is atomic.
     let unique_index_defs: Vec<super::indexes::IndexDef> = engine
         .indexes_for_table(handle.name())
         .iter()
@@ -10008,46 +12133,53 @@ pub(crate) fn append_partitioned(
         if _pk_delete_guard.is_none() {
             _pk_delete_guard = Some(handle.delete_guard(cancel)?);
         }
-        if _pk_commit_guard.is_none() {
-            _pk_commit_guard = Some(handle.commit_guard());
-        }
         check_token(cancel)?;
         let schema = handle.schema();
         let symbols = engine.symbol_snapshot();
-        let mut proposed_rows: Vec<Vec<Value>> = Vec::new();
-        for (_, columns) in &partitions {
-            proposed_rows.extend(super::keyed::column_data_rows(schema, columns, &symbols)?);
-        }
         for def in &unique_index_defs {
             let Some(idxs) = def.column_indexes(schema) else {
                 continue; // inert definition (dropped column) — see USER-GUIDE
             };
-            let batch_keys = super::indexes::canonical_keys(&proposed_rows, &idxs);
+            // One ordered encoding per proposed row, straight from
+            // the typed column vectors (no Value materialisation, no
+            // second canonical encoding, no hash set): sort the
+            // batch and merge it against the index runs. Intra-batch
+            // duplicates are adjacent after the sort.
+            let mut batch_keys: Vec<Vec<u8>> = Vec::new();
+            for (_, columns) in &partitions {
+                batch_keys.extend(super::indexes::ordered_keys_of_columns(
+                    schema, columns, &idxs, &symbols,
+                )?);
+            }
             if batch_keys.is_empty() {
                 continue;
             }
-            let mut seen: std::collections::HashSet<Vec<u8>> =
-                std::collections::HashSet::with_capacity(batch_keys.len());
-            for key in &batch_keys {
-                if !seen.insert(key.clone()) {
-                    return Err(super::indexes::unique_violation_index(def));
-                }
+            batch_keys.sort();
+            if batch_keys.windows(2).any(|w| w[0] == w[1]) {
+                return Err(super::indexes::unique_violation_index(def));
             }
-            // Index-accelerated membership (O(batch log n)) when the
-            // index is built; scan fallback while it builds. Runs
-            // under the delete+commit guards taken above, so check
-            // + append are atomic w.r.t. other writers here.
-            let ordered_keys: Vec<Vec<u8>> = proposed_rows
-                .iter()
-                .filter_map(|r| super::indexes::ordered_key_of(r, &idxs))
-                .collect();
-            match super::indexes::index_contains_any(engine, handle, def, &ordered_keys) {
+            // Charge the materialised batch keys to the statement
+            // budget (MED-1): key bytes plus per-key overhead.
+            crate::sql::mem_budget::charge(
+                batch_keys
+                    .iter()
+                    .map(|k| k.len() as u64 + super::indexes::UNIQUE_KEY_OVERHEAD_BYTES)
+                    .sum(),
+            )?;
+            // Index-accelerated membership (sort-merge/gallop) when
+            // the index is built; scan fallback (sorted merge
+            // against live ordered keys) while it builds. Runs under
+            // the delete+commit guards taken above, so check +
+            // append are atomic w.r.t. other writers here.
+            match super::indexes::index_contains_any(engine, handle, def, &batch_keys, cancel) {
                 Some(true) => return Err(super::indexes::unique_violation_index(def)),
                 Some(false) => {}
                 None => {
+                    check_token(cancel)?;
                     let existing =
-                        super::indexes::existing_canonical_keys(engine, handle.name(), def)?;
-                    if seen.intersection(&existing).next().is_some() {
+                        super::indexes::existing_ordered_keys(engine, handle.name(), def)?;
+                    if super::indexes::sorted_sets_intersect_cancel(&batch_keys, &existing, cancel)?
+                    {
                         return Err(super::indexes::unique_violation_index(def));
                     }
                 }
@@ -10115,7 +12247,7 @@ pub(crate) fn append_partitioned(
         if handle.cluster_by().is_some() {
             repl_auto_seal_preflight(engine, handle, &touched, &[], cancel)?;
         }
-        // Pipelined group commit (docs/GROUP-COMMIT-DESIGN.md §3.2):
+        // Pipelined group commit (the group-commit design notes §3.2):
         // reserve + append to the WAL under the short submit lock,
         // then fsync (shared wave) and apply (WAL order) off-lock.
         // A streaming COPY lands only segment files, never live
@@ -10584,16 +12716,23 @@ pub(crate) struct CopyTxState {
     landed_rows: u64,
     /// UNIQUE index definitions captured at `new` (COPY into a
     /// unique-indexed table is enforced here, since TxChunk apply
-    /// bypasses `append_partitioned`): `unique_seen[i]` accumulates
-    /// the canonical keys landed so far for `unique_defs[i]`, so
-    /// duplicates within the transaction fail at `land` and
-    /// duplicates against committed data fail at commit.
+    /// bypasses `append_partitioned`): `unique_seen[i]` holds the
+    /// order-encoded keys landed so far for `unique_defs[i]` (one
+    /// hash insert per landed key, no per-chunk sort), so duplicates
+    /// within the transaction fail at `land` and duplicates against
+    /// committed data fail at commit after one sort of the set.
     unique_defs: Vec<super::indexes::IndexDef>,
     unique_seen: Vec<std::collections::HashSet<Vec<u8>>>,
-    /// Order-encoded landed keys (parallel to `unique_seen`) for
-    /// the index-accelerated commit check; empty per def until the
-    /// first `land` accumulates.
-    unique_seen_ordered: Vec<std::collections::HashSet<Vec<u8>>>,
+    /// Per-COPY query-memory limit captured at `new` (the COPY data
+    /// path runs with no statement guard installed across its
+    /// spawn_blocking chunks, so the limit is resolved by the wire
+    /// layer / `explicit_tx` and carried here; `0` = disabled).
+    unique_limit: u64,
+    /// Cumulative estimated bytes retained by `unique_seen` across
+    /// all `land` calls, charged against `unique_limit` as keys
+    /// land (MED-1) so an oversized UNIQUE COPY fails with 53200
+    /// while streaming instead of growing without bound.
+    unique_bytes: u64,
     /// Standalone-mode live-row retention for the commit tick (no WAL
     /// to re-read rows from). Unused in WAL modes.
     #[cfg(feature = "server")]
@@ -10629,9 +12768,23 @@ fn raft_abort_tx(engine: &crate::Engine, txid: u64) -> Result<()> {
     let rt = engine
         .raft_runtime()
         .ok_or_else(|| Error::Repl("raft runtime missing".into()))?;
-    let _gate = rt.lock_write_gate();
-    let _barrier = rt.pipeline_barrier_begin(&state)?;
-    raft_propose_one(&rt, &state, vec![RecordKind::TxAbort { txid }])?;
+    let idx = {
+        let _gate = rt.lock_write_gate();
+        let _barrier = rt.pipeline_barrier_begin(&state)?;
+        let rx = rt.pipeline_submit(vec![RecordKind::TxAbort { txid }])?;
+        rt.await_pipeline_reply(rx)?
+    };
+    // Log-assigned: release the write gate + barrier BEFORE waiting
+    // for SM apply (same rule as `commit_raft`). The SM apply of
+    // TX_ABORT (`tx_discard_registered`) takes the table commit
+    // guard, which a concurrent COPY commit / unique INSERT can hold
+    // while waiting for the write gate or barrier submit lock.
+    if !state.wait_for_seq(idx + 1, std::time::Duration::from_secs(65)) {
+        return Err(Error::OutcomeUnknown(format!(
+            "raft TX_ABORT entry {idx} committed but not yet applied on this leader; \
+             outcome unknown - re-read the row count before retrying"
+        )));
+    }
     Ok(())
 }
 
@@ -10705,8 +12858,136 @@ struct CopyLandWork {
     rows: usize,
 }
 
+/// Sort landed unique-key references with periodic cancellation
+/// checks (LOW-4): the plain `sort_unstable` is formally
+/// uninterruptible, so the comparator samples the token every
+/// 8192 comparisons and, once cancelled, short-circuits the rest
+/// of the sort (returning `Equal`) before the caller surfaces the
+/// cancellation error. With no token this is the library sort.
+fn sort_unique_key_refs(sorted: &mut Vec<&Vec<u8>>, cancel: Option<&CancelToken>) -> Result<()> {
+    if cancel.is_none() {
+        sorted.sort_unstable();
+        return Ok(());
+    }
+    let aborted = std::cell::Cell::new(false);
+    let counter = std::cell::Cell::new(0u32);
+    sorted.sort_unstable_by(|a, b| {
+        if aborted.get() {
+            return std::cmp::Ordering::Equal;
+        }
+        let c = counter.get() + 1;
+        counter.set(c);
+        if c.is_multiple_of(8192) && check_token(cancel).is_err() {
+            aborted.set(true);
+            return std::cmp::Ordering::Equal;
+        }
+        a.cmp(b)
+    });
+    if aborted.get() {
+        check_token(cancel)?;
+    }
+    Ok(())
+}
+
+/// Fault-inject barrier for the concurrent-COPY UNIQUE race
+/// regression test (review HIGH-1): when armed, the FIRST COPY
+/// commit to reach [`copy_commit_pause_checkpoint`] blocks until
+/// released, letting the test land a competing writer in the exact
+/// window between commits deterministically. Test-only; compiled
+/// out of production builds.
+#[cfg(any(test, feature = "fault-inject"))]
+static COPY_COMMIT_PAUSE_STATE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+#[cfg(any(test, feature = "fault-inject"))]
+static COPY_COMMIT_PAUSE_RELEASE: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(any(test, feature = "fault-inject"))]
+#[allow(dead_code)] // test-only surface; unused in fault-inject lib builds
+pub(crate) fn fault_copy_commit_pause_arm() {
+    COPY_COMMIT_PAUSE_RELEASE.store(false, std::sync::atomic::Ordering::SeqCst);
+    COPY_COMMIT_PAUSE_STATE.store(1, std::sync::atomic::Ordering::SeqCst);
+}
+
+#[cfg(any(test, feature = "fault-inject"))]
+#[allow(dead_code)] // test-only surface; unused in fault-inject lib builds
+pub(crate) fn fault_copy_commit_pause_wait_reached(timeout: std::time::Duration) -> bool {
+    let start = std::time::Instant::now();
+    while start.elapsed() < timeout {
+        if COPY_COMMIT_PAUSE_STATE.load(std::sync::atomic::Ordering::SeqCst) == 2 {
+            return true;
+        }
+        std::thread::yield_now();
+    }
+    false
+}
+
+#[cfg(any(test, feature = "fault-inject"))]
+#[allow(dead_code)] // test-only surface; unused in fault-inject lib builds
+pub(crate) fn fault_copy_commit_pause_release() {
+    COPY_COMMIT_PAUSE_RELEASE.store(true, std::sync::atomic::Ordering::SeqCst);
+}
+
+#[cfg(any(test, feature = "fault-inject"))]
+fn copy_commit_pause_checkpoint() {
+    use std::sync::atomic::Ordering;
+    if COPY_COMMIT_PAUSE_STATE
+        .compare_exchange(1, 2, Ordering::SeqCst, Ordering::SeqCst)
+        .is_ok()
+    {
+        let start = std::time::Instant::now();
+        while !COPY_COMMIT_PAUSE_RELEASE.load(Ordering::SeqCst) {
+            if start.elapsed() > std::time::Duration::from_secs(120) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        COPY_COMMIT_PAUSE_STATE.store(0, Ordering::SeqCst);
+    }
+}
+
+#[cfg(not(any(test, feature = "fault-inject")))]
+fn copy_commit_pause_checkpoint() {}
+
+/// Best-effort manual-mode COPY abort: log+apply `TX_ABORT` in the
+/// global lock order (HIGH-1): the table's delete -> commit guards
+/// FIRST, then the pipeline barrier + repl write lock that
+/// `log_and_apply` takes. `apply_tx_abort` -> `tx_discard_registered`
+/// re-locks the table's commit guard (reentrant on this thread) to
+/// discard landed bytes, so taking barrier/repl first ABBA-deadlocks
+/// against a concurrent COPY commit or unique INSERT holding
+/// delete+commit while waiting for the submit lock / repl write lock.
+/// The handle is resolved by table name exactly as
+/// `tx_discard_registered` resolves it, so the guards are the ones
+/// apply takes (a missing table needs none).
+fn manual_abort_tx(engine: &crate::Engine, table: &str, txid: u64) {
+    let handle = engine.lookup_table(table).ok();
+    let _delete = handle.as_ref().and_then(|h| h.delete_guard(None).ok());
+    // Take the commit guard only to keep the delete -> commit ->
+    // barrier/repl global order against concurrent writers, then
+    // DROP it before `log_and_apply` (txdml3 deadlock fix): the
+    // TxAbort apply settles bg work in
+    // `apply_log_record_inner_impl` while a publish needs this
+    // guard — holding it across wedges abort against publish.
+    // Apply (`tx_discard_registered`) re-takes it itself; the
+    // delete guard held here excludes the writers that could race
+    // that re-take.
+    let _commit = handle.as_ref().map(|h| h.commit_guard());
+    drop(_commit);
+    let _ = engine.log_and_apply(RecordKind::TxAbort { txid });
+}
+
 impl CopyTxState {
-    pub(crate) fn new(engine: &crate::Engine, handle: &TableHandle) -> Result<Self> {
+    /// `memory_limit`: the resolved per-statement query-memory
+    /// limit for this COPY when the caller runs outside a statement
+    /// guard (pgwire COPY, where the handler resolves the session
+    /// limit and passes it in); `None` captures the installing
+    /// guard's limit, else the engine default (explicit-tx commit
+    /// land, library callers).
+    pub(crate) fn new(
+        engine: &crate::Engine,
+        handle: &TableHandle,
+        memory_limit: Option<u64>,
+    ) -> Result<Self> {
         engine.check_writes_allowed()?;
         // COPY lands through TxChunk apply, which bypasses the
         // `append_partitioned` key-enforcement seam; refuse loudly
@@ -10725,8 +13006,12 @@ impl CopyTxState {
             .collect();
         let unique_seen: Vec<std::collections::HashSet<Vec<u8>>> =
             vec![std::collections::HashSet::new(); unique_defs.len()];
-        let unique_seen_ordered: Vec<std::collections::HashSet<Vec<u8>>> =
-            vec![std::collections::HashSet::new(); unique_defs.len()];
+        let unique_limit = match memory_limit {
+            Some(l) => l,
+            None => crate::sql::mem_budget::current_limit().unwrap_or_else(|| {
+                crate::sql::mem_budget::effective_limit(engine.options.query_memory_limit_bytes)
+            }),
+        };
         let state = CopyTxState {
             txid: crate::Engine::new_tx_id(),
             mode: copy_tx_mode(engine)?,
@@ -10740,7 +13025,8 @@ impl CopyTxState {
             landed_rows: 0,
             unique_defs,
             unique_seen,
-            unique_seen_ordered,
+            unique_limit,
+            unique_bytes: 0,
             #[cfg(feature = "server")]
             live_retention: LiveCopyRetention::default(),
         };
@@ -10896,25 +13182,49 @@ impl CopyTxState {
         // UNIQUE accumulation (before the transaction begins, so a
         // failure leaves no BEGIN behind): duplicates within the
         // landed rows fail here; duplicates against committed
-        // data fail at commit (`check_unique_vs_existing`).
+        // data fail at commit (`check_unique_vs_existing`). One
+        // ordered encoding per key and one hash insert, no per-chunk
+        // sort or merge.
         if !self.unique_defs.is_empty() {
             let schema = handle.schema();
             let symbols = engine.symbol_snapshot();
             for (_, columns) in &partitions {
-                let rows = super::keyed::column_data_rows(schema, columns, &symbols)?;
                 for (di, def) in self.unique_defs.iter().enumerate() {
                     let Some(idxs) = def.column_indexes(schema) else {
                         continue;
                     };
-                    for row in &rows {
-                        if super::indexes::has_null_component(row, &idxs) {
-                            continue;
-                        }
-                        if !self.unique_seen[di].insert(super::keyed::encode_key(row, &idxs)) {
+                    let keys =
+                        super::indexes::ordered_keys_of_columns(schema, columns, &idxs, &symbols)?;
+                    if keys.is_empty() {
+                        continue;
+                    }
+                    // Charge the retained key set incrementally
+                    // (MED-1): projected accumulated bytes (key
+                    // bytes + per-key ownership overhead) against
+                    // this COPY's captured limit, with the same
+                    // 53200 error shape as `mem_budget::charge`.
+                    // The charge also lands on an installed
+                    // statement guard/total budget when one exists
+                    // (explicit-tx commit land).
+                    let added: u64 = keys
+                        .iter()
+                        .map(|k| k.len() as u64 + super::indexes::UNIQUE_KEY_OVERHEAD_BYTES)
+                        .sum();
+                    let projected = self.unique_bytes.saturating_add(added);
+                    if self.unique_limit > 0 && projected > self.unique_limit {
+                        return Err(Error::ResultTooLarge(format!(
+                            "query requires at least {projected} bytes of memory, exceeding \
+                             the per-query limit of {} bytes",
+                            self.unique_limit
+                        )));
+                    }
+                    crate::sql::mem_budget::charge(added)?;
+                    self.unique_bytes = projected;
+                    let seen = &mut self.unique_seen[di];
+                    seen.reserve(keys.len());
+                    for key in keys {
+                        if !seen.insert(key) {
                             return Err(super::indexes::unique_violation_index(def));
-                        }
-                        if let Some(k) = super::indexes::ordered_key_of(row, &idxs) {
-                            self.unique_seen_ordered[di].insert(k);
                         }
                     }
                 }
@@ -10939,6 +13249,18 @@ impl CopyTxState {
                     }
                 }
             }
+        }
+        // NOT NULL / CHECK: fail the whole COPY before any chunk is
+        // landed (constraint-free tables pay one empty-state check).
+        {
+            let dict = engine.symbol_snapshot();
+            super::constraints::validate_partitions(
+                engine,
+                handle,
+                &partitions,
+                &dict,
+                wall_now_ns(),
+            )?;
         }
         // Seal pre-existing older partitions this flush's date roll
         // triggers, before the transaction begins (same order as an
@@ -11391,7 +13713,9 @@ impl CopyTxState {
                     .open(&path)?;
                 file.sync_all()?;
             }
-            crate::partition::sync_dir_best_effort(&part_root);
+            // F5: strict — segment entries must be durable before
+            // the journal COMMIT that makes them the redo source.
+            crate::partition::sync_dir(&part_root)?;
         }
         Ok(())
     }
@@ -11431,10 +13755,14 @@ impl CopyTxState {
             engine.tx_frontend_unregister(self.txid);
             return Ok(());
         }
-        // UNIQUE pre-marker check (single-transaction commit;
-        // group commits check in `precheck_tx_group`): landed keys
-        // against committed data, before any decision record.
-        self.check_unique_vs_existing(engine, handle)?;
+        // UNIQUE verification against committed data runs inside
+        // each mode's commit, AFTER its serialization point (table
+        // commit guard / repl write lock / Raft gate+barrier) and
+        // before its decision record — check + publish are atomic
+        // w.r.t. every other writer (HIGH-1). Only the landed-key
+        // sort is prepared beforehand, outside the serialization;
+        // parse/convert/land are never serialized. Group commits
+        // verify in `precheck_tx_group` under their guards.
         let result = match self.mode {
             CopyTxMode::Standalone => self.commit_standalone(engine, handle, cancel),
             CopyTxMode::Manual => self.commit_manual(engine, handle, cancel),
@@ -11448,37 +13776,132 @@ impl CopyTxState {
         result
     }
 
-    /// UNIQUE check of this transaction's landed keys against the
-    /// committed live keys of every unique-indexed column set.
-    /// Runs before the commit decision point (single `commit` and
-    /// group `precheck_tx_group` paths), so a violation discards
-    /// the whole transaction unpublished.
-    fn check_unique_vs_existing(&self, engine: &crate::Engine, handle: &TableHandle) -> Result<()> {
+    /// Prepare the landed unique keys for verification: per unique
+    /// definition, the landed key set as sorted references (one
+    /// sort, outside any commit serialization), or `None` when the
+    /// sort is unnecessary at prepare time (no landed key, inert
+    /// definition, or the table currently has no committed rows —
+    /// the common COPY into a fresh UNIQUE-indexed table).
+    /// [`Self::verify_unique_prepared`] re-derives emptiness under
+    /// the caller's commit serialization, so a concurrent writer
+    /// filling the table between prepare and verify is still
+    /// checked (sorting then, inside the guard — the rare race
+    /// path only).
+    fn prepare_unique_sorted(
+        &self,
+        handle: &TableHandle,
+        cancel: Option<&CancelToken>,
+    ) -> Result<Vec<Option<Vec<&Vec<u8>>>>> {
+        let mut prepared: Vec<Option<Vec<&Vec<u8>>>> = Vec::with_capacity(self.unique_defs.len());
+        if self.unique_defs.is_empty() {
+            return Ok(prepared);
+        }
+        check_token(cancel)?;
+        let schema = handle.schema();
+        let table_empty = handle.list_dates_with_rows()?.is_empty();
+        for (di, def) in self.unique_defs.iter().enumerate() {
+            let seen = &self.unique_seen[di];
+            if seen.is_empty() || def.column_indexes(schema).is_none() || table_empty {
+                prepared.push(None);
+                continue;
+            }
+            let mut sorted: Vec<&Vec<u8>> = seen.iter().collect();
+            sort_unique_key_refs(&mut sorted, cancel)?;
+            prepared.push(Some(sorted));
+        }
+        Ok(prepared)
+    }
+
+    /// Verify this transaction's landed keys against the committed
+    /// live keys. MUST be called under the mode's commit
+    /// serialization (table commit guard / repl write lock / Raft
+    /// gate+barrier) so check + publish are atomic w.r.t. INSERT,
+    /// COPY, UPSERT and UPDATE writers — there is no re-check
+    /// window between this and the decision record/publish that
+    /// follows under the same hold. A violation discards the whole
+    /// transaction unpublished.
+    fn verify_unique_prepared(
+        &self,
+        engine: &crate::Engine,
+        handle: &TableHandle,
+        prepared: &[Option<Vec<&Vec<u8>>>],
+        cancel: Option<&CancelToken>,
+    ) -> Result<()> {
         if self.unique_defs.is_empty() {
             return Ok(());
         }
+        check_token(cancel)?;
         let schema = handle.schema();
+        // Re-derived here, under the caller's guard: the prepare
+        // time emptiness answer is stale by the time we verify.
+        let table_empty = handle.list_dates_with_rows()?.is_empty();
         for (di, def) in self.unique_defs.iter().enumerate() {
             let seen = &self.unique_seen[di];
             if seen.is_empty() || def.column_indexes(schema).is_none() {
                 continue;
             }
-            // Index-accelerated membership when built (commit runs
-            // under the table's commit guard at both call sites, so
-            // check + publish are atomic w.r.t. other writers);
-            // scan fallback while building.
-            let ordered: Vec<Vec<u8>> = self.unique_seen_ordered[di].iter().cloned().collect();
-            match super::indexes::index_contains_any(engine, handle, def, &ordered) {
+            // Sorted references: prepared outside the guard in the
+            // common case; sorted here only when the table was
+            // empty at prepare but a concurrent writer filled it
+            // before the guard was taken.
+            let mut fallback: Vec<&Vec<u8>>;
+            let sorted: &[&Vec<u8>] = match prepared.get(di).and_then(Option::as_ref) {
+                Some(s) => s,
+                None => {
+                    if table_empty {
+                        continue;
+                    }
+                    fallback = seen.iter().collect();
+                    sort_unique_key_refs(&mut fallback, cancel)?;
+                    &fallback
+                }
+            };
+            check_token(cancel)?;
+            // Index-accelerated membership when built; scan
+            // fallback while building (sorted merge against live
+            // ordered keys).
+            match super::indexes::index_contains_any(engine, handle, def, sorted, cancel) {
                 Some(true) => return Err(super::indexes::unique_violation_index(def)),
                 Some(false) => continue,
                 None => {}
             }
-            let existing = super::indexes::existing_canonical_keys(engine, handle.name(), def)?;
-            if seen.intersection(&existing).next().is_some() {
+            check_token(cancel)?;
+            let existing = super::indexes::existing_ordered_keys(engine, handle.name(), def)?;
+            // The scan materialisation is charged to a statement
+            // guard inside `existing_ordered_keys`; on the COPY
+            // path (no guard installed) enforce this COPY's
+            // captured limit against the same estimate (MED-1).
+            let existing_bytes: u64 = existing
+                .iter()
+                .map(|k| k.len() as u64 + super::indexes::UNIQUE_KEY_OVERHEAD_BYTES)
+                .sum();
+            let projected = self.unique_bytes.saturating_add(existing_bytes);
+            if self.unique_limit > 0 && projected > self.unique_limit {
+                return Err(Error::ResultTooLarge(format!(
+                    "query requires at least {projected} bytes of memory, exceeding \
+                     the per-query limit of {} bytes",
+                    self.unique_limit
+                )));
+            }
+            if super::indexes::sorted_sets_intersect_cancel(sorted, &existing, cancel)? {
                 return Err(super::indexes::unique_violation_index(def));
             }
         }
         Ok(())
+    }
+
+    /// UNIQUE check of this transaction's landed keys against the
+    /// committed live keys (group-commit precheck; the single
+    /// commit paths call prepare/verify directly around their
+    /// serialization point). Caller holds the mode's guards.
+    fn check_unique_vs_existing(
+        &self,
+        engine: &crate::Engine,
+        handle: &TableHandle,
+        cancel: Option<&CancelToken>,
+    ) -> Result<()> {
+        let prepared = self.prepare_unique_sorted(handle, cancel)?;
+        self.verify_unique_prepared(engine, handle, &prepared, cancel)
     }
 
     /// Precheck a group commit before its single decision point:
@@ -11490,8 +13913,9 @@ impl CopyTxState {
         tx: &CopyTxState,
         handle: &TableHandle,
         engine: &crate::Engine,
+        cancel: Option<&CancelToken>,
     ) -> Result<()> {
-        tx.check_unique_vs_existing(engine, handle)?;
+        tx.check_unique_vs_existing(engine, handle, cancel)?;
         if handle.schema_version() != tx.schema_version {
             return Err(Error::SchemaChanged(format!(
                 "table {:?} changed schema since the transaction staged \
@@ -11544,6 +13968,11 @@ impl CopyTxState {
             // pause below is only allocation + journal + merge +
             // publish — live-file fsyncs are deferred past unlock.
             self.fsync_segment_files(engine, handle)?;
+            copy_commit_pause_checkpoint();
+            // Prepare the landed-key sort OUTSIDE the commit guard so
+            // the serialized window is only membership + publish
+            // (HIGH-1; parse/convert/land were never serialized).
+            let prepared = self.prepare_unique_sorted(handle, cancel)?;
             if timing {
                 eprintln!(
                     "[commit-timing] standalone tx {} pre-lock (flush+segment fsync) {:?}",
@@ -11552,15 +13981,31 @@ impl CopyTxState {
                 );
             }
             check_token(cancel)?;
-            // Hold the (reentrant) commit lock across allocation,
-            // journal COMMIT, merge and publish: standalone INSERTs
-            // take the same lock for their whole statement, so none
-            // can move `visible` between allocation and publish (an
-            // INSERT publishing over unmerged-but-allocated rows would
-            // hide them). INSERTs wait out only this window — never
-            // streaming, which held no token at all.
+            // Hold the (reentrant) commit lock across verification,
+            // allocation, journal COMMIT, merge and publish: standalone
+            // INSERTs take the same lock for their whole statement, so
+            // none can move `visible` between allocation and publish
+            // (an INSERT publishing over unmerged-but-allocated rows
+            // would hide them), and no writer (INSERT/COPY/UPSERT/
+            // UPDATE) can land a duplicate unique key between the
+            // verification below and the publish (HIGH-1). INSERTs
+            // wait out only this window — never streaming, which held
+            // no token at all.
             let t_lock_wait = std::time::Instant::now();
+            // Global lock order (HIGH-1 deadlock fix, ): the
+            // table delete -> commit guards ALWAYS come before any
+            // pipeline barrier / repl write lock / Raft gate. INSERT
+            // takes delete -> commit first and holds them across its
+            // unique check and its pipeline submit/finish, while the
+            // TxCommit apply below needs the commit guard
+            // (`apply_tx_commit_inner`): taking barrier/repl first and
+            // commit second (the old order) is an ABBA cycle against a
+            // concurrent unique INSERT (COPY holds barrier+repl, wants
+            // commit; INSERT holds commit, wants barrier/submit/repl).
+            let _delete = handle.delete_guard(cancel)?;
             let _commit = handle.commit_guard();
+            self.verify_unique_prepared(engine, handle, &prepared, cancel)?;
+            drop(prepared);
             if timing {
                 eprintln!(
                     "[commit-timing] standalone tx {} commit-lock wait {:?}, total so far {:?}",
@@ -11714,14 +14159,32 @@ impl CopyTxState {
             // segments + journal stay on disk until this completes, so
             // a crash here redoes the merge from the journal at restart.
             // Failure bans writes (journal retained for recovery redo).
+            //
+            // F2 (durability audit): the rows are already PUBLISHED
+            // (visible above, under the commit lock) and the journal
+            // COMMIT + segments were fsynced before publish, so the
+            // outcome is already decided COMMITTED — a crash redoes
+            // the merge from the journal and the rows are present.
+            // Returning Err here told the client the COPY failed while
+            // the rows survived in-process and after restart
+            // (outcome-unknown without the error kind). Deterministic
+            // fix: ban writes (nothing new is acked until a restart
+            // reconciles from the journal), KEEP the journal, and
+            // report success — committed and acked, or redo-committed
+            // after any crash, never absent-after-ack.
             let t_sync = std::time::Instant::now();
+            let mut deferred_failed = false;
             if let Err(e) = engine.tx_finish_deferred_sync(handle, self.txid, &parts) {
                 engine.ban_writes(format!(
                     "deferred live fsync for tx {} failed: {e}",
                     self.txid
                 ));
-                self.resolved = true;
-                return Err(e);
+                eprintln!(
+                    "[repl] standalone COPY tx {} committed; deferred live fsync failed ({e}); \
+                 journal retained for recovery redo, writes banned until restart",
+                    self.txid
+                );
+                deferred_failed = true;
             }
             if timing {
                 eprintln!(
@@ -11731,8 +14194,20 @@ impl CopyTxState {
                 t_all.elapsed()
             );
             }
-            if let Some(journal) = self.journal.take() {
-                let _ = journal.discard();
+            if !deferred_failed {
+                if let Some(journal) = self.journal.take() {
+                    // Discard failure after a successful commit sync:
+                    // a resurrected journal redoes this same committed
+                    // merge idempotently at restart, so the outcome
+                    // stays COMMITTED (acked Ok); ban writes because
+                    // the on-disk journal state is uncertain.
+                    if let Err(je) = journal.discard() {
+                        engine.ban_writes(format!(
+                            "COPY tx {} journal discard failed after commit: {je}",
+                            self.txid
+                        ));
+                    }
+                }
             }
             Ok(())
         })();
@@ -11756,7 +14231,6 @@ impl CopyTxState {
         self.resolved = true;
         Ok(())
     }
-
     fn commit_manual(
         &mut self,
         engine: &crate::Engine,
@@ -11777,7 +14251,22 @@ impl CopyTxState {
         let state = engine
             .replication()
             .ok_or_else(|| Error::Repl("replication not configured".into()))?;
+        copy_commit_pause_checkpoint();
+        // Landed-key sort prepared before the barrier (outside the
+        // serialization); membership verification runs under the
+        // repl write lock below, before the TxCommit record
+        // (HIGH-1).
+        let prepared = self.prepare_unique_sorted(handle, cancel)?;
         let t_lock_wait = std::time::Instant::now();
+        // Global lock order (HIGH-1 deadlock fix): table delete ->
+        // commit guards FIRST (the INSERT guard order), only then
+        // the pipeline barrier + repl write lock. The old order
+        // (barrier -> repl -> verify -> TxCommit apply wants the
+        // commit guard) wedges against a concurrent unique INSERT
+        // holding delete+commit while waiting for the submit lock /
+        // repl write lock this path holds. Locks are reentrant for
+        // the same-thread apply below.
+        let _delete = handle.delete_guard(cancel)?;
         // Barrier first: no INSERT record may sit
         // appended-but-unapplied ahead of the commit marker (its
         // Segment starts allocate against the visible counts here).
@@ -11795,11 +14284,35 @@ impl CopyTxState {
         if !state.is_write_allowed() {
             return Err(state.read_only_error());
         }
+        // Targeted settle BEFORE the commit guard (txdml3 deadlock
+        // fix): a bg-seal/vacuum publish for a touched partition
+        // needs the commit guard to settle, and the inline apply
+        // below settles in `apply_log_record_inner_impl` — holding
+        // the guard across that wait (the old order) wedges commit
+        // against publish. Settling the touched partitions here
+        // (delete+barrier+repl held, commit free) lets publishes
+        // finish; verify + `commit_parts` then run under the guard,
+        // which drops before log+apply (apply re-takes it itself;
+        // the delete guard still excludes interleaving writers).
+        if let Some(root) = engine.root() {
+            let targets: Vec<(String, Date)> = self
+                .tracks
+                .keys()
+                .map(|d| (handle.name().to_string(), *d))
+                .collect();
+            crate::bg_seal::wait_partitions_settled(root, &targets);
+            crate::bg_vacuum::wait_partitions_settled(root, &targets);
+        }
+        let _commit = handle.commit_guard();
+        self.verify_unique_prepared(engine, handle, &prepared, cancel)?;
+        drop(prepared);
+        let partitions = self.commit_parts(handle)?;
+        drop(_commit);
         let rec = engine.log_and_apply_batch_locked(vec![RecordKind::TxCommit {
             txid: self.txid,
             table: self.table.clone(),
             schema_version: self.schema_version,
-            partitions: self.commit_parts(handle)?,
+            partitions,
         }])?;
         if timing {
             eprintln!(
@@ -11860,11 +14373,36 @@ impl CopyTxState {
             // applied log with no INSERT able to interleave
             // between allocation and merge. INSERTs wait only for
             // this short window — streaming held nothing.
+            copy_commit_pause_checkpoint();
+            // Landed-key sort prepared before the write gate;
+            // membership verification under gate+barrier, before
+            // the TxCommit proposal (HIGH-1).
+            let prepared = self.prepare_unique_sorted(handle, cancel)?;
             let timing = crate::sql::tx::commit_timing_enabled();
             let t_gate = std::time::Instant::now();
+            // Global lock order (HIGH-1 deadlock fix): table
+            // delete guard FIRST (the INSERT guard order), then
+            // the write gate + pipeline barrier, and only THEN
+            // the commit guard. The barrier's
+            // `wait_applied_through_log` waits for the SM apply of
+            // earlier entries, and SM apply of `TxAbort` /
+            // `TxCommit` (and background seal/vacuum publishes)
+            // takes the table commit guard - holding it across
+            // that wait deadlocks apply <-> proposer. The commit
+            // guard is still held across the unique precheck,
+            // segment-start allocation, and log submit, then
+            // dropped before awaiting this entry's reply (whose
+            // SM apply needs it too). Submit-before-drop makes log
+            // order the serialization point; the delete guard
+            // stays held across the reply wait (apply never takes
+            // it) so a concurrent INSERT/COPY cannot pass its
+            // unique check against pre-apply state and append
+            // duplicates after this commit applies.
+            let _delete = handle.delete_guard(cancel)?;
             let _gate = rt.lock_write_gate();
             let t_barrier = std::time::Instant::now();
             let _barrier = rt.pipeline_barrier_begin(&state)?;
+            let _commit = handle.commit_guard();
             if timing {
                 eprintln!(
                     "[commit-timing] raft tx {} gate wait {:?}, barrier {:?} (INSERTs pause from gate)",
@@ -11873,17 +14411,43 @@ impl CopyTxState {
                     t_barrier.elapsed()
                 );
             }
+            self.verify_unique_prepared(engine, handle, &prepared, cancel)?;
+            drop(prepared);
             let t_prop = std::time::Instant::now();
-            raft_propose_one(
-                &rt,
-                &state,
-                vec![RecordKind::TxCommit {
-                    txid: self.txid,
-                    table: self.table.clone(),
-                    schema_version: self.schema_version,
-                    partitions: self.commit_parts(handle)?,
-                }],
-            )?;
+            let rx = rt.pipeline_submit(vec![RecordKind::TxCommit {
+                txid: self.txid,
+                table: self.table.clone(),
+                schema_version: self.schema_version,
+                partitions: self.commit_parts(handle)?,
+            }])?;
+            // The leader's SM apply of TxCommit
+            // (`apply_tx_commit_inner`) takes this table's commit
+            // guard to produce the bridge's write confirmation.
+            // Release the table guards immediately AFTER the log
+            // submit but BEFORE awaiting the reply — the previous
+            // code dropped them after the reply, so the apply could
+            // never acquire the guard and every Raft COPY commit
+            // timed out after 10s (E40001 outcome unknown).
+            // Log order is the serialization point; gate + barrier
+            // still hold off new writers until the apply wait ends.
+            drop(_commit);
+            let idx = rt.await_pipeline_reply(rx)?;
+            // Keep the delete guard held across the reply wait so a
+            // concurrent INSERT/COPY cannot pass its unique check
+            // against pre-apply state and then append duplicates after
+            // this commit applies. The apply path does not take the
+            // delete guard (only the commit guard dropped above).
+            drop(_delete);
+            // Release gate+barrier BEFORE waiting for SM apply,
+            // then wait off-lock.
+            drop(_barrier);
+            drop(_gate);
+            if !state.wait_for_seq(idx + 1, std::time::Duration::from_secs(65)) {
+                return Err(Error::OutcomeUnknown(format!(
+                    "raft entry {idx} committed but not yet applied on this leader; \
+                     outcome unknown — re-read the row count before retrying"
+                )));
+            }
             if timing {
                 eprintln!(
                     "[commit-timing] raft tx {} proposal+apply {:?}",
@@ -11894,24 +14458,19 @@ impl CopyTxState {
             let outcome = engine.take_tx_outcome(self.txid);
             self.resolved = true;
             Self::map_outcome(outcome)?;
-            // Post-commit seal round, still under the write gate +
-            // pipeline barrier that serialised the commit: a
-            // multi-date COPY created its own older partition(s) —
+            // Post-commit seal round (takes gate + barrier itself):
+            // a multi-date COPY created its own older partition(s) —
             // seal them now that their rows are live, through the
-            // log, before the gate releases. The transaction
-            // already committed, so a seal failure is
-            // outcome-unknown.
+            // log. The transaction already committed, so a seal
+            // failure is outcome-unknown.
             let touched: Vec<Date> = self.tracks.keys().copied().collect();
-            if spans_multiple_dates(&touched) {
-                let newest = *touched.iter().max().expect("non-empty touched");
-                raft_seal_targets_now(engine, handle, newest, &[], cancel).map_err(|e| {
-                    Error::OutcomeUnknown(format!(
-                        "COPY tx {} committed but the multi-date auto-seal of \
-                         older partitions failed: {e}",
-                        self.txid
-                    ))
-                })?;
-            }
+            raft_post_append_auto_seal(engine, handle, &touched, cancel).map_err(|e| {
+                Error::OutcomeUnknown(format!(
+                    "COPY tx {} committed but the multi-date auto-seal of \
+                     older partitions failed: {e}",
+                    self.txid
+                ))
+            })?;
             Ok(())
         }
         #[cfg(not(feature = "server"))]
@@ -11937,7 +14496,7 @@ impl CopyTxState {
                     let _ = engine.tx_abort_local(self.txid);
                 }
                 CopyTxMode::Manual => {
-                    let _ = engine.log_and_apply(RecordKind::TxAbort { txid: self.txid });
+                    manual_abort_tx(engine, &self.table, self.txid);
                 }
                 CopyTxMode::Raft => {
                     #[cfg(feature = "server")]
@@ -11980,15 +14539,19 @@ impl CopyTxState {
                     let engine = Arc::clone(engine);
                     let txid = self.txid;
                     let mode = self.mode;
+                    let table = self.table.clone();
                     let _ = std::thread::spawn(move || match mode {
                         CopyTxMode::Manual => {
-                            let _ = engine.log_and_apply(RecordKind::TxAbort { txid });
+                            manual_abort_tx(&engine, &table, txid);
                         }
                         #[cfg(feature = "server")]
                         CopyTxMode::Raft => {
+                            let _ = &table;
                             let _ = raft_abort_tx(&engine, txid);
                         }
-                        _ => {}
+                        _ => {
+                            let _ = &table;
+                        }
                     });
                 }
             }
@@ -12000,7 +14563,7 @@ impl CopyTxState {
 /// appended: typed per-date partitions plus the RETURNING capture.
 /// The autocommit path appends it immediately
 /// ([`append_partitioned`]); an explicit transaction block stages
-/// it in memory instead (design `TRANSACTIONS.md`).
+/// it in memory instead (design the transactions design notes).
 pub(crate) struct BuiltInsert {
     pub(crate) handle: Arc<TableHandle>,
     pub(crate) schema: Vec<ColumnDef>,
@@ -12012,6 +14575,11 @@ pub(crate) struct BuiltInsert {
     /// holds the materialised proposed rows and the statement runs
     /// through `execute_insert_on_conflict` instead of a plain append.
     pub(crate) upsert: bool,
+    /// Replicated staged INSERT with RETURNING: detached-overlay
+    /// snapshot resolving the capture's not-yet-interned strings
+    /// (the live dictionary stays untouched until COMMIT applies in
+    /// log order on every node). `None` on every other path.
+    pub(crate) returning_snapshot: Option<Arc<SymSnapshot>>,
 }
 
 fn execute_insert<'a>(
@@ -12140,11 +14708,15 @@ fn commit_txs_group_standalone_inner(
     let mut order: Vec<usize> = (0..txs.len()).collect();
     order.sort_by(|&a, &b| txs[a].0.table.cmp(&txs[b].0.table));
     let mut _guards = Vec::with_capacity(handles.len());
+    let mut _delete_guards = Vec::with_capacity(handles.len());
     for &idx in &order {
+        // Global lock order (HIGH-1 deadlock fix): delete -> commit
+        // per table, tables in name order, before any other lock.
+        _delete_guards.push(handles[idx].delete_guard(cancel)?);
         _guards.push(handles[idx].commit_guard());
     }
     for (tx, handle) in txs.iter() {
-        CopyTxState::precheck_tx_group(tx, handle, engine)?;
+        CopyTxState::precheck_tx_group(tx, handle, engine, cancel)?;
     }
     // Allocate segment starts (persisted before journal COMMITs).
     let mut all_parts: Vec<Vec<TxPartitionCommit>> = Vec::with_capacity(txs.len());
@@ -12223,12 +14795,20 @@ fn commit_txs_group_standalone_inner(
                 // order layout -> tier write -> commit).
                 drop(_guards);
                 if let Some(journal) = tx.journal.take() {
-                    let _ = journal.discard();
+                    if let Err(je) = journal.discard() {
+                        engine.ban_writes(format!(
+                            "failed tx group rollback: journal discard failed: {je}"
+                        ));
+                    }
                 }
                 let _ = engine.tx_abort_local(tx.txid);
                 for (tx2, _) in txs.iter_mut().skip(idx + 1) {
                     if let Some(journal) = tx2.journal.take() {
-                        let _ = journal.discard();
+                        if let Err(je) = journal.discard() {
+                            engine.ban_writes(format!(
+                                "failed tx group rollback: journal discard failed: {je}"
+                            ));
+                        }
                     }
                     let _ = engine.tx_abort_local(tx2.txid);
                 }
@@ -12276,21 +14856,42 @@ fn commit_txs_group_standalone_inner(
     drop(_guards);
     // Deferred live fsyncs after unlock; journals + group files
     // stay on disk until every sync completes (crash redo).
+    // F2 (durability audit): rows were already published under the
+    // commit guards and every journal COMMIT was fsynced before
+    // publish, so the group outcome is decided COMMITTED; a
+    // deferred-sync failure keeps journals + group files for
+    // recovery redo, bans writes, and still reports success
+    // (committed-and-acked, redo-committed after any crash —
+    // never error-to-client yet present after restart).
+    let mut deferred_failed = false;
     for (idx, (tx, handle)) in txs.iter_mut().enumerate() {
         if let Err(e) = engine.tx_finish_deferred_sync(handle, tx.txid, &all_parts[idx]) {
             engine.ban_writes(format!(
                 "deferred live fsync for tx {} failed: {e}",
                 tx.txid
             ));
-            for (tx2, _) in txs.iter_mut() {
-                engine.tx_frontend_unregister(tx2.txid);
-            }
-            return Err(e);
+            eprintln!(
+                "[repl] standalone tx group committed; deferred live fsync for tx {} failed ({e}); \
+                 journals retained for recovery redo, writes banned until restart",
+                tx.txid
+            );
+            deferred_failed = true;
+            break;
         }
+    }
+    if deferred_failed {
+        for (tx2, _) in txs.iter_mut() {
+            engine.tx_frontend_unregister(tx2.txid);
+        }
+        return Ok(());
     }
     for (tx, _) in txs.iter_mut() {
         if let Some(journal) = tx.journal.take() {
-            let _ = journal.discard();
+            if let Err(je) = journal.discard() {
+                engine.ban_writes(format!(
+                    "tx group journal discard failed after commit: {je}"
+                ));
+            }
         }
     }
     if let Some(root) = root {
@@ -12312,14 +14913,43 @@ fn commit_txs_group_manual(
     let state = engine
         .replication()
         .ok_or_else(|| Error::Repl("replication not configured".into()))?;
+    // Global lock order (HIGH-1 deadlock fix): per-table
+    // delete -> commit guards (name order) BEFORE barrier + repl
+    // write lock, matching the INSERT guard order.
+    let mut order: Vec<usize> = (0..txs.len()).collect();
+    order.sort_by(|&a, &b| txs[a].0.table.cmp(&txs[b].0.table));
+    let mut _delete_guards = Vec::with_capacity(txs.len());
+    let mut _commit_guards = Vec::with_capacity(txs.len());
+    for &idx in &order {
+        _delete_guards.push(txs[idx].1.delete_guard(cancel)?);
+    }
     let _barrier = state.pipeline_barrier_begin_cancellable(&|| check_token(cancel))?;
     let _lock = lock_repl_write_cancellable(engine, cancel)?;
     check_token(cancel)?;
     if !state.is_write_allowed() {
         return Err(state.read_only_error());
     }
+    // Targeted settle BEFORE the commit guards + drop them before
+    // log+apply (txdml3 deadlock fix, same as `commit_manual`): a
+    // bg publish needs a commit guard to settle, and the inline
+    // apply settles — holding the guards across it wedges.
+    if let Some(root) = engine.root() {
+        let mut targets: Vec<(String, Date)> = Vec::new();
+        for (tx, handle) in txs.iter() {
+            for d in tx.tracks.keys() {
+                targets.push((handle.name().to_string(), *d));
+            }
+        }
+        targets.sort();
+        targets.dedup();
+        crate::bg_seal::wait_partitions_settled(root, &targets);
+        crate::bg_vacuum::wait_partitions_settled(root, &targets);
+    }
+    for &idx in &order {
+        _commit_guards.push(txs[idx].1.commit_guard());
+    }
     for (tx, handle) in txs.iter() {
-        CopyTxState::precheck_tx_group(tx, handle, engine)?;
+        CopyTxState::precheck_tx_group(tx, handle, engine, cancel)?;
     }
     let mut entries: Vec<RecordKind> = Vec::with_capacity(txs.len());
     for (tx, handle) in txs.iter() {
@@ -12330,8 +14960,13 @@ fn commit_txs_group_manual(
             partitions: tx.commit_parts(handle)?,
         });
     }
+    drop(_commit_guards);
     let rec = engine.log_and_apply_batch_locked(entries)?;
     let ack = engine.wait_ack_mode(rec.seq);
+    // Decision logged + applied: release the delete guards (they
+    // borrow `txs`) before taking the outcomes out mutably. (Commit
+    // guards already dropped before log+apply above.)
+    drop(_delete_guards);
     let mut outcomes: Vec<Option<TxOutcome>> = Vec::with_capacity(txs.len());
     for (tx, _) in txs.iter_mut() {
         tx.resolved = true;
@@ -12373,10 +15008,35 @@ fn commit_txs_group_raft(
             .raft_runtime()
             .ok_or_else(|| Error::Repl("raft runtime missing".into()))?;
         rt.ensure_leader_for_write()?;
+        // Global lock order (HIGH-1 deadlock fix): per-table
+        // delete guards (name order) before gate + barrier, then
+        // per-table commit guards (name order) AFTER the barrier's
+        // apply wait. The barrier's `wait_applied_through_log`
+        // waits for the SM apply of earlier entries, and SM apply
+        // of `TxAbort` / `TxCommit` (and background seal/vacuum
+        // publishes) takes the table commit guard - holding it
+        // across that wait deadlocks apply <-> proposer. The
+        // commit guards are held across precheck + log submit and
+        // dropped right after submit, before awaiting the reply
+        // (SM TxCommit apply needs them). Delete guards stay held
+        // across the reply wait (apply never takes them) so no
+        // concurrent INSERT/COPY can pass its unique check against
+        // pre-apply state and then append duplicates after this
+        // commit applies.
+        let mut order: Vec<usize> = (0..txs.len()).collect();
+        order.sort_by(|&a, &b| txs[a].0.table.cmp(&txs[b].0.table));
+        let mut _delete_guards = Vec::with_capacity(txs.len());
+        let mut _commit_guards = Vec::with_capacity(txs.len());
+        for &idx in &order {
+            _delete_guards.push(txs[idx].1.delete_guard(cancel)?);
+        }
         let _gate = rt.lock_write_gate();
         let _barrier = rt.pipeline_barrier_begin(&state)?;
+        for &idx in &order {
+            _commit_guards.push(txs[idx].1.commit_guard());
+        }
         for (tx, handle) in txs.iter() {
-            CopyTxState::precheck_tx_group(tx, handle, engine)?;
+            CopyTxState::precheck_tx_group(tx, handle, engine, cancel)?;
         }
         let mut entries: Vec<RecordKind> = Vec::with_capacity(txs.len());
         for (tx, handle) in txs.iter() {
@@ -12387,7 +15047,25 @@ fn commit_txs_group_raft(
                 partitions: tx.commit_parts(handle)?,
             });
         }
-        raft_propose_one(&rt, &state, entries)?;
+        let rx = rt.pipeline_submit(entries)?;
+        // Same guard-order fix as `commit_raft`: the SM apply of the
+        // batched TxCommits needs these commit guards to produce the
+        // bridge reply, so drop them right after log submit and
+        // before awaiting confirmation. The delete guards stay held
+        // across the reply wait so no concurrent INSERT/COPY can pass
+        // its unique check against pre-apply state and then append
+        // duplicates after this commit applies.
+        drop(_commit_guards);
+        let idx = rt.await_pipeline_reply(rx)?;
+        drop(_delete_guards);
+        drop(_barrier);
+        drop(_gate);
+        if !state.wait_for_seq(idx + 1, std::time::Duration::from_secs(65)) {
+            return Err(Error::OutcomeUnknown(format!(
+                "raft entry {idx} committed but not yet applied on this leader; \
+                 outcome unknown — re-read the row count before retrying"
+            )));
+        }
         let mut outcomes: Vec<Option<TxOutcome>> = Vec::with_capacity(txs.len());
         for (tx, _) in txs.iter_mut() {
             tx.resolved = true;
@@ -12399,16 +15077,13 @@ fn commit_txs_group_raft(
         }
         for (tx, handle) in txs.iter() {
             let touched: Vec<Date> = tx.tracks.keys().copied().collect();
-            if spans_multiple_dates(&touched) {
-                let newest = *touched.iter().max().expect("non-empty touched");
-                raft_seal_targets_now(engine, handle, newest, &[], cancel).map_err(|e| {
-                    Error::OutcomeUnknown(format!(
-                        "COPY tx {} committed but the multi-date auto-seal of \
-                         older partitions failed: {e}",
-                        tx.txid
-                    ))
-                })?;
-            }
+            raft_post_append_auto_seal(engine, handle, &touched, cancel).map_err(|e| {
+                Error::OutcomeUnknown(format!(
+                    "COPY tx {} committed but the multi-date auto-seal of \
+                     older partitions failed: {e}",
+                    tx.txid
+                ))
+            })?;
         }
         Ok(())
     }
@@ -12440,6 +15115,14 @@ pub(crate) fn build_insert_partitions(
         designated,
         Some(engine.sequences()),
     );
+    builder.attach_enforcement(engine, &handle, dict, now_ns)?;
+    // F2: PostgreSQL maps a value tuple with no column list onto the first
+    // N columns and defaults the trailing ones. Restrict the relaxation to
+    // tables that actually have GENERATED columns: ordinary tables keep the
+    // engine's exact-count rule (relied on by the SQL compatibility suites).
+    if insert.target_columns.is_none() && builder.has_generated {
+        builder.allow_fewer_values();
+    }
     // RETURNING capture: the builder records each row's *materialised*
     // values (including defaults such as serial nextval) in schema order.
     // ON CONFLICT on a keyed table also captures (it needs the
@@ -12447,7 +15130,17 @@ pub(crate) fn build_insert_partitions(
     // stays a plain INSERT.
     let want_returning = !insert.returning.is_empty();
     let capture_returning = want_returning;
-    let upsert_mode = insert.on_conflict.is_some() && handle.is_keyed();
+    // ON CONFLICT runs the conflict-aware path on keyed tables
+    // (PRIMARY KEY arbiter) and on any table with a UNIQUE
+    // secondary index (secondary arbiter, or no-target DO NOTHING
+    // catching conflicts on ANY unique index — PG semantics,
+    // MED-2). No-target DO NOTHING on a table with no unique index
+    // at all stays a plain INSERT (nothing can conflict).
+    let has_unique_secondary = engine
+        .indexes_for_table(handle.name())
+        .iter()
+        .any(|i| i.def.unique);
+    let upsert_mode = insert.on_conflict.is_some() && (handle.is_keyed() || has_unique_secondary);
     if want_returning || upsert_mode {
         builder.enable_returning_capture();
     }
@@ -12496,7 +15189,7 @@ pub(crate) fn build_insert_partitions(
             // Inside an explicit block (`staged`) the source SELECT
             // reads through the scan overlay, so staged rows of the
             // source table are visible here exactly as committed
-            // ones are (TRANSACTIONS.md read-your-own-writes); the
+            // ones are (the transactions design notes read-your-own-writes); the
             // result then stages invisibly like any other INSERT.
             // Full SELECT first so INSERT INTO t SELECT ... FROM t reads
             // a consistent snapshot. The SELECT runs under the same
@@ -12533,14 +15226,41 @@ pub(crate) fn build_insert_partitions(
         Vec::new()
     };
     let partitions = builder.take_partitions();
+    let mut returning_snapshot = None;
+    // Staged rows and upsert-proposed rows bypass the ordinary
+    // `append_partitioned` validation (staging defers the append to
+    // COMMIT; upsert rows are filtered by conflict resolution), so
+    // validate them here before returning.
+    if (staged || upsert_mode) && !partitions.is_empty() {
+        super::constraints::validate_partitions(engine, &handle, &partitions, dict, now_ns)?;
+    }
     if staged && capture_returning {
         // The rows will not be appended (hence not interned) until
         // COMMIT, but RETURNING must resolve their symbols now.
-        // Interning is append-only and harmless if the block later
-        // rolls back (the ids simply stay unused, as with a failed
-        // autocommit INSERT that got partway through apply).
-        for (def, col) in schema.iter().zip(returning_cols.iter()) {
-            let _ = intern_successor_symbols(engine, def, col)?;
+        if engine.replication().is_some() {
+            // Replicated: never intern at execution time (the ids
+            // would precede the commit record's log position while
+            // followers intern at apply — dictionary divergence).
+            // Resolve the capture through a detached overlay
+            // snapshot instead; the strings enter the live
+            // dictionary in log order when the commit applies.
+            let mut strings: Vec<String> = Vec::new();
+            for col in &returning_cols {
+                if let ColumnData::SymbolStr(values) = col {
+                    for v in values.iter().flatten() {
+                        strings.push(v.clone());
+                    }
+                }
+            }
+            returning_snapshot = Some(engine.symbol_snapshot_with_overlay(&strings));
+        } else {
+            // Standalone: interning is append-only and harmless if
+            // the block later rolls back (the ids simply stay
+            // unused, as with a failed autocommit INSERT that got
+            // partway through apply).
+            for (def, col) in schema.iter().zip(returning_cols.iter()) {
+                let _ = intern_successor_symbols(engine, def, col)?;
+            }
         }
     }
     Ok(BuiltInsert {
@@ -12551,7 +15271,208 @@ pub(crate) fn build_insert_partitions(
         capture_returning,
         returning_cols,
         upsert: upsert_mode,
+        returning_snapshot,
     })
+}
+
+/// Conflict-update batches larger than this take the batched path
+/// (one snapshot + one UPDATE scan); smaller ones keep the historic
+/// per-row path so single-row upserts are byte-for-byte the old code.
+const BATCH_CONFLICT_THRESHOLD: usize = 16;
+
+/// One batched ON CONFLICT update action: the precomputed new values
+/// for its assigned columns, or `None` when the DO UPDATE WHERE did
+/// not hold for the row (the row is then not touched).
+struct BatchConflictAction {
+    new_values: Option<Vec<(usize, Value)>>,
+}
+
+/// A whole `ON CONFLICT DO UPDATE` conflict set, applied by ONE
+/// ordinary UPDATE scan: map from arbiter key (canonical
+/// `encode_key` on the fast PK path, order-encoded on the scan
+/// path) to the action slot. Values are precomputed by the caller
+/// (Phase-1 semantics: EXCLUDED and existing row both substituted),
+/// so the scan only matches keys and patches positions.
+struct BatchConflictUpdate {
+    arbiter_indexes: Vec<usize>,
+    ordered: bool,
+    by_key: std::collections::HashMap<Vec<u8>, usize>,
+    actions: Vec<BatchConflictAction>,
+}
+
+/// Phase-1 snapshot of live rows plus a canonical-key to row index.
+type SnapshotIndex = (
+    Option<Vec<Vec<Value>>>,
+    Option<std::collections::HashMap<Vec<u8>, usize>>,
+);
+
+/// Value of column `idx` at local row `li` of a mutation chunk.
+fn chunk_value_at(
+    chunk: &ChunkView<'_>,
+    schema: &[ColumnDef],
+    idx: usize,
+    li: usize,
+    dict: &SymSnapshot,
+) -> Result<Value> {
+    match chunk.slices.get(idx).and_then(|s| s.as_ref()) {
+        Some(ChunkCol::Storage(slice)) => Ok(slice_value_at(*slice, li, dict, &schema[idx])),
+        Some(_) => Ok(chunk.column_vector(idx)?.get_value(li, dict)),
+        None => Err(Error::UnknownColumn(format!("column index {idx}"))),
+    }
+}
+
+/// Arbiter key of local row `li` under `batch` (`None` for a
+/// NULL-component key on the order-encoded path, which can never
+/// conflict). Fast-path encoding de-retags timestamp-family values
+/// to `Timestamp`, the form proposed rows carry.
+fn batch_key_of(
+    batch: &BatchConflictUpdate,
+    chunk: &ChunkView<'_>,
+    schema: &[ColumnDef],
+    dict: &SymSnapshot,
+    li: usize,
+) -> Result<Option<Vec<u8>>> {
+    let mut row = vec![Value::Null; schema.len()];
+    for &idx in &batch.arbiter_indexes {
+        let mut v = chunk_value_at(chunk, schema, idx, li, dict)?;
+        if !batch.ordered {
+            match v {
+                Value::Date(ns) | Value::Time(ns) | Value::TimestampTz(ns) => {
+                    v = Value::Timestamp(ns);
+                }
+                _ => {}
+            }
+        }
+        row[idx] = v;
+    }
+    if batch.ordered {
+        Ok(super::indexes::ordered_key_of(&row, &batch.arbiter_indexes))
+    } else {
+        Ok(Some(super::keyed::encode_key(&row, &batch.arbiter_indexes)))
+    }
+}
+
+/// Batched hits for one mutation chunk, in the shape of
+/// [`UpdateTaskHits`]: physical positions whose arbiter key is in
+/// the batch (and whose precomputed WHERE held), with their new
+/// values aligned per assigned column.
+fn batch_chunk_hits(
+    batch: &BatchConflictUpdate,
+    chunk: &ChunkView<'_>,
+    schema: &[ColumnDef],
+    dict: &SymSnapshot,
+    phys: &[u32],
+    is_deleted: &dyn Fn(u32) -> bool,
+) -> Result<UpdateTaskHits> {
+    let mut matched: Vec<u32> = Vec::new();
+    let mut per_col: BTreeMap<usize, Vec<Value>> = BTreeMap::new();
+    for (li, &pos) in phys.iter().enumerate().take(chunk.len) {
+        if is_deleted(pos) {
+            continue;
+        }
+        let Some(key) = batch_key_of(batch, chunk, schema, dict, li)? else {
+            continue;
+        };
+        let Some(&slot) = batch.by_key.get(&key) else {
+            continue;
+        };
+        let Some(new_values) = &batch.actions[slot].new_values else {
+            continue;
+        };
+        matched.push(pos);
+        for (col_idx, v) in new_values {
+            per_col.entry(*col_idx).or_default().push(v.clone());
+        }
+    }
+    if matched.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some((matched, per_col.into_iter().collect())))
+}
+
+/// Whether `expr` needs chunk-level evaluation (aggregate, window
+/// or subquery): such RETURNING items keep the per-row path, whose
+/// UPDATE capture evaluates them over the post-update row chunk.
+fn expr_contains_special(expr: &Expr) -> bool {
+    match expr {
+        Expr::Aggregate { .. }
+        | Expr::Window { .. }
+        | Expr::ScalarSubquery { .. }
+        | Expr::Exists { .. }
+        | Expr::InSubquery { .. }
+        | Expr::AnyAllSubquery { .. } => true,
+        Expr::Literal(_) | Expr::Default | Expr::Column { .. } => false,
+        Expr::Unary { expr, .. } => expr_contains_special(expr),
+        Expr::Binary { left, right, .. } | Expr::IsDistinctFrom { left, right, .. } => {
+            expr_contains_special(left) || expr_contains_special(right)
+        }
+        Expr::IsNull { expr, .. } => expr_contains_special(expr),
+        Expr::InList { expr, list, .. } => {
+            expr_contains_special(expr) || list.iter().any(expr_contains_special)
+        }
+        Expr::Between {
+            expr, low, high, ..
+        } => {
+            expr_contains_special(expr) || expr_contains_special(low) || expr_contains_special(high)
+        }
+        Expr::Like { expr, pattern, .. } => {
+            expr_contains_special(expr) || expr_contains_special(pattern)
+        }
+        Expr::Case {
+            operand,
+            whens,
+            else_result,
+            ..
+        } => {
+            operand.as_deref().is_some_and(expr_contains_special)
+                || whens
+                    .iter()
+                    .any(|(a, b)| expr_contains_special(a) || expr_contains_special(b))
+                || else_result.as_deref().is_some_and(expr_contains_special)
+        }
+        Expr::Cast { expr, .. } | Expr::Extract { expr, .. } => expr_contains_special(expr),
+        Expr::Function { args, .. } => args.iter().any(expr_contains_special),
+        Expr::StrictNull { args, body, .. } => {
+            args.iter().any(expr_contains_special) || expr_contains_special(body)
+        }
+    }
+}
+
+/// RETURNING rows for one batched update: `existing` (the Phase-1
+/// snapshot row) with the precomputed new values applied, projected
+/// through the RETURNING items by literal substitution. Callers
+/// gate this with [`expr_contains_special`].
+fn batch_returning_rows(
+    returning: &[ProjectionItem],
+    existing: &[Value],
+    new_values: &[(usize, Value)],
+    dict: &SymSnapshot,
+    now_ns: i64,
+) -> Result<Vec<Vec<Value>>> {
+    if returning.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut post = existing.to_vec();
+    for (col_idx, v) in new_values {
+        if *col_idx < post.len() {
+            post[*col_idx] = v.clone();
+        }
+    }
+    let chunk = ChunkView {
+        slices: Vec::new(),
+        len: 1,
+        deleted: None,
+        base_row: 0,
+        dict,
+        now_ns,
+    };
+    let mut row = Vec::with_capacity(returning.len());
+    for item in returning {
+        let sub = super::keyed::substitute_excluded(&item.expr, 0, &post);
+        let vector = eval_expr(&sub, &chunk)?;
+        row.push(vector.get_value(0, dict));
+    }
+    Ok(vec![row])
 }
 
 /// `INSERT … ON CONFLICT` execution on a keyed table. The proposed
@@ -12643,75 +15564,444 @@ fn execute_insert_on_conflict(
     let mut actions: Vec<Action> = Vec::with_capacity(proposed_rows.len());
     let mut batch_seen: std::collections::HashSet<Vec<u8>> = std::collections::HashSet::new();
     let mut any_update = false;
-    // Phase 1: classify every proposed row and (for DO UPDATE
-    // conflicts) pre-evaluate assignments/WHERE against the stored
-    // row. Nothing has mutated yet, so any error here — NULL key (above),
-    // within-batch duplicate, evaluation failure — aborts the whole
-    // statement cleanly.
-    for (i, proposed) in proposed_rows.iter().enumerate() {
-        check_token(cancel)?;
-        let key = super::keyed::encode_key(proposed, &pk_indexes);
-        let dup_in_batch = batch_seen.contains(&key);
-        match &oc.action {
-            OnConflictActionPlan::DoNothing => {
-                if dup_in_batch || is_conflict(&key) {
-                    actions.push(Action::Skipped);
-                } else {
-                    batch_seen.insert(key);
+    // Phase-1 captures for the batched Phase-2 path (indexed by
+    // proposed row): the existing row, the evaluated new values and
+    // the DO UPDATE WHERE verdict. Filled on both Phase-1 paths so
+    // the batched apply needs no re-evaluation.
+    let mut captured_existing: Vec<Option<Vec<Value>>> = vec![None; proposed_rows.len()];
+    let mut captured_new: Vec<Option<Vec<(usize, Value)>>> = vec![None; proposed_rows.len()];
+    let mut captured_where: Vec<Option<bool>> = vec![None; proposed_rows.len()];
+    // ── Constraint set + arbiter (MED-2) ───────────────────────
+    // The fast path below (keyed table, PRIMARY KEY arbiter or
+    // no-target, no UNIQUE secondary index) keeps its O(1)
+    // pk-index classification. Everything else — a secondary
+    // unique arbiter, no-target DO NOTHING on a table with
+    // secondary uniques, any ON CONFLICT on an unkeyed table —
+    // classifies against a one-time snapshot of the live rows,
+    // with PostgreSQL precedence (verified on PG 18.7): an
+    // arbiter-index hit decides the row (skip for DO NOTHING,
+    // update that row for DO UPDATE) WITHOUT consulting the other
+    // unique indexes; only on the insert path do other-index
+    // conflicts raise 23505.
+    let secondary_defs: Vec<super::indexes::IndexDef> = engine
+        .indexes_for_table(handle.name())
+        .iter()
+        .filter(|i| i.def.unique)
+        .map(|i| i.def.clone())
+        .collect();
+    let set_eq = |a: &[usize], b: &[usize]| -> bool {
+        if a.len() != b.len() {
+            return false;
+        }
+        let mut x = a.to_vec();
+        let mut y = b.to_vec();
+        x.sort_unstable();
+        y.sort_unstable();
+        x == y
+    };
+    let arbiter_is_pk =
+        oc.has_target && !pk_indexes.is_empty() && set_eq(&oc.arbiter_indexes, &pk_indexes);
+    let use_scan_path =
+        !(handle.is_keyed() && secondary_defs.is_empty() && (!oc.has_target || arbiter_is_pk));
+    struct ScanConstraint {
+        indexes: Vec<usize>,
+        def: Option<super::indexes::IndexDef>,
+    }
+    let mut scan_constraints: Vec<ScanConstraint> = Vec::new();
+    if handle.is_keyed() {
+        scan_constraints.push(ScanConstraint {
+            indexes: pk_indexes.clone(),
+            def: None,
+        });
+    }
+    for def in &secondary_defs {
+        if let Some(idxs) = def.column_indexes(schema) {
+            scan_constraints.push(ScanConstraint {
+                indexes: idxs,
+                def: Some(def.clone()),
+            });
+        }
+    }
+    let arbiter_constraint: Option<usize> = if oc.has_target {
+        scan_constraints
+            .iter()
+            .position(|c| set_eq(&c.indexes, &oc.arbiter_indexes))
+    } else {
+        None
+    };
+    let constraint_violation = |ci: usize| -> Error {
+        match &scan_constraints[ci].def {
+            Some(def) => super::indexes::unique_violation_index(def),
+            None => super::keyed::unique_violation(handle.name(), &pk_names),
+        }
+    };
+    if use_scan_path {
+        // Phase 1 (scan classification): snapshot live rows once,
+        // index them by every unique constraint, then classify
+        // each proposed row (PG precedence above). Pre-evaluate
+        // DO UPDATE assignments/WHERE against the snapshot row,
+        // exactly as the fast path does against its lookup.
+        let all_cols: Vec<String> = schema.iter().map(|c| c.name.clone()).collect();
+        let existing_rows = super::keyed::scan_rows(engine, handle.name(), &all_cols)?;
+        let mut existing_maps: Vec<std::collections::HashMap<Vec<u8>, usize>> =
+            Vec::with_capacity(scan_constraints.len());
+        for c in &scan_constraints {
+            let mut m: std::collections::HashMap<Vec<u8>, usize> = Default::default();
+            for (ri, row) in existing_rows.iter().enumerate() {
+                if let Some(k) = super::indexes::ordered_key_of(row, &c.indexes) {
+                    m.entry(k).or_insert(ri);
+                }
+            }
+            existing_maps.push(m);
+        }
+        let mut batch_inserted: Vec<std::collections::HashSet<Vec<u8>>> = scan_constraints
+            .iter()
+            .map(|_| std::collections::HashSet::new())
+            .collect();
+        let mut batch_arbiter_seen: std::collections::HashSet<Vec<u8>> =
+            std::collections::HashSet::new();
+        for (i, proposed) in proposed_rows.iter().enumerate() {
+            check_token(cancel)?;
+            let keys: Vec<Option<Vec<u8>>> = scan_constraints
+                .iter()
+                .map(|c| super::indexes::ordered_key_of(proposed, &c.indexes))
+                .collect();
+            match &oc.action {
+                OnConflictActionPlan::DoNothing => {
+                    let mut skip = false;
+                    if let Some(ai) = arbiter_constraint {
+                        if let Some(k) = &keys[ai] {
+                            if existing_maps[ai].contains_key(k) || batch_inserted[ai].contains(k) {
+                                skip = true;
+                            }
+                        }
+                        if !skip {
+                            for ci in 0..scan_constraints.len() {
+                                if ci == ai {
+                                    continue;
+                                }
+                                if let Some(k) = &keys[ci] {
+                                    if existing_maps[ci].contains_key(k)
+                                        || batch_inserted[ci].contains(k)
+                                    {
+                                        return Err(constraint_violation(ci));
+                                    }
+                                }
+                            }
+                        }
+                    } else {
+                        for (ci, k) in keys.iter().enumerate() {
+                            if let Some(k) = k {
+                                if existing_maps[ci].contains_key(k)
+                                    || batch_inserted[ci].contains(k)
+                                {
+                                    skip = true;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    if skip {
+                        actions.push(Action::Skipped);
+                    } else {
+                        for (ci, k) in keys.iter().enumerate() {
+                            if let Some(k) = k {
+                                batch_inserted[ci].insert(k.clone());
+                            }
+                        }
+                        actions.push(Action::Inserted(i));
+                    }
+                }
+                OnConflictActionPlan::DoUpdate {
+                    assignments,
+                    where_expr,
+                } => {
+                    let ai = arbiter_constraint.expect("DO UPDATE requires an arbiter");
+                    let arbiter_key = keys[ai].clone();
+                    if let Some(k) = &arbiter_key {
+                        if !batch_arbiter_seen.insert(k.clone()) {
+                            // Same arbiter key twice in one statement
+                            // (fast-path parity): unique-violation shape.
+                            return Err(constraint_violation(ai));
+                        }
+                    }
+                    let arbiter_existing = arbiter_key
+                        .as_ref()
+                        .and_then(|k| existing_maps[ai].get(k).copied());
+                    if let Some(er) = arbiter_existing {
+                        any_update = true;
+                        let existing_row = &existing_rows[er];
+                        let chunk = ChunkView {
+                            slices: Vec::new(),
+                            len: 1,
+                            deleted: None,
+                            base_row: 0,
+                            dict: dict.as_ref(),
+                            now_ns,
+                        };
+                        let mut new_values: Vec<(usize, Value)> =
+                            Vec::with_capacity(assignments.len());
+                        for (col_idx, e) in assignments {
+                            let sub = super::keyed::substitute_excluded(e, n, proposed);
+                            let sub = super::keyed::substitute_excluded(&sub, 0, existing_row);
+                            let vector = eval_expr(&sub, &chunk)?;
+                            new_values.push((*col_idx, vector.get_value(0, dict)));
+                        }
+                        captured_new[i] = Some(new_values);
+                        captured_existing[i] = Some(existing_row.clone());
+                        if let Some(w) = where_expr {
+                            let sub = super::keyed::substitute_excluded(w, n, proposed);
+                            let sub = super::keyed::substitute_excluded(&sub, 0, existing_row);
+                            captured_where[i] = Some(eval_bool_literal_expr(&sub, dict, now_ns)?);
+                        } else {
+                            captured_where[i] = Some(true);
+                        }
+                        actions.push(Action::Update(i));
+                        continue;
+                    }
+                    for ci in 0..scan_constraints.len() {
+                        if ci == ai {
+                            continue;
+                        }
+                        if let Some(k) = &keys[ci] {
+                            if existing_maps[ci].contains_key(k) || batch_inserted[ci].contains(k) {
+                                return Err(constraint_violation(ci));
+                            }
+                        }
+                    }
+                    for (ci, k) in keys.iter().enumerate() {
+                        if let Some(k) = k {
+                            batch_inserted[ci].insert(k.clone());
+                        }
+                    }
                     actions.push(Action::Inserted(i));
                 }
             }
-            OnConflictActionPlan::DoUpdate {
-                assignments,
-                where_expr,
-            } => {
-                if dup_in_batch {
-                    // PostgreSQL: "ON CONFLICT DO UPDATE command
-                    // cannot affect row a second time" (21000); this
-                    // engine surfaces the unique-violation shape.
-                    return Err(super::keyed::unique_violation(handle.name(), &pk_names));
-                }
-                batch_seen.insert(key.clone());
-                if !is_conflict(&key) {
-                    actions.push(Action::Inserted(i));
-                    continue;
-                }
-                any_update = true;
-                // Fetch the stored row for pre-evaluation (the apply
-                // phase re-evaluates through `execute_update`).
-                let sql = super::keyed::pk_lookup_sql(schema, &pk_indexes, &insert.table, proposed);
-                let existing_row: Vec<Value> = match engine.execute(&sql)? {
-                    QueryResult::Rows(rs) => rs.rows().into_iter().next().ok_or_else(|| {
-                        Error::TypeError(format!(
-                            "internal: ON CONFLICT row vanished for {:?} during pre-evaluation",
-                            handle.name()
-                        ))
-                    })?,
-                    other => {
-                        return Err(Error::TypeError(format!(
-                            "internal: ON CONFLICT pre-evaluation scan returned {other:?}"
-                        )))
+        }
+    } else {
+        // Phase 1: classify every proposed row and (for DO UPDATE
+        // conflicts) pre-evaluate assignments/WHERE against the stored
+        // row. Nothing has mutated yet, so any error here — NULL key (above),
+        // within-batch duplicate, evaluation failure — aborts the whole
+        // statement cleanly.
+        // Batched Phase 1: with more than the threshold of conflicts,
+        // snapshot the live rows ONCE and index them by canonical
+        // key, instead of a per-row pk_lookup_sql SELECT (each a
+        // full partition scan). First row per key wins, matching
+        // the lookup's scan order.
+        let (snapshot_rows, snapshot_map): SnapshotIndex =
+            if matches!(oc.action, OnConflictActionPlan::DoUpdate { .. }) {
+                let conflict_count = proposed_rows
+                    .iter()
+                    .filter(|row| is_conflict(&super::keyed::encode_key(row, &pk_indexes)))
+                    .count();
+                if conflict_count > BATCH_CONFLICT_THRESHOLD {
+                    let all_cols: Vec<String> = schema.iter().map(|c| c.name.clone()).collect();
+                    let rows = super::keyed::scan_rows(engine, &insert.table, &all_cols)?;
+                    let mut map: std::collections::HashMap<Vec<u8>, usize> =
+                        std::collections::HashMap::with_capacity(rows.len());
+                    for (ri, row) in rows.iter().enumerate() {
+                        map.entry(super::keyed::encode_key(row, &pk_indexes))
+                            .or_insert(ri);
                     }
-                };
-                let chunk = ChunkView {
-                    slices: Vec::new(),
-                    len: 1,
-                    deleted: None,
-                    base_row: 0,
-                    dict: dict.as_ref(),
-                    now_ns,
-                };
-                for (_, e) in assignments {
-                    let sub = super::keyed::substitute_excluded(e, n, proposed);
-                    let sub = super::keyed::substitute_excluded(&sub, 0, &existing_row);
-                    eval_expr(&sub, &chunk)?;
+                    (Some(rows), Some(map))
+                } else {
+                    (None, None)
                 }
-                if let Some(w) = where_expr {
-                    let sub = super::keyed::substitute_excluded(w, n, proposed);
-                    let sub = super::keyed::substitute_excluded(&sub, 0, &existing_row);
-                    eval_bool_literal_expr(&sub, dict, now_ns)?;
+            } else {
+                (None, None)
+            };
+        for (i, proposed) in proposed_rows.iter().enumerate() {
+            check_token(cancel)?;
+            let key = super::keyed::encode_key(proposed, &pk_indexes);
+            let dup_in_batch = batch_seen.contains(&key);
+            match &oc.action {
+                OnConflictActionPlan::DoNothing => {
+                    if dup_in_batch || is_conflict(&key) {
+                        actions.push(Action::Skipped);
+                    } else {
+                        batch_seen.insert(key);
+                        actions.push(Action::Inserted(i));
+                    }
                 }
-                actions.push(Action::Update(i));
+                OnConflictActionPlan::DoUpdate {
+                    assignments,
+                    where_expr,
+                } => {
+                    if dup_in_batch {
+                        // PostgreSQL: "ON CONFLICT DO UPDATE command
+                        // cannot affect row a second time" (21000); this
+                        // engine surfaces the unique-violation shape.
+                        return Err(super::keyed::unique_violation(handle.name(), &pk_names));
+                    }
+                    batch_seen.insert(key.clone());
+                    if !is_conflict(&key) {
+                        actions.push(Action::Inserted(i));
+                        continue;
+                    }
+                    any_update = true;
+                    // Fetch the stored row for pre-evaluation: from
+                    // the one-time snapshot when batched, else the
+                    // historic per-row lookup.
+                    let existing_row: Vec<Value> = match (&snapshot_rows, &snapshot_map) {
+                        (Some(rows), Some(map)) => {
+                            let key = super::keyed::encode_key(proposed, &pk_indexes);
+                            match map.get(&key) {
+                                Some(&ri) => rows[ri].clone(),
+                                None => {
+                                    return Err(Error::TypeError(format!(
+                                        "internal: ON CONFLICT row vanished for {:?} during pre-evaluation",
+                                        handle.name()
+                                    )))
+                                }
+                            }
+                        }
+                        _ => {
+                            let sql = super::keyed::pk_lookup_sql(
+                                schema,
+                                &pk_indexes,
+                                &insert.table,
+                                proposed,
+                            );
+                            match engine.execute(&sql)? {
+                                QueryResult::Rows(rs) => {
+                                    rs.rows().into_iter().next().ok_or_else(|| {
+                                        Error::TypeError(format!(
+                                            "internal: ON CONFLICT row vanished for {:?} during pre-evaluation",
+                                            handle.name()
+                                        ))
+                                    })?
+                                }
+                                other => {
+                                    return Err(Error::TypeError(format!(
+                                        "internal: ON CONFLICT pre-evaluation scan returned {other:?}"
+                                    )))
+                                }
+                            }
+                        }
+                    };
+                    let chunk = ChunkView {
+                        slices: Vec::new(),
+                        len: 1,
+                        deleted: None,
+                        base_row: 0,
+                        dict: dict.as_ref(),
+                        now_ns,
+                    };
+                    let mut new_values: Vec<(usize, Value)> = Vec::with_capacity(assignments.len());
+                    for (col_idx, e) in assignments {
+                        let sub = super::keyed::substitute_excluded(e, n, proposed);
+                        let sub = super::keyed::substitute_excluded(&sub, 0, &existing_row);
+                        let vector = eval_expr(&sub, &chunk)?;
+                        new_values.push((*col_idx, vector.get_value(0, dict)));
+                    }
+                    captured_new[i] = Some(new_values);
+                    captured_existing[i] = Some(existing_row.clone());
+                    if let Some(w) = where_expr {
+                        let sub = super::keyed::substitute_excluded(w, n, proposed);
+                        let sub = super::keyed::substitute_excluded(&sub, 0, &existing_row);
+                        captured_where[i] = Some(eval_bool_literal_expr(&sub, dict, now_ns)?);
+                    } else {
+                        captured_where[i] = Some(true);
+                    }
+                    actions.push(Action::Update(i));
+                }
+            }
+        }
+    }
+    // ── Batched Phase 2 plan ────────────────────────────────
+    // With more than the threshold of updates, apply them through
+    // ONE execute_update scan keyed by the arbiter (precomputed
+    // Phase-1 values), instead of one execute_update per row (each
+    // rescanning every partition and committing its own patches).
+    // Eligibility keeps every exotic shape on the per-row path:
+    // generated columns, sequence-allocating SET/WHERE, arbiter
+    // types outside the plain scalar set, and RETURNING items that
+    // need chunk-level evaluation.
+    let batch_arbiter_indexes: Vec<usize> = if use_scan_path {
+        oc.arbiter_indexes.clone()
+    } else {
+        pk_indexes.clone()
+    };
+    let mut batch_update: Option<BatchConflictUpdate> = None;
+    if let OnConflictActionPlan::DoUpdate {
+        assignments,
+        where_expr,
+    } = &oc.action
+    {
+        let update_idxs: Vec<usize> = actions
+            .iter()
+            .filter_map(|a| match a {
+                Action::Update(i) => Some(*i),
+                _ => None,
+            })
+            .collect();
+        let types_ok = batch_arbiter_indexes.iter().all(|&idx| {
+            matches!(
+                schema[idx].ty,
+                ColumnType::Bool
+                    | ColumnType::Short
+                    | ColumnType::Int
+                    | ColumnType::Long
+                    | ColumnType::Real
+                    | ColumnType::Float
+                    | ColumnType::Symbol
+                    | ColumnType::Timestamp
+                    | ColumnType::Numeric
+                    | ColumnType::Uuid
+            )
+        });
+        let eligible = update_idxs.len() > BATCH_CONFLICT_THRESHOLD
+            && handle.enforcement().generated.is_empty()
+            && !assignments.iter().any(|(_, e)| expr_uses_sequence(e))
+            && !where_expr.as_ref().is_some_and(expr_uses_sequence)
+            && types_ok
+            && insert
+                .returning
+                .iter()
+                .all(|item| !expr_contains_special(&item.expr))
+            && update_idxs
+                .iter()
+                .all(|&i| captured_existing[i].is_some() && captured_new[i].is_some());
+        if eligible {
+            let ordered = use_scan_path;
+            let mut by_key: std::collections::HashMap<Vec<u8>, usize> =
+                std::collections::HashMap::with_capacity(update_idxs.len());
+            let mut batch_actions: Vec<BatchConflictAction> = Vec::with_capacity(update_idxs.len());
+            let mut build_ok = true;
+            for &i in &update_idxs {
+                for (col_idx, v) in captured_new[i].as_ref().unwrap() {
+                    check_update_serial_null(&schema[*col_idx], v)?;
+                }
+                let key = if ordered {
+                    super::indexes::ordered_key_of(&proposed_rows[i], &batch_arbiter_indexes)
+                } else {
+                    Some(super::keyed::encode_key(
+                        &proposed_rows[i],
+                        &batch_arbiter_indexes,
+                    ))
+                };
+                let Some(key) = key else {
+                    build_ok = false;
+                    break;
+                };
+                let slot = batch_actions.len();
+                by_key.insert(key, slot);
+                batch_actions.push(BatchConflictAction {
+                    new_values: if captured_where[i] == Some(true) {
+                        captured_new[i].clone()
+                    } else {
+                        None
+                    },
+                });
+            }
+            if build_ok {
+                batch_update = Some(BatchConflictUpdate {
+                    arbiter_indexes: batch_arbiter_indexes.clone(),
+                    ordered,
+                    by_key,
+                    actions: batch_actions,
+                });
             }
         }
     }
@@ -12726,77 +16016,185 @@ fn execute_insert_on_conflict(
     if capture {
         super::keyed::capture_begin();
     }
+    // Dictionary for the batched scan: the same selection the
+    // per-row loop makes for its first inner update (the single
+    // batched update has no intra-statement predecessors, so the
+    // pre-statement snapshot decodes every predecessor patch).
+    let batch_dict: Arc<SymSnapshot> =
+        if engine.explicit_tx_is_active_current() && engine.replication().is_some() {
+            let sid = super::sequences::current_session_id();
+            match engine.explicit_tx_staged_snapshot(sid) {
+                Some(snap) => snap,
+                None => engine.symbol_snapshot(),
+            }
+        } else if let Some(snap) = super::keyed::capture_overlay_snapshot() {
+            snap
+        } else {
+            engine.symbol_snapshot()
+        };
     let mut outcomes: Vec<Outcome> = Vec::with_capacity(actions.len());
     let mut updated_count: u64 = 0;
     let mut apply_err: Option<Error> = None;
-    for action in &actions {
-        match action {
-            Action::Skipped => outcomes.push(Outcome::Skipped),
-            Action::Inserted(i) => outcomes.push(Outcome::Inserted(*i)),
-            Action::Update(i) => {
-                let proposed = &proposed_rows[*i];
-                let OnConflictActionPlan::DoUpdate {
-                    assignments,
-                    where_expr,
-                } = &oc.action
-                else {
-                    unreachable!("Update action implies DO UPDATE plan")
-                };
-                let substituted: Vec<(usize, Expr)> = assignments
-                    .iter()
-                    .map(|(idx, e)| (*idx, super::keyed::substitute_excluded(e, n, proposed)))
-                    .collect();
-                // Key columns of the conflicting stored row equal the
-                // proposed row's by definition of the conflict.
-                let pk_where = super::keyed::pk_equality_where(schema, &pk_indexes, proposed)
-                    .ok_or_else(|| {
-                        Error::TypeError(
-                            "internal: cannot build PRIMARY KEY equality for ON CONFLICT".into(),
-                        )
-                    });
-                // Release the commit guard around execute_update
-                // (seal-settle deadlock — see decl comment).
-                _commit_guard = None;
-                let step = (|| -> Result<Vec<Vec<Value>>> {
-                    let pk_where = pk_where?;
-                    let full_where = match where_expr {
-                        None => pk_where,
-                        Some(w) => Expr::Binary {
-                            op: BinaryOp::And,
-                            left: Box::new(pk_where),
-                            right: Box::new(super::keyed::substitute_excluded(w, n, proposed)),
-                            ty: SqlType::Bool,
-                        },
+    if let Some(batch) = &batch_update {
+        // Release the commit guard around execute_update
+        // (seal-settle deadlock — see decl comment).
+        _commit_guard = None;
+        let referenced_cols: BTreeSet<usize> = batch.arbiter_indexes.iter().copied().collect();
+        let step = execute_update(
+            engine,
+            &insert.table,
+            &[],
+            None,
+            &referenced_cols,
+            &[],
+            &batch_dict,
+            now_ns,
+            stats,
+            Some(batch),
+        );
+        _commit_guard = Some(handle.commit_guard());
+        match step {
+            Ok(result) => {
+                let (affected, _) = rows_affected_and_rows(result)?;
+                updated_count += affected;
+                for action in &actions {
+                    match action {
+                        Action::Skipped => outcomes.push(Outcome::Skipped),
+                        Action::Inserted(i) => outcomes.push(Outcome::Inserted(*i)),
+                        Action::Update(i) => {
+                            if captured_where[*i] == Some(true) {
+                                let rows = batch_returning_rows(
+                                    &insert.returning,
+                                    captured_existing[*i].as_ref().unwrap(),
+                                    captured_new[*i].as_ref().unwrap(),
+                                    &batch_dict,
+                                    now_ns,
+                                )?;
+                                outcomes.push(Outcome::Updated(rows));
+                            } else {
+                                outcomes.push(Outcome::Updated(Vec::new()));
+                            }
+                        }
+                    }
+                }
+            }
+            Err(e) => {
+                apply_err = Some(e);
+            }
+        }
+    }
+    if apply_err.is_none() && batch_update.is_none() {
+        for action in &actions {
+            match action {
+                Action::Skipped => outcomes.push(Outcome::Skipped),
+                Action::Inserted(i) => outcomes.push(Outcome::Inserted(*i)),
+                Action::Update(i) => {
+                    let proposed = &proposed_rows[*i];
+                    let OnConflictActionPlan::DoUpdate {
+                        assignments,
+                        where_expr,
+                    } = &oc.action
+                    else {
+                        unreachable!("Update action implies DO UPDATE plan")
                     };
-                    let mut referenced_cols = BTreeSet::new();
-                    for (_, e) in &substituted {
-                        e.collect_columns(&mut referenced_cols);
-                    }
-                    full_where.collect_columns(&mut referenced_cols);
-                    for item in &insert.returning {
-                        item.expr.collect_columns(&mut referenced_cols);
-                    }
-                    let result = execute_update(
-                        engine,
-                        &insert.table,
-                        &substituted,
-                        Some(&full_where),
-                        &referenced_cols,
-                        &insert.returning,
-                        dict,
-                        now_ns,
-                        stats,
-                    )?;
-                    let (affected, rows) = rows_affected_and_rows(result)?;
-                    updated_count += affected;
-                    Ok(rows)
-                })();
-                _commit_guard = Some(handle.commit_guard());
-                match step {
-                    Ok(rows) => outcomes.push(Outcome::Updated(rows)),
-                    Err(e) => {
-                        apply_err = Some(e);
-                        break;
+                    let substituted: Vec<(usize, Expr)> = assignments
+                        .iter()
+                        .map(|(idx, e)| (*idx, super::keyed::substitute_excluded(e, n, proposed)))
+                        .collect();
+                    // Arbiter-key columns of the conflicting stored row
+                    // equal the proposed row's by definition of the
+                    // conflict (PRIMARY KEY on the fast path, the
+                    // matched unique index on the scan path — MED-2).
+                    let where_indexes: &[usize] = if use_scan_path {
+                        &oc.arbiter_indexes
+                    } else {
+                        &pk_indexes
+                    };
+                    let pk_where = super::keyed::pk_equality_where(schema, where_indexes, proposed)
+                        .ok_or_else(|| {
+                            Error::TypeError(
+                                "internal: cannot build ON CONFLICT arbiter equality".into(),
+                            )
+                        });
+                    // Dictionary snapshot for this inner UPDATE: an
+                    // earlier inner update of
+                    // THIS statement may have encoded brand-new symbols
+                    // into its seeded patch, and the next inner update
+                    // decodes that predecessor patch — and evaluates
+                    // WHERE/assignments against rows it touched —
+                    // against the snapshot it is handed. The source must
+                    // be the SAME detached snapshot that encoded those
+                    // cells, never a refresh of the live dictionary:
+                    // - explicit-tx block: the block's stable dual
+                    //   snapshot (tagged arena ids, append-only arena);
+                    // - autocommit capture: the capture frame's ONE
+                    //   statement overlay (built append-only by
+                    //   `publish_captured_successors`), falling back to
+                    //   the live snapshot before the first publish;
+                    // - standalone: the live snapshot (append-only
+                    //   superset, so a refresh sees every id encoded so far).
+                    // A live refresh on a detached engine would either
+                    // miss tagged ids (`UPDATE patch symbol id N does
+                    // not resolve`) or silently resolve them to an
+                    // unrelated live symbol at the same numeric id.
+                    let fresh_dict = if engine.explicit_tx_is_active_current()
+                        && engine.replication().is_some()
+                    {
+                        let sid = super::sequences::current_session_id();
+                        match engine.explicit_tx_staged_snapshot(sid) {
+                            Some(snap) => snap,
+                            None => engine.symbol_snapshot(),
+                        }
+                    } else if let Some(snap) = super::keyed::capture_overlay_snapshot() {
+                        snap
+                    } else {
+                        engine.symbol_snapshot()
+                    };
+                    // Release the commit guard around execute_update
+                    // (seal-settle deadlock — see decl comment).
+                    _commit_guard = None;
+                    let step = (|| -> Result<Vec<Vec<Value>>> {
+                        let pk_where = pk_where?;
+                        let full_where = match where_expr {
+                            None => pk_where,
+                            Some(w) => Expr::Binary {
+                                op: BinaryOp::And,
+                                left: Box::new(pk_where),
+                                right: Box::new(super::keyed::substitute_excluded(w, n, proposed)),
+                                ty: SqlType::Bool,
+                            },
+                        };
+                        let mut referenced_cols = BTreeSet::new();
+                        for (_, e) in &substituted {
+                            e.collect_columns(&mut referenced_cols);
+                        }
+                        full_where.collect_columns(&mut referenced_cols);
+                        for item in &insert.returning {
+                            item.expr.collect_columns(&mut referenced_cols);
+                        }
+                        let result = execute_update(
+                            engine,
+                            &insert.table,
+                            &substituted,
+                            Some(&full_where),
+                            &referenced_cols,
+                            &insert.returning,
+                            &fresh_dict,
+                            now_ns,
+                            stats,
+                            None,
+                        )?;
+                        let (affected, rows) = rows_affected_and_rows(result)?;
+                        updated_count += affected;
+                        Ok(rows)
+                    })();
+                    _commit_guard = Some(handle.commit_guard());
+                    match step {
+                        Ok(rows) => outcomes.push(Outcome::Updated(rows)),
+                        Err(e) => {
+                            apply_err = Some(e);
+                            break;
+                        }
                     }
                 }
             }
@@ -12819,21 +16217,42 @@ fn execute_insert_on_conflict(
         .collect();
     let mut inserted_returning_rows: Vec<Vec<Value>> = Vec::new();
     let mut inserted_count: u64 = 0;
+    // Release the commit guard before the append / capture flush:
+    // append_partitioned may log and apply auto-seal records (whose
+    // apply waits for background seals to settle) and the capture
+    // flush applies UpdateCommit/Append records (same settle wait);
+    // the seal worker's publish needs this guard, so holding it
+    // across those waits deadlocks. delete_guard stays held,
+    // fencing same-table writers; a seal landing in the gap surfaces
+    // as a retryable SchemaChanged from the statement's layout check.
+    _commit_guard = None;
     if !inserted_idxs.is_empty() {
         let append_step = (|| -> Result<()> {
             let full_indexes: Vec<usize> = (0..n).collect();
+            let generated_ids = handle.enforcement().generated_col_ids();
+            // Generated columns are computed by the builder's post-pass;
+            // do not submit the materialised NULL/value as an explicit
+            // INSERT value (which the generated-column seam refuses).
+            let target_indexes: Vec<usize> = full_indexes
+                .iter()
+                .copied()
+                .filter(|&idx| !generated_ids.contains(&schema[idx].id))
+                .collect();
             let mut builder = PartitionedColumns::new_with_sequences(
                 schema.to_vec(),
-                &full_indexes,
+                &target_indexes,
                 handle.designated_ts_index(),
                 Some(engine.sequences()),
             );
+            builder.attach_enforcement(engine, handle, dict, now_ns)?;
             if !insert.returning.is_empty() {
                 builder.enable_returning_capture();
             }
             for &i in &inserted_idxs {
-                let scalars: Vec<RawScalar<'_>> =
-                    proposed_rows[i].iter().map(RawScalar::from_value).collect();
+                let scalars: Vec<RawScalar<'_>> = target_indexes
+                    .iter()
+                    .map(|&idx| RawScalar::from_value(&proposed_rows[i][idx]))
+                    .collect();
                 builder.push_row(&scalars)?;
             }
             inserted_count = builder.total_rows();
@@ -12849,14 +16268,81 @@ fn execute_insert_on_conflict(
                 stats.cancel_token(),
             )?;
             if !insert.returning.is_empty() {
-                let rs = returning_result(
-                    engine,
-                    schema,
-                    &insert.returning,
-                    &ins_cols,
-                    inserted_count as usize,
-                    now_ns,
-                )?;
+                // Under record capture the append above is deferred
+                // (buffered, not yet applied/interned) until the
+                // batch flush below, so brand-new symbols would not
+                // resolve in RETURNING yet:
+                // - replicated: resolve through a detached overlay
+                //   snapshot, NEVER live-intern at execution time
+                //   (the flush's apply interns record strings in log
+                //   order; early live ids would diverge dictionaries).
+                //   Inside an explicit-tx block the append above has
+                //   staged the rows, so the block's dual snapshot is
+                //   the resolver; in autocommit capture the capture
+                //   frame's statement overlay (append-only) is.
+                // - standalone: intern captured strings live first
+                //   (append-only; flush apply re-interns to same ids).
+                let rs = if engine.replication().is_some() {
+                    let extra_strings: Vec<String> = ins_cols
+                        .iter()
+                        .filter_map(|c| match c {
+                            ColumnData::SymbolStr(v) => Some(v.iter().flatten().cloned()),
+                            _ => None,
+                        })
+                        .flatten()
+                        .collect();
+                    // Capture overlay FIRST: a keyed
+                    // upsert inside an explicit-tx block is diverted
+                    // (`explicit_tx_non_tx_statement`) to run as a
+                    // non-tx statement under record capture, so its
+                    // inserted rows never enter the tx arena — the
+                    // staged snapshot cannot resolve them (INR9
+                    // rendered NULL). The capture frame's append-only
+                    // overlay interns them detached. The staged
+                    // snapshot serves plain in-block inserts.
+                    let snap = if super::keyed::capture_active() {
+                        super::keyed::capture_overlay_intern(engine, &extra_strings)
+                    } else if engine.explicit_tx_is_active_current() {
+                        let sid = super::sequences::current_session_id();
+                        match engine.explicit_tx_staged_snapshot(sid) {
+                            Some(s) => s,
+                            None => engine.symbol_snapshot_with_overlay(&extra_strings),
+                        }
+                    } else {
+                        engine.symbol_snapshot_with_overlay(&extra_strings)
+                    };
+                    // Fallback: if the chosen snapshot still cannot
+                    // resolve some inserted string (e.g. a capture
+                    // overlay frozen before it, or a staged snapshot
+                    // missing it), resolve through a fresh overlay
+                    // built from the inserted strings themselves.
+                    let snap = if extra_strings.iter().any(|s| snap.resolve(s).is_none()) {
+                        engine.symbol_snapshot_with_overlay(&extra_strings)
+                    } else {
+                        snap
+                    };
+                    returning_result_in(
+                        engine,
+                        schema,
+                        &insert.returning,
+                        &ins_cols,
+                        inserted_count as usize,
+                        now_ns,
+                        &snap,
+                    )?
+                } else {
+                    for (def, col) in schema.iter().zip(ins_cols.iter()) {
+                        let _ = intern_successor_symbols(engine, def, col)?;
+                    }
+                    returning_result(
+                        engine,
+                        schema,
+                        &insert.returning,
+                        &ins_cols,
+                        inserted_count as usize,
+                        now_ns,
+                    )?
+                };
                 inserted_returning_rows = rs.rows();
             }
             Ok(())
@@ -12911,6 +16397,33 @@ pub(crate) fn returning_result(
     now_ns: i64,
 ) -> Result<ResultSet> {
     let fresh = engine.symbol_snapshot();
+    returning_result_in(
+        engine,
+        schema,
+        returning,
+        returning_cols,
+        total,
+        now_ns,
+        &fresh,
+    )
+}
+
+/// [`returning_result`] resolving symbol strings through a caller
+/// supplied snapshot instead of a fresh one. The replicated staged
+/// INSERT path passes its detached-overlay snapshot so RETURNING
+/// resolves not-yet-interned strings without touching the live
+/// dictionary (execution-time interning would diverge node
+/// dictionaries ahead of the commit's log position).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn returning_result_in(
+    _engine: &crate::Engine,
+    schema: &[ColumnDef],
+    returning: &[ProjectionItem],
+    returning_cols: &[ColumnData],
+    total: usize,
+    now_ns: i64,
+    fresh: &SymSnapshot,
+) -> Result<ResultSet> {
     // Resolve symbol strings first (owned storage), then borrow.
     let mut symbol_ids: Vec<Vec<u32>> = Vec::new();
     for col in returning_cols {
@@ -12958,7 +16471,7 @@ pub(crate) fn returning_result(
         len: total,
         deleted: None,
         base_row: 0,
-        dict: fresh.as_ref(),
+        dict: fresh,
         now_ns,
     };
     let mut columns = Vec::with_capacity(returning.len());
@@ -12970,7 +16483,7 @@ pub(crate) fn returning_result(
             &vector,
             item.expr.ty(),
             total,
-            &fresh,
+            fresh,
         ));
         column_names.push(item.name.clone());
         column_types.push(item.expr.ty());
@@ -13029,9 +16542,9 @@ pub(crate) enum FastValue {
     Default,
     Bool(bool),
     Long(i64),
-    /// IEEE-754 target value. `Decimal` canonicalises zero to unsigned,
-    /// so `-0.0` is kept here (parsed straight from the literal) to store
-    /// the correct sign bits.
+    /// IEEE-754 target value (bare numeric literals canonicalise a
+    /// zero's sign to unsigned, as PostgreSQL's numeric-to-float8 cast
+    /// does; see `float_number`).
     Float(f64),
     /// N5 (D4): a decimal/exponent literal is `numeric`, not float8.
     Numeric(Decimal),
@@ -13387,12 +16900,43 @@ impl<'a> FastCursor<'a> {
     /// DOUBLE/REAL. `Decimal::to_f64` is bit-identical to `str::parse`
     /// for every literal that passes [`Self::numeric_literal_is_valid`]
     /// (asserted by `decimal::tests::to_f64_is_bit_identical_to_str_parse`),
-    /// so this skips the `Decimal` allocation without changing a bit.
+    /// so this skips the `Decimal` allocation without changing a bit —
+    /// with one deliberate exception: a bare numeric zero is unsigned
+    /// (`-0.0` stores as `+0.0`, exactly as PostgreSQL's numeric-to-
+    /// float8 assignment cast canonicalises negative zero, while a
+    /// *string* `'-0'` cast goes through the text parse and keeps its
+    /// sign). Only a literal whose mantissa digits are all zero is a
+    /// numeric zero; a nonzero literal that underflows to zero keeps
+    /// the sign `str::parse` produced (PostgreSQL errors 22003 there;
+    /// esuyo's leniency is pre-existing). Mirrors `Decimal::to_f64`'s
+    /// zero arm (zero coefficient converts to `+0.0`).
     fn float_number(raw: &str) -> Option<f64> {
         if !Self::numeric_literal_is_valid(raw) {
             return None;
         }
-        raw.parse::<f64>().ok()
+        let f = raw.parse::<f64>().ok()?;
+        if f == 0.0 && Self::mantissa_all_zero(raw) {
+            Some(0.0)
+        } else {
+            Some(f)
+        }
+    }
+
+    /// True when the literal's mantissa (the part before any exponent)
+    /// contains only `0` digits (and sign/dot/underscore decoration),
+    /// i.e. the literal denotes numeric zero.
+    fn mantissa_all_zero(raw: &str) -> bool {
+        let mantissa = raw
+            .split(['e', 'E'])
+            .next()
+            .unwrap_or(raw)
+            .trim_start_matches(['+', '-']);
+        // `numeric_literal_is_valid` has already screened the shape,
+        // so a digit must be present.
+        mantissa
+            .bytes()
+            .all(|b| b == b'0' || b == b'.' || b == b'_')
+            && mantissa.bytes().any(|b| b.is_ascii_digit())
     }
 
     fn number(&mut self) -> Option<FastValue> {
@@ -14040,33 +17584,22 @@ fn eval_fast_value<'a>(
 fn resolve_fast_value(value: &mut FastValue, ty: Option<ColumnType>) -> Result<()> {
     match value {
         FastValue::Number(raw) => {
-            // N5 canonicalises -0 to +0 in `Decimal`; the literal path
-            // carries the sign explicitly so a DOUBLE stores IEEE -0.0
-            // and a NUMERIC column renders exactly as before. A negative
-            // literal whose digits are all zero is -0 regardless of the
-            // exponent; `number()` already validated the whole literal.
-            let mantissa = raw.split(['e', 'E']).next().unwrap_or(raw);
-            let negative_zero = raw.starts_with('-')
-                && mantissa
-                    .bytes()
-                    .skip(1)
-                    .filter(u8::is_ascii_digit)
-                    .all(|c| c == b'0');
-            let resolved = if negative_zero {
-                FastValue::Float(-0.0)
-            } else {
-                match ty {
-                    Some(ColumnType::Float) | Some(ColumnType::Real) => {
-                        match FastCursor::float_number(raw) {
-                            Some(f) => FastValue::Float(f),
-                            // Exotic literal the numeric path would
-                            // reject: let `Decimal::parse` give the same
-                            // error.
-                            None => FastValue::Numeric(Decimal::parse(raw)?),
-                        }
+            // A bare numeric literal is `numeric` in PostgreSQL, so a
+            // negative zero is unsigned by the time it reaches a DOUBLE
+            // column (`INSERT ... VALUES (-0.0)` stores +0.0; verified
+            // against PG 18.7). `float_number`/`Decimal::parse` both
+            // canonicalise the zero sign, matching that cast.
+            let resolved = match ty {
+                Some(ColumnType::Float) | Some(ColumnType::Real) => {
+                    match FastCursor::float_number(raw) {
+                        Some(f) => FastValue::Float(f),
+                        // Exotic literal the numeric path would
+                        // reject: let `Decimal::parse` give the same
+                        // error.
+                        None => FastValue::Numeric(Decimal::parse(raw)?),
                     }
-                    _ => FastValue::Numeric(Decimal::parse(raw)?),
                 }
+                _ => FastValue::Numeric(Decimal::parse(raw)?),
             };
             *value = resolved;
         }
@@ -14099,16 +17632,20 @@ fn fast_builder(
     let target_indexes = resolve_target_indexes(&schema, parsed.target_columns.as_deref())?;
     let target_types: Vec<ColumnType> = target_indexes.iter().map(|&i| schema[i].ty).collect();
     let designated = handle.designated_ts_index();
-    Ok((
-        handle,
-        PartitionedColumns::new_with_sequences(
-            schema,
-            &target_indexes,
-            designated,
-            Some(engine.sequences()),
-        ),
-        target_types,
-    ))
+    let mut builder = PartitionedColumns::new_with_sequences(
+        schema,
+        &target_indexes,
+        designated,
+        Some(engine.sequences()),
+    );
+    let dict = engine.symbol_snapshot();
+    builder.attach_enforcement(engine, &handle, &dict, wall_now_ns())?;
+    // F2: only relax the exact-count rule when the table has a GENERATED
+    // column whose value can be omitted (see build_insert_partitions).
+    if parsed.target_columns.is_none() && builder.has_generated {
+        builder.allow_fewer_values();
+    }
+    Ok((handle, builder, target_types))
 }
 
 fn push_fast_row<'a>(
@@ -14146,6 +17683,71 @@ fn fast_write_reject(engine: &crate::Engine) -> Option<Error> {
     }
 }
 
+/// Retained-bytes estimate for one parsed fast-INSERT template: the
+/// `Vec<Vec<FastValue>>` literal rows (one Vec header/allocation per
+/// row plus one `FastValue` per cell) plus owned text/number payload
+/// bytes. Borrowed text ranges into the SQL string add nothing (the
+/// string already exists). Limits-batch: the fast path bypasses the
+/// parser entirely, so without this check `INSERT ... VALUES`
+/// literals were never charged to any memory budget.
+fn fast_insert_estimate(parsed: &FastInsert) -> u64 {
+    fn value_bytes(v: &FastValue) -> u64 {
+        let mut bytes = std::mem::size_of::<FastValue>() as u64;
+        match v {
+            FastValue::Text(FastText::Owned(s)) => bytes = bytes.saturating_add(s.len() as u64),
+            FastValue::Number(s) => bytes = bytes.saturating_add(s.len() as u64),
+            FastValue::Cast(inner, _) => bytes = bytes.saturating_add(value_bytes(inner)),
+            _ => {}
+        }
+        bytes
+    }
+    let mut bytes = (parsed.rows.len() as u64).saturating_mul(24);
+    for row in &parsed.rows {
+        for v in row {
+            bytes = bytes.saturating_add(value_bytes(v));
+        }
+    }
+    bytes
+}
+
+/// Retained-bytes estimate for one set of bound parameter values:
+/// one `Value` cell per parameter plus owned text payload bytes
+/// (the only heap-carrying `Value` variant). fix
+///: extended-protocol payloads were counted
+/// nowhere — `fast_insert_estimate` runs before `push_fast_row`
+/// resolves `params`, so a Bind with megabyte-scale string
+/// parameters sailed past a small session limit while the same
+/// bytes as SQL literals were refused. One pass over the parameter
+/// slice headers (no allocation, no copying); binding touches the
+/// same headers again when it resolves them.
+fn fast_param_payload_bytes(params: &[Value]) -> u64 {
+    let cell = std::mem::size_of::<Value>() as u64 + 24;
+    let mut bytes = (params.len() as u64).saturating_mul(cell);
+    for p in params {
+        if let Value::Text(s) = p {
+            bytes = bytes.saturating_add(s.len() as u64);
+        }
+    }
+    bytes
+}
+
+/// Refuse a fast INSERT whose retained literal rows (plus, round 2,
+/// bound-parameter payload) exceed the effective per-query budget
+/// (0 = unlimited, like every other guard), and charge the estimate
+/// when a statement guard is installed. The fast path runs outside
+/// `execute_parsed`'s guard, so the explicit limit check is the
+/// enforcement; `charge` keeps the process-wide accounting honest
+/// for guarded callers.
+fn check_fast_insert_budget(engine: &crate::Engine, estimate: u64) -> Result<()> {
+    let limit = crate::sql::mem_budget::effective_limit(engine.options.query_memory_limit_bytes);
+    if limit > 0 && estimate > limit {
+        return Err(Error::ResultTooLarge(format!(
+            "INSERT ... VALUES requires at least {estimate} bytes of memory for its literal rows and bound parameters, exceeding the per-query limit of {limit} bytes"
+        )));
+    }
+    crate::sql::mem_budget::charge(estimate)
+}
+
 /// Execute one fast INSERT (single execute). `None` = not eligible
 /// (wrong shape or parameter-count mismatch; caller falls back).
 pub(crate) fn try_fast_insert(
@@ -14159,7 +17761,32 @@ pub(crate) fn try_fast_insert(
     if params.len() != parsed.param_count {
         return None;
     }
+    // R10 speed fix: no roles configured => enforcement inactive;
+    // don't build an identity snapshot only to gate on it.
+    if engine.enforcement_possible() {
+        let ident = engine.session_identity_for(None);
+        if engine.enforcement_active(&ident) {
+            // N8: explicit target column lists use column-level INSERT
+            // grants; a bare INSERT still needs the table-level grant.
+            if let Err(e) = engine.require_table_priv(
+                &ident,
+                &parsed.table,
+                super::roles::PRIV_INSERT,
+                parsed.target_columns.as_deref(),
+            ) {
+                return Some(Err(e));
+            }
+        }
+    }
     if let Some(e) = fast_write_reject(engine) {
+        return Some(Err(e));
+    }
+    // Limits-batch: charge the literal rows to the query memory
+    // budget (the fast path previously bypassed every guard).
+    // Round 2: bound-parameter payload is charged too (see
+    // `fast_param_payload_bytes`).
+    let estimate = fast_insert_estimate(&parsed).saturating_add(fast_param_payload_bytes(params));
+    if let Err(e) = check_fast_insert_budget(engine, estimate) {
         return Some(Err(e));
     }
     Some((|| {
@@ -14205,7 +17832,43 @@ pub(crate) fn try_execute_insert_many(
     if param_sets.iter().any(|s| s.len() != parsed.param_count) {
         return None;
     }
+    // R10 speed fix: see try_fast_insert.
+    if engine.enforcement_possible() {
+        let ident = engine.session_identity_for(None);
+        if engine.enforcement_active(&ident) {
+            // N8: explicit target column lists use column-level INSERT
+            // grants; a bare INSERT still needs the table-level grant.
+            if let Err(e) = engine.require_table_priv(
+                &ident,
+                &parsed.table,
+                super::roles::PRIV_INSERT,
+                parsed.target_columns.as_deref(),
+            ) {
+                return Some(Err(InsertManyFailure {
+                    error: e,
+                    committed_executes: 0,
+                    per_execute_rows: Vec::new(),
+                }));
+            }
+        }
+    }
     if let Some(e) = fast_write_reject(engine) {
+        return Some(Err(InsertManyFailure {
+            error: e,
+            committed_executes: 0,
+            per_execute_rows: Vec::new(),
+        }));
+    }
+    // Limits-batch: the coalesced accumulator retains every execute's
+    // rows until the single append, so charge the whole batch (the
+    // per-execute template estimate repeated per parameter set).
+    // Round 2: plus every set's bound-parameter payload (the caller
+    // retains all sets until the coalesced append runs).
+    let mut batch_estimate = fast_insert_estimate(&parsed).saturating_mul(param_sets.len() as u64);
+    for set in param_sets {
+        batch_estimate = batch_estimate.saturating_add(fast_param_payload_bytes(set));
+    }
+    if let Err(e) = check_fast_insert_budget(engine, batch_estimate) {
         return Some(Err(InsertManyFailure {
             error: e,
             committed_executes: 0,
@@ -15759,6 +19422,9 @@ impl KeyVal {
             Value::Long(v) => KeyVal::Long(*v),
             Value::Float(f) => KeyVal::Float(if *f == 0.0 {
                 0.0f64.to_bits()
+            } else if f.is_nan() {
+                // PG grouping: all NaNs are one group.
+                f64::NAN.to_bits()
             } else {
                 f.to_bits()
             }),
@@ -15811,10 +19477,16 @@ enum AggKind {
         n: u64,
         /// Running mean.
         mean: f64,
-        /// Sum of squared deviations from the mean.
+        /// Sum of squared deviations from the mean (Welford M2).
         m2: f64,
-        /// First sample; `mean` is relative to this shift.
-        shift: f64,
+        /// Running sum of inputs; `mean` is maintained as
+        /// `sum_x / n` (PostgreSQL's transition form), and a sum
+        /// overflow is PostgreSQL's 22003.
+        sum_x: f64,
+        /// Any non-finite input seen (result is NaN, PostgreSQL).
+        nonfinite: bool,
+        /// Finite inputs overflowed the recurrence (result 22003).
+        overflow: bool,
         /// `true` = sample (n-1), `false` = population (n).
         sample: bool,
         /// `true` = stddev (sqrt), `false` = variance.
@@ -15845,29 +19517,122 @@ enum AggKind {
 /// Shifting keeps the running mean small, so values clustered around
 /// a large offset (e.g. 1e9) keep full precision — unshifted Welford
 /// still loses ~ulp(offset) per step in the mean.
-fn welford_push(n: &mut u64, mean: &mut f64, m2: &mut f64, shift: &mut f64, x: f64) {
-    if *n == 0 {
-        *shift = x;
+/// One PostgreSQL float8 variance transition (fitted against PG
+/// 18.7; see `pgfit` notes in the round-3 report): the running sum
+/// `sum_x` carries the mean (`mean = sum_x / n`, recomputed per
+/// step), and the M2 term is `((delta * delta) * (n - 1)) / n`
+/// evaluated left-to-right — so the *intermediate* overflow of
+/// that product is a 22003 even when the final variance would be
+/// finite (e.g. `{0, 0, 1e154}`, `{1e154, -1e154}`), a sum overflow
+/// is a 22003 (`{1e308, 1e308}`), and whichever of {overflow,
+/// non-finite input} happens first in sequence decides the result
+/// (overflow errors immediately; a non-finite input poisons to
+/// NaN and suppresses later overflow).
+#[allow(clippy::too_many_arguments)]
+fn welford_push(
+    n: &mut u64,
+    mean: &mut f64,
+    m2: &mut f64,
+    sum_x: &mut f64,
+    nonfinite: &mut bool,
+    overflow: &mut bool,
+    x: f64,
+) {
+    if *overflow {
+        *n += 1;
+        return;
     }
-    let y = x - *shift;
     *n += 1;
-    let delta = y - *mean;
-    *mean += delta / *n as f64;
-    *m2 += delta * (y - *mean);
+    if *nonfinite {
+        return;
+    }
+    if !x.is_finite() {
+        // PG: variance over any non-finite input is NaN (H3/F2),
+        // even a computed NaN input (the previous NaN-as-NULL
+        // sentinel swallowed those before this point — fixed by
+        // the escaped computed-NaN payload in relation columns).
+        *nonfinite = true;
+        *mean = f64::NAN;
+        *m2 = f64::NAN;
+        return;
+    }
+    let sum_old = *sum_x;
+    *sum_x += x;
+    if sum_x.is_infinite() {
+        *overflow = true;
+        *mean = f64::NAN;
+        *m2 = f64::NAN;
+        return;
+    }
+    if *n == 1 {
+        *mean = x;
+        return;
+    }
+    let mean_old = sum_old / (*n - 1) as f64;
+    let delta = x - mean_old;
+    *mean = *sum_x / *n as f64;
+    // Left-to-right evaluation is load-bearing (PG par: the
+    // product `delta*delta*(n-1)` overflowing is the 22003, even
+    // though dividing by `n` afterwards could have recovered).
+    let term = (delta * delta * (*n - 1) as f64) / *n as f64;
+    *m2 += term;
+    if m2.is_infinite() {
+        *overflow = true;
+        *mean = f64::NAN;
+        *m2 = f64::NAN;
+    }
 }
 
-/// Chan et al. parallel merge of Welford state `b` into `a`; the two
-/// states may use different shifts (`mean` is relative to `shift`).
+/// Final variance/stddev value from Welford state: `22003` when
+/// the recurrence overflowed (F3), NaN when any non-finite input
+/// was seen first (PostgreSQL), else the value. The caller handles
+/// the too-few-inputs NULL case.
+fn welford_finalize(
+    m2: f64,
+    denom: u64,
+    nonfinite: bool,
+    overflow: bool,
+    sqrt: bool,
+) -> Result<Value> {
+    if overflow {
+        return Err(Error::Overflow("value out of range: overflow".into()));
+    }
+    if nonfinite {
+        return Ok(float_value(f64::NAN));
+    }
+    let var = clamp_var(m2 / denom as f64);
+    Ok(float_value(if sqrt { var.sqrt() } else { var }))
+}
+
+/// Variance clamp: negative round-off becomes 0, but a NaN variance
+/// (non-finite inputs) must propagate as NaN, not collapse to 0.0
+/// (`f64::max` returns the non-NaN operand) — H3.
+fn clamp_var(var: f64) -> f64 {
+    if var.is_finite() {
+        var.max(0.0)
+    } else {
+        var
+    }
+}
+
+/// Chan et al. parallel merge of Welford state `b` into `a`.
+/// Precedence follows the sequential transition: an overflow or
+/// a non-finite input in `a` decides before `b` is examined;
+/// within `b`, overflow likewise precedes non-finite.
 #[allow(clippy::too_many_arguments)]
 fn welford_merge(
     an: &mut u64,
     amean: &mut f64,
     am2: &mut f64,
-    ashift: &mut f64,
+    asum_x: &mut f64,
+    anonfinite: &mut bool,
+    aoverflow: &mut bool,
     bn: u64,
     bmean: f64,
     bm2: f64,
-    bshift: f64,
+    bsum_x: f64,
+    bnonfinite: bool,
+    boverflow: bool,
 ) {
     if bn == 0 {
         return;
@@ -15876,14 +19641,58 @@ fn welford_merge(
         *an = bn;
         *amean = bmean;
         *am2 = bm2;
-        *ashift = bshift;
+        *asum_x = bsum_x;
+        *anonfinite = bnonfinite;
+        *aoverflow = boverflow;
         return;
     }
-    let delta = (bshift + bmean) - (*ashift + *amean);
     let total = *an + bn;
-    let actual = (*ashift + *amean) + delta * bn as f64 / total as f64;
-    *am2 += bm2 + delta * delta * (*an as f64 * bn as f64 / total as f64);
-    *amean = actual - *ashift;
+    if *aoverflow || *anonfinite {
+        *an = total;
+        return;
+    }
+    if boverflow {
+        *aoverflow = true;
+        *amean = f64::NAN;
+        *am2 = f64::NAN;
+        *an = total;
+        return;
+    }
+    if bnonfinite {
+        *anonfinite = true;
+        *amean = f64::NAN;
+        *am2 = f64::NAN;
+        *an = total;
+        return;
+    }
+    let sum_x = *asum_x + bsum_x;
+    if sum_x.is_infinite() {
+        *aoverflow = true;
+        *amean = f64::NAN;
+        *am2 = f64::NAN;
+        *an = total;
+        return;
+    }
+    let delta = bmean - *amean;
+    if !delta.is_finite() {
+        *aoverflow = true;
+        *amean = f64::NAN;
+        *am2 = f64::NAN;
+        *an = total;
+        return;
+    }
+    let term = (delta * delta * (*an as f64 * bn as f64)) / total as f64;
+    let merged = *am2 + bm2 + term;
+    if merged.is_infinite() {
+        *aoverflow = true;
+        *amean = f64::NAN;
+        *am2 = f64::NAN;
+        *an = total;
+        return;
+    }
+    *am2 = merged;
+    *asum_x = sum_x;
+    *amean = sum_x / total as f64;
     *an = total;
 }
 
@@ -15934,7 +19743,9 @@ fn plain_accum_kind(def: &AggregateDef) -> AggKind {
                 n: 0,
                 mean: 0.0,
                 m2: 0.0,
-                shift: 0.0,
+                sum_x: 0.0,
+                nonfinite: false,
+                overflow: false,
                 sample: matches!(def.func, AggFunc::StddevSamp | AggFunc::VarSamp),
                 sqrt: matches!(def.func, AggFunc::StddevSamp | AggFunc::StddevPop),
             }
@@ -15987,11 +19798,9 @@ fn fresh_agg_state(def: &AggregateDef) -> AggState {
 }
 
 fn float_value(f: f64) -> Value {
-    if f.is_nan() {
-        Value::Null
-    } else {
-        Value::Float(f)
-    }
+    // Computed results carry genuine NaN (PostgreSQL semantics); only
+    // storage slices use NaN as their NULL sentinel.
+    Value::Float(f)
 }
 
 fn update_agg(
@@ -16005,7 +19814,10 @@ fn update_agg(
     match def.func {
         AggFunc::Ext(_) => {
             if let AggKind::Ext(st) = &mut state.kind {
-                st.update(args, dict)?;
+                // `order_vals` feeds inline ORDER BY inside collecting
+                // aggregates (json_agg/jsonb_agg); other extension states
+                // ignore it.
+                st.update(args, order_vals, dict)?;
             }
             Ok(())
         }
@@ -16016,6 +19828,14 @@ fn update_agg(
             Ok(())
         }
         AggFunc::ArrayAgg => {
+            // A FILTER (WHERE p) is carried as a trailing boolean operand
+            // (see `plan_aggregate`): skip rows the filter rejects without
+            // inserting a NULL element, while keeping genuine NULL inputs.
+            if let Some(flag) = args.get(1).copied().flatten() {
+                if !matches!(flag, Value::Bool(true)) {
+                    return Ok(());
+                }
+            }
             // array_agg keeps NULLs (unlike the other aggregates).
             let Some(value) = arg else { return Ok(()) };
             if let Some(seen) = &mut state.seen {
@@ -16142,12 +19962,18 @@ fn update_agg(
                 }
                 (
                     AggKind::Welford {
-                        n, mean, m2, shift, ..
+                        n,
+                        mean,
+                        m2,
+                        sum_x,
+                        nonfinite,
+                        overflow,
+                        ..
                     },
                     AggFunc::StddevSamp | AggFunc::StddevPop | AggFunc::VarSamp | AggFunc::VarPop,
                 ) => {
                     let x = value_as_f64(value)?;
-                    welford_push(n, mean, m2, shift, x);
+                    welford_push(n, mean, m2, sum_x, nonfinite, overflow, x);
                 }
                 (AggKind::Median(values), AggFunc::Median) => {
                     values.push(value.clone());
@@ -16280,17 +20106,28 @@ fn merge_agg(dst: &mut AggState, src: AggState, dict: &SymSnapshot) -> Result<()
         }
         (
             AggKind::Welford {
-                n, mean, m2, shift, ..
+                n,
+                mean,
+                m2,
+                sum_x,
+                nonfinite,
+                overflow,
+                ..
             },
             AggKind::Welford {
                 n: bn,
                 mean: bmean,
                 m2: bm2,
-                shift: bshift,
+                sum_x: bsum_x,
+                nonfinite: bnonfinite,
+                overflow: boverflow,
                 ..
             },
         ) => {
-            welford_merge(n, mean, m2, shift, bn, bmean, bm2, bshift);
+            welford_merge(
+                n, mean, m2, sum_x, nonfinite, overflow, bn, bmean, bm2, bsum_x, bnonfinite,
+                boverflow,
+            );
         }
         (AggKind::Median(dst), AggKind::Median(mut src)) => {
             dst.append(&mut src);
@@ -16445,6 +20282,9 @@ fn finalize_agg(state: &AggState, def: &AggregateDef, dict: &SymSnapshot) -> Res
             n,
             mean: _,
             m2,
+            sum_x: _,
+            nonfinite,
+            overflow,
             sample,
             sqrt,
             ..
@@ -16453,8 +20293,7 @@ fn finalize_agg(state: &AggState, def: &AggregateDef, dict: &SymSnapshot) -> Res
             if *n == 0 || denom == 0 {
                 Value::Null
             } else {
-                let var = (*m2 / denom as f64).max(0.0);
-                float_value(if *sqrt { var.sqrt() } else { var })
+                welford_finalize(*m2, denom, *nonfinite, *overflow, *sqrt)?
             }
         }
         AggKind::DistinctValues(values) => {
@@ -16998,23 +20837,86 @@ impl SingleTable {
 /// matching `KeyVal::of`).
 #[inline]
 fn f64_key_word(f: f64) -> u64 {
-    if f == 0.0 {
-        0.0f64.to_bits()
+    f64_key_word_bits(f.to_bits())
+}
+
+/// Bit-level form of [`f64_key_word`] for the hot gid loop: every NaN
+/// payload/sign folds to the canonical NaN bits (PostgreSQL groups all
+/// NaNs together) and `-0.0` folds to `+0.0`. Pure integer ops — the
+/// previous form paid a float zero compare plus (at the `RelCol`
+/// boundary) a separate `is_nan` canonicalisation per element.
+#[inline(always)]
+fn f64_key_word_bits(bits: u64) -> u64 {
+    if is_nan_bits(bits) {
+        crate::types::FLOAT_NULL_BITS
+    } else if bits == 0x8000_0000_0000_0000 {
+        0
     } else {
-        f.to_bits()
+        bits
     }
+}
+
+/// Any-payload NaN test on raw bits (exponent all ones *and* a
+/// non-zero mantissa — infinities have a zero mantissa).
+#[inline(always)]
+fn is_nan_bits(bits: u64) -> bool {
+    bits & 0x7ff0_0000_0000_0000 == 0x7ff0_0000_0000_0000 && bits & 0x000f_ffff_ffff_ffff != 0
 }
 
 /// Symbol dictionary indexes that are NULL or outside the query's
 /// dictionary snapshot canonicalize to the NULL group (the generic path
-/// resolves missing indexes to NULL values).
+/// resolves missing indexes to NULL values). Resolvability is the
+/// snapshot's O(1) `resolves_id` tag decode: on a tagged
+/// dual snapshot arena ids carry `ARENA_TAG`, so a raw
+/// `< dict_len` bound would canonicalise them to NULL — grouping
+/// would alias staged and committed symbols — while a locked
+/// `get_str` per row costs far more than the bound check.
+/// `resolves_id` has
+/// exactly `get_str(..).is_some()` semantics for every snapshot
+/// kind, so dual correctness is unchanged at bound-check cost.
 #[inline]
-fn canon_symbol(idx: u32, dict_len: usize) -> u32 {
-    if idx != SYMBOL_NULL && (idx as usize) < dict_len {
+fn canon_symbol(idx: u32, dict: &SymSnapshot) -> u32 {
+    if dict.resolves_id(idx) {
         idx
     } else {
         SYMBOL_NULL
     }
+}
+
+/// Effective (merged) key for a symbol id under a possibly-dual
+/// snapshot: untagged ids keep their live id, a tagged id whose text
+/// also exists live maps to that live id (the plain/tagged twin
+/// merge), and a tagged-only id maps to `base_len + overlay_index`
+/// in the merged id space. Unresolvable and NULL ids canonicalise
+/// to `SYMBOL_NULL`, exactly as the generic value path resolves a
+/// missing index to NULL. Callers pass a per-statement cache keyed
+/// by the raw tagged id, so the text resolution runs once per
+/// distinct tagged id, never per row. The result is always
+/// `< dict.len()` (or `SYMBOL_NULL`), so dense slot arrays sized by
+/// the dictionary stay in bounds and plain/tagged spellings of one
+/// text share one slot.
+fn effective_symbol_id(idx: u32, dict: &SymSnapshot, cache: &mut FxHashMap<u32, u32>) -> u32 {
+    if idx == SYMBOL_NULL || !dict.resolves_id(idx) {
+        return SYMBOL_NULL;
+    }
+    if !(dict.is_dual() && idx & crate::sql::catalog::ARENA_TAG != 0) {
+        return idx;
+    }
+    if let Some(&eff) = cache.get(&idx) {
+        return eff;
+    }
+    let eff = match dict.get_str(idx).and_then(|s| dict.resolve(s)) {
+        Some(live) if live & crate::sql::catalog::ARENA_TAG == 0 => live,
+        _ => match dict
+            .base_len()
+            .checked_add((idx & !crate::sql::catalog::ARENA_TAG) as usize)
+        {
+            Some(v) if v < u32::MAX as usize => v as u32,
+            _ => SYMBOL_NULL,
+        },
+    };
+    cache.insert(idx, eff);
+    eff
 }
 
 /// SoA-friendly per-group accumulator for the typed path. First/Last
@@ -17078,10 +20980,14 @@ enum Acc {
         n: u64,
         /// Running mean.
         mean: f64,
-        /// Sum of squared deviations.
+        /// Sum of squared deviations from the mean (Welford M2).
         m2: f64,
-        /// First sample; `mean` is relative to this shift.
-        shift: f64,
+        /// Running sum of inputs (`mean` = `sum_x / n`).
+        sum_x: f64,
+        /// Any non-finite input seen (result NaN, PostgreSQL).
+        nonfinite: bool,
+        /// Finite inputs overflowed (result 22003).
+        overflow: bool,
         /// `true` = sample (n-1), `false` = population (n).
         sample: bool,
         /// `true` = stddev (sqrt), `false` = variance.
@@ -17632,7 +21538,9 @@ fn fresh_acc(def: &AggregateDef) -> Acc {
                 n: 0,
                 mean: 0.0,
                 m2: 0.0,
-                shift: 0.0,
+                sum_x: 0.0,
+                nonfinite: false,
+                overflow: false,
                 sample: matches!(def.func, AggFunc::StddevSamp | AggFunc::VarSamp),
                 sqrt: matches!(def.func, AggFunc::StddevSamp | AggFunc::StddevPop),
             }
@@ -17746,7 +21654,10 @@ fn finalize_acc(acc: &Acc, def: &AggregateDef) -> Result<Value> {
             best.map_or(Value::Null, wrap)
         }
         Acc::MinMaxF(best, _) => best.map_or(Value::Null, float_value),
-        Acc::MinMaxB(best, _) => best.map_or(Value::Null, |b| Value::Bool(b != 0)),
+        Acc::MinMaxB(best, _) => best
+            .and_then(crate::types::bool_from_stored)
+            .map(Value::Bool)
+            .unwrap_or(Value::Null),
         Acc::WFloat {
             swv,
             sw,
@@ -17786,6 +21697,9 @@ fn finalize_acc(acc: &Acc, def: &AggregateDef) -> Result<Value> {
         Acc::Welford {
             n,
             m2,
+            sum_x: _,
+            nonfinite,
+            overflow,
             sample,
             sqrt,
             ..
@@ -17794,8 +21708,7 @@ fn finalize_acc(acc: &Acc, def: &AggregateDef) -> Result<Value> {
             if *n == 0 || denom == 0 {
                 Value::Null
             } else {
-                let var = (*m2 / denom as f64).max(0.0);
-                float_value(if *sqrt { var.sqrt() } else { var })
+                welford_finalize(*m2, denom, *nonfinite, *overflow, *sqrt)?
             }
         }
     })
@@ -17847,14 +21760,14 @@ fn merge_acc(dst: &mut Acc, src: Acc, def: &AggregateDef, dict: &SymSnapshot) ->
         (Acc::MinMaxI(db, mx), Acc::MinMaxI(sb, _)) => merge_best_i(db, *mx, sb),
         (Acc::MinMaxTS(db, mx), Acc::MinMaxTS(sb, _)) => merge_best_i(db, *mx, sb),
         (Acc::MinMaxF(db, mx), Acc::MinMaxF(sb, _)) => {
-            if let Some(c) = sb.filter(|v| !v.is_nan()) {
+            if let Some(c) = sb {
                 let replace = match db {
                     None => true,
                     Some(cur) => {
                         if *mx {
-                            c > *cur
+                            crate::sql::expr::cmp_f64_pg(c, *cur) == std::cmp::Ordering::Greater
                         } else {
-                            c < *cur
+                            crate::sql::expr::cmp_f64_pg(c, *cur) == std::cmp::Ordering::Less
                         }
                     }
                 };
@@ -17882,17 +21795,28 @@ fn merge_acc(dst: &mut Acc, src: Acc, def: &AggregateDef, dict: &SymSnapshot) ->
         }
         (
             Acc::Welford {
-                n, mean, m2, shift, ..
+                n,
+                mean,
+                m2,
+                sum_x,
+                nonfinite,
+                overflow,
+                ..
             },
             Acc::Welford {
                 n: bn,
                 mean: bmean,
                 m2: bm2,
-                shift: bshift,
+                sum_x: bsum_x,
+                nonfinite: bnonfinite,
+                overflow: boverflow,
                 ..
             },
         ) => {
-            welford_merge(n, mean, m2, shift, bn, bmean, bm2, bshift);
+            welford_merge(
+                n, mean, m2, sum_x, nonfinite, overflow, bn, bmean, bm2, bsum_x, bnonfinite,
+                boverflow,
+            );
         }
         (
             Acc::WFloat { swv, sw, n, .. },
@@ -18072,25 +21996,45 @@ fn fused_pred_subslice<'a>(pred: &FusedPred<'a>, start: usize, len: usize) -> Fu
 }
 
 /// Ungrouped `count(*)` under a fused single-comparison filter.
+#[allow(clippy::eq_op)] // `v != v` is the NaN test the `>`/`>=` arms need
 fn count_star_pred(mask: &MaskPred<'_>, len: usize) -> u64 {
     match mask {
-        MaskPred::Pred(FusedPred::CmpF64(keys, Some(c), op)) => match op {
-            BinaryOp::Eq => {
-                count_filtered(&keys[..len.min(keys.len())], |v| !v.is_nan() && v == *c)
+        MaskPred::Pred(FusedPred::CmpF64(keys, Some(c), op)) => {
+            // PostgreSQL float ordering (NaN = NaN, NaN greatest),
+            // mirroring `FusedPred::test`. A NaN constant is
+            // dispatched once here; the hot arms use plain IEEE
+            // compares (plus `v != v` for `>`/`>=`) mirroring
+            // `cmp_f64_const_hit`, so the count loop vectorises.
+            let keys = &keys[..len.min(keys.len())];
+            if c.is_nan() {
+                return match op {
+                    BinaryOp::Eq | BinaryOp::GtEq => {
+                        count_filtered(keys, |v| !rel_float_is_null(v) && v.is_nan())
+                    }
+                    BinaryOp::NotEq | BinaryOp::Lt => {
+                        count_filtered(keys, |v| !rel_float_is_null(v) && !v.is_nan())
+                    }
+                    BinaryOp::LtEq => count_filtered(keys, |v| !rel_float_is_null(v)),
+                    _ => 0,
+                };
             }
-            BinaryOp::NotEq => {
-                count_filtered(&keys[..len.min(keys.len())], |v| !v.is_nan() && v != *c)
+            // (A clean-chunk prescan fast path was measured and
+            // rejected: on whole-segment slices the extra pass
+            // costs more RAM traffic than it saves.)
+            match op {
+                BinaryOp::Eq => count_filtered(keys, |v| !rel_float_is_null(v) & (v == *c)),
+                BinaryOp::NotEq => count_filtered(keys, |v| !rel_float_is_null(v) & (v != *c)),
+                BinaryOp::Lt => count_filtered(keys, |v| !rel_float_is_null(v) & (v < *c)),
+                BinaryOp::LtEq => count_filtered(keys, |v| !rel_float_is_null(v) & (v <= *c)),
+                BinaryOp::Gt => {
+                    count_filtered(keys, |v| !rel_float_is_null(v) & ((v > *c) | (v != v)))
+                }
+                BinaryOp::GtEq => {
+                    count_filtered(keys, |v| !rel_float_is_null(v) & ((v >= *c) | (v != v)))
+                }
+                _ => 0,
             }
-            BinaryOp::Lt => count_filtered(&keys[..len.min(keys.len())], |v| !v.is_nan() && v < *c),
-            BinaryOp::LtEq => {
-                count_filtered(&keys[..len.min(keys.len())], |v| !v.is_nan() && v <= *c)
-            }
-            BinaryOp::Gt => count_filtered(&keys[..len.min(keys.len())], |v| !v.is_nan() && v > *c),
-            BinaryOp::GtEq => {
-                count_filtered(&keys[..len.min(keys.len())], |v| !v.is_nan() && v >= *c)
-            }
-            _ => 0,
-        },
+        }
         MaskPred::Pred(FusedPred::CmpI64(keys, Some(c), op)) => match op {
             BinaryOp::Eq => {
                 count_filtered(&keys[..len.min(keys.len())], |v| v != LONG_NULL && v == *c)
@@ -18176,12 +22120,24 @@ fn count_star_pred(mask: &MaskPred<'_>, len: usize) -> u64 {
             _ => 0,
         },
         MaskPred::Pred(FusedPred::CmpBool(keys, Some(c), op)) => match op {
-            BinaryOp::Eq => count_filtered(&keys[..len.min(keys.len())], |v| (v != 0) == *c),
-            BinaryOp::NotEq => count_filtered(&keys[..len.min(keys.len())], |v| (v != 0) != *c),
-            BinaryOp::Lt => count_filtered(&keys[..len.min(keys.len())], |v| v == 0 && *c),
-            BinaryOp::LtEq => count_filtered(&keys[..len.min(keys.len())], |v| (v != 0) <= *c),
-            BinaryOp::Gt => count_filtered(&keys[..len.min(keys.len())], |v| v != 0 && !*c),
-            BinaryOp::GtEq => count_filtered(&keys[..len.min(keys.len())], |v| (v != 0) >= *c),
+            BinaryOp::Eq => count_filtered(&keys[..len.min(keys.len())], |v| {
+                crate::types::bool_from_stored(v).is_some_and(|v| v == *c)
+            }),
+            BinaryOp::NotEq => count_filtered(&keys[..len.min(keys.len())], |v| {
+                crate::types::bool_from_stored(v).is_some_and(|v| v != *c)
+            }),
+            BinaryOp::Lt => count_filtered(&keys[..len.min(keys.len())], |v| {
+                crate::types::bool_from_stored(v).is_some_and(|v| !v && *c)
+            }),
+            BinaryOp::LtEq => count_filtered(&keys[..len.min(keys.len())], |v| {
+                crate::types::bool_from_stored(v).is_some_and(|v| v <= *c)
+            }),
+            BinaryOp::Gt => count_filtered(&keys[..len.min(keys.len())], |v| {
+                crate::types::bool_from_stored(v).is_some_and(|v| v && !*c)
+            }),
+            BinaryOp::GtEq => count_filtered(&keys[..len.min(keys.len())], |v| {
+                crate::types::bool_from_stored(v).is_some_and(|v| v >= *c)
+            }),
             _ => 0,
         },
         MaskPred::Pred(FusedPred::SymCmp(keys, kind, negated)) => keys
@@ -18395,7 +22351,7 @@ fn kern_sum_float<F: Fn(usize) -> Option<Result<f64>>>(
 #[inline(always)]
 fn wf_val(col: &ArgCol<'_>, i: usize) -> Option<f64> {
     match col {
-        ArgCol::F(c) => c.get(i).filter(|v| !v.is_nan()),
+        ArgCol::F(c) => c.get(i),
         ArgCol::I(c) => c.get(i).map(|v| v as f64),
         _ => None,
     }
@@ -18427,10 +22383,7 @@ fn kern_wfloat(
                     if !kept(mask, i) {
                         continue;
                     }
-                    if let (Some(w), Some(v)) = (
-                        x.get(i).filter(|v| !v.is_nan()),
-                        y.get(i).filter(|v| !v.is_nan()),
-                    ) {
+                    if let (Some(w), Some(v)) = (x.get(i), y.get(i)) {
                         swv.push(w * v);
                         sw.push(w);
                         n += 1;
@@ -18442,7 +22395,7 @@ fn kern_wfloat(
                     if !kept(mask, i) {
                         continue;
                     }
-                    if let (Some(w), Some(v)) = (x.get(i).filter(|v| !v.is_nan()), y.get(i)) {
+                    if let (Some(w), Some(v)) = (x.get(i), y.get(i)) {
                         swv.push(w * v as f64);
                         sw.push(w);
                         n += 1;
@@ -18454,7 +22407,7 @@ fn kern_wfloat(
                     if !kept(mask, i) {
                         continue;
                     }
-                    if let (Some(w), Some(v)) = (x.get(i), y.get(i).filter(|v| !v.is_nan())) {
+                    if let (Some(w), Some(v)) = (x.get(i), y.get(i)) {
                         swv.push(w as f64 * v);
                         sw.push(w as f64);
                         n += 1;
@@ -18617,25 +22570,25 @@ fn kern_sum_float_slice(
         let (mut n0, mut n1, mut n2, mut n3) = (0u64, 0u64, 0u64, 0u64);
         let (chunks, remainder) = slice.as_chunks::<4>();
         for &[a, b, c, d] in chunks {
-            if !a.is_nan() {
+            if !rel_float_is_null(a) {
                 s0.push(a);
                 n0 += 1;
             }
-            if !b.is_nan() {
+            if !rel_float_is_null(b) {
                 s1.push(b);
                 n1 += 1;
             }
-            if !c.is_nan() {
+            if !rel_float_is_null(c) {
                 s2.push(c);
                 n2 += 1;
             }
-            if !d.is_nan() {
+            if !rel_float_is_null(d) {
                 s3.push(d);
                 n3 += 1;
             }
         }
         for &v in remainder {
-            if !v.is_nan() {
+            if !rel_float_is_null(v) {
                 s0.push(v);
                 n0 += 1;
             }
@@ -18683,25 +22636,25 @@ fn kern_sum_float_slice(
                 if word == 0 {
                     let (chunks, remainder) = s[i..i + blen].as_chunks::<4>();
                     for &[a, b, c, d] in chunks {
-                        if !a.is_nan() {
+                        if !rel_float_is_null(a) {
                             s0.push(a);
                             n0 += 1;
                         }
-                        if !b.is_nan() {
+                        if !rel_float_is_null(b) {
                             s1.push(b);
                             n1 += 1;
                         }
-                        if !c.is_nan() {
+                        if !rel_float_is_null(c) {
                             s2.push(c);
                             n2 += 1;
                         }
-                        if !d.is_nan() {
+                        if !rel_float_is_null(d) {
                             s3.push(d);
                             n3 += 1;
                         }
                     }
                     for &v in remainder {
-                        if !v.is_nan() {
+                        if !rel_float_is_null(v) {
                             s0.push(v);
                             n0 += 1;
                         }
@@ -18713,10 +22666,10 @@ fn kern_sum_float_slice(
                     let mut j = i;
                     let end = i + blen;
                     while j + 4 <= end {
-                        let va = (w & 1) == 0 && !s[j].is_nan();
-                        let vb = ((w >> 1) & 1) == 0 && !s[j + 1].is_nan();
-                        let vc = ((w >> 2) & 1) == 0 && !s[j + 2].is_nan();
-                        let vd = ((w >> 3) & 1) == 0 && !s[j + 3].is_nan();
+                        let va = (w & 1) == 0 && !rel_float_is_null(s[j]);
+                        let vb = ((w >> 1) & 1) == 0 && !rel_float_is_null(s[j + 1]);
+                        let vc = ((w >> 2) & 1) == 0 && !rel_float_is_null(s[j + 2]);
+                        let vd = ((w >> 3) & 1) == 0 && !rel_float_is_null(s[j + 3]);
                         s0.push(if va { s[j] } else { 0.0 });
                         s1.push(if vb { s[j + 1] } else { 0.0 });
                         s2.push(if vc { s[j + 2] } else { 0.0 });
@@ -18729,7 +22682,7 @@ fn kern_sum_float_slice(
                         j += 4;
                     }
                     while j < end {
-                        let ok = (w & 1) == 0 && !s[j].is_nan();
+                        let ok = (w & 1) == 0 && !rel_float_is_null(s[j]);
                         s0.push(if ok { s[j] } else { 0.0 });
                         n0 += u64::from(ok);
                         w >>= 1;
@@ -18771,7 +22724,7 @@ fn kern_sum_float_slice(
                     // every row in the block is tombstoned: skip
                 } else if word == 0 {
                     for (off, &v) in slice[i..i + blen].iter().enumerate() {
-                        let valid = pred.test(i + off) && !v.is_nan();
+                        let valid = pred.test(i + off) && !rel_float_is_null(v);
                         sum.push(if valid { v } else { 0.0 });
                         count += u64::from(valid);
                     }
@@ -18779,7 +22732,8 @@ fn kern_sum_float_slice(
                     for j in 0..blen {
                         let idx = i + j;
                         let v = slice[idx];
-                        let valid = ((word >> j) & 1) == 0 && pred.test(idx) && !v.is_nan();
+                        let valid =
+                            ((word >> j) & 1) == 0 && pred.test(idx) && !rel_float_is_null(v);
                         sum.push(if valid { v } else { 0.0 });
                         count += u64::from(valid);
                     }
@@ -18806,7 +22760,7 @@ fn kern_sum_float_slice(
         let mut count: u64 = 0;
         for i in 0..len {
             let v = slice.get(i).copied().unwrap_or(f64::NAN);
-            let valid = mask.test(i) && !v.is_nan();
+            let valid = mask.test(i) && !rel_float_is_null(v);
             sum.push(if valid { v } else { 0.0 });
             count += u64::from(valid);
         }
@@ -18824,7 +22778,7 @@ fn kern_sum_float_slice(
             continue;
         }
         let v = match slice.get(i) {
-            Some(&v) if !v.is_nan() => v,
+            Some(&v) if !rel_float_is_null(v) => v,
             _ => continue,
         };
         match acc_at(accs, gid_at(gids, i) * stride + di)? {
@@ -18863,25 +22817,25 @@ fn kern_sum_float_opt(
         let lim = len.min(slice.len());
         let (chunks, remainder) = slice[..lim].as_chunks::<4>();
         for &[a, b, c, d] in chunks {
-            if let Some(v) = a.filter(|v| !v.is_nan()) {
+            if let Some(v) = a {
                 s0.push(v);
                 n0 += 1;
             }
-            if let Some(v) = b.filter(|v| !v.is_nan()) {
+            if let Some(v) = b {
                 s1.push(v);
                 n1 += 1;
             }
-            if let Some(v) = c.filter(|v| !v.is_nan()) {
+            if let Some(v) = c {
                 s2.push(v);
                 n2 += 1;
             }
-            if let Some(v) = d.filter(|v| !v.is_nan()) {
+            if let Some(v) = d {
                 s3.push(v);
                 n3 += 1;
             }
         }
         for &o in remainder {
-            if let Some(v) = o.filter(|v| !v.is_nan()) {
+            if let Some(v) = o {
                 s0.push(v);
                 n0 += 1;
             }
@@ -18902,14 +22856,8 @@ fn kern_sum_float_opt(
         let mut sum = CompensatedSum::default();
         let mut count: u64 = 0;
         for i in 0..len {
-            let v = slice
-                .get(i)
-                .copied()
-                .flatten()
-                .filter(|v| !v.is_nan())
-                .unwrap_or(0.0);
-            let valid =
-                mask.test(i) && slice.get(i).copied().flatten().is_some_and(|x| !x.is_nan());
+            let v = slice.get(i).copied().flatten().unwrap_or(0.0);
+            let valid = mask.test(i) && slice.get(i).copied().flatten().is_some();
             sum.push(if valid { v } else { 0.0 });
             count += u64::from(valid);
         }
@@ -18927,7 +22875,7 @@ fn kern_sum_float_opt(
             continue;
         }
         let v = match slice.get(i).copied().flatten() {
-            Some(v) if !v.is_nan() => v,
+            Some(v) => v,
             _ => continue,
         };
         match acc_at(accs, gid_at(gids, i) * stride + di)? {
@@ -18943,9 +22891,9 @@ fn kern_sum_float_opt(
 
 /// Fused float `sum(a * b)` over two zipped slices (the aggregate
 /// argument is a bare `col * col` multiply): reduces in place without
-/// materialising the product vector. NaN operands and NaN products
-/// (`inf * 0`) are NULL, matching the slice×slice path in
-/// `typed_arith`.
+/// materialising the product vector. Storage-NaN operands are NULL;
+/// computed NaN products (`inf * 0`) enter the sum, and finite-input
+/// overflow errors 22003, matching the generic path.
 #[allow(clippy::too_many_arguments)]
 fn kern_sum_float_mul_slice(
     x: &[f64],
@@ -18958,13 +22906,14 @@ fn kern_sum_float_mul_slice(
     len: usize,
 ) -> Result<()> {
     #[inline(always)]
-    fn prod(p: f64, q: f64) -> Option<f64> {
+    fn prod(p: f64, q: f64) -> Result<Option<f64>> {
+        // Storage-slice NaN operands are the NULL sentinel. A computed
+        // NaN product (Inf * 0) is a genuine sum input, and finite
+        // overflow to ±Inf is a 22003 error (PostgreSQL semantics).
         if p.is_nan() || q.is_nan() {
-            None
-        } else {
-            let v = p * q;
-            (!v.is_nan()).then_some(v)
+            return Ok(None);
         }
+        Ok(Some(crate::sql::expr::check_float_overflow(p * q, p, q)?))
     }
     if gids.is_none() && mask.is_all() {
         let (mut s0, mut s1, mut s2, mut s3) = (
@@ -18978,25 +22927,25 @@ fn kern_sum_float_mul_slice(
         let (xc, xr) = x[..lim].as_chunks::<4>();
         let (yc, _) = y[..lim].as_chunks::<4>();
         for (xs, ys) in xc.iter().zip(yc.iter()) {
-            if let Some(v) = prod(xs[0], ys[0]) {
+            if let Some(v) = prod(xs[0], ys[0])? {
                 s0.push(v);
                 n0 += 1;
             }
-            if let Some(v) = prod(xs[1], ys[1]) {
+            if let Some(v) = prod(xs[1], ys[1])? {
                 s1.push(v);
                 n1 += 1;
             }
-            if let Some(v) = prod(xs[2], ys[2]) {
+            if let Some(v) = prod(xs[2], ys[2])? {
                 s2.push(v);
                 n2 += 1;
             }
-            if let Some(v) = prod(xs[3], ys[3]) {
+            if let Some(v) = prod(xs[3], ys[3])? {
                 s3.push(v);
                 n3 += 1;
             }
         }
         for (&p, &q) in xr.iter().zip(y[lim - xr.len()..lim].iter()) {
-            if let Some(v) = prod(p, q) {
+            if let Some(v) = prod(p, q)? {
                 s0.push(v);
                 n0 += 1;
             }
@@ -19018,7 +22967,7 @@ fn kern_sum_float_mul_slice(
             continue;
         }
         let v = match (x.get(i).copied(), y.get(i).copied()) {
-            (Some(p), Some(q)) => match prod(p, q) {
+            (Some(p), Some(q)) => match prod(p, q)? {
                 Some(v) => v,
                 None => continue,
             },
@@ -19038,6 +22987,46 @@ fn kern_sum_float_mul_slice(
 /// Branchless masked i64 sum over zipped key/value slices (fused
 /// single-comparison filter; the operator is matched once by the
 /// caller, which passes the comparison as `keep`).
+/// Fused-filter long sum over a float key slice vs a constant:
+/// `None` for non-comparison operators (mirrors the match sites).
+/// PostgreSQL ordering in branch-free form (a NaN constant is
+/// dispatched once; see `count_star_pred`), identical to round-4
+/// `cmp_f64_pg` semantics.
+#[allow(clippy::eq_op)] // `v != v` is the NaN test the `>`/`>=` arms need
+fn sum_long_f64_const_filtered(
+    vals: &[i64],
+    keys: &[f64],
+    c: f64,
+    op: BinaryOp,
+) -> Option<(i128, u64)> {
+    if c.is_nan() {
+        return Some(match op {
+            BinaryOp::Eq | BinaryOp::GtEq => {
+                sum_long_f64_filtered(vals, keys, |v| !rel_float_is_null(v) && v.is_nan())
+            }
+            BinaryOp::NotEq | BinaryOp::Lt => {
+                sum_long_f64_filtered(vals, keys, |v| !rel_float_is_null(v) && !v.is_nan())
+            }
+            BinaryOp::LtEq => sum_long_f64_filtered(vals, keys, |v| !rel_float_is_null(v)),
+            BinaryOp::Gt => (0, 0),
+            _ => return None,
+        });
+    }
+    Some(match op {
+        BinaryOp::Eq => sum_long_f64_filtered(vals, keys, |v| !rel_float_is_null(v) & (v == c)),
+        BinaryOp::NotEq => sum_long_f64_filtered(vals, keys, |v| !rel_float_is_null(v) & (v != c)),
+        BinaryOp::Lt => sum_long_f64_filtered(vals, keys, |v| !rel_float_is_null(v) & (v < c)),
+        BinaryOp::LtEq => sum_long_f64_filtered(vals, keys, |v| !rel_float_is_null(v) & (v <= c)),
+        BinaryOp::Gt => {
+            sum_long_f64_filtered(vals, keys, |v| !rel_float_is_null(v) & ((v > c) | (v != v)))
+        }
+        BinaryOp::GtEq => sum_long_f64_filtered(vals, keys, |v| {
+            !rel_float_is_null(v) & ((v >= c) | (v != v))
+        }),
+        _ => return None,
+    })
+}
+
 fn sum_long_f64_filtered<F: Fn(f64) -> bool>(vals: &[i64], keys: &[f64], keep: F) -> (i128, u64) {
     let mut sum: i128 = 0;
     let mut count: u64 = 0;
@@ -19070,15 +23059,7 @@ fn sum_long_fused_window(pred: &FusedPred<'_>, vals: &[i64], start: usize) -> Op
     match pred {
         FusedPred::CmpF64(px, Some(c), op) => {
             let keys = &px[start.min(px.len())..];
-            Some(match op {
-                BinaryOp::Eq => sum_long_f64_filtered(vals, keys, |v| !v.is_nan() && v == *c),
-                BinaryOp::NotEq => sum_long_f64_filtered(vals, keys, |v| !v.is_nan() && v != *c),
-                BinaryOp::Lt => sum_long_f64_filtered(vals, keys, |v| !v.is_nan() && v < *c),
-                BinaryOp::LtEq => sum_long_f64_filtered(vals, keys, |v| !v.is_nan() && v <= *c),
-                BinaryOp::Gt => sum_long_f64_filtered(vals, keys, |v| !v.is_nan() && v > *c),
-                BinaryOp::GtEq => sum_long_f64_filtered(vals, keys, |v| !v.is_nan() && v >= *c),
-                _ => return None,
-            })
+            sum_long_f64_const_filtered(vals, keys, *c, *op)
         }
         FusedPred::CmpI64(px, Some(c), op) => {
             let keys = &px[start.min(px.len())..];
@@ -19295,21 +23276,9 @@ fn kern_sum_long_slice(
         // adds cannot overflow here: at most `len` i64-magnitude terms
         // (len is a chunk length).
         let specialised: Option<(i128, u64)> = match mask {
-            MaskPred::Pred(FusedPred::CmpF64(px, Some(c), op)) => match op {
-                BinaryOp::Eq => Some(sum_long_f64_filtered(slice, px, |v| !v.is_nan() && v == *c)),
-                BinaryOp::NotEq => {
-                    Some(sum_long_f64_filtered(slice, px, |v| !v.is_nan() && v != *c))
-                }
-                BinaryOp::Lt => Some(sum_long_f64_filtered(slice, px, |v| !v.is_nan() && v < *c)),
-                BinaryOp::LtEq => {
-                    Some(sum_long_f64_filtered(slice, px, |v| !v.is_nan() && v <= *c))
-                }
-                BinaryOp::Gt => Some(sum_long_f64_filtered(slice, px, |v| !v.is_nan() && v > *c)),
-                BinaryOp::GtEq => {
-                    Some(sum_long_f64_filtered(slice, px, |v| !v.is_nan() && v >= *c))
-                }
-                _ => None,
-            },
+            MaskPred::Pred(FusedPred::CmpF64(px, Some(c), op)) => {
+                sum_long_f64_const_filtered(slice, px, *c, *op)
+            }
             MaskPred::Pred(FusedPred::CmpI64(px, Some(c), op)) => match op {
                 BinaryOp::Eq => Some(sum_long_i64_filtered(slice, px, |v| {
                     v != LONG_NULL && v == *c
@@ -19893,9 +23862,9 @@ fn kern_minmax_f<F: Fn(usize) -> Option<f64>>(
                         None => true,
                         Some(cur) => {
                             if *is_max {
-                                v > *cur
+                                crate::sql::expr::cmp_f64_pg(v, *cur) == std::cmp::Ordering::Greater
                             } else {
-                                v < *cur
+                                crate::sql::expr::cmp_f64_pg(v, *cur) == std::cmp::Ordering::Less
                             }
                         }
                     };
@@ -19977,9 +23946,9 @@ fn kern_minmax_f_values<T: Copy, F: Fn(T) -> Option<f64>>(
                         None => true,
                         Some(cur) => {
                             if is_max {
-                                v > cur
+                                crate::sql::expr::cmp_f64_pg(v, cur) == std::cmp::Ordering::Greater
                             } else {
-                                v < cur
+                                crate::sql::expr::cmp_f64_pg(v, cur) == std::cmp::Ordering::Less
                             }
                         }
                     };
@@ -19998,9 +23967,9 @@ fn kern_minmax_f_values<T: Copy, F: Fn(T) -> Option<f64>>(
                         None => true,
                         Some(cur) => {
                             if is_max {
-                                v > cur
+                                crate::sql::expr::cmp_f64_pg(v, cur) == std::cmp::Ordering::Greater
                             } else {
-                                v < cur
+                                crate::sql::expr::cmp_f64_pg(v, cur) == std::cmp::Ordering::Less
                             }
                         }
                     };
@@ -20010,16 +23979,16 @@ fn kern_minmax_f_values<T: Copy, F: Fn(T) -> Option<f64>>(
                 }
             }
         }
-        if let Some(c) = best.filter(|v| !v.is_nan()) {
+        if let Some(c) = best {
             match acc_at(accs, di)? {
                 Acc::MinMaxF(cur_best, mx) => {
                     let replace = match cur_best {
                         None => true,
                         Some(cur) => {
                             if *mx {
-                                c > *cur
+                                crate::sql::expr::cmp_f64_pg(c, *cur) == std::cmp::Ordering::Greater
                             } else {
-                                c < *cur
+                                crate::sql::expr::cmp_f64_pg(c, *cur) == std::cmp::Ordering::Less
                             }
                         }
                     };
@@ -20043,9 +24012,9 @@ fn kern_minmax_f_values<T: Copy, F: Fn(T) -> Option<f64>>(
                         None => true,
                         Some(cur) => {
                             if *is_max {
-                                v > *cur
+                                crate::sql::expr::cmp_f64_pg(v, *cur) == std::cmp::Ordering::Greater
                             } else {
-                                v < *cur
+                                crate::sql::expr::cmp_f64_pg(v, *cur) == std::cmp::Ordering::Less
                             }
                         }
                     };
@@ -20192,16 +24161,19 @@ fn kern_welford<F: Fn(usize) -> Option<f64>>(
             continue;
         }
         let Some(x) = get(i) else { continue };
-        if !x.is_finite() {
-            continue;
-        }
         let gid = gid_at(gids, i);
         let slot = di + gid * stride;
         let acc = acc_at(accs, slot)?;
         match acc {
             Acc::Welford {
-                n, mean, m2, shift, ..
-            } => welford_push(n, mean, m2, shift, x),
+                n,
+                mean,
+                m2,
+                sum_x,
+                nonfinite,
+                overflow,
+                ..
+            } => welford_push(n, mean, m2, sum_x, nonfinite, overflow, x),
             _ => return Err(internal_err("stddev/variance accumulator mismatch")),
         }
     }
@@ -20222,11 +24194,8 @@ fn apply_kernel(
     dict: &SymSnapshot,
 ) -> Result<()> {
     match def.func {
-        AggFunc::WAvg | AggFunc::VWap | AggFunc::WeightedSum => match (arg, extra, accs.get(di)) {
-            (Some(a), Some(b), Some(Acc::WFloat { .. })) => {
-                kern_wfloat(a, b, accs, di, stride, gids, mask, len)
-            }
-            (Some(a), Some(b), Some(Acc::WNum { .. })) => kern_wnum(
+        AggFunc::WAvg | AggFunc::VWap | AggFunc::WeightedSum => match (arg, extra) {
+            (Some(a), Some(b)) if matches!(def.ty, SqlType::Numeric(_)) => kern_wnum(
                 |i| match (wnum_dec(a, i), wnum_dec(b, i)) {
                     (Some(Ok(w)), Some(Ok(v))) => Some(Ok((w, v))),
                     (Some(Err(e)), _) | (_, Some(Err(e))) => Some(Err(e)),
@@ -20239,6 +24208,7 @@ fn apply_kernel(
                 mask,
                 len,
             ),
+            (Some(a), Some(b)) => kern_wfloat(a, b, accs, di, stride, gids, mask, len),
             _ => Err(internal_err("weighted aggregate argument shape changed")),
         },
         AggFunc::Count if def.star => kern_count_star(accs, di, stride, gids, mask, len),
@@ -20583,7 +24553,7 @@ fn apply_kernel(
             Some(Acc::MinMaxF(..)) => match arg {
                 Some(ArgCol::F(F64Col::Slice(s))) => kern_minmax_f_values(
                     s,
-                    |v: f64| (!v.is_nan()).then_some(v),
+                    |v: f64| (!rel_float_is_null(v)).then_some(v),
                     accs,
                     di,
                     stride,
@@ -20665,7 +24635,7 @@ fn apply_kernel(
                 ),
                 Some(ArgCol::F(F64Col::Slice(s))) => kern_minmax_i_values(
                     s,
-                    |v: f64| (!v.is_nan()).then_some(v as i64),
+                    |v: f64| (!rel_float_is_null(v)).then_some(v as i64),
                     accs,
                     di,
                     stride,
@@ -20719,6 +24689,16 @@ enum KeyCol<'a> {
     F(F64Col<'a>),
     B(BoolCol<'a>),
     Text(&'a [Option<String>]),
+    /// Fixed-tier numeric coefficients at the column scale
+    /// (`NUMERIC8_NULL` / `NUMERIC16_NULL` are NULL). The scale is
+    /// constant per vector, so the coefficient alone is an exact
+    /// within-chunk group identity.
+    Num8(&'a [i64], i32),
+    Num16(&'a [i128], i32),
+    /// Materialised exact decimals (`None` is NULL); scales may
+    /// vary row to row, so grouping keys on the value-normalised
+    /// `(coeff, scale)` pair (see `num_gid_key`).
+    NumDec(&'a [Option<Decimal>]),
     Any(&'a Vector<'a>),
 }
 
@@ -20727,6 +24707,10 @@ fn key_col<'a>(v: &'a Vector<'a>) -> KeyCol<'a> {
         Vector::SymbolSlice(s) => KeyCol::Sym(s),
         Vector::TextVec(s) => KeyCol::Text(s),
         Vector::TextSlice(s) => KeyCol::Text(s),
+        Vector::Numeric8Slice { coeff, scale } => KeyCol::Num8(coeff, *scale),
+        Vector::Numeric16Slice { coeff, scale } => KeyCol::Num16(coeff, *scale),
+        Vector::NumericVec(s) => KeyCol::NumDec(s),
+        Vector::NumericOptSlice(s) => KeyCol::NumDec(s),
         _ => {
             if let Some(c) = i64_col(v) {
                 KeyCol::I(c)
@@ -20747,7 +24731,7 @@ impl KeyCol<'_> {
     fn try_word(&self, i: usize, dict: &SymSnapshot) -> Option<(u64, bool)> {
         match self {
             KeyCol::Sym(s) => match s.get(i) {
-                Some(&idx) if canon_symbol(idx, dict.len()) != SYMBOL_NULL => {
+                Some(&idx) if canon_symbol(idx, dict) != SYMBOL_NULL => {
                     Some((u64::from(idx), false))
                 }
                 _ => Some((0, true)),
@@ -20764,6 +24748,15 @@ impl KeyCol<'_> {
                 Some(b) => Some((u64::from(b), false)),
                 None => Some((0, true)),
             },
+            // 8-byte-tier coefficients pack losslessly (the column
+            // scale is fixed); 16-byte coefficients and materialised
+            // decimals decline and use their dedicated single-key /
+            // canonical-text paths in `compute_gids`.
+            KeyCol::Num8(s, _) => match s.get(i) {
+                Some(&v) if v != NUMERIC8_NULL => Some((v as u64, false)),
+                _ => Some((0, true)),
+            },
+            KeyCol::Num16(..) | KeyCol::NumDec(_) => None,
             KeyCol::Text(_) => None,
             KeyCol::Any(v) => match v.get_scalar(i, dict) {
                 ScalarRef::Null => Some((0, true)),
@@ -20771,7 +24764,7 @@ impl KeyCol<'_> {
                 ScalarRef::Float(f) => Some((f64_key_word(f), false)),
                 ScalarRef::Bool(b) => Some((u64::from(b), false)),
                 ScalarRef::Symbol(idx) => {
-                    if canon_symbol(idx, dict.len()) != SYMBOL_NULL {
+                    if canon_symbol(idx, dict) != SYMBOL_NULL {
                         Some((u64::from(idx), false))
                     } else {
                         Some((0, true))
@@ -20794,7 +24787,7 @@ impl KeyCol<'_> {
     fn key_text(&self, i: usize, dict: &SymSnapshot) -> String {
         match self {
             KeyCol::Sym(s) => match s.get(i) {
-                Some(&idx) if canon_symbol(idx, dict.len()) != SYMBOL_NULL => {
+                Some(&idx) if canon_symbol(idx, dict) != SYMBOL_NULL => {
                     format!("s:{}", dict.get_str(idx).unwrap_or("<unknown>"))
                 }
                 _ => "n".to_string(),
@@ -20808,13 +24801,71 @@ impl KeyCol<'_> {
             KeyCol::B(c) => c
                 .get(i)
                 .map_or_else(|| "n".to_string(), |b| format!("b:{b}")),
+            KeyCol::Num8(s, scale) => match s.get(i) {
+                Some(&v) if v != NUMERIC8_NULL => {
+                    format!("d:{}", Decimal::from_coeff8(v, *scale).canonical_key())
+                }
+                _ => "n".to_string(),
+            },
+            KeyCol::Num16(s, scale) => match s.get(i) {
+                Some(&v) if v != NUMERIC16_NULL => {
+                    format!("d:{}", Decimal::from_coeff16(v, *scale).canonical_key())
+                }
+                _ => "n".to_string(),
+            },
+            KeyCol::NumDec(s) => match s.get(i) {
+                Some(Some(d)) => format!("d:{}", d.canonical_key()),
+                _ => "n".to_string(),
+            },
             KeyCol::Text(t) => t
                 .get(i)
                 .and_then(|o| o.as_ref())
                 .map_or_else(|| "n".to_string(), |s| format!("t:{s}")),
-            KeyCol::Any(v) => format!("v:{:?}", v.get_value(i, dict)),
+            // Exact numerics key by value, not representation: the
+            // `Debug` form would split `1.0` from `1.00` into two
+            // groups. Everything else keeps the Debug rendering.
+            KeyCol::Any(v) => match v.get_value(i, dict) {
+                Value::Numeric(d) => format!("d:{}", d.canonical_key()),
+                // Float keys fold -0.0 into 0.0 and every NaN payload
+                // into the canonical bits, as the packed paths do;
+                // the `Debug` form would split both.
+                Value::Float(f) => format!("f:{}", f64_key_word(f)),
+                value => format!("v:{value:?}"),
+            },
         }
     }
+}
+
+/// Within-chunk identity of a materialised exact-decimal group
+/// key: the value-normalised `(coeff, scale)` for tier values that
+/// fit i128 (trailing decimal zeros stripped, so `1.0`, `1.00` and
+/// `1e2`-style spellings of one value share a key), falling back to
+/// the canonical string for `Big`/special values. Cross-chunk
+/// merging still goes through [`KeyVal::Numeric`] canonical keys.
+#[derive(Clone, PartialEq, Eq, Hash)]
+enum NumGidKey {
+    I(i128, i32),
+    S(String),
+}
+
+fn num_gid_key(d: &Decimal) -> NumGidKey {
+    if d.is_special() {
+        return NumGidKey::S(d.canonical_key());
+    }
+    if d.is_zero() {
+        return NumGidKey::I(0, 0);
+    }
+    let mut coeff = match d {
+        Decimal::Small { coeff, .. } => i128::from(*coeff),
+        Decimal::Wide { coeff, .. } => *coeff,
+        _ => return NumGidKey::S(d.canonical_key()),
+    };
+    let mut scale = d.scale();
+    while coeff % 10 == 0 {
+        coeff /= 10;
+        scale -= 1;
+    }
+    NumGidKey::I(coeff, scale)
 }
 
 struct GidResult {
@@ -20882,7 +24933,8 @@ fn compute_gids(
     // array, no hashing at all.
     if nkeys == 1 {
         if let KeyCol::Sym(slice) = &keycols[0] {
-            if dict.len() <= DENSE_SYMBOL_LIMIT
+            if !dict.is_dual()
+                && dict.len() <= DENSE_SYMBOL_LIMIT
                 && dict.len() <= len.saturating_mul(4).saturating_add(8192)
             {
                 let dict_len = dict.len();
@@ -20892,7 +24944,7 @@ fn compute_gids(
                         continue;
                     }
                     let raw = slice.get(i).copied().unwrap_or(SYMBOL_NULL);
-                    let slot = if canon_symbol(raw, dict_len) != SYMBOL_NULL {
+                    let slot = if canon_symbol(raw, dict) != SYMBOL_NULL {
                         raw as usize
                     } else {
                         dict_len
@@ -20913,7 +24965,10 @@ fn compute_gids(
 
         // Single text-ish key over a materialized text vector or a
         // constant: probe with `&str`, clone the string only on miss.
-        let textish = matches!(plan.group_by[0].ty(), SqlType::Text | SqlType::Symbol);
+        let textish = matches!(
+            plan.group_by[0].ty(),
+            SqlType::Text | SqlType::Symbol | SqlType::TypedText(_, _)
+        );
         if textish {
             match &keycols[0] {
                 KeyCol::Text(values) => {
@@ -20961,7 +25016,6 @@ fn compute_gids(
 
     // Single-word packed path (custom open-addressing table).
     if nkeys == 1 {
-        let dict_len = dict.len();
         match &keycols[0] {
             KeyCol::I(I64Col::Slice(s)) => {
                 gid_pass_single_words(
@@ -20981,8 +25035,9 @@ fn compute_gids(
             KeyCol::F(F64Col::Slice(s)) => {
                 gid_pass_single_words(
                     s.iter().map(|&v| {
-                        if !v.is_nan() {
-                            (f64_key_word(v), false)
+                        let bits = v.to_bits();
+                        if bits != FLOAT_NULL_BITS {
+                            (f64_key_word_bits(bits), false)
                         } else {
                             (0, true)
                         }
@@ -20994,8 +25049,16 @@ fn compute_gids(
                 )?;
             }
             KeyCol::B(BoolCol::Slice(s)) => {
+                // `s` holds *stored* bytes (0=false, 1=true, BOOL_NULL=2).
+                // Decode through `bool_from_stored` so the NULL sentinel is
+                // grouped as NULL, never folded into `true` by `v != 0`.
+                // (A NULL group key must not match another NULL key in a
+                // join, exactly like every other typed NULL sentinel.)
                 gid_pass_single_words(
-                    s.iter().map(|&v| (u64::from(v != 0), false)),
+                    s.iter().map(|&v| match crate::types::bool_from_stored(v) {
+                        Some(b) => (u64::from(b), false),
+                        None => (0, true),
+                    }),
                     mask,
                     len,
                     &mut gids,
@@ -21005,7 +25068,7 @@ fn compute_gids(
             KeyCol::Sym(s) => {
                 gid_pass_single_words(
                     s.iter().map(|&idx| {
-                        if canon_symbol(idx, dict_len) != SYMBOL_NULL {
+                        if canon_symbol(idx, dict) != SYMBOL_NULL {
                             (u64::from(idx), false)
                         } else {
                             (0, true)
@@ -21016,6 +25079,84 @@ fn compute_gids(
                     &mut gids,
                     &mut reps,
                 )?;
+            }
+            KeyCol::Num8(s, _) => {
+                gid_pass_single_words(
+                    s.iter().map(|&v| {
+                        if v != NUMERIC8_NULL {
+                            (v as u64, false)
+                        } else {
+                            (0, true)
+                        }
+                    }),
+                    mask,
+                    len,
+                    &mut gids,
+                    &mut reps,
+                )?;
+            }
+            KeyCol::Num16(s, _) => {
+                // The column scale is fixed, so the i128 coefficient
+                // itself is the exact group identity.
+                let mut map: FxHashMap<i128, u32> = fx_map_with_capacity(len.clamp(16, 8192));
+                let mut null_gid: Option<u32> = None;
+                for i in 0..len {
+                    if !kept(mask, i) {
+                        continue;
+                    }
+                    match s.get(i) {
+                        Some(&v) if v != NUMERIC16_NULL => match map.entry(v) {
+                            MapEntry::Occupied(e) => gids[i] = *e.get(),
+                            MapEntry::Vacant(e) => {
+                                let gid = next_gid(reps.len())?;
+                                e.insert(gid);
+                                reps.push(i);
+                                gids[i] = gid;
+                            }
+                        },
+                        _ => match null_gid {
+                            Some(gid) => gids[i] = gid,
+                            None => {
+                                let gid = next_gid(reps.len())?;
+                                null_gid = Some(gid);
+                                reps.push(i);
+                                gids[i] = gid;
+                            }
+                        },
+                    }
+                }
+            }
+            KeyCol::NumDec(s) => {
+                let mut map: FxHashMap<NumGidKey, u32> = fx_map_with_capacity(len.clamp(16, 8192));
+                let mut null_gid: Option<u32> = None;
+                for i in 0..len {
+                    if !kept(mask, i) {
+                        continue;
+                    }
+                    match s.get(i) {
+                        Some(Some(d)) => {
+                            let key = num_gid_key(d);
+                            match map.entry(key) {
+                                MapEntry::Occupied(e) => gids[i] = *e.get(),
+                                MapEntry::Vacant(e) => {
+                                    let gid = next_gid(reps.len())?;
+                                    e.insert(gid);
+                                    reps.push(i);
+                                    gids[i] = gid;
+                                }
+                            }
+                        }
+                        _ => match null_gid {
+                            Some(gid) => gids[i] = gid,
+                            None => {
+                                let gid = next_gid(reps.len())?;
+                                null_gid = Some(gid);
+                                reps.push(i);
+                                gids[i] = gid;
+                            }
+                        },
+                    }
+                }
             }
             _ => {
                 // A non-packable single key (text/exact numeric from a
@@ -21214,14 +25355,16 @@ enum AggMode {
 }
 
 fn is_textish_key(e: &Expr) -> bool {
-    matches!(e.ty(), SqlType::Text | SqlType::Symbol)
-        && !matches!(
-            e,
-            Expr::Column {
-                ty: SqlType::Symbol,
-                ..
-            }
-        )
+    matches!(
+        e.ty(),
+        SqlType::Text | SqlType::Symbol | SqlType::TypedText(_, _)
+    ) && !matches!(
+        e,
+        Expr::Column {
+            ty: SqlType::Symbol,
+            ..
+        }
+    )
 }
 
 /// Static typed/generic routing for one aggregate query. The generic
@@ -21255,7 +25398,10 @@ fn agg_mode(plan: &SelectPlan) -> AggMode {
     }
     if plan.aggregates.iter().any(|d| {
         matches!(d.func, AggFunc::Min | AggFunc::Max)
-            && matches!(d.ty, SqlType::Text | SqlType::Symbol)
+            && matches!(
+                d.ty,
+                SqlType::Text | SqlType::Symbol | SqlType::TypedText(_, _)
+            )
     }) {
         return AggMode::Generic;
     }
@@ -21269,14 +25415,12 @@ fn agg_mode(plan: &SelectPlan) -> AggMode {
     if plan.aggregates.iter().any(|d| !numeric_typed_ok_or_expr(d)) {
         return AggMode::Generic;
     }
-    // Numeric group keys have no packed-word representation (F16
-    // coefficients exceed u64, cross-scale keys need canonical
-    // decimals); the generic path keys them by canonical string.
-    if plan
-        .group_by
-        .iter()
-        .any(|e| matches!(e.ty(), SqlType::Numeric(_) | SqlType::Uuid))
-    {
+    // Numeric group keys run the typed path: `compute_gids` keys them
+    // by exact fixed-tier coefficients (Num8 packed word, Num16
+    // coefficient) or by value-normalised materialised decimals, and
+    // cross-chunk merging canonicalises through `KeyVal`. UUID keys
+    // still decline (no packed-word representation).
+    if plan.group_by.iter().any(|e| e.ty() == SqlType::Uuid) {
         return AggMode::Generic;
     }
     if plan.group_by.len() > 4 {
@@ -21553,55 +25697,55 @@ fn kern_fused_float_slice(
     let mut best_max: Option<f64> = None;
     let (chunks, remainder) = slice.as_chunks::<4>();
     for &[a, b, c, d] in chunks {
-        if !a.is_nan() {
+        if !rel_float_is_null(a) {
             s0.push(a);
             n0 += 1;
-            if best_min.is_none_or(|cur| a < cur) {
+            if best_min.is_none_or(|cur| cur.is_nan() || a < cur) {
                 best_min = Some(a);
             }
-            if best_max.is_none_or(|cur| a > cur) {
+            if best_max.is_none_or(|cur| a.is_nan() || a > cur) {
                 best_max = Some(a);
             }
         }
-        if !b.is_nan() {
+        if !rel_float_is_null(b) {
             s1.push(b);
             n1 += 1;
-            if best_min.is_none_or(|cur| b < cur) {
+            if best_min.is_none_or(|cur| cur.is_nan() || b < cur) {
                 best_min = Some(b);
             }
-            if best_max.is_none_or(|cur| b > cur) {
+            if best_max.is_none_or(|cur| b.is_nan() || b > cur) {
                 best_max = Some(b);
             }
         }
-        if !c.is_nan() {
+        if !rel_float_is_null(c) {
             s2.push(c);
             n2 += 1;
-            if best_min.is_none_or(|cur| c < cur) {
+            if best_min.is_none_or(|cur| cur.is_nan() || c < cur) {
                 best_min = Some(c);
             }
-            if best_max.is_none_or(|cur| c > cur) {
+            if best_max.is_none_or(|cur| c.is_nan() || c > cur) {
                 best_max = Some(c);
             }
         }
-        if !d.is_nan() {
+        if !rel_float_is_null(d) {
             s3.push(d);
             n3 += 1;
-            if best_min.is_none_or(|cur| d < cur) {
+            if best_min.is_none_or(|cur| cur.is_nan() || d < cur) {
                 best_min = Some(d);
             }
-            if best_max.is_none_or(|cur| d > cur) {
+            if best_max.is_none_or(|cur| d.is_nan() || d > cur) {
                 best_max = Some(d);
             }
         }
     }
     for &v in remainder {
-        if !v.is_nan() {
+        if !rel_float_is_null(v) {
             s0.push(v);
             n0 += 1;
-            if best_min.is_none_or(|cur| v < cur) {
+            if best_min.is_none_or(|cur| cur.is_nan() || v < cur) {
                 best_min = Some(v);
             }
-            if best_max.is_none_or(|cur| v > cur) {
+            if best_max.is_none_or(|cur| v.is_nan() || v > cur) {
                 best_max = Some(v);
             }
         }
@@ -21743,13 +25887,13 @@ fn f64_slice_stats(s: &[f64]) -> (CompensatedSum, u64, Option<f64>, Option<f64>)
     let mut mx: Option<f64> = None;
     macro_rules! take {
         ($v:expr, $s:ident, $n:ident) => {
-            if !$v.is_nan() {
+            if !rel_float_is_null($v) {
                 $s.push($v);
                 $n += 1;
-                if mn.is_none_or(|c| $v < c) {
+                if mn.is_none_or(|c| c.is_nan() || $v < c) {
                     mn = Some($v);
                 }
-                if mx.is_none_or(|c| $v > c) {
+                if mx.is_none_or(|c| $v.is_nan() || $v > c) {
                     mx = Some($v);
                 }
             }
@@ -21885,7 +26029,7 @@ fn kern_grouped_runs(
                 let n = match &cnt {
                     Cnt::F(s) => s
                         .get(range.clone())
-                        .map_or(0, |v| v.iter().filter(|x| !x.is_nan()).count())
+                        .map_or(0, |v| v.iter().filter(|x| !rel_float_is_null(**x)).count())
                         as u64,
                     Cnt::I(s) => s
                         .get(range.clone())
@@ -22236,7 +26380,7 @@ fn kern_grouped_runs(
                 for &(gid, ref range) in runs {
                     let mut cand: Option<i64> = None;
                     for &v in s.get(range.clone()).unwrap_or(&[]) {
-                        if !v.is_nan() {
+                        if !rel_float_is_null(v) {
                             let c = v as i64;
                             let replace = match cand {
                                 None => true,
@@ -22294,7 +26438,7 @@ fn run_agg_chunk_typed(plan: &SelectPlan, chunk: &ChunkView<'_>) -> Result<Typed
 
     let mut group_vecs = Vec::with_capacity(plan.group_by.len());
     for expr in &plan.group_by {
-        group_vecs.push(eval_expr(expr, chunk)?);
+        group_vecs.push(eval_expr_for_rows(expr, chunk, &|i| kept(mask_ref, i))?);
     }
     let mut arg_vecs: Vec<Option<Vector<'_>>> = Vec::with_capacity(stride);
     // Fused `sum(col * col)` / `avg(col * col)` over float slices (see
@@ -22358,7 +26502,9 @@ fn run_agg_chunk_typed(plan: &SelectPlan, chunk: &ChunkView<'_>) -> Result<Typed
                     arg_vecs.push(None);
                 } else {
                     match &def.arg {
-                        Some(arg) => arg_vecs.push(Some(eval_expr(arg, chunk)?)),
+                        Some(arg) => arg_vecs.push(Some(eval_expr_for_rows(arg, chunk, &|i| {
+                            kept(mask_ref, i)
+                        })?)),
                         None => arg_vecs.push(None),
                     }
                 }
@@ -22371,7 +26517,9 @@ fn run_agg_chunk_typed(plan: &SelectPlan, chunk: &ChunkView<'_>) -> Result<Typed
     let mut extra_vecs: Vec<Option<Vector<'_>>> = Vec::with_capacity(stride);
     for def in &plan.aggregates {
         match def.extra_args.first() {
-            Some(extra) => extra_vecs.push(Some(eval_expr(extra, chunk)?)),
+            Some(extra) => extra_vecs.push(Some(eval_expr_for_rows(extra, chunk, &|i| {
+                kept(mask_ref, i)
+            })?)),
             None => extra_vecs.push(None),
         }
     }
@@ -22533,7 +26681,8 @@ fn run_agg_chunk_typed(plan: &SelectPlan, chunk: &ChunkView<'_>) -> Result<Typed
     };
     let dense_nslots: Option<usize> = sym_slice.and_then(|_| {
         let nslots = dict_len + 1;
-        if dict_len <= DENSE_SYMBOL_LIMIT
+        if !dict.is_dual()
+            && dict_len <= DENSE_SYMBOL_LIMIT
             && dict_len <= len.saturating_mul(4).saturating_add(8192)
             && nslots.saturating_mul(stride) <= DENSE_AGG_ACC_CAP
         {
@@ -22565,7 +26714,7 @@ fn run_agg_chunk_typed(plan: &SelectPlan, chunk: &ChunkView<'_>) -> Result<Typed
             }
             prefix_rows += 1;
             let raw = slice.get(i).copied().unwrap_or(SYMBOL_NULL);
-            let slot = if canon_symbol(raw, dict_len) != SYMBOL_NULL {
+            let slot = if canon_symbol(raw, dict) != SYMBOL_NULL {
                 raw as usize
             } else {
                 dict_len
@@ -22586,7 +26735,7 @@ fn run_agg_chunk_typed(plan: &SelectPlan, chunk: &ChunkView<'_>) -> Result<Typed
                     continue;
                 }
                 let raw = slice.get(i).copied().unwrap_or(SYMBOL_NULL);
-                let slot = if canon_symbol(raw, dict_len) != SYMBOL_NULL {
+                let slot = if canon_symbol(raw, dict) != SYMBOL_NULL {
                     raw as usize
                 } else {
                     dict_len
@@ -22609,7 +26758,7 @@ fn run_agg_chunk_typed(plan: &SelectPlan, chunk: &ChunkView<'_>) -> Result<Typed
                     continue;
                 }
                 let raw = slice.get(i).copied().unwrap_or(SYMBOL_NULL);
-                let slot = if canon_symbol(raw, dict_len) != SYMBOL_NULL {
+                let slot = if canon_symbol(raw, dict) != SYMBOL_NULL {
                     raw as usize
                 } else {
                     dict_len
@@ -22726,7 +26875,7 @@ fn run_agg_chunk_typed(plan: &SelectPlan, chunk: &ChunkView<'_>) -> Result<Typed
             let rep_key = if keycols.len() == 1 {
                 if let KeyCol::Sym(slice) = &keycols[0] {
                     let raw = slice.get(rep_row).copied().unwrap_or(SYMBOL_NULL);
-                    GroupKey::Sym(canon_symbol(raw, dict.len()))
+                    GroupKey::Sym(canon_symbol(raw, dict))
                 } else {
                     GroupKey::Vals(key_values.iter().map(KeyVal::of).collect())
                 }
@@ -22809,11 +26958,15 @@ fn run_row_chunk(plan: &SelectPlan, chunk: &ChunkView<'_>) -> Result<Vec<Entry>>
     let mask = where_mask(plan.where_expr.as_ref(), chunk)?;
     let mut proj_vectors = Vec::with_capacity(plan.projection.len());
     for item in &plan.projection {
-        proj_vectors.push(eval_expr(&item.expr, chunk)?);
+        proj_vectors.push(eval_expr_for_rows(&item.expr, chunk, &|i| {
+            mask.get(i).copied().unwrap_or(false)
+        })?);
     }
     let mut order_vectors = Vec::with_capacity(plan.order_by.len());
     for item in &plan.order_by {
-        order_vectors.push(eval_expr(&item.expr, chunk)?);
+        order_vectors.push(eval_expr_for_rows(&item.expr, chunk, &|i| {
+            mask.get(i).copied().unwrap_or(false)
+        })?);
     }
     let mut proj_slots: Vec<Option<(u32, Value)>> = vec![None; proj_vectors.len()];
     let mut order_slots: Vec<Option<(u32, Value)>> = vec![None; order_vectors.len()];
@@ -22879,7 +27032,11 @@ impl SymRank {
         let mut distinct: Vec<u32> = Vec::new();
         for row in 0..total {
             if let DirectKey::Sym(Some(id)) = flat[row * nk + col] {
-                if (id as usize) < dict_len {
+                // O(1) tag decode: tagged dual ids are
+                // >= 2^31 and must not be filtered by a raw bound,
+                // but `resolves_id` is exact for every snapshot kind
+                // without a locked `get_str` per row.
+                if dict.resolves_id(id) {
                     distinct.push(id);
                 }
             }
@@ -22895,7 +27052,7 @@ impl SymRank {
             }
         }
         texts.sort_unstable_by(|a, b| a.0.cmp(b.0));
-        if dict_len <= 8_000_000 {
+        if !dict.is_dual() && dict_len <= 8_000_000 {
             let mut dense = vec![u32::MAX; dict_len];
             for (pos, &(_, id)) in texts.iter().enumerate() {
                 dense[id as usize] = pos as u32;
@@ -22920,6 +27077,15 @@ impl SymRank {
 /// Symbol ids -> dictionary-carrying result column: copies the
 /// `u32` ids only (no per-row string allocation, no dictionary
 /// locks); text resolves on demand from the snapshot arena.
+/// Resolve one symbol id into owned text (`SYMBOL_NULL` -> NULL).
+fn decode_symbol_text(id: u32, dict: &SymSnapshot) -> Option<String> {
+    if id == SYMBOL_NULL {
+        None
+    } else {
+        dict.get_str(id).map(|s| s.to_string())
+    }
+}
+
 fn symbol_slice_to_column(s: &[u32], dict: &SymSnapshot) -> ResultColumn {
     ResultColumn::from_symbol_ids(
         s.iter()
@@ -22935,7 +27101,10 @@ fn vector_to_result_column(
     len: usize,
     dict: &SymSnapshot,
 ) -> ResultColumn {
-    let expected_text = matches!(ty, SqlType::Symbol | SqlType::Text | SqlType::Null);
+    let expected_text = matches!(
+        ty,
+        SqlType::Symbol | SqlType::Text | SqlType::TypedText(_, _) | SqlType::Null
+    );
     let col = match v {
         Vector::Const(value) => {
             let mut col = ResultColumn::empty_for_type(ty);
@@ -22947,7 +27116,11 @@ fn vector_to_result_column(
             }
             return col;
         }
-        Vector::BoolSlice(s) => ResultColumn::Bool(s.iter().map(|&b| Some(b != 0)).collect()),
+        Vector::BoolSlice(s) => ResultColumn::Bool(
+            s.iter()
+                .map(|&b| crate::types::bool_from_stored(b))
+                .collect(),
+        ),
         Vector::BoolVec(s) => ResultColumn::Bool(s.clone()),
         Vector::BoolOptSlice(s) => ResultColumn::Bool(s.to_vec()),
         Vector::ShortSlice(s) => ResultColumn::Short(
@@ -22973,7 +27146,13 @@ fn vector_to_result_column(
         ),
         Vector::FloatSlice(s) => ResultColumn::Float(
             s.iter()
-                .map(|&x| if x.is_nan() { None } else { Some(x) })
+                .map(|&x| {
+                    if rel_float_is_null(x) {
+                        None
+                    } else {
+                        Some(rel_float_read(x))
+                    }
+                })
                 .collect(),
         ),
         Vector::FloatVec(s) => ResultColumn::Float(s.clone()),
@@ -23188,7 +27367,9 @@ fn run_row_chunk_direct(plan: &SelectPlan, chunk: &ChunkView<'_>) -> Result<Dire
     let t1 = prof.then(std::time::Instant::now);
     let mut cols: Vec<ResultColumn> = Vec::with_capacity(plan.projection.len());
     for item in &plan.projection {
-        let v = eval_expr(&item.expr, chunk)?;
+        let v = eval_expr_for_rows(&item.expr, chunk, &|i| {
+            mask.get(i).copied().unwrap_or(false)
+        })?;
         let mut col = vector_to_result_column(&v, item.expr.ty(), chunk.len, chunk.dict);
         if !all_keep {
             compact_result_column(&mut col, &mask, kept);
@@ -23200,7 +27381,9 @@ fn run_row_chunk_direct(plan: &SelectPlan, chunk: &ChunkView<'_>) -> Result<Dire
     if !plan.order_by.is_empty() {
         let mut order_vectors = Vec::with_capacity(plan.order_by.len());
         for item in &plan.order_by {
-            order_vectors.push(eval_expr(&item.expr, chunk)?);
+            order_vectors.push(eval_expr_for_rows(&item.expr, chunk, &|i| {
+                mask.get(i).copied().unwrap_or(false)
+            })?);
         }
         keys.reserve(kept * order_vectors.len());
         let mut order_slots: Vec<Option<(u32, Value)>> = vec![None; order_vectors.len()];
@@ -23954,20 +28137,21 @@ fn run_agg_chunk(plan: &SelectPlan, chunk: &ChunkView<'_>) -> Result<AggChunk> {
     let dict = chunk.dict;
     let mask = where_mask(plan.where_expr.as_ref(), chunk)?;
 
+    let keep_mask = |i: usize| mask.get(i).copied().unwrap_or(false);
     let mut group_vectors = Vec::with_capacity(plan.group_by.len());
     for expr in &plan.group_by {
-        group_vectors.push(eval_expr(expr, chunk)?);
+        group_vectors.push(eval_expr_for_rows(expr, chunk, &keep_mask)?);
     }
     let mut arg_vectors: Vec<Vec<Option<super::expr::Vector<'_>>>> =
         Vec::with_capacity(plan.aggregates.len());
     for def in &plan.aggregates {
         let mut vectors = Vec::with_capacity(1 + def.extra_args.len());
         match &def.arg {
-            Some(arg) => vectors.push(Some(eval_expr(arg, chunk)?)),
+            Some(arg) => vectors.push(Some(eval_expr_for_rows(arg, chunk, &keep_mask)?)),
             None => vectors.push(None),
         }
         for extra in &def.extra_args {
-            vectors.push(Some(eval_expr(extra, chunk)?));
+            vectors.push(Some(eval_expr_for_rows(extra, chunk, &keep_mask)?));
         }
         arg_vectors.push(vectors);
     }
@@ -23977,7 +28161,7 @@ fn run_agg_chunk(plan: &SelectPlan, chunk: &ChunkView<'_>) -> Result<AggChunk> {
     for def in &plan.aggregates {
         let mut vecs = Vec::with_capacity(def.order_by.len());
         for o in &def.order_by {
-            vecs.push(eval_expr(&o.expr, chunk)?);
+            vecs.push(eval_expr_for_rows(&o.expr, chunk, &keep_mask)?);
         }
         order_vectors.push(vecs);
     }
@@ -25229,6 +29413,21 @@ fn try_order_stats_direct<'a>(
     Ok(Some(entries_to_result_set(plan, entries)?))
 }
 
+/// Collect parallel per-task results with deterministic error
+/// precedence: when several chunks fail, the error from the
+/// earliest task in scan order wins (matching sequential-scan
+/// semantics), instead of whichever rayon task finished first.
+/// (Rayon's `collect::<Result<Vec<_>>>` error choice across tasks
+/// is scheduling-dependent, which made multi-segment queries with
+/// different per-segment errors return different errors run to run.)
+fn collect_first_error<T>(results: Vec<Result<T>>) -> Result<Vec<T>> {
+    let mut out = Vec::with_capacity(results.len());
+    for r in results {
+        out.push(r?);
+    }
+    Ok(out)
+}
+
 fn run_select<'a>(
     plan: &'a SelectPlan,
     sources: &[PartitionSource<'a>],
@@ -25455,7 +29654,7 @@ fn run_select<'a>(
     };
 
     let zone = super::tz::current_zone();
-    let outputs: Vec<TaskOutput> = tasks
+    let collected: Vec<Result<TaskOutput>> = tasks
         .par_iter()
         .map(|task| {
             let _zone_guard = super::tz::enter_zone_value(zone);
@@ -25470,7 +29669,8 @@ fn run_select<'a>(
             }
             Ok(out)
         })
-        .collect::<Result<Vec<TaskOutput>>>()?;
+        .collect();
+    let outputs: Vec<TaskOutput> = collect_first_error(collected)?;
 
     // Disk column-pruning evidence (first-open order across partitions).
     if plan.table.is_some() {
@@ -26241,6 +30441,7 @@ pub fn execute_query(
         }
         QueryPlan::Union(union) => execute_union(engine, union, dict, now_ns, stats),
         QueryPlan::SetOp(setop) => execute_setop(engine, setop, dict, now_ns, stats),
+        QueryPlan::Values(values) => execute_values(engine, values, dict, now_ns, stats),
     }
 }
 
@@ -26272,11 +30473,11 @@ fn relcol_matches_ty(col: &RelCol, ty: SqlType) -> bool {
             | (RelCol::Timestamp(_), SqlType::Timestamp)
             | (
                 RelCol::Symbol(_),
-                SqlType::Symbol | SqlType::Text | SqlType::Null
+                SqlType::Symbol | SqlType::Text | SqlType::TypedText(_, _) | SqlType::Null
             )
             | (
                 RelCol::Text(_),
-                SqlType::Symbol | SqlType::Text | SqlType::Null
+                SqlType::Symbol | SqlType::Text | SqlType::TypedText(_, _) | SqlType::Null
             )
             | (RelCol::Numeric(_), SqlType::Numeric(_))
             | (RelCol::Uuid(_), SqlType::Uuid)
@@ -26337,11 +30538,13 @@ fn relcol_to_result_column(
                 })?)
             }
             (RelCol::Float(v), SqlType::Float) => {
+                // Canonical NaN bits = NULL; an escaped computed
+                // NaN is a genuine value.
                 ResultColumn::Float(convert_slice_checked(v, n, cancel, |&x| {
-                    if x.is_nan() {
+                    if rel_float_is_null(x) {
                         None
                     } else {
-                        Some(x)
+                        Some(rel_float_read(x))
                     }
                 })?)
             }
@@ -26396,12 +30599,14 @@ fn relcol_to_result_column(
                 }
                 ResultColumn::Int(out)
             }
+            // The branch side widened f32 results as SqlType::Real (R2
+            // parameter typing); keep that arm alongside main's f64 Float.
             (RelCol::Float(v), SqlType::Real) => {
                 ResultColumn::Real(convert_slice_checked(v, n, cancel, |&x| {
-                    if x.is_nan() {
+                    if rel_float_is_null(x) {
                         None
                     } else {
-                        Some(x as f32)
+                        Some(rel_float_read(x) as f32)
                     }
                 })?)
             }
@@ -26441,7 +30646,12 @@ fn relcol_to_result_column(
                     }
                 })?)
             }
-            (RelCol::Symbol(v), SqlType::Symbol | SqlType::Text | SqlType::Null) => {
+            // TypedText carries the wire OID/typmod (R6/R7); it is backed
+            // by a Symbol/Text column just like the untyped variants.
+            (
+                RelCol::Symbol(v),
+                SqlType::Symbol | SqlType::Text | SqlType::TypedText(_, _) | SqlType::Null,
+            ) => {
                 ResultColumn::from_symbol_ids(
                     convert_slice_checked(v, n, cancel, |&x| {
                         if x == SYMBOL_NULL {
@@ -26453,9 +30663,10 @@ fn relcol_to_result_column(
                     dict,
                 )
             }
-            (RelCol::Text(v), SqlType::Symbol | SqlType::Text | SqlType::Null) => {
-                ResultColumn::Text(convert_slice_checked(v, n, cancel, |s| s.clone())?)
-            }
+            (
+                RelCol::Text(v),
+                SqlType::Symbol | SqlType::Text | SqlType::TypedText(_, _) | SqlType::Null,
+            ) => ResultColumn::Text(convert_slice_checked(v, n, cancel, |s| s.clone())?),
             (RelCol::Numeric(v), SqlType::Numeric(_)) => {
                 ResultColumn::Numeric(convert_slice_checked(v, n, cancel, |v| v.clone())?)
             }
@@ -26490,10 +30701,23 @@ fn relcol_key_cmp(
             (va.is_none(), vb.is_none(), va.cmp(&vb))
         }
         RelCol::Float(v) => {
-            let va = v.get(a).copied().filter(|x| !x.is_nan());
-            let vb = v.get(b).copied().filter(|x| !x.is_nan());
+            let va = v.get(a).copied().filter(|x| !rel_float_is_null(*x));
+            let vb = v.get(b).copied().filter(|x| !rel_float_is_null(*x));
+            // PostgreSQL ordering: NaN is greater than every
+            // non-NaN value and equal to itself (a computed NaN in
+            // the column is a value, not a NULL).
             let ord = match (va, vb) {
-                (Some(x), Some(y)) => x.partial_cmp(&y).unwrap_or(Ordering::Equal),
+                (Some(x), Some(y)) => {
+                    if x.is_nan() && y.is_nan() {
+                        Ordering::Equal
+                    } else if x.is_nan() {
+                        Ordering::Greater
+                    } else if y.is_nan() {
+                        Ordering::Less
+                    } else {
+                        x.partial_cmp(&y).unwrap_or(Ordering::Equal)
+                    }
+                }
                 _ => Ordering::Equal,
             };
             (va.is_none(), vb.is_none(), ord)
@@ -26624,8 +30848,8 @@ fn rel_slice_ordered_f64(
             check_token(cancel)?;
         }
         let (a, b) = (w[0], w[1]);
-        let a_null = a.is_nan();
-        let b_null = b.is_nan();
+        let a_null = rel_float_is_null(a);
+        let b_null = rel_float_is_null(b);
         match (a_null, b_null) {
             (true, true) => {}
             (true, false) => {
@@ -26639,11 +30863,26 @@ fn rel_slice_ordered_f64(
                 }
             }
             (false, false) => {
-                if item.desc {
-                    if b > a {
-                        return Ok(false);
+                // NaN is the greatest value (PostgreSQL ordering).
+                let bad = if a.is_nan() || b.is_nan() {
+                    let ord = if a.is_nan() && b.is_nan() {
+                        std::cmp::Ordering::Equal
+                    } else if a.is_nan() {
+                        std::cmp::Ordering::Greater
+                    } else {
+                        std::cmp::Ordering::Less
+                    };
+                    if item.desc {
+                        ord == std::cmp::Ordering::Less
+                    } else {
+                        ord == std::cmp::Ordering::Greater
                     }
-                } else if b < a {
+                } else if item.desc {
+                    b > a
+                } else {
+                    b < a
+                };
+                if bad {
                     return Ok(false);
                 }
             }
@@ -26824,7 +31063,7 @@ fn run_plan_over_relation(
     let prof = exec_profile_enabled();
     let t_chunks = prof.then(std::time::Instant::now);
     let zone = super::tz::current_zone();
-    let outputs: Vec<TaskOutput> = ranges
+    let collected: Vec<Result<TaskOutput>> = ranges
         .par_iter()
         .map(|range| -> Result<TaskOutput> {
             let _zone_guard = super::tz::enter_zone_value(zone);
@@ -26841,7 +31080,8 @@ fn run_plan_over_relation(
                 Ok(TaskOutput::Rows(run_row_chunk(plan, &chunk)?))
             }
         })
-        .collect::<Result<Vec<TaskOutput>>>()?;
+        .collect();
+    let outputs: Vec<TaskOutput> = collect_first_error(collected)?;
     if prof {
         eprintln!(
             "[exec-profile] relation_chunks ms={:.3} chunks={}",
@@ -27079,9 +31319,9 @@ fn relcol_from_values(vals: &[Value], ty: SqlType) -> RelCol {
         SqlType::Real => RelCol::Float(
             vals.iter()
                 .map(|v| match v {
-                    Value::Float(f) => f64::from(*f as f32),
+                    Value::Float(f) => rel_float_store(f64::from(*f as f32)),
                     Value::Long(x) => f64::from(*x as f32),
-                    Value::Numeric(d) => f64::from(d.to_f64() as f32),
+                    Value::Numeric(d) => rel_float_store(f64::from(d.to_f64() as f32)),
                     _ => f64::NAN,
                 })
                 .collect(),
@@ -27089,9 +31329,9 @@ fn relcol_from_values(vals: &[Value], ty: SqlType) -> RelCol {
         SqlType::Float => RelCol::Float(
             vals.iter()
                 .map(|v| match v {
-                    Value::Float(f) => *f,
+                    Value::Float(f) => rel_float_store(*f),
                     Value::Long(x) => *x as f64,
-                    Value::Numeric(d) => d.to_f64(),
+                    Value::Numeric(d) => rel_float_store(d.to_f64()),
                     _ => f64::NAN,
                 })
                 .collect(),
@@ -27119,17 +31359,20 @@ fn relcol_from_values(vals: &[Value], ty: SqlType) -> RelCol {
                 })
                 .collect(),
         ),
-        SqlType::Symbol | SqlType::Text | SqlType::Json | SqlType::Jsonb | SqlType::Array(_) => {
-            RelCol::Text(
-                vals.iter()
-                    .map(|v| match v {
-                        Value::Text(s) => Some(s.clone()),
-                        Value::Null => None,
-                        other => other.to_text(),
-                    })
-                    .collect(),
-            )
-        }
+        SqlType::Symbol
+        | SqlType::Text
+        | SqlType::TypedText(_, _)
+        | SqlType::Json
+        | SqlType::Jsonb
+        | SqlType::Array(_) => RelCol::Text(
+            vals.iter()
+                .map(|v| match v {
+                    Value::Text(s) => Some(s.clone()),
+                    Value::Null => None,
+                    other => other.to_text(),
+                })
+                .collect(),
+        ),
         SqlType::Numeric(_) => RelCol::Numeric(
             vals.iter()
                 .map(|v| match v {
@@ -27173,8 +31416,14 @@ fn compute_window_columns(
     let mut identity_cache = WindowIdentityCache::new();
     for (wi, def) in plan.windows.iter().enumerate() {
         let t0 = exec_profile_enabled().then(std::time::Instant::now);
-        let col =
-            compute_window_column_fast(def, rel, &mut perm_cache, &mut identity_cache, cancel);
+        let col = compute_window_column_fast(
+            def,
+            rel,
+            dict,
+            &mut perm_cache,
+            &mut identity_cache,
+            cancel,
+        );
         // The fast path reports cancellation as a decline (`None`);
         // surface it here instead of falling through to generic.
         check_token(cancel)?;
@@ -27237,7 +31486,7 @@ fn win_set(out: &mut RelCol, row: usize, v: WVal) {
         RelCol::Float(o) => {
             if let Some(slot) = o.get_mut(row) {
                 *slot = match v {
-                    WVal::F(x) => x,
+                    WVal::F(x) => rel_float_store(x),
                     WVal::I(x) | WVal::T(x) => x as f64,
                     _ => f64::NAN,
                 };
@@ -27318,7 +31567,7 @@ impl WinCol<'_> {
 
     fn is_null(&self, row: usize) -> bool {
         match self {
-            WinCol::F(v) => v.get(row).is_none_or(|x| x.is_nan()),
+            WinCol::F(v) => v.get(row).is_none_or(|x| rel_float_is_null(*x)),
             WinCol::I(v) => v.get(row).is_none_or(|&x| x == LONG_NULL),
             WinCol::T(v) => v.get(row).is_none_or(|&x| x == i64::MIN),
             WinCol::S(v) => v.get(row).is_none_or(|&x| x == SYMBOL_NULL),
@@ -27330,10 +31579,13 @@ impl WinCol<'_> {
     fn packed(&self, row: usize) -> Option<u64> {
         match self {
             WinCol::F(v) => v.get(row).and_then(|x| {
-                if x.is_nan() {
+                if rel_float_is_null(*x) {
                     None
                 } else {
-                    Some(float_ordered_bits(*x))
+                    // Genuine NaN canonicalised so every NaN payload
+                    // packs to the same (greatest) key; -0.0/+0.0 are
+                    // peers via `float_ordered_bits`.
+                    Some(float_ordered_bits(rel_float_read(*x)))
                 }
             }),
             WinCol::I(v) => v
@@ -27356,7 +31608,7 @@ impl WinCol<'_> {
     fn scalar(&self, row: usize) -> WVal {
         match self {
             WinCol::F(v) => match v.get(row) {
-                Some(&x) if !x.is_nan() => WVal::F(x),
+                Some(&x) if !rel_float_is_null(x) => WVal::F(rel_float_read(x)),
                 _ => WVal::Null,
             },
             WinCol::I(v) => match v.get(row) {
@@ -27381,7 +31633,7 @@ impl WinCol<'_> {
     fn num_f64(&self, row: usize) -> (f64, u64) {
         match self {
             WinCol::F(v) => match v.get(row) {
-                Some(&x) if !x.is_nan() => (x, 1),
+                Some(&x) if !rel_float_is_null(x) => (rel_float_read(x), 1),
                 _ => (0.0, 0),
             },
             WinCol::I(v) => match v.get(row) {
@@ -27399,7 +31651,7 @@ impl WinCol<'_> {
     fn num_i128(&self, row: usize) -> (i128, u64) {
         match self {
             WinCol::F(v) => match v.get(row) {
-                Some(&x) if !x.is_nan() => (x as i128, 1),
+                Some(&x) if !rel_float_is_null(x) => (rel_float_read(x) as i128, 1),
                 _ => (0, 0),
             },
             WinCol::I(v) => match v.get(row) {
@@ -27581,8 +31833,8 @@ fn identity_ordered_f64(
                 return None;
             }
             let (a, b) = (w[0], w[1]);
-            let a_null = a.is_nan();
-            let b_null = b.is_nan();
+            let a_null = rel_float_is_null(a);
+            let b_null = rel_float_is_null(b);
             match (a_null, b_null) {
                 (true, true) => {}
                 (true, false) => {
@@ -27596,11 +31848,26 @@ fn identity_ordered_f64(
                     }
                 }
                 (false, false) => {
-                    if desc {
-                        if b > a {
-                            return Some(false);
+                    // NaN is the greatest value (PostgreSQL ordering).
+                    let bad = if a.is_nan() || b.is_nan() {
+                        let ord = if a.is_nan() && b.is_nan() {
+                            std::cmp::Ordering::Equal
+                        } else if a.is_nan() {
+                            std::cmp::Ordering::Greater
+                        } else {
+                            std::cmp::Ordering::Less
+                        };
+                        if desc {
+                            ord == std::cmp::Ordering::Less
+                        } else {
+                            ord == std::cmp::Ordering::Greater
                         }
-                    } else if b < a {
+                    } else if desc {
+                        b > a
+                    } else {
+                        b < a
+                    };
+                    if bad {
                         return Some(false);
                     }
                 }
@@ -27651,6 +31918,164 @@ fn compute_financial_window_typed<F: FnMut(usize, WVal)>(
                     // lossy when large prefixes cancel (e.g. a +/-1e300
                     // pair in the frame), so add the entering row and
                     // compensated-subtract the leaving row instead.
+                    //
+                    // Fast lane (round-3 SPEED): when the argument is a
+                    // plain float slice and every row so far was finite
+                    // with no rescaling, keep the three compensated
+                    // tiers in locals and cache entering values in a
+                    // small ring for the leaving read. The arithmetic
+                    // is operation-for-operation the `push_finite`
+                    // exp==0 path (bit-identical results); the first
+                    // non-finite or overflowing row re-enters the
+                    // general `CompensatedSum` loop below.
+                    let mut fast_slice: Option<&[f64]> = None;
+                    if win <= 65536 {
+                        if let WinCol::F(s) = arg {
+                            fast_slice = Some(*s);
+                        }
+                    }
+                    if let Some(s) = fast_slice {
+                        // Large segments take the plain-f64 lane (see
+                        // `WINDOW_PLAIN_MIN_SEGMENT`): `corr`/`corr2`
+                        // stay zero and `sum` is the plain running
+                        // total; non-finite input, overflow, or
+                        // cancellation risk falls back to the
+                        // compensated replay below.
+                        let plain = m >= WINDOW_PLAIN_MIN_SEGMENT;
+                        let mut peak = 0.0f64;
+                        let ring_len = win + 1;
+                        let mut ring = vec![(0.0f64, 0u64); ring_len];
+                        let mut enter_slot = 0usize;
+                        let mut leave_slot = 0usize;
+                        let (mut sum, mut corr, mut corr2) = (0.0f64, 0.0f64, 0.0f64);
+                        let mut c: u64 = 0;
+                        let mut pos = 0usize;
+                        while pos < m {
+                            if checked(gs + pos) {
+                                return None;
+                            }
+                            let raw = s[sorted[pos] as usize];
+                            let (v, vc) = if rel_float_is_null(raw) {
+                                (0.0, 0u64)
+                            } else {
+                                (raw, 1u64)
+                            };
+                            let (ov, oc) = if pos >= win {
+                                let t = ring[leave_slot];
+                                leave_slot += 1;
+                                if leave_slot == ring_len {
+                                    leave_slot = 0;
+                                }
+                                t
+                            } else {
+                                (0.0, 0u64)
+                            };
+                            ring[enter_slot] = (v, vc);
+                            enter_slot += 1;
+                            if enter_slot == ring_len {
+                                enter_slot = 0;
+                            }
+                            // Stage both updates; discard on fallback.
+                            let (mut s1, mut c1, mut c2) = (sum, corr, corr2);
+                            let mut fallback = false;
+                            if plain {
+                                if vc > 0 {
+                                    if window_plain_nonfinite(v) {
+                                        fallback = true;
+                                    } else {
+                                        s1 += v;
+                                        let a = v.abs();
+                                        if a > peak {
+                                            peak = a;
+                                        }
+                                    }
+                                }
+                                if !fallback && oc > 0 {
+                                    s1 -= ov;
+                                }
+                                if !fallback {
+                                    let new_c = c + vc - oc;
+                                    if !s1.is_finite()
+                                        || (new_c > 0 && window_plain_risky(s1, peak))
+                                    {
+                                        fallback = true;
+                                    }
+                                }
+                            } else if vc > 0 {
+                                if v.to_bits() & 0x7ff0_0000_0000_0000 != 0x7ff0_0000_0000_0000 {
+                                    let (t, e) = CompensatedSum::two_sum(s1, v);
+                                    if t.is_finite() {
+                                        let (u, f) = CompensatedSum::two_sum(c1, e);
+                                        s1 = t;
+                                        c1 = u;
+                                        c2 += f;
+                                    } else {
+                                        fallback = true;
+                                    }
+                                } else {
+                                    fallback = true;
+                                }
+                            }
+                            if !plain && !fallback && oc > 0 {
+                                if ov.to_bits() & 0x7ff0_0000_0000_0000 != 0x7ff0_0000_0000_0000 {
+                                    let (t, e) = CompensatedSum::two_sum(s1, -ov);
+                                    if t.is_finite() {
+                                        let (u, f) = CompensatedSum::two_sum(c1, e);
+                                        s1 = t;
+                                        c1 = u;
+                                        c2 += f;
+                                    } else {
+                                        fallback = true;
+                                    }
+                                } else {
+                                    fallback = true;
+                                }
+                            }
+                            if fallback {
+                                let mut acc =
+                                    CompensatedSum::from_parts(sum, corr, corr2, 0, 0, 0, 0);
+                                for pos2 in pos..m {
+                                    if checked(gs + pos2) {
+                                        return None;
+                                    }
+                                    let (v, vc) = arg.num_f64(sorted[pos2] as usize);
+                                    if vc > 0 {
+                                        acc.push(v);
+                                        c += vc;
+                                    }
+                                    if pos2 >= win {
+                                        let (ov, oc) = arg.num_f64(sorted[pos2 - win] as usize);
+                                        if oc > 0 {
+                                            acc.remove(ov);
+                                            c -= oc;
+                                        }
+                                    }
+                                    let v = if c == 0 {
+                                        WVal::Null
+                                    } else {
+                                        let s = acc.total();
+                                        WVal::F(if is_avg { s / c as f64 } else { s })
+                                    };
+                                    emit(pos2, v);
+                                }
+                                return Some(());
+                            }
+                            sum = s1;
+                            corr = c1;
+                            corr2 = c2;
+                            c += vc;
+                            c -= oc;
+                            let v = if c == 0 {
+                                WVal::Null
+                            } else {
+                                let t = (sum + corr) + corr2;
+                                WVal::F(if is_avg { t / c as f64 } else { t })
+                            };
+                            emit(pos, v);
+                            pos += 1;
+                        }
+                        return Some(());
+                    }
                     let mut acc = CompensatedSum::default();
                     let mut c: u64 = 0;
                     for pos in 0..m {
@@ -27665,7 +32090,7 @@ fn compute_financial_window_typed<F: FnMut(usize, WVal)>(
                         if pos >= win {
                             let (ov, oc) = arg.num_f64(sorted[pos - win] as usize);
                             if oc > 0 {
-                                acc.push(-ov);
+                                acc.remove(ov);
                                 c -= oc;
                             }
                         }
@@ -27763,7 +32188,7 @@ fn compute_financial_window_typed<F: FnMut(usize, WVal)>(
                         return None;
                     }
                     let (v, c) = arg.num_f64(srow as usize);
-                    if c > 0 {
+                    if c > 0 && v.is_finite() {
                         shift = v;
                         break;
                     }
@@ -27771,25 +32196,33 @@ fn compute_financial_window_typed<F: FnMut(usize, WVal)>(
                 let mut s1 = vec![0f64; m + 1];
                 let mut s2 = vec![0f64; m + 1];
                 let mut cnt = vec![0u64; m + 1];
+                let mut nfin = vec![0u64; m + 1];
                 for i in 0..m {
                     if checked(gs + i) {
                         return None;
                     }
                     let (v, c) = arg.num_f64(sorted[i] as usize);
-                    let d = if c == 0 { 0.0 } else { v - shift };
+                    let d = if c == 0 || !v.is_finite() {
+                        0.0
+                    } else {
+                        v - shift
+                    };
                     s1[i + 1] = s1[i] + d;
                     s2[i + 1] = s2[i] + d * d;
                     cnt[i + 1] = cnt[i] + c;
+                    nfin[i + 1] = nfin[i] + u64::from(c > 0 && !v.is_finite());
                 }
                 for pos in 0..m {
                     let l = pos.saturating_sub(win - 1);
                     let c = cnt[pos + 1] - cnt[l];
                     let v = if c < 2 {
                         WVal::Null
+                    } else if nfin[pos + 1] > nfin[l] {
+                        WVal::F(f64::NAN)
                     } else {
                         let a = s1[pos + 1] - s1[l];
                         let b = s2[pos + 1] - s2[l];
-                        let var = ((b - a * a / c as f64) / (c - 1) as f64).max(0.0);
+                        let var = clamp_var((b - a * a / c as f64) / (c - 1) as f64);
                         WVal::F(var.sqrt())
                     };
                     emit(pos, v);
@@ -27876,11 +32309,178 @@ fn as_f64_wval(v: WVal) -> f64 {
     }
 }
 
+/// Minimum segment length for the plain-f64 sliding-window lane
+/// (round-4 SPEED): below this the compensated accumulator is kept
+/// bit-for-bit (the small-segment exactness tests pin it); at or
+/// above it the sliding kernels run a plain running sum — the same
+/// accumulate/inverse-transition arithmetic PostgreSQL's float8
+/// window aggregates use — and decline to the compensated replay on
+/// any non-finite input, overflow, or cancellation risk (running
+/// total at most 1e-9 of the largest magnitude seen, where plain
+/// subtraction may have discarded the small part).
+const WINDOW_PLAIN_MIN_SEGMENT: usize = 8192;
+const WINDOW_RISK_RATIO: f64 = 1e-9;
+
+#[inline(always)]
+fn window_plain_nonfinite(x: f64) -> bool {
+    x.to_bits() & 0x7ff0_0000_0000_0000 == 0x7ff0_0000_0000_0000
+}
+
+#[inline(always)]
+fn window_plain_risky(s: f64, peak: f64) -> bool {
+    peak > 0.0 && s.abs() <= peak * WINDOW_RISK_RATIO
+}
+
+/// Sliding compensated sum/avg over a ROWS frame (round-3 SPEED):
+/// frame bounds from `frame_range` are monotone in the row
+/// position, so each row is pushed once (entering at the right
+/// edge) and removed once (leaving at the left edge) instead of
+/// the prefix-vector + per-row `CompensatedSum::diff`. Any
+/// inconsistency (a left edge moving backwards, cancellation)
+/// declines with `None` and the caller falls back to the generic
+/// path, so results stay definitionally the compensated ones.
+#[allow(clippy::too_many_arguments)]
+fn window_sliding_rows_sum<F: FnMut(usize, WVal)>(
+    arg: &WinCol<'_>,
+    sorted: &[u32],
+    frame_range: &dyn Fn(usize) -> Option<(usize, usize)>,
+    cancelled_at: &dyn Fn(usize) -> bool,
+    is_avg: bool,
+    emit: &mut F,
+) -> Option<()> {
+    let m = sorted.len();
+    if m >= WINDOW_PLAIN_MIN_SEGMENT {
+        // Plain-f64 lane (see `WINDOW_PLAIN_MIN_SEGMENT`): any
+        // non-finite input, overflow, or cancellation risk declines
+        // with `None` and the caller recomputes compensated.
+        let mut s = 0.0f64;
+        let mut peak = 0.0f64;
+        let mut c: u64 = 0;
+        let mut added = 0usize;
+        let mut removed = 0usize;
+        for pos in 0..m {
+            // Cancellation is batched in the plain lanes (the
+            // `dyn Fn` check per row cost more than the arithmetic
+            // it guards); detection latency is bounded and a hit
+            // still declines to the compensated recompute.
+            if pos & 1023 == 0 && cancelled_at(pos) {
+                return None;
+            }
+            match frame_range(pos) {
+                Some((l, r)) => {
+                    if l < removed {
+                        return None;
+                    }
+                    while added <= r {
+                        let (v, vc) = arg.num_f64(sorted[added] as usize);
+                        if vc > 0 {
+                            if window_plain_nonfinite(v) {
+                                return None;
+                            }
+                            s += v;
+                            c += vc;
+                            let a = v.abs();
+                            if a > peak {
+                                peak = a;
+                            }
+                        }
+                        added += 1;
+                    }
+                    while removed < l {
+                        let (v, vc) = arg.num_f64(sorted[removed] as usize);
+                        if vc > 0 {
+                            s -= v;
+                            c -= vc;
+                        }
+                        removed += 1;
+                    }
+                    let v = if c == 0 {
+                        WVal::Null
+                    } else {
+                        if !s.is_finite() || window_plain_risky(s, peak) {
+                            return None;
+                        }
+                        WVal::F(if is_avg { s / c as f64 } else { s })
+                    };
+                    emit(pos, v);
+                }
+                None => {
+                    while removed < added {
+                        let (v, vc) = arg.num_f64(sorted[removed] as usize);
+                        if vc > 0 {
+                            s -= v;
+                            c -= vc;
+                        }
+                        removed += 1;
+                    }
+                    emit(pos, WVal::Null);
+                }
+            }
+        }
+        return Some(());
+    }
+    let mut acc = CompensatedSum::default();
+    let mut c: u64 = 0;
+    let mut added = 0usize;
+    let mut removed = 0usize;
+    for pos in 0..m {
+        if cancelled_at(pos) {
+            return None;
+        }
+        match frame_range(pos) {
+            Some((l, r)) => {
+                if l < removed {
+                    return None;
+                }
+                while added <= r {
+                    let (v, vc) = arg.num_f64(sorted[added] as usize);
+                    if vc > 0 {
+                        acc.push(v);
+                        c += vc;
+                    }
+                    added += 1;
+                }
+                while removed < l {
+                    let (v, vc) = arg.num_f64(sorted[removed] as usize);
+                    if vc > 0 {
+                        acc.remove(v);
+                        c -= vc;
+                    }
+                    removed += 1;
+                }
+                let v = if c == 0 {
+                    WVal::Null
+                } else {
+                    let s = acc.total();
+                    WVal::F(if is_avg { s / c as f64 } else { s })
+                };
+                emit(pos, v);
+            }
+            None => {
+                // Empty frame: drain the accumulator so the next
+                // non-empty frame starts from a clean state. A
+                // later left edge before `removed` declines above.
+                while removed < added {
+                    let (v, vc) = arg.num_f64(sorted[removed] as usize);
+                    if vc > 0 {
+                        acc.remove(v);
+                        c -= vc;
+                    }
+                    removed += 1;
+                }
+                emit(pos, WVal::Null);
+            }
+        }
+    }
+    Some(())
+}
+
 /// Typed fast path for one window definition. `None` = shape not
 /// covered (caller falls back to the generic implementation).
 fn compute_window_column_fast(
     def: &WindowDef,
     rel: &Relation,
+    dict: &SymSnapshot,
     perm_cache: &mut WindowPermCache,
     identity_cache: &mut WindowIdentityCache,
     cancel: Option<&CancelToken>,
@@ -27968,6 +32568,15 @@ fn compute_window_column_fast(
     }) {
         return None;
     }
+    // GROUPS frames and EXCLUDE clauses are evaluated only by the
+    // generic Value path (peer-group bounds / direct aggregation).
+    if def
+        .frame
+        .as_ref()
+        .is_some_and(|fr| fr.groups || fr.exclude != WindowExclude::None)
+    {
+        return None;
+    }
     // Function-specific coverage.
     match &def.func {
         WindowFunc::Agg(AggFunc::Min | AggFunc::Max) => match &arg_col {
@@ -28022,7 +32631,15 @@ fn compute_window_column_fast(
     // generic path's prefix-sum arithmetic (no permutation
     // build/clone, no per-row enum dispatch). Any shape or ordering
     // mismatch falls through to the generic code below.
-    if def.ty == SqlType::Float && default_col.is_none() {
+    // A dual snapshot's tagged ids would split a plain/tagged twin
+    // pair of one text into two storage-order segments here, so
+    // the identity path declines whenever tagged partition ids are
+    // present; the counting-sort arm below merges them through
+    // [`effective_symbol_id`] instead.
+    let part_tagged = dict.is_dual()
+        && matches!(&part_col, Some(WinCol::S(ids))
+            if ids.iter().take(n).any(|&id| id & crate::sql::catalog::ARENA_TAG != 0));
+    if def.ty == SqlType::Float && default_col.is_none() && !part_tagged {
         let float_arg: Option<&[f64]> = match &arg_col {
             Some(WinCol::F(v)) if v.len() >= n => Some(*v),
             _ => None,
@@ -28106,7 +32723,7 @@ fn compute_window_column_fast(
                                 let src_start = gs + ci * CHUNK_ROWS;
                                 let src = &vals[src_start..src_start + dst_chunk.len()];
                                 for (d, &s) in dst_chunk.iter_mut().zip(src.iter()) {
-                                    *d = if s.is_nan() { f64::NAN } else { s };
+                                    *d = s;
                                 }
                             }
                         } else {
@@ -28121,7 +32738,7 @@ fn compute_window_column_fast(
                                     let src_start = gs + ci * CHUNK_ROWS;
                                     let src = &vals[src_start..src_start + dst_chunk.len()];
                                     for (d, &s) in dst_chunk.iter_mut().zip(src.iter()) {
-                                        *d = if s.is_nan() { f64::NAN } else { s };
+                                        *d = s;
                                     }
                                 }
                             } else {
@@ -28134,7 +32751,7 @@ fn compute_window_column_fast(
                                     let src_start = gs + offu + ci * CHUNK_ROWS;
                                     let src = &vals[src_start..src_start + dst_chunk.len()];
                                     for (d, &s) in dst_chunk.iter_mut().zip(src.iter()) {
-                                        *d = if s.is_nan() { f64::NAN } else { s };
+                                        *d = s;
                                     }
                                 }
                             }
@@ -28184,19 +32801,71 @@ fn compute_window_column_fast(
                         };
                         match mode {
                             Trail::Unbounded => {
-                                let mut acc = CompensatedSum::default();
-                                let mut cnt = 0u64;
-                                for (i, &x) in vals[gs..ge].iter().enumerate() {
-                                    if cancelled_at(gs + i) {
-                                        return None;
+                                // Plain-f64 lane for large segments
+                                // (see `WINDOW_PLAIN_MIN_SEGMENT`);
+                                // any risk declines to the compensated
+                                // loop below over the whole segment.
+                                let mut plain_ok = m >= WINDOW_PLAIN_MIN_SEGMENT;
+                                if plain_ok {
+                                    let mut s = 0.0f64;
+                                    let mut peak = 0.0f64;
+                                    let mut risk_limit = 0.0f64;
+                                    let mut cnt = 0u64;
+                                    for (i, &x) in vals[gs..ge].iter().enumerate() {
+                                        if i & 1023 == 0 && cancelled_at(gs + i) {
+                                            return None;
+                                        }
+                                        let bits = x.to_bits();
+                                        if bits != FLOAT_NULL_BITS {
+                                            if bits & 0x7ff0_0000_0000_0000 == 0x7ff0_0000_0000_0000
+                                            {
+                                                plain_ok = false;
+                                                break;
+                                            }
+                                            s += x;
+                                            cnt += 1;
+                                            let a = x.abs();
+                                            if a > peak {
+                                                peak = a;
+                                                risk_limit = peak * WINDOW_RISK_RATIO;
+                                            }
+                                            if !s.is_finite() {
+                                                plain_ok = false;
+                                                break;
+                                            }
+                                        }
+                                        if cnt > 0 {
+                                            if peak > 0.0 && s.abs() <= risk_limit {
+                                                plain_ok = false;
+                                                break;
+                                            }
+                                            outv[gs + i] = rel_float_store(if is_avg {
+                                                s / cnt as f64
+                                            } else {
+                                                s
+                                            });
+                                        }
                                     }
-                                    if !x.is_nan() {
-                                        acc.push(x);
-                                        cnt += 1;
-                                    }
-                                    if cnt > 0 {
-                                        let s = acc.total();
-                                        outv[gs + i] = if is_avg { s / cnt as f64 } else { s };
+                                }
+                                if !plain_ok {
+                                    let mut acc = CompensatedSum::default();
+                                    let mut cnt = 0u64;
+                                    for (i, &x) in vals[gs..ge].iter().enumerate() {
+                                        if cancelled_at(gs + i) {
+                                            return None;
+                                        }
+                                        if !rel_float_is_null(x) {
+                                            acc.push(x);
+                                            cnt += 1;
+                                        }
+                                        if cnt > 0 {
+                                            let s = acc.total();
+                                            outv[gs + i] = rel_float_store(if is_avg {
+                                                s / cnt as f64
+                                            } else {
+                                                s
+                                            });
+                                        }
                                     }
                                 }
                             }
@@ -28204,79 +32873,226 @@ fn compute_window_column_fast(
                                 // `ROWS BETWEEN k PRECEDING AND CURRENT ROW`:
                                 // a compensated sliding sum of the frame.
                                 // Adding/removing avoids the lossy difference
-                                // of two corrupted f64 prefixes.
-                                let mut acc = CompensatedSum::default();
-                                let mut cnt = 0u64;
-                                for (i, &x) in vals[gs..ge].iter().enumerate() {
-                                    if cancelled_at(gs + i) {
-                                        return None;
-                                    }
-                                    if !x.is_nan() {
-                                        acc.push(x);
-                                        cnt += 1;
-                                    }
-                                    if i > k {
-                                        let old = vals[gs + i - k - 1];
-                                        if !old.is_nan() {
-                                            acc.push(-old);
-                                            cnt -= 1;
+                                // of two corrupted f64 prefixes. Large
+                                // segments run the plain-f64 lane first
+                                // (see `WINDOW_PLAIN_MIN_SEGMENT`) and
+                                // decline to this compensated loop.
+                                let mut plain_ok = m >= WINDOW_PLAIN_MIN_SEGMENT;
+                                if plain_ok {
+                                    let mut s = 0.0f64;
+                                    let mut peak = 0.0f64;
+                                    // Cached `peak * WINDOW_RISK_RATIO`,
+                                    // recomputed only when `peak`
+                                    // grows: bit-identical to the
+                                    // per-row `window_plain_risky`
+                                    // product, so the fallback trigger
+                                    // is unchanged, just cheaper.
+                                    let mut risk_limit = 0.0f64;
+                                    let mut cnt = 0u64;
+                                    for (i, &x) in vals[gs..ge].iter().enumerate() {
+                                        if i & 1023 == 0 && cancelled_at(gs + i) {
+                                            return None;
+                                        }
+                                        // One bit test classifies NULL
+                                        // and non-finite together.
+                                        let bits = x.to_bits();
+                                        if bits != FLOAT_NULL_BITS {
+                                            if bits & 0x7ff0_0000_0000_0000 == 0x7ff0_0000_0000_0000
+                                            {
+                                                plain_ok = false;
+                                                break;
+                                            }
+                                            s += x;
+                                            cnt += 1;
+                                            let a = x.abs();
+                                            if a > peak {
+                                                peak = a;
+                                                risk_limit = peak * WINDOW_RISK_RATIO;
+                                            }
+                                        }
+                                        if i > k {
+                                            let old = vals[gs + i - k - 1];
+                                            if !rel_float_is_null(old) {
+                                                s -= old;
+                                                cnt -= 1;
+                                            }
+                                        }
+                                        if cnt > 0 {
+                                            if !s.is_finite()
+                                                || (peak > 0.0 && s.abs() <= risk_limit)
+                                            {
+                                                plain_ok = false;
+                                                break;
+                                            }
+                                            outv[gs + i] = rel_float_store(if is_avg {
+                                                s / cnt as f64
+                                            } else {
+                                                s
+                                            });
                                         }
                                     }
-                                    if cnt > 0 {
-                                        let s = acc.total();
-                                        outv[gs + i] = if is_avg { s / cnt as f64 } else { s };
+                                }
+                                if !plain_ok {
+                                    let mut acc = CompensatedSum::default();
+                                    let mut cnt = 0u64;
+                                    for (i, &x) in vals[gs..ge].iter().enumerate() {
+                                        if cancelled_at(gs + i) {
+                                            return None;
+                                        }
+                                        if !rel_float_is_null(x) {
+                                            acc.push(x);
+                                            cnt += 1;
+                                        }
+                                        if i > k {
+                                            let old = vals[gs + i - k - 1];
+                                            if !rel_float_is_null(old) {
+                                                acc.remove(old);
+                                                cnt -= 1;
+                                            }
+                                        }
+                                        if cnt > 0 {
+                                            let s = acc.total();
+                                            outv[gs + i] = rel_float_store(if is_avg {
+                                                s / cnt as f64
+                                            } else {
+                                                s
+                                            });
+                                        }
                                     }
                                 }
                             }
                             Trail::Prefix => {
-                                // Compensated prefix accumulators; the frame
-                                // is subtracted with a compensated diff.
-                                let mut pref = vec![CompensatedSum::default(); m + 1];
-                                let mut cnt = vec![0u64; m + 1];
-                                for i in 0..m {
-                                    if cancelled_at(gs + i) {
-                                        return None;
+                                // Large segments run a plain-f64 prefix
+                                // lane first (see
+                                // `WINDOW_PLAIN_MIN_SEGMENT`): a frame sum
+                                // at most 1e-9 of the larger prefix it was
+                                // differenced from is a cancellation risk
+                                // and declines to the compensated prefix
+                                // loop below over the whole segment.
+                                let mut plain_ok = m >= WINDOW_PLAIN_MIN_SEGMENT;
+                                let mi = m as i64;
+                                if plain_ok {
+                                    let mut pref = vec![0.0f64; m + 1];
+                                    let mut cnt = vec![0u64; m + 1];
+                                    for i in 0..m {
+                                        if i & 1023 == 0 && cancelled_at(gs + i) {
+                                            return None;
+                                        }
+                                        let x = vals[gs + i];
+                                        pref[i + 1] = pref[i];
+                                        cnt[i + 1] = cnt[i];
+                                        if !rel_float_is_null(x) {
+                                            if window_plain_nonfinite(x) {
+                                                plain_ok = false;
+                                                break;
+                                            }
+                                            pref[i + 1] += x;
+                                            cnt[i + 1] += 1;
+                                            if !pref[i + 1].is_finite() {
+                                                plain_ok = false;
+                                                break;
+                                            }
+                                        }
                                     }
-                                    let x = vals[gs + i];
-                                    pref[i + 1] = pref[i];
-                                    cnt[i + 1] = cnt[i];
-                                    if !x.is_nan() {
-                                        pref[i + 1].push(x);
-                                        cnt[i + 1] += 1;
+                                    if plain_ok {
+                                        for i in 0..m {
+                                            if i & 1023 == 0 && cancelled_at(gs + i) {
+                                                return None;
+                                            }
+                                            let ii = i as i64;
+                                            let l_raw = match &fr.start {
+                                                FrameBound::UnboundedPreceding => 0,
+                                                FrameBound::Preceding(k) => ii - *k as i64,
+                                                FrameBound::CurrentRow => ii,
+                                                FrameBound::Following(k) => ii + *k as i64,
+                                                FrameBound::UnboundedFollowing => mi,
+                                                // RANGE-offset frames decline above.
+                                                FrameBound::RangePreceding(_)
+                                                | FrameBound::RangeFollowing(_) => 0,
+                                            };
+                                            let r_raw = match &fr.end {
+                                                FrameBound::UnboundedPreceding => -1,
+                                                FrameBound::Preceding(k) => ii - *k as i64,
+                                                FrameBound::CurrentRow => ii,
+                                                FrameBound::Following(k) => ii + *k as i64,
+                                                FrameBound::UnboundedFollowing => mi - 1,
+                                                FrameBound::RangePreceding(_)
+                                                | FrameBound::RangeFollowing(_) => -1,
+                                            };
+                                            if l_raw <= r_raw && r_raw >= 0 && l_raw < mi {
+                                                let l = l_raw.max(0) as usize;
+                                                let r = r_raw.min(mi - 1) as usize;
+                                                let c = cnt[r + 1] - cnt[l];
+                                                if c > 0 {
+                                                    let s = pref[r + 1] - pref[l];
+                                                    let peak = pref[r + 1].abs().max(pref[l].abs());
+                                                    if window_plain_risky(s, peak) {
+                                                        plain_ok = false;
+                                                        break;
+                                                    }
+                                                    outv[gs + i] = rel_float_store(if is_avg {
+                                                        s / c as f64
+                                                    } else {
+                                                        s
+                                                    });
+                                                }
+                                            }
+                                        }
                                     }
                                 }
-                                let mi = m as i64;
-                                for i in 0..m {
-                                    if cancelled_at(gs + i) {
-                                        return None;
+                                if !plain_ok {
+                                    // Compensated prefix accumulators; the frame
+                                    // is subtracted with a compensated diff.
+                                    let mut pref = vec![CompensatedSum::default(); m + 1];
+                                    let mut cnt = vec![0u64; m + 1];
+                                    for i in 0..m {
+                                        if cancelled_at(gs + i) {
+                                            return None;
+                                        }
+                                        let x = vals[gs + i];
+                                        pref[i + 1] = pref[i];
+                                        cnt[i + 1] = cnt[i];
+                                        if !rel_float_is_null(x) {
+                                            pref[i + 1].push(x);
+                                            cnt[i + 1] += 1;
+                                        }
                                     }
-                                    let ii = i as i64;
-                                    let l_raw = match &fr.start {
-                                        FrameBound::UnboundedPreceding => 0,
-                                        FrameBound::Preceding(k) => ii - *k as i64,
-                                        FrameBound::CurrentRow => ii,
-                                        FrameBound::Following(k) => ii + *k as i64,
-                                        FrameBound::UnboundedFollowing => mi,
-                                        // RANGE-offset frames decline above.
-                                        FrameBound::RangePreceding(_)
-                                        | FrameBound::RangeFollowing(_) => 0,
-                                    };
-                                    let r_raw = match &fr.end {
-                                        FrameBound::UnboundedPreceding => -1,
-                                        FrameBound::Preceding(k) => ii - *k as i64,
-                                        FrameBound::CurrentRow => ii,
-                                        FrameBound::Following(k) => ii + *k as i64,
-                                        FrameBound::UnboundedFollowing => mi - 1,
-                                        FrameBound::RangePreceding(_)
-                                        | FrameBound::RangeFollowing(_) => -1,
-                                    };
-                                    if l_raw <= r_raw && r_raw >= 0 && l_raw < mi {
-                                        let l = l_raw.max(0) as usize;
-                                        let r = r_raw.min(mi - 1) as usize;
-                                        let c = cnt[r + 1] - cnt[l];
-                                        if c > 0 {
-                                            let s = CompensatedSum::diff(pref[r + 1], pref[l]);
-                                            outv[gs + i] = if is_avg { s / c as f64 } else { s };
+                                    for i in 0..m {
+                                        if cancelled_at(gs + i) {
+                                            return None;
+                                        }
+                                        let ii = i as i64;
+                                        let l_raw = match &fr.start {
+                                            FrameBound::UnboundedPreceding => 0,
+                                            FrameBound::Preceding(k) => ii - *k as i64,
+                                            FrameBound::CurrentRow => ii,
+                                            FrameBound::Following(k) => ii + *k as i64,
+                                            FrameBound::UnboundedFollowing => mi,
+                                            // RANGE-offset frames decline above.
+                                            FrameBound::RangePreceding(_)
+                                            | FrameBound::RangeFollowing(_) => 0,
+                                        };
+                                        let r_raw = match &fr.end {
+                                            FrameBound::UnboundedPreceding => -1,
+                                            FrameBound::Preceding(k) => ii - *k as i64,
+                                            FrameBound::CurrentRow => ii,
+                                            FrameBound::Following(k) => ii + *k as i64,
+                                            FrameBound::UnboundedFollowing => mi - 1,
+                                            FrameBound::RangePreceding(_)
+                                            | FrameBound::RangeFollowing(_) => -1,
+                                        };
+                                        if l_raw <= r_raw && r_raw >= 0 && l_raw < mi {
+                                            let l = l_raw.max(0) as usize;
+                                            let r = r_raw.min(mi - 1) as usize;
+                                            let c = cnt[r + 1] - cnt[l];
+                                            if c > 0 {
+                                                let s = CompensatedSum::diff(pref[r + 1], pref[l]);
+                                                outv[gs + i] = rel_float_store(if is_avg {
+                                                    s / c as f64
+                                                } else {
+                                                    s
+                                                });
+                                            }
                                         }
                                     }
                                 }
@@ -28303,25 +33119,96 @@ fn compute_window_column_fast(
     // pristine. For a symbol partition the segments come straight
     // from the counting-sort offsets (non-empty slots, in slot
     // order) instead of a second `packed()` scan over every row.
-    let (mut perm, segments): (Vec<u32>, Vec<(usize, usize)>) =
-        if perm_cache.key == Some(part_col_idx) {
-            (perm_cache.perm.clone(), perm_cache.segments.clone())
-        } else {
-            let mut perm: Vec<u32> = Vec::with_capacity(n);
-            let mut symbol_segments: Option<Vec<(usize, usize)>> = None;
-            match &part_col {
-                None => perm.extend(0..n as u32),
-                Some(WinCol::S(ids)) => {
-                    // Counting sort by symbol id (NULL group last).
-                    let mut max_id: Option<u32> = None;
+    let (mut perm, segments): (Vec<u32>, Vec<(usize, usize)>) = if perm_cache.key
+        == Some(part_col_idx)
+    {
+        (perm_cache.perm.clone(), perm_cache.segments.clone())
+    } else {
+        let mut perm: Vec<u32> = Vec::with_capacity(n);
+        let mut symbol_segments: Option<Vec<(usize, usize)>> = None;
+        match &part_col {
+            None => perm.extend(0..n as u32),
+            Some(WinCol::S(ids)) => {
+                // Tagged dual ids (ARENA_TAG | index) would size
+                // the counting array at ~2^31 slots, and grouping
+                // by raw id would split a plain/tagged pair of one
+                // text into two partitions. Remap the column to
+                // effective ids first (twins merge on the live id,
+                // tagged-only texts take their merged-space slot;
+                // resolution is cached per distinct tagged id), and
+                // let the plain counting/sparse arms below run on
+                // the remapped slice unchanged. A merely sparse
+                // *plain* id range keeps the sort-perm arm as before.
+                let eff_ids: Vec<u32>;
+                let ids: &[u32] = if dict.is_dual()
+                    && ids
+                        .iter()
+                        .take(n)
+                        .any(|&id| id & crate::sql::catalog::ARENA_TAG != 0)
+                {
+                    let mut cache = fx_map_with_capacity(64);
+                    let mut eff = Vec::with_capacity(n);
                     for (i, &id) in ids.iter().take(n).enumerate() {
                         if i & (CHUNK_ROWS - 1) == 0 && cancel.is_some_and(|t| t.is_cancelled()) {
                             return None;
                         }
-                        if id != SYMBOL_NULL {
-                            max_id = Some(max_id.map_or(id, |m: u32| m.max(id)));
-                        }
+                        eff.push(effective_symbol_id(id, dict, &mut cache));
                     }
+                    eff_ids = eff;
+                    &eff_ids
+                } else {
+                    ids
+                };
+                // Counting sort by symbol id (NULL group last).
+                let mut max_id: Option<u32> = None;
+                for (i, &id) in ids.iter().take(n).enumerate() {
+                    if i & (CHUNK_ROWS - 1) == 0 && cancel.is_some_and(|t| t.is_cancelled()) {
+                        return None;
+                    }
+                    if id != SYMBOL_NULL {
+                        max_id = Some(max_id.map_or(id, |m: u32| m.max(id)));
+                    }
+                }
+                // Safety decline: a tagged id reaching here was not
+                // remapped (non-dual snapshot), so counting-sort
+                // would allocate ~2^31 slots. The generic path
+                // partitions by resolved value instead.
+                if max_id.is_some_and(|m| m >= crate::sql::catalog::ARENA_TAG) {
+                    return None;
+                }
+                if max_id.is_some_and(|m| (m as usize) > n.saturating_mul(4).saturating_add(8192))
+                    && ids.len() >= n
+                {
+                    perm.extend(0..n as u32);
+                    if cancel.is_some() {
+                        if merge_sort_cancellable(
+                            &mut perm,
+                            |&a, &b| (ids[a as usize], a).cmp(&(ids[b as usize], b)),
+                            cancel,
+                        )
+                        .is_err()
+                        {
+                            return None;
+                        }
+                    } else {
+                        perm.sort_unstable_by_key(|&row| (ids[row as usize], row));
+                    }
+                    let mut segs: Vec<(usize, usize)> = Vec::new();
+                    let mut s = 0usize;
+                    while s < n {
+                        let id = ids[perm[s] as usize];
+                        let mut e = s + 1;
+                        while e < n && ids[perm[e] as usize] == id {
+                            if cancelled_at(e) {
+                                return None;
+                            }
+                            e += 1;
+                        }
+                        segs.push((s, e));
+                        s = e;
+                    }
+                    symbol_segments = Some(segs);
+                } else {
                     let slots = max_id.map_or(1, |m| m as usize + 2);
                     let mut counts = vec![0usize; slots];
                     let slot_of = |id: u32, slots: usize| -> usize {
@@ -28366,75 +33253,96 @@ fn compute_window_column_fast(
                         cursor[slot] += 1;
                     }
                 }
-                Some(col) => {
-                    perm.extend(0..n as u32);
-                    let mut keys: Vec<Option<u64>> = Vec::with_capacity(n);
-                    for row in 0..n {
-                        if cancelled_at(row) {
-                            return None;
-                        }
-                        keys.push(col.packed(row));
+            }
+            Some(col) => {
+                perm.extend(0..n as u32);
+                let mut keys: Vec<Option<u64>> = Vec::with_capacity(n);
+                for row in 0..n {
+                    if cancelled_at(row) {
+                        return None;
                     }
-                    if cancel.is_some() {
-                        // Cancellable merge sort replaces the
-                        // uninterruptible library sort; the row
-                        // tiebreaker keeps the total order identical.
-                        if merge_sort_cancellable(
-                            &mut perm,
-                            |&a, &b| {
-                                let ka = keys[a as usize];
-                                let kb = keys[b as usize];
-                                (ka.is_none(), ka.unwrap_or(0), a).cmp(&(
-                                    kb.is_none(),
-                                    kb.unwrap_or(0),
-                                    b,
-                                ))
-                            },
-                            cancel,
-                        )
-                        .is_err()
-                        {
-                            return None;
+                    keys.push(col.packed(row));
+                }
+                if cancel.is_some() {
+                    // Cancellable merge sort replaces the
+                    // uninterruptible library sort; the row
+                    // tiebreaker keeps the total order identical.
+                    if merge_sort_cancellable(
+                        &mut perm,
+                        |&a, &b| {
+                            let ka = keys[a as usize];
+                            let kb = keys[b as usize];
+                            (ka.is_none(), ka.unwrap_or(0), a).cmp(&(
+                                kb.is_none(),
+                                kb.unwrap_or(0),
+                                b,
+                            ))
+                        },
+                        cancel,
+                    )
+                    .is_err()
+                    {
+                        return None;
+                    }
+                } else {
+                    perm.sort_unstable_by_key(|&row| {
+                        let k = keys[row as usize];
+                        (k.is_none(), k.unwrap_or(0), row)
+                    });
+                }
+            }
+        }
+
+        let segments = match symbol_segments {
+            Some(s) => s,
+            None => {
+                // Partition segments in perm order (packed scan).
+                let mut segments: Vec<(usize, usize)> = Vec::new();
+                let mut s = 0usize;
+                while s < n {
+                    let mut e = s + 1;
+                    if let Some(col) = &part_col {
+                        let first = col.packed(perm[s] as usize);
+                        while e < n && col.packed(perm[e] as usize) == first {
+                            if cancelled_at(e) {
+                                return None;
+                            }
+                            e += 1;
                         }
                     } else {
-                        perm.sort_unstable_by_key(|&row| {
-                            let k = keys[row as usize];
-                            (k.is_none(), k.unwrap_or(0), row)
-                        });
+                        e = n;
+                    }
+                    segments.push((s, e));
+                    s = e;
+                }
+                segments
+            }
+        };
+        perm_cache.key = Some(part_col_idx);
+        perm_cache.perm = perm.clone();
+        perm_cache.segments = segments.clone();
+        // Invariant the window already-ordered skips rely on
+        // for their FAST path (LOW-3): within a partition
+        // segment, rows are row-id ascending (stable counting
+        // sort / identity / (key,row) total-order sort above).
+        // The skips check the tiebreak themselves regardless;
+        // this assertion makes a future perm source that is
+        // merely key-sorted fail loudly in debug builds.
+        #[cfg(debug_assertions)]
+        if let Some(col) = &part_col {
+            for &(gs, ge) in &segments {
+                for p in gs + 1..ge {
+                    if col.packed(perm[p - 1] as usize) == col.packed(perm[p] as usize) {
+                        debug_assert!(
+                            perm[p - 1] < perm[p],
+                            "window perm segment is not row-id ascending within its partition"
+                        );
                     }
                 }
             }
-
-            let segments = match symbol_segments {
-                Some(s) => s,
-                None => {
-                    // Partition segments in perm order (packed scan).
-                    let mut segments: Vec<(usize, usize)> = Vec::new();
-                    let mut s = 0usize;
-                    while s < n {
-                        let mut e = s + 1;
-                        if let Some(col) = &part_col {
-                            let first = col.packed(perm[s] as usize);
-                            while e < n && col.packed(perm[e] as usize) == first {
-                                if cancelled_at(e) {
-                                    return None;
-                                }
-                                e += 1;
-                            }
-                        } else {
-                            e = n;
-                        }
-                        segments.push((s, e));
-                        s = e;
-                    }
-                    segments
-                }
-            };
-            perm_cache.key = Some(part_col_idx);
-            perm_cache.perm = perm.clone();
-            perm_cache.segments = segments.clone();
-            (perm, segments)
-        };
+        }
+        (perm, segments)
+    };
 
     // Segment kernels run sequentially for small inputs (the
     // original loop: per-segment already-ordered check, then the
@@ -28462,6 +33370,39 @@ fn compute_window_column_fast(
                     if m <= 1 {
                         return Some(());
                     }
+                    let oriented = |row: usize| -> (u8, u64) {
+                        match ocol.packed(row) {
+                            None => (if nulls_first_eff { 0u8 } else { 1u8 }, 0u64),
+                            Some(p) => (
+                                if nulls_first_eff { 1u8 } else { 0u8 },
+                                if *desc { !p } else { p },
+                            ),
+                        }
+                    };
+                    // The counting-sort permutation already groups
+                    // rows by partition key in storage order; when
+                    // storage order within the segment is nondecreasing
+                    // in the order key (the common clustered/time-ordered
+                    // case, Q17/Q18), the sort is a no-op - verify with
+                    // one adjacent-pair scan instead of allocating keys
+                    // and sorting every row again.
+                    let mut already = true;
+                    let mut prev = oriented(seg[0] as usize);
+                    for pos in 1..m {
+                        if pos & (CHUNK_ROWS - 1) == 0 && cancel.is_some_and(|t| t.is_cancelled()) {
+                            return None;
+                        }
+                        let row = seg[pos] as usize;
+                        let cur = oriented(row);
+                        if cur < prev || (cur == prev && seg[pos] < seg[pos - 1]) {
+                            already = false;
+                            break;
+                        }
+                        prev = cur;
+                    }
+                    if already {
+                        return Some(());
+                    }
                     // Packed order key in one u128: rank bits (NULL
                     // placement), oriented key bits, then the row id
                     // (the stable tiebreaker), so one tuple sort
@@ -28471,13 +33412,7 @@ fn compute_window_column_fast(
                         if pos & (CHUNK_ROWS - 1) == 0 && cancel.is_some_and(|t| t.is_cancelled()) {
                             return None;
                         }
-                        let (rank, bits) = match ocol.packed(row as usize) {
-                            None => (if nulls_first_eff { 0u8 } else { 1u8 }, 0u64),
-                            Some(p) => (
-                                if nulls_first_eff { 1u8 } else { 0u8 },
-                                if *desc { !p } else { p },
-                            ),
-                        };
+                        let (rank, bits) = oriented(row as usize);
                         let key = ((rank as u128) << 96) | ((bits as u128) << 32) | u128::from(row);
                         keys.push((key, row));
                     }
@@ -28523,7 +33458,7 @@ fn compute_window_column_fast(
                     f64::NAN,
                     |slot: &mut f64, v| {
                         *slot = match v {
-                            WVal::F(x) => x,
+                            WVal::F(x) => rel_float_store(x),
                             WVal::I(x) | WVal::T(x) => x as f64,
                             _ => f64::NAN,
                         };
@@ -28682,16 +33617,39 @@ fn compute_window_column_fast(
                         ),
                     }
                 };
+                // Mirror the parallel branch's check exactly,
+                // INCLUDING the row-id tiebreak (LOW-3): equal
+                // oriented keys must also be row-id ascending or
+                // the sort is not a no-op. (Every perm segment is
+                // row-id-ascending within equal keys by
+                // construction today — stable counting sort,
+                // identity, or (key,row) total-order sort — but
+                // the skip must not silently depend on it: the
+                // debug assertion below guards the invariant and
+                // this check keeps the skip sound regardless.)
                 let mut already = true;
+                let mut prev = oriented(perm[gs] as usize);
                 for p in 1..m {
                     if cancelled_at(gs + p) {
                         return None;
                     }
-                    if oriented(perm[gs + p] as usize) < oriented(perm[gs + p - 1] as usize) {
+                    let cur = oriented(perm[gs + p] as usize);
+                    if cur < prev || (cur == prev && perm[gs + p] < perm[gs + p - 1]) {
                         already = false;
                         break;
                     }
+                    prev = cur;
                 }
+                debug_assert!(
+                    !already
+                        || (1..m).all(|p| {
+                            let a = oriented(perm[gs + p - 1] as usize);
+                            let b = oriented(perm[gs + p] as usize);
+                            a < b || (a == b && perm[gs + p - 1] < perm[gs + p])
+                        }),
+                    "sequential window skip: segment marked already-ordered but \
+                     order/tiebreak scan disagrees"
+                );
                 if !already {
                     let seg = perm.get_mut(gs..ge)?;
                     if cancel.is_some() {
@@ -29075,30 +34033,42 @@ fn compute_window_column_fast(
                     let Some(arg) = &arg_col else {
                         return None;
                     };
-                    let mut pref = vec![CompensatedSum::default(); m + 1];
-                    let mut cnt = vec![0u64; m + 1];
-                    for (i, &row) in sorted.iter().enumerate() {
-                        if cancelled_at(i) {
-                            return None;
-                        }
-                        let (v, c) = arg.num_f64(row as usize);
-                        pref[i + 1] = pref[i];
-                        cnt[i + 1] = cnt[i] + c;
-                        if c > 0 {
-                            pref[i + 1].push(v);
-                        }
-                    }
-                    for pos in 0..m {
-                        if cancelled_at(pos) {
-                            return None;
-                        }
-                        let v = match frame_range(pos) {
-                            Some((l, r)) if cnt[r + 1] - cnt[l] > 0 => {
-                                WVal::F(CompensatedSum::diff(pref[r + 1], pref[l]))
+                    let rows_frame = matches!(&def.frame, Some(fr) if fr.rows && fr.exclude == WindowExclude::None);
+                    if rows_frame {
+                        window_sliding_rows_sum(
+                            arg,
+                            sorted,
+                            &frame_range,
+                            &cancelled_at,
+                            false,
+                            emit,
+                        )?;
+                    } else {
+                        let mut pref = vec![CompensatedSum::default(); m + 1];
+                        let mut cnt = vec![0u64; m + 1];
+                        for (i, &row) in sorted.iter().enumerate() {
+                            if cancelled_at(i) {
+                                return None;
                             }
-                            _ => WVal::Null,
-                        };
-                        emit(pos, v);
+                            let (v, c) = arg.num_f64(row as usize);
+                            pref[i + 1] = pref[i];
+                            cnt[i + 1] = cnt[i] + c;
+                            if c > 0 {
+                                pref[i + 1].push(v);
+                            }
+                        }
+                        for pos in 0..m {
+                            if cancelled_at(pos) {
+                                return None;
+                            }
+                            let v = match frame_range(pos) {
+                                Some((l, r)) if cnt[r + 1] - cnt[l] > 0 => {
+                                    WVal::F(CompensatedSum::diff(pref[r + 1], pref[l]))
+                                }
+                                _ => WVal::Null,
+                            };
+                            emit(pos, v);
+                        }
                     }
                 }
                 AggFunc::Sum => {
@@ -29182,6 +34152,18 @@ fn compute_window_column_fast(
                             };
                             emit(pos, v);
                         }
+                    } else if matches!(&def.frame, Some(fr) if fr.rows && fr.exclude == WindowExclude::None)
+                    {
+                        // ROWS frame: sliding compensated add/remove
+                        // (see `window_sliding_rows_sum`).
+                        window_sliding_rows_sum(
+                            arg,
+                            sorted,
+                            &frame_range,
+                            &cancelled_at,
+                            true,
+                            emit,
+                        )?;
                     } else {
                         // avg(float) / avg(int) with a float result keep
                         // the compensated f64 prefix path unchanged.
@@ -29695,6 +34677,133 @@ fn window_range_frames(
     Ok(frames)
 }
 
+/// Direct per-row evaluation for window frames carrying an
+/// `EXCLUDE` clause (generic path only): for every sorted position,
+/// the frame positions left after removing the excluded rows are
+/// aggregated with the scalar-aggregate machinery (`AggState`),
+/// which is definitionally PostgreSQL's semantics. Returns `false`
+/// when the function is not covered here (the caller then falls
+/// through to the regular frame kernels).
+#[allow(clippy::too_many_arguments)]
+fn window_exclude_direct(
+    def: &WindowDef,
+    exclude: WindowExclude,
+    sorted: &[usize],
+    arg_vals: &[Value],
+    result: &mut [Value],
+    frame_range: &dyn Fn(usize) -> Option<(usize, usize)>,
+    peer_start: &[usize],
+    peer_end: &[usize],
+    dict: &SymSnapshot,
+    cancel: Option<&CancelToken>,
+) -> Result<bool> {
+    let first_last_nth = matches!(
+        def.func,
+        WindowFunc::FirstValue | WindowFunc::LastValue | WindowFunc::NthValue
+    );
+    let agg_func = match &def.func {
+        WindowFunc::Agg(f)
+            if matches!(
+                f,
+                AggFunc::Count
+                    | AggFunc::Sum
+                    | AggFunc::Avg
+                    | AggFunc::Min
+                    | AggFunc::Max
+                    | AggFunc::StddevSamp
+                    | AggFunc::StddevPop
+                    | AggFunc::VarSamp
+                    | AggFunc::VarPop
+                    | AggFunc::Median
+            ) =>
+        {
+            Some(*f)
+        }
+        _ => None,
+    };
+    if !first_last_nth && agg_func.is_none() {
+        return Ok(false);
+    }
+    let aggdef = agg_func.map(|func| AggregateDef {
+        func,
+        arg: def.arg.clone(),
+        extra_args: Vec::new(),
+        delim: None,
+        order_by: Vec::new(),
+        distinct: false,
+        star: def.star,
+        ty: def.ty,
+    });
+    for pos in 0..sorted.len() {
+        if pos & (CHUNK_ROWS - 1) == 0 {
+            check_token(cancel)?;
+        }
+        let row = sorted[pos];
+        let Some((l, r)) = frame_range(pos) else {
+            result[row] = match &aggdef {
+                Some(a) => finalize_agg(&fresh_agg_state(a), a, dict)?,
+                None => Value::Null,
+            };
+            continue;
+        };
+        let ps = peer_start.get(pos).copied().unwrap_or(pos);
+        let pe = peer_end.get(pos).copied().unwrap_or(pos);
+        let is_excluded = |p: usize| match exclude {
+            WindowExclude::None => false,
+            WindowExclude::CurrentRow => p == pos,
+            WindowExclude::Group => (ps..=pe).contains(&p),
+            WindowExclude::Ties => p != pos && (ps..=pe).contains(&p),
+        };
+        if let Some(a) = &aggdef {
+            let mut st = fresh_agg_state(a);
+            for p in l..=r {
+                if is_excluded(p) {
+                    continue;
+                }
+                let v = &arg_vals[sorted[p]];
+                // Mirror the regular median kernel: computed NaN
+                // floats do not participate.
+                if a.func == AggFunc::Median && matches!(v, Value::Float(f) if f.is_nan()) {
+                    continue;
+                }
+                update_agg(&mut st, a, &[Some(v)], &[], dict)?;
+            }
+            result[row] = finalize_agg(&st, a, dict)?;
+            continue;
+        }
+        result[row] = match def.func {
+            WindowFunc::FirstValue => (l..=r)
+                .find(|&p| !is_excluded(p))
+                .map(|p| arg_vals[sorted[p]].clone())
+                .unwrap_or(Value::Null),
+            WindowFunc::LastValue => (l..=r)
+                .rev()
+                .find(|&p| !is_excluded(p))
+                .map(|p| arg_vals[sorted[p]].clone())
+                .unwrap_or(Value::Null),
+            WindowFunc::NthValue => {
+                // 1-based over the included rows (NULL-valued rows
+                // count, as in the regular kernel).
+                let mut seen = 0u64;
+                let mut v = Value::Null;
+                for p in l..=r {
+                    if is_excluded(p) {
+                        continue;
+                    }
+                    seen += 1;
+                    if seen == def.offset {
+                        v = arg_vals[sorted[p]].clone();
+                        break;
+                    }
+                }
+                v
+            }
+            _ => Value::Null,
+        };
+    }
+    Ok(true)
+}
+
 fn compute_window_columns_generic(
     plan: &SelectPlan,
     rel: &Relation,
@@ -29713,6 +34822,13 @@ fn compute_window_columns_generic(
             .collect::<Result<Vec<_>>>()?;
         let order_vals: Vec<Vec<Value>> = def
             .order_by
+            .iter()
+            .map(|i| eval_over_relation(rel, &i.expr, dict, now_ns, cancel))
+            .collect::<Result<Vec<_>>>()?;
+        // Inline ORDER BY inside `array_agg(... ORDER BY ...) OVER (...)`:
+        // these keys order the collected array only, not the frame.
+        let collect_order_vals: Vec<Vec<Value>> = def
+            .collect_order
             .iter()
             .map(|i| eval_over_relation(rel, &i.expr, dict, now_ns, cancel))
             .collect::<Result<Vec<_>>>()?;
@@ -29818,6 +34934,22 @@ fn compute_window_columns_generic(
                     s = e;
                 }
             }
+            // Peer-group index per sorted position and each group's
+            // first position (GROUPS frame bounds count groups).
+            let mut group_starts: Vec<usize> = Vec::new();
+            let mut group_id = vec![0usize; m];
+            {
+                let mut p = 0usize;
+                while p < m {
+                    let gid = group_starts.len();
+                    group_starts.push(p);
+                    let e = peer_end[p];
+                    for slot in &mut group_id[p..=e] {
+                        *slot = gid;
+                    }
+                    p = e + 1;
+                }
+            }
             // RANGE frames with offset bounds: value-based bounds for
             // this segment (see `window_range_frames`). The planner
             // guarantees exactly one ORDER BY key for such frames.
@@ -29889,6 +35021,68 @@ fn compute_window_columns_generic(
                         };
                         (start, end)
                     }
+                    Some(fr) if fr.groups => {
+                        // Bounds count peer groups: resolve the
+                        // target group index, then map it to the
+                        // first (start) or last (end) row of that
+                        // group; a target group past either end of
+                        // the partition clamps to the partition edge.
+                        let ngroups = group_starts.len() as i64;
+                        let gi = group_id.get(i).copied().unwrap_or(0) as i64;
+                        let start = match fr.start {
+                            FrameBound::UnboundedPreceding => 0,
+                            FrameBound::Preceding(k) => {
+                                let t = gi - k as i64;
+                                if t <= 0 {
+                                    0
+                                } else if t < ngroups {
+                                    group_starts[t as usize] as i64
+                                } else {
+                                    mi
+                                }
+                            }
+                            FrameBound::CurrentRow => {
+                                peer_start.get(i).copied().unwrap_or(0) as i64
+                            }
+                            FrameBound::Following(k) => {
+                                let t = gi + k as i64;
+                                if t < ngroups {
+                                    group_starts[t as usize] as i64
+                                } else {
+                                    mi
+                                }
+                            }
+                            FrameBound::UnboundedFollowing => mi,
+                            FrameBound::RangePreceding(_) | FrameBound::RangeFollowing(_) => 0,
+                        };
+                        let end = match fr.end {
+                            FrameBound::UnboundedPreceding => -1,
+                            FrameBound::Preceding(k) => {
+                                let t = gi - k as i64;
+                                if t < 0 {
+                                    -1
+                                } else if t < ngroups {
+                                    peer_end[group_starts[t as usize]] as i64
+                                } else {
+                                    mi - 1
+                                }
+                            }
+                            FrameBound::CurrentRow => {
+                                peer_end.get(i).copied().unwrap_or(m - 1) as i64
+                            }
+                            FrameBound::Following(k) => {
+                                let t = gi + k as i64;
+                                if t < ngroups {
+                                    peer_end[group_starts[t as usize]] as i64
+                                } else {
+                                    mi - 1
+                                }
+                            }
+                            FrameBound::UnboundedFollowing => mi - 1,
+                            FrameBound::RangePreceding(_) | FrameBound::RangeFollowing(_) => -1,
+                        };
+                        (start, end)
+                    }
                     Some(fr) => {
                         let start = match fr.start {
                             FrameBound::UnboundedPreceding => 0,
@@ -29916,217 +35110,301 @@ fn compute_window_columns_generic(
                 Some((l.max(0) as usize, r.min(m as i64 - 1) as usize))
             };
 
-            match &def.func {
-                WindowFunc::Moving(_)
-                | WindowFunc::Deltas
-                | WindowFunc::Ratios
-                | WindowFunc::Fills
-                | WindowFunc::Prds
-                | WindowFunc::Differ
-                | WindowFunc::Ema => {
-                    compute_window_generic(def, &arg_vals, &sorted, &mut result, dict, cancel, 0)?;
-                }
-                WindowFunc::RowNumber => {
-                    for (pos, &row) in sorted.iter().enumerate() {
-                        if pos & (CHUNK_ROWS - 1) == 0 {
-                            check_token(cancel)?;
-                        }
-                        result[row] = Value::Long(pos as i64 + 1);
+            // EXCLUDE frames are aggregated directly (see
+            // `window_exclude_direct`); functions it does not cover
+            // fall through to the regular frame kernels below.
+            let exclude_mode = def
+                .frame
+                .map(|fr| fr.exclude)
+                .unwrap_or(WindowExclude::None);
+            let exclude_handled = exclude_mode != WindowExclude::None
+                && window_exclude_direct(
+                    def,
+                    exclude_mode,
+                    &sorted,
+                    &arg_vals,
+                    &mut result,
+                    &frame_range,
+                    &peer_start,
+                    &peer_end,
+                    dict,
+                    cancel,
+                )?;
+            if !exclude_handled {
+                match &def.func {
+                    WindowFunc::Moving(_)
+                    | WindowFunc::Deltas
+                    | WindowFunc::Ratios
+                    | WindowFunc::Fills
+                    | WindowFunc::Prds
+                    | WindowFunc::Differ
+                    | WindowFunc::Ema => {
+                        compute_window_generic(
+                            def,
+                            &arg_vals,
+                            &sorted,
+                            &mut result,
+                            dict,
+                            cancel,
+                            0,
+                        )?;
                     }
-                }
-                WindowFunc::Rank | WindowFunc::DenseRank => {
-                    let mut dense: i64 = 0;
-                    let mut s = 0usize;
-                    while s < m {
-                        if s & (CHUNK_ROWS - 1) == 0 {
-                            check_token(cancel)?;
-                        }
-                        dense += 1;
-                        let v = if matches!(def.func, WindowFunc::Rank) {
-                            Value::Long(s as i64 + 1)
-                        } else {
-                            Value::Long(dense)
-                        };
-                        let e = peer_end.get(s).copied().unwrap_or(m - 1);
-                        for k in s..=e {
-                            result[sorted[k]] = v.clone();
-                        }
-                        s = e + 1;
-                    }
-                }
-                WindowFunc::PercentRank => {
-                    for (pos, &row) in sorted.iter().enumerate() {
-                        if pos & (CHUNK_ROWS - 1) == 0 {
-                            check_token(cancel)?;
-                        }
-                        // (rank - 1) / (rows - 1); rank is the peer
-                        // group's first position + 1. A single-row
-                        // partition is defined as 0 by PostgreSQL.
-                        result[row] = Value::Float(if m <= 1 {
-                            0.0
-                        } else {
-                            peer_start.get(pos).copied().unwrap_or(pos) as f64 / (m - 1) as f64
-                        });
-                    }
-                }
-                WindowFunc::CumeDist => {
-                    for (pos, &row) in sorted.iter().enumerate() {
-                        if pos & (CHUNK_ROWS - 1) == 0 {
-                            check_token(cancel)?;
-                        }
-                        // (rows preceding or peer) / partition rows.
-                        let upto = peer_end.get(pos).copied().unwrap_or(pos);
-                        result[row] = Value::Float((upto + 1) as f64 / m as f64);
-                    }
-                }
-                WindowFunc::Ntile => {
-                    let buckets = def.offset.max(1) as usize;
-                    for (pos, &row) in sorted.iter().enumerate() {
-                        if pos & (CHUNK_ROWS - 1) == 0 {
-                            check_token(cancel)?;
-                        }
-                        result[row] = Value::Long(ntile_bucket(pos, m, buckets) as i64);
-                    }
-                }
-                WindowFunc::NthValue => {
-                    for (pos, &row) in sorted.iter().enumerate() {
-                        if pos & (CHUNK_ROWS - 1) == 0 {
-                            check_token(cancel)?;
-                        }
-                        result[row] = match frame_range(pos) {
-                            Some((l, r)) => {
-                                // `offset` is the 1-based n from the
-                                // frame's first row; compare in i128 so
-                                // a huge literal cannot wrap.
-                                let target = l as i128 + def.offset as i128 - 1;
-                                if target >= l as i128 && target <= r as i128 {
-                                    arg_vals[sorted[target as usize]].clone()
-                                } else {
-                                    Value::Null
-                                }
-                            }
-                            None => Value::Null,
-                        };
-                    }
-                }
-                WindowFunc::Lag | WindowFunc::Lead => {
-                    let is_lag = matches!(def.func, WindowFunc::Lag);
-                    for (pos, &row) in sorted.iter().enumerate() {
-                        if pos & (CHUNK_ROWS - 1) == 0 {
-                            check_token(cancel)?;
-                        }
-                        // i128: see the identity-path lag/lead note.
-                        let target: i128 = if is_lag {
-                            pos as i128 - def.offset as i128
-                        } else {
-                            pos as i128 + def.offset as i128
-                        };
-                        if target >= 0 && target < m as i128 {
-                            result[row] = arg_vals[sorted[target as usize]].clone();
-                        } else if let Some(dv) = &default_vals {
-                            result[row] = dv[row].clone();
-                        } else {
-                            result[row] = Value::Null;
-                        }
-                    }
-                }
-                WindowFunc::FirstValue => {
-                    for (pos, &row) in sorted.iter().enumerate() {
-                        if pos & (CHUNK_ROWS - 1) == 0 {
-                            check_token(cancel)?;
-                        }
-                        result[row] = match frame_range(pos) {
-                            Some((l, _)) => arg_vals[sorted[l]].clone(),
-                            None => Value::Null,
-                        };
-                    }
-                }
-                WindowFunc::LastValue => {
-                    for (pos, &row) in sorted.iter().enumerate() {
-                        if pos & (CHUNK_ROWS - 1) == 0 {
-                            check_token(cancel)?;
-                        }
-                        result[row] = match frame_range(pos) {
-                            Some((_, r)) => arg_vals[sorted[r]].clone(),
-                            None => Value::Null,
-                        };
-                    }
-                }
-                WindowFunc::Agg(func) => match func {
-                    AggFunc::Count => {
-                        if def.star {
-                            for (pos, &row) in sorted.iter().enumerate() {
-                                if pos & (CHUNK_ROWS - 1) == 0 {
-                                    check_token(cancel)?;
-                                }
-                                let len = match frame_range(pos) {
-                                    Some((l, r)) => r - l + 1,
-                                    None => 0,
-                                };
-                                result[row] = Value::Long(len as i64);
-                            }
-                        } else {
-                            let mut pref = vec![0u64; m + 1];
-                            for (i, &row) in sorted.iter().enumerate() {
-                                if i & (CHUNK_ROWS - 1) == 0 {
-                                    check_token(cancel)?;
-                                }
-                                pref[i + 1] = pref[i] + if arg_vals[row].is_null() { 0 } else { 1 };
-                            }
-                            for (pos, &row) in sorted.iter().enumerate() {
-                                if pos & (CHUNK_ROWS - 1) == 0 {
-                                    check_token(cancel)?;
-                                }
-                                let c = match frame_range(pos) {
-                                    Some((l, r)) => pref[r + 1] - pref[l],
-                                    None => 0,
-                                };
-                                result[row] = Value::Long(c as i64);
-                            }
-                        }
-                    }
-                    AggFunc::Sum if matches!(def.ty, SqlType::Float | SqlType::Real) => {
-                        let mut pref = vec![CompensatedSum::default(); m + 1];
-                        let mut cnt = vec![0u64; m + 1];
-                        for (i, &row) in sorted.iter().enumerate() {
-                            if i & (CHUNK_ROWS - 1) == 0 {
+                    WindowFunc::RowNumber => {
+                        for (pos, &row) in sorted.iter().enumerate() {
+                            if pos & (CHUNK_ROWS - 1) == 0 {
                                 check_token(cancel)?;
                             }
-                            let (v, c) = match &arg_vals[row] {
-                                Value::Float(f) => (*f, 1u64),
-                                Value::Long(x) => (*x as f64, 1u64),
-                                _ => (0.0, 0u64),
-                            };
-                            pref[i + 1] = pref[i];
-                            cnt[i + 1] = cnt[i] + c;
-                            if c > 0 {
-                                pref[i + 1].push(v);
-                            }
+                            result[row] = Value::Long(pos as i64 + 1);
                         }
+                    }
+                    WindowFunc::Rank | WindowFunc::DenseRank => {
+                        let mut dense: i64 = 0;
+                        let mut s = 0usize;
+                        while s < m {
+                            if s & (CHUNK_ROWS - 1) == 0 {
+                                check_token(cancel)?;
+                            }
+                            dense += 1;
+                            let v = if matches!(def.func, WindowFunc::Rank) {
+                                Value::Long(s as i64 + 1)
+                            } else {
+                                Value::Long(dense)
+                            };
+                            let e = peer_end.get(s).copied().unwrap_or(m - 1);
+                            for k in s..=e {
+                                result[sorted[k]] = v.clone();
+                            }
+                            s = e + 1;
+                        }
+                    }
+                    WindowFunc::PercentRank => {
+                        for (pos, &row) in sorted.iter().enumerate() {
+                            if pos & (CHUNK_ROWS - 1) == 0 {
+                                check_token(cancel)?;
+                            }
+                            // (rank - 1) / (rows - 1); rank is the peer
+                            // group's first position + 1. A single-row
+                            // partition is defined as 0 by PostgreSQL.
+                            result[row] = Value::Float(if m <= 1 {
+                                0.0
+                            } else {
+                                peer_start.get(pos).copied().unwrap_or(pos) as f64 / (m - 1) as f64
+                            });
+                        }
+                    }
+                    WindowFunc::CumeDist => {
+                        for (pos, &row) in sorted.iter().enumerate() {
+                            if pos & (CHUNK_ROWS - 1) == 0 {
+                                check_token(cancel)?;
+                            }
+                            // (rows preceding or peer) / partition rows.
+                            let upto = peer_end.get(pos).copied().unwrap_or(pos);
+                            result[row] = Value::Float((upto + 1) as f64 / m as f64);
+                        }
+                    }
+                    WindowFunc::Ntile => {
+                        let buckets = def.offset.max(1) as usize;
+                        for (pos, &row) in sorted.iter().enumerate() {
+                            if pos & (CHUNK_ROWS - 1) == 0 {
+                                check_token(cancel)?;
+                            }
+                            result[row] = Value::Long(ntile_bucket(pos, m, buckets) as i64);
+                        }
+                    }
+                    WindowFunc::NthValue => {
                         for (pos, &row) in sorted.iter().enumerate() {
                             if pos & (CHUNK_ROWS - 1) == 0 {
                                 check_token(cancel)?;
                             }
                             result[row] = match frame_range(pos) {
-                                Some((l, r)) if cnt[r + 1] - cnt[l] > 0 => {
-                                    Value::Float(CompensatedSum::diff(pref[r + 1], pref[l]))
+                                Some((l, r)) => {
+                                    // `offset` is the 1-based n from the
+                                    // frame's first row; compare in i128 so
+                                    // a huge literal cannot wrap.
+                                    let target = l as i128 + def.offset as i128 - 1;
+                                    if target >= l as i128 && target <= r as i128 {
+                                        arg_vals[sorted[target as usize]].clone()
+                                    } else {
+                                        Value::Null
+                                    }
                                 }
-                                _ => Value::Null,
+                                None => Value::Null,
                             };
                         }
                     }
-                    AggFunc::Sum => {
-                        // Exact-decimal numeric-argument windows; the
-                        // integer-argument branch below widens to i128
-                        // and finalizes to numeric for `sum(bigint)`
-                        // (matching scalar SUM, never i64-clamped).
-                        if matches!(def.arg.as_ref().map(|a| a.ty()), Some(SqlType::Numeric(_)))
-                            || arg_vals.iter().any(|v| matches!(v, Value::Numeric(_)))
+                    WindowFunc::Lag | WindowFunc::Lead => {
+                        let is_lag = matches!(def.func, WindowFunc::Lag);
+                        for (pos, &row) in sorted.iter().enumerate() {
+                            if pos & (CHUNK_ROWS - 1) == 0 {
+                                check_token(cancel)?;
+                            }
+                            // i128: see the identity-path lag/lead note.
+                            let target: i128 = if is_lag {
+                                pos as i128 - def.offset as i128
+                            } else {
+                                pos as i128 + def.offset as i128
+                            };
+                            if target >= 0 && target < m as i128 {
+                                result[row] = arg_vals[sorted[target as usize]].clone();
+                            } else if let Some(dv) = &default_vals {
+                                result[row] = dv[row].clone();
+                            } else {
+                                result[row] = Value::Null;
+                            }
+                        }
+                    }
+                    WindowFunc::FirstValue => {
+                        for (pos, &row) in sorted.iter().enumerate() {
+                            if pos & (CHUNK_ROWS - 1) == 0 {
+                                check_token(cancel)?;
+                            }
+                            result[row] = match frame_range(pos) {
+                                Some((l, _)) => arg_vals[sorted[l]].clone(),
+                                None => Value::Null,
+                            };
+                        }
+                    }
+                    WindowFunc::LastValue => {
+                        for (pos, &row) in sorted.iter().enumerate() {
+                            if pos & (CHUNK_ROWS - 1) == 0 {
+                                check_token(cancel)?;
+                            }
+                            result[row] = match frame_range(pos) {
+                                Some((_, r)) => arg_vals[sorted[r]].clone(),
+                                None => Value::Null,
+                            };
+                        }
+                    }
+                    WindowFunc::Agg(func) => match func {
+                        AggFunc::Count => {
+                            if def.star {
+                                for (pos, &row) in sorted.iter().enumerate() {
+                                    if pos & (CHUNK_ROWS - 1) == 0 {
+                                        check_token(cancel)?;
+                                    }
+                                    let len = match frame_range(pos) {
+                                        Some((l, r)) => r - l + 1,
+                                        None => 0,
+                                    };
+                                    result[row] = Value::Long(len as i64);
+                                }
+                            } else {
+                                let mut pref = vec![0u64; m + 1];
+                                for (i, &row) in sorted.iter().enumerate() {
+                                    if i & (CHUNK_ROWS - 1) == 0 {
+                                        check_token(cancel)?;
+                                    }
+                                    pref[i + 1] =
+                                        pref[i] + if arg_vals[row].is_null() { 0 } else { 1 };
+                                }
+                                for (pos, &row) in sorted.iter().enumerate() {
+                                    if pos & (CHUNK_ROWS - 1) == 0 {
+                                        check_token(cancel)?;
+                                    }
+                                    let c = match frame_range(pos) {
+                                        Some((l, r)) => pref[r + 1] - pref[l],
+                                        None => 0,
+                                    };
+                                    result[row] = Value::Long(c as i64);
+                                }
+                            }
+                        }
+                        AggFunc::Sum if matches!(def.ty, SqlType::Float | SqlType::Real) => {
+                            let mut pref = vec![CompensatedSum::default(); m + 1];
+                            let mut cnt = vec![0u64; m + 1];
+                            for (i, &row) in sorted.iter().enumerate() {
+                                if i & (CHUNK_ROWS - 1) == 0 {
+                                    check_token(cancel)?;
+                                }
+                                let (v, c) = match &arg_vals[row] {
+                                    Value::Float(f) => (*f, 1u64),
+                                    Value::Long(x) => (*x as f64, 1u64),
+                                    _ => (0.0, 0u64),
+                                };
+                                pref[i + 1] = pref[i];
+                                cnt[i + 1] = cnt[i] + c;
+                                if c > 0 {
+                                    pref[i + 1].push(v);
+                                }
+                            }
+                            for (pos, &row) in sorted.iter().enumerate() {
+                                if pos & (CHUNK_ROWS - 1) == 0 {
+                                    check_token(cancel)?;
+                                }
+                                result[row] = match frame_range(pos) {
+                                    Some((l, r)) if cnt[r + 1] - cnt[l] > 0 => {
+                                        Value::Float(CompensatedSum::diff(pref[r + 1], pref[l]))
+                                    }
+                                    _ => Value::Null,
+                                };
+                            }
+                        }
+                        AggFunc::Sum => {
+                            // Exact-decimal numeric-argument windows; the
+                            // integer-argument branch below widens to i128
+                            // and finalizes to numeric for `sum(bigint)`
+                            // (matching scalar SUM, never i64-clamped).
+                            if matches!(def.arg.as_ref().map(|a| a.ty()), Some(SqlType::Numeric(_)))
+                                || arg_vals.iter().any(|v| matches!(v, Value::Numeric(_)))
+                            {
+                                let frames: Vec<Option<(usize, usize)>> =
+                                    (0..m).map(&frame_range).collect();
+                                window_num_sum_avg(
+                                    &mut result,
+                                    &sorted,
+                                    &arg_vals,
+                                    &frames,
+                                    false,
+                                )?;
+                            } else {
+                                let mut pref = vec![0i128; m + 1];
+                                let mut cnt = vec![0u64; m + 1];
+                                for (i, &row) in sorted.iter().enumerate() {
+                                    if i & (CHUNK_ROWS - 1) == 0 {
+                                        check_token(cancel)?;
+                                    }
+                                    let (v, c) = match &arg_vals[row] {
+                                        Value::Long(x) => (i128::from(*x), 1u64),
+                                        Value::Float(f) => (*f as i128, 1u64),
+                                        _ => (0i128, 0u64),
+                                    };
+                                    pref[i + 1] = pref[i] + v;
+                                    cnt[i + 1] = cnt[i] + c;
+                                }
+                                for (pos, &row) in sorted.iter().enumerate() {
+                                    if pos & (CHUNK_ROWS - 1) == 0 {
+                                        check_token(cancel)?;
+                                    }
+                                    result[row] =
+                                        match frame_range(pos) {
+                                            Some((l, r)) if cnt[r + 1] - cnt[l] > 0 => {
+                                                let s = pref[r + 1] - pref[l];
+                                                if matches!(def.ty, SqlType::Numeric(_)) {
+                                                    Value::Numeric(Decimal::from_i128(s))
+                                                } else {
+                                                    Value::Long(i64::try_from(s).unwrap_or(
+                                                        if s > 0 { i64::MAX } else { i64::MIN },
+                                                    ))
+                                                }
+                                            }
+                                            _ => Value::Null,
+                                        };
+                                }
+                            }
+                        }
+                        AggFunc::Avg
+                            if matches!(
+                                def.arg.as_ref().map(|a| a.ty()),
+                                Some(SqlType::Numeric(_))
+                            ) || arg_vals.iter().any(|v| matches!(v, Value::Numeric(_))) =>
                         {
                             let frames: Vec<Option<(usize, usize)>> =
                                 (0..m).map(&frame_range).collect();
-                            window_num_sum_avg(&mut result, &sorted, &arg_vals, &frames, false)?;
-                        } else {
+                            window_num_sum_avg(&mut result, &sorted, &arg_vals, &frames, true)?;
+                        }
+                        AggFunc::Avg if matches!(def.ty, SqlType::Numeric(_)) => {
+                            // avg(integer) → exact numeric, matching scalar
+                            // AVG (Decimal division, scale 16).
                             let mut pref = vec![0i128; m + 1];
                             let mut cnt = vec![0u64; m + 1];
                             for (i, &row) in sorted.iter().enumerate() {
@@ -30146,241 +35424,324 @@ fn compute_window_columns_generic(
                                     check_token(cancel)?;
                                 }
                                 result[row] = match frame_range(pos) {
-                                    Some((l, r)) if cnt[r + 1] - cnt[l] > 0 => {
-                                        let s = pref[r + 1] - pref[l];
-                                        if matches!(def.ty, SqlType::Numeric(_)) {
-                                            Value::Numeric(Decimal::from_i128(s))
+                                    Some((l, r)) => {
+                                        let c = cnt[r + 1] - cnt[l];
+                                        if c > 0 {
+                                            Value::Numeric(
+                                                Decimal::from_i128(pref[r + 1] - pref[l])
+                                                    .div(&Decimal::from_u64(c))?,
+                                            )
                                         } else {
-                                            Value::Long(i64::try_from(s).unwrap_or(if s > 0 {
-                                                i64::MAX
-                                            } else {
-                                                i64::MIN
-                                            }))
+                                            Value::Null
                                         }
                                     }
-                                    _ => Value::Null,
+                                    None => Value::Null,
                                 };
                             }
                         }
-                    }
-                    AggFunc::Avg
-                        if matches!(
-                            def.arg.as_ref().map(|a| a.ty()),
-                            Some(SqlType::Numeric(_))
-                        ) || arg_vals.iter().any(|v| matches!(v, Value::Numeric(_))) =>
-                    {
-                        let frames: Vec<Option<(usize, usize)>> =
-                            (0..m).map(&frame_range).collect();
-                        window_num_sum_avg(&mut result, &sorted, &arg_vals, &frames, true)?;
-                    }
-                    AggFunc::Avg if matches!(def.ty, SqlType::Numeric(_)) => {
-                        // avg(integer) → exact numeric, matching scalar
-                        // AVG (Decimal division, scale 16).
-                        let mut pref = vec![0i128; m + 1];
-                        let mut cnt = vec![0u64; m + 1];
-                        for (i, &row) in sorted.iter().enumerate() {
-                            if i & (CHUNK_ROWS - 1) == 0 {
-                                check_token(cancel)?;
+                        AggFunc::Avg => {
+                            let mut pref = vec![CompensatedSum::default(); m + 1];
+                            let mut cnt = vec![0u64; m + 1];
+                            for (i, &row) in sorted.iter().enumerate() {
+                                if i & (CHUNK_ROWS - 1) == 0 {
+                                    check_token(cancel)?;
+                                }
+                                let (v, c) = match &arg_vals[row] {
+                                    Value::Float(f) => (*f, 1u64),
+                                    Value::Long(x) => (*x as f64, 1u64),
+                                    _ => (0.0, 0u64),
+                                };
+                                pref[i + 1] = pref[i];
+                                cnt[i + 1] = cnt[i] + c;
+                                if c > 0 {
+                                    pref[i + 1].push(v);
+                                }
                             }
-                            let (v, c) = match &arg_vals[row] {
-                                Value::Long(x) => (i128::from(*x), 1u64),
-                                Value::Float(f) => (*f as i128, 1u64),
-                                _ => (0i128, 0u64),
-                            };
-                            pref[i + 1] = pref[i] + v;
-                            cnt[i + 1] = cnt[i] + c;
+                            for (pos, &row) in sorted.iter().enumerate() {
+                                if pos & (CHUNK_ROWS - 1) == 0 {
+                                    check_token(cancel)?;
+                                }
+                                result[row] = match frame_range(pos) {
+                                    Some((l, r)) => {
+                                        let c = cnt[r + 1] - cnt[l];
+                                        if c > 0 {
+                                            Value::Float(
+                                                CompensatedSum::diff(pref[r + 1], pref[l])
+                                                    / c as f64,
+                                            )
+                                        } else {
+                                            Value::Null
+                                        }
+                                    }
+                                    None => Value::Null,
+                                };
+                            }
                         }
-                        for (pos, &row) in sorted.iter().enumerate() {
-                            if pos & (CHUNK_ROWS - 1) == 0 {
-                                check_token(cancel)?;
-                            }
-                            result[row] = match frame_range(pos) {
-                                Some((l, r)) => {
-                                    let c = cnt[r + 1] - cnt[l];
-                                    if c > 0 {
-                                        Value::Numeric(
-                                            Decimal::from_i128(pref[r + 1] - pref[l])
-                                                .div(&Decimal::from_u64(c))?,
-                                        )
-                                    } else {
-                                        Value::Null
+                        AggFunc::Min | AggFunc::Max => {
+                            let want_min = matches!(func, AggFunc::Min);
+                            let mut deque: std::collections::VecDeque<usize> =
+                                std::collections::VecDeque::new();
+                            let mut inserted: i64 = 0;
+                            for pos in 0..m {
+                                if pos & (CHUNK_ROWS - 1) == 0 {
+                                    check_token(cancel)?;
+                                }
+                                let (_, raw_r) = frame_raw(pos);
+                                let raw_r = raw_r.min(m as i64 - 1);
+                                if raw_r >= inserted {
+                                    while inserted <= raw_r {
+                                        let p = inserted as usize;
+                                        let v = &arg_vals[sorted[p]];
+                                        if !v.is_null() {
+                                            while let Some(&back) = deque.back() {
+                                                let bv = &arg_vals[sorted[back]];
+                                                let ord = compare_values(bv, v, dict);
+                                                let worse = if want_min {
+                                                    ord == std::cmp::Ordering::Greater
+                                                } else {
+                                                    ord == std::cmp::Ordering::Less
+                                                };
+                                                if worse {
+                                                    deque.pop_back();
+                                                } else {
+                                                    break;
+                                                }
+                                            }
+                                            deque.push_back(p);
+                                        }
+                                        inserted += 1;
                                     }
                                 }
-                                None => Value::Null,
-                            };
-                        }
-                    }
-                    AggFunc::Avg => {
-                        let mut pref = vec![CompensatedSum::default(); m + 1];
-                        let mut cnt = vec![0u64; m + 1];
-                        for (i, &row) in sorted.iter().enumerate() {
-                            if i & (CHUNK_ROWS - 1) == 0 {
-                                check_token(cancel)?;
-                            }
-                            let (v, c) = match &arg_vals[row] {
-                                Value::Float(f) => (*f, 1u64),
-                                Value::Long(x) => (*x as f64, 1u64),
-                                _ => (0.0, 0u64),
-                            };
-                            pref[i + 1] = pref[i];
-                            cnt[i + 1] = cnt[i] + c;
-                            if c > 0 {
-                                pref[i + 1].push(v);
-                            }
-                        }
-                        for (pos, &row) in sorted.iter().enumerate() {
-                            if pos & (CHUNK_ROWS - 1) == 0 {
-                                check_token(cancel)?;
-                            }
-                            result[row] = match frame_range(pos) {
-                                Some((l, r)) => {
-                                    let c = cnt[r + 1] - cnt[l];
-                                    if c > 0 {
-                                        Value::Float(
-                                            CompensatedSum::diff(pref[r + 1], pref[l]) / c as f64,
-                                        )
-                                    } else {
-                                        Value::Null
+                                let row = sorted[pos];
+                                result[row] = match frame_range(pos) {
+                                    Some((l, _)) => {
+                                        while matches!(deque.front(), Some(&f) if f < l) {
+                                            deque.pop_front();
+                                        }
+                                        match deque.front() {
+                                            Some(&f) if f >= l => arg_vals[sorted[f]].clone(),
+                                            _ => Value::Null,
+                                        }
                                     }
-                                }
-                                None => Value::Null,
-                            };
-                        }
-                    }
-                    AggFunc::Min | AggFunc::Max => {
-                        let want_min = matches!(func, AggFunc::Min);
-                        let mut deque: std::collections::VecDeque<usize> =
-                            std::collections::VecDeque::new();
-                        let mut inserted: i64 = 0;
-                        for pos in 0..m {
-                            if pos & (CHUNK_ROWS - 1) == 0 {
-                                check_token(cancel)?;
+                                    None => Value::Null,
+                                };
                             }
-                            let (_, raw_r) = frame_raw(pos);
-                            let raw_r = raw_r.min(m as i64 - 1);
-                            if raw_r >= inserted {
-                                while inserted <= raw_r {
-                                    let p = inserted as usize;
-                                    let v = &arg_vals[sorted[p]];
-                                    if !v.is_null() {
-                                        while let Some(&back) = deque.back() {
-                                            let bv = &arg_vals[sorted[back]];
-                                            let ord = compare_values(bv, v, dict);
-                                            let worse = if want_min {
-                                                ord == std::cmp::Ordering::Greater
+                        }
+                        AggFunc::StddevSamp
+                        | AggFunc::StddevPop
+                        | AggFunc::VarSamp
+                        | AggFunc::VarPop => {
+                            // Shifted prefix sums (shift = first non-NULL
+                            // value in the partition) over the frame, the
+                            // same kernel shape as `mdev`; denominator is
+                            // n-1 (sample) or n (population) per PostgreSQL,
+                            // NULL below 2 (sample) / 1 (population) values.
+                            let sample = matches!(func, AggFunc::StddevSamp | AggFunc::VarSamp);
+                            let is_stddev =
+                                matches!(func, AggFunc::StddevSamp | AggFunc::StddevPop);
+                            let num_at = |v: &Value| -> Option<f64> {
+                                match v {
+                                    Value::Float(f) => Some(*f),
+                                    Value::Long(x) => Some(*x as f64),
+                                    Value::Numeric(d) if !d.is_special() => Some(d.to_f64()),
+                                    _ => None,
+                                }
+                            };
+                            let shift = sorted
+                                .iter()
+                                .find_map(|&row| num_at(&arg_vals[row]).filter(|x| x.is_finite()))
+                                .unwrap_or(0.0);
+                            let mut s1 = vec![0f64; m + 1];
+                            let mut s2 = vec![0f64; m + 1];
+                            let mut cnt = vec![0u64; m + 1];
+                            let mut nfin = vec![0u64; m + 1];
+                            // Frames containing a huge finite input take
+                            // the exact Welford recompute below: prefix
+                            // sums stay finite there while PostgreSQL's
+                            // transition overflows (22003) on the
+                            // intermediate product / running sum (F3).
+                            let mut huge = vec![0u64; m + 1];
+                            for (i, &row) in sorted.iter().enumerate() {
+                                if i & (CHUNK_ROWS - 1) == 0 {
+                                    check_token(cancel)?;
+                                }
+                                let raw = num_at(&arg_vals[row]);
+                                let (v, _c) = raw.map_or((0.0, 0), |x| {
+                                    if x.is_finite() {
+                                        (x - shift, 1)
+                                    } else {
+                                        // Non-finite values still count
+                                        // (the `nfin` branch turns any
+                                        // frame containing one into NaN;
+                                        // a lone-NaN population frame
+                                        // is NaN, not NULL — F2).
+                                        (0.0, 1)
+                                    }
+                                });
+                                s1[i + 1] = s1[i] + v;
+                                s2[i + 1] = s2[i] + v * v;
+                                cnt[i + 1] = cnt[i] + u64::from(raw.is_some());
+                                nfin[i + 1] =
+                                    nfin[i] + u64::from(raw.is_some_and(|x| !x.is_finite()));
+                                huge[i + 1] = huge[i]
+                                    + u64::from(
+                                        raw.is_some_and(|x| x.is_finite() && x.abs() > 1e150),
+                                    );
+                            }
+                            for (pos, &row) in sorted.iter().enumerate() {
+                                if pos & (CHUNK_ROWS - 1) == 0 {
+                                    check_token(cancel)?;
+                                }
+                                result[row] = match frame_range(pos) {
+                                    Some((l, r)) => {
+                                        let c = cnt[r + 1] - cnt[l];
+                                        if c == 0 || (sample && c < 2) {
+                                            Value::Null
+                                        } else if nfin[r + 1] > nfin[l] {
+                                            Value::Float(f64::NAN)
+                                        } else {
+                                            let a = s1[r + 1] - s1[l];
+                                            let b = s2[r + 1] - s2[l];
+                                            let denom = if sample { c - 1 } else { c } as f64;
+                                            let var = clamp_var((b - a * a / c as f64) / denom);
+                                            if var.is_finite() && huge[r + 1] == huge[l] {
+                                                Value::Float(if is_stddev {
+                                                    var.sqrt()
+                                                } else {
+                                                    var
+                                                })
                                             } else {
-                                                ord == std::cmp::Ordering::Less
-                                            };
-                                            if worse {
-                                                deque.pop_back();
-                                            } else {
-                                                break;
+                                                // Prefix sums overflowed on finite
+                                                // inputs, the true variance is
+                                                // out of range, or the frame holds
+                                                // huge inputs whose PostgreSQL
+                                                // transition intermediates
+                                                // overflow: recompute this frame
+                                                // with the sequential Welford,
+                                                // which decides finite vs
+                                                // PostgreSQL's 22003 exactly.
+                                                let (mut wn, mut wmean, mut wm2, mut wsumx) =
+                                                    (0u64, 0.0f64, 0.0f64, 0.0f64);
+                                                let (mut wnf, mut wov) = (false, false);
+                                                for p in l..=r {
+                                                    if let Some(x) = num_at(&arg_vals[sorted[p]]) {
+                                                        welford_push(
+                                                            &mut wn, &mut wmean, &mut wm2,
+                                                            &mut wsumx, &mut wnf, &mut wov, x,
+                                                        );
+                                                    }
+                                                }
+                                                welford_finalize(
+                                                    wm2,
+                                                    denom as u64,
+                                                    wnf,
+                                                    wov,
+                                                    is_stddev,
+                                                )?
                                             }
                                         }
-                                        deque.push_back(p);
                                     }
-                                    inserted += 1;
-                                }
+                                    None => Value::Null,
+                                };
                             }
-                            let row = sorted[pos];
-                            result[row] = match frame_range(pos) {
-                                Some((l, _)) => {
-                                    while matches!(deque.front(), Some(&f) if f < l) {
-                                        deque.pop_front();
+                        }
+                        AggFunc::Median => {
+                            for (pos, &row) in sorted.iter().enumerate() {
+                                if pos & (CHUNK_ROWS - 1) == 0 {
+                                    check_token(cancel)?;
+                                }
+                                result[row] = match frame_range(pos) {
+                                    Some((l, r)) => {
+                                        let vals: Vec<Value> = (l..=r)
+                                            .map(|p| arg_vals[sorted[p]].clone())
+                                            .filter(|v| {
+                                                !v.is_null()
+                                                    && !matches!(v, Value::Float(f) if f.is_nan())
+                                            })
+                                            .collect();
+                                        median_value(&vals, dict)?
                                     }
-                                    match deque.front() {
-                                        Some(&f) if f >= l => arg_vals[sorted[f]].clone(),
-                                        _ => Value::Null,
+                                    None => Value::Null,
+                                };
+                            }
+                        }
+                        AggFunc::ArrayAgg => {
+                            // Collect the frame's values (NULLs kept, like
+                            // array_agg) and emit them as a PostgreSQL array
+                            // literal. An inline `ORDER BY` inside the call
+                            // orders the collected values without changing the
+                            // window frame (`collect_order`).
+                            for (pos, &row) in sorted.iter().enumerate() {
+                                if pos & (CHUNK_ROWS - 1) == 0 {
+                                    check_token(cancel)?;
+                                }
+                                result[row] = match frame_range(pos) {
+                                    Some((l, r)) => {
+                                        let mut items: Vec<(Value, Vec<Value>)> = (l..=r)
+                                            .map(|p| {
+                                                let rr = sorted[p];
+                                                (
+                                                    arg_vals[rr].clone(),
+                                                    collect_order_vals
+                                                        .iter()
+                                                        .map(|v| v[rr].clone())
+                                                        .collect(),
+                                                )
+                                            })
+                                            .collect();
+                                        if !collect_order_vals.is_empty() {
+                                            items.sort_by(|a, b| {
+                                                for (k, o) in def.collect_order.iter().enumerate() {
+                                                    let av = a.1.get(k).unwrap_or(&Value::Null);
+                                                    let bv = b.1.get(k).unwrap_or(&Value::Null);
+                                                    if av.is_null() != bv.is_null() {
+                                                        let nulls_first =
+                                                            o.nulls_first.unwrap_or(o.desc);
+                                                        let ord = if av.is_null() {
+                                                            if nulls_first {
+                                                                std::cmp::Ordering::Less
+                                                            } else {
+                                                                std::cmp::Ordering::Greater
+                                                            }
+                                                        } else if nulls_first {
+                                                            std::cmp::Ordering::Greater
+                                                        } else {
+                                                            std::cmp::Ordering::Less
+                                                        };
+                                                        if ord != std::cmp::Ordering::Equal {
+                                                            return ord;
+                                                        }
+                                                    } else {
+                                                        let mut ord = compare_values(av, bv, dict);
+                                                        if o.desc {
+                                                            ord = ord.reverse();
+                                                        }
+                                                        if ord != std::cmp::Ordering::Equal {
+                                                            return ord;
+                                                        }
+                                                    }
+                                                }
+                                                std::cmp::Ordering::Equal
+                                            });
+                                        }
+                                        let vals: Vec<Value> =
+                                            items.into_iter().map(|(v, _)| v).collect();
+                                        let elem_ty =
+                                            def.arg.as_ref().map_or(SqlType::Null, |a| a.ty());
+                                        Value::Text(format_pg_array_literal(&vals, elem_ty))
                                     }
-                                }
-                                None => Value::Null,
-                            };
-                        }
-                    }
-                    AggFunc::StddevSamp
-                    | AggFunc::StddevPop
-                    | AggFunc::VarSamp
-                    | AggFunc::VarPop => {
-                        // Shifted prefix sums (shift = first non-NULL
-                        // value in the partition) over the frame, the
-                        // same kernel shape as `mdev`; denominator is
-                        // n-1 (sample) or n (population) per PostgreSQL,
-                        // NULL below 2 (sample) / 1 (population) values.
-                        let sample = matches!(func, AggFunc::StddevSamp | AggFunc::VarSamp);
-                        let is_stddev = matches!(func, AggFunc::StddevSamp | AggFunc::StddevPop);
-                        let num_at = |v: &Value| -> Option<f64> {
-                            match v {
-                                Value::Float(f) if !f.is_nan() => Some(*f),
-                                Value::Long(x) => Some(*x as f64),
-                                Value::Numeric(d) if !d.is_special() => Some(d.to_f64()),
-                                _ => None,
+                                    None => Value::Null,
+                                };
                             }
-                        };
-                        let shift = sorted
-                            .iter()
-                            .find_map(|&row| num_at(&arg_vals[row]))
-                            .unwrap_or(0.0);
-                        let mut s1 = vec![0f64; m + 1];
-                        let mut s2 = vec![0f64; m + 1];
-                        let mut cnt = vec![0u64; m + 1];
-                        for (i, &row) in sorted.iter().enumerate() {
-                            if i & (CHUNK_ROWS - 1) == 0 {
-                                check_token(cancel)?;
-                            }
-                            let (v, c) =
-                                num_at(&arg_vals[row]).map_or((0.0, 0), |x| (x - shift, 1));
-                            s1[i + 1] = s1[i] + v;
-                            s2[i + 1] = s2[i] + v * v;
-                            cnt[i + 1] = cnt[i] + c;
                         }
-                        for (pos, &row) in sorted.iter().enumerate() {
-                            if pos & (CHUNK_ROWS - 1) == 0 {
-                                check_token(cancel)?;
-                            }
-                            result[row] = match frame_range(pos) {
-                                Some((l, r)) => {
-                                    let c = cnt[r + 1] - cnt[l];
-                                    if c == 0 || (sample && c < 2) {
-                                        Value::Null
-                                    } else {
-                                        let a = s1[r + 1] - s1[l];
-                                        let b = s2[r + 1] - s2[l];
-                                        let denom = if sample { c - 1 } else { c } as f64;
-                                        let var = ((b - a * a / c as f64) / denom).max(0.0);
-                                        Value::Float(if is_stddev { var.sqrt() } else { var })
-                                    }
-                                }
-                                None => Value::Null,
-                            };
+                        other => {
+                            return Err(Error::Unsupported(format!(
+                                "window aggregate {}",
+                                other.as_str()
+                            )));
                         }
-                    }
-                    AggFunc::Median => {
-                        for (pos, &row) in sorted.iter().enumerate() {
-                            if pos & (CHUNK_ROWS - 1) == 0 {
-                                check_token(cancel)?;
-                            }
-                            result[row] = match frame_range(pos) {
-                                Some((l, r)) => {
-                                    let vals: Vec<Value> = (l..=r)
-                                        .map(|p| arg_vals[sorted[p]].clone())
-                                        .filter(|v| {
-                                            !v.is_null()
-                                                && !matches!(v, Value::Float(f) if f.is_nan())
-                                        })
-                                        .collect();
-                                    median_value(&vals, dict)?
-                                }
-                                None => Value::Null,
-                            };
-                        }
-                    }
-                    other => {
-                        return Err(Error::Unsupported(format!(
-                            "window aggregate {}",
-                            other.as_str()
-                        )));
-                    }
-                },
+                    },
+                }
             }
             let _ = &peer_start;
         }
@@ -30428,6 +35789,7 @@ fn execute_with_windows(
                 qualifier: String::new(),
                 underlying: None,
                 name: format!("__window_{id}"),
+                physical_name: format!("__window_{id}"),
                 ty: def.ty,
             }),
     );
@@ -30621,10 +35983,11 @@ fn div_round_i128(num: i128, den: i128) -> i128 {
 /// Apply `FILL` semantics to synthetic SAMPLE BY rows
 /// (`[bucket, keys..., aggregates...]`).
 fn apply_sample_fill(
-    rows: Vec<Vec<Value>>,
+    mut rows: Vec<Vec<Value>>,
     sample: &SamplePlan,
     aggregates: &[AggregateDef],
     dict: &SymSnapshot,
+    linear_float: &[bool],
 ) -> Result<Vec<Vec<Value>>> {
     if matches!(sample.fill, FillSpec::None) || rows.is_empty() {
         return Ok(rows);
@@ -30645,6 +36008,27 @@ fn apply_sample_fill(
     };
     let nkeys = sample.key_cols.len();
     let agg_off = 1 + nkeys;
+    // W1: integral-result aggregate columns interpolate in float
+    // under LINEAR (see `sample_linear_float_agg_flags`). Converting
+    // the observed values up front makes the anchors, the synthetic
+    // gap rows and the observed rows agree on `float8` instead of
+    // rounding a fractional interpolation back to an integer.
+    if matches!(sample.fill, FillSpec::Linear) && linear_float.iter().any(|f| *f) {
+        for row in &mut rows {
+            for (j, flag) in linear_float.iter().enumerate() {
+                if !flag {
+                    continue;
+                }
+                if let Some(v) = row.get_mut(agg_off + j) {
+                    match v {
+                        Value::Long(x) => *v = Value::Float(*x as f64),
+                        Value::Numeric(d) => *v = Value::Float(d.to_f64()),
+                        _ => {}
+                    }
+                }
+            }
+        }
+    }
     let mut group_order: Vec<Vec<KeyVal>> = Vec::new();
     let mut groups: HashMap<Vec<KeyVal>, Vec<Vec<Value>>> = HashMap::new();
     for row in rows {
@@ -30941,10 +36325,19 @@ fn sample_synthetic_parts(
         .get(sample.ts_idx)
         .map(|c| c.name.clone())
         .unwrap_or_else(|| "ts".to_string());
+    // F4: the bucket column keeps the designated column's type —
+    // a TIMESTAMPTZ source yields a timestamptz bucket (OID 1184,
+    // rendered in the session zone), not a naive timestamp.
+    let bucket_ty = plan
+        .columns
+        .get(sample.ts_idx)
+        .map(|c| c.ty)
+        .filter(|t| matches!(t, SqlType::Timestamp | SqlType::TimestampTz))
+        .unwrap_or(SqlType::Timestamp);
     let bucket_expr = Expr::Column {
         idx: bucket_idx,
         name: ts_name.clone(),
-        ty: SqlType::Timestamp,
+        ty: bucket_ty,
     };
     let replace_ts = |e: &Expr| -> Expr {
         rewrite_expr_nodes(e, &|node| match node {
@@ -30969,7 +36362,8 @@ fn sample_synthetic_parts(
         qualifier: String::new(),
         underlying: None,
         name: ts_name.clone(),
-        ty: SqlType::Timestamp,
+        physical_name: ts_name.clone(),
+        ty: bucket_ty,
     });
     for item in &mut out_plan.projection {
         let e = item.expr.clone();
@@ -30985,13 +36379,27 @@ fn sample_synthetic_parts(
     }
     out_plan.sample_by = None;
     out_plan.windows = Vec::new();
+    // W1: the synthetic output plan reports float8 for the columns
+    // the executor floats under LINEAR, so result construction uses
+    // the same types the wire layer derives from the original plan.
+    let linear_flags = sample_linear_float_agg_flags(plan);
+    if linear_flags.iter().any(|f| *f) {
+        for item in &mut out_plan.projection {
+            if let Expr::Aggregate { id, ty } = &mut item.expr {
+                if linear_flags.get(*id).copied().unwrap_or(false) {
+                    *ty = SqlType::Float;
+                }
+            }
+        }
+    }
     (ts_name, bucket_expr, group_by, out_plan)
 }
 
 /// Build one output column directly from sorted SAMPLE BY rows at
 /// `pos` (perf-queries Q9all finish): exact-type arms mirror
-/// `column_append` (sentinel/NaN → NULL, `Long` widening into
-/// numeric columns); any other value kind returns `None` so the
+/// `column_append` (computed NaN preserved as a value, `Long`
+/// widening into numeric columns); any other value kind returns
+/// `None` so the
 /// caller falls back to the generic Entry path, which then handles
 /// (or errors on) the conversion exactly as before.
 fn build_sample_column(rows: &[Vec<Value>], pos: usize, ty: SqlType) -> Option<ResultColumn> {
@@ -31036,7 +36444,7 @@ fn build_sample_column(rows: &[Vec<Value>], pos: usize, ty: SqlType) -> Option<R
             .iter()
             .map(|row| match row.get(pos) {
                 None | Some(Value::Null) => Some(None),
-                Some(Value::Float(f)) => Some(if f.is_nan() { None } else { Some(*f as f32) }),
+                Some(Value::Float(f)) => Some(Some(*f as f32)),
                 Some(Value::Long(x)) => Some(Some(*x as f32)),
                 _ => None,
             })
@@ -31046,7 +36454,7 @@ fn build_sample_column(rows: &[Vec<Value>], pos: usize, ty: SqlType) -> Option<R
             .iter()
             .map(|row| match row.get(pos) {
                 None | Some(Value::Null) => Some(None),
-                Some(Value::Float(f)) => Some(if f.is_nan() { None } else { Some(*f) }),
+                Some(Value::Float(f)) => Some(Some(*f)),
                 Some(Value::Long(x)) => Some(Some(*x as f64)),
                 _ => None,
             })
@@ -31067,7 +36475,9 @@ fn build_sample_column(rows: &[Vec<Value>], pos: usize, ty: SqlType) -> Option<R
             .iter()
             .map(|row| match row.get(pos) {
                 None | Some(Value::Null) => Some(None),
-                Some(Value::Timestamp(x)) => Some(if *x == i64::MIN { None } else { Some(*x) }),
+                Some(Value::Timestamp(x)) | Some(Value::TimestampTz(x)) => {
+                    Some(if *x == i64::MIN { None } else { Some(*x) })
+                }
                 _ => None,
             })
             .collect::<Option<Vec<Option<i64>>>>()
@@ -31094,7 +36504,11 @@ fn build_sample_column(rows: &[Vec<Value>], pos: usize, ty: SqlType) -> Option<R
             .iter()
             .map(|row| match row.get(pos) {
                 None | Some(Value::Null) => Some(None),
-                Some(Value::TimestampTz(x)) => Some(if *x == i64::MIN { None } else { Some(*x) }),
+                // SAMPLE BY bucket rows carry the instant as
+                // Value::Timestamp regardless of the bucket type.
+                Some(Value::TimestampTz(x)) | Some(Value::Timestamp(x)) => {
+                    Some(if *x == i64::MIN { None } else { Some(*x) })
+                }
                 _ => None,
             })
             .collect::<Option<Vec<Option<i64>>>>()
@@ -31110,6 +36524,7 @@ fn build_sample_column(rows: &[Vec<Value>], pos: usize, ty: SqlType) -> Option<R
             .map(ResultColumn::Interval),
         SqlType::Symbol
         | SqlType::Text
+        | SqlType::TypedText(_, _)
         | SqlType::Null
         | SqlType::Json
         | SqlType::Jsonb
@@ -31174,7 +36589,8 @@ fn finish_sample_by(
         }
         observed
     };
-    let rows = apply_sample_fill(observed, sample, &plan.aggregates, dict_ref)?;
+    let linear_float = sample_linear_float_agg_flags(plan);
+    let rows = apply_sample_fill(observed, sample, &plan.aggregates, dict_ref, &linear_float)?;
     let mut filled_rows = rows;
     // Direct resolvers, computed once: when every projection /
     // ORDER BY item resolves to a group key or aggregate slot,
@@ -31427,6 +36843,45 @@ fn parted_direct_agg(
     }
     fn sub<'a, T>(v: &'a [T], range: &std::ops::Range<usize>) -> &'a [T] {
         v.get(range.start..range.end).unwrap_or(&[])
+    }
+    // Variable-tier numeric has no zero-copy RunView: decode the run
+    // and drive the shared exact-Decimal accumulator so COUNT/SUM
+    // (the shapes the direct kernel admits) match the generic path.
+    if let Some(ColumnSlice::NumericVar { offsets, blob }) = slice {
+        let len = offsets.len().saturating_sub(1);
+        let vals: Vec<Option<Decimal>> = (range.start.min(len)..range.end.min(len))
+            .map(|i| var_decimal_at(offsets, blob, i))
+            .collect();
+        return match def.func {
+            AggFunc::First | AggFunc::Last => {
+                let pick = if def.func == AggFunc::First {
+                    vals.iter().find(|v| v.is_some())
+                } else {
+                    vals.iter().rev().find(|v| v.is_some())
+                };
+                Ok(pick
+                    .and_then(|v| v.clone())
+                    .map_or(Value::Null, Value::Numeric))
+            }
+            _ => {
+                let mut acc = match (def.func, def.ty) {
+                    (AggFunc::Sum, _) => Acc::SumNum(NumSumState::new(0)),
+                    (AggFunc::Avg, _) => Acc::AvgNum(NumSumState::new(0)),
+                    (AggFunc::Min | AggFunc::Max, _) => Acc::MinMaxNum {
+                        scale: 0,
+                        locked: false,
+                        best: None,
+                        is_max: def.func == AggFunc::Max,
+                    },
+                    _ => fresh_acc(def),
+                };
+                let arg = ArgCol::NumDec(&vals);
+                for i in 0..vals.len() {
+                    fused_acc_update(&mut acc, def, Some(&arg), i)?;
+                }
+                finalize_acc(&acc, def)
+            }
+        };
     }
     let view = match slice {
         None => RunView::None,
@@ -31854,7 +37309,9 @@ fn parted_direct_agg(
                 RunView::B(v) => {
                     let pick = if first { v.first() } else { v.last() };
                     if let Some(&x) = pick {
-                        out = Value::Bool(x != 0);
+                        out = crate::types::bool_from_stored(x)
+                            .map(Value::Bool)
+                            .unwrap_or(Value::Null);
                     }
                 }
                 _ => {}
@@ -32116,7 +37573,7 @@ fn parted_direct_mul_sum(
                     continue;
                 }
                 let v = a * (b as f64);
-                if !v.is_nan() {
+                if !rel_float_is_null(v) {
                     acc.push(v);
                     n += 1;
                 }
@@ -32131,7 +37588,7 @@ fn parted_direct_mul_sum(
                     continue;
                 }
                 let v = (b as f64) * a;
-                if !v.is_nan() {
+                if !rel_float_is_null(v) {
                     acc.push(v);
                     n += 1;
                 }
@@ -32146,7 +37603,7 @@ fn parted_direct_mul_sum(
                     continue;
                 }
                 let v = a * b;
-                if !v.is_nan() {
+                if !rel_float_is_null(v) {
                     acc.push(v);
                     n += 1;
                 }
@@ -32823,7 +38280,10 @@ fn try_sample_by_parted(
                     Vec::with_capacity(plan.aggregates.len());
                 for def in &plan.aggregates {
                     match &def.arg {
-                        Some(a) => arg_vecs.push(Some(eval_expr(a, &chunk)?)),
+                        Some(a) => arg_vecs.push(Some(eval_expr_for_rows(a, &chunk, &|i| {
+                            mask.as_ref()
+                                .is_none_or(|m| m.get(i).copied().unwrap_or(false))
+                        })?)),
                         None => arg_vecs.push(None),
                     }
                 }
@@ -33356,11 +38816,15 @@ fn try_sample_by_streaming(
                 for def in defs.iter() {
                     let mut vectors = Vec::with_capacity(1 + def.extra_args.len());
                     match &def.arg {
-                        Some(a) => vectors.push(Some(eval_expr(a, &chunk)?)),
+                        Some(a) => vectors.push(Some(eval_expr_for_rows(a, &chunk, &|i| {
+                            mask.get(i).copied().unwrap_or(false)
+                        })?)),
                         None => vectors.push(None),
                     }
                     for extra in &def.extra_args {
-                        vectors.push(Some(eval_expr(extra, &chunk)?));
+                        vectors.push(Some(eval_expr_for_rows(extra, &chunk, &|i| {
+                            mask.get(i).copied().unwrap_or(false)
+                        })?));
                     }
                     arg_vecs.push(vectors);
                 }
@@ -33642,6 +39106,472 @@ fn sample_by_materialized_rows(
     Ok((rs.rows(), group_by, out_plan))
 }
 
+/// Typed column kinds supported by the dense keyless SAMPLE BY kernel.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum NkColKind {
+    F64,
+    F32,
+    I64,
+    I32,
+    I16,
+    Timestamp,
+}
+
+/// Aggregate plans the dense keyless kernel evaluates directly on typed
+/// slices. Only order-insensitive / order-preserving aggregates are
+/// listed: Count, First, Last, Min, Max. Float SUM/AVG are declined so
+/// the compensated-sum accumulation order stays on the generic path.
+#[derive(Clone, Copy)]
+enum NkAggPlan {
+    CountStar,
+    CountArg(usize, NkColKind),
+    First(usize, NkColKind),
+    Last(usize, NkColKind),
+    Min(usize, NkColKind),
+    Max(usize, NkColKind),
+}
+
+impl NkAggPlan {
+    fn arg(self) -> Option<(usize, NkColKind)> {
+        match self {
+            NkAggPlan::CountStar => None,
+            NkAggPlan::CountArg(i, k)
+            | NkAggPlan::First(i, k)
+            | NkAggPlan::Last(i, k)
+            | NkAggPlan::Min(i, k)
+            | NkAggPlan::Max(i, k) => Some((i, k)),
+        }
+    }
+}
+
+enum NkAcc {
+    /// Counters (CountStar / CountArg).
+    C(Vec<u64>),
+    /// Float First/Last/Min/Max; `f64::NAN` marks "no non-NULL value"
+    /// (stored NaN values are NULL and never enter the array).
+    F(Vec<f64>),
+    /// Integer/timestamp First/Last/Min/Max; `i64::MIN` is the unset
+    /// marker (NULL sentinels were skipped before insertion).
+    I(Vec<i64>),
+}
+
+enum NkCol<'a> {
+    F64(&'a [f64]),
+    F32(&'a [f32]),
+    I64(&'a [i64]),
+    I32(&'a [i32]),
+    I16(&'a [i16]),
+    Timestamp(&'a [i64]),
+}
+
+fn nk_col<'a>(slice: ColumnSlice<'a>, kind: NkColKind) -> Option<NkCol<'a>> {
+    match (slice, kind) {
+        (ColumnSlice::Float(v), NkColKind::F64) => Some(NkCol::F64(v)),
+        (ColumnSlice::Real(v), NkColKind::F32) => Some(NkCol::F32(v)),
+        (ColumnSlice::Long(v), NkColKind::I64) => Some(NkCol::I64(v)),
+        (ColumnSlice::Int(v), NkColKind::I32) => Some(NkCol::I32(v)),
+        (ColumnSlice::Short(v), NkColKind::I16) => Some(NkCol::I16(v)),
+        (ColumnSlice::Timestamp(v), NkColKind::Timestamp) => Some(NkCol::Timestamp(v)),
+        _ => None,
+    }
+}
+
+#[inline]
+fn nk_present(col: &NkCol<'_>, i: usize) -> bool {
+    match col {
+        NkCol::F64(v) => v.get(i).is_some_and(|x| !x.is_nan()),
+        NkCol::F32(v) => v.get(i).is_some_and(|x| !x.is_nan()),
+        NkCol::I64(v) | NkCol::Timestamp(v) => v.get(i).is_some_and(|&x| x != i64::MIN),
+        NkCol::I32(v) => v.get(i).is_some_and(|&x| x != i32::MIN),
+        NkCol::I16(v) => v.get(i).is_some_and(|&x| x != i16::MIN),
+    }
+}
+
+#[inline]
+fn nk_f(col: &NkCol<'_>, i: usize) -> Option<f64> {
+    match col {
+        NkCol::F64(v) => v.get(i).copied().filter(|x| !x.is_nan()),
+        NkCol::F32(v) => v.get(i).copied().filter(|x| !x.is_nan()).map(f64::from),
+        _ => None,
+    }
+}
+
+#[inline]
+fn nk_i(col: &NkCol<'_>, i: usize) -> Option<i64> {
+    match col {
+        NkCol::I64(v) | NkCol::Timestamp(v) => v.get(i).copied().filter(|&x| x != i64::MIN),
+        NkCol::I32(v) => v.get(i).copied().filter(|&x| x != i32::MIN).map(i64::from),
+        NkCol::I16(v) => v.get(i).copied().filter(|&x| x != i16::MIN).map(i64::from),
+        _ => None,
+    }
+}
+
+fn nk_plan(plan: &SelectPlan, schema: &[ColumnDef]) -> Option<Vec<NkAggPlan>> {
+    let kind_of = |idx: usize| -> Option<NkColKind> {
+        Some(match schema.get(idx)?.ty {
+            ColumnType::Float => NkColKind::F64,
+            ColumnType::Real => NkColKind::F32,
+            ColumnType::Long => NkColKind::I64,
+            ColumnType::Int => NkColKind::I32,
+            ColumnType::Short => NkColKind::I16,
+            ColumnType::Timestamp => NkColKind::Timestamp,
+            _ => return None,
+        })
+    };
+    let mut out = Vec::with_capacity(plan.aggregates.len());
+    for def in &plan.aggregates {
+        if def.distinct || !def.extra_args.is_empty() || !def.order_by.is_empty() {
+            return None;
+        }
+        let argv = match &def.arg {
+            None => None,
+            Some(Expr::Column { idx, .. }) => Some((*idx, kind_of(*idx)?)),
+            Some(_) => return None,
+        };
+        let p = match def.func {
+            AggFunc::Count => {
+                if def.star {
+                    if def.arg.is_some() {
+                        return None;
+                    }
+                    NkAggPlan::CountStar
+                } else {
+                    let (i, k) = argv?;
+                    NkAggPlan::CountArg(i, k)
+                }
+            }
+            AggFunc::First => {
+                let (i, k) = argv?;
+                NkAggPlan::First(i, k)
+            }
+            AggFunc::Last => {
+                let (i, k) = argv?;
+                NkAggPlan::Last(i, k)
+            }
+            AggFunc::Min => {
+                let (i, k) = argv?;
+                NkAggPlan::Min(i, k)
+            }
+            AggFunc::Max => {
+                let (i, k) = argv?;
+                NkAggPlan::Max(i, k)
+            }
+            _ => return None,
+        };
+        out.push(p);
+    }
+    if out.is_empty() {
+        return None;
+    }
+    Some(out)
+}
+
+fn nk_finalize(plan: NkAggPlan, acc: &NkAcc, idx: usize) -> Value {
+    match (plan, acc) {
+        (NkAggPlan::CountStar, NkAcc::C(c)) | (NkAggPlan::CountArg(..), NkAcc::C(c)) => {
+            Value::Long(i64::try_from(c[idx]).unwrap_or(i64::MAX))
+        }
+        (_, NkAcc::F(a)) => {
+            let x = a[idx];
+            if x.is_nan() {
+                Value::Null
+            } else {
+                Value::Float(x)
+            }
+        }
+        (p, NkAcc::I(a)) => {
+            let x = a[idx];
+            if x == i64::MIN {
+                Value::Null
+            } else if matches!(p.arg(), Some((_, NkColKind::Timestamp))) {
+                Value::Timestamp(x)
+            } else {
+                Value::Long(x)
+            }
+        }
+        _ => Value::Null,
+    }
+}
+
+/// Dense, partition-parallel keyless SAMPLE BY fast path.
+///
+/// Every scanned day partition owns a disjoint range of bucket labels
+/// (the interval divides a day), so each partition can bucket its rows
+/// independently into dense slot arrays and emit rows in bucket order;
+/// no cross-partition merge is needed and the result is identical to
+/// the serial BTreeMap/AggState kernel for the supported aggregate
+/// set (Count/First/Last/Min/Max over plain numeric/timestamp
+/// columns, no WHERE). Rows are visited in the same storage order
+/// within each partition as the serial SAMPLE BY kernel, so
+/// First/Last and equal-key Min/Max are bit-identical to it.
+/// NOTE (LOW-2): First/Last here follow scan visit (storage)
+/// order, not timestamp order — identical to the pre-existing
+/// plain SAMPLE BY path, but a differently-shaped query forced
+/// onto another kernel (e.g. a WHERE tautology) may visit rows in
+/// a different order and thus answer First/Last from the other
+/// end when storage order differs from timestamp order. See
+/// USER-GUIDE, "SAMPLE BY ... first()/last() visit order".
+/// Cancellation is checked every
+/// `CHUNK_ROWS` rows in each partition. Returns `None` for anything
+/// outside the covered shape so the serial kernel keeps ownership.
+fn try_sample_by_nokey_dense_rows(
+    plan: &SelectPlan,
+    schema: &[ColumnDef],
+    sources: &[PartitionSource<'_>],
+    dates: &[Date],
+    sample: &SamplePlan,
+    cancel: Option<&CancelToken>,
+) -> Option<Result<Vec<Vec<Value>>>> {
+    if plan.where_expr.is_some() || sources.len() != dates.len() || sources.is_empty() {
+        return None;
+    }
+    let interval = sample.interval_ns;
+    if interval <= 0 || crate::sql::value::NS_PER_DAY % interval != 0 {
+        return None;
+    }
+    let plans = nk_plan(plan, schema)?;
+    let nb_u64 = crate::sql::value::NS_PER_DAY / interval;
+    if nb_u64 <= 0 || nb_u64 > 4_000_000 {
+        return None;
+    }
+    let nb = nb_u64 as usize;
+    let slots = nb.checked_add(1)?;
+    if slots.checked_mul(plans.len())? > 32_000_000 {
+        return None;
+    }
+    for date in dates {
+        if day_start_ns(*date).rem_euclid(interval) != 0 {
+            return None;
+        }
+    }
+    if let Err(e) = check_token(cancel) {
+        return Some(Err(e));
+    }
+    // Charge the dense slot arrays to the statement budget
+    // (MED-1): per partition, `slots` present bytes plus one
+    // 8-byte slot per accumulator (count u64 / f64 / i64 lanes).
+    // Captured here because rayon workers carry no thread-local
+    // guard; an over-limit charge fails the statement with 53200
+    // instead of silently allocating past the configured bound.
+    let mem = crate::sql::mem_budget::current();
+    let per_part_bytes: u64 =
+        (slots as u64).saturating_mul(1u64.saturating_add(8u64.saturating_mul(plans.len() as u64)));
+    let per_part: Vec<Result<Option<Vec<Vec<Value>>>>> = dates
+        .par_iter()
+        .zip(sources.par_iter())
+        .map(|(date, source)| -> Result<Option<Vec<Vec<Value>>>> {
+            check_token(cancel)?;
+            if let Some(m) = &mem {
+                m.charge(per_part_bytes)?;
+            }
+            let date = *date;
+            let nrows = source.row_count();
+            let ts_all: &[i64] = match source.column_slice(schema, sample.ts_idx) {
+                Ok(ColumnSlice::Timestamp(v)) => v,
+                _ => return Ok(None),
+            };
+            if ts_all.len() < nrows {
+                return Ok(None);
+            }
+            let mut cols: Vec<Option<NkCol<'_>>> = Vec::with_capacity(plans.len());
+            for p in &plans {
+                if let Some((idx, kind)) = p.arg() {
+                    let slice = match source.column_slice(schema, idx) {
+                        Ok(s) => s,
+                        Err(_) => return Ok(None),
+                    };
+                    if slice.len() < nrows {
+                        return Ok(None);
+                    }
+                    let col = match nk_col(slice, kind) {
+                        Some(c) => c,
+                        None => return Ok(None),
+                    };
+                    cols.push(Some(col));
+                } else {
+                    cols.push(None);
+                }
+            }
+            let day_start = day_start_ns(date);
+            let mut present = vec![0u8; slots];
+            let mut accs: Vec<NkAcc> = plans
+                .iter()
+                .map(|p| match p {
+                    NkAggPlan::CountStar | NkAggPlan::CountArg(..) => NkAcc::C(vec![0; slots]),
+                    NkAggPlan::First(_, k)
+                    | NkAggPlan::Last(_, k)
+                    | NkAggPlan::Min(_, k)
+                    | NkAggPlan::Max(_, k) => match k {
+                        NkColKind::F64 | NkColKind::F32 => NkAcc::F(vec![f64::NAN; slots]),
+                        _ => NkAcc::I(vec![i64::MIN; slots]),
+                    },
+                })
+                .collect();
+            for (i, &ts) in ts_all.iter().take(nrows).enumerate() {
+                if i & (CHUNK_ROWS - 1) == 0 {
+                    check_token(cancel)?;
+                }
+                // NULL timestamps all share the i64::MIN bucket across
+                // partitions; leave that rare shape to the serial
+                // kernel which merges it globally.
+                if ts == i64::MIN {
+                    return Ok(None);
+                }
+                let delta = match ts.checked_sub(day_start) {
+                    Some(d) => d,
+                    None => return Ok(None),
+                };
+                if !(0..crate::sql::value::NS_PER_DAY).contains(&delta) {
+                    return Ok(None);
+                }
+                let bidx = (delta / interval) as usize;
+                present[bidx] = 1;
+                for (pi, acc) in accs.iter_mut().enumerate() {
+                    match (plans[pi], acc) {
+                        (NkAggPlan::CountStar, NkAcc::C(c)) => c[bidx] += 1,
+                        (NkAggPlan::CountArg(_, _), NkAcc::C(c)) => {
+                            let Some(col) = cols[pi].as_ref() else {
+                                return Ok(None);
+                            };
+                            if nk_present(col, i) {
+                                c[bidx] += 1;
+                            }
+                        }
+                        (NkAggPlan::First(_, _), NkAcc::F(a)) => {
+                            if a[bidx].is_nan() {
+                                let Some(col) = cols[pi].as_ref() else {
+                                    return Ok(None);
+                                };
+                                if let Some(x) = nk_f(col, i) {
+                                    a[bidx] = x;
+                                }
+                            }
+                        }
+                        (NkAggPlan::First(_, _), NkAcc::I(a)) => {
+                            if a[bidx] == i64::MIN {
+                                let Some(col) = cols[pi].as_ref() else {
+                                    return Ok(None);
+                                };
+                                if let Some(x) = nk_i(col, i) {
+                                    a[bidx] = x;
+                                }
+                            }
+                        }
+                        (NkAggPlan::Last(_, _), NkAcc::F(a)) => {
+                            let Some(col) = cols[pi].as_ref() else {
+                                return Ok(None);
+                            };
+                            if let Some(x) = nk_f(col, i) {
+                                a[bidx] = x;
+                            }
+                        }
+                        (NkAggPlan::Last(_, _), NkAcc::I(a)) => {
+                            let Some(col) = cols[pi].as_ref() else {
+                                return Ok(None);
+                            };
+                            if let Some(x) = nk_i(col, i) {
+                                a[bidx] = x;
+                            }
+                        }
+                        (NkAggPlan::Min(_, _), NkAcc::F(a)) => {
+                            let Some(col) = cols[pi].as_ref() else {
+                                return Ok(None);
+                            };
+                            if let Some(x) = nk_f(col, i) {
+                                let cur = a[bidx];
+                                if cur.is_nan() || x < cur {
+                                    a[bidx] = x;
+                                }
+                            }
+                        }
+                        (NkAggPlan::Min(_, _), NkAcc::I(a)) => {
+                            let Some(col) = cols[pi].as_ref() else {
+                                return Ok(None);
+                            };
+                            if let Some(x) = nk_i(col, i) {
+                                let cur = a[bidx];
+                                if cur == i64::MIN || x < cur {
+                                    a[bidx] = x;
+                                }
+                            }
+                        }
+                        (NkAggPlan::Max(_, _), NkAcc::F(a)) => {
+                            let Some(col) = cols[pi].as_ref() else {
+                                return Ok(None);
+                            };
+                            if let Some(x) = nk_f(col, i) {
+                                let cur = a[bidx];
+                                if cur.is_nan() || x > cur {
+                                    a[bidx] = x;
+                                }
+                            }
+                        }
+                        (NkAggPlan::Max(_, _), NkAcc::I(a)) => {
+                            let Some(col) = cols[pi].as_ref() else {
+                                return Ok(None);
+                            };
+                            if let Some(x) = nk_i(col, i) {
+                                let cur = a[bidx];
+                                if cur == i64::MIN || x > cur {
+                                    a[bidx] = x;
+                                }
+                            }
+                        }
+                        _ => return Ok(None),
+                    }
+                }
+            }
+            let mut count = 0usize;
+            for &p in present.iter() {
+                count += usize::from(p != 0);
+            }
+            // Charge the materialised output rows (bucket + one
+            // Value per aggregate, with Vec overhead) like other
+            // retained result structures (MED-1).
+            if let Some(m) = &mem {
+                m.charge(
+                    (count as u64)
+                        .saturating_mul((plans.len() as u64).saturating_add(1))
+                        .saturating_mul(48),
+                )?;
+            }
+            let mut rows: Vec<Vec<Value>> = Vec::with_capacity(count);
+            if present[nb] != 0 {
+                let mut row = Vec::with_capacity(1 + plans.len());
+                row.push(Value::Null);
+                for (pi, acc) in accs.iter().enumerate() {
+                    row.push(nk_finalize(plans[pi], acc, nb));
+                }
+                rows.push(row);
+            }
+            for (bidx, &p) in present.iter().enumerate().take(nb) {
+                if bidx & (CHUNK_ROWS - 1) == 0 {
+                    check_token(cancel)?;
+                }
+                if p == 0 {
+                    continue;
+                }
+                let mut row = Vec::with_capacity(1 + plans.len());
+                row.push(Value::Timestamp(day_start + (bidx as i64) * interval));
+                for (pi, acc) in accs.iter().enumerate() {
+                    row.push(nk_finalize(plans[pi], acc, bidx));
+                }
+                rows.push(row);
+            }
+            Ok(Some(rows))
+        })
+        .collect();
+    let mut out: Vec<Vec<Value>> = Vec::new();
+    for res in per_part {
+        match res {
+            Err(e) => return Some(Err(e)),
+            Ok(None) => return None,
+            Ok(Some(rows)) => out.extend(rows),
+        }
+    }
+    Some(Ok(out))
+}
+
 /// Keyless bucket kernel for clustered (symbol-partitioned) tables.
 ///
 /// `try_sample_by_parted` needs a single symbol key and
@@ -33772,6 +39702,15 @@ fn try_sample_by_parted_nokey(
         return None;
     }
 
+    let dense_rows = try_sample_by_nokey_dense_rows(
+        plan,
+        &schema,
+        &sources,
+        &scanned_dates,
+        sample,
+        stats.cancel_token(),
+    );
+
     let run = || -> Result<Vec<Vec<Value>>> {
         let mut grouped: std::collections::BTreeMap<i64, Vec<AggState>> =
             std::collections::BTreeMap::new();
@@ -33839,9 +39778,13 @@ fn try_sample_by_parted_nokey(
         Ok(rows)
     };
 
-    let rows_out = match run() {
-        Ok(r) => r,
-        Err(e) => return Some(Err(e)),
+    let rows_out = match dense_rows {
+        Some(Ok(rows)) => rows,
+        Some(Err(e)) => return Some(Err(e)),
+        None => match run() {
+            Ok(r) => r,
+            Err(e) => return Some(Err(e)),
+        },
     };
     stats.partitions_total += all_dates.len();
     stats.partitions_scanned += sources.len();
@@ -34817,6 +40760,7 @@ fn literal_for_type(value: Value, ty: SqlType) -> Expr {
             | (SqlType::Float, Value::Float(_))
             | (SqlType::Text, Value::Text(_))
             | (SqlType::Symbol, Value::Text(_))
+            | (SqlType::TypedText(_, _), Value::Text(_))
             | (SqlType::Timestamp, Value::Timestamp(_))
             | (SqlType::Null, _)
     );
@@ -35223,6 +41167,62 @@ enum RelCol {
     Uuid(Vec<Option<crate::uuid::Uuid>>),
 }
 
+/// Escaped payload for a *computed* NaN held in a `RelCol::Float`
+/// (executor-only sentinel scheme, round-3 fix): relation NULLs
+/// use the canonical quiet-NaN bits ([`FLOAT_NULL_BITS`], i.e.
+/// plain `f64::NAN`, so every existing NULL-fill site stays
+/// correct), while a genuine computed NaN is stored with this
+/// payload so readers can tell it from NULL. Storage slices never
+/// carry this payload into a relation: load sites normalise any
+/// stored NaN to the canonical pattern ([`storage_float_to_rel`]),
+/// preserving the accepted parity choice that a *stored* NaN
+/// reads as NULL. See the FLOAT-NULL-VS-NAN design notes.
+const REL_FLOAT_NAN_BITS: u64 = 0x7ff8_0000_0000_0001;
+
+/// A `RelCol::Float` cell is NULL iff it holds the canonical
+/// quiet-NaN bits exactly.
+#[inline(always)]
+fn rel_float_is_null(x: f64) -> bool {
+    x.to_bits() == FLOAT_NULL_BITS
+}
+
+/// Escape a computed value for storage in a `RelCol::Float`:
+/// canonical NaN (what arithmetic produces) becomes the escaped
+/// payload; everything else (including other NaN payloads, which
+/// can only arrive from genuine computed values) passes through.
+#[inline(always)]
+fn rel_float_store(x: f64) -> f64 {
+    if x.to_bits() == FLOAT_NULL_BITS {
+        f64::from_bits(REL_FLOAT_NAN_BITS)
+    } else {
+        x
+    }
+}
+
+/// Read a `RelCol::Float` cell as a scalar value: NULL cells are
+/// filtered by the caller; a genuine NaN (any payload) reads as
+/// canonical `f64::NAN`.
+#[inline(always)]
+fn rel_float_read(x: f64) -> f64 {
+    if x.is_nan() {
+        f64::NAN
+    } else {
+        x
+    }
+}
+
+/// Normalise a value loaded from a *storage* slice into a
+/// `RelCol::Float`: any NaN payload becomes the canonical NULL
+/// pattern (stored NaN reads as NULL — accepted parity).
+#[inline(always)]
+fn storage_float_to_rel(x: f64) -> f64 {
+    if x.is_nan() {
+        f64::NAN
+    } else {
+        x
+    }
+}
+
 impl RelCol {
     /// Empty column (for building up by appends).
     fn empty_like(ty: SqlType) -> RelCol {
@@ -35242,9 +41242,11 @@ impl RelCol {
             // Materialised INTERVAL results travel as PG text (the
             // scalar evaluator parses it back where compared).
             SqlType::Interval => RelCol::Text(Vec::new()),
-            SqlType::Text | SqlType::Json | SqlType::Jsonb | SqlType::Array(_) => {
-                RelCol::Text(Vec::new())
-            }
+            SqlType::Text
+            | SqlType::TypedText(_, _)
+            | SqlType::Json
+            | SqlType::Jsonb
+            | SqlType::Array(_) => RelCol::Text(Vec::new()),
             SqlType::Numeric(_) => RelCol::Numeric(Vec::new()),
             SqlType::Uuid => RelCol::Uuid(Vec::new()),
         }
@@ -35341,7 +41343,7 @@ fn relation_from_rows(rows: &[Vec<Value>], types: &[SqlType]) -> Relation {
                 (RelCol::Long(v), Value::Long(x)) => v.push(x),
                 (RelCol::Long(v), Value::Float(f)) => v.push(f.round_ties_even() as i64),
                 (RelCol::Long(v), _) => v.push(LONG_NULL),
-                (RelCol::Float(v), Value::Float(f)) => v.push(f),
+                (RelCol::Float(v), Value::Float(f)) => v.push(rel_float_store(f)),
                 (RelCol::Float(v), Value::Long(x)) => v.push(x as f64),
                 (RelCol::Float(v), _) => v.push(f64::NAN),
                 (RelCol::Symbol(v), Value::Text(_)) => {
@@ -35493,6 +41495,7 @@ fn source_output_columns(
                     qualifier: qualifier.clone(),
                     underlying: underlying.clone(),
                     name: c.name.clone(),
+                    physical_name: c.name.clone(),
                     ty: SqlType::from_column_def(c),
                 })
                 .collect();
@@ -35503,6 +41506,7 @@ fn source_output_columns(
             query,
             qualifier,
             column_aliases,
+            ..
         } => {
             let mut cols = query.output_columns();
             for col in &mut cols {
@@ -35557,7 +41561,12 @@ pub(crate) fn var_decimal_at(offsets: &[u64], blob: &[u8], i: usize) -> Option<D
 }
 
 /// Append the kept rows of one storage slice to a relation column.
-fn append_slice_rows(col: &mut RelCol, slice: &ColumnSlice<'_>, mask: Option<&[bool]>) {
+fn append_slice_rows(
+    col: &mut RelCol,
+    slice: &ColumnSlice<'_>,
+    mask: Option<&[bool]>,
+    dict: &SymSnapshot,
+) {
     let n = match slice {
         ColumnSlice::Bool(v) => v.len(),
         ColumnSlice::Short(v) => v.len(),
@@ -35576,12 +41585,12 @@ fn append_slice_rows(col: &mut RelCol, slice: &ColumnSlice<'_>, mask: Option<&[b
     match (&mut *col, slice) {
         (RelCol::Bool(out), ColumnSlice::Bool(v)) => {
             if keep_all {
-                out.extend(v.iter().map(|&b| Some(b != 0)));
+                out.extend(v.iter().map(|&b| crate::types::bool_from_stored(b)));
             } else {
                 let m = mask.unwrap_or(&[]);
                 for (i, &b) in v.iter().enumerate() {
                     if m.get(i).copied().unwrap_or(false) {
-                        out.push(Some(b != 0));
+                        out.push(crate::types::bool_from_stored(b));
                     }
                 }
             }
@@ -35599,13 +41608,22 @@ fn append_slice_rows(col: &mut RelCol, slice: &ColumnSlice<'_>, mask: Option<&[b
             }
         }
         (RelCol::Float(out), ColumnSlice::Float(v)) => {
+            // Storage load: normalise any NaN payload to the
+            // canonical NULL pattern (stored NaN = NULL parity).
+            // The no-NaN fast path keeps the bulk copy a memcpy
+            // (round-3 SPEED: a per-element branch on the whole
+            // column measurably slowed float scans).
             if keep_all {
-                out.extend_from_slice(v);
+                if v.iter().any(|x| x.is_nan()) {
+                    out.extend(v.iter().map(|&x| storage_float_to_rel(x)));
+                } else {
+                    out.extend_from_slice(v);
+                }
             } else {
                 let m = mask.unwrap_or(&[]);
                 for (i, &x) in v.iter().enumerate() {
                     if m.get(i).copied().unwrap_or(false) {
-                        out.push(x);
+                        out.push(storage_float_to_rel(x));
                     }
                 }
             }
@@ -35633,7 +41651,7 @@ fn append_slice_rows(col: &mut RelCol, slice: &ColumnSlice<'_>, mask: Option<&[b
             let m = mask.unwrap_or(&[]);
             for (i, &x) in v.iter().enumerate() {
                 if keep_all || m.get(i).copied().unwrap_or(false) {
-                    out.push(x as f64);
+                    out.push(storage_float_to_rel(x as f64));
                 }
             }
         }
@@ -35669,6 +41687,22 @@ fn append_slice_rows(col: &mut RelCol, slice: &ColumnSlice<'_>, mask: Option<&[b
                 for (i, &x) in v.iter().enumerate() {
                     if m.get(i).copied().unwrap_or(false) {
                         out.push(x);
+                    }
+                }
+            }
+        }
+        // Declared TEXT/VARCHAR columns are physically stored as
+        // symbol ids (declared types are kept on
+        // the plan while storage stays Symbol). Resolve ids through the
+        // query dictionary when materialising into a text relation.
+        (RelCol::Text(out), ColumnSlice::Symbol(v)) => {
+            if keep_all {
+                out.extend(v.iter().map(|&x| decode_symbol_text(x, dict)));
+            } else {
+                let m = mask.unwrap_or(&[]);
+                for (i, &x) in v.iter().enumerate() {
+                    if m.get(i).copied().unwrap_or(false) {
+                        out.push(decode_symbol_text(x, dict));
                     }
                 }
             }
@@ -35914,7 +41948,7 @@ fn materialize_table(
                     match gathered.get(idx).and_then(|g| g.as_ref()) {
                         Some(g) => {
                             if kept_count == pos_chunk.len() {
-                                append_gathered_all(col, g);
+                                append_gathered_all(col, g, dict_ref);
                             } else {
                                 for i in 0..pos_chunk.len() {
                                     let keep = match &mask {
@@ -35922,7 +41956,7 @@ fn materialize_table(
                                         Some(m) => m.get(i).copied().unwrap_or(false),
                                     };
                                     if keep {
-                                        push_gathered_at(col, g, i);
+                                        push_gathered_at(col, g, i, dict_ref);
                                     }
                                 }
                             }
@@ -36033,7 +42067,7 @@ fn materialize_table(
                 };
                 for (idx, col) in out.cols.iter_mut().enumerate() {
                     match slice_map.get(&idx) {
-                        Some(slice) => append_slice_rows(col, slice, append_mask),
+                        Some(slice) => append_slice_rows(col, slice, append_mask, dict_ref),
                         None => col.extend_nulls(kept_count),
                     }
                 }
@@ -36113,12 +42147,16 @@ fn result_column_to_relcol(col: &ResultColumn, ty: SqlType) -> Option<RelCol> {
         // Numeric columns under a Long-typed declaration decline:
         // the row-wise path maps them to LONG_NULL, not a rounded
         // conversion, so only the fallback reproduces it exactly.
-        (SqlType::Real | SqlType::Float, RC::Float(v)) => {
-            RelCol::Float(v.iter().map(|o| o.unwrap_or(f64::NAN)).collect())
-        }
-        (SqlType::Real | SqlType::Float, RC::Real(v)) => {
-            RelCol::Float(v.iter().map(|o| o.map_or(f64::NAN, f64::from)).collect())
-        }
+        (SqlType::Real | SqlType::Float, RC::Float(v)) => RelCol::Float(
+            v.iter()
+                .map(|o| o.map_or(f64::NAN, rel_float_store))
+                .collect(),
+        ),
+        (SqlType::Real | SqlType::Float, RC::Real(v)) => RelCol::Float(
+            v.iter()
+                .map(|o| o.map_or(f64::NAN, |f| rel_float_store(f64::from(f))))
+                .collect(),
+        ),
         (SqlType::Real | SqlType::Float, RC::Long(v)) => {
             RelCol::Float(v.iter().map(|o| o.map_or(f64::NAN, |x| x as f64)).collect())
         }
@@ -36570,6 +42608,9 @@ enum JoinKey {
     S(u32),
     /// Resolved text (cross-dictionary symbol/text joins).
     T(String),
+    /// Canonical exact decimal (`Decimal::canonical_key`), so NUMERIC
+    /// equality is by value (`1.5 == 1.50`) and never through `f64`.
+    N(String),
     /// UUID/GUID (16 bytes; hashed to a word for join probing).
     Uuid(crate::uuid::Uuid),
 }
@@ -36606,8 +42647,8 @@ fn key_mode_for_tys(l: SqlType, r: SqlType) -> KeyMode {
         KeyMode::BoolK
     } else if l == SqlType::Uuid && r == SqlType::Uuid {
         KeyMode::Uuid
-    } else if (l == SqlType::Symbol || l == SqlType::Text)
-        && (r == SqlType::Symbol || r == SqlType::Text)
+    } else if (l == SqlType::Symbol || l == SqlType::Text || matches!(l, SqlType::TypedText(_, _)))
+        && (r == SqlType::Symbol || r == SqlType::Text || matches!(r, SqlType::TypedText(_, _)))
     {
         KeyMode::Str
     } else if numeric(l) && numeric(r) {
@@ -36688,7 +42729,10 @@ fn extract_col_keys(
                 ),
                 (RelCol::Float(v), KeyMode::F64) => Some(
                     v.iter()
-                        .map(|&x| (!x.is_nan()).then_some(JoinKey::F(f64_key_word(x))))
+                        .map(|&x| {
+                            (!rel_float_is_null(x))
+                                .then_some(JoinKey::F(f64_key_word(rel_float_read(x))))
+                        })
                         .collect(),
                 ),
                 (RelCol::Bool(v), KeyMode::BoolK) => {
@@ -36713,6 +42757,14 @@ fn extract_col_keys(
                 (RelCol::Text(v), KeyMode::Str) => Some(
                     v.iter()
                         .map(|o| o.as_ref().map(|s| JoinKey::T(s.clone())))
+                        .collect(),
+                ),
+                // `key_mode_for_cols` maps NUMERIC pairs to `KeyMode::Str`;
+                // hash by canonical decimal value so the materialised
+                // join never drops every row or compares through `f64`.
+                (RelCol::Numeric(v), KeyMode::Str) => Some(
+                    v.iter()
+                        .map(|o| o.as_ref().map(|d| JoinKey::N(d.canonical_key())))
                         .collect(),
                 ),
                 (RelCol::Uuid(v), KeyMode::Uuid) => Some(
@@ -36756,6 +42808,15 @@ fn extract_col_keys(
                     (idx != SYMBOL_NULL).then_some(JoinKey::S(idx))
                 }
                 (KeyMode::Uuid, super::expr::ScalarRef::Uuid(u)) => Some(JoinKey::Uuid(u)),
+                (KeyMode::Str, super::expr::ScalarRef::Numeric8(c, scale)) => {
+                    Some(JoinKey::N(Decimal::from_coeff8(c, scale).canonical_key()))
+                }
+                (KeyMode::Str, super::expr::ScalarRef::Numeric16(c, scale)) => {
+                    Some(JoinKey::N(Decimal::from_coeff16(c, scale).canonical_key()))
+                }
+                (KeyMode::Str, super::expr::ScalarRef::Decimal(d)) => {
+                    Some(JoinKey::N(d.canonical_key()))
+                }
                 (KeyMode::Str, super::expr::ScalarRef::Text(s)) => Some(JoinKey::T(s.to_string())),
                 (KeyMode::Str, super::expr::ScalarRef::Symbol(idx)) => {
                     if idx == SYMBOL_NULL {
@@ -37351,9 +43412,19 @@ struct StreamKey {
 }
 
 fn stream_key_mode(probe_ty: SqlType, build_col: &RelCol) -> Option<KeyMode> {
+    // F3 guard: only the modes listed here can reach the streaming
+    // probe path. NUMERIC keys (`SqlType::Numeric(_)` probe side or
+    // `RelCol::Numeric(_)` build side) match no arm and return None,
+    // so the join falls back to the fully materialised executor
+    // (which handles NUMERIC equality with exact decimals). Keeping
+    // this refusal here — and having no numeric `KeyMode` variant — is
+    // what makes `probe_col_for`'s lack of a `ColumnSlice::Numeric*`
+    // arm unreachable rather than a silent row drop.
     Some(match (probe_ty, build_col) {
         (SqlType::Symbol, RelCol::Symbol(_)) => KeyMode::SymRaw,
-        (SqlType::Symbol | SqlType::Text, RelCol::Text(_)) => KeyMode::Str,
+        (SqlType::Symbol | SqlType::Text | SqlType::TypedText(_, _), RelCol::Text(_)) => {
+            KeyMode::Str
+        }
         (SqlType::Bool, RelCol::Bool(_)) => KeyMode::BoolK,
         (SqlType::Float, RelCol::Float(_)) => KeyMode::F64,
         (SqlType::Long | SqlType::Timestamp, RelCol::Long(_) | RelCol::Timestamp(_)) => {
@@ -37421,10 +43492,10 @@ fn rel_key_word(col: &RelCol, row: usize, mode: KeyMode, dict: &SymSnapshot) -> 
         }
         (RelCol::Float(v), KeyMode::F64) => {
             let x = *v.get(row)?;
-            if x.is_nan() {
+            if rel_float_is_null(x) {
                 return None;
             }
-            f64_key_word(x)
+            f64_key_word(rel_float_read(x))
         }
         (RelCol::Bool(v), KeyMode::BoolK) => u64::from(v.get(row).copied().flatten()?),
         (RelCol::Uuid(v), KeyMode::Uuid) => {
@@ -37645,9 +43716,11 @@ impl GatheredCol {
                 GatheredCol::Timestamp(vec![i64::MIN; n])
             }
             SqlType::Interval => GatheredCol::Text(vec![None; n]),
-            SqlType::Text | SqlType::Json | SqlType::Jsonb | SqlType::Array(_) => {
-                GatheredCol::Text(vec![None; n])
-            }
+            SqlType::Text
+            | SqlType::TypedText(_, _)
+            | SqlType::Json
+            | SqlType::Jsonb
+            | SqlType::Array(_) => GatheredCol::Text(vec![None; n]),
             SqlType::Numeric(_) => GatheredCol::Numeric(vec![None; n]),
             SqlType::Uuid => GatheredCol::Uuid(vec![None; n]),
             // Join-gathered columns stay widened (see RelCol).
@@ -37677,7 +43750,11 @@ fn gather_probe_slice(slice: &ColumnSlice<'_>, positions: &[u32]) -> GatheredCol
         ColumnSlice::Bool(v) => GatheredCol::Bool(
             positions
                 .iter()
-                .map(|&i| v.get(i as usize).copied().unwrap_or(0))
+                .map(|&i| {
+                    v.get(i as usize)
+                        .copied()
+                        .unwrap_or(crate::types::BOOL_NULL)
+                })
                 .collect(),
         ),
         ColumnSlice::Long(v) => GatheredCol::Long(
@@ -37711,15 +43788,38 @@ fn gather_probe_slice(slice: &ColumnSlice<'_>, positions: &[u32]) -> GatheredCol
         ColumnSlice::Real(v) => GatheredCol::Float(
             positions
                 .iter()
-                .map(|&i| v.get(i as usize).map(|&x| x as f64).unwrap_or(f64::NAN))
+                .map(|&i| {
+                    v.get(i as usize)
+                        .map(|&x| storage_float_to_rel(x as f64))
+                        .unwrap_or(f64::NAN)
+                })
                 .collect(),
         ),
-        ColumnSlice::Float(v) => GatheredCol::Float(
-            positions
-                .iter()
-                .map(|&i| v.get(i as usize).copied().unwrap_or(f64::NAN))
-                .collect(),
-        ),
+        ColumnSlice::Float(v) => {
+            // Whole-slice gathers (sort perms) take a no-NaN fast path
+            // that skips the per-element canonicalisation branch; the
+            // one validation scan is vectorisable. Small gathers keep
+            // the per-element form.
+            if positions.len() * 2 >= v.len() && !v.iter().any(|x| x.is_nan()) {
+                GatheredCol::Float(
+                    positions
+                        .iter()
+                        .map(|&i| v.get(i as usize).copied().unwrap_or(f64::NAN))
+                        .collect(),
+                )
+            } else {
+                GatheredCol::Float(
+                    positions
+                        .iter()
+                        .map(|&i| {
+                            v.get(i as usize)
+                                .map(|&x| storage_float_to_rel(x))
+                                .unwrap_or(f64::NAN)
+                        })
+                        .collect(),
+                )
+            }
+        }
         ColumnSlice::Symbol(v) => GatheredCol::Symbol(
             positions
                 .iter()
@@ -37838,10 +43938,22 @@ fn gather_probe_prefix(slice: &ColumnSlice<'_>, n: usize) -> GatheredCol {
         ColumnSlice::Int(v) => {
             GatheredCol::Long(v[..n.min(v.len())].iter().map(|&x| widen_int(x)).collect())
         }
-        ColumnSlice::Real(v) => {
-            GatheredCol::Float(v[..n.min(v.len())].iter().map(|&x| x as f64).collect())
+        ColumnSlice::Real(v) => GatheredCol::Float(
+            v[..n.min(v.len())]
+                .iter()
+                .map(|&x| storage_float_to_rel(x as f64))
+                .collect(),
+        ),
+        ColumnSlice::Float(v) => {
+            let p = &v[..n.min(v.len())];
+            // No-NaN fast path: bulk copy is a memcpy (same pattern as
+            // the chunk materialisation above).
+            if p.iter().any(|x| x.is_nan()) {
+                GatheredCol::Float(p.iter().map(|&x| storage_float_to_rel(x)).collect())
+            } else {
+                GatheredCol::Float(p.to_vec())
+            }
         }
-        ColumnSlice::Float(v) => GatheredCol::Float(v[..n.min(v.len())].to_vec()),
         ColumnSlice::Symbol(v) => GatheredCol::Symbol(v[..n.min(v.len())].to_vec()),
         ColumnSlice::Timestamp(v) => GatheredCol::Timestamp(v[..n.min(v.len())].to_vec()),
         ColumnSlice::Numeric8 { coeff, scale } => GatheredCol::Numeric(
@@ -37995,7 +44107,10 @@ impl ProbeCol<'_> {
                 }
                 f64_key_word(x as f64)
             }
-            ProbeCol::B(v) => u64::from(*v.get(pos)? != 0),
+            // `v` holds stored bytes (0=false, 1=true, BOOL_NULL=2). Decode
+            // through the sentinel-aware helper: a NULL key must not match
+            // `true` (or another NULL) on the streaming join probe.
+            ProbeCol::B(v) => u64::from(crate::types::bool_from_stored(*v.get(pos)?)?),
             ProbeCol::S(v) => {
                 let x = *v.get(pos)?;
                 if x == SYMBOL_NULL {
@@ -38072,6 +44187,13 @@ impl ProbeCol<'_> {
 }
 
 fn probe_col_for<'a>(chunk: &ChunkView<'a>, leaf: usize, mode: KeyMode) -> ProbeCol<'a> {
+    // Numeric probe slices never reach here: `stream_key_mode` maps
+    // only Symbol/Text/Bool/Float/Long/Timestamp/Uuid columns to a
+    // `KeyMode`, and `KeyMode` has no numeric variant (F3 guard —
+    // NUMERIC-key joins use the materialised fallback). Do not add a
+    // numeric `KeyMode` without also handling `ColumnSlice::Numeric*`
+    // here (a mismatch would silently return `ProbeCol::None` and drop
+    // every probe row).
     let slice = match chunk.slices.get(leaf).and_then(|s| s.as_ref()) {
         Some(ChunkCol::Storage(s)) => s,
         _ => return ProbeCol::None,
@@ -38461,7 +44583,10 @@ fn relcol_get_value(col: &RelCol, i: usize, dict: &SymSnapshot) -> Value {
             _ => Value::Null,
         },
         RelCol::Float(v) => match v.get(i).copied() {
-            Some(f) if !f.is_nan() => Value::Float(f),
+            // Canonical bits = NULL; an escaped computed NaN is a
+            // genuine value (stored columns are normalised to the
+            // canonical pattern on load, so stored NaN stays NULL).
+            Some(f) if !rel_float_is_null(f) => Value::Float(rel_float_read(f)),
             _ => Value::Null,
         },
         RelCol::Symbol(v) => match v.get(i).copied() {
@@ -38500,7 +44625,7 @@ fn relcol_get_value(col: &RelCol, i: usize, dict: &SymSnapshot) -> Value {
 fn push_slice_at(col: &mut RelCol, slice: &ColumnSlice<'_>, pos: usize) {
     match (&mut *col, slice) {
         (RelCol::Bool(out), ColumnSlice::Bool(v)) => {
-            out.push(v.get(pos).map(|&b| Some(b != 0)).unwrap_or(None))
+            out.push(v.get(pos).and_then(|&b| crate::types::bool_from_stored(b)))
         }
         (RelCol::Long(out), ColumnSlice::Long(v)) => {
             out.push(v.get(pos).copied().unwrap_or(LONG_NULL))
@@ -38511,12 +44636,16 @@ fn push_slice_at(col: &mut RelCol, slice: &ColumnSlice<'_>, pos: usize) {
         (RelCol::Long(out), ColumnSlice::Int(v)) => {
             out.push(v.get(pos).map(|&x| widen_int(x)).unwrap_or(LONG_NULL))
         }
-        (RelCol::Float(out), ColumnSlice::Float(v)) => {
-            out.push(v.get(pos).copied().unwrap_or(f64::NAN))
-        }
-        (RelCol::Float(out), ColumnSlice::Real(v)) => {
-            out.push(v.get(pos).map(|&x| x as f64).unwrap_or(f64::NAN))
-        }
+        (RelCol::Float(out), ColumnSlice::Float(v)) => out.push(
+            v.get(pos)
+                .map(|&x| storage_float_to_rel(x))
+                .unwrap_or(f64::NAN),
+        ),
+        (RelCol::Float(out), ColumnSlice::Real(v)) => out.push(
+            v.get(pos)
+                .map(|&x| storage_float_to_rel(x as f64))
+                .unwrap_or(f64::NAN),
+        ),
         (RelCol::Symbol(out), ColumnSlice::Symbol(v)) => {
             out.push(v.get(pos).copied().unwrap_or(SYMBOL_NULL))
         }
@@ -38533,6 +44662,9 @@ fn push_slice_at(col: &mut RelCol, slice: &ColumnSlice<'_>, pos: usize) {
                 .get(pos)
                 .and_then(|&x| (x != NUMERIC16_NULL).then(|| Decimal::from_coeff16(x, *scale))),
         ),
+        (RelCol::Numeric(out), ColumnSlice::NumericVar { offsets, blob }) => {
+            out.push(var_decimal_at(offsets, blob, pos))
+        }
         (RelCol::Uuid(out), ColumnSlice::Uuid(v)) => out.push(
             v.get(pos)
                 .copied()
@@ -38547,7 +44679,7 @@ fn push_slice_at(col: &mut RelCol, slice: &ColumnSlice<'_>, pos: usize) {
 /// positions selection passes the predicate mask unchanged, the
 /// per-row `push_gathered_at` loop over 100k+ rows was pure overhead
 /// next to `extend_from_slice`).
-fn append_gathered_all(col: &mut RelCol, g: &GatheredCol) {
+fn append_gathered_all(col: &mut RelCol, g: &GatheredCol, dict: &SymSnapshot) {
     match (&mut *col, g) {
         (RelCol::Bool(out), GatheredCol::Bool(v)) => {
             out.extend(v.iter().map(|&b| Some(b != 0)));
@@ -38560,6 +44692,10 @@ fn append_gathered_all(col: &mut RelCol, g: &GatheredCol) {
         (RelCol::Symbol(out), GatheredCol::Symbol(v)) => out.extend_from_slice(v),
         (RelCol::Timestamp(out), GatheredCol::Timestamp(v)) => out.extend_from_slice(v),
         (RelCol::Text(out), GatheredCol::Text(v)) => out.extend(v.iter().cloned()),
+        // Declared TEXT columns stored as symbol ids.
+        (RelCol::Text(out), GatheredCol::Symbol(v)) => {
+            out.extend(v.iter().map(|&x| decode_symbol_text(x, dict)));
+        }
         (RelCol::Numeric(out), GatheredCol::Numeric(v)) => out.extend(v.iter().cloned()),
         (RelCol::Uuid(out), GatheredCol::Uuid(v)) => out.extend(v.iter().copied()),
         _ => {
@@ -38579,10 +44715,10 @@ fn append_gathered_all(col: &mut RelCol, g: &GatheredCol) {
     }
 }
 
-fn push_gathered_at(col: &mut RelCol, g: &GatheredCol, i: usize) {
+fn push_gathered_at(col: &mut RelCol, g: &GatheredCol, i: usize, dict: &SymSnapshot) {
     match (&mut *col, g) {
         (RelCol::Bool(out), GatheredCol::Bool(v)) => {
-            out.push(v.get(i).map(|&b| Some(b != 0)).unwrap_or(None))
+            out.push(v.get(i).and_then(|&b| crate::types::bool_from_stored(b)))
         }
         (RelCol::Bool(out), GatheredCol::BoolOpt(v)) => out.push(v.get(i).copied().flatten()),
         (RelCol::Long(out), GatheredCol::Long(v)) => {
@@ -38598,6 +44734,10 @@ fn push_gathered_at(col: &mut RelCol, g: &GatheredCol, i: usize) {
             out.push(v.get(i).copied().unwrap_or(i64::MIN))
         }
         (RelCol::Text(out), GatheredCol::Text(v)) => out.push(v.get(i).cloned().flatten()),
+        // Declared TEXT columns stored as symbol ids.
+        (RelCol::Text(out), GatheredCol::Symbol(v)) => {
+            out.push(v.get(i).and_then(|&x| decode_symbol_text(x, dict)));
+        }
         (RelCol::Numeric(out), GatheredCol::Numeric(v)) => out.push(v.get(i).cloned().flatten()),
         (RelCol::Uuid(out), GatheredCol::Uuid(v)) => out.push(v.get(i).copied().flatten()),
         _ => col.extend_nulls(1),
@@ -39222,7 +45362,9 @@ fn eval_warg(
         SqlType::Float | SqlType::Real => WArg::Float(Vec::with_capacity(rel.len)),
         SqlType::Timestamp => WArg::Ts(Vec::with_capacity(rel.len)),
         SqlType::Bool => WArg::Bool(Vec::with_capacity(rel.len)),
-        SqlType::Symbol | SqlType::Text | SqlType::Null => WArg::Text(Vec::with_capacity(rel.len)),
+        SqlType::Symbol | SqlType::Text | SqlType::TypedText(_, _) | SqlType::Null => {
+            WArg::Text(Vec::with_capacity(rel.len))
+        }
         SqlType::Numeric(_) => WArg::Num(Vec::with_capacity(rel.len)),
         _ => WArg::Long(Vec::with_capacity(rel.len)),
     };
@@ -39486,7 +45628,7 @@ fn wstate_remove(
             if let Some(x) = warg_f64(arg, row) {
                 // Compensated subtraction; a plain `-= x` would lose the
                 // low-order bits the matching `push(x)` retained.
-                sum.push(-x);
+                sum.remove(x);
                 *n = n.saturating_sub(1);
             }
         }
@@ -39506,7 +45648,7 @@ fn wstate_remove(
         }
         WState::AvgFloat(sum, n) => {
             if let Some(x) = warg_f64(arg, row) {
-                sum.push(-x);
+                sum.remove(x);
                 *n = n.saturating_sub(1);
             }
         }
@@ -39775,7 +45917,7 @@ fn collect_bare_left_columns(plan: &SelectPlan, lwidth: usize) -> Result<Vec<Exp
     Ok(out)
 }
 
-/// Execute a `WINDOW JOIN` select (design `WINDOW-JOIN.md`): one
+/// Execute a `WINDOW JOIN` select (design the window-join design notes): one
 /// output row per left row, aggregates over the right rows in the
 /// time window around it (plus the prevailing row for `WJ`).
 fn execute_window_join(
@@ -40792,7 +46934,7 @@ impl WjSlice {
         match self.kind {
             WjKind::Float => {
                 let v = self.as_f64s()[pos];
-                (!v.is_nan()).then_some(v)
+                (!rel_float_is_null(v)).then_some(v)
             }
             WjKind::Real => {
                 let v = self.as_f32s()[pos];
@@ -41461,7 +47603,7 @@ impl WjKernel {
             }
             WjKernel::SumF { slot, sum, n } => {
                 if let Some(WjVal::F(x)) = vals[*slot] {
-                    sum.push(-x);
+                    sum.remove(x);
                     *n = n.saturating_sub(1);
                 }
             }
@@ -41475,7 +47617,7 @@ impl WjKernel {
             }
             WjKernel::AvgF { slot, sum, n } => {
                 if let Some(WjVal::F(x)) = vals[*slot] {
-                    sum.push(-x);
+                    sum.remove(x);
                     *n = n.saturating_sub(1);
                 }
             }
@@ -42976,7 +49118,7 @@ fn try_asof_direct(
                         .and_then(|cols| cols.get(j))
                         .and_then(|g| g.as_ref())
                     {
-                        Some(g) => push_gathered_at(&mut right_cols[j], g, k),
+                        Some(g) => push_gathered_at(&mut right_cols[j], g, k, dict),
                         None => right_cols[j].extend_nulls(1),
                     }
                 }
@@ -43359,8 +49501,8 @@ fn try_execute_join_streaming(
                 now_ns,
             )
         })
-        .collect::<Result<Vec<TaskOutput>>>();
-    let outputs = match outputs {
+        .collect::<Vec<Result<TaskOutput>>>();
+    let outputs = match collect_first_error(outputs) {
         Ok(o) => o,
         Err(e) => return Some(Err(e)),
     };
@@ -43671,11 +49813,18 @@ fn asof_match_row(
 fn push_asof_right_value(g: &mut GatheredCol, slice: Option<&ColumnSlice<'_>>, pos: usize) {
     match g {
         GatheredCol::Bool(out) => match slice {
-            Some(ColumnSlice::Bool(v)) => out.push(v.get(pos).copied().unwrap_or(0)),
-            _ => out.push(0),
+            // Raw byte gather: keep the stored byte verbatim (0/1/2) so the
+            // NULL sentinel survives; an unmatched ASOF row is NULL, not false.
+            Some(ColumnSlice::Bool(v)) => {
+                out.push(v.get(pos).copied().unwrap_or(crate::types::BOOL_NULL))
+            }
+            _ => out.push(crate::types::BOOL_NULL),
         },
         GatheredCol::BoolOpt(out) => match slice {
-            Some(ColumnSlice::Bool(v)) => out.push(v.get(pos).map(|&b| b != 0)),
+            // `v` holds stored bytes; decode through the sentinel-aware helper.
+            Some(ColumnSlice::Bool(v)) => {
+                out.push(v.get(pos).and_then(|&b| crate::types::bool_from_stored(b)))
+            }
             _ => out.push(None),
         },
         GatheredCol::Long(out) => match slice {
@@ -43716,6 +49865,9 @@ fn push_asof_right_value(g: &mut GatheredCol, slice: Option<&ColumnSlice<'_>>, p
                 Some(ColumnSlice::Numeric16 { coeff, scale }) => coeff
                     .get(pos)
                     .and_then(|&x| (x != NUMERIC16_NULL).then(|| Decimal::from_coeff16(x, *scale))),
+                Some(ColumnSlice::NumericVar { offsets, blob }) => {
+                    var_decimal_at(offsets, blob, pos)
+                }
                 _ => None,
             };
             out.push(v);
@@ -44340,8 +50492,8 @@ fn try_execute_asof_streaming_agg(
             };
             Ok((out, examined))
         })
-        .collect::<Result<Vec<(TaskOutput, u64)>>>();
-    let pairs = match chunk_out {
+        .collect::<Vec<Result<(TaskOutput, u64)>>>();
+    let pairs = match collect_first_error(chunk_out) {
         Ok(v) => v,
         Err(e) => return Some(Err(e)),
     };
@@ -44434,7 +50586,7 @@ fn execute_select_complex(
     let t_chunks = prof.then(std::time::Instant::now);
     let cancel_token = stats.cancel_token.clone();
     let zone = super::tz::current_zone();
-    let outputs: Vec<TaskOutput> = ranges
+    let collected: Vec<Result<TaskOutput>> = ranges
         .par_iter()
         .map(|range| -> Result<TaskOutput> {
             let _zone_guard = super::tz::enter_zone_value(zone);
@@ -44449,7 +50601,8 @@ fn execute_select_complex(
                 Ok(TaskOutput::Rows(run_row_chunk(plan, &chunk)?))
             }
         })
-        .collect::<Result<Vec<TaskOutput>>>()?;
+        .collect();
+    let outputs: Vec<TaskOutput> = collect_first_error(collected)?;
     if prof {
         eprintln!(
             "[exec-profile] complex_chunks ms={:.3} rows={}",
@@ -44462,6 +50615,117 @@ fn execute_select_complex(
 
 /// Execute `left UNION [ALL] right` with whole-result
 /// `ORDER BY`/`LIMIT` (planned over the unified output columns).
+/// Execute a flat query-shape `VALUES` list (H2-1): rows are
+/// evaluated one at a time in a plain loop — no recursion over the
+/// row count anywhere (planning, evaluation, or drop of the plan,
+/// whose rows live in one `Vec`). Each cell is a constant
+/// expression (no columns): literals short-circuit, everything else
+/// goes through the same subquery rewrite + chunk evaluation a
+/// FROM-less `SELECT` uses, over a single empty row.
+fn execute_values(
+    engine: &crate::Engine,
+    values: &ValuesPlan,
+    dict: &Arc<SymSnapshot>,
+    now_ns: i64,
+    stats: &mut ExecStats,
+) -> Result<ResultSet> {
+    let dict_ref: &SymSnapshot = dict.as_ref();
+    let names = values.output_names.clone();
+    let types = values.output_types.clone();
+    let empty = Relation {
+        cols: Vec::new(),
+        len: 1,
+    };
+    // B2: charge the materialised result rows against the same
+    // per-query budget (the plan charge in `plan_values_query`
+    // already counts the plan; plan + result coexist here, so both
+    // count toward the peak, conservatively).
+    let row_count = values.row_count();
+    let result_bytes = (row_count as u64).saturating_mul(
+        std::mem::size_of::<Vec<Value>>() as u64
+            + (values.width as u64).saturating_mul(std::mem::size_of::<Value>() as u64),
+    );
+    crate::sql::mem_budget::charge(result_bytes)?;
+    let mut rows: Vec<Vec<Value>> = Vec::with_capacity(row_count);
+    for ri in 0..row_count {
+        if ri & 0x3FFF == 0 {
+            stats.check_cancel()?;
+        }
+        let base = ri * values.width;
+        let mut out_row: Vec<Value> = Vec::with_capacity(values.width);
+        for ci in 0..values.width {
+            let idx = base + ci;
+            let value = match &values.exprs[idx] {
+                // Literal fast path (B2): the value is already flat.
+                None => values.values[idx].clone(),
+                Some(expr) => match &**expr {
+                    Expr::Literal(v) => v.clone(),
+                    _ => {
+                        let rewritten = rewrite_expr(engine, expr, dict, now_ns, stats)?;
+                        if let Expr::Literal(v) = &rewritten {
+                            v.clone()
+                        } else {
+                            let chunk = relation_chunk(&empty, 0..1, dict_ref, now_ns);
+                            eval_expr(&rewritten, &chunk)?.get_value(0, dict_ref)
+                        }
+                    }
+                },
+            };
+            out_row.push(value);
+        }
+        rows.push(out_row);
+    }
+
+    // B2 fast tail: no ORDER BY — apply OFFSET/LIMIT directly and
+    // move rows into columns, instead of materialising an empty
+    // key Vec per row, an `Entry` per row, and a clone pass.
+    if values.order_by.is_empty() {
+        let start = values.offset.min(rows.len());
+        let take = match values.limit {
+            Some(l) => l,
+            None => rows.len().saturating_sub(start),
+        };
+        let sliced: Vec<Vec<Value>> = rows.into_iter().skip(start).take(take).collect();
+        return ResultSet::from_owned_rows(names, &types, sliced);
+    }
+
+    // ORDER BY keys over the unified output (same tail as UNION).
+    let keys_per_row: Vec<Vec<Value>> = {
+        let rel = relation_from_rows(&rows, &types);
+        let mut all: Vec<Vec<Value>> = Vec::with_capacity(rows.len());
+        let mut start = 0;
+        while start < rel.len {
+            stats.check_cancel()?;
+            let end = (start + CHUNK_ROWS).min(rel.len);
+            let chunk = relation_chunk(&rel, start..end, dict_ref, now_ns);
+            let mut vecs: Vec<Vector<'_>> = Vec::with_capacity(values.order_by.len());
+            for item in &values.order_by {
+                vecs.push(eval_expr(&item.expr, &chunk)?);
+            }
+            for i in 0..chunk.len {
+                all.push(vecs.iter().map(|v| v.get_value(i, dict_ref)).collect());
+            }
+            start = end;
+        }
+        all
+    };
+
+    let mut entries: Vec<Entry> = rows
+        .into_iter()
+        .zip(keys_per_row)
+        .map(|(vals, keys)| Entry { values: vals, keys })
+        .collect();
+    sort_entries(
+        &mut entries,
+        &values.order_by,
+        dict_ref,
+        stats.cancel_token(),
+    )?;
+    let entries = apply_offset_limit(entries, values.offset, values.limit);
+    let out_rows: Vec<Vec<Value>> = entries.into_iter().map(|e| e.values).collect();
+    ResultSet::from_owned_rows(names, &types, out_rows)
+}
+
 fn execute_union(
     engine: &crate::Engine,
     union: &UnionPlan,
@@ -45321,7 +51585,8 @@ mod tests {
 
     /// The N5 regression fix: decimal literals aimed at DOUBLE/REAL are
     /// resolved straight to `Float` (no `Decimal` built); every other
-    /// target keeps the exact `Numeric` template. `-0.0` keeps its sign.
+    /// target keeps the exact `Numeric` template. A bare `-0.0` is a
+    /// numeric literal, so it canonicalises to unsigned `+0.0` (PG).
     #[test]
     fn fast_insert_decimal_resolves_to_float_only_for_float_targets() {
         let mut parsed =
@@ -45342,7 +51607,7 @@ mod tests {
             row[1]
         );
         assert!(
-            matches!(row[2], FastValue::Float(f) if f.to_bits() == (-0.0f64).to_bits()),
+            matches!(row[2], FastValue::Float(f) if f.to_bits() == 0.0f64.to_bits()),
             "{:?}",
             row[2]
         );
@@ -45382,6 +51647,124 @@ mod tests {
         // No rows kept (large dict): sparse; saturating_mul avoids wrap.
         assert!(!dense_slot_path_worth_prefix(0, 0, 5001));
         assert!(dense_slot_path_worth_prefix(usize::MAX, 256, 5001));
+    }
+
+    /// Issue #111: the typed window kernel on a dual snapshot must
+    /// merge a plain/tagged twin pair (same text, committed id and
+    /// `ARENA_TAG | overlay_index`) into one partition, keep a
+    /// tagged-only symbol as its own partition, and keep NULL as
+    /// its own partition. Grouping by raw id would split the twin
+    /// (two `row_number` 1s for AAA) — the regression this guards.
+    /// The `lag` shape additionally covers the identity-order
+    /// kernel, which must also not split the twin.
+    #[test]
+    fn window_fast_dual_snapshot_merges_tagged_twin() {
+        let live = Arc::new(crate::symbol::SharedSymbols::from_list(&[
+            "AAA".to_string(),
+            "BBB".to_string(),
+            "CCC".to_string(),
+        ]));
+        let overlay = Arc::new(crate::symbol::SharedSymbols::from_list(&[
+            "AAA".to_string(),
+            "ZZZ".to_string(),
+        ]));
+        let dict = SymSnapshot::dual_merged(live, 3, overlay);
+        assert!(dict.is_dual());
+        let tag = crate::sql::catalog::ARENA_TAG;
+        let col = |idx: usize, name: &str, ty: SqlType| Expr::Column {
+            idx,
+            name: name.to_string(),
+            ty,
+        };
+        // Rows: AAA(id0) qty10 px1.0, BBB(id1) qty30 px3.0,
+        // AAA twin(TAG|0) qty15 px1.5, ZZZ only(TAG|1) qty5 px0.5,
+        // AAA(id0) qty20 px2.0, NULL qty1 px9.9.
+        let rel = Relation {
+            cols: vec![
+                RelCol::Symbol(vec![0, 1, tag, tag | 1, 0, SYMBOL_NULL]),
+                RelCol::Long(vec![10, 30, 15, 5, 20, 1]),
+                RelCol::Float(vec![1.0, 3.0, 1.5, 0.5, 2.0, 9.9]),
+            ],
+            len: 6,
+        };
+        let order = vec![crate::sql::plan::WindowOrder {
+            expr: col(1, "qty", SqlType::Long),
+            desc: false,
+            nulls_first: None,
+        }];
+        let rn_def = WindowDef {
+            func: WindowFunc::RowNumber,
+            arg: None,
+            star: false,
+            offset: 0,
+            default: None,
+            partition_by: vec![col(0, "sym", SqlType::Symbol)],
+            order_by: order.clone(),
+            frame: None,
+            collect_order: Vec::new(),
+            ty: SqlType::Long,
+        };
+        let mut perm_cache = WindowPermCache::new();
+        let mut identity_cache = WindowIdentityCache::new();
+        let out = compute_window_column_fast(
+            &rn_def,
+            &rel,
+            &dict,
+            &mut perm_cache,
+            &mut identity_cache,
+            None,
+        )
+        .expect("row_number must stay on the typed kernel for a dual snapshot");
+        match out {
+            RelCol::Long(v) => {
+                assert_eq!(v, vec![1, 1, 2, 1, 3, 1], "twin row_number partitions")
+            }
+            _ => panic!("expected Long row_number column"),
+        }
+
+        // Identity-order shape (float lag): storage order here is
+        // plain AAA, twin AAA, tagged-only ZZZ — non-decreasing raw
+        // ids, so the identity kernel would split AAA at the twin
+        // boundary if it ran; it must decline and merge instead.
+        let rel2 = Relation {
+            cols: vec![
+                RelCol::Symbol(vec![0, tag, tag | 1]),
+                RelCol::Long(vec![10, 15, 5]),
+                RelCol::Float(vec![1.0, 1.5, 0.5]),
+            ],
+            len: 3,
+        };
+        let lag_def = WindowDef {
+            func: WindowFunc::Lag,
+            arg: Some(col(2, "px", SqlType::Float)),
+            star: false,
+            offset: 1,
+            default: None,
+            partition_by: vec![col(0, "sym", SqlType::Symbol)],
+            order_by: order,
+            frame: None,
+            collect_order: Vec::new(),
+            ty: SqlType::Float,
+        };
+        let mut perm_cache = WindowPermCache::new();
+        let mut identity_cache = WindowIdentityCache::new();
+        let out = compute_window_column_fast(
+            &lag_def,
+            &rel2,
+            &dict,
+            &mut perm_cache,
+            &mut identity_cache,
+            None,
+        )
+        .expect("lag must stay on the typed kernel for a dual snapshot");
+        match out {
+            RelCol::Float(v) => {
+                assert!(v[0].is_nan(), "first AAA row lag is NULL, got {v:?}");
+                assert_eq!(v[1], 1.0, "twin row lag is the committed predecessor");
+                assert!(v[2].is_nan(), "ZZZ lag is NULL, got {v:?}");
+            }
+            _ => panic!("expected Float lag column"),
+        }
     }
 
     /// Dense single-symbol merge (perf-queries Q6): groups come out in
@@ -45714,6 +52097,70 @@ mod tests {
             ..crate::EngineOptions::default()
         };
         Arc::new(crate::Engine::open_with_options(root, opts).expect("open engine"))
+    }
+
+    /// Regression: on a WAL-backed engine a
+    /// multi-row ON CONFLICT DO UPDATE assigning brand-new SYMBOL
+    /// values failed at the second inner UPDATE — its predecessor
+    /// patch (symbol id interned by the first inner update) was
+    /// decoded against the statement-start dictionary snapshot
+    /// (`UPDATE patch symbol id N does not resolve`). The apply loop
+    /// now refreshes the snapshot per inner update.
+    #[test]
+    fn onconflict_multirow_new_symbols_replicated() {
+        let stamp = u64::try_from(
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos(),
+        )
+        .unwrap_or(0);
+        let root =
+            std::env::temp_dir().join(format!("esuyo-onc1-test-{}-{stamp}", std::process::id()));
+        std::fs::create_dir_all(&root).expect("root");
+        let engine = repl_test_engine(&root);
+        let run = |sql: &str| match engine.execute(sql) {
+            Ok(r) => r,
+            Err(e) => panic!("statement failed: {sql}\nerror: {e}"),
+        };
+        run(
+            "CREATE TABLE kt (ts TIMESTAMP, sym SYMBOL, px DOUBLE, qty LONG, \
+             PRIMARY KEY(qty)) CLUSTER BY (sym)",
+        );
+        for q in 0..40 {
+            run(&format!(
+                "INSERT INTO kt VALUES ('2026-12-08 10:00:00','BASE',1.0,{q})"
+            ));
+        }
+        let vals: Vec<String> = (0..20)
+            .map(|i| format!("('2026-12-08 11:00:00','NEW{i}',1.0,{i})"))
+            .collect();
+        run(&format!(
+            "INSERT INTO kt VALUES {} ON CONFLICT (qty) DO UPDATE SET sym=EXCLUDED.sym",
+            vals.join(",")
+        ));
+        let got = match run("SELECT qty, sym FROM kt WHERE qty < 20 ORDER BY qty") {
+            QueryResult::Rows(rs) => rs.rows(),
+            other => panic!("expected rows, got {other:?}"),
+        };
+        let want: Vec<Vec<Value>> = (0..20)
+            .map(|i| vec![Value::Long(i), Value::Text(format!("NEW{i}"))])
+            .collect();
+        assert_eq!(got, want, "every conflicting row must take its new symbol");
+        // Edge: NULL new symbol multi-row must also apply cleanly.
+        let nulls: Vec<String> = (0..5)
+            .map(|i| format!("('2026-12-08 12:00:00',NULL,2.0,{i})"))
+            .collect();
+        run(&format!(
+            "INSERT INTO kt VALUES {} ON CONFLICT (qty) DO UPDATE SET sym=EXCLUDED.sym",
+            nulls.join(",")
+        ));
+        let got = match run("SELECT sym FROM kt WHERE qty = 0") {
+            QueryResult::Rows(rs) => rs.rows(),
+            other => panic!("expected rows, got {other:?}"),
+        };
+        assert_eq!(got, vec![vec![Value::Null]]);
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     /// Finding 7 (review2): replicated DDL checks the cancel token
@@ -47644,6 +54091,101 @@ mod tests {
         );
     }
 
+    /// Regression: standalone DELETE rebuilt the PRIMARY KEY index in
+    /// the LogicalPlan caller after the delete lock had been released.
+    /// A keyed INSERT that slipped into that gap could append and index
+    /// its key before the rebuild scan's stale snapshot replaced the
+    /// index, losing the key and allowing a later duplicate INSERT.
+    /// The rebuild must run while the delete lock is still held.
+    #[test]
+    fn delete_pk_index_rebuilds_under_delete_lock() {
+        let _serial = crate::lock(&DELETE_PAUSE_SERIAL);
+        let dir = tempfile::tempdir().expect("tempdir");
+        let engines: [(&str, Arc<crate::Engine>); 2] = [
+            ("mem", Arc::new(crate::Engine::in_memory())),
+            (
+                "disk",
+                Arc::new(crate::Engine::open(dir.path()).expect("open disk engine")),
+            ),
+        ];
+        for (label, engine) in engines {
+            tomb_ok(
+                &engine,
+                "CREATE TABLE pk_rebuild_t (ts TIMESTAMP, sym SYMBOL, k LONG, v LONG, \
+                 PRIMARY KEY (k)) CLUSTER BY (sym)",
+            );
+            tomb_ok(
+                &engine,
+                "INSERT INTO pk_rebuild_t VALUES \
+                 ('2026-12-11 10:00:00', 'A', 1, 10), \
+                 ('2026-12-11 10:00:01', 'B', 2, 20)",
+            );
+            super::arm_delete_pk_pause_for("pk_rebuild_t");
+            let del_engine = engine.clone();
+            let del = std::thread::spawn(move || {
+                del_engine.execute("DELETE FROM pk_rebuild_t WHERE k = 1")
+            });
+            let deadline = std::time::Instant::now() + Duration::from_secs(15);
+            while !super::delete_pk_pause_reached() {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "{label}: DELETE never reached the pre-rebuild pause"
+                );
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            let (tx, rx) = std::sync::mpsc::channel();
+            let ins_engine = engine.clone();
+            let ins = std::thread::spawn(move || {
+                let r = ins_engine
+                    .execute("INSERT INTO pk_rebuild_t VALUES ('2026-12-11 10:00:02', 'C', 3, 30)");
+                let _ = tx.send(());
+                r
+            });
+            let blocked = rx.recv_timeout(Duration::from_millis(300)).is_err();
+            super::release_delete_pk_pause();
+            del.join().expect("delete thread").expect("DELETE succeeds");
+            rx.recv_timeout(Duration::from_secs(15))
+                .expect("INSERT hung behind DELETE");
+            ins.join()
+                .expect("insert thread")
+                .expect("INSERT succeeds once DELETE releases");
+            assert!(
+                blocked,
+                "{label}: keyed INSERT must wait while DELETE holds the delete lock \
+                 across its PK-index rebuild"
+            );
+            assert_eq!(
+                tomb_scan_nums(&engine, "SELECT k FROM pk_rebuild_t ORDER BY k"),
+                vec![2, 3]
+            );
+
+            // The concurrent insert's key must be in the rebuilt index:
+            // a duplicate is rejected.
+            let dup = engine
+                .execute("INSERT INTO pk_rebuild_t VALUES ('2026-12-11 10:00:03', 'C', 3, 31)");
+            assert!(
+                dup.is_err(),
+                "{label}: PRIMARY KEY index lost the concurrent insert key: {dup:?}"
+            );
+            // The deleted key must have been removed from the index:
+            // re-inserting it succeeds and a second copy is rejected.
+            tomb_ok(
+                &engine,
+                "INSERT INTO pk_rebuild_t VALUES ('2026-12-11 10:00:04', 'A', 1, 11)",
+            );
+            let dup1 = engine
+                .execute("INSERT INTO pk_rebuild_t VALUES ('2026-12-11 10:00:05', 'A', 1, 12)");
+            assert!(
+                dup1.is_err(),
+                "{label}: reinserted key must be present in the rebuilt index: {dup1:?}"
+            );
+            assert_eq!(
+                tomb_scan_nums(&engine, "SELECT k FROM pk_rebuild_t ORDER BY k"),
+                vec![1, 2, 3]
+            );
+        }
+    }
+
     #[test]
     fn delete_cancel_mid_scan_deletes_zero() {
         let _serial = crate::lock(&DELETE_PAUSE_SERIAL);
@@ -48268,5 +54810,801 @@ mod tests {
             );
             assert_eq!(stream_rows, mat_rows, "{name}: streamed row count differs");
         }
+    }
+
+    // ── perf4 regression tests ───────────────────
+
+    /// Serializes the COPY-commit race tests: the fault-inject
+    /// pause state is process-global, so the deterministic test
+    /// and the concurrent stress test must not run (and commit)
+    /// at the same time in one test binary.
+    static COPY_COMMIT_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn copytx_test_engine() -> (crate::Engine, Arc<TableHandle>) {
+        let engine = crate::Engine::in_memory();
+        engine
+            .execute("CREATE TABLE ct (ts TIMESTAMP, k LONG, v LONG)")
+            .expect("create ct");
+        engine
+            .execute("CREATE UNIQUE INDEX uq_ct_k ON ct (k)")
+            .expect("unique index");
+        let handle = engine.lookup_table("ct").expect("ct handle");
+        (engine, handle)
+    }
+
+    /// Landed COPY tx for `keys` on its own day partition
+    /// (`day_offset` days after 2024-01-01 UTC): two concurrently
+    /// OPEN txs cannot both place InPlace on the same partition
+    /// (the substrate's in-place token rejects the second land),
+    /// while the UNIQUE check under test is cross-partition.
+    fn copytx_test_make(
+        engine: &crate::Engine,
+        handle: &TableHandle,
+        keys: &[i64],
+        vbase: i64,
+        day_offset: i64,
+    ) -> CopyTxState {
+        let mut tx = CopyTxState::new(engine, handle, None).expect("copy tx");
+        let targets = [0usize, 1, 2];
+        let mut builder = PartitionedColumns::new_with_sequences(
+            handle.schema().to_vec(),
+            &targets,
+            handle.designated_ts_index(),
+            None,
+        );
+        // 2024-01-01T00:00:00Z in ns; one row per second of `k`.
+        let day_ns = (1_704_067_200 + day_offset * 86_400) * 1_000_000_000;
+        for &k in keys {
+            builder
+                .push_row(&[
+                    RawScalar::Timestamp(day_ns + k * 1_000_000_000),
+                    RawScalar::Long(k),
+                    RawScalar::Long(vbase + k),
+                ])
+                .expect("push row");
+        }
+        tx.land(engine, handle, builder.take_partitions(), None)
+            .expect("land");
+        tx
+    }
+
+    fn copytx_test_count(engine: &crate::Engine) -> i64 {
+        match engine.execute("SELECT count(*) FROM ct").expect("count") {
+            QueryResult::Rows(rs) => match &rs.rows()[0][0] {
+                Value::Long(n) => *n,
+                other => panic!("count cell: {other:?}"),
+            },
+            other => panic!("count result: {other:?}"),
+        }
+    }
+
+    /// HIGH-1 regression: two COPYs landing the same
+    /// UNIQUE keys must not both publish. The fault-inject barrier
+    /// pauses the first committer after its flush/fsync — exactly
+    /// the old check→publish window — while the competing COPY
+    /// publishes fully. On release, the paused committer must
+    /// re-verify under the commit guard, observe the duplicate,
+    /// and fail with a unique violation: exactly one copy's rows
+    /// are live. (Pre-fix code checked BEFORE the flush and never
+    /// re-checked, so this interleaving landed both copies.)
+    #[test]
+    fn copy_commit_race_paused_first_committer_loses_under_guard() {
+        let _lock = COPY_COMMIT_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let (engine, handle) = copytx_test_engine();
+        let engine = Arc::new(engine);
+        let keys: Vec<i64> = (0..500).collect();
+        let tx_a = copytx_test_make(&engine, &handle, &keys, 0, 0);
+        let mut tx_b = copytx_test_make(&engine, &handle, &keys, 100_000, 1);
+
+        fault_copy_commit_pause_arm();
+        let engine_a = Arc::clone(&engine);
+        let handle_a = Arc::clone(&handle);
+        let first = std::thread::spawn(move || {
+            let mut tx_a = tx_a;
+            let result = tx_a.commit(&engine_a, &handle_a, None);
+            if result.is_err() {
+                tx_a.abort(&engine_a, &handle_a);
+            }
+            result
+        });
+        assert!(
+            fault_copy_commit_pause_wait_reached(Duration::from_secs(30)),
+            "first committer never reached the pause checkpoint"
+        );
+        // Competing COPY publishes completely inside the window.
+        // Release BEFORE asserting on its result so a failure here
+        // can never leave the first committer parked at the barrier.
+        let b_result = tx_b.commit(&engine, &handle, None);
+        fault_copy_commit_pause_release();
+        b_result.expect("competing copy publishes first");
+        match first.join().expect("join first committer") {
+            Err(Error::UniqueViolation(_)) => {}
+            other => panic!("paused committer must lose with UniqueViolation, got {other:?}"),
+        }
+        assert_eq!(copytx_test_count(&engine), keys.len() as i64);
+        // The winner's rows are the live ones (vbase 100_000).
+        match engine
+            .execute("SELECT v FROM ct WHERE k = 7")
+            .expect("winner row")
+        {
+            QueryResult::Rows(rs) => assert_eq!(rs.rows()[0][0], Value::Long(100_007)),
+            other => panic!("winner row: {other:?}"),
+        }
+    }
+
+    /// HIGH-1 stress: many rounds of barrier-started concurrent
+    /// COPYs of the same key set into a fresh UNIQUE table. Exactly
+    /// one committer wins per round; the rest fail with
+    /// UniqueViolation and the table holds exactly one copy.
+    #[test]
+    fn concurrent_copy_commits_same_unique_keys_one_winner() {
+        let _lock = COPY_COMMIT_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        const WORKERS: usize = 8;
+        for round in 0..200 {
+            let (engine, handle) = copytx_test_engine();
+            let keys: Vec<i64> = (0..64).collect();
+            let barrier = std::sync::Barrier::new(WORKERS);
+            // Transactions are landed on the main thread first: a
+            // panic inside a worker before `barrier.wait()` would
+            // otherwise deadlock the round forever.
+            let txs: Vec<CopyTxState> = (0..WORKERS)
+                .map(|w| copytx_test_make(&engine, &handle, &keys, (w as i64) * 10_000, w as i64))
+                .collect();
+            let results: Vec<Result<()>> = std::thread::scope(|scope| {
+                let mut joins = Vec::with_capacity(WORKERS);
+                for tx in txs {
+                    let engine = &engine;
+                    let handle = &handle;
+                    let barrier = &barrier;
+                    joins.push(scope.spawn(move || {
+                        let mut tx = tx;
+                        barrier.wait();
+                        let result = tx.commit(engine, handle, None);
+                        if result.is_err() {
+                            tx.abort(engine, handle);
+                        }
+                        result
+                    }));
+                }
+                joins
+                    .into_iter()
+                    .map(|j| j.join().expect("worker join"))
+                    .collect()
+            });
+            let winners = results.iter().filter(|r| r.is_ok()).count();
+            assert_eq!(winners, 1, "round {round}: results {results:?}");
+            for r in &results {
+                if let Err(e) = r {
+                    assert!(
+                        matches!(e, Error::UniqueViolation(_)),
+                        "round {round}: loser error {e:?}"
+                    );
+                }
+            }
+            assert_eq!(
+                copytx_test_count(&engine),
+                keys.len() as i64,
+                "round {round}"
+            );
+        }
+    }
+
+    /// HIGH-1 deadlock regression: concurrent COPY
+    /// commits vs multi-row INSERTs into a UNIQUE-indexed table must
+    /// all terminate (the pre-fix ABBA — COPY held pipeline
+    /// barrier/repl write lock wanting the table commit guard that
+    /// INSERT held while waiting for the submit/repl locks — wedged
+    /// with every writer futex-idle). Every worker result is awaited
+    /// with a timeout, so a deadlock fails the test instead of
+    /// hanging the suite; contents must hold exactly one copy of
+    /// the key set. 40 rounds.
+    #[test]
+    fn concurrent_copy_vs_insert_unique_no_deadlock() {
+        let _lock = COPY_COMMIT_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        const ROUNDS: usize = 40;
+        const N: i64 = 64;
+        for round in 0..ROUNDS {
+            let (engine, handle) = copytx_test_engine();
+            let engine = Arc::new(engine);
+            let keys: Vec<i64> = (0..N).collect();
+            let txs: Vec<CopyTxState> = (0..2)
+                .map(|w| copytx_test_make(&engine, &handle, &keys, w * 10_000, w))
+                .collect();
+            let (tx, rx) = std::sync::mpsc::channel::<&'static str>();
+            let barrier = Arc::new(std::sync::Barrier::new(4));
+            let mut joins = Vec::new();
+            for mut ctx in txs {
+                let (engine, handle, barrier, tx) = (
+                    Arc::clone(&engine),
+                    Arc::clone(&handle),
+                    Arc::clone(&barrier),
+                    tx.clone(),
+                );
+                joins.push(std::thread::spawn(move || {
+                    barrier.wait();
+                    let r = ctx.commit(&engine, &handle, None);
+                    if r.is_err() {
+                        ctx.abort(&engine, &handle);
+                    }
+                    tx.send(if r.is_ok() { "copy-ok" } else { "copy-err" })
+                        .expect("send result");
+                }));
+            }
+            for w in 0..2i64 {
+                let keys = keys.clone();
+                let (engine, barrier, tx) = (Arc::clone(&engine), Arc::clone(&barrier), tx.clone());
+                joins.push(std::thread::spawn(move || {
+                    barrier.wait();
+                    let mut ok = true;
+                    for chunk in keys.chunks(16) {
+                        let vals: Vec<String> = chunk
+                            .iter()
+                            .map(|&k| {
+                                format!(
+                                    "('2024-01-{:02} 00:{:02}:{:02}', {}, {})",
+                                    10 + w,
+                                    (k / 60) % 60,
+                                    k % 60,
+                                    k,
+                                    100_000 + w * 10_000 + k
+                                )
+                            })
+                            .collect();
+                        if engine
+                            .execute(&format!("INSERT INTO ct VALUES {}", vals.join(", ")))
+                            .is_err()
+                        {
+                            ok = false;
+                            break;
+                        }
+                    }
+                    tx.send(if ok { "insert-ok" } else { "insert-err" })
+                        .expect("send result");
+                }));
+            }
+            drop(tx);
+            for _ in 0..4 {
+                rx.recv_timeout(Duration::from_secs(30))
+                    .unwrap_or_else(|e| {
+                        panic!("round {round}: worker never finished ({e}) — deadlock");
+                    });
+            }
+            for j in joins {
+                j.join().expect("worker join");
+            }
+            assert_eq!(
+                copytx_test_count(&engine),
+                N,
+                "round {round}: exactly one copy of the key set must be live"
+            );
+            match engine.execute("SELECT k FROM ct").expect("keys") {
+                QueryResult::Rows(rs) => {
+                    let mut seen: Vec<Value> = Vec::new();
+                    for row in rs.rows() {
+                        assert!(!seen.contains(&row[0]), "round {round}: duplicate key");
+                        seen.push(row[0].clone());
+                    }
+                }
+                other => panic!("round {round}: unexpected result {other:?}"),
+            }
+        }
+    }
+
+    /// HIGH-1 deadlock regression: a COPY abort must take the table delete -> commit
+    /// guards before the pipeline barrier + repl write lock
+    /// (`manual_abort_tx`), the same order COPY commits and unique
+    /// INSERTs use. Run barrier-started concurrent COPY commits,
+    /// a landed COPY abort, and multi-row INSERTs against a local
+    /// WAL leader (CopyTxMode::Manual). Every worker result is
+    /// awaited with a timeout so an old-order ABBA fails the test
+    /// instead of wedging the suite; the aborted COPY's disjoint
+    /// keys never become visible and the table holds exactly one
+    /// copy of the contested key set.
+    #[test]
+    fn concurrent_manual_copy_abort_vs_insert_no_deadlock() {
+        let _lock = COPY_COMMIT_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        const ROUNDS: usize = 8;
+        const N: i64 = 32;
+        for round in 0..ROUNDS {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let rcfg = crate::repl::ReplConfig {
+                node_id: format!("leader-manual-copy-{round}"),
+                initial_role: Some(crate::repl::state::Role::Leader),
+                ack_mode: crate::repl::AckMode::Local,
+                ..Default::default()
+            };
+            let state = crate::repl::state::ReplState::new(dir.path().to_path_buf(), rcfg)
+                .expect("repl state");
+            let _ = state.set_role(crate::repl::state::Role::Leader);
+            let engine = Arc::new(
+                crate::Engine::open_with_options(
+                    dir.path(),
+                    crate::EngineOptions {
+                        replication: Some(state),
+                        ..crate::EngineOptions::default()
+                    },
+                )
+                .expect("manual engine"),
+            );
+            engine
+                .execute("CREATE TABLE ct (ts TIMESTAMP, k LONG, v LONG)")
+                .expect("create ct");
+            engine
+                .execute("CREATE UNIQUE INDEX uq_ct_k ON ct (k)")
+                .expect("unique index");
+            let handle = engine.lookup_table("ct").expect("ct handle");
+            assert!(
+                matches!(copy_tx_mode(&engine), Ok(CopyTxMode::Manual)),
+                "round {round}: test engine must use manual COPY mode"
+            );
+            let keys: Vec<i64> = (0..N).collect();
+            let txs: Vec<CopyTxState> = (0..2)
+                .map(|w| copytx_test_make(&engine, &handle, &keys, w * 10_000, w))
+                .collect();
+            let abort_keys: Vec<i64> = (1000..1000 + N).collect();
+            let mut abort_tx = copytx_test_make(&engine, &handle, &abort_keys, 500_000, 3);
+            let (tx, rx) = std::sync::mpsc::channel::<&'static str>();
+            let barrier = Arc::new(std::sync::Barrier::new(5));
+            let mut joins = Vec::new();
+            for mut ctx in txs {
+                let (engine, handle, barrier, tx) = (
+                    Arc::clone(&engine),
+                    Arc::clone(&handle),
+                    Arc::clone(&barrier),
+                    tx.clone(),
+                );
+                joins.push(std::thread::spawn(move || {
+                    barrier.wait();
+                    let r = ctx.commit(&engine, &handle, None);
+                    if r.is_err() {
+                        ctx.abort(&engine, &handle);
+                    }
+                    tx.send(if r.is_ok() { "copy-ok" } else { "copy-err" })
+                        .expect("send result");
+                }));
+            }
+            {
+                let (engine, handle, barrier, tx) = (
+                    Arc::clone(&engine),
+                    Arc::clone(&handle),
+                    Arc::clone(&barrier),
+                    tx.clone(),
+                );
+                joins.push(std::thread::spawn(move || {
+                    barrier.wait();
+                    abort_tx.abort(&engine, &handle);
+                    tx.send("abort-ok").expect("send result");
+                }));
+            }
+            for w in 0..2i64 {
+                let keys = keys.clone();
+                let (engine, barrier, tx) = (Arc::clone(&engine), Arc::clone(&barrier), tx.clone());
+                joins.push(std::thread::spawn(move || {
+                    barrier.wait();
+                    let mut ok = true;
+                    for chunk in keys.chunks(16) {
+                        let vals: Vec<String> = chunk
+                            .iter()
+                            .map(|&k| {
+                                format!(
+                                    "('2024-01-{:02} 00:{:02}:{:02}', {}, {})",
+                                    10 + w,
+                                    (k / 60) % 60,
+                                    k % 60,
+                                    k,
+                                    100_000 + w * 10_000 + k
+                                )
+                            })
+                            .collect();
+                        if engine
+                            .execute(&format!("INSERT INTO ct VALUES {}", vals.join(", ")))
+                            .is_err()
+                        {
+                            ok = false;
+                            break;
+                        }
+                    }
+                    tx.send(if ok { "insert-ok" } else { "insert-err" })
+                        .expect("send result");
+                }));
+            }
+            drop(tx);
+            for _ in 0..5 {
+                rx.recv_timeout(Duration::from_secs(45))
+                    .unwrap_or_else(|e| {
+                        panic!("round {round}: worker never finished ({e}) - deadlock");
+                    });
+            }
+            for j in joins {
+                j.join().expect("worker join");
+            }
+            assert_eq!(
+                copytx_test_count(&engine),
+                N,
+                "round {round}: exactly one copy of the contested key set must be live"
+            );
+            // The aborted COPY's disjoint keys never became visible.
+            match engine
+                .execute("SELECT count(*) FROM ct WHERE k >= 1000")
+                .expect("aborted keys count")
+            {
+                QueryResult::Rows(rs) => match &rs.rows()[0][0] {
+                    Value::Long(0) => {}
+                    other => panic!("round {round}: aborted COPY keys visible: {other:?}"),
+                },
+                other => panic!("round {round}: unexpected result {other:?}"),
+            }
+        }
+    }
+
+    /// MED-1 regression: the COPY's retained UNIQUE
+    /// key set is charged against the COPY's captured per-statement
+    /// memory limit at `land` time. A land that would retain more
+    /// than the limit fails with the 53200 `ResultTooLarge` shape
+    /// instead of accumulating unbounded owned keys; a small land
+    /// under the limit still succeeds.
+    #[test]
+    fn copy_land_unique_keys_charged_to_captured_limit() {
+        let engine = crate::Engine::in_memory();
+        engine
+            .execute("CREATE TABLE ctt (k TEXT, v LONG)")
+            .expect("create ctt");
+        engine
+            .execute("CREATE UNIQUE INDEX uq_ctt_k ON ctt (k)")
+            .expect("unique index");
+        let handle = engine.lookup_table("ctt").expect("ctt handle");
+        let targets = [0usize, 1];
+
+        // Under the limit: lands fine.
+        let mut tx = CopyTxState::new(&engine, &handle, Some(1 << 20)).expect("copy tx");
+        let mut builder = PartitionedColumns::new_with_sequences(
+            handle.schema().to_vec(),
+            &targets,
+            handle.designated_ts_index(),
+            None,
+        );
+        for i in 0..10i64 {
+            let row = [
+                RawScalar::OwnedText(format!("key-{i:04}")),
+                RawScalar::Long(i),
+            ];
+            builder.push_row(&row).expect("push small");
+        }
+        tx.land(&engine, &handle, builder.take_partitions(), None)
+            .expect("small land under limit");
+        tx.abort(&engine, &handle);
+
+        // Over the limit: retained keys (~200 B each + overhead)
+        // blow a 1 KiB budget long before all 50 land.
+        let keys: Vec<String> = (0..50)
+            .map(|i| format!("{}-{i}", "x".repeat(200)))
+            .collect();
+        let mut tx = CopyTxState::new(&engine, &handle, Some(1024)).expect("copy tx");
+        let mut builder = PartitionedColumns::new_with_sequences(
+            handle.schema().to_vec(),
+            &targets,
+            handle.designated_ts_index(),
+            None,
+        );
+        for (i, k) in keys.iter().enumerate() {
+            builder
+                .push_row(&[RawScalar::Text(k), RawScalar::Long(i as i64)])
+                .expect("push large");
+        }
+        match tx.land(&engine, &handle, builder.take_partitions(), None) {
+            Err(Error::ResultTooLarge(msg)) => {
+                assert!(msg.contains("per-query limit"), "unexpected message: {msg}");
+            }
+            other => panic!("expected ResultTooLarge from land charge, got {other:?}"),
+        }
+        tx.abort(&engine, &handle);
+    }
+
+    fn assert_schema_changed(res: Result<()>, what: &str) {
+        match res {
+            Err(Error::SchemaChanged(_)) => {}
+            other => panic!("{what}: expected SchemaChanged, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn captured_records_validation_accepts_live_and_rejects_stale_or_bad() {
+        use crate::partition::LayoutDesc;
+        use crate::repl::record::{RecordKind, UpdateColumnPatch, UpdatePartitionCommit};
+        use crate::types::ColumnData;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().to_path_buf();
+        let engine = repl_test_engine(&root);
+        engine
+            .execute("CREATE TABLE cap (ts TIMESTAMP, sym SYMBOL, px DOUBLE) CLUSTER BY (sym)")
+            .expect("create");
+        engine
+            .execute(
+                "INSERT INTO cap VALUES \
+                 ('2026-01-05 09:00:00', 'AAA', 1.0), \
+                 ('2026-01-05 10:00:00', 'BBB', 2.0)",
+            )
+            .expect("insert");
+        crate::bg_seal::wait_all_settled(&root);
+        crate::bg_vacuum::wait_all_settled(&root);
+        let handle = engine.lookup_table("cap").expect("cap handle");
+        let date = crate::types::Date::new(2026, 1, 5).expect("date");
+        let live = handle.current_layout_desc_for_date(date).expect("layout");
+        let physical = handle.physical_row_count_for_date(date).expect("rows") as u64;
+        let schema_version = handle.schema_version();
+        let patch = UpdateColumnPatch {
+            column: "px".to_string(),
+            positions: vec![1],
+            values: ColumnData::Float(vec![9.0]),
+        };
+        let commit = |layout: LayoutDesc, patches: Vec<UpdateColumnPatch>, snapshot_end: u64| {
+            RecordKind::UpdateCommit {
+                txid: 501,
+                table: "cap".to_string(),
+                schema_version,
+                now_ns: 0,
+                partitions: vec![UpdatePartitionCommit {
+                    date,
+                    layout,
+                    snapshot_end,
+                    patches,
+                }],
+            }
+        };
+
+        validate_captured_records(&engine, &[commit(live, vec![patch.clone()], physical)], &[])
+            .expect("live UpdateCommit accepted");
+
+        let mut stale = live;
+        stale.epoch += 1;
+        assert_schema_changed(
+            validate_captured_records(
+                &engine,
+                &[commit(stale, vec![patch.clone()], physical)],
+                &[],
+            ),
+            "stale layout",
+        );
+        assert_schema_changed(
+            validate_captured_records(
+                &engine,
+                &[commit(
+                    live,
+                    vec![UpdateColumnPatch {
+                        column: "px".to_string(),
+                        positions: vec![physical as u32],
+                        values: ColumnData::Float(vec![9.0]),
+                    }],
+                    physical,
+                )],
+                &[],
+            ),
+            "position outside snapshot_end",
+        );
+        assert_schema_changed(
+            validate_captured_records(
+                &engine,
+                &[commit(
+                    live,
+                    vec![UpdateColumnPatch {
+                        column: "px".to_string(),
+                        positions: vec![1, 0],
+                        values: ColumnData::Float(vec![9.0, 8.0]),
+                    }],
+                    physical,
+                )],
+                &[],
+            ),
+            "unsorted positions",
+        );
+        assert_schema_changed(
+            validate_captured_records(
+                &engine,
+                &[commit(
+                    live,
+                    vec![UpdateColumnPatch {
+                        column: "px".to_string(),
+                        positions: vec![0],
+                        values: ColumnData::Long(vec![5]),
+                    }],
+                    physical,
+                )],
+                &[],
+            ),
+            "wrong patch variant",
+        );
+        assert_schema_changed(
+            validate_captured_records(
+                &engine,
+                &[commit(
+                    live,
+                    vec![UpdateColumnPatch {
+                        column: "nope".to_string(),
+                        positions: vec![0],
+                        values: ColumnData::Float(vec![5.0]),
+                    }],
+                    physical,
+                )],
+                &[],
+            ),
+            "unknown patch column",
+        );
+
+        let ts = crate::sql::value::parse_timestamp_ns("2026-01-05 11:00:00").expect("ts");
+        let append_cols = || {
+            vec![
+                ColumnData::Timestamp(vec![ts]),
+                ColumnData::SymbolStr(vec![Some("CCC".to_string())]),
+                ColumnData::Float(vec![3.0]),
+            ]
+        };
+        let append = |start_row: u64, columns: Vec<ColumnData>| RecordKind::Append {
+            table: "cap".to_string(),
+            date,
+            start_row,
+            columns,
+        };
+        validate_captured_records(&engine, &[append(physical, append_cols())], &[])
+            .expect("live Append accepted");
+        assert_schema_changed(
+            validate_captured_records(&engine, &[append(physical + 1, append_cols())], &[]),
+            "Append stale start_row",
+        );
+        let mut bad_type = append_cols();
+        bad_type[2] = ColumnData::Long(vec![3]);
+        assert_schema_changed(
+            validate_captured_records(&engine, &[append(physical, bad_type)], &[]),
+            "Append wrong column type",
+        );
+        let mut raw_sym = append_cols();
+        raw_sym[1] = ColumnData::Symbol(vec![0]);
+        assert_schema_changed(
+            validate_captured_records(&engine, &[append(physical, raw_sym)], &[]),
+            "Append raw symbol indexes",
+        );
+
+        let seal = RecordKind::SealPartition {
+            table: "cap".to_string(),
+            date,
+            target_rows: Some(physical),
+            expected_epoch: Some(live.epoch + 1),
+        };
+        validate_captured_records(&engine, std::slice::from_ref(&seal), &[])
+            .expect("live SealPartition expected epoch accepted");
+        assert_schema_changed(
+            validate_captured_records(
+                &engine,
+                &[seal.clone(), append(physical, append_cols())],
+                &[],
+            ),
+            "SealPartition + Append same partition",
+        );
+        let bad_order = [seal.clone(), commit(live, vec![patch.clone()], physical)];
+        let res = validate_captured_records(&engine, &bad_order, &[]);
+        assert_schema_changed(res, "SealPartition before UpdateCommit same partition");
+        let ok_order = [commit(live, vec![patch.clone()], physical), seal];
+        validate_captured_records(&engine, &ok_order, &[]).expect("commit-before-seal ok");
+        assert_schema_changed(
+            validate_captured_records(
+                &engine,
+                &[RecordKind::SealPartition {
+                    table: "cap".to_string(),
+                    date,
+                    target_rows: Some(physical),
+                    expected_epoch: Some(live.epoch + 2),
+                }],
+                &[],
+            ),
+            "SealPartition stale expected epoch",
+        );
+
+        let part_root = root.join(date.to_string()).join("cap");
+        std::fs::write(part_root.join(".closed"), b"1").expect("write closed marker");
+        assert_schema_changed(
+            validate_captured_records(&engine, &[append(physical, append_cols())], &[]),
+            "Append to closed partition",
+        );
+    }
+
+    #[test]
+    fn flush_capture_restores_undo_and_aborts_on_stale_layout() {
+        use crate::partition::UpdatedState;
+        use crate::repl::record::{RecordKind, UpdateColumnPatch, UpdatePartitionCommit};
+        use crate::types::ColumnData;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().to_path_buf();
+        let engine = repl_test_engine(&root);
+        engine
+            .execute("CREATE TABLE cap (ts TIMESTAMP, sym SYMBOL, px DOUBLE) CLUSTER BY (sym)")
+            .expect("create");
+        engine
+            .execute(
+                "INSERT INTO cap VALUES \
+                 ('2026-01-05 09:00:00', 'AAA', 1.0), \
+                 ('2026-01-05 10:00:00', 'BBB', 2.0)",
+            )
+            .expect("insert");
+        crate::bg_seal::wait_all_settled(&root);
+        crate::bg_vacuum::wait_all_settled(&root);
+        let handle = engine.lookup_table("cap").expect("cap handle");
+        let date = crate::types::Date::new(2026, 1, 5).expect("date");
+        let live = handle.current_layout_desc_for_date(date).expect("layout");
+        let physical = handle.physical_row_count_for_date(date).expect("rows") as u64;
+        let schema_version = handle.schema_version();
+        let mut stale = live;
+        stale.epoch += 1;
+
+        let state = engine.replication().expect("replication");
+        let wal = state.wal().expect("wal");
+        let seq_before = wal.last_seq();
+        let prev = handle.updated_entry(date);
+        let fake = Arc::new(UpdatedState {
+            txid: 999,
+            gen_name: "gen-000000".to_string(),
+            layout: live,
+            snapshot_end: physical as usize,
+            file_len: 0,
+            file_crc32c: 0,
+            patches: Vec::new(),
+        });
+
+        crate::sql::keyed::capture_begin();
+        crate::sql::keyed::capture_push(RecordKind::UpdateCommit {
+            txid: 502,
+            table: "cap".to_string(),
+            schema_version,
+            now_ns: 0,
+            partitions: vec![UpdatePartitionCommit {
+                date,
+                layout: stale,
+                snapshot_end: physical,
+                patches: vec![UpdateColumnPatch {
+                    column: "px".to_string(),
+                    positions: vec![0],
+                    values: ColumnData::Float(vec![7.0]),
+                }],
+            }],
+        });
+        crate::sql::keyed::capture_note_undo(crate::sql::keyed::CaptureUndo::Updated {
+            handle: Arc::clone(&handle),
+            date,
+            prev: prev.clone(),
+        });
+        handle.publish_updated_batch(&[(date, Arc::clone(&fake))]);
+        assert_eq!(
+            handle.updated_entry(date).flatten().map(|st| st.txid),
+            Some(999),
+            "captured successor overlay published locally"
+        );
+
+        let err = flush_record_capture(&engine, None).expect_err("stale layout must abort");
+        assert!(
+            matches!(err, Error::SchemaChanged(_)),
+            "expected SchemaChanged, got {err:?}"
+        );
+        assert_eq!(
+            handle.updated_entry(date),
+            prev,
+            "undo must restore the overlay map"
+        );
+        assert!(
+            state.apply_poison().is_none(),
+            "leader must not be poisoned"
+        );
+        assert_eq!(wal.last_seq(), seq_before, "aborted flush must log nothing");
+        assert!(
+            !crate::sql::keyed::capture_active(),
+            "capture frame consumed"
+        );
     }
 }

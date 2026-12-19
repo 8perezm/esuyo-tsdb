@@ -1,0 +1,532 @@
+   Compiling syn v3.0.10
+   Compiling syn v2.0.119
+    Checking typenum v1.20.1
+    Checking memchr v2.8.4
+    Checking const-oid v0.10.3
+    Checking cmov v0.5.4
+    Checking pin-project-lite v0.2.19
+    Checking ctutils v0.4.9
+   Compiling cpufeatures v0.3.2
+    Checking getrandom v0.2.17
+   Compiling num-traits v0.2.19
+    Checking bytes v1.12.2
+    Checking futures-core v0.3.34
+    Checking hybrid-array v0.4.16
+    Checking futures-sink v0.3.34
+    Checking rand_core v0.10.1
+   Compiling serde_core v1.0.230
+   Compiling getrandom v0.4.4
+    Checking errno v0.3.15
+    Checking crypto-common v0.2.2
+    Checking block-buffer v0.12.2
+   Compiling ring v0.17.14
+    Checking tinyvec v1.13.3
+    Checking signal-hook-registry v1.4.9
+    Checking digest v0.11.3
+    Checking hmac v0.13.0
+    Checking unicode-normalization v0.1.26
+    Checking chacha20 v0.10.2
+    Checking futures-channel v0.3.34
+    Checking socket2 v0.6.7
+    Checking mio v1.2.6
+    Checking slab v0.4.12
+    Checking futures-task v0.3.34
+    Checking futures-io v0.3.34
+   Compiling zerocopy v0.8.66
+    Checking unicode-properties v0.1.5
+    Checking unicode-bidi v0.3.18
+    Checking rand v0.10.5
+    Checking stringprep v0.1.5
+    Checking sha2 v0.11.3
+    Checking md-5 v0.11.0
+   Compiling aho-corasick v1.1.5
+    Checking untrusted v0.9.0
+    Checking byteorder v1.5.1
+   Compiling serde v1.0.230
+    Checking fallible-iterator v0.2.0
+   Compiling regex-syntax v0.8.12
+    Checking iana-time-zone v0.1.65
+    Checking base64 v0.23.1
+    Checking utf8parse v0.2.2
+    Checking zeroize v1.9.2
+    Checking rustls-pki-types v1.16.0
+    Checking postgres-protocol v0.6.13
+    Checking anstyle-parse v1.0.1
+    Checking chrono v0.4.46
+   Compiling der_derive v0.8.0
+   Compiling tokio-macros v2.7.2
+   Compiling futures-macro v0.3.34
+   Compiling serde_derive v1.0.230
+   Compiling regex-automata v0.4.19
+    Checking futures-util v0.3.34
+    Checking tokio v1.54.1
+   Compiling rust_decimal v1.43.0
+    Checking is_terminal_polyfill v1.70.2
+    Checking once_cell v1.21.4
+    Checking anstyle v1.0.15
+    Checking anstyle-query v1.1.6
+    Checking flagset v0.4.7
+    Checking colorchoice v1.0.6
+    Checking array-init v2.1.0
+   Compiling zmij v1.0.23
+   Compiling rustls v0.23.49
+    Checking postgres-types v0.2.15
+   Compiling regex v1.13.2
+    Checking futures-executor v0.3.34
+    Checking anstream v1.0.1
+    Checking der v0.8.3
+    Checking ppv-lite86 v0.2.21
+    Checking rustls-webpki v0.103.17
+   Compiling pin-project-internal v1.2.0
+   Compiling tracing-attributes v0.1.32
+    Checking rand_core v0.6.4
+   Compiling thiserror v1.0.69
+    Checking arrayvec v0.7.9
+    Checking strsim v0.11.1
+    Checking tracing-core v0.1.37
+   Compiling heck v0.5.0
+   Compiling serde_json v1.0.157
+    Checking subtle v2.6.1
+   Compiling unicode-xid v0.2.6
+    Checking clap_lex v1.1.2
+   Compiling derive_more-impl v1.0.0
+    Checking clap_builder v4.6.10
+   Compiling clap_derive v4.6.9
+    Checking pin-project v1.2.0
+    Checking tracing v0.1.44
+    Checking rand_chacha v0.3.1
+    Checking anyerror v0.1.14
+    Checking tokio-util v0.7.20
+    Checking spki v0.8.1
+   Compiling lazy-regex-proc_macros v3.6.2
+    Checking futures v0.3.34
+   Compiling async-trait v0.1.92
+   Compiling thiserror-impl v2.0.21
+   Compiling thiserror-impl v1.0.69
+   Compiling recursive-proc-macro-impl v0.1.1
+    Checking phf_shared v0.13.1
+   Compiling semver v1.0.28
+    Checking regex-lite v0.1.9
+    Checking utf8-width v0.1.9
+   Compiling getrandom v0.3.4
+    Checking itoa v1.0.19
+    Checking byte-unit v5.2.6
+    Checking thiserror v2.0.21
+    Checking tokio-rustls v0.26.6
+    Checking lazy-regex v3.6.2
+   Compiling openraft-macros v0.9.26
+    Checking recursive v0.1.1
+    Checking phf v0.13.1
+    Checking derive_more v1.0.0
+    Checking clap v4.6.10
+    Checking x509-cert v0.3.1
+    Checking validit v0.2.6
+    Checking rand v0.8.8
+    Checking tracing-futures v0.2.5
+    Checking pg_interval v0.6.0
+   Compiling derive-new v0.7.0
+    Checking whoami v2.1.3
+    Checking smol_str v0.3.7
+    Checking percent-encoding v2.3.2
+    Checking hex v0.4.3
+    Checking ryu v1.0.23
+    Checking maplit v1.0.2
+    Checking md5 v0.8.1
+    Checking openraft v0.9.26
+    Checking tokio-postgres v0.7.19
+    Checking chrono-tz v0.10.4
+    Checking sqlparser v0.64.0
+    Checking pgwire v0.43.0
+    Checking pbkdf2 v0.13.0
+ Documenting esuyo-tsdb v0.1.0 (/home/miguel/bench/wt-review-b0-pristine2)
+    Checking esuyo-tsdb v0.1.0 (/home/miguel/bench/wt-review-b0-pristine2)
+warning: public documentation for `esuyo_tsdb` links to private item `types`
+ --> src/lib.rs:7:57
+  |
+7 | //! dictionary file. Nulls use q-style sentinels (see [`types`]).
+  |                                                         ^^^^^ this item is private
+  |
+  = note: this link resolves only because you passed `--document-private-items`, but will break without
+  = note: `#[warn(rustdoc::private_intra_doc_links)]` on by default
+
+warning: public documentation for `cluster` links to private item `crate::attributes::PartedIndex`
+ --> src/cluster.rs:9:21
+  |
+9 | //! [`PartedIndex`](crate::attributes::PartedIndex).
+  |                     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ this item is private
+  |
+  = note: this link resolves only because you passed `--document-private-items`, but will break without
+
+warning: public documentation for `delete_sched` links to private item `note_append`
+  --> src/delete_sched.rs:10:34
+   |
+10 | //! per-statement append path ([`note_append`], called from
+   |                                  ^^^^^^^^^^^ this item is private
+   |
+   = note: this link resolves only because you passed `--document-private-items`, but will break without
+
+warning: public documentation for `inserts_active` links to private item `INSERT_STREAM_MIN`
+  --> src/delete_sched.rs:85:16
+   |
+85 | /// at least [`INSERT_STREAM_MIN`] appends in the last [`WINDOW_MS`]
+   |                ^^^^^^^^^^^^^^^^^ this item is private
+   |
+   = note: this link resolves only because you passed `--document-private-items`, but will break without
+
+warning: public documentation for `inserts_active` links to private item `WINDOW_MS`
+  --> src/delete_sched.rs:85:58
+   |
+85 | /// at least [`INSERT_STREAM_MIN`] appends in the last [`WINDOW_MS`]
+   |                                                          ^^^^^^^^^ this item is private
+   |
+   = note: this link resolves only because you passed `--document-private-items`, but will break without
+
+warning: public documentation for `inserts_active` links to private item `STALE_MS`
+  --> src/delete_sched.rs:87:7
+   |
+87 | /// [`STALE_MS`].
+   |       ^^^^^^^^ this item is private
+   |
+   = note: this link resolves only because you passed `--document-private-items`, but will break without
+
+warning: public documentation for `set_sync_dir_fault` links to private item `sync_dir`
+   --> src/partition.rs:108:7
+    |
+108 | /// [`sync_dir`] calls on this thread then fail with an injected I/O
+    |       ^^^^^^^^ this item is private
+    |
+    = note: this link resolves only because you passed `--document-private-items`, but will break without
+
+warning: public documentation for `storage_dir` links to private item `resolve_storage_dir`
+    --> src/partition.rs:7163:11
+     |
+7163 |     /// [`resolve_storage_dir`]); equals [`Partition::path`] for
+     |           ^^^^^^^^^^^^^^^^^^^ this item is private
+     |
+     = note: this link resolves only because you passed `--document-private-items`, but will break without
+
+warning: public documentation for `recover` links to private item `recover_partition_dir`
+    --> src/partition.rs:7366:11
+     |
+7366 |     /// [`recover_partition_dir`]), dropping cached mappings/indexes so
+     |           ^^^^^^^^^^^^^^^^^^^^^ this item is private
+     |
+     = note: this link resolves only because you passed `--document-private-items`, but will break without
+
+warning: public documentation for `pg` links to private item `LimitedFrameStream`
+  --> src/pg/mod.rs:18:8
+   |
+18 | //! ([`LimitedFrameStream`]): pgwire's codec alone accepts up to
+   |        ^^^^^^^^^^^^^^^^^^ this item is private
+   |
+   = note: this link resolves only because you passed `--document-private-items`, but will break without
+
+warning: unresolved link to `pack_copy_data`
+  --> src/pg/subscription.rs:64:12
+   |
+64 | /// Like [`pack_copy_data`] but each packed frame carries the number of
+   |            ^^^^^^^^^^^^^^ no item named `pack_copy_data` in scope
+   |
+   = help: to escape `[` and `]` characters, add '\' before them like `\[` or `\]`
+   = note: `#[warn(rustdoc::broken_intra_doc_links)]` on by default
+
+warning: unresolved link to `SAVEPOINT`
+    --> src/pg/mod.rs:5538:18
+     |
+5538 | /// ROLLBACK TO [SAVEPOINT] is the one statement PostgreSQL accepts in
+     |                  ^^^^^^^^^ no item named `SAVEPOINT` in scope
+     |
+     = help: to escape `[` and `]` characters, add '\' before them like `\[` or `\]`
+
+warning: unresolved link to `Engine::heal_excess_rows_beyond_log`
+   --> src/repl/apply.rs:173:7
+    |
+173 | /// [`Engine::heal_excess_rows_beyond_log`].
+    |       ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ no item named `Engine` in scope
+
+warning: unresolved link to `ReplState::replay_floor`
+    --> src/repl/apply.rs:4003:14
+     |
+4003 |     ///   ([`ReplState::replay_floor`]): at/below the floor the
+     |              ^^^^^^^^^^^^^^^^^^^^^^^ no item named `ReplState` in scope
+
+warning: unresolved link to `Engine::spawn_throttled_checkpoint`
+    --> src/repl/apply.rs:6064:24
+     |
+6064 | /// worker exit (see [`Engine::spawn_throttled_checkpoint`]).
+     |                        ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ no item named `Engine` in scope
+
+warning: public documentation for `durable_applied_seq` links to private item `Self::durable`
+    --> src/repl/state.rs:1003:15
+     |
+1003 |     /// See [`Self::durable`]. Use this, not [`Self::applied_seq`], to
+     |               ^^^^^^^^^^^^^ this item is private
+     |
+     = note: this link resolves only because you passed `--document-private-items`, but will break without
+
+warning: unresolved link to `UNIQUE`
+    --> src/sql/expr.rs:2734:15
+     |
+2734 | /// ("CREATE [UNIQUE] INDEX ... ({cols})"), for
+     |               ^^^^^^ no item named `UNIQUE` in scope
+     |
+     = help: to escape `[` and `]` characters, add '\' before them like `\[` or `\]`
+
+warning: unresolved link to `ResultColumn::Text`
+ --> src/sql/json_value.rs:4:43
+  |
+4 | //! carried as ordinary [`Value::Text`]/[`ResultColumn::Text`] cells holding the
+  |                                           ^^^^^^^^^^^^^^^^^^ no item named `ResultColumn` in scope
+
+warning: unresolved link to `Engine::prepare`
+  --> src/sql/pg_compat.rs:35:17
+   |
+35 | /// Result of [`Engine::prepare`]: parameter count/types plus the
+   |                 ^^^^^^^^^^^^^^^ no item named `Engine` in scope
+
+warning: public documentation for `table_oid` links to private item `assign_user_oids`
+   --> src/sql/pg_compat.rs:143:40
+    |
+143 | /// Stable OID for a user table (see [`assign_user_oids`]). `0` when the
+    |                                        ^^^^^^^^^^^^^^^^ this item is private
+    |
+    = note: this link resolves only because you passed `--document-private-items`, but will break without
+
+warning: unresolved link to `Engine::prepare`
+   --> src/sql/pg_compat.rs:181:16
+    |
+181 |     /// Like [`Engine::prepare`], with client-supplied parameter type
+    |                ^^^^^^^^^^^^^^^ no item named `Engine` in scope
+
+warning: unresolved link to `Engine::execute_params`
+   --> src/sql/pg_compat.rs:364:16
+    |
+364 |     /// Like [`Engine::execute_params`], with per-parameter client type
+    |                ^^^^^^^^^^^^^^^^^^^^^^ no item named `Engine` in scope
+
+warning: unresolved link to `Engine::execute_with_stats`
+   --> src/sql/pg_compat.rs:366:11
+    |
+366 |     /// [`Engine::execute_with_stats`].
+    |           ^^^^^^^^^^^^^^^^^^^^^^^^^^ no item named `Engine` in scope
+
+warning: unresolved link to `Engine::execute_params_typed`
+   --> src/sql/pg_compat.rs:376:16
+    |
+376 |     /// Like [`Engine::execute_params_typed`], cooperatively
+    |                ^^^^^^^^^^^^^^^^^^^^^^^^^^^^ no item named `Engine` in scope
+
+warning: unresolved link to `Engine::execute_with_cancel`
+   --> src/sql/pg_compat.rs:377:40
+    |
+377 |     /// cancellable via `token` (see [`Engine::execute_with_cancel`]).
+    |                                        ^^^^^^^^^^^^^^^^^^^^^^^^^^^ no item named `Engine` in scope
+
+warning: unresolved link to `Engine::execute_params_typed_cancel`
+   --> src/sql/pg_compat.rs:388:16
+    |
+388 |     /// Like [`Engine::execute_params_typed_cancel`], with an explicit
+    |                ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ no item named `Engine` in scope
+
+warning: unresolved link to `Engine::check_plan_privileges`
+  --> src/sql/roles.rs:20:9
+   |
+20 | //!   [`Engine::check_plan_privileges`]): every table a statement reads
+   |         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ no item named `Engine` in scope
+
+warning: unresolved link to `Engine::try_role_statement`
+    --> src/sql/roles.rs:2180:18
+     |
+2180 | /// handled by [`Engine::try_role_statement`] instead of the SQL
+     |                  ^^^^^^^^^^^^^^^^^^^^^^^^^^ no item named `Engine` in scope
+
+warning: public documentation for `writes_banned` links to private item `Self::ban_writes`
+    --> src/sql/mod.rs:1380:52
+     |
+1380 |     /// Whether writes are currently banned (see [`Self::ban_writes`]).
+     |                                                    ^^^^^^^^^^^^^^^^ this item is private
+     |
+     = note: this link resolves only because you passed `--document-private-items`, but will break without
+
+warning: public documentation for `execute_in_session` links to private item `sequences::DEFAULT_SESSION_ID`
+    --> src/sql/mod.rs:1424:15
+     |
+1424 |     /// use [`sequences::DEFAULT_SESSION_ID`] via `execute` (all such calls
+     |               ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ this item is private
+     |
+     = note: this link resolves only because you passed `--document-private-items`, but will break without
+
+warning: public documentation for `open` links to private item `recover_dictionary_file`
+   --> src/symbol.rs:318:11
+    |
+318 |     /// [`recover_dictionary_file`].
+    |           ^^^^^^^^^^^^^^^^^^^^^^^ this item is private
+    |
+    = note: this link resolves only because you passed `--document-private-items`, but will break without
+
+warning: public documentation for `flush` links to private item `Table::flush_partition_buffers_and_symbols`
+    --> src/table.rs:2117:11
+     |
+2117 |     /// [`Table::flush_partition_buffers_and_symbols`]).
+     |           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ this item is private
+     |
+     = note: this link resolves only because you passed `--document-private-items`, but will break without
+
+warning: public documentation for `Uuid` links to private item `UUID_NULL`
+   --> src/types.rs:141:26
+    |
+141 |     /// all-zero GUID ([`UUID_NULL`]) is the NULL sentinel; writing it
+    |                          ^^^^^^^^^ this item is private
+    |
+    = note: this link resolves only because you passed `--document-private-items`, but will break without
+
+warning: public documentation for `NextVal` links to private item `validate_schema`
+   --> src/types.rs:489:11
+    |
+489 |     /// [`validate_schema`] because the default itself carries no type.
+    |           ^^^^^^^^^^^^^^^ this item is private
+    |
+    = note: this link resolves only because you passed `--document-private-items`, but will break without
+
+warning: public documentation for `typmod` links to private item `encode_numeric_typmod`
+   --> src/types.rs:533:11
+    |
+533 |     /// [`encode_numeric_typmod`]); [`NUMERIC_UNCONSTRAINED`] (`-1`)
+    |           ^^^^^^^^^^^^^^^^^^^^^ this item is private
+    |
+    = note: this link resolves only because you passed `--document-private-items`, but will break without
+
+warning: public documentation for `typmod` links to private item `NUMERIC_UNCONSTRAINED`
+   --> src/types.rs:533:39
+    |
+533 |     /// [`encode_numeric_typmod`]); [`NUMERIC_UNCONSTRAINED`] (`-1`)
+    |                                       ^^^^^^^^^^^^^^^^^^^^^ this item is private
+    |
+    = note: this link resolves only because you passed `--document-private-items`, but will break without
+
+warning: public documentation for `Numeric8` links to private item `NUMERIC8_NULL`
+    --> src/types.rs:1249:30
+     |
+1249 |     /// the column typmod; [`NUMERIC8_NULL`] is null.
+     |                              ^^^^^^^^^^^^^ this item is private
+     |
+     = note: this link resolves only because you passed `--document-private-items`, but will break without
+
+warning: public documentation for `Numeric16` links to private item `NUMERIC16_NULL`
+    --> src/types.rs:1252:33
+     |
+1252 |     /// by the column typmod; [`NUMERIC16_NULL`] is null.
+     |                                 ^^^^^^^^^^^^^^ this item is private
+     |
+     = note: this link resolves only because you passed `--document-private-items`, but will break without
+
+warning: public documentation for `Uuid` links to private item `UUID_NULL`
+    --> src/types.rs:1259:37
+     |
+1259 |     /// 16-byte UUID/GUID values; [`UUID_NULL`] is null.
+     |                                     ^^^^^^^^^ this item is private
+     |
+     = note: this link resolves only because you passed `--document-private-items`, but will break without
+
+warning: public documentation for `Numeric8` links to private item `NUMERIC8_NULL`
+    --> src/types.rs:1395:36
+     |
+1395 |     /// (from the column typmod; [`NUMERIC8_NULL`] is null).
+     |                                    ^^^^^^^^^^^^^ this item is private
+     |
+     = note: this link resolves only because you passed `--document-private-items`, but will break without
+
+warning: public documentation for `Numeric16` links to private item `NUMERIC16_NULL`
+    --> src/types.rs:1398:12
+     |
+1398 |     /// ([`NUMERIC16_NULL`] is null).
+     |            ^^^^^^^^^^^^^^ this item is private
+     |
+     = note: this link resolves only because you passed `--document-private-items`, but will break without
+
+warning: public documentation for `Uuid` links to private item `UUID_NULL`
+    --> src/types.rs:1406:37
+     |
+1406 |     /// 16-byte UUID/GUID values ([`UUID_NULL`] is null).
+     |                                     ^^^^^^^^^ this item is private
+     |
+     = note: this link resolves only because you passed `--document-private-items`, but will break without
+
+warning: redundant explicit link target
+ --> src/cluster.rs:9:21
+  |
+9 | //! [`PartedIndex`](crate::attributes::PartedIndex).
+  |      -------------  ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ explicit target is redundant
+  |      |
+  |      because label contains path that resolves to same destination
+  |
+  = note: when a link's destination is not specified,
+          the label is used to resolve intra-doc links
+  = note: `#[warn(rustdoc::redundant_explicit_links)]` on by default
+help: remove explicit link target
+  |
+9 - //! [`PartedIndex`](crate::attributes::PartedIndex).
+9 + //! [`PartedIndex`].
+  |
+
+warning: redundant explicit link target
+  --> src/sql/cancel.rs:10:26
+   |
+10 | //! [`Error::Cancelled`](crate::Error::Cancelled), which the PG layer
+   |      ------------------  ^^^^^^^^^^^^^^^^^^^^^^^ explicit target is redundant
+   |      |
+   |      because label contains path that resolves to same destination
+   |
+   = note: when a link's destination is not specified,
+           the label is used to resolve intra-doc links
+help: remove explicit link target
+   |
+10 - //! [`Error::Cancelled`](crate::Error::Cancelled), which the PG layer
+10 + //! [`Error::Cancelled`], which the PG layer
+   |
+
+warning: `esuyo-tsdb` (lib doc) generated 44 warnings
+warning: unclosed HTML tag `path`
+  --> src/bin/esuyo-gateway.rs:10:44
+   |
+10 | //!                 [--cluster-secret-file <path>]
+   |                                            ^^^^^^
+   |
+   = note: `#[warn(rustdoc::invalid_html_tags)]` on by default
+
+warning: unclosed HTML tag `path`
+  --> src/bin/esuyo-gateway.rs:11:53
+   |
+11 | //!                 [--user esuyo] [--password-file <path>] [--auth scram]
+   |                                                     ^^^^^^
+
+warning: unclosed HTML tag `path`
+  --> src/bin/esuyo-gateway.rs:12:69
+   |
+12 | //!                 [--backend-user esuyo] [--backend-password-file <path>]
+   |                                                                     ^^^^^^
+
+warning: unclosed HTML tag `path`
+ --> src/bin/esuyo-server.rs:7:52
+  |
+7 | //!                [--user esuyo] [--password-file <path>]
+  |                                                    ^^^^^^
+  |
+  = note: `#[warn(rustdoc::invalid_html_tags)]` on by default
+
+warning: unclosed HTML tag `dir`
+  --> src/bin/esuyo-server.rs:12:32
+   |
+12 | //!                [--copy-dir <dir>] [--copy-file-max-bytes <n>]
+   |                                ^^^^^
+
+warning: unclosed HTML tag `n`
+  --> src/bin/esuyo-server.rs:12:62
+   |
+12 | //!                [--copy-dir <dir>] [--copy-file-max-bytes <n>]
+   |                                                              ^^^
+
+warning: `esuyo-tsdb` (bin "esuyo-gateway" doc) generated 3 warnings
+warning: `esuyo-tsdb` (bin "esuyo-server" doc) generated 3 warnings
+    Finished `dev` profile [unoptimized] target(s) in 25.83s
+   Generated /home/miguel/bench/wt-review-b0-pristine2/target/doc/esuyo_tsdb/index.html and 2 other files

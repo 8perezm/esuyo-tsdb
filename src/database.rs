@@ -372,6 +372,146 @@ fn newest_snapshot_sibling(root: &Path) -> Result<Option<PathBuf>> {
     Ok(best.map(|(_, p)| p))
 }
 
+/// Hex-encoded table name in a DROP marker filename. Table names are
+/// arbitrary strings (possibly containing dots/separators from a
+/// quoted identifier); hex keeps the marker path unambiguous.
+fn drop_marker_name(table: &str) -> String {
+    let mut out = String::with_capacity(table.len() * 2);
+    for b in table.as_bytes() {
+        out.push_str(&format!("{b:02x}"));
+    }
+    out
+}
+
+fn drop_name_from_marker(hex: &str) -> Option<String> {
+    if !hex.len().is_multiple_of(2) {
+        return None;
+    }
+    let bytes: Option<Vec<u8>> = hex
+        .as_bytes()
+        .chunks(2)
+        .map(|c| {
+            std::str::from_utf8(c)
+                .ok()
+                .and_then(|h| u8::from_str_radix(h, 16).ok())
+        })
+        .collect();
+    String::from_utf8(bytes?).ok()
+}
+
+/// Durable marker written in the data root before a table's partition
+/// directories are removed (DROP TABLE / table replacement). Its
+/// presence means "finish removing this table's partitions on the next
+/// writable open"; it is removed only after the parent date directories
+/// have been fsynced.
+pub(crate) fn drop_marker_path(root: &Path, table: &str) -> PathBuf {
+    root.join(format!(".drop-{}", drop_marker_name(table)))
+}
+
+/// Startup resolution of interrupted table drops: complete every
+/// pending `.drop-<hex>` marker (delete all `<date>/<table>` dirs and
+/// table config files, fsync parent dirs, then remove the marker and
+/// fsync the root) and discard stale `.drop-<hex>.tmp` temp markers.
+/// Runs before partition discovery/recovery so a half-deleted table can
+/// never be discovered in a torn state.
+pub(crate) fn complete_pending_drops(root: &Path) -> Result<()> {
+    let entries: Vec<PathBuf> = match fs::read_dir(root) {
+        Ok(rd) => rd.filter_map(|e| e.ok()).map(|e| e.path()).collect(),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(Error::Io(e)),
+    };
+    let mut root_dirty = false;
+    for path in entries {
+        let Some(fname) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        let Some(rest) = fname.strip_prefix(".drop-") else {
+            continue;
+        };
+        if let Some(hex) = rest.strip_suffix(".tmp") {
+            if drop_name_from_marker(hex).is_none() || !path.is_file() {
+                continue;
+            }
+            match fs::remove_file(&path) {
+                Ok(()) => root_dirty = true,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(Error::Io(e)),
+            }
+            continue;
+        }
+        let Some(table) = drop_name_from_marker(rest) else {
+            continue;
+        };
+        if !path.is_file() {
+            continue;
+        }
+        // Delete the table's partition directory under every date dir.
+        let mut date_dirs: Vec<PathBuf> = Vec::new();
+        if let Ok(rd) = fs::read_dir(root) {
+            for date_entry in rd.filter_map(|e| e.ok()) {
+                let date_dir = date_entry.path();
+                if !date_dir.is_dir() {
+                    continue;
+                }
+                let Some(date_name) = date_dir.file_name().and_then(|n| n.to_str()) else {
+                    continue;
+                };
+                if crate::types::Date::parse(date_name).is_err() {
+                    continue;
+                }
+                let target = date_dir.join(&table);
+                if !target.exists() {
+                    continue;
+                }
+                match fs::remove_dir_all(&target) {
+                    Ok(()) => date_dirs.push(date_dir),
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(e) => {
+                        return Err(Error::Io(std::io::Error::new(
+                            e.kind(),
+                            format!(
+                                "failed to finish interrupted DROP TABLE {table:?}: \
+                                 cannot remove {}: {e}",
+                                target.display()
+                            ),
+                        )));
+                    }
+                }
+            }
+        }
+        date_dirs.sort();
+        date_dirs.dedup();
+        for date_dir in &date_dirs {
+            crate::partition::sync_dir(date_dir)?;
+        }
+        for suffix in [".cluster", ".cluster.tmp", ".primarykey", ".primarykey.tmp"] {
+            let cfg = root.join(format!("{table}{suffix}"));
+            match fs::remove_file(&cfg) {
+                Ok(()) => root_dirty = true,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(Error::Io(e)),
+            }
+        }
+        if root_dirty {
+            crate::partition::sync_dir(root)?;
+            root_dirty = false;
+        }
+        // Marker last: until this unlink is durable, a crash leaves the
+        // marker behind and the next open re-runs the idempotent cleanup.
+        match fs::remove_file(&path) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(Error::Io(e)),
+        }
+        crate::partition::sync_dir(root)?;
+        eprintln!("[recovery] completed interrupted DROP TABLE {table:?}");
+    }
+    if root_dirty {
+        crate::partition::sync_dir(root)?;
+    }
+    Ok(())
+}
+
 impl Database {
     /// Open (creating if necessary) the database at `root`, loading the shared
     /// symbol dictionary from `<root>/sym`.
@@ -743,7 +883,10 @@ impl Database {
                 }
                 None => {
                     let _ = fs::remove_file(&path);
-                    crate::partition::sync_dir_best_effort(&self.root);
+                    // F5: strict — clearing CLUSTER BY is a publish
+                    // point; a lost unlink would resurrect the old
+                    // cluster config on reopen.
+                    crate::partition::sync_dir(&self.root)?;
                 }
             }
         }
@@ -960,6 +1103,11 @@ impl Database {
     /// propagate as `Err`.
     pub fn recover_all(&self) -> Result<Vec<RecoveryReport>> {
         self.ensure_writable()?;
+        // Complete any table DROP whose partition deletion was interrupted
+        // by a crash BEFORE scanning/discovering partitions: otherwise a
+        // half-deleted table is discovered from its lingering `.schema`
+        // with missing/partial column files.
+        complete_pending_drops(&self.root)?;
         let mut reports = Vec::new();
         // Partition roots recovered with generation cleanup deferred
         // until after COPY journal roll-forward (design §2.4 steps
@@ -1091,11 +1239,11 @@ impl Database {
     /// Repair partitions whose `.schema` lags the table's authoritative
     /// schema across tiers (N1). Scans live date dirs in every tier; a
     /// single table whose partitions disagree resolves the highest
-    /// `(schema version, column count)` as authoritative and fills each
-    /// stale partition's missing columns from that schema's defaults,
-    /// rewriting `.schema`. Divergent same-version schemas or
-    /// incompatible columns are left untouched for the normal open error
-    /// (never guess).
+    /// `(schema version, column count)` as authoritative and rolls each
+    /// lagging partition forward to it through the ALTER publish
+    /// machinery (ADD/DROP/RENAME/ALTER TYPE lag alike). Divergent
+    /// same-version schemas (or a different table id) are left
+    /// untouched for the normal open error (never guess).
     fn repair_stale_tier_schemas(&self) -> Result<()> {
         let mut by_table: std::collections::BTreeMap<String, Vec<(Date, PathBuf)>> =
             std::collections::BTreeMap::new();
@@ -1152,15 +1300,26 @@ impl Database {
                     }
                     continue;
                 }
-                // Older partition: every column it has must match the
-                // authoritative column by id/name/type (a compatible
-                // subset). Anything else is real divergence, not lag.
-                let compatible = info.columns.iter().all(|pc| {
-                    best_cols
-                        .iter()
-                        .any(|bc| bc.id == pc.id && bc.name == pc.name && bc.ty == pc.ty)
-                });
-                if !compatible {
+                // Older partition of the same table: ALTER lag. Column
+                // ids are stable identities that are never reused, so
+                // a lower-version schema for the same table id is an
+                // ancestor of the authoritative schema: ids missing
+                // here were ADDed since, ids present only here were
+                // DROPed since, and name/type differences on a shared
+                // id are RENAME / ALTER TYPE lag. The previous
+                // id+name+type subset check mistook DROP/RENAME/TYPE
+                // lag for divergence, skipped the repair, and the
+                // open then failed permanently with a schema mismatch
+                // on a healthy moved partition. A different table id
+                // or a duplicated column id is real divergence.
+                if let (Some(info_id), Some(best_id)) = (info.table_id, infos[best_idx].table_id) {
+                    if info_id != 0 && best_id != 0 && info_id != best_id {
+                        conflict = true;
+                        break;
+                    }
+                }
+                let mut seen_ids = std::collections::HashSet::new();
+                if !info.columns.iter().all(|pc| seen_ids.insert(pc.id)) {
                     conflict = true;
                     break;
                 }
@@ -1169,6 +1328,19 @@ impl Database {
             if conflict || !needs_repair {
                 continue;
             }
+            // Roll every lagging partition forward through the ALTER
+            // publish machinery (handles ADD/DROP/RENAME/ALTER TYPE
+            // lag, compressed generations and variable-numeric
+            // pairs), then run the in-place missing-file fill for
+            // any partition already at the authoritative schema.
+            crate::schema_alter::repair_stale_partitions_fs(
+                self.root(),
+                &ctx,
+                &table,
+                &best_cols,
+                best_id,
+                best_version,
+            )?;
             crate::schema_alter::repair_partitions_fs(
                 self.root(),
                 &table,
@@ -1277,5 +1449,77 @@ mod tests {
             res.is_err(),
             "empty root with an .old sibling must not boot empty"
         );
+    }
+
+    /// F-R1: a durable DROP marker means the table's partition removal
+    /// must be finished (under every date dir) before discovery, so a
+    /// half-deleted table is never discovered from a lingering
+    /// `.schema`. A stale unpublished `.tmp` marker must NOT delete the
+    /// table it names.
+    #[test]
+    fn drop_marker_completes_partial_table_removal_on_open() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().join("db");
+        seed_db(&root);
+        // A second table that must survive the cleanup.
+        {
+            let db = Database::open(&root).expect("open");
+            let schema = vec![
+                ColumnDef::new("ts", ColumnType::Timestamp).expect("ts"),
+                ColumnDef::new("px", ColumnType::Float).expect("px"),
+            ];
+            let mut keep = db.create_table("keep", schema).expect("create keep");
+            let date = Date::new(2026, 12, 11).expect("date");
+            keep.append_columns(
+                date,
+                vec![
+                    ColumnData::Timestamp(vec![1_765_475_000_000_000_000]),
+                    ColumnData::Float(vec![7.0]),
+                ],
+            )
+            .expect("append keep");
+            keep.flush().expect("flush keep");
+        }
+        // Simulate an interrupted DROP of `t`: marker durable, partition
+        // files partially deleted (only `.schema` left) in two date dirs.
+        let date_dir = root.join("2026.12.11");
+        let t_dir = date_dir.join("t");
+        for name in ["ts", "px"] {
+            let _ = fs::remove_file(t_dir.join(name));
+        }
+        let epoch_t = root.join("1970.01.01").join("t");
+        fs::create_dir_all(&epoch_t).expect("epoch t dir");
+        fs::write(epoch_t.join(".schema"), b"ts:timestamp\npx:float\n").expect("epoch schema");
+        fs::write(drop_marker_path(&root, "t"), b"t").expect("drop marker");
+        // Unpublished temp marker for keep: cleanup discards the temp
+        // file but must not treat it as a committed DROP.
+        let keep_tmp = {
+            let mut p = drop_marker_path(&root, "keep").into_os_string();
+            p.push(".tmp");
+            PathBuf::from(p)
+        };
+        fs::write(&keep_tmp, b"keep").expect("keep tmp marker");
+
+        let db = Database::open(&root).expect("open completes pending drop");
+        assert!(
+            drops_marker_gone(&root, "t"),
+            "committed drop marker must be removed after cleanup"
+        );
+        assert!(!keep_tmp.exists(), "stale temp marker removed");
+        assert!(db.table("t").is_err(), "half-deleted table must be gone");
+        assert!(
+            !t_dir.exists() && !epoch_t.exists(),
+            "all date dirs cleaned"
+        );
+        let keep = db.table("keep").expect("unrelated table survives");
+        assert_eq!(
+            keep.row_count(Date::new(2026, 12, 11).expect("date"))
+                .expect("keep rows"),
+            1
+        );
+    }
+
+    fn drops_marker_gone(root: &Path, table: &str) -> bool {
+        !drop_marker_path(root, table).exists()
     }
 }

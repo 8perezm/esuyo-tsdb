@@ -141,7 +141,8 @@ fn rejects_mismatched_batches_and_closed_partition() -> Result<()> {
     Ok(())
 }
 
-/// Invalid bool values are rejected; unknown/wrong-typed column access errors.
+/// Invalid bool values (above the NULL sentinel) are rejected;
+/// unknown/wrong-typed column access errors.
 #[test]
 fn rejects_invalid_bool_and_bad_accessors() -> Result<()> {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -152,16 +153,17 @@ fn rejects_invalid_bool_and_bad_accessors() -> Result<()> {
         "flags",
         vec![col("b", ColumnType::Bool), col("n", ColumnType::Long)],
     )?;
+    // R10: byte 2 is the valid NULL sentinel; only values above it are bad.
     let err = table
         .append(
             day,
             Batch::new(vec![
-                ColumnData::Bool(vec![1, 2]),
-                ColumnData::Long(vec![1, 2]),
+                ColumnData::Bool(vec![1, 3]),
+                ColumnData::Long(vec![1, 3]),
             ]),
         )
-        .expect_err("bool value 2");
-    assert!(matches!(err, Error::InvalidBoolValue(2)), "{err:?}");
+        .expect_err("bool value 3");
+    assert!(matches!(err, Error::InvalidBoolValue(3)), "{err:?}");
     assert_eq!(
         table.append(
             day,

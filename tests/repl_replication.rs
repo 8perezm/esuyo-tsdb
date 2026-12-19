@@ -121,6 +121,7 @@ async fn start_pair(segment_bytes: u64) -> Pair {
         Arc::clone(&leader),
         Arc::clone(&leader_state),
         NodeConfig {
+            allow_insecure_loopback: false,
             secret: Some(secret.clone()),
             listen_addr: Some("127.0.0.1:0".to_string()),
             follow_addr: None,
@@ -139,6 +140,7 @@ async fn start_pair(segment_bytes: u64) -> Pair {
         Arc::clone(&replica),
         Arc::clone(&replica_state),
         NodeConfig {
+            allow_insecure_loopback: false,
             secret: Some(secret.clone()),
             listen_addr: Some("127.0.0.1:0".to_string()),
             follow_addr: Some(laddr),
@@ -208,6 +210,7 @@ async fn snapshot_catchup_after_wal_compaction() {
         Arc::clone(&leader),
         Arc::clone(&leader_state),
         NodeConfig {
+            allow_insecure_loopback: false,
             secret: Some(secret.clone()),
             listen_addr: Some("127.0.0.1:0".into()),
             follow_addr: None,
@@ -220,6 +223,7 @@ async fn snapshot_catchup_after_wal_compaction() {
         Arc::clone(&replica),
         Arc::clone(&replica_state),
         NodeConfig {
+            allow_insecure_loopback: false,
             secret: Some(secret.clone()),
             listen_addr: Some("127.0.0.1:0".into()),
             follow_addr: Some(laddr),
@@ -353,6 +357,7 @@ async fn ack_mode_timeout_then_success_with_replica() {
         Arc::clone(&leader),
         Arc::clone(&leader_state),
         NodeConfig {
+            allow_insecure_loopback: false,
             secret: Some(secret.clone()),
             listen_addr: Some("127.0.0.1:0".into()),
             follow_addr: None,
@@ -372,6 +377,7 @@ async fn ack_mode_timeout_then_success_with_replica() {
         Arc::clone(&replica),
         Arc::clone(&replica_state),
         NodeConfig {
+            allow_insecure_loopback: false,
             secret: Some(secret.clone()),
             listen_addr: Some("127.0.0.1:0".into()),
             follow_addr: Some(laddr),
@@ -419,6 +425,7 @@ async fn divergence_resnapshots_and_preserves_old() {
         Arc::clone(&pair.replica),
         Arc::clone(&pair.replica_state),
         NodeConfig {
+            allow_insecure_loopback: false,
             secret: Some(pair.secret.clone()),
             listen_addr: Some("127.0.0.1:0".into()),
             follow_addr: Some(laddr),
@@ -641,7 +648,7 @@ async fn seal_replicates_byte_identical() {
         "replica did not apply seal seq {seq}"
     );
     // Applying the seal record only schedules the rewrite (see
-    // docs/BG_SEAL.md): wait for the replica to publish it.
+    // the background-seal design notes): wait for the replica to publish it.
     esuyo_tsdb::bg_seal::wait_all_settled(pair._rdir.path());
     assert_eq!(count(&pair.replica, "trades"), 4);
     // Seal apply schedules the background build and `applied_seq`

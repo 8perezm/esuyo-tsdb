@@ -63,6 +63,7 @@ async fn serve(
         engine,
         state,
         NodeConfig {
+            allow_insecure_loopback: false,
             secret: Some(secret.to_vec()),
             listen_addr: Some("127.0.0.1:0".to_string()),
             follow_addr: follow,
@@ -187,6 +188,168 @@ async fn manual_replication_keyed_dml_delete_reinsert_and_ctas() {
     assert_eq!(
         rows(&follower, "SELECT id, v FROM dst ORDER BY id"),
         vec![vec![l(1), l(101)]]
+    );
+}
+
+/// onc1 regression: a multi-row `INSERT ... ON CONFLICT DO UPDATE
+/// SET sym = EXCLUDED.sym` whose symbol values are brand-new must
+/// apply EVERY conflicting row. Before the fix the second inner
+/// UPDATE decoded the first inner update's patch against the
+/// statement-start dictionary snapshot and failed with
+/// `DataCorrupted: UPDATE patch symbol id N does not resolve`.
+/// Runs on a WAL-backed leader (the shape a disk-backed server has).
+#[test]
+fn manual_leader_multirow_upsert_new_symbols() {
+    let dir = tempfile::tempdir().expect("dir");
+    let (leader, _state) = repl_engine(dir.path(), Role::Leader, "leader");
+    ok(
+        &leader,
+        "CREATE TABLE kt (ts TIMESTAMP, sym SYMBOL, px DOUBLE, qty LONG, \
+         PRIMARY KEY(qty)) CLUSTER BY (sym)",
+    );
+    for q in 0..40 {
+        ok(
+            &leader,
+            &format!("INSERT INTO kt VALUES ('2026-12-08 10:00:00','BASE',1.0,{q})"),
+        );
+    }
+    // One row works; the multi-row form must too (20 brand-new symbols).
+    ok(
+        &leader,
+        "INSERT INTO kt VALUES ('2026-12-08 11:00:00','NEW19',9.0,19) \
+         ON CONFLICT (qty) DO UPDATE SET sym=EXCLUDED.sym",
+    );
+    let vals: Vec<String> = (0..20)
+        .map(|i| format!("('2026-12-08 11:00:00','NEW{i}',1.0,{i})"))
+        .collect();
+    ok(
+        &leader,
+        &format!(
+            "INSERT INTO kt VALUES {} ON CONFLICT (qty) DO UPDATE SET sym=EXCLUDED.sym",
+            vals.join(",")
+        ),
+    );
+    let got = rows(
+        &leader,
+        "SELECT qty, sym FROM kt WHERE qty < 20 ORDER BY qty",
+    );
+    let want: Vec<Vec<Value>> = (0..20)
+        .map(|i| vec![l(i), Value::Text(format!("NEW{i}"))])
+        .collect();
+    assert_eq!(got, want, "every conflicting row must take its new symbol");
+    // Edge: duplicate key inside one DO UPDATE statement errors and
+    // changes nothing (no partial apply of the batch).
+    let dup = leader.execute(
+        "INSERT INTO kt VALUES ('2026-12-08 12:00:00','DUP',1.0,0),\
+         ('2026-12-08 12:00:00','DUP2',1.0,0) \
+         ON CONFLICT (qty) DO UPDATE SET sym=EXCLUDED.sym",
+    );
+    assert!(
+        dup.is_err(),
+        "duplicate arbiter key in one statement must error"
+    );
+    assert_eq!(
+        rows(
+            &leader,
+            "SELECT qty, sym FROM kt WHERE qty < 20 ORDER BY qty"
+        ),
+        want,
+        "rejected duplicate statement must not change stored rows"
+    );
+    // DO NOTHING with new symbols multi-row: no error, no change.
+    ok(
+        &leader,
+        &format!(
+            "INSERT INTO kt VALUES {} ON CONFLICT (qty) DO NOTHING",
+            vals.join(",")
+        ),
+    );
+    assert_eq!(
+        rows(
+            &leader,
+            "SELECT qty, sym FROM kt WHERE qty < 20 ORDER BY qty"
+        ),
+        want
+    );
+}
+
+/// Batched ON CONFLICT DO UPDATE over manual WAL replication:
+/// a 10,000-row upsert (every row conflicting, brand-new symbols)
+/// lands whole on leader and BOTH followers with identical
+/// contents. The single batched UpdateCommit must apply
+/// deterministically on every node under detached dictionaries.
+#[tokio::test(flavor = "multi_thread")]
+async fn manual_batched_upsert_10000_rows_converges_on_three_nodes() {
+    let secret = b"keyed-batch-upsert-secret".to_vec();
+    let ldir = tempfile::tempdir().expect("ldir");
+    let r1dir = tempfile::tempdir().expect("r1dir");
+    let r2dir = tempfile::tempdir().expect("r2dir");
+
+    let (leader, lstate) = repl_engine(ldir.path(), Role::Leader, "leader");
+    ok(
+        &leader,
+        "CREATE TABLE t (id LONG PRIMARY KEY, v LONG, s SYMBOL)",
+    );
+    for b0 in (0..10_000).step_by(2000) {
+        let vals: Vec<String> = (b0..b0 + 2000)
+            .map(|i| format!("({i},{i},'old{i}')"))
+            .collect();
+        ok(&leader, &format!("INSERT INTO t VALUES {}", vals.join(",")));
+    }
+    let leader_node = serve(Arc::clone(&leader), Arc::clone(&lstate), &secret, None).await;
+    let laddr = leader_node.repl_addr().unwrap().to_string();
+
+    let (f1, f1state) = repl_engine(r1dir.path(), Role::Replica, "replica1");
+    assert!(f1state.set_leader_addr(Some(laddr.clone())).is_ok());
+    let _f1node = serve(
+        Arc::clone(&f1),
+        Arc::clone(&f1state),
+        &secret,
+        Some(laddr.clone()),
+    )
+    .await;
+    let (f2, f2state) = repl_engine(r2dir.path(), Role::Replica, "replica2");
+    assert!(f2state.set_leader_addr(Some(laddr.clone())).is_ok());
+    let _f2node = serve(
+        Arc::clone(&f2),
+        Arc::clone(&f2state),
+        &secret,
+        Some(laddr.clone()),
+    )
+    .await;
+    wait_seq(&f1state, lstate.applied_seq(), "follower1 preload");
+    wait_seq(&f2state, lstate.applied_seq(), "follower2 preload");
+
+    // One 10,000-row statement: every row conflicts and takes a
+    // brand-new symbol through the detached dictionary.
+    let vals: Vec<String> = (0..10_000)
+        .map(|i| format!("({i},{},'new{i}')", 1_000_000 + i))
+        .collect();
+    ok(
+        &leader,
+        &format!(
+            "INSERT INTO t VALUES {} ON CONFLICT (id) DO UPDATE \
+             SET v = EXCLUDED.v, s = EXCLUDED.s",
+            vals.join(",")
+        ),
+    );
+    wait_seq(&f1state, lstate.applied_seq(), "follower1 batched upsert");
+    wait_seq(&f2state, lstate.applied_seq(), "follower2 batched upsert");
+
+    let want: Vec<Vec<Value>> = (0..10_000)
+        .map(|i| vec![l(i), l(1_000_000 + i), Value::Text(format!("new{i}"))])
+        .collect();
+    let got = rows(&leader, "SELECT id, v, s FROM t ORDER BY id");
+    assert_eq!(got, want, "leader contents after batched upsert");
+    assert_eq!(
+        rows(&f1, "SELECT id, v, s FROM t ORDER BY id"),
+        want,
+        "follower1 must converge identically after the batched upsert"
+    );
+    assert_eq!(
+        rows(&f2, "SELECT id, v, s FROM t ORDER BY id"),
+        want,
+        "follower2 must converge identically after the batched upsert"
     );
 }
 
@@ -343,6 +506,7 @@ async fn raft_cluster(n: usize) -> Vec<RNode> {
             Arc::clone(&engine),
             Arc::clone(&state),
             NodeConfig {
+                allow_insecure_loopback: false,
                 secret: secret.clone(),
                 listen_addr: Some(addr.clone()),
                 follow_addr: None,

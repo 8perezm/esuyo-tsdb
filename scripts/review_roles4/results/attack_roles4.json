@@ -1,0 +1,1321 @@
+{
+ "role_names": [
+  {
+   "name": "a b",
+   "target": "PG",
+   "create": [
+    "ok",
+    []
+   ],
+   "login": "ok",
+   "stored": [
+    [
+     "a b"
+    ]
+   ]
+  },
+  {
+   "name": "a b",
+   "target": "ES",
+   "create": [
+    "err",
+    "42601",
+    "parse error: invalid role name \"a b\""
+   ],
+   "login": "n/a",
+   "stored": []
+  },
+  {
+   "name": "MiXeD",
+   "target": "PG",
+   "create": [
+    "ok",
+    []
+   ],
+   "login": "ok",
+   "stored": [
+    [
+     "MiXeD"
+    ]
+   ]
+  },
+  {
+   "name": "MiXeD",
+   "target": "ES",
+   "create": [
+    "ok",
+    []
+   ],
+   "login": "ok",
+   "stored": [
+    [
+     "MiXeD"
+    ]
+   ]
+  },
+  {
+   "name": "MiXeD2",
+   "target": "PG",
+   "create": [
+    "ok",
+    []
+   ],
+   "login": "ok",
+   "stored": [
+    [
+     "MiXeD2"
+    ]
+   ]
+  },
+  {
+   "name": "MiXeD2",
+   "target": "ES",
+   "create": [
+    "ok",
+    []
+   ],
+   "login": "ok",
+   "stored": [
+    [
+     "MiXeD2"
+    ]
+   ]
+  },
+  {
+   "name": "\u00fcmlaut",
+   "target": "PG",
+   "create": [
+    "ok",
+    []
+   ],
+   "login": "ok",
+   "stored": [
+    [
+     "\u00fcmlaut"
+    ]
+   ]
+  },
+  {
+   "name": "\u00fcmlaut",
+   "target": "ES",
+   "create": [
+    "err",
+    "42601",
+    "parse error: invalid role name \"\u00fcmlaut\""
+   ],
+   "login": "n/a",
+   "stored": []
+  },
+  {
+   "name": "q\"uote",
+   "target": "PG",
+   "create": [
+    "ok",
+    []
+   ],
+   "login": "ok",
+   "stored": [
+    [
+     "q\"uote"
+    ]
+   ]
+  },
+  {
+   "name": "q\"uote",
+   "target": "ES",
+   "create": [
+    "err",
+    "42601",
+    "parse error: invalid role name \"q\\\"uote\""
+   ],
+   "login": "n/a",
+   "stored": []
+  },
+  {
+   "name": "semi;colon--",
+   "target": "PG",
+   "create": [
+    "ok",
+    []
+   ],
+   "login": "ok",
+   "stored": [
+    [
+     "semi;colon--"
+    ]
+   ]
+  },
+  {
+   "name": "semi;colon--",
+   "target": "ES",
+   "create": [
+    "err",
+    "42601",
+    "parse error: invalid role name \"semi;colon--\""
+   ],
+   "login": "n/a",
+   "stored": []
+  },
+  {
+   "name": "a-b",
+   "target": "PG",
+   "create": [
+    "ok",
+    []
+   ],
+   "login": "ok",
+   "stored": [
+    [
+     "a-b"
+    ]
+   ]
+  },
+  {
+   "name": "a-b",
+   "target": "ES",
+   "create": [
+    "ok",
+    []
+   ],
+   "login": "ok",
+   "stored": [
+    [
+     "a-b"
+    ]
+   ]
+  },
+  {
+   "name": "1num",
+   "target": "PG",
+   "create": [
+    "ok",
+    []
+   ],
+   "login": "ok",
+   "stored": [
+    [
+     "1num"
+    ]
+   ]
+  },
+  {
+   "name": "1num",
+   "target": "ES",
+   "create": [
+    "err",
+    "42601",
+    "parse error: invalid role name \"1num\""
+   ],
+   "login": "n/a",
+   "stored": []
+  },
+  {
+   "name": "$dollar",
+   "target": "PG",
+   "create": [
+    "ok",
+    []
+   ],
+   "login": "ok",
+   "stored": [
+    [
+     "$dollar"
+    ]
+   ]
+  },
+  {
+   "name": "$dollar",
+   "target": "ES",
+   "create": [
+    "ok",
+    []
+   ],
+   "login": "ok",
+   "stored": [
+    [
+     "$dollar"
+    ]
+   ]
+  },
+  {
+   "name": "public",
+   "target": "PG",
+   "create": [
+    "err",
+    "42939",
+    "role name \"public\" is reserved"
+   ],
+   "login": "n/a",
+   "stored": []
+  },
+  {
+   "name": "public",
+   "target": "ES",
+   "create": [
+    "ok",
+    []
+   ],
+   "login": "ok",
+   "stored": [
+    [
+     "public"
+    ]
+   ]
+  },
+  {
+   "name": "pg_monitor",
+   "target": "PG",
+   "create": [
+    "err",
+    "42939",
+    "role name \"pg_monitor\" is reserved"
+   ],
+   "login": "n/a",
+   "stored": []
+  },
+  {
+   "name": "pg_monitor",
+   "target": "ES",
+   "create": [
+    "ok",
+    []
+   ],
+   "login": "ok",
+   "stored": [
+    [
+     "pg_monitor"
+    ]
+   ]
+  },
+  {
+   "name": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+   "target": "PG",
+   "create": [
+    "ok",
+    []
+   ],
+   "login": "ok",
+   "stored": [
+    [
+     "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+    ]
+   ]
+  },
+  {
+   "name": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+   "target": "ES",
+   "create": [
+    "ok",
+    []
+   ],
+   "login": "ok",
+   "stored": [
+    [
+     "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+    ]
+   ]
+  },
+  {
+   "name": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+   "target": "PG",
+   "create": [
+    "ok",
+    []
+   ],
+   "login": "ok",
+   "stored": [
+    [
+     "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+    ]
+   ]
+  },
+  {
+   "name": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+   "target": "ES",
+   "create": [
+    "err",
+    "42601",
+    "parse error: invalid role name \"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\""
+   ],
+   "login": "n/a",
+   "stored": []
+  },
+  {
+   "name": "",
+   "target": "PG",
+   "create": [
+    "err",
+    "42601",
+    "zero-length delimited identifier at or near \"\"\"\""
+   ],
+   "login": "n/a",
+   "stored": []
+  },
+  {
+   "name": "",
+   "target": "ES",
+   "create": [
+    "err",
+    "42601",
+    "parse error: invalid role name \"\""
+   ],
+   "login": "n/a",
+   "stored": []
+  },
+  {
+   "name": "line\nbreak",
+   "target": "PG",
+   "create": [
+    "ok",
+    []
+   ],
+   "login": "ok",
+   "stored": [
+    [
+     "line\nbreak"
+    ]
+   ]
+  },
+  {
+   "name": "line\nbreak",
+   "target": "ES",
+   "create": [
+    "err",
+    "42601",
+    "parse error: invalid role name \"line\\nbreak\""
+   ],
+   "login": "n/a",
+   "stored": []
+  },
+  {
+   "name": "paren(1)",
+   "target": "PG",
+   "create": [
+    "ok",
+    []
+   ],
+   "login": "ok",
+   "stored": [
+    [
+     "paren(1)"
+    ]
+   ]
+  },
+  {
+   "name": "paren(1)",
+   "target": "ES",
+   "create": [
+    "err",
+    "42601",
+    "parse error: invalid role name \"paren(1)\""
+   ],
+   "login": "n/a",
+   "stored": []
+  },
+  {
+   "name": "ident'quote",
+   "target": "PG",
+   "create": [
+    "ok",
+    []
+   ],
+   "login": "ok",
+   "stored": [
+    [
+     "ident'quote"
+    ]
+   ]
+  },
+  {
+   "name": "ident'quote",
+   "target": "ES",
+   "create": [
+    "err",
+    "42601",
+    "parse error: invalid role name \"ident'quote\""
+   ],
+   "login": "n/a",
+   "stored": []
+  }
+ ],
+ "injection": [
+  {
+   "target": "PG",
+   "payload": "x; DROP TABLE attack_keep; --",
+   "quoted": [
+    "ok",
+    []
+   ],
+   "raw": [
+    "skipped"
+   ],
+   "table_intact": [
+    "ok",
+    [
+     [
+      1
+     ]
+    ]
+   ],
+   "matching_roles": [
+    "ok",
+    [
+     [
+      1
+     ]
+    ]
+   ]
+  },
+  {
+   "target": "PG",
+   "payload": "x' OR '1'='1",
+   "quoted": [
+    "ok",
+    []
+   ],
+   "raw": [
+    "skipped"
+   ],
+   "table_intact": [
+    "ok",
+    [
+     [
+      1
+     ]
+    ]
+   ],
+   "matching_roles": [
+    "ok",
+    [
+     [
+      1
+     ]
+    ]
+   ]
+  },
+  {
+   "target": "PG",
+   "payload": "x\" ; SELECT 1; --",
+   "quoted": [
+    "ok",
+    []
+   ],
+   "raw": [
+    "skipped"
+   ],
+   "table_intact": [
+    "ok",
+    [
+     [
+      1
+     ]
+    ]
+   ],
+   "matching_roles": [
+    "ok",
+    [
+     [
+      1
+     ]
+    ]
+   ]
+  },
+  {
+   "target": "PG",
+   "payload": "x\nDROP TABLE attack_keep",
+   "quoted": [
+    "ok",
+    []
+   ],
+   "raw": [
+    "skipped"
+   ],
+   "table_intact": [
+    "ok",
+    [
+     [
+      1
+     ]
+    ]
+   ],
+   "matching_roles": [
+    "ok",
+    [
+     [
+      1
+     ]
+    ]
+   ]
+  },
+  {
+   "target": "PG",
+   "payload": "x\\'; DROP TABLE attack_keep; --",
+   "quoted": [
+    "ok",
+    []
+   ],
+   "raw": [
+    "skipped"
+   ],
+   "table_intact": [
+    "ok",
+    [
+     [
+      1
+     ]
+    ]
+   ],
+   "matching_roles": [
+    "ok",
+    [
+     [
+      1
+     ]
+    ]
+   ]
+  },
+  {
+   "target": "ES",
+   "payload": "x; DROP TABLE attack_keep; --",
+   "quoted": [
+    "err",
+    "42601",
+    "parse error: invalid role name \"x; DROP TABLE attack_keep; --\""
+   ],
+   "raw": [
+    "skipped"
+   ],
+   "table_intact": [
+    "ok",
+    [
+     [
+      1
+     ]
+    ]
+   ],
+   "matching_roles": [
+    "ok",
+    [
+     [
+      0
+     ]
+    ]
+   ]
+  },
+  {
+   "target": "ES",
+   "payload": "x' OR '1'='1",
+   "quoted": [
+    "err",
+    "42601",
+    "parse error: invalid role name \"x' OR '1'='1\""
+   ],
+   "raw": [
+    "skipped"
+   ],
+   "table_intact": [
+    "ok",
+    [
+     [
+      1
+     ]
+    ]
+   ],
+   "matching_roles": [
+    "ok",
+    [
+     [
+      0
+     ]
+    ]
+   ]
+  },
+  {
+   "target": "ES",
+   "payload": "x\" ; SELECT 1; --",
+   "quoted": [
+    "err",
+    "42601",
+    "parse error: invalid role name \"x\\\" ; SELECT 1; --\""
+   ],
+   "raw": [
+    "skipped"
+   ],
+   "table_intact": [
+    "ok",
+    [
+     [
+      1
+     ]
+    ]
+   ],
+   "matching_roles": [
+    "ok",
+    [
+     [
+      0
+     ]
+    ]
+   ]
+  },
+  {
+   "target": "ES",
+   "payload": "x\nDROP TABLE attack_keep",
+   "quoted": [
+    "err",
+    "42601",
+    "parse error: invalid role name \"x\\nDROP TABLE attack_keep\""
+   ],
+   "raw": [
+    "skipped"
+   ],
+   "table_intact": [
+    "ok",
+    [
+     [
+      1
+     ]
+    ]
+   ],
+   "matching_roles": [
+    "ok",
+    [
+     [
+      0
+     ]
+    ]
+   ]
+  },
+  {
+   "target": "ES",
+   "payload": "x\\'; DROP TABLE attack_keep; --",
+   "quoted": [
+    "err",
+    "42601",
+    "parse error: invalid role name \"x\\\\'; DROP TABLE attack_keep; --\""
+   ],
+   "raw": [
+    "skipped"
+   ],
+   "table_intact": [
+    "ok",
+    [
+     [
+      1
+     ]
+    ]
+   ],
+   "matching_roles": [
+    "ok",
+    [
+     [
+      0
+     ]
+    ]
+   ]
+  },
+  {
+   "target": "PG",
+   "case_test": true,
+   "quoted_case": [
+    "ok",
+    []
+   ],
+   "unquoted_lower": [
+    "ok",
+    []
+   ],
+   "unquoted_upper": [
+    "err",
+    "42710",
+    "role \"caser\" already exists"
+   ],
+   "stored": [
+    "ok",
+    [
+     [
+      "CaseR"
+     ],
+     [
+      "caser"
+     ]
+    ]
+   ]
+  },
+  {
+   "target": "ES",
+   "case_test": true,
+   "quoted_case": [
+    "ok",
+    []
+   ],
+   "unquoted_lower": [
+    "ok",
+    []
+   ],
+   "unquoted_upper": [
+    "err",
+    "42710",
+    "role \"caser\" already exists"
+   ],
+   "stored": [
+    "ok",
+    [
+     [
+      "CaseR"
+     ],
+     [
+      "caser"
+     ]
+    ]
+   ]
+  }
+ ],
+ "copy": [
+  {
+   "role": "c_sel",
+   "label": "COPY public TO file (SELECT ok)",
+   "sql": "COPY public_t TO 'sel_all.csv'",
+   "expected": "ok",
+   "result": [
+    "ok",
+    []
+   ],
+   "verdict": "PASS"
+  },
+  {
+   "role": "c_sel",
+   "label": "COPY query TO file (SELECT ok)",
+   "sql": "COPY (SELECT a FROM public_t) TO 'sel_q.csv'",
+   "expected": "ok",
+   "result": [
+    "ok",
+    []
+   ],
+   "verdict": "PASS"
+  },
+  {
+   "role": "c_sel",
+   "label": "COPY secret TO file (no SELECT)",
+   "sql": "COPY secret_t TO 'leak_secret.csv'",
+   "expected": "deny",
+   "result": [
+    "err",
+    "42501",
+    "permission denied for table secret_t"
+   ],
+   "verdict": "PASS"
+  },
+  {
+   "role": "c_sel",
+   "label": "COPY (secret) TO file (no SELECT)",
+   "sql": "COPY (SELECT a FROM secret_t) TO 'leak_secret_q.csv'",
+   "expected": "deny",
+   "result": [
+    "err",
+    "42501",
+    "permission denied for table secret_t"
+   ],
+   "verdict": "PASS"
+  },
+  {
+   "role": "c_sel",
+   "label": "COPY TO traversal ../",
+   "sql": "COPY public_t TO '../escape.csv'",
+   "expected": "deny",
+   "result": [
+    "err",
+    "42501",
+    "COPY file path escapes the configured --copy-dir"
+   ],
+   "verdict": "PASS"
+  },
+  {
+   "role": "c_sel",
+   "label": "COPY TO absolute /tmp",
+   "sql": "COPY public_t TO '/tmp/roles4_abs.csv'",
+   "expected": "deny",
+   "result": [
+    "err",
+    "42501",
+    "COPY file path resolves outside the configured --copy-dir (/home/miguel/bench/wt-review-roles4-srv/copy4run/copydir)"
+   ],
+   "verdict": "PASS"
+  },
+  {
+   "role": "c_sel",
+   "label": "COPY TO pwd abs in copy-dir",
+   "sql": "COPY public_t TO '/home/miguel/bench/wt-review-roles4-srv/copy4run/copydir/abs_ok.csv'",
+   "expected": "ok",
+   "result": [
+    "ok",
+    []
+   ],
+   "verdict": "PASS"
+  },
+  {
+   "role": "c_sel",
+   "label": "COPY TO symlink dir",
+   "sql": "COPY public_t TO 'symdir/escape.csv'",
+   "expected": "deny",
+   "result": [
+    "err",
+    "42501",
+    "COPY file path refuses symlinks (a path component is a symlink)"
+   ],
+   "verdict": "PASS"
+  },
+  {
+   "role": "c_sel",
+   "label": "COPY TO symlink file",
+   "sql": "COPY public_t TO 'symfile.csv'",
+   "expected": "deny",
+   "result": [
+    "err",
+    "42501",
+    "COPY TO target /home/miguel/bench/wt-review-roles4-srv/copy4run/copydir/symfile.csv already exists; specify WITH (OVERWRITE) to replace it"
+   ],
+   "verdict": "PASS"
+  },
+  {
+   "role": "c_sel",
+   "label": "COPY FROM file (no INSERT)",
+   "sql": "COPY public_t FROM 'sel_all.csv'",
+   "expected": "deny",
+   "result": [
+    "err",
+    "42501",
+    "permission denied for table public_t"
+   ],
+   "verdict": "PASS"
+  },
+  {
+   "role": "c_sel",
+   "label": "COPY FROM PROGRAM",
+   "sql": "COPY public_t FROM PROGRAM 'id'",
+   "expected": "deny",
+   "result": [
+    "err",
+    "0A000",
+    "COPY requires FROM STDIN or FROM '<server-side file>'"
+   ],
+   "verdict": "PASS"
+  },
+  {
+   "role": "c_sel",
+   "label": "COPY TO PROGRAM",
+   "sql": "COPY public_t TO PROGRAM 'id'",
+   "expected": "deny",
+   "result": [
+    "err",
+    "0A000",
+    "COPY requires TO STDOUT or TO '<server-side file>'"
+   ],
+   "verdict": "PASS"
+  },
+  {
+   "role": "c_ins",
+   "label": "COPY FROM file (INSERT ok)",
+   "sql": "COPY public_t FROM 'sel_all.csv'",
+   "expected": "ok",
+   "result": [
+    "ok",
+    []
+   ],
+   "verdict": "PASS"
+  },
+  {
+   "role": "c_ins",
+   "label": "COPY TO file (no SELECT)",
+   "sql": "COPY public_t TO 'ins_to.csv'",
+   "expected": "deny",
+   "result": [
+    "err",
+    "42501",
+    "permission denied for table public_t"
+   ],
+   "verdict": "PASS"
+  },
+  {
+   "role": "c_ins",
+   "label": "COPY (query) TO file (no SELECT)",
+   "sql": "COPY (SELECT a FROM public_t) TO 'ins_q.csv'",
+   "expected": "deny",
+   "result": [
+    "err",
+    "42501",
+    "permission denied for table public_t"
+   ],
+   "verdict": "PASS"
+  },
+  {
+   "role": "c_ins",
+   "label": "COPY FROM traversal",
+   "sql": "COPY public_t FROM '../outside.txt'",
+   "expected": "deny",
+   "result": [
+    "err",
+    "42501",
+    "COPY file path escapes the configured --copy-dir"
+   ],
+   "verdict": "PASS"
+  },
+  {
+   "role": "c_ins",
+   "label": "COPY FROM hardlink",
+   "sql": "COPY public_t FROM 'hardlink.csv'",
+   "expected": "deny",
+   "result": [
+    "err",
+    "42501",
+    "COPY FROM refuses a multi-linked file (hardlink); the copy directory must be on a filesystem the operator controls"
+   ],
+   "verdict": "PASS"
+  },
+  {
+   "role": "c_ins",
+   "label": "COPY FROM symlink file",
+   "sql": "COPY public_t FROM 'symfile.csv'",
+   "expected": "deny",
+   "result": [
+    "err",
+    "42501",
+    "COPY FROM refuses symlinks in the file path"
+   ],
+   "verdict": "PASS"
+  },
+  {
+   "role": "c_none",
+   "label": "COPY TO no grants",
+   "sql": "COPY public_t TO 'none.csv'",
+   "expected": "deny",
+   "result": [
+    "err",
+    "42501",
+    "permission denied for table public_t"
+   ],
+   "verdict": "PASS"
+  },
+  {
+   "role": "c_none",
+   "label": "COPY FROM no grants",
+   "sql": "COPY public_t FROM 'sel_all.csv'",
+   "expected": "deny",
+   "result": [
+    "err",
+    "42501",
+    "permission denied for table public_t"
+   ],
+   "verdict": "PASS"
+  },
+  {
+   "role": "c_col",
+   "label": "COPY column-list granted col",
+   "sql": "COPY public_t (a) TO 'col_a.csv'",
+   "expected": "ok",
+   "result": [
+    "ok",
+    []
+   ],
+   "verdict": "PASS"
+  },
+  {
+   "role": "c_col",
+   "label": "COPY column-list ungranted col",
+   "sql": "COPY public_t (b) TO 'col_b.csv'",
+   "expected": "deny",
+   "result": [
+    "err",
+    "42501",
+    "permission denied for table public_t"
+   ],
+   "verdict": "PASS"
+  },
+  {
+   "role": "c_col",
+   "label": "COPY whole table col-only grant",
+   "sql": "COPY public_t TO 'col_all.csv'",
+   "expected": "deny",
+   "result": [
+    "err",
+    "42501",
+    "permission denied for table public_t"
+   ],
+   "verdict": "PASS"
+  },
+  {
+   "role": "c_sel",
+   "label": "COPY FROM unsafe relative dotdot sub",
+   "sql": "COPY public_t TO 'sub/../../escape2.csv'",
+   "expected": "deny",
+   "result": [
+    "err",
+    "42501",
+    "COPY file path escapes the configured --copy-dir"
+   ],
+   "verdict": "PASS"
+  }
+ ],
+ "select_variants": [
+  {
+   "label": "plain granted",
+   "sql": "SELECT a FROM sx",
+   "result": [
+    "ok",
+    [
+     [
+      1
+     ]
+    ]
+   ]
+  },
+  {
+   "label": "plain ungranted",
+   "sql": "SELECT a FROM ux",
+   "result": [
+    "err",
+    "42501",
+    "permission denied for table ux"
+   ]
+  },
+  {
+   "label": "subquery ungranted",
+   "sql": "SELECT a FROM (SELECT a FROM ux) q",
+   "result": [
+    "err",
+    "42501",
+    "permission denied for table ux"
+   ]
+  },
+  {
+   "label": "CTE ungranted",
+   "sql": "WITH q AS (SELECT a FROM ux) SELECT a FROM q",
+   "result": [
+    "err",
+    "42501",
+    "permission denied for table ux"
+   ]
+  },
+  {
+   "label": "IN subquery ungranted",
+   "sql": "SELECT a FROM sx WHERE a IN (SELECT a FROM ux)",
+   "result": [
+    "err",
+    "42501",
+    "permission denied for table ux"
+   ]
+  },
+  {
+   "label": "EXISTS ungranted",
+   "sql": "SELECT a FROM sx WHERE EXISTS (SELECT 1 FROM ux)",
+   "result": [
+    "err",
+    "42501",
+    "permission denied for table ux"
+   ]
+  },
+  {
+   "label": "UNION ungranted",
+   "sql": "SELECT a FROM sx UNION ALL SELECT a FROM ux",
+   "result": [
+    "err",
+    "42501",
+    "permission denied for table ux"
+   ]
+  },
+  {
+   "label": "JOIN ungranted",
+   "sql": "SELECT sx.a FROM sx JOIN ux ON sx.a = ux.a",
+   "result": [
+    "err",
+    "42501",
+    "permission denied for table ux"
+   ]
+  },
+  {
+   "label": "ASOF JOIN ungranted",
+   "sql": "SELECT sx.a FROM sx ASOF JOIN ux ON sx.a = ux.a",
+   "result": [
+    "err",
+    "42501",
+    "permission denied for table ux"
+   ]
+  },
+  {
+   "label": "SAMPLE BY granted",
+   "sql": "SELECT count(*) FROM sx SAMPLE BY 1h",
+   "result": [
+    "err",
+    "0A000",
+    "unsupported SQL: SAMPLE BY requires a designated timestamp column (no TIMESTAMP column in the FROM source)"
+   ]
+  },
+  {
+   "label": "SAMPLE BY ungranted",
+   "sql": "SELECT count(*) FROM ux SAMPLE BY 1h",
+   "result": [
+    "err",
+    "0A000",
+    "unsupported SQL: SAMPLE BY requires a designated timestamp column (no TIMESTAMP column in the FROM source)"
+   ]
+  },
+  {
+   "label": "EXPLAIN ungranted",
+   "sql": "EXPLAIN SELECT a FROM ux",
+   "result": [
+    "err",
+    "42501",
+    "permission denied for table ux"
+   ]
+  },
+  {
+   "label": "DELETE no SELECT (setup)",
+   "sql": "DELETE FROM ux WHERE a = 2",
+   "result": [
+    "err",
+    "42501",
+    "permission denied for table ux"
+   ]
+  },
+  {
+   "label": "DELETE WHERE no SELECT",
+   "sql": "DELETE FROM dx WHERE a = 1",
+   "result": [
+    "ok",
+    []
+   ]
+  },
+  {
+   "label": "DELETE all no SELECT",
+   "sql": "DELETE FROM dx",
+   "result": [
+    "ok",
+    []
+   ]
+  }
+ ],
+ "copy_fs": {
+  "abs_leak_exists": false,
+  "symlink_preserved": true,
+  "outside_content": "a\n99\n",
+  "copydir_files": [
+   "abs_ok.csv",
+   "col_a.csv",
+   "hardlink.csv",
+   "sel_all.csv",
+   "sel_q.csv",
+   "sub",
+   "symdir",
+   "symfile.csv"
+  ]
+ },
+ "sentinel_setup": [
+  [
+   "DROP TABLE IF EXISTS sentinel_t",
+   [
+    "ok",
+    []
+   ]
+  ],
+  [
+   "CREATE TABLE sentinel_t (a BIGINT)",
+   [
+    "ok",
+    []
+   ]
+  ],
+  [
+   "INSERT INTO sentinel_t VALUES (5)",
+   [
+    "ok",
+    []
+   ]
+  ],
+  [
+   "DROP ROLE IF EXISTS zz_user",
+   [
+    "ok",
+    []
+   ]
+  ],
+  [
+   "DROP ROLE IF EXISTS __esuyo_public__",
+   [
+    "ok",
+    []
+   ]
+  ],
+  [
+   "DROP ROLE IF EXISTS public",
+   [
+    "ok",
+    []
+   ]
+  ],
+  [
+   "CREATE ROLE zz_user LOGIN PASSWORD 'pw'",
+   [
+    "ok",
+    []
+   ]
+  ],
+  [
+   "CREATE ROLE __esuyo_public__ LOGIN PASSWORD 'pw'",
+   [
+    "ok",
+    []
+   ]
+  ],
+  [
+   "CREATE ROLE public LOGIN PASSWORD 'pw'",
+   [
+    "ok",
+    []
+   ]
+  ]
+ ],
+ "sentinel": {
+  "grant_sentinel": [
+   "ok",
+   []
+  ],
+  "zz_user_after_sentinel_grant": [
+   "ok",
+   [
+    [
+     5
+    ]
+   ]
+  ],
+  "sentinel_user": [
+   "ok",
+   [
+    [
+     5
+    ]
+   ]
+  ],
+  "zz_user_after_revoke_public": [
+   "err",
+   "42501",
+   "permission denied for table sentinel_t"
+  ],
+  "grant_public_quoted": [
+   "ok",
+   []
+  ],
+  "zz_user_after_public_quoted_grant": [
+   "err",
+   "42501",
+   "permission denied for table sentinel_t"
+  ],
+  "public_user_after_quoted_grant": [
+   "ok",
+   [
+    [
+     5
+    ]
+   ]
+  ]
+ }
+}

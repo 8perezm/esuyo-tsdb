@@ -382,21 +382,57 @@ pub fn load_persisted_policy(hot_root: &Path) -> Vec<(String, u64)> {
     out
 }
 
-/// Resolve the date directory root for `date` by reading the persisted
-/// tier files under `hot_root` (no live registry needed — offline
-/// tools and background workers use this).
-pub fn date_root_on_disk(hot_root: &Path, date: Date) -> PathBuf {
-    let locations = load_persisted_locations(hot_root);
+/// Generation of the persisted tier files as written by THIS
+/// process: bumped by the only two writers (`persist_locations`,
+/// `persist_tiers_file`) after each successful write.
+static DISK_TIER_GEN: AtomicU64 = AtomicU64::new(0);
+
+/// Parsed `.tier-locations` + `.tiers` per hot root, tagged with
+/// the generation they were read at (see [`date_root_on_disk`]).
+type DiskTierEntry = (u64, BTreeMap<Date, String>, BTreeMap<String, PathBuf>);
+
+static DISK_TIER_CACHE: std::sync::LazyLock<
+    Mutex<std::collections::HashMap<PathBuf, DiskTierEntry>>,
+> = std::sync::LazyLock::new(|| Mutex::new(std::collections::HashMap::new()));
+
+fn resolve_date_root(
+    hot_root: &Path,
+    date: Date,
+    locations: &BTreeMap<Date, String>,
+    tiers: &BTreeMap<String, PathBuf>,
+) -> PathBuf {
     match locations.get(&date) {
-        Some(tier) if tier != HOT_TIER => {
-            let tiers = load_persisted_tiers(hot_root);
-            match tiers.get(tier) {
-                Some(root) => root.join(date.to_string()),
-                None => hot_root.join(date.to_string()),
-            }
-        }
+        Some(tier) if tier != HOT_TIER => match tiers.get(tier) {
+            Some(root) => root.join(date.to_string()),
+            None => hot_root.join(date.to_string()),
+        },
         _ => hot_root.join(date.to_string()),
     }
+}
+
+/// Resolve the date directory root for `date` from the persisted
+/// tier files under `hot_root` (no live registry needed — offline
+/// tools and background workers use this). The parsed files are
+/// cached per hot root and re-read only after this process bumps
+/// the generation by rewriting them: hot paths that fall back to
+/// disk resolution per append (handles without a live registry)
+/// previously re-opened both files on every append — an ENOENT
+/// open per insert on databases with no tier files at all.
+pub fn date_root_on_disk(hot_root: &Path, date: Date) -> PathBuf {
+    let gen = DISK_TIER_GEN.load(Ordering::SeqCst);
+    {
+        let cache = crate::lock(&DISK_TIER_CACHE);
+        if let Some((g, locations, tiers)) = cache.get(hot_root) {
+            if *g == gen {
+                return resolve_date_root(hot_root, date, locations, tiers);
+            }
+        }
+    }
+    let locations = load_persisted_locations(hot_root);
+    let tiers = load_persisted_tiers(hot_root);
+    let resolved = resolve_date_root(hot_root, date, &locations, &tiers);
+    crate::lock(&DISK_TIER_CACHE).insert(hot_root.to_path_buf(), (gen, locations, tiers));
+    resolved
 }
 
 // ---------------------------------------------------------------------
@@ -791,6 +827,10 @@ pub struct TierRegistry {
     /// False for a read-only open: moves are refused (another process
     /// owns the data dir).
     writable: AtomicBool,
+    /// True when the tier set fixed at load contains only the hot
+    /// tier: no MOVE can ever fence a date, so `begin_write` hands
+    /// out inert guards (see its doc comment).
+    hot_only: bool,
     mover_started: AtomicBool,
     move_seq: AtomicU64,
 }
@@ -933,6 +973,7 @@ impl TierRegistry {
             }
         }
         let policy = load_persisted_policy(hot_root);
+        let hot_only = tiers.len() == 1;
         let registry = Arc::new(TierRegistry {
             hot_root: hot_root.to_path_buf(),
             tiers: std::sync::RwLock::new(tiers),
@@ -948,6 +989,7 @@ impl TierRegistry {
             metrics: Mutex::new(TierMetrics::default()),
             last_error: Mutex::new(None),
             writable: AtomicBool::new(writable),
+            hot_only,
             mover_started: AtomicBool::new(false),
             move_seq: AtomicU64::new(0),
         });
@@ -973,7 +1015,9 @@ impl TierRegistry {
         for (name, root) in tiers {
             body.push_str(&format!("{name}\t{}\n", root.display()));
         }
-        atomic_write_file(&self.hot_root.join(TIERS_FILE), body.as_bytes())
+        atomic_write_file(&self.hot_root.join(TIERS_FILE), body.as_bytes())?;
+        DISK_TIER_GEN.fetch_add(1, Ordering::SeqCst);
+        Ok(())
     }
 
     /// Hot (data-dir) root.
@@ -1361,6 +1405,18 @@ impl TierRegistry {
     /// and the move waits for `active == 0` before catching up/switching.
     /// Fails closed if the date's tier root is missing.
     pub fn begin_write(self: &Arc<Self>, date: Date) -> Result<TierWriteGuard> {
+        if self.hot_only {
+            // No non-hot tier exists, so no move can fence this
+            // date (the tier set is immutable after load): skip
+            // the fence state, thread-local bookkeeping, and the
+            // tier-root `is_dir` check on every append.
+            return Ok(TierWriteGuard {
+                registry: Arc::clone(self),
+                date,
+                key: (0, date),
+                inert: true,
+            });
+        }
         let key = (Arc::as_ptr(self) as usize, date);
         let already = HELD_WRITE_GUARDS.with(|h| h.borrow().get(&key).copied().unwrap_or(0) > 0);
         let mut st = crate::lock(&self.write_state);
@@ -1391,6 +1447,7 @@ impl TierRegistry {
             registry: Arc::clone(self),
             date,
             key,
+            inert: false,
         })
     }
 
@@ -1466,7 +1523,9 @@ impl TierRegistry {
         for (date, tier) in locations {
             body.push_str(&format!("{date}\t{tier}\n"));
         }
-        atomic_write_file(&self.hot_root.join(LOCATIONS_FILE), body.as_bytes())
+        atomic_write_file(&self.hot_root.join(LOCATIONS_FILE), body.as_bytes())?;
+        DISK_TIER_GEN.fetch_add(1, Ordering::SeqCst);
+        Ok(())
     }
 
     /// Atomically switch the durable + in-memory placement of `date`.
@@ -2319,10 +2378,16 @@ pub struct TierWriteGuard {
     registry: Arc<TierRegistry>,
     date: Date,
     key: (usize, Date),
+    /// Hot-only registry fast path: the guard holds no fence
+    /// state and its drop is a no-op.
+    inert: bool,
 }
 
 impl Drop for TierWriteGuard {
     fn drop(&mut self) {
+        if self.inert {
+            return;
+        }
         HELD_WRITE_GUARDS.with(|h| {
             let mut map = h.borrow_mut();
             if let Some(n) = map.get_mut(&self.key) {

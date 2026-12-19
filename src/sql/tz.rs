@@ -1127,7 +1127,7 @@ pub fn date_trunc_in_zone(unit: &str, instant_ns: i64, zone: Zone) -> Result<i64
 pub fn date_trunc_in_zone_fast(unit: &str, instant_ns: i64, zone: Zone) -> Result<Option<i64>> {
     // UTC is Named (for abbreviation/canonical-name fidelity) but its
     // offset is identically zero, so it takes the Fixed euclid path.
-    // (Round-3 perf recheck: the Named arm's per-row blob lookups made
+    // (perf recheck: the Named arm's per-row blob lookups made
     // zoned GROUP BY truncation ~30x slower than the tz2 baseline.)
     let zone = match zone {
         Zone::Named(chrono_tz::Tz::UTC) => Zone::Fixed(0),
@@ -2371,13 +2371,10 @@ pub fn age_interval(a_ns: i64, b_ns: i64) -> PgInterval {
         ady -= 1;
     }
     if ady < ld {
-        // Borrow one month: days in the month preceding `hi`'s.
-        let (py, pm) = if amo <= 1 {
-            (hy - 1, 12)
-        } else {
-            (hy, amo - 1)
-        };
-        ady += days_in_month(py, pm);
+        // Borrow one month: PostgreSQL borrows the length of the
+        // *earlier* date's month (`timestamp_age` in PG's timestamp.c),
+        // which keeps the day component non-negative at month ends.
+        ady += days_in_month(ly, lmo);
         amo -= 1;
     }
     if amo < lmo {

@@ -3,8 +3,7 @@
 This is a short orientation for someone who already thinks in q and wants to
 do the same work in esuyo-tsdb. It maps familiar task names to the SQL in this
 repository; it is not a language reference and makes no performance claims.
-The time-series and maintenance statements below were exercised against this
-build on 2026-12-15; rows that are conceptual storage mappings are marked as
+Rows that are conceptual storage mappings are marked as
 such in Notes. See [`examples/`](../examples/) for runnable versions and
 [GETTING-STARTED.md](GETTING-STARTED.md) for the setup and the exact list of
 commands that were run. For capability status, see [KDB-PARITY.md](KDB-PARITY.md).
@@ -21,9 +20,9 @@ commands that were run. For capability status, see [KDB-PARITY.md](KDB-PARITY.md
 | `wavg`/VWAP | `wavg(qty, px)` / `vwap(px, qty)` | Weighted aggregates; exact-decimal accumulators for `NUMERIC` inputs. |
 | `mavg`/`msum`/`mcount` | `mavg(px, 20) OVER (PARTITION BY sym ORDER BY ts)` | Named moving window functions; `ROWS n PRECEDING` frames also work. |
 | Running `sums`/`deltas`/`fills` | `sum(px) OVER (ORDER BY ts)`, `deltas(px) OVER (...)`, `fills(px) OVER (...)` | Window functions over the designated timestamp order. |
-| `select last ... by sym` | `LATEST ON ts PARTITION BY sym` | `WHERE` goes after the clause. Use `DOUBLE` prices: NUMERIC columns currently project as NULL (see [OWN-DATA-ROUGH-EDGES.md](OWN-DATA-ROUGH-EDGES.md) #14). |
+| `select last ... by sym` | `LATEST ON ts PARTITION BY sym` | `WHERE` goes after the clause. |
 | `percentile` | `percentile_cont(0.95) WITHIN GROUP (ORDER BY px)` | `percentile_disc` returns an actual stored value. |
-| `piv` | `GROUP BY` plus conditional aggregation | No pivot operator. |
+| `piv` | `PIVOT (sum(qty) FOR sym IN ('AAPL','MSFT'))` in `FROM`, or the statement form `PIVOT t ON sym IN (...) USING sum(qty) GROUP BY ts` | Explicit `IN` lists only; dynamic columns (`IN (ANY)`, subqueries) are refused. |
 
 ## Storage and ingest mapping
 
@@ -32,7 +31,7 @@ commands that were run. For capability status, see [KDB-PARITY.md](KDB-PARITY.md
 | Splayed / date-partitioned table | daily `YYYY.MM.DD/<table>/` directories with one flat file per column | The first `TIMESTAMP` column routes rows to a partition. |
 | `.Q.dpft` (partitioned save) | `CREATE TABLE ... CLUSTER BY (sym)` + daily partitions; `SEAL TABLE t FOR DATE '...'` | `CLUSTER BY` keeps sealed partitions sorted by symbol with a slice index. |
 | `s#`/`g#`/`u#` attributes | `CLUSTER BY (sym)` and engine-maintained indexes: `ALTER TABLE t SET GROUPED sym`, `ALTER TABLE t SET SORTED ts` | Attributes are not user-visible q-style tokens; the planner uses them automatically. `SET SORTED` validates that the ts column is already sorted and errors if it is not. |
-| Upsert with a key | `CREATE TABLE t (... PRIMARY KEY (sym, ts))` + `INSERT ... ON CONFLICT (sym, ts) DO UPDATE SET px = excluded.px` | A keyed table keeps an in-memory key index; the conflict target is **mandatory** (`ON CONFLICT DO UPDATE` alone is rejected). Do not combine `PRIMARY KEY` with `CLUSTER BY` on one table in this build — see [OWN-DATA-ROUGH-EDGES.md](OWN-DATA-ROUGH-EDGES.md) #15. |
+| Upsert with a key | `CREATE TABLE t (... PRIMARY KEY (sym, ts))` + `INSERT ... ON CONFLICT (sym, ts) DO UPDATE SET px = excluded.px` | A keyed table keeps an in-memory key index; the conflict target is **mandatory** (`ON CONFLICT DO UPDATE` alone is rejected with `0A000`). |
 | `update`/`delete` on ticks | `UPDATE t SET px = ... WHERE ...` / `DELETE FROM t WHERE ...` | Both take a statement-start snapshot; `UPDATE`/`DELETE ... RETURNING` is available. |
 | Reclaiming space | `VACUUM [TABLE] t` or `VACUUM TABLE t FOR DATE '...'` | Deleted/updated rows keep their space until a vacuum, seal, or compress rewrite; threshold auto-vacuum is opt-in. |
 | On-disk compression | `SEAL TABLE t FOR DATE '...'` then `COMPRESS TABLE t [FOR DATE '...']` | SEAL needs a `CLUSTER BY` column and COMPRESS needs a closed partition; SQL closes older-than-newest open days itself; the newest open day is refused. Late rows for a closed/compressed date are refused (`55000`). Both were verified on a plain `CLUSTER BY` table with rows. |
@@ -56,4 +55,4 @@ commands that were run. For capability status, see [KDB-PARITY.md](KDB-PARITY.md
 - [GETTING-STARTED.md](GETTING-STARTED.md) — install, load your own CSV, ten queries.
 - [examples/](../examples/) — generator, loader and query scripts to run end to end.
 - [USER-GUIDE.md](USER-GUIDE.md) — full SQL reference and time-series features.
-- [KDB-PARITY.md](KDB-PARITY.md) · [KDB-GAPS.md](KDB-GAPS.md) — detailed capability status.
+- [KDB-PARITY.md](KDB-PARITY.md) — detailed capability status.

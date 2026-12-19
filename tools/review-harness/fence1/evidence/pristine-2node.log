@@ -1,0 +1,14 @@
+started n1 pid=691721
+started n2 pid=691733
+leader_port=23600
+initial rows=300 on all nodes t=1.2s
+pre-kill n2 meta: committed_index=1 fenced=False fenced_committed=None vote_term=2
+killed -9 all nodes t=3.2s
+wiped n2 data dir; meta kept committed_index=1
+started n1 pid=691758
+started n2 pid=691769
+restarted all; polling heal bound=90s
+RESULT nodes=2 recovered=False rows=300 restart_to_heal_s=94.2 n1=300 n2=ERR UndefinedTable 
+post n1 meta: committed_index=1 fenced=False fenced_committed=None vote_term=84
+post n2 meta: committed_index=None fenced=True fenced_committed=None vote_term=2
+SMALL_REPRO_DONE
