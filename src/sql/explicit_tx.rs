@@ -139,6 +139,20 @@ pub(crate) struct DiskUpdateStage {
     pub(crate) typed: Vec<(String, Vec<u32>, ColumnData)>,
 }
 
+/// Bounded dirty-position snapshot of one table's disk overlay,
+/// extracted for the in-block upsert gate (see
+/// [`Engine::explicit_tx_disk_overlay_dirty_current`]).
+pub(crate) struct DiskOverlayDirty {
+    /// Schema version the overlay successors were staged against
+    /// (0 = untracked).
+    pub(crate) schema_version: u64,
+    /// The dirty set could not be bounded exactly; the caller must
+    /// fall back to scan classification.
+    pub(crate) overflow: bool,
+    /// Per-partition dirty physical row positions, sorted/deduped.
+    pub(crate) positions: Vec<(Date, Vec<u32>)>,
+}
+
 type DiskOverlayMap = Arc<std::sync::Mutex<BTreeMap<String, DiskTableOverlay>>>;
 
 thread_local! {
@@ -3093,22 +3107,103 @@ impl crate::Engine {
             .map_or_else(BTreeMap::new, |t| t.partitions.clone())
     }
 
-    /// Whether the calling session's disk overlay holds any staged
-    /// UPDATE/DELETE for `table`. In-block upsert classification
-    /// consults it: a non-empty overlay can change which live row a
-    /// proposed key matches, so classification must scan the
-    /// overlaid live rows instead of probing the committed index.
-    pub(crate) fn explicit_tx_disk_overlay_nonempty_current(&self, table: &str) -> bool {
+    /// The calling session's staged disk-overlay dirty positions for
+    /// `table`: per-partition physical row positions named by the
+    /// overlay's ABSOLUTE tombstone bitmaps and UPDATE patch
+    /// successors. A superset of the rows this block touched (the
+    /// successors merge any committed predecessor overlay), which is
+    /// the safe direction for the in-block upsert gate that consumes
+    /// it: only a proposed arbiter key whose stored row sits at one
+    /// of these positions can see a different answer through the
+    /// overlay than through the committed pk index (PRIMARY KEY
+    /// columns are immutable, so the key at a position never
+    /// changes). Savepoint snapshots clone the whole overlay map, so
+    /// ROLLBACK TO a savepoint restores exactly the dirty set that
+    /// matches the restored overlay; a publish-first statement
+    /// (DDL/RENAME/…) commits and clears the overlay, so no stale
+    /// dirty set survives it either.
+    ///
+    /// Returns `None` when the session staged nothing for the table.
+    /// `overflow` is set — and the caller must fall back to scan
+    /// classification — when the position count exceeds `limit`
+    /// (counted with multiplicity across patch columns), when a
+    /// tombstone successor is in whole-partition mode (every row
+    /// dirty), or when an UPDATE patch targets a PRIMARY KEY column
+    /// (`pk_columns`): the dirty set is then unbounded or not
+    /// derivable from stored keys, never silently partial.
+    pub(crate) fn explicit_tx_disk_overlay_dirty_current(
+        &self,
+        table: &str,
+        pk_columns: &[String],
+        limit: usize,
+    ) -> Option<DiskOverlayDirty> {
         if !self.explicit_tx_any_active.load(Ordering::Relaxed) {
-            return false;
+            return None;
         }
         let sid = crate::sql::sequences::current_session_id();
         let key = table.to_ascii_lowercase();
         let map = self.explicit_txs_lock();
-        map.get(&sid).is_some_and(|st| {
-            let disk = crate::lock(&st.disk);
-            disk.get(&key)
-                .is_some_and(|e| !e.deleted.is_empty() || !e.updated.is_empty())
+        let st = map.get(&sid)?;
+        let disk = crate::lock(&st.disk);
+        let entry = disk.get(&key)?;
+        if entry.deleted.is_empty() && entry.updated.is_empty() {
+            return None;
+        }
+        let overflow = DiskOverlayDirty {
+            schema_version: entry.schema_version,
+            overflow: true,
+            positions: Vec::new(),
+        };
+        let mut total: usize = 0;
+        let mut by_date: BTreeMap<Date, Vec<u32>> = BTreeMap::new();
+        for (date, d) in &entry.deleted {
+            let state = &d.state;
+            if state.is_whole_mode() {
+                return Some(overflow);
+            }
+            // Absolute successor bitmap: bits at/beyond snapshot_end
+            // are always clear, so a raw popcount is the dirty count.
+            let count: usize = state.bitmap.iter().map(|b| b.count_ones() as usize).sum();
+            total += count;
+            if total > limit {
+                return Some(overflow);
+            }
+            let positions = by_date.entry(*date).or_default();
+            for (byte_idx, byte) in state.bitmap.iter().enumerate() {
+                let mut bits = *byte;
+                while bits != 0 {
+                    let bit = bits.trailing_zeros();
+                    let pos = (byte_idx * 8 + bit as usize) as u32;
+                    if (pos as usize) < state.snapshot_end {
+                        positions.push(pos);
+                    }
+                    bits &= bits - 1;
+                }
+            }
+        }
+        for (date, u) in &entry.updated {
+            for patch in &u.state.patches {
+                if pk_columns.iter().any(|c| c == &patch.name) {
+                    return Some(overflow);
+                }
+                total += patch.positions.len();
+                if total > limit {
+                    return Some(overflow);
+                }
+                by_date
+                    .entry(*date)
+                    .or_default()
+                    .extend(patch.positions.iter().copied());
+            }
+        }
+        for positions in by_date.values_mut() {
+            positions.sort_unstable();
+            positions.dedup();
+        }
+        Some(DiskOverlayDirty {
+            schema_version: entry.schema_version,
+            overflow: false,
+            positions: by_date.into_iter().filter(|(_, p)| !p.is_empty()).collect(),
         })
     }
 
@@ -5486,6 +5581,457 @@ mod tests {
             "in-block single-key upsert on a {N}-row keyed table took {best:?} \
              (best of {reps}); a full-table scan classification costs far more \
              (autocommit best {auto_best:?})"
+        );
+    }
+
+    #[test]
+    fn keyed_upsert_after_delete_update_other_and_same_key_disk() {
+        fn exp(rows: &[(i64, i64)]) -> Vec<Vec<Option<String>>> {
+            rows.iter()
+                .map(|(a, b)| vec![Some(a.to_string()), Some(b.to_string())])
+                .collect()
+        }
+        let (_d, e) = disk_keyed_engine();
+        let mut cases = 0usize;
+        let seed = |e: &crate::Engine| {
+            e.execute("DROP TABLE IF EXISTS t").expect("drop");
+            e.execute("CREATE TABLE t(id LONG PRIMARY KEY, v LONG)")
+                .expect("create");
+            e.execute("INSERT INTO t VALUES (1, 10), (2, 20), (3, 30), (4, 40)")
+                .expect("seed");
+        };
+        // DELETE of another key, then DO UPDATE upsert of a live key.
+        seed(&e);
+        e.explicit_tx_begin(9790);
+        e.execute_in_session("DELETE FROM t WHERE id = 2", 9790)
+            .expect("delete other");
+        e.execute_in_session(
+            "INSERT INTO t VALUES (1, 111) ON CONFLICT (id) DO UPDATE SET v = EXCLUDED.v",
+            9790,
+        )
+        .expect("upsert after delete-other");
+        e.explicit_tx_commit(9790, None).expect("commit");
+        assert_eq!(
+            select_text(&e, "SELECT id, v FROM t ORDER BY id"),
+            exp(&[(1, 111), (3, 30), (4, 40)]),
+            "delete-other then upsert (N=1 case)"
+        );
+        cases += 1;
+        // DELETE of the SAME key, then DO UPDATE: the row is a fresh
+        // insert, not an update of the tombstoned row.
+        seed(&e);
+        e.explicit_tx_begin(9791);
+        e.execute_in_session("DELETE FROM t WHERE id = 3", 9791)
+            .expect("delete same");
+        e.execute_in_session(
+            "INSERT INTO t VALUES (3, 333) ON CONFLICT (id) DO UPDATE SET v = EXCLUDED.v",
+            9791,
+        )
+        .expect("upsert after delete-same");
+        assert_eq!(
+            rows_text_in(&e, 9791, "SELECT id, v FROM t ORDER BY id"),
+            exp(&[(1, 10), (2, 20), (3, 333), (4, 40)]),
+            "delete-same then upsert inside view (N=1 case)"
+        );
+        e.explicit_tx_rollback(9791);
+        assert_eq!(
+            select_text(&e, "SELECT id, v FROM t ORDER BY id"),
+            exp(&[(1, 10), (2, 20), (3, 30), (4, 40)]),
+            "delete-same then upsert rolled back (N=1 case)"
+        );
+        cases += 1;
+        // DELETE of the same key, then DO NOTHING: must INSERT, not skip.
+        seed(&e);
+        e.explicit_tx_begin(9792);
+        e.execute_in_session("DELETE FROM t WHERE id = 3", 9792)
+            .expect("delete same");
+        e.execute_in_session(
+            "INSERT INTO t VALUES (3, 333) ON CONFLICT (id) DO NOTHING",
+            9792,
+        )
+        .expect("do-nothing upsert after delete-same");
+        e.explicit_tx_commit(9792, None).expect("commit");
+        assert_eq!(
+            select_text(&e, "SELECT id, v FROM t ORDER BY id"),
+            exp(&[(1, 10), (2, 20), (3, 333), (4, 40)]),
+            "delete-same then DO NOTHING must insert (N=1 case)"
+        );
+        cases += 1;
+        // UPDATE of another key, then upsert: the other row's patched
+        // value stays visible, the upserted row updates normally.
+        seed(&e);
+        e.explicit_tx_begin(9793);
+        e.execute_in_session("UPDATE t SET v = 2000 WHERE id = 2", 9793)
+            .expect("update other");
+        e.execute_in_session(
+            "INSERT INTO t VALUES (1, 111) ON CONFLICT (id) DO UPDATE SET v = EXCLUDED.v",
+            9793,
+        )
+        .expect("upsert after update-other");
+        e.explicit_tx_commit(9793, None).expect("commit");
+        assert_eq!(
+            select_text(&e, "SELECT id, v FROM t ORDER BY id"),
+            exp(&[(1, 111), (2, 2000), (3, 30), (4, 40)]),
+            "update-other then upsert (N=1 case)"
+        );
+        cases += 1;
+        // UPDATE of the SAME key, then DO UPDATE upsert.
+        seed(&e);
+        e.explicit_tx_begin(9794);
+        e.execute_in_session("UPDATE t SET v = 555 WHERE id = 1", 9794)
+            .expect("update same");
+        e.execute_in_session(
+            "INSERT INTO t VALUES (1, 999) ON CONFLICT (id) DO UPDATE SET v = EXCLUDED.v",
+            9794,
+        )
+        .expect("upsert after update-same");
+        e.explicit_tx_commit(9794, None).expect("commit");
+        assert_eq!(
+            select_text(&e, "SELECT id, v FROM t ORDER BY id"),
+            exp(&[(1, 999), (2, 20), (3, 30), (4, 40)]),
+            "update-same then upsert (N=1 case)"
+        );
+        cases += 1;
+        // UPDATE of the same key, then DO NOTHING: row exists, skip.
+        seed(&e);
+        e.explicit_tx_begin(9795);
+        e.execute_in_session("UPDATE t SET v = 555 WHERE id = 1", 9795)
+            .expect("update same");
+        e.execute_in_session(
+            "INSERT INTO t VALUES (1, 999) ON CONFLICT (id) DO NOTHING",
+            9795,
+        )
+        .expect("do-nothing after update-same");
+        e.explicit_tx_commit(9795, None).expect("commit");
+        assert_eq!(
+            select_text(&e, "SELECT id, v FROM t ORDER BY id"),
+            exp(&[(1, 555), (2, 20), (3, 30), (4, 40)]),
+            "update-same then DO NOTHING must skip (N=1 case)"
+        );
+        cases += 1;
+        // ROLLBACK TO SAVEPOINT of the DELETE, then DO NOTHING upsert
+        // of that key: the row is back, so the upsert must skip.
+        seed(&e);
+        e.explicit_tx_begin(9796);
+        e.explicit_tx_savepoint(9796, "s1").expect("savepoint");
+        e.execute_in_session("DELETE FROM t WHERE id = 1", 9796)
+            .expect("delete");
+        e.explicit_tx_rollback_to_savepoint(9796, "s1")
+            .expect("rollback to savepoint");
+        e.execute_in_session(
+            "INSERT INTO t VALUES (1, 999) ON CONFLICT (id) DO NOTHING",
+            9796,
+        )
+        .expect("upsert after rollback-to");
+        e.explicit_tx_commit(9796, None).expect("commit");
+        assert_eq!(
+            select_text(&e, "SELECT id, v FROM t ORDER BY id"),
+            exp(&[(1, 10), (2, 20), (3, 30), (4, 40)]),
+            "rollback-to-savepoint of delete then DO NOTHING (N=1 case)"
+        );
+        cases += 1;
+        // Nested savepoints: inner rollback restores id=3 only; id=2
+        // stays deleted.
+        seed(&e);
+        e.explicit_tx_begin(9797);
+        e.explicit_tx_savepoint(9797, "a").expect("sp a");
+        e.execute_in_session("DELETE FROM t WHERE id = 2", 9797)
+            .expect("delete 2");
+        e.explicit_tx_savepoint(9797, "b").expect("sp b");
+        e.execute_in_session("DELETE FROM t WHERE id = 3", 9797)
+            .expect("delete 3");
+        e.explicit_tx_rollback_to_savepoint(9797, "b")
+            .expect("rollback to b");
+        e.execute_in_session(
+            "INSERT INTO t VALUES (3, 999) ON CONFLICT (id) DO NOTHING",
+            9797,
+        )
+        .expect("do-nothing on restored key");
+        e.execute_in_session(
+            "INSERT INTO t VALUES (2, 222) ON CONFLICT (id) DO UPDATE SET v = EXCLUDED.v",
+            9797,
+        )
+        .expect("upsert on still-deleted key");
+        e.explicit_tx_commit(9797, None).expect("commit");
+        assert_eq!(
+            select_text(&e, "SELECT id, v FROM t ORDER BY id"),
+            exp(&[(1, 10), (2, 222), (3, 30), (4, 40)]),
+            "nested savepoints then upserts (N=1 case)"
+        );
+        cases += 1;
+        // Batched upsert above the conflict threshold, with an
+        // earlier DELETE of another key in the same block.
+        e.execute("DROP TABLE IF EXISTS t").expect("drop");
+        e.execute("CREATE TABLE t(id LONG PRIMARY KEY, v LONG)")
+            .expect("create");
+        let mut vals = String::new();
+        for i in 1..=40 {
+            if i > 1 {
+                vals.push_str(", ");
+            }
+            vals.push_str(&format!("({i}, {})", i * 10));
+        }
+        e.execute(&format!("INSERT INTO t VALUES {vals}"))
+            .expect("seed 40");
+        e.explicit_tx_begin(9798);
+        e.execute_in_session("DELETE FROM t WHERE id = 40", 9798)
+            .expect("delete other");
+        let mut up = String::new();
+        for i in 1..=17 {
+            if i > 1 {
+                up.push_str(", ");
+            }
+            up.push_str(&format!("({i}, {})", 100 + i));
+        }
+        up.push_str(", (41, 410)");
+        e.execute_in_session(
+            &format!("INSERT INTO t VALUES {up} ON CONFLICT (id) DO UPDATE SET v = EXCLUDED.v"),
+            9798,
+        )
+        .expect("batched upsert after delete-other");
+        e.explicit_tx_commit(9798, None).expect("commit");
+        let mut want: Vec<(i64, i64)> = (1..=17).map(|i| (i, 100 + i)).collect();
+        want.extend((18..=39).map(|i| (i, i * 10)));
+        want.push((41, 410));
+        assert_eq!(
+            select_text(&e, "SELECT id, v FROM t ORDER BY id"),
+            exp(&want),
+            "batched (>16 conflicts) upsert after delete-other (N=1 case, 40 rows)"
+        );
+        cases += 1;
+        // Composite PK: DELETE of another composite key, then upsert.
+        e.execute("CREATE TABLE ct(a LONG, b LONG, v LONG, PRIMARY KEY (a, b))")
+            .expect("create ct");
+        e.execute("INSERT INTO ct VALUES (1, 1, 10), (2, 2, 20), (3, 3, 30)")
+            .expect("seed ct");
+        e.explicit_tx_begin(9799);
+        e.execute_in_session("DELETE FROM ct WHERE a = 2 AND b = 2", 9799)
+            .expect("delete other composite");
+        e.execute_in_session(
+            "INSERT INTO ct VALUES (1, 1, 111), (4, 4, 444) \
+             ON CONFLICT (a, b) DO UPDATE SET v = EXCLUDED.v",
+            9799,
+        )
+        .expect("composite upsert after delete-other");
+        e.explicit_tx_commit(9799, None).expect("commit");
+        assert_eq!(
+            select_text(&e, "SELECT a, b, v FROM ct ORDER BY a, b"),
+            vec![
+                vec![Some("1".into()), Some("1".into()), Some("111".into())],
+                vec![Some("3".into()), Some("3".into()), Some("30".into())],
+                vec![Some("4".into()), Some("4".into()), Some("444".into())],
+            ],
+            "composite delete-other then upsert (N=1 case)"
+        );
+        cases += 1;
+        // SYMBOL primary key: dirty-key derivation must resolve the
+        // stored symbol at the deleted position.
+        e.execute("CREATE TABLE symt(k SYMBOL PRIMARY KEY, v LONG)")
+            .expect("create symt");
+        e.execute("INSERT INTO symt VALUES ('a', 10), ('b', 20), ('c', 30)")
+            .expect("seed symt");
+        e.explicit_tx_begin(9800);
+        e.execute_in_session("DELETE FROM symt WHERE k = 'b'", 9800)
+            .expect("delete other symbol");
+        e.execute_in_session(
+            "INSERT INTO symt VALUES ('a', 111), ('d', 444) \
+             ON CONFLICT (k) DO UPDATE SET v = EXCLUDED.v",
+            9800,
+        )
+        .expect("symbol upsert after delete-other");
+        e.explicit_tx_commit(9800, None).expect("commit");
+        assert_eq!(
+            select_text(&e, "SELECT k, v FROM symt ORDER BY k"),
+            vec![
+                vec![Some("a".into()), Some("111".into())],
+                vec![Some("c".into()), Some("30".into())],
+                vec![Some("d".into()), Some("444".into())],
+            ],
+            "symbol-pk delete-other then upsert (N=1 case)"
+        );
+        cases += 1;
+        // TIMESTAMPTZ primary key: the stored dirty key is re-tagged
+        // by slice decoding, the proposed key is a plain timestamp;
+        // the gate must still recognise a same-key DELETE (else the
+        // fast path tries to update the tombstoned row).
+        e.execute("CREATE TABLE tzt(ts TIMESTAMPTZ PRIMARY KEY, v LONG)")
+            .expect("create tzt");
+        e.execute(
+            "INSERT INTO tzt VALUES (TIMESTAMPTZ '2024-01-01 00:00:00+00', 10), \
+             (TIMESTAMPTZ '2024-02-02 01:02:03+00', 20)",
+        )
+        .expect("seed tzt");
+        e.explicit_tx_begin(9805);
+        e.execute_in_session("DELETE FROM tzt WHERE v = 10", 9805)
+            .expect("delete same-key tz row");
+        e.execute_in_session(
+            "INSERT INTO tzt VALUES (TIMESTAMPTZ '2024-01-01 00:00:00+00', 777) \
+             ON CONFLICT (ts) DO UPDATE SET v = EXCLUDED.v RETURNING v",
+            9805,
+        )
+        .expect("tzpk upsert after delete-same");
+        e.explicit_tx_commit(9805, None).expect("commit");
+        assert_eq!(
+            select_text(&e, "SELECT v FROM tzt ORDER BY v"),
+            vec![vec![Some("20".into())], vec![Some("777".into())],],
+            "timestamptz-pk delete-same then upsert must insert (N=1 case)"
+        );
+        cases += 1;
+        // DATE primary key: same re-tagging hazard.
+        e.execute("CREATE TABLE dt(d DATE PRIMARY KEY, v LONG)")
+            .expect("create dt");
+        e.execute("INSERT INTO dt VALUES (DATE '2024-01-01', 10), (DATE '2024-02-02', 20)")
+            .expect("seed dt");
+        e.explicit_tx_begin(9806);
+        e.execute_in_session("DELETE FROM dt WHERE v = 10", 9806)
+            .expect("delete same-key date row");
+        e.execute_in_session(
+            "INSERT INTO dt VALUES (DATE '2024-01-01', 777) \
+             ON CONFLICT (d) DO UPDATE SET v = EXCLUDED.v",
+            9806,
+        )
+        .expect("date-pk upsert after delete-same");
+        e.explicit_tx_commit(9806, None).expect("commit");
+        assert_eq!(
+            select_text(&e, "SELECT v FROM dt ORDER BY v"),
+            vec![vec![Some("20".into())], vec![Some("777".into())],],
+            "date-pk delete-same then upsert must insert (N=1 case)"
+        );
+        cases += 1;
+        // Secondary UNIQUE arbiter: scan shape regardless of the
+        // overlay, result must stay correct after a DELETE.
+        e.execute("CREATE TABLE st(id LONG PRIMARY KEY, code LONG, v LONG)")
+            .expect("create st");
+        e.execute("CREATE UNIQUE INDEX st_code_uq ON st (code)")
+            .expect("unique index");
+        e.execute("INSERT INTO st VALUES (1, 10, 100), (2, 20, 200), (3, 30, 300)")
+            .expect("seed st");
+        e.explicit_tx_begin(9801);
+        e.execute_in_session("DELETE FROM st WHERE code = 20", 9801)
+            .expect("delete other secondary");
+        e.execute_in_session(
+            "INSERT INTO st VALUES (9, 10, 999) \
+             ON CONFLICT (code) DO UPDATE SET v = EXCLUDED.v",
+            9801,
+        )
+        .expect("secondary upsert after delete");
+        e.explicit_tx_commit(9801, None).expect("commit");
+        assert_eq!(
+            select_text(&e, "SELECT id, code, v FROM st ORDER BY id"),
+            vec![
+                vec![Some("1".into()), Some("10".into()), Some("999".into())],
+                vec![Some("3".into()), Some("30".into()), Some("300".into())],
+            ],
+            "secondary-arbiter delete then upsert (N=1 case)"
+        );
+        cases += 1;
+        // Dirty-set overflow: more deleted positions than the bound
+        // must fall back to scan classification and stay correct;
+        // a small delete under the bound stays on the fast path.
+        e.execute("CREATE TABLE big(id LONG PRIMARY KEY, v LONG)")
+            .expect("create big");
+        let mut start = 1i64;
+        while start <= 9000 {
+            let end = (start + 999).min(9000);
+            let mut v = String::new();
+            for i in start..=end {
+                if i > start {
+                    v.push_str(", ");
+                }
+                v.push_str(&format!("({i}, {i})"));
+            }
+            e.execute(&format!("INSERT INTO big VALUES {v}"))
+                .expect("seed big");
+            start = end + 1;
+        }
+        e.explicit_tx_begin(9802);
+        e.execute_in_session("DELETE FROM big WHERE id < 9000", 9802)
+            .expect("mass delete overflows the dirty bound");
+        e.execute_in_session(
+            "INSERT INTO big VALUES (9000, 9999) \
+             ON CONFLICT (id) DO UPDATE SET v = EXCLUDED.v",
+            9802,
+        )
+        .expect("upsert after overflowing delete");
+        e.explicit_tx_commit(9802, None).expect("commit");
+        assert_eq!(
+            select_text(&e, "SELECT id, v FROM big"),
+            vec![vec![Some("9000".into()), Some("9999".into())]],
+            "dirty-overflow fallback then upsert (N=1 case, 8999 deleted)"
+        );
+        cases += 1;
+        assert_eq!(cases, 15, "N=15 dirty-overlay upsert cases examined");
+        eprintln!("keyed_upsert_after_delete_update_other_and_same_key_disk N={cases}");
+    }
+
+    #[test]
+    fn keyed_upsert_after_other_key_delete_avoids_full_scan_disk() {
+        let (_d, e) = disk_keyed_engine();
+        e.execute("CREATE TABLE t(id LONG PRIMARY KEY, v LONG)")
+            .expect("create");
+        const N: u64 = 200_000;
+        let mut start = 1u64;
+        while start <= N {
+            let end = (start + 9_999).min(N);
+            let mut vals = String::new();
+            for i in start..=end {
+                if i > start {
+                    vals.push_str(", ");
+                }
+                vals.push_str(&format!("({i}, {i})"));
+            }
+            e.execute(&format!("INSERT INTO t VALUES {vals}"))
+                .expect("seed batch");
+            start = end + 1;
+        }
+        // Warm-up in-block upsert commits, proving the shape.
+        const W: u64 = 9810;
+        e.explicit_tx_begin(W);
+        e.execute_in_session(
+            "INSERT INTO t VALUES (100000, 999) ON CONFLICT (id) \
+             DO UPDATE SET v = EXCLUDED.v",
+            W,
+        )
+        .expect("warm upsert");
+        e.explicit_tx_commit(W, None).expect("warm commit");
+        assert_eq!(
+            select_text(&e, "SELECT v FROM t WHERE id = 100000"),
+            vec![vec![Some("999".into())]],
+            "warm-up upsert landed (N=1 case)"
+        );
+        // Best of 5 rolled-back blocks, each with an earlier DELETE
+        // of another key before the single-key upsert. The whole
+        // block (DELETE + upsert) must stay far below the
+        // full-scan classification cost this gate used to pay for
+        // ANY overlay activity.
+        let mut best = std::time::Duration::MAX;
+        let mut reps = 0usize;
+        for rep in 0..5u64 {
+            let s = 9811 + rep;
+            let t0 = std::time::Instant::now();
+            e.explicit_tx_begin(s);
+            e.execute_in_session("DELETE FROM t WHERE id = 7", s)
+                .expect("timed delete-other");
+            e.execute_in_session(
+                "INSERT INTO t VALUES (100000, 1000) ON CONFLICT (id) \
+                 DO UPDATE SET v = EXCLUDED.v",
+                s,
+            )
+            .expect("timed upsert after delete-other");
+            e.explicit_tx_rollback(s);
+            best = best.min(t0.elapsed());
+            reps += 1;
+        }
+        assert_eq!(reps, 5, "N=5 timed reps examined");
+        eprintln!(
+            "keyed_upsert_after_other_key_delete_avoids_full_scan_disk N={N} reps={reps} \
+             block_best={best:?}"
+        );
+        assert!(
+            best < std::time::Duration::from_millis(100),
+            "in-block DELETE(other) + single-key upsert on a {N}-row keyed \
+             table took {best:?} (best of {reps}); the dirty-key gate must \
+             keep the pk-index path when the deleted key differs"
         );
     }
 
