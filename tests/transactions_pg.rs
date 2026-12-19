@@ -1032,6 +1032,105 @@ async fn session_reads_its_own_staged_rows() {
     server.shutdown().await;
 }
 
+/// Issue #111: inside an explicit transaction, staged rows carry
+/// tagged arena ids. A staged row whose symbol text already exists
+/// committed (the twin) must land in the SAME window partition and
+/// GROUP BY group as the committed rows, while a staged-only symbol
+/// forms its own partition. Grouping by raw id would split the
+/// twin (two `row_number` 1s for AAA); the typed window kernel must
+/// merge through the effective (live) id. `lag` over the float
+/// column additionally covers the identity-order kernel shape.
+#[tokio::test(flavor = "multi_thread")]
+async fn window_partition_merges_staged_twin_symbols() {
+    let (addr, server) = start_server(in_memory_engine()).await;
+    let client = connect(addr).await;
+
+    // Committed rows (plain ids): AAA x2, BBB x1.
+    exec_ok(
+        &client,
+        "INSERT INTO trades VALUES \
+         ('2026-12-11 10:00:00', 'AAA', 1.0, 10), \
+         ('2026-12-11 10:00:01', 'AAA', 2.0, 20), \
+         ('2026-12-11 10:00:02', 'BBB', 3.0, 30)",
+    )
+    .await;
+
+    exec_ok(&client, "BEGIN").await;
+    // Staged twin: 'AAA' already exists committed. Staged-only: 'ZZZ'.
+    exec_ok(
+        &client,
+        "INSERT INTO trades VALUES \
+         ('2026-12-11 10:00:03', 'AAA', 1.5, 15), \
+         ('2026-12-11 10:00:04', 'ZZZ', 0.5, 5)",
+    )
+    .await;
+
+    // row_number over the symbol partition: AAA must be one
+    // partition of three rows (rn 1,2,3 by qty), BBB and ZZZ singletons.
+    let rows = simple_rows(
+        &client,
+        "SELECT sym, qty, row_number() OVER (PARTITION BY sym ORDER BY qty) \
+         FROM trades ORDER BY sym, qty",
+    )
+    .await;
+    let got: Vec<(Option<String>, Option<String>, Option<String>)> = rows
+        .iter()
+        .map(|r| (r[0].clone(), r[1].clone(), r[2].clone()))
+        .collect();
+    assert_eq!(
+        got,
+        vec![
+            (Some("AAA".into()), Some("10".into()), Some("1".into())),
+            (Some("AAA".into()), Some("15".into()), Some("2".into())),
+            (Some("AAA".into()), Some("20".into()), Some("3".into())),
+            (Some("BBB".into()), Some("30".into()), Some("1".into())),
+            (Some("ZZZ".into()), Some("5".into()), Some("1".into())),
+        ],
+        "twin window partitions: {rows:?}"
+    );
+
+    // lag(px) is the float identity-order shape: the twin row's lag
+    // is the committed predecessor within the merged AAA partition.
+    let rows = simple_rows(
+        &client,
+        "SELECT sym, qty, lag(px) OVER (PARTITION BY sym ORDER BY qty) \
+         FROM trades ORDER BY sym, qty",
+    )
+    .await;
+    let lag_of = |qty: &str| -> Option<f64> {
+        rows.iter()
+            .find(|r| r[1].as_deref() == Some(qty))
+            .and_then(|r| r[2].clone())
+            .map(|s| s.parse::<f64>().expect("lag numeric"))
+    };
+    assert_eq!(lag_of("10"), None, "first AAA row lag: {rows:?}");
+    assert_eq!(lag_of("15"), Some(1.0), "twin row lag: {rows:?}");
+    assert_eq!(lag_of("20"), Some(1.5), "merged AAA last row lag: {rows:?}");
+    assert_eq!(lag_of("30"), None, "BBB lag: {rows:?}");
+    assert_eq!(lag_of("5"), None, "ZZZ lag: {rows:?}");
+
+    // Dense GROUP BY over the same dual snapshot merges the twin too.
+    let rows = simple_rows(
+        &client,
+        "SELECT sym, count(*), sum(qty) FROM trades GROUP BY sym ORDER BY sym",
+    )
+    .await;
+    assert_eq!(rows.len(), 3, "groupby groups: {rows:?}");
+    assert_eq!(rows[0][0].as_deref(), Some("AAA"));
+    assert_eq!(rows[0][1].as_deref(), Some("3"), "AAA count: {rows:?}");
+    assert_eq!(rows[0][2].as_deref(), Some("45"), "AAA sum: {rows:?}");
+    assert_eq!(rows[2][0].as_deref(), Some("ZZZ"));
+    assert_eq!(rows[2][1].as_deref(), Some("1"), "ZZZ count: {rows:?}");
+
+    exec_ok(&client, "ROLLBACK").await;
+    assert_eq!(
+        count(&client, "trades").await,
+        3,
+        "rollback discards staged"
+    );
+    server.shutdown().await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn copy_from_in_block_commit_rollback_and_failed_copy() {
     let (addr, server) = start_server(in_memory_engine()).await;

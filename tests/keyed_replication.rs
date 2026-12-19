@@ -273,6 +273,86 @@ fn manual_leader_multirow_upsert_new_symbols() {
     );
 }
 
+/// Batched ON CONFLICT DO UPDATE over manual WAL replication:
+/// a 10,000-row upsert (every row conflicting, brand-new symbols)
+/// lands whole on leader and BOTH followers with identical
+/// contents. The single batched UpdateCommit must apply
+/// deterministically on every node under detached dictionaries.
+#[tokio::test(flavor = "multi_thread")]
+async fn manual_batched_upsert_10000_rows_converges_on_three_nodes() {
+    let secret = b"keyed-batch-upsert-secret".to_vec();
+    let ldir = tempfile::tempdir().expect("ldir");
+    let r1dir = tempfile::tempdir().expect("r1dir");
+    let r2dir = tempfile::tempdir().expect("r2dir");
+
+    let (leader, lstate) = repl_engine(ldir.path(), Role::Leader, "leader");
+    ok(
+        &leader,
+        "CREATE TABLE t (id LONG PRIMARY KEY, v LONG, s SYMBOL)",
+    );
+    for b0 in (0..10_000).step_by(2000) {
+        let vals: Vec<String> = (b0..b0 + 2000)
+            .map(|i| format!("({i},{i},'old{i}')"))
+            .collect();
+        ok(&leader, &format!("INSERT INTO t VALUES {}", vals.join(",")));
+    }
+    let leader_node = serve(Arc::clone(&leader), Arc::clone(&lstate), &secret, None).await;
+    let laddr = leader_node.repl_addr().unwrap().to_string();
+
+    let (f1, f1state) = repl_engine(r1dir.path(), Role::Replica, "replica1");
+    assert!(f1state.set_leader_addr(Some(laddr.clone())).is_ok());
+    let _f1node = serve(
+        Arc::clone(&f1),
+        Arc::clone(&f1state),
+        &secret,
+        Some(laddr.clone()),
+    )
+    .await;
+    let (f2, f2state) = repl_engine(r2dir.path(), Role::Replica, "replica2");
+    assert!(f2state.set_leader_addr(Some(laddr.clone())).is_ok());
+    let _f2node = serve(
+        Arc::clone(&f2),
+        Arc::clone(&f2state),
+        &secret,
+        Some(laddr.clone()),
+    )
+    .await;
+    wait_seq(&f1state, lstate.applied_seq(), "follower1 preload");
+    wait_seq(&f2state, lstate.applied_seq(), "follower2 preload");
+
+    // One 10,000-row statement: every row conflicts and takes a
+    // brand-new symbol through the detached dictionary.
+    let vals: Vec<String> = (0..10_000)
+        .map(|i| format!("({i},{},'new{i}')", 1_000_000 + i))
+        .collect();
+    ok(
+        &leader,
+        &format!(
+            "INSERT INTO t VALUES {} ON CONFLICT (id) DO UPDATE \
+             SET v = EXCLUDED.v, s = EXCLUDED.s",
+            vals.join(",")
+        ),
+    );
+    wait_seq(&f1state, lstate.applied_seq(), "follower1 batched upsert");
+    wait_seq(&f2state, lstate.applied_seq(), "follower2 batched upsert");
+
+    let want: Vec<Vec<Value>> = (0..10_000)
+        .map(|i| vec![l(i), l(1_000_000 + i), Value::Text(format!("new{i}"))])
+        .collect();
+    let got = rows(&leader, "SELECT id, v, s FROM t ORDER BY id");
+    assert_eq!(got, want, "leader contents after batched upsert");
+    assert_eq!(
+        rows(&f1, "SELECT id, v, s FROM t ORDER BY id"),
+        want,
+        "follower1 must converge identically after the batched upsert"
+    );
+    assert_eq!(
+        rows(&f2, "SELECT id, v, s FROM t ORDER BY id"),
+        want,
+        "follower2 must converge identically after the batched upsert"
+    );
+}
+
 /// Manual failover: the promoted follower's PRIMARY KEY index —
 /// rebuilt purely from applied WAL state — keeps rejecting
 /// duplicates without the old leader.
