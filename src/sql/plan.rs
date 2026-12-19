@@ -6891,13 +6891,19 @@ fn plan_on_conflict(
             has_target = true;
             if !pk_names.is_empty() && cname.eq_ignore_ascii_case(&pk_constraint) {
                 arbiter_indexes = indexes_of(&pk_names);
-            } else if let Some(def) = unique_defs
+            } else if let Some(uq) = handle
+                .enforcement()
+                .uniques
                 .iter()
-                .find(|d| d.name.eq_ignore_ascii_case(&cname))
+                .find(|u| u.name.eq_ignore_ascii_case(&cname))
             {
-                // A UNIQUE constraint (its backing unique index carries
-                // the constraint name) is a valid arbiter by name.
-                arbiter_indexes = indexes_of(&def.columns);
+                // A declared UNIQUE constraint (table- or column-level;
+                // its backing unique index carries the constraint name)
+                // is a valid arbiter by name. A standalone CREATE
+                // UNIQUE INDEX name is NOT a constraint: PostgreSQL
+                // raises 42704 there (verified on PG 18.7), so index
+                // definitions are deliberately not consulted here.
+                arbiter_indexes = indexes_of(&uq.columns.clone());
             } else {
                 // PostgreSQL: `constraint "x" for table "t" does not
                 // exist`, SQLSTATE 42704 (not the 42P10 used when a

@@ -2525,6 +2525,12 @@ fn map_engine_error(e: &EngineError) -> ErrorInfo {
         EngineError::TypeError(msg) if msg.contains("more than one row returned by a subquery") => {
             "21000"
         }
+        // ON CONFLICT DO UPDATE affecting one row twice (21000).
+        EngineError::TypeError(msg)
+            if msg == "ON CONFLICT DO UPDATE command cannot affect row a second time" =>
+        {
+            "21000"
+        }
         EngineError::TypeError(msg)
             if msg.starts_with("invalid input syntax for type json")
                 || (msg.starts_with("invalid ") && msg.contains(" literal:")) =>

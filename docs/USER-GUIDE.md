@@ -981,10 +981,16 @@ Unqualified column references in `DO UPDATE` mean the existing
 reports inserted and updated rows merged in input order;
 `rows_affected` counts inserted + updated rows (a `DO UPDATE`
 whose `WHERE` is false counts neither). Within one batch,
-`DO NOTHING` keeps the first occurrence and skips later duplicates;
-`DO UPDATE` meeting the same key twice in one batch errors
-(`23505` shape; PostgreSQL words this "cannot affect row a second
-time"). An optional insert alias (`INSERT INTO t AS x …`, or the
+`DO NOTHING` keeps the first occurrence and skips later duplicates.
+For `DO UPDATE`, a repeated arbiter key follows the `WHERE` that
+decides whether the row is updated, as in PostgreSQL: occurrences
+whose `WHERE` does not hold leave the row untouched, so a later
+occurrence of the same key may still update it; once an occurrence
+has updated the row — or the row was inserted by this same
+statement — any later occurrence of that key fails the whole
+statement with `21000` ("ON CONFLICT DO UPDATE command cannot
+affect row a second time"), whatever its own `WHERE` says. An
+optional insert alias (`INSERT INTO t AS x …`, or the
 bare form `INSERT INTO t x …`) qualifies target references in the
 `DO UPDATE` clause, its `WHERE`, and `RETURNING`.
 

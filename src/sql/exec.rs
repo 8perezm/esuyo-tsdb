@@ -17817,6 +17817,16 @@ fn execute_insert_on_conflict(
     }
     let mut actions: Vec<Action> = Vec::with_capacity(proposed_rows.len());
     let mut batch_seen: std::collections::HashSet<Vec<u8>> = std::collections::HashSet::new();
+    // Fast-path DO UPDATE second-occurrence tracking (PG semantics):
+    // keys inserted by an earlier proposed row, and keys of existing
+    // rows an earlier occurrence actually updated (WHERE held). A
+    // later occurrence of either errors 21000 whatever its own WHERE
+    // says; WHERE-skipped earlier occurrences do not count, so a
+    // false-then-true pair updates on the second occurrence.
+    let mut do_update_inserted: std::collections::HashSet<Vec<u8>> =
+        std::collections::HashSet::new();
+    let mut do_update_updated: std::collections::HashSet<Vec<u8>> =
+        std::collections::HashSet::new();
     let mut any_update = false;
     // Phase-1 captures for the batched Phase-2 path (indexed by
     // proposed row): the existing row, the evaluated new values and
@@ -17937,7 +17947,13 @@ fn execute_insert_on_conflict(
             .iter()
             .map(|_| std::collections::HashSet::new())
             .collect();
-        let mut batch_arbiter_seen: std::collections::HashSet<Vec<u8>> =
+        // Arbiter keys of pre-existing rows this statement has
+        // already updated (their DO UPDATE WHERE held). A later
+        // occurrence of such a key errors (21000) regardless of its
+        // own WHERE; a key whose earlier occurrences were all
+        // WHERE-skipped may still be updated by a later one
+        // (PostgreSQL semantics, verified on PG 18.7).
+        let mut arbiter_updated: std::collections::HashSet<Vec<u8>> =
             std::collections::HashSet::new();
         for (i, proposed) in proposed_rows.iter().enumerate() {
             check_token(cancel)?;
@@ -17998,10 +18014,18 @@ fn execute_insert_on_conflict(
                     let ai = arbiter_constraint.expect("DO UPDATE requires an arbiter");
                     let arbiter_key = keys[ai].clone();
                     if let Some(k) = &arbiter_key {
-                        if !batch_arbiter_seen.insert(k.clone()) {
-                            // Same arbiter key twice in one statement
-                            // (fast-path parity): unique-violation shape.
-                            return Err(constraint_violation(ai));
+                        // Second occurrence of an arbiter key this
+                        // statement already affected: inserted by an
+                        // earlier proposed row, or updated by an
+                        // earlier occurrence whose WHERE held. Both
+                        // error 21000 whatever this occurrence's WHERE
+                        // says (PG 18.7 verified). Earlier
+                        // WHERE-skipped occurrences do not count.
+                        if batch_inserted[ai].contains(k) || arbiter_updated.contains(k) {
+                            return Err(Error::TypeError(
+                                "ON CONFLICT DO UPDATE command cannot affect row a second time"
+                                    .into(),
+                            ));
                         }
                     }
                     let arbiter_existing = arbiter_key
@@ -18018,22 +18042,33 @@ fn execute_insert_on_conflict(
                             dict: dict.as_ref(),
                             now_ns,
                         };
-                        let mut new_values: Vec<(usize, Value)> =
-                            Vec::with_capacity(assignments.len());
-                        for (col_idx, e) in assignments {
-                            let sub = super::keyed::substitute_excluded(e, n, proposed);
-                            let sub = super::keyed::substitute_excluded(&sub, 0, existing_row);
-                            let vector = eval_expr(&sub, &chunk)?;
-                            new_values.push((*col_idx, vector.get_value(0, dict)));
-                        }
-                        captured_new[i] = Some(new_values);
-                        captured_existing[i] = Some(existing_row.clone());
-                        if let Some(w) = where_expr {
+                        // WHERE first: PostgreSQL evaluates the SET
+                        // assignments only for a row the WHERE lets
+                        // through (a WHERE-false row's SET is never
+                        // evaluated — a division by zero there does
+                        // not fire).
+                        let where_ok = if let Some(w) = where_expr {
                             let sub = super::keyed::substitute_excluded(w, n, proposed);
                             let sub = super::keyed::substitute_excluded(&sub, 0, existing_row);
-                            captured_where[i] = Some(eval_bool_literal_expr(&sub, dict, now_ns)?);
+                            eval_bool_literal_expr(&sub, dict, now_ns)?
                         } else {
-                            captured_where[i] = Some(true);
+                            true
+                        };
+                        captured_where[i] = Some(where_ok);
+                        captured_existing[i] = Some(existing_row.clone());
+                        if where_ok {
+                            if let Some(k) = &arbiter_key {
+                                arbiter_updated.insert(k.clone());
+                            }
+                            let mut new_values: Vec<(usize, Value)> =
+                                Vec::with_capacity(assignments.len());
+                            for (col_idx, e) in assignments {
+                                let sub = super::keyed::substitute_excluded(e, n, proposed);
+                                let sub = super::keyed::substitute_excluded(&sub, 0, existing_row);
+                                let vector = eval_expr(&sub, &chunk)?;
+                                new_values.push((*col_idx, vector.get_value(0, dict)));
+                            }
+                            captured_new[i] = Some(new_values);
                         }
                         actions.push(Action::Update(i));
                         continue;
@@ -18107,17 +18142,22 @@ fn execute_insert_on_conflict(
                     assignments,
                     where_expr,
                 } => {
-                    if dup_in_batch {
-                        // PostgreSQL: "ON CONFLICT DO UPDATE command
-                        // cannot affect row a second time" (21000); this
-                        // engine surfaces the unique-violation shape.
-                        return Err(super::keyed::unique_violation_named(
-                            &handle.pk_constraint_name(),
-                            &pk_names,
+                    // PostgreSQL: "ON CONFLICT DO UPDATE command
+                    // cannot affect row a second time" (21000) when
+                    // this key was already inserted by an earlier
+                    // proposed row, or already updated by an earlier
+                    // occurrence whose WHERE held — whatever this
+                    // occurrence's own WHERE says. Earlier
+                    // WHERE-skipped occurrences leave the row
+                    // untouched and do not count.
+                    if do_update_inserted.contains(&key) || do_update_updated.contains(&key) {
+                        return Err(Error::TypeError(
+                            "ON CONFLICT DO UPDATE command cannot affect row a second time".into(),
                         ));
                     }
-                    batch_seen.insert(key.clone());
+                    let _ = dup_in_batch;
                     if !is_conflict(&key) {
+                        do_update_inserted.insert(key.clone());
                         actions.push(Action::Inserted(i));
                         continue;
                     }
@@ -18170,21 +18210,30 @@ fn execute_insert_on_conflict(
                         dict: dict.as_ref(),
                         now_ns,
                     };
-                    let mut new_values: Vec<(usize, Value)> = Vec::with_capacity(assignments.len());
-                    for (col_idx, e) in assignments {
-                        let sub = super::keyed::substitute_excluded(e, n, proposed);
-                        let sub = super::keyed::substitute_excluded(&sub, 0, &existing_row);
-                        let vector = eval_expr(&sub, &chunk)?;
-                        new_values.push((*col_idx, vector.get_value(0, dict)));
-                    }
-                    captured_new[i] = Some(new_values);
-                    captured_existing[i] = Some(existing_row.clone());
-                    if let Some(w) = where_expr {
+                    // WHERE first (scan-path parity): a WHERE-false
+                    // occurrence neither evaluates its SET clause nor
+                    // counts as affecting the row for a later
+                    // occurrence of the same key.
+                    let where_ok = if let Some(w) = where_expr {
                         let sub = super::keyed::substitute_excluded(w, n, proposed);
                         let sub = super::keyed::substitute_excluded(&sub, 0, &existing_row);
-                        captured_where[i] = Some(eval_bool_literal_expr(&sub, dict, now_ns)?);
+                        eval_bool_literal_expr(&sub, dict, now_ns)?
                     } else {
-                        captured_where[i] = Some(true);
+                        true
+                    };
+                    captured_where[i] = Some(where_ok);
+                    captured_existing[i] = Some(existing_row.clone());
+                    if where_ok {
+                        do_update_updated.insert(key.clone());
+                        let mut new_values: Vec<(usize, Value)> =
+                            Vec::with_capacity(assignments.len());
+                        for (col_idx, e) in assignments {
+                            let sub = super::keyed::substitute_excluded(e, n, proposed);
+                            let sub = super::keyed::substitute_excluded(&sub, 0, &existing_row);
+                            let vector = eval_expr(&sub, &chunk)?;
+                            new_values.push((*col_idx, vector.get_value(0, dict)));
+                        }
+                        captured_new[i] = Some(new_values);
                     }
                     actions.push(Action::Update(i));
                 }
