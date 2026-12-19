@@ -1587,6 +1587,76 @@ impl crate::Engine {
         Ok(())
     }
 
+    /// True when the live tombstone/update overlay on this partition
+    /// was committed by a log record AFTER `record_seq`. A lagging
+    /// checkpoint can persist an `applied_seq` behind commits whose
+    /// files already landed (crash inside the commit's checkpoint
+    /// persist), so a restart replays intervening records against a
+    /// tree that already contains their successors' effects. A
+    /// seal-performing replay at such a position (the inline seal in
+    /// `close_partition_date`, vacuum-on-seal included) would consume
+    /// the later overlay and publish a generation the first apply at
+    /// this log position never produced — breaking the positional
+    /// idempotence every later replayed record (compress fences,
+    /// tombstone positions) depends on. Unpackaged or purged history
+    /// proves nothing and reports false (the pre-existing path).
+    fn overlay_commits_after(
+        &self,
+        handle: &crate::sql::catalog::TableHandle,
+        table: &str,
+        date: Date,
+        record_seq: u64,
+    ) -> bool {
+        fn commits_txid(kind: &RecordKind, table: &str, txids: &[u64]) -> bool {
+            match kind {
+                RecordKind::TxDmlCommit(c) => {
+                    txids.contains(&c.txid) && c.tables.iter().any(|t| t.table == table)
+                }
+                RecordKind::DeleteCommit { txid, table: t, .. }
+                | RecordKind::UpdateCommit { txid, table: t, .. }
+                | RecordKind::TxCommit { txid, table: t, .. }
+                | RecordKind::DeleteCommitMarker { txid, table: t, .. } => {
+                    t == table && txids.contains(txid)
+                }
+                RecordKind::Batch { entries } => {
+                    entries.iter().any(|e| commits_txid(e, table, txids))
+                }
+                _ => false,
+            }
+        }
+        let Ok(snap) = handle.disk_snapshot(date) else {
+            return false;
+        };
+        let mut txids: Vec<u64> = Vec::new();
+        if let Some(d) = &snap.deleted {
+            if d.deleted_count > 0 {
+                txids.push(d.txid);
+            }
+        }
+        if let Some(u) = &snap.updated {
+            txids.push(u.txid);
+        }
+        if txids.is_empty() {
+            return false;
+        }
+        let Some(state) = self.replication() else {
+            return false;
+        };
+        let Some(wal) = state.wal() else {
+            return false;
+        };
+        let last = wal.last_seq();
+        if last <= record_seq {
+            return false;
+        }
+        (record_seq + 1..=last).any(|seq| {
+            wal.read_at(seq)
+                .ok()
+                .flatten()
+                .is_some_and(|r| commits_txid(&r.kind, table, &txids))
+        })
+    }
+
     /// Apply one record kind; returns publish targets
     /// `(handle, date, visible_rows)` for the caller to publish once
     /// the WHOLE record succeeded (see `apply_log_record_inner`).
@@ -1996,6 +2066,15 @@ impl crate::Engine {
                         eprintln!(
                             "[repl] skipping ClosePartition for {table:?} at {date}: invalid cluster column"
                         );
+                    } else if self.overlay_commits_after(&handle, table, *date, record_seq) {
+                        // Replay behind disk state (see
+                        // `overlay_commits_after`): the first apply
+                        // of this close sealed with no overlay live,
+                        // so the seal part must not vacuum-filter the
+                        // later commits' tombstones now. Flush and
+                        // mark closed only; the later records replay
+                        // positionally against the untouched body.
+                        handle.close_partition_date_no_seal(*date)?;
                     } else {
                         handle.close_partition_date(*date)?;
                     }
@@ -9226,6 +9305,97 @@ mod tests {
             post,
             "seal/vacuum tombstone supersession must fence",
         );
+    }
+
+    /// Regression: a crash after a delete/update commit's
+    /// tombstone files land but before its checkpoint persists `applied_seq`
+    /// leaves the persisted floor behind the COMPRESS-time
+    /// `ClosePartition`. Restart replay re-applies that close
+    /// against a tree already carrying the commit's tombstones: the
+    /// close's inline seal vacuum-filtered them into a new
+    /// generation, and the following `CompressPartition` replay
+    /// fail-stopped on the survivor shape. The close replay must
+    /// reproduce its first apply (no overlay was live then): flush
+    /// and mark closed only, leaving the compressed body for the
+    /// compress record's idempotent skip and the commit's positional
+    /// re-apply. Fails on the pre-fix tree at the compress record.
+    #[test]
+    fn close_replay_skips_seal_over_future_tombstones() {
+        let (_dir, root, engine, date, _source, post) = compress_replay_setup();
+        // Plain DELETE/UPDATE commits stand in for the explicit-tx
+        // TxDmlCommit of the field sequence: both are overlay commits
+        // whose checkpoint is the only thing certifying the COMPRESS
+        // seq, and both sides of the replay see the same records.
+        engine
+            .execute("DELETE FROM cap WHERE px = 2.0")
+            .expect("delete");
+        engine
+            .execute("UPDATE cap SET px = px + 10.0 WHERE px = 1.0")
+            .expect("update");
+        crate::bg_seal::wait_all_settled(&root);
+        crate::bg_vacuum::wait_all_settled(&root);
+
+        let state = engine.replication().expect("repl state");
+        let wal = state.wal().expect("wal");
+        let last = wal.last_seq();
+        fn find_close(kind: &RecordKind, date: Date) -> bool {
+            match kind {
+                RecordKind::ClosePartition { table, date: d } => table == "cap" && *d == date,
+                RecordKind::Batch { entries } => entries.iter().any(|e| find_close(e, date)),
+                _ => false,
+            }
+        }
+        let mut close_seq = None;
+        for seq in 1..=last {
+            let rec = wal.read_at(seq).expect("read").expect("record");
+            if find_close(&rec.kind, date) {
+                close_seq = Some(seq);
+                break;
+            }
+        }
+        let close_seq = close_seq.expect("COMPRESS must log a ClosePartition");
+
+        // Crash floor: the TxDmlCommit checkpoint never persisted.
+        state
+            .force_set_applied_persisted(close_seq - 1)
+            .expect("crash floor");
+        for seq in close_seq..=last {
+            let rec = wal.read_at(seq).expect("read").expect("record");
+            engine
+                .apply_log_record(&rec)
+                .unwrap_or_else(|e| panic!("replay of seq {seq} must succeed: {e}"));
+        }
+        crate::bg_seal::wait_all_settled(&root);
+        crate::bg_vacuum::wait_all_settled(&root);
+
+        let handle = engine.lookup_table("cap").expect("handle");
+        assert_eq!(
+            handle.current_layout_desc_for_date(date).expect("layout"),
+            post,
+            "replay must not publish a survivor generation"
+        );
+        assert!(
+            handle.is_closed(date),
+            "close replay must still mark closed"
+        );
+        match engine
+            .execute("SELECT px FROM cap ORDER BY ts")
+            .expect("query")
+        {
+            crate::QueryResult::Rows(rs) => {
+                let got: Vec<Option<String>> = rs
+                    .to_text_rows()
+                    .into_iter()
+                    .map(|r| r.into_iter().next().flatten())
+                    .collect();
+                assert_eq!(
+                    got,
+                    vec![Some("11".to_string()), Some("3".to_string())],
+                    "tombstone consumed once, update applied exactly once"
+                );
+            }
+            other => panic!("expected rows, got {other:?}"),
+        }
     }
 
     /// A second compress with different parameters (different codec
