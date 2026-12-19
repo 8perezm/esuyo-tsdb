@@ -136,6 +136,12 @@ static ALTER_PUBLISH_PAUSE_RELEASE: std::sync::atomic::AtomicBool =
 #[cfg(test)]
 static ALTER_PUBLISH_PAUSE_TABLE: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
 
+/// Serializes the pause-hook tests (BEGIN/gather races below): the pause
+/// statics are process-global, so two paused publishes at once would
+/// steal each other's arming. Hold for a whole test.
+#[cfg(test)]
+pub(crate) static ALTER_PUBLISH_PAUSE_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 #[cfg(test)]
 pub(crate) fn arm_alter_publish_pause_for(table: &str) {
     ALTER_PUBLISH_PAUSE_RELEASE.store(false, Ordering::SeqCst);
@@ -5482,6 +5488,7 @@ mod tombstone_carry_tests {
     fn alter_publish_vs_begin_catalog_publish_order_no_deadlock() {
         use std::sync::Arc;
 
+        let _serialize = crate::lock(&ALTER_PUBLISH_PAUSE_TEST_LOCK);
         let dir = tempfile::tempdir().expect("tempdir");
         let root = dir.path().join("db");
         let engine = Arc::new(crate::Engine::open(&root).expect("open"));
@@ -5556,6 +5563,106 @@ mod tombstone_carry_tests {
             text_rows(&engine, "SELECT n, c FROM t ORDER BY n"),
             vec![vec![Some("1".into()), None], vec![Some("2".into()), None],],
             "ALTER published exactly once, rows intact"
+        );
+    }
+
+    /// Round-2 regression: the catalog-view gather behind
+    /// `SELECT ... FROM esuyo_table_info` used to hold the catalog
+    /// read lock across `row_count_total()` / `partition_count()`,
+    /// which take the publish gate (read) — the same inversion as
+    /// BEGIN, reachable from any client catalog query while an ALTER
+    /// publishes. Same paused publish as the BEGIN test above; N =
+    /// catalog `try_write` polls while the gather thread is at its
+    /// blocking point. Fixed: clone handles, drop the guard, count
+    /// (re-resolving a handle retired by the swap), so the catalog
+    /// stays free and the count comes from the live handle.
+    #[test]
+    fn alter_publish_vs_gather_table_info_catalog_publish_order_no_deadlock() {
+        use std::sync::Arc;
+
+        let _serialize = crate::lock(&ALTER_PUBLISH_PAUSE_TEST_LOCK);
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().join("db");
+        let engine = Arc::new(crate::Engine::open(&root).expect("open"));
+        engine
+            .execute("CREATE TABLE tg (ts TIMESTAMP, n LONG)")
+            .expect("create");
+        engine
+            .execute("INSERT INTO tg VALUES ('2026-12-11 10:00:00', 1), ('2026-12-11 11:00:00', 2)")
+            .expect("insert");
+        let before = crate::sql::catalog_meta::gather_table_info(&engine);
+        assert_eq!(
+            before.iter().find(|r| r.table == "tg").map(|r| r.row_count),
+            Some(2),
+            "sanity count before the paused publish"
+        );
+
+        arm_alter_publish_pause_for("tg");
+        let alter_engine = Arc::clone(&engine);
+        let (alter_tx, alter_rx) = std::sync::mpsc::channel();
+        let alter_thread = std::thread::spawn(move || {
+            let r = alter_engine.execute("ALTER TABLE tg ADD COLUMN c LONG");
+            let _ = alter_tx.send(r.map(|_| ()));
+        });
+        let waited = std::time::Instant::now();
+        while !alter_publish_pause_reached() {
+            assert!(
+                waited.elapsed() < std::time::Duration::from_secs(20),
+                "ALTER publish pause never reached"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+
+        let gather_engine = Arc::clone(&engine);
+        let (gather_tx, gather_rx) = std::sync::mpsc::channel();
+        let gather_thread = std::thread::spawn(move || {
+            let rows = crate::sql::catalog_meta::gather_table_info(&gather_engine);
+            let got = rows
+                .iter()
+                .find(|r| r.table == "tg")
+                .map(|r| (r.row_count, r.partition_count));
+            let _ = gather_tx.send(got);
+        });
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        let mut polls: u64 = 0;
+        let mut catalog_free = false;
+        let probe_start = std::time::Instant::now();
+        while probe_start.elapsed() < std::time::Duration::from_secs(2) {
+            polls += 1;
+            match engine.catalog().try_write() {
+                Ok(_guard) => {
+                    catalog_free = true;
+                    break;
+                }
+                Err(_) => std::thread::sleep(std::time::Duration::from_millis(10)),
+            }
+        }
+        eprintln!(
+            "alter_publish_vs_gather: catalog try_write polls N={polls} catalog_free={catalog_free}"
+        );
+
+        release_alter_publish_pause();
+        let alter_result = alter_rx
+            .recv_timeout(std::time::Duration::from_secs(20))
+            .expect(
+                "ALTER publish deadlocked against catalog gather (catalog/publish lock inversion)",
+            );
+        alter_result.expect("ALTER executes after release");
+        let gathered = gather_rx
+            .recv_timeout(std::time::Duration::from_secs(20))
+            .expect(
+                "catalog gather deadlocked against ALTER publish (catalog/publish lock inversion)",
+            );
+        let _ = alter_thread.join();
+        let _ = gather_thread.join();
+        assert!(
+            catalog_free,
+            "gather held the catalog lock across the publish-gate wait (N={polls} polls)"
+        );
+        assert_eq!(
+            gathered.map(|(n, _)| n),
+            Some(2),
+            "gather must count the live handle after the swap, not 0 off the retired clone"
         );
     }
 }

@@ -1250,7 +1250,27 @@ impl crate::Engine {
         };
         let mut live_at_begin = BTreeMap::new();
         for (name, handle) in handles {
-            live_at_begin.insert(name, handle.row_count_total());
+            // A swap racing the count retires the cloned handle, whose
+            // publish-gate reads then fail (count 0). Re-resolve the
+            // live handle by name and recount on it so the recorded
+            // estimate stays the live count; a table dropped in the
+            // race keeps the 0. Bounded: three attempts cover a
+            // retried swap without pinning BEGIN behind repeated DDL.
+            let mut handle = handle;
+            let mut count = 0usize;
+            for _ in 0..3 {
+                if handle.is_retired() {
+                    match self.lookup_table(&name) {
+                        Ok(fresh) => handle = fresh,
+                        Err(_) => break,
+                    }
+                }
+                count = handle.row_count_total();
+                if !handle.is_retired() {
+                    break;
+                }
+            }
+            live_at_begin.insert(name, count);
         }
         let mut map = self.explicit_txs_lock();
         let st = map.entry(session_id).or_default();
@@ -4732,6 +4752,79 @@ mod tests {
                 vec![Some("9".into()), Some("INSN9".into())],
             ],
         );
+    }
+
+    /// Live-count semantics under a racing ALTER swap: BEGIN clones
+    /// the handles, drops the catalog guard, then counts. If the
+    /// ALTER publish (paused at its gate via the schema_alter hook)
+    /// swaps and retires the cloned handle while the count waits on
+    /// the publish gate, the recorded count must come from the live
+    /// handle — not 0 read off the retired clone (`live_at_begin`
+    /// feeds ROLLBACK's `n_live_tup` correction). N/A deadlock-wise:
+    /// catalog stays free throughout (asserted by the schema_alter
+    /// BEGIN race test); this test pins the count value.
+    #[test]
+    fn begin_live_count_survives_concurrent_alter_swap() {
+        use std::sync::Arc;
+
+        let _serialize = crate::lock(&crate::schema_alter::ALTER_PUBLISH_PAUSE_TEST_LOCK);
+        let dir = tempfile::tempdir().expect("tx dir");
+        let engine = Arc::new(crate::Engine::open(dir.path()).expect("open"));
+        engine
+            .execute("CREATE TABLE tb (ts TIMESTAMP, n LONG)")
+            .expect("create");
+        engine
+            .execute("INSERT INTO tb VALUES ('2026-12-11 10:00:00', 1), ('2026-12-11 11:00:00', 2)")
+            .expect("insert");
+
+        crate::schema_alter::arm_alter_publish_pause_for("tb");
+        let alter_engine = Arc::clone(&engine);
+        let (alter_tx, alter_rx) = std::sync::mpsc::channel();
+        let alter_thread = std::thread::spawn(move || {
+            let r = alter_engine.execute("ALTER TABLE tb ADD COLUMN c LONG");
+            let _ = alter_tx.send(r.map(|_| ()));
+        });
+        let waited = std::time::Instant::now();
+        while !crate::schema_alter::alter_publish_pause_reached() {
+            assert!(
+                waited.elapsed() < std::time::Duration::from_secs(20),
+                "ALTER publish pause never reached"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+
+        const S: u64 = 424_243;
+        let begin_engine = Arc::clone(&engine);
+        let (begin_tx, begin_rx) = std::sync::mpsc::channel();
+        let begin_thread = std::thread::spawn(move || {
+            begin_engine.explicit_tx_begin(S);
+            let _ = begin_tx.send(());
+        });
+        // Let BEGIN clone + reach the publish-gate wait in its count.
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        crate::schema_alter::release_alter_publish_pause();
+        alter_rx
+            .recv_timeout(std::time::Duration::from_secs(20))
+            .expect("ALTER deadlocked against BEGIN")
+            .expect("alter ok");
+        begin_rx
+            .recv_timeout(std::time::Duration::from_secs(20))
+            .expect("BEGIN deadlocked against ALTER");
+        let _ = alter_thread.join();
+        let _ = begin_thread.join();
+
+        let recorded = {
+            let map = engine.explicit_txs_lock();
+            map.get(&S)
+                .and_then(|st| st.live_at_begin.get("tb").copied())
+        };
+        eprintln!("begin_live_count: live_at_begin[tb]={recorded:?} (expect Some(2))");
+        assert_eq!(
+            recorded,
+            Some(2),
+            "BEGIN live count must come from the live handle after the swap, not 0 off the retired clone"
+        );
+        engine.explicit_tx_rollback(S);
     }
 
     /// Batched ON CONFLICT DO UPDATE (more conflicts than the
