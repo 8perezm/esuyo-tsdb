@@ -1824,11 +1824,85 @@ impl Engine {
     /// before the general parser: moves are NODE-LOCAL and must
     /// never enter the WAL/Raft log, so they are handled here and
     /// never reach `execute_parsed`.
+    /// Privilege gate for tier statements, which are handled ahead of
+    /// the planner and therefore never pass through `authorize()`.
+    /// `SHOW TIERS` and `SET TIER POLICY` are superuser-only (they
+    /// disclose or change global placement); `MOVE PARTITION` needs
+    /// the owner of every table holding that date (superuser when no
+    /// table does); `MOVE PARTITIONS ... TABLE t` needs the owner of
+    /// `t`; the unfiltered age form is superuser-only. Denials are
+    /// `Error::PermissionDenied` (42501), checked before any layout
+    /// change. Unregistered embedded callers keep the historical
+    /// bootstrap-superuser semantics (enforcement inactive), exactly
+    /// as for planner-checked statements.
+    fn require_tier_statement_privileges(
+        &self,
+        stmt: &crate::tiering::TierStatement,
+    ) -> Result<()> {
+        let ident = roles::current_identity();
+        if !self.enforcement_active(&ident) {
+            return Ok(());
+        }
+        match stmt {
+            crate::tiering::TierStatement::ShowTiers => {
+                self.require_superuser(&ident, "show tiers")
+            }
+            crate::tiering::TierStatement::SetPolicy(_) => {
+                self.require_superuser(&ident, "set tier policy")
+            }
+            crate::tiering::TierStatement::MovePartition { date, .. } => {
+                if ident.superuser {
+                    return Ok(());
+                }
+                let mut tables: Vec<String> = Vec::new();
+                {
+                    let catalog = self
+                        .catalog()
+                        .read()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    for handle in catalog.values() {
+                        if handle.is_in_memory() {
+                            continue;
+                        }
+                        if handle.list_dates()?.contains(date) {
+                            tables.push(handle.name().to_string());
+                        }
+                    }
+                }
+                if tables.is_empty() {
+                    return self.require_superuser(&ident, "move partition");
+                }
+                for t in &tables {
+                    self.require_owner(&ident, t, t)?;
+                }
+                Ok(())
+            }
+            crate::tiering::TierStatement::MoveOlderThan { table: Some(t), .. } => {
+                let canonical = {
+                    let catalog = self
+                        .catalog()
+                        .read()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    catalog
+                        .get(t)
+                        .or_else(|| catalog.get(&t.to_ascii_lowercase()))
+                        .map(|h| h.name().to_string())
+                };
+                let t = canonical.as_deref().unwrap_or(t);
+                self.require_owner(&ident, t, t)
+            }
+            crate::tiering::TierStatement::MoveOlderThan { table: None, .. } => {
+                self.require_superuser(&ident, "move partitions without a TABLE filter")
+            }
+        }
+    }
+
     fn try_tier_statement(&self, sql: &str) -> Result<Option<QueryResult>> {
         let Some(stmt) = crate::tiering::parse_tier_statement(sql) else {
             return Ok(None);
         };
         let stmt = stmt?;
+        self.require_tier_statement_privileges(&stmt)?;
         // Tier moves are node-local multi-file layout changes that
         // never enter the WAL, so they cannot be staged, published
         // or rolled back with an explicit transaction: executing

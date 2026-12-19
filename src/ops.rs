@@ -2480,6 +2480,15 @@ fn has_data_evidence(schema_files: &[String], lengths: &[(String, u64)]) -> bool
     })
 }
 
+/// Whether a partition path's first component is the internal
+/// schema-stamp sentinel date (`1970.01.01`, materialised empty at
+/// CREATE TABLE — see `tiering::is_schema_stamp_date`).
+fn rel_is_schema_stamp_partition(first_component: Option<&str>) -> bool {
+    first_component
+        .and_then(|s| crate::types::Date::parse(s).ok())
+        .is_some_and(crate::tiering::is_schema_stamp_date)
+}
+
 fn slash_rel(path: &Path) -> String {
     path.to_string_lossy().replace('\\', "/")
 }
@@ -2881,16 +2890,17 @@ fn scan_tree_source(root: &Path, live_root: Option<&Path>) -> OpsResult<SourceCh
         // Data evidence for the schema-presence rule (see
         // `has_data_evidence` — a var offsets sentinel alone is not
         // evidence of rows).
-        let evidence_lengths: Vec<(String, u64)> = meta
+        let entry_lengths: Vec<(String, u64)> = meta
             .entries
             .iter()
             .map(|(n, l, _)| (n.clone(), *l))
-            .chain(meta.schema_files.iter().filter_map(|name| {
-                fs::metadata(storage.join(name))
-                    .ok()
-                    .map(|m| (name.clone(), m.len()))
-            }))
             .collect();
+        let mut evidence_lengths = entry_lengths.clone();
+        evidence_lengths.extend(meta.schema_files.iter().filter_map(|name| {
+            fs::metadata(storage.join(name))
+                .ok()
+                .map(|m| (name.clone(), m.len()))
+        }));
         let has_evidence = has_data_evidence(&meta.schema_files, &evidence_lengths);
         let gen_replaced = live_generation_replaced(meta, root, live_root);
         if let Some(c) = sealed_all_zero_columns_corrupt(root, meta, has_evidence, gen_replaced) {
@@ -3180,16 +3190,17 @@ pub fn backup_data_dir_allow_corrupt(
                     .and_then(|p| p.parent().map(|x| x.to_path_buf()))
             })
             .unwrap_or_else(|| src.join(&meta.storage_rel));
-        let evidence_lengths: Vec<(String, u64)> = meta
+        let entry_lengths: Vec<(String, u64)> = meta
             .entries
             .iter()
             .map(|(n, l, _)| (n.clone(), *l))
-            .chain(meta.schema_files.iter().filter_map(|name| {
-                fs::metadata(storage.join(name))
-                    .ok()
-                    .map(|m| (name.clone(), m.len()))
-            }))
             .collect();
+        let mut evidence_lengths = entry_lengths.clone();
+        evidence_lengths.extend(meta.schema_files.iter().filter_map(|name| {
+            fs::metadata(storage.join(name))
+                .ok()
+                .map(|m| (name.clone(), m.len()))
+        }));
         let has_evidence = has_data_evidence(&meta.schema_files, &evidence_lengths);
         if let Some(c) = sealed_all_zero_columns_corrupt(src, meta, has_evidence, false) {
             pre_corrupt.push(c);
@@ -3229,11 +3240,32 @@ pub fn backup_data_dir_allow_corrupt(
     }
     pre_corrupt.sort();
     pre_corrupt.dedup();
-    let pre_check = SourceCheck {
-        corrupt: pre_corrupt.clone(),
-        ..SourceCheck::default()
-    };
-    refuse_corrupt_source(&pre_check, allow_corrupt)?;
+    // The schema-stamp sentinel partition (1970.01.01) is
+    // materialised empty at CREATE TABLE, but ts-less tables keep
+    // real rows there, so its findings cannot simply be dropped.
+    // However stamp findings are *pre-copy* evidence only: when
+    // EVERY pre-copy finding sits under the stamp date, defer the
+    // refusal until after the copy+sidecar pass. The during-copy
+    // sidecar verdict (recorded length / CRC) then names the real
+    // sealed corruption first — e.g. a probe truncating every
+    // `qty` file in the tree (stamp placeholder included) must
+    // refuse naming the sealed partition's sidecar mismatch, not
+    // the stamp's zero-length placeholder siblings. The deferred
+    // pre-copy findings (genuine missing/zero columns in a ts-less
+    // table's epoch partition included) are still refused after
+    // the copy loop when nothing during-copy fired.
+    let only_stamp_findings = !allow_corrupt
+        && !pre_corrupt.is_empty()
+        && pre_corrupt
+            .iter()
+            .all(|c| rel_is_schema_stamp_partition(c.split('/').next()));
+    if !only_stamp_findings {
+        let pre_check = SourceCheck {
+            corrupt: pre_corrupt.clone(),
+            ..SourceCheck::default()
+        };
+        refuse_corrupt_source(&pre_check, allow_corrupt)?;
+    }
     let dest_existed = dest.exists();
     let data_root = dest.join(BACKUP_DATA_DIR);
     create_dir_0700(&data_root)?;
@@ -3346,8 +3378,14 @@ let rel_path = rel_path_from_slash(rel)?;
                 // Strict mode: remove the partial destination so a
                 // refused backup never masquerades as a
                 // (manifest-less) tree a later run must clean.
+                // Include any deferred pre-copy findings alongside
+                // the during-copy verdict that fired.
+                let mut combined = pre_corrupt.clone();
+                combined.push(msg);
+                combined.sort();
+                combined.dedup();
                 let first = SourceCheck {
-                    corrupt: vec![msg],
+                    corrupt: combined,
                     ..SourceCheck::default()
                 };
                 let err = refuse_corrupt_source(&first, false)
@@ -3367,6 +3405,23 @@ let rel_path = rel_path_from_slash(rel)?;
     all_corrupt.extend(corrupt_during.iter().cloned());
     all_corrupt.sort();
     all_corrupt.dedup();
+    if !allow_corrupt && !all_corrupt.is_empty() {
+        // Deferred stamp-only pre-copy findings (nothing during-copy
+        // fired): refuse now, removing the partial destination
+        // exactly like the during-copy strict path.
+        let refusal = SourceCheck {
+            corrupt: all_corrupt.clone(),
+            ..SourceCheck::default()
+        };
+        let err =
+            refuse_corrupt_source(&refusal, false).expect_err("non-empty corrupt list must refuse");
+        if dest_existed {
+            cleanup_failed_restore(dest);
+        } else {
+            let _ = fs::remove_dir_all(dest);
+        }
+        return Err(err);
+    }
     manifest.source_corrupt = all_corrupt.clone();
     source.corrupt = all_corrupt;
 
@@ -4130,15 +4185,14 @@ fn scan_effective_missing_columns(resolved: &ResolvedBackup) -> OpsResult<Vec<St
             .and_then(|(_, p)| fs::read(p).ok())
             .and_then(|b| crate::partition::parse_checksums(&b).ok())
             .unwrap_or_default();
-        let evidence_lengths: Vec<(String, u64)> = entries
-            .iter()
-            .map(|(n, l, _)| (n.clone(), *l))
-            .chain(schema_files.iter().filter_map(|name| {
-                by_rel
-                    .get(&join_rel(&storage_rel, name))
-                    .map(|(size, _)| (name.clone(), *size))
-            }))
-            .collect();
+        let entry_lengths: Vec<(String, u64)> =
+            entries.iter().map(|(n, l, _)| (n.clone(), *l)).collect();
+        let mut evidence_lengths = entry_lengths.clone();
+        evidence_lengths.extend(schema_files.iter().filter_map(|name| {
+            by_rel
+                .get(&join_rel(&storage_rel, name))
+                .map(|(size, _)| (name.clone(), *size))
+        }));
         let has_evidence = has_data_evidence(&schema_files, &evidence_lengths);
         if !has_evidence {
             continue;

@@ -10988,14 +10988,20 @@ fn build_compat_views(engine: &crate::Engine, users: &[UserInfo]) -> Vec<VDef> {
     ));
 
     // --- pg_tier_partitions: storage-tier placement (one row per date) ---
-    let tier_rows: Vec<Vec<Value>> = engine
-        .tier_rows()
-        .unwrap_or_default()
-        .into_iter()
-        .map(|(partition, tier, bytes, rows)| {
-            vec![txt(&partition), txt(&tier), lng(bytes), lng(rows)]
-        })
-        .collect();
+    // Same privilege rule as SHOW TIERS: placement statistics are
+    // superuser-only once role enforcement applies to a registered
+    // session; other identities see an empty view (embedded/default
+    // identities keep the historical behaviour).
+    let tier_ident = super::roles::current_identity();
+    let tier_visible = !engine.enforcement_active(&tier_ident) || tier_ident.superuser;
+    let tier_rows: Vec<Vec<Value>> = (if tier_visible {
+        engine.tier_rows().unwrap_or_default()
+    } else {
+        Vec::new()
+    })
+    .into_iter()
+    .map(|(partition, tier, bytes, rows)| vec![txt(&partition), txt(&tier), lng(bytes), lng(rows)])
+    .collect();
     defs.push((
         "pg_tier_partitions".into(),
         compat_view_schema("pg_tier_partitions").expect("schema"),

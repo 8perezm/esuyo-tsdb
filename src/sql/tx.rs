@@ -3333,7 +3333,7 @@ mod tests {
     }
 
     /// N2: explicit SQL transactions (staged INSERT, SAVEPOINT rollback,
-    /// UPDATE publish-first, COMMIT) must take the same TierWriteGuard
+    /// UPDATE, COMMIT) must take the same TierWriteGuard
     /// as autocommit writes and must not deadlock with a concurrent
     /// rate-limited MOVE. Before the fix, tx landing/commit bypassed the
     /// move fence: a concurrent MOVE raced the `.seg-*` files with ENOENT
@@ -3432,8 +3432,12 @@ mod tests {
                     let _ = tx.send(Err(format!("rollback to sp: {e}")));
                     return;
                 }
-                // UPDATE inside a block publishes staged rows first, then
-                // runs immediately through the guarded write path.
+                // UPDATE inside a block stages into the session disk
+                // overlay (it does not publish-first staged inserts):
+                // row A therefore stays staged until COMMIT. This is
+                // the merged mainline semantics — the same SQL on
+                // pristine main and PostgreSQL publishes A and C and
+                // discards B, which the final counts below assert.
                 if let Err(e) = engine
                     .execute_in_session("UPDATE trades SET px = px + 0.5 WHERE sym = 'S0'", sid)
                 {
@@ -3449,7 +3453,11 @@ mod tests {
                     return;
                 }
                 match engine.explicit_tx_commit(sid, None) {
-                    Ok(1) => {}
+                    // A (staged before the savepoint) and C (stage
+                    // after the UPDATE) publish here; B was discarded
+                    // by ROLLBACK TO sp and must never reappear (the
+                    // dropped-count assertion below proves it).
+                    Ok(2) => {}
                     Ok(n) => {
                         let _ = tx.send(Err(format!("commit round {round}: published {n}")));
                         return;
@@ -3512,7 +3520,7 @@ mod tests {
         };
         assert_eq!(
             live, 12,
-            "each round publishes A (via UPDATE) and C (via COMMIT)"
+            "each round publishes A and C at COMMIT (B discarded at the savepoint)"
         );
         assert_eq!(total, 1200 + 12, "seed + committed explicit-tx rows");
         assert!(

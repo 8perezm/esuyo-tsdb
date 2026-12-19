@@ -3261,3 +3261,157 @@ async fn raft_failover_mid_move_process_kill_is_single_tier_and_converges() {
         n.kill_hard();
     }
 }
+
+/// Tier statements must enforce the same owner/superuser rules as
+/// planner-checked DDL (42501), even though they run ahead of the
+/// planner: SHOW TIERS / SET TIER POLICY superuser-only, MOVE
+/// PARTITION owner-of-every-table-in-the-date, MOVE OLDER THAN with
+/// TABLE owner of that table, unfiltered MOVE OLDER THAN superuser.
+/// The pg_tier_partitions view follows the SHOW TIERS rule.
+#[test]
+fn tier_statements_enforce_privileges() {
+    use esuyo_tsdb::Error;
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let hot = tmp.path().join("hot");
+    let warm = tmp.path().join("warm");
+    let engine = tiered_engine(&hot, &[("warm".to_string(), warm.clone())]);
+
+    ok(
+        &engine,
+        "CREATE ROLE lowuser LOGIN PASSWORD 'Str0ng!Passw0rd'",
+    );
+    ok(
+        &engine,
+        "CREATE ROLE owner2 LOGIN PASSWORD 'Str0ng!Passw0rd'",
+    );
+    ok(
+        &engine,
+        "CREATE ROLE admin2 SUPERUSER LOGIN PASSWORD 'Str0ng!Passw0rd'",
+    );
+
+    // Bootstrap-owned table on its own date; owner2-owned table on
+    // a different date (sole table of that partition).
+    let d_trades = days_ago_literal(3);
+    let d_t2 = days_ago_literal(5);
+    ok(&engine, CREATE);
+    seed(&engine, &d_trades, 0, 10, 0);
+    let owner2 = 9301u64;
+    engine
+        .execute_as_user(
+            "CREATE TABLE t2 (ts TIMESTAMP, sym SYMBOL, px DOUBLE, qty LONG)",
+            owner2,
+            "owner2",
+        )
+        .expect("owner2 creates t2");
+    engine
+        .execute_as_user(
+            &format!("INSERT INTO t2 VALUES ('{d_t2} 10:00:00', 'S0', 1.0, 7)"),
+            owner2,
+            "owner2",
+        )
+        .expect("owner2 seeds t2");
+    ok(&engine, "GRANT SELECT ON trades TO lowuser");
+    ok(&engine, "GRANT SELECT ON t2 TO lowuser");
+
+    let denied = |sid: u64, user: &str, sql: &str| {
+        let res = engine.execute_as_user(sql, sid, user);
+        assert!(
+            matches!(&res, Err(Error::PermissionDenied(m)) if m.contains("superuser") || m.contains("owner")),
+            "{user} must be refused (42501) for {sql:?}, got {res:?}"
+        );
+    };
+
+    // SELECT-only role: every tier statement refused, layout intact.
+    let low = 9302u64;
+    for sql in [
+        "SHOW TIERS",
+        "SET TIER POLICY warm AFTER '30 days'",
+        &format!("MOVE PARTITION '{d_trades}' TO TIER warm"),
+        &format!("MOVE PARTITION '{d_t2}' TO TIER warm"),
+        "MOVE PARTITIONS OLDER THAN INTERVAL '0 days' TO TIER warm TABLE trades",
+        "MOVE PARTITIONS OLDER THAN INTERVAL '0 days' TO TIER warm TABLE t2",
+        "MOVE PARTITIONS OLDER THAN INTERVAL '0 days' TO TIER warm",
+    ] {
+        denied(low, "lowuser", sql);
+    }
+    // Control: ordinary DDL is refused the same way.
+    denied(low, "lowuser", "ALTER TABLE trades ADD COLUMN zctrl LONG");
+    // The view discloses nothing to a non-superuser.
+    match engine
+        .execute_as_user("SELECT partition FROM pg_tier_partitions", low, "lowuser")
+        .expect("view select runs")
+    {
+        QueryResult::Rows(rs) => {
+            assert!(
+                rs.to_text_rows().is_empty(),
+                "lowuser must see no tier rows"
+            )
+        }
+        other => panic!("expected rows, got {other:?}"),
+    }
+    assert_eq!(tier_of_date(&engine, &days_ago_dir(3)), "hot");
+    assert_eq!(tier_of_date(&engine, &days_ago_dir(5)), "hot");
+
+    // Non-superuser owner of t2 only: global statements and the
+    // other owner's date refused; own date/table allowed.
+    denied(owner2, "owner2", "SHOW TIERS");
+    denied(owner2, "owner2", "SET TIER POLICY warm AFTER '30 days'");
+    denied(
+        owner2,
+        "owner2",
+        &format!("MOVE PARTITION '{d_trades}' TO TIER warm"),
+    );
+    denied(
+        owner2,
+        "owner2",
+        "MOVE PARTITIONS OLDER THAN INTERVAL '0 days' TO TIER warm TABLE trades",
+    );
+    denied(
+        owner2,
+        "owner2",
+        "MOVE PARTITIONS OLDER THAN INTERVAL '0 days' TO TIER warm",
+    );
+    engine
+        .execute_as_user(
+            &format!("MOVE PARTITION '{d_t2}' TO TIER warm"),
+            owner2,
+            "owner2",
+        )
+        .expect("owner2 moves its sole-table partition");
+    assert_eq!(tier_of_date(&engine, &days_ago_dir(5)), "warm");
+    assert_eq!(tier_of_date(&engine, &days_ago_dir(3)), "hot");
+    engine
+        .execute_as_user(
+            "MOVE PARTITIONS OLDER THAN INTERVAL '0 days' TO TIER hot TABLE t2",
+            owner2,
+            "owner2",
+        )
+        .expect("owner2 moves its own table back to hot");
+    assert_eq!(tier_of_date(&engine, &days_ago_dir(5)), "hot");
+
+    // Superuser role (and the bootstrap owner): everything allowed.
+    let adm = 9303u64;
+    engine
+        .execute_as_user("SHOW TIERS", adm, "admin2")
+        .expect("superuser SHOW TIERS");
+    engine
+        .execute_as_user("SET TIER POLICY warm AFTER '30 days'", adm, "admin2")
+        .expect("superuser SET TIER POLICY");
+    engine
+        .execute_as_user(
+            &format!("MOVE PARTITION '{d_trades}' TO TIER warm"),
+            adm,
+            "admin2",
+        )
+        .expect("superuser MOVE PARTITION");
+    assert_eq!(tier_of_date(&engine, &days_ago_dir(3)), "warm");
+    engine
+        .execute_as_user(
+            "MOVE PARTITIONS OLDER THAN INTERVAL '0 days' TO TIER warm",
+            adm,
+            "admin2",
+        )
+        .expect("superuser unfiltered MOVE OLDER THAN");
+    assert_eq!(tier_of_date(&engine, &days_ago_dir(5)), "warm");
+}
