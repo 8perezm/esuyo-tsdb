@@ -555,8 +555,13 @@ fn sql_backup_to_statement_and_refusals() {
             assert_eq!(rows.len(), 1);
             assert_eq!(
                 rows[0].len(),
-                6,
-                "dest/wal_seq/term/files/bytes/source_corrupt"
+                7,
+                "dest/wal_seq/term/files/bytes/source_corrupt/manifest_sha256"
+            );
+            assert_eq!(
+                rows[0][6].as_deref().map(str::len),
+                Some(64),
+                "manifest_sha256 column carries the 64-hex digest"
             );
             assert!(
                 rows[0][5].as_deref() == Some(""),
@@ -688,6 +693,17 @@ async fn backup_to_over_wire_extended_protocol() {
     assert_eq!(rows.len(), 1);
     let wal_seq: i64 = rows[0].get(1);
     assert!(wal_seq >= 0);
+    // Seventh column: the manifest SHA-256 to pin outside the backup.
+    let manifest_sha256: String = rows[0].get(6);
+    assert_eq!(
+        manifest_sha256.len(),
+        64,
+        "manifest_sha256: {manifest_sha256}"
+    );
+    assert!(
+        manifest_sha256.chars().all(|c| c.is_ascii_hexdigit()),
+        "manifest_sha256 must be hex: {manifest_sha256}"
+    );
     drop(client);
     verify_backup(&dest).expect("verify wire backup");
 }
@@ -1293,6 +1309,87 @@ fn med3_restored_backup_seeded_applied_seq() {
         get("node_id").is_none(),
         "seed must not carry node_id: {text}"
     );
+    // Restore report surfaces the same position.
+    let restored2 = tmp.path().join("restored-report");
+    let report2 = restore_backup(&backup, &restored2).expect("restore for report");
+    assert_eq!(report2.wal_seq, Some(base_seq));
+    assert_eq!(report2.manifest_sha256.len(), 64);
+    // A standalone open of the restored tree reports the seeded
+    // applied seq (not 0) via SHOW.
+    let plain = Engine::open(&restored).expect("plain open restored tree");
+    let rows = text_rows(&plain, "SHOW esuyo_applied_seq");
+    assert_eq!(
+        rows[0][0].as_deref(),
+        Some(base_seq.to_string().as_str()),
+        "standalone SHOW must report the restored applied_seq"
+    );
+}
+
+/// A v4 online backup verifies at integrity level `sha256` with a
+/// pinnable manifest digest; the same backup downgraded to the
+/// legacy v2 manifest shape (no per-file SHA-256, no manifest
+/// digest) still verifies and restores, reported as
+/// `legacy_crc_only`.
+#[test]
+fn online_backup_verify_integrity_and_legacy_downgrade() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let data = tmp.path().join("data");
+    let (leader, _state) = repl_leader(&data);
+    ok(&leader, CREATE_T);
+    insert_rows(&leader, 1, 3);
+    let backup = tmp.path().join("backup");
+    let report = backup_online(&leader, &backup, &opts_default()).expect("backup");
+    let verify = verify_backup(&backup).expect("verify clean backup");
+    assert_eq!(verify.integrity, "sha256");
+    assert_eq!(verify.manifest_sha256.len(), 64);
+    assert_eq!(report.manifest_sha256, verify.manifest_sha256);
+    assert_eq!(verify.wal_seq, report.wal_seq);
+
+    // Downgrade to the legacy v2 manifest shape.
+    let manifest_path = backup.join(BACKUP_MANIFEST_NAME);
+    let text = fs::read_to_string(&manifest_path).expect("manifest");
+    let mut lines: Vec<String> = Vec::new();
+    for line in text.lines() {
+        if line.starts_with("lineage\t")
+            || line.starts_with("base_crc\t")
+            || line.starts_with("mode\t")
+            || line.starts_with("node\t")
+            || line.starts_with("source_corrupt\t")
+        {
+            continue; // v3-only lines
+        }
+        if let Some(rest) = line.strip_prefix("esuyo-backup\t4") {
+            lines.push(format!("esuyo-backup\t2{rest}"));
+        } else if line.starts_with("file\t") || line.starts_with("reffile\t") {
+            let fields: Vec<&str> = line.split('\t').collect();
+            assert_eq!(fields.len(), 6, "v4 file line: {line}");
+            lines.push([fields[0], fields[1], fields[2], fields[3], fields[5]].join("\t"));
+        } else if line.starts_with("end\t") {
+            let fields: Vec<&str> = line.split('\t').collect();
+            lines.push(fields[..4].join("\t"));
+        } else {
+            lines.push(line.to_string());
+        }
+    }
+    let end_idx = lines
+        .iter()
+        .position(|l| l.starts_with("end\t"))
+        .expect("end line");
+    let body: String = lines[..end_idx].iter().map(|l| format!("{l}\n")).collect();
+    let new_crc = crc32c(body.as_bytes());
+    let mut end_fields: Vec<String> = lines[end_idx].split('\t').map(|s| s.to_string()).collect();
+    end_fields[3] = format!("{new_crc:08x}");
+    lines[end_idx] = end_fields.join("\t");
+    fs::write(&manifest_path, lines.join("\n") + "\n").expect("rewrite legacy manifest");
+
+    let legacy = verify_backup(&backup).expect("legacy backup still verifies");
+    assert_eq!(legacy.integrity, "legacy_crc_only");
+    assert_eq!(legacy.manifest_sha256.len(), 64);
+    let restored = tmp.path().join("restored-legacy");
+    let rreport = restore_backup(&backup, &restored).expect("legacy backup still restores");
+    assert_eq!(rreport.wal_seq, legacy.wal_seq);
+    let engine = Engine::open(&restored).expect("open legacy restored");
+    assert_eq!(t_rows(&engine).len(), 3);
 }
 
 /// LOW-2: orphan staging trees from a dead pid are swept; a live
@@ -1517,8 +1614,8 @@ fn online_backup_refuses_missing_and_zero_length_live_columns() {
     };
     assert_eq!(
         rows[0].len(),
-        6,
-        "dest/wal_seq/term/files/bytes/source_corrupt"
+        7,
+        "dest/wal_seq/term/files/bytes/source_corrupt/manifest_sha256"
     );
     let marker = rows[0][5].clone().unwrap_or_default();
     assert!(
