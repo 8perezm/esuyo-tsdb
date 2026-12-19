@@ -3854,6 +3854,235 @@ mod tests {
         );
     }
 
+    /// Regression: a background-seal publish landing inside the
+    /// stable-count window of `reconcile_auto_sealed_visible` must
+    /// not reset the older partition's visible watermark. The
+    /// publish flips `CURRENT` and deletes the superseded
+    /// generation's files without holding the table lock; a count
+    /// that resolved the old generation and stats it after the
+    /// delete reads 0 for a healthy partition, and reconciling to
+    /// that 0 hides its rows permanently while `applied_seq`
+    /// matches the leader. The seal job parks before publish
+    /// (bg-seal pause 3, replica root) and the counting thread
+    /// parks inside the count window (catalog live-count pause),
+    /// so the interleaving is exact, not load-dependent.
+    #[test]
+    fn reconcile_visible_survives_seal_publish_inside_count_window() {
+        use crate::repl::state::Role;
+        use std::sync::Arc as StdArc;
+        use std::time::{Duration, Instant};
+
+        struct PauseGuard;
+        impl Drop for PauseGuard {
+            fn drop(&mut self) {
+                crate::bg_seal::release_pause();
+                crate::sql::catalog::release_live_count_pause();
+            }
+        }
+
+        fn repl_engine(
+            root: &std::path::Path,
+            role: Role,
+            node: &str,
+        ) -> (StdArc<crate::Engine>, StdArc<crate::repl::ReplState>) {
+            let rcfg = crate::repl::ReplConfig {
+                node_id: node.to_string(),
+                initial_role: Some(role),
+                ..Default::default()
+            };
+            let state = crate::repl::ReplState::new(root.to_path_buf(), rcfg).expect("repl state");
+            if role == Role::Leader {
+                let _ = state.set_role(Role::Leader);
+            }
+            let opts = crate::EngineOptions {
+                replication: Some(StdArc::clone(&state)),
+                ..Default::default()
+            };
+            let engine = crate::Engine::open_with_options(root, opts).expect("open repl engine");
+            (StdArc::new(engine), state)
+        }
+
+        fn sync_to(
+            lstate: &crate::repl::ReplState,
+            replica: &crate::Engine,
+            cursor: &mut u64,
+            target: u64,
+        ) {
+            let deadline = Instant::now() + Duration::from_secs(60);
+            while *cursor < target {
+                assert!(
+                    Instant::now() < deadline,
+                    "sync deadline exceeded (cursor={cursor}, target={target})"
+                );
+                let wal = lstate.wal().expect("leader wal");
+                let records = wal.read_from(*cursor, 10_000).expect("read leader wal");
+                if records.is_empty() {
+                    std::thread::sleep(Duration::from_millis(2));
+                    continue;
+                }
+                for rec in &records {
+                    replica
+                        .apply_log_record(rec)
+                        .unwrap_or_else(|e| panic!("replica apply seq {}: {e}", rec.seq));
+                    *cursor = rec.seq;
+                }
+            }
+        }
+
+        fn sym_counts(engine: &crate::Engine, table: &str) -> Vec<(String, i64)> {
+            let rs = match engine
+                .execute(&format!(
+                    "SELECT sym, COUNT(*) FROM {table} GROUP BY sym ORDER BY sym"
+                ))
+                .expect("sym counts")
+            {
+                crate::QueryResult::Rows(rs) => rs,
+                other => panic!("unexpected result {other:?}"),
+            };
+            rs.rows()
+                .iter()
+                .map(|r| match (&r[0], &r[1]) {
+                    (crate::Value::Text(s), crate::Value::Long(n)) => (s.clone(), *n),
+                    other => panic!("unexpected count row {other:?}"),
+                })
+                .collect()
+        }
+
+        let ldir = tempfile::tempdir().expect("leader dir");
+        let rdir = tempfile::tempdir().expect("replica dir");
+        let (leader, lstate) = repl_engine(ldir.path(), Role::Leader, "leader-countwindow");
+        let (replica, _rstate) = repl_engine(rdir.path(), Role::Replica, "replica-countwindow");
+        let mut cursor: u64 = 0;
+
+        leader
+            .execute("CREATE TABLE maint (ts TIMESTAMP, sym SYMBOL, px DOUBLE) CLUSTER BY (sym)")
+            .expect("create maint");
+        // Five rows on 2026-12-11; the visible watermark there is 5.
+        for (minute, sym) in [
+            ("10:00:00", "MSFT"),
+            ("10:01:00", "MSFT"),
+            ("10:02:00", "ZZNEW1"),
+            ("10:03:00", "ZZNEW2"),
+            ("10:04:00", "MSFT"),
+        ] {
+            leader
+                .execute(&format!(
+                    "INSERT INTO maint VALUES ('2026-12-11 {minute}', '{sym}', 100.0)"
+                ))
+                .expect("seed row");
+        }
+        sync_to(&lstate, &replica, &mut cursor, lstate.last_write_seq());
+
+        // The newer-dated insert logs an auto-seal of 2026-12-11
+        // ahead of its own Append; applying that Seal schedules the
+        // replica's background seal, and applying the Append runs
+        // the reconcile sweep over 2026-12-11.
+        leader
+            .execute("INSERT INTO maint VALUES ('2026-12-12 10:00:00', 'MSFT', 101.0)")
+            .expect("newer-date insert");
+        let target = lstate.last_write_seq();
+
+        let part_root = rdir.path().join("2026.12.11").join("maint");
+        let _guard = PauseGuard;
+        crate::bg_seal::set_pause_for_root(3, Some(&part_root));
+        crate::sql::catalog::arm_live_count_pause(&part_root);
+
+        let replica_applier = StdArc::clone(&replica);
+        let lstate_applier = StdArc::clone(&lstate);
+        let seed_cursor = cursor;
+        let applier = std::thread::spawn(move || {
+            let mut cur = seed_cursor;
+            let deadline = Instant::now() + Duration::from_secs(60);
+            while cur < target {
+                assert!(
+                    Instant::now() < deadline,
+                    "applier deadline exceeded (cursor={cur}, target={target})"
+                );
+                let wal = lstate_applier.wal().expect("leader wal");
+                let records = wal.read_from(cur, 10_000).expect("read leader wal");
+                if records.is_empty() {
+                    std::thread::sleep(Duration::from_millis(2));
+                    continue;
+                }
+                for rec in &records {
+                    if rec.seq > target {
+                        break;
+                    }
+                    replica_applier
+                        .apply_log_record(rec)
+                        .unwrap_or_else(|e| panic!("replica apply seq {}: {e}", rec.seq));
+                    cur = rec.seq;
+                }
+            }
+            cur
+        });
+
+        assert!(
+            crate::sql::catalog::wait_live_count_pause(Duration::from_secs(20)),
+            "reconcile never parked inside the stable-count window"
+        );
+        assert!(
+            crate::bg_seal::wait_pause(3, Duration::from_secs(20)),
+            "replica seal job never parked before publish"
+        );
+
+        // Publish while the counter holds its pre-flip resolution:
+        // CURRENT flips and the old generation's files are deleted.
+        crate::bg_seal::release_pause();
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let mut flipped = false;
+        while Instant::now() < deadline {
+            let resolved = crate::partition::resolve_storage_dir(&part_root);
+            let old_gone = !part_root.join("sym").exists();
+            if resolved != part_root && old_gone {
+                flipped = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert!(
+            flipped,
+            "seal publish never flipped the generation and removed the old files"
+        );
+
+        crate::sql::catalog::release_live_count_pause();
+        let applied = applier.join().expect("applier thread panicked");
+        assert_eq!(applied, target, "applier must land every record");
+        cursor = applied;
+
+        // The watermark the publish raced must not reset to 0.
+        let handle = replica.lookup_table("maint").expect("replica maint");
+        let vis = handle.visible_map_snapshot();
+        let d11 = crate::types::Date::parse("2026.12.11").expect("date");
+        assert_eq!(
+            vis.get(&d11),
+            Some(&5),
+            "visible watermark for 2026-12-11 must survive a seal publish inside the count window"
+        );
+
+        // Convergence under the follow-on maintenance records.
+        leader
+            .execute("SEAL TABLE maint FOR DATE '2026-12-11'")
+            .expect("seal");
+        leader
+            .execute("VACUUM TABLE maint FOR DATE '2026-12-11'")
+            .expect("vacuum");
+        leader
+            .execute("COMPRESS TABLE maint FOR DATE '2026-12-11'")
+            .expect("compress");
+        sync_to(&lstate, &replica, &mut cursor, lstate.last_write_seq());
+        assert_eq!(
+            sym_counts(&leader, "maint"),
+            sym_counts(&replica, "maint"),
+            "leader/replica contents must converge"
+        );
+        assert_eq!(
+            count(&leader, "maint"),
+            count(&replica, "maint"),
+            "row counts must converge"
+        );
+    }
+
     /// Regression: UPDATE of a row inserted
     /// earlier in the same explicit block must be visible to
     /// in-block reads on a replicated (disk/WAL) engine. The
