@@ -10744,19 +10744,26 @@ fn matview_publish(
     engine: &crate::Engine,
     def: &super::matview::MatViewDef,
     cancel: Option<&CancelToken>,
+    created: bool,
 ) -> Result<()> {
     if repl_wal_ready(engine)? {
         let state = engine
             .replication()
             .ok_or_else(|| Error::Repl("replication not configured".into()))?;
         let record = matview_publish_record(def);
+        let mut records = vec![record];
+        if created {
+            if let Some(rec) = engine.object_created_record(&def.name) {
+                records.push(rec);
+            }
+        }
         #[cfg(feature = "server")]
         if let Some(rt) = engine.raft_runtime() {
             let _gate = rt.lock_write_gate();
             let _barrier = rt.pipeline_barrier_begin(&state)?;
             rt.wait_applied_through_log(&state)?;
             check_token(cancel)?;
-            rt.propose_blocking(vec![record])?;
+            rt.propose_blocking(records)?;
             return Ok(());
         }
         if !state.is_write_allowed() {
@@ -10764,7 +10771,7 @@ fn matview_publish(
         }
         let _barrier = state.pipeline_barrier_begin_cancellable(&|| check_token(cancel))?;
         let _lock = lock_repl_write_cancellable(engine, cancel)?;
-        let rec = engine.log_and_apply_batch_locked(vec![record])?;
+        let rec = engine.log_and_apply_batch_locked(records)?;
         engine.wait_ack_mode(rec.seq)?;
     } else {
         // Crash window discipline (same checkpoints as CTAS): a
@@ -10774,6 +10781,9 @@ fn matview_publish(
         batch_fault_checkpoint(BATCH_FAULT_BEFORE_LOG)?;
         engine.apply_matview_publish(def)?;
         batch_fault_after_log()?;
+        if created {
+            engine.note_object_created(&def.name)?;
+        }
     }
     Ok(())
 }
@@ -10993,7 +11003,7 @@ fn execute_create_matview(
             invalid: None,
             last_refresh_ms: super::matview::now_ms(),
         };
-        matview_publish(engine, &def, cancel)?;
+        matview_publish(engine, &def, cancel, true)?;
         Ok(QueryResult::Command {
             tag: "CREATE MATERIALIZED VIEW".to_string(),
             rows_affected: rows.len() as u64,
@@ -11040,7 +11050,7 @@ fn execute_create_matview(
             invalid: None,
             last_refresh_ms: 0,
         };
-        matview_publish(engine, &def, cancel)?;
+        matview_publish(engine, &def, cancel, true)?;
         Ok(QueryResult::Command {
             tag: "CREATE MATERIALIZED VIEW".to_string(),
             rows_affected: 0,
@@ -11387,7 +11397,7 @@ fn execute_refresh_matview(
         new_def.current_physical = physical;
         new_def.watermarks = Vec::new();
         new_def.invalid = None;
-        matview_publish(engine, &new_def, cancel)?;
+        matview_publish(engine, &new_def, cancel, false)?;
         return Ok(QueryResult::Command {
             tag: "REFRESH MATERIALIZED VIEW".to_string(),
             rows_affected: 0,
@@ -11469,7 +11479,7 @@ fn execute_refresh_matview(
     new_def.watermarks = watermarks_now;
     new_def.invalid = None;
     new_def.last_refresh_ms = super::matview::now_ms();
-    matview_publish(engine, &new_def, cancel)?;
+    matview_publish(engine, &new_def, cancel, false)?;
     Ok(QueryResult::Command {
         tag: "REFRESH MATERIALIZED VIEW".to_string(),
         rows_affected: rows.len() as u64,
