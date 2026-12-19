@@ -2497,7 +2497,9 @@ impl crate::Engine {
                         _delete_guards.push(h.delete_guard(cancel)?);
                     }
                     let _gate = rt.lock_write_gate();
-                    let _barrier = rt.pipeline_barrier_begin(&state)?;
+                    let _barrier = rt.pipeline_barrier_begin_cancellable(&state, &|| {
+                        crate::sql::cancel::check_token(cancel)
+                    })?;
                     // Targeted settle before commit guards (txdml3
                     // deadlock fix, same as the Manual arm): no bg
                     // publish for a touched partition may be in
