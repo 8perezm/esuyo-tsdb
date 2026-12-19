@@ -17531,6 +17531,70 @@ fn batch_returning_rows(
     Ok(vec![row])
 }
 
+/// Whether any row staged earlier in this block (plain INSERTs and
+/// accepted upsert inserts) carries a proposed arbiter key. Staged
+/// rows are invisible to the committed `pk_index`, so a hit — or any
+/// staged key cell that cannot be decoded exactly (NULL sentinel,
+/// unresolved symbol id, shape mismatch) — forces scan
+/// classification against the overlaid live rows. The probe reads
+/// only the arbiter columns of the staged buffer, never the
+/// committed table, so it stays O(staged rows), not O(table).
+fn staged_pk_intersects(
+    engine: &crate::Engine,
+    handle: &TableHandle,
+    schema: &[ColumnDef],
+    pk_indexes: &[usize],
+    proposed_rows: &[Vec<Value>],
+    dict: &Arc<SymSnapshot>,
+) -> bool {
+    if proposed_rows.is_empty() || pk_indexes.is_empty() {
+        return false;
+    }
+    let staged = engine.explicit_tx_staged_columns_current(handle.name());
+    if staged.is_empty() {
+        return false;
+    }
+    let mut decoded: Vec<Value> = Vec::with_capacity(pk_indexes.len());
+    for cols in staged.values() {
+        if cols.len() != schema.len() {
+            return true;
+        }
+        let nrows = cols.first().map_or(0, ColumnData::len);
+        if pk_indexes.iter().any(|&idx| cols[idx].len() != nrows) {
+            return true;
+        }
+        for r in 0..nrows {
+            decoded.clear();
+            for &idx in pk_indexes {
+                let v = if schema[idx].ty == ColumnType::Bool {
+                    match &cols[idx] {
+                        ColumnData::Bool(bytes) => bytes
+                            .get(r)
+                            .and_then(|b| crate::types::bool_from_stored(*b))
+                            .map(Value::Bool)
+                            .unwrap_or(Value::Null),
+                        _ => Value::Null,
+                    }
+                } else {
+                    super::constraints::column_data_value_at(&cols[idx], &schema[idx], r, dict)
+                };
+                if matches!(v, Value::Null) {
+                    return true;
+                }
+                decoded.push(v);
+            }
+            for proposed in proposed_rows {
+                if pk_indexes.iter().zip(&decoded).all(|(&idx, v)| {
+                    super::keyed::values_equal(proposed.get(idx).unwrap_or(&Value::Null), v)
+                }) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
 /// `INSERT … ON CONFLICT` execution on a keyed table. The proposed
 /// rows arrive materialised (defaults/serial resolved by the
 /// builder capture). Under the table's delete+commit locks (always
@@ -17563,6 +17627,14 @@ fn execute_insert_on_conflict(
     let pk_names = handle.primary_key().to_vec();
     let pk_indexes = handle.primary_key_indexes();
     let n = schema.len();
+    // Inside an explicit transaction block on a disk table, both
+    // halves of the upsert are transactional (issue #125): updates
+    // stage in the disk overlay (execute_update's explicit-tx arm)
+    // and accepted inserts stage in the session buffer below,
+    // instead of appending immediately. In-memory tables keep the
+    // ordinary append, which lands in the session shadow and rolls
+    // back with it.
+    let stage_in_tx = engine.explicit_tx_is_active_current() && !handle.is_in_memory();
     let cancel_owned = stats.cancel_token.clone();
     let cancel = cancel_owned.as_deref();
     let _delete_lock = handle.delete_guard(cancel)?;
@@ -17657,8 +17729,22 @@ fn execute_insert_on_conflict(
     };
     let arbiter_is_pk =
         oc.has_target && !pk_indexes.is_empty() && set_eq(&oc.arbiter_indexes, &pk_indexes);
-    let use_scan_path =
-        !(handle.is_keyed() && secondary_defs.is_empty() && (!oc.has_target || arbiter_is_pk));
+    let fast_shape =
+        handle.is_keyed() && secondary_defs.is_empty() && (!oc.has_target || arbiter_is_pk);
+    // Staged rows (this block's earlier inserts) and disk-overlay
+    // updates/deletes are invisible to the pk_index fast path. An
+    // in-block disk upsert therefore keeps the O(1) pk-index
+    // classification only when this block cannot have changed the
+    // answer: the pk index is not overflowed, the disk overlay for
+    // this table is untouched, and no staged row carries a proposed
+    // key. Every other in-block case classifies against a scan of
+    // the overlaid live rows, exactly as before.
+    let mut use_scan_path = !fast_shape;
+    if stage_in_tx && fast_shape {
+        use_scan_path = scan_set.is_some()
+            || engine.explicit_tx_disk_overlay_nonempty_current(handle.name())
+            || staged_pk_intersects(engine, handle, schema, &pk_indexes, &proposed_rows, dict);
+    }
     struct ScanConstraint {
         indexes: Vec<usize>,
         def: Option<super::indexes::IndexDef>,
@@ -18068,7 +18154,11 @@ fn execute_insert_on_conflict(
     // every follower. Any error before the flush discards the buffer
     // (nothing was applied — the seams defer apply while capturing).
     let replicated = repl_wal_ready(engine)?;
-    let capture = replicated && any_update;
+    // In-block disk upserts commit through the single TxDmlCommit
+    // built from the staged buffer + disk overlay at COMMIT, so
+    // there is nothing to capture/flush here (a flushed Append
+    // would apply the insert half immediately, issue #125).
+    let capture = replicated && any_update && !stage_in_tx;
     if capture {
         super::keyed::capture_begin();
     }
@@ -18317,12 +18407,17 @@ fn execute_insert_on_conflict(
             } else {
                 Vec::new()
             };
-            append_partitioned(
-                engine,
-                handle,
-                builder.take_partitions(),
-                stats.cancel_token(),
-            )?;
+            let partitions = builder.take_partitions();
+            if stage_in_tx {
+                // Stage, do not append (issue #125): the buffer is
+                // discarded by ROLLBACK / ROLLBACK TO SAVEPOINT and
+                // published by the single TxDmlCommit at COMMIT, on
+                // the leader and (through that record) followers.
+                let sid = super::sequences::current_session_id();
+                engine.explicit_tx_stage(sid, handle.name(), partitions)?;
+            } else {
+                append_partitioned(engine, handle, partitions, stats.cancel_token())?;
+            }
             if !insert.returning.is_empty() {
                 // Under record capture the append above is deferred
                 // (buffered, not yet applied/interned) until the
@@ -18347,15 +18442,13 @@ fn execute_insert_on_conflict(
                         })
                         .flatten()
                         .collect();
-                    // Capture overlay FIRST: a keyed
-                    // upsert inside an explicit-tx block is diverted
-                    // (`explicit_tx_non_tx_statement`) to run as a
-                    // non-tx statement under record capture, so its
-                    // inserted rows never enter the tx arena — the
-                    // staged snapshot cannot resolve them (INR9
-                    // rendered NULL). The capture frame's append-only
-                    // overlay interns them detached. The staged
-                    // snapshot serves plain in-block inserts.
+                    // Capture overlay FIRST (autocommit capture):
+                    // the capture frame's append-only overlay
+                    // interns the inserted strings detached. An
+                    // in-block disk upsert stages instead (no
+                    // capture, issue #125), so its inserted rows
+                    // enter the tx arena at stage time and the
+                    // staged snapshot below resolves them.
                     let snap = if super::keyed::capture_active() {
                         super::keyed::capture_overlay_intern(engine, &extra_strings)
                     } else if engine.explicit_tx_is_active_current() {
