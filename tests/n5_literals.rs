@@ -1,4 +1,4 @@
-//! Task N5 (design `docs/design/NUMERIC-TYPES.md` §8.2, decision D4):
+//! Task N5 (design the NUMERIC-TYPES design notes, decision D4):
 //! decimal literals (`.*`/`e*`) type as PostgreSQL `numeric` (OID 1700)
 //! while integer literals that fit in `i64` stay `bigint`. This file proves
 //! the observable behaviour: exact numeric arithmetic, PG wire display,
@@ -147,7 +147,8 @@ fn float_columns_accept_decimal_literals_in_predicates_and_arithmetic() {
 
 /// N5: every decimal literal inserted into a DOUBLE column must land on
 /// exactly the same f64 bits as Rust's correctly-rounded
-/// `str::parse::<f64>`, including long/extreme literals and IEEE -0.0.
+/// `str::parse::<f64>`, including long/extreme literals — except a bare
+/// numeric zero, which PostgreSQL stores unsigned (`-0.0` → `+0.0`).
 #[test]
 fn stored_double_bits_match_str_parse() {
     let e = Engine::in_memory();
@@ -210,9 +211,26 @@ fn stored_double_bits_match_str_parse() {
     let rows = value_rows(&e, "SELECT px FROM tf ORDER BY id");
     assert_eq!(rows.len(), literals.len(), "every literal was stored");
     for (lit, row) in literals.iter().zip(rows.iter()) {
-        let expected: f64 = lit
+        let parsed: f64 = lit
             .parse()
             .unwrap_or_else(|_| panic!("bad literal {lit:?}"));
+        // A bare numeric zero is unsigned (PostgreSQL numeric-to-float8
+        // cast; verified against PG 18.7): `-0.0` stores as `+0.0` even
+        // though `str::parse` keeps the sign. A nonzero literal that
+        // underflows to zero (e.g. `-1e-400`) keeps its sign.
+        let expected = if parsed == 0.0
+            && lit
+                .split(['e', 'E'])
+                .next()
+                .unwrap_or(lit)
+                .trim_start_matches(['+', '-'])
+                .bytes()
+                .all(|b| b == b'0' || b == b'.' || b == b'_')
+        {
+            0.0
+        } else {
+            parsed
+        };
         let got = match &row[0] {
             Value::Float(f) => *f,
             other => panic!("{lit:?}: expected Float, got {other:?}"),
@@ -226,12 +244,17 @@ fn stored_double_bits_match_str_parse() {
         );
     }
 
-    // Explicitly pin the -0.0 sign that Decimal itself canonicalises away.
+    // Explicitly pin PG parity for the bare numeric zero: `-0.0` stores
+    // as unsigned `+0.0` (a string `'-0.0'::float8` cast keeps `-0.0`).
     let minus_zero = match value_rows(&e, "SELECT px FROM tf WHERE id = 0")[0][0] {
         Value::Float(f) => f.to_bits(),
         ref other => panic!("expected Float, got {other:?}"),
     };
-    assert_eq!(minus_zero, (-0.0f64).to_bits(), "-0.0 must stay -0.0");
+    assert_eq!(
+        minus_zero,
+        (0.0f64).to_bits(),
+        "bare numeric -0.0 must store as +0.0 (PG parity)"
+    );
 }
 
 /// Decimal constants compared against an integer column stay on the exact
@@ -414,15 +437,12 @@ async fn copy_into_float_columns() {
 // ---------------------------------------------------------------------------
 
 /// The value a DOUBLE column must store for a decimal literal: exactly the
-/// bits of N5's numeric-to-float8 conversion, including the sign of -0.0
-/// that the literal path preserves.
+/// bits of N5's numeric-to-float8 conversion. A bare numeric zero is
+/// unsigned in PostgreSQL (`-0.0` stores as `+0.0`; only a string cast
+/// `'-0.0'::float8` keeps the sign), and `Decimal::to_f64` already
+/// converts a zero coefficient to `+0.0`.
 fn n5_float(literal: &str) -> f64 {
-    let d = Decimal::parse(literal).expect("decimal literal");
-    if literal.starts_with('-') && d.is_zero() {
-        -0.0
-    } else {
-        d.to_f64()
-    }
+    Decimal::parse(literal).expect("decimal literal").to_f64()
 }
 
 /// A multi-row literal INSERT (the fast `parse_fast_insert`/`push_fast_row`

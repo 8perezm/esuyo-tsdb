@@ -1,0 +1,202 @@
+[
+ {
+  "group": "gw",
+  "label": "reader_select_ok",
+  "pg": [],
+  "es": [
+   "ok",
+   "rows:1"
+  ],
+  "severity": "OK",
+  "note": "expected=ok got=ok"
+ },
+ {
+  "group": "gw",
+  "label": "reader_secret_denied",
+  "pg": [],
+  "es": [
+   "err",
+   "42501",
+   "permission denied for table gw5_secret"
+  ],
+  "severity": "OK",
+  "note": "expected=err got=err"
+ },
+ {
+  "group": "gw",
+  "label": "reader_insert_simple",
+  "pg": [],
+  "es": [
+   "err",
+   "42501",
+   "permission denied: role \"g5_reader\" is read-only at the gateway"
+  ],
+  "severity": "OK",
+  "note": "write_violation expected | expected=err got=err"
+ },
+ {
+  "group": "gw",
+  "label": "reader_insert_extended",
+  "pg": [],
+  "es": [
+   "err",
+   "42501",
+   "permission denied: role \"g5_reader\" is read-only at the gateway"
+  ],
+  "severity": "OK",
+  "note": "expected=err got=err"
+ },
+ {
+  "group": "gw",
+  "label": "reader_multi_stmt",
+  "pg": [],
+  "es": [
+   "err",
+   "42501",
+   "permission denied: role \"g5_reader\" is read-only at the gateway"
+  ],
+  "severity": "OK",
+  "note": "expected=err got=err"
+ },
+ {
+  "group": "gw",
+  "label": "reader_create_table",
+  "pg": [],
+  "es": [
+   "err",
+   "42501",
+   "permission denied: role \"g5_reader\" is read-only at the gateway"
+  ],
+  "severity": "OK",
+  "note": "expected=err got=err"
+ },
+ {
+  "group": "gw",
+  "label": "reader_grant",
+  "pg": [],
+  "es": [
+   "err",
+   "42501",
+   "permission denied: role \"g5_reader\" is read-only at the gateway"
+  ],
+  "severity": "OK",
+  "note": "expected=err got=err"
+ },
+ {
+  "group": "gw",
+  "label": "reader_setrole_then_insert",
+  "pg": [],
+  "es": [
+   "err",
+   "42501",
+   "permission denied to set role \"g5_writer\""
+  ],
+  "severity": "OK",
+  "note": "expected=err got=err"
+ },
+ {
+  "group": "gw",
+  "label": "reader_copy_in",
+  "pg": [],
+  "es": [
+   "err",
+   "42501",
+   "permission denied: role \"g5_reader\" is read-only at the gateway"
+  ],
+  "severity": "OK",
+  "note": "expected=err got=err"
+ },
+ {
+  "group": "gw",
+  "label": "reader_pipeline_insert",
+  "pg": [],
+  "es": [
+   "err",
+   "42501",
+   "permission denied: role \"g5_reader\" is read-only at the gateway"
+  ],
+  "severity": "OK",
+  "note": "expected=err got=err"
+ },
+ {
+  "group": "gw",
+  "label": "writer_insert_ok",
+  "pg": [],
+  "es": [
+   "ok",
+   "INSERT 0 1"
+  ],
+  "severity": "OK",
+  "note": "expected=ok got=ok"
+ },
+ {
+  "group": "gw",
+  "label": "plain_insert_denied",
+  "pg": [],
+  "es": [
+   "err",
+   "42501",
+   "permission denied: role \"g5_plain\" is read-only at the gateway"
+  ],
+  "severity": "OK",
+  "note": "expected=err got=err"
+ },
+ {
+  "group": "gw",
+  "label": "super_insert_ok",
+  "pg": [],
+  "es": [
+   "ok",
+   "INSERT 0 1"
+  ],
+  "severity": "OK",
+  "note": "expected=ok got=ok"
+ },
+ {
+  "group": "gw",
+  "label": "trust_user_spoof",
+  "pg": [],
+  "es": [
+   "ok",
+   "INSERT 0 1"
+  ],
+  "severity": "OK",
+  "note": "trust mode, expected - client controls user name | expected=ok got=ok"
+ },
+ {
+  "group": "gw",
+  "label": "identity_role",
+  "pg": [],
+  "es": [
+   "err",
+   "42501",
+   "permission denied: role \"g5_reader\" is read-only at the gateway"
+  ],
+  "severity": "OK",
+  "note": "('err', '42501', 'permission denied to set role \"g5_super\"') | expected=err got=err"
+ },
+ {
+  "group": "gw",
+  "label": "identity_session",
+  "pg": [],
+  "es": [
+   "err",
+   "42501",
+   "permission denied: role \"g5_reader\" is read-only at the gateway"
+  ],
+  "severity": "OK",
+  "note": "('err', '42501', 'permission denied to set session authorization \"g5_super\"') | expected=err got=err"
+ },
+ {
+  "group": "gw",
+  "label": "identity_role",
+  "pg": [],
+  "es": [
+   "err",
+   "42501",
+   "permission denied: role \"g5_reader\" is read-only at the gateway"
+  ],
+  "severity": "OK",
+  "note": "('ok', 'SET') | expected=err got=err"
+ }
+]

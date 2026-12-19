@@ -661,6 +661,49 @@ pub(crate) fn extract_from_text(text: &str, path: &[PathStep]) -> Result<Option<
     Ok(extract_path(&root, path).cloned())
 }
 
+/// PostgreSQL `?` existence: top-level object key (last duplicate
+/// wins, matching jsonb storage) or string array element.
+pub(crate) fn jsonb_exists_key(root: &JVal, key: &str) -> bool {
+    match root {
+        JVal::Object(members) => members.iter().rev().any(|(k, _)| k == key),
+        JVal::Array(items) => items
+            .iter()
+            .any(|it| matches!(it, JVal::String(s) if s == key)),
+        _ => false,
+    }
+}
+
+fn jsonb_scalar_equal(a: &JVal, b: &JVal) -> bool {
+    match (a, b) {
+        (JVal::Number(x), JVal::Number(y)) => match (Decimal::parse(x), Decimal::parse(y)) {
+            (Ok(dx), Ok(dy)) => dx == dy,
+            _ => x == y,
+        },
+        _ => a == b,
+    }
+}
+
+/// PostgreSQL jsonb `@>` containment: objects by key subset
+/// (recursively), arrays by "every RHS element is contained in some
+/// LHS element", array-over-scalar by element containment, scalars by
+/// (numeric-aware) equality.
+pub(crate) fn jsonb_contains(a: &JVal, b: &JVal) -> bool {
+    match (a, b) {
+        (JVal::Object(am), JVal::Object(bm)) => bm.iter().all(|(k, bv)| {
+            am.iter()
+                .rev()
+                .find(|(ak, _)| ak == k)
+                .is_some_and(|(_, av)| jsonb_contains(av, bv))
+        }),
+        (JVal::Array(aa), JVal::Array(ba)) => ba
+            .iter()
+            .all(|be| aa.iter().any(|ae| jsonb_contains(ae, be))),
+        (JVal::Array(aa), _) => aa.iter().any(|ae| jsonb_contains(ae, b)),
+        (JVal::Object(_), _) => false,
+        _ => jsonb_scalar_equal(a, b),
+    }
+}
+
 /// Render the result of `->>` (text): strings are unquoted, everything else is
 /// its JSON representation; JSON `null` maps to SQL NULL.
 pub(crate) fn as_text(val: &JVal) -> Option<String> {

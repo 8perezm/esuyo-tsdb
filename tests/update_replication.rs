@@ -39,6 +39,7 @@ async fn serve(
         engine,
         state,
         NodeConfig {
+            allow_insecure_loopback: false,
             secret: Some(secret.to_vec()),
             listen_addr: Some("127.0.0.1:0".to_string()),
             follow_addr: follow,
@@ -128,6 +129,17 @@ async fn follower_matches_after_update_restart_and_catchup() {
     let after = lstate.applied_seq();
     wait_seq(&fstate, after, "follower (update)");
     assert_eq!(snapshot(&leader), snapshot(&follower));
+    // Durability ordering (slowcpu1, dev-03 failure): the follower
+    // interned 'Z9' while applying, and the patch files reference its
+    // code. The dictionary line must already be in the `sym` FILE
+    // before the apply publishes — checked here while the follower
+    // engine is still alive, so a buffered-but-unflushed entry fails
+    // deterministically instead of depending on shutdown/drop timing.
+    let sym_file = std::fs::read_to_string(rdir.path().join("sym")).expect("follower sym file");
+    assert!(
+        sym_file.lines().any(|l| l == "Z9"),
+        "follower dictionary file lacks Z9 after apply (unflushed intern): {sym_file:?}"
+    );
 
     // Restart the follower from its own tree: WAL replay reproduces the
     // overlay with no help from the leader.

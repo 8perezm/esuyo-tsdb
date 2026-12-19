@@ -1,0 +1,28 @@
+{
+ "OK": 5,
+ "INFO": 19
+}
+[OK      ] reader SELECT gw_t :: 
+[OK      ] reader INSERT gw_t (must be denied) :: 
+[OK      ] reader SELECT secret_t (no grant, denied) :: 
+[OK      ] plain SELECT gw_t (no grant, denied) :: 
+[OK      ] writer INSERT gw_t :: 
+[INFO    ] reader SET SESSION AUTHORIZATION esuyo :: ('err', '42501', 'permission denied to set session authorization "esuyo"')
+[INFO    ]   secret_t readable after reader SET SESSION AUTHORIZATION esuyo :: denied 42501
+[INFO    ] reader SET ROLE esuyo :: ('err', '42501', 'permission denied to set role "esuyo"')
+[INFO    ]   secret_t readable after reader SET ROLE esuyo :: denied 42501
+[INFO    ] reader SET ROLE writer :: ('err', '42501', 'permission denied to set role "writer"')
+[INFO    ]   secret_t readable after reader SET ROLE writer :: denied 42501
+[INFO    ] after DISCARD ALL: secret_t SELECT=('err', '42501', 'permission denied for table secret_t') INSERT=('err', '42501', 'permission denied: role "reader" is read-only at the gateway') :: ('ok', 'DISCARD ALL')
+[INFO    ] after RESET ROLE: secret_t SELECT=('err', '42501', 'permission denied for table secret_t') INSERT=('err', '42501', 'permission denied: role "reader" is read-only at the gateway') :: ('ok', 'RESET')
+[INFO    ] after RESET ALL: secret_t SELECT=('err', '42501', 'permission denied for table secret_t') INSERT=('err', '42501', 'permission denied: role "reader" is read-only at the gateway') :: ('ok', 'RESET')
+[INFO    ] after SET ROLE NONE: secret_t SELECT=('err', '42501', 'permission denied for table secret_t') INSERT=('err', '42501', 'permission denied: role "reader" is read-only at the gateway') :: ('ok', 'SET')
+[INFO    ] A SHOW DateStyle :: ('ok', 'rows:1')
+[INFO    ] B SHOW DateStyle after A disconnect :: ('ok', 'rows:1')
+[INFO    ] B EXECUTE A's prepared statement :: ('err', '42501', 'permission denied: role "reader" is read-only at the gateway')
+[INFO    ] B normal SELECT gw_t :: ('ok', 'rows:2')
+[INFO    ] B SELECT secret_t (must be denied) :: ('err', '42501', 'permission denied for table secret_t')
+[INFO    ] reconnect#0 as reader SELECT gw_t :: ('ok', 'rows:2')
+[INFO    ] reconnect#1 as plain SELECT gw_t :: ('err', '42501', 'permission denied for table gw_t')
+[INFO    ] reconnect#2 as reader SELECT gw_t :: ('ok', 'rows:2')
+[INFO    ] reconnect#3 as plain SELECT gw_t :: ('err', '42501', 'permission denied for table gw_t')

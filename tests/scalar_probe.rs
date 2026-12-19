@@ -89,7 +89,7 @@ fn maths_errors_are_explicit() {
     let e = Engine::in_memory();
     assert!(err(&e, "SELECT log(0)").contains("logarithm of zero"));
     assert!(err(&e, "SELECT log(-1)").contains("negative"));
-    assert!(err(&e, "SELECT log(1, 8)").contains("b <> 1"));
+    assert!(err(&e, "SELECT log(1, 8)").contains("division by zero"));
     assert!(err(&e, "SELECT asin(2)").contains("out of range"));
     assert!(err(&e, "SELECT acos(-2)").contains("out of range"));
     assert!(err(&e, "SELECT mod(7, 0)").contains("division by zero"));

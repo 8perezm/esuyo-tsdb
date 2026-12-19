@@ -1,0 +1,15 @@
+{
+  "seed": 2026121799,
+  "scenarios": 2000,
+  "pg_version": "postgres (PostgreSQL) 18.7 (Ubuntu 18.7-0ubuntu0.26.04.1)",
+  "failures": [],
+  "deviations": [
+    "Deferred unique enforcement in explicit transactions: a duplicate-PK / duplicate-UNIQUE staged INSERT succeeds at statement time on esuyo and fails COMMIT with 23505 (whole block discarded); PostgreSQL raises 23505 at the INSERT and the block enters the failed state (25P02 until rollback / rollback-to-savepoint). Final committed contents agree. Design: docs/design/TRANSACTIONS.md SS1.5/SS3(4).",
+    "PK-column UPDATE: PostgreSQL allows, esuyo planner rejects (documented limitation in docs/design/TRANSACTIONS.md).",
+    "TRUNCATE lock behaviour: PostgreSQL blocks readers with an AccessExclusive lock until commit/rollback; esuyo staged TRUNCATE lets readers keep seeing committed rows. Visibility results agree; lock exclusion does not.",
+    "Same-session UPDATE-then-TRUNCATE of one table in a block: esuyo COMMIT fails 40001 (touch generation), PostgreSQL commits (docs/merge-txdml.md known interactions). Template kind 5 is therefore expected to diff if it fires; count it separately."
+  ],
+  "restart_persistence_match": true,
+  "status": "passed",
+  "elapsed_sec": 359.1
+}

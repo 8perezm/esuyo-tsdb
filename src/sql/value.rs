@@ -69,6 +69,10 @@ pub enum SqlType {
     /// `text[]`, 1016 for `bigint[]`). Carried as PostgreSQL array-literal
     /// text; the OID tells drivers which element loader to use.
     Array(u32),
+    /// A declared string/JSON/array column carried in Symbol storage,
+    /// preserving its PostgreSQL type OID and typmod for metadata and
+    /// the wire protocol. Values behave like text.
+    TypedText(u32, i32),
     /// The type of the `NULL` literal (unknown until unified with a context)
     Null,
 }
@@ -115,6 +119,7 @@ impl SqlType {
             SqlType::Json => 114,
             SqlType::Jsonb => 3802,
             SqlType::Array(oid) => oid,
+            SqlType::TypedText(oid, _) => oid,
             SqlType::Null => 705,
         }
     }
@@ -159,8 +164,34 @@ impl SqlType {
         }
         match col.ty {
             ColumnType::Numeric => SqlType::Numeric(col.typmod),
+            ColumnType::Symbol => {
+                if col.declared_symbol_type() == crate::types::DeclaredSymbolType::Legacy {
+                    SqlType::Symbol
+                } else {
+                    let (oid, tm) = col.pg_type_typmod();
+                    SqlType::TypedText(oid, tm)
+                }
+            }
             other => Self::from_column_type(other),
         }
+    }
+
+    /// PostgreSQL typmod for declared types (R1); `None` when unknown
+    /// or unconstrained-by-nothing.
+    pub fn pg_typmod(self) -> Option<i32> {
+        match self {
+            SqlType::TypedText(_, tm) => Some(tm),
+            _ => None,
+        }
+    }
+
+    /// Whether this type is a string/JSON/array column backed by Symbol
+    /// storage (or plain text/Symbol).
+    pub fn is_text_like(self) -> bool {
+        matches!(
+            self,
+            SqlType::Symbol | SqlType::Text | SqlType::TypedText(_, _)
+        )
     }
 
     /// PostgreSQL typmod of a numeric SQL type (`-1` unconstrained);
@@ -202,7 +233,7 @@ impl SqlType {
             SqlType::Long => Some(ColumnType::Long),
             SqlType::Real => Some(ColumnType::Real),
             SqlType::Float => Some(ColumnType::Float),
-            SqlType::Symbol | SqlType::Text => Some(ColumnType::Symbol),
+            SqlType::Symbol | SqlType::Text | SqlType::TypedText(_, _) => Some(ColumnType::Symbol),
             SqlType::Timestamp | SqlType::Date | SqlType::Time | SqlType::TimestampTz => {
                 Some(ColumnType::Timestamp)
             }
@@ -239,6 +270,7 @@ impl SqlType {
             SqlType::Json => "json",
             SqlType::Jsonb => "jsonb",
             SqlType::Array(_) => "array",
+            SqlType::TypedText(_, _) => "text",
             SqlType::Null => "null",
         }
     }
@@ -266,6 +298,17 @@ impl SqlType {
             SqlType::Json => "json",
             SqlType::Jsonb => "jsonb",
             SqlType::Array(_) => "ARRAY",
+            SqlType::TypedText(oid, _) => match oid {
+                25 => "text",
+                1043 => "character varying",
+                1042 => "character",
+                19 => "name",
+                114 => "json",
+                3802 => "jsonb",
+                22 => "int2vector",
+                30 => "oidvector",
+                _ => "ARRAY",
+            },
             SqlType::Null => "unknown",
         }
     }
@@ -304,7 +347,9 @@ pub enum Value {
     Bool(bool),
     /// 64-bit integer.
     Long(i64),
-    /// 64-bit float. NaN is normalized to [`Value::Null`] by the executor.
+    /// 64-bit float. Computed results may carry a genuine NaN (as in
+    /// PostgreSQL); only storage slices use NaN as their NULL sentinel,
+    /// and those surface as [`Value::Null`] when read.
     Float(f64),
     /// Text (symbol columns surface here as their dictionary string).
     Text(String),
@@ -341,7 +386,7 @@ impl Value {
 
     /// Render Postgres-style: `t`/`f` for bools, `YYYY-MM-DD HH:MM:SS.ffffff`
     /// for timestamps, a plain decimal for numbers, the string itself for
-    /// text, and `None` for NULL (including a NaN float).
+    /// text, and `None` for NULL. A computed float NaN renders as `NaN`.
     pub fn to_text(&self) -> Option<String> {
         self.to_text_with_precision(6)
     }
@@ -353,13 +398,7 @@ impl Value {
             Value::Null => None,
             Value::Bool(b) => Some(if *b { "t".to_string() } else { "f".to_string() }),
             Value::Long(v) => Some(v.to_string()),
-            Value::Float(v) => {
-                if v.is_nan() {
-                    None
-                } else {
-                    Some(format_float(*v))
-                }
-            }
+            Value::Float(v) => Some(format_float(*v)),
             Value::Text(s) => Some(s.clone()),
             Value::Timestamp(ns) => Some(format_timestamp_ns_precision(*ns, digits)),
             Value::TimestampTz(ns) => Some(format_timestamptz_ns_precision(
@@ -393,6 +432,12 @@ pub(crate) fn format_float(v: f64) -> String {
 /// Same bytes as [`format_float`], written straight into any `fmt::Write`.
 /// The columnar COPY encoder uses this to format into a shared byte buffer
 /// instead of allocating a `String` per float cell.
+///
+/// PostgreSQL's `float8out` picks scientific notation when the decimal
+/// exponent is < -4 or >= 15 (`DBL_DIG`), using the shortest round-trip
+/// digits and an `e±XX` exponent with at least two digits (verified on
+/// the PG 18.7 oracle: `1e14` -> `100000000000000`, `1e15` -> `1e+15`,
+/// `1e-5` -> `1e-05`, `5e-324` -> `5e-324`).
 pub(crate) fn write_float<W: std::fmt::Write + ?Sized>(v: f64, w: &mut W) -> std::fmt::Result {
     if v.is_infinite() {
         if v > 0.0 {
@@ -403,11 +448,64 @@ pub(crate) fn write_float<W: std::fmt::Write + ?Sized>(v: f64, w: &mut W) -> std
     } else if v.is_nan() {
         w.write_str("NaN")
     } else if v == 0.0 {
-        // PostgreSQL 18 renders negative zero as `0`
-        // (`(-0.0)::float8::text` -> '0', verified on the oracle).
-        w.write_str("0")
+        // PostgreSQL renders negative zero as `-0`
+        // (`'-0'::float8::text` -> '-0', verified on the PG 18.7 oracle).
+        w.write_str(if v.is_sign_negative() { "-0" } else { "0" })
     } else {
-        write!(w, "{v}")
+        write_shortest_decimal(w, &format!("{v:e}"), 15)
+    }
+}
+
+/// Render Rust's shortest scientific form (`[-]d[.ddd]e<exp>`) the way
+/// PostgreSQL does: fixed notation unless `exp < -4 || exp >= sci_limit`,
+/// scientific exponents signed with at least two digits.
+fn write_shortest_decimal<W: std::fmt::Write + ?Sized>(
+    w: &mut W,
+    sci: &str,
+    sci_limit: i32,
+) -> std::fmt::Result {
+    let (mantissa, exp_str) = sci.split_once('e').expect("LowerExp form");
+    let exp: i32 = exp_str.parse().expect("LowerExp exponent");
+    let (neg, mantissa) = match mantissa.strip_prefix('-') {
+        Some(rest) => (true, rest),
+        None => (false, mantissa),
+    };
+    let digits: String = mantissa.chars().filter(|c| *c != '.').collect();
+    if neg {
+        w.write_str("-")?;
+    }
+    if exp < -4 || exp >= sci_limit {
+        w.write_str(&digits[..1])?;
+        if digits.len() > 1 {
+            w.write_str(".")?;
+            w.write_str(&digits[1..])?;
+        }
+        let sign = if exp < 0 { "-" } else { "+" };
+        let magnitude = exp.unsigned_abs();
+        if magnitude < 10 {
+            write!(w, "e{sign}0{magnitude}")
+        } else {
+            write!(w, "e{sign}{magnitude}")
+        }
+    } else if exp >= 0 {
+        let int_len = (exp as usize) + 1;
+        if digits.len() <= int_len {
+            w.write_str(&digits)?;
+            for _ in digits.len()..int_len {
+                w.write_str("0")?;
+            }
+        } else {
+            w.write_str(&digits[..int_len])?;
+            w.write_str(".")?;
+            w.write_str(&digits[int_len..])?;
+        }
+        Ok(())
+    } else {
+        w.write_str("0.")?;
+        for _ in 0..(-exp - 1) {
+            w.write_str("0")?;
+        }
+        w.write_str(&digits)
     }
 }
 
@@ -424,6 +522,10 @@ pub(crate) fn format_real(v: f32) -> String {
 
 /// Same bytes as [`format_real`], written straight into any `fmt::Write`
 /// (the columnar COPY encoder's shared byte buffer).
+///
+/// PostgreSQL's `float4out` uses the `f32` shortest digits with the
+/// `FLT_DIG` (6) scientific threshold: `999999` -> `999999`,
+/// `1000000` -> `1e+06` (oracle-verified).
 pub(crate) fn write_real<W: std::fmt::Write + ?Sized>(v: f32, w: &mut W) -> std::fmt::Result {
     if v.is_infinite() {
         if v > 0.0 {
@@ -434,9 +536,9 @@ pub(crate) fn write_real<W: std::fmt::Write + ?Sized>(v: f32, w: &mut W) -> std:
     } else if v.is_nan() {
         w.write_str("NaN")
     } else if v == 0.0 {
-        w.write_str("0")
+        w.write_str(if v.is_sign_negative() { "-0" } else { "0" })
     } else {
-        write!(w, "{v}")
+        write_shortest_decimal(w, &format!("{v:e}"), 6)
     }
 }
 
@@ -453,7 +555,8 @@ pub enum ResultColumn {
     Long(Vec<Option<i64>>),
     /// Real column (`f32` values; NaN is stored as `None`).
     Real(Vec<Option<f32>>),
-    /// Float column (NaN is stored as `None`).
+    /// Float column. `None` is NULL; a computed NaN is stored as
+    /// `Some(NaN)` (storage-originated NULLs never reach here as NaN).
     Float(Vec<Option<f64>>),
     /// Text column (symbol columns land here when their values are
     /// computed text rather than dictionary references).
@@ -709,6 +812,7 @@ impl ResultColumn {
             SqlType::Interval => ResultColumn::Interval(Vec::new()),
             SqlType::Symbol
             | SqlType::Text
+            | SqlType::TypedText(_, _)
             | SqlType::Null
             | SqlType::Json
             | SqlType::Jsonb
@@ -724,8 +828,32 @@ impl ResultColumn {
     /// to the detached overlay arena, which a `Symbol` column (with
     /// its arena and watermark) cannot represent — materialise to
     /// owned text via the merged snapshot instead, so no `Symbol`
-    /// column ever carries overlay ids.
+    /// column ever carries overlay ids. Dual snapshots
+    /// stay encoded over the live arena when no cell carries a
+    /// tagged arena id; a tagged cell forces the text path.
     pub fn from_symbol_ids(ids: Vec<Option<u32>>, dict: &SymSnapshot) -> Self {
+        if dict.is_dual() {
+            // A dual snapshot's result stays
+            // dictionary-encoded over the LIVE arena (watermark =
+            // `base_len`, so untagged ids render exactly as the dual
+            // snapshot renders them) unless some cell actually
+            // carries a tagged arena id, which only the overlay can
+            // render — those results materialise to text as before.
+            // `SYMBOL_NULL` (u32::MAX) carries the tag bit but is
+            // the NULL sentinel, not an arena id.
+            let any_tagged = ids
+                .iter()
+                .flatten()
+                .any(|&i| i != u32::MAX && i & crate::sql::catalog::ARENA_TAG != 0);
+            if !any_tagged {
+                return ResultColumn::Symbol {
+                    ids,
+                    symbols: dict.shared_arena(),
+                    len: dict.base_len(),
+                };
+            }
+            return ResultColumn::Text(ids.iter().map(|id| id.and_then(|i| dict.get(i))).collect());
+        }
         if dict.has_overlay() {
             return ResultColumn::Text(ids.iter().map(|id| id.and_then(|i| dict.get(i))).collect());
         }
@@ -1109,11 +1237,11 @@ pub(crate) fn column_append(column: &mut ResultColumn, value: Value) -> Result<(
         },
         ResultColumn::Real(v) => match value {
             Value::Null => v.push(None),
-            Value::Float(f) => v.push(if f.is_nan() { None } else { Some(f as f32) }),
+            Value::Float(f) => v.push(Some(f as f32)),
             Value::Long(x) => v.push(Some(x as f32)),
             Value::Numeric(d) => {
                 let f = d.to_f64() as f32;
-                v.push(if f.is_nan() { None } else { Some(f) })
+                v.push(Some(f))
             }
             other => {
                 return Err(Error::TypeError(format!(
@@ -1124,11 +1252,13 @@ pub(crate) fn column_append(column: &mut ResultColumn, value: Value) -> Result<(
         },
         ResultColumn::Float(v) => match value {
             Value::Null => v.push(None),
-            Value::Float(f) => v.push(if f.is_nan() { None } else { Some(f) }),
+            // Computed NaN is a genuine value (H7); storage NULLs
+            // arrive as Value::Null.
+            Value::Float(f) => v.push(Some(f)),
             Value::Long(x) => v.push(Some(x as f64)),
             Value::Numeric(d) => {
                 let f = d.to_f64();
-                v.push(if f.is_nan() { None } else { Some(f) })
+                v.push(Some(f))
             }
             other => {
                 return Err(Error::TypeError(format!(
@@ -1324,9 +1454,8 @@ fn value_kind(v: &Value) -> &'static str {
 /// [`float_to_i64_round`].
 pub(crate) fn float_to_i64_trunc(f: f64) -> Result<i64> {
     if !f.is_finite() {
-        return Err(Error::TypeError(format!(
-            "cannot cast non-finite double {f} to long"
-        )));
+        // PostgreSQL: float->int of NaN/±Inf is 22003 (out of range).
+        return Err(Error::Overflow("bigint out of range".into()));
     }
     // 2^63 is exactly representable; -2^63 is i64::MIN.
     if f >= 9_223_372_036_854_775_808.0 || f < -9_223_372_036_854_775_808.0 {
@@ -1342,9 +1471,8 @@ pub(crate) fn float_to_i64_trunc(f: f64) -> Result<i64> {
 /// through and the range check rejects them).
 pub(crate) fn float_to_i64_round(f: f64) -> Result<i64> {
     if !f.is_finite() {
-        return Err(Error::TypeError(format!(
-            "cannot cast non-finite double {f} to long"
-        )));
+        // PostgreSQL: float->int of NaN/±Inf is 22003 (out of range).
+        return Err(Error::Overflow("bigint out of range".into()));
     }
     let r = f.round_ties_even();
     // 2^63 is exactly representable; -2^63 is i64::MIN.
@@ -1690,10 +1818,25 @@ pub(crate) fn parse_timestamp_ns(text: &str) -> Result<i64> {
     let invalid = || Error::TypeError(format!("invalid input syntax for type timestamp: {text:?}"));
     let range = || Error::TypeError(format!("date/time field value out of range: {text:?}"));
     let text = text.trim();
-    let text = text
+    let mut text = text
         .strip_suffix('Z')
         .or_else(|| text.strip_suffix('z'))
         .unwrap_or(text);
+    // Trailing named UTC/GMT zone (e.g. `'2026-12-15 10:00 UTC'::timestamptz`):
+    // UTC/GMT are fixed offset 0, so strip the name before parsing the wall
+    // clock. Only an uppercase/mixed-case zone token is stripped.
+    {
+        let lower = text.to_ascii_lowercase();
+        if let Some(stripped) = lower
+            .strip_suffix(" utc")
+            .or_else(|| lower.strip_suffix(" gmt"))
+        {
+            let cut = stripped.len();
+            if text.len() >= cut + 4 {
+                text = text[..cut].trim_end();
+            }
+        }
+    }
     if text.is_empty() {
         return Err(invalid());
     }
@@ -1738,8 +1881,12 @@ pub(crate) fn parse_timestamp_ns(text: &str) -> Result<i64> {
         // (PG interval-style). Convert to UTC by subtracting the offset.
         let (time, offset_ns_inner) = {
             let mut found: Option<usize> = None;
+            // A date with a bare numeric offset and no time-of-day
+            // (`'2026-12-15 +00'::timestamptz`): the offset starts the time
+            // field. Also accept the usual time+offset form.
             for (i, b) in time.bytes().enumerate() {
-                if (b == b'+' || b == b'-') && i > 0 {
+                if (b == b'+' || b == b'-') && (i > 0 || time.trim_start().starts_with(['+', '-']))
+                {
                     found = Some(i);
                     break;
                 }
@@ -1792,6 +1939,14 @@ pub(crate) fn parse_timestamp_ns(text: &str) -> Result<i64> {
             }
         };
         offset_ns = offset_ns_inner;
+        // Offset-only time part (`+00`): midnight in that offset.
+        if time.trim().is_empty() {
+            return timestamp_ns_from_parts(days, 0, 0, offset_ns).ok_or_else(|| {
+                Error::TypeError(format!(
+                    "timestamp out of range: {text:?} (supported range is 1677-09-21 to 2262-04-11)"
+                ))
+            });
+        }
         let mut fields = time.split(':');
         let hour: i64 = fields
             .next()
@@ -2126,16 +2281,18 @@ pub(crate) fn text_has_zone_offset(text: &str) -> bool {
     if t.ends_with(['Z', 'z']) {
         return true;
     }
-    // Offset sign must appear after the time separator.
-    let time_start = t
-        .find('T')
-        .or_else(|| t.find(' '))
-        .map(|p| p + 1)
-        .unwrap_or(0);
-    t[time_start..]
-        .bytes()
-        .enumerate()
-        .any(|(i, b)| (b == b'+' || b == b'-') && i > 0)
+    // Named fixed zones accepted by PostgreSQL timestamp input.
+    let lower = t.to_ascii_lowercase();
+    if lower.ends_with(" utc") || lower.ends_with(" gmt") {
+        return true;
+    }
+    // Offset sign must appear after the time separator (or start the
+    // time field, as in `'2026-12-15 +00'`).
+    let Some(start) = t.find('T').or_else(|| t.find(' ')).map(|p| p + 1) else {
+        return false;
+    };
+    let rest = &t[start..];
+    rest.bytes().any(|b| b == b'+' || b == b'-')
 }
 
 /// Parse a TIMESTAMPTZ literal: with an explicit offset/`Z` the
@@ -2760,6 +2917,49 @@ mod tests {
         assert!(matches!(plain, ResultColumn::Symbol { .. }));
     }
 
+    /// On a tagged dual snapshot a result with NO tagged
+    /// cells stays dictionary-encoded over the live arena (base
+    /// watermark), while any tagged cell materialises the whole
+    /// column to text with dual-correct rendering.
+    #[test]
+    fn from_symbol_ids_dual_encoded_until_tagged() {
+        let base = SymSnapshot::from_list(vec!["AAA".to_string(), "BBB".to_string()]);
+        let overlay = std::sync::Arc::new(crate::symbol::SharedSymbols::from_list(&[
+            "STAGED".to_string()
+        ]));
+        let dual = SymSnapshot::dual_merged(base.shared_arena(), base.len(), overlay);
+        assert!(dual.is_dual());
+        let tagged = dual
+            .resolve("STAGED")
+            .expect("overlay-only resolves tagged");
+        assert_ne!(tagged, 0);
+        // Untagged-only (incl. NULL sentinel passed as Some(MAX) and
+        // an out-of-watermark untagged id): stays encoded, renders
+        // live texts / NULL exactly like the dual snapshot.
+        let col = ResultColumn::from_symbol_ids(
+            vec![Some(0), Some(1), None, Some(2), Some(u32::MAX)],
+            &dual,
+        );
+        assert!(
+            matches!(col, ResultColumn::Symbol { .. }),
+            "untagged-only dual result stays encoded: {col:?}"
+        );
+        assert_eq!(col.text_at(0), Some("AAA"));
+        assert_eq!(col.text_at(1), Some("BBB"));
+        assert_eq!(col.text_at(2), None);
+        assert_eq!(col.text_at(3), None, "at/above live watermark");
+        assert_eq!(col.text_at(4), None, "NULL sentinel");
+        // One tagged cell forces the text path, still dual-correct.
+        let col = ResultColumn::from_symbol_ids(vec![Some(0), Some(tagged), None], &dual);
+        assert!(
+            matches!(col, ResultColumn::Text(_)),
+            "tagged cell materialises: {col:?}"
+        );
+        assert_eq!(col.text_at(0), Some("AAA"));
+        assert_eq!(col.text_at(1), Some("STAGED"));
+        assert_eq!(col.text_at(2), None);
+    }
+
     #[test]
     fn symbol_column_append_value_resolution() {
         let snap = SymSnapshot::from_list(vec!["AAA".to_string(), "BBB".to_string()]);
@@ -2781,7 +2981,12 @@ mod tests {
         assert_eq!(Value::Bool(true).to_text(), Some("t".to_string()));
         assert_eq!(Value::Bool(false).to_text(), Some("f".to_string()));
         assert_eq!(Value::Null.to_text(), None);
-        assert_eq!(Value::Float(f64::NAN).to_text(), None);
+        // Computed NaN is a genuine float value (PG), not NULL.
+        assert_eq!(Value::Float(f64::NAN).to_text(), Some("NaN".to_string()));
+        assert_eq!(
+            Value::Float(f64::INFINITY).to_text(),
+            Some("Infinity".to_string())
+        );
         assert_eq!(Value::Float(10.0).to_text(), Some("10".to_string()));
         assert_eq!(Value::Float(1.5).to_text(), Some("1.5".to_string()));
         assert_eq!(Value::Long(-3).to_text(), Some("-3".to_string()));

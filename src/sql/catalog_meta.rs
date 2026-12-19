@@ -22,14 +22,18 @@ use std::sync::{Mutex, OnceLock, RwLock};
 
 use crate::types::{ColumnDefault, ColumnType};
 
-/// The four SQL constraint kinds PostgreSQL exposes through
+/// The SQL constraint kinds PostgreSQL exposes through
 /// `information_schema.table_constraints` / `pg_catalog.pg_constraint`.
+/// PostgreSQL 18 materialises NOT NULL column attributes as named
+/// constraints (`contype = 'n'`); information_schema reports them as
+/// CHECK constraints with `col IS NOT NULL` clauses.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ConstraintKind {
     PrimaryKey,
     Unique,
     ForeignKey,
     Check,
+    NotNull,
 }
 
 impl ConstraintKind {
@@ -39,7 +43,7 @@ impl ConstraintKind {
             Self::PrimaryKey => "PRIMARY KEY",
             Self::Unique => "UNIQUE",
             Self::ForeignKey => "FOREIGN KEY",
-            Self::Check => "CHECK",
+            Self::Check | Self::NotNull => "CHECK",
         }
     }
 
@@ -50,12 +54,12 @@ impl ConstraintKind {
             Self::Unique => "u",
             Self::ForeignKey => "f",
             Self::Check => "c",
+            Self::NotNull => "n",
         }
     }
 }
 
-/// One declared table constraint (as opposed to the NOT NULL column
-/// attribute, which PostgreSQL does not list here).
+/// One declared table constraint.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TableConstraint {
     pub table: String,
@@ -80,6 +84,7 @@ impl TableConstraint {
             (ConstraintKind::Unique, Some(c)) => format!("{table}_{c}_key"),
             (ConstraintKind::ForeignKey, Some(c)) => format!("{table}_{c}_fkey"),
             (ConstraintKind::Check, Some(c)) => format!("{table}_{c}_check"),
+            (ConstraintKind::NotNull, Some(c)) => format!("{table}_{c}_not_null"),
             (_, None) => format!("{table}_constraint"),
         };
         Self {
@@ -100,6 +105,171 @@ impl TableConstraint {
     }
 }
 
+/// One declared CHECK constraint: its name, the boolean expression
+/// text (compiled once per statement at enforcement time), and the
+/// columns the expression references (for `key_column_usage` /
+/// `check_constraints` and DROP COLUMN dependency checks).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CheckDef {
+    /// Constraint name (PostgreSQL default naming when unnamed).
+    pub name: String,
+    /// Expression SQL text as written (sqlparser Display form).
+    pub expr_sql: String,
+    /// Referenced column names, in first-reference order.
+    pub columns: Vec<String>,
+}
+
+/// The enforcement state of one table: NOT NULL column ids, CHECK
+/// constraints, volatile DEFAULT expressions, and GENERATED ALWAYS
+/// AS (...) STORED expressions. Column-keyed entries use stable
+/// column ids so RENAME COLUMN/REORDER cannot stale them. Persisted
+/// in `<root>/<table>.constraints` and replicated by WAL kind 37.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct EnforcementState {
+    /// Column ids carrying NOT NULL (PRIMARY KEY and serial columns
+    /// are implicitly NOT NULL and need not be listed, though CREATE
+    /// lists PK columns explicitly).
+    pub not_null: Vec<u32>,
+    /// Declared CHECK constraints, in declaration order.
+    pub checks: Vec<CheckDef>,
+    /// `(column id, expression SQL)` volatile defaults that cannot
+    /// freeze into a typed `ColumnDefault` (`now()`, `random()`,
+    /// `gen_random_uuid()`, ...), evaluated per inserted row.
+    pub expr_defaults: Vec<(u32, String)>,
+    /// `(column id, expression SQL)` GENERATED ALWAYS AS (...) STORED
+    /// expressions, computed on INSERT (builder) and UPDATE.
+    pub generated: Vec<(u32, String)>,
+}
+
+impl EnforcementState {
+    /// Whether the table carries no enforced constraints or
+    /// expression defaults at all (the fast path pays only this check).
+    pub fn is_empty(&self) -> bool {
+        self.not_null.is_empty()
+            && self.checks.is_empty()
+            && self.expr_defaults.is_empty()
+            && self.generated.is_empty()
+    }
+
+    /// Generated-expression column ids of this table.
+    pub fn generated_col_ids(&self) -> Vec<u32> {
+        self.generated.iter().map(|(id, _)| *id).collect()
+    }
+
+    /// Serialize to the line format shared by the
+    /// `<table>.constraints` sidecar file and WAL kind 37 payloads.
+    /// String fields are percent-encoded; one entry per line.
+    pub fn to_text(&self) -> String {
+        let mut out = String::from("ESUYO_CONSTRAINTS_V1\n");
+        for id in &self.not_null {
+            out.push_str(&format!("nn {id}\n"));
+        }
+        for c in &self.checks {
+            let cols: Vec<String> = c.columns.iter().map(|x| pct_encode(x)).collect();
+            out.push_str(&format!(
+                "check {} {} {}\n",
+                pct_encode(&c.name),
+                pct_encode(&c.expr_sql),
+                cols.join(",")
+            ));
+        }
+        for (id, expr) in &self.expr_defaults {
+            out.push_str(&format!("def {id} {}\n", pct_encode(expr)));
+        }
+        for (id, expr) in &self.generated {
+            out.push_str(&format!("gen {id} {}\n", pct_encode(expr)));
+        }
+        out
+    }
+
+    /// Parse the format written by [`Self::to_text`]. Malformed
+    /// lines are skipped (discovery must not brick on a damaged
+    /// sidecar, mirroring `.primarykey` handling).
+    pub fn from_text(text: &str) -> EnforcementState {
+        let mut state = EnforcementState::default();
+        for line in text.lines() {
+            let mut parts = line.splitn(4, ' ');
+            match parts.next() {
+                Some("nn") => {
+                    if let Some(Ok(id)) = parts.next().map(str::parse::<u32>) {
+                        if !state.not_null.contains(&id) {
+                            state.not_null.push(id);
+                        }
+                    }
+                }
+                Some("check") => {
+                    let name = parts.next().map(pct_decode).unwrap_or_default();
+                    let expr_sql = parts.next().map(pct_decode).unwrap_or_default();
+                    let cols = parts
+                        .next()
+                        .unwrap_or("")
+                        .split(',')
+                        .filter(|s| !s.is_empty())
+                        .map(pct_decode)
+                        .collect();
+                    if !name.is_empty() && !expr_sql.is_empty() {
+                        state.checks.push(CheckDef {
+                            name,
+                            expr_sql,
+                            columns: cols,
+                        });
+                    }
+                }
+                Some("def") => {
+                    let id = parts.next().and_then(|s| s.parse::<u32>().ok());
+                    let expr = parts.next().map(pct_decode).unwrap_or_default();
+                    if let (Some(id), false) = (id, expr.is_empty()) {
+                        state.expr_defaults.retain(|(i, _)| *i != id);
+                        state.expr_defaults.push((id, expr));
+                    }
+                }
+                Some("gen") => {
+                    let id = parts.next().and_then(|s| s.parse::<u32>().ok());
+                    let expr = parts.next().map(pct_decode).unwrap_or_default();
+                    if let (Some(id), false) = (id, expr.is_empty()) {
+                        state.generated.retain(|(i, _)| *i != id);
+                        state.generated.push((id, expr));
+                    }
+                }
+                _ => {}
+            }
+        }
+        state
+    }
+}
+
+/// Percent-encode every byte outside `[A-Za-z0-9_.%-]` (the `%`
+/// itself is escaped so decoding is unambiguous).
+fn pct_encode(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'_' | b'.' | b'-' => out.push(b as char),
+            other => out.push_str(&format!("%{other:02X}")),
+        }
+    }
+    out
+}
+
+fn pct_decode(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            let hex = std::str::from_utf8(&bytes[i + 1..i + 3]).unwrap_or("");
+            if let Ok(v) = u8::from_str_radix(hex, 16) {
+                out.push(v);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
 /// A declared constraint cannot be renamed or dropped yet, so a plain
 /// lock-protected `Vec` is enough. `Default` (empty) is the truthful state
 /// on this branch: `CREATE TABLE` with a table constraint is refused by the
@@ -107,6 +277,22 @@ impl TableConstraint {
 #[derive(Default)]
 pub struct ConstraintStore {
     constraints: RwLock<Vec<TableConstraint>>,
+    enforcement: RwLock<EnforcementState>,
+}
+
+impl Clone for ConstraintStore {
+    fn clone(&self) -> Self {
+        let guard = self.constraints.read().unwrap_or_else(|p| p.into_inner());
+        let enforcement = self
+            .enforcement
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        ConstraintStore {
+            constraints: RwLock::new(guard.clone()),
+            enforcement: RwLock::new(enforcement),
+        }
+    }
 }
 
 impl ConstraintStore {
@@ -139,6 +325,32 @@ impl ConstraintStore {
             .filter(|c| c.table == table)
             .collect()
     }
+
+    /// Current enforcement state (NOT NULL / CHECK / expression
+    /// defaults / generated columns). One short read-lock per
+    /// statement on the append seams; constraint-free tables hold
+    /// the empty state and pay only this check.
+    pub fn enforcement(&self) -> EnforcementState {
+        self.enforcement
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+    }
+
+    /// Replace the enforcement state (CREATE/ALTER publish, WAL
+    /// apply, discovery load).
+    pub fn set_enforcement(&self, state: EnforcementState) {
+        *self.enforcement.write().unwrap_or_else(|p| p.into_inner()) = state;
+    }
+
+    /// Whether any constraint enforcement is active on this table.
+    pub fn has_enforcement(&self) -> bool {
+        !self
+            .enforcement
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .is_empty()
+    }
 }
 
 /// Cumulative per-table tuple counters exposed by `pg_stat_user_tables`.
@@ -157,6 +369,11 @@ pub struct TableStats {
     /// replay of the same commit does not double-count. 0 = local path.
     last_delete_txid: AtomicU64,
     last_update_txid: AtomicU64,
+    /// Logical live-row correction after a rolled-back transaction whose
+    /// UPDATE/DELETE ran immediately (and therefore cannot be undone in
+    /// storage). `pg_stat_user_tables.n_live_tup` applies it so a rollback
+    /// does not leave the estimate overstating the pre-block live count.
+    live_adjust: AtomicI64,
 }
 
 impl TableStats {
@@ -189,6 +406,18 @@ impl TableStats {
         }
         self.updates.fetch_add(n as u64, Ordering::Relaxed);
         true
+    }
+
+    /// Correct the logical live count by `delta` (negative when a rollback
+    /// published rows that the caller wants excluded from `n_live_tup`).
+    pub fn add_live_adjust(&self, delta: i64) {
+        if delta != 0 {
+            self.live_adjust.fetch_add(delta, Ordering::Relaxed);
+        }
+    }
+
+    pub fn live_adjust(&self) -> i64 {
+        self.live_adjust.load(Ordering::Relaxed)
     }
 
     pub fn note_vacuum(&self, now_ns: i64) {

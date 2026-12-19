@@ -206,6 +206,7 @@ fn manual(root: &std::path::Path) -> ModeSet {
             Arc::clone(&leader),
             Arc::clone(&leader_state),
             NodeConfig {
+                allow_insecure_loopback: false,
                 secret: Some(SECRET.to_vec()),
                 listen_addr: Some("127.0.0.1:0".into()),
                 follow_addr: None,
@@ -222,6 +223,7 @@ fn manual(root: &std::path::Path) -> ModeSet {
             Arc::clone(&replica),
             Arc::clone(&replica_state),
             NodeConfig {
+                allow_insecure_loopback: false,
                 secret: Some(SECRET.to_vec()),
                 listen_addr: Some("127.0.0.1:0".into()),
                 follow_addr: Some(leader_addr),
@@ -283,6 +285,7 @@ fn raft(root: &std::path::Path, n: usize) -> ModeSet {
                 Arc::clone(&e),
                 Arc::clone(&st),
                 NodeConfig {
+                    allow_insecure_loopback: false,
                     secret: Some(SECRET.to_vec()),
                     listen_addr: Some(addr.clone()),
                     follow_addr: None,

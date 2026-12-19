@@ -45,8 +45,24 @@
 //! Ok(())
 //! # }
 //! ```
-
+//! # Durability contract (library mode)
+//!
+//! Used as a library with no WAL attached, [`Table::append`] by
+//! itself does **not** fsync the column files: an acknowledged
+//! append can still be lost (or torn, reconciling by length on
+//! reopen) on power loss. Call [`Table::sync`] (an alias for
+//! [`Table::flush`]) after appends whose survival matters — it
+//! fsyncs the symbol dictionary and every column file. In server
+//! mode a WAL is attached instead: acks ride the WAL fsync and
+//! replay reconstructs the column files, so per-append `sync()`
+//! is not required.
+//!
+//! Bit rot in checkpointed (closed) partitions is detected via
+//! per-partition `.checksums` sidecars (F3): scans refuse with a
+//! corruption error instead of serving wrong bytes, and
+//! `VERIFY TABLE` / `admin verify-data` report it precisely.
 mod attributes;
+pub mod auth_throttle;
 pub mod bg_seal;
 pub mod bg_vacuum;
 pub mod cluster;
@@ -65,6 +81,7 @@ pub mod pg;
 pub mod repl;
 #[cfg(feature = "server")]
 pub(crate) mod rng;
+pub mod rt_watchdog;
 pub(crate) mod schema_alter;
 pub mod sql;
 mod symbol;
@@ -84,7 +101,11 @@ pub use ops::set_backup_sync_fault;
 pub use ops::{MetricsRegistry, MetricsSnapshot, StatementKind};
 pub use partition::Partition;
 #[cfg(any(test, feature = "fault-inject"))]
-pub use partition::{set_staging_sync_fault, set_sync_dir_fault};
+pub use partition::{set_deferred_sync_fault, set_staging_sync_fault, set_sync_dir_fault};
+pub use partition::{
+    verify_data_dir, verify_partition_checksums_report, ChecksumsSidecarState,
+    ColumnChecksumStatus, PartitionChecksumReport, CHECKSUMS_FILE,
+};
 #[cfg(any(test, feature = "fault-inject"))]
 pub use repl::apply::set_epoch_marker_fault;
 pub use repl::{
@@ -186,8 +207,7 @@ pub(crate) fn lock<T>(mutex: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, 
     }
 }
 
-/// INSERT-path fsync counter for the §9 P2 perf gate
-/// (`docs/design/ATOMIC-COPY-AND-SCHEMA-CHANGES.md` §2.7/§9): counts
+/// INSERT-path fsync counter: counts
 /// successful fsync operations at the INSERT-path sync sites (symbol
 /// dictionary flush, partition-writer column `sync_all`, WAL flusher
 /// and `Wal::sync`) so tests can prove a change adds no fsync to the

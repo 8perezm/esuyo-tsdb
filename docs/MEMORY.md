@@ -53,6 +53,20 @@ statement cancellation:
     before window columns are added.
   - `execute_with_windows`: after the base relation and after the window
     column vectors.
+  - `INSERT ... VALUES` literals: the fast-INSERT path
+    checks its parsed literal rows against the effective budget before
+    appending (`fast_insert_estimate` in `src/sql/exec.rs`), and the
+    planner path charges the same AST cost model as query-shape
+    `VALUES` (`plan_insert` in `src/sql/plan.rs`). Previously literals
+    bypassed every guard. The fast path genuinely builds no AST, so
+    its estimate is its real retained size (row vectors + cells +
+    owned text), not the AST model.
+  - `CREATE UNIQUE INDEX`: `validate_existing_unique`
+    charges its materialised encoded key set (key bytes + per-key
+    overhead) like `existing_ordered_keys` already did.
+  - TVF/SRF expansion (`generate_series`, `unnest`): the pre-expansion
+    check now reads the *effective* limit (session `SET` included)
+    instead of always the engine default.
 - Charges are recorded against the statement and against a global
   total, with compare-and-exchange loops so concurrent statements cannot
   race past either limit. Reservations are released when the statement
@@ -80,12 +94,18 @@ latency is unchanged.
 
 | Knob | Default | Where |
 |---|---|---|
-| Per-statement budget | half of physical memory | `--query-memory-limit-bytes`, `ESUYO_QUERY_MEMORY_LIMIT_BYTES`, `EngineOptions::query_memory_limit_bytes`, `SET esuyo_query_memory_limit` |
-| Process-wide total | three quarters of physical memory | `--total-memory-limit-bytes`, `ESUYO_TOTAL_MEMORY_LIMIT_BYTES`, `EngineOptions::total_memory_limit_bytes` |
+| Per-statement budget | min(1/8 of physical memory, 4 GiB) | `--query-memory-limit-bytes`, `ESUYO_QUERY_MEMORY_LIMIT_BYTES`, `EngineOptions::query_memory_limit_bytes`, `SET esuyo_query_memory_limit` |
+| Process-wide total | min(1/4 of physical memory, 4 GiB) | `--total-memory-limit-bytes`, `ESUYO_TOTAL_MEMORY_LIMIT_BYTES`, `EngineOptions::total_memory_limit_bytes` |
 
 Values are bytes; `SET` and environment values also accept `kb`, `mb`
-and `gb` suffixes (e.g. `'256mb'`, `2gb`). `0` disables the respective
-guard. The engine constructor sets the process-wide total (last engine
+and `gb` suffixes (e.g. `'256mb'`, `2gb`). `0` disables the guard —
+on *every* guard, uniformly: the SELECT-side
+materialisation charge, the pre-parse VALUES estimate, the
+`plan_values_query`/`plan_insert` charges, the fast-INSERT check,
+the TVF expansion estimate and the COPY/unique-key staging bounds
+all treat `0` as unlimited (the TVF hard row cap of 100,000 rows
+and the 1,000,000-row VALUES cap still apply; they are shape caps,
+not memory budgets). The engine constructor sets the process-wide total (last engine
 opened wins, as with the decoded-column cache); the wire server also
 sets it from `PgConfig` when it starts. Per session,
 `SET esuyo_query_memory_limit` installs an override for subsequent
@@ -97,6 +117,34 @@ separate, older guard: they still reject a *finished* result over the
 given size and are off by default. They are not a substitute for the
 budgets described here.
 
+## What the defaults do on a 16 GiB host
+
+The defaults above are `min(RAM/8, 4 GiB)` per query and
+`min(RAM/4, 4 GiB)` in total. On a 16 GiB host those evaluate to
+**2 GiB per query** and 4 GiB total. Refactored constants below
+apply on every host size.
+
+The pre-parse VALUES estimate for a 1,000,000-row single-column
+list is `rows*512 + atoms*4096 + atom bytes` ≈ **4.61 GB**
+(cost model, `pg_compat::check_values_row_cap`; the per-atom
+constant is chosen so the estimate covers the full AST + plan +
+execution peak). That estimate exceeds **both** the 16 GiB host's
+2 GiB per-query default **and** the 4 GiB cap that larger hosts
+hit, so a 1M-row VALUES query is **refused with `53200`**
+before the AST is built (fast, no large allocation) on every
+host size. On a 16 GiB host roughly **465,000**
+narrow rows (~2 GiB estimate) still fit the default; a 100,000-row
+VALUES list (~460 MB estimate) passes with
+default settings on any host. This is a deliberate, documented
+behaviour change: operators who legitimately need 1M-row VALUES
+lists raise `--query-memory-limit-bytes` /
+`ESUYO_QUERY_MEMORY_LIMIT_BYTES` (and the total, if several such
+queries run concurrently) accordingly; the estimate is
+conservative, so a refused query may in reality have fitted.
+`SET esuyo_query_memory_limit = 0` disables the guard entirely
+for the session (any client may still do this — there is no
+privilege gate on the setting; see below).
+
 ## Trade-offs and limitations
 
 - The guard counts retained bytes at allocation checkpoints, not real
@@ -107,12 +155,18 @@ budgets described here.
   one chunk (`CHUNK_ROWS = 262144` rows) before the next check, and a
   parallel chunk may already be in flight when a sibling trips the
   limit. Overshoot is therefore bounded by a few chunks times the
-  active worker count.
+  number of chunks running in parallel.
 - The total is per process. Several engines in one process share it;
   opening another engine resets its limit to that engine's option value.
 - Streaming and top-k paths already avoid materialisation, but they are
   shape-dependent; a query that falls back from streaming is charged as
   a normal materialising query.
+- Any authenticated client can raise or disable its own session limit
+  with `SET esuyo_query_memory_limit` (deliberately not gated). An
+  operator-set server default is therefore a guard against accidents
+  and runaway queries, not against a malicious authenticated
+  client; the process-wide total budget
+  (`--total-memory-limit-bytes`) still applies to every session.
 - `tests/memlimit.rs` covers the per-query and wire behaviour (including
   53200, connection reuse and continuing writes); unit tests in
   `src/sql/mem_budget.rs` cover limit parsing, rollback on rejection,

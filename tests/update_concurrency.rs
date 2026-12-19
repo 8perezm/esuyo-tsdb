@@ -14,6 +14,23 @@ use esuyo_tsdb::{
     ResultSet,
 };
 
+/// The UPDATE pause hook is process-global single-slot state
+/// (`arm_update_pause_for` / `update_pause_reached` /
+/// `release_update_pause` in `src/sql/exec.rs`): armed_for is one
+/// table name, and every test here uses table `t`. Running these
+/// tests in parallel lets one test arm/consume/release another
+/// test's pause — observed on dev-03 as RETURNING including the
+/// concurrent-insert row (pause released early by a sibling test)
+/// and as `wait_paused` timeouts (pause stolen). Serialise the
+/// whole binary's tests on one lock; each test's logic is unchanged.
+static PAUSE_SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn pause_serial_guard() -> std::sync::MutexGuard<'static, ()> {
+    PAUSE_SERIAL
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
 fn rows(e: &Engine, sql: &str) -> ResultSet {
     match e.execute(sql).expect(sql) {
         QueryResult::Rows(rs) => rs,
@@ -47,8 +64,11 @@ fn text_of(e: &Engine, sql: &str) -> Vec<Vec<String>> {
 fn wait_paused(what: &str) {
     let started = Instant::now();
     while !update_pause_reached() {
+        // Condition wait (pause flag), deadline generous: the waiter
+        // is a spawned thread that a loaded machine may starve well
+        // past 10s; the hook itself self-releases after 60s.
         assert!(
-            started.elapsed() < Duration::from_secs(10),
+            started.elapsed() < Duration::from_secs(60),
             "{what} pause not reached"
         );
         std::thread::sleep(Duration::from_millis(1));
@@ -57,6 +77,7 @@ fn wait_paused(what: &str) {
 
 #[test]
 fn insert_during_update_scan_is_untouched_and_not_returned() {
+    let _serial = pause_serial_guard();
     let dir = tempfile::tempdir().expect("tempdir");
     let e = Arc::new(Engine::open(dir.path()).expect("open"));
     e.execute("CREATE TABLE t (ts TIMESTAMP, sym SYMBOL, n LONG)")
@@ -105,6 +126,7 @@ fn insert_during_update_scan_is_untouched_and_not_returned() {
 
 #[test]
 fn concurrent_updates_serialise_no_lost_update() {
+    let _serial = pause_serial_guard();
     let e = Arc::new(Engine::in_memory());
     e.execute("CREATE TABLE t (ts TIMESTAMP, n LONG)")
         .expect("create");
@@ -133,6 +155,7 @@ fn concurrent_updates_serialise_no_lost_update() {
 
 #[test]
 fn concurrent_delete_sees_fully_applied_update() {
+    let _serial = pause_serial_guard();
     let e = Arc::new(Engine::in_memory());
     e.execute("CREATE TABLE t (ts TIMESTAMP, n LONG)")
         .expect("create");

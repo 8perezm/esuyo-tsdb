@@ -1233,7 +1233,7 @@ impl Wal {
     /// frame, index it and notify the flusher, then return. The
     /// caller waits afterwards via [`Self::wait_synced_through`],
     /// which is what lets several committers share one fsync wave
-    /// (manual group commit, `docs/GROUP-COMMIT-DESIGN.md` §3.2).
+    /// (manual group commit, the group-commit design notes).
     ///
     /// Failure semantics mirror [`Self::append`]'s append step: an
     /// error from `append_locked` may still have indexed the record
@@ -1401,6 +1401,21 @@ impl Wal {
     ) -> Result<()> {
         if let Some(m) = &g.broken {
             return Err(Error::Io(std::io::Error::new(g.kind(), m.clone())));
+        }
+        // F1 (durability audit): a sticky flusher `sync_error` means
+        // the tail of this WAL is NOT durable (an fsync wave failed
+        // with EIO/ENOSPC and `synced_seq` never advanced past it).
+        // Refuse further appends instead of growing a page-cache-only
+        // tail that callers could ack as durable: the leader/Raft
+        // paths surface this immediately (and `sync()` /
+        // `truncate_after` / reopen clear the error), the manual
+        // replica path ends its session without acking, so
+        // `--ack-mode replicas=N` can never rest on unsynced bytes.
+        if let Some(m) = &g.sync_error {
+            return Err(Error::Io(std::io::Error::new(
+                g.kind(),
+                format!("wal fsync previously failed; refusing appends until sync/reopen: {m}"),
+            )));
         }
         let frame = encode_frame(record)?;
         let frame_len = frame.len() as u64;
@@ -1596,9 +1611,14 @@ impl Wal {
                 // the WAL lock (Phase 7b).
             }
             WalSync::Batch => {
-                // The flusher group-commits immediately; `append`
-                // callers wait for synced_seq, `append_at` (replica)
-                // callers do not block their ack on the fsync.
+                // The flusher group-commits immediately. Leader
+                // `append` callers wait for synced_seq before
+                // applying; replica (`append_at`) callers MUST wait
+                // via `wait_synced_through` before applying/acking
+                // (F1: the manual-replication follower waits once
+                // per Entries frame, so a whole frame shares one
+                // fsync wave). `append_at` alone never implies
+                // durability under Batch.
             }
             WalSync::None => {
                 g.synced_seq = record.seq;
@@ -2219,6 +2239,57 @@ pub fn decode_frame_bytes(buf: &[u8]) -> Result<Option<LogRecord>> {
     decode_frame(buf)
 }
 
+/// Read-only scan of a WAL directory: returns every complete,
+/// CRC-valid frame in segment/seq order, stopping at the first torn or
+/// invalid frame (a crash tail is not corruption). Never opens a
+/// writer, truncates anything, or spawns a flusher — safe for offline
+/// `admin verify-data` on a directory that may not boot.
+pub fn scan_wal_dir_read_only(dir: &Path) -> Result<Vec<LogRecord>> {
+    let mut segments: Vec<(u64, PathBuf)> = Vec::new();
+    let rd = match fs::read_dir(dir) {
+        Ok(rd) => rd,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(Error::Io(e)),
+    };
+    for entry in rd.flatten() {
+        let Some(name) = entry.file_name().to_str().map(str::to_string) else {
+            continue;
+        };
+        if let Some(first) = parse_segment_name(&name) {
+            segments.push((first, entry.path()));
+        }
+    }
+    segments.sort_by_key(|(first, _)| *first);
+    let mut out = Vec::new();
+    for (_first, path) in segments {
+        let bytes = match fs::read(&path) {
+            Ok(b) => b,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(Error::Io(e)),
+        };
+        let mut off = 0usize;
+        while bytes.len().saturating_sub(off) >= 4 {
+            let len =
+                u32::from_le_bytes([bytes[off], bytes[off + 1], bytes[off + 2], bytes[off + 3]])
+                    as usize;
+            if !(21..=512 * 1024 * 1024).contains(&len) {
+                break;
+            }
+            let total = 4 + len;
+            if bytes.len() - off < total {
+                break;
+            }
+            let frame = &bytes[off..off + total];
+            match decode_frame_bytes(frame) {
+                Ok(Some(rec)) => out.push(rec),
+                _ => break,
+            }
+            off += total;
+        }
+    }
+    Ok(out)
+}
+
 /// Cheap structural validation of a stored frame: the length/CRC32C
 /// checks `decode_frame` performs before decoding the payload. Raw
 /// readers use it so a torn or bit-rotted frame (e.g. an indexed frame
@@ -2772,6 +2843,52 @@ mod tests {
         wal.set_fault_fsync(false);
         wal.wait_synced_through(2)
             .expect("wait releases once the fault is disarmed");
+        wal.close().expect("close");
+    }
+
+    /// F1 (durability audit): after a flusher fsync wave fails and
+    /// the error sticks (`sync_error`), further appends must be
+    /// REFUSED — growing a page-cache-only tail is what let the
+    /// manual replica keep acking under `--wal-sync batch` after a
+    /// sticky failure. Before the fix `append_at`/`append_locked`
+    /// checked only `broken`, so appends kept succeeding and
+    /// `synced_seq` never advanced: an ack built on them was not
+    /// power-loss durable. (The flusher only records `sync_error`
+    /// on a genuine wave I/O failure — the injected-fault knob
+    /// short-circuits waves — so the test pokes the same field a
+    /// failed wave would set, then proves the refusal and the
+    /// recovery via `sync()`.)
+    #[test]
+    fn append_refused_after_sticky_sync_error() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let wal = Wal::open(
+            dir.path(),
+            WalConfig {
+                segment_bytes: 1 << 20,
+                sync: WalSync::Batch,
+            },
+        )
+        .expect("open wal");
+        let rec = LogRecord::new(1, 1, RecordKind::Noop);
+        assert!(wal.append_at(&rec).expect("append_at"), "stored");
+        wal.wait_synced_through(1).expect("initial sync");
+        {
+            let mut g = wal.lock();
+            g.sync_error = Some("injected fsync failure (fault_fsync)".to_string());
+        }
+        let rec2 = LogRecord::new(2, 1, RecordKind::Noop);
+        let err = wal
+            .append_at(&rec2)
+            .expect_err("append after sticky sync_error must be refused");
+        assert!(
+            err.to_string().contains("refusing appends"),
+            "expected sticky-sync refusal, got {err}"
+        );
+        assert_eq!(wal.last_seq(), 1, "refused append must not be indexed");
+        // Recovery: an explicit sync succeeds and clears the error.
+        wal.sync().expect("sync clears sticky error");
+        assert!(wal.append_at(&rec2).expect("append after sync"), "stored");
+        wal.wait_synced_through(2).expect("wait after recovery");
         wal.close().expect("close");
     }
 

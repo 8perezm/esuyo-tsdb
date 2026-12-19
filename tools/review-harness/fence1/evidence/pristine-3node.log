@@ -1,0 +1,17 @@
+started n1 pid=692116
+started n2 pid=692128
+started n3 pid=692141
+leader_port=23600
+initial rows=300 on all nodes t=1.7s
+pre-kill n2 meta: committed_index=1 fenced=False fenced_committed=None vote_term=2
+killed -9 all nodes t=3.7s
+wiped n2 data dir; meta kept committed_index=1
+started n1 pid=692171
+started n3 pid=692182
+started n2 pid=692196
+restarted all; polling heal bound=90s
+fresh write acked on port 23600
+RESULT nodes=3 recovered=True rows=300 restart_to_heal_s=4.6 n1=301 n2=301 n3=301 
+post n1 meta: committed_index=1 fenced=False fenced_committed=None vote_term=4
+post n2 meta: committed_index=9 fenced=False fenced_committed=None vote_term=4
+SMALL_REPRO_DONE

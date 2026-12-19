@@ -17,7 +17,7 @@
 //! the membership), a column-apply no-op.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::io::{Cursor, Write};
+use std::io::{Read, Write};
 use std::ops::Bound;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -37,6 +37,7 @@ use openraft::{
 };
 
 use super::snapshot::{create_snapshot, SnapshotReceiver};
+use futures::FutureExt as _;
 
 // ---------------------------------------------------------------------
 // Env-gated write-path stage timers (`ESUYO_RAFT_PROFILE=1`).
@@ -330,6 +331,7 @@ openraft::declare_raft_types!(
     pub TypeConfig:
         D = RaftData,
         R = u64,
+        SnapshotData = FileSnapshotData,
 );
 
 pub type RaftHandle = openraft::Raft<TypeConfig>;
@@ -380,11 +382,43 @@ pub struct FaultControl {
     edges: Mutex<HashMap<(u64, u64), EdgeFault>>,
     apply_paused: AtomicBool,
     fail_next_apply: AtomicBool,
+    /// Test-only (snap1): artificial delay inside SM
+    /// `install_snapshot`, simulating a slow-disk follower. A 1 s+
+    /// install must not look failed to the leader (the old 200 ms
+    /// `install_snapshot_timeout` made exactly that happen).
+    snapshot_install_delay_ms: AtomicU64,
+    /// Test-only (snap1): flip one byte in the next snapshot chunk
+    /// payload after its CRC is computed, simulating in-flight
+    /// corruption. One-shot: the retry must succeed.
+    corrupt_next_snapshot_chunk: AtomicBool,
+    /// Test-observable counters (snap1 e2e): snapshot chunks this
+    /// node sent as leader, and snapshot chunks this node refused
+    /// for a CRC mismatch as follower. Let the in-repo streaming
+    /// tests prove a transfer really was multi-chunk and a corrupt
+    /// chunk really was rejected (and retried), instead of passing
+    /// vacuously through the log-replay catch-up path.
+    snapshot_chunks_sent: AtomicU64,
+    snapshot_chunk_crc_refusals: AtomicU64,
+    snapshot_stream_attempt_failures: AtomicU64,
 }
 
 impl FaultControl {
     pub fn new() -> Self {
-        Self::default()
+        let fc = Self::default();
+        // Binary-level proof hooks (snap1 proofs f/g): the same knobs
+        // the in-process tests flip programmatically can be seeded
+        // from the environment so a running `esuyo-server` can be a
+        // slow follower / corrupt sender without a code change.
+        // Unset in production and in ordinary tests.
+        if let Ok(ms) = std::env::var("ESUYO_SNAPSHOT_INSTALL_DELAY_MS") {
+            if let Ok(ms) = ms.trim().parse::<u64>() {
+                fc.set_snapshot_install_delay_ms(ms);
+            }
+        }
+        if std::env::var_os("ESUYO_SNAPSHOT_CORRUPT_CHUNK_ONCE").is_some() {
+            fc.corrupt_next_snapshot_chunk();
+        }
+        fc
     }
 
     /// Set a fault on the directed edge `from -> to`.
@@ -445,6 +479,45 @@ impl FaultControl {
     }
     fn take_fail_next_apply(&self) -> bool {
         self.fail_next_apply.swap(false, Ordering::SeqCst)
+    }
+
+    /// Test-only: delay every snapshot install on this node by `ms`.
+    pub fn set_snapshot_install_delay_ms(&self, ms: u64) {
+        self.snapshot_install_delay_ms.store(ms, Ordering::SeqCst);
+    }
+    fn snapshot_install_delay(&self) -> Duration {
+        Duration::from_millis(self.snapshot_install_delay_ms.load(Ordering::SeqCst))
+    }
+
+    /// Test-only: corrupt the next outgoing snapshot chunk once.
+    pub fn corrupt_next_snapshot_chunk(&self) {
+        self.corrupt_next_snapshot_chunk
+            .store(true, Ordering::SeqCst);
+    }
+    fn take_corrupt_next_snapshot_chunk(&self) -> bool {
+        self.corrupt_next_snapshot_chunk
+            .swap(false, Ordering::SeqCst)
+    }
+
+    pub fn note_snapshot_chunk_sent(&self) {
+        self.snapshot_chunks_sent.fetch_add(1, Ordering::SeqCst);
+    }
+    pub fn snapshot_chunks_sent(&self) -> u64 {
+        self.snapshot_chunks_sent.load(Ordering::SeqCst)
+    }
+    pub fn note_snapshot_chunk_crc_refusal(&self) {
+        self.snapshot_chunk_crc_refusals
+            .fetch_add(1, Ordering::SeqCst);
+    }
+    pub fn snapshot_chunk_crc_refusals(&self) -> u64 {
+        self.snapshot_chunk_crc_refusals.load(Ordering::SeqCst)
+    }
+    pub fn note_snapshot_stream_attempt_failure(&self) {
+        self.snapshot_stream_attempt_failures
+            .fetch_add(1, Ordering::SeqCst);
+    }
+    pub fn snapshot_stream_attempt_failures(&self) -> u64 {
+        self.snapshot_stream_attempt_failures.load(Ordering::SeqCst)
     }
 }
 
@@ -509,6 +582,17 @@ struct RaftMeta {
     /// or let it lead on divergent data.
     #[serde(default)]
     fenced: bool,
+    /// Highest log id this node had provably committed (or covered
+    /// by purge/snapshot) before a damaged-log reset fenced it.
+    /// `committed` itself is cleared by the reset (Openraft must
+    /// not seed a commit index its empty log cannot back), so the
+    /// remembered commit point lives here while fenced: it is the
+    /// threshold a candidate's log must cover before this node may
+    /// grant it a vote (see `fenced_may_vote`). Cleared when the
+    /// fence lifts. Absent on nodes fenced by older binaries
+    /// (legacy: such a node never votes, exactly as before).
+    #[serde(default)]
+    fenced_committed: Option<LogId<u64>>,
     /// term -> leader node id, recorded on every log append BEFORE
     /// the WAL write. WAL records carry only the term, but Openraft
     /// `LogId`s also carry the proposing leader's node id and must
@@ -526,6 +610,12 @@ impl RaftMeta {
 pub(crate) struct RaftMetaFile {
     path: PathBuf,
     inner: Mutex<RaftMeta>,
+    /// Serializes disk persists. The fsync wave in
+    /// `persist_locked` runs WITHOUT `inner` held (see
+    /// `persist_latest`); this lock only orders persisters against
+    /// each other so a stale snapshot can never overwrite a newer
+    /// meta file.
+    persist_mu: Mutex<()>,
     counter: std::sync::atomic::AtomicU64,
     /// `save_committed` calls since the last durable persist (tiered
     /// persistence, Phase 7b): committed index advances on every
@@ -536,6 +626,22 @@ pub(crate) struct RaftMetaFile {
     /// idempotently through the positional apply.
     committed_since_persist: std::sync::atomic::AtomicU64,
 }
+
+/// Test-only persist-latency injector (see `persist_latest`).
+#[cfg(test)]
+static TEST_PERSIST_DELAY_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Serializes the delay-injector tests against each other:
+/// the injector is process-global, so parallel tests would clobber
+/// each other's delay.
+#[cfg(test)]
+static TEST_PERSIST_GATE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Test-only count of blocking-pool submissions made by
+/// `save_committed`. A not-due commit must not submit at all.
+#[cfg(test)]
+static TEST_SAVE_COMMITTED_BLOCKING_SPAWNS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
 
 impl RaftMetaFile {
     fn open(state: &ReplState) -> std::io::Result<Arc<Self>> {
@@ -550,6 +656,7 @@ impl RaftMetaFile {
         Ok(Arc::new(RaftMetaFile {
             path,
             inner: Mutex::new(meta),
+            persist_mu: Mutex::new(()),
             counter: std::sync::atomic::AtomicU64::new(0),
             committed_since_persist: std::sync::atomic::AtomicU64::new(0),
         }))
@@ -590,7 +697,19 @@ impl RaftMetaFile {
             .path
             .with_extension(format!("tmp-{}-{n}", std::process::id()));
         {
-            let mut f = std::fs::File::create(&tmp)?;
+            let mut opts = std::fs::OpenOptions::new();
+            opts.create(true).write(true).truncate(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600);
+            }
+            let mut f = opts.open(&tmp)?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                f.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+            }
             f.write_all(&body)?;
             f.sync_all()?;
         }
@@ -608,13 +727,47 @@ impl RaftMetaFile {
         Ok(())
     }
 
-    fn update<F: FnOnce(&mut RaftMeta)>(&self, f: F) -> std::io::Result<()> {
-        let mut g = match self.inner.lock() {
+    /// Persist the latest meta WITHOUT holding `inner` across the
+    /// fsync wave: under io saturation the
+    /// `sync_all` + rename + dir-sync in `persist_locked` can park
+    /// in D-state (`jbd2_log_wait_commit`) for minutes, and every
+    /// `snapshot()` / `committed_index()` / storage caller then
+    /// convoys behind the meta mutex — observed cluster-wide
+    /// applied freeze with all tokio workers futex-parked.
+    /// Persists are serialized by `persist_mu`, and each persister
+    /// re-snapshots under it, so the file always ends with the
+    /// newest meta any completed callers produced; a caller still
+    /// only returns `Ok` after a persist covering its own update
+    /// has completed (its update was applied before it snapshot).
+    fn persist_latest(&self) -> std::io::Result<()> {
+        let _p = match self.persist_mu.lock() {
             Ok(g) => g,
             Err(p) => p.into_inner(),
         };
-        f(&mut g);
-        let res = self.persist_locked(&g.clone());
+        // Test-only injected persist latency:
+        // simulates a minutes-long fsync park so the regression
+        // tests can prove readers/writers do not block behind it.
+        // Zero in every non-test build (the symbol does not compile).
+        #[cfg(test)]
+        {
+            let ms = TEST_PERSIST_DELAY_MS.load(std::sync::atomic::Ordering::Relaxed);
+            if ms > 0 {
+                std::thread::sleep(std::time::Duration::from_millis(ms));
+            }
+        }
+        let meta = self.snapshot();
+        self.persist_locked(&meta)
+    }
+
+    fn update<F: FnOnce(&mut RaftMeta)>(&self, f: F) -> std::io::Result<()> {
+        {
+            let mut g = match self.inner.lock() {
+                Ok(g) => g,
+                Err(p) => p.into_inner(),
+            };
+            f(&mut g);
+        }
+        let res = self.persist_latest();
         if res.is_ok() {
             self.committed_since_persist
                 .store(0, std::sync::atomic::Ordering::Relaxed);
@@ -622,29 +775,40 @@ impl RaftMetaFile {
         res
     }
 
-    /// Tiered `save_committed` (Phase 7b): update the in-memory value
-    /// on every call; persist to disk every 128 calls (or when the
-    /// committed index clears). Vote/term-leader updates still persist
-    /// immediately via [`Self::update`].
-    fn update_committed(&self, committed: Option<LogId<u64>>) -> std::io::Result<()> {
+    /// Tiered `save_committed` (Phase 7b), in-memory half: update
+    /// the value and the since-persist counter, and report whether
+    /// a disk persist is due (every 128th call, or when the
+    /// committed index clears). This half touches no disk: it
+    /// holds `inner` only for the assignment, and `inner` is never
+    /// held across an fsync (`persist_latest` clones the snapshot
+    /// and drops `inner` before `persist_locked`), so it is safe
+    /// to run inline on an async worker. Vote/term-leader updates
+    /// still persist immediately via [`Self::update`].
+    fn note_committed(&self, committed: Option<LogId<u64>>) -> bool {
         let mut g = match self.inner.lock() {
             Ok(g) => g,
             Err(p) => p.into_inner(),
         };
         g.committed = committed;
+        drop(g);
         let n = self
             .committed_since_persist
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
             + 1;
-        if committed.is_none() || n.is_multiple_of(128) {
-            let res = self.persist_locked(&g.clone());
-            if res.is_ok() {
-                self.committed_since_persist
-                    .store(0, std::sync::atomic::Ordering::Relaxed);
-            }
-            return res;
+        committed.is_none() || n.is_multiple_of(128)
+    }
+
+    /// Tiered `save_committed`, disk half: persist the latest meta
+    /// (off-lock, see `persist_latest`). The since-persist counter
+    /// is reset only after a successful persist, so a failed
+    /// persist leaves the count intact for the next due save.
+    fn persist_committed_due(&self) -> std::io::Result<()> {
+        let res = self.persist_latest();
+        if res.is_ok() {
+            self.committed_since_persist
+                .store(0, std::sync::atomic::Ordering::Relaxed);
         }
-        Ok(())
+        res
     }
 }
 
@@ -1165,8 +1329,12 @@ impl RaftLogStorage<TypeConfig> for RaftLogStore {
         let v = *vote;
         let term = v.leader_id().term;
         let node = v.leader_id().node_id;
-        self.meta
-            .update(|m| {
+        // Off the async worker: the meta persist fsyncs, and under
+        // io saturation parks in D-state — on a runtime worker that
+        // starves the Raft core itself.
+        let meta = Arc::clone(&self.meta);
+        tokio::task::spawn_blocking(move || {
+            meta.update(|m| {
                 m.vote = Some(v);
                 // Only a committed vote identifies the term's leader.
                 // Pre-votes (committed=false) are probes for candidates
@@ -1178,13 +1346,18 @@ impl RaftLogStorage<TypeConfig> for RaftLogStore {
                     m.term_leaders.insert(term, node);
                 }
             })
-            .map_err(|e| {
-                StorageError::from_io_error(
-                    openraft::ErrorSubject::Vote,
-                    openraft::ErrorVerb::Write,
-                    e,
-                )
-            })
+        })
+        .await
+        .map_err(|e| {
+            StorageError::from_io_error(
+                openraft::ErrorSubject::Vote,
+                openraft::ErrorVerb::Write,
+                std::io::Error::other(format!("meta persist task panicked: {e}")),
+            )
+        })?
+        .map_err(|e| {
+            StorageError::from_io_error(openraft::ErrorSubject::Vote, openraft::ErrorVerb::Write, e)
+        })
     }
 
     async fn read_vote(&mut self) -> std::result::Result<Option<Vote<u64>>, StorageError<u64>> {
@@ -1195,13 +1368,35 @@ impl RaftLogStorage<TypeConfig> for RaftLogStore {
         &mut self,
         committed: Option<LogId<u64>>,
     ) -> std::result::Result<(), StorageError<u64>> {
-        self.meta.update_committed(committed).map_err(|e| {
-            StorageError::from_io_error(
-                openraft::ErrorSubject::Store,
-                openraft::ErrorVerb::Write,
-                e,
-            )
-        })
+        // Tiered persistence (see `RaftMetaFile::note_committed`):
+        // most calls are a brief in-memory update with no disk
+        // work, so they return inline without a blocking-pool hop.
+        // Only a due persist (every 128th call, or a clear) fsyncs,
+        // and that runs on a blocking thread via `spawn_blocking`
+        // so the fsync parks off the async worker; the caller
+        // still awaits it before returning.
+        if !self.meta.note_committed(committed) {
+            return Ok(());
+        }
+        #[cfg(test)]
+        TEST_SAVE_COMMITTED_BLOCKING_SPAWNS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let meta = Arc::clone(&self.meta);
+        tokio::task::spawn_blocking(move || meta.persist_committed_due())
+            .await
+            .map_err(|e| {
+                StorageError::from_io_error(
+                    openraft::ErrorSubject::Store,
+                    openraft::ErrorVerb::Write,
+                    std::io::Error::other(format!("meta persist task panicked: {e}")),
+                )
+            })?
+            .map_err(|e| {
+                StorageError::from_io_error(
+                    openraft::ErrorSubject::Store,
+                    openraft::ErrorVerb::Write,
+                    e,
+                )
+            })
     }
 
     async fn read_committed(
@@ -1235,11 +1430,21 @@ impl RaftLogStorage<TypeConfig> for RaftLogStore {
                 }
             }
             if !additions.is_empty() {
-                let persist = self.meta.update(|m| {
-                    for (t, n) in &additions {
-                        m.term_leaders.insert(*t, *n);
-                    }
-                });
+                // Off the async worker: the meta persist fsyncs;
+                // see `save_vote`.
+                let meta = Arc::clone(&self.meta);
+                let persist = tokio::task::spawn_blocking(move || {
+                    meta.update(|m| {
+                        for (t, n) in &additions {
+                            m.term_leaders.insert(*t, *n);
+                        }
+                    })
+                })
+                .await
+                .map_err(|e| {
+                    std::io::Error::other(format!("term-leader persist task panicked: {e}"))
+                })
+                .and_then(|r| r);
                 if let Err(e) = persist {
                     let se = StorageError::from_io_error(
                         openraft::ErrorSubject::Store,
@@ -1357,6 +1562,9 @@ impl RaftLogStorage<TypeConfig> for RaftLogStore {
                 Ok(())
             }
             Err(e) => {
+                eprintln!(
+                    "esuyo-server: raft log append failed (first log_id={first_log_id:?}): {e}"
+                );
                 let ioe = match &e {
                     Error::Io(ioe) => std::io::Error::new(
                         ioe.kind(),
@@ -1385,15 +1593,27 @@ impl RaftLogStorage<TypeConfig> for RaftLogStore {
         // Keep raft indexes < log_id.index == wal seqs <= log_id.index
         // (wal seq = raft index + 1), i.e. truncate_after(log_id.index)
         // in wal-seq terms; log_id.index == 0 clears the whole log.
-        wal.truncate_after(log_id.index).map_err(|e| {
-            map_storage_err(
-                e,
+        // Blocking WAL fs work runs on a blocking thread: running it
+        // inline parks an async worker (the Raft core task) for the
+        // full unlink/fsync duration.
+        let joined = tokio::task::spawn_blocking(move || wal.truncate_after(log_id.index)).await;
+        match joined {
+            Ok(r) => r.map_err(|e| {
+                map_storage_err(
+                    e,
+                    openraft::ErrorSubject::Log(log_id),
+                    openraft::ErrorVerb::Delete,
+                )
+            }),
+            Err(e) => Err(map_storage_err(
+                Error::Io(std::io::Error::other(format!("truncate task failed: {e}"))),
                 openraft::ErrorSubject::Log(log_id),
                 openraft::ErrorVerb::Delete,
-            )
-        })
+            )),
+        }
     }
 
+    #[allow(clippy::result_large_err)] // spawn_blocking closure returns StorageError
     async fn purge(&mut self, log_id: LogId<u64>) -> std::result::Result<(), StorageError<u64>> {
         // Blocked applied_seq clamp (design §5.2): never purge at or
         // past the earliest seq of a still-open TX — restart replay
@@ -1434,39 +1654,165 @@ impl RaftLogStorage<TypeConfig> for RaftLogStore {
         // persisting at least the target watermark never claims
         // entries the state machine does not hold; the clamp in
         // `applied_state` covers state already damaged this way.
-        self.state
-            .set_applied_persisted(log_id.index.saturating_add(1))
-            .map_err(|e| {
-                map_storage_err(
-                    e,
+        // Blocking side effects (state fsync, meta fsync, WAL
+        // compaction unlinks) on a blocking thread, in the same
+        // order: inline they park the Raft core's async worker for
+        // the full fsync duration.
+        let state = Arc::clone(&self.state);
+        let meta = Arc::clone(&self.meta);
+        let joined = tokio::task::spawn_blocking(move || {
+            state
+                .set_applied_persisted(log_id.index.saturating_add(1))
+                .map_err(|e| {
+                    map_storage_err(
+                        e,
+                        openraft::ErrorSubject::Log(log_id),
+                        openraft::ErrorVerb::Write,
+                    )
+                })?;
+            let lid = log_id;
+            meta.update(|m| m.purged = Some(lid)).map_err(|e| {
+                StorageError::from_io_error(
                     openraft::ErrorSubject::Log(log_id),
                     openraft::ErrorVerb::Write,
+                    e,
                 )
             })?;
-        let lid = log_id;
-        self.meta.update(|m| m.purged = Some(lid)).map_err(|e| {
-            StorageError::from_io_error(
+            // Purge raft indexes <= log_id.index == wal seqs <= index+1:
+            // compact_before deletes wal seqs < index+2.
+            wal.compact_before(log_id.index.saturating_add(2))
+                .map_err(|e| {
+                    map_storage_err(
+                        e,
+                        openraft::ErrorSubject::Log(log_id),
+                        openraft::ErrorVerb::Delete,
+                    )
+                })
+        })
+        .await;
+        match joined {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(e)) => Err(e),
+            Err(e) => Err(map_storage_err(
+                Error::Io(std::io::Error::other(format!("purge task failed: {e}"))),
                 openraft::ErrorSubject::Log(log_id),
-                openraft::ErrorVerb::Write,
-                e,
-            )
-        })?;
-        // Purge raft indexes <= log_id.index == wal seqs <= index+1:
-        // compact_before deletes wal seqs < index+2.
-        wal.compact_before(log_id.index.saturating_add(2))
-            .map_err(|e| {
-                map_storage_err(
-                    e,
-                    openraft::ErrorSubject::Log(log_id),
-                    openraft::ErrorVerb::Delete,
-                )
-            })
+                openraft::ErrorVerb::Delete,
+            )),
+        }
     }
 }
 
 // ---------------------------------------------------------------------
 // State machine
 // ---------------------------------------------------------------------
+
+/// Snapshot data on disk (snap1): the package file streamed by
+/// `package_snapshot_file`. Cloning is an `Arc` clone; the file is
+/// unlinked when the last handle drops (snapshot cache replaced,
+/// replication task finished, install finished). This replaces the
+/// whole-database `Vec<u8>` snapshot data: memory is bounded by the
+/// chunk size, never by the data set (see
+/// the RAFT-SNAPSHOT-STREAMING design notes).
+#[derive(Debug, Clone)]
+pub struct FileSnapshotData {
+    inner: Arc<FileSnapshotFile>,
+}
+
+#[derive(Debug)]
+struct FileSnapshotFile {
+    path: PathBuf,
+    len: u64,
+}
+
+impl Drop for FileSnapshotFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+impl FileSnapshotData {
+    /// Take ownership of an existing package file (leader-built).
+    fn from_file(path: PathBuf, len: u64) -> Self {
+        FileSnapshotData {
+            inner: Arc::new(FileSnapshotFile { path, len }),
+        }
+    }
+
+    /// Create a fresh empty receive file for an incoming snapshot
+    /// (follower side, `begin_receiving_snapshot`).
+    fn new_recv(root: Option<&Path>) -> Result<Self> {
+        let nonce = net::random_nonce().map_err(|e| {
+            Error::Io(std::io::Error::other(format!(
+                "snapshot receive nonce: {e}"
+            )))
+        })?;
+        let dir = match root {
+            Some(r) => r.join(".snapshots"),
+            None => std::env::temp_dir(),
+        };
+        std::fs::create_dir_all(&dir)?;
+        let path = dir.join(format!(
+            "recv-{}-{}.pkg",
+            std::process::id(),
+            hex_suffix(&nonce)
+        ));
+        std::fs::File::create(&path)?;
+        Ok(FileSnapshotData::from_file(path, 0))
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.inner.path
+    }
+
+    pub fn len(&self) -> u64 {
+        self.inner.len
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.inner.len == 0
+    }
+
+    fn set_len(&mut self, len: u64) {
+        // At receive time this handle is unique (no clone has been
+        // handed out yet), so mutate in place. If that ever stops
+        // being true, leak the old handle rather than letting its
+        // Drop unlink the live package file.
+        if let Some(inner) = Arc::get_mut(&mut self.inner) {
+            inner.len = len;
+        } else {
+            let path = self.inner.path.clone();
+            let old = std::mem::replace(&mut self.inner, Arc::new(FileSnapshotFile { path, len }));
+            std::mem::forget(old);
+        }
+    }
+}
+
+/// Snapshot transfer chunk size in bytes: Openraft's
+/// `snapshot_max_chunk_size` (fed from `ESUYO_SNAPSHOT_CHUNK_BYTES` at
+/// node start) wins when the replication layer supplies one; otherwise
+/// the env var / default applies. Clamped to [64 KiB, 32 MiB] so one
+/// chunk is always a small, bounded allocation and always fits a
+/// secure frame with room to spare.
+fn snapshot_chunk_bytes() -> usize {
+    let raw = std::env::var("ESUYO_SNAPSHOT_CHUNK_BYTES")
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .unwrap_or(4 * 1024 * 1024);
+    raw.clamp(64 * 1024, 32 * 1024 * 1024)
+}
+
+/// `install_snapshot_timeout` in ms (snap1): covers one chunk RPC and,
+/// for the final chunk, package validation + the follower's root-swap
+/// install. Default 120 s (`ESUYO_INSTALL_SNAPSHOT_TIMEOUT_MS`,
+/// clamped 1 s..600 s). The previous Openraft default of 200 ms was
+/// shorter than most real installs and caused drop/resend loops.
+fn install_snapshot_timeout_ms() -> u64 {
+    let raw = std::env::var("ESUYO_INSTALL_SNAPSHOT_TIMEOUT_MS")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .unwrap_or(120_000);
+    raw.clamp(1_000, 600_000)
+}
 
 type SnapshotCache = Arc<RwLock<Option<Snapshot<TypeConfig>>>>;
 
@@ -1632,6 +1978,9 @@ impl RaftStateMachine<TypeConfig> for RaftSM {
                 Ok(o) => o,
                 Err(join_err) => {
                     let log_id = log_ids[0];
+                    eprintln!(
+                        "esuyo-server: raft sm apply task panicked at {log_id:?}: {join_err}"
+                    );
                     return Err(map_storage_err(
                         Error::Io(std::io::Error::other(format!(
                             "raft sm apply task panicked: {join_err}"
@@ -1642,7 +1991,16 @@ impl RaftStateMachine<TypeConfig> for RaftSM {
                 }
             };
             for (i, outcome) in outcomes.into_iter().enumerate() {
-                let seq = outcome?;
+                let seq = match outcome {
+                    Ok(s) => s,
+                    Err(e) => {
+                        eprintln!(
+                            "esuyo-server: raft sm apply failed at {:?}: {e}",
+                            log_ids[i]
+                        );
+                        return Err(e);
+                    }
+                };
                 let log_id = log_ids[i];
                 let _ = self.state.note_write(seq);
                 if let Some(m) = &memberships[i] {
@@ -1681,23 +2039,30 @@ impl RaftStateMachine<TypeConfig> for RaftSM {
 
     async fn begin_receiving_snapshot(
         &mut self,
-    ) -> std::result::Result<Box<Cursor<Vec<u8>>>, StorageError<u64>> {
-        Ok(Box::new(Cursor::new(Vec::new())))
+    ) -> std::result::Result<Box<FileSnapshotData>, StorageError<u64>> {
+        let root = self.engine.root().map(|r| r.to_path_buf());
+        let data = FileSnapshotData::new_recv(root.as_deref()).map_err(|e| {
+            map_storage_err(
+                e,
+                openraft::ErrorSubject::Snapshot(None),
+                openraft::ErrorVerb::Write,
+            )
+        })?;
+        Ok(Box::new(data))
     }
 
     async fn install_snapshot(
         &mut self,
         meta: &SnapshotMeta<u64, BasicNode>,
-        snapshot: Box<Cursor<Vec<u8>>>,
+        snapshot: Box<FileSnapshotData>,
     ) -> std::result::Result<(), StorageError<u64>> {
-        let bytes = snapshot.into_inner();
-        let (manifest, files) = unpackage_snapshot(&bytes).map_err(|e| {
-            io_subject(
-                openraft::ErrorSubject::Snapshot(Some(meta.signature())),
-                openraft::ErrorVerb::Read,
-                format!("bad raft snapshot package: {e}"),
-            )
-        })?;
+        // Test-only slow-install hook (snap1 proof (f)): a follower
+        // whose install takes seconds must not look failed.
+        let delay = self.faults.snapshot_install_delay();
+        if !delay.is_zero() {
+            tokio::time::sleep(delay).await;
+        }
+        let data = *snapshot;
         // Persist snapshot identity/membership before the root swap so
         // a crash mid-install still recovers the snapshot membership;
         // purged is recorded after the swap completes.
@@ -1716,13 +2081,22 @@ impl RaftStateMachine<TypeConfig> for RaftSM {
             })?;
         let engine = Arc::clone(&self.engine);
         let state = Arc::clone(&self.state);
-        let install_res: Result<()> = (move || {
-            let receiver = SnapshotReceiver::new(engine, state, manifest.clone(), false)?;
-            for (path, data) in &files {
-                receiver.receive_file(path, data)?;
-            }
-            receiver.finish()
-        })();
+        let data_file = data.clone();
+        // Blocking install (streamed file writes + root swap +
+        // barrier/lock waits) on a blocking thread, mirroring
+        // build_snapshot: inline it parked a tokio worker for the
+        // whole install. The package is streamed from disk file by
+        // file (snap1) — never held whole in RAM.
+        let joined = tokio::task::spawn_blocking(move || {
+            install_from_package_file(&engine, &state, &data_file)
+        })
+        .await;
+        let install_res: Result<()> = match joined {
+            Ok(r) => r,
+            Err(e) => Err(Error::Io(std::io::Error::other(format!(
+                "install_snapshot task failed: {e}"
+            )))),
+        };
         install_res.map_err(|e| {
             map_storage_err(
                 e,
@@ -1749,7 +2123,7 @@ impl RaftStateMachine<TypeConfig> for RaftSM {
             })?;
         self.cache_write(Snapshot {
             meta: meta.clone(),
-            snapshot: Box::new(Cursor::new(bytes)),
+            snapshot: Box::new(data),
         });
         Ok(())
     }
@@ -1789,41 +2163,81 @@ impl RaftSnapshotBuilder<TypeConfig> for SnapshotBuilderImpl {
                 )
             })?
             .to_path_buf();
-        let nonce = net::random_nonce().map_err(|e| {
-            io_subject(
-                openraft::ErrorSubject::Snapshot(None),
-                openraft::ErrorVerb::Read,
-                format!("cannot generate snapshot nonce: {e}"),
-            )
-        })?;
-        let snap_dir = root.join(".snapshots").join(format!(
-            "raft-{}-{}",
-            std::process::id(),
-            hex_suffix(&nonce)
-        ));
-        let dir_clone = snap_dir.clone();
-        let built: Result<(crate::repl::snapshot::SnapshotManifest, Vec<u8>)> =
-            tokio::task::spawn_blocking(move || {
-                let manifest = create_snapshot(&engine, &state, &dir_clone)?;
-                let pkg = package_snapshot(&dir_clone, &manifest)?;
-                Ok((manifest, pkg))
-            })
-            .await
-            .map_err(|e| {
+        // Retry transient vanish races (io NotFound) instead of
+        // letting one failed snapshot build kill the Raft core:
+        // publishers outside the snapshot locks (lazy index
+        // sidecar tmp+rename) can unlink/rename a file between the
+        // snapshot walk and its copy. A fresh attempt re-walks the
+        // tree and succeeds; only a persistent NotFound (3 attempts)
+        // surfaces as a storage error. The failed attempt's
+        // snapshot dir is always cleaned up.
+        let mut attempt = 0u32;
+        let (manifest, pkg_data) = loop {
+            attempt += 1;
+            let nonce = net::random_nonce().map_err(|e| {
                 io_subject(
                     openraft::ErrorSubject::Snapshot(None),
-                    openraft::ErrorVerb::Write,
-                    format!("snapshot task failed: {e}"),
+                    openraft::ErrorVerb::Read,
+                    format!("cannot generate snapshot nonce: {e}"),
                 )
             })?;
-        let (manifest, pkg) = built.map_err(|e| {
-            map_storage_err(
-                e,
-                openraft::ErrorSubject::Snapshot(None),
-                openraft::ErrorVerb::Write,
-            )
-        })?;
-        let _ = std::fs::remove_dir_all(&snap_dir);
+            let snap_dir = root.join(".snapshots").join(format!(
+                "raft-{}-{}",
+                std::process::id(),
+                hex_suffix(&nonce)
+            ));
+            // The package lives in a file beside the staging dir
+            // (snap1): streaming it in bounded chunks keeps leader
+            // RSS independent of the data-set size. The RAII handle
+            // unlinks it when the last snapshot clone drops.
+            let pkg_path = root.join(".snapshots").join(format!(
+                "raft-{}-{}.pkg",
+                std::process::id(),
+                hex_suffix(&nonce)
+            ));
+            let dir_clone = snap_dir.clone();
+            let pkg_clone = pkg_path.clone();
+            let engine_retry = Arc::clone(&engine);
+            let state_retry = Arc::clone(&state);
+            let built: Result<(crate::repl::snapshot::SnapshotManifest, FileSnapshotData)> =
+                tokio::task::spawn_blocking(move || {
+                    let manifest = create_snapshot(&engine_retry, &state_retry, &dir_clone)?;
+                    let len = package_snapshot_file(&dir_clone, &manifest, &pkg_clone)?;
+                    Ok((manifest, FileSnapshotData::from_file(pkg_clone, len)))
+                })
+                .await
+                .map_err(|e| {
+                    io_subject(
+                        openraft::ErrorSubject::Snapshot(None),
+                        openraft::ErrorVerb::Write,
+                        format!("snapshot task failed: {e}"),
+                    )
+                })?;
+            match built {
+                Ok(pair) => {
+                    let _ = std::fs::remove_dir_all(&snap_dir);
+                    break pair;
+                }
+                Err(e) => {
+                    let _ = std::fs::remove_dir_all(&snap_dir);
+                    let _ = std::fs::remove_file(&pkg_path);
+                    let transient =
+                        matches!(&e, Error::Io(io) if io.kind() == std::io::ErrorKind::NotFound);
+                    if transient && attempt < 3 {
+                        eprintln!(
+                            "esuyo-server: raft snapshot build hit transient NotFound (attempt {attempt}/3), retrying: {e}"
+                        );
+                        continue;
+                    }
+                    eprintln!("esuyo-server: raft snapshot build failed: {e}");
+                    return Err(map_storage_err(
+                        e,
+                        openraft::ErrorSubject::Snapshot(None),
+                        openraft::ErrorVerb::Write,
+                    ));
+                }
+            }
+        };
         let meta_snapshot = self.meta.snapshot();
         let seq = manifest.seq;
         let membership = scan_membership(&self.state, &meta_snapshot, seq);
@@ -1868,7 +2282,7 @@ impl RaftSnapshotBuilder<TypeConfig> for SnapshotBuilderImpl {
         }
         let snap = Snapshot {
             meta,
-            snapshot: Box::new(Cursor::new(pkg)),
+            snapshot: Box::new(pkg_data),
         };
         match self.cache.write() {
             Ok(mut g) => *g = Some(snap.clone()),
@@ -1882,93 +2296,284 @@ fn hex_suffix(bytes: &[u8]) -> String {
     bytes.iter().take(8).map(|b| format!("{b:02x}")).collect()
 }
 
-// Snapshot package: [u32 manifest_text_len][manifest text][u32 count]
-// then per file [u32 path_len][path bytes][u64 len][bytes]. The
-// manifest text format matches `snapshot::write_manifest_file`.
-fn package_snapshot(
+// Snapshot package v2 (snap1), streamed to/from a file:
+//
+//   magic "ESYOSNP2" | version u32 = 2 | total_len u64
+//   | manifest_len u32 | manifest_crc u32 | manifest text
+//   | file_count u32
+//   | per file: path_len u32 | path bytes | len u64 | crc u32 | bytes
+//
+// The manifest text format matches `snapshot::write_manifest_file`
+// (including the §5.4 visible/open_tx/tables sections). Per-file
+// len/crc duplicate the manifest entries: the writer asserts they
+// agree with the staged files, and both readers (validate + install)
+// cross-check them, so a flipped byte anywhere is detected. The old
+// v1 in-memory package (`[u32 text_len][text][u32 count][path][u64
+// len][bytes]`, whole set in one `Vec`) is gone: v1 peers are refused
+// at the replication handshake (PROTO_VERSION 6), and a v1 package
+// file is refused here by magic/version. Memory is O(chunk) in every
+// direction.
+
+/// Wire version byte of one snapshot chunk RPC payload (snap1).
+const SNAPSHOT_CHUNK_VERSION: u8 = 1;
+
+const SNAPSHOT_PACKAGE_MAGIC: &[u8; 8] = b"ESYOSNP2";
+const SNAPSHOT_PACKAGE_VERSION: u32 = 2;
+const SNAPSHOT_IO_BUF: usize = 256 * 1024;
+
+fn corrupt(msg: impl Into<String>) -> Error {
+    Error::CorruptLog(msg.into())
+}
+
+struct PackageHeader {
+    total_len: u64,
+    manifest: crate::repl::snapshot::SnapshotManifest,
+}
+
+/// Read the fixed package header + manifest text from `f` (positioned
+/// at 0), validating magic, version byte, manifest length bound and
+/// manifest CRC. Leaves `f` positioned at the file-count field.
+fn read_package_header<R: Read>(f: &mut R) -> Result<PackageHeader> {
+    let mut head = [0u8; 8 + 4 + 8 + 4 + 4];
+    f.read_exact(&mut head)
+        .map_err(|e| corrupt(format!("snapshot package truncated at header: {e}")))?;
+    if &head[0..8] != SNAPSHOT_PACKAGE_MAGIC {
+        return Err(corrupt(format!(
+            "bad raft snapshot package magic {:?} (expected ESYOSNP2); \
+             refusing unknown snapshot format",
+            &head[0..8]
+        )));
+    }
+    let version = u32::from_le_bytes(head[8..12].try_into().unwrap_or([0; 4]));
+    if version != SNAPSHOT_PACKAGE_VERSION {
+        return Err(corrupt(format!(
+            "unsupported raft snapshot package version {version} \
+             (expected {SNAPSHOT_PACKAGE_VERSION}); stop-all upgrade required"
+        )));
+    }
+    let total_len = u64::from_le_bytes(head[12..20].try_into().unwrap_or([0; 8]));
+    let manifest_len = u32::from_le_bytes(head[20..24].try_into().unwrap_or([0; 4])) as usize;
+    let manifest_crc = u32::from_le_bytes(head[24..28].try_into().unwrap_or([0; 4]));
+    if manifest_len > 16 * 1024 * 1024 {
+        return Err(corrupt("snapshot manifest length out of range"));
+    }
+    if total_len < 28 + manifest_len as u64 + 4 {
+        return Err(corrupt("snapshot package total length out of range"));
+    }
+    let mut text_bytes = vec![0u8; manifest_len];
+    f.read_exact(&mut text_bytes)
+        .map_err(|e| corrupt(format!("snapshot package truncated at manifest: {e}")))?;
+    if crate::partition::crc32c_fast(&text_bytes) != manifest_crc {
+        return Err(corrupt("snapshot manifest crc mismatch"));
+    }
+    let text = String::from_utf8(text_bytes).map_err(|_| corrupt("snapshot manifest not utf8"))?;
+    let manifest = crate::repl::snapshot::parse_manifest(&text)?;
+    Ok(PackageHeader {
+        total_len,
+        manifest,
+    })
+}
+
+fn read_package_file_header<R: Read>(f: &mut R) -> Result<(String, u64, u32)> {
+    let mut len_buf = [0u8; 4];
+    f.read_exact(&mut len_buf)
+        .map_err(|e| corrupt(format!("snapshot package truncated at file header: {e}")))?;
+    let plen = u32::from_le_bytes(len_buf) as usize;
+    if plen == 0 || plen > 4096 {
+        return Err(corrupt("snapshot path length out of range"));
+    }
+    let mut path_bytes = vec![0u8; plen];
+    f.read_exact(&mut path_bytes)
+        .map_err(|e| corrupt(format!("snapshot package truncated at file path: {e}")))?;
+    let path = String::from_utf8(path_bytes).map_err(|_| corrupt("snapshot path not utf8"))?;
+    let mut rest = [0u8; 12];
+    f.read_exact(&mut rest)
+        .map_err(|e| corrupt(format!("snapshot package truncated at file len/crc: {e}")))?;
+    let len = u64::from_le_bytes(rest[0..8].try_into().unwrap_or([0; 8]));
+    let crc = u32::from_le_bytes(rest[8..12].try_into().unwrap_or([0; 4]));
+    Ok((path, len, crc))
+}
+
+/// Stream the staged snapshot tree in `dir` into one package file at
+/// `out_path`, returning the package length. Bounded memory: one
+/// 256 KiB buffer regardless of file sizes.
+fn package_snapshot_file(
     dir: &Path,
     manifest: &crate::repl::snapshot::SnapshotManifest,
-) -> Result<Vec<u8>> {
+    out_path: &Path,
+) -> Result<u64> {
     // Shared text encoding (includes the §5.4 visible/open_tx
     // sections; task A4).
     let text = crate::repl::snapshot::manifest_text(manifest);
-    let mut out = Vec::new();
-    out.extend_from_slice(&(text.len() as u32).to_le_bytes());
-    out.extend_from_slice(text.as_bytes());
-    out.extend_from_slice(&(manifest.entries.len() as u32).to_le_bytes());
+    let mut total: u64 = 28 + text.len() as u64 + 4;
     for e in &manifest.entries {
-        let bytes = std::fs::read(dir.join(&e.path))?;
-        out.extend_from_slice(&(e.path.len() as u32).to_le_bytes());
-        out.extend_from_slice(e.path.as_bytes());
-        out.extend_from_slice(&(bytes.len() as u64).to_le_bytes());
-        out.extend_from_slice(&bytes);
+        total += 4 + e.path.len() as u64 + 8 + 4 + e.len;
     }
-    Ok(out)
+    if let Some(parent) = out_path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let file = std::fs::File::create(out_path)?;
+    let mut out = std::io::BufWriter::with_capacity(SNAPSHOT_IO_BUF, file);
+    out.write_all(SNAPSHOT_PACKAGE_MAGIC)?;
+    out.write_all(&SNAPSHOT_PACKAGE_VERSION.to_le_bytes())?;
+    out.write_all(&total.to_le_bytes())?;
+    out.write_all(&(text.len() as u32).to_le_bytes())?;
+    out.write_all(&crate::partition::crc32c_fast(text.as_bytes()).to_le_bytes())?;
+    out.write_all(text.as_bytes())?;
+    out.write_all(&(manifest.entries.len() as u32).to_le_bytes())?;
+    let mut buf = vec![0u8; SNAPSHOT_IO_BUF];
+    for e in &manifest.entries {
+        out.write_all(&(e.path.len() as u32).to_le_bytes())?;
+        out.write_all(e.path.as_bytes())?;
+        out.write_all(&e.len.to_le_bytes())?;
+        out.write_all(&e.crc.to_le_bytes())?;
+        let src_path = dir.join(&e.path);
+        let mut src = std::fs::File::open(&src_path).map_err(|err| {
+            corrupt(format!(
+                "snapshot package: staged file {} unreadable: {err}",
+                e.path
+            ))
+        })?;
+        let mut copied: u64 = 0;
+        loop {
+            let n = src.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            out.write_all(&buf[..n])?;
+            copied += n as u64;
+        }
+        if copied != e.len {
+            return Err(corrupt(format!(
+                "snapshot package: staged file {} length {copied} != manifest {}",
+                e.path, e.len
+            )));
+        }
+    }
+    out.flush()?;
+    out.get_ref().sync_all()?;
+    Ok(total)
 }
 
-type SnapshotPackage = (
-    crate::repl::snapshot::SnapshotManifest,
-    Vec<(String, Vec<u8>)>,
-);
+/// Fully validate a received package file without installing it:
+/// header, manifest CRC, every per-file CRC/length against both the
+/// package file headers and the manifest, and exact EOF at
+/// `total_len`. Runs on the follower before `install_full_snapshot`
+/// so a corrupt transfer is refused with a retryable error instead of
+/// a Fatal that would stop the Raft core.
+fn validate_package_file(path: &Path) -> Result<()> {
+    let mut f = std::fs::File::open(path)?;
+    let file_len = f.metadata()?.len();
+    let header = read_package_header(&mut f)?;
+    if header.total_len != file_len {
+        return Err(corrupt(format!(
+            "snapshot package length {} != header total {}",
+            file_len, header.total_len
+        )));
+    }
+    let manifest = &header.manifest;
+    let mut count_buf = [0u8; 4];
+    f.read_exact(&mut count_buf)
+        .map_err(|e| corrupt(format!("snapshot package truncated at file count: {e}")))?;
+    let count = u32::from_le_bytes(count_buf) as usize;
+    if count != manifest.entries.len() {
+        return Err(corrupt(format!(
+            "snapshot package file count {count} != manifest {}",
+            manifest.entries.len()
+        )));
+    }
+    let mut buf = vec![0u8; SNAPSHOT_IO_BUF];
+    for entry in &manifest.entries {
+        let (path, len, crc) = read_package_file_header(&mut f)?;
+        if path != entry.path || len != entry.len || crc != entry.crc {
+            return Err(corrupt(format!(
+                "snapshot package file header {path:?}/{len}/{crc:08x} \
+                 disagrees with manifest {}/{}/{:08x}",
+                entry.path, entry.len, entry.crc
+            )));
+        }
+        let mut hasher = crate::partition::Crc32cStream::new();
+        let mut remaining = len;
+        while remaining > 0 {
+            let want = (remaining.min(buf.len() as u64)) as usize;
+            let n = f
+                .read(&mut buf[..want])
+                .map_err(|e| corrupt(format!("snapshot package truncated in {path}: {e}")))?;
+            if n == 0 {
+                return Err(corrupt(format!(
+                    "snapshot package truncated in file {path} \
+                     ({remaining} bytes missing)"
+                )));
+            }
+            hasher.update(&buf[..n]);
+            remaining -= n as u64;
+        }
+        if hasher.finish() != crc {
+            return Err(corrupt(format!(
+                "snapshot file {path:?} crc mismatch in package"
+            )));
+        }
+    }
+    // Exact consumption: no trailing bytes past the last file body.
+    let mut extra = [0u8; 1];
+    if f.read(&mut extra)? != 0 {
+        return Err(corrupt("snapshot package has trailing bytes"));
+    }
+    Ok(())
+}
 
-fn unpackage_snapshot(bytes: &[u8]) -> Result<SnapshotPackage> {
-    let mut pos = 0usize;
-    let take_u32 = |pos: &mut usize| -> Result<u32> {
-        if bytes.len().saturating_sub(*pos) < 4 {
-            return Err(Error::CorruptLog("snapshot package truncated".into()));
-        }
-        let v = u32::from_le_bytes(bytes[*pos..*pos + 4].try_into().unwrap_or([0; 4]));
-        *pos += 4;
-        Ok(v)
-    };
-    let text_len = take_u32(&mut pos)? as usize;
-    if text_len > 16 * 1024 * 1024 || bytes.len().saturating_sub(pos) < text_len {
-        return Err(Error::CorruptLog(
-            "snapshot manifest length out of range".into(),
-        ));
+/// Stream-install a validated package file: parse, feed each file
+/// body through the streaming `SnapshotReceiver`, then run the
+/// existing root-swap install. Runs on a blocking thread.
+fn install_from_package_file(
+    engine: &Arc<crate::Engine>,
+    state: &Arc<ReplState>,
+    data: &FileSnapshotData,
+) -> Result<()> {
+    let mut f = std::fs::File::open(data.path())?;
+    let file_len = f.metadata()?.len();
+    if file_len != data.len() {
+        return Err(corrupt(format!(
+            "snapshot package file length {file_len} != received {}",
+            data.len()
+        )));
     }
-    let text = std::str::from_utf8(&bytes[pos..pos + text_len])
-        .map_err(|_| Error::CorruptLog("snapshot manifest not utf8".into()))?
-        .to_string();
-    pos += text_len;
-    let manifest = crate::repl::snapshot::parse_manifest(&text)?;
-    let count = take_u32(&mut pos)? as usize;
-    if count > 1_000_000 {
-        return Err(Error::CorruptLog("snapshot file count out of range".into()));
+    let header = read_package_header(&mut f)?;
+    if header.total_len != file_len {
+        return Err(corrupt(format!(
+            "snapshot package length {} != header total {}",
+            file_len, header.total_len
+        )));
     }
-    // Each entry needs at least 13 bytes (path-len u32 + path + len
-    // u64); reject counts that cannot fit before allocating.
-    if count > bytes.len().saturating_sub(pos) / 13 {
-        return Err(Error::CorruptLog(
-            "snapshot file count exceeds package".into(),
-        ));
+    let manifest = header.manifest;
+    let mut count_buf = [0u8; 4];
+    f.read_exact(&mut count_buf)
+        .map_err(|e| corrupt(format!("snapshot package truncated at file count: {e}")))?;
+    let count = u32::from_le_bytes(count_buf) as usize;
+    if count != manifest.entries.len() {
+        return Err(corrupt("snapshot package file count != manifest"));
     }
-    let mut files = Vec::with_capacity(count);
-    for _ in 0..count {
-        let plen = take_u32(&mut pos)? as usize;
-        if plen == 0 || plen > 4096 || bytes.len().saturating_sub(pos) < plen {
-            return Err(Error::CorruptLog(
-                "snapshot path length out of range".into(),
-            ));
+    let receiver = SnapshotReceiver::new(
+        Arc::clone(engine),
+        Arc::clone(state),
+        manifest.clone(),
+        false,
+    )?;
+    for entry in &manifest.entries {
+        let (path, len, crc) = read_package_file_header(&mut f)?;
+        if path != entry.path || len != entry.len || crc != entry.crc {
+            return Err(corrupt(format!(
+                "snapshot package file header {path:?} disagrees with manifest"
+            )));
         }
-        let path = std::str::from_utf8(&bytes[pos..pos + plen])
-            .map_err(|_| Error::CorruptLog("snapshot path not utf8".into()))?
-            .to_string();
-        pos += plen;
-        if bytes.len().saturating_sub(pos) < 8 {
-            return Err(Error::CorruptLog("snapshot package truncated".into()));
-        }
-        let len = u64::from_le_bytes(bytes[pos..pos + 8].try_into().unwrap_or([0; 8])) as usize;
-        pos += 8;
-        if len > 512 * 1024 * 1024 || bytes.len().saturating_sub(pos) < len {
-            return Err(Error::CorruptLog(
-                "snapshot file length out of range".into(),
-            ));
-        }
-        files.push((path, bytes[pos..pos + len].to_vec()));
-        pos += len;
+        receiver.receive_file_streaming(&path, (&f).take(len))?;
     }
-    Ok((manifest, files))
+    let mut extra = [0u8; 1];
+    if f.read(&mut extra)? != 0 {
+        receiver.abort();
+        return Err(corrupt("snapshot package has trailing bytes"));
+    }
+    receiver.finish()
 }
 
 // ---------------------------------------------------------------------
@@ -2133,6 +2738,152 @@ impl RaftNetworkImpl {
             }
         }
     }
+
+    /// One full chunked snapshot transfer attempt (snap1): stream
+    /// the package file chunk by chunk over the cached session.
+    /// Binary chunk payload (see `handle_snapshot_chunk`):
+    /// `[ver u8][flags u8][vote][meta][tl (first only)][offset u64]
+    /// [total u64][data_len u32][chunk_crc u32][data]`, lengths u32 LE.
+    #[allow(clippy::too_many_arguments)]
+    // The StreamingError return type is dictated by openraft's
+    // RaftNetwork::full_snapshot signature.
+    #[allow(clippy::result_large_err)]
+    async fn send_snapshot_stream(
+        &mut self,
+        vote: Vote<u64>,
+        meta: &SnapshotMeta<u64, BasicNode>,
+        data: &FileSnapshotData,
+        tl_json: &[u8],
+        chunk_size: usize,
+        ttl: Duration,
+        cancel: &mut std::pin::Pin<
+            Box<dyn std::future::Future<Output = openraft::error::ReplicationClosed> + Send>,
+        >,
+    ) -> std::result::Result<
+        openraft::raft::SnapshotResponse<u64>,
+        StreamingError<TypeConfig, Fatal<u64>>,
+    > {
+        type SnapRes = std::result::Result<openraft::raft::SnapshotResponse<u64>, Fatal<u64>>;
+        let vote_json = serde_json::to_vec(&vote).unwrap_or_default();
+        let meta_json = serde_json::to_vec(meta).unwrap_or_default();
+        let total = data.len();
+        let mut file = std::fs::File::open(data.path())
+            .map_err(|e| StreamingError::Unreachable(Unreachable::new(&e)))?;
+        let mut offset: u64 = 0;
+        let mut buf: Vec<u8> = vec![0u8; chunk_size];
+        let mut buf_len;
+        loop {
+            if let Some(err) = cancel.as_mut().now_or_never() {
+                return Err(err.into());
+            }
+            // Read one chunk (bounded by chunk_size; never the file).
+            // Std (blocking) read: tokio `fs` feature is not enabled in
+            // this crate; a sequential <=chunk read is brief and the
+            // sender task is the replication driver anyway.
+            buf_len = 0;
+            while buf_len < chunk_size {
+                let n = file
+                    .read(&mut buf[buf_len..])
+                    .map_err(|e| StreamingError::Unreachable(Unreachable::new(&e)))?;
+                if n == 0 {
+                    break;
+                }
+                buf_len += n;
+            }
+            let buf = &buf[..buf_len];
+            let done = offset + buf.len() as u64 >= total;
+            let first = offset == 0;
+            let flags: u8 = (if first { 1 } else { 0 }) | (if done { 2 } else { 0 });
+            // Chunk CRC over offset||total||flags||data (snap1).
+            let mut hasher = crate::partition::Crc32cStream::new();
+            hasher.update(&offset.to_le_bytes());
+            hasher.update(&total.to_le_bytes());
+            hasher.update(&[flags]);
+            hasher.update(buf);
+            let chunk_crc = hasher.finish();
+            let mut payload = Vec::with_capacity(
+                2 + 12 + vote_json.len() + meta_json.len() + tl_json.len() + 20 + buf.len(),
+            );
+            payload.push(SNAPSHOT_CHUNK_VERSION);
+            payload.push(flags);
+            payload.extend_from_slice(&(vote_json.len() as u32).to_le_bytes());
+            payload.extend_from_slice(&vote_json);
+            payload.extend_from_slice(&(meta_json.len() as u32).to_le_bytes());
+            payload.extend_from_slice(&meta_json);
+            if first {
+                payload.extend_from_slice(&(tl_json.len() as u32).to_le_bytes());
+                payload.extend_from_slice(tl_json);
+            } else {
+                payload.extend_from_slice(&0u32.to_le_bytes());
+            }
+            payload.extend_from_slice(&offset.to_le_bytes());
+            payload.extend_from_slice(&total.to_le_bytes());
+            payload.extend_from_slice(&(buf.len() as u32).to_le_bytes());
+            payload.extend_from_slice(&chunk_crc.to_le_bytes());
+            payload.extend_from_slice(buf);
+            // Test-only fault hook: corrupt one data byte after its
+            // CRC was computed. The frame HMAC still verifies (it is
+            // computed over the corrupted payload by send_frame); the
+            // chunk CRC is what catches this. One-shot.
+            if self.faults.take_corrupt_next_snapshot_chunk() && !buf.is_empty() {
+                let last = payload.len() - 1;
+                payload[last] ^= 0xFF;
+            }
+            self.faults.note_snapshot_chunk_sent();
+            let res: SnapRes = self
+                .roundtrip(
+                    net::MSG_RAFT_SNAPSHOT_CHUNK_REQ,
+                    net::MSG_RAFT_SNAPSHOT_CHUNK_RESP,
+                    &payload,
+                    ttl,
+                    RPCTypes::InstallSnapshot,
+                )
+                .await
+                .map_err(|e| match e {
+                    RPCError::Timeout(t) => StreamingError::Timeout(t),
+                    RPCError::Unreachable(u) => StreamingError::Unreachable(u),
+                    RPCError::Network(n) => StreamingError::Network(n),
+                    RPCError::PayloadTooLarge(p) => StreamingError::Unreachable(Unreachable::new(
+                        &std::io::Error::other(p.to_string()),
+                    )),
+                    RPCError::RemoteError(r) => StreamingError::RemoteError(RemoteError {
+                        target: r.target,
+                        target_node: r.target_node,
+                        source: match r.source {
+                            RaftError::Fatal(f) => f,
+                            RaftError::APIError(_) => Fatal::Stopped,
+                        },
+                    }),
+                })?;
+            // Snapshot install errors are Fatal by type: peer core
+            // dead; drop the cached session (see append_entries).
+            let resp = match res {
+                Ok(r) => r,
+                Err(f) => {
+                    self.session = None;
+                    return Err(StreamingError::RemoteError(RemoteError::new(
+                        self.target,
+                        f,
+                    )));
+                }
+            };
+            if resp.vote > vote {
+                // A higher vote means we are no longer leader; the
+                // replication layer handles the rest (Chunked does
+                // the same).
+                return Ok(resp);
+            }
+            if done {
+                return Ok(resp);
+            }
+            offset += buf.len() as u64;
+            if buf.is_empty() {
+                return Err(StreamingError::Unreachable(Unreachable::new(
+                    &std::io::Error::other("snapshot package file truncated during send"),
+                )));
+            }
+        }
+    }
 }
 
 impl RaftNetwork<TypeConfig> for RaftNetworkImpl {
@@ -2206,61 +2957,61 @@ impl RaftNetwork<TypeConfig> for RaftNetworkImpl {
         &mut self,
         vote: Vote<u64>,
         snapshot: Snapshot<TypeConfig>,
-        _cancel: impl std::future::Future<Output = openraft::error::ReplicationClosed> + Send + 'static,
+        cancel: impl std::future::Future<Output = openraft::error::ReplicationClosed> + Send + 'static,
         option: RPCOption,
     ) -> std::result::Result<
         openraft::raft::SnapshotResponse<u64>,
         StreamingError<TypeConfig, Fatal<u64>>,
     > {
+        // Chunked streaming transfer from the on-disk package (snap1):
+        // one bounded chunk per RPC round trip, restarting at offset 0
+        // on any failure. Openraft's replication layer retries this
+        // whole method too, so a corrupt chunk (fault hook) or a
+        // dropped session is retried, never fatal to progress.
         let meta = snapshot.meta.clone();
-        let data = snapshot.snapshot.into_inner();
-        let mut payload = Vec::with_capacity(data.len() + 1024);
-        let vote_json = serde_json::to_vec(&vote).unwrap_or_default();
-        let meta_json = serde_json::to_vec(&meta).unwrap_or_default();
-        payload.extend_from_slice(&(vote_json.len() as u32).to_le_bytes());
-        payload.extend_from_slice(&vote_json);
-        payload.extend_from_slice(&(meta_json.len() as u32).to_le_bytes());
-        payload.extend_from_slice(&meta_json);
+        let data = *snapshot.snapshot;
         // Sender's term->leader map: the installer's WAL will hold
         // entries from terms it may never have appended itself, and
         // it must fabricate identical LogIds for them (including if
-        // it later becomes leader and replicates them).
+        // it later becomes leader and replicates them). Sent once, on
+        // the first chunk.
         let tl_json = serde_json::to_vec(&self.meta.snapshot().term_leaders).unwrap_or_default();
-        payload.extend_from_slice(&(tl_json.len() as u32).to_le_bytes());
-        payload.extend_from_slice(&tl_json);
-        payload.extend_from_slice(&data);
-        type SnapRes = std::result::Result<openraft::raft::SnapshotResponse<u64>, Fatal<u64>>;
-        let res: SnapRes = self
-            .roundtrip(
-                net::MSG_RAFT_SNAPSHOT_REQ,
-                net::MSG_RAFT_SNAPSHOT_RESP,
-                &payload,
-                option.hard_ttl(),
-                RPCTypes::InstallSnapshot,
-            )
-            .await
-            .map_err(|e| match e {
-                RPCError::Timeout(t) => StreamingError::Timeout(t),
-                RPCError::Unreachable(u) => StreamingError::Unreachable(u),
-                RPCError::Network(n) => StreamingError::Network(n),
-                RPCError::PayloadTooLarge(p) => StreamingError::Unreachable(Unreachable::new(
-                    &std::io::Error::other(p.to_string()),
-                )),
-                RPCError::RemoteError(r) => StreamingError::RemoteError(RemoteError {
-                    target: r.target,
-                    target_node: r.target_node,
-                    source: match r.source {
-                        RaftError::Fatal(f) => f,
-                        RaftError::APIError(_) => Fatal::Stopped,
-                    },
-                }),
-            })?;
-        // Snapshot install errors are Fatal by type: peer core dead;
-        // drop the cached session (see append_entries).
-        if res.is_err() {
-            self.session = None;
+        let chunk_size = option
+            .snapshot_chunk_size()
+            .filter(|&n| n > 0)
+            .unwrap_or_else(snapshot_chunk_bytes)
+            .clamp(64 * 1024, 32 * 1024 * 1024);
+        let ttl = option.hard_ttl();
+        let mut cancel: std::pin::Pin<
+            Box<dyn std::future::Future<Output = openraft::error::ReplicationClosed> + Send>,
+        > = Box::pin(cancel);
+        let mut last_err: Option<StreamingError<TypeConfig, Fatal<u64>>> = None;
+        for attempt in 0..3u32 {
+            if let Some(err) = cancel.as_mut().now_or_never() {
+                return Err(err.into());
+            }
+            match self
+                .send_snapshot_stream(vote, &meta, &data, &tl_json, chunk_size, ttl, &mut cancel)
+                .await
+            {
+                Ok(resp) => return Ok(resp),
+                Err(e) => {
+                    self.faults.note_snapshot_stream_attempt_failure();
+                    eprintln!(
+                        "snap1: snapshot stream attempt {} to node {} failed: {e:?}; \
+                         restarting transfer from offset 0",
+                        attempt + 1,
+                        self.target
+                    );
+                    self.session = None;
+                    last_err = Some(e);
+                    if attempt < 2 {
+                        tokio::time::sleep(Duration::from_millis(100 * (attempt as u64 + 1))).await;
+                    }
+                }
+            }
         }
-        res.map_err(|f| StreamingError::RemoteError(RemoteError::new(self.target, f)))
+        Err(last_err.expect("at least one attempt"))
     }
 
     fn backoff(&self) -> Backoff {
@@ -2365,6 +3116,20 @@ pub struct RaftRuntime {
     /// at tens of thousands per second when the watcher asked the core
     /// for the commit index on every iteration.
     watcher_iters: Arc<AtomicU64>,
+    /// In-flight chunked snapshot receive (snap1): at most one
+    /// transfer at a time (only the leader sends snapshots). The
+    /// receive file is a sibling package file, never the live root,
+    /// so an aborted/killed transfer leaves no half-installed state.
+    snapshot_recv: Mutex<Option<SnapshotRecvState>>,
+}
+
+/// Receiver state for one chunked snapshot transfer (snap1).
+struct SnapshotRecvState {
+    snapshot_id: String,
+    total_len: u64,
+    offset: u64,
+    data: FileSnapshotData,
+    writer: std::fs::File,
 }
 
 impl RaftRuntime {
@@ -2858,6 +3623,192 @@ impl RaftRuntime {
         let _ = self.raft.shutdown().await;
     }
 
+    /// Follower side of the chunked snapshot transfer (snap1): one
+    /// chunk per RPC. Returns the response frame like `raft_rpc`.
+    /// Errors are plain strings (the connection closes with an error
+    /// frame and the leader retries the whole transfer): a corrupt
+    /// chunk or package must never become a Fatal storage error that
+    /// stops this node's Raft core — only a fully validated package
+    /// reaches `install_full_snapshot`.
+    async fn handle_snapshot_chunk(
+        &self,
+        body: &[u8],
+    ) -> std::result::Result<(u8, Vec<u8>), String> {
+        type SnapRes = std::result::Result<openraft::raft::SnapshotResponse<u64>, Fatal<u64>>;
+        let mut r = net::Reader::new(body);
+        let ver = r.u8().map_err(|e| e.to_string())?;
+        if ver != SNAPSHOT_CHUNK_VERSION {
+            return Err(format!(
+                "unsupported raft snapshot chunk version {ver} \
+                 (expected {SNAPSHOT_CHUNK_VERSION}); stop-all upgrade required"
+            ));
+        }
+        let flags = r.u8().map_err(|e| e.to_string())?;
+        let done = flags & 2 != 0;
+        let vote_len = r.u32().map_err(|e| e.to_string())? as usize;
+        let vote_bytes = r.take(vote_len).map_err(|e| e.to_string())?;
+        let vote: Vote<u64> =
+            serde_json::from_slice(vote_bytes).map_err(|e| format!("bad snapshot vote: {e}"))?;
+        let meta_len = r.u32().map_err(|e| e.to_string())? as usize;
+        let meta_bytes = r.take(meta_len).map_err(|e| e.to_string())?;
+        let meta: SnapshotMeta<u64, BasicNode> =
+            serde_json::from_slice(meta_bytes).map_err(|e| format!("bad snapshot meta: {e}"))?;
+        let tl_len = r.u32().map_err(|e| e.to_string())? as usize;
+        let tl_bytes = r.take(tl_len).map_err(|e| e.to_string())?;
+        let offset = r.u64().map_err(|e| e.to_string())?;
+        let total_len = r.u64().map_err(|e| e.to_string())?;
+        let data_len = r.u32().map_err(|e| e.to_string())? as usize;
+        let chunk_crc = r.u32().map_err(|e| e.to_string())?;
+        let data = r.rest().to_vec();
+        if data.len() != data_len {
+            return Err(format!(
+                "snapshot chunk length mismatch (header {data_len}, frame {})",
+                data.len()
+            ));
+        }
+        // Chunk CRC over offset||total||flags||data.
+        let mut hasher = crate::partition::Crc32cStream::new();
+        hasher.update(&offset.to_le_bytes());
+        hasher.update(&total_len.to_le_bytes());
+        hasher.update(&[flags]);
+        hasher.update(&data);
+        if hasher.finish() != chunk_crc {
+            self.faults.note_snapshot_chunk_crc_refusal();
+            eprintln!(
+                "snap1: snapshot chunk crc mismatch at offset {offset} \
+                 (computed {:08x} != header {chunk_crc:08x}); transfer aborted",
+                hasher.finish()
+            );
+            // Abort any in-flight receive; the leader restarts the
+            // whole transfer on a fresh connection.
+            if let Ok(mut g) = self.snapshot_recv.lock() {
+                *g = None;
+            }
+            return Err(format!(
+                "snapshot chunk crc mismatch at offset {offset} \
+                 (computed {:08x} != header {chunk_crc:08x}); transfer aborted",
+                hasher.finish()
+            ));
+        }
+        let my_vote = self.raft.metrics().borrow().vote;
+        if vote < my_vote {
+            // Stale leader: reply with our higher vote; the sender
+            // aborts the transfer.
+            let res: SnapRes = Ok(openraft::raft::SnapshotResponse::new(my_vote));
+            let payload = serde_json::to_vec(&res).map_err(|e| e.to_string())?;
+            return Ok((net::MSG_RAFT_SNAPSHOT_CHUNK_RESP, payload));
+        }
+        // Fresh receive state at offset 0 (also aborts any previous
+        // transfer — its receive file is unlinked on drop).
+        if offset == 0 {
+            if tl_len > 0 {
+                let sender_term_leaders: std::collections::BTreeMap<u64, u64> =
+                    serde_json::from_slice(tl_bytes)
+                        .map_err(|e| format!("bad snapshot term_leaders: {e}"))?;
+                // Merge BEFORE installing: the installed WAL holds
+                // entries whose terms this node may never have
+                // appended; the sender's map is authoritative for
+                // fabricating their LogIds. Persist failure aborts
+                // the RPC (fail-stop).
+                self.meta
+                    .update(|m| {
+                        for (t, n) in &sender_term_leaders {
+                            m.term_leaders.insert(*t, *n);
+                        }
+                    })
+                    .map_err(|e| format!("persist snapshot term_leaders: {e}"))?;
+            }
+            let boxed = self
+                .raft
+                .begin_receiving_snapshot()
+                .await
+                .map_err(|e| e.to_string())?;
+            let data_file = *boxed;
+            let writer = std::fs::OpenOptions::new()
+                .write(true)
+                .open(data_file.path())
+                .map_err(|e| format!("open snapshot receive file: {e}"))?;
+            let mut g = match self.snapshot_recv.lock() {
+                Ok(g) => g,
+                Err(p) => p.into_inner(),
+            };
+            *g = Some(SnapshotRecvState {
+                snapshot_id: meta.snapshot_id.clone(),
+                total_len,
+                offset: 0,
+                data: data_file,
+                writer,
+            });
+        }
+        // Append this chunk under the lock (bounded sync write).
+        let mut finished: Option<(FileSnapshotData, u64)> = None;
+        {
+            let mut g = match self.snapshot_recv.lock() {
+                Ok(g) => g,
+                Err(p) => p.into_inner(),
+            };
+            let st = match g.as_mut() {
+                Some(st) => st,
+                None => {
+                    return Err(
+                        "snapshot chunk without a preceding first chunk; transfer aborted"
+                            .to_string(),
+                    )
+                }
+            };
+            if st.snapshot_id != meta.snapshot_id
+                || st.offset != offset
+                || st.total_len != total_len
+            {
+                let msg = format!(
+                    "snapshot chunk mismatch (state id={} offset={} total={} vs chunk id={} offset={offset} total={total_len}); transfer aborted",
+                    st.snapshot_id, st.offset, st.total_len, meta.snapshot_id
+                );
+                *g = None;
+                return Err(msg);
+            }
+            st.writer
+                .write_all(&data)
+                .map_err(|e| format!("write snapshot chunk: {e}"))?;
+            st.offset += data.len() as u64;
+            if done {
+                let st = g.take().expect("receive state present");
+                finished = Some((st.data, st.offset));
+                // `st.writer` drops here, closing the file.
+            }
+        }
+        if !done {
+            let res: SnapRes = Ok(openraft::raft::SnapshotResponse::new(my_vote));
+            let payload = serde_json::to_vec(&res).map_err(|e| e.to_string())?;
+            return Ok((net::MSG_RAFT_SNAPSHOT_CHUNK_RESP, payload));
+        }
+        let (mut data_file, received) = finished.expect("done chunk finishes receive");
+        if received != total_len {
+            return Err(format!(
+                "snapshot transfer truncated: received {received} of {total_len} bytes"
+            ));
+        }
+        data_file.set_len(received);
+        // Full streaming validation before install (snap1): a bad
+        // package is refused retryably, never installed, never Fatal.
+        validate_package_file(data_file.path())
+            .map_err(|e| format!("snapshot package validation failed: {e}; refusing install"))?;
+        let snap_id = meta.snapshot_id.clone();
+        let snapshot = Snapshot {
+            meta,
+            snapshot: Box::new(data_file),
+        };
+        let res = self.raft.install_full_snapshot(vote, snapshot).await;
+        if res.is_ok() {
+            eprintln!(
+                "snap1: snapshot transfer complete and installed ({received} bytes, \
+                 snapshot {snap_id})"
+            );
+        }
+        let payload = serde_json::to_vec(&res).map_err(|e| e.to_string())?;
+        Ok((net::MSG_RAFT_SNAPSHOT_CHUNK_RESP, payload))
+    }
+
     /// Server-side Raft RPC dispatch (one RPC per connection). Returns
     /// `(response_frame_type, payload)`; payload is the serde JSON of
     /// the openraft `Result<_, RaftError/Fatal>`.
@@ -2881,7 +3832,10 @@ impl RaftRuntime {
                 && fence_can_lift(leader_term, leader_commit, matched)
             {
                 self.meta
-                    .update(|m| m.fenced = false)
+                    .update(|m| {
+                        m.fenced = false;
+                        m.fenced_committed = None;
+                    })
                     .map_err(|e| format!("persist fence lift: {e}"))?;
                 self.raft.runtime_config().elect(true);
             }
@@ -2890,76 +3844,51 @@ impl RaftRuntime {
         } else if ty == net::MSG_RAFT_VOTE_REQ {
             let rpc: openraft::raft::VoteRequest<u64> =
                 serde_json::from_slice(body).map_err(|e| format!("bad vote rpc: {e}"))?;
-            if self.meta.snapshot().fenced {
-                // Fenced (damaged-log reset): never grant a vote.
-                // With an empty log this node would grant to any
-                // candidate, and in a 3-node cluster that vote can
-                // be the majority-maker for a stale candidate
-                // missing committed entries (the node that held a
-                // committed copy is exactly the one whose disk was
-                // damaged). AppendEntries/snapshot RPCs still flow
-                // so the leader can heal the node; the fence lifts
-                // once its log reaches the leader's commit index.
-                let vote = self.meta.snapshot().vote.unwrap_or_default();
+            let meta_snap = self.meta.snapshot();
+            if meta_snap.fenced
+                && !fenced_may_vote(
+                    meta_snap.fenced_committed,
+                    meta_snap.vote,
+                    rpc.last_log_id,
+                    rpc.vote,
+                )
+            {
+                // Fenced (damaged-log reset): refuse the vote unless
+                // the candidate's log covers this node's remembered
+                // commit point (`fenced_may_vote`). With an empty log
+                // this node would otherwise grant to any candidate,
+                // and in a 3-node cluster that vote can be the
+                // majority-maker for a stale candidate missing
+                // committed entries (the node that held a committed
+                // copy is exactly the one whose disk was damaged).
+                // AppendEntries/snapshot RPCs still flow so the
+                // leader can heal the node; the fence lifts once its
+                // log reaches the leader's commit index.
+                //
+                // The covering-candidate exception is what breaks
+                // the 2-node circular deadlock: the survivor needs
+                // this node's vote to elect itself leader, and this
+                // node needs that leader's AppendEntries to unfence.
+                // A candidate whose log covers the fence point
+                // provably contains every entry this node committed
+                // before the damage, so its election cannot lose
+                // committed data (see `fenced_may_vote`).
+                let vote = meta_snap.vote.unwrap_or_default();
                 let res: std::result::Result<openraft::raft::VoteResponse<u64>, RaftError<u64>> =
                     Ok(openraft::raft::VoteResponse::new(vote, None, false));
                 let payload = serde_json::to_vec(&res).map_err(|e| e.to_string())?;
                 return Ok((net::MSG_RAFT_VOTE_RESP, payload));
             }
+            // Unfenced, or fenced-but-covering-candidate: fall
+            // through to the Raft core, which applies its own term /
+            // never-vote-twice / log-comparison rules. Granting
+            // here does not lift the fence (no campaigning until
+            // healed via AppendEntries, above).
             let res = self.raft.vote(rpc).await;
             let payload = serde_json::to_vec(&res).map_err(|e| e.to_string())?;
             Ok((net::MSG_RAFT_VOTE_RESP, payload))
-        } else if ty == net::MSG_RAFT_SNAPSHOT_REQ {
-            if body.len() < 8 {
-                return Err("snapshot rpc too short".to_string());
-            }
-            let vote_len = u32::from_le_bytes(body[0..4].try_into().unwrap_or([0; 4])) as usize;
-            if body.len() < 4 + vote_len + 4 {
-                return Err("snapshot rpc truncated".to_string());
-            }
-            let vote: Vote<u64> = serde_json::from_slice(&body[4..4 + vote_len])
-                .map_err(|e| format!("bad snapshot vote: {e}"))?;
-            let meta_off = 4 + vote_len;
-            let meta_len =
-                u32::from_le_bytes(body[meta_off..meta_off + 4].try_into().unwrap_or([0; 4]))
-                    as usize;
-            if body.len() < meta_off + 4 + meta_len {
-                return Err("snapshot rpc truncated meta".to_string());
-            }
-            let meta: SnapshotMeta<u64, BasicNode> =
-                serde_json::from_slice(&body[meta_off + 4..meta_off + 4 + meta_len])
-                    .map_err(|e| format!("bad snapshot meta: {e}"))?;
-            let tl_off = meta_off + 4 + meta_len;
-            if body.len() < tl_off + 4 {
-                return Err("snapshot rpc truncated term_leaders".to_string());
-            }
-            let tl_len =
-                u32::from_le_bytes(body[tl_off..tl_off + 4].try_into().unwrap_or([0; 4])) as usize;
-            if body.len() < tl_off + 4 + tl_len {
-                return Err("snapshot rpc truncated term_leaders body".to_string());
-            }
-            let sender_term_leaders: std::collections::BTreeMap<u64, u64> =
-                serde_json::from_slice(&body[tl_off + 4..tl_off + 4 + tl_len])
-                    .map_err(|e| format!("bad snapshot term_leaders: {e}"))?;
-            // Merge BEFORE installing: the installed WAL holds entries
-            // whose terms this node may never have appended; the
-            // sender's map is authoritative for fabricating their
-            // LogIds. Persist failure aborts the RPC (fail-stop).
-            self.meta
-                .update(|m| {
-                    for (t, n) in &sender_term_leaders {
-                        m.term_leaders.insert(*t, *n);
-                    }
-                })
-                .map_err(|e| format!("persist snapshot term_leaders: {e}"))?;
-            let data = body[tl_off + 4 + tl_len..].to_vec();
-            let snapshot = Snapshot {
-                meta,
-                snapshot: Box::new(Cursor::new(data)),
-            };
-            let res = self.raft.install_full_snapshot(vote, snapshot).await;
-            let payload = serde_json::to_vec(&res).map_err(|e| e.to_string())?;
-            Ok((net::MSG_RAFT_SNAPSHOT_RESP, payload))
+        } else if ty == net::MSG_RAFT_SNAPSHOT_CHUNK_REQ {
+            self.handle_snapshot_chunk(body).await
         } else {
             Err(format!("unknown raft rpc frame type {ty}"))
         }
@@ -2994,7 +3923,7 @@ fn raft_write_batch_max() -> usize {
 /// latency per write under load (nothing when idle past the
 /// first arrival). `ESUYO_RAFT_WRITE_BATCH_MS=0` = drain-only.
 ///
-/// Default 0.5 ms (round-2 small-insert retune, was 2 ms): on the
+/// Default 0.5 ms (small-insert retune, was 2 ms): on the
 /// bench host the 2 ms cap was hit on almost every round (writers
 /// trickle in >0.5 ms apart, so the quiet period below rarely
 /// fired), putting ~2 ms of pure collection latency on a ~4.5 ms
@@ -3030,7 +3959,7 @@ fn raft_write_batch_window() -> Duration {
 /// burst goes quiet the round is complete and waiting out the rest
 /// of the fixed window is pure added latency on every round (the
 /// old fixed 2 ms wait cost ~2 ms of every ~5 ms commit round at
-/// 8 clients). Default 0.1 ms (round-2 retune, was 0.5 ms — see
+/// 8 clients). Default 0.1 ms (retuned, was 0.5 ms — see
 /// `raft_write_batch_window`): with the 0.5 ms hard window the
 /// quiet period is the usual stop, keeping collection latency
 /// near the burst-arrival spacing. A straggler arriving after the quiet gap simply
@@ -3148,6 +4077,59 @@ fn clone_write_result(r: &Result<u64>) -> Result<u64> {
         Err(Error::OutcomeUnknown(m)) => Err(Error::OutcomeUnknown(m.clone())),
         Err(e) => Err(Error::Repl(e.to_string())),
     }
+}
+
+/// Record the failed-stop exactly once: the first caller wins the
+/// reason slot and prints the single loud log line every later
+/// watcher tick / bridge reply would otherwise have to repeat.
+/// The stored reason always carries the underlying Fatal display
+/// (e.g. the StorageError naming the apply/log/snapshot operation
+/// and its io cause), never just a channel error.
+fn note_raft_failed_stop(
+    failed: &AtomicBool,
+    failed_reason: &RwLock<Option<String>>,
+    self_id: u64,
+    cause: &str,
+) {
+    if !failed.swap(true, Ordering::SeqCst) {
+        let reason = format!("raft fatal: {cause}");
+        match failed_reason.write() {
+            Ok(mut g) => *g = Some(reason.clone()),
+            Err(p) => *p.into_inner() = Some(reason.clone()),
+        }
+        eprintln!("esuyo-server: raft node {self_id} failed-stop: {reason}");
+    }
+}
+
+/// Best-effort recovery of the Fatal that stopped the Raft core,
+/// for the bridge paths where the raw oneshot only reports
+/// "channel closed". OpenRaft records the stopping error in the
+/// metrics `running_state`; poll briefly for it (the core may not
+/// have published it yet when the responder was dropped), mirroring
+/// OpenRaft's own bounded wait in `get_core_stopped_error_bounded`.
+/// A panicked core never sets `running_state`, so on timeout fall
+/// back to a generic cause — the panic message itself is printed
+/// to stderr by the panic hook.
+async fn core_fatal_cause(raft: &RaftHandle) -> String {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+    loop {
+        let cause = {
+            let m = raft.metrics();
+            let borrowed = m.borrow();
+            match &borrowed.running_state {
+                Err(f) => Some(format!("{f}")),
+                Ok(_) => None,
+            }
+        };
+        if let Some(c) = cause {
+            return c;
+        }
+        if tokio::time::Instant::now() >= deadline {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    "raft core stopped without a fatal detail in metrics (see node log for a panic)".to_string()
 }
 
 fn bridge_loop(
@@ -3295,6 +4277,7 @@ fn bridge_loop(
                                 let peers = peers.clone();
                                 let failed_c = Arc::clone(&failed);
                                 let failed_reason_c = Arc::clone(&failed_reason);
+                                let raft_c = raft.clone();
                                 let prof_reply = RaftProfileTimer::new();
                                 rt.spawn(async move {
                                     let res: Result<u64> =
@@ -3319,23 +4302,32 @@ fn bridge_loop(
                                             ))) => Err(Error::Repl(format!(
                                                 "membership write rejected: {e}"
                                             ))),
-                                            Ok(Err(f)) => Err(Error::OutcomeUnknown(format!(
-                                                "raft fatal on write ({f}); outcome unknown — re-read the linearizable count before retrying"
-                                            ))),
+                                            Ok(Err(_closed)) => {
+                                                // The raw oneshot only says
+                                                // "channel closed": the core
+                                                // dropped the responder because
+                                                // it stopped. Recover the real
+                                                // Fatal from metrics so the
+                                                // client (and failed_reason)
+                                                // name the cause, not the
+                                                // channel.
+                                                let cause = core_fatal_cause(&raft_c).await;
+                                                note_raft_failed_stop(
+                                                    &failed_c,
+                                                    &failed_reason_c,
+                                                    self_id,
+                                                    &cause,
+                                                );
+                                                Err(Error::OutcomeUnknown(format!(
+                                                    "raft fatal on write ({cause}); outcome unknown — re-read the linearizable count before retrying"
+                                                )))
+                                            }
                                             Err(_) => Err(Error::OutcomeUnknown(format!(
                                                 "write timed out after {:?}; outcome unknown — it may or may not have committed; re-read the linearizable count before retrying",
                                                 write_timeout
                                             ))),
                                         };
                                     prof_reply.record(RAFT_PROFILE_BRIDGE_REPLY_WAIT);
-                                    if let Err(Error::OutcomeUnknown(m)) = &res {
-                                        if m.contains("raft fatal") {
-                                            failed_c.store(true, Ordering::SeqCst);
-                                            if let Ok(mut g) = failed_reason_c.write() {
-                                                *g = Some(m.clone());
-                                            }
-                                        }
-                                    }
                                     let mut replies = replies.into_iter();
                                     if let Some(first) = replies.next() {
                                         for r in replies.by_ref() {
@@ -3346,17 +4338,11 @@ fn bridge_loop(
                                 });
                             }
                             Ok(Err(f)) => {
+                                let cause = format!("{f}");
+                                note_raft_failed_stop(&failed, &failed_reason, self_id, &cause);
                                 let res: Result<u64> = Err(Error::OutcomeUnknown(format!(
-                                    "raft fatal on write ({f}); outcome unknown — re-read the linearizable count before retrying"
+                                    "raft fatal on write ({cause}); outcome unknown — re-read the linearizable count before retrying"
                                 )));
-                                if let Err(Error::OutcomeUnknown(m)) = &res {
-                                    if m.contains("raft fatal") {
-                                        failed.store(true, Ordering::SeqCst);
-                                        if let Ok(mut g) = failed_reason.write() {
-                                            *g = Some(m.clone());
-                                        }
-                                    }
-                                }
                                 let mut replies = replies.into_iter();
                                 if let Some(first) = replies.next() {
                                     for r in replies.by_ref() {
@@ -3523,6 +4509,14 @@ fn abort_open_txs_on_leader(engine: &Arc<crate::Engine>, rt: &RaftRuntime, state
             return;
         }
         let mut all_ok = true;
+        // Log indices of submitted aborts; awaited AFTER the gate +
+        // barrier drop below (HIGH-1 lock order). The SM apply of
+        // TX_ABORT / DELETE_ABORT takes the table commit/delete
+        // guards, which a concurrent COPY commit or unique INSERT
+        // can hold while it waits for the write gate / submit lock -
+        // waiting for apply under the gate here would close that
+        // ABBA cycle.
+        let mut waits: Vec<u64> = Vec::new();
         {
             let _gate = rt.lock_write_gate();
             let barrier = match rt.pipeline_barrier_begin(state) {
@@ -3552,11 +4546,7 @@ fn abort_open_txs_on_leader(engine: &Arc<crate::Engine>, rt: &RaftRuntime, state
                     }
                 };
                 match rt.await_pipeline_reply(rx) {
-                    Ok(idx) => {
-                        if !state.wait_for_seq(idx + 1, Duration::from_secs(65)) {
-                            all_ok = false;
-                        }
-                    }
+                    Ok(idx) => waits.push(idx + 1),
                     Err(_) => all_ok = false,
                 }
             }
@@ -3579,15 +4569,16 @@ fn abort_open_txs_on_leader(engine: &Arc<crate::Engine>, rt: &RaftRuntime, state
                     }
                 };
                 match rt.await_pipeline_reply(rx) {
-                    Ok(idx) => {
-                        if !state.wait_for_seq(idx + 1, Duration::from_secs(65)) {
-                            all_ok = false;
-                        }
-                    }
+                    Ok(idx) => waits.push(idx + 1),
                     Err(_) => all_ok = false,
                 }
             }
             drop(barrier);
+        }
+        for target in waits {
+            if !state.wait_for_seq(target, Duration::from_secs(65)) {
+                all_ok = false;
+            }
         }
         if all_ok {
             return;
@@ -3636,12 +4627,7 @@ async fn watcher_loop(
         }
         let is_failed = failed.load(Ordering::SeqCst) || failed_now.is_some();
         if let Some(reason) = &failed_now {
-            if !failed.swap(true, Ordering::SeqCst) {
-                match failed_reason.write() {
-                    Ok(mut g) => *g = Some(reason.clone()),
-                    Err(p) => *p.into_inner() = Some(reason.clone()),
-                }
-            }
+            note_raft_failed_stop(&failed, &failed_reason, self_id, reason);
         }
         // Election counting: new term in which this node is leader.
         if matches!(m.state, openraft::ServerState::Leader)
@@ -3777,6 +4763,88 @@ fn fence_can_lift(
     }
 }
 
+/// Whether a fenced (damaged-log reset) node may grant its vote to
+/// this candidate. The node's own log is empty, so the ordinary
+/// election restriction ("candidate log at least as up-to-date as
+/// mine") is vacuous and must not be consulted: the remembered
+/// fence commit point (`fenced_committed`, the highest entry this
+/// node provably committed before the damage) takes its place.
+///
+/// Grant-eligible iff ALL of:
+///
+/// * the fence commit point is known — a node fenced by an older
+///   binary recorded none and never votes (unchanged behaviour);
+/// * the candidate presents a last log covering the point in BOTH
+///   dimensions: `index >= point.index` (its log is long enough to
+///   contain the committed entry at all) and
+///   `leader_id.term >= point.leader_id.term` (its tail is not from
+///   an older branch that predates the commit). The term condition
+///   is NOT implied by the index condition: an old, long log from
+///   before the commit point's term can be longer yet lack the
+///   committed entry, and openraft's lexicographic (term, index)
+///   comparison alone would wrongly admit a shorter log from a
+///   newer term. Component-wise coverage is strictly stronger
+///   than the standard restriction applied to the point;
+/// * the candidate's election term is not stale for this voter:
+///   newer than our recorded vote, or equal only if we already
+///   voted for this candidate (never vote twice in a term).
+///
+/// Safety: a candidate meeting the coverage test contains every
+/// entry committed up to the point. Same-term tail: log matching
+/// makes its entry at `point.index` the committed entry itself.
+/// Newer-term tail with covering index: that log was built by
+/// replication from leaders elected after the point's term; by
+/// the usual Leader Completeness induction each such leader (and
+/// hence every prefix it propagated) already contained the
+/// committed entry — the first leader lacking it could not have
+/// won an election against the majority that held it (that
+/// majority also intersects this node's committed set). So
+/// electing this candidate cannot lose a committed entry, which
+/// is exactly the failure the blanket fence refusal guards.
+/// Conversely a candidate that does not cover the point is
+/// refused, so a fenced node can never be the majority-making
+/// vote for a stale leader in 2- or 3-node (incl. joint) configs.
+///
+/// Both-fenced clusters stay deadlocked by design: neither node
+/// campaigns (outbound votes refused, `enable_elect` off), and an
+/// empty/short candidate log never covers the other's point, so
+/// no vote is ever granted — with both logs wiped there is no
+/// majority copy of committed data to elect on, and recovery is
+/// an operator action (restore one node's data/meta from backup,
+/// or re-bootstrap), never an automatic election.
+///
+/// When this returns true the caller forwards the request to the
+/// Raft core (`Raft::vote`), which re-applies its own term and
+/// never-vote-twice rules against the node's (empty) log; the
+/// coverage test above is the additional guard the empty log
+/// cannot provide. Granting a vote does NOT lift the fence: the
+/// node still cannot campaign until `fence_can_lift` via the new
+/// leader's AppendEntries.
+fn fenced_may_vote(
+    fence_point: Option<openraft::LogId<u64>>,
+    own_vote: Option<openraft::Vote<u64>>,
+    candidate_last: Option<openraft::LogId<u64>>,
+    candidate_vote: openraft::Vote<u64>,
+) -> bool {
+    let (Some(point), Some(last)) = (fence_point, candidate_last) else {
+        return false;
+    };
+    if last.index < point.index || last.leader_id.term < point.leader_id.term {
+        return false;
+    }
+    if let Some(own) = own_vote {
+        let cand_term = candidate_vote.leader_id().term;
+        let own_term = own.leader_id().term;
+        if cand_term < own_term {
+            return false;
+        }
+        if cand_term == own_term && own.leader_id().node_id != candidate_vote.leader_id().node_id {
+            return false;
+        }
+    }
+    true
+}
+
 /// Copy the log segments into `<wal>/damaged-<unix seconds>/` before
 /// they are discarded, so an operator can still recover from them.
 /// The directory lives under `wal/`, which snapshots exclude and
@@ -3839,15 +4907,167 @@ fn preserve_damaged_log(wal_dir: &std::path::Path) -> Result<std::path::PathBuf>
 /// whereas a `None` log id is exactly how pristine nodes are
 /// seeded (and join via AppendEntries) in the first place.
 /// While fenced the node
-/// neither grants nor solicits votes (see `RaftNetworkImpl::vote`
-/// and `RaftRuntime::raft_rpc`), so its empty log can never make
-/// a stale candidate electable or let it lead: election safety
-/// only ever relies on votes from nodes whose logs are true
-/// prefixes, and a fenced node contributes none until healed.
+/// never solicits votes and grants one only to a candidate whose
+/// log covers the remembered fence commit point (see
+/// `fenced_may_vote`, `RaftNetworkImpl::vote` and
+/// `RaftRuntime::raft_rpc`), so its empty log can never make a
+/// stale candidate electable or let it lead: the one exception is
+/// the covering candidate, whose log provably contains everything
+/// this node committed before the damage. The covering exception
+/// breaks the 2-node circular deadlock (survivor needs this vote
+/// to lead; this node needs its AppendEntries to unfence) without
+/// weakening that argument. A fenced node with no recorded fence
+/// point (fenced by an older binary) still contributes no votes
+/// until healed.
 /// Acknowledged data is never at risk from the reset itself:
 /// committed entries live on a quorum, and this node's copies
 /// beyond the leader's snapshot point are by construction the
 /// ones its quorum-backed log could not prove.
+/// Seed the Raft log base from a backup-restored tree (HIGH-7).
+///
+/// Recognises exactly the restored-backup shape: WAL empty,
+/// `applied_seq` equals a recorded snapshot base (`snap_base_seq`,
+/// written by `ops::restore_backup` / PITR seeding), and no Raft
+/// meta coverage yet (purged/snapshot/committed all absent — a
+/// genuinely new cluster member). Anything else is untouched:
+/// a node that already has log history or meta coverage keeps the
+/// normal startup paths (including damaged-log reconciliation).
+///
+/// On a match: the WAL floor is reset to the base seq (next append
+/// is `base_seq + 1` in WAL space = raft index `base_seq`), and
+/// the base LogId (raft index `base_seq - 1`) is recorded as
+/// purged + snapshot + snapshot_installed + committed. The node
+/// therefore reports the restored data as its applied prefix:
+/// election sees a longer log than empty peers, `applied_state`
+/// covers the base, and followers behind the base are healed by
+/// snapshot install instead of silently diverging.
+///
+/// Membership and vote are seeded too (when absent): without them
+/// the restored node can never bootstrap a *new* cluster. Openraft
+/// reports a node with any log id as "already initialized", so the
+/// smallest-id bootstrap node's `initialize()` call is skipped —
+/// and a node with no membership is a learner that neither
+/// campaigns nor counts votes, so no election ever happens (the
+/// `raft-new-cluster-from-backup` failure this fixes: the
+/// base was seeded, `membership` stayed null, and no leader was
+/// elected). The configured peer set is exactly what
+/// `initialize()` would have installed, so seeding it (at the base
+/// LogId, like a snapshot install persists membership) plus an
+/// uncommitted vote for this node in the backup term lets the
+/// normal election machinery take over: this node campaigns at
+/// `term + 1`, empty peers grant votes against its longer log,
+/// and snapshot install heals them to the base.
+fn seed_backup_log_base(
+    state: &ReplState,
+    meta_file: &RaftMetaFile,
+    raft_id: u64,
+    peers: &BTreeMap<u64, BasicNode>,
+) -> Result<()> {
+    let Some(wal) = state.wal() else {
+        return Ok(());
+    };
+    if wal.last_seq() != 0 {
+        return Ok(());
+    }
+    let Some((base_seq, base_term, _base_crc)) = state.snapshot_base() else {
+        return Ok(());
+    };
+    if base_seq == 0 || state.applied_seq() != base_seq {
+        return Ok(());
+    }
+    let meta = meta_file.snapshot();
+    if meta.purged.is_some() || meta.snapshot.is_some() || meta.committed.is_some() {
+        return Ok(());
+    }
+    let term = if base_term > 0 {
+        base_term
+    } else {
+        state.term()
+    };
+    wal.reset_to(base_seq)?;
+    let lid = make_log_id(term, raft_id, base_seq - 1);
+    // The configured peers are the initial voter set of the new
+    // cluster (the same set `initialize(peers_map)` installs on a
+    // pristine bootstrap node).
+    let membership_seed = if meta.membership.is_none() && !peers.is_empty() {
+        let voters: BTreeSet<u64> = peers.keys().copied().collect();
+        let membership = Membership::new(vec![voters], peers.clone());
+        Some(StoredMembership::new(Some(lid), membership))
+    } else {
+        None
+    };
+    let vote_seed = if meta.vote.is_none() && term > 0 {
+        Some(Vote::new(term, raft_id))
+    } else {
+        None
+    };
+    meta_file.update(|m| {
+        m.purged = Some(lid);
+        m.snapshot = Some(lid);
+        m.snapshot_installed = Some(lid);
+        m.committed = Some(lid);
+        m.term_leaders.insert(term, raft_id);
+        if let Some(sm) = membership_seed {
+            m.membership = Some(sm);
+        }
+        if let Some(v) = vote_seed {
+            m.vote = Some(v);
+        }
+    })?;
+    eprintln!(
+        "esuyo-server: raft: seeded log base at wal_seq {base_seq} (term {term}) \
+         from restored backup snapshot base; followers will converge via snapshot install"
+    );
+    Ok(())
+}
+
+/// Never resume leadership from a persisted committed self-vote.
+///
+/// Openraft's `Engine::startup` ("Previously it is a leader. restore
+/// it as leader at once") resumes this node as leader whenever the
+/// persisted vote is committed and names this node — without an
+/// election and without comparing logs. That is only safe while the
+/// local WAL is known to still hold every entry the vote covers. A
+/// power cut can tear the WAL tail away (the meta file and the log
+/// tail are different files with different fsync frontiers): the
+/// vote survives, the tail does not, and the restarted node resumes
+/// as leader with the shortest log in the cluster. Its commit index
+/// then freezes at its own tail, followers holding longer (and
+/// already-committed) logs can never be caught up by it, and the
+/// first new write it appends truncates those committed entries —
+/// the raft_powerloss non-convergence (cuts where the old leader's
+/// surviving WAL is a strict prefix of a follower's).
+///
+/// Downgrading the persisted committed self-vote to an uncommitted
+/// vote for the same (term, node) keeps the never-vote-twice
+/// invariant (the voted-for leader in that term does not change),
+/// but `is_leader` is now false, so the node boots as a follower and
+/// leadership is decided by a fresh election at term+1, where the
+/// election restriction (a voter grants only to a candidate whose
+/// log is at least as up-to-date) guarantees the longest surviving
+/// log wins. The cost is one election timeout per restart.
+fn downgrade_resumed_leader_vote(
+    meta_file: &RaftMetaFile,
+    raft_id: u64,
+) -> std::result::Result<(), std::io::Error> {
+    let meta = meta_file.snapshot();
+    let Some(vote) = meta.vote else {
+        return Ok(());
+    };
+    if !vote.is_committed() || vote.leader_id().node_id != raft_id {
+        return Ok(());
+    }
+    let term = vote.leader_id().term;
+    eprintln!(
+        "esuyo-server: raft: node {raft_id} held a committed self-vote at term {term}; \
+         downgrading it to uncommitted so leadership is re-decided by election \
+         (a torn WAL tail must never resume as leader with a short log)"
+    );
+    meta_file.update(|m| {
+        m.vote = Some(Vote::new(term, raft_id));
+    })
+}
+
 fn reconcile_damaged_log_at_startup(state: &ReplState, meta_file: &RaftMetaFile) -> Result<()> {
     let Some(wal) = state.wal() else {
         return Ok(());
@@ -3899,6 +5119,22 @@ fn reconcile_damaged_log_at_startup(state: &ReplState, meta_file: &RaftMetaFile)
         .membership
         .as_ref()
         .map(|sm| StoredMembership::new(None, sm.membership().clone()));
+    // Remember the highest provably-committed log id before it is
+    // cleared below: while fenced, this is the coverage threshold
+    // a candidate must meet to earn this node's vote
+    // (`fenced_may_vote`). Every candidate source was, at some
+    // point, a majority-committed entry on this node. A point
+    // recorded by an earlier fence survives a re-trigger.
+    let fence_point = [
+        meta.committed,
+        meta.purged,
+        meta.snapshot,
+        meta.snapshot_installed,
+        meta.fenced_committed,
+    ]
+    .into_iter()
+    .flatten()
+    .max_by(|a, b| (a.index, a.leader_id.term).cmp(&(b.index, b.leader_id.term)));
     meta_file.update(|m| {
         m.committed = None;
         m.purged = None;
@@ -3906,6 +5142,7 @@ fn reconcile_damaged_log_at_startup(state: &ReplState, meta_file: &RaftMetaFile)
         m.snapshot_installed = None;
         m.membership = membership.clone();
         m.fenced = true;
+        m.fenced_committed = fence_point;
     })?;
     Ok(())
 }
@@ -3956,10 +5193,33 @@ pub async fn start_raft_node(
     }
     engine.init_replication()?;
     let meta = RaftMetaFile::open(&state).map_err(Error::Io)?;
+    // HIGH-7: a data tree restored from an online backup carries a
+    // snapshot-equivalent log base (`applied_seq` = the backup's
+    // `wal_seq`, recorded as the snapshot base in `.repl_state`)
+    // but no WAL and no Raft meta. Seed it before damaged-log
+    // reconciliation (which would otherwise fence/reset it): reset
+    // the WAL floor to the base seq and record the base as
+    // purged/snapshot/committed, so this node's log state reports
+    // the restored prefix as already-applied history. It then wins
+    // election over empty peers, and followers that cannot match
+    // the base log id are healed by a snapshot install of the
+    // restored tree; new entries append at `wal_seq + 1` on every
+    // node. Works for same-id and fresh-id clusters alike (the
+    // base LogId's node id is this node's configured raft id).
+    seed_backup_log_base(&state, &meta, cfg.raft_id, &peers_map)?;
     // A single-voter cluster has nobody to heal from: resetting would
     // only discard its log and leave it unable to elect.
     if cfg.peers.len() > 1 {
         reconcile_damaged_log_at_startup(&state, &meta)?;
+        // Never resume leadership from a persisted committed
+        // self-vote: after a torn WAL tail the surviving vote would
+        // make openraft restore this node as leader at once, with
+        // the shortest log in the cluster, freezing commit at its
+        // tail (see `downgrade_resumed_leader_vote`). A fresh
+        // election at term+1 lets the longest surviving log win.
+        // Skipped for a single-voter cluster, which has nobody else
+        // to lead and must simply re-elect itself.
+        downgrade_resumed_leader_vote(&meta, cfg.raft_id).map_err(Error::Io)?;
     }
     // Make the recovered log durable before Raft counts it: a killed
     // process can leave appended frames only in the page cache, and a
@@ -3968,12 +5228,45 @@ pub async fn start_raft_node(
     if let Some(wal) = state.wal() {
         wal.sync()?;
     }
+    // Snap1: sweep orphaned snapshot package files from a crashed
+    // previous process (`<root>/.snapshots/*.pkg`). No transfer can
+    // be in flight yet (this process owns the root, Raft not started),
+    // and live packages are held by this process's RAII handles only.
+    if let Some(root) = engine.root() {
+        let snap_dir = root.join(".snapshots");
+        if let Ok(rd) = std::fs::read_dir(&snap_dir) {
+            for entry in rd.flatten() {
+                let path = entry.path();
+                if path.extension().is_some_and(|x| x == "pkg") {
+                    let _ = std::fs::remove_file(&path);
+                }
+            }
+        }
+    }
     // Design §2.4 step 4 (Raft form): truncate still-open tx tails
     // above the persisted blocked `applied_seq` before visible
     // seeding / SM re-apply, and pin the blocked watermark so no
     // setter advances past the open txs until re-apply rebuilds
     // the registry (see `Engine::recover_open_txs_from_wal`).
     engine.recover_open_txs_from_wal()?;
+    // Cut physical rows no surviving log entry proves (raft
+    // power-loss class: a follower live-applied entries whose WAL
+    // frames the cut then lost, leaving column rows beyond the
+    // log-proven end that positional re-apply would publish as
+    // divergent contents). Multi-peer only, like the reconcile and
+    // vote downgrade above: a single-voter cluster has no leader
+    // to re-replicate entries it truncates here.
+    if cfg.peers.len() > 1 {
+        // Coverage (WAL seq) bounds the applied-proven floor the
+        // heal truncates towards: the same purge/snapshot coverage
+        // `applied_state` clamps to.
+        let coverage_seq = purged_log_id_of(&state, &meta.snapshot())
+            .ok()
+            .flatten()
+            .map(|l| l.index.saturating_add(1))
+            .unwrap_or(0);
+        engine.heal_excess_rows_beyond_log(coverage_seq)?;
+    }
     // Effective timing floors. Floor the heartbeat at 150ms (the
     // production default): openraft derives the AppendEntries RPC
     // TTL from the heartbeat interval, and a very small heartbeat
@@ -4017,6 +5310,14 @@ pub async fn start_raft_node(
         // sizes and keeps log-based follower catch-up available
         // longer (purge is snapshot-gated).
         snapshot_policy: SnapshotPolicy::LogsSinceLast(5000),
+        // Snap1: the old Openraft default (200 ms) was shorter than
+        // most real installs (package validation + root swap happen
+        // inside the final chunk's RPC), so slow followers looked
+        // failed and the leader resent the whole snapshot in a loop.
+        // 120 s covers a multi-GiB install on a slow disk with large
+        // headroom while remaining far below operator timescales.
+        install_snapshot_timeout: install_snapshot_timeout_ms(),
+        snapshot_max_chunk_size: snapshot_chunk_bytes() as u64,
         replication_lag_threshold: 1000,
         max_in_snapshot_log_to_keep: 100,
         max_payload_entries: 300,
@@ -4069,6 +5370,7 @@ pub async fn start_raft_node(
         failed_reason: Arc::clone(&failed_reason),
         meta: Arc::clone(&meta),
         watcher_iters: Arc::clone(&watcher_iters),
+        snapshot_recv: Mutex::new(None),
     });
     engine.set_raft_runtime(Arc::clone(&runtime));
     bridge_loop(
@@ -4199,6 +5501,91 @@ mod tests {
         std::fs::write(&path, out).expect("rewrite .repl_state");
     }
 
+    /// HIGH-7: a data tree restored from an online backup (seeded
+    /// `.repl_state` with `applied_seq == snap_base_seq`, empty WAL,
+    /// no Raft meta coverage) must be seeded at startup so a new
+    /// cluster bootstrapped from the backup converges instead of
+    /// splitting: the base LogId becomes purged/snapshot/committed
+    /// and the WAL floor moves to the base seq. A mismatched tree
+    /// (applied != snapshot base) is left untouched.
+    #[test]
+    fn seed_backup_log_base_seeds_restored_backup_tree() {
+        fn prepare(root: &Path, applied: u64, snap_base: u64) {
+            std::fs::create_dir_all(root).expect("root");
+            {
+                let (engine, state) = make_engine_and_state(root, 1);
+                engine.init_replication().expect("init replication");
+                state.wal().expect("wal").close().expect("wal close");
+            }
+            std::thread::sleep(Duration::from_millis(20));
+            // Simulate the plain-restore seeded `.repl_state`
+            // (ops::write_seeded_repl_state): applied == snapshot base,
+            // WAL empty.
+            let _ = std::fs::remove_dir_all(root.join("wal"));
+            set_persisted_applied_seq(root, applied);
+            let path = root.join(".repl_state");
+            let mut text = std::fs::read_to_string(&path).expect(".repl_state");
+            if !text.contains("snap_base_seq=") {
+                text.push_str(&format!(
+                    "snap_base_seq={snap_base}\nsnap_base_term=1\nsnap_base_crc=00000001\n"
+                ));
+                std::fs::write(&path, text).expect("rewrite .repl_state");
+            }
+        }
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().join("data");
+        prepare(&root, 10, 10);
+        let (_engine, state) = make_engine_and_state(&root, 1);
+        _engine.init_replication().expect("init replication");
+        assert_eq!(state.applied_seq(), 10, "seeded applied_seq loaded");
+        assert_eq!(state.snapshot_base(), Some((10, 1, Some(1))));
+        let meta = RaftMetaFile::open(&state).expect("meta open");
+        let peers: BTreeMap<u64, BasicNode> = BTreeMap::from([
+            (1, BasicNode::new("127.0.0.1:1")),
+            (2, BasicNode::new("127.0.0.1:2")),
+            (3, BasicNode::new("127.0.0.1:3")),
+        ]);
+        seed_backup_log_base(&state, &meta, 1, &peers).expect("seed backup log base");
+        let snap = meta.snapshot();
+        let lid = make_log_id(1, 1, 9);
+        assert_eq!(snap.purged, Some(lid), "base must be recorded purged");
+        assert_eq!(snap.snapshot, Some(lid), "base must be recorded snapshot");
+        assert_eq!(
+            snap.snapshot_installed,
+            Some(lid),
+            "base must be recorded snapshot_installed"
+        );
+        assert_eq!(snap.committed, Some(lid), "base must be recorded committed");
+        // Membership + vote must be seeded too: openraft treats any
+        // node with a log id as already initialized, so without a
+        // persisted membership the bootstrap `initialize()` is
+        // skipped and the node (a learner with no voters) can never
+        // campaign — the new-cluster-from-backup deadlock.
+        let seeded = snap.membership.expect("membership must be seeded");
+        assert_eq!(seeded.log_id(), &Some(lid));
+        let voters: Vec<u64> = seeded.voter_ids().collect();
+        assert_eq!(voters, vec![1, 2, 3], "seeded membership voters = peers");
+        assert_eq!(
+            snap.vote,
+            Some(Vote::new(1, 1)),
+            "uncommitted vote in the backup term must be seeded"
+        );
+        let wal = state.wal().expect("wal attached");
+        assert_eq!(wal.next_seq(), 11, "WAL floor must move to the base seq");
+
+        // Negative: applied != snapshot base -> untouched.
+        let root2 = dir.path().join("data2");
+        prepare(&root2, 3, 10);
+        let (_engine2, state2) = make_engine_and_state(&root2, 1);
+        _engine2.init_replication().expect("init replication 2");
+        let meta2 = RaftMetaFile::open(&state2).expect("meta open 2");
+        seed_backup_log_base(&state2, &meta2, 1, &peers).expect("seed no-op");
+        let snap2 = meta2.snapshot();
+        assert_eq!(snap2.purged, None, "mismatched tree must not be seeded");
+        assert_eq!(snap2.committed, None);
+    }
+
     /// Regression (killed-node restart): `purge()` destroys WAL
     /// entries, so the applied watermark must be durable on disk
     /// BEFORE the compaction it gates. Pre-fix, `.repl_state`
@@ -4264,6 +5651,253 @@ mod tests {
         );
         meta.update(|m| m.purged = Some(make_log_id(1, 1, 5)))
             .expect("persist after disarm");
+    }
+
+    /// RAII guard for the injected persist delay.
+    #[cfg(test)]
+    struct PersistDelayGuard;
+    #[cfg(test)]
+    impl PersistDelayGuard {
+        fn set(ms: u64) -> Self {
+            TEST_PERSIST_DELAY_MS.store(ms, std::sync::atomic::Ordering::Relaxed);
+            PersistDelayGuard
+        }
+    }
+    #[cfg(test)]
+    impl Drop for PersistDelayGuard {
+        fn drop(&mut self) {
+            TEST_PERSIST_DELAY_MS.store(0, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    /// Regression (a): while a persist is parked in its
+    /// (injected) fsync, `snapshot()`/`committed_index()` must not
+    /// block behind the meta mutex. N = reader iterations measured.
+    #[test]
+    fn meta_readers_do_not_block_during_slow_persist() {
+        let _gate = TEST_PERSIST_GATE.lock().unwrap_or_else(|p| p.into_inner());
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().join("data");
+        std::fs::create_dir_all(&root).expect("root");
+        let (_engine, state) = make_engine_and_state(&root, 1);
+        let meta = RaftMetaFile::open(&state).expect("meta open");
+        let _delay = PersistDelayGuard::set(400);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let m2 = Arc::clone(&meta);
+        let writer = std::thread::spawn(move || {
+            tx.send(()).expect("signal");
+            m2.update(|m| m.purged = Some(make_log_id(1, 1, 7)))
+                .expect("slow persist");
+        });
+        rx.recv().expect("writer started");
+        std::thread::sleep(Duration::from_millis(100)); // writer is inside persist
+        let mut max_us = 0u128;
+        let n = 100;
+        for _ in 0..n {
+            let t0 = std::time::Instant::now();
+            let _snap = meta.snapshot();
+            let _idx = meta.committed_index();
+            max_us = max_us.max(t0.elapsed().as_micros());
+        }
+        writer.join().expect("writer done");
+        println!("meta snapshot/committed_index max latency over N={n}: {max_us} us (injected persist 400 ms)");
+        assert!(
+            max_us < 200_000,
+            "readers blocked behind persist: max {max_us} us >= 200 ms over N={n}"
+        );
+    }
+
+    /// Regression (b): concurrent updates serialize; the
+    /// LAST applied value wins in the persisted file (no lost
+    /// update, no stale overwrite). N = total updates.
+    #[test]
+    fn meta_concurrent_updates_last_wins() {
+        let _gate = TEST_PERSIST_GATE.lock().unwrap_or_else(|p| p.into_inner());
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().join("data");
+        std::fs::create_dir_all(&root).expect("root");
+        let (_engine, state) = make_engine_and_state(&root, 1);
+        let meta = RaftMetaFile::open(&state).expect("meta open");
+        let _delay = PersistDelayGuard::set(5);
+        let seq = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let mut joins = Vec::new();
+        for _ in 0..8 {
+            let m = Arc::clone(&meta);
+            let s = Arc::clone(&seq);
+            joins.push(std::thread::spawn(move || {
+                for _ in 0..25 {
+                    let v = s.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    m.update(|mm| mm.purged = Some(make_log_id(1, 1, v)))
+                        .expect("update");
+                }
+            }));
+        }
+        for j in joins {
+            j.join().expect("writer");
+        }
+        drop(_delay);
+        // One final persist flushes the latest snapshot.
+        meta.update(|_| {}).expect("final persist");
+        let reopened = RaftMetaFile::open(&state).expect("reopen");
+        let purged = reopened.snapshot().purged.expect("purged persisted");
+        println!(
+            "meta concurrent updates N=200 final purged index={}",
+            purged.index
+        );
+        assert_eq!(purged.index, 199, "last update must win (no lost update)");
+    }
+
+    /// Regression (c): `save_vote` on a current-thread
+    /// runtime must not occupy the worker during its persist — a
+    /// 10 ms ticker task keeps advancing while the persist sleeps.
+    /// N = ticker ticks during save_vote.
+    #[test]
+    fn save_vote_does_not_occupy_current_thread_worker() {
+        let _gate = TEST_PERSIST_GATE.lock().unwrap_or_else(|p| p.into_inner());
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().join("data");
+        std::fs::create_dir_all(&root).expect("root");
+        let (_engine, state) = make_engine_and_state(&root, 1);
+        let meta = RaftMetaFile::open(&state).expect("meta open");
+        let mut store = RaftLogStore::new(Arc::clone(&state), Arc::clone(&meta));
+        let _delay = PersistDelayGuard::set(400);
+        use openraft::storage::RaftLogStorage as _;
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
+        let ticks = rt.block_on(async {
+            let counter = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+            let c2 = Arc::clone(&counter);
+            let ticker = tokio::spawn(async move {
+                loop {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                    c2.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
+            });
+            let before = counter.load(std::sync::atomic::Ordering::Relaxed);
+            store
+                .save_vote(&Vote::new_committed(9, 1))
+                .await
+                .expect("save_vote");
+            let during = counter.load(std::sync::atomic::Ordering::Relaxed) - before;
+            ticker.abort();
+            during
+        });
+        println!("save_vote current-thread ticker ticks during persist: N={ticks}");
+        assert!(
+            ticks >= 20,
+            "worker occupied by persist: only {ticks} ticks during 400 ms save_vote"
+        );
+        // And the vote really persisted.
+        let snap = meta.snapshot();
+        assert_eq!(snap.vote, Some(Vote::new_committed(9, 1)));
+        assert_eq!(snap.term_leaders.get(&9), Some(&1));
+    }
+
+    /// Regression (d): a not-due `save_committed` must not enter
+    /// the blocking pool. With a 1.5 s injected persist delay, 127
+    /// not-due calls return inline (committed visible immediately,
+    /// nothing persisted, zero blocking submissions); the 128th
+    /// (due) call goes through the blocking persist and is awaited
+    /// to completion. N = not-due calls examined.
+    #[test]
+    fn save_committed_not_due_skips_blocking_pool() {
+        let _gate = TEST_PERSIST_GATE.lock().unwrap_or_else(|p| p.into_inner());
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().join("data");
+        std::fs::create_dir_all(&root).expect("root");
+        let (_engine, state) = make_engine_and_state(&root, 1);
+        let meta = RaftMetaFile::open(&state).expect("meta open");
+        let mut store = RaftLogStore::new(Arc::clone(&state), Arc::clone(&meta));
+        TEST_SAVE_COMMITTED_BLOCKING_SPAWNS.store(0, std::sync::atomic::Ordering::Relaxed);
+        let _delay = PersistDelayGuard::set(1500);
+        use openraft::storage::RaftLogStorage as _;
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
+        let (
+            not_due_elapsed,
+            spawns_after_not_due,
+            persisted_after_not_due,
+            due_elapsed,
+            spawns_after_due,
+        ) = rt.block_on(async {
+            let t0 = std::time::Instant::now();
+            for i in 1..=127u64 {
+                store
+                    .save_committed(Some(make_log_id(1, 1, i)))
+                    .await
+                    .expect("not-due save_committed");
+            }
+            let not_due_elapsed = t0.elapsed();
+            let spawns_after_not_due =
+                TEST_SAVE_COMMITTED_BLOCKING_SPAWNS.load(std::sync::atomic::Ordering::Relaxed);
+            let persisted_after_not_due = RaftMetaFile::open(&state)
+                .expect("meta reopen")
+                .snapshot()
+                .committed;
+            let t1 = std::time::Instant::now();
+            store
+                .save_committed(Some(make_log_id(1, 1, 128)))
+                .await
+                .expect("due save_committed");
+            let due_elapsed = t1.elapsed();
+            let spawns_after_due =
+                TEST_SAVE_COMMITTED_BLOCKING_SPAWNS.load(std::sync::atomic::Ordering::Relaxed);
+            (
+                not_due_elapsed,
+                spawns_after_not_due,
+                persisted_after_not_due,
+                due_elapsed,
+                spawns_after_due,
+            )
+        });
+        // The 127 not-due calls changed only memory: visible
+        // immediately, nothing on disk, no blocking submission —
+        // and all of it far under the 1.5 s persist delay.
+        assert_eq!(meta.committed_index(), 128, "128th (due) call applied");
+        assert_eq!(
+            spawns_after_not_due, 0,
+            "not-due save_committed entered the blocking pool"
+        );
+        assert!(
+            not_due_elapsed < Duration::from_millis(500),
+            "127 not-due calls took {not_due_elapsed:?} (persist delay is 1.5 s)"
+        );
+        assert_eq!(
+            persisted_after_not_due, None,
+            "a not-due save_committed must not persist"
+        );
+        // The due call submitted exactly once and was awaited
+        // through the injected persist delay.
+        assert_eq!(
+            spawns_after_due, 1,
+            "due save_committed must submit exactly one blocking persist"
+        );
+        assert!(
+            due_elapsed >= Duration::from_millis(1000),
+            "due save_committed returned after {due_elapsed:?}, before its 1.5 s persist"
+        );
+        // The persisted file now holds the due value, and the
+        // since-persist counter reset after that successful persist.
+        let reopened = RaftMetaFile::open(&state).expect("meta reopen");
+        assert_eq!(
+            reopened.snapshot().committed,
+            Some(make_log_id(1, 1, 128)),
+            "due persist must be durable"
+        );
+        assert_eq!(
+            meta.committed_since_persist
+                .load(std::sync::atomic::Ordering::Relaxed),
+            0,
+            "counter must reset only after a successful persist"
+        );
+        println!(
+            "save_committed not-due: N=127 elapsed={not_due_elapsed:?} spawns={spawns_after_not_due}; \
+             due elapsed={due_elapsed:?} spawns_total={spawns_after_due}"
+        );
     }
 
     /// Regression (killed-node restart, exact field signature):
@@ -4424,6 +6058,10 @@ mod tests {
 
         let after = meta.snapshot();
         assert!(after.fenced, "reset must fence the node");
+        // fence1: the pre-damage committed point (index 9 > purged
+        // 5) is remembered separately even though `committed` is
+        // cleared for Openraft seeding.
+        assert_eq!(after.fenced_committed, Some(make_log_id(1, 1, 9)));
         assert_eq!(after.committed, None);
         assert_eq!(after.purged, None);
         assert_eq!(after.snapshot, None);
@@ -4442,6 +6080,75 @@ mod tests {
         assert_eq!(persisted_applied_seq(&root), 0, "applied zeroed on disk");
     }
 
+    /// Regression (raft_powerloss torn-WAL non-convergence): a
+    /// persisted committed self-vote makes openraft resume this
+    /// node as leader at startup without an election, even when a
+    /// torn WAL tail left it with the shortest log in the cluster.
+    /// Downgrading it to an uncommitted vote for the same
+    /// (term, node) preserves never-vote-twice while forcing a
+    /// fresh election where log restriction applies. Votes for
+    /// other nodes, already-uncommitted votes, and the None case
+    /// must be left untouched; the downgrade must persist.
+    #[test]
+    fn committed_self_vote_is_downgraded_at_startup() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().join("data");
+        std::fs::create_dir_all(&root).expect("root");
+        let (_engine, state) = make_engine_and_state(&root, 1);
+        _engine.init_replication().expect("init replication");
+        let meta = RaftMetaFile::open(&state).expect("meta open");
+
+        // None: no-op.
+        downgrade_resumed_leader_vote(&meta, 1).expect("downgrade none");
+        assert_eq!(meta.snapshot().vote, None);
+
+        // Committed self-vote: downgraded in place, same term/node,
+        // and the downgrade is durable across a meta reopen (the
+        // vote is what openraft reads at Engine::startup).
+        meta.update(|m| m.vote = Some(Vote::new_committed(3, 1)))
+            .expect("persist committed self-vote");
+        downgrade_resumed_leader_vote(&meta, 1).expect("downgrade committed self");
+        let after = meta.snapshot();
+        assert_eq!(
+            after.vote,
+            Some(Vote::new(3, 1)),
+            "committed self-vote must become an uncommitted vote for the same term/node"
+        );
+        assert!(
+            !after.vote.expect("vote present").is_committed(),
+            "downgraded vote must not resume leadership"
+        );
+        let reopened = RaftMetaFile::open(&state).expect("meta reopen");
+        assert_eq!(
+            reopened.snapshot().vote,
+            Some(Vote::new(3, 1)),
+            "downgrade must be persisted before the raft core starts"
+        );
+
+        // Already-uncommitted self-vote: untouched.
+        downgrade_resumed_leader_vote(&meta, 1).expect("downgrade uncommitted self");
+        assert_eq!(meta.snapshot().vote, Some(Vote::new(3, 1)));
+
+        // Committed vote for another node (we are its follower):
+        // untouched — this node is not the resumed leader.
+        meta.update(|m| m.vote = Some(Vote::new_committed(4, 2)))
+            .expect("persist committed peer vote");
+        downgrade_resumed_leader_vote(&meta, 1).expect("downgrade committed peer");
+        assert_eq!(
+            meta.snapshot().vote,
+            Some(Vote::new_committed(4, 2)),
+            "a committed vote for another node must not be downgraded"
+        );
+
+        // Same committed self-vote, different configured id
+        // (renumbered node): untouched, since that vote does not
+        // name this node as leader.
+        meta.update(|m| m.vote = Some(Vote::new_committed(5, 9)))
+            .expect("persist committed foreign self vote");
+        downgrade_resumed_leader_vote(&meta, 1).expect("downgrade foreign vote");
+        assert_eq!(meta.snapshot().vote, Some(Vote::new_committed(5, 9)));
+    }
+
     #[test]
     fn fence_lifts_only_at_the_current_terms_commit() {
         let id = |term, index| openraft::LogId::new(openraft::LeaderId::new(term, 1), index);
@@ -4458,6 +6165,128 @@ mod tests {
         ));
         assert!(!super::fence_can_lift(3, None, Some(id(3, 100))));
         assert!(!super::fence_can_lift(3, Some(id(3, 100)), None));
+    }
+
+    /// fence1: the fenced-node vote decision. Point = remembered
+    /// commit (term 2, index 100) unless stated otherwise; the
+    /// voter itself is node 2, already voted in term 5 for node 1
+    /// unless stated otherwise.
+    #[test]
+    fn fenced_may_vote_only_for_covering_candidate() {
+        use openraft::Vote;
+        let id = |term, node, index| {
+            openraft::LogId::new(openraft::CommittedLeaderId::new(term, node), index)
+        };
+        let point = Some(id(2, 1, 100));
+        let own = Some(Vote::new(5, 1));
+        let cand = |term, node| Vote::new(term, node);
+        // Covering: same term, at/above the point -> grant-eligible.
+        assert!(super::fenced_may_vote(
+            point,
+            own,
+            Some(id(2, 1, 100)),
+            cand(6, 1)
+        ));
+        assert!(super::fenced_may_vote(
+            point,
+            own,
+            Some(id(2, 1, 150)),
+            cand(6, 1)
+        ));
+        // Covering: newer term tail at/above the point index (the
+        // 2-node deadlock survivor: long log, later leader terms).
+        assert!(super::fenced_may_vote(
+            point,
+            own,
+            Some(id(3, 1, 100)),
+            cand(6, 1)
+        ));
+        assert!(super::fenced_may_vote(
+            point,
+            own,
+            Some(id(7, 3, 5000)),
+            cand(6, 1)
+        ));
+        // Not covering: shorter than the point, same term.
+        assert!(!super::fenced_may_vote(
+            point,
+            own,
+            Some(id(2, 1, 99)),
+            cand(6, 1)
+        ));
+        // Not covering: newer term but SHORTER index — the trap a
+        // plain lexicographic (term, index) comparison falls into.
+        assert!(!super::fenced_may_vote(
+            point,
+            own,
+            Some(id(3, 1, 50)),
+            cand(6, 1)
+        ));
+        // Not covering: longer index but OLDER term (pre-commit
+        // branch that cannot contain the committed entry).
+        assert!(!super::fenced_may_vote(
+            point,
+            own,
+            Some(id(1, 1, 10_000)),
+            cand(6, 1)
+        ));
+        // Empty candidate log covers nothing (both-fenced case).
+        assert!(!super::fenced_may_vote(point, own, None, cand(6, 1)));
+        assert!(!super::fenced_may_vote(point, own, None, cand(6, 2)));
+        // Unknown fence point (legacy fenced node): never votes.
+        assert!(!super::fenced_may_vote(
+            None,
+            own,
+            Some(id(9, 1, 10_000)),
+            cand(6, 1)
+        ));
+        // Stale election term: candidate term behind our vote.
+        assert!(!super::fenced_may_vote(
+            point,
+            own,
+            Some(id(2, 1, 150)),
+            cand(4, 1)
+        ));
+        // Same term, but we already voted for a different candidate.
+        assert!(!super::fenced_may_vote(
+            point,
+            own,
+            Some(id(2, 1, 150)),
+            cand(5, 3)
+        ));
+        // Same term, same candidate as our recorded vote: eligible.
+        assert!(super::fenced_may_vote(
+            point,
+            own,
+            Some(id(2, 1, 150)),
+            cand(5, 1)
+        ));
+        // No recorded own vote: term rules vacuous, coverage decides.
+        assert!(super::fenced_may_vote(
+            point,
+            None,
+            Some(id(2, 1, 150)),
+            cand(1, 1)
+        ));
+        assert!(!super::fenced_may_vote(
+            point,
+            None,
+            Some(id(2, 1, 50)),
+            cand(1, 1)
+        ));
+        // Point at index 0: a present log at 0 covers it, empty doesn't.
+        assert!(super::fenced_may_vote(
+            Some(id(1, 1, 0)),
+            own,
+            Some(id(1, 1, 0)),
+            cand(6, 1)
+        ));
+        assert!(!super::fenced_may_vote(
+            Some(id(1, 1, 0)),
+            own,
+            None,
+            cand(6, 1)
+        ));
     }
 
     #[test]
@@ -4535,7 +6364,7 @@ mod tests {
 
     #[test]
     fn raft_write_batch_defaults_match_measured_retune() {
-        // Round-2 retune (see `raft_write_batch_window`): 0.5 ms
+        // retune (see `raft_write_batch_window`): 0.5 ms
         // hard window / 0.1 ms quiet. Guarded on the env knobs
         // being unset — an operator-provided override legitimately
         // changes the values (and OnceLock caching means the first
@@ -5049,5 +6878,125 @@ mod tests {
             2,
             "the applied prefix must be noted before the failure"
         );
+    }
+
+    // ---- snap1: snapshot package v2 framing (fail-closed) ----
+
+    fn snap1_test_manifest(
+        entries: Vec<crate::repl::snapshot::SnapshotEntry>,
+    ) -> crate::repl::snapshot::SnapshotManifest {
+        crate::repl::snapshot::SnapshotManifest {
+            seq: 1,
+            term: 1,
+            entries,
+            visible: Vec::new(),
+            open_tx: Vec::new(),
+            tables: Vec::new(),
+            base_record_crc: None,
+            missing_columns: Vec::new(),
+        }
+    }
+
+    fn snap1_write_pkg(dir: &Path) -> PathBuf {
+        let staged = dir.join("staged");
+        std::fs::create_dir_all(&staged).expect("staged dir");
+        // Boundary cases: an empty file and a multi-buffer file.
+        let big: Vec<u8> = (0..700_000u32).map(|i| (i % 251) as u8).collect();
+        std::fs::write(staged.join("empty.bin"), b"").expect("write empty");
+        std::fs::write(staged.join("big.bin"), &big).expect("write big");
+        let manifest = snap1_test_manifest(vec![
+            crate::repl::snapshot::SnapshotEntry {
+                path: "empty.bin".into(),
+                len: 0,
+                crc: crate::partition::crc32c_fast(b""),
+            },
+            crate::repl::snapshot::SnapshotEntry {
+                path: "big.bin".into(),
+                len: big.len() as u64,
+                crc: crate::partition::crc32c_fast(&big),
+            },
+        ]);
+        let pkg = dir.join("pkg.esyosnp2");
+        let total = package_snapshot_file(&staged, &manifest, &pkg).expect("package");
+        assert_eq!(total, std::fs::metadata(&pkg).expect("pkg meta").len());
+        pkg
+    }
+
+    #[test]
+    fn snap1_package_roundtrip_validates() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let pkg = snap1_write_pkg(dir.path());
+        validate_package_file(&pkg).expect("fresh package must validate");
+    }
+
+    #[test]
+    fn snap1_package_truncated_is_refused() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let pkg = snap1_write_pkg(dir.path());
+        let len = std::fs::metadata(&pkg).expect("meta").len();
+        let f = std::fs::OpenOptions::new()
+            .write(true)
+            .open(&pkg)
+            .expect("open");
+        f.set_len(len - 1).expect("truncate");
+        assert!(
+            validate_package_file(&pkg).is_err(),
+            "truncated package must be refused"
+        );
+    }
+
+    #[test]
+    fn snap1_package_corrupt_byte_is_refused() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let pkg = snap1_write_pkg(dir.path());
+        let mut bytes = std::fs::read(&pkg).expect("read pkg");
+        let last = bytes.len() - 1;
+        bytes[last] ^= 0xFF;
+        std::fs::write(&pkg, &bytes).expect("rewrite pkg");
+        assert!(
+            validate_package_file(&pkg).is_err(),
+            "corrupted file body must fail its CRC check"
+        );
+    }
+
+    #[test]
+    fn snap1_package_bad_version_and_magic_are_refused() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let pkg = snap1_write_pkg(dir.path());
+        let orig = std::fs::read(&pkg).expect("read pkg");
+        // Version mismatch (bytes 8..12).
+        let mut bad = orig.clone();
+        bad[8] = 99;
+        std::fs::write(&pkg, &bad).expect("rewrite");
+        assert!(validate_package_file(&pkg).is_err(), "bad version refused");
+        // Bad magic (bytes 0..8) — e.g. a v1 package file.
+        let mut bad = orig;
+        bad[0] = b'X';
+        std::fs::write(&pkg, &bad).expect("rewrite");
+        assert!(validate_package_file(&pkg).is_err(), "bad magic refused");
+    }
+
+    #[test]
+    fn snap1_chunk_crc_detects_flipped_data_byte() {
+        // Mirror of the wire chunk CRC (offset||total||flags||data):
+        // the sender's fault hook flips a byte after computing it and
+        // the receiver must see a mismatch.
+        let offset: u64 = 0;
+        let total: u64 = 10;
+        let flags: u8 = 3;
+        let mut data = b"0123456789".to_vec();
+        let mut h = crate::partition::Crc32cStream::new();
+        h.update(&offset.to_le_bytes());
+        h.update(&total.to_le_bytes());
+        h.update(&[flags]);
+        h.update(&data);
+        let good = h.finish();
+        data[9] ^= 0xFF;
+        let mut h2 = crate::partition::Crc32cStream::new();
+        h2.update(&offset.to_le_bytes());
+        h2.update(&total.to_le_bytes());
+        h2.update(&[flags]);
+        h2.update(&data);
+        assert_ne!(h2.finish(), good, "flipped chunk byte must change CRC");
     }
 }

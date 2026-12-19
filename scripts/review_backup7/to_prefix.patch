@@ -1,0 +1,563 @@
+diff --git a/src/error.rs b/src/error.rs
+index 5332c5a..0c9fdbb 100644
+--- a/src/error.rs
++++ b/src/error.rs
+@@ -313,30 +313,3 @@ pub enum Error {
+ 
+ /// Convenience alias used throughout the crate.
+ pub type Result<T> = std::result::Result<T, Error>;
+-
+-/// Re-wrap an I/O error with the path that produced it, preserving
+-/// the io error kind (NotFound stays NotFound) so a vanished-file
+-/// race names the exact file instead of a bare "No such file or
+-/// directory" with no path.
+-pub(crate) fn io_path(e: std::io::Error, path: &std::path::Path) -> Error {
+-    Error::Io(std::io::Error::new(
+-        e.kind(),
+-        format!("{}: {}", path.display(), e),
+-    ))
+-}
+-
+-/// Add operation context to an error, preserving the error variant
+-/// (and the io kind for [`Error::Io`]) so kind/variant-based
+-/// tolerance checks keep working: a `CorruptLog` stays a
+-/// `CorruptLog`, never downgraded to a generic io error.
+-pub(crate) fn with_ctx(e: Error, context: String) -> Error {
+-    match e {
+-        Error::Io(io) => Error::Io(std::io::Error::new(io.kind(), format!("{context}: {io}"))),
+-        Error::CorruptLog(m) => Error::CorruptLog(format!("{context}: {m}")),
+-        Error::CorruptColumnFile(m) => Error::CorruptColumnFile(format!("{context}: {m}")),
+-        Error::LogGap(m) => Error::LogGap(format!("{context}: {m}")),
+-        Error::SchemaMismatch(m) => Error::SchemaMismatch(format!("{context}: {m}")),
+-        Error::InvalidSchemaFile(m) => Error::InvalidSchemaFile(format!("{context}: {m}")),
+-        other => Error::Io(std::io::Error::other(format!("{context}: {other}"))),
+-    }
+-}
+diff --git a/src/ops.rs b/src/ops.rs
+index f8cb63a..98334a5 100644
+--- a/src/ops.rs
++++ b/src/ops.rs
+@@ -2765,82 +2765,6 @@ fn check_source_file(job: &SourceFileJob) -> OpsResult<FileOutcome> {
+     }
+ }
+ 
+-/// Worker count for backup/verify parallelism (review-backup5 F2).
+-///
+-/// The round-5 parallelization used rayon's global pool, which
+-/// defaults to one thread per core: on a live node an online backup
+-/// could saturate every core with CRC/SHA/copy work and starve
+-/// foreground INSERTs. Backups now run on a dedicated bounded pool:
+-/// `min(8, cores / 2)` workers (at least 2 when the host has ≥2
+-/// cores), so half the machine always stays available. The
+-/// `ESUYO_BACKUP_THREADS` environment variable overrides the count
+-/// (parsed as a positive integer, clamped to 1..=64; invalid or
+-/// zero values fall back to the default).
+-fn backup_thread_count(cores: usize, env_override: Option<&str>) -> usize {
+-    if let Some(n) = env_override
+-        .and_then(|v| v.trim().parse::<usize>().ok())
+-        .filter(|&n| n > 0)
+-    {
+-        return n.min(64);
+-    }
+-    let default = (cores / 2).min(8);
+-    if cores >= 2 {
+-        default.max(2)
+-    } else {
+-        default.max(1)
+-    }
+-}
+-
+-fn backup_pool() -> &'static rayon::ThreadPool {
+-    static POOL: std::sync::OnceLock<rayon::ThreadPool> = std::sync::OnceLock::new();
+-    POOL.get_or_init(|| {
+-        let cores = std::thread::available_parallelism()
+-            .map(|n| n.get())
+-            .unwrap_or(1);
+-        let threads =
+-            backup_thread_count(cores, std::env::var("ESUYO_BACKUP_THREADS").ok().as_deref());
+-        rayon::ThreadPoolBuilder::new()
+-            .num_threads(threads)
+-            .thread_name(|i| format!("esuyo-backup-{i}"))
+-            .build()
+-            .expect("backup thread pool must build")
+-    })
+-}
+-
+-/// Review-backup5 F4 (all-zero-columns gap): a sealed generation's
+-/// `.layout` records how many body rows the seal published. If it
+-/// records rows but NO column file carries any bytes (all
+-/// zero-length/missing, sidecar absent or regenerated over the
+-/// emptiness), the tree cannot be an honestly empty partition —
+-/// an empty seal records `body_rows = 0` and never trips this.
+-/// Compressed generations keep their bytes in encoded containers,
+-/// not raw column files, so they are exempt; an online staged
+-/// generation replaced underfoot (`gen_replaced`) is handled by
+-/// the live re-check, not here.
+-fn sealed_all_zero_columns_corrupt(
+-    root: &Path,
+-    meta: &PartitionSourceMeta,
+-    has_evidence: bool,
+-    gen_replaced: bool,
+-) -> Option<String> {
+-    if meta.compressed || gen_replaced || has_evidence || meta.schema_files.is_empty() {
+-        return None;
+-    }
+-    let part_root = root.join(&meta.part_rel);
+-    match crate::partition::LayoutDesc::read_from(&part_root) {
+-        Ok(Some(desc)) if desc.body_rows > 0 => Some(format!(
+-            "{} (sealed .layout records {} body rows but every column file is empty or missing)",
+-            slash_rel(&meta.part_rel),
+-            desc.body_rows
+-        )),
+-        Ok(_) => None,
+-        Err(e) => Some(format!(
+-            "{} (unreadable .layout: {e})",
+-            slash_rel(&meta.part_rel)
+-        )),
+-    }
+-}
+-
+ /// Check every partition in the tree at `root` against its
+ /// `.checksums` sidecar: each recorded column file must be at least
+ /// its recorded (checkpointed) length with a matching prefix CRC32C,
+@@ -2893,9 +2817,6 @@ fn scan_tree_source(root: &Path, live_root: Option<&Path>) -> OpsResult<SourceCh
+             .collect();
+         let has_evidence = has_data_evidence(&meta.schema_files, &evidence_lengths);
+         let gen_replaced = live_generation_replaced(meta, root, live_root);
+-        if let Some(c) = sealed_all_zero_columns_corrupt(root, meta, has_evidence, gen_replaced) {
+-            check.corrupt.push(c);
+-        }
+         let entry_map: std::collections::HashMap<&str, (u64, u32)> = meta
+             .entries
+             .iter()
+@@ -2925,8 +2846,7 @@ fn scan_tree_source(root: &Path, live_root: Option<&Path>) -> OpsResult<SourceCh
+             });
+         }
+     }
+-    let outcomes: Vec<OpsResult<FileOutcome>> =
+-        backup_pool().install(|| jobs.par_iter().map(check_source_file).collect());
++    let outcomes: Vec<OpsResult<FileOutcome>> = jobs.par_iter().map(check_source_file).collect();
+     for outcome in outcomes {
+         let outcome = outcome?;
+         if outcome.verified {
+@@ -3080,9 +3000,6 @@ pub fn backup_data_dir_allow_corrupt(
+             }))
+             .collect();
+         let has_evidence = has_data_evidence(&meta.schema_files, &evidence_lengths);
+-        if let Some(c) = sealed_all_zero_columns_corrupt(src, meta, has_evidence, false) {
+-            pre_corrupt.push(c);
+-        }
+         for name in &meta.schema_files {
+             let rel_file = join_rel(&meta.rel_dir, name);
+             if has_evidence
+@@ -3159,9 +3076,8 @@ pub fn backup_data_dir_allow_corrupt(
+     }
+     let outcomes: Vec<OpsResult<CopyOutcome>> = {
+         use rayon::prelude::*;
+-        backup_pool().install(|| {
+-            files
+-                .par_iter()
++        files
++            .par_iter()
+             .map(|rel| -> OpsResult<CopyOutcome> {
+                 let rel_path = rel_path_from_slash(rel)?;
+                 let from = src.join(&rel_path);
+@@ -3213,7 +3129,6 @@ pub fn backup_data_dir_allow_corrupt(
+                 Ok(outcome)
+             })
+             .collect()
+-        })
+     };
+     let mut corrupt_during: Vec<String> = Vec::new();
+     for outcome in outcomes {
+@@ -3915,8 +3830,7 @@ fn verify_tree(data_root: &Path, manifest: &Manifest) -> OpsResult<()> {
+     // mismatch in file order is the one reported, exactly as the
+     // sequential loop did.
+     use rayon::prelude::*;
+-    let hashed: Vec<OpsResult<FileHash>> =
+-        backup_pool().install(|| hash_jobs.par_iter().map(|(_, p)| file_crc(p)).collect());
++    let hashed: Vec<OpsResult<FileHash>> = hash_jobs.par_iter().map(|(_, p)| file_crc(p)).collect();
+     for ((f, _), result) in hash_jobs.iter().zip(hashed) {
+         let (size, crc, sha) = result?;
+         if size != f.size || crc != f.crc {
+@@ -5241,28 +5155,6 @@ mod tests {
+         assert_eq!(h.finish(), crate::repl::log::crc32c(b"123456789"));
+     }
+ 
+-    /// Review-backup5 F2: backup parallelism is bounded by default
+-    /// (half the cores, capped at 8, at least 2) instead of rayon's
+-    /// global all-cores pool, and `ESUYO_BACKUP_THREADS` overrides
+-    /// it within sane limits.
+-    #[test]
+-    fn backup_thread_count_bounds_default_and_honours_override() {
+-        assert_eq!(backup_thread_count(32, None), 8);
+-        assert_eq!(backup_thread_count(16, None), 8);
+-        assert_eq!(backup_thread_count(8, None), 4);
+-        assert_eq!(backup_thread_count(4, None), 2);
+-        assert_eq!(backup_thread_count(2, None), 2);
+-        assert_eq!(backup_thread_count(1, None), 1);
+-        assert_eq!(backup_thread_count(32, Some("3")), 3);
+-        assert_eq!(backup_thread_count(32, Some(" 5 ")), 5);
+-        // Invalid / zero overrides fall back to the bounded default.
+-        assert_eq!(backup_thread_count(8, Some("0")), 4);
+-        assert_eq!(backup_thread_count(8, Some("abc")), 4);
+-        assert_eq!(backup_thread_count(8, Some("")), 4);
+-        // Absurd overrides are clamped.
+-        assert_eq!(backup_thread_count(8, Some("999")), 64);
+-    }
+-
+     #[test]
+     fn statement_kind_classification() {
+         assert_eq!(StatementKind::from_sql("SELECT 1"), StatementKind::Select);
+@@ -5473,35 +5365,6 @@ mod tests {
+         assert!(restore_backup(&backup, &backup.join("data")).is_err());
+     }
+ 
+-    /// Review-backup5 F4: a sealed partition whose every column
+-    /// file was zeroed (sidecar removed/regenerated) must be
+-    /// refused when its `.layout` still records sealed body rows —
+-    /// never shipped as a valid empty backup. An honestly empty
+-    /// seal (`body_rows = 0`) must NOT be refused.
+-    #[test]
+-    fn backup_refuses_sealed_partition_with_all_zero_columns() {
+-        let tmp = tempfile::tempdir().unwrap();
+-        let src = tmp.path().join("data");
+-        fs::create_dir_all(&src).unwrap();
+-        write_tree(&src);
+-        let part = src.join("2026.12.11/trades");
+-        fs::write(part.join("ts"), b"").unwrap();
+-        fs::write(part.join("sym"), b"").unwrap();
+-
+-        // Sealed with rows, then every column zeroed.
+-        fs::write(part.join(".layout"), b"v1 0 2 00000000 00000000\n").unwrap();
+-        let backup = tmp.path().join("backup");
+-        let err = backup_data_dir(&src, &backup).unwrap_err();
+-        assert!(err.to_string().contains("body rows"), "{err}");
+-        assert!(!backup.exists(), "refused backup must not be left behind");
+-
+-        // Honestly empty seal: no refusal.
+-        fs::write(part.join(".layout"), b"v1 0 0 00000000 00000000\n").unwrap();
+-        let backup2 = tmp.path().join("backup2");
+-        backup_data_dir(&src, &backup2).unwrap();
+-        assert!(verify_backup(&backup2).is_ok());
+-    }
+-
+     #[test]
+     fn backup_rejects_missing_source_and_extra_files() {
+         let tmp = tempfile::tempdir().unwrap();
+diff --git a/src/partition.rs b/src/partition.rs
+index 5c561db..81806aa 100644
+--- a/src/partition.rs
++++ b/src/partition.rs
+@@ -3286,12 +3286,8 @@ pub(crate) fn sync_live_partition(partition_root: &Path, schema: &[ColumnDef]) -
+         for def in schema {
+             let path = storage.join(&def.name);
+             if path.exists() {
+-                let f = OpenOptions::new()
+-                    .read(true)
+-                    .write(true)
+-                    .open(&path)
+-                    .map_err(|e| crate::error::io_path(e, &path))?;
+-                f.sync_all().map_err(|e| crate::error::io_path(e, &path))?;
++                let f = OpenOptions::new().read(true).write(true).open(&path)?;
++                f.sync_all()?;
+             }
+         }
+     }
+@@ -3724,43 +3720,13 @@ pub(crate) fn write_partition_checksums(storage: &Path, schema: &[ColumnDef]) ->
+     }
+     let trailer = crc32c_fast(content.as_bytes());
+     content.push_str(&format!("#end {trailer:08x}\n"));
+-    // Unique staging name per writer (review-backup5 F3 root cause):
+-    // this sidecar is published from several CONCURRENT threads with
+-    // no common lock — the detached periodic-checkpoint worker
+-    // (`write_all_partition_checksums_best_effort`), synchronous
+-    // apply-time `sync_live_partition`, exec/COPY commit syncs and
+-    // seal publishes. Sharing one fixed `.checksums.tmp` name let a
+-    // sibling writer rename the shared temp away between this
+-    // writer's create and rename, failing its rename with ENOENT —
+-    // and when the victim was a synchronous apply sync, the error
+-    // poisoned the node's apply state until restart. A per-writer
+-    // unique suffix (still ending `.tmp`, so snapshot capture keeps
+-    // its vanish-tolerance for in-flight staging) makes every
+-    // writer's temp private; the rename race is gone at the source.
+-    // A crash mid-write leaves at most one small orphan temp, swept
+-    // by the next writer... (never swept live: deleting temps here
+-    // would recreate the race for in-flight writers).
+-    static CHECKSUMS_TMP_COUNTER: AtomicUsize = AtomicUsize::new(0);
+-    let tmp = storage.join(format!(
+-        ".checksums-{}-{}.tmp",
+-        std::process::id(),
+-        CHECKSUMS_TMP_COUNTER.fetch_add(1, Ordering::Relaxed)
+-    ));
+-    let write_tmp = || -> Result<()> {
+-        let mut f = File::create(&tmp).map_err(|e| crate::error::io_path(e, &tmp))?;
+-        f.write_all(content.as_bytes())
+-            .map_err(|e| crate::error::io_path(e, &tmp))?;
+-        f.sync_all().map_err(|e| crate::error::io_path(e, &tmp))?;
+-        Ok(())
+-    };
+-    if let Err(e) = write_tmp() {
+-        let _ = fs::remove_file(&tmp);
+-        return Err(e);
+-    }
+-    if let Err(e) = fs::rename(&tmp, storage.join(CHECKSUMS_FILE)) {
+-        let _ = fs::remove_file(&tmp);
+-        return Err(crate::error::io_path(e, &storage.join(CHECKSUMS_FILE)));
++    let tmp = storage.join(".checksums.tmp");
++    {
++        let mut f = File::create(&tmp)?;
++        f.write_all(content.as_bytes())?;
++        f.sync_all()?;
+     }
++    fs::rename(&tmp, storage.join(CHECKSUMS_FILE))?;
+     sync_dir(storage)?;
+     Ok(())
+ }
+@@ -6057,11 +6023,8 @@ fn column_segment_len(column: &ColumnDef, rows: u64) -> u64 {
+ /// and stay within the blob; otherwise the pair is corrupt.
+ pub(crate) fn var_blob_len_at(offsets_path: &Path, blob_path: &Path, row: u64) -> Result<u64> {
+     use std::io::{Read, Seek, SeekFrom};
+-    let mut file = File::open(offsets_path).map_err(|e| crate::error::io_path(e, offsets_path))?;
+-    let len = file
+-        .metadata()
+-        .map_err(|e| crate::error::io_path(e, offsets_path))?
+-        .len();
++    let mut file = File::open(offsets_path)?;
++    let len = file.metadata()?.len();
+     let need = row
+         .checked_add(1)
+         .and_then(|n| n.checked_mul(8))
+@@ -6073,10 +6036,8 @@ pub(crate) fn var_blob_len_at(offsets_path: &Path, blob_path: &Path, row: u64) -
+         )));
+     }
+     let mut buf = [0u8; 8];
+-    file.seek(SeekFrom::Start(row * 8))
+-        .map_err(|e| crate::error::io_path(e, offsets_path))?;
+-    file.read_exact(&mut buf)
+-        .map_err(|e| crate::error::io_path(e, offsets_path))?;
++    file.seek(SeekFrom::Start(row * 8))?;
++    file.read_exact(&mut buf)?;
+     let offset = u64::from_le_bytes(buf);
+     let blob_len = fs::metadata(blob_path).map(|m| m.len()).unwrap_or(0);
+     if offset > blob_len {
+@@ -10661,53 +10622,6 @@ mod tests {
+         );
+     }
+ 
+-    /// Review-backup5 F3 regression: concurrent `.checksums`
+-    /// publishers (detached checkpoint worker vs synchronous
+-    /// apply-time syncs) must never steal each other's staging
+-    /// file. With the old single fixed `.checksums.tmp` name, a
+-    /// sibling's rename made the victim's rename fail with ENOENT
+-    /// — and when the victim was synchronous apply, it poisoned
+-    /// the node's apply state until restart. Hammer the writer
+-    /// from several threads released together; every call must
+-    /// succeed and the final sidecar must verify.
+-    #[test]
+-    fn checksums_concurrent_writers_never_steal_staging_file() {
+-        let dir = tempfile::tempdir().expect("tempdir");
+-        let part = write_raw_partition(&dir.path().join("2026.12.11").join("t"));
+-        let schema = schema();
+-        write_partition_checksums(&part, &schema).expect("seed sidecar");
+-
+-        const THREADS: usize = 4;
+-        const ITERS: usize = 200;
+-        let barrier = std::sync::Arc::new(std::sync::Barrier::new(THREADS));
+-        let mut handles = Vec::new();
+-        for _ in 0..THREADS {
+-            let part = part.clone();
+-            let schema = schema.clone();
+-            let barrier = std::sync::Arc::clone(&barrier);
+-            handles.push(std::thread::spawn(move || {
+-                barrier.wait();
+-                for _ in 0..ITERS {
+-                    write_partition_checksums(&part, &schema)
+-                        .expect("concurrent checksums write must not fail");
+-                }
+-            }));
+-        }
+-        for h in handles {
+-            h.join().expect("writer thread panicked");
+-        }
+-        verify_partition_checksums(&part, &schema).expect("final sidecar verifies");
+-        // No in-flight staging files may be left behind by
+-        // successful writers.
+-        let leftovers: Vec<_> = std::fs::read_dir(&part)
+-            .expect("read_dir")
+-            .flatten()
+-            .map(|e| e.file_name().to_string_lossy().into_owned())
+-            .filter(|n| n.starts_with(".checksums") && n.ends_with(".tmp"))
+-            .collect();
+-        assert!(leftovers.is_empty(), "staging leftovers: {leftovers:?}");
+-    }
+-
+     /// F3 edges: appends past the recorded length verify by prefix
+     /// CRC; a file shortened after the sidecar (truncate) is
+     /// skipped; a malformed sidecar is hard corruption.
+diff --git a/src/repl/apply.rs b/src/repl/apply.rs
+index 84aa0f0..9029de1 100644
+--- a/src/repl/apply.rs
++++ b/src/repl/apply.rs
+@@ -2679,9 +2679,7 @@ impl crate::Engine {
+         let mut plans: Vec<UpdateApplyPlan> = Vec::with_capacity(partitions.len());
+         for part in partitions {
+             let part_root = root.join(part.date.to_string()).join(handle.name());
+-            let live_layout = current_layout_desc(&part_root).map_err(|e| {
+-                crate::error::with_ctx(e, format!("current_layout_desc({})", part_root.display()))
+-            })?;
++            let live_layout = current_layout_desc(&part_root)?;
+             if live_layout != part.layout {
+                 let reason = format!(
+                     "UpdateCommit layout mismatch on table {table:?} date {}: \
+@@ -2691,18 +2689,14 @@ impl crate::Engine {
+                 );
+                 return Err(self.layout_mismatch(record_seq, &reason));
+             }
+-            let physical = handle.row_count_for_date(part.date).map_err(|e| {
+-                crate::error::with_ctx(e, format!("row_count_for_date({table:?},{})", part.date))
+-            })? as u64;
++            let physical = handle.row_count_for_date(part.date)? as u64;
+             if part.snapshot_end > physical {
+                 return Err(Error::CorruptLog(format!(
+                     "UpdateCommit on {table:?} date {} snapshot_end {} > physical rows {}",
+                     part.date, part.snapshot_end, physical
+                 )));
+             }
+-            let previous = UpdatedPointer::read_from(&part_root).map_err(|e| {
+-                crate::error::with_ctx(e, format!("read .updated in {}", part_root.display()))
+-            })?;
++            let previous = UpdatedPointer::read_from(&part_root)?;
+             if previous
+                 .as_ref()
+                 .is_some_and(|p| p.txid == txid && p.layout == part.layout)
+@@ -2778,25 +2772,11 @@ impl crate::Engine {
+             // (buffered appends live in userspace until flushed),
+             // then sync live columns before patch/pointer bytes
+             // become durable.
+-            handle.flush_disk_date(date).map_err(|e| {
+-                crate::error::with_ctx(e, format!("flush_disk_date({table:?},{date})"))
+-            })?;
+-            crate::partition::sync_live_partition(&part_root, handle.schema()).map_err(|e| {
+-                crate::error::with_ctx(e, format!("sync_live_partition({})", part_root.display()))
+-            })?;
++            handle.flush_disk_date(date)?;
++            crate::partition::sync_live_partition(&part_root, handle.schema())?;
+             let bytes = encode_updated_patches(&patches);
+-            write_updated_patch_file(&part_root, txid, &bytes).map_err(|e| {
+-                crate::error::with_ctx(
+-                    e,
+-                    format!(
+-                        "write_updated_patch_file({})",
+-                        part_root.join(updated_patch_file_name(txid)).display()
+-                    ),
+-                )
+-            })?;
+-            pointer.write_atomic(&part_root).map_err(|e| {
+-                crate::error::with_ctx(e, format!("write .updated in {}", part_root.display()))
+-            })?;
++            write_updated_patch_file(&part_root, txid, &bytes)?;
++            pointer.write_atomic(&part_root)?;
+             targets.push((
+                 date,
+                 Arc::new(UpdatedState::from_validated(&pointer, patches)),
+@@ -2979,9 +2959,7 @@ impl crate::Engine {
+         // Physical, not visible: earlier entries of this record may
+         // already have landed rows in this partition that are not
+         // published yet.
+-        let current = replay_physical_count(&handle, date).map_err(|e| {
+-            crate::error::with_ctx(e, format!("replay_physical_count({table:?},{date})"))
+-        })?;
++        let current = replay_physical_count(&handle, date)?;
+         if start_row > current {
+             return Err(Error::LogGap(format!(
+                 "Append to {table:?} partition {date} start_row={start_row} ahead of current rows={current}"
+@@ -3028,10 +3006,7 @@ impl crate::Engine {
+                     if !matches!(e, Error::CorruptLog(_))
+                         || !self.torn_tail_healable(&handle, date, start_row, record_seq)
+                     {
+-                        return Err(crate::error::with_ctx(
+-                            e,
+-                            format!("verify_overlapping_prefix({table:?},{date})"),
+-                        ));
++                        return Err(e);
+                     }
+                     handle.truncate_partition_date(date, start_row)?;
+                     replay_verify_invalidate(&handle, date);
+@@ -3078,25 +3053,14 @@ impl crate::Engine {
+             if columns.is_empty() || n == 0 {
+                 return Ok(None);
+             }
+-            handle
+-                .append_columns_data_borrowed(date, columns, mem_symbols.as_deref())
+-                .map_err(|e| {
+-                    crate::error::with_ctx(
+-                        e,
+-                        format!("append_columns_data_borrowed({table:?},{date})"),
+-                    )
+-                })?;
++            handle.append_columns_data_borrowed(date, columns, mem_symbols.as_deref())?;
+             replay_verify_invalidate(&handle, date);
+         } else {
+             let to_append = slice_columns_tail(columns, skip);
+             if to_append.is_empty() || row_count_of(&to_append) == 0 {
+                 return Ok(None);
+             }
+-            handle
+-                .append_columns_data(date, to_append, mem_symbols.as_deref())
+-                .map_err(|e| {
+-                    crate::error::with_ctx(e, format!("append_columns_data({table:?},{date})"))
+-                })?;
++            handle.append_columns_data(date, to_append, mem_symbols.as_deref())?;
+             replay_verify_invalidate(&handle, date);
+         }
+         // Physical rows now end at start_row + n (the overlap prefix
+diff --git a/src/repl/snapshot.rs b/src/repl/snapshot.rs
+index adbbac9..e1d0f53 100644
+--- a/src/repl/snapshot.rs
++++ b/src/repl/snapshot.rs
+@@ -564,15 +564,7 @@ pub fn create_snapshot_opts(
+                                 &root.join(&offsets_rel),
+                                 &root.join(&blob_rel),
+                                 visible,
+-                            )
+-                            .map_err(|e| {
+-                                snap_io_ctx(
+-                                    e,
+-                                    format!(
+-                                        "snapshot plan: variable-numeric offsets {offsets_rel}"
+-                                    ),
+-                                )
+-                            })?
++                            )?
+                         };
+                         if visible > 0 && blob_limit > 0 {
+                             required_files.insert(blob_rel.clone());
+@@ -783,13 +775,6 @@ pub fn create_snapshot_opts(
+                 || fname == ".updated.tmp"
+                 || fname.ends_with(".sidx.tmp")
+                 || fname.ends_with(".gidx.tmp")
+-                // `.checksums` staging: per-writer unique names
+-                // (`.checksums-<pid>-<n>.tmp`, see
+-                // `write_partition_checksums`) published concurrently
+-                // outside the snapshot locks; also skip the legacy
+-                // fixed `.checksums.tmp` from older binaries in a
+-                // rolling upgrade.
+-                || (fname.starts_with(".checksums") && fname.ends_with(".tmp"))
+                 || fname.ends_with(".parted.tmp"))
+         {
+             continue;
+diff --git a/src/table.rs b/src/table.rs
+index 1d3c30c..c81ed91 100644
+--- a/src/table.rs
++++ b/src/table.rs
+@@ -1254,8 +1254,7 @@ impl Table {
+             let mut file = OpenOptions::new()
+                 .create(true)
+                 .append(true)
+-                .open(&col_path)
+-                .map_err(|e| crate::error::io_path(e, &col_path))?;
++                .open(&col_path)?;
+             let mut offsets_len = file.metadata().map(|m| m.len()).unwrap_or(0);
+             if definition.is_variable_numeric() {
+                 let blob_path = PathBuf::from(crate::types::var_blob_file_name(

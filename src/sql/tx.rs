@@ -526,6 +526,22 @@ impl crate::Engine {
         self.delete_registry_lock().txs.get(&txid).cloned()
     }
 
+    /// Install staging rebuilt from the WAL by startup recovery (used
+    /// when replay starts at the `DeleteCommitMarker` because the
+    /// persisted watermark split `DeleteBegin`/`DeleteChunk` below the
+    /// replay floor). Keeps the blocked watermark pinned to the
+    /// original `DeleteBegin` seq until the marker's checkpoint lands.
+    pub(crate) fn install_reconstructed_delete_staging(&self, txid: u64, staging: DeleteStaging) {
+        {
+            let mut reg = self.delete_registry_lock();
+            if reg.resolved.contains(&txid) || reg.txs.contains_key(&txid) {
+                return;
+            }
+            reg.txs.insert(txid, staging);
+        }
+        self.tx_rebuild_blocked();
+    }
+
     pub(crate) fn delete_is_resolved(&self, txid: u64) -> bool {
         self.delete_registry_lock().resolved.contains(&txid)
     }
@@ -2598,8 +2614,13 @@ impl CopyJournal {
         let CopyJournal { file, path, .. } = self;
         drop(file);
         std::fs::remove_file(&path)?;
+        // F2 (durability audit): STRICT dir sync (was best-effort,
+        // contradicting this fn's own contract). If the unlink is
+        // lost in a power failure, a discarded journal resurrects
+        // and its COMMIT redoes over the rollback the client was
+        // told about — the outcome must be decided by this sync.
         if let Some(dir) = path.parent() {
-            partition::sync_dir_best_effort(dir);
+            partition::sync_dir(dir)?;
         }
         Ok(())
     }
@@ -2671,6 +2692,27 @@ pub(crate) fn remove_tx_group_files(root: &Path, gid: u64) {
 mod tests {
     use super::*;
     use crate::partition::{journal_parse, CopyJournalRecord};
+
+    /// F2 (durability audit): `discard` must STRICT-sync the journal
+    /// dir. Best-effort let a discarded COMMIT resurrect after power
+    /// loss and redo over the rollback; the injected dir-sync fault
+    /// must now surface as an Err (before the fix it was swallowed).
+    #[test]
+    fn copy_journal_discard_surfaces_dir_sync_failure() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let journal = CopyJournal::create(dir.path(), 99, "trades", 1).expect("create");
+        crate::partition::set_sync_dir_fault(true);
+        let res = journal.discard();
+        crate::partition::set_sync_dir_fault(false);
+        assert!(
+            res.is_err(),
+            "discard must fail when the strict dir sync fails, got {res:?}"
+        );
+        assert!(
+            !copy_journal_path(dir.path(), 99).exists(),
+            "unlink happens before the dir sync"
+        );
+    }
 
     #[test]
     fn copy_journal_writer_roundtrip_and_discard() {

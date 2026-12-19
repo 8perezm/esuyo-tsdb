@@ -28,7 +28,7 @@ use crate::types::{
     SHORT_NULL, SYMBOL_NULL, TIMESTAMP_NULL,
 };
 
-use super::catalog_meta::{ConstraintStore, TableConstraint, TableStats};
+use super::catalog_meta::{ConstraintStore, EnforcementState, TableConstraint, TableStats};
 use super::value::Value;
 
 /// One partition's sparse UPDATE patches for the in-memory publish
@@ -75,6 +75,12 @@ impl MemSymbols {
             self.shared.len(),
         ))
     }
+
+    /// O(1) snapshot ingredients (shared arena + length watermark),
+    /// mirroring `Database::symbol_snapshot_parts`.
+    pub fn parts(&self) -> (Arc<crate::symbol::SharedSymbols>, usize) {
+        (Arc::clone(&self.shared), self.shared.len())
+    }
 }
 
 impl Default for MemSymbols {
@@ -92,10 +98,26 @@ impl Default for MemSymbols {
 /// watermark taken at snapshot time. Interning new symbols stays
 /// O(new symbols); readers never block writers beyond a brief arena
 /// lock, and always see a consistent prefix of the dictionary.
+/// Tag bit marking a detached (arena/overlay) symbol id in a dual
+/// snapshot. Untagged ids are live database
+/// ids; tagged ids are `ARENA_TAG | overlay_index`. The two id spaces
+/// overlap numerically (`base_len` is where both continue), so without
+/// the tag a single snapshot cannot resolve both correctly — the tag
+/// makes the wrong resolution unrepresentable: [`SymSnapshot::get_str`]
+/// and [`SymSnapshot::resolve`] are the only id↔text conversions, and
+/// both dispatch on the tag. Detached ids never reach disk or WAL
+/// records (records carry strings; apply interns in log order).
+pub(crate) const ARENA_TAG: u32 = 1 << 31;
+
 pub struct SymSnapshot {
     shared: Arc<crate::symbol::SharedSymbols>,
     /// Database dictionary watermark: ids `< len` are database ids.
     len: usize,
+    /// Dual mode: untagged ids resolve in `shared` up to
+    /// `len` (the CURRENT live watermark at snapshot creation, not a
+    /// frozen BEGIN base), tagged ids resolve in `overlay`. In
+    /// non-dual merged mode, overlay index `i` surfaces as `len + i`.
+    dual: bool,
     /// Detached overlay arena holding virtual-catalog strings that
     /// must never enter the database dictionary (query-driven
     /// interning would diverge node dictionaries — see
@@ -116,6 +138,7 @@ impl SymSnapshot {
         SymSnapshot {
             shared: Arc::new(crate::symbol::SharedSymbols::from_list(&list)),
             len,
+            dual: false,
             overlay: None,
             overlay_len: 0,
         }
@@ -126,6 +149,7 @@ impl SymSnapshot {
         SymSnapshot {
             shared,
             len,
+            dual: false,
             overlay: None,
             overlay_len: 0,
         }
@@ -144,9 +168,59 @@ impl SymSnapshot {
         SymSnapshot {
             shared: base_shared,
             len: base_len,
+            dual: false,
             overlay: Some(overlay),
             overlay_len,
         }
+    }
+
+    /// Dual snapshot: `shared`/`live_len` are the CURRENT
+    /// live dictionary (fresh watermark — rows committed after a
+    /// transaction's BEGIN resolve through it), while detached
+    /// overlay strings resolve only via tagged ids
+    /// (`ARENA_TAG | overlay_index`). `resolve` returns the live id
+    /// for live-present strings and a tagged id for overlay-only
+    /// strings; `get_str` dispatches on the tag. This is the single
+    /// resolver for every in-block read path: committed cells carry
+    /// untagged live ids, this session's staged/patched cells carry
+    /// tagged arena ids, and neither can alias the other.
+    pub fn dual_merged(
+        live_shared: Arc<crate::symbol::SharedSymbols>,
+        live_len: usize,
+        overlay: Arc<crate::symbol::SharedSymbols>,
+    ) -> Self {
+        let overlay_len = overlay.len();
+        if overlay_len == 0 {
+            // An empty overlay can mint no tagged ids, so
+            // the dual view is semantically identical to the plain
+            // live snapshot (`resolve`/`get_str`/`len` all agree) —
+            // return the plain snapshot so read paths keep their
+            // O(1)/dictionary-encoded fast paths. This is the
+            // in-block read case: a transaction that has staged no
+            // new symbols of its own. (Taking the dual path for every
+            // in-block read in this case is measurably slower.)
+            // Callers that hold a snapshot across
+            // statements re-derive it per statement, and an arena
+            // that later grows is picked up by the next snapshot;
+            // tagged ids minted earlier imply a non-empty overlay
+            // here (arenas are append-only), so none can be missed.
+            return SymSnapshot::from_shared(live_shared, live_len);
+        }
+        SymSnapshot {
+            shared: live_shared,
+            len: live_len,
+            dual: true,
+            overlay: Some(overlay),
+            overlay_len,
+        }
+    }
+
+    /// Whether this is a tagged dual snapshot: untagged
+    /// ids are live, tagged ids (`ARENA_TAG | overlay_index`) are
+    /// overlay. Dense slot arrays indexed by raw id must decline
+    /// when this is true — a tagged id would index out of bounds.
+    pub fn is_dual(&self) -> bool {
+        self.dual
     }
 
     /// Whether this snapshot carries a virtual-catalog overlay.
@@ -172,7 +246,35 @@ impl SymSnapshot {
         }
         let overlay = self.overlay.as_ref()?;
         let rel = overlay.resolve_within(symbol, self.overlay_len)?;
+        if self.dual {
+            return rel.checked_add(ARENA_TAG);
+        }
         u32::try_from(self.len).ok()?.checked_add(rel)
+    }
+
+    /// O(1) resolvability test for a dictionary index, with exactly
+    /// the semantics of `get_str(index).is_some()` but no dictionary
+    /// lock or string touch: ids are dense in their
+    /// spaces — plain/merged ids below `len + overlay_len`, dual
+    /// untagged ids below the live watermark `len`, dual tagged ids
+    /// by overlay-relative index — so the tag decode is pure
+    /// arithmetic per row. Hot per-row callers (GROUP BY/SAMPLE BY
+    /// canonicalisation, ORDER BY rank building) use this instead
+    /// of a locked `get_str` per row; text is still fetched through
+    /// `get_str`, once per distinct id.
+    pub fn resolves_id(&self, index: u32) -> bool {
+        if index == SYMBOL_NULL {
+            return false;
+        }
+        if self.dual {
+            if index & ARENA_TAG != 0 {
+                ((index & !ARENA_TAG) as usize) < self.overlay_len
+            } else {
+                (index as usize) < self.len
+            }
+        } else {
+            (index as usize) < self.len + self.overlay_len
+        }
     }
 
     /// Resolve a dictionary index to its string (borrowed).
@@ -180,9 +282,20 @@ impl SymSnapshot {
         if index == SYMBOL_NULL {
             return None;
         }
+        if self.dual && index & ARENA_TAG != 0 {
+            let overlay = self.overlay.as_ref()?;
+            return overlay.get_str_within(index & !ARENA_TAG, self.overlay_len);
+        }
         let idx = index as usize;
         if idx < self.len {
             return self.shared.get_str_within(index, self.len);
+        }
+        if self.dual {
+            // Untagged id at/above the live watermark: not resolvable
+            // here (a later live snapshot may know it). Never fall
+            // through to the overlay — that would alias the id to an
+            // unrelated overlay string.
+            return None;
         }
         let overlay = self.overlay.as_ref()?;
         let rel = u32::try_from(idx.checked_sub(self.len)?).ok()?;
@@ -443,7 +556,7 @@ impl MemColumn {
     /// ALTER ADD COLUMN / missing-column fill for mem tables (§4.6).
     pub(crate) fn filled(def: &ColumnDef, n: usize, symbol_idx: Option<u32>) -> Self {
         match def.ty {
-            ColumnType::Bool => MemColumn::Bool(vec![0; n]),
+            ColumnType::Bool => MemColumn::Bool(vec![crate::types::BOOL_NULL; n]),
             ColumnType::Short => MemColumn::Short(vec![crate::types::SHORT_NULL; n]),
             ColumnType::Int => MemColumn::Int(vec![crate::types::INT_NULL; n]),
             ColumnType::Long => MemColumn::Long(vec![crate::types::LONG_NULL; n]),
@@ -655,6 +768,61 @@ impl MemTable {
         }
         *mt.write() = partitions;
         mt
+    }
+
+    /// Replace every in-memory partition with `partitions`
+    /// (transactional shadow publish / savepoint restore). Resets
+    /// positional caches and recomputes the designated-timestamp
+    /// sorted attribute and append-tail state so later appends stay
+    /// incremental and exact.
+    pub(crate) fn replace_partitions(
+        &self,
+        schema: &[ColumnDef],
+        partitions: BTreeMap<Date, Vec<MemColumn>>,
+    ) {
+        let _m = crate::lock(&self.mut_lock);
+        let ts_idx = schema.iter().position(|c| c.is_timestamp_column());
+        {
+            let mut sorted = match self.sorted.write() {
+                Ok(g) => g,
+                Err(p) => p.into_inner(),
+            };
+            let mut last_ts = match self.last_ts.write() {
+                Ok(g) => g,
+                Err(p) => p.into_inner(),
+            };
+            sorted.clear();
+            last_ts.clear();
+            for (date, cols) in &partitions {
+                if let Some(idx) = ts_idx {
+                    if let Some(MemColumn::Timestamp(v)) = cols.get(idx) {
+                        sorted.insert(*date, crate::attributes::is_sorted(v));
+                        if let Some(&last) = v.last() {
+                            last_ts.insert(*date, last);
+                        }
+                    }
+                }
+            }
+        }
+        {
+            let mut gidx = match self.gidx_cache.write() {
+                Ok(g) => g,
+                Err(p) => p.into_inner(),
+            };
+            gidx.clear();
+            let mut parted = match self.parted_cache.write() {
+                Ok(g) => g,
+                Err(p) => p.into_inner(),
+            };
+            parted.clear();
+        }
+        *self.write() = partitions;
+        self.bump_rewrite_generation();
+    }
+
+    /// Clone every partition (shadow table construction / savepoint).
+    pub(crate) fn snapshot_partitions(&self) -> BTreeMap<Date, Vec<MemColumn>> {
+        self.read().clone()
     }
 
     /// Overwrite the maintained `sorted` attribute for every
@@ -1720,7 +1888,7 @@ impl DiskTable {
             // file lengths (Phase 7e flake).
             let table = self.lock();
             let mut p = table.partition(date)?;
-            let rc_physical = p.live_row_count()?;
+            let rc_physical = p.scan_row_count(physical_only)?;
             p.pin_snapshot_state();
             drop(table);
             let rc = watermark(rc_physical)?;
@@ -1773,12 +1941,16 @@ impl DiskTable {
                 // `storage_dir` check: a seal flips CURRENT to a new
                 // generation under the same row count — the template
                 // must be refreshed when the live generation moved.
-                if closed_current
+                // F3: visible snapshots never reuse a template whose
+                // sidecar verdict failed — closed shortcut included.
+                if (closed_current
                     || (entry.generation == gen
                         && crate::partition::resolve_storage_dir(entry.template.path())
                             == entry.template.storage_dir()
-                        && entry.template.live_row_count().ok() == Some(entry.row_count)
-                        && entry.template.is_closed() == entry.closed)
+                        && entry.template.scan_row_count(physical_only).ok()
+                            == Some(entry.row_count)
+                        && entry.template.is_closed() == entry.closed))
+                    && (physical_only || entry.template.live_row_count().is_ok())
                 {
                     entry.last_used = used;
                     let rc = watermark(entry.row_count)?;
@@ -1818,7 +1990,10 @@ impl DiskTable {
         let (mut fresh, rc) = {
             let table = self.lock();
             let fresh = table.partition(date)?;
-            let rc = fresh.row_count()?;
+            // F3: scan_row_count so a memoized sidecar bit-rot
+            // verdict refuses visible snapshots here too (physical
+            // snapshots keep pure metadata counts for replay).
+            let rc = fresh.scan_row_count(physical_only)?;
             // Pin under the table lock so a SEAL cannot remove a column
             // file before the scan opens it, and cannot change `.attrs`
             // out from under this generation's row order.
@@ -2012,7 +2187,7 @@ pub struct TableHandle {
     /// generation under the new schema (or vice versa). In-flight
     /// snapshots already acquired keep reading the old generation.
     retired: std::sync::atomic::AtomicBool,
-    /// In-place layout generation (review round 2 N2): bumped by
+    /// In-place layout generation (review N2): bumped by
     /// operations that replace the table's row contents without
     /// swapping the handle (TRUNCATE). Explicit transactions record
     /// this at statement/staging time and reject a COMMIT with
@@ -2164,6 +2339,31 @@ impl Drop for PublishWriteGuard<'_> {
     }
 }
 
+/// RAII wrapper around a per-table commit/delete guard that registers
+/// the holder with the runtime watchdog (`crate::rt_watchdog`) for its
+/// whole lifetime and unregisters on drop.  Guards are used purely as
+/// RAII tokens at every call site (held, option-wrapped, vec-collected,
+/// explicitly dropped — never inspected), so the wrapper is a drop-in
+/// replacement for the raw `parking_lot` guard while making the holder
+/// of a wedged guard identifiable by kind, table, thread and site.
+pub(crate) struct TrackedGuard<'a> {
+    inner: parking_lot::ReentrantMutexGuard<'a, ()>,
+    id: u64,
+}
+
+impl<'a> std::ops::Deref for TrackedGuard<'a> {
+    type Target = parking_lot::ReentrantMutexGuard<'a, ()>;
+    fn deref(&self) -> &Self::Target {
+        &self.inner
+    }
+}
+
+impl Drop for TrackedGuard<'_> {
+    fn drop(&mut self) {
+        crate::rt_watchdog::unregister_guard(self.id);
+    }
+}
+
 impl TableHandle {
     /// Table name (as created; lookups are case-insensitive).
     pub fn name(&self) -> &str {
@@ -2188,6 +2388,100 @@ impl TableHandle {
             TableKind::Mem(mem) => Some(Arc::clone(mem)),
             TableKind::Disk(_) => None,
         }
+    }
+
+    /// Clone this in-memory table into a private session shadow
+    /// (explicit-transaction staging for UPDATE/DELETE/INSERT).
+    /// `None` for disk tables.
+    pub(crate) fn clone_mem_shadow(&self) -> Option<Arc<TableHandle>> {
+        let TableKind::Mem(mem) = &self.kind else {
+            return None;
+        };
+        let partitions = mem.snapshot_partitions();
+        let shadow_mem = Arc::new(MemTable::from_partitions(&self.schema, partitions));
+        let stats = Arc::clone(shadow_mem.stats());
+        Some(Arc::new(TableHandle {
+            name: self.name.clone(),
+            schema: self.schema.clone(),
+            kind: TableKind::Mem(shadow_mem),
+            cluster_by: self.cluster_by.clone(),
+            primary_key: self.primary_key.clone(),
+            pk_index: super::keyed::PkIndex::new(),
+            schema_version: self.schema_version,
+            table_id: self.table_id,
+            commit_lock: std::sync::Arc::new(parking_lot::ReentrantMutex::new(())),
+            delete_lock: parking_lot::ReentrantMutex::new(()),
+            retired: std::sync::atomic::AtomicBool::new(false),
+            // Merge: main added `layout_generation` to TableHandle;
+            // a shadow inherits the base table's generation at clone
+            // time (commit prechecks use shadow_meta separately).
+            layout_generation: std::sync::atomic::AtomicU64::new(self.layout_generation()),
+            publish_gate: PublishGate::new(),
+            publish_seq: std::sync::atomic::AtomicU64::new(0),
+            #[cfg(feature = "server")]
+            subscription_hub: Arc::new(super::subscription::SubscriptionHub::new()),
+            constraints: self.constraints.clone(),
+            stats,
+        }))
+    }
+
+    /// Snapshot every partition of an in-memory table (savepoints).
+    pub(crate) fn mem_partitions_snapshot(&self) -> Option<BTreeMap<Date, Vec<MemColumn>>> {
+        match &self.kind {
+            TableKind::Mem(mem) => Some(mem.snapshot_partitions()),
+            TableKind::Disk(_) => None,
+        }
+    }
+
+    /// Structural rewrite generation of an in-memory table (conflict
+    /// detection at COMMIT); `None` for disk tables.
+    pub(crate) fn mem_rewrite_generation(&self) -> Option<u64> {
+        match &self.kind {
+            TableKind::Mem(mem) => Some(mem.rewrite_generation()),
+            TableKind::Disk(_) => None,
+        }
+    }
+
+    /// Published row count per date of an in-memory table.
+    pub(crate) fn mem_row_counts(&self) -> Option<BTreeMap<Date, usize>> {
+        match &self.kind {
+            TableKind::Mem(mem) => {
+                let guard = mem.read();
+                Some(
+                    guard
+                        .iter()
+                        .map(|(d, cols)| (*d, cols.first().map_or(0, MemColumn::len)))
+                        .collect(),
+                )
+            }
+            TableKind::Disk(_) => None,
+        }
+    }
+
+    /// Restore an in-memory table's partitions (savepoint rollback).
+    pub(crate) fn replace_mem_partitions(
+        &self,
+        partitions: BTreeMap<Date, Vec<MemColumn>>,
+    ) -> bool {
+        match &self.kind {
+            TableKind::Mem(mem) => {
+                mem.replace_partitions(&self.schema, partitions);
+                true
+            }
+            TableKind::Disk(_) => false,
+        }
+    }
+
+    /// Copy a shadow's partition image into this live in-memory handle
+    /// (explicit-transaction COMMIT).
+    pub(crate) fn publish_mem_shadow(&self, shadow: &TableHandle) -> Result<()> {
+        let (TableKind::Mem(dst), TableKind::Mem(src)) = (&self.kind, &shadow.kind) else {
+            return Err(Error::Unsupported(
+                "publish_mem_shadow on a non-memory table".to_string(),
+            ));
+        };
+        dst.replace_partitions(&self.schema, src.snapshot_partitions());
+        Ok(())
     }
 
     /// The `CLUSTER BY` symbol column, when configured.
@@ -2244,6 +2538,24 @@ impl TableHandle {
     /// every client-introspection view to report real PRIMARY KEYs.
     pub fn set_constraints(&self, constraints: Vec<TableConstraint>) {
         self.constraints.set_for_table(&self.name, constraints);
+    }
+
+    /// Enforced NOT NULL / CHECK / expression-default / generated
+    /// state of this table (see `catalog_meta::EnforcementState`).
+    pub fn enforcement(&self) -> EnforcementState {
+        self.constraints.enforcement()
+    }
+
+    /// Whether this table carries any enforced constraints or
+    /// expression defaults (the insert/COPY fast-path gate).
+    pub fn has_enforcement(&self) -> bool {
+        self.constraints.has_enforcement()
+    }
+
+    /// Replace the enforcement state (CREATE/ALTER publish, WAL
+    /// apply of kind 37, discovery load from `<table>.constraints`).
+    pub fn set_enforcement_state(&self, state: EnforcementState) {
+        self.constraints.set_enforcement(state);
     }
 
     /// Cumulative tuple counters behind `pg_stat_user_tables`.
@@ -2868,8 +3180,15 @@ impl TableHandle {
 
     /// Statement-writer serialization lock for this table (see the
     /// `commit_lock` field docs).
-    pub(crate) fn commit_guard(&self) -> parking_lot::ReentrantMutexGuard<'_, ()> {
-        self.commit_lock.lock()
+    #[track_caller]
+    pub(crate) fn commit_guard(&self) -> TrackedGuard<'_> {
+        let inner = self.commit_lock.lock();
+        let id = crate::rt_watchdog::register_guard(
+            "commit",
+            self.name(),
+            std::panic::Location::caller(),
+        );
+        TrackedGuard { inner, id }
     }
 
     /// Owned handle to the commit lock, for builders that must hold
@@ -2881,18 +3200,24 @@ impl TableHandle {
     /// The per-table DELETE lock (design §6.1), acquired
     /// cancellably: a statement cancelled while queued behind
     /// another DELETE errors before touching any state.
+    #[track_caller]
     pub(crate) fn delete_guard(
         &self,
         cancel: Option<&super::cancel::CancelToken>,
-    ) -> Result<parking_lot::ReentrantMutexGuard<'_, ()>> {
+    ) -> Result<TrackedGuard<'_>> {
         // `ReentrantMutex` has no timed try-lock in parking_lot 0.12;
         // spin on `try_lock` (immediate success for the owning
         // thread, which is what keyed upserts' nested UPDATEs need)
         // with the same cancellation cadence as before.
         loop {
-            if let Some(guard) = self.delete_lock.try_lock() {
+            if let Some(inner) = self.delete_lock.try_lock() {
                 super::cancel::check_token(cancel)?;
-                return Ok(guard);
+                let id = crate::rt_watchdog::register_guard(
+                    "delete",
+                    self.name(),
+                    std::panic::Location::caller(),
+                );
+                return Ok(TrackedGuard { inner, id });
             }
             super::cancel::check_token(cancel)?;
             std::thread::sleep(std::time::Duration::from_millis(1));
@@ -3027,6 +3352,58 @@ impl TableHandle {
             if feed_hub {
                 self.subscription_hub.publish(seq);
             }
+        }
+    }
+
+    /// Publish one explicit transaction's disk-DML effects on this
+    /// table under ONE publish-write hold: new visible row counts for
+    /// staged inserts plus tombstone and update overlay successors.
+    /// Readers see either the pre-transaction table or the whole
+    /// transaction's effect for this table, never a prefix.
+    pub(crate) fn publish_tx_dml_batch_at(
+        &self,
+        visible: &[(Date, usize)],
+        deleted: &[(Date, Arc<DeletedState>)],
+        updated: &[(Date, Arc<UpdatedState>)],
+        seq: u64,
+    ) {
+        if !deleted.is_empty() {
+            let n: usize = deleted.iter().map(|(_, s)| s.deleted_count).sum();
+            let txid = deleted.first().map_or(0, |(_, s)| s.txid);
+            self.stats.record_deletes(n, txid);
+        }
+        if !updated.is_empty() {
+            let n: usize = updated
+                .iter()
+                .map(|(_, s)| s.patches.first().map_or(0, |p| p.positions.len()))
+                .sum();
+            let txid = updated.first().map_or(0, |(_, s)| s.txid);
+            self.stats.record_updates(n, txid);
+        }
+        if let TableKind::Disk(disk) = &self.kind {
+            {
+                let _gate = self.publish_gate.write();
+                for &(date, rows) in visible {
+                    disk.publish_visible_inner(date, rows);
+                }
+                for (date, state) in deleted {
+                    crate::lock(&disk.deleted).insert(*date, Some(Arc::clone(state)));
+                }
+                for (date, state) in updated {
+                    crate::lock(&disk.updated).insert(*date, Some(Arc::clone(state)));
+                }
+                if seq != 0 {
+                    self.advance_publish_seq(seq);
+                }
+            }
+            #[cfg(feature = "server")]
+            if seq != 0 {
+                self.subscription_hub.publish(seq);
+            }
+        } else if seq != 0 {
+            self.advance_publish_seq(seq);
+            #[cfg(feature = "server")]
+            self.subscription_hub.publish(seq);
         }
     }
 
@@ -3374,12 +3751,39 @@ impl TableHandle {
                 // so a snapshot starting after the swap fails loud
                 // instead of opening the old generation.
                 self.check_not_retired()?;
-                disk.snapshot_inner(date, false)
+                let mut snap = disk.snapshot_inner(date, false)?;
+                self.apply_disk_tx_overlay(date, &mut snap);
+                Ok(snap)
             }
             TableKind::Mem(_) => Err(Error::Unsupported(
                 "in-memory table has no disk partition".into(),
             )),
         }
+    }
+
+    /// Merge the calling session's uncommitted disk DML overlay for
+    /// (`self.name`, `date`) into a committed snapshot. Tombstone
+    /// successors replace the committed deleted state; sparse update
+    /// patches replace the committed updated state. The partition
+    /// template is cloned so the shared cached template is never
+    /// mutated. No-op outside an explicit transaction or when the
+    /// session staged nothing for this partition.
+    fn apply_disk_tx_overlay(&self, date: Date, snap: &mut DiskSnapshot) {
+        let Some((deleted, updated)) =
+            crate::sql::explicit_tx::disk_overlay_lookup(&self.name, date)
+        else {
+            return;
+        };
+        if let Some(d) = deleted {
+            snap.deleted = Some(d);
+        }
+        if let Some(u) = updated {
+            snap.updated = Some(u);
+        }
+        let mut part = snap.partition.snapshot_clone(snap.row_count);
+        part.set_deleted_state(snap.deleted.clone());
+        part.set_updated_state(snap.updated.clone());
+        snap.partition = Arc::new(part);
     }
 
     /// Snapshots for `dates` acquired under ONE publish-read hold, so
@@ -3405,7 +3809,11 @@ impl TableHandle {
                 } else {
                     dates
                         .iter()
-                        .map(|date| disk.snapshot_inner(*date, false))
+                        .map(|date| {
+                            let mut snap = disk.snapshot_inner(*date, false)?;
+                            self.apply_disk_tx_overlay(*date, &mut snap);
+                            Ok(snap)
+                        })
                         .collect()
                 }
             }
@@ -3607,18 +4015,25 @@ impl TableHandle {
                 let _commit = self.commit_guard();
                 let visible_before = disk.ensure_visible_entry(date)?;
                 let columns = build_disk_columns(&self.schema, rows)?;
-                let appended = {
+                let (appended, first_for_date) = {
                     let mut table = disk.lock();
+                    let first_for_date = !table.has_writer(date);
                     let appended = table.append(date, Batch::new(columns))?;
                     table.flush_partition_buffers_and_symbols(date)?;
-                    appended
+                    (appended, first_for_date)
                 };
                 self.publish_visible(date, visible_before + appended);
                 // The append may have triggered a Table-level
                 // auto-seal of older partitions (below the
                 // catalog): reconcile any watermark a
-                // vacuum-filtering seal left above physical.
-                self.reconcile_auto_sealed_visible(date);
+                // vacuum-filtering seal left above physical. Only
+                // a first-for-date append can trigger that seal
+                // (`append_inner` gates on the same test), so the
+                // sweep over every older partition runs at most
+                // once per writer open instead of per INSERT.
+                if first_for_date {
+                    self.reconcile_auto_sealed_visible(date);
+                }
                 appended
             }
             TableKind::Mem(mem) => {
@@ -3737,18 +4152,24 @@ impl TableHandle {
                 // partition landed (`append_partitioned` standalone,
                 // `apply_log_record_inner` in replication).
                 disk.ensure_visible_entry(date)?;
-                let appended = {
+                let (appended, first_for_date) = {
                     let mut table = disk.lock();
+                    let first_for_date = !table.has_writer(date);
                     let a = table.append(date, Batch::new(columns))?;
                     table.flush_partition_buffers_and_symbols(date)?;
-                    a
+                    (a, first_for_date)
                 };
                 // `Table::append` may have auto-sealed older
                 // partitions below the catalog; a vacuum-filtering
                 // seal leaves `visible > physical` stale there.
                 // Unpublished statement tails have physical >=
-                // visible, so reconcile is a no-op for them.
-                self.reconcile_auto_sealed_visible(date);
+                // visible, so reconcile is a no-op for them. Only a
+                // first-for-date append can trigger the seal, so
+                // skip the sweep on every subsequent append (the
+                // single-row INSERT hot path under load).
+                if first_for_date {
+                    self.reconcile_auto_sealed_visible(date);
+                }
                 appended
             }
             TableKind::Mem(mem) => {
@@ -3791,13 +4212,16 @@ impl TableHandle {
         let appended = match &self.kind {
             TableKind::Disk(disk) => {
                 disk.ensure_visible_entry(date)?;
-                let appended = {
+                let (appended, first_for_date) = {
                     let mut table = disk.lock();
+                    let first_for_date = !table.has_writer(date);
                     let a = table.append_borrowed(date, columns)?;
                     table.flush_partition_buffers_and_symbols(date)?;
-                    a
+                    (a, first_for_date)
                 };
-                self.reconcile_auto_sealed_visible(date);
+                if first_for_date {
+                    self.reconcile_auto_sealed_visible(date);
+                }
                 appended
             }
             TableKind::Mem(mem) => {
@@ -4026,11 +4450,39 @@ impl TableHandle {
                 // Drop open writers too: their buffered files would
                 // also block deletion, and a lingering writer must
                 // never recreate the partition after the DROP.
+                // Write a durable root marker BEFORE removing anything:
+                // a crash mid-`remove_dir_all` leaves the marker behind,
+                // and the next writable open finishes the deletion
+                // (`complete_pending_drops`) before discovering tables.
+                // Without this, a partially deleted partition can be
+                // discovered from its surviving `.schema` and WAL replay
+                // fails on the missing rows.
+                let marker = crate::database::drop_marker_path(root, &self.name);
+                let marker_tmp = {
+                    let mut tmp = marker.clone().into_os_string();
+                    tmp.push(".tmp");
+                    std::path::PathBuf::from(tmp)
+                };
+                {
+                    use std::io::Write as _;
+                    let mut f = std::fs::OpenOptions::new()
+                        .create(true)
+                        .write(true)
+                        .truncate(true)
+                        .open(&marker_tmp)?;
+                    f.write_all(self.name.as_bytes())?;
+                    f.sync_all()?;
+                }
+                std::fs::rename(&marker_tmp, &marker)?;
+                crate::partition::sync_dir(root)?;
+
                 self.drop_disk_writers();
                 disk.clear_cache();
                 let dates = self.list_dates()?;
+                let mut touched_date_dirs: Vec<std::path::PathBuf> = Vec::new();
                 for date in dates {
-                    let dir = root.join(date.to_string()).join(&self.name);
+                    let date_dir = root.join(date.to_string());
+                    let dir = date_dir.join(&self.name);
                     if dir.exists() {
                         std::fs::remove_dir_all(&dir).map_err(|e| {
                             Error::Io(std::io::Error::new(
@@ -4042,19 +4494,47 @@ impl TableHandle {
                                 ),
                             ))
                         })?;
+                        touched_date_dirs.push(date_dir);
                     }
+                }
+                // Journal every partition-directory unlink in its PARENT
+                // date directory (the old code fsynced only the root,
+                // leaving the date dir's entry removals pending on power
+                // loss — a surviving `.schema` beside missing columns).
+                touched_date_dirs.sort();
+                touched_date_dirs.dedup();
+                for date_dir in &touched_date_dirs {
+                    crate::partition::sync_dir(date_dir)?;
                 }
                 // The CLUSTER BY config file must not survive the
                 // DROP: a later CREATE of the same name without
                 // CLUSTER BY would otherwise resurrect the stale
                 // cluster setting on reopen.
-                let _ = std::fs::remove_file(root.join(format!("{}.cluster", self.name)));
-                let _ = std::fs::remove_file(root.join(format!("{}.cluster.tmp", self.name)));
-                // Same for the PRIMARY KEY config: a later unkeyed
-                // CREATE of the same name must not resurrect a key.
-                let _ = std::fs::remove_file(root.join(format!("{}.primarykey", self.name)));
-                let _ = std::fs::remove_file(root.join(format!("{}.primarykey.tmp", self.name)));
-                crate::partition::sync_dir_best_effort(root);
+                for path in [
+                    root.join(format!("{}.cluster", self.name)),
+                    root.join(format!("{}.cluster.tmp", self.name)),
+                    // Same for the PRIMARY KEY config: a later unkeyed
+                    // CREATE of the same name must not resurrect a key.
+                    root.join(format!("{}.primarykey", self.name)),
+                    root.join(format!("{}.primarykey.tmp", self.name)),
+                ] {
+                    match std::fs::remove_file(&path) {
+                        Ok(()) => {}
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                        Err(e) => return Err(Error::Io(e)),
+                    }
+                }
+                // F5: strict — these removals decide that a later
+                // same-name CREATE cannot resurrect stale config.
+                crate::partition::sync_dir(root)?;
+                // Marker last: only after every destructive change is
+                // durable does the root stop saying "drop pending".
+                match std::fs::remove_file(&marker) {
+                    Ok(()) => {}
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(e) => return Err(Error::Io(e)),
+                }
+                crate::partition::sync_dir(root)?;
                 Ok(())
             }
         }
@@ -4146,11 +4626,8 @@ pub(crate) fn build_disk_columns(
             ColumnType::Bool => ColumnData::Bool(
                 rows.iter()
                     .map(|row| match &row[idx] {
-                        Value::Bool(b) => Ok(if *b { 1 } else { 0 }),
-                        Value::Null => Err(Error::TypeError(format!(
-                            "cannot insert NULL into BOOLEAN column {:?}",
-                            def.name
-                        ))),
+                        Value::Bool(b) => Ok(crate::types::bool_to_stored(Some(*b))),
+                        Value::Null => Ok(crate::types::BOOL_NULL),
                         other => Err(Error::TypeError(format!(
                             "cannot insert {} into BOOLEAN column {:?}",
                             value_desc(other),
@@ -4335,11 +4812,8 @@ fn build_mem_columns_interner(
             ColumnType::Bool => MemColumn::Bool(
                 rows.iter()
                     .map(|row| match &row[idx] {
-                        Value::Bool(b) => Ok(if *b { 1 } else { 0 }),
-                        Value::Null => Err(Error::TypeError(format!(
-                            "cannot insert NULL into BOOLEAN column {:?}",
-                            def.name
-                        ))),
+                        Value::Bool(b) => Ok(crate::types::bool_to_stored(Some(*b))),
+                        Value::Null => Ok(crate::types::BOOL_NULL),
                         other => Err(Error::TypeError(format!(
                             "cannot insert {} into BOOLEAN column {:?}",
                             value_desc(other),
@@ -4678,6 +5152,15 @@ impl Backend {
 
 impl crate::Engine {
     pub(crate) fn lookup_table(&self, name: &str) -> Result<Arc<TableHandle>> {
+        if let Some(shadow) = super::explicit_tx::shadow_table_lookup(name) {
+            return Ok(shadow);
+        }
+        self.lookup_table_real(name)
+    }
+
+    /// Resolve the catalog handle, bypassing the calling session's
+    /// explicit-transaction shadow (used by commit/rollback internals).
+    pub(crate) fn lookup_table_real(&self, name: &str) -> Result<Arc<TableHandle>> {
         let key = name.to_ascii_lowercase();
         let catalog = match self.catalog().read() {
             Ok(g) => g,
@@ -4724,7 +5207,7 @@ impl crate::Engine {
         };
         if let Some(h) = &removed {
             // A removed table is gone for new snapshot acquisitions
-            // (review round 2 N2): in-flight statements racing DROP /
+            // (review N2): in-flight statements racing DROP /
             // CREATE OR REPLACE see a retired handle and fail with
             // retryable SchemaChanged (40001) instead of a schema or
             // lookup error.
@@ -5182,11 +5665,34 @@ impl crate::Engine {
                                 Ok(partition) => {
                                     let physical = partition.physical_min_row_count();
                                     visible.insert(date, physical);
-                                    let state = crate::partition::load_deleted_state(
+                                    // F7 deferral twin: recovery may have
+                                    // deferred this pointer to WAL replay
+                                    // (snapshot_end past physical rows
+                                    // after a crash mid-DROP). Don't
+                                    // re-raise it here — skipping the seed
+                                    // leaves the lazy load to fence loudly
+                                    // on access if replay never resolves it.
+                                    match crate::partition::load_deleted_state(
                                         partition.path(),
                                         physical as u64,
-                                    )?;
-                                    deleted.insert(date, state);
+                                    ) {
+                                        Ok(state) => {
+                                            deleted.insert(date, state);
+                                        }
+                                        Err(e)
+                                            if crate::partition::deleted_pointer_deferred(
+                                                partition.path(),
+                                                physical as u64,
+                                            ) =>
+                                        {
+                                            eprintln!(
+                                                "warning: deferring tombstone validation for \
+                                                 partition {date} of table {name:?} to WAL \
+                                                 replay: {e}"
+                                            );
+                                        }
+                                        Err(e) => return Err(e),
+                                    }
                                 }
                                 Err(e) => {
                                     eprintln!(
@@ -5254,6 +5760,50 @@ impl crate::Engine {
                 Arc::new(SymSnapshot::from_shared(shared, len))
             }
         }
+    }
+
+    /// O(1) snapshot ingredients for one query: the shared append-only
+    /// arena plus the current length watermark.
+    pub(crate) fn symbol_snapshot_parts(
+        &self,
+    ) -> (std::sync::Arc<crate::symbol::SharedSymbols>, usize) {
+        match self.backend() {
+            Backend::Mem { symbols } => symbols.parts(),
+            Backend::Disk { db } => db.symbol_snapshot_parts(),
+        }
+    }
+
+    /// Snapshot plus a detached overlay carrying the `extra` strings
+    /// that do not yet resolve in the live dictionary. The overlay is
+    /// node-local and never interned into the live dictionary, so a
+    /// replicated leader can resolve execution-time strings (staged
+    /// explicit-transaction rows, staged RETURNING captures) without
+    /// assigning them live dictionary ids ahead of their log position
+    /// — followers intern in log order at apply, and any leader-side
+    /// early interning would make the two dictionaries diverge (the
+    /// COMPRESS layout-CRC fail-stop). Strings already in the live
+    /// dictionary keep their database ids; overlay-only strings get
+    /// tagged detached ids (`ARENA_TAG | overlay_index` in a dual
+    /// snapshot), meaningful only inside the returned snapshot
+    /// (or a statement overlay extended append-only from it).
+    pub(crate) fn symbol_snapshot_with_overlay(
+        &self,
+        extra: &[String],
+    ) -> std::sync::Arc<SymSnapshot> {
+        let (shared, len) = self.symbol_snapshot_parts();
+        let mut overlay_strings: Vec<String> = Vec::new();
+        let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
+        for s in extra {
+            if shared.resolve_within(s, len).is_none() && seen.insert(s.as_str()) {
+                overlay_strings.push(s.clone());
+            }
+        }
+        if overlay_strings.is_empty() {
+            return std::sync::Arc::new(SymSnapshot::from_shared(shared, len));
+        }
+        let overlay =
+            std::sync::Arc::new(crate::symbol::SharedSymbols::from_list(&overlay_strings));
+        std::sync::Arc::new(SymSnapshot::dual_merged(shared, len, overlay))
     }
 
     pub(crate) fn mem_symbols(&self) -> Option<Arc<MemSymbols>> {
@@ -5347,6 +5897,74 @@ mod tests {
         assert_eq!(merged.list(), vec!["a", "b", "x", "a"]);
         assert!(!merged.is_empty());
         assert!(SymSnapshot::from_list(vec![]).is_empty());
+    }
+
+    /// `resolves_id` (O(1) tag decode) must agree with
+    /// `get_str(..).is_some()` on every snapshot kind and id class
+    /// (live, merged-overlay, dual untagged, dual tagged, boundary,
+    /// out-of-range, NULL sentinel).
+    #[test]
+    fn resolves_id_matches_get_str_everywhere() {
+        let base = SymSnapshot::from_list(vec!["a".to_string(), "b".to_string(), "c".to_string()]);
+        let overlay = std::sync::Arc::new(crate::symbol::SharedSymbols::from_list(&[
+            "x".to_string(),
+            "y".to_string(),
+        ]));
+        let snaps = [
+            SymSnapshot::from_list(vec!["a".to_string(), "b".to_string(), "c".to_string()]),
+            SymSnapshot::merged(
+                base.shared_arena(),
+                base.len(),
+                std::sync::Arc::clone(&overlay),
+            ),
+            SymSnapshot::dual_merged(base.shared_arena(), base.len(), overlay),
+        ];
+        let tag = ARENA_TAG;
+        let mut ids: Vec<u32> = (0..8).collect();
+        ids.extend([tag, tag + 1, tag + 2, u32::MAX, 1_000_000]);
+        for snap in &snaps {
+            for id in &ids {
+                assert_eq!(
+                    snap.resolves_id(*id),
+                    snap.get_str(*id).is_some(),
+                    "dual={} id={id}",
+                    snap.is_dual()
+                );
+            }
+        }
+        assert!(snaps[2].resolves_id(tag));
+        assert!(snaps[2].resolves_id(tag + 1));
+        assert!(!snaps[2].resolves_id(tag + 2));
+        assert!(!snaps[2].resolves_id(3), "untagged at live watermark");
+        assert!(snaps[1].resolves_id(4), "merged overlay slot");
+        assert!(!snaps[0].resolves_id(u32::MAX));
+    }
+
+    /// `dual_merged` with an empty overlay is the plain
+    /// live snapshot (no tagged ids can exist), while a non-empty
+    /// overlay keeps the dual view.
+    #[test]
+    fn dual_merged_empty_overlay_is_plain() {
+        let base = SymSnapshot::from_list(vec!["a".to_string()]);
+        let empty = SymSnapshot::dual_merged(
+            base.shared_arena(),
+            base.len(),
+            std::sync::Arc::new(crate::symbol::SharedSymbols::new()),
+        );
+        assert!(!empty.is_dual());
+        assert!(!empty.has_overlay());
+        assert_eq!(empty.len(), 1);
+        assert_eq!(empty.resolve("a"), Some(0));
+        assert_eq!(empty.resolve("nope"), None);
+        assert_eq!(empty.get_str(ARENA_TAG), None);
+        let overlay =
+            std::sync::Arc::new(crate::symbol::SharedSymbols::from_list(&["x".to_string()]));
+        let dual = SymSnapshot::dual_merged(base.shared_arena(), base.len(), overlay);
+        assert!(dual.is_dual());
+        assert!(dual.has_overlay());
+        assert_eq!(dual.resolve("x"), Some(ARENA_TAG));
+        assert_eq!(dual.get_str(ARENA_TAG), Some("x"));
+        assert_eq!(dual.get_str(0), Some("a"));
     }
 
     /// `list_dates_with_rows` leaves out the empty epoch partition

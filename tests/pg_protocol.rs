@@ -13,7 +13,7 @@
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use futures::StreamExt;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -763,10 +763,12 @@ async fn extended_describe_before_bind_reports_types() {
         "INSERT describe should be NoData"
     );
 
-    // Timestamp text parameter through extended protocol (untyped).
+    // Timestamp text parameter through extended protocol.
+    // R2 now infers the timestamp column type for the bare placeholder, so
+    // the text-param shape spells the text cast explicitly.
     let rows = client
         .query(
-            "SELECT count(*) FROM trades WHERE ts >= $1",
+            "SELECT count(*) FROM trades WHERE ts >= ($1::text)::timestamp",
             &[&"2026-12-11 11:00:00"],
         )
         .await
@@ -1011,8 +1013,19 @@ async fn set_show_reset_and_discard() {
     let rows = client.query("SHOW timezone", &[]).await.expect("show tz2");
     assert_eq!(rows[0].get::<_, String>(0), "UTC");
     client.batch_execute("DISCARD ALL").await.expect("discard");
-    let err = client.query("SHOW application_name", &[]).await;
-    assert!(err.is_err(), "application_name forgotten after DISCARD ALL");
+    // Limits-batch: application_name now has a registered default
+    // (""), as in PostgreSQL, so DISCARD ALL restores the empty
+    // default instead of making SHOW fail. The session value
+    // ('myapp') is still forgotten.
+    let rows = client
+        .query("SHOW application_name", &[])
+        .await
+        .expect("show app after discard");
+    assert_eq!(
+        rows[0].get::<_, String>(0),
+        "",
+        "application_name forgotten after DISCARD ALL"
+    );
 
     // SHOW ALL lists known settings.
     let rows = client.query("SHOW ALL", &[]).await.expect("show all");
@@ -1067,7 +1080,7 @@ async fn transaction_status_bytes_and_failed_transaction() {
     assert_eq!(ready_status(&msgs), Some(b'T'));
 
     // A write inside the transaction stages invisibly (real
-    // transactions, docs/design/TRANSACTIONS.md).
+    // transactions, the TRANSACTIONS design notes).
     let msgs = raw_simple(
         &mut stream,
         "INSERT INTO trades VALUES ('2026-12-11 14:00:00', 'NVDA', 100.0, 1, true)",
@@ -1087,7 +1100,7 @@ async fn transaction_status_bytes_and_failed_transaction() {
     assert_eq!(ready_status(&msgs), Some(b'E'));
 
     // ROLLBACK ends the block -> 'I' and discards the staged INSERT
-    // (real transactions, docs/design/TRANSACTIONS.md).
+    // (real transactions, the TRANSACTIONS design notes).
     let msgs = raw_simple(&mut stream, "ROLLBACK").await;
     assert_eq!(ready_status(&msgs), Some(b'I'), "{msgs:?}");
     let msgs = raw_simple(
@@ -1191,7 +1204,9 @@ async fn catalog_virtual_tables() {
         .expect("pg_catalog.pg_class");
     assert_eq!(rows[0].get::<_, i64>(0), 1);
 
-    // pg_attribute join finds the 5 trades columns.
+    // pg_attribute join finds the 5 trades columns plus the 6
+    // system columns (F10, constraints4: ctid/xmin/cmin/xmax/cmax/
+    // tableoid with negative attnums, as in PostgreSQL).
     let rows = client
         .query(
             "SELECT count(*) FROM pg_attribute a JOIN pg_class c ON a.attrelid = c.oid WHERE c.relname = 'trades'",
@@ -1199,7 +1214,7 @@ async fn catalog_virtual_tables() {
         )
         .await
         .expect("pg_attribute join");
-    assert_eq!(rows[0].get::<_, i64>(0), 5);
+    assert_eq!(rows[0].get::<_, i64>(0), 11);
 
     // information_schema views.
     let rows = client
@@ -1313,7 +1328,12 @@ async fn psql_introspection_sql() {
         .await
         .expect("\\d trades");
     let cols: Vec<String> = rows.iter().map(|r| r.get::<_, String>(0)).collect();
-    assert_eq!(cols, vec!["ts", "sym", "px", "qty", "flag"]);
+    // ORDER BY attnum: the 6 system columns (attnum -6..-1, F10)
+    // precede the 5 user columns.
+    assert_eq!(
+        cols,
+        vec!["tableoid", "cmax", "xmax", "cmin", "xmin", "ctid", "ts", "sym", "px", "qty", "flag"]
+    );
 
     // \dn -> schemas
     let rows = client
@@ -1632,7 +1652,19 @@ async fn idle_timeout_closes_connection() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn fuzz_garbage_connections_do_not_panic_server() {
-    let (addr, handle) = start_server(seeded_engine(), AuthMode::Trust, None).await;
+    // 200 garbage connections are opened at once. The default
+    // `max_connections` (100) rejects the overflow with 53300, and the
+    // final verification connect can race the release of those permits
+    // (the test is about garbage robustness, not the connection cap).
+    // Raise the cap above the connection count so the server actually
+    // parses every payload instead of rejecting half of them.
+    let listen: SocketAddr = "127.0.0.1:0".parse().expect("listen");
+    let cfg = PgConfig {
+        max_connections: 512,
+        ..base_config(listen, AuthMode::Trust, None)
+    };
+    let handle = start(seeded_engine(), cfg).await.expect("server starts");
+    let addr = handle.local_addr();
 
     // Deterministic pseudo-random garbage (LCG) so the test is stable.
     let mut state = 0x853c_49e6_748f_ea9bu64;
@@ -1668,13 +1700,44 @@ async fn fuzz_garbage_connections_do_not_panic_server() {
         let _ = join.await;
     }
 
-    // The server is still alive and serving afterwards.
-    let client = connect_ok(addr, "esuyo", None).await;
-    let rows = client
-        .query("SELECT count(*) FROM trades", &[])
-        .await
-        .expect("alive after fuzz");
-    assert_eq!(rows[0].get::<_, i64>(0), 4);
+    // The server is still alive and serving afterwards. The
+    // alive-check is a condition wait with a deadline (slowcpu1):
+    // under load the accept backlog / connection tasks may still be
+    // draining the 200 slammed connections when the first reconnect
+    // lands, so a single-shot connect/query can fail transiently on
+    // a healthy server. Retry connect+query until the 30s deadline;
+    // a dead server still fails (with the last error), and the count
+    // assertion on a successful query is unchanged.
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let attempt: Result<_, String> = async {
+            let client = connect(addr, "esuyo", None)
+                .await
+                .map_err(|e| e.to_string())?;
+            let rows = tokio::time::timeout(
+                Duration::from_secs(5),
+                client.query("SELECT count(*) FROM trades", &[]),
+            )
+            .await
+            .map_err(|_| "query timed out after 5s".to_string())?
+            .map_err(|e| e.to_string())?;
+            Ok(rows)
+        }
+        .await;
+        match attempt {
+            Ok(rows) => {
+                assert_eq!(rows[0].get::<_, i64>(0), 4);
+                break;
+            }
+            Err(e) => {
+                assert!(
+                    Instant::now() < deadline,
+                    "server not serving within 30s after fuzz: {e}"
+                );
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        }
+    }
     handle.shutdown().await;
 }
 
@@ -2378,9 +2441,10 @@ async fn wire_typed_binary_params_and_results() {
     assert_eq!(row.get::<_, i32>(1), 42);
     assert_eq!(row.get::<_, f32>(2), 0.1f32);
 
-    // Text parameter out of smallint range -> 22003.
+    // Text parameter out of smallint range -> 22003. R2 infers the cast's
+    // target type for a bare placeholder, so spell the text input cast.
     let err = client
-        .query("SELECT CAST($1 AS smallint)", &[&"40000"])
+        .query("SELECT CAST($1::text AS smallint)", &[&"40000"])
         .await
         .expect_err("cast overflow must error");
     assert_eq!(db_code(&err).as_deref(), Some("22003"), "{err:?}");
@@ -2779,16 +2843,25 @@ async fn pgwire_binary_copy_date_and_interval() {
 
     // N4 COPY TO: DATE field is exactly 4 bytes, 8780 days after
     // 2000-01-01 (2024-01-15), big-endian.
-    let stream = client
-        .copy_out("COPY bd TO STDOUT WITH (FORMAT binary)")
-        .await
-        .expect("binary copy out date");
-    tokio::pin!(stream);
-    let mut data = Vec::new();
-    while let Some(chunk) = stream.next().await {
-        data.extend_from_slice(&chunk.expect("copy chunk"));
-    }
-    let fields = binary_copy_fields(&data);
+    //
+    // tokio-postgres stops yielding a CopyOutStream at CopyDone while
+    // CommandComplete/ReadyForQuery are still in flight. Drop the stream
+    // (closing its response channel) before issuing the next command;
+    // keeping an exhausted stream pinned makes the connection task block
+    // on a full response channel if the server flushes those messages
+    // separately (timing-dependent hang, wirefuzz round 6).
+    let fields = {
+        let stream = client
+            .copy_out("COPY bd TO STDOUT WITH (FORMAT binary)")
+            .await
+            .expect("binary copy out date");
+        tokio::pin!(stream);
+        let mut data = Vec::new();
+        while let Some(chunk) = stream.next().await {
+            data.extend_from_slice(&chunk.expect("copy chunk"));
+        }
+        binary_copy_fields(&data)
+    };
     assert_eq!(fields.len(), 3, "ts, date, sym expected: {fields:?}");
     assert_eq!(fields[1].len(), 4, "DATE binary field must be 4 bytes");
     assert_eq!(
@@ -2797,16 +2870,18 @@ async fn pgwire_binary_copy_date_and_interval() {
     );
 
     // N5 COPY TO: INTERVAL field is 16 bytes (time_us, days, months).
-    let stream = client
-        .copy_out("COPY (SELECT INTERVAL '1 day 2 hours') TO STDOUT WITH (FORMAT binary)")
-        .await
-        .expect("binary copy out interval");
-    tokio::pin!(stream);
-    let mut data = Vec::new();
-    while let Some(chunk) = stream.next().await {
-        data.extend_from_slice(&chunk.expect("copy chunk"));
-    }
-    let fields = binary_copy_fields(&data);
+    let fields = {
+        let stream = client
+            .copy_out("COPY (SELECT INTERVAL '1 day 2 hours') TO STDOUT WITH (FORMAT binary)")
+            .await
+            .expect("binary copy out interval");
+        tokio::pin!(stream);
+        let mut data = Vec::new();
+        while let Some(chunk) = stream.next().await {
+            data.extend_from_slice(&chunk.expect("copy chunk"));
+        }
+        binary_copy_fields(&data)
+    };
     assert_eq!(fields.len(), 1, "one interval field expected: {fields:?}");
     assert_eq!(
         fields[0].len(),

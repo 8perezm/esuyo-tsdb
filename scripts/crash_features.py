@@ -66,7 +66,7 @@ def feed_row(i):
     return (i, ts, f"S{i % 7}")
 
 
-# --- binary COPY wire helpers (shared contract with docs/design/PUBSUB.md) --
+# --- binary COPY wire helpers (binary COPY subscribe wire contract) --
 def decode_pgcopy_rows(buf):
     """Decode concatenated binary COPY rows into lists of byte fields.
 

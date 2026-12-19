@@ -595,3 +595,136 @@ fn randomized_battery_parallel_threshold() {
         }
     });
 }
+
+/// LOW-3 regression: the sequential window
+/// already-ordered skip omitted the row-id tiebreak that the
+/// parallel branch has. The skip is only sound when every perm
+/// segment is row-id-ascending within equal keys; the fix mirrors
+/// the parallel tiebreak check (plus debug assertions on the
+/// invariant). Differential guard: for randomized datasets with
+/// heavy ties and NULLs, the plain-column ORDER BY (fast path,
+/// skip eligible) must return byte-identical results to the
+/// expression-forced `ORDER BY v + 0` form (generic path) across
+/// partition/no-partition, ASC/DESC, NULLS FIRST/LAST/default,
+/// and default vs ROWS frames. Half the datasets are inserted
+/// per-partition sorted by `v` (storage order makes the skip
+/// fire); half are shuffled.
+#[test]
+fn window_plain_vs_expr_order_randomized_differential() {
+    let engine = Engine::in_memory();
+    let syms: [Option<&str>; 3] = [Some("AA"), Some("BB"), None];
+    // 21 datasets x 48 shapes x 2 queries = 2016 comparisons.
+    for dataset in 0..21u64 {
+        let mut rng = Lcg(0x5eed_5eed_5eed_5eed ^ dataset.wrapping_mul(0x9e37_79b9_7f4a_7c15));
+        // (sym_idx, v) rows; v in 0..4 (heavy ties), 1/6 NULL.
+        let mut rows: Vec<(usize, Option<i64>)> = Vec::with_capacity(240);
+        for s in 0..3usize {
+            for _ in 0..80 {
+                let v = if rng.next().is_multiple_of(6) {
+                    None
+                } else {
+                    Some((rng.next() % 4) as i64)
+                };
+                rows.push((s, v));
+            }
+        }
+        let sorted = dataset.is_multiple_of(2);
+        if sorted {
+            // Per-partition subsequence sorted by v (NULLS last) so
+            // storage order is already-ordered within each partition
+            // segment (the skip fires), interleaved across symbols.
+            let mut by_sym: [Vec<Option<i64>>; 3] = Default::default();
+            for (s, v) in &rows {
+                by_sym[*s].push(*v);
+            }
+            for g in &mut by_sym {
+                g.sort_by_key(|&v| (v.is_none(), v.unwrap_or(0)));
+            }
+            rows.clear();
+            let mut groups = by_sym.into_iter();
+            let g0 = groups.next().expect("sym group 0");
+            let g1 = groups.next().expect("sym group 1");
+            let g2 = groups.next().expect("sym group 2");
+            for ((v0, v1), v2) in g0.into_iter().zip(g1).zip(g2) {
+                rows.push((0, v0));
+                rows.push((1, v1));
+                rows.push((2, v2));
+            }
+        } else {
+            // Fisher-Yates shuffle.
+            for i in (1..rows.len()).rev() {
+                let j = (rng.next() % (i as u64 + 1)) as usize;
+                rows.swap(i, j);
+            }
+        }
+        let _ = engine.execute("DROP TABLE IF EXISTS wv");
+        ok(
+            &engine,
+            "CREATE TABLE wv (ts TIMESTAMP, sym SYMBOL, v LONG)",
+        );
+        let mut vals: Vec<String> = Vec::with_capacity(rows.len());
+        for (i, (s, v)) in rows.iter().enumerate() {
+            let sym = syms[*s].map_or_else(|| "NULL".to_string(), |x| format!("'{x}'"));
+            let v = v.map_or_else(|| "NULL".to_string(), |x| x.to_string());
+            vals.push(format!(
+                "('2026-01-10 00:{:02}:{:02}', {sym}, {v})",
+                i / 60,
+                i % 60
+            ));
+        }
+        ok(
+            &engine,
+            &format!("INSERT INTO wv VALUES {}", vals.join(", ")),
+        );
+
+        for partition in [true, false] {
+            for dir in ["ASC", "DESC"] {
+                for nulls in ["", " NULLS FIRST", " NULLS LAST"] {
+                    for framed in [false, true] {
+                        let part = if partition { "PARTITION BY sym " } else { "" };
+                        let ord = format!("ORDER BY v {dir}{nulls}");
+                        let cols = if framed {
+                            "lag(v) OVER w AS lg, lead(v) OVER w AS ld, \
+                             first_value(v) OVER w AS fv, sum(v) OVER w AS sm"
+                        } else {
+                            "row_number() OVER w AS rn, rank() OVER w AS rk, \
+                             dense_rank() OVER w AS dr"
+                        };
+                        let frame = if framed {
+                            " ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING"
+                        } else {
+                            ""
+                        };
+                        let wdef = format!("({part}{ord}{frame})");
+                        let inner = format!("SELECT sym, v, {cols} FROM wv WINDOW w AS {wdef}");
+                        let outer_ord = if partition {
+                            "ORDER BY sym NULLS FIRST, rn"
+                        } else {
+                            "ORDER BY rn"
+                        };
+                        // Query A always carries rn for the outer order.
+                        let inner_a = if framed {
+                            format!(
+                                "SELECT sym, v, row_number() OVER w AS rn, {cols} \
+                                 FROM wv WINDOW w AS {wdef}"
+                            )
+                        } else {
+                            inner.clone()
+                        };
+                        let plain = format!("SELECT * FROM ({inner_a}) {outer_ord}");
+                        let expr = plain.replace("ORDER BY v", "ORDER BY v + 0");
+                        assert_ne!(plain, expr, "expr forcing must differ textually");
+                        let a = text_rows(&engine, &plain);
+                        let b = text_rows(&engine, &expr);
+                        assert_eq!(
+                            a, b,
+                            "LOW-3 differential mismatch: dataset {dataset} \
+                             sorted={sorted} partition={partition} dir={dir} \
+                             nulls='{nulls}' framed={framed}\nplain: {plain}\nexpr:  {expr}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+}

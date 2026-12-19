@@ -1,0 +1,1 @@
+RESULT N=5 wiped=[4, 5] healed=True rows_per_node=[81, 81, 81, 81, 81] acked_ids_present=80/80 verdict=SAFE

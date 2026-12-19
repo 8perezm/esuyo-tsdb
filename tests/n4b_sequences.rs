@@ -1,4 +1,4 @@
-//! Task N4b (design `NUMERIC-TYPES.md` §10.6, decision D8): `nextval`,
+//! Task N4b (design the numeric-types design notes §10.6, decision D8): `nextval`,
 //! `currval`, `setval` in SELECT and INSERT, per-session currval, and the
 //! durability guarantees across failures, restarts and replica promotion.
 //!
@@ -387,6 +387,7 @@ async fn setval_and_nextval_replicate_in_log_order_to_manual_follower() {
         Arc::clone(&leader),
         Arc::clone(&lstate),
         NodeConfig {
+            allow_insecure_loopback: false,
             secret: Some(secret.clone()),
             listen_addr: Some("127.0.0.1:0".to_string()),
             follow_addr: None,
@@ -402,6 +403,7 @@ async fn setval_and_nextval_replicate_in_log_order_to_manual_follower() {
         Arc::clone(&follower),
         Arc::clone(&rstate),
         NodeConfig {
+            allow_insecure_loopback: false,
             secret: Some(secret),
             listen_addr: Some("127.0.0.1:0".to_string()),
             follow_addr: Some(laddr),
@@ -500,6 +502,7 @@ async fn follower_refuses_nextval() {
         Arc::clone(&leader),
         Arc::clone(&lstate),
         NodeConfig {
+            allow_insecure_loopback: false,
             secret: Some(secret.clone()),
             listen_addr: Some("127.0.0.1:0".to_string()),
             follow_addr: None,
@@ -513,6 +516,7 @@ async fn follower_refuses_nextval() {
         Arc::clone(&follower),
         Arc::clone(&rstate),
         NodeConfig {
+            allow_insecure_loopback: false,
             secret: Some(secret),
             listen_addr: Some("127.0.0.1:0".to_string()),
             follow_addr: Some(laddr),

@@ -37,25 +37,28 @@ Options:
   --auth <mode>            scram|md5|cleartext|trust (default scram; trust is loopback-only)
   --max-connections <n>    Maximum concurrent connections (default 100)
   --idle-timeout-secs <n>  Close connections idle this long; 0 disables (default 0)
+  --frame-read-timeout-secs <n>  Per-frame read deadline in seconds: a declared frame body must complete within n seconds or the connection closes (mid-frame only; idle pooled connections unaffected); 0 disables (default 30, env ESUYO_FRAME_READ_TIMEOUT_SECS). Applies to PG + replication ports
   --statement-timeout-ms <n> Per-statement timeout in ms (cooperative; SQLSTATE 57014), overridable per session via SET statement_timeout; 0 disables (default 0)
   --max-message-bytes <n>  Maximum query message size in bytes (default 16777216)
   --copy-chunk-rows <n>    Rows per invisible chunk during COPY FROM STDIN (default 100000; the whole COPY is atomic — a failed COPY lands zero rows)
   --copy-dir <dir>         Enable server-side COPY FROM/TO '<path>' under <dir> (Linux only). Paths are confined to this directory: symlinks, escapes, devices and FIFOs are refused. Must not be, contain, or be inside the data dir. Without this flag both statements are refused
   --copy-file-max-bytes <n>  Hard size limit for one server-side COPY file (default 1073741824)
   --result-memory-limit-bytes <n>  Per-query result-memory guard for shapes that must materialise: REJECTS an oversized result with SQLSTATE 53200 after building it (does not bound memory). Default 0 = off; overridable per session via SET esuyo_result_memory_limit
-  --query-memory-limit-bytes <n>  Per-statement materialisation budget (bytes, 0 = off, default half of physical memory). Oversized sorts/GROUP BY/windows/joins fail with SQLSTATE 53200 while building, leaving the server and concurrent INSERTs unaffected. Env ESUYO_QUERY_MEMORY_LIMIT_BYTES; per session SET esuyo_query_memory_limit
-  --total-memory-limit-bytes <n>  Process-wide budget across all active statements (bytes, 0 = off, default three quarters of physical memory). Env ESUYO_TOTAL_MEMORY_LIMIT_BYTES
+  --query-memory-limit-bytes <n>  Per-statement materialisation budget (bytes, 0 = off, default min(1/8 of physical memory, 4 GiB)). Oversized sorts/GROUP BY/windows/joins fail with SQLSTATE 53200 while building, leaving the server and concurrent INSERTs unaffected. Env ESUYO_QUERY_MEMORY_LIMIT_BYTES; per session SET esuyo_query_memory_limit
+  --total-memory-limit-bytes <n>  Process-wide budget across all active statements (bytes, 0 = off, default min(1/4 of physical memory, 4 GiB)). Env ESUYO_TOTAL_MEMORY_LIMIT_BYTES
   --log-queries            Log every query to stderr (useful for capturing real-client SQL, e.g. psql -E output)
   --role <leader|replica|standalone>  Node role (default standalone; persisted in <data-dir>/.repl_state)
   --repl-listen <addr|off> Replication listen address (default 127.0.0.1:5433 for leader/replica)
   --follow <addr>          Follow the leader at repl address host:port (implies replica)
-  --cluster-secret-file <path>  Cluster secret file for replication HMAC auth
+  --cluster-secret-file <path>  Cluster secret file for replication HMAC auth (required unless --repl-insecure-loopback)
+  --repl-insecure-loopback  Allow replication/Raft listener WITHOUT a cluster secret, loopback only: any local process can then read the replication stream, and mutating admin ops (promote/demote/compact/add-node/remove-node) still require a secret. The server refuses to start replication without a secret unless this flag is given, and prints a WARNING when it is used
   --node-id <id>           Node identity persisted in .repl_state
   --wal-sync <always|batch|none>  WAL fsync policy (default batch)
   --wal-dir <path>         WAL directory override (default <data-dir>/wal)
   --wal-segment-bytes <n>  WAL segment rotation size (default 67108864)
   --wal-retain-bytes <n>   Retain at most n bytes of sealed WAL segments; 0 = unlimited
   --wal-retain-segments <n> Retain at least n WAL segments; 0 = no minimum
+  --archive-wal <dir>      Continuously archive WAL segments into <dir> (for point-in-time recovery with admin restore --until)
   --ack-mode <local|replicas=N>  Leader ack mode (default local; raft mode requires local)
   --ack-timeout-ms <n>     Ack-mode timeout (default 5000)
   --raft-id <n>            Raft node id (u64); enables Raft mode (automatic leader election, no --role/--follow)
@@ -72,10 +75,11 @@ Options:
 
 Password: --password-file, else $ESUYO_PASSWORD. Required unless --auth trust.
 
-Admin: esuyo-server admin [--addr host:port] <status|promote|demote|compact|snapshot|add-node|remove-node> [arg]
+Admin: esuyo-server admin [--addr host:port] <status|promote|demote|compact|snapshot|add-node|remove-node|backup|restore|verify|verify-data|cluster> [arg]
        [--cluster-secret-file <path>] [--node-id <id>]
        (raft mode: promote/demote disabled; add-node takes <id>=<raft-addr>, remove-node takes <id>;
-        snapshot, add-node and remove-node are raft mode only)
+        snapshot, add-node and remove-node are raft mode only;
+        backup/restore/verify/verify-data/cluster are offline commands, detailed below)
 
 Offline clustering converter (Phase 7a; no running node needed — stop the
 server first; see docs/CLUSTERING.md):
@@ -85,16 +89,170 @@ server first; see docs/CLUSTERING.md):
        CLUSTER BY column (<data-dir>/<table>.cluster), else `sym`.
        Crash-safe and idempotent; prints per-partition throughput.
 
-Offline backup/restore (requires the server stopped — enforced via
-the data-dir lock; see docs/OPERATIONS.md):
-  esuyo-server admin backup <data-dir> <dest>
-  esuyo-server admin restore <backup-dir> <data-dir>
-  esuyo-server admin verify <backup-dir>
-       dest/target must not exist or be empty; backup/restore hold
-       the data-dir lock for the whole run and refuse a locked
-       directory. Restore verifies the backup (sizes + CRC32C
-       manifest) before touching the target; verify is read-only.
+Backup/restore (see docs/OPERATIONS.md):
+  esuyo-server admin backup <data-dir> <dest>   Offline backup (server stopped;
+       enforced via the data-dir lock). dest must not exist or be empty.
+  esuyo-server admin backup --online <dest> [--addr host:port] [--user name]
+       [--password-file path] [--incremental-from <parent-backup>]
+       [--rate-limit-mb-s <n>] [--prefer-follower]
+       Online backup against a RUNNING server: sends the admin-only
+       SQL BACKUP TO '<dest>' over the PostgreSQL wire. <dest> (and
+       <parent-backup>) are server-side paths. --addr points at any
+       node's pg listener (default 127.0.0.1:5432); with
+       --prefer-follower point --addr at a follower to back up from it
+       (BACKUP is node-local; gateway routing is leader-bound).
+       Progress is not streamed over the wire; the final row reports
+       dest/wal_seq/term/files/bytes.
+  esuyo-server admin restore <backup-dir> <data-dir> [--until <wal_seq> --wal-dir <archive>]
+       Restore requires the target empty/absent and verifies first.
+       --until replays archived WAL records base_seq+1..=<wal_seq>
+       (numeric seq only; timestamps are not supported) from
+       --wal-dir onto the restored base backup.
+  esuyo-server admin verify <backup-dir> [--deep]
+       Verify is read-only. --deep additionally restores into a
+       scratch tree, opens it, and compares per-table row counts and
+       content CRCs against the manifest.
+  esuyo-server admin verify-data <data-dir>
+       Verifies every partition's column files against their
+       .checksums sidecars (read-only; exit 1 on any mismatch or
+       malformed sidecar, a missing raw column or a partition that
+       is behind the WAL). Partitions without a sidecar report
+       unverified.
 ";
+
+/// Every working `admin` subcommand (online ops against a running
+/// node plus the offline backup/restore/verify/cluster commands).
+/// The unknown-subcommand error lists all of them.
+const ADMIN_SUBCOMMANDS: &str = "status|promote|demote|compact|snapshot|add-node|remove-node|backup|restore|verify|verify-data|cluster";
+
+const ADMIN_OPS: [&str; 12] = [
+    "status",
+    "promote",
+    "demote",
+    "compact",
+    "snapshot",
+    "add-node",
+    "remove-node",
+    "backup",
+    "restore",
+    "verify",
+    "verify-data",
+    "cluster",
+];
+
+/// Focused help for one `admin` subcommand (`admin <op> --help`).
+/// Deliberately NOT the whole top-level usage: each text stands on
+/// its own and mentions only that subcommand.
+fn admin_subcommand_help(op: &str) -> String {
+    match op {
+        "backup" => "\
+Usage: esuyo-server admin backup <data-dir> <dest> [--allow-corrupt]
+       esuyo-server admin backup --online <dest> [--addr host:port] [--user name]
+           [--password-file path] [--incremental-from <parent-backup>]
+           [--rate-limit-mb-s <n>] [--prefer-follower] [--allow-corrupt]
+Offline backup (server stopped; enforced via the data-dir lock). dest must
+not exist or be empty. --online backs up a RUNNING server over the wire
+(SQL BACKUP TO '<dest>'); <dest> is then a server-side path.
+"
+        .to_string(),
+        "restore" => "\
+Usage: esuyo-server admin restore <backup-dir> <data-dir> [--until <wal_seq> --wal-dir <archive>] [--allow-corrupt]
+Restore requires the target empty/absent and verifies first. --until
+replays archived WAL records base_seq+1..=<wal_seq> (numeric seq only)
+from --wal-dir onto the restored base backup.
+"
+        .to_string(),
+        "verify" => "\
+Usage: esuyo-server admin verify <backup-dir> [--deep]
+Verify a backup-directory manifest (read-only). --deep additionally
+restores into a scratch tree, opens it, and compares per-table row
+counts and content CRCs against the manifest.
+"
+        .to_string(),
+        "verify-data" => "\
+Usage: esuyo-server admin verify-data <data-dir>
+Verifies every partition's column files against their .checksums
+sidecars (read-only; exit 1 on any mismatch or malformed sidecar).
+Partitions without a sidecar report unverified.
+"
+        .to_string(),
+        "cluster" => "\
+Usage: esuyo-server admin cluster <data-dir> --table <name> [--column <sym-col>]
+Rewrites every partition of the table into symbol-clustered (parted)
+layout, in place (server stopped). --column defaults to the table's
+persisted CLUSTER BY column (<data-dir>/<table>.cluster), else `sym`.
+Crash-safe and idempotent; prints per-partition throughput.
+"
+        .to_string(),
+        "status" => "\
+Usage: esuyo-server admin [--addr host:port] [--cluster-secret-file <path>] status
+Ask a running node (over its replication listener) for its status:
+role, term, applied seq, peers and lag. Mutating ops need the secret.
+"
+        .to_string(),
+        "promote" => "\
+Usage: esuyo-server admin [--addr host:port] [--cluster-secret-file <path>] promote
+Manual mode only: bump the persisted term, write a TermStart record
+and become Leader on the addressed node. Refused in Raft mode (the
+leader is elected automatically).
+"
+        .to_string(),
+        "demote" => "\
+Usage: esuyo-server admin [--addr host:port] [--cluster-secret-file <path>] demote [<leader-addr>]
+Manual mode only: become Replica and follow <leader-addr> (persisted;
+the follower loop re-resolves it on every poll cycle). Refused in
+Raft mode.
+"
+        .to_string(),
+        "compact" => "\
+Usage: esuyo-server admin [--addr host:port] [--cluster-secret-file <path>] compact
+Manual mode: compact WAL segments before the applied seq (no
+snapshot). Raft mode: maps to the snapshot bridge operation.
+"
+        .to_string(),
+        "snapshot" => "\
+Usage: esuyo-server admin [--addr host:port] [--cluster-secret-file <path>] snapshot
+Raft mode only: trigger a snapshot on the addressed node.
+"
+        .to_string(),
+        "add-node" => "\
+Usage: esuyo-server admin [--addr host:port] [--cluster-secret-file <path>] add-node <id>=<raft-addr>
+Raft mode only: add a learner node and then voter <id> at <raft-addr>
+via joint consensus; the new node catches up by replication/snapshot.
+"
+        .to_string(),
+        "remove-node" => "\
+Usage: esuyo-server admin [--addr host:port] [--cluster-secret-file <path>] remove-node <id>
+Raft mode only: remove node <id> from the membership via joint
+consensus.
+"
+        .to_string(),
+        _ => format!(
+            "Usage: esuyo-server admin <{ADMIN_SUBCOMMANDS}> [args]\n\
+             Run `esuyo-server admin <subcommand> --help` for one subcommand.\n"
+        ),
+    }
+}
+
+/// If `argv` is `admin ... -h|--help`, print the help for the first
+/// recognised subcommand token (or the admin overview when there is
+/// none) and return the exit code to use.
+fn admin_help_exit(argv: &[String]) -> Option<ExitCode> {
+    if argv.get(1).map(|s| s.as_str()) != Some("admin") {
+        return None;
+    }
+    if !argv[2..].iter().any(|t| t == "-h" || t == "--help") {
+        return None;
+    }
+    match argv[2..].iter().find(|t| ADMIN_OPS.contains(&t.as_str())) {
+        Some(op) => print!("{}", admin_subcommand_help(op)),
+        None => print!(
+            "Usage: esuyo-server admin <{ADMIN_SUBCOMMANDS}> [args]\n\
+             Run `esuyo-server admin <subcommand> --help` for one subcommand.\n"
+        ),
+    }
+    Some(ExitCode::SUCCESS)
+}
 
 struct Args {
     data_dir: Option<String>,
@@ -104,6 +262,7 @@ struct Args {
     auth: AuthMode,
     max_connections: usize,
     idle_timeout_secs: u64,
+    frame_read_timeout_secs: u64,
     statement_timeout_ms: u64,
     max_message_bytes: usize,
     copy_chunk_rows: usize,
@@ -124,6 +283,7 @@ struct Args {
     wal_segment_bytes: Option<u64>,
     wal_retain_bytes: Option<u64>,
     wal_retain_segments: Option<usize>,
+    archive_wal: Option<String>,
     ack_mode: Option<AckMode>,
     ack_timeout_ms: Option<u64>,
     raft_id: Option<u64>,
@@ -136,6 +296,7 @@ struct Args {
     raft_write_timeout_ms: Option<u64>,
     metrics_listen: Option<SocketAddr>,
     metrics_allow_non_loopback: bool,
+    repl_insecure_loopback: bool,
 }
 
 /// Parse `--raft-peer <id>=<pg>@<raft>` (or `<id>=<raft>`): returns
@@ -223,6 +384,7 @@ fn parse_args(argv: &[String]) -> Result<Args, String> {
         auth: AuthMode::Scram,
         max_connections: 100,
         idle_timeout_secs: 0,
+        frame_read_timeout_secs: PgConfig::default().frame_read_timeout_secs,
         statement_timeout_ms: 0,
         max_message_bytes: 16 * 1024 * 1024,
         copy_chunk_rows: 100_000,
@@ -243,6 +405,7 @@ fn parse_args(argv: &[String]) -> Result<Args, String> {
         wal_segment_bytes: None,
         wal_retain_bytes: None,
         wal_retain_segments: None,
+        archive_wal: None,
         ack_mode: None,
         ack_timeout_ms: None,
         raft_id: None,
@@ -255,6 +418,7 @@ fn parse_args(argv: &[String]) -> Result<Args, String> {
         raft_write_timeout_ms: None,
         metrics_listen: None,
         metrics_allow_non_loopback: false,
+        repl_insecure_loopback: false,
     };
     let mut i = 1;
     while i < argv.len() {
@@ -270,6 +434,7 @@ fn parse_args(argv: &[String]) -> Result<Args, String> {
             "-h" | "--help" => args.help = true,
             "--log-queries" => args.log_queries = true,
             "--metrics-allow-non-loopback" => args.metrics_allow_non_loopback = true,
+            "--repl-insecure-loopback" => args.repl_insecure_loopback = true,
             "--metrics-listen" => {
                 let v = take_value(&mut i)?;
                 args.metrics_listen = parse_metrics_listen(&v)?;
@@ -299,6 +464,12 @@ fn parse_args(argv: &[String]) -> Result<Args, String> {
                 args.idle_timeout_secs = v
                     .parse()
                     .map_err(|_| format!("--idle-timeout-secs expects a number, got {v}"))?;
+            }
+            "--frame-read-timeout-secs" => {
+                let v = take_value(&mut i)?;
+                args.frame_read_timeout_secs = v
+                    .parse()
+                    .map_err(|_| format!("--frame-read-timeout-secs expects a number, got {v}"))?;
             }
             "--statement-timeout-ms" => {
                 let v = take_value(&mut i)?;
@@ -383,6 +554,7 @@ fn parse_args(argv: &[String]) -> Result<Args, String> {
                         .map_err(|_| format!("--wal-retain-segments expects a number, got {v}"))?,
                 );
             }
+            "--archive-wal" => args.archive_wal = Some(take_value(&mut i)?),
             "--ack-mode" => {
                 let v = take_value(&mut i)?;
                 args.ack_mode = Some(
@@ -460,6 +632,11 @@ fn parse_args(argv: &[String]) -> Result<Args, String> {
                                 format!("--idle-timeout-secs expects a number, got {value}")
                             })?;
                         }
+                        "--frame-read-timeout-secs" => {
+                            args.frame_read_timeout_secs = value.parse().map_err(|_| {
+                                format!("--frame-read-timeout-secs expects a number, got {value}")
+                            })?;
+                        }
                         "--statement-timeout-ms" => {
                             args.statement_timeout_ms = value.parse().map_err(|_| {
                                 format!("--statement-timeout-ms expects a number, got {value}")
@@ -528,6 +705,7 @@ fn parse_args(argv: &[String]) -> Result<Args, String> {
                                 format!("--wal-retain-segments expects a number, got {value}")
                             })?)
                         }
+                        "--archive-wal" => args.archive_wal = Some(value.to_string()),
                         "--ack-mode" => {
                             args.ack_mode = Some(AckMode::parse(value).ok_or_else(|| {
                                 format!("--ack-mode expects local|replicas=N, got {value}")
@@ -639,7 +817,7 @@ fn run_offline_cluster(argv: &[String]) -> ExitCode {
                 }
             }
         } else if tok == "-h" || tok == "--help" {
-            print!("{USAGE}");
+            print!("{}", admin_subcommand_help("cluster"));
             return ExitCode::SUCCESS;
         } else if tok.starts_with('-') {
             eprintln!("esuyo-server admin cluster: unknown option {tok}\n{USAGE}");
@@ -731,26 +909,265 @@ fn run_offline_cluster(argv: &[String]) -> ExitCode {
     }
 }
 
-/// Offline backup/restore/verify: `esuyo-server admin backup
-/// <data-dir> <dest>`, `admin restore <backup-dir> <data-dir>`,
-/// `admin verify <backup-dir>`. Runs directly on directories;
-/// backup/restore take the data-dir lock and refuse while a server
-/// holds it (a backup of a live data dir could copy a torn mix of
-/// column files), while verify is a pure read (see
-/// docs/OPERATIONS.md).
-fn run_offline_backup_restore(argv: &[String]) -> ExitCode {
+fn take_opt_value(
+    argv: &[String],
+    i: &mut usize,
+    inline: Option<String>,
+    flag: &str,
+) -> Result<String, String> {
+    if let Some(v) = inline {
+        return Ok(v);
+    }
+    if *i + 1 >= argv.len() {
+        return Err(format!("missing value for {flag}"));
+    }
+    *i += 1;
+    Ok(argv[*i].clone())
+}
+
+#[cfg(feature = "pg-client")]
+fn sql_string_literal(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "''"))
+}
+
+/// Run an online backup against a running server over the
+/// PostgreSQL wire: connect as the admin user and send the SQL
+/// `BACKUP TO '<dest>' …` statement. Returns the result row
+/// `(dest, wal_seq, term, files, bytes)`.
+/// Requires the `pg-client` feature (tokio-postgres); see the stub
+/// below for builds without it.
+#[cfg(feature = "pg-client")]
+async fn run_online_backup_cli(
+    addr: &str,
+    user: &str,
+    password_file: Option<&str>,
+    dest: &str,
+    incremental_from: Option<&str>,
+    rate_limit_mb_s: u64,
+    allow_corrupt: bool,
+) -> Result<(String, Option<i64>, Option<i64>, i64, i64, String), String> {
+    let (host, port_s) = addr
+        .rsplit_once(':')
+        .ok_or_else(|| format!("--addr expects host:port, got {addr}"))?;
+    let port: u16 = port_s
+        .parse()
+        .map_err(|_| format!("--addr expects host:port, got {addr}"))?;
+    let password: Option<String> = match password_file {
+        Some(path) => {
+            let raw = std::fs::read_to_string(path)
+                .map_err(|e| format!("cannot read --password-file {path}: {e}"))?;
+            let pw = raw
+                .strip_suffix("\r\n")
+                .or_else(|| raw.strip_suffix('\n'))
+                .unwrap_or(&raw);
+            Some(pw.to_string())
+        }
+        None => std::env::var("ESUYO_PASSWORD").ok(),
+    };
+    let mut cfg = tokio_postgres::Config::new();
+    cfg.host(host).port(port).user(user);
+    if let Some(pw) = &password {
+        cfg.password(pw);
+    }
+    let (client, connection) = cfg
+        .connect(tokio_postgres::NoTls)
+        .await
+        .map_err(|e| format!("cannot connect to {addr} as {user}: {e}"))?;
+    tokio::spawn(async move {
+        let _ = connection.await;
+    });
+    let mut sql = format!("BACKUP TO {}", sql_string_literal(dest));
+    if let Some(parent) = incremental_from {
+        sql.push_str(&format!(" INCREMENTAL FROM {}", sql_string_literal(parent)));
+    }
+    if rate_limit_mb_s > 0 {
+        sql.push_str(&format!(" RATE LIMIT {rate_limit_mb_s}"));
+    }
+    if allow_corrupt {
+        sql.push_str(" ALLOW CORRUPT");
+    }
+    let rows = client.query(&sql, &[]).await.map_err(|e| {
+        // MED-1: `Display` for a Db-kind error prints only
+        // "db error"; surface the server's full message/detail/hint
+        // and SQLSTATE so operators can tell a corrupt source from
+        // a permission or I/O failure (psycopg sees all of it).
+        if let Some(db) = e.as_db_error() {
+            let mut s = format!(
+                "online backup failed (sqlstate {}): {}",
+                db.code().code(),
+                db.message()
+            );
+            if let Some(detail) = db.detail() {
+                s.push_str(&format!(" detail: {detail}"));
+            }
+            if let Some(hint) = db.hint() {
+                s.push_str(&format!(" hint: {hint}"));
+            }
+            s
+        } else {
+            format!("online backup failed: {e}")
+        }
+    })?;
+    let row = rows
+        .into_iter()
+        .next()
+        .ok_or_else(|| "online backup: server returned no result row".to_string())?;
+    // Sixth column (round-5 LOW-2): source_corrupt marker, empty
+    // for a clean source. Older servers return five columns.
+    let corrupt_marker: String = if row.len() > 5 {
+        row.get::<_, Option<String>>(5).unwrap_or_default()
+    } else {
+        String::new()
+    };
+    Ok((
+        row.get::<_, String>(0),
+        row.get::<_, Option<i64>>(1),
+        row.get::<_, Option<i64>>(2),
+        row.get::<_, i64>(3),
+        row.get::<_, i64>(4),
+        corrupt_marker,
+    ))
+}
+
+/// Stub for builds without the `pg-client` feature (see Cargo.toml):
+/// the shipped server excludes the tokio-postgres client stack, so
+/// wire online backup is unavailable with a clear error; offline
+/// backup/restore/verify and SQL `BACKUP TO` (server-side) are
+/// unaffected.
+#[cfg(not(feature = "pg-client"))]
+async fn run_online_backup_cli(
+    _addr: &str,
+    _user: &str,
+    _password_file: Option<&str>,
+    _dest: &str,
+    _incremental_from: Option<&str>,
+    _rate_limit_mb_s: u64,
+    _allow_corrupt: bool,
+) -> Result<(String, Option<i64>, Option<i64>, i64, i64, String), String> {
+    Err(
+        "admin backup --online: this binary was built without the pg-client feature \
+         (tokio-postgres); rebuild with --features pg-client to back up from a running server"
+            .to_string(),
+    )
+}
+
+/// Backup/restore/verify: `esuyo-server admin backup <data-dir>
+/// <dest>` (offline; server stopped), `admin backup --online
+/// <dest>` (running server, over the wire), `admin restore
+/// <backup-dir> <data-dir> [--until <seq> --wal-dir <archive>]`,
+/// `admin verify <backup-dir> [--deep]`. Offline backup/restore
+/// take the data-dir lock and refuse while a server holds it,
+/// while verify is a pure read (see docs/OPERATIONS.md).
+async fn run_offline_backup_restore(argv: &[String]) -> ExitCode {
     let op = argv.get(2).map(|s| s.as_str()).unwrap_or("");
     let mut positional: Vec<String> = Vec::new();
-    for tok in &argv[3..] {
+    let mut online = false;
+    let mut prefer_follower = false;
+    let mut deep = false;
+    let mut allow_corrupt = false;
+    let mut addr = "127.0.0.1:5432".to_string();
+    let mut user = "esuyo".to_string();
+    let mut password_file: Option<String> = None;
+    let mut incremental_from: Option<String> = None;
+    let mut rate_limit_mb_s: u64 = 0;
+    let mut until_raw: Option<String> = None;
+    let mut wal_dir: Option<String> = None;
+    let mut i = 3usize;
+    while i < argv.len() {
+        let tok = argv[i].clone();
         if tok == "-h" || tok == "--help" {
-            print!("{USAGE}");
+            print!("{}", admin_subcommand_help(op));
             return ExitCode::SUCCESS;
+        }
+        let (name, inline_val): (String, Option<String>) =
+            if tok.starts_with("--") && tok.contains('=') {
+                let (n, v) = tok.split_once('=').expect("contains '='");
+                (n.to_string(), Some(v.to_string()))
+            } else {
+                (tok.clone(), None)
+            };
+        let bool_flag = |flag: &str, inline: &Option<String>| -> bool {
+            inline.is_none() && flag == name.as_str()
+        };
+        if bool_flag("--online", &inline_val) {
+            online = true;
+        } else if bool_flag("--prefer-follower", &inline_val) {
+            prefer_follower = true;
+        } else if bool_flag("--deep", &inline_val) {
+            deep = true;
+        } else if bool_flag("--allow-corrupt", &inline_val) {
+            allow_corrupt = true;
+        } else if name == "--addr" || name == "--listen" {
+            match take_opt_value(argv, &mut i, inline_val, &name) {
+                Ok(v) => addr = v,
+                Err(e) => {
+                    eprintln!("esuyo-server admin {op}: {e}\n{USAGE}");
+                    return ExitCode::from(2);
+                }
+            }
+        } else if name == "--user" {
+            match take_opt_value(argv, &mut i, inline_val, &name) {
+                Ok(v) => user = v,
+                Err(e) => {
+                    eprintln!("esuyo-server admin {op}: {e}\n{USAGE}");
+                    return ExitCode::from(2);
+                }
+            }
+        } else if name == "--password-file" {
+            match take_opt_value(argv, &mut i, inline_val, &name) {
+                Ok(v) => password_file = Some(v),
+                Err(e) => {
+                    eprintln!("esuyo-server admin {op}: {e}\n{USAGE}");
+                    return ExitCode::from(2);
+                }
+            }
+        } else if name == "--incremental-from" {
+            match take_opt_value(argv, &mut i, inline_val, &name) {
+                Ok(v) => incremental_from = Some(v),
+                Err(e) => {
+                    eprintln!("esuyo-server admin {op}: {e}\n{USAGE}");
+                    return ExitCode::from(2);
+                }
+            }
+        } else if name == "--rate-limit-mb-s" {
+            match take_opt_value(argv, &mut i, inline_val, &name) {
+                Ok(v) => match v.parse::<u64>() {
+                    Ok(n) => rate_limit_mb_s = n,
+                    Err(_) => {
+                        eprintln!(
+                            "esuyo-server admin {op}: --rate-limit-mb-s expects a number, got {v}\n{USAGE}"
+                        );
+                        return ExitCode::from(2);
+                    }
+                },
+                Err(e) => {
+                    eprintln!("esuyo-server admin {op}: {e}\n{USAGE}");
+                    return ExitCode::from(2);
+                }
+            }
+        } else if name == "--until" {
+            match take_opt_value(argv, &mut i, inline_val, &name) {
+                Ok(v) => until_raw = Some(v),
+                Err(e) => {
+                    eprintln!("esuyo-server admin {op}: {e}\n{USAGE}");
+                    return ExitCode::from(2);
+                }
+            }
+        } else if name == "--wal-dir" {
+            match take_opt_value(argv, &mut i, inline_val, &name) {
+                Ok(v) => wal_dir = Some(v),
+                Err(e) => {
+                    eprintln!("esuyo-server admin {op}: {e}\n{USAGE}");
+                    return ExitCode::from(2);
+                }
+            }
         } else if tok.starts_with('-') {
             eprintln!("esuyo-server admin {op}: unknown option {tok}\n{USAGE}");
             return ExitCode::from(2);
         } else {
             positional.push(tok.clone());
         }
+        i += 1;
     }
     let usage_err = |expected: &str| -> ExitCode {
         eprintln!("esuyo-server admin {op}: expected {expected}\n{USAGE}");
@@ -758,19 +1175,117 @@ fn run_offline_backup_restore(argv: &[String]) -> ExitCode {
     };
     match op {
         "backup" => {
+            if online {
+                if positional.len() != 1 {
+                    return usage_err(
+                        "admin backup --online <dest> [--addr host:port] [--user name] \
+                         [--password-file path] [--incremental-from <parent>] \
+                         [--rate-limit-mb-s <n>] [--prefer-follower]",
+                    );
+                }
+                if prefer_follower {
+                    eprintln!(
+                        "esuyo-server admin backup: --prefer-follower: BACKUP is node-local \
+                         and gateway routing is leader-bound, so point --addr at the \
+                         follower node's pg listener to back up from it"
+                    );
+                }
+                return match run_online_backup_cli(
+                    &addr,
+                    &user,
+                    password_file.as_deref(),
+                    &positional[0],
+                    incremental_from.as_deref(),
+                    rate_limit_mb_s,
+                    allow_corrupt,
+                )
+                .await
+                {
+                    Ok((dest, wal_seq, term, files, bytes, corrupt_marker)) => {
+                        let show = |v: Option<i64>| {
+                            v.map(|n| n.to_string()).unwrap_or_else(|| "-".to_string())
+                        };
+                        if corrupt_marker.is_empty() {
+                            println!(
+                                "BACKUP-ONLINE dest={} wal_seq={} term={} files={} bytes={}",
+                                dest,
+                                show(wal_seq),
+                                show(term),
+                                files,
+                                bytes
+                            );
+                        } else {
+                            // LOW-2: the primary success line
+                            // itself must carry the corrupt marker.
+                            println!(
+                                "BACKUP-ONLINE dest={} wal_seq={} term={} files={} bytes={} {}",
+                                dest,
+                                show(wal_seq),
+                                show(term),
+                                files,
+                                bytes,
+                                corrupt_marker
+                            );
+                            eprintln!(
+                                "esuyo-server admin backup: source_corrupt {}",
+                                corrupt_marker
+                            );
+                        }
+                        ExitCode::SUCCESS
+                    }
+                    Err(e) => {
+                        eprintln!("esuyo-server admin backup: {e}");
+                        ExitCode::from(1)
+                    }
+                };
+            }
+            if incremental_from.is_some() || rate_limit_mb_s > 0 || prefer_follower {
+                eprintln!(
+                    "esuyo-server admin backup: --incremental-from/--rate-limit-mb-s/\
+                     --prefer-follower require --online\n{USAGE}"
+                );
+                return ExitCode::from(2);
+            }
             if positional.len() != 2 {
                 return usage_err("admin backup <data-dir> <dest>");
             }
             let src = std::path::Path::new(&positional[0]);
             let dest = std::path::Path::new(&positional[1]);
-            match esuyo_tsdb::ops::backup_data_dir(src, dest) {
+            match esuyo_tsdb::ops::backup_data_dir_allow_corrupt(src, dest, allow_corrupt) {
                 Ok(r) => {
-                    println!(
-                        "BACKUP files={} bytes={} dest={}",
-                        r.files,
-                        r.bytes,
-                        r.dest.display()
-                    );
+                    if r.source_corrupt_files.is_empty() {
+                        println!(
+                            "BACKUP files={} bytes={} dest={} source_verified_files={} \
+                             source_partially_verified_files={} source_unverified_partitions={} \
+                             source_verified_bytes={} source_total_bytes={}",
+                            r.files,
+                            r.bytes,
+                            r.dest.display(),
+                            r.source_verified_files,
+                            r.source_partially_verified_files,
+                            r.source_unverified_partitions,
+                            r.source_verified_bytes,
+                            r.source_total_bytes
+                        );
+                    } else {
+                        println!(
+                            "BACKUP files={} bytes={} dest={} source_verified_files={} \
+                             source_partially_verified_files={} source_unverified_partitions={} \
+                             source_corrupt_files={} source_verified_bytes={} source_total_bytes={}",
+                            r.files,
+                            r.bytes,
+                            r.dest.display(),
+                            r.source_verified_files,
+                            r.source_partially_verified_files,
+                            r.source_unverified_partitions,
+                            r.source_corrupt_files.len(),
+                            r.source_verified_bytes,
+                            r.source_total_bytes
+                        );
+                        for s in &r.source_corrupt_files {
+                            eprintln!("esuyo-server admin backup: source_corrupt {s}");
+                        }
+                    }
                     ExitCode::SUCCESS
                 }
                 Err(e) => {
@@ -781,11 +1296,41 @@ fn run_offline_backup_restore(argv: &[String]) -> ExitCode {
         }
         "restore" => {
             if positional.len() != 2 {
-                return usage_err("admin restore <backup-dir> <data-dir>");
+                return usage_err(
+                    "admin restore <backup-dir> <data-dir> [--until <wal_seq> --wal-dir <archive>]",
+                );
             }
             let src = std::path::Path::new(&positional[0]);
             let dest = std::path::Path::new(&positional[1]);
-            match esuyo_tsdb::ops::restore_backup(src, dest) {
+            let restore_result = match (&until_raw, &wal_dir) {
+                (None, None) => {
+                    esuyo_tsdb::ops::restore_backup_allow_corrupt(src, dest, allow_corrupt)
+                }
+                (Some(u), Some(w)) => match u.parse::<u64>() {
+                    Ok(seq) => esuyo_tsdb::ops::restore_backup_until_allow_corrupt(
+                        src,
+                        dest,
+                        std::path::Path::new(w),
+                        seq,
+                        allow_corrupt,
+                    ),
+                    Err(_) => {
+                        eprintln!(
+                            "esuyo-server admin restore: --until expects a WAL seq number \
+                             (timestamp form is not supported: archived WAL records carry \
+                             no commit timestamp), got {u:?}\n{USAGE}"
+                        );
+                        return ExitCode::from(2);
+                    }
+                },
+                _ => {
+                    eprintln!(
+                        "esuyo-server admin restore: --until and --wal-dir must be given together\n{USAGE}"
+                    );
+                    return ExitCode::from(2);
+                }
+            };
+            match restore_result {
                 Ok(r) => {
                     println!(
                         "RESTORE files={} bytes={} dest={}",
@@ -803,17 +1348,49 @@ fn run_offline_backup_restore(argv: &[String]) -> ExitCode {
         }
         "verify" => {
             if positional.len() != 1 {
-                return usage_err("admin verify <backup-dir>");
+                return usage_err("admin verify <backup-dir> [--deep]");
             }
             let src = std::path::Path::new(&positional[0]);
-            match esuyo_tsdb::ops::verify_backup(src) {
+            let verify_result = if deep {
+                esuyo_tsdb::ops::verify_backup_deep(src)
+            } else {
+                esuyo_tsdb::ops::verify_backup(src)
+            };
+            match verify_result {
                 Ok(r) => {
-                    println!(
-                        "VERIFY files={} bytes={} src={}",
-                        r.files,
-                        r.bytes,
-                        r.src.display()
-                    );
+                    if deep {
+                        let show = |v: Option<u64>| {
+                            v.map(|n| n.to_string()).unwrap_or_else(|| "-".to_string())
+                        };
+                        println!(
+                            "VERIFY-DEEP files={} bytes={} src={} kind={} wal_seq={} term={}",
+                            r.files,
+                            r.bytes,
+                            r.src.display(),
+                            r.kind,
+                            show(r.wal_seq),
+                            show(r.term)
+                        );
+                    } else {
+                        println!(
+                            "VERIFY files={} bytes={} src={}",
+                            r.files,
+                            r.bytes,
+                            r.src.display()
+                        );
+                    }
+                    if !r.source_corrupt.is_empty() {
+                        for s in &r.source_corrupt {
+                            println!("VERIFY-SOURCE-CORRUPT {s}");
+                        }
+                        return ExitCode::from(1);
+                    }
+                    if !r.missing_columns.is_empty() {
+                        for s in &r.missing_columns {
+                            println!("VERIFY-MISSING-COLUMN {s}");
+                        }
+                        return ExitCode::from(1);
+                    }
                     ExitCode::SUCCESS
                 }
                 Err(e) => {
@@ -823,6 +1400,118 @@ fn run_offline_backup_restore(argv: &[String]) -> ExitCode {
             }
         }
         _ => usage_err("admin backup|restore|verify ..."),
+    }
+}
+
+/// Offline data verification (F3, durability audit):
+/// `esuyo-server admin verify-data <data-dir>` checks every
+/// partition's column files against their `.checksums` sidecars.
+/// Pure read (no lock, no recovery): exit 1 on any checksum
+/// mismatch or malformed sidecar, 0 otherwise (partitions without
+/// a sidecar report unverified).
+fn run_offline_verify_data(argv: &[String]) -> ExitCode {
+    let mut positional: Vec<String> = Vec::new();
+    for tok in &argv[3..] {
+        if tok == "-h" || tok == "--help" {
+            print!("{}", admin_subcommand_help("verify-data"));
+            return ExitCode::SUCCESS;
+        } else if tok.starts_with('-') {
+            eprintln!("esuyo-server admin verify-data: unknown option {tok}\n{USAGE}");
+            return ExitCode::from(2);
+        } else {
+            positional.push(tok.clone());
+        }
+    }
+    if positional.len() != 1 {
+        eprintln!("esuyo-server admin verify-data: expected admin verify-data <data-dir>\n{USAGE}");
+        return ExitCode::from(2);
+    }
+    let root = std::path::Path::new(&positional[0]);
+    match esuyo_tsdb::verify_data_dir(root) {
+        Ok(reports) => {
+            let mut corrupt = 0usize;
+            for (part_root, report) in &reports {
+                match &report.sidecar {
+                    esuyo_tsdb::ChecksumsSidecarState::Corrupt(detail) => {
+                        corrupt += 1;
+                        println!("PARTITION {} SIDECAR-CORRUPT {detail}", part_root.display());
+                    }
+                    esuyo_tsdb::ChecksumsSidecarState::Absent => {
+                        println!("PARTITION {} NO-SIDECAR unverified", part_root.display());
+                    }
+                    esuyo_tsdb::ChecksumsSidecarState::Present => {}
+                }
+                let present = matches!(&report.sidecar, esuyo_tsdb::ChecksumsSidecarState::Present);
+                for (column, status) in &report.columns {
+                    match status {
+                        esuyo_tsdb::ColumnChecksumStatus::Mismatch {
+                            recorded_len,
+                            recorded_crc,
+                            computed_crc,
+                        } => {
+                            corrupt += 1;
+                            println!(
+                                "COLUMN {}/{} MISMATCH len={} \
+                                 recorded_crc={recorded_crc:#010x} \
+                                 computed_crc={computed_crc:#010x}",
+                                part_root.display(),
+                                column,
+                                recorded_len
+                            );
+                        }
+                        esuyo_tsdb::ColumnChecksumStatus::MissingFile { recorded_len } => {
+                            corrupt += 1;
+                            println!(
+                                "COLUMN {}/{} missing-file recorded_len={recorded_len}",
+                                part_root.display(),
+                                column
+                            );
+                        }
+                        esuyo_tsdb::ColumnChecksumStatus::ShorterThanRecorded {
+                            recorded_len,
+                            actual_len,
+                        } => {
+                            corrupt += 1;
+                            println!(
+                                "COLUMN {}/{} shorter-than-recorded recorded_len={recorded_len} \
+                                 actual_len={actual_len}",
+                                part_root.display(),
+                                column
+                            );
+                        }
+                        other => {
+                            if present {
+                                println!(
+                                    "COLUMN {}/{} {}",
+                                    part_root.display(),
+                                    column,
+                                    other.label()
+                                );
+                            }
+                        }
+                    }
+                }
+                for issue in &report.wal_issues {
+                    corrupt += 1;
+                    println!("WAL {} {issue}", part_root.display());
+                }
+            }
+            println!(
+                "VERIFY-DATA partitions={} corrupt={} root={}",
+                reports.len(),
+                corrupt,
+                root.display()
+            );
+            if corrupt > 0 {
+                ExitCode::from(1)
+            } else {
+                ExitCode::SUCCESS
+            }
+        }
+        Err(e) => {
+            eprintln!("esuyo-server admin verify-data: {e}");
+            ExitCode::from(1)
+        }
     }
 }
 
@@ -888,7 +1577,7 @@ fn parse_admin(argv: &[String]) -> Result<AdminArgs, String> {
     let op_idx = positional.iter().position(|p| ops.contains(&p.as_str()));
     let Some(op_idx) = op_idx else {
         return Err(format!(
-            "admin expects one of status|promote|demote|compact|snapshot|add-node|remove-node, got {:?}",
+            "admin expects one of {ADMIN_SUBCOMMANDS}, got {:?}",
             positional.first().unwrap_or(&String::new())
         ));
     };
@@ -930,12 +1619,22 @@ fn main() -> ExitCode {
     unsafe {
         libc::signal(libc::SIGXFSZ, libc::SIG_IGN);
     }
+    // Wedge watchdog (wedge3): ticks once a second; if apply progress
+    // stops while table guards are held it logs `runtime stalled`
+    // with the stuck guard holders named.  No-op cost when healthy.
+    esuyo_tsdb::rt_watchdog::spawn_watchdog();
     // glibc arena limits (MALLOC_ARENA_MAX / mallopt) are deliberately not
     // set here: measured caps cost too much throughput under parallel scans
     // and 32-client INSERTs (see docs/OPERATIONS.md §5). Operators who need
     // to trade throughput for lower RSS can still set MALLOC_ARENA_MAX.
+    // Defence in depth (H-1): statement shapes are depth-bounded
+    // before parsing, but planner/evaluator recursion over a
+    // bounded tree still needs headroom. Tokio's default worker
+    // stack (2 MiB) overflowed on a 1000-leg UNION ALL; give every
+    // worker (and blocking) thread an explicit 64 MiB stack.
     match tokio::runtime::Builder::new_multi_thread()
         .enable_all()
+        .thread_stack_size(64 * 1024 * 1024)
         .build()
     {
         Ok(runtime) => runtime.block_on(run()),
@@ -949,6 +1648,9 @@ fn main() -> ExitCode {
 async fn run() -> ExitCode {
     esuyo_tsdb::raise_open_files_limit();
     let argv: Vec<String> = std::env::args().collect();
+    if let Some(code) = admin_help_exit(&argv) {
+        return code;
+    }
     if argv.get(1).map(|s| s.as_str()) == Some("admin")
         && argv.get(2).map(|s| s.as_str()) == Some("cluster")
     {
@@ -960,7 +1662,12 @@ async fn run() -> ExitCode {
             Some("backup") | Some("restore") | Some("verify")
         )
     {
-        return run_offline_backup_restore(&argv);
+        return run_offline_backup_restore(&argv).await;
+    }
+    if argv.get(1).map(|s| s.as_str()) == Some("admin")
+        && argv.get(2).map(|s| s.as_str()) == Some("verify-data")
+    {
+        return run_offline_verify_data(&argv);
     }
     if argv.get(1).map(|s| s.as_str()) == Some("admin") {
         let admin = match parse_admin(&argv) {
@@ -1010,6 +1717,14 @@ async fn run() -> ExitCode {
         print!("{USAGE}");
         return ExitCode::SUCCESS;
     }
+    // The replication readers share the PG port's frame-read knob
+    // through the env var (read once, lazily, by `repl::net`); publish
+    // the parsed CLI value (already env-derived by default) before
+    // any listener starts.
+    std::env::set_var(
+        "ESUYO_FRAME_READ_TIMEOUT_SECS",
+        args.frame_read_timeout_secs.to_string(),
+    );
     let data_dir = match &args.data_dir {
         Some(d) => d.clone(),
         None => {
@@ -1242,6 +1957,50 @@ async fn run() -> ExitCode {
         return ExitCode::from(1);
     }
 
+    // Continuous WAL archiving (--archive-wal): a detached thread
+    // copies sealed/growing segments into the archive dir once a
+    // second, enabling point-in-time recovery (`admin restore
+    // --until`). The active segment is re-copied as it grows
+    // (tmp + rename in the archive); gaps are refused loudly at
+    // restore time. Detached: process exit ends it.
+    if let Some(archive_dir) = &args.archive_wal {
+        if is_memory && args.wal_dir.is_none() {
+            eprintln!(
+                "esuyo-server: --archive-wal requires an on-disk WAL \
+                 (use --data-dir <path> or --wal-dir <path>)"
+            );
+            return ExitCode::from(2);
+        }
+        let wal_path = match &args.wal_dir {
+            Some(w) => PathBuf::from(w),
+            None => PathBuf::from(&data_dir).join("wal"),
+        };
+        let archive_path = PathBuf::from(archive_dir);
+        // HIGH-6: record this timeline's lineage id in the archive
+        // so PITR can refuse a foreign timeline's WAL.
+        let archive_lineage = repl_state.as_ref().map(|s| s.lineage_id());
+        std::thread::spawn(move || loop {
+            match esuyo_tsdb::ops::archive_wal_segments_with_lineage(
+                &wal_path,
+                &archive_path,
+                archive_lineage.as_deref(),
+            ) {
+                Ok(r) => {
+                    if r.copied > 0 {
+                        eprintln!(
+                            "[esuyo-archive] copied {} segment(s), {} bytes -> {}",
+                            r.copied,
+                            r.bytes,
+                            archive_path.display()
+                        );
+                    }
+                }
+                Err(e) => eprintln!("[esuyo-archive] {e}"),
+            }
+            std::thread::sleep(std::time::Duration::from_secs(1));
+        });
+    }
+
     // Repl listener / follower plan.
     let effective_role = repl_state.as_ref().map(|s| s.role());
     // Raft listen address: explicit --raft-listen, else --repl-listen,
@@ -1285,6 +2044,7 @@ async fn run() -> ExitCode {
     if let Some(state) = &repl_state {
         if listen_addr.is_some() || follow_addr.is_some() {
             let ncfg = NodeConfig {
+                allow_insecure_loopback: args.repl_insecure_loopback,
                 secret: secret.clone(),
                 listen_addr: listen_addr.clone(),
                 follow_addr: follow_addr.clone(),
@@ -1377,6 +2137,7 @@ async fn run() -> ExitCode {
         auth: args.auth,
         max_connections: args.max_connections,
         idle_timeout_secs: args.idle_timeout_secs,
+        frame_read_timeout_secs: args.frame_read_timeout_secs,
         statement_timeout_ms: args.statement_timeout_ms,
         max_message_bytes: args.max_message_bytes,
         copy_chunk_rows: args.copy_chunk_rows,

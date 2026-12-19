@@ -30,15 +30,29 @@ const FALLBACK_QUERY_MEMORY_LIMIT_BYTES: u64 = 1024 * 1024 * 1024;
 /// Process-wide budget when the machine's memory size cannot be read.
 const FALLBACK_TOTAL_MEMORY_LIMIT_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 
-/// Default per-query budget: half of the memory available to this process.
+/// Hard ceiling for either default budget (round 4, B2): the old
+/// defaults (half / three quarters of RAM) let a handful of
+/// concurrent materialising queries pin tens of GB before `53200`
+/// fired - and the charges understated real RSS (the parser AST was
+/// not charged at all). Both defaults are now capped at 4 GiB.
+const MAX_DEFAULT_LIMIT_BYTES: u64 = 4 * 1024 * 1024 * 1024;
+
+/// Default per-query budget: an eighth of the memory available to
+/// this process, capped at 4 GiB.
 pub fn default_query_limit() -> u64 {
-    available_memory().map_or(FALLBACK_QUERY_MEMORY_LIMIT_BYTES, |m| m / 2)
+    available_memory().map_or(FALLBACK_QUERY_MEMORY_LIMIT_BYTES, |m| {
+        (m / 8).min(MAX_DEFAULT_LIMIT_BYTES)
+    })
 }
 
-/// Default budget across all active queries: three quarters of the memory
-/// available to this process.
+/// Default budget across all active queries: a quarter of the memory
+/// available to this process, capped at 4 GiB (so on a large host
+/// the process-wide budget, not a single query, is what stops two
+/// concurrent ~4 GiB queries from coexisting).
 pub fn default_total_limit() -> u64 {
-    available_memory().map_or(FALLBACK_TOTAL_MEMORY_LIMIT_BYTES, |m| m / 4 * 3)
+    available_memory().map_or(FALLBACK_TOTAL_MEMORY_LIMIT_BYTES, |m| {
+        (m / 4).min(MAX_DEFAULT_LIMIT_BYTES)
+    })
 }
 
 /// Physical memory, or the container's cgroup v2 limit when that is lower.
@@ -121,13 +135,43 @@ thread_local! {
     /// safe; rayon workers get the budget through an explicit Arc.
     static CURRENT: RefCell<Option<Arc<QueryMemory>>> = const { RefCell::new(None) };
     /// Per-session override set by the wire layer around an engine call.
-    static LIMIT_OVERRIDE: Cell<u64> = const { Cell::new(0) };
+    /// `None` = unset (use the engine default); `Some(0)` = explicitly
+    /// disabled (MED-1: must not fall back to the default).
+    static LIMIT_OVERRIDE: Cell<Option<u64>> = const { Cell::new(None) };
 }
 
 /// Set the process-wide total budget. Called when an engine is built;
 /// as with the decoded-column cache, the last engine opened wins.
 pub(crate) fn set_total_limit(bytes: u64) {
     GLOBAL.limit.store(bytes, Ordering::Relaxed);
+}
+
+/// A reservation of `bytes` against the process-wide total alone,
+/// released on drop. Used by the pre-parse VALUES/AST cost check
+/// (`Engine::parse_one`): the estimate is reserved for the duration
+/// of the parse itself, so a second concurrent oversized parse is
+/// refused (53200, total limit) *before* it builds its AST - while
+/// the first query's real charges take over against the total in
+/// planning/execution. `bytes == 0` and a disabled total limit
+/// (`0`) make this a no-op reservation.
+pub(crate) struct GlobalReservation {
+    bytes: u64,
+}
+
+impl GlobalReservation {
+    pub(crate) fn try_reserve(bytes: u64) -> Result<Self> {
+        GLOBAL.reserve(bytes)?;
+        Ok(GlobalReservation { bytes })
+    }
+}
+
+impl Drop for GlobalReservation {
+    fn drop(&mut self) {
+        if self.bytes > 0 {
+            GLOBAL.release(self.bytes);
+            self.bytes = 0;
+        }
+    }
 }
 
 /// Parse a byte limit: a bare integer is bytes; suffixes `kb`/`mb`/`gb`
@@ -252,12 +296,7 @@ pub(crate) struct QueryGuard {
 
 impl QueryGuard {
     pub(crate) fn enter(default_limit: u64) -> Self {
-        let override_limit = LIMIT_OVERRIDE.with(|c| c.get());
-        let limit = if override_limit > 0 {
-            override_limit
-        } else {
-            default_limit
-        };
+        let limit = LIMIT_OVERRIDE.with(|c| c.get()).unwrap_or(default_limit);
         let memory = Arc::new(QueryMemory::new(limit));
         let prev = CURRENT.with(|c| c.replace(Some(memory)));
         QueryGuard { prev }
@@ -276,12 +315,12 @@ impl Drop for QueryGuard {
 /// thread until the guard drops (wire sessions use it for
 /// `SET esuyo_query_memory_limit`).
 pub(crate) struct LimitOverride {
-    prev: u64,
+    prev: Option<u64>,
 }
 
 impl LimitOverride {
     pub(crate) fn new(limit: u64) -> Self {
-        let prev = LIMIT_OVERRIDE.with(|c| c.replace(limit));
+        let prev = LIMIT_OVERRIDE.with(|c| c.replace(Some(limit)));
         LimitOverride { prev }
     }
 }
@@ -293,7 +332,7 @@ impl Drop for LimitOverride {
 }
 
 /// The per-statement limit currently installed on this thread, if
-/// any. Explicit-transaction staging (design `TRANSACTIONS.md`) reads
+/// any. Explicit-transaction staging (design the transactions design notes) reads
 /// this to bound its retained buffer by the same budget a single
 /// statement would get; `None` outside a guarded statement.
 pub(crate) fn current_limit() -> Option<u64> {
@@ -303,12 +342,7 @@ pub(crate) fn current_limit() -> Option<u64> {
 /// Effective limit for a caller-supplied default: the wire session's
 /// `LIMIT_OVERRIDE` wins when set, mirroring [`QueryGuard::enter`].
 pub(crate) fn effective_limit(default_limit: u64) -> u64 {
-    let override_limit = LIMIT_OVERRIDE.with(|c| c.get());
-    if override_limit > 0 {
-        override_limit
-    } else {
-        default_limit
-    }
+    LIMIT_OVERRIDE.with(|c| c.get()).unwrap_or(default_limit)
 }
 
 /// Charge retained bytes to the current statement. A no-op when no
@@ -342,6 +376,16 @@ mod tests {
         TEST_GLOBAL.used.store(0, Ordering::Relaxed);
         TEST_GLOBAL.limit.store(0, Ordering::Relaxed);
         guard
+    }
+
+    #[test]
+    fn default_limits_are_capped_at_4gib() {
+        // (B2): defaults are min(RAM/8, 4 GiB) per query and
+        // min(RAM/4, 4 GiB) in total - never the old RAM/2 / 3RAM/4.
+        assert!(default_query_limit() <= 4 * 1024 * 1024 * 1024);
+        assert!(default_total_limit() <= 4 * 1024 * 1024 * 1024);
+        assert!(default_query_limit() > 0);
+        assert!(default_total_limit() >= default_query_limit());
     }
 
     #[test]
@@ -411,5 +455,18 @@ mod tests {
         // No statement installed: charge is a no-op.
         charge(1_000_000).expect("no guard -> no-op");
         drop(_ov);
+        // MED-1: an explicit override of 0 disables the limit instead
+        // of falling back to the default.
+        let ov0 = LimitOverride::new(0);
+        assert_eq!(effective_limit(1024), 0);
+        let guard = QueryGuard::enter(1024);
+        assert_eq!(current().expect("guard installed").limit, 0);
+        charge(1_000_000).expect("explicit 0 disables per-query limit");
+        drop(guard);
+        drop(ov0);
+        assert_eq!(effective_limit(1024), 1024);
+        let guard = QueryGuard::enter(1024);
+        assert_eq!(current().expect("guard installed").limit, 1024);
+        drop(guard);
     }
 }

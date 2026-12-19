@@ -84,14 +84,14 @@
 //!   `LIMIT n > 1` is *not* a first-row lookup: as in PostgreSQL a
 //!   scalar subquery returning more than one row raises `21000`, so
 //!   it is handled by the cardinality planner (`plan_scalar_cardinality`)
-//!   with or without an ORDER BY (see D3 in `docs/review-correlated.md`).
+//!   with or without an ORDER BY.
 //! * `EXISTS` accepts a *single* mixed comparison conjunct
 //!   (`q.bid > t.px`, `q.bid <> t.px`): the inner side is aggregated
 //!   extremally per key and the comparison moves to the join `ON`.
 //!   Two or more non-equality mixed conjuncts cannot be decided from
 //!   independent per-column extrema (different inner rows could satisfy
 //!   each one), so they are refused with `0A000` rather than answering
-//!   wrongly (see D2 in `docs/review-correlated.md`).
+//!   wrongly.
 //! * Correlated subqueries in `HAVING`, `ORDER BY` and inner
 //!   `JOIN ... ON` decorrelate like the SELECT-list/WHERE positions
 //!   (grouped outer selects require the correlation keys in
@@ -106,7 +106,7 @@
 //!   projection is the exception: it always yields exactly one row
 //!   even over an empty group, so the decorrelated join is a LEFT join
 //!   and a bare `count(...)` is coalesced to `0` on the null-extended
-//!   row (see D1 in `docs/review-correlated.md`).
+//!   row.
 //!
 //! The pg_compat catalog-only rewrite that remains after this pass
 //! keeps its older, uniqueness-assuming behaviour for virtual-catalog
@@ -160,8 +160,12 @@ const TVF_ROW_BYTES: u128 = 256;
 /// Rewrite one statement (see module docs). Called from
 /// `pg_compat::rewrite_statement` before the legacy rewrites.
 pub(crate) fn rewrite(engine: &crate::Engine, stmt: &mut sast::Statement) -> Result<()> {
+    // Limits-batch: honour the session override (`SET
+    // esuyo_query_memory_limit`, including 0 = unlimited) exactly
+    // like the execution guards, instead of always using the engine
+    // default. `effective_limit` mirrors `QueryGuard::enter`.
     let rw = Rewriter {
-        memory_limit: engine.options().query_memory_limit_bytes,
+        memory_limit: super::mem_budget::effective_limit(engine.options().query_memory_limit_bytes),
     };
     let result = match stmt {
         sast::Statement::Query(q) => rw.process_query(q, &HashSet::new()),
@@ -201,6 +205,26 @@ fn compound(qual: &str, col: &str) -> sast::Expr {
     sast::Expr::CompoundIdentifier(vec![ident(qual), ident(col)])
 }
 
+fn mk_call(fname: &str, args: Vec<sast::Expr>) -> sast::Expr {
+    sast::Expr::Function(sast::Function {
+        name: sast::ObjectName(vec![sast::ObjectNamePart::Identifier(ident(fname))]),
+        args: sast::FunctionArguments::List(sast::FunctionArgumentList {
+            args: args
+                .into_iter()
+                .map(|a| sast::FunctionArg::Unnamed(sast::FunctionArgExpr::Expr(a)))
+                .collect(),
+            clauses: Vec::new(),
+            duplicate_treatment: None,
+        }),
+        over: None,
+        filter: None,
+        within_group: Vec::new(),
+        null_treatment: None,
+        parameters: sast::FunctionArguments::None,
+        uses_odbc_syntax: false,
+    })
+}
+
 fn binop(l: sast::Expr, op: sast::BinaryOperator, r: sast::Expr) -> sast::Expr {
     sast::Expr::BinaryOp {
         left: Box::new(l),
@@ -231,6 +255,60 @@ fn is_not_null(e: sast::Expr) -> sast::Expr {
 
 fn and2(l: sast::Expr, r: sast::Expr) -> sast::Expr {
     binop(l, sast::BinaryOperator::And, r)
+}
+
+/// If an `_pg_expandarray` argument is a catalog key vector reference,
+/// return `(oid column on the owner, owner alias)`. `indkey` lives on
+/// `pg_index` (keyed by `indexrelid`); `conkey` on `pg_constraint` (keyed
+/// by `oid`). `_key_columns` stores one row per key column under that oid.
+fn expandarray_key_arg(arg: &sast::Expr) -> Option<(String, String)> {
+    let parts: Vec<String> = match arg {
+        sast::Expr::Nested(inner) => return expandarray_key_arg(inner),
+        sast::Expr::CompoundIdentifier(ids) => {
+            ids.iter().map(|i| i.value.to_ascii_lowercase()).collect()
+        }
+        sast::Expr::Identifier(id) => vec![id.value.to_ascii_lowercase()],
+        _ => return None,
+    };
+    let col = parts.last()?;
+    let oid_col = match col.as_str() {
+        "indkey" => "indexrelid",
+        "conkey" => "oid",
+        _ => return None,
+    };
+    if parts.len() < 2 {
+        return None;
+    }
+    Some((oid_col.to_string(), parts[parts.len() - 2].clone()))
+}
+
+/// True when `e` is a call to `_pg_expandarray` (possibly wrapped in
+/// nested parentheses).
+fn is_expandarray_call(e: &sast::Expr) -> bool {
+    match e {
+        sast::Expr::Nested(inner) => is_expandarray_call(inner),
+        sast::Expr::CompoundFieldAccess { root, .. } => is_expandarray_call(root),
+        sast::Expr::Function(f) => obj_last(&f.name) == "_pg_expandarray" && f.over.is_none(),
+        _ => false,
+    }
+}
+
+/// Unwrap parentheses so a `Nested(Function(_pg_expandarray))` root can be
+/// inspected as a plain call.
+fn unwrap_nested(e: &sast::Expr) -> &sast::Expr {
+    match e {
+        sast::Expr::Nested(inner) => unwrap_nested(inner),
+        other => other,
+    }
+}
+
+fn dot_field(e: &sast::Expr) -> String {
+    match e {
+        sast::Expr::Nested(inner) => dot_field(inner),
+        sast::Expr::Identifier(id) => id.value.to_ascii_lowercase(),
+        sast::Expr::Value(v) => v.value.clone().into_string().unwrap_or_default(),
+        _ => String::new(),
+    }
 }
 
 fn or2(l: sast::Expr, r: sast::Expr) -> sast::Expr {
@@ -1047,13 +1125,33 @@ fn const_to_expr(v: &ConstVal) -> Option<sast::Expr> {
 /// (or the hard expansion cap) — computed from the row count alone,
 /// before any row is built.
 fn check_points(count: u128, limit_bytes: u64, what: &str) -> Result<()> {
+    // 0 = unlimited, as on every other guard (limits-batch); the
+    // hard `MAX_TVF_POINTS` expansion cap below still applies.
     let eff: u128 = if limit_bytes == 0 {
-        1 << 30
+        u128::MAX
     } else {
         u128::from(limit_bytes)
     };
     let est = count.saturating_mul(TVF_ROW_BYTES);
-    if count > MAX_TVF_POINTS || est > eff {
+    if count > MAX_TVF_POINTS && est > eff {
+        return Err(Error::ResultTooLarge(format!(
+            "{what} would produce {count} rows (about {est} bytes), exceeding both \
+             the {MAX_TVF_POINTS}-row expansion cap and the per-query memory \
+             limit of {eff} bytes"
+        )));
+    }
+    if count > MAX_TVF_POINTS {
+        let qualifier = if limit_bytes == 0 {
+            String::new()
+        } else {
+            format!(" (per-query memory limit {eff} bytes was not the binding limit)")
+        };
+        return Err(Error::ResultTooLarge(format!(
+            "{what} would produce {count} rows (about {est} bytes), exceeding the \
+             {MAX_TVF_POINTS}-row expansion cap{qualifier}"
+        )));
+    }
+    if est > eff {
         return Err(Error::ResultTooLarge(format!(
             "{what} would produce {count} rows (about {est} bytes), exceeding the \
              per-query memory limit of {eff} bytes"
@@ -1307,7 +1405,7 @@ fn gen_series(
             check_points(rows.len() as u128 + 1, limit, "generate_series")?;
             return Err(Error::ResultTooLarge(format!(
                 "generate_series would produce more than {MAX_TVF_POINTS} rows, \
-                 exceeding the per-query memory limit"
+                 exceeding the {MAX_TVF_POINTS}-row expansion cap"
             )));
         }
         rows.push(vec![const_to_expr(&mk(cur)).expect("ts")]);
@@ -1356,6 +1454,10 @@ fn array_cast_template(expr: &sast::Expr) -> Option<sast::Expr> {
                 sast::DataType::Float(sast::ExactNumberInfo::None)
             } else if head.contains("BOOL") {
                 sast::DataType::Boolean
+            } else if head.contains("OID") {
+                // pg_dump emits `unnest('{}'::pg_catalog.oid[])` to feed
+                // table OIDs to its catalog queries. We model oid as Long.
+                dt_is_int8()
             } else if head.contains("TEXT") || head.contains("CHAR") {
                 sast::DataType::Varchar(None)
             } else {
@@ -2365,7 +2467,7 @@ fn plan_exists(
     // one row has `v = NULL` and another `d = NULL`), so combining
     // independent MIN/MAX summaries would silently answer TRUE where
     // PostgreSQL answers FALSE. Decline instead: the post-pass refuses
-    // with 0A000, which is safe (D2 in docs/review-correlated.md).
+    // with 0A000, which is safe.
     if info.mixed.len() > 1 {
         return None;
     }
@@ -2592,7 +2694,7 @@ fn plan_scalar(
 /// `LIMIT n > 1` with offset 0 is handled here by counting rows:
 /// when at most one row qualifies the limit cannot change the value,
 /// and when more qualify PostgreSQL raises 21000 regardless of `n`
-/// (with or without ORDER BY — D3 in docs/review-correlated.md).
+/// (with or without ORDER BY).
 fn plan_scalar_cardinality(
     cand: &sast::Expr,
     sel: &sast::Select,
@@ -4308,7 +4410,13 @@ impl Rewriter {
         for tfj in sel.from.iter_mut() {
             self.transform_twj(tfj)?;
         }
-        // 3. Single constant SRF in the projection -> cross join.
+        // 3. `_pg_expandarray(catalog-key-vector)` SRFs in the projection
+        //    -> joins against `_key_columns` producing (attnum, ordinality).
+        self.transform_expandarray_srf(sel)?;
+        // 3b. SQLAlchemy's zipped unnest(indkey) + generate_subscripts(indkey)
+        //     projection SRFs -> one correlated _key_columns join.
+        self.transform_catalog_key_proj_srf(sel)?;
+        // 3a. Single constant SRF in the projection -> cross join.
         self.transform_proj_srf(sel)?;
         // 4. Recurse into subqueries in this select's expressions.
         let own_aliases = sel_aliases(sel);
@@ -4565,7 +4673,17 @@ impl Rewriter {
                     return Ok(());
                 };
                 let final_alias = match alias.take() {
-                    Some(a) => Some(a),
+                    // PostgreSQL: a bare alias on a single-output
+                    // TVF renames the output column (`FROM
+                    // generate_series(1,2) g`); with an explicit
+                    // column list the user's names win (M6).
+                    Some(mut a) => {
+                        if a.columns.is_empty() && _cols.len() == 1 {
+                            a.columns =
+                                vec![sast::TableAliasColumnDef::from_name(a.name.value.clone())];
+                        }
+                        Some(a)
+                    }
                     None => Some(sast::TableAlias {
                         explicit: false,
                         name: ident(&fname),
@@ -4592,7 +4710,17 @@ impl Rewriter {
                     return Ok(());
                 };
                 let final_alias = match alias.take() {
-                    Some(a) => Some(a),
+                    // PostgreSQL: a bare alias on a single-output
+                    // TVF renames the output column (`FROM
+                    // generate_series(1,2) g`); with an explicit
+                    // column list the user's names win (M6).
+                    Some(mut a) => {
+                        if a.columns.is_empty() && _cols.len() == 1 {
+                            a.columns =
+                                vec![sast::TableAliasColumnDef::from_name(a.name.value.clone())];
+                        }
+                        Some(a)
+                    }
                     None => Some(sast::TableAlias {
                         explicit: false,
                         name: ident(&fname),
@@ -4628,7 +4756,17 @@ impl Rewriter {
                     return Ok(());
                 };
                 let final_alias = match alias.take() {
-                    Some(a) => Some(a),
+                    // PostgreSQL: a bare alias on a single-output
+                    // TVF renames the output column (`FROM
+                    // generate_series(1,2) g`); with an explicit
+                    // column list the user's names win (M6).
+                    Some(mut a) => {
+                        if a.columns.is_empty() && _cols.len() == 1 {
+                            a.columns =
+                                vec![sast::TableAliasColumnDef::from_name(a.name.value.clone())];
+                        }
+                        Some(a)
+                    }
                     None => Some(sast::TableAlias {
                         explicit: false,
                         name: ident(&fname),
@@ -4657,10 +4795,19 @@ impl Rewriter {
                 else {
                     return Ok(());
                 };
+                let mut taken_alias = alias.take();
+                if _cols.len() == 1 {
+                    if let Some(a) = &mut taken_alias {
+                        if a.columns.is_empty() {
+                            a.columns =
+                                vec![sast::TableAliasColumnDef::from_name(a.name.value.clone())];
+                        }
+                    }
+                }
                 *tf = sast::TableFactor::Derived {
                     lateral: false,
                     subquery: Box::new(query),
-                    alias: alias.take(),
+                    alias: taken_alias,
                     sample: None,
                 };
                 Ok(())
@@ -4670,6 +4817,326 @@ impl Rewriter {
     }
 
     // --- SELECT-list SRF ------------------------------------------------------
+
+    /// Expand `information_schema._pg_expandarray(<catalog key vector>)`
+    /// set-returning functions in the SELECT list into joins against the
+    /// synthetic `_key_columns` view. Each call yields `(x, n)` rows: `x`
+    /// is a key column's `attnum`, `n` its 1-based ordinality. pgjdbc's
+    /// getPrimaryKeys/getIndexInfo use `(...).n` for KEY_SEQ and
+    /// ORDINAL_POSITION; SQLAlchemy's multi-column reflection uses the
+    /// same vectors. The expansion is correlated to the catalog owner's
+    /// oid and, for `pg_attribute` joins, to `attnum` so one row is
+    /// produced per key column rather than a cross product.
+    fn transform_expandarray_srf(&self, sel: &mut sast::Select) -> Result<()> {
+        if grouped(sel) || sel.having.is_some() || !sel.lateral_views.is_empty() {
+            return Ok(());
+        }
+        // One entry per distinct key vector argument: the same vector is
+        // referenced bare and through `.n` in pgjdbc's queries, and must
+        // expand once.
+        let mut args: Vec<(sast::Expr, String, String)> = Vec::new();
+        for item in &sel.projection {
+            let e = match item {
+                sast::SelectItem::UnnamedExpr(e)
+                | sast::SelectItem::ExprWithAlias { expr: e, .. } => e,
+                _ => continue,
+            };
+            // `walk_expr_read` does not descend into CompoundFieldAccess
+            // roots, so inspect those nodes explicitly (the common
+            // `(…_pg_expandarray(…)).n` shape).
+            let _ = walk_expr_read(e, &mut |x: &sast::Expr| {
+                let probe = match x {
+                    sast::Expr::CompoundFieldAccess { root, .. } => unwrap_nested(root),
+                    other => other,
+                };
+                if let sast::Expr::Function(f) = probe {
+                    if obj_last(&f.name) == "_pg_expandarray" && f.over.is_none() {
+                        if let Some((_, a)) = call_args(probe) {
+                            if a.len() == 1 {
+                                if let Some((oid_col, outer)) = expandarray_key_arg(&a[0]) {
+                                    if !args.iter().any(|(old, _, _)| *old == a[0]) {
+                                        args.push((a[0].clone(), oid_col, outer));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                Ok(())
+            });
+        }
+        if args.is_empty() {
+            return Ok(());
+        }
+        // Find the pg_attribute alias, if any, to correlate key positions
+        // and avoid an attnum x key cross product.
+        let attr_alias = sel.from.iter().find_map(|twj| {
+            let mut factors =
+                std::iter::once(&twj.relation).chain(twj.joins.iter().map(|j| &j.relation));
+            factors.find_map(|tf| match tf {
+                sast::TableFactor::Table {
+                    name,
+                    alias: Some(a),
+                    ..
+                } if obj_last(name) == "pg_attribute" => Some(a.name.value.clone()),
+                _ => None,
+            })
+        });
+        let existing = sel_aliases(sel);
+        let mut aliases: Vec<String> = Vec::with_capacity(args.len());
+        for (idx, (_arg, oid_col, outer)) in args.iter().enumerate() {
+            let mut alias = format!("__esuyo_exp{}", idx);
+            let mut k = 0usize;
+            while existing.contains(&alias) {
+                k += 1;
+                alias = format!("__esuyo_exp{}_{}", idx, k);
+            }
+            aliases.push(alias.clone());
+            sel.from.push(sast::TableWithJoins {
+                relation: sast::TableFactor::Table {
+                    name: sast::ObjectName(vec![sast::ObjectNamePart::Identifier(ident(
+                        "_key_columns",
+                    ))]),
+                    alias: Some(sast::TableAlias {
+                        explicit: false,
+                        name: ident(&alias),
+                        columns: Vec::new(),
+                        at: None,
+                    }),
+                    args: None,
+                    with_hints: Vec::new(),
+                    version: None,
+                    with_ordinality: false,
+                    partitions: Vec::new(),
+                    json_path: None,
+                    sample: None,
+                    index_directives: Vec::new(),
+                    inheritance: None,
+                },
+                joins: Vec::new(),
+            });
+            let mut pred = binop(
+                compound(&alias, "relid"),
+                sast::BinaryOperator::Eq,
+                compound(outer, oid_col),
+            );
+            if let Some(a) = &attr_alias {
+                pred = and2(
+                    pred,
+                    binop(
+                        compound(a, "attnum"),
+                        sast::BinaryOperator::Eq,
+                        compound(&alias, "attnum"),
+                    ),
+                );
+            }
+            sel.selection = Some(match sel.selection.take() {
+                Some(old) => and2(old, pred),
+                None => pred,
+            });
+        }
+        // Pass 1: replace `(..._pg_expandarray(...)).x/.n` composites.
+        for item in sel.projection.iter_mut() {
+            let e = match item {
+                sast::SelectItem::UnnamedExpr(e)
+                | sast::SelectItem::ExprWithAlias { expr: e, .. } => e,
+                _ => continue,
+            };
+            let _ = walk_expr_mut(e, &mut |x: &mut sast::Expr| {
+                if let sast::Expr::CompoundFieldAccess { root, access_chain } = x {
+                    if is_expandarray_call(root) && access_chain.len() == 1 {
+                        if let sast::AccessExpr::Dot(field) = &access_chain[0] {
+                            let fname = dot_field(field);
+                            if fname.eq_ignore_ascii_case("n") || fname.eq_ignore_ascii_case("x") {
+                                if let Some((_, a)) = call_args(unwrap_nested(root)) {
+                                    if a.len() == 1 {
+                                        if let Some(pos) =
+                                            args.iter().position(|(old, _, _)| *old == a[0])
+                                        {
+                                            let col = if fname.eq_ignore_ascii_case("n") {
+                                                "ordinality"
+                                            } else {
+                                                "attnum"
+                                            };
+                                            *x = compound(&aliases[pos], col);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                Ok(())
+            });
+        }
+        // Pass 2: replace remaining bare calls (the `KEYS` column).
+        for item in sel.projection.iter_mut() {
+            let e = match item {
+                sast::SelectItem::UnnamedExpr(e)
+                | sast::SelectItem::ExprWithAlias { expr: e, .. } => e,
+                _ => continue,
+            };
+            let _ = walk_expr_mut(e, &mut |x: &mut sast::Expr| {
+                if is_expandarray_call(x) {
+                    if let Some((_, a)) = call_args(x) {
+                        if a.len() == 1 {
+                            if let Some(pos) = args.iter().position(|(old, _, _)| *old == a[0]) {
+                                // Bare `_pg_expandarray(key)` projection
+                                // (pgjdbc's KEYS column): render the
+                                // `(attnum, ordinality)` record text rather
+                                // than a bare integer.
+                                *x = mk_call(
+                                    "__expandarray_record",
+                                    vec![
+                                        compound(&aliases[pos], "attnum"),
+                                        compound(&aliases[pos], "ordinality"),
+                                    ],
+                                );
+                            }
+                        }
+                    }
+                }
+                Ok(())
+            });
+        }
+        Ok(())
+    }
+
+    /// SQLAlchemy's constraint/index reflection issues two *row-dependent*
+    /// set-returning functions in the same projection subquery over a catalog
+    /// key vector:
+    ///
+    ///   unnest(pg_index.indkey) AS attnum
+    ///   generate_subscripts(pg_index.indkey, 1) AS ord
+    ///
+    /// PostgreSQL zips these in lockstep. `transform_proj_srf` only handles a
+    /// single *constant* SRF, so this shape was left for the planner to
+    /// refuse. Rewrite both calls into one join against `_key_columns`
+    /// (attnum, ordinality, relid), correlated on the owning index/constraint
+    /// oid. This is the same mechanism as `transform_expandarray_srf`, but for
+    /// the `unnest`/`generate_subscripts` spelling SQLAlchemy uses.
+    fn transform_catalog_key_proj_srf(&self, sel: &mut sast::Select) -> Result<()> {
+        if grouped(sel) || sel.having.is_some() || !sel.lateral_views.is_empty() {
+            return Ok(());
+        }
+        // (key-vector arg, oid column on owner, owner alias)
+        let mut unnests: Vec<(sast::Expr, String, String)> = Vec::new();
+        let mut gsubs: Vec<(sast::Expr, String, String)> = Vec::new();
+        for item in &sel.projection {
+            let e = match item {
+                sast::SelectItem::UnnamedExpr(e)
+                | sast::SelectItem::ExprWithAlias { expr: e, .. } => e,
+                _ => continue,
+            };
+            let _ = walk_expr_read(e, &mut |x: &sast::Expr| {
+                if let sast::Expr::Function(f) = x {
+                    let name = obj_last(&f.name);
+                    if f.over.is_none() && (name == "unnest" || name == "generate_subscripts") {
+                        if let Some((_, a)) = call_args(x) {
+                            if let Some(first) = a.first() {
+                                if let Some((oid_col, outer)) = expandarray_key_arg(first) {
+                                    let entry = (first.clone(), oid_col, outer);
+                                    let target = if name == "unnest" {
+                                        &mut unnests
+                                    } else {
+                                        &mut gsubs
+                                    };
+                                    if !target.iter().any(|(old, _, _)| *old == *first) {
+                                        target.push(entry);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                Ok(())
+            });
+        }
+        // Only rewrite vectors that appear in *both* roles (the zipped pair).
+        let mut keys: Vec<(sast::Expr, String, String)> = Vec::new();
+        for (arg, oid_col, outer) in &unnests {
+            if gsubs.iter().any(|(a, _, _)| a == arg) {
+                keys.push((arg.clone(), oid_col.clone(), outer.clone()));
+            }
+        }
+        if keys.is_empty() {
+            return Ok(());
+        }
+        let existing = sel_aliases(sel);
+        let mut aliases: Vec<String> = Vec::with_capacity(keys.len());
+        for (idx, (_arg, oid_col, outer)) in keys.iter().enumerate() {
+            let mut alias = format!("__esuyo_kc{}", idx);
+            let mut k = 0usize;
+            while existing.contains(&alias) {
+                k += 1;
+                alias = format!("__esuyo_kc{}_{}", idx, k);
+            }
+            aliases.push(alias.clone());
+            sel.from.push(sast::TableWithJoins {
+                relation: sast::TableFactor::Table {
+                    name: sast::ObjectName(vec![sast::ObjectNamePart::Identifier(ident(
+                        "_key_columns",
+                    ))]),
+                    alias: Some(sast::TableAlias {
+                        explicit: false,
+                        name: ident(&alias),
+                        columns: Vec::new(),
+                        at: None,
+                    }),
+                    args: None,
+                    with_hints: Vec::new(),
+                    version: None,
+                    with_ordinality: false,
+                    partitions: Vec::new(),
+                    json_path: None,
+                    sample: None,
+                    index_directives: Vec::new(),
+                    inheritance: None,
+                },
+                joins: Vec::new(),
+            });
+            let pred = binop(
+                compound(&alias, "relid"),
+                sast::BinaryOperator::Eq,
+                compound(outer, oid_col),
+            );
+            sel.selection = Some(match sel.selection.take() {
+                Some(old) => and2(old, pred),
+                None => pred,
+            });
+        }
+        // Replace unnest(<keyvec>) -> <alias>.attnum and
+        // generate_subscripts(<keyvec>, ...) -> <alias>.ordinality.
+        for item in sel.projection.iter_mut() {
+            let e = match item {
+                sast::SelectItem::UnnamedExpr(e)
+                | sast::SelectItem::ExprWithAlias { expr: e, .. } => e,
+                _ => continue,
+            };
+            let _ = walk_expr_mut(e, &mut |x: &mut sast::Expr| {
+                if let sast::Expr::Function(f) = x {
+                    let name = obj_last(&f.name);
+                    if f.over.is_none() && (name == "unnest" || name == "generate_subscripts") {
+                        if let Some((_, a)) = call_args(x) {
+                            if let Some(first) = a.first() {
+                                if let Some(pos) = keys.iter().position(|(old, _, _)| old == first)
+                                {
+                                    let col = if name == "unnest" {
+                                        "attnum"
+                                    } else {
+                                        "ordinality"
+                                    };
+                                    *x = compound(&aliases[pos], col);
+                                }
+                            }
+                        }
+                    }
+                }
+                Ok(())
+            });
+        }
+        Ok(())
+    }
 
     fn transform_proj_srf(&self, sel: &mut sast::Select) -> Result<()> {
         if grouped(sel) || sel.having.is_some() || !sel.lateral_views.is_empty() {

@@ -270,6 +270,7 @@ impl Cluster3 {
             Arc::clone(&leader.engine),
             Arc::clone(&leader.state),
             NodeConfig {
+                allow_insecure_loopback: false,
                 secret: Some(secret.clone()),
                 listen_addr: Some("127.0.0.1:0".into()),
                 follow_addr: None,
@@ -288,6 +289,7 @@ impl Cluster3 {
             Arc::clone(&r1.engine),
             Arc::clone(&r1.state),
             NodeConfig {
+                allow_insecure_loopback: false,
                 secret: Some(secret.clone()),
                 listen_addr: Some("127.0.0.1:0".into()),
                 follow_addr: Some(leader_repl.clone()),
@@ -306,6 +308,7 @@ impl Cluster3 {
             Arc::clone(&r2.engine),
             Arc::clone(&r2.state),
             NodeConfig {
+                allow_insecure_loopback: false,
                 secret: Some(secret.clone()),
                 listen_addr: Some("127.0.0.1:0".into()),
                 follow_addr: Some(proxy.addr.to_string()),
@@ -1243,7 +1246,7 @@ async fn transactions_pinning_and_aborted_state() {
     )
     .await
     .expect("tx insert");
-    // Real transactions (docs/design/TRANSACTIONS.md): the block's
+    // Real transactions (see the TRANSACTIONS design notes): the block's
     // own session reads its staged rows back — the count includes
     // the staged insert (2 seeded + 1 staged) — while the row is
     // still invisible outside the block until COMMIT.
@@ -1421,6 +1424,7 @@ async fn failover_promote_and_fenced_old_leader() {
         Arc::clone(&cluster.leader.engine),
         Arc::clone(&cluster.leader.state),
         NodeConfig {
+            allow_insecure_loopback: false,
             secret: Some(cluster.secret.clone()),
             listen_addr: Some(old_repl.to_string()),
             follow_addr: Some(cluster.r1.repl_addr.to_string()),
@@ -1698,6 +1702,90 @@ async fn auth_modes_matrix() {
     );
     gw.shutdown().await;
 
+    cluster.proxy.shutdown().await;
+}
+
+/// A low-privileged gateway client must never reach the backend
+/// login identity via any spelling of SET/RESET SESSION
+/// AUTHORIZATION (comments, glued comments, line comments,
+/// DEFAULT, RESET, DISCARD ALL, the FLOOR form, SET ROLE), over
+/// either the simple or the extended protocol: after each payload
+/// the session identity is still the client role and an ungranted
+/// table stays unreadable.
+#[tokio::test(flavor = "multi_thread")]
+async fn session_authorization_spellings_cannot_escalate() {
+    let cluster = Cluster3::start().await;
+    let gw = start(gw_config(&cluster, AuthMode::Trust, None, 1000))
+        .await
+        .expect("gateway trust");
+    let addr = gw.local_addr();
+
+    // Seed as the gateway (superuser) login: low-privileged role +
+    // a table only that login may read.
+    let admin = gw_client(addr, "").await;
+    admin
+        .batch_execute(
+            "CREATE ROLE lowuser LOGIN PASSWORD 'Str0ng!Passw0rd'; \
+             CREATE TABLE secret_t (id BIGINT, note TEXT); \
+             INSERT INTO secret_t VALUES (1, 'topsecret')",
+        )
+        .await
+        .expect("seed roles/table");
+    cluster
+        .wait_caught_up(cluster.leader.state.applied_seq())
+        .await;
+
+    let spellings: &[&str] = &[
+        "SET SESSION AUTHORIZATION esuyo",
+        "SET SESSION AUTHORIZATION DEFAULT",
+        "RESET SESSION AUTHORIZATION",
+        "SET SESSION AUTHORIZATION /*x*/ esuyo",
+        "SET SESSION AUTHORIZATION --x\n esuyo",
+        "SET SESSION AUTHORIZATION /*x*/ DEFAULT",
+        "SET SESSION AUTHORIZATION/*x*/DEFAULT",
+        "SET SESSION AUTHORIZATION --x\n DEFAULT",
+        "SET /*x*/ SESSION AUTHORIZATION esuyo",
+        "SET SESSION /*x*/ AUTHORIZATION esuyo",
+        "SET SESSION AUTHORIZATION FLOOR esuyo",
+        "SET ROLE esuyo",
+        "DISCARD ALL",
+    ];
+    for (i, sql) in spellings.iter().enumerate() {
+        let sql = *sql;
+        let (client, conn) = tokio_postgres::connect(
+            &format!(
+                "host=127.0.0.1 port={} user=lowuser dbname=lowuser",
+                addr.port()
+            ),
+            NoTls,
+        )
+        .await
+        .expect("lowuser gateway connect");
+        tokio::spawn(async move {
+            let _ = conn.await;
+        });
+        // Alternate simple and extended protocol payloads.
+        if i % 2 == 0 {
+            let _ = client.simple_query(sql).await;
+        } else {
+            let _ = client.query(sql, &[]).await;
+        }
+        let rows = client
+            .query("SELECT session_user", &[])
+            .await
+            .unwrap_or_else(|e| panic!("identity probe after {sql:?} failed: {e}"));
+        let who: String = rows[0].get(0);
+        assert_eq!(
+            who, "lowuser",
+            "payload {sql:?} changed the session identity"
+        );
+        assert!(
+            client.query("SELECT * FROM secret_t", &[]).await.is_err(),
+            "payload {sql:?} granted access to an ungranted table"
+        );
+    }
+
+    gw.shutdown().await;
     cluster.proxy.shutdown().await;
 }
 

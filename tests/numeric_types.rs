@@ -1,5 +1,5 @@
 //! NUMERIC fixed tiers (F8/F16) + Decimal (task N3, design
-//! `docs/design/NUMERIC-TYPES.md` §15): PG parity for assignment
+//! the NUMERIC-TYPES design notes): PG parity for assignment
 //! rounding/overflow, cast-created exact arithmetic and division
 //! scale, aggregates, same-scale scan predicates, ALTER execution
 //! is covered in `tests/schema_alter.rs` / `tests/sql_engine.rs`,
@@ -47,6 +47,52 @@ fn both_backends<F: Fn(&Engine)>(f: F) {
 
 fn dec(s: &str) -> Value {
     Value::Numeric(Decimal::parse(s).expect("decimal literal"))
+}
+
+/// P2 regression: exact-numeric group keys run the typed aggregate
+/// path — F8 coefficients pack exactly, F16 coefficients key by
+/// value, and materialised decimals group by value across scales
+/// (`1.0` and `1.00` are one group).
+#[test]
+fn numeric_grouping_is_by_value_in_typed_path() {
+    both_backends(|engine| {
+        ok(
+            engine,
+            "CREATE TABLE g (ts TIMESTAMP, id LONG, a NUMERIC(10,2), b NUMERIC(38,4))",
+        );
+        ok(
+            engine,
+            "INSERT INTO g VALUES \
+             ('2026-01-01 00:00:00', 1, 1.50, 10.0000), \
+             ('2026-01-01 01:00:00', 2, 1.50, 10.0000), \
+             ('2026-01-01 02:00:00', 3, 2.50, 20.0000), \
+             ('2026-01-01 03:00:00', 4, NULL, NULL)",
+        );
+        assert_eq!(
+            text_rows(engine, "SELECT a, count(*) FROM g GROUP BY a ORDER BY a"),
+            vec![
+                vec![some("1.50"), some("2")],
+                vec![some("2.50"), some("1")],
+                vec![None, some("1")],
+            ]
+        );
+        assert_eq!(
+            text_rows(engine, "SELECT b, count(*) FROM g GROUP BY b ORDER BY b"),
+            vec![
+                vec![some("10.0000"), some("2")],
+                vec![some("20.0000"), some("1")],
+                vec![None, some("1")],
+            ]
+        );
+        // Cross-scale materialised decimals: one value, one group.
+        let got = text_rows(
+            engine,
+            "SELECT CASE WHEN id = 1 THEN 1.0 ELSE 1.00 END AS v, count(*) \
+             FROM g WHERE id <= 2 GROUP BY v",
+        );
+        assert_eq!(got.len(), 1, "1.0 and 1.00 must share a group: {got:?}");
+        assert_eq!(got[0][1].as_deref(), Some("2"));
+    });
 }
 
 /// CREATE/INSERT/SELECT for F8 `numeric(10,2)` and F16
