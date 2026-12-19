@@ -437,6 +437,166 @@ fn build_using_plans(
     Ok(plans)
 }
 
+/// whether a fill expression is constant for
+/// the whole ALTER statement — no column references, no aggregates,
+/// windows or subqueries, and no per-row volatile functions. The
+/// statement-stable volatiles `now()` / `statement_timestamp()` read
+/// the chunk `now_ns`, so they are constant here; `random()`,
+/// `clock_timestamp()`, `nextval()`, … are not. Statement-constant
+/// fills (the common `DEFAULT TIMESTAMP '...'` into a timestamptz
+/// column that deliberately keeps as an expression default so
+/// the *inserting* session's zone applies to future rows) evaluate
+/// ONCE with the ALTER statement's zone/now and repeat the bytes —
+/// pristine main's `Fill` shape — instead of re-reading every old
+/// column and re-evaluating per chunk. GENERATED expressions over
+/// columns return false and keep the per-row path.
+fn fill_expr_statement_constant(expr: &crate::sql::expr::Expr) -> bool {
+    use crate::sql::expr::Expr;
+    if !crate::sql::constraints::distinct_column_exprs(expr).is_empty() {
+        return false;
+    }
+    let mut stack: Vec<&Expr> = vec![expr];
+    while let Some(e) = stack.pop() {
+        match e {
+            Expr::Function { name, args, .. } => {
+                if crate::sql::plan::is_volatile_function(name)
+                    && !matches!(
+                        name.to_ascii_lowercase().as_str(),
+                        "now" | "statement_timestamp"
+                    )
+                {
+                    return false;
+                }
+                stack.extend(args.iter());
+            }
+            Expr::Literal(_) | Expr::Default => {}
+            Expr::Column { .. }
+            | Expr::Aggregate { .. }
+            | Expr::Window { .. }
+            | Expr::ScalarSubquery { .. }
+            | Expr::InSubquery { .. }
+            | Expr::AnyAllSubquery { .. }
+            | Expr::Exists { .. } => return false,
+            Expr::Unary { expr, .. }
+            | Expr::IsNull { expr, .. }
+            | Expr::Cast { expr, .. }
+            | Expr::Extract { expr, .. } => stack.push(expr),
+            Expr::Binary { left, right, .. } | Expr::IsDistinctFrom { left, right, .. } => {
+                stack.push(left);
+                stack.push(right);
+            }
+            Expr::InList { expr, list, .. } => {
+                stack.push(expr);
+                stack.extend(list.iter());
+            }
+            Expr::Between {
+                expr, low, high, ..
+            } => {
+                stack.push(expr);
+                stack.push(low);
+                stack.push(high);
+            }
+            Expr::Like { expr, pattern, .. } => {
+                stack.push(expr);
+                stack.push(pattern);
+            }
+            Expr::Case {
+                operand,
+                whens,
+                else_result,
+                ..
+            } => {
+                if let Some(op) = operand {
+                    stack.push(op);
+                }
+                for (cond, val) in whens {
+                    stack.push(cond);
+                    stack.push(val);
+                }
+                if let Some(els) = else_result {
+                    stack.push(els);
+                }
+            }
+            Expr::StrictNull { args, body, .. } => {
+                for a in args {
+                    stack.push(a);
+                }
+                stack.push(body);
+            }
+        }
+    }
+    true
+}
+
+/// leader-resolved literal text for a statement-constant
+/// temporal ADD COLUMN fill (see [`fill_expr_statement_constant`]).
+/// The ALTER op ships this text instead of the original expression,
+/// so a follower replaying the record materialises the SAME stored
+/// ns the leader filled — follower apply runs on threads whose
+/// session zone/now differ from the leader's, and re-evaluating
+/// `TIMESTAMP '...'` / `now()` there produced different instants
+/// (measured: leader 16:00Z vs follower 12:00Z for a New York
+/// fill). The schema default for FUTURE inserts keeps the original
+/// expression text (registered separately in plan.rs), so per-session
+/// zone semantics for later inserts are unchanged. Returns `None`
+/// for non-temporal defs, non-constant fills, evaluation errors and
+/// out-of-range instants — callers keep the original expression.
+pub(crate) fn resolved_temporal_fill_literal(
+    def: &ColumnDef,
+    expr_text: &str,
+    planner: &crate::Engine,
+    dict: &SymSnapshot,
+    now_ns: i64,
+) -> Option<String> {
+    if def.ty != ColumnType::Timestamp {
+        return None;
+    }
+    let planned = crate::sql::constraints::plan_default_expr(planner, expr_text).ok()?;
+    if !fill_expr_statement_constant(&planned) {
+        return None;
+    }
+    let chunk = ChunkView {
+        base_row: 0,
+        deleted: None,
+        slices: Vec::new(),
+        len: 1,
+        dict,
+        now_ns,
+    };
+    let vec = eval_expr(&planned, &chunk).ok()?;
+    let v = vec.get_value(0, dict);
+    let raw = RawScalar::from_value_typed(&v, planned.ty());
+    let mut col = empty_column_for_def(def);
+    push_typed(&mut col, def, &raw).ok()?;
+    let ColumnData::Timestamp(vals) = col else {
+        return None;
+    };
+    let ns = vals[0];
+    if ns == crate::types::TIMESTAMP_NULL {
+        return Some("NULL".to_string());
+    }
+    // Only in-range years round-trip through the text renderers.
+    crate::sql::value::date_of_timestamp_ns(ns).ok()?;
+    if def.is_timestamptz() {
+        Some(format!(
+            "TIMESTAMPTZ '{}+00'",
+            crate::sql::value::format_timestamp_ns_precision(ns, 9)
+        ))
+    } else if def.is_date() {
+        Some(format!("DATE '{}'", crate::sql::value::format_date_ns(ns)))
+    } else if def.is_time() {
+        let tod =
+            crate::sql::value::format_timestamp_ns_precision(ns.rem_euclid(86_400_000_000_000), 9);
+        let time = tod.split(' ').nth(1)?;
+        Some(format!("TIME '{time}'"))
+    } else {
+        Some(format!(
+            "TIMESTAMP '{}'",
+            crate::sql::value::format_timestamp_ns_precision(ns, 9)
+        ))
+    }
+}
+
 /// Per-row fill expressions for ADD COLUMN with a volatile DEFAULT or
 /// a GENERATED ALWAYS AS (...) STORED clause, planned once per ALTER
 /// over the pre-ALTER schema.
@@ -1978,7 +2138,29 @@ fn append_converted_range(
                     final_def.name
                 ))
             })?;
+            // statement-constant fill — evaluate once under
+            // this statement's zone/now and repeat the row bytes,
+            // exactly the per-row path's value for every row.
+            if !final_def.is_variable_numeric() && fill_expr_statement_constant(expr) {
+                let now_ns = crate::sql::exec::wall_now_ns();
+                let chunk = ChunkView {
+                    base_row: 0,
+                    deleted: None,
+                    slices: Vec::new(),
+                    len: 1,
+                    dict: &ctx.dict,
+                    now_ns,
+                };
+                let vec = eval_expr(expr, &chunk)?;
+                let v = vec.get_value(0, &ctx.dict);
+                let raw = RawScalar::from_value_typed(&v, expr.ty());
+                let mut col = empty_column_for_def(final_def);
+                push_typed(&mut col, final_def, &raw)?;
+                let row = column_data_to_bytes(&col, &ctx.interner)?;
+                return write_repeated(out, &row, count);
+            }
             let now_ns = crate::sql::exec::wall_now_ns();
+            let src_ty = expr.ty();
             let mut pos = start;
             let end = start + count;
             while pos < end {
@@ -2003,9 +2185,10 @@ fn append_converted_range(
                 let mut col = empty_column_for_def(final_def);
                 for i in 0..n {
                     let v = vec.get_value(i, &ctx.dict);
-                    let raw = RawScalar::from_value(&v);
+                    let raw = RawScalar::from_value_typed(&v, src_ty);
                     push_typed(&mut col, final_def, &raw)?;
                 }
+
                 let bytes = column_data_to_bytes(&col, &ctx.interner)?;
                 out.write_all(&bytes)?;
                 pos += n;
@@ -2064,6 +2247,7 @@ fn append_converted_range(
                 .and_then(|_| using_plans.get(&final_def.id))
             {
                 // USING: evaluate chunk-wise over the old generation.
+                let src_ty = expr.ty();
                 let mut pos = start;
                 let end = start + count;
                 while pos < end {
@@ -2093,7 +2277,7 @@ fn append_converted_range(
                     let mut col = empty_column_for_def(final_def);
                     for i in 0..n {
                         let v = vec.get_value(i, &ctx.dict);
-                        let raw = RawScalar::from_value(&v);
+                        let raw = RawScalar::from_value_typed(&v, src_ty);
                         push_typed(&mut col, final_def, &raw)?;
                     }
                     let bytes = column_data_to_bytes(&col, &ctx.interner)?;
@@ -2158,39 +2342,64 @@ fn variable_values_for_range(
                     final_def.name
                 ))
             })?;
-            let now_ns = crate::sql::exec::wall_now_ns();
-            let mut pos = start;
-            let end = start + count;
-            while pos < end {
-                let n = CHUNK_ROWS.min(end - pos);
-                let mut chunks: Vec<TypedChunk> = Vec::with_capacity(old_schema.len());
-                for c in old_schema {
-                    chunks.push(read_typed_range(&live_dir.join(&c.name), c, pos, n)?);
-                }
-                let slices: Vec<Option<ChunkCol<'_>>> = chunks
-                    .iter()
-                    .map(|tc| Some(ChunkCol::Storage(tc.as_slice())))
-                    .collect();
+            // statement-constant fill — evaluate once and
+            // repeat the value (see `append_converted_range`).
+            if fill_expr_statement_constant(expr) {
+                let now_ns = crate::sql::exec::wall_now_ns();
                 let chunk = ChunkView {
                     base_row: 0,
                     deleted: None,
-                    slices,
-                    len: n,
+                    slices: Vec::new(),
+                    len: 1,
                     dict: &ctx.dict,
                     now_ns,
                 };
                 let vec = eval_expr(expr, &chunk)?;
+                let v = vec.get_value(0, &ctx.dict);
+                let raw = RawScalar::from_value_typed(&v, expr.ty());
                 let mut col = ColumnData::NumericVar(Vec::new());
-                for i in 0..n {
-                    let v = vec.get_value(i, &ctx.dict);
-                    let raw = RawScalar::from_value(&v);
-                    push_typed(&mut col, final_def, &raw)?;
-                }
+                push_typed(&mut col, final_def, &raw)?;
                 let ColumnData::NumericVar(values) = col else {
                     unreachable!("variable target builds a NumericVar column")
                 };
-                out.extend(values);
-                pos += n;
+                let value = values.into_iter().next().unwrap_or(None);
+                out.extend(std::iter::repeat_n(value, count));
+            } else {
+                let now_ns = crate::sql::exec::wall_now_ns();
+                let src_ty = expr.ty();
+                let mut pos = start;
+                let end = start + count;
+                while pos < end {
+                    let n = CHUNK_ROWS.min(end - pos);
+                    let mut chunks: Vec<TypedChunk> = Vec::with_capacity(old_schema.len());
+                    for c in old_schema {
+                        chunks.push(read_typed_range(&live_dir.join(&c.name), c, pos, n)?);
+                    }
+                    let slices: Vec<Option<ChunkCol<'_>>> = chunks
+                        .iter()
+                        .map(|tc| Some(ChunkCol::Storage(tc.as_slice())))
+                        .collect();
+                    let chunk = ChunkView {
+                        base_row: 0,
+                        deleted: None,
+                        slices,
+                        len: n,
+                        dict: &ctx.dict,
+                        now_ns,
+                    };
+                    let vec = eval_expr(expr, &chunk)?;
+                    let mut col = ColumnData::NumericVar(Vec::new());
+                    for i in 0..n {
+                        let v = vec.get_value(i, &ctx.dict);
+                        let raw = RawScalar::from_value_typed(&v, src_ty);
+                        push_typed(&mut col, final_def, &raw)?;
+                    }
+                    let ColumnData::NumericVar(values) = col else {
+                        unreachable!("variable target builds a NumericVar column")
+                    };
+                    out.extend(values);
+                    pos += n;
+                }
             }
         }
         ColAction::Fill { default } => {
@@ -2235,6 +2444,7 @@ fn variable_values_for_range(
                 .as_ref()
                 .and_then(|_| using_plans.get(&final_def.id))
             {
+                let src_ty = expr.ty();
                 let mut pos = start;
                 let end = start + count;
                 while pos < end {
@@ -2261,7 +2471,7 @@ fn variable_values_for_range(
                     let mut col = ColumnData::NumericVar(Vec::new());
                     for i in 0..n {
                         let v = vec.get_value(i, &ctx.dict);
-                        let raw = RawScalar::from_value(&v);
+                        let raw = RawScalar::from_value_typed(&v, src_ty);
                         push_typed(&mut col, final_def, &raw)?;
                     }
                     let ColumnData::NumericVar(values) = col else {
@@ -3295,7 +3505,7 @@ fn sql_text_references_identifier(text: &str, name: &str) -> bool {
 
 /// Refuse an ALTER that would strand a live UPDATE overlay (UPDATE
 /// design §4.6): a patched column that is dropped, retyped, copied
-/// over (`COPY ... TO` it), copied FROM (`COPY ... FROM` it — the
+/// over (`COPY... TO` it), copied FROM (`COPY... FROM` it — the
 /// build reads raw base bytes, so the copy would resurrect stale
 /// values), renamed, or referenced by a retype `USING` expression
 /// (same raw-read problem) cannot keep its sparse cells meaningful
@@ -3541,7 +3751,10 @@ fn publish_and_swap(
     // Constraint state is keyed by stable column ids and survives
     // the handle swap (ALTER that changes it republishes afterwards).
     new_handle.set_enforcement_state(old_handle.enforcement());
-    engine.swap_table_handle(&spec.table, new_handle);
+    // `_gate` above holds old_handle's publish write guard; retire the
+    // superseded handle through the pre-gated variant so `mark_retired`
+    // does not re-acquire the same non-reentrant gate and self-deadlock.
+    engine.swap_table_handle_pregated(&spec.table, new_handle, old_handle);
     Ok(())
 }
 
@@ -3964,34 +4177,55 @@ fn transform_mem_partitions(
                     })?;
                     let now_ns = crate::sql::exec::wall_now_ns();
                     let mut accumulated = empty_column_for_def(fdef);
-                    let mut pos = 0usize;
-                    while pos < n {
-                        let len = CHUNK_ROWS.min(n - pos);
-                        let range = pos..pos + len;
-                        let slices: Vec<Option<ChunkCol<'_>>> = cols
-                            .iter()
-                            .map(|c| {
-                                Some(ChunkCol::Storage(crate::sql::expr::sub_slice(
-                                    c.as_slice(),
-                                    range.clone(),
-                                )))
-                            })
-                            .collect();
+                    // statement-constant fill — evaluate
+                    // once and push the same value per row (see
+                    // `append_converted_range`).
+                    if fill_expr_statement_constant(expr) {
                         let chunk = ChunkView {
                             base_row: 0,
                             deleted: None,
-                            slices,
-                            len,
+                            slices: Vec::new(),
+                            len: 1,
                             dict: &ctx.dict,
                             now_ns,
                         };
                         let vec = eval_expr(expr, &chunk)?;
-                        for i in 0..len {
-                            let v = vec.get_value(i, &ctx.dict);
-                            let raw = RawScalar::from_value(&v);
+                        let v = vec.get_value(0, &ctx.dict);
+                        let raw = RawScalar::from_value_typed(&v, expr.ty());
+                        for _ in 0..n {
                             push_typed(&mut accumulated, fdef, &raw)?;
                         }
-                        pos += len;
+                    } else {
+                        let src_ty = expr.ty();
+                        let mut pos = 0usize;
+                        while pos < n {
+                            let len = CHUNK_ROWS.min(n - pos);
+                            let range = pos..pos + len;
+                            let slices: Vec<Option<ChunkCol<'_>>> = cols
+                                .iter()
+                                .map(|c| {
+                                    Some(ChunkCol::Storage(crate::sql::expr::sub_slice(
+                                        c.as_slice(),
+                                        range.clone(),
+                                    )))
+                                })
+                                .collect();
+                            let chunk = ChunkView {
+                                base_row: 0,
+                                deleted: None,
+                                slices,
+                                len,
+                                dict: &ctx.dict,
+                                now_ns,
+                            };
+                            let vec = eval_expr(expr, &chunk)?;
+                            for i in 0..len {
+                                let v = vec.get_value(i, &ctx.dict);
+                                let raw = RawScalar::from_value_typed(&v, src_ty);
+                                push_typed(&mut accumulated, fdef, &raw)?;
+                            }
+                            pos += len;
+                        }
                     }
                     crate::sql::catalog::data_to_mem_columns(
                         std::slice::from_ref(fdef),
@@ -4020,6 +4254,7 @@ fn transform_mem_partitions(
                     // the §8.4 cast matrix and typmod (task N7).
                     if let Some(expr) = using_sql.as_ref().and_then(|_| using_plans.get(&fdef.id)) {
                         let mut accumulated = empty_column_for_def(fdef);
+                        let src_ty = expr.ty();
                         let mut pos = 0usize;
                         while pos < n {
                             let len = CHUNK_ROWS.min(n - pos);
@@ -4046,7 +4281,7 @@ fn transform_mem_partitions(
                             let vec = eval_expr(expr, &chunk)?;
                             for i in 0..len {
                                 let v = vec.get_value(i, &ctx.dict);
-                                let raw = RawScalar::from_value(&v);
+                                let raw = RawScalar::from_value_typed(&v, src_ty);
                                 push_typed(&mut accumulated, fdef, &raw)?;
                             }
                             pos += len;
@@ -4752,7 +4987,7 @@ pub(crate) fn repair_partitions_fs(
 }
 
 // ---------------------------------------------------------------------------
-// Standalone journals (.tx/alter-<txid>, .tx/rename-<txid>) + recovery
+// Standalone journals (.tx/alter-<txid>,.tx/rename-<txid>) + recovery
 // ---------------------------------------------------------------------------
 
 fn journal_path(root: &Path, prefix: &str, txid: u64) -> PathBuf {
@@ -5322,5 +5557,55 @@ mod tombstone_carry_tests {
             vec![vec![Some("1".into()), None], vec![Some("2".into()), None],],
             "ALTER published exactly once, rows intact"
         );
+    }
+}
+
+#[cfg(test)]
+mod fill_constant_tests {
+    use super::*;
+    use crate::sql::expr::Expr;
+    use crate::sql::value::Value;
+
+    fn func(name: &str, args: Vec<Expr>) -> Expr {
+        Expr::Function {
+            name: name.to_string(),
+            args,
+            ty: crate::sql::value::SqlType::Timestamp,
+        }
+    }
+
+    /// only statement-constant fills may take the
+    /// evaluate-once path; generated/per-row expressions must not.
+    #[test]
+    fn fill_expr_statement_constant_classification() {
+        let lit = Expr::Literal(Value::Timestamp(1_717_000_000_000_000_000));
+        assert!(fill_expr_statement_constant(&lit));
+        assert!(fill_expr_statement_constant(&func("now", vec![])));
+        assert!(fill_expr_statement_constant(&func(
+            "statement_timestamp",
+            vec![]
+        )));
+        assert!(!fill_expr_statement_constant(&func("random", vec![])));
+        assert!(!fill_expr_statement_constant(&func(
+            "clock_timestamp",
+            vec![]
+        )));
+        assert!(!fill_expr_statement_constant(&func(
+            "nextval",
+            vec![Expr::Literal(Value::Text("s".to_string())),]
+        )));
+        let col = Expr::Column {
+            idx: 0,
+            name: "x".to_string(),
+            ty: crate::sql::value::SqlType::Timestamp,
+        };
+        assert!(!fill_expr_statement_constant(&col));
+        // Volatile nested under a cast/arithmetic still disqualifies:
+        // walkers that only peek at the top node would wrongly pass.
+        let nested = Expr::Cast {
+            expr: Box::new(func("random", vec![])),
+            target: crate::sql::value::SqlType::Timestamp,
+        };
+        assert!(!fill_expr_statement_constant(&nested));
     }
 }

@@ -383,7 +383,7 @@ impl crate::Engine {
                     ty: item.expr.ty(),
                 })
                 .collect(),
-            // `DELETE ... RETURNING` also produces rows. Describe (the
+            // `DELETE... RETURNING` also produces rows. Describe (the
             // extended protocol's portal/statement description) derives
             // its RowDescription from these columns; without them a
             // parameterized DELETE RETURNING sends DataRow without a
@@ -487,6 +487,7 @@ impl crate::Engine {
         token: Option<std::sync::Arc<crate::sql::CancelToken>>,
     ) -> Result<QueryResult> {
         super::cancel::check_token(token.as_deref())?;
+        self.maybe_matview_auto_refresh(sql);
         if let Some(r) = self.try_role_statement(sql, token.as_deref()) {
             return r;
         }
@@ -851,6 +852,11 @@ fn gather_named_users(engine: &crate::Engine, names: &[String]) -> Vec<UserInfo>
                 oid: fnv1a_oid(n),
                 schema: handle.schema().to_vec(),
                 row_count: 0,
+                is_matview: engine.matview_def(n).is_some(),
+                populated: engine
+                    .matview_def(n)
+                    .as_ref()
+                    .is_none_or(|def| def.populated),
             })
         })
         .collect()
@@ -1242,6 +1248,24 @@ pub(crate) fn placeholder_count(stmt: &sast::Statement) -> usize {
                 if let Some(src) = &ins.source {
                     count_query(src, st);
                 }
+                // placeholders in ON CONFLICT DO UPDATE
+                // SET/WHERE count toward the bind total too.
+                if let Some(sast::OnInsert::OnConflict(oc)) = &ins.on {
+                    if let sast::OnConflictAction::DoUpdate(du) = &oc.action {
+                        for a in &du.assignments {
+                            count_expr(&a.value, st);
+                        }
+                        if let Some(sel) = &du.selection {
+                            count_expr(sel, st);
+                        }
+                    }
+                    if let Some(sast::ConflictTarget::Columns {
+                        predicate: Some(p), ..
+                    }) = &oc.conflict_target
+                    {
+                        count_expr(p, st);
+                    }
+                }
                 if let Some(ret) = &ins.returning {
                     for item in ret {
                         match item {
@@ -1352,6 +1376,25 @@ fn substitute_params(
                 sast::Statement::Insert(ins) => {
                     if let Some(src) = &mut ins.source {
                         self.query(src)?;
+                    }
+                    // ON CONFLICT DO UPDATE SET/WHERE may bind
+                    // parameters too; without this descent they reach
+                    // the planner as bare placeholders.
+                    if let Some(sast::OnInsert::OnConflict(oc)) = &mut ins.on {
+                        if let sast::OnConflictAction::DoUpdate(du) = &mut oc.action {
+                            for a in &mut du.assignments {
+                                self.expr(&mut a.value)?;
+                            }
+                            if let Some(sel) = &mut du.selection {
+                                self.expr(sel)?;
+                            }
+                        }
+                        if let Some(sast::ConflictTarget::Columns {
+                            predicate: Some(p), ..
+                        }) = &mut oc.conflict_target
+                        {
+                            self.expr(p)?;
+                        }
                     }
                     if let Some(ret) = &mut ins.returning {
                         for item in ret.iter_mut() {
@@ -3151,8 +3194,8 @@ pub(crate) fn rewrite_lock_clause_strengths(sql: &str) -> String {
 /// and then chokes on `UPDATE`. For every `SELECT` scope that has
 /// a top-level locking clause and no top-level `FROM` (including
 /// scalar subqueries), insert a dummy one-row FROM source before
-/// the first clause keyword (`SELECT 1 FROM (SELECT 1 AS ...) AS
-/// ... FOR UPDATE`). The dummy source contributes no locked table
+/// the first clause keyword (`SELECT 1 FROM (SELECT 1 AS...) AS
+///... FOR UPDATE`). The dummy source contributes no locked table
 /// (lock acquisition resolves real tables only) and cannot be
 /// referenced by the FROM-less projection. Set operations are left
 /// unchanged (locking clauses on them are rejected at plan time).
@@ -3972,7 +4015,7 @@ fn try_window_exclude_rewrite(
             _ => return None,
         }
     };
-    // Named-window definition (`WINDOW w AS (... EXCLUDE ...)`):
+    // Named-window definition (`WINDOW w AS (... EXCLUDE...)`):
     // the innermost `name AS (` paren is above any OVER paren (or
     // there is none). Encode the exclusion into the definition
     // name and rename references; the planner decodes the suffix
@@ -4007,7 +4050,7 @@ fn try_window_exclude_rewrite(
     let mut open_pos = find_open(close_pos)?;
     let name_start_of = |open: usize| -> usize {
         // Skip any whitespace between the name and its '(' (e.g.
-        // `FILTER (WHERE ...)`), then walk back over the possibly
+        // `FILTER (WHERE...)`), then walk back over the possibly
         // schema-qualified name.
         let mut s = open;
         while s > 0 && bytes[s - 1].is_ascii_whitespace() {
@@ -4031,7 +4074,7 @@ fn try_window_exclude_rewrite(
     };
     let mut fn_start = name_start_of(open_pos);
     if last_component(fn_start, open_pos) == "filter" {
-        // `count(*) FILTER (WHERE ...) OVER (...)`: wrap from the
+        // `count(*) FILTER (WHERE...) OVER (...)`: wrap from the
         // aggregate call whose parens precede FILTER.
         let mut k = fn_start;
         while k > 0 && bytes[k - 1].is_ascii_whitespace() {
@@ -4461,7 +4504,7 @@ fn tf_walk_tf(tf: &mut sast::TableFactor) {
 // inner-only conjuncts and `inner = outer` equalities is rewritten to a
 // LEFT JOIN against a derived table built from the subquery with the
 // correlated conjuncts removed; equality columns are projected from the
-// derived table and matched in the JOIN ... ON. The subquery expression
+// derived table and matched in the JOIN... ON. The subquery expression
 // becomes a qualified derived column (scalar) or
 // `__pg_exists IS [NOT] NULL` (EXISTS). Uncorrelated subqueries are left
 // alone (the
@@ -5787,9 +5830,9 @@ fn rewrite_expr(
             }
         }
     }
-    // `ARRAY(SELECT ...)` (psql parses this as a function call with a
+    // `ARRAY(SELECT...)` (psql parses this as a function call with a
     // subquery argument): describe queries use it inside
-    // `array_to_string(ARRAY(SELECT ...), ...)` over catalog stubs
+    // `array_to_string(ARRAY(SELECT...),...)` over catalog stubs
     // (column privileges, policies, toast options, event-trigger
     // tags) whose real result is an empty array. We have no array
     // subquery evaluation, so degrade to NULL — `array_to_string`
@@ -5837,7 +5880,7 @@ fn rewrite_expr(
         }
     }
     // pgjdbc getTypeInfo shape:
-    //   ... AND (t.typrelid = 0 OR (SELECT c.relkind = 'c'
+    //  ... AND (t.typrelid = 0 OR (SELECT c.relkind = 'c'
     //        FROM pg_catalog.pg_class c WHERE c.oid = t.typrelid))
     // Correlated scalar subqueries are unsupported by the planner. Every
     // row of our virtual pg_type has typrelid = 0 (base types only, no
@@ -6873,7 +6916,7 @@ where
 {
     // Iterative post-order (Finding 8): recursion here used to
     // overflow the stack on long flat operator chains such as
-    // `x = 1 AND x = 1 AND ...`.
+    // `x = 1 AND x = 1 AND...`.
     enum Frame<'a> {
         Enter(&'a sast::Expr, usize, usize),
         Exit(&'a sast::Expr),
@@ -6926,7 +6969,7 @@ pub(crate) fn validate_expr_depth(stmt: &sast::Statement) -> Result<()> {
 // Token-level pre-parse shape bound (review2, Finding 2).
 //
 // `validate_expr_depth` above runs on the AST, but sqlparser builds
-// the whole tree first: a 100k-term flat `x = 1 AND x = 1 AND ...`
+// the whole tree first: a 100k-term flat `x = 1 AND x = 1 AND...`
 // chain parses into a deep left-spined tree whose recursive
 // drop/clone/Display aborts the process before validation can run.
 // The scanner below walks the SQL *text* with an explicit heap stack
@@ -6985,7 +7028,7 @@ struct ShapeFrame {
     values: Vec<usize>,
     values_max: usize,
     ops: Vec<ShapeOp>,
-    /// Pending prefix operators (`NOT`, unary `-`, ...) awaiting the
+    /// Pending prefix operators (`NOT`, unary `-`,...) awaiting the
     /// next operand; each adds one depth level to it.
     prefix: usize,
     /// Deepest completed segment in this frame (comma/clause
@@ -7460,7 +7503,7 @@ fn shape_word(
             return shape_binary(f, 4, None);
         }
         if shape_is(text, "not") {
-            // `NOT IN/LIKE/BETWEEN ...` (next token handled as the
+            // `NOT IN/LIKE/BETWEEN...` (next token handled as the
             // operator) or a `NOT NULL` constraint: either way the
             // NOT itself does not nest an operand here.
             return Ok(());
@@ -8664,7 +8707,7 @@ where
 {
     // Iterative post-order traversal (Finding 8): the recursive form
     // overflowed the stack on long flat operator chains such as
-    // `x = 1 AND x = 1 AND ...`, because every level carried a large
+    // `x = 1 AND x = 1 AND...`, because every level carried a large
     // debug frame for the full `Expr` match. Children are processed
     // before their parent, exactly as the recursive form did.
     //
@@ -9140,7 +9183,7 @@ fn tf_is_catalog_only(tf: &sast::TableFactor) -> bool {
 }
 
 /// `query_is_catalog_only`, plus subqueries with no FROM relations at
-/// all (`ARRAY(SELECT 1)`, `ARRAY(SELECT 'x' WHERE ...)`) count as
+/// all (`ARRAY(SELECT 1)`, `ARRAY(SELECT 'x' WHERE...)`) count as
 /// catalog-only: they name no relation, so erasing them cannot hide
 /// a user-table read (nested expression subqueries naming user
 /// tables are caught separately by the caller's text scan).
@@ -9249,7 +9292,7 @@ fn collect_cte_defs_query(q: &sast::Query, out: &mut Vec<(String, sast::Query)>)
     // expressions. The R8 version called walk_query_read over every
     // expression of every statement just to find WITH clauses inside
     // expression subqueries — a second full AST walk per statement
-    // (measured +31.6% on multi-row INSERT ... VALUES, scaling with
+    // (measured +31.6% on multi-row INSERT... VALUES, scaling with
     // the number of value expressions). CTEs defined inside an
     // expression subquery cannot be referenced from outside it, and
     // inside it the ARRAY gate's own checks apply: the subquery-local
@@ -9259,7 +9302,7 @@ fn collect_cte_defs_query(q: &sast::Query, out: &mut Vec<(String, sast::Query)>)
     // WITH clauses (query/CTE bodies, set-operation arms, FROM
     // derived tables), which is exactly the set of CTE names an
     // ARRAY subquery in this statement can reference by name. For
-    // statements without WITH (plain INSERT ... VALUES, simple
+    // statements without WITH (plain INSERT... VALUES, simple
     // SELECT/UPDATE/DELETE) this costs one structural pass over the
     // FROM tree and collects nothing — no expression visits at all.
 }
@@ -9559,7 +9602,7 @@ fn nul() -> Value {
 
 /// SQL literal rendering of a column default for
 /// `pg_attribute.attmissingval` / `information_schema.columns
-/// .column_default` (design §4.9): booleans bare, numbers bare
+///.column_default` (design §4.9): booleans bare, numbers bare
 /// (float specials quoted, as PG renders them), symbols and
 /// timestamps single-quoted (embedded quotes doubled).
 fn render_column_default(default: &ColumnDefault) -> String {
@@ -9714,6 +9757,12 @@ struct UserInfo {
     oid: i64,
     schema: Vec<ColumnDef>,
     row_count: usize,
+    /// Catalog entry is a materialized view's storage table
+    /// (pg_class relkind 'm', pg_matviews row).
+    is_matview: bool,
+    /// pg_class.relispopulated: false for a WITH NO DATA materialized
+    /// view, true for every other relation kind.
+    populated: bool,
 }
 
 fn gather_users(engine: &crate::Engine, with_stats: bool) -> Vec<UserInfo> {
@@ -9724,40 +9773,56 @@ fn gather_users(engine: &crate::Engine, with_stats: bool) -> Vec<UserInfo> {
         };
         catalog
             .iter()
-            .filter(|(k, _)| !is_virtual_name(k.as_str()))
+            .filter(|(k, _)| {
+                !is_virtual_name(k.as_str()) && !super::matview::is_matview_staging(k.as_str())
+            })
             .map(|(k, v)| (k.clone(), std::sync::Arc::clone(v)))
             .collect()
     };
     let oid_map = assign_user_oids(&snapshot.iter().map(|(n, _)| n.clone()).collect::<Vec<_>>());
     snapshot
         .into_iter()
-        .map(|(_key, handle)| UserInfo {
-            // `n_live_tup` is a logical estimate: undo the correction from
-            // rolled-back non-tx DML while the physical row
-            // count still reflects those applied statements.
-            // `with_stats=false` (parameter-type inference on the
-            // per-Parse hot path) skips `row_count_total`, which on
-            // disk tables opens a snapshot per date partition —
-            // milliseconds of file I/O per parameterized statement.
-            // Inference only needs names/schemas; the catalog
-            // builder keeps real counts.
-            row_count: {
-                if with_stats {
-                    let adj = handle.table_stats().live_adjust();
-                    let live = handle.row_count_total() as i64 + adj;
-                    live.max(0) as usize
-                } else {
-                    0
-                }
-            },
-            schema: handle.schema().to_vec(),
-            // The catalog key is lowercased; the handle keeps the exact
-            // spelling (quoted mixed-case identifiers retain their case).
-            oid: oid_map
-                .get(&handle.name().to_ascii_lowercase())
-                .copied()
-                .unwrap_or(0),
-            name: handle.name().to_string(),
+        .map(|(key, handle)| {
+            // Materialized views: the catalog key is the logical
+            // name while the handle still carries the staging
+            // physical name — catalogs must show the logical name.
+            // `def.name` preserves quoted/mixed-case spelling.
+            let mv_def = engine.matview_def(&key);
+            let is_matview = mv_def.is_some();
+            let name = match &mv_def {
+                Some(def) => def.name.clone(),
+                None => handle.name().to_string(),
+            };
+            UserInfo {
+                // `n_live_tup` is a logical estimate: undo the correction from
+                // rolled-back non-tx DML while the physical row
+                // count reflects those applied statements.
+                // `with_stats=false` (parameter-type inference on the
+                // per-Parse hot path) skips `row_count_total`, which on
+                // disk tables opens a snapshot per date partition —
+                // milliseconds of file I/O per parameterized statement.
+                // Inference only needs names/schemas; the catalog
+                // builder keeps real counts.
+                row_count: {
+                    if with_stats {
+                        let adj = handle.table_stats().live_adjust();
+                        let live = handle.row_count_total() as i64 + adj;
+                        live.max(0) as usize
+                    } else {
+                        0
+                    }
+                },
+                schema: handle.schema().to_vec(),
+                // The catalog key is lowercased; the handle keeps the exact
+                // spelling (quoted mixed-case identifiers retain their case).
+                oid: oid_map
+                    .get(&name.to_ascii_lowercase())
+                    .copied()
+                    .unwrap_or(0),
+                name,
+                is_matview,
+                populated: mv_def.as_ref().is_none_or(|def| def.populated),
+            }
         })
         .collect()
 }
@@ -11298,6 +11363,7 @@ fn build_virtual_defs(engine: &crate::Engine, users: &[UserInfo]) -> Vec<VDef> {
         kind: &'static str,
         schema: Vec<ColumnDef>,
         rows: usize,
+        populated: bool,
     }
     let mut rels: Vec<RelInfo> = users
         .iter()
@@ -11305,9 +11371,10 @@ fn build_virtual_defs(engine: &crate::Engine, users: &[UserInfo]) -> Vec<VDef> {
             name: u.name.clone(),
             oid: u.oid,
             namespace: NS_PUBLIC,
-            kind: "r",
+            kind: if u.is_matview { "m" } else { "r" },
             schema: u.schema.clone(),
             rows: u.row_count,
+            populated: u.populated,
         })
         .collect();
     // SERIAL columns are real sequences: they appear in pg_class with
@@ -11324,6 +11391,7 @@ fn build_virtual_defs(engine: &crate::Engine, users: &[UserInfo]) -> Vec<VDef> {
                 col("is_called", ColumnType::Bool),
             ],
             rows: usize::from(q.last_value.is_some()),
+            populated: true,
         });
     }
     // PRIMARY KEY / UNIQUE backing indexes (relkind 'i'). psql `\di`,
@@ -11341,6 +11409,7 @@ fn build_virtual_defs(engine: &crate::Engine, users: &[UserInfo]) -> Vec<VDef> {
             kind: "i",
             schema,
             rows: 0,
+            populated: true,
         });
     }
     // Secondary indexes (CREATE INDEX, relkind 'i'): psql `\di`,
@@ -11358,6 +11427,7 @@ fn build_virtual_defs(engine: &crate::Engine, users: &[UserInfo]) -> Vec<VDef> {
             kind: "i",
             schema,
             rows: 0,
+            populated: true,
         });
     }
     // User views created by CREATE VIEW (relkind 'v'). They are queryable
@@ -11384,6 +11454,7 @@ fn build_virtual_defs(engine: &crate::Engine, users: &[UserInfo]) -> Vec<VDef> {
             kind: "v",
             schema,
             rows: 0,
+            populated: true,
         });
     }
     for vname in all_virtual_names() {
@@ -11401,6 +11472,7 @@ fn build_virtual_defs(engine: &crate::Engine, users: &[UserInfo]) -> Vec<VDef> {
             kind: if info { "v" } else { "r" },
             schema: virtual_schema(vname),
             rows: 0,
+            populated: true,
         });
     }
     // info-schema relations themselves, in their schema
@@ -11412,6 +11484,7 @@ fn build_virtual_defs(engine: &crate::Engine, users: &[UserInfo]) -> Vec<VDef> {
             kind: "v",
             schema: virtual_schema(vname),
             rows: 0,
+            populated: true,
         });
     }
 
@@ -11534,7 +11607,7 @@ fn build_virtual_defs(engine: &crate::Engine, users: &[UserInfo]) -> Vec<VDef> {
                     boolean(false),
                     lng(0),
                     lng(0),
-                    boolean(true),
+                    boolean(r.populated),
                     txt("d"),
                     boolean(false),
                     lng(0),
@@ -12753,6 +12826,7 @@ fn build_virtual_defs(engine: &crate::Engine, users: &[UserInfo]) -> Vec<VDef> {
         ],
         users
             .iter()
+            .filter(|u| !u.is_matview)
             .map(|u| {
                 vec![
                     txt("public"),
@@ -12763,6 +12837,35 @@ fn build_virtual_defs(engine: &crate::Engine, users: &[UserInfo]) -> Vec<VDef> {
                     boolean(false),
                     boolean(false),
                     boolean(false),
+                ]
+            })
+            .collect(),
+    ));
+
+    // --- pg_matviews rows ---
+    defs.push((
+        "pg_matviews".into(),
+        vec![
+            col("schemaname", ColumnType::Symbol),
+            col("matviewname", ColumnType::Symbol),
+            col("matviewowner", ColumnType::Symbol),
+            col("tablespace", ColumnType::Symbol),
+            col("hasindexes", ColumnType::Bool),
+            col("ispopulated", ColumnType::Bool),
+            col("definition", ColumnType::Symbol),
+        ],
+        engine
+            .all_matview_defs()
+            .iter()
+            .map(|d| {
+                vec![
+                    txt("public"),
+                    txt(&d.name),
+                    txt("esuyo"),
+                    nul(),
+                    boolean(indexed_tables.contains(&d.name)),
+                    boolean(d.populated),
+                    txt(&d.query_sql),
                 ]
             })
             .collect(),
@@ -12829,13 +12932,20 @@ fn build_virtual_defs(engine: &crate::Engine, users: &[UserInfo]) -> Vec<VDef> {
                 txt("esuyo"),
                 txt("public"),
                 txt(&u.name),
-                txt("BASE TABLE"),
+                // esuyo extension: PostgreSQL omits matviews here;
+                // we list them (not insertable) so tools see the
+                // relation exists. See USER-GUIDE.
+                txt(if u.is_matview {
+                    "MATERIALIZED VIEW"
+                } else {
+                    "BASE TABLE"
+                }),
                 nul(),
                 nul(),
                 nul(),
                 nul(),
                 nul(),
-                txt("YES"),
+                txt(if u.is_matview { "NO" } else { "YES" }),
                 txt("NO"),
                 nul(),
             ]
@@ -13333,6 +13443,119 @@ fn build_virtual_defs(engine: &crate::Engine, users: &[UserInfo]) -> Vec<VDef> {
             compat_view_schema("pg_stat_user_indexes").expect("schema"),
             stat_rows,
         ));
+    }
+
+    // --- pg_depend ------------------------------------------------------
+    // Relation-level dependency rows: views and materialized views
+    // depend on the source relations named by their defining queries;
+    // backing/secondary indexes and constraints depend on their table.
+    // `classid`/`refclassid` use the PostgreSQL catalog oids (1259 =
+    // pg_class, 2606 = pg_constraint).
+    {
+        const PG_CLASS_OID: i64 = 1259;
+        const PG_CONSTRAINT_OID: i64 = 2606;
+        let relation_oid = |name: &str| -> Option<i64> {
+            if let Some(u) = users.iter().find(|u| u.name == name) {
+                return Some(u.oid);
+            }
+            if let Some(u) = users.iter().find(|u| u.name.eq_ignore_ascii_case(name)) {
+                return Some(u.oid);
+            }
+            let vnames = engine.view_names();
+            if let Some(v) = vnames.iter().find(|v| v.as_str() == name) {
+                return Some(view_oid(v));
+            }
+            vnames
+                .iter()
+                .find(|v| v.eq_ignore_ascii_case(name))
+                .map(|v| view_oid(v))
+        };
+        let mut dep_rows: Vec<Vec<Value>> = Vec::new();
+        let mut push_dep =
+            |classid: i64, objid: i64, refclassid: i64, refobjid: i64, deptype: &str| {
+                if objid == 0 || refobjid == 0 || objid == refobjid {
+                    return;
+                }
+                dep_rows.push(vec![
+                    lng(classid),
+                    lng(objid),
+                    lng(0),
+                    lng(refclassid),
+                    lng(refobjid),
+                    lng(0),
+                    txt(deptype),
+                ]);
+            };
+        for vname in engine.view_names() {
+            let objid = view_oid(&vname);
+            for src in engine.view_sources(&vname) {
+                if let Some(refobjid) = relation_oid(&src) {
+                    push_dep(PG_CLASS_OID, objid, PG_CLASS_OID, refobjid, "n");
+                }
+            }
+        }
+        for def in engine.all_matview_defs() {
+            let Some(objid) = relation_oid(&def.name) else {
+                continue;
+            };
+            for src in &def.sources {
+                if let Some(refobjid) = relation_oid(src) {
+                    push_dep(PG_CLASS_OID, objid, PG_CLASS_OID, refobjid, "n");
+                }
+            }
+        }
+        for c in &index_constraints {
+            let idx_oid = index_oid_of(c);
+            if let Some(refobjid) = relation_oid(&c.table) {
+                push_dep(PG_CLASS_OID, idx_oid, PG_CLASS_OID, refobjid, "a");
+            }
+        }
+        for index in sec_indexes.iter() {
+            if let Some(refobjid) = relation_oid(&index.def.table) {
+                push_dep(PG_CLASS_OID, sec_oid_of(index), PG_CLASS_OID, refobjid, "a");
+            }
+        }
+        for (i, c) in constraints.iter().enumerate() {
+            if let Some(refobjid) = relation_oid(&c.table) {
+                push_dep(
+                    PG_CONSTRAINT_OID,
+                    400_000 + i as i64,
+                    PG_CLASS_OID,
+                    refobjid,
+                    "a",
+                );
+            }
+        }
+        defs.push((
+            "pg_depend".into(),
+            vec![
+                col("classid", ColumnType::Long),
+                col("objid", ColumnType::Long),
+                col("objsubid", ColumnType::Long),
+                col("refclassid", ColumnType::Long),
+                col("refobjid", ColumnType::Long),
+                col("refobjsubid", ColumnType::Long),
+                col("deptype", ColumnType::Symbol),
+            ],
+            dep_rows,
+        ));
+    }
+
+    // Definitions for pg_get_viewdef (psql `\d+ <view|matview>` joins
+    // pg_class.oid and asks for the definition by oid). Published under
+    // the same oids the pg_class rows carry.
+    for def in engine.all_matview_defs() {
+        if let Some(u) = users
+            .iter()
+            .find(|u| u.name.eq_ignore_ascii_case(&def.name))
+        {
+            super::catalog_meta::set_definition(u.oid, def.query_sql.clone());
+        }
+    }
+    for vname in engine.view_names() {
+        if let Some(sql) = engine.view_query(&vname) {
+            super::catalog_meta::set_definition(view_oid(&vname), sql);
+        }
     }
 
     // --- empty catalog/view stubs -------------------------------------
@@ -14470,7 +14693,7 @@ mod tests {
         validate_sql_text_shape(&sql).expect("literal/comment junk must not count");
         let esc = format!("SELECT E'\\\\' || '{junk}'");
         validate_sql_text_shape(&esc).expect("E-string junk must not count");
-        // ...but the same tokens as real operators/nesting reject.
+        //...but the same tokens as real operators/nesting reject.
         let and_chain = format!(
             "SELECT x FROM t WHERE {}",
             "x = 1 AND ".repeat(5000) + "x = 1"
@@ -15396,7 +15619,7 @@ mod tests {
         let e = crate::Engine::in_memory();
         e.execute("CREATE TABLE t (ts TIMESTAMP, id LONG PRIMARY KEY, v LONG)")
             .expect("create");
-        // Same-select (expandarray).n / .x (getIndexInfo
+        // Same-select (expandarray).n /.x (getIndexInfo
         // ORDINAL_POSITION).
         let rows = rows_of(
             &e,

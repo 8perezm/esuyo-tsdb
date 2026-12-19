@@ -63,11 +63,11 @@ pub(crate) struct SubscribeSpec {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct CopySpec {
     pub table: String,
-    /// `COPY (SELECT ...) TO STDOUT`: the inner query text. `None` for
+    /// `COPY (SELECT...) TO STDOUT`: the inner query text. `None` for
     /// the plain `COPY table TO STDOUT` form. Only `TO STDOUT` is parsed
     /// here; FROM STDIN with a query is invalid in PostgreSQL too.
     pub query: Option<String>,
-    /// Server-side file path from `COPY ... FROM '<path>'` / `TO '<path>'`.
+    /// Server-side file path from `COPY... FROM '<path>'` / `TO '<path>'`.
     /// `None` for the STDIN/STDOUT forms. Enabled only when the server was
     /// started with `--copy-dir`; see `pg::copy_file`.
     pub file_path: Option<String>,
@@ -305,7 +305,7 @@ fn parse_option_value_word(cur: &mut SpecCursor<'_>) -> Option<String> {
     cur.word()
 }
 
-/// Consume a parenthesised `( ... )` group at the cursor and return
+/// Consume a parenthesised `(... )` group at the cursor and return
 /// the inner text verbatim. Single/double quotes (with doubling) and
 /// nested parentheses are respected, so `WHERE x IN (1, 2)` and a
 /// quoted `')'` round-trip unchanged.
@@ -878,6 +878,21 @@ pub(crate) struct CopyInState {
     /// Sub-timer inside `parse_ns`: time in `builder.push_row`
     /// (typed conversion + column pushes) vs frame splitting.
     push_ns: u64,
+    /// session zone resolved once per COPY statement (lazily
+    /// on first timestamptz text field) for `push_row_fields`
+    /// pre-parsing. A session zone cannot change mid-COPY (the
+    /// session is busy streaming), so one resolution is exact.
+    zone: Option<crate::sql::tz::Zone>,
+    /// number of timestamptz target columns (precomputed in
+    /// `new`); ≥2 selects the error-context-preserving capture in
+    /// `push_row_fields` without any per-row scan.
+    tstz_def_count: usize,
+    /// decided ONCE per COPY statement: text-format COPY
+    /// into a table with a timestamptz column needs the
+    /// `push_row_fields` pre-parse; binary COPY fields arrive
+    /// already typed (kind == target kind), so the loop is skipped
+    /// wholesale instead of variant-matching every field per row.
+    preparse_tstz_text: bool,
 }
 
 use std::sync::Arc;
@@ -984,6 +999,13 @@ impl CopyInState {
         stage_limit: Option<u64>,
         memory_limit: Option<u64>,
     ) -> Result<Self, crate::Error> {
+        // Materialized views refuse COPY FROM (42809), like INSERT.
+        if engine.matview_exists(&spec.table) {
+            return Err(crate::Error::WrongObjectType(format!(
+                "relation {:?} is a materialized view; COPY FROM is refused — use REFRESH MATERIALIZED VIEW {}",
+                spec.table, spec.table
+            )));
+        }
         // Synchronous mode/role gate (design §3.4): a follower or
         // read-only engine fails here, before CopyInResponse.
         // `memory_limit` is the handler-resolved per-statement
@@ -1013,6 +1035,8 @@ impl CopyInState {
                 trailer_bytes: 0,
             }),
         };
+        let tstz_def_count = target_defs.iter().filter(|d| d.is_timestamptz()).count();
+        let preparse_tstz_text = spec.format != CopyFormat::Binary && tstz_def_count > 0;
         Ok(CopyInState {
             spec,
             handle,
@@ -1034,6 +1058,9 @@ impl CopyInState {
             parse_ns: 0,
             flush_ns: 0,
             push_ns: 0,
+            zone: None,
+            tstz_def_count,
+            preparse_tstz_text,
         })
     }
 
@@ -1394,7 +1421,7 @@ fn copy_line_context(state: &CopyInState, fields: &[RawScalar<'_>]) -> String {
     joined
 }
 
-fn push_row_fields(state: &mut CopyInState, fields: &[RawScalar<'_>]) -> Result<(), ErrorInfo> {
+fn push_row_fields(state: &mut CopyInState, fields: &mut [RawScalar<'_>]) -> Result<(), ErrorInfo> {
     if fields.len() != state.target_defs.len() {
         let (msg, column) = if fields.len() < state.target_defs.len() {
             let idx = fields.len();
@@ -1405,6 +1432,59 @@ fn push_row_fields(state: &mut CopyInState, fields: &[RawScalar<'_>]) -> Result<
         };
         let line = copy_line_context(state, fields);
         return Err(located_copy_err(state, &data_err(msg), column, Some(&line)));
+    }
+    // (COPY lazy zone + single parse): timestamptz text fields
+    // are parsed ONCE here with the session zone resolved once per
+    // COPY statement, replaced IN PLACE by typed `TimestampTz`
+    // scalars (no per-row allocation, no per-row scan: the variant
+    // match rejects binary COPY's already-typed fields at once).
+    // Previously each such field was parsed twice per row
+    // (partition_date for the designated column, then push_typed),
+    // each time re-fetching `current_zone()`. Stored ns is
+    // identical: same parser, same text, and the zone cannot
+    // change mid-COPY. For tables with ≥2 timestamptz columns the
+    // error line context is captured just before the first
+    // replacement, so a later field's parse failure still reports
+    // the original line byte-identically (with ≤1 timestamptz
+    // column the failing field is replaced only after its own
+    // parse succeeds, so its context is likewise untouched).
+    if state.preparse_tstz_text {
+        let mut err_line: Option<String> = None;
+        for i in 0..fields.len() {
+            let text: &str = match &fields[i] {
+                RawScalar::Text(t) => t,
+                RawScalar::OwnedText(t) => t.as_str(),
+                _ => continue,
+            };
+            if !state.target_defs[i].is_timestamptz() {
+                continue;
+            }
+            let zone = state
+                .zone
+                .get_or_insert_with(crate::sql::tz::current_zone)
+                .clone();
+            match crate::sql::value::parse_timestamptz_ns(text, zone) {
+                Ok(ns) => {
+                    if state.tstz_def_count >= 2 && err_line.is_none() {
+                        err_line = Some(copy_line_context(state, fields));
+                    }
+                    fields[i] = RawScalar::TimestampTz(ns);
+                }
+                Err(e) => {
+                    let mapped = super::map_engine_error(&e);
+                    let line = match err_line {
+                        Some(l) => l,
+                        None => copy_line_context(state, fields),
+                    };
+                    return Err(located_copy_err(
+                        state,
+                        &mapped,
+                        Some(state.target_defs[i].name.as_str()),
+                        Some(&line),
+                    ));
+                }
+            }
+        }
     }
     let started = copy_profile_enabled().then(std::time::Instant::now);
     let result = state.builder.push_row(fields);
@@ -1769,7 +1849,7 @@ impl CsvParser {
                 fields.push(RawScalar::Text(s));
             }
         }
-        let result = push_row_fields(state, &fields);
+        let result = push_row_fields(state, &mut fields);
         self.clear_row_buffers();
         result
     }
@@ -2049,7 +2129,7 @@ fn decode_binary_field<'a>(def: &ColumnDef, bytes: &'a [u8]) -> Result<RawScalar
                 let ns = crate::sql::value::pg_days_to_date_ns(days).map_err(|_| {
                     data_err(format!("date out of range for column {:?}", def.name))
                 })?;
-                return Ok(RawScalar::Timestamp(ns));
+                return Ok(RawScalar::Date(ns));
             }
             if bytes.len() != 8 {
                 return Err(data_err(format!(
@@ -2073,7 +2153,17 @@ fn decode_binary_field<'a>(def: &ColumnDef, bytes: &'a [u8]) -> Result<RawScalar
                     .filter(|v| *v != i64::MIN)
                     .ok_or_else(|| data_err("timestamp out of range in COPY binary"))?
             };
-            Ok(RawScalar::Timestamp(ns))
+            // binary COPY fields already carry the *target*
+            // kind's wire value (instant µs for TIMESTAMPTZ, wall µs
+            // for TIMESTAMP, day count for DATE) — tag by def so the
+            // ingest assignment cast stays the identity.
+            Ok(if def.is_timestamptz() {
+                RawScalar::TimestampTz(ns)
+            } else if def.is_date() && !def.is_time() {
+                RawScalar::Date(ns)
+            } else {
+                RawScalar::Timestamp(ns)
+            })
         }
         ColumnType::Symbol => {
             if bytes.contains(&0) {
@@ -2265,7 +2355,7 @@ impl BinaryParser {
                     }
                 }
             }
-            let result = push_row_fields(state, &fields);
+            let result = push_row_fields(state, &mut fields);
             pos = offset;
             if let Err(e) = result {
                 self.buffer.drain(..pos);

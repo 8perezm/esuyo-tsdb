@@ -4,11 +4,11 @@
 //! typed [`Expr`] tree defined here (resolving columns to schema indexes,
 //! checking types, registering aggregates). The executor then calls
 //! [`eval_expr`] per 64Ki-row chunk: column references borrow the
-//! partition's typed slices directly (`&[i64]`, `&[f64]`, `&[u32]`, ...),
+//! partition's typed slices directly (`&[i64]`, `&[f64]`, `&[u32]`,...),
 //! operators loop over those slices producing one owned vector per
 //! intermediate result, and no per-row `Value` boxing or allocation
 //! happens on the hot paths (symbol equality resolves its literal to a
-//! dictionary index once per chunk and compares `u32`s). Scalar helpers
+//! dictionary index once per chunk and compares `u32` s). Scalar helpers
 //! ([`ScalarRef`], [`apply_binary_scalar`], [`apply_function_scalar`])
 //! are shared between vector evaluation and grouped-expression
 //! evaluation ([`eval_group_expr`]).
@@ -245,7 +245,7 @@ impl AggFunc {
         matches!(self, AggFunc::Ext(_))
     }
 
-    /// Ordered-set aggregate (`percentile_* ... WITHIN GROUP`): the
+    /// Ordered-set aggregate (`percentile_*... WITHIN GROUP`): the
     /// primary argument is the `ORDER BY` value and `extra_args[0]`
     /// holds the fraction.
     pub fn is_ordered_set(self) -> bool {
@@ -278,7 +278,7 @@ impl AggFunc {
 pub enum Expr {
     /// A constant literal.
     Literal(Value),
-    /// The SQL `DEFAULT` keyword in an `INSERT ... VALUES` cell. Resolved
+    /// The SQL `DEFAULT` keyword in an `INSERT... VALUES` cell. Resolved
     /// by the ingest builder from the target column's declared default
     /// (including serial `nextval`); never evaluated as a scalar.
     Default,
@@ -349,7 +349,7 @@ pub enum Expr {
         /// Case-insensitive (`ILIKE`).
         case_insensitive: bool,
     },
-    /// `CASE [operand] WHEN ... THEN ... [ELSE ...] END`
+    /// `CASE [operand] WHEN... THEN... [ELSE...] END`
     Case {
         /// Optional simple-case operand.
         operand: Option<Box<Expr>>,
@@ -399,7 +399,7 @@ pub enum Expr {
         /// `true` for `IS NOT DISTINCT FROM` (null-safe equality).
         negated: bool,
     },
-    /// `(SELECT ...)` scalar subquery (uncorrelated; rewritten to a
+    /// `(SELECT...)` scalar subquery (uncorrelated; rewritten to a
     /// literal by the executor before evaluation).
     ScalarSubquery {
         /// Inner query plan.
@@ -407,7 +407,7 @@ pub enum Expr {
         /// Result type (first output column of the inner query).
         ty: SqlType,
     },
-    /// `expr [NOT] IN (SELECT ...)` (uncorrelated; rewritten to an
+    /// `expr [NOT] IN (SELECT...)` (uncorrelated; rewritten to an
     /// [`Expr::InList`] of literals by the executor).
     InSubquery {
         /// Left-hand expression.
@@ -428,7 +428,7 @@ pub enum Expr {
         /// Result type.
         ty: SqlType,
     },
-    /// `left <op> ANY/ALL (SELECT ...)` (uncorrelated; rewritten by
+    /// `left <op> ANY/ALL (SELECT...)` (uncorrelated; rewritten by
     /// the executor to an OR/AND chain of comparisons against the
     /// materialised rows, preserving NULL three-valued logic).
     AnyAllSubquery {
@@ -443,7 +443,7 @@ pub enum Expr {
         /// Element type (the subquery's single output column type).
         elem_ty: SqlType,
     },
-    /// `[NOT] EXISTS (SELECT ...)` (uncorrelated; rewritten to a
+    /// `[NOT] EXISTS (SELECT...)` (uncorrelated; rewritten to a
     /// boolean literal by the executor).
     Exists {
         /// Inner query plan.
@@ -1291,10 +1291,10 @@ pub fn compare_values(a: &Value, b: &Value, dict: &SymSnapshot) -> Ordering {
 }
 
 /// Parse integer input text for a cast to `type_name` (`integer`,
-/// `bigint`, ...), classifying failures exactly like PostgreSQL: a
+/// `bigint`,...), classifying failures exactly like PostgreSQL: a
 /// syntactically valid integer that does not fit `i64` is `22003`
-/// ("value ... is out of range for type ...", via [`Error::Overflow`]);
-/// anything else is `22P02` (`invalid input syntax for type ...`).
+/// ("value... is out of range for type...", via [`Error::Overflow`]);
+/// anything else is `22P02` (`invalid input syntax for type...`).
 /// Range checks against narrower widths happen in the caller via
 /// `checked_int`/`checked_short` (also `22003`).
 pub(crate) fn parse_int_input(t: &str, type_name: &str) -> Result<i64> {
@@ -1557,6 +1557,9 @@ pub fn cast_scalar(s: ScalarRef<'_>, target: SqlType, dict: &SymSnapshot) -> Res
         SqlType::Time => match s {
             ScalarRef::Null => Ok(Value::Null),
             ScalarRef::Timestamp(ns) => Ok(Value::Time(ns.rem_euclid(NS_PER_DAY))),
+            // pg_cast: interval -> time is an assignment cast; the
+            // time field of the interval becomes the clock reading.
+            ScalarRef::Interval(iv) => Ok(Value::Time(iv.ns.rem_euclid(NS_PER_DAY))),
             ScalarRef::Text(t) => Ok(Value::Time(parse_time_ns(t)?)),
             _ => Err(Error::TypeError(format!(
                 "cannot cast {} to time",
@@ -1599,8 +1602,8 @@ pub fn cast_scalar(s: ScalarRef<'_>, target: SqlType, dict: &SymSnapshot) -> Res
                 ns,
             })),
             _ => Err(Error::TypeError(format!(
-                "cannot cast {} to interval",
-                scalar_kind(s)
+                "cannot cast type {} to interval",
+                super::value::pg_temporal_type_name(target)
             ))),
         },
         // A cast to `json`/`jsonb` validates the text and keeps its
@@ -1885,6 +1888,27 @@ fn cast_expr_scalar(
             };
         }
     }
+    // pg_cast allows time -> interval (implicit) and interval -> time
+    // (assignment). TIME travels as a Timestamp scalar, so the source
+    // type is the only place that distinction survives.
+    if source == SqlType::Time && target == SqlType::Interval {
+        return match s {
+            ScalarRef::Null => Ok(Value::Null),
+            ScalarRef::Timestamp(ns) => Ok(Value::Interval(PgInterval {
+                months: 0,
+                days: 0,
+                ns,
+            })),
+            _ => cast_scalar(s, target, dict),
+        };
+    }
+    if source == SqlType::Interval && target == SqlType::Time {
+        return match s {
+            ScalarRef::Null => Ok(Value::Null),
+            ScalarRef::Interval(iv) => Ok(Value::Time(iv.ns.rem_euclid(NS_PER_DAY))),
+            _ => cast_scalar(s, target, dict),
+        };
+    }
     if source == SqlType::TimestampTz && target == SqlType::Timestamp {
         return match s {
             ScalarRef::Null => Ok(Value::Null),
@@ -2076,18 +2100,21 @@ pub fn apply_binary_scalar(
             if l.is_null() || r.is_null() {
                 return Ok(Value::Null);
             }
-            // Mixed TIMESTAMPTZ vs TIMESTAMP: PostgreSQL reads the plain
-            // timestamp in the session zone before comparing instants.
-            let mixed_zone = (left_ty == SqlType::TimestampTz && right_ty == SqlType::Timestamp)
-                || (left_ty == SqlType::Timestamp && right_ty == SqlType::TimestampTz);
+            // Mixed TIMESTAMPTZ vs TIMESTAMP/DATE: PostgreSQL reads the
+            // plain timestamp (or date midnight) in the session zone
+            // before comparing instants.
+            let mixed_zone = (left_ty == SqlType::TimestampTz
+                && matches!(right_ty, SqlType::Timestamp | SqlType::Date))
+                || (right_ty == SqlType::TimestampTz
+                    && matches!(left_ty, SqlType::Timestamp | SqlType::Date));
             let ord = if mixed_zone {
                 let zone = tz::current_zone();
                 let conv = |s: ScalarRef<'_>, t: SqlType| -> Result<i64> {
                     let ns = scalar_to_timestamp(s)?.unwrap_or(0);
-                    Ok(if t == SqlType::Timestamp {
-                        zone.wall_to_utc(ns)
-                    } else {
+                    Ok(if t == SqlType::TimestampTz {
                         ns
+                    } else {
+                        zone.wall_to_utc(ns)
                     })
                 };
                 conv(l, left_ty)?.cmp(&conv(r, right_ty)?)
@@ -2781,7 +2808,7 @@ thread_local! {
 
 /// The attnum-th (1-based) column/expression of the index whose
 /// canonical definition SQL is `def`
-/// ("CREATE [UNIQUE] INDEX ... ({cols})"), for
+/// ("CREATE [UNIQUE] INDEX... ({cols})"), for
 /// `pg_get_indexdef(oid, attnum)` — PostgreSQL returns just the
 /// indexed column/expression there, not the full CREATE INDEX
 /// text (pgjdbc's getIndexInfo on pre-17 servers reads
@@ -3167,7 +3194,7 @@ pub fn apply_function_scalar(
                 // PostgreSQL `round(float8)` uses `rint` (ties to
                 // even), matching the float->int cast rule in
                 // `float_to_i64_round`; the long path below keeps
-                // ties-away-from-zero like PG `round(numeric, ...)`.
+                // ties-away-from-zero like PG `round(numeric,...)`.
                 Ok(float_value((xf * factor).round_ties_even() / factor))
             } else if matches!(ty, SqlType::Numeric(_)) || scalar_is_decimal_family(x) {
                 // PG `round(numeric[, s])` rounds half away from zero.
@@ -3531,12 +3558,12 @@ pub fn apply_function_scalar(
                 let zone = match args.get(2).copied() {
                     Some(z) if !z.is_null() => {
                         let name = scalar_to_text_string(z, dict).unwrap_or_default();
-                        tz::parse_zone(&name)?
+                        tz::parse_zone_explicit(&name)?
                     }
                     _ => tz::current_zone(),
                 };
                 Ok(Value::TimestampTz(tz::date_trunc_in_zone(
-                    &unit_text, ns, zone,
+                    &unit_text, ns, &zone,
                 )?))
             } else if args.len() > 2 && !args[2].is_null() {
                 // date_trunc(unit, timestamp, zone): truncating a plain
@@ -3544,7 +3571,7 @@ pub fn apply_function_scalar(
                 // but an unrecognized zone is an error (22023), as in
                 // PostgreSQL, not silently ignored.
                 let name = scalar_to_text_string(args[2], dict).unwrap_or_default();
-                tz::parse_zone(&name)?;
+                tz::parse_zone_explicit(&name)?;
                 Ok(Value::Timestamp(date_trunc_ns(&unit_text, ns)?))
             } else {
                 Ok(Value::Timestamp(date_trunc_ns(&unit_text, ns)?))
@@ -3588,8 +3615,10 @@ pub fn apply_function_scalar(
             if zone_arg.is_null() || ts.is_null() {
                 return Ok(Value::Null);
             }
-            let zone_name = scalar_to_text_string(zone_arg, dict).unwrap_or_default();
-            let zone = tz::parse_zone(&zone_name)?;
+            // Borrowed text view + cached parse: this arm
+            // runs per row; `parse_zone` itself caches by name.
+            let zone_name = scalar_text_cow(zone_arg, dict).unwrap_or_default();
+            let zone = tz::parse_zone_explicit(&zone_name)?;
             let ns = scalar_to_timestamp(ts)?.unwrap_or(0);
             Ok(match ty {
                 // plain timestamp -> timestamptz: read wall in zone.
@@ -3633,6 +3662,12 @@ pub fn apply_function_scalar(
                 return Ok(Value::Null);
             }
             let field_text = scalar_to_text_string(field, dict).unwrap_or_default();
+            // Reject field×type combinations PostgreSQL rejects.
+            super::value::validate_extract_unit(
+                &field_text,
+                arg_tys.get(1).copied().unwrap_or(SqlType::Null),
+                false,
+            )?;
             // EXTRACT returns `numeric` in PostgreSQL 14+ (the
             // planned type is Numeric; values must match it).
             if let ScalarRef::Interval(iv) = ts {
@@ -3648,8 +3683,29 @@ pub fn apply_function_scalar(
                     });
             }
             let ns = scalar_to_timestamp(ts)?.unwrap_or(0);
-            if let Some(f) = extract_float_field(&field_text, ns) {
+            // TIMESTAMPTZ fields (except `epoch`) read the session-zone
+            // wall clock, as in PostgreSQL.
+            let is_tstz = matches!(arg_tys.get(1).copied(), Some(SqlType::TimestampTz));
+            let float_ns = if is_tstz && !field_text.trim().eq_ignore_ascii_case("epoch") {
+                tz::current_zone().utc_to_wall(ns)
+            } else {
+                ns
+            };
+            if field_text.trim().eq_ignore_ascii_case("julian") {
+                let date_only = matches!(arg_tys.get(1).copied(), Some(SqlType::Date));
+                Ok(Value::Numeric(super::value::pg_julian_numeric(
+                    float_ns, date_only,
+                )))
+            } else if let Some(f) = extract_float_field(&field_text, float_ns) {
                 Ok(extract_value_from_f64(&field_text, f))
+            } else if is_tstz {
+                // Covers timezone* and the calendar int fields in
+                // the session zone (also via const folding).
+                Ok(Value::Numeric(Decimal::from_i64(tz::extract_from_instant(
+                    &field_text,
+                    ns,
+                    &tz::current_zone(),
+                )?)))
             } else if matches!(
                 field_text.trim().to_ascii_lowercase().as_str(),
                 "timezone"
@@ -3660,11 +3716,12 @@ pub fn apply_function_scalar(
             ) {
                 // `extract(timezone_hour FROM tstz)` reaching the
                 // scalar path (date_part-style calls and const
-                // folding): answer in the session zone.
+                // folding): answer in the session zone, as `numeric`
+                // (PostgreSQL 14+).
                 Ok(Value::Numeric(Decimal::from_i64(tz::extract_from_instant(
                     &field_text,
                     ns,
-                    tz::current_zone(),
+                    &tz::current_zone(),
                 )?)))
             } else {
                 Ok(Value::Numeric(Decimal::from_i64(extract_int_field(
@@ -3680,6 +3737,11 @@ pub fn apply_function_scalar(
                 return Ok(Value::Null);
             }
             let field_text = scalar_to_text_string(field, dict).unwrap_or_default();
+            super::value::validate_extract_unit(
+                &field_text,
+                arg_tys.get(1).copied().unwrap_or(SqlType::Null),
+                true,
+            )?;
             if let ScalarRef::Interval(iv) = ts {
                 if let Some(f) = tz::extract_interval_float(&field_text, iv) {
                     return Ok(float_value(f));
@@ -3696,18 +3758,25 @@ pub fn apply_function_scalar(
                 });
             }
             let ns = scalar_to_timestamp(ts)?.unwrap_or(0);
-            if let Some(f) = extract_float_field(&field_text, ns) {
+            let is_tstz = matches!(arg_tys.get(1).copied(), Some(SqlType::TimestampTz));
+            let float_ns = if is_tstz && !field_text.trim().eq_ignore_ascii_case("epoch") {
+                tz::current_zone().utc_to_wall(ns)
+            } else {
+                ns
+            };
+            if let Some(f) = extract_float_field(&field_text, float_ns) {
                 Ok(float_value(f))
             } else {
-                let part = if matches!(
-                    field_text.trim().to_ascii_lowercase().as_str(),
-                    "timezone"
-                        | "timezone_hour"
-                        | "timezone_hours"
-                        | "timezone_minute"
-                        | "timezone_minutes"
-                ) {
-                    tz::extract_from_instant(&field_text, ns, tz::current_zone())?
+                let part = if is_tstz
+                    || matches!(
+                        field_text.trim().to_ascii_lowercase().as_str(),
+                        "timezone"
+                            | "timezone_hour"
+                            | "timezone_hours"
+                            | "timezone_minute"
+                            | "timezone_minutes"
+                    ) {
+                    tz::extract_from_instant(&field_text, ns, &tz::current_zone())?
                 } else {
                     extract_int_field(&field_text, ns)?
                 };
@@ -3746,7 +3815,7 @@ pub fn apply_function_scalar(
                     "to_timestamp({secs}) is out of timestamp range"
                 )));
             }
-            Ok(Value::Timestamp(ns_f as i64))
+            Ok(Value::TimestampTz(ns_f as i64))
         }
         "regex_match" | "regex_match_ci" | "regex_not_match" | "regex_not_match_ci" => {
             let text = args.first().copied().unwrap_or(ScalarRef::Null);
@@ -4360,7 +4429,7 @@ pub fn apply_function_scalar(
                 (Some(_), _) => Ok(Value::Null),
             }
         }
-        "pg_get_constraintdef" => {
+        "pg_get_constraintdef" | "pg_get_viewdef" => {
             // Definitions are published by the catalog view builder
             // alongside the pg_index / pg_constraint rows, so a client
             // reading those rows gets the matching definition. Objects
@@ -4399,7 +4468,6 @@ pub fn apply_function_scalar(
         | "pg_get_function_identity_arguments"
         | "pg_get_triggerdef"
         | "pg_get_ruledef"
-        | "pg_get_viewdef"
         | "pg_get_statisticsobjdef"
         | "pg_get_statisticsobjdef_columns"
         | "pg_get_publicationdef"
@@ -4627,7 +4695,7 @@ pub fn apply_function_scalar(
         "pg_get_functiondef" => {
             // pg_proc is empty in this engine, so every function lookup
             // misses — the same outcome psql \sf expects for an unknown
-            // function name ("function ... does not exist").
+            // function name ("function... does not exist").
             let x = args.first().copied().unwrap_or(ScalarRef::Null);
             if x.is_null() {
                 return Ok(Value::Null);
@@ -6498,7 +6566,7 @@ pub(crate) fn const_coeff_at_scale(v: &Value, scale: i32) -> ConstCoeff {
 /// Typed comparison producing a tri-state mask (1 = true, 0 = false,
 /// -1 = NULL). Returns `Ok(None)` when no typed kernel applies and the
 /// caller should use the generic scalar path (mixed column-vs-column
-/// numeric types, timestamp-vs-text, symbol ordering, ...).
+/// numeric types, timestamp-vs-text, symbol ordering,...).
 pub(crate) fn cmp_tri(
     op: BinaryOp,
     lv: &Vector<'_>,
@@ -6744,7 +6812,7 @@ fn typed_arith(
     result_ty: SqlType,
     len: usize,
 ) -> Option<Result<Vector<'static>>> {
-    // DATE operands are carried type-erased as midnight `TimestampVec`s, so
+    // DATE operands are carried type-erased as midnight `TimestampVec` s, so
     // `i64_col` would happily feed their nanoseconds to the integer kernel.
     // `date - date` is typed `Int` but means whole *days* (see
     // `apply_binary_scalar`'s `date_diff_days` arm); raw subtraction not
@@ -7548,6 +7616,18 @@ pub fn eval_tri(expr: &Expr, chunk: &ChunkView<'_>) -> Result<Vec<i8>> {
         {
             let lv = eval_expr(left, chunk)?;
             let rv = eval_expr(right, chunk)?;
+            // the typed kernel compares raw ns, which is only
+            // sound when both sides share a temporal kind. A mixed
+            // TIMESTAMPTZ vs TIMESTAMP/DATE compare must go through
+            // the scalar path, which applies the session-zone
+            // conversion (mirrors `eval_binary`'s zoned skip).
+            let mixed_temporal = (left.ty() == SqlType::TimestampTz
+                && matches!(right.ty(), SqlType::Timestamp | SqlType::Date))
+                || (right.ty() == SqlType::TimestampTz
+                    && matches!(left.ty(), SqlType::Timestamp | SqlType::Date));
+            if mixed_temporal {
+                return generic_cmp_tri(*op, &lv, &rv, left.ty(), right.ty(), chunk);
+            }
             match cmp_tri(*op, &lv, &rv, chunk)? {
                 Some(t) => Ok(t),
                 None => generic_cmp_tri(*op, &lv, &rv, left.ty(), right.ty(), chunk),
@@ -7567,6 +7647,56 @@ pub fn eval_tri(expr: &Expr, chunk: &ChunkView<'_>) -> Result<Vec<i8>> {
             for e in list {
                 elems.push(eval_expr(e, chunk)?);
             }
+            // mixed TIMESTAMPTZ vs TIMESTAMP/DATE IN lists compare
+            // through the session zone, not raw ns.
+            let mixed_temporal = (expr.ty() == SqlType::TimestampTz
+                && list
+                    .iter()
+                    .any(|e| matches!(e.ty(), SqlType::Timestamp | SqlType::Date)))
+                || (matches!(expr.ty(), SqlType::Timestamp | SqlType::Date)
+                    && list.iter().any(|e| e.ty() == SqlType::TimestampTz));
+            if mixed_temporal {
+                let mut out = Vec::with_capacity(chunk.len);
+                for i in 0..chunk.len {
+                    let x = lv.get_scalar(i, chunk.dict);
+                    if x.is_null() {
+                        out.push(-1);
+                        continue;
+                    }
+                    let mut found = false;
+                    let mut saw_null = false;
+                    for (e, ev) in list.iter().zip(elems.iter()) {
+                        let s = ev.get_scalar(i, chunk.dict);
+                        if s.is_null() {
+                            saw_null = true;
+                            continue;
+                        }
+                        if matches!(
+                            apply_binary_scalar(
+                                BinaryOp::Eq,
+                                x,
+                                s,
+                                expr.ty(),
+                                e.ty(),
+                                SqlType::Bool,
+                                chunk.dict,
+                            )?,
+                            Value::Bool(true)
+                        ) {
+                            found = true;
+                            break;
+                        }
+                    }
+                    out.push(if found {
+                        tri_hit(!*negated)
+                    } else if saw_null {
+                        -1
+                    } else {
+                        tri_hit(*negated)
+                    });
+                }
+                return Ok(out);
+            }
             match typed_in_tri(&lv, &elems, *negated, chunk) {
                 Some(t) => Ok(t),
                 None => Ok(vector_to_tri(
@@ -7584,8 +7714,27 @@ pub fn eval_tri(expr: &Expr, chunk: &ChunkView<'_>) -> Result<Vec<i8>> {
             let xv = eval_expr(expr, chunk)?;
             let lov = eval_expr(low, chunk)?;
             let hiv = eval_expr(high, chunk)?;
-            let ge = cmp_tri(BinaryOp::GtEq, &xv, &lov, chunk)?;
-            let le = cmp_tri(BinaryOp::LtEq, &xv, &hiv, chunk)?;
+            // mixed TIMESTAMPTZ vs TIMESTAMP/DATE bounds must not
+            // take the raw-ns kernel; force the scalar fallback below
+            // (which converts through the session zone).
+            let mixed_temporal = (expr.ty() == SqlType::TimestampTz
+                && matches!(low.ty(), SqlType::Timestamp | SqlType::Date))
+                || (expr.ty() == SqlType::TimestampTz
+                    && matches!(high.ty(), SqlType::Timestamp | SqlType::Date))
+                || (low.ty() == SqlType::TimestampTz
+                    && matches!(expr.ty(), SqlType::Timestamp | SqlType::Date))
+                || (high.ty() == SqlType::TimestampTz
+                    && matches!(expr.ty(), SqlType::Timestamp | SqlType::Date));
+            let ge = if mixed_temporal {
+                None
+            } else {
+                cmp_tri(BinaryOp::GtEq, &xv, &lov, chunk)?
+            };
+            let le = if mixed_temporal {
+                None
+            } else {
+                cmp_tri(BinaryOp::LtEq, &xv, &hiv, chunk)?
+            };
             match (ge, le) {
                 (Some(ge), Some(le)) => {
                     let combined = tri_and(ge, le);
@@ -7605,11 +7754,37 @@ pub fn eval_tri(expr: &Expr, chunk: &ChunkView<'_>) -> Result<Vec<i8>> {
                         let hi = hiv.get_scalar(i, chunk.dict);
                         let ge = if x.is_null() || lo.is_null() {
                             None
+                        } else if mixed_temporal {
+                            match apply_binary_scalar(
+                                BinaryOp::GtEq,
+                                x,
+                                lo,
+                                expr.ty(),
+                                low.ty(),
+                                SqlType::Bool,
+                                chunk.dict,
+                            )? {
+                                Value::Bool(b) => Some(b),
+                                _ => None,
+                            }
                         } else {
                             compare_scalars(x, lo, chunk.dict)?.map(|o| o != Ordering::Less)
                         };
                         let le = if x.is_null() || hi.is_null() {
                             None
+                        } else if mixed_temporal {
+                            match apply_binary_scalar(
+                                BinaryOp::LtEq,
+                                x,
+                                hi,
+                                expr.ty(),
+                                high.ty(),
+                                SqlType::Bool,
+                                chunk.dict,
+                            )? {
+                                Value::Bool(b) => Some(b),
+                                _ => None,
+                            }
                         } else {
                             compare_scalars(x, hi, chunk.dict)?.map(|o| o != Ordering::Greater)
                         };
@@ -8116,6 +8291,71 @@ pub fn eval_expr<'a>(expr: &Expr, chunk: &ChunkView<'a>) -> Result<Vector<'a>> {
                 }
                 Err(e) => return Err(e),
             };
+            // Vectorised AT TIME ZONE / timezone(zone, ts) with a
+            // constant zone and a timestamp column: parse the zone once
+            // per chunk and convert the slice directly (perf:
+            // keep per-row AT TIME ZONE within the per-row budget).
+            if (name == "__at_time_zone" || name == "timezone")
+                && arg_vecs.len() == 2
+                && matches!(*ty, SqlType::Timestamp | SqlType::TimestampTz)
+            {
+                if let Vector::Const(Value::Text(zone_name)) = &arg_vecs[0] {
+                    let ts_vec = &arg_vecs[1];
+                    let non_null = match ts_vec {
+                        Vector::TimestampSlice(s) => s.iter().any(|&ns| ns != TIMESTAMP_NULL),
+                        Vector::TimestampVec(v) => v.iter().any(|v| v.is_some()),
+                        Vector::Const(v) => !v.is_null(),
+                        _ => false,
+                    };
+                    if non_null {
+                        let zone = tz::parse_zone_explicit(zone_name)?;
+                        let convert = |ns: i64| -> i64 {
+                            if *ty == SqlType::TimestampTz {
+                                zone.wall_to_utc(ns)
+                            } else {
+                                zone.utc_to_wall(ns)
+                            }
+                        };
+                        match ts_vec {
+                            Vector::TimestampSlice(slice) => {
+                                if *ty == SqlType::Timestamp {
+                                    return Ok(Vector::TimestampVec(
+                                        zone.utc_to_wall_slice(slice, TIMESTAMP_NULL),
+                                    ));
+                                }
+                                let mut out: Vec<Option<i64>> = Vec::with_capacity(chunk.len);
+                                for &ns in *slice {
+                                    if ns == TIMESTAMP_NULL {
+                                        out.push(None);
+                                    } else {
+                                        out.push(Some(convert(ns)));
+                                    }
+                                }
+                                return Ok(Vector::TimestampVec(out));
+                            }
+                            Vector::TimestampVec(vec) => {
+                                let mut out: Vec<Option<i64>> = Vec::with_capacity(chunk.len);
+                                for &ns in vec.iter().take(chunk.len) {
+                                    out.push(ns.map(convert));
+                                }
+                                while out.len() < chunk.len {
+                                    out.push(None);
+                                }
+                                return Ok(Vector::TimestampVec(out));
+                            }
+                            Vector::Const(Value::Timestamp(ns) | Value::TimestampTz(ns)) => {
+                                let converted = convert(*ns);
+                                let out = vec![Some(converted); chunk.len];
+                                return Ok(Vector::TimestampVec(out));
+                            }
+                            _ => {}
+                        }
+                    } else if matches!(ts_vec, Vector::TimestampSlice(_) | Vector::TimestampVec(_))
+                    {
+                        return Ok(Vector::TimestampVec(vec![None; chunk.len]));
+                    }
+                }
+            }
             let mut values = Vec::with_capacity(chunk.len);
             for i in 0..chunk.len {
                 let mut scalars: Vec<ScalarRef<'_>> = Vec::with_capacity(arg_vecs.len());
@@ -8170,9 +8410,7 @@ pub fn eval_expr<'a>(expr: &Expr, chunk: &ChunkView<'a>) -> Result<Vector<'a>> {
             }
             if child_ty == SqlType::TimestampTz {
                 let zone = tz::current_zone();
-                if extract_float_field(field, 0).is_some()
-                    && !field.trim().eq_ignore_ascii_case("timezone")
-                {
+                if field.trim().eq_ignore_ascii_case("julian") {
                     let mut out: Vec<Option<Decimal>> = Vec::with_capacity(chunk.len);
                     for i in 0..chunk.len {
                         let s = arg.get_scalar(i, chunk.dict);
@@ -8180,11 +8418,28 @@ pub fn eval_expr<'a>(expr: &Expr, chunk: &ChunkView<'a>) -> Result<Vector<'a>> {
                             out.push(None);
                         } else {
                             let ns = scalar_to_timestamp(s)?.unwrap_or(0);
-                            // epoch/second/ms/us of the instant (second
-                            // fields agree with the wall clock except
-                            // for sub-minute historical offsets).
+                            let wall = zone.utc_to_wall(ns);
+                            out.push(Some(super::value::pg_julian_numeric(wall, false)));
+                        }
+                    }
+                    return Ok(Vector::NumericVec(out));
+                }
+                if extract_float_field(field, 0).is_some()
+                    && !field.trim().eq_ignore_ascii_case("timezone")
+                {
+                    // `epoch` is the true instant; julian/second/ms/us
+                    // read the session-zone wall clock.
+                    let use_wall = !field.trim().eq_ignore_ascii_case("epoch");
+                    let mut out: Vec<Option<Decimal>> = Vec::with_capacity(chunk.len);
+                    for i in 0..chunk.len {
+                        let s = arg.get_scalar(i, chunk.dict);
+                        if s.is_null() {
+                            out.push(None);
+                        } else {
+                            let ns = scalar_to_timestamp(s)?.unwrap_or(0);
+                            let eff = if use_wall { zone.utc_to_wall(ns) } else { ns };
                             out.push(
-                                extract_float_field(field, ns)
+                                extract_float_field(field, eff)
                                     .map(|f| extract_decimal_from_f64(field, f)),
                             );
                         }
@@ -8199,8 +8454,22 @@ pub fn eval_expr<'a>(expr: &Expr, chunk: &ChunkView<'a>) -> Result<Vector<'a>> {
                     } else {
                         let ns = scalar_to_timestamp(s)?.unwrap_or(0);
                         out.push(Some(Decimal::from_i64(tz::extract_from_instant(
-                            field, ns, zone,
+                            field, ns, &zone,
                         )?)));
+                    }
+                }
+                return Ok(Vector::NumericVec(out));
+            }
+            if field.trim().eq_ignore_ascii_case("julian") {
+                let date_only = child_ty == SqlType::Date;
+                let mut out: Vec<Option<Decimal>> = Vec::with_capacity(chunk.len);
+                for i in 0..chunk.len {
+                    let s = arg.get_scalar(i, chunk.dict);
+                    if s.is_null() {
+                        out.push(None);
+                    } else {
+                        let ns = scalar_to_timestamp(s)?.unwrap_or(0);
+                        out.push(Some(super::value::pg_julian_numeric(ns, date_only)));
                     }
                 }
                 return Ok(Vector::NumericVec(out));
@@ -8566,7 +8835,7 @@ fn eval_binary(
     chunk: &ChunkView<'_>,
 ) -> Result<Vector<'static>> {
     // Typed kernels first: comparisons and arithmetic over typed
-    // columns never build per-row `Value`s. Zoned/interval types skip
+    // columns never build per-row `Value` s. Zoned/interval types skip
     // the kernels (they compare/convert through the session zone);
     // the scalar path below implements their semantics exactly.
     let zoned = matches!(
@@ -9046,16 +9315,32 @@ pub fn eval_group_expr(
             }
             if expr.ty() == SqlType::TimestampTz {
                 let ns = scalar_to_timestamp(value_scalar(&v))?.unwrap_or(0);
+                if field.trim().eq_ignore_ascii_case("julian") {
+                    let wall = tz::current_zone().utc_to_wall(ns);
+                    return Ok(Value::Numeric(super::value::pg_julian_numeric(wall, false)));
+                }
                 if extract_float_field(field, 0).is_some()
                     && !field.trim().eq_ignore_ascii_case("timezone")
                 {
-                    return Ok(match extract_float_field(field, ns) {
+                    let eff = if field.trim().eq_ignore_ascii_case("epoch") {
+                        ns
+                    } else {
+                        tz::current_zone().utc_to_wall(ns)
+                    };
+                    return Ok(match extract_float_field(field, eff) {
                         Some(f) => extract_value_from_f64(field, f),
                         None => Value::Null,
                     });
                 }
-                return tz::extract_from_instant(field, ns, tz::current_zone())
+                return tz::extract_from_instant(field, ns, &tz::current_zone())
                     .map(|x| Value::Numeric(Decimal::from_i64(x)));
+            }
+            if field.trim().eq_ignore_ascii_case("julian") {
+                let ns = scalar_to_timestamp(value_scalar(&v))?.unwrap_or(0);
+                let date_only = expr.ty() == SqlType::Date;
+                return Ok(Value::Numeric(super::value::pg_julian_numeric(
+                    ns, date_only,
+                )));
             }
             let scalars = [ScalarRef::Text(field), value_scalar(&v)];
             apply_function_scalar(
