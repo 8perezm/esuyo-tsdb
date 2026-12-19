@@ -411,7 +411,7 @@ and [CLUSTERING.md](CLUSTERING.md). Optional HTTP health/metrics:
 | `ON CONFLICT DO UPDATE requires a conflict target` | Write `ON CONFLICT (sym, ts) DO UPDATE ...`. |
 | `FOR DATE expects a date string literal` | Quote the date: `FOR DATE '2026-01-05'`. |
 | Connection refused after starting in background | Bind failed (often port in use); check `server.log`. Redirect all three streams with `nohup ... >log 2>&1 < /dev/null &`. |
-| DDL hangs after a client was killed mid-`SEAL` | The lock survives the disconnect; restart the server. |
+| Client killed mid-`SEAL` | Verified (400k-row table, client killed ~0.15 s into `SEAL`): the `SEAL` outcome is unknown to the dead client, but follow-up DDL completed promptly (0.15 s) and the server stayed healthy — no restart needed. If DDL does hang on a much larger seal, restart the server (the lock is process-local). |
 | `sum(qty)` is a `Decimal` | Exact numeric sums are intentional; cast to float in Python if needed. |
 
 ## 10. Running the ten-query example yourself

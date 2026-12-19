@@ -50,6 +50,38 @@ fn engine_is_send_and_sync() {
     assert_send_sync::<Engine>();
 }
 
+/// An over-cap `generate_series` refusal (53200) must
+/// state the true numbers: the row count it would produce and the
+/// 100,000-row expansion cap that actually fired — not claim the
+/// (much larger) per-query memory limit was exceeded when the
+/// estimated bytes fit under it.
+#[test]
+fn generate_series_over_cap_message_states_the_row_cap() {
+    let engine = Engine::in_memory();
+    let err = engine
+        .execute("SELECT * FROM generate_series(1, 200000)")
+        .expect_err("200k-row series must be refused");
+    assert!(
+        matches!(err, Error::ResultTooLarge(_)),
+        "expected ResultTooLarge (53200), got {err:?}"
+    );
+    let msg = err.to_string();
+    assert!(msg.contains("200000 rows"), "row count named: {msg}");
+    assert!(
+        msg.contains("100000-row expansion cap"),
+        "the binding cap must be named: {msg}"
+    );
+    assert!(
+        msg.contains("was not the binding limit"),
+        "message must not blame the memory limit: {msg}"
+    );
+    // A series inside the cap still works.
+    assert_eq!(
+        text_rows(&engine, "SELECT * FROM generate_series(1, 3) ORDER BY 1"),
+        vec![vec![some("1")], vec![some("2")], vec![some("3")]]
+    );
+}
+
 /// Design §5.1 at the SQL layer: inserting the genuine `bigint`
 /// minimum (`i64::MIN`, via arithmetic — the literal spelling may
 /// parse as a float) is `22003`, never a silent NULL; an explicit

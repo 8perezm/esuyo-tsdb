@@ -178,6 +178,48 @@ impl crate::Engine {
         self.prepare_typed(sql, &[])
     }
 
+    /// Parameter count/types for a statement WITHOUT planning it:
+    /// parse, count placeholders, then run the same cast/column
+    /// inference `prepare_typed` performs. The wire layer calls this
+    /// at Parse time on every statement; a full `prepare_typed`
+    /// (substitute + rewrite + plan, up to six modes) there made
+    /// pipelined parameterized execution (executemany) several
+    /// times slower than main, which does not prepare at Parse.
+    /// `Prepared.param_types` is exactly these inferred hints, so
+    /// the results are interchangeable for ParameterDescription
+    /// and binary parameter decoding. `None` when the statement
+    /// does not parse (or exceeds the placeholder cap); callers
+    /// fall back to the client-supplied hints.
+    pub fn inferred_param_count_types(
+        &self,
+        sql: &str,
+        param_oids: &[Option<u32>],
+    ) -> Option<(usize, Vec<Option<u32>>)> {
+        let (stmt, _) = self.parse_one(sql).ok()?;
+        self.inferred_param_count_types_parsed(&stmt, param_oids)
+    }
+
+    /// [`Self::inferred_param_count_types`] for a statement the caller
+    /// has already parsed (the pgwire Parse path parses once for
+    /// validation, then infers; re-parsing there cost a full sqlparser
+    /// pass per unnamed-protocol execution for point selects
+    /// regression measured −9.2% ops vs pristine main).
+    pub fn inferred_param_count_types_parsed(
+        &self,
+        stmt: &sast::Statement,
+        param_oids: &[Option<u32>],
+    ) -> Option<(usize, Vec<Option<u32>>)> {
+        let param_count = placeholder_count(stmt);
+        if param_count > MAX_PLACEHOLDER_PARAMS {
+            return None;
+        }
+        let mut hints: Vec<Option<u32>> = (0..param_count)
+            .map(|i| param_oids.get(i).copied().flatten())
+            .collect();
+        infer_param_types(stmt, self, &mut hints);
+        Some((param_count, hints))
+    }
+
     /// Like [`Engine::prepare`], with client-supplied parameter type
     /// OID hints (`None` per slot = unknown).
     pub fn prepare_typed(&self, sql: &str, param_oids: &[Option<u32>]) -> Result<Prepared> {
@@ -191,9 +233,18 @@ impl crate::Engine {
                 "statement requires {param_count} parameters, exceeding the maximum of {MAX_PLACEHOLDER_PARAMS}"
             )));
         }
-        let hints: Vec<Option<u32>> = (0..param_count)
+        let mut hints: Vec<Option<u32>> = (0..param_count)
             .map(|i| param_oids.get(i).copied().flatten())
             .collect();
+        // asyncpg sends no parameter OIDs: infer typed slots from explicit
+        // casts and column comparisons so ParameterDescription is not OID 705.
+        // Param inference is not skipped on the
+        // prescan-skip path. Measured cost is ~0.11us/call
+        // phase timing), far below the rewrite cost the prescan
+        // removes, while skipping it breaks typed ParameterDescription
+        // for asyncpg/pgjdbc (pgjdbc sends OID 0
+        // slots and relies on inference for DATE/TIMESTAMP encoding).
+        infer_param_types(&stmt, self, &mut hints);
         // Plan with dummy literals; unknown-typed slots are tried as
         // NULL, then Long, Text and Timestamp so both `WHERE ts > $1`
         // and `LIMIT $1` plan successfully. Later modes (4, 5) retry
@@ -261,7 +312,7 @@ impl crate::Engine {
             // trial failures, not immediate Describe failures: a
             // later mode may plan. The first error is reported when
             // no mode plans.
-            if let Err(e) = rewrite_statement(self, &mut attempt) {
+            if let Err(e) = rewrite_statement_maybe(self, &mut attempt, sql) {
                 if first_err.is_none() {
                     first_err = Some(e);
                 }
@@ -476,7 +527,7 @@ impl crate::Engine {
             .map(|i| param_oids.get(i).copied().flatten())
             .collect();
         substitute_params(&mut stmt, params, &hints)?;
-        rewrite_statement(self, &mut stmt)?;
+        rewrite_statement_maybe(self, &mut stmt, sql)?;
         // N4b: the extended protocol has its own parse/execute path, so the
         // sequence-function rewrite and WAL flush must happen here too.
         let touched =
@@ -518,7 +569,7 @@ pub(crate) fn parse_one_with_params(
         .map(|i| hints.get(i).copied().flatten())
         .collect();
     substitute_params(&mut stmt, params, &hints)?;
-    rewrite_statement(engine, &mut stmt)?;
+    rewrite_statement_maybe(engine, &mut stmt, sql)?;
     Ok((stmt, extras))
 }
 
@@ -568,6 +619,423 @@ fn dummy_value(oid: Option<u32>) -> Value {
         }
         _ => Value::Null,
     }
+}
+
+/// PG parameter OID for a user column, honouring the typmod-encoded
+/// temporal kinds (DATE / TIME / TIMESTAMPTZ are all physically TIMESTAMP).
+fn column_param_oid(col: &crate::ColumnDef) -> u32 {
+    if col.ty == ColumnType::Symbol
+        && col.declared_symbol_type() == crate::types::DeclaredSymbolType::Legacy
+    {
+        return 25;
+    }
+    col.pg_type_typmod().0
+}
+
+/// PG parameter OID for an explicit cast target (`$1::timestamptz`,
+/// `$1::int4`, `$1::jsonb`, `$1::text[]`, ...). Mirrors PostgreSQL's
+/// parse-time parameter typing.
+fn data_type_param_oid(dt: &sast::DataType) -> Option<u32> {
+    // Text-family spellings all collapse to SqlType::Text internally;
+    // distinguish them from the declared type token.
+    let printed = dt.to_string().to_ascii_uppercase();
+    let head = match printed.find('(') {
+        Some(i) => printed[..i].trim(),
+        None => printed.trim(),
+    };
+    let head = head.rsplit('.').next().unwrap_or(head).trim();
+    match head {
+        "TEXT" | "STRING" => return Some(25),
+        "VARCHAR" | "CHARACTER VARYING" | "CHAR VARYING" | "NVARCHAR" => return Some(1043),
+        "CHAR" | "CHARACTER" | "BPCHAR" => return Some(1042),
+        "NAME" => return Some(19),
+        "INT2VECTOR" => return Some(22),
+        "OIDVECTOR" => return Some(30),
+        // OID-alias types have their own PostgreSQL OIDs; collapsing them
+        // to the internal Long storage type would report int8 (20) and
+        // make drivers send integer-looking parameters that PostgreSQL
+        // resolves from names (`CAST($1 AS regclass)` with
+        // 'pg_catalog.pg_class', SQLAlchemy dialect reflection).
+        "OID" => return Some(26),
+        "REGCLASS" => return Some(2205),
+        "REGPROC" => return Some(24),
+        "REGTYPE" => return Some(2206),
+        "REGPROCEDURE" => return Some(2202),
+        "REGOPERATOR" => return Some(2203),
+        "REGOPER" => return Some(2204),
+        "REGNAMESPACE" => return Some(4089),
+        "REGROLE" => return Some(4096),
+        "REGCONFIG" => return Some(3734),
+        "REGDICTIONARY" => return Some(3769),
+        "REGCOLLATION" => return Some(4191),
+        _ => {}
+    }
+    let ty = crate::sql::plan::sql_type_from_data_type(dt).ok()?;
+    Some(match ty {
+        crate::SqlType::Bool => 16,
+        crate::SqlType::Short => 21,
+        crate::SqlType::Int => 23,
+        crate::SqlType::Long => 20,
+        crate::SqlType::Real => 700,
+        crate::SqlType::Float => 701,
+        crate::SqlType::Text | crate::SqlType::Symbol => 25,
+        crate::SqlType::Timestamp => 1114,
+        crate::SqlType::Date => 1082,
+        crate::SqlType::Time => 1083,
+        crate::SqlType::TimestampTz => 1184,
+        crate::SqlType::Interval => 1186,
+        crate::SqlType::Json => 114,
+        crate::SqlType::Jsonb => 3802,
+        crate::SqlType::Array(oid) => oid,
+        crate::SqlType::Numeric(_) => 1700,
+        crate::SqlType::Uuid => 2950,
+        crate::SqlType::TypedText(oid, _) => oid,
+        crate::SqlType::Null => return None,
+    })
+}
+
+fn placeholder_slot(e: &sast::Expr) -> Option<usize> {
+    match e {
+        sast::Expr::Nested(inner) => placeholder_slot(inner),
+        sast::Expr::Value(v) => match &v.value {
+            sast::Value::Placeholder(p) => placeholder_index(p).and_then(|n| n.checked_sub(1)),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// (optional qualifier, column name) for an identifier expression.
+fn column_ref_name(e: &sast::Expr) -> Option<(Option<String>, String)> {
+    match e {
+        sast::Expr::Identifier(id) => Some((None, id.value.to_ascii_lowercase())),
+        sast::Expr::CompoundIdentifier(ids) => {
+            let name = ids.last()?.value.to_ascii_lowercase();
+            let qual = if ids.len() >= 2 {
+                Some(ids[ids.len() - 2].value.to_ascii_lowercase())
+            } else {
+                None
+            };
+            Some((qual, name))
+        }
+        sast::Expr::Nested(inner) => column_ref_name(inner),
+        _ => None,
+    }
+}
+
+/// (alias, columns) for the user tables in a statement's FROM clauses.
+/// Resolving against these rather than all tables avoids falsely treating an
+/// unqualified `ts` as ambiguous when only one table in the query has it.
+fn from_table_columns(
+    stmt: &sast::Statement,
+    users: &[UserInfo],
+) -> Vec<(String, Vec<crate::ColumnDef>)> {
+    fn collect(
+        q: &sast::Query,
+        users: &[UserInfo],
+        out: &mut Vec<(String, Vec<crate::ColumnDef>)>,
+    ) {
+        if let sast::SetExpr::Select(sel) = q.body.as_ref() {
+            for tfj in &sel.from {
+                let factors =
+                    std::iter::once(&tfj.relation).chain(tfj.joins.iter().map(|j| &j.relation));
+                for tf in factors {
+                    if let sast::TableFactor::Table { name, alias, .. } = tf {
+                        let tname = name
+                            .0
+                            .last()
+                            .map(|p| p.to_string().to_ascii_lowercase())
+                            .unwrap_or_default();
+                        if let Some(u) = users.iter().find(|u| u.name.eq_ignore_ascii_case(&tname))
+                        {
+                            let a = alias
+                                .as_ref()
+                                .map(|a| a.name.value.to_ascii_lowercase())
+                                .unwrap_or_else(|| tname.clone());
+                            out.push((a, u.schema.clone()));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let mut out = Vec::new();
+    if let sast::Statement::Query(q) = stmt {
+        collect(q, users, &mut out);
+    }
+    out
+}
+
+/// Fill unhinted parameter slots with a type inferred from unambiguous
+/// syntactic context. asyncpg sends no parameter OIDs and trusts the server's
+/// `ParameterDescription`; without this every parameter is reported as OID
+/// 705 (unknown) and asyncpg refuses to bind temporal (and other typed)
+/// arguments. Two unambiguous contexts are recognised:
+///
+///   * an explicit cast — `$1::timestamptz` has type 1184;
+///   * a comparison against a typed column — `WHERE ts >= $1` with `ts`
+///     TIMESTAMPTZ has type 1184.
+///
+/// A column whose type differs across the tables referenced by the query is
+/// left unknown rather than guessed.
+/// Lowercased table names a statement's inference can consult: the
+/// FROM/JOIN factors of a top-level SELECT (mirroring
+/// [`from_table_columns`]) plus the UPDATE/INSERT target table.
+/// Inference never resolves columns of any other table, so gathering
+/// every user table (catalog snapshot + per-table schema clones +
+/// OID assignment) on each Parse was pure overhead
+/// point-select regression.
+fn referenced_table_names(stmt: &sast::Statement) -> Vec<String> {
+    fn push_name(out: &mut Vec<String>, name: &sast::ObjectName) {
+        let t = name
+            .0
+            .last()
+            .map(|p| p.to_string().to_ascii_lowercase())
+            .unwrap_or_default();
+        if !t.is_empty() && !out.contains(&t) {
+            out.push(t);
+        }
+    }
+    let mut out = Vec::new();
+    match stmt {
+        sast::Statement::Query(q) => {
+            if let sast::SetExpr::Select(sel) = q.body.as_ref() {
+                for tfj in &sel.from {
+                    let factors =
+                        std::iter::once(&tfj.relation).chain(tfj.joins.iter().map(|j| &j.relation));
+                    for tf in factors {
+                        if let sast::TableFactor::Table { name, .. } = tf {
+                            push_name(&mut out, name);
+                        }
+                    }
+                }
+            }
+        }
+        sast::Statement::Update(upd) => {
+            if let sast::TableFactor::Table { name, .. } = &upd.table.relation {
+                push_name(&mut out, name);
+            }
+        }
+        sast::Statement::Insert(ins) => {
+            if let sast::TableObject::TableName(name) = &ins.table {
+                push_name(&mut out, name);
+            }
+        }
+        _ => {}
+    }
+    out
+}
+
+/// [`gather_users`] restricted to `names` (lowercased catalog keys),
+/// inference-only: `row_count` stays 0 and `oid` is the plain FNV
+/// candidate (inference never reads either field). Virtual catalog
+/// tables are excluded exactly as in `gather_users`, so catalog
+/// queries infer nothing from column types — unchanged semantics.
+fn gather_named_users(engine: &crate::Engine, names: &[String]) -> Vec<UserInfo> {
+    if names.is_empty() {
+        return Vec::new();
+    }
+    let catalog = match engine.catalog().read() {
+        Ok(g) => g,
+        Err(p) => p.into_inner(),
+    };
+    names
+        .iter()
+        .filter_map(|n| {
+            if is_virtual_name(n) {
+                return None;
+            }
+            let handle = catalog.get(n)?;
+            Some(UserInfo {
+                name: handle.name().to_string(),
+                oid: fnv1a_oid(n),
+                schema: handle.schema().to_vec(),
+                row_count: 0,
+            })
+        })
+        .collect()
+}
+
+fn infer_param_types(stmt: &sast::Statement, engine: &crate::Engine, hints: &mut [Option<u32>]) {
+    // OID 0 in a Parse message means "unspecified" (pgjdbc sends a
+    // 0 slot per parameter): normalize it to None so inference runs
+    // and can report the real column type. Leaving Some(0) in place
+    // made every pgjdbc parameter report OID 705, and pgjdbc then
+    // encoded e.g. setDate values as timestamp text (`2024-06-15
+    // +01`) that no DATE column accepts.
+    for h in hints.iter_mut() {
+        if *h == Some(0) {
+            *h = None;
+        }
+    }
+    if hints.iter().all(|h| h.is_some()) {
+        return;
+    }
+    // Only the tables this statement references can contribute column
+    // types (see `referenced_table_names`); gathering every user
+    // table here taxed each Parse/Describe on multi-table catalogs.
+    let users = gather_named_users(engine, &referenced_table_names(stmt));
+    let mut tables = from_table_columns(stmt, &users);
+    // UPDATE/INSERT target columns participate in parameter inference
+    // too (`UPDATE t SET col = $1`, `INSERT INTO t (col) VALUES ($1)`).
+    let mut update_target: Option<(String, Vec<crate::ColumnDef>)> = None;
+    if let sast::Statement::Update(upd) = stmt {
+        if let sast::TableFactor::Table { name, alias, .. } = &upd.table.relation {
+            let tname = name
+                .0
+                .last()
+                .map(|p| p.to_string().to_ascii_lowercase())
+                .unwrap_or_default();
+            if let Some(u) = users.iter().find(|u| u.name.eq_ignore_ascii_case(&tname)) {
+                let a = alias
+                    .as_ref()
+                    .map(|a| a.name.value.to_ascii_lowercase())
+                    .unwrap_or_else(|| tname.clone());
+                tables.push((a, u.schema.clone()));
+                update_target = Some((tname, u.schema.clone()));
+            }
+        }
+    }
+    if let sast::Statement::Insert(ins) = stmt {
+        if let sast::TableObject::TableName(name) = &ins.table {
+            let tname = name
+                .0
+                .last()
+                .map(|p| p.to_string().to_ascii_lowercase())
+                .unwrap_or_default();
+            if let Some(u) = users.iter().find(|u| u.name.eq_ignore_ascii_case(&tname)) {
+                let col_names: Vec<String> = if ins.columns.is_empty() {
+                    u.schema
+                        .iter()
+                        .map(|c| c.name.to_ascii_lowercase())
+                        .collect()
+                } else {
+                    ins.columns
+                        .iter()
+                        .map(|c| {
+                            c.0.last()
+                                .map(|p| p.to_string().to_ascii_lowercase())
+                                .unwrap_or_default()
+                        })
+                        .collect()
+                };
+                if let Some(src) = &ins.source {
+                    if let sast::SetExpr::Values(vals) = src.body.as_ref() {
+                        for row in &vals.rows {
+                            for (i, expr) in row.iter().enumerate() {
+                                if let Some(slot_idx) = placeholder_slot(expr) {
+                                    if let Some(col_name) = col_names.get(i) {
+                                        if let Some(c) = u
+                                            .schema
+                                            .iter()
+                                            .find(|c| c.name.eq_ignore_ascii_case(col_name))
+                                        {
+                                            if let Some(slot) = hints.get_mut(slot_idx) {
+                                                if slot.is_none() {
+                                                    *slot = Some(column_param_oid(c));
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                tables.push((tname, u.schema.clone()));
+            }
+        }
+    }
+    if let Some((_, schema)) = &update_target {
+        if let sast::Statement::Update(upd) = stmt {
+            for a in &upd.assignments {
+                if let sast::AssignmentTarget::ColumnName(name) = &a.target {
+                    if let Some(slot_idx) = placeholder_slot(&a.value) {
+                        let col_name = name
+                            .0
+                            .last()
+                            .map(|p| p.to_string().to_ascii_lowercase())
+                            .unwrap_or_default();
+                        if let Some(c) = schema
+                            .iter()
+                            .find(|c| c.name.eq_ignore_ascii_case(&col_name))
+                        {
+                            if let Some(slot) = hints.get_mut(slot_idx) {
+                                if slot.is_none() {
+                                    *slot = Some(column_param_oid(c));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let resolve = |qualifier: Option<&str>, name: &str| -> Option<u32> {
+        let candidates: Vec<&Vec<crate::ColumnDef>> = match qualifier {
+            Some(q) => tables
+                .iter()
+                .filter(|(a, _)| a.eq_ignore_ascii_case(q))
+                .map(|(_, cols)| cols)
+                .collect(),
+            None => tables.iter().map(|(_, cols)| cols).collect(),
+        };
+        let mut found: Option<u32> = None;
+        for cols in candidates {
+            if let Some(c) = cols.iter().find(|c| c.name.eq_ignore_ascii_case(name)) {
+                let oid = column_param_oid(c);
+                match found {
+                    None => found = Some(oid),
+                    Some(prev) if prev != oid => return None,
+                    _ => {}
+                }
+            }
+        }
+        found
+    };
+    let _ = walk_statement(stmt, &mut |e: &sast::Expr| {
+        // `$1::type`
+        if let sast::Expr::Cast {
+            expr, data_type, ..
+        } = e
+        {
+            if let Some(slot) = placeholder_slot(expr).and_then(|i| hints.get_mut(i)) {
+                if slot.is_none() {
+                    *slot = data_type_param_oid(data_type);
+                }
+            }
+        }
+        // `col <cmp> $1` / `$1 <cmp> col`
+        if let sast::Expr::BinaryOp { left, op, right } = e {
+            let cmp = matches!(
+                op,
+                sast::BinaryOperator::Eq
+                    | sast::BinaryOperator::NotEq
+                    | sast::BinaryOperator::Lt
+                    | sast::BinaryOperator::LtEq
+                    | sast::BinaryOperator::Gt
+                    | sast::BinaryOperator::GtEq
+            );
+            if cmp {
+                let pair = [
+                    (placeholder_slot(left), column_ref_name(right)),
+                    (placeholder_slot(right), column_ref_name(left)),
+                ];
+                for (slot_idx, col) in pair {
+                    if let (Some(i), Some((qual, name))) = (slot_idx, col) {
+                        if let Some(slot) = hints.get_mut(i) {
+                            if slot.is_none() {
+                                if let Some(oid) = resolve(qual.as_deref(), &name) {
+                                    *slot = Some(oid);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    });
 }
 
 // ---------------------------------------------------------------------------
@@ -1358,11 +1826,172 @@ fn format_ts_full(ns: i64) -> String {
     }
 }
 
+/// --- SQL-text prescan ---------------------------------------------------
+/// Cheap case-insensitive SQL-text prescan: when the
+/// text contains none of the trigger tokens below, `rewrite_statement`
+/// is skipped entirely and the parsed statement is used as-is.
+///
+/// Token list derived hunk-by-hunk from every rewrite that
+/// `rewrite_statement` + `sql::tvf::rewrite` + `rewrite_generate_series`
+/// + `rewrite_correlated` can perform:
+/// - `pg_`: every virtual catalog name (`pg_class`, ...), `pg_catalog.`
+///   qualified names, the size-function folds (`pg_relation_size` etc.),
+///   `_pg_expandarray`, and the FROM stubs (`pg_available_extensions`,
+///   `pg_get_keywords`).
+/// - `information_schema` + the unqualified information-schema relation
+///   names in VIRTUAL_NAMES (`from columns`, `join tables`, ...).
+/// - `tableoid`: qualified/bare tableoid folds and projection naming.
+/// - `regclass`/`regtype`/`regproc`: the cast folds in `rewrite_expr`.
+/// - `oid`: catalog oid columns drive several catalog-only shapes.
+/// - `current_`: `current_schemas`/`current_schema`/`current_user`/
+///   `current_role`/`current_catalog` rewrites; `session_user`/`user`:
+///   the bare-keyword identifier rewrites.
+/// - `privilege`/`acldefault`/`description`/`format_type`: brief-listed
+///   catalog functions (scalar stubs, but catalog-shaped queries must
+///   not take the zero-cost path).
+/// - `unnest`/`generate_series`/`generate_subscripts`/`expandarray`:
+///   TVF/SRF expansions in `tvf.rs` and the legacy series rewrite.
+/// - `array`: `ARRAY(SELECT ...)` degradation and `array_upper` fold.
+/// - `any(`/`all(` (+ whitespace variants): ANY/ALL literal folds.
+/// - `extract`/`date_part`: interval-literal extract folds.
+/// - `collate`: the COLLATE-strip rewrite (any collation).
+/// - `exists`/`lateral` + `(`-optional-whitespace-`select`: subquery
+///   shapes for TVF decorrelation, ANY/ALL subqueries and the legacy
+///   correlated rewrite (checked structurally in the scan below).
+/// - `distinct`: the `count(DISTINCT (a,b,...))` TVF transform.
+///
+/// The scan is a single pass over the bytes grouped by first letter
+/// (no allocation, no lowercase copy). A hit is conservative: it only
+/// means "run the full rewrite", never a correctness change.
+fn prescan_starts(b: &[u8], i: usize, tok: &[u8]) -> bool {
+    b.len() >= i + tok.len() && b[i..i + tok.len()].eq_ignore_ascii_case(tok)
+}
+
+pub(crate) fn sql_may_need_rewrite(sql: &str) -> bool {
+    let b = sql.as_bytes();
+    let mut i = 0usize;
+    while i < b.len() {
+        macro_rules! any_tok {
+            ($($t:expr),+ $(,)?) => {
+                if $(prescan_starts(b, i, $t) ||)+ false { return true; }
+            };
+        }
+        match b[i].to_ascii_lowercase() {
+            b'p' => any_tok!(b"pg_", b"privilege"),
+            b'i' => any_tok!(b"information_schema"),
+            b't' => any_tok!(
+                b"tableoid",
+                b"tables",
+                b"table_constraints",
+                b"table_privileges",
+                b"triggers"
+            ),
+            b'r' => any_tok!(
+                b"regclass",
+                b"regtype",
+                b"regproc",
+                b"routines",
+                b"role_table_grants",
+                b"role_column_grants",
+                b"referential_constraints"
+            ),
+            b'o' => any_tok!(b"oid"),
+            b'c' => any_tok!(
+                b"current_",
+                b"collate",
+                b"columns",
+                b"check_constraints",
+                b"constraint_column_usage",
+                b"column_privileges"
+            ),
+            b's' => any_tok!(b"session_user", b"schemata", b"statistics", b"sequences"),
+            b'u' => any_tok!(b"user", b"unnest"),
+            b'a' => any_tok!(
+                b"acldefault",
+                b"array",
+                b"any(",
+                b"any ",
+                b"any\t",
+                b"any\n",
+                b"any\r",
+                b"all(",
+                b"all ",
+                b"all\t",
+                b"all\n",
+                b"all\r"
+            ),
+            b'd' => any_tok!(b"description", b"date_part", b"distinct"),
+            b'f' => any_tok!(b"format_type"),
+            b'e' => any_tok!(b"expandarray", b"extract", b"exists"),
+            b'g' => any_tok!(b"generate_series", b"generate_subscripts"),
+            b'l' => any_tok!(b"lateral"),
+            b'v' => any_tok!(b"views"),
+            b'k' => any_tok!(b"key_column_usage"),
+            b'(' => {
+                // Subquery shape: '(' + optional whitespace + SELECT.
+                let mut j = i + 1;
+                while j < b.len() && b[j].is_ascii_whitespace() {
+                    j += 1;
+                }
+                if prescan_starts(b, j, b"select") {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Run [`rewrite_statement`] only when the prescan says the SQL text
+/// may trigger a rewrite; otherwise the statement is already in its
+/// final form and the rewrite is skipped (zero cost).
+pub(crate) fn rewrite_statement_maybe(
+    engine: &crate::Engine,
+    stmt: &mut sast::Statement,
+    sql: &str,
+) -> Result<()> {
+    if sql_may_need_rewrite(sql) {
+        rewrite_statement(engine, stmt)
+    } else {
+        Ok(())
+    }
+}
+
 /// Apply PG-ism rewrites in place. Idempotent; safe on plain engine SQL.
 pub(crate) fn rewrite_statement(engine: &crate::Engine, stmt: &mut sast::Statement) -> Result<()> {
     let mut alias_map: std::collections::HashMap<String, String> = std::collections::HashMap::new();
     collect_table_aliases_stmt(stmt, &mut alias_map);
+    // Preserve the `tableoid` output name on unaliased projections before
+    // the expression walker rewrites the reference into a bare OID literal.
+    // PostgreSQL exposes the system column under that name, and clients such
+    // as pg_dump look it up with `PQfnumber(res, "tableoid")`; a literal name
+    // (e.g. `100000`) makes that lookup fail and crash the client.
+    name_tableoid_projections_stmt(stmt);
     let catalog_only = statement_is_catalog_only(stmt);
+    // The relation an unqualified `tableoid` resolves to (pg_dump's pg_type
+    // query uses a bare `tableoid`, not `<alias>.tableoid`). Resolve it once
+    // from the outermost FROM relation so the expression walker can fold it.
+    // Lazy: the fold in `rewrite_expr` only fires for a bare
+    // `tableoid` identifier on a catalog-only statement, so resolve the OID
+    // only then. `table_oid` snapshots and sorts the whole user catalog
+    // (lock + clones + hash maps) and ran on every statement — measured
+    // ~4.2µs per rewrite, ~84% of the branch's extended-protocol point-
+    // SELECT regression vs pristine main.
+    let bare_tableoid_oid = if catalog_only && stmt_has_bare_tableoid(stmt) {
+        first_from_table(stmt).map(|base| {
+            if is_virtual_name(&base) {
+                pg_relation_oid(&base)
+                    .or_else(|| real_catalog_oid(&base))
+                    .unwrap_or_else(|| virtual_oid(&base))
+            } else {
+                table_oid(engine, &base)
+            }
+        })
+    } else {
+        None
+    };
     let top_bases = statement_top_bases(stmt);
     let tainted_ctes = tainted_cte_names(engine, stmt);
     // F8 (constraints4): rewrite `_pg_expandarray` metadata shapes
@@ -1379,6 +2008,7 @@ pub(crate) fn rewrite_statement(engine: &crate::Engine, stmt: &mut sast::Stateme
             expr,
             &alias_map,
             catalog_only,
+            bare_tableoid_oid,
             &tainted_ctes,
             &expand_map,
             &top_bases,
@@ -1395,6 +2025,34 @@ pub(crate) fn rewrite_statement(engine: &crate::Engine, stmt: &mut sast::Stateme
     Ok(())
 }
 
+/// Name unaliased `<qual>.tableoid` projections `tableoid` so the
+/// output column keeps the PostgreSQL system-column name after the
+/// expression rewrite replaces the reference with a bare OID literal.
+fn name_tableoid_projections_stmt(stmt: &mut sast::Statement) {
+    match stmt {
+        sast::Statement::Query(q) => name_tableoid_query(q),
+        sast::Statement::Insert(ins) => {
+            if let Some(src) = ins.source.as_mut() {
+                name_tableoid_query(src);
+            }
+            if let Some(ret) = ins.returning.as_mut() {
+                name_tableoid_items(ret);
+            }
+        }
+        sast::Statement::Update(upd) => {
+            if let Some(ret) = upd.returning.as_mut() {
+                name_tableoid_items(ret);
+            }
+        }
+        sast::Statement::Delete(del) => {
+            if let Some(ret) = del.returning.as_mut() {
+                name_tableoid_items(ret);
+            }
+        }
+        _ => {}
+    }
+}
+
 /// F8 (constraints4): `(derived_alias, exported_key_column)` ->
 /// `(attnum_column, ordinality_column)` for derived selects whose
 /// bare `_pg_expandarray(...) AS K` item was rewritten onto a
@@ -1405,32 +2063,93 @@ type ExpandMap = std::collections::HashMap<(String, String), (String, String)>;
 fn rewrite_expandarray_stmt(stmt: &mut sast::Statement, map: &mut ExpandMap) {
     match stmt {
         sast::Statement::Query(q) => {
-            expand_query(q, map);
+            expand_query(q, map, true);
         }
         sast::Statement::Explain { statement, .. } => rewrite_expandarray_stmt(statement, map),
         _ => {}
     }
 }
 
-/// Returns the `(key_column_lower, ordinality_column_lower)` pairs
-/// the query's top select exports for bare expandarray items.
-fn expand_query(q: &mut sast::Query, map: &mut ExpandMap) -> Vec<(String, String)> {
-    if let Some(with) = &mut q.with {
+fn name_tableoid_query(q: &mut sast::Query) {
+    if let Some(with) = q.with.as_mut() {
         for cte in with.cte_tables.iter_mut() {
-            expand_query(&mut cte.query, map);
+            name_tableoid_query(&mut cte.query);
         }
     }
-    expand_set_expr(&mut q.body, map)
+    name_tableoid_setexpr(&mut q.body);
 }
 
-fn expand_set_expr(se: &mut sast::SetExpr, map: &mut ExpandMap) -> Vec<(String, String)> {
-    match se {
-        sast::SetExpr::Select(sel) => expand_select(sel, map),
+fn name_tableoid_setexpr(body: &mut sast::SetExpr) {
+    match body {
+        sast::SetExpr::Select(sel) => name_tableoid_items(&mut sel.projection),
+        sast::SetExpr::Query(q) => name_tableoid_query(q),
         sast::SetExpr::SetOperation { left, right, .. } => {
-            expand_set_expr(left, map);
-            expand_set_expr(right, map)
+            name_tableoid_setexpr(left);
+            name_tableoid_setexpr(right);
         }
-        sast::SetExpr::Query(q) => expand_query(q, map),
+        _ => {}
+    }
+}
+
+fn is_tableoid_ref(e: &sast::Expr) -> bool {
+    match e {
+        sast::Expr::CompoundIdentifier(parts) => {
+            parts.len() >= 2
+                && parts
+                    .last()
+                    .is_some_and(|p| p.value.eq_ignore_ascii_case("tableoid"))
+        }
+        // pg_dump's pg_type query selects a bare `tableoid` (no alias).
+        sast::Expr::Identifier(id) => id.value.eq_ignore_ascii_case("tableoid"),
+        _ => false,
+    }
+}
+
+fn name_tableoid_items(items: &mut [sast::SelectItem]) {
+    for item in items.iter_mut() {
+        if let sast::SelectItem::UnnamedExpr(e) = item {
+            if is_tableoid_ref(e) {
+                let expr = e.clone();
+                *item = sast::SelectItem::ExprWithAlias {
+                    expr,
+                    alias: sast::Ident::new("tableoid".to_string()),
+                };
+            }
+        }
+    }
+}
+
+/// Returns the `(key_column_lower, ordinality_column_lower)` pairs
+/// the query's top select exports for bare expandarray items.
+/// `top_level` selects render a bare `_pg_expandarray(...)` item as
+/// the single `(x, n)` record column PostgreSQL returns; derived
+/// selects instead export attnum + a sibling ordinality column for
+/// outer `(alias.K).x/.n` remapping.
+fn expand_query(
+    q: &mut sast::Query,
+    map: &mut ExpandMap,
+    top_level: bool,
+) -> Vec<(String, String)> {
+    if let Some(with) = &mut q.with {
+        for cte in with.cte_tables.iter_mut() {
+            expand_query(&mut cte.query, map, true);
+        }
+    }
+    expand_set_expr(&mut q.body, map, top_level)
+}
+
+fn expand_set_expr(
+    se: &mut sast::SetExpr,
+    map: &mut ExpandMap,
+    top_level: bool,
+) -> Vec<(String, String)> {
+    match se {
+        sast::SetExpr::Select(sel) => expand_select(sel, map, top_level),
+        sast::SetExpr::SetOperation { left, right, .. } => {
+            expand_set_expr(left, map, top_level);
+            expand_set_expr(right, map, top_level)
+        }
+        sast::SetExpr::Query(q) => expand_query(q, map, top_level),
         _ => Vec::new(),
     }
 }
@@ -1442,13 +2161,39 @@ fn expand_factor(tf: &mut sast::TableFactor, map: &mut ExpandMap) {
         ..
     } = tf
     {
-        let exported = expand_query(query, map);
+        let exported = expand_query(query, map, false);
         if let Some(a) = alias {
             let an = a.name.value.to_ascii_lowercase();
             for (k, ncol) in exported {
                 map.entry((an.clone(), k.clone())).or_insert((k, ncol));
             }
         }
+    }
+}
+
+/// Whether the statement contains a bare `tableoid` identifier anywhere
+/// (the only shape `rewrite_expr`'s bare-tableoid fold can fire on).
+fn stmt_has_bare_tableoid(stmt: &sast::Statement) -> bool {
+    let mut found = false;
+    let _ = walk_statement(stmt, &mut |e: &sast::Expr| {
+        if let sast::Expr::Identifier(id) = e {
+            if id.value.eq_ignore_ascii_case("tableoid") {
+                found = true;
+            }
+        }
+        Ok(())
+    });
+    found
+}
+
+/// Base name of the first FROM relation in statement order — the relation
+/// an unqualified `tableoid` system-column reference resolves to (e.g.
+/// `pg_dump`'s `SELECT tableoid, ... FROM pg_type`).
+fn first_from_table(stmt: &sast::Statement) -> Option<String> {
+    match stmt {
+        sast::Statement::Query(q) => first_from_query(q),
+        sast::Statement::Insert(ins) => ins.source.as_ref().and_then(|q| first_from_query(q)),
+        _ => None,
     }
 }
 
@@ -1472,6 +2217,37 @@ fn factor_alias_name(tf: &sast::TableFactor) -> Option<String> {
     }
 }
 
+fn first_from_query(q: &sast::Query) -> Option<String> {
+    first_from_setexpr(&q.body)
+}
+
+fn first_from_setexpr(body: &sast::SetExpr) -> Option<String> {
+    match body {
+        sast::SetExpr::Select(sel) => sel.from.iter().find_map(first_from_twj),
+        sast::SetExpr::Query(q) => first_from_query(q),
+        sast::SetExpr::SetOperation { left, .. } => first_from_setexpr(left),
+        _ => None,
+    }
+}
+
+fn first_from_twj(twj: &sast::TableWithJoins) -> Option<String> {
+    first_from_tf(&twj.relation)
+}
+
+fn first_from_tf(tf: &sast::TableFactor) -> Option<String> {
+    match tf {
+        sast::TableFactor::Table { name, .. } => name.0.last().and_then(|p| match p {
+            sast::ObjectNamePart::Identifier(id) => Some(id.value.to_ascii_lowercase()),
+            _ => None,
+        }),
+        sast::TableFactor::Derived { subquery, .. } => first_from_query(subquery),
+        sast::TableFactor::NestedJoin {
+            table_with_joins, ..
+        } => first_from_twj(table_with_joins),
+        _ => None,
+    }
+}
+
 /// FROM-factor relation name (last part, lowercased) for base tables.
 fn factor_rel_name(tf: &sast::TableFactor) -> Option<String> {
     match tf {
@@ -1480,6 +2256,38 @@ fn factor_rel_name(tf: &sast::TableFactor) -> Option<String> {
             _ => None,
         }),
         _ => None,
+    }
+}
+
+/// Whether a query's outermost SELECT has an `unnest(...)` table function
+/// in its FROM (correlated when its argument references an outer row).
+fn query_from_has_unnest(q: &sast::Query) -> bool {
+    match &*q.body {
+        sast::SetExpr::Select(sel) => sel.from.iter().any(|twj| {
+            tf_has_unnest(&twj.relation) || twj.joins.iter().any(|j| tf_has_unnest(&j.relation))
+        }),
+        _ => false,
+    }
+}
+
+fn tf_has_unnest(tf: &sast::TableFactor) -> bool {
+    match tf {
+        sast::TableFactor::Table { name, .. } => name
+            .0
+            .last()
+            .and_then(|p| match p {
+                sast::ObjectNamePart::Identifier(id) => {
+                    Some(id.value.eq_ignore_ascii_case("unnest"))
+                }
+                _ => None,
+            })
+            .unwrap_or(false),
+        sast::TableFactor::TableFunction { expr, .. } => {
+            matches!(expr, sast::Expr::Function(f) if func_last_name(f).eq_ignore_ascii_case("unnest"))
+        }
+        // `FROM unnest(...)` parses as its own TableFactor variant.
+        sast::TableFactor::UNNEST { .. } => true,
+        _ => false,
     }
 }
 
@@ -1621,7 +2429,7 @@ fn expand_expr(
 ) -> EaHit {
     // Subqueries: transform with their own FROM scope.
     if let sast::Expr::Subquery(q) = e {
-        expand_query(q, map);
+        expand_query(q, map, true);
         return EaHit::Done;
     }
     // `(expandarray(...)).x` / `.n` field access.
@@ -1676,7 +2484,11 @@ fn expand_expr(
     hit
 }
 
-fn expand_select(sel: &mut sast::Select, map: &mut ExpandMap) -> Vec<(String, String)> {
+fn expand_select(
+    sel: &mut sast::Select,
+    map: &mut ExpandMap,
+    top_level: bool,
+) -> Vec<(String, String)> {
     // Derived factors first: their exports feed `map`.
     for twj in sel.from.iter_mut() {
         expand_factor(&mut twj.relation, map);
@@ -1712,19 +2524,45 @@ fn expand_select(sel: &mut sast::Select, map: &mut ExpandMap) -> Vec<(String, St
                 if let EaHit::Bare(qual) =
                     expand_expr(expr, &alias_rel, &mut needs, &mut taken, map)
                 {
-                    let k = alias.value.to_ascii_lowercase();
-                    let ncol = format!("__ea_n_{k}");
                     if let Some((_, u, _)) = needs.iter().find(|(q, _, _)| q == &qual).cloned() {
-                        exports.push((k.clone(), ncol.clone()));
-                        extra_items.push(sast::SelectItem::ExprWithAlias {
-                            expr: ea_compound(&u, "ordinality"),
-                            alias: sast::Ident::new(ncol),
-                        });
+                        if top_level {
+                            // PostgreSQL returns one record column
+                            // for a bare expandarray projection
+                            // the attnum-only
+                            // form plus a leaked sibling column
+                            // broke that shape.
+                            *expr = make_call(
+                                "__expandarray_record",
+                                vec![ea_compound(&u, "attnum"), ea_compound(&u, "ordinality")],
+                            );
+                        } else {
+                            let k = alias.value.to_ascii_lowercase();
+                            let ncol = format!("__ea_n_{k}");
+                            exports.push((k.clone(), ncol.clone()));
+                            extra_items.push(sast::SelectItem::ExprWithAlias {
+                                expr: ea_compound(&u, "ordinality"),
+                                alias: sast::Ident::new(ncol),
+                            });
+                        }
                     }
                 }
             }
             sast::SelectItem::UnnamedExpr(e) => {
-                expand_expr(e, &alias_rel, &mut needs, &mut taken, map);
+                if top_level {
+                    if let EaHit::Bare(qual) =
+                        expand_expr(e, &alias_rel, &mut needs, &mut taken, map)
+                    {
+                        if let Some((_, u, _)) = needs.iter().find(|(q, _, _)| q == &qual).cloned()
+                        {
+                            *e = make_call(
+                                "__expandarray_record",
+                                vec![ea_compound(&u, "attnum"), ea_compound(&u, "ordinality")],
+                            );
+                        }
+                    }
+                } else {
+                    expand_expr(e, &alias_rel, &mut needs, &mut taken, map);
+                }
             }
             _ => {}
         }
@@ -1741,12 +2579,32 @@ fn expand_select(sel: &mut sast::Select, map: &mut ExpandMap) -> Vec<(String, St
     }
     // Append one `_key_columns` join per referenced qualifier, in
     // the TableWithJoins that carries the qualifier's factor.
+    // When this select joins pg_attribute, correlate attnum with
+    // the key's attnum (as tvf::transform_expandarray_srf does for
+    // same-select projections) so a pg_attribute join does not
+    // cross-product with the key positions (pgjdbc getPrimaryKeys).
+    let attr_alias: Option<String> = alias_rel
+        .iter()
+        .find(|(_, r)| r.as_str() == "pg_attribute")
+        .map(|(a, _)| a.clone());
     for (qual, u, is_constr) in &needs {
         let oid_col = if *is_constr { "oid" } else { "indexrelid" };
-        let on = sast::Expr::BinaryOp {
+        let relid_eq = sast::Expr::BinaryOp {
             left: Box::new(ea_compound(u, "relid")),
             op: sast::BinaryOperator::Eq,
             right: Box::new(ea_compound(qual, oid_col)),
+        };
+        let on = match &attr_alias {
+            Some(a) => sast::Expr::BinaryOp {
+                left: Box::new(relid_eq),
+                op: sast::BinaryOperator::And,
+                right: Box::new(sast::Expr::BinaryOp {
+                    left: Box::new(ea_compound(a, "attnum")),
+                    op: sast::BinaryOperator::Eq,
+                    right: Box::new(ea_compound(u, "attnum")),
+                }),
+            },
+            None => relid_eq,
         };
         let join = sast::Join {
             relation: sast::TableFactor::Table {
@@ -4801,15 +5659,36 @@ fn pg_size_literal(engine: &crate::Engine, fname: &str, arg: &sast::Expr) -> Opt
     }
 }
 
+#[allow(clippy::too_many_arguments)] // merged signature
 fn rewrite_expr(
     engine: &crate::Engine,
     expr: &mut sast::Expr,
     alias_map: &std::collections::HashMap<String, String>,
     catalog_only: bool,
+    bare_tableoid_oid: Option<i64>,
     tainted_ctes: &std::collections::HashSet<String>,
     expand_map: &ExpandMap,
     top_bases: &[String],
 ) {
+    // Bare `tableoid` (pg_dump's pg_type query): PostgreSQL exposes the
+    // system column without a qualifier when the FROM has a single base
+    // relation. Fold it to that relation's real catalog OID. Only do this
+    // for catalog-only statements so an ordinary user query keeps its
+    // original "unknown column" error.
+    if let sast::Expr::Identifier(id) = expr {
+        if catalog_only && id.value.eq_ignore_ascii_case("tableoid") {
+            if let Some(oid) = bare_tableoid_oid {
+                // Same `tableoid(oid)` call form as the qualified
+                // path below so the column keeps its name and its
+                // Int (OID) wire type.
+                *expr = make_one_arg_call(
+                    "tableoid",
+                    sast::Expr::Value(sast::Value::Number(oid.to_string(), false).into()),
+                );
+                return;
+            }
+        }
+    }
     // `alias.tableoid`: PostgreSQL exposes every relation's own oid as
     // the system column `tableoid`, but our virtual catalogs have no
     // such column. When the qualifier maps to a base table, substitute
@@ -4850,7 +5729,14 @@ fn rewrite_expr(
             let qual = parts[parts.len() - 2].value.to_ascii_lowercase();
             if let Some(base) = alias_map.get(&qual) {
                 let oid = if is_virtual_name(base.as_str()) {
-                    real_catalog_oid(base).unwrap_or_else(|| virtual_oid(base))
+                    // pg_dump registers catalog objects under PostgreSQL's
+                    // built-in relation OIDs (e.g. NamespaceRelationId=2615)
+                    // and looks them up with those same constants, so the
+                    // `tableoid` column must carry the real OID, not our
+                    // internal 100000+ virtual OID.
+                    pg_relation_oid(base)
+                        .or_else(|| real_catalog_oid(base))
+                        .unwrap_or_else(|| virtual_oid(base))
                 } else {
                     table_oid(engine, base)
                 };
@@ -4997,7 +5883,34 @@ fn rewrite_expr(
     if let sast::Expr::Subquery(q) = expr {
         let text = q.to_string().to_ascii_lowercase();
         if text.contains("relkind") && text.contains("typrelid") && text.contains("pg_class") {
-            *expr = sast::Expr::Value(sast::Value::Boolean(false).into());
+            // pgjdbc selects a boolean comparison (`relkind = 'c'`), while
+            // pg_dump's pg_type query selects the bare `relkind` column
+            // (text) inside a CASE. Preserve each shape's result type so
+            // the enclosing CASE/coalesce branches still unify.
+            let compact: String = text.chars().filter(|c| !c.is_whitespace()).collect();
+            let is_bool_cmp = compact.contains("relkind=")
+                || compact.contains("=relkind")
+                || compact.contains("relkind<>")
+                || compact.contains("relkind!=");
+            if is_bool_cmp {
+                *expr = sast::Expr::Value(sast::Value::Boolean(false).into());
+            } else {
+                // Every virtual pg_type row has typrelid = 0, so the CASE
+                // ELSE arm is never reached; a text placeholder keeps the
+                // branches type-compatible without a correlated subquery.
+                *expr = sast::Expr::Value(sast::Value::SingleQuotedString(" ".to_string()).into());
+            }
+            return;
+        }
+    }
+    // pg_dump's pg_attribute query uses correlated scalar subqueries over
+    // `unnest(a.attoptions)` (the attoptions/attversion columns). Our
+    // virtual catalog carries no per-attribute options, so the correct
+    // result is NULL; degrade instead of failing to plan a correlated
+    // table function the executor cannot evaluate.
+    if let sast::Expr::Subquery(q) = expr {
+        if catalog_only && query_from_has_unnest(q) {
+            *expr = sast::Expr::Value(sast::Value::Null.into());
             return;
         }
     }
@@ -5044,6 +5957,21 @@ fn rewrite_expr(
         // degrading to NULL below.
         if let Some(repl) = ea_repl {
             *expr = repl;
+            return;
+        }
+        // An `_pg_expandarray(...)` composite is expanded into real key rows
+        // by the TVF layer (`tvf::transform_expandarray_srf`). Leave its
+        // `.x`/`.n` field accesses intact so that rewrite can see them.
+        let mut has_expandarray = false;
+        let _ = walk_expr_read(root, &mut |x: &sast::Expr| {
+            if let sast::Expr::Function(f) = x {
+                if func_last_name(f) == "_pg_expandarray" {
+                    has_expandarray = true;
+                }
+            }
+            Ok(())
+        });
+        if has_expandarray {
             return;
         }
         // pgjdbc metadata queries subscript / field-access catalog
@@ -5103,30 +6031,56 @@ fn rewrite_expr(
         } else if access_chain.len() == 1 {
             match &access_chain[0] {
                 sast::AccessExpr::Subscript(sast::Subscript::Index { index }) => {
-                    // Catalog key-vector subscripts (`conkey[1]` in
-                    // psql \d+, `indoption[i]` in pgjdbc) execute for
-                    // real via the planner's `__array_subscript`
-                    // lowering — leave them untouched (constraints4
-                    // F7/F8). Other subscripts still degrade below.
-                    let root_col = match &**root {
+                    let root_ref: &sast::Expr = root;
+                    let idx_ref: &sast::Expr = index;
+                    // pg_dump's `typname[0] = '_'` uses PostgreSQL's 0-based
+                    // subscript on the `name` type, yielding the first
+                    // character as text. `__array_elem` is 1-based and typed
+                    // Long, which would wrongly coerce `'_'` to bigint.
+                    let is_typname = matches!(
+                        root_ref,
+                        sast::Expr::Identifier(id) if id.value.eq_ignore_ascii_case("typname")
+                    );
+                    let root_col = match root_ref {
                         sast::Expr::CompoundIdentifier(parts) => {
                             parts.last().map(|p| p.value.to_ascii_lowercase())
                         }
                         sast::Expr::Identifier(id) => Some(id.value.to_ascii_lowercase()),
                         _ => None,
                     };
+                    // Catalog key-vector subscripts (`conkey[1]` in
+                    // psql \d+, `indoption[i]` in pgjdbc) execute for
+                    // real via the planner's `__array_subscript`
+                    // lowering — leave them untouched
+                    // Other subscripts still degrade below.
                     if matches!(
                         root_col.as_deref(),
                         Some("conkey" | "indkey" | "indoption" | "indclass" | "indcollation")
                     ) {
                         None
+                    } else if is_typname && literal_int(idx_ref) == Some(0) {
+                        Some(make_call(
+                            "substring",
+                            vec![
+                                root_ref.clone(),
+                                sast::Expr::Value(
+                                    sast::Value::Number("1".to_string(), false).into(),
+                                ),
+                                sast::Expr::Value(
+                                    sast::Value::Number("1".to_string(), false).into(),
+                                ),
+                            ],
+                        ))
                     } else {
-                        let elem = match (literal_array_elems(root), literal_int(index)) {
+                        let elem = match (literal_array_elems(root_ref), literal_int(idx_ref)) {
                             (Some(elems), Some(pos)) if pos >= 1 => elems
                                 .get((pos - 1) as usize)
                                 .cloned()
                                 .unwrap_or_else(null_expr),
-                            _ => null_expr(),
+                            // Non-literal subscript of a catalog array/vector
+                            // column (e.g. `indkey[pos]`): resolve the element at
+                            // runtime instead of collapsing to NULL.
+                            _ => make_call("__array_elem", vec![root_ref.clone(), idx_ref.clone()]),
                         };
                         Some(elem)
                     }
@@ -5172,13 +6126,11 @@ fn rewrite_expr(
     // a two-element literal array; the ANY rewrite below turns it into IN.
     if let sast::Expr::Function(f) = expr {
         let name = func_last_name(f);
-        // `information_schema._pg_expandarray(<catalog array>)`: the
-        // virtual catalogs it expands (`pg_index`, `pg_constraint`, …)
-        // are empty stubs, and the `.x`/`.n` field accesses over its
-        // result are degraded to NULL by the CompoundFieldAccess
-        // rewrite above — NULL here keeps the whole shape NULL.
-        if catalog_only && name == "_pg_expandarray" {
-            *expr = sast::Expr::Value(sast::Value::Null.into());
+        // `_pg_expandarray(<catalog key vector>)` is a set-returning
+        // function expanded by the TVF layer into `(x, n)` rows over
+        // `_key_columns`. Do not degrade it here: pgjdbc's getPrimaryKeys
+        // and getIndexInfo rely on `.n` for KEY_SEQ / ORDINAL_POSITION.
+        if name == "_pg_expandarray" {
             return;
         }
         // `date_part('epoch', interval '…')` (function form of the
@@ -5250,6 +6202,16 @@ fn rewrite_expr(
         if head == "REGPROC" {
             if let sast::Expr::Value(v) = inner.as_ref() {
                 if let Some(text) = v.value.clone().into_string() {
+                    // Known builtin input/output names resolve to their
+                    // real PG OIDs, bare or
+                    // schema-qualified, so catalog comparisons such as
+                    // `typinput = 'boolin'::regproc` and
+                    // `typinput = 'pg_catalog.array_in'::regproc` hold.
+                    if let Some(oid) = pg_regproc_oid(&text) {
+                        *expr =
+                            sast::Expr::Value(sast::Value::Number(oid.to_string(), false).into());
+                        return;
+                    }
                     if text.contains('.') {
                         // Schema-qualified builtin names (pgjdbc
                         // catalog comparisons): keep the never-equal
@@ -5290,6 +6252,55 @@ fn rewrite_expr(
                         _ => table_oid(engine, name),
                     };
                     *expr = sast::Expr::Value(sast::Value::Number(oid.to_string(), false).into());
+                    return;
+                }
+            }
+        }
+        // `(<expr>::regtype)::text` / `::varchar`: PostgreSQL renders a
+        // regtype OID as format_type(oid, -1). Clients such as
+        // pgjdbc compare `t.typname` against `format_type(...)`, which is
+        // emitted as this nested cast shape.
+        if matches!(head, "TEXT" | "VARCHAR" | "BPCHAR") {
+            // The inner cast may be wrapped in Nested by the parser
+            // (`('int4'::regtype)::text`).
+            let mut inner_probe: &sast::Expr = inner.as_ref();
+            while let sast::Expr::Nested(x) = inner_probe {
+                inner_probe = x;
+            }
+            if let sast::Expr::Cast {
+                expr: inner2,
+                data_type: dt2,
+                ..
+            } = inner_probe
+            {
+                let printed2 = dt2.to_string().to_ascii_uppercase();
+                let head_full2 = printed2.split('(').next().unwrap_or("").trim();
+                let head2 = head_full2.rsplit('.').next().unwrap_or(head_full2).trim();
+                if head2 == "REGTYPE" {
+                    let mut oid_expr: &sast::Expr = inner2.as_ref();
+                    while let sast::Expr::Nested(x) = oid_expr {
+                        oid_expr = x;
+                    }
+                    let oid_expr = match oid_expr {
+                        // `'int4'::regtype` is resolved through to_regtype.
+                        sast::Expr::Value(v) => match v.value.clone().into_string() {
+                            Some(name) => match super::expr::type_name_to_oid(&name) {
+                                Some(oid) => sast::Expr::Value(
+                                    sast::Value::Number(oid.to_string(), false).into(),
+                                ),
+                                None => sast::Expr::Value(sast::Value::Null.into()),
+                            },
+                            None => oid_expr.clone(),
+                        },
+                        other => other.clone(),
+                    };
+                    *expr = make_call(
+                        "format_type",
+                        vec![
+                            oid_expr,
+                            sast::Expr::Value(sast::Value::Number("-1".to_string(), false).into()),
+                        ],
+                    );
                     return;
                 }
             }
@@ -5371,13 +6382,16 @@ fn rewrite_expr(
     }
 }
 
-fn make_one_arg_call(fname: &str, arg: sast::Expr) -> sast::Expr {
+fn make_call(fname: &str, args: Vec<sast::Expr>) -> sast::Expr {
     sast::Expr::Function(sast::Function {
         name: sast::ObjectName(vec![sast::ObjectNamePart::Identifier(sast::Ident::new(
             fname.to_string(),
         ))]),
         args: sast::FunctionArguments::List(sast::FunctionArgumentList {
-            args: vec![sast::FunctionArg::Unnamed(sast::FunctionArgExpr::Expr(arg))],
+            args: args
+                .into_iter()
+                .map(|a| sast::FunctionArg::Unnamed(sast::FunctionArgExpr::Expr(a)))
+                .collect(),
             clauses: Vec::new(),
             duplicate_treatment: None,
         }),
@@ -5388,6 +6402,10 @@ fn make_one_arg_call(fname: &str, arg: sast::Expr) -> sast::Expr {
         parameters: sast::FunctionArguments::None,
         uses_odbc_syntax: false,
     })
+}
+
+fn make_one_arg_call(fname: &str, arg: sast::Expr) -> sast::Expr {
+    make_call(fname, vec![arg])
 }
 
 fn make_zero_arg_call(fname: &str) -> sast::Expr {
@@ -8037,10 +9055,51 @@ const VIRTUAL_NAMES: &[&str] = &[
     // Secondary-index statistics (appended after `_key_columns` so
     // every oid above stays stable).
     "pg_stat_user_indexes",
-    // Declared CHECK constraints (appended last so every oid above
-    // stays stable across builds).
+    // pg_dump reads security labels from this view; we have none to emit
+    // (appended last so every oid above stays stable).
+    "pg_seclabels",
+    // information_schema constraint/trigger views. The
+    // CHECK-constraints view is populated on main (declared CHECK
+    // constraints); appended last so every oid above stays stable.
     "check_constraints",
+    "triggers",
 ];
+
+/// Information-schema relation names present in [`VIRTUAL_NAMES`].
+pub(crate) fn is_information_schema_relation(name: &str) -> bool {
+    matches!(
+        name,
+        "tables"
+            | "columns"
+            | "schemata"
+            | "table_constraints"
+            | "key_column_usage"
+            | "constraint_column_usage"
+            | "referential_constraints"
+            | "views"
+            | "sequences"
+            | "statistics"
+            | "routines"
+            | "parameters"
+            | "check_constraints"
+            | "triggers"
+    )
+}
+
+/// Whether a relation OID is visible for an unqualified lookup
+/// (`pg_table_is_visible`): information_schema relations are not in
+/// the default search_path.
+pub(crate) fn relation_oid_is_visible(oid: i64) -> bool {
+    let lo = 100_000i64;
+    let hi = lo + VIRTUAL_NAMES.len() as i64;
+    if (lo..hi).contains(&oid) {
+        let idx = (oid - lo) as usize;
+        if let Some(name) = VIRTUAL_NAMES.get(idx) {
+            return !is_information_schema_relation(name);
+        }
+    }
+    true
+}
 
 /// Whether `name` is a virtual catalog/view relation (legacy list or
 /// any generated PG16 catalog).
@@ -8106,7 +9165,9 @@ fn tf_is_catalog_only(tf: &sast::TableFactor) -> bool {
         sast::TableFactor::Table { name, args, .. } => {
             args.is_some() || is_virtual_name(&object_name_last_lower(name))
         }
-        sast::TableFactor::TableFunction { .. } | sast::TableFactor::Function { .. } => true,
+        sast::TableFactor::TableFunction { .. }
+        | sast::TableFactor::Function { .. }
+        | sast::TableFactor::UNNEST { .. } => true,
         sast::TableFactor::Derived { subquery, .. } => query_is_catalog_only(subquery),
         sast::TableFactor::NestedJoin {
             table_with_joins, ..
@@ -8311,6 +9372,15 @@ fn generated_catalog_schema(name: &str) -> Option<Vec<ColumnDef>> {
             out.push(col(n, ty));
         }
     }
+    // `pg_index.indkey` is int2vector in PG: carry the
+    // declared-symbol typmod so planning/`pg_typeof(indkey)` see it.
+    if name == "pg_index" {
+        for c in out.iter_mut() {
+            if c.name == "indkey" {
+                c.typmod = crate::types::SYMBOL_INT2VECTOR_TYPMOD;
+            }
+        }
+    }
     Some(out)
 }
 
@@ -8367,6 +9437,131 @@ fn col(name: &str, ty: ColumnType) -> ColumnDef {
         default: None,
         typmod: -1,
     }
+}
+
+fn col_t(name: &str, ty: ColumnType, typmod: i32) -> ColumnDef {
+    ColumnDef {
+        name: name.to_string(),
+        ty,
+        id: 0,
+        default: None,
+        typmod,
+    }
+}
+
+/// Real PostgreSQL 18 `pg_type.typinput`/`typoutput` OIDs per type OID
+/// clients such as asyncpg/pgjdbc compare these
+/// against `'boolin'::regproc`-style literals and resolve the function
+/// names, so synthetic values break the comparison. Verified against a
+/// PG 18.7 oracle (`SELECT typinput::regproc::text, typinput, typoutput
+/// FROM pg_type`). Array types share `array_in`/`array_out` (750/751).
+const PG_TYPE_IO: &[(i64, i64, i64)] = &[
+    (16, 1242, 1243),   // bool
+    (17, 1244, 31),     // bytea
+    (18, 1245, 33),     // "char"
+    (19, 34, 35),       // name
+    (20, 460, 461),     // int8
+    (21, 38, 39),       // int2
+    (22, 40, 41),       // int2vector
+    (23, 42, 43),       // int4
+    (25, 46, 47),       // text
+    (26, 1798, 1799),   // oid
+    (30, 54, 55),       // oidvector
+    (114, 321, 322),    // json
+    (700, 200, 201),    // float4
+    (701, 214, 215),    // float8
+    (869, 910, 911),    // inet
+    (1042, 1044, 1045), // bpchar
+    (1043, 1046, 1047), // varchar
+    (1082, 1084, 1085), // date
+    (1083, 1143, 1144), // time
+    (1114, 1312, 1313), // timestamp
+    (1184, 1150, 1151), // timestamptz
+    (1186, 1160, 1161), // interval
+    (1266, 1350, 1351), // timetz
+    (1700, 1701, 1702), // numeric
+    (2950, 2952, 2953), // uuid
+    (3802, 3806, 3804), // jsonb
+    (705, 109, 110),    // unknown (unknownin/unknownout)
+];
+
+fn pg_type_io_oids(type_oid: i64) -> (i64, i64) {
+    const ARRAY_OIDS: &[i64] = &[
+        199, 1000, 1001, 1002, 1003, 1005, 1006, 1007, 1009, 1013, 1014, 1015, 1016, 1021, 1022,
+        1028, 1041, 1115, 1182, 1183, 1185, 1187, 1231, 1270, 2210, 2951, 3807,
+    ];
+    if ARRAY_OIDS.contains(&type_oid) {
+        return (750, 751); // array_in / array_out
+    }
+    PG_TYPE_IO
+        .iter()
+        .find(|(oid, _, _)| *oid == type_oid)
+        .map(|(_, tin, tout)| (*tin, *tout))
+        .unwrap_or((1_000_000 + type_oid * 2, 1_000_001 + type_oid * 2))
+}
+
+/// Resolve a builtin input/output function name to its real PostgreSQL
+/// OID for `'name'::regproc` literals.
+fn pg_regproc_oid(name: &str) -> Option<i64> {
+    let n = name.trim().trim_matches('"').to_ascii_lowercase();
+    let tail = n.rsplit('.').next().unwrap_or(&n);
+    Some(match tail {
+        "array_in" => 750,
+        "array_out" => 751,
+        "boolin" => 1242,
+        "boolout" => 1243,
+        "byteain" => 1244,
+        "byteaout" => 31,
+        "charin" => 1245,
+        "charout" => 33,
+        "namein" => 34,
+        "nameout" => 35,
+        "int2in" => 38,
+        "int2out" => 39,
+        "int2vectorin" => 40,
+        "int2vectorout" => 41,
+        "int4in" => 42,
+        "int4out" => 43,
+        "textin" => 46,
+        "textout" => 47,
+        "oidvectorin" => 54,
+        "oidvectorout" => 55,
+        "float4in" => 200,
+        "float4out" => 201,
+        "float8in" => 214,
+        "float8out" => 215,
+        "json_in" => 321,
+        "json_out" => 322,
+        "int8in" => 460,
+        "int8out" => 461,
+        "inet_in" => 910,
+        "inet_out" => 911,
+        "bpcharin" => 1044,
+        "bpcharout" => 1045,
+        "varcharin" => 1046,
+        "varcharout" => 1047,
+        "date_in" => 1084,
+        "date_out" => 1085,
+        "time_in" => 1143,
+        "time_out" => 1144,
+        "timestamptz_in" => 1150,
+        "timestamptz_out" => 1151,
+        "interval_in" => 1160,
+        "interval_out" => 1161,
+        "timetz_in" => 1350,
+        "timetz_out" => 1351,
+        "numeric_in" => 1701,
+        "numeric_out" => 1702,
+        "oidin" => 1798,
+        "oidout" => 1799,
+        "uuid_in" => 2952,
+        "uuid_out" => 2953,
+        "unknownin" => 109,
+        "unknownout" => 110,
+        "jsonb_in" => 3806,
+        "jsonb_out" => 3804,
+        _ => return None,
+    })
 }
 
 fn txt(s: &str) -> Value {
@@ -8452,82 +9647,102 @@ fn flt(v: f64) -> Value {
 }
 
 fn pg_type_oid(col: &crate::ColumnDef) -> i64 {
-    if col.is_date() {
-        return 1082;
-    }
-    match col.ty {
-        ColumnType::Bool => 16,
-        ColumnType::Short => 21,
-        ColumnType::Int => 23,
-        ColumnType::Long => 20,
-        ColumnType::Real => 700,
-        ColumnType::Float => 701,
-        ColumnType::Symbol => 1043,
-        ColumnType::Timestamp => 1114,
-        ColumnType::Numeric => 1700,
-        ColumnType::Uuid => 2950,
+    let (oid, _) = col.pg_type_typmod();
+    i64::from(oid)
+}
+
+fn pg_type_name(col: &crate::ColumnDef) -> String {
+    match col.pg_type_typmod().0 {
+        16 => "bool".into(),
+        21 => "int2".into(),
+        23 => "int4".into(),
+        20 => "int8".into(),
+        700 => "float4".into(),
+        701 => "float8".into(),
+        1043 => "varchar".into(),
+        1042 => "bpchar".into(),
+        25 => "text".into(),
+        1114 => "timestamp".into(),
+        1082 => "date".into(),
+        1083 => "time".into(),
+        1184 => "timestamptz".into(),
+        1700 => "numeric".into(),
+        2950 => "uuid".into(),
+        114 => "json".into(),
+        3802 => "jsonb".into(),
+        19 => "name".into(),
+        22 => "int2vector".into(),
+        30 => "oidvector".into(),
+        other => format!("_oid_{other}"),
     }
 }
 
-fn pg_type_name(col: &crate::ColumnDef) -> &'static str {
-    if col.is_date() {
-        return "date";
-    }
-    if col.is_timestamptz() {
-        return "timestamptz";
-    }
-    if col.is_time() {
-        return "time";
-    }
-    match col.ty {
-        ColumnType::Bool => "bool",
-        ColumnType::Short => "int2",
-        ColumnType::Int => "int4",
-        ColumnType::Long => "int8",
-        ColumnType::Real => "float4",
-        ColumnType::Float => "float8",
-        ColumnType::Symbol => "varchar",
-        ColumnType::Timestamp => "timestamp",
-        ColumnType::Numeric => "numeric",
-        ColumnType::Uuid => "uuid",
+fn pg_data_type(col: &crate::ColumnDef) -> String {
+    // PostgreSQL `information_schema.columns.data_type` is
+    // `format_type(atttypid, NULL)`: the undecorated base name, with any
+    // typmod carried by the separate precision/length columns (PG16
+    // fixture `information_schema.sql`; PG18.7 oracle agrees). Rendering
+    // `numeric(786434)`: the raw typmod-minus-4 of
+    // `numeric(12,2)` leaked into data_type.
+    let (oid, _tm) = col.pg_type_typmod();
+    match oid {
+        16 => "boolean".into(),
+        21 => "smallint".into(),
+        23 => "integer".into(),
+        20 => "bigint".into(),
+        700 => "real".into(),
+        701 => "double precision".into(),
+        1043 => "character varying".into(),
+        1042 => "character".into(),
+        25 => "text".into(),
+        1114 => "timestamp without time zone".into(),
+        1082 => "date".into(),
+        1083 => "time without time zone".into(),
+        1184 => "timestamp with time zone".into(),
+        1700 => "numeric".into(),
+        2950 => "uuid".into(),
+        114 => "json".into(),
+        3802 => "jsonb".into(),
+        19 => "name".into(),
+        22 => "int2vector".into(),
+        30 => "oidvector".into(),
+        other => format!(
+            "{}{}",
+            crate::types::pg_array_elem_name(other)
+                .map(|e| format!("{e}[]"))
+                .unwrap_or_else(|| format!("_oid_{other}")),
+            ""
+        ),
     }
 }
 
-fn pg_data_type(col: &crate::ColumnDef) -> &'static str {
-    if col.is_date() {
-        return "date";
+/// PostgreSQL `information_schema` numeric precision/scale decode for a
+/// NUMERIC column typmod (PG16 fixture `_pg_numeric_precision` /
+/// `_pg_numeric_scale`): `(precision, scale) = (((tm-4) >> 16) & 0xFFFF,
+/// (tm-4) & 0xFFFF)`, both NULL when the typmod is the unconstrained -1.
+/// The raw scale field is returned uninterpreted, exactly as PG's view
+/// does (a negative declared scale reads back as its stored bit pattern,
+/// e.g. 2046 for `numeric(10,-2)` on PG18.7).
+fn numeric_precision_scale(col: &crate::ColumnDef) -> Option<(i64, i64)> {
+    let tm = col.pg_type_typmod().1;
+    if tm < 0 {
+        return None;
     }
-    if col.is_timestamptz() {
-        return "timestamp with time zone";
-    }
-    if col.is_time() {
-        return "time without time zone";
-    }
-    match col.ty {
-        ColumnType::Bool => "boolean",
-        ColumnType::Short => "smallint",
-        ColumnType::Int => "integer",
-        ColumnType::Long => "bigint",
-        ColumnType::Real => "real",
-        ColumnType::Float => "double precision",
-        ColumnType::Symbol => "character varying",
-        ColumnType::Timestamp => "timestamp without time zone",
-        ColumnType::Numeric => "numeric",
-        ColumnType::Uuid => "uuid",
-    }
+    let v = tm - 4;
+    Some((((v >> 16) & 0xFFFF) as i64, (v & 0xFFFF) as i64))
 }
 
 fn typlen(col: &crate::ColumnDef) -> i64 {
-    if col.is_date() {
-        return 4;
-    }
-    match col.ty {
-        ColumnType::Bool => 1,
-        ColumnType::Short => 2,
-        ColumnType::Int | ColumnType::Real => 4,
-        ColumnType::Long | ColumnType::Float | ColumnType::Timestamp => 8,
-        ColumnType::Symbol | ColumnType::Numeric => -1,
-        ColumnType::Uuid => 16,
+    let (oid, _) = col.pg_type_typmod();
+    match oid {
+        16 => 1,
+        21 => 2,
+        23 | 700 | 26 | 4 => 4,
+        20 | 701 | 1114 | 1184 | 1083 | 8 => 8,
+        1082 => 4,
+        19 => 64,
+        2950 => 16,
+        _ => -1,
     }
 }
 
@@ -8538,7 +9753,7 @@ struct UserInfo {
     row_count: usize,
 }
 
-fn gather_users(engine: &crate::Engine) -> Vec<UserInfo> {
+fn gather_users(engine: &crate::Engine, with_stats: bool) -> Vec<UserInfo> {
     let snapshot: Vec<(String, std::sync::Arc<TableHandle>)> = {
         let catalog = match engine.catalog().read() {
             Ok(g) => g,
@@ -8554,7 +9769,24 @@ fn gather_users(engine: &crate::Engine) -> Vec<UserInfo> {
     snapshot
         .into_iter()
         .map(|(_key, handle)| UserInfo {
-            row_count: handle.row_count_total(),
+            // `n_live_tup` is a logical estimate: undo the correction from
+            // rolled-back non-tx DML while the physical row
+            // count still reflects those applied statements.
+            // `with_stats=false` (parameter-type inference on the
+            // per-Parse hot path) skips `row_count_total`, which on
+            // disk tables opens a snapshot per date partition —
+            // milliseconds of file I/O per parameterized statement.
+            // Inference only needs names/schemas; the catalog
+            // builder keeps real counts.
+            row_count: {
+                if with_stats {
+                    let adj = handle.table_stats().live_adjust();
+                    let live = handle.row_count_total() as i64 + adj;
+                    live.max(0) as usize
+                } else {
+                    0
+                }
+            },
             schema: handle.schema().to_vec(),
             // The catalog key is lowercased; the handle keeps the exact
             // spelling (quoted mixed-case identifiers retain their case).
@@ -8577,6 +9809,100 @@ fn view_oid(name: &str) -> i64 {
         h = h.wrapping_mul(1099511628211);
     }
     700_000 + (h % 100_000) as i64
+}
+
+/// PostgreSQL's built-in relation OIDs for the catalogs we model. pg_dump
+/// keys its dumpable-object hash by these constants (`NamespaceRelationId`,
+/// `RelationRelationId`, ...), so `tableoid` results for catalog queries must
+/// use them rather than the engine's internal 100000+ virtual OIDs.
+fn pg_relation_oid(name: &str) -> Option<i64> {
+    let oid = match name {
+        "pg_default_acl" => 826,
+        "pg_tablespace" => 1213,
+        "pg_shdepend" => 1214,
+        "pg_type" => 1247,
+        "pg_attribute" => 1249,
+        "pg_proc" => 1255,
+        "pg_class" => 1259,
+        "pg_authid" => 1260,
+        "pg_auth_members" => 1261,
+        "pg_database" => 1262,
+        "pg_foreign_server" => 1417,
+        "pg_user_mapping" => 1418,
+        "pg_sequence" => 2224,
+        "pg_foreign_data_wrapper" => 2328,
+        "pg_shdescription" => 2396,
+        "pg_aggregate" => 2600,
+        "pg_am" => 2601,
+        "pg_amop" => 2602,
+        "pg_amproc" => 2603,
+        "pg_attrdef" => 2604,
+        "pg_cast" => 2605,
+        "pg_constraint" => 2606,
+        "pg_conversion" => 2607,
+        "pg_depend" => 2608,
+        "pg_description" => 2609,
+        "pg_index" => 2610,
+        "pg_inherits" => 2611,
+        "pg_language" => 2612,
+        "pg_largeobject" => 2613,
+        "pg_namespace" => 2615,
+        "pg_opclass" => 2616,
+        "pg_operator" => 2617,
+        "pg_rewrite" => 2618,
+        "pg_statistic" => 2619,
+        "pg_trigger" => 2620,
+        "pg_opfamily" => 2753,
+        "pg_db_role_setting" => 2964,
+        "pg_largeobject_metadata" => 2995,
+        "pg_extension" => 3079,
+        "pg_foreign_table" => 3118,
+        "pg_policy" => 3256,
+        "pg_partitioned_table" => 3350,
+        "pg_statistic_ext" => 3381,
+        "pg_init_privs" => 3394,
+        "pg_statistic_ext_data" => 3429,
+        "pg_collation" => 3456,
+        "pg_event_trigger" => 3466,
+        "pg_enum" => 3501,
+        "pg_range" => 3541,
+        "pg_transform" => 3576,
+        "pg_shseclabel" => 3592,
+        "pg_seclabel" => 3596,
+        "pg_ts_dict" => 3600,
+        "pg_ts_parser" => 3601,
+        "pg_ts_config" => 3602,
+        "pg_ts_config_map" => 3603,
+        "pg_ts_template" => 3764,
+        "pg_replication_origin" => 6000,
+        "pg_subscription" => 6100,
+        "pg_subscription_rel" => 6102,
+        "pg_publication" => 6104,
+        "pg_publication_rel" => 6106,
+        "pg_publication_namespace" => 6237,
+        "pg_parameter_acl" => 6243,
+        "pg_roles" => 12000,
+        "pg_shadow" => 12005,
+        "pg_group" => 12010,
+        "pg_user" => 12014,
+        "pg_policies" => 12018,
+        "pg_rules" => 12023,
+        "pg_views" => 12028,
+        "pg_tables" => 12033,
+        "pg_matviews" => 12038,
+        "pg_indexes" => 12043,
+        "pg_sequences" => 12048,
+        "pg_stats" => 12053,
+        "pg_stats_ext" => 12058,
+        "pg_stats_ext_exprs" => 12063,
+        "pg_publication_tables" => 12068,
+        "pg_locks" => 12073,
+        "pg_cursors" => 12077,
+        "pg_settings" => 12104,
+        "pg_stat_activity" => 12226,
+        _ => return None,
+    };
+    Some(oid)
 }
 
 fn virtual_oid(name: &str) -> i64 {
@@ -8696,7 +10022,7 @@ fn sql_mentions_bare_catalog(lower: &str) -> bool {
 }
 
 fn refresh(engine: &crate::Engine) -> Result<std::sync::Arc<SymSnapshot>> {
-    let users = gather_users(engine);
+    let users = gather_users(engine, true);
     let user_names: HashSet<String> = users.iter().map(|u| u.name.clone()).collect();
     let defs = build_virtual_defs(engine, &users);
     // Catalog strings intern into a DETACHED overlay arena, never
@@ -8770,6 +10096,13 @@ fn compat_view_schema(name: &str) -> Option<Vec<ColumnDef>> {
     let text = ColumnType::Symbol;
     let long = ColumnType::Long;
     match name {
+        "pg_seclabels" => s(&[
+            ("label", text),
+            ("provider", text),
+            ("classoid", long),
+            ("objoid", long),
+            ("objsubid", long),
+        ]),
         "table_constraints" => s(&[
             ("constraint_catalog", text),
             ("constraint_schema", text),
@@ -8919,6 +10252,26 @@ fn compat_view_schema(name: &str) -> Option<Vec<ColumnDef>> {
             ("ordinal_position", long),
             ("parameter_mode", text),
             ("data_type", text),
+            // Review M4: PG's column clients select by name.
+            ("parameter_name", text),
+            ("is_result", text),
+        ]),
+        "triggers" => s(&[
+            ("trigger_catalog", text),
+            ("trigger_schema", text),
+            ("trigger_name", text),
+            ("event_manipulation", text),
+            ("event_object_catalog", text),
+            ("event_object_schema", text),
+            ("event_object_table", text),
+            ("action_order", long),
+            ("action_condition", text),
+            ("action_statement", text),
+            ("action_orientation", text),
+            ("action_timing", text),
+            ("action_reference_old_table", text),
+            ("action_reference_new_table", text),
+            ("action_when", text),
         ]),
         "pg_stat_database" => s(&[
             ("datid", long),
@@ -9567,6 +10920,15 @@ fn build_compat_views(engine: &crate::Engine, users: &[UserInfo]) -> Vec<VDef> {
         Vec::new(),
     ));
 
+    // --- triggers: no triggers exist in this engine; truthful
+    // empty view. (check_constraints rows are built
+    // with the declared CHECK constraints above.)
+    defs.push((
+        "triggers".into(),
+        compat_view_schema("triggers").expect("schema"),
+        Vec::new(),
+    ));
+
     // --- statistics (pg_stats shape): no ANALYZE data collected ---
     defs.push((
         "statistics".into(),
@@ -10065,14 +11427,15 @@ fn build_virtual_defs(engine: &crate::Engine, users: &[UserInfo]) -> Vec<VDef> {
         if vname == "tables" || vname == "columns" || vname == "schemata" {
             continue; // bare aliases share the info-schema relations below
         }
-        // All virtual relations live in pg_catalog: none of them may
-        // appear as user objects in `public` (psql \dt visibility).
-        let ns = NS_PG_CATALOG;
+        // PG-catalog virtuals live in pg_catalog; information-schema
+        // compat views live in information_schema as views ('v').
+        let info = is_information_schema_relation(vname);
+        let ns = if info { NS_INFO_SCHEMA } else { NS_PG_CATALOG };
         rels.push(RelInfo {
             name: vname.to_string(),
             oid: virtual_oid(vname),
             namespace: ns,
-            kind: "r",
+            kind: if info { "v" } else { "r" },
             schema: virtual_schema(vname),
             rows: 0,
         });
@@ -10083,7 +11446,7 @@ fn build_virtual_defs(engine: &crate::Engine, users: &[UserInfo]) -> Vec<VDef> {
             name: vname.to_string(),
             oid: virtual_oid(vname),
             namespace: NS_INFO_SCHEMA,
-            kind: "r",
+            kind: "v",
             schema: virtual_schema(vname),
             rows: 0,
         });
@@ -10184,7 +11547,10 @@ fn build_virtual_defs(engine: &crate::Engine, users: &[UserInfo]) -> Vec<VDef> {
                     lng(0),
                     lng(0),
                     lng(relowner_oid),
-                    lng(2),
+                    // Access method: heap (2) for tables/views, btree
+                    // (403) for indexes, as in PostgreSQL. pgjdbc's
+                    // getIndexInfo joins pg_am on relam.
+                    lng(if r.kind == "i" { 403 } else { 2 }),
                     lng(r.oid),
                     lng(0),
                     lng(0),
@@ -10328,9 +11694,10 @@ fn build_virtual_defs(engine: &crate::Engine, users: &[UserInfo]) -> Vec<VDef> {
                 nul(),
                 nul(),
                 // PostgreSQL reports attmissingval NULL for ordinary
-                // defaults and generated columns.
+                // defaults and generated columns (defaults are exposed
+                // via pg_attrdef / information_schema.column_default).
                 nul(),
-                lng(i64::from(cdef.typmod)),
+                lng(i64::from(cdef.pg_type_typmod().1)),
                 lng(0),
                 txt(""),
                 txt(if generated.is_some() { "s" } else { "" }),
@@ -10375,7 +11742,7 @@ fn build_virtual_defs(engine: &crate::Engine, users: &[UserInfo]) -> Vec<VDef> {
     ));
 
     // --- pg_type ---
-    let builtin_types: [(i64, &str, i64, &str); 19] = [
+    let builtin_types: [(i64, &str, i64, &str); 16] = [
         (16, "bool", 1, "B"),
         (20, "int8", 8, "N"),
         (21, "int2", 2, "N"),
@@ -10385,17 +11752,38 @@ fn build_virtual_defs(engine: &crate::Engine, users: &[UserInfo]) -> Vec<VDef> {
         (701, "float8", 8, "N"),
         (1042, "bpchar", -1, "S"),
         (1043, "varchar", -1, "S"),
-        (1114, "timestamp", 8, "D"),
-        (1184, "timestamptz", 8, "D"),
         (19, "name", 64, "S"),
         (26, "oid", 4, "N"),
         (2205, "regclass", 4, "N"),
         (1700, "numeric", -1, "N"),
         (2950, "uuid", 16, "U"),
-        (1082, "date", 4, "D"),
-        (1083, "time", 8, "D"),
-        (1186, "interval", 16, "T"),
+        // OID 705 (unknown): bare `SELECT ?` and NULL-typed results
+        // carry it on the wire; without a pg_type row pgjdbc's
+        // TypeInfoCache.getSQLType NPEs. PG: typlen -2,
+        // category 'X', pseudo-type.
+        (705, "unknown", -2, "X"),
+        (17, "bytea", -1, "U"),
     ];
+    let typarray_of = |oid: i64| -> i64 {
+        match oid {
+            16 => 1000,
+            21 => 1005,
+            23 => 1007,
+            20 => 1016,
+            700 => 1021,
+            701 => 1022,
+            25 => 1009,
+            1042 => 1014,
+            1043 => 1015,
+            19 => 1003,
+            26 => 1028,
+            2205 => 2210,
+            1700 => 1231,
+            2950 => 2951,
+            17 => 1001,
+            _ => 0,
+        }
+    };
     defs.push((
         "pg_type".into(),
         vec![
@@ -10434,6 +11822,10 @@ fn build_virtual_defs(engine: &crate::Engine, users: &[UserInfo]) -> Vec<VDef> {
         builtin_types
             .iter()
             .map(|(oid, name, len, cat)| {
+                // Real PostgreSQL input/output function OIDs
+                // follow-up): clients compare `typinput` against builtin
+                // regproc literals such as `'boolin'::regproc`.
+                let (tin, tout) = pg_type_io_oids(*oid);
                 vec![
                     lng(*oid),
                     txt(name),
@@ -10441,16 +11833,17 @@ fn build_virtual_defs(engine: &crate::Engine, users: &[UserInfo]) -> Vec<VDef> {
                     lng(10),
                     lng(*len),
                     boolean(*len > 0),
-                    txt("b"),
+                    // PG: `unknown` is a pseudo-type (typtype 'p').
+                    txt(if *oid == 705 { "p" } else { "b" }),
                     txt(cat),
                     boolean(false),
                     boolean(true),
                     txt(","),
                     lng(0),
                     lng(0),
-                    lng(0),
-                    lng(0),
-                    lng(0),
+                    lng(typarray_of(*oid)),
+                    lng(tin),
+                    lng(tout),
                     lng(0),
                     lng(0),
                     lng(0),
@@ -10468,6 +11861,106 @@ fn build_virtual_defs(engine: &crate::Engine, users: &[UserInfo]) -> Vec<VDef> {
                     nul(),
                 ]
             })
+            // Extra builtin types asyncpg discovers at connect time. Without
+            // these rows `conn.fetchval` for char/int2vector/int2[]/oidvector/
+            // oid[]/inet returns None and asyncpg has no codec, even though
+            // the column OIDs the wire layer emits are real. `typelem` marks
+            // the array/vector element OID; `typinput = -1` is the same
+            // never-equal regproc sentinel used for `array_in` elsewhere, so
+            // asyncpg's `typinput='pg_catalog.array_in'::regproc` array
+            // detection recognises the array forms.
+            .chain(
+                [
+                    // oid, name, typlen, byval, category, typelem, typarray, typinput, align
+                    (18i64, "char", 1i64, true, "S", 0i64, 1002i64, 0i64, "c"),
+                    (22, "int2vector", -2, false, "A", 21, 1006, 0, "i"),
+                    (1005, "_int2", -1, false, "A", 21, 0, -1, "i"),
+                    (30, "oidvector", -2, false, "A", 26, 1013, 0, "i"),
+                    (1028, "_oid", -1, false, "A", 26, 0, -1, "i"),
+                    (869, "inet", -1, false, "I", 0, 1041, 0, "i"),
+                    // PG array aliases for name and "char" (asyncpg/SQLAlchemy
+                    // resolve these by typname at connect time.
+                    (1003, "_name", -1, false, "A", 19, 0, -1, "i"),
+                    (1002, "_char", -1, false, "A", 18, 0, -1, "i"),
+                    (1041, "_inet", -1, false, "A", 869, 0, -1, "i"),
+                    (1006, "_int2vector", -1, false, "A", 22, 0, -1, "i"),
+                    (1013, "_oidvector", -1, false, "A", 30, 0, -1, "i"),
+                    (2210, "_regclass", -1, false, "A", 2205, 0, -1, "i"),
+                    // Temporal scalars. `typelem`/`typarray`
+                    // are the real PostgreSQL OIDs so clients that resolve
+                    // type names / array element types from pg_type work.
+                    // oid, name, typlen, byval, category, typelem, typarray, typinput, align
+                    (1082, "date", 4, true, "D", 0, 1182, 0, "i"),
+                    (1083, "time", 8, true, "D", 0, 1183, 0, "i"),
+                    (1114, "timestamp", 8, true, "D", 0, 1115, 0, "i"),
+                    (1184, "timestamptz", 8, true, "D", 0, 1185, 0, "i"),
+                    (1186, "interval", 16, false, "T", 0, 1187, 0, "i"),
+                    (1266, "timetz", 12, false, "D", 0, 1270, 0, "i"),
+                    // Array types (category 'A', typelem = element oid).
+                    (1182, "_date", -1, false, "A", 1082, 0, -1, "i"),
+                    (1183, "_time", -1, false, "A", 1083, 0, -1, "i"),
+                    (1115, "_timestamp", -1, false, "A", 1114, 0, -1, "i"),
+                    (1185, "_timestamptz", -1, false, "A", 1184, 0, -1, "i"),
+                    (1187, "_interval", -1, false, "A", 1186, 0, -1, "i"),
+                    (1270, "_timetz", -1, false, "A", 1266, 0, -1, "i"),
+                    (1009, "_text", -1, false, "A", 25, 0, -1, "i"),
+                    (1000, "_bool", -1, false, "A", 16, 0, -1, "i"),
+                    (1007, "_int4", -1, false, "A", 23, 0, -1, "i"),
+                    (1016, "_int8", -1, false, "A", 20, 0, -1, "i"),
+                    (1021, "_float4", -1, false, "A", 700, 0, -1, "i"),
+                    (1022, "_float8", -1, false, "A", 701, 0, -1, "i"),
+                    (1014, "_bpchar", -1, false, "A", 1042, 0, -1, "i"),
+                    (1015, "_varchar", -1, false, "A", 1043, 0, -1, "i"),
+                    (1231, "_numeric", -1, false, "A", 1700, 0, -1, "i"),
+                    (2951, "_uuid", -1, false, "A", 2950, 0, -1, "i"),
+                    (1001, "_bytea", -1, false, "A", 17, 0, -1, "i"),
+                    // JSON types and their arrays.
+                    (114, "json", -1, false, "U", 0, 199, 0, "i"),
+                    (3802, "jsonb", -1, false, "U", 0, 3807, 0, "i"),
+                    (199, "_json", -1, false, "A", 114, 0, -1, "i"),
+                    (3807, "_jsonb", -1, false, "A", 3802, 0, -1, "i"),
+                ]
+                .into_iter()
+                .map(|(oid, name, len, byval, cat, elem, array, _input, align)| {
+                    // Arrays: real `array_in`/`array_out` OIDs (750/751),
+                    // matching `'pg_catalog.array_in'::regproc` literals
+                    //.
+                    let (tin, tout) = pg_type_io_oids(oid);
+                    vec![
+                        lng(oid),
+                        txt(name),
+                        lng(NS_PG_CATALOG),
+                        lng(10),
+                        lng(len),
+                        boolean(byval),
+                        txt("b"),
+                        txt(cat),
+                        boolean(false),
+                        boolean(true),
+                        txt(","),
+                        lng(0),
+                        lng(elem),
+                        lng(array),
+                        lng(tin),
+                        lng(tout),
+                        lng(0),
+                        lng(0),
+                        lng(0),
+                        lng(0),
+                        lng(0),
+                        txt(align),
+                        txt("p"),
+                        boolean(false),
+                        lng(0),
+                        lng(-1),
+                        lng(0),
+                        lng(0),
+                        nul(),
+                        nul(),
+                        nul(),
+                    ]
+                }),
+            )
             .collect(),
     ));
 
@@ -10795,11 +12288,22 @@ fn build_virtual_defs(engine: &crate::Engine, users: &[UserInfo]) -> Vec<VDef> {
             col("indisready", ColumnType::Bool),
             col("indislive", ColumnType::Bool),
             col("indisreplident", ColumnType::Bool),
-            col("indkey", ColumnType::Symbol),
+            // int2vector (OID 22) in PG: the typmod marker makes
+            // `pg_typeof(indkey)` report `int2vector`.
+            col_t(
+                "indkey",
+                ColumnType::Symbol,
+                crate::types::SYMBOL_INT2VECTOR_TYPMOD,
+            ),
             col("indcollation", ColumnType::Symbol),
             col("indclass", ColumnType::Symbol),
             col("indexprs", ColumnType::Symbol),
             col("indpred", ColumnType::Symbol),
+            // PostgreSQL 11+ / 15+ columns read by SQLAlchemy 2.x and
+            // pgjdbc. INCLUDE columns are not modelled, so indnkeyatts
+            // equals indnatts and NULLS NOT DISTINCT is always false.
+            col("indnkeyatts", ColumnType::Long),
+            col("indnullsnotdistinct", ColumnType::Bool),
         ],
         // One index per PRIMARY KEY / UNIQUE constraint. Clients
         // (SQLAlchemy get_indexes, pgjdbc getIndexInfo) read these
@@ -10862,6 +12366,8 @@ fn build_virtual_defs(engine: &crate::Engine, users: &[UserInfo]) -> Vec<VDef> {
                     nul(),
                     nul(),
                     nul(),
+                    lng(col_positions.len() as i64), // indnkeyatts
+                    boolean(false),                  // indnullsnotdistinct
                 ]
             })
             .collect(),
@@ -10917,6 +12423,8 @@ fn build_virtual_defs(engine: &crate::Engine, users: &[UserInfo]) -> Vec<VDef> {
                 nul(),
                 nul(),
                 nul(),
+                lng(col_positions.len() as i64), // indnkeyatts
+                boolean(false),                  // indnullsnotdistinct
             ]);
         }
     }
@@ -10942,6 +12450,13 @@ fn build_virtual_defs(engine: &crate::Engine, users: &[UserInfo]) -> Vec<VDef> {
             col("coninhcount", ColumnType::Long),
             col("connoinherit", ColumnType::Bool),
             col("conkey", ColumnType::Symbol),
+            col("confkey", ColumnType::Symbol),
+            col("conpfeqop", ColumnType::Symbol),
+            col("conppeqop", ColumnType::Symbol),
+            col("conffeqop", ColumnType::Symbol),
+            col("confdelsetcols", ColumnType::Symbol),
+            col("conexclop", ColumnType::Symbol),
+            col("conbin", ColumnType::Symbol),
         ],
         constraints
             .iter()
@@ -10955,6 +12470,9 @@ fn build_virtual_defs(engine: &crate::Engine, users: &[UserInfo]) -> Vec<VDef> {
                     .as_ref()
                     .and_then(|t| users.iter().find(|u| &u.name == t))
                     .map_or(0, |u| u.oid);
+                // conkey/confkey are int2[] columns: PostgreSQL's text output
+                // is a brace array literal (`{1,2}`), which pgjdbc splits on
+                // commas. confkey is populated only for foreign keys.
                 let conkey = users
                     .iter()
                     .find(|u| u.name == c.table)
@@ -10967,14 +12485,42 @@ fn build_virtual_defs(engine: &crate::Engine, users: &[UserInfo]) -> Vec<VDef> {
                                     .position(|d| d.name == *name)
                                     .map_or(0, |p| p as i64 + 1)
                             })
-                            .collect::<Vec<_>>()
+                            .collect::<Vec<i64>>()
                     })
-                    .unwrap_or_default()
-                    .iter()
-                    .map(i64::to_string)
-                    .collect::<Vec<_>>()
-                    .join(",");
-                let conkey = format!("{{{conkey}}}");
+                    .unwrap_or_default();
+                let conkey = format!(
+                    "{{{}}}",
+                    conkey
+                        .iter()
+                        .map(i64::to_string)
+                        .collect::<Vec<_>>()
+                        .join(",")
+                );
+                let confkey: Option<String> = if c.kind == ConstraintKind::ForeignKey {
+                    c.ref_table.as_ref().and_then(|t| {
+                        users.iter().find(|u| &u.name == t).map(|u| {
+                            let keys: Vec<i64> = c
+                                .ref_columns
+                                .iter()
+                                .map(|name| {
+                                    u.schema
+                                        .iter()
+                                        .position(|d| d.name == *name)
+                                        .map_or(0, |p| p as i64 + 1)
+                                })
+                                .collect();
+                            format!(
+                                "{{{}}}",
+                                keys.iter()
+                                    .map(i64::to_string)
+                                    .collect::<Vec<_>>()
+                                    .join(",")
+                            )
+                        })
+                    })
+                } else {
+                    None
+                };
                 // Same definition registry as pg_get_indexdef. CHECK
                 // expressions come from the table's enforcement state.
                 let check_def = if c.kind == ConstraintKind::Check {
@@ -11041,6 +12587,16 @@ fn build_virtual_defs(engine: &crate::Engine, users: &[UserInfo]) -> Vec<VDef> {
                         ConstraintKind::Check | ConstraintKind::NotNull
                     )),
                     txt(&conkey),
+                    match &confkey {
+                        Some(k) => txt(k),
+                        None => nul(),
+                    },
+                    nul(),
+                    nul(),
+                    nul(),
+                    nul(),
+                    nul(),
+                    nul(),
                 ]
             })
             .collect(),
@@ -11079,6 +12635,27 @@ fn build_virtual_defs(engine: &crate::Engine, users: &[UserInfo]) -> Vec<VDef> {
                 key_rows.push(vec![lng(pos), lng(ordinality), lng(idx_oid)]);
             }
             key_rows.push(vec![lng(pos), lng(ordinality), lng(constraint_oid_of(c))]);
+        }
+    }
+    // Secondary indexes (CREATE INDEX) have no pg_constraint row, but
+    // pgjdbc's getIndexInfo expands pg_index.indkey for every index;
+    // without rows here the _key_columns join drops secondary indexes
+    //.
+    for index in sec_indexes.iter() {
+        let owner = users
+            .iter()
+            .find(|u| u.name.eq_ignore_ascii_case(&index.def.table));
+        let idx_oid = sec_oid_of(index);
+        for (ord, name) in index.def.columns.iter().enumerate() {
+            let pos = owner
+                .map(|u| {
+                    u.schema
+                        .iter()
+                        .position(|d| d.name.eq_ignore_ascii_case(name))
+                        .map_or(0, |p| p as i64 + 1)
+                })
+                .unwrap_or(0);
+            key_rows.push(vec![lng(pos), lng(ord as i64 + 1), lng(idx_oid)]);
         }
     }
     defs.push((
@@ -11178,7 +12755,10 @@ fn build_virtual_defs(engine: &crate::Engine, users: &[UserInfo]) -> Vec<VDef> {
             col("amhandler", ColumnType::Long),
             col("amtype", ColumnType::Symbol),
         ],
-        vec![vec![lng(2), txt("heap"), lng(0), txt("t")]],
+        vec![
+            vec![lng(2), txt("heap"), lng(0), txt("t")],
+            vec![lng(403), txt("btree"), lng(0), txt("f")],
+        ],
     ));
     defs.push((
         "pg_tablespace".into(),
@@ -11226,6 +12806,39 @@ fn build_virtual_defs(engine: &crate::Engine, users: &[UserInfo]) -> Vec<VDef> {
     ));
 
     // --- information_schema.tables / columns / schemata ---
+    // PostgreSQL privilege visibility: a
+    // non-superuser sees a user table (and its columns) here only
+    // when it owns the table or holds some privilege on it / its
+    // columns. pg_class / pg_attribute stay world-readable, exactly
+    // as in PostgreSQL. The bootstrap/superuser identity (the
+    // default when no session snapshot is installed) sees
+    // everything, preserving embedded behaviour.
+    let ident = roles::current_identity();
+    let info_visible = |table: &str, cols: &[String]| -> bool {
+        if ident.superuser {
+            return true;
+        }
+        const BITS: [u8; 6] = [
+            roles::PRIV_SELECT,
+            roles::PRIV_INSERT,
+            roles::PRIV_UPDATE,
+            roles::PRIV_DELETE,
+            roles::PRIV_TRUNCATE,
+            roles::PRIV_REFERENCES,
+        ];
+        BITS.iter()
+            .any(|&b| crate::Engine::snapshot_has_table_priv(&ident, table, b, None))
+            || cols.iter().any(|c| {
+                BITS.iter().any(|&b| {
+                    crate::Engine::snapshot_has_table_priv(
+                        &ident,
+                        table,
+                        b,
+                        Some(std::slice::from_ref(c)),
+                    )
+                })
+            })
+    };
     let tables_schema = vec![
         col("table_catalog", ColumnType::Symbol),
         col("table_schema", ColumnType::Symbol),
@@ -11242,6 +12855,12 @@ fn build_virtual_defs(engine: &crate::Engine, users: &[UserInfo]) -> Vec<VDef> {
     ];
     let table_rows: Vec<Vec<Value>> = users
         .iter()
+        .filter(|u| {
+            info_visible(
+                &u.name,
+                &u.schema.iter().map(|c| c.name.clone()).collect::<Vec<_>>(),
+            )
+        })
         .map(|u| {
             vec![
                 txt("esuyo"),
@@ -11258,24 +12877,51 @@ fn build_virtual_defs(engine: &crate::Engine, users: &[UserInfo]) -> Vec<VDef> {
                 nul(),
             ]
         })
-        .chain(engine.view_names().into_iter().map(|name| {
-            // SQLAlchemy / JDBC getTables(..., 'VIEW') and Grafana read
-            // `information_schema.tables` as well as pg_class.relkind.
-            vec![
-                txt("esuyo"),
-                txt("public"),
-                txt(&name),
-                txt("VIEW"),
-                nul(),
-                nul(),
-                nul(),
-                nul(),
-                nul(),
-                txt("NO"),
-                txt("NO"),
-                nul(),
-            ]
-        }))
+        .chain(
+            engine
+                .view_names()
+                .into_iter()
+                .filter(|name| info_visible(name, &[]))
+                .map(|name| {
+                    // SQLAlchemy / JDBC getTables(..., 'VIEW') and Grafana read
+                    // `information_schema.tables` as well as pg_class.relkind.
+                    vec![
+                        txt("esuyo"),
+                        txt("public"),
+                        txt(&name),
+                        txt("VIEW"),
+                        nul(),
+                        nul(),
+                        nul(),
+                        nul(),
+                        nul(),
+                        txt("NO"),
+                        txt("NO"),
+                        nul(),
+                    ]
+                }),
+        )
+        .chain(
+            all_virtual_names()
+                .into_iter()
+                .filter(|n| is_information_schema_relation(n))
+                .map(|name| {
+                    vec![
+                        txt("esuyo"),
+                        txt("information_schema"),
+                        txt(name),
+                        txt("VIEW"),
+                        nul(),
+                        nul(),
+                        nul(),
+                        nul(),
+                        nul(),
+                        txt("NO"),
+                        txt("NO"),
+                        nul(),
+                    ]
+                }),
+        )
         .collect();
     defs.push(("tables".into(), tables_schema, table_rows.clone()));
 
@@ -11321,6 +12967,9 @@ fn build_virtual_defs(engine: &crate::Engine, users: &[UserInfo]) -> Vec<VDef> {
     let mut column_rows: Vec<Vec<Value>> = Vec::new();
     for u in users {
         for (i, cdef) in u.schema.iter().enumerate() {
+            if !info_visible(&u.name, std::slice::from_ref(&cdef.name)) {
+                continue;
+            }
             let is_num = matches!(
                 cdef.ty,
                 ColumnType::Short
@@ -11358,7 +13007,7 @@ fn build_virtual_defs(engine: &crate::Engine, users: &[UserInfo]) -> Vec<VDef> {
                         "YES"
                     },
                 ),
-                txt(pg_data_type(cdef)),
+                txt(&pg_data_type(cdef)),
                 nul(),
                 nul(),
                 // PG information_schema precision (bits for int/float
@@ -11370,15 +13019,35 @@ fn build_virtual_defs(engine: &crate::Engine, users: &[UserInfo]) -> Vec<VDef> {
                     ColumnType::Long => lng(64),
                     ColumnType::Real => lng(24),
                     ColumnType::Float => lng(53),
+                    // PG16 `_pg_numeric_precision(1700, tm)`: typmod decode,
+                    // NULL for unconstrained numeric.
+                    ColumnType::Numeric => match numeric_precision_scale(cdef) {
+                        Some((p, _)) => lng(p),
+                        None => nul(),
+                    },
                     _ => nul(),
                 },
-                if is_num { lng(2) } else { nul() },
-                // PG numeric_scale: 0 for integer types, NULL for floats.
+                // PG16 `_pg_numeric_precision_radix`: 2 for int/float, 10
+                // for numeric (constrained or not).
+                if is_num {
+                    lng(2)
+                } else if cdef.ty == ColumnType::Numeric {
+                    lng(10)
+                } else {
+                    nul()
+                },
+                // PG numeric_scale: 0 for integer types, NULL for floats,
+                // typmod decode for numeric (PG16 `_pg_numeric_scale`).
                 if matches!(
                     cdef.ty,
                     ColumnType::Short | ColumnType::Int | ColumnType::Long
                 ) {
                     lng(0)
+                } else if cdef.ty == ColumnType::Numeric {
+                    match numeric_precision_scale(cdef) {
+                        Some((_, s)) => lng(s),
+                        None => nul(),
+                    }
                 } else {
                     nul()
                 },
@@ -11397,7 +13066,7 @@ fn build_virtual_defs(engine: &crate::Engine, users: &[UserInfo]) -> Vec<VDef> {
                 nul(),
                 txt("pg_catalog"),
                 txt("pg_catalog"),
-                txt(pg_type_name(cdef)),
+                txt(&pg_type_name(cdef)),
                 txt("YES"),
                 txt("YES"),
                 txt(if generated.is_some() {
@@ -11452,7 +13121,7 @@ fn build_virtual_defs(engine: &crate::Engine, users: &[UserInfo]) -> Vec<VDef> {
                 lng(i as i64 + 1),
                 nul(),
                 txt("YES"),
-                txt(pg_data_type(&cd)),
+                txt(&pg_data_type(&cd)),
                 nul(),
                 nul(),
                 match ct {
@@ -11461,11 +13130,26 @@ fn build_virtual_defs(engine: &crate::Engine, users: &[UserInfo]) -> Vec<VDef> {
                     ColumnType::Long => lng(64),
                     ColumnType::Real => lng(24),
                     ColumnType::Float => lng(53),
+                    ColumnType::Numeric => match numeric_precision_scale(&cd) {
+                        Some((p, _)) => lng(p),
+                        None => nul(),
+                    },
                     _ => nul(),
                 },
-                if is_num { lng(2) } else { nul() },
+                if is_num {
+                    lng(2)
+                } else if ct == ColumnType::Numeric {
+                    lng(10)
+                } else {
+                    nul()
+                },
                 if matches!(ct, ColumnType::Short | ColumnType::Int | ColumnType::Long) {
                     lng(0)
+                } else if ct == ColumnType::Numeric {
+                    match numeric_precision_scale(&cd) {
+                        Some((_, s)) => lng(s),
+                        None => nul(),
+                    }
                 } else {
                     nul()
                 },
@@ -11480,7 +13164,7 @@ fn build_virtual_defs(engine: &crate::Engine, users: &[UserInfo]) -> Vec<VDef> {
                 nul(),
                 txt("pg_catalog"),
                 txt("pg_catalog"),
-                txt(pg_type_name(&cd)),
+                txt(&pg_type_name(&cd)),
                 txt("NO"),
                 txt("NO"),
                 txt("NEVER"),
@@ -11934,11 +13618,22 @@ fn virtual_schema(name: &str) -> Vec<ColumnDef> {
             col("indisready", ColumnType::Bool),
             col("indislive", ColumnType::Bool),
             col("indisreplident", ColumnType::Bool),
-            col("indkey", ColumnType::Symbol),
+            // int2vector (OID 22) in PG: the typmod marker makes
+            // `pg_typeof(indkey)` report `int2vector`.
+            col_t(
+                "indkey",
+                ColumnType::Symbol,
+                crate::types::SYMBOL_INT2VECTOR_TYPMOD,
+            ),
             col("indcollation", ColumnType::Symbol),
             col("indclass", ColumnType::Symbol),
             col("indexprs", ColumnType::Symbol),
             col("indpred", ColumnType::Symbol),
+            // PostgreSQL 11+ / 15+ columns read by SQLAlchemy 2.x and
+            // pgjdbc. INCLUDE columns are not modelled, so indnkeyatts
+            // equals indnatts and NULLS NOT DISTINCT is always false.
+            col("indnkeyatts", ColumnType::Long),
+            col("indnullsnotdistinct", ColumnType::Bool),
         ],
         "pg_constraint" => vec![
             col("oid", ColumnType::Long),
@@ -11960,6 +13655,13 @@ fn virtual_schema(name: &str) -> Vec<ColumnDef> {
             col("coninhcount", ColumnType::Long),
             col("connoinherit", ColumnType::Bool),
             col("conkey", ColumnType::Symbol),
+            col("confkey", ColumnType::Symbol),
+            col("conpfeqop", ColumnType::Symbol),
+            col("conppeqop", ColumnType::Symbol),
+            col("conffeqop", ColumnType::Symbol),
+            col("confdelsetcols", ColumnType::Symbol),
+            col("conexclop", ColumnType::Symbol),
+            col("conbin", ColumnType::Symbol),
         ],
         "pg_description" => vec![
             col("objoid", ColumnType::Long),
@@ -12490,6 +14192,147 @@ mod tests {
                 other => panic!("{sql}: expected TableNotFound(x), got {other:?}"),
             }
         }
+    }
+
+    /// Prescan: every trigger family must hit the prescan.
+    /// Removing a token from `sql_may_need_rewrite` fails the matching
+    /// row here (and the differential below), which is the negative
+    /// control for the token list.
+    #[test]
+    fn prescan_hits_every_trigger_family() {
+        for sql in [
+            "SELECT oid FROM pg_class",
+            "SELECT * FROM information_schema.columns",
+            "SELECT * FROM columns",
+            "SELECT tableoid FROM pg_type",
+            "SELECT 't'::regclass",
+            "SELECT 'int4'::regtype::text",
+            "SELECT 'boolin'::regproc",
+            "SELECT current_schema",
+            "SELECT current_schemas(true)",
+            "SELECT current_user",
+            "SELECT session_user",
+            "SELECT user",
+            "SELECT has_table_privilege('t','SELECT')",
+            "SELECT acldefault('r', 10)",
+            "SELECT obj_description(1)",
+            "SELECT col_description(1,1)",
+            "SELECT format_type(20,-1)",
+            "SELECT * FROM unnest(ARRAY[1,2])",
+            "SELECT * FROM generate_series(1,3)",
+            "SELECT generate_subscripts(ARRAY[1],1)",
+            "SELECT * FROM _pg_expandarray(x)",
+            "SELECT array_upper(ARRAY[1],1)",
+            "SELECT ARRAY(SELECT 1)",
+            "SELECT * FROM t WHERE x = ANY(ARRAY[1,2])",
+            "SELECT * FROM t WHERE x <> ALL(ARRAY[1,2])",
+            "SELECT extract(epoch FROM interval '1 day')",
+            "SELECT date_part('epoch', interval '1 day')",
+            "SELECT 'a' COLLATE \"C\"",
+            "SELECT * FROM t WHERE x IN (SELECT x FROM u)",
+            "SELECT * FROM t WHERE EXISTS (SELECT 1 FROM u)",
+            "SELECT * FROM t, LATERAL (SELECT 1) s",
+            "SELECT count(DISTINCT (a,b)) FROM t",
+            "SELECT pg_relation_size('t')",
+            "SELECT * FROM t WHERE x = (SELECT max(y) FROM u)",
+        ] {
+            assert!(sql_may_need_rewrite(sql), "prescan miss: {sql}");
+        }
+        for sql in [
+            "SELECT px FROM trades WHERE ts = $1 AND sym = $2 LIMIT 1",
+            "INSERT INTO insm VALUES ('2026-01-01', 'SYM01', 1.0, 1)",
+            "SELECT sym, count(*), avg(px) FROM trades SAMPLE BY 1h",
+            "SELECT sym, sum(qty) FROM trades GROUP BY sym",
+            "UPDATE t SET x = 1 WHERE y = 2",
+            "DELETE FROM t WHERE x = 3",
+        ] {
+            assert!(!sql_may_need_rewrite(sql), "prescan false hit: {sql}");
+        }
+    }
+
+    /// Prescan differential: for >=20,000 generated
+    /// statements (deterministic template x parameter grid over plain
+    /// DML plus every trigger shape), whenever the prescan says
+    /// "skip" the full rewrite path must produce byte-identical text.
+    /// Any counterexample is a missing token.
+    #[test]
+    fn prescan_differential_20k() {
+        let e = crate::Engine::in_memory();
+        e.execute("CREATE TABLE t (ts TIMESTAMP, sym SYMBOL, x LONG, amt DOUBLE)")
+            .expect("create t");
+        e.execute("CREATE TABLE u (ts TIMESTAMP, sym SYMBOL, y LONG)")
+            .expect("create u");
+        let templates: &[String] = &[
+            "SELECT x FROM t WHERE ts = $1 AND sym = 'S{n}' LIMIT 1".into(),
+            "SELECT ts, sym, x + {n}, amt * 2 FROM t WHERE x > {n} ORDER BY ts DESC LIMIT 10".into(),
+            "INSERT INTO t VALUES ('2026-01-01 00:00:00','SYM{i}',{n}.5,{n})".into(),
+            "INSERT INTO t VALUES ('2026-01-01','A',{n},1),('2026-01-02','B',{m},2),('2026-01-03','C',{k},3)".into(),
+            "UPDATE t SET x = x + {n} WHERE sym = 'S{i}'".into(),
+            "DELETE FROM t WHERE x BETWEEN {n} AND {m}".into(),
+            "SELECT sym, count(*), sum(x), avg(amt) FROM t GROUP BY sym".into(),
+            "SELECT sym, count(*) FROM t SAMPLE BY 1h".into(),
+            "SELECT x FROM t WHERE sym IN ('A','B','C{i}') AND x <> {n}".into(),
+            "SELECT CASE WHEN x > {n} THEN 'big' ELSE 'small' END FROM t".into(),
+            "SELECT x FROM t WHERE amt >= {n} OR amt IS NULL".into(),
+            "SELECT DISTINCT sym FROM t".into(),
+            "SELECT x FROM t WHERE x = ANY (ARRAY[1,2,{n}])".into(),
+            "SELECT x FROM t WHERE x <> ALL (ARRAY[1,2])".into(),
+            "SELECT extract(epoch FROM interval '1 day') FROM t".into(),
+            "SELECT date_part('day', interval '2 days') FROM t".into(),
+            "SELECT 'a' COLLATE \"C\" FROM t".into(),
+            "SELECT current_schema FROM t".into(),
+            "SELECT current_user FROM t".into(),
+            "SELECT user FROM t".into(),
+            "SELECT 't'::regclass FROM t".into(),
+            "SELECT 'int4'::regtype::text FROM t".into(),
+            "SELECT * FROM generate_series(1,{n})".into(),
+            "SELECT * FROM unnest(ARRAY[1,2,{n}])".into(),
+            "SELECT * FROM t WHERE x IN (SELECT y FROM u WHERE y > {n})".into(),
+            "SELECT * FROM t WHERE EXISTS (SELECT 1 FROM u WHERE u.y = t.x)".into(),
+            "SELECT (SELECT max(y) FROM u WHERE u.sym = t.sym) FROM t".into(),
+            "SELECT count(DISTINCT (sym, x)) FROM t".into(),
+            "SELECT oid, relname FROM pg_class WHERE relname = 't{n}'".into(),
+            "SELECT tableoid, typname FROM pg_type".into(),
+            "SELECT * FROM information_schema.columns WHERE table_name = 't'".into(),
+            "SELECT format_type(20, -1) FROM t".into(),
+            "SELECT pg_relation_size('t') FROM t".into(),
+            "SELECT * FROM t, LATERAL (SELECT 1 AS one) s".into(),
+            "SELECT ARRAY(SELECT 1) FROM t".into(),
+            "SELECT x FROM t WHERE x = (SELECT {n})".into(),
+        ];
+        let total = 20_000usize;
+        let mut skipped = 0usize;
+        let mut checked = 0usize;
+        for idx in 0..total {
+            let n = (idx % 97) + 1;
+            let m = (idx % 89) + 1;
+            let k = (idx % 83) + 1;
+            let i = idx % 1000;
+            let sql = templates[idx % templates.len()]
+                .replace("{n}", &n.to_string())
+                .replace("{m}", &m.to_string())
+                .replace("{k}", &k.to_string())
+                .replace("{i}", &i.to_string());
+            let (mut stmt, _) = match e.parse_one(&sql) {
+                Ok(v) => v,
+                Err(_) => continue,
+            };
+            checked += 1;
+            if sql_may_need_rewrite(&sql) {
+                continue;
+            }
+            skipped += 1;
+            let before = stmt.to_string();
+            rewrite_statement(&e, &mut stmt)
+                .unwrap_or_else(|err| panic!("rewrite failed for skipped sql {sql}: {err}"));
+            let after = stmt.to_string();
+            assert_eq!(
+                before, after,
+                "prescan counterexample (missing token?): {sql}"
+            );
+        }
+        assert!(checked >= 20_000 - templates.len(), "checked={checked}");
+        assert!(skipped > 1000, "too few skipped statements: {skipped}");
     }
 
     #[test]
@@ -13534,6 +15377,55 @@ mod tests {
     }
 
     #[test]
+    fn acldefault_object_type_letters_match_oracle() {
+        // measured on PostgreSQL 18.7 (acldefault_sql):
+        // 'S' owner U, 's' owner rwU, 'f' PUBLIC X + owner X,
+        // 'd' PUBLIC Tc + owner CTc.
+        let e = crate::Engine::in_memory();
+        let q = |t: char| {
+            rows_of(&e, &format!("SELECT acldefault('{t}', 10)"))[0][0]
+                .to_text()
+                .unwrap()
+        };
+        assert_eq!(q('S'), "{esuyo=U/esuyo}");
+        assert_eq!(q('s'), "{esuyo=rwU/esuyo}");
+        assert_eq!(q('f'), "{=X/esuyo,esuyo=X/esuyo}");
+        assert_eq!(q('d'), "{=Tc/esuyo,esuyo=CTc/esuyo}");
+    }
+
+    #[test]
+    fn information_schema_numeric_typmod_decode() {
+        // data_type is format_type(atttypid, NULL) — the
+        // undecorated base name — and precision/scale decode from the
+        // typmod (PG16 fixture _pg_numeric_precision/_scale; PG18.7
+        // oracle: numeric(12,2) -> data_type 'numeric', 12, radix 10, 2).
+        // Before the fix data_type rendered `numeric(786434)`.
+        let e = crate::Engine::in_memory();
+        e.execute("CREATE TABLE t (a NUMERIC(12,2), b VARCHAR(10), c NUMERIC)")
+            .expect("create");
+        let rows = rows_of(
+            &e,
+            "SELECT data_type, numeric_precision, numeric_precision_radix, \
+             numeric_scale FROM information_schema.columns \
+             WHERE table_name = 't' ORDER BY ordinal_position",
+        );
+        let cell = |r: usize, c: usize| rows[r][c].to_text();
+        assert_eq!(rows.len(), 3, "{rows:?}");
+        assert_eq!(cell(0, 0).as_deref(), Some("numeric"));
+        assert_eq!(cell(0, 1).as_deref(), Some("12"));
+        assert_eq!(cell(0, 2).as_deref(), Some("10"));
+        assert_eq!(cell(0, 3).as_deref(), Some("2"));
+        assert_eq!(cell(1, 0).as_deref(), Some("character varying"));
+        assert_eq!(cell(1, 1), None);
+        assert_eq!(cell(1, 2), None);
+        assert_eq!(cell(1, 3), None);
+        assert_eq!(cell(2, 0).as_deref(), Some("numeric"));
+        assert_eq!(cell(2, 1), None, "unconstrained numeric precision");
+        assert_eq!(cell(2, 2).as_deref(), Some("10"));
+        assert_eq!(cell(2, 3), None, "unconstrained numeric scale");
+    }
+
+    #[test]
     fn expandarray_metadata_shapes_execute() {
         // F8 (constraints4): pgjdbc getPrimaryKeys/getIndexInfo
         // `_pg_expandarray` shapes must return real key attnums and
@@ -13913,5 +15805,78 @@ mod tests {
             rows_of(&e, "SELECT array_length(NULL, 1) FROM t")[0][0],
             Value::Null
         );
+    }
+
+    /// The AST-reuse inference entry point (pgwire Parse
+    /// path) must agree with the sql-text version and with
+    /// `prepare()`, including INSERT/UPDATE target tables (which the
+    /// named-tables gather must include) and the exclusion of
+    /// unreferenced and virtual catalog tables. N=10 cases.
+    #[test]
+    #[allow(clippy::type_complexity)]
+    fn inferred_types_parsed_matches_sql_version() {
+        let e = crate::Engine::in_memory();
+        e.execute("CREATE TABLE pt (ts TIMESTAMP, sym SYMBOL, qty LONG)")
+            .expect("create pt");
+        e.execute("CREATE TABLE other (ts DOUBLE, qty LONG)")
+            .expect("create other");
+        let cases: Vec<(&str, &[Option<u32>], Option<(usize, Vec<Option<u32>>)>)> = vec![
+            (
+                "SELECT qty FROM pt WHERE ts = $1 AND sym = $2",
+                &[None, None],
+                Some((2, vec![Some(1114), Some(25)])),
+            ),
+            // Unreferenced table `other` has a conflicting `ts` type;
+            // it must not participate (named gather).
+            (
+                "SELECT qty FROM pt WHERE ts = $1",
+                &[None],
+                Some((1, vec![Some(1114)])),
+            ),
+            // Ambiguous unqualified column across both FROM tables.
+            (
+                "SELECT pt.qty FROM pt JOIN other ON pt.ts = other.ts WHERE ts = $1",
+                &[None],
+                Some((1, vec![None])),
+            ),
+            ("SELECT $1::bigint + 1", &[None], Some((1, vec![Some(20)]))),
+            ("SELECT $1", &[None], Some((1, vec![None]))),
+            (
+                "INSERT INTO pt VALUES ($1, $2, $3)",
+                &[None, None, None],
+                Some((3, vec![Some(1114), Some(25), Some(20)])),
+            ),
+            (
+                "UPDATE pt SET qty = $1 WHERE ts = $2",
+                &[None, None],
+                Some((2, vec![Some(20), Some(1114)])),
+            ),
+            // Unknown table: parses, infers nothing.
+            (
+                "SELECT x FROM nosuch WHERE ts = $1",
+                &[None],
+                Some((1, vec![None])),
+            ),
+            // Virtual catalog tables stay excluded from inference.
+            (
+                "SELECT relname FROM pg_class WHERE relname = $1",
+                &[None],
+                Some((1, vec![None])),
+            ),
+            // Explicit client hint wins, other slot still inferred.
+            (
+                "SELECT qty FROM pt WHERE ts = $1 AND sym = $2",
+                &[Some(1184), None],
+                Some((2, vec![Some(1184), Some(25)])),
+            ),
+        ];
+        assert_eq!(cases.len(), 10, "N cases examined");
+        for (sql, hints, want) in &cases {
+            let by_sql = e.inferred_param_count_types(sql, hints);
+            assert_eq!(&by_sql, want, "sql-text inference: {sql}");
+            let (stmt, _) = e.parse_one(sql).expect("parse");
+            let by_ast = e.inferred_param_count_types_parsed(&stmt, hints);
+            assert_eq!(&by_ast, want, "parsed inference: {sql}");
+        }
     }
 }

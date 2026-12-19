@@ -1607,7 +1607,7 @@ impl Engine {
         }
         let (mut stmt, extras) = self.parse_one(sql)?;
         let overlay = pg_compat::maybe_refresh(self, sql)?;
-        pg_compat::rewrite_statement(self, &mut stmt)?;
+        pg_compat::rewrite_statement_maybe(self, &mut stmt, sql)?;
         // N4b: evaluate sequence functions against the leader allocator and
         // the session's currval, replacing them with integer literals before
         // the planner sees them. This must happen after the read-only fast

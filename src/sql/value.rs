@@ -69,6 +69,10 @@ pub enum SqlType {
     /// `text[]`, 1016 for `bigint[]`). Carried as PostgreSQL array-literal
     /// text; the OID tells drivers which element loader to use.
     Array(u32),
+    /// A declared string/JSON/array column carried in Symbol storage,
+    /// preserving its PostgreSQL type OID and typmod for metadata and
+    /// the wire protocol. Values behave like text.
+    TypedText(u32, i32),
     /// The type of the `NULL` literal (unknown until unified with a context)
     Null,
 }
@@ -115,6 +119,7 @@ impl SqlType {
             SqlType::Json => 114,
             SqlType::Jsonb => 3802,
             SqlType::Array(oid) => oid,
+            SqlType::TypedText(oid, _) => oid,
             SqlType::Null => 705,
         }
     }
@@ -159,8 +164,34 @@ impl SqlType {
         }
         match col.ty {
             ColumnType::Numeric => SqlType::Numeric(col.typmod),
+            ColumnType::Symbol => {
+                if col.declared_symbol_type() == crate::types::DeclaredSymbolType::Legacy {
+                    SqlType::Symbol
+                } else {
+                    let (oid, tm) = col.pg_type_typmod();
+                    SqlType::TypedText(oid, tm)
+                }
+            }
             other => Self::from_column_type(other),
         }
+    }
+
+    /// PostgreSQL typmod for declared types (R1); `None` when unknown
+    /// or unconstrained-by-nothing.
+    pub fn pg_typmod(self) -> Option<i32> {
+        match self {
+            SqlType::TypedText(_, tm) => Some(tm),
+            _ => None,
+        }
+    }
+
+    /// Whether this type is a string/JSON/array column backed by Symbol
+    /// storage (or plain text/Symbol).
+    pub fn is_text_like(self) -> bool {
+        matches!(
+            self,
+            SqlType::Symbol | SqlType::Text | SqlType::TypedText(_, _)
+        )
     }
 
     /// PostgreSQL typmod of a numeric SQL type (`-1` unconstrained);
@@ -202,7 +233,7 @@ impl SqlType {
             SqlType::Long => Some(ColumnType::Long),
             SqlType::Real => Some(ColumnType::Real),
             SqlType::Float => Some(ColumnType::Float),
-            SqlType::Symbol | SqlType::Text => Some(ColumnType::Symbol),
+            SqlType::Symbol | SqlType::Text | SqlType::TypedText(_, _) => Some(ColumnType::Symbol),
             SqlType::Timestamp | SqlType::Date | SqlType::Time | SqlType::TimestampTz => {
                 Some(ColumnType::Timestamp)
             }
@@ -239,6 +270,7 @@ impl SqlType {
             SqlType::Json => "json",
             SqlType::Jsonb => "jsonb",
             SqlType::Array(_) => "array",
+            SqlType::TypedText(_, _) => "text",
             SqlType::Null => "null",
         }
     }
@@ -266,6 +298,17 @@ impl SqlType {
             SqlType::Json => "json",
             SqlType::Jsonb => "jsonb",
             SqlType::Array(_) => "ARRAY",
+            SqlType::TypedText(oid, _) => match oid {
+                25 => "text",
+                1043 => "character varying",
+                1042 => "character",
+                19 => "name",
+                114 => "json",
+                3802 => "jsonb",
+                22 => "int2vector",
+                30 => "oidvector",
+                _ => "ARRAY",
+            },
             SqlType::Null => "unknown",
         }
     }
@@ -769,6 +812,7 @@ impl ResultColumn {
             SqlType::Interval => ResultColumn::Interval(Vec::new()),
             SqlType::Symbol
             | SqlType::Text
+            | SqlType::TypedText(_, _)
             | SqlType::Null
             | SqlType::Json
             | SqlType::Jsonb
@@ -1795,10 +1839,25 @@ pub(crate) fn parse_timestamp_ns(text: &str) -> Result<i64> {
     if bc_trimmed.is_some() {
         return Err(out_of_range());
     }
-    let text = text
+    let mut text = text
         .strip_suffix('Z')
         .or_else(|| text.strip_suffix('z'))
         .unwrap_or(text);
+    // Trailing named UTC/GMT zone (e.g. `'2026-12-15 10:00 UTC'::timestamptz`):
+    // UTC/GMT are fixed offset 0, so strip the name before parsing the wall
+    // clock. Only an uppercase/mixed-case zone token is stripped.
+    {
+        let lower = text.to_ascii_lowercase();
+        if let Some(stripped) = lower
+            .strip_suffix(" utc")
+            .or_else(|| lower.strip_suffix(" gmt"))
+        {
+            let cut = stripped.len();
+            if text.len() >= cut + 4 {
+                text = text[..cut].trim_end();
+            }
+        }
+    }
     if text.is_empty() {
         return Err(invalid());
     }
@@ -1846,8 +1905,12 @@ pub(crate) fn parse_timestamp_ns(text: &str) -> Result<i64> {
         // (PG interval-style). Convert to UTC by subtracting the offset.
         let (time, offset_ns_inner) = {
             let mut found: Option<usize> = None;
+            // A date with a bare numeric offset and no time-of-day
+            // (`'2026-12-15 +00'::timestamptz`): the offset starts the time
+            // field. Also accept the usual time+offset form.
             for (i, b) in time.bytes().enumerate() {
-                if (b == b'+' || b == b'-') && i > 0 {
+                if (b == b'+' || b == b'-') && (i > 0 || time.trim_start().starts_with(['+', '-']))
+                {
                     found = Some(i);
                     break;
                 }
@@ -1900,6 +1963,14 @@ pub(crate) fn parse_timestamp_ns(text: &str) -> Result<i64> {
             }
         };
         offset_ns = offset_ns_inner;
+        // Offset-only time part (`+00`): midnight in that offset.
+        if time.trim().is_empty() {
+            return timestamp_ns_from_parts(days, 0, 0, offset_ns).ok_or_else(|| {
+                Error::TypeError(format!(
+                    "timestamp out of range: {text:?} (supported range is 1677-09-21 to 2262-04-11)"
+                ))
+            });
+        }
         let mut fields = time.split(':');
         let hour: i64 = fields
             .next()
@@ -2234,16 +2305,25 @@ pub(crate) fn text_has_zone_offset(text: &str) -> bool {
     if t.ends_with(['Z', 'z']) {
         return true;
     }
-    // Offset sign must appear after the time separator.
-    let time_start = t
-        .find('T')
-        .or_else(|| t.find(' '))
-        .map(|p| p + 1)
-        .unwrap_or(0);
-    t[time_start..]
-        .bytes()
-        .enumerate()
-        .any(|(i, b)| (b == b'+' || b == b'-') && i > 0)
+    // Named fixed zones accepted by PostgreSQL timestamp input.
+    let lower = t.to_ascii_lowercase();
+    if lower.ends_with(" utc") || lower.ends_with(" gmt") {
+        return true;
+    }
+    // Offset sign must appear after the time separator (or start the
+    // time field, as in `'2026-12-15 +00'`).
+    let Some(start) = t.find('T').or_else(|| t.find(' ')).map(|p| p + 1) else {
+        // No date/time separator: keep the branch-era classifier
+        // (any sign past the first byte counts, so a date-only
+        // string classifies as carrying an offset sign) that the
+        // fast-path identity was established against.
+        return t
+            .bytes()
+            .enumerate()
+            .any(|(i, b)| i > 0 && (b == b'+' || b == b'-'));
+    };
+    let rest = &t[start..];
+    rest.bytes().any(|b| b == b'+' || b == b'-')
 }
 
 /// Parse a spaced numeric offset token from a timestamptz literal

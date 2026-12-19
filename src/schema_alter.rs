@@ -1002,7 +1002,7 @@ enum Scalar {
 
 fn scalar_at(tc: &TypedChunk, i: usize) -> Scalar {
     match tc {
-        TypedChunk::Bool(v) => Scalar::Bool(v.get(i).copied().unwrap_or(0)),
+        TypedChunk::Bool(v) => Scalar::Bool(v.get(i).copied().unwrap_or(crate::types::BOOL_NULL)),
         TypedChunk::Short(v) => Scalar::Short(v.get(i).copied().unwrap_or(SHORT_NULL)),
         TypedChunk::Int(v) => Scalar::Int(v.get(i).copied().unwrap_or(INT_NULL)),
         TypedChunk::Long(v) => Scalar::Long(v.get(i).copied().unwrap_or(LONG_NULL)),
@@ -1027,7 +1027,7 @@ fn scalar_at(tc: &TypedChunk, i: usize) -> Scalar {
 
 fn scalar_at_mem(mc: &MemColumn, i: usize) -> Scalar {
     match mc {
-        MemColumn::Bool(v) => Scalar::Bool(v.get(i).copied().unwrap_or(0)),
+        MemColumn::Bool(v) => Scalar::Bool(v.get(i).copied().unwrap_or(crate::types::BOOL_NULL)),
         MemColumn::Short(v) => Scalar::Short(v.get(i).copied().unwrap_or(SHORT_NULL)),
         MemColumn::Int(v) => Scalar::Int(v.get(i).copied().unwrap_or(INT_NULL)),
         MemColumn::Long(v) => Scalar::Long(v.get(i).copied().unwrap_or(LONG_NULL)),
@@ -1122,11 +1122,11 @@ fn scalar_to_decimal_opt(s: &Scalar) -> Result<Option<Decimal>> {
 }
 
 /// Implicit-matrix conversion of one scalar to bool (§4.4):
-/// NULL→false (bool has no NULL), integer→bool 0=false else true,
+/// NULL→false (ALTER's implicit matrix), integer→bool 0=false else true,
 /// float/real→bool likewise (NaN→false).
 fn scalar_to_bool(s: &Scalar) -> Result<u8> {
     Ok(match s {
-        Scalar::Bool(b) => *b,
+        Scalar::Bool(b) => u8::from(crate::types::bool_from_stored(*b).unwrap_or(false)),
         Scalar::Short(n) => u8::from(*n != SHORT_NULL && *n != 0),
         Scalar::Int(n) => u8::from(*n != INT_NULL && *n != 0),
         Scalar::Long(n) => u8::from(*n != LONG_NULL && *n != 0),
@@ -1523,7 +1523,7 @@ fn mem_column_from_scalars(def: &ColumnDef, scalars: &[Scalar]) -> Result<MemCol
 /// NULL-sentinel bytes of one value of `def`'s type.
 fn null_bytes(def: &ColumnDef) -> Result<Vec<u8>> {
     Ok(match def.ty {
-        ColumnType::Bool => vec![0],
+        ColumnType::Bool => vec![crate::types::BOOL_NULL],
         ColumnType::Short => SHORT_NULL.to_le_bytes().to_vec(),
         ColumnType::Int => INT_NULL.to_le_bytes().to_vec(),
         ColumnType::Long => LONG_NULL.to_le_bytes().to_vec(),
@@ -4457,6 +4457,40 @@ pub(crate) fn apply_rename_table_record(
                     Some(oh.pk_index().clone()),
                 )?
             };
+            // A table rename does not rename its constraints in PostgreSQL:
+            // `kr_pkey` stays `kr_pkey` after `ALTER TABLE kr RENAME TO x`.
+            // The freshly built handle starts with an empty ConstraintStore,
+            // so carry the old declared constraints over, retargeting only
+            // the `table` field (the names, including generated ones like
+            // `<old>_pkey`, are preserved verbatim).
+            let mut carried: Vec<crate::sql::catalog_meta::TableConstraint> = oh
+                .constraints()
+                .into_iter()
+                .map(|mut c| {
+                    c.table = new_name.to_string();
+                    c
+                })
+                .collect();
+            // Keyed tables often have no stored constraint: the catalog view
+            // generates `<table>_pkey` on the fly from `primary_key()`. Seed
+            // it here using the OLD name so the generated name is preserved.
+            if oh.is_keyed()
+                && !carried.iter().any(|c| {
+                    c.table == new_name
+                        && c.kind == crate::sql::catalog_meta::ConstraintKind::PrimaryKey
+                })
+            {
+                let mut pk = crate::sql::catalog_meta::TableConstraint::new(
+                    oh.name(),
+                    crate::sql::catalog_meta::ConstraintKind::PrimaryKey,
+                    oh.primary_key().to_vec(),
+                );
+                pk.table = new_name.to_string();
+                carried.push(pk);
+            }
+            if !carried.is_empty() {
+                new_handle.set_constraints(carried);
+            }
             new_handle.seed_visible_map(oh.visible_map_snapshot());
             // Constraint enforcement state is keyed by stable column ids
             // and must survive the handle swap just like the schema; the

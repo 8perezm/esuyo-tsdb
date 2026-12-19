@@ -259,11 +259,14 @@ declares a huge frame and stalls cannot pin a declared-length
 allocation before MAC verification. Handshake frames, read from peers that
 have not authenticated yet, are capped at 64 KiB
 (`MAX_HANDSHAKE_FRAME`). Sequence numbers start at 0 per direction
-and increase by exactly one per frame. `PROTO_VERSION = 5`. All multi-byte integers in payloads
-are LE. **Protocol v5 is a stop-all upgrade from v4** (v4 was itself a stop-all upgrade from v3, which was
-itself a stop-all upgrade from v2, which was a stop-all upgrade from
+and increase by exactly one per frame. `PROTO_VERSION = 6`. All multi-byte integers in payloads
+are LE. **Protocol v6 is a stop-all upgrade from v5** (v5 was itself a stop-all upgrade from v4, v4 from v3, v3 from v2, and v2 from
 v1, where only the client was authenticated and frames relied on the
-WAL CRC). v3 followers cannot decode the UUID column data tag 12 or
+WAL CRC). v6 replaces the single-frame Raft snapshot RPC (the whole
+package in one frame, capped at 256 MiB) with a chunked,
+file-streamed transfer (frame types 26/27, package format v2), so a
+v5 peer is refused at the handshake in both directions instead of
+erroring mid-transfer. v3 followers cannot decode the UUID column data tag 12 or
 the UUID default schema tag 11; an old follower would silently skip
 UUID WAL records and diverge while ACKing, so v4 refuses those peers
 at the handshake. Likewise v2 followers silently skipped WAL record
@@ -292,6 +295,10 @@ admin clients together.
 | 12 | AdminRequest | `op str, arg str` (arg is empty when the operation takes none) |
 | 13 | AdminResponse | `message str` |
 | 14 | Fetch | (empty; pull hint) |
+| 20 / 21 | RaftAppendReq / RaftAppendResp | Openraft AppendEntries RPC (serde JSON) |
+| 22 / 23 | RaftVoteReq / RaftVoteResp | Openraft RequestVote RPC (serde JSON) |
+| 24 / 25 | RaftSnapshotReq / RaftSnapshotResp | legacy single-frame InstallSnapshot (kept assigned; stale peers fail with a dispatch error) |
+| 26 / 27 | RaftSnapshotChunkReq / RaftSnapshotChunkResp | chunked InstallSnapshot transfer (protocol v6, package format v2) |
 
 (`str` = `[u32 len][utf8]`; frame bytes are exactly the WAL frame from
 the previous section.)

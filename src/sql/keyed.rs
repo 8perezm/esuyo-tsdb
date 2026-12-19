@@ -312,7 +312,9 @@ pub(crate) fn column_data_rows(
             (ColumnType::Bool, ColumnData::Bool(v)) => {
                 for (r, row) in rows.iter_mut().enumerate() {
                     row.push(match v.get(r) {
-                        Some(b) => Value::Bool(*b != 0),
+                        Some(b) => crate::types::bool_from_stored(*b)
+                            .map(Value::Bool)
+                            .unwrap_or(Value::Null),
                         None => Value::Null,
                     });
                 }

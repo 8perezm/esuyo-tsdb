@@ -394,6 +394,88 @@ fn catalog_views_have_real_rows() {
     assert!(attacl.contains("colr=r/esuyo"), "attacl: {attacl}");
 }
 
+/// A restricted role must see only
+/// its granted tables in `information_schema.tables` /
+/// `information_schema.columns`, matching PG, while `pg_class` /
+/// `pg_attribute` stay world-readable there too. Before the fix the
+/// restricted role saw the ungranted table `secret_t` (and its
+/// `secret_col` column) in both information_schema views.
+#[test]
+fn information_schema_filtered_for_restricted_role() {
+    let e = seeded();
+    e.execute("CREATE TABLE secret_t (id LONG, secret_col TEXT)")
+        .unwrap();
+    e.execute("CREATE ROLE alice LOGIN PASSWORD 'Str0ng!Passw0rd'")
+        .unwrap();
+    e.execute("GRANT SELECT ON t TO alice").unwrap();
+
+    // restricted role: granted table visible, ungranted hidden
+    let r = e
+        .execute_as_user(
+            "SELECT table_name FROM information_schema.tables WHERE table_schema = 'public' ORDER BY table_name",
+            9701,
+            "alice",
+        )
+        .unwrap();
+    let names: Vec<Option<String>> = rows_text(&r)
+        .into_iter()
+        .map(|row| row[0].clone())
+        .collect();
+    assert!(
+        names.iter().any(|n| n.as_deref() == Some("t")),
+        "granted table t visible: {names:?}"
+    );
+    assert!(
+        !names.iter().any(|n| n.as_deref() == Some("secret_t")),
+        "ungranted table secret_t must be hidden: {names:?}"
+    );
+
+    let r = e
+        .execute_as_user(
+            "SELECT table_name, column_name FROM information_schema.columns WHERE table_schema = 'public' ORDER BY table_name, ordinal_position",
+            9701,
+            "alice",
+        )
+        .unwrap();
+    let rows = rows_text(&r);
+    assert!(
+        rows.iter().any(|row| row[0].as_deref() == Some("t")),
+        "granted columns visible: {rows:?}"
+    );
+    assert!(
+        !rows.iter().any(|row| row[0].as_deref() == Some("secret_t")),
+        "ungranted columns must be hidden: {rows:?}"
+    );
+
+    // pg_class / pg_attribute remain world-readable, as in PostgreSQL
+    let r = e
+        .execute_as_user(
+            "SELECT relname FROM pg_class WHERE relname = 'secret_t'",
+            9701,
+            "alice",
+        )
+        .unwrap();
+    let rows = rows_text(&r);
+    assert_eq!(
+        rows[0][0].as_deref(),
+        Some("secret_t"),
+        "pg_class stays readable: {rows:?}"
+    );
+
+    // the bootstrap superuser still sees everything
+    let r = e
+        .execute("SELECT table_name FROM information_schema.tables WHERE table_schema = 'public' ORDER BY table_name")
+        .unwrap();
+    let names: Vec<Option<String>> = rows_text(&r)
+        .into_iter()
+        .map(|row| row[0].clone())
+        .collect();
+    assert!(
+        names.iter().any(|n| n.as_deref() == Some("secret_t")),
+        "superuser sees secret_t: {names:?}"
+    );
+}
+
 #[test]
 fn persistence_across_restart() {
     let dir = tempfile::tempdir().unwrap();
@@ -1453,6 +1535,110 @@ fn noinherit_set_role_and_session_authorization() {
     assert_eq!(sqlstate(&err), "22023", "{err}");
     let err = e.execute("SET SESSION AUTHORIZATION ghost").unwrap_err();
     assert_eq!(sqlstate(&err), "22023", "{err}");
+}
+
+/// `SET SESSION AUTHORIZATION DEFAULT` and
+/// `RESET SESSION AUTHORIZATION` restore the authenticated login
+/// user even after a superuser switched the session to another
+/// role, and that switched (non-superuser) session may itself
+/// switch back to the login user by name — PostgreSQL semantics.
+/// `SET ROLE` behaviour is unchanged (covered elsewhere).
+#[test]
+fn session_authorization_default_and_reset_restore_login_user() {
+    let e = seeded();
+    e.execute("CREATE ROLE dxanalyst LOGIN PASSWORD 'Str0ng!Passw0rd'")
+        .unwrap();
+    let sid = 19901;
+    // Superuser switches the session to another role.
+    e.execute_as_user("SET SESSION AUTHORIZATION dxanalyst", sid, "esuyo")
+        .unwrap();
+    assert_eq!(
+        e.role_session_user(sid).as_deref(),
+        Some("dxanalyst"),
+        "switch to analyst"
+    );
+    // DEFAULT as the switched non-superuser restores the login user.
+    // (execute_as_user's user arg must be the *current* session user
+    // here so it does not re-register the session.)
+    e.execute_as_user("SET SESSION AUTHORIZATION DEFAULT", sid, "dxanalyst")
+        .unwrap();
+    assert_eq!(
+        e.role_session_user(sid).as_deref(),
+        Some("esuyo"),
+        "SET SESSION AUTHORIZATION DEFAULT must restore the login user"
+    );
+    let r = e
+        .execute_as_user("SELECT current_user, session_user", sid, "esuyo")
+        .unwrap();
+    assert_eq!(rows_text(&r)[0][0].as_deref(), Some("esuyo"));
+    assert_eq!(rows_text(&r)[0][1].as_deref(), Some("esuyo"));
+    // Switch again, then switch back by naming the login user.
+    e.execute_as_user("SET SESSION AUTHORIZATION dxanalyst", sid, "esuyo")
+        .unwrap();
+    e.execute_as_user("SET SESSION AUTHORIZATION esuyo", sid, "dxanalyst")
+        .unwrap();
+    assert_eq!(e.role_session_user(sid).as_deref(), Some("esuyo"));
+    // Switch again; RESET SESSION AUTHORIZATION restores the login user.
+    e.execute_as_user("SET SESSION AUTHORIZATION dxanalyst", sid, "esuyo")
+        .unwrap();
+    e.execute_as_user("RESET SESSION AUTHORIZATION", sid, "dxanalyst")
+        .unwrap();
+    assert_eq!(
+        e.role_session_user(sid).as_deref(),
+        Some("esuyo"),
+        "RESET SESSION AUTHORIZATION must restore the login user"
+    );
+    // A plain session whose login user is dxanalyst still cannot
+    // switch to a third party (esuyo): only back to its login user.
+    let err = e
+        .execute_as_user("SET SESSION AUTHORIZATION esuyo", 19902, "dxanalyst")
+        .unwrap_err();
+    assert_eq!(sqlstate(&err), "42501", "{err}");
+}
+
+/// The FLOOR form rebases the session login (floor) user: a
+/// superuser session that floors to a non-superuser role can
+/// afterwards only restore that role via DEFAULT / RESET SESSION
+/// AUTHORIZATION, never the original login user. This is the form
+/// the gateway applies on backend connections logged in as the
+/// backend user, so client identity statements can never restore
+/// the backend identity, whatever their spelling.
+#[test]
+fn session_authorization_floor_rebases_login_user() {
+    let e = seeded();
+    e.execute("CREATE ROLE floored LOGIN PASSWORD 'Str0ng!Passw0rd'")
+        .unwrap();
+    let sid = 19911;
+    // Superuser session floors the login user to the client role.
+    e.execute_as_user("SET SESSION AUTHORIZATION FLOOR floored", sid, "esuyo")
+        .unwrap();
+    assert_eq!(e.role_session_user(sid).as_deref(), Some("floored"));
+    // DEFAULT and RESET now restore the floored user, not esuyo.
+    e.execute_as_user("SET SESSION AUTHORIZATION DEFAULT", sid, "floored")
+        .unwrap();
+    assert_eq!(
+        e.role_session_user(sid).as_deref(),
+        Some("floored"),
+        "DEFAULT must restore the floored login user, not the backend user"
+    );
+    e.execute_as_user("RESET SESSION AUTHORIZATION", sid, "floored")
+        .unwrap();
+    assert_eq!(e.role_session_user(sid).as_deref(), Some("floored"));
+    // Comment spellings of DEFAULT behave the same.
+    e.execute_as_user("SET SESSION AUTHORIZATION /*x*/ DEFAULT", sid, "floored")
+        .unwrap();
+    assert_eq!(e.role_session_user(sid).as_deref(), Some("floored"));
+    // Naming the backend user (any spelling) is refused, and the
+    // non-superuser session cannot move its own floor.
+    for sql in [
+        "SET SESSION AUTHORIZATION esuyo",
+        "SET SESSION AUTHORIZATION /*x*/ esuyo",
+        "SET SESSION AUTHORIZATION FLOOR esuyo",
+    ] {
+        let err = e.execute_as_user(sql, sid, "floored").unwrap_err();
+        assert_eq!(sqlstate(&err), "42501", "{sql}: {err}");
+    }
+    assert_eq!(e.role_session_user(sid).as_deref(), Some("floored"));
 }
 
 /// M1: membership cycles and self-grants are 0LP01 (grant side only).

@@ -779,10 +779,12 @@ async fn extended_describe_before_bind_reports_types() {
         "INSERT describe should be NoData"
     );
 
-    // Timestamp text parameter through extended protocol (untyped).
+    // Timestamp text parameter through extended protocol.
+    // R2 now infers the timestamp column type for the bare placeholder, so
+    // the text-param shape spells the text cast explicitly.
     let rows = client
         .query(
-            "SELECT count(*) FROM trades WHERE ts >= $1",
+            "SELECT count(*) FROM trades WHERE ts >= ($1::text)::timestamp",
             &[&"2026-12-11 11:00:00"],
         )
         .await
@@ -2456,9 +2458,10 @@ async fn wire_typed_binary_params_and_results() {
     assert_eq!(row.get::<_, i32>(1), 42);
     assert_eq!(row.get::<_, f32>(2), 0.1f32);
 
-    // Text parameter out of smallint range -> 22003.
+    // Text parameter out of smallint range -> 22003. R2 infers the cast's
+    // target type for a bare placeholder, so spell the text input cast.
     let err = client
-        .query("SELECT CAST($1 AS smallint)", &[&"40000"])
+        .query("SELECT CAST($1::text AS smallint)", &[&"40000"])
         .await
         .expect_err("cast overflow must error");
     assert_eq!(db_code(&err).as_deref(), Some("22003"), "{err:?}");
