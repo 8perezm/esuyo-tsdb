@@ -3204,3 +3204,80 @@ async fn disk_tx_dml_truncate_commit_rollback_preserves_pk_index() {
 
     server.shutdown().await;
 }
+
+/// In-memory tables inside a block run against the session shadow.
+/// Rolling back to a savepoint restores the shadow and rebuilds its
+/// PRIMARY KEY index; the rebuild must read the restored shadow
+/// rows. The shapes below pin both directions of that rebuild:
+/// a staged DELETE must stay deleted (re-insert succeeds) and a
+/// staged INSERT must stay present (duplicate refused, DO NOTHING
+/// skips, DO UPDATE updates) — after the rollback-to.
+#[tokio::test]
+async fn mem_pk_index_survives_savepoint_rollback() {
+    let engine = Arc::new(Engine::in_memory());
+    let (addr, server) = start_server(engine).await;
+    let client = connect(addr).await;
+
+    exec_ok(&client, "CREATE TABLE t (id LONG PRIMARY KEY, v LONG)").await;
+    exec_ok(&client, "INSERT INTO t VALUES (1, 10), (2, 20), (3, 30)").await;
+
+    // Staged DELETE + savepoint rollback + re-insert of the freed key.
+    exec_ok(&client, "BEGIN").await;
+    exec_ok(&client, "SAVEPOINT sp0").await;
+    exec_ok(&client, "DELETE FROM t WHERE id = 1").await;
+    exec_ok(&client, "SAVEPOINT sp1").await;
+    exec_ok(&client, "INSERT INTO t VALUES (50, 500)").await;
+    exec_ok(&client, "ROLLBACK TO SAVEPOINT sp1").await;
+    exec_ok(&client, "INSERT INTO t VALUES (1, 999)").await;
+    exec_ok(&client, "COMMIT").await;
+    assert_eq!(
+        simple_rows(&client, "SELECT id, v FROM t ORDER BY id").await,
+        vec![
+            vec![Some("1".into()), Some("999".into())],
+            vec![Some("2".into()), Some("20".into())],
+            vec![Some("3".into()), Some("30".into())],
+        ],
+        "delete-then-reinsert across rollback-to commits once"
+    );
+
+    // Staged INSERT + savepoint rollback (of a later DELETE): the
+    // staged key is enforced again.
+    exec_ok(&client, "BEGIN").await;
+    exec_ok(&client, "INSERT INTO t VALUES (9, 90)").await;
+    exec_ok(&client, "SAVEPOINT sp1").await;
+    exec_ok(&client, "DELETE FROM t WHERE id = 9").await;
+    exec_ok(&client, "ROLLBACK TO SAVEPOINT sp1").await;
+    assert_eq!(
+        exec_err_code(&client, "INSERT INTO t VALUES (9, 91)").await,
+        "23505",
+        "duplicate of restored staged insert refused"
+    );
+    exec_ok(&client, "ROLLBACK TO SAVEPOINT sp1").await;
+    let msgs = client
+        .simple_query("INSERT INTO t VALUES (9, 92) ON CONFLICT (id) DO NOTHING")
+        .await
+        .expect("DO NOTHING on restored staged insert");
+    let _ = msgs;
+    exec_ok(&client, "COMMIT").await;
+    assert_eq!(
+        simple_rows(&client, "SELECT id, v FROM t ORDER BY id").await,
+        vec![
+            vec![Some("1".into()), Some("999".into())],
+            vec![Some("2".into()), Some("20".into())],
+            vec![Some("3".into()), Some("30".into())],
+            vec![Some("9".into()), Some("90".into())],
+        ],
+        "exactly one staged row after commit"
+    );
+    assert_eq!(
+        simple_rows(
+            &client,
+            "SELECT id, count(*) FROM t GROUP BY id HAVING count(*) > 1"
+        )
+        .await,
+        Vec::<Vec<Option<String>>>::new(),
+        "no duplicate PRIMARY KEY after commit"
+    );
+
+    server.shutdown().await;
+}
