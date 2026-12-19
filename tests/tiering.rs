@@ -3390,6 +3390,46 @@ fn tier_statements_enforce_privileges() {
         .expect("owner2 moves its own table back to hot");
     assert_eq!(tier_of_date(&engine, &days_ago_dir(5)), "hot");
 
+    // Shared date: owner2 owns `mine` on the bootstrap-owned trades
+    // date (whole-date placement moves every table on that date), so
+    // the TABLE-filtered form must refuse exactly like MOVE PARTITION
+    // and leave the date hot with both tables' files under the hot
+    // root. Superuser keeps the escape hatch (below).
+    engine
+        .execute_as_user(
+            "CREATE TABLE mine (ts TIMESTAMP, sym SYMBOL, px DOUBLE, qty LONG)",
+            owner2,
+            "owner2",
+        )
+        .expect("owner2 creates mine");
+    engine
+        .execute_as_user(
+            &format!("INSERT INTO mine VALUES ('{d_trades} 12:00:00', 'S9', 3.0, 1)"),
+            owner2,
+            "owner2",
+        )
+        .expect("owner2 seeds the shared date");
+    denied(
+        owner2,
+        "owner2",
+        "MOVE PARTITIONS OLDER THAN INTERVAL '0 days' TO TIER warm TABLE mine",
+    );
+    assert_eq!(tier_of_date(&engine, &days_ago_dir(3)), "hot");
+    let hot_date = hot.join(days_ago_dir(3));
+    let hot_names: Vec<String> = fs::read_dir(&hot_date)
+        .expect("hot date dir")
+        .map(|e| e.expect("entry").file_name().to_string_lossy().into_owned())
+        .collect();
+    assert!(
+        hot_names.iter().any(|n| n == "trades") && hot_names.iter().any(|n| n == "mine"),
+        "both tables' files must stay under the hot root, got {hot_names:?}"
+    );
+    assert!(
+        !warm.join(days_ago_dir(3)).join("trades").exists()
+            && !warm.join(days_ago_dir(3)).join("mine").exists(),
+        "no shared-date files may appear under the warm root"
+    );
+
     // Superuser role (and the bootstrap owner): everything allowed.
     let adm = 9303u64;
     engine
@@ -3398,6 +3438,14 @@ fn tier_statements_enforce_privileges() {
     engine
         .execute_as_user("SET TIER POLICY warm AFTER '30 days'", adm, "admin2")
         .expect("superuser SET TIER POLICY");
+    engine
+        .execute_as_user(
+            "MOVE PARTITIONS OLDER THAN INTERVAL '0 days' TO TIER warm TABLE mine",
+            adm,
+            "admin2",
+        )
+        .expect("superuser TABLE-filtered MOVE OLDER THAN");
+    assert_eq!(tier_of_date(&engine, &days_ago_dir(3)), "warm");
     engine
         .execute_as_user(
             &format!("MOVE PARTITION '{d_trades}' TO TIER warm"),

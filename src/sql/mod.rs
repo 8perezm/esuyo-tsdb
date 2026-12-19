@@ -1978,13 +1978,49 @@ impl Engine {
     /// before the general parser: moves are NODE-LOCAL and must
     /// never enter the WAL/Raft log, so they are handled here and
     /// never reach `execute_parsed`.
+    /// Require ownership of every (disk) table holding `date` — the
+    /// authorization one whole-date move needs. Superuser when no
+    /// table holds the date. Caller handles the superuser fast path
+    /// identically; `require_owner` itself also passes superusers.
+    fn require_owner_of_every_table_on_date(
+        &self,
+        ident: &roles::IdentitySnapshot,
+        date: &crate::types::Date,
+    ) -> Result<()> {
+        let mut tables: Vec<String> = Vec::new();
+        {
+            let catalog = self
+                .catalog()
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            for handle in catalog.values() {
+                if handle.is_in_memory() {
+                    continue;
+                }
+                if handle.list_dates()?.contains(date) {
+                    tables.push(handle.name().to_string());
+                }
+            }
+        }
+        if tables.is_empty() {
+            return self.require_superuser(ident, "move partition");
+        }
+        for t in &tables {
+            self.require_owner(ident, t, t)?;
+        }
+        Ok(())
+    }
+
     /// Privilege gate for tier statements, which are handled ahead of
     /// the planner and therefore never pass through `authorize()`.
     /// `SHOW TIERS` and `SET TIER POLICY` are superuser-only (they
     /// disclose or change global placement); `MOVE PARTITION` needs
     /// the owner of every table holding that date (superuser when no
-    /// table does); `MOVE PARTITIONS ... TABLE t` needs the owner of
-    /// `t`; the unfiltered age form is superuser-only. Denials are
+    /// table does); `MOVE PARTITIONS ... TABLE t` selects dates via
+    /// `t` but placement still moves the whole date, so it needs the
+    /// owner of `t` AND the owner of every table holding each
+    /// selected date (superuser escape hatch kept); the unfiltered
+    /// age form is superuser-only. Denials are
     /// `Error::PermissionDenied` (42501), checked before any layout
     /// change. Unregistered embedded callers keep the historical
     /// bootstrap-superuser semantics (enforcement inactive), exactly
@@ -2006,32 +2042,19 @@ impl Engine {
             }
             crate::tiering::TierStatement::MovePartition { date, .. } => {
                 if ident.superuser {
+                    Ok(())
+                } else {
+                    self.require_owner_of_every_table_on_date(&ident, date)
+                }
+            }
+            crate::tiering::TierStatement::MoveOlderThan {
+                days,
+                tier: target,
+                table: Some(t),
+            } => {
+                if ident.superuser {
                     return Ok(());
                 }
-                let mut tables: Vec<String> = Vec::new();
-                {
-                    let catalog = self
-                        .catalog()
-                        .read()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    for handle in catalog.values() {
-                        if handle.is_in_memory() {
-                            continue;
-                        }
-                        if handle.list_dates()?.contains(date) {
-                            tables.push(handle.name().to_string());
-                        }
-                    }
-                }
-                if tables.is_empty() {
-                    return self.require_superuser(&ident, "move partition");
-                }
-                for t in &tables {
-                    self.require_owner(&ident, t, t)?;
-                }
-                Ok(())
-            }
-            crate::tiering::TierStatement::MoveOlderThan { table: Some(t), .. } => {
                 let canonical = {
                     let catalog = self
                         .catalog()
@@ -2042,8 +2065,51 @@ impl Engine {
                         .or_else(|| catalog.get(&t.to_ascii_lowercase()))
                         .map(|h| h.name().to_string())
                 };
-                let t = canonical.as_deref().unwrap_or(t);
-                self.require_owner(&ident, t, t)
+                let tname = canonical.as_deref().unwrap_or(t);
+                self.require_owner(&ident, tname, tname)?;
+                // The executor uses `t` only to SELECT dates and then
+                // moves the WHOLE date directory (documented
+                // whole-date placement), so every date this statement
+                // would move needs the same authorization as
+                // MOVE PARTITION — checked up front, before any
+                // layout change. Selection mirrors the executor:
+                // non-stamp dates older than the cutoff, not already
+                // on the target tier, holding rows for `t`.
+                let Some(tiers) = self.tier_registry() else {
+                    return Ok(());
+                };
+                let handle = {
+                    let catalog = self
+                        .catalog()
+                        .read()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    catalog.get(tname).cloned()
+                };
+                // Missing table: the executor errors TableNotFound
+                // before moving anything; nothing to authorize here.
+                let Some(handle) = handle else {
+                    return Ok(());
+                };
+                let cutoff =
+                    crate::tiering::date_to_days(crate::tiering::today_date_local()) - *days as i64;
+                for info in tiers.list_partitions() {
+                    if crate::tiering::is_schema_stamp_date(info.date) {
+                        continue;
+                    }
+                    if crate::tiering::date_to_days(info.date) >= cutoff {
+                        continue;
+                    }
+                    if info.tier == *target {
+                        continue;
+                    }
+                    if !(handle.list_dates()?.contains(&info.date)
+                        && handle.row_count_for_date(info.date)? > 0)
+                    {
+                        continue;
+                    }
+                    self.require_owner_of_every_table_on_date(&ident, &info.date)?;
+                }
+                Ok(())
             }
             crate::tiering::TierStatement::MoveOlderThan { table: None, .. } => {
                 self.require_superuser(&ident, "move partitions without a TABLE filter")
