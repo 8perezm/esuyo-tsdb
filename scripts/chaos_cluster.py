@@ -72,8 +72,15 @@ class Cluster:
             "r1": root / "r1",
             "r2": root / "r2",
         }
+        self._in_startup = False
+        self._alloc_ports()
+        self.leader_name = "leader"
+
+    def _alloc_ports(self):
         # Every port is chosen free at run time: concurrent harness runs on
-        # this shared node must never collide on a hard-coded port.
+        # this shared node must never collide on a hard-coded port.  The
+        # batch can still be stolen in the gap before a child binds it;
+        # startup respawns with a fresh batch (see _reset_startup).
         p = cu.free_ports(7)
         self.ports = {
             "leader": (p[0], p[1]),
@@ -81,7 +88,42 @@ class Cluster:
             "r2": (p[4], p[5]),
         }
         self.gw_port = p[6]
-        self.leader_name = "leader"
+
+    def _proc_logs(self):
+        return [(self.procs.get(n), self.root / f"{n}.log")
+                for n in ("leader", "r1", "r2", "gateway")]
+
+    def _reset_startup(self):
+        """Between startup respawn attempts: kill only our own procs,
+        wipe the startup node dirs and node logs (logs are append-mode,
+        so the absorbed EADDRINUSE must not survive to be counted),
+        then allocate a fresh port batch."""
+        self.kill_all()
+        self.procs.clear()
+        for d in self.dirs.values():
+            if d.exists():
+                shutil.rmtree(d)
+        for _proc, logpath in self._proc_logs():
+            try:
+                logpath.unlink()
+            except OSError:
+                pass
+        self._alloc_ports()
+
+    def _start_all(self):
+        """Initial startup only (nodes + gateway); returns leader_repl
+        for the current port batch.  Mid-chaos restarts do not go
+        through here and stay fail-fast."""
+        leader_repl = f"127.0.0.1:{self.ports['leader'][1]}"
+        self._in_startup = True
+        try:
+            self.start_node("leader", "leader")
+            self.start_node("r1", "replica", follow=leader_repl)
+            self.start_node("r2", "replica", follow=leader_repl)
+            self.start_gateway()
+        finally:
+            self._in_startup = False
+        return leader_repl
 
     # -- process management -------------------------------------------
 
@@ -148,7 +190,8 @@ class Cluster:
                 c.execute("SELECT 1").fetchone()
 
         cu.wait_ready(name, port, proc, probe, workdir=self.root,
-                      log_paths=self.log_paths())
+                      log_paths=self.log_paths(),
+                      print_context=not self._in_startup)
 
     def hard_kill(self, name):
         p = self.procs[name]
@@ -341,13 +384,13 @@ def main():
     root.mkdir(parents=True)
     cl = Cluster(root, seed)
     cl.sec.write_text("chaos-secret-xyz")
-    leader_repl = f"127.0.0.1:{cl.ports['leader'][1]}"
     try:
         print(f"[chaos seed={seed}] start leader + r1 + r2 + gateway")
-        cl.start_node("leader", "leader")
-        cl.start_node("r1", "replica", follow=leader_repl)
-        cl.start_node("r2", "replica", follow=leader_repl)
-        cl.start_gateway()
+        # Startup-only respawn on a bind conflict (#155): a fresh port
+        # batch + wiped startup state, before any ingest.  Any other
+        # startup failure stays fail-fast with log tails (main handler).
+        leader_repl = cu.start_cluster_with_respawn(
+            cl._start_all, cl._proc_logs, cl._reset_startup)
         # Let replica streamers connect (ack=replicas=1 needs >=1 ack).
         cl.wait_replica_count("leader", 1, timeout=20)
 

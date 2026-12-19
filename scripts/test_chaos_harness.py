@@ -310,5 +310,112 @@ class InvariantDetectorTests(unittest.TestCase):
         self.assertEqual(cu.self_test(verbose=False), 0)
 
 
+class PortRespawnTests(unittest.TestCase):
+    """Startup-only respawn on a bind conflict (#155): the allocated
+    batch can be stolen between free_ports() returning and a child
+    binding it, so startup re-runs allocation+spawn with a fresh batch
+    -- but ONLY for a dead proc whose log shows EADDRINUSE."""
+
+    EADDR = "FATAL cannot bind: Address already in use (os error 98)\n"
+
+    def test_respawn_succeeds_on_second_attempt_after_bind_conflict(self):
+        with tempfile.TemporaryDirectory() as td:
+            log = pathlib.Path(td) / "node.log"
+            dead = _FakeProc(1)
+            holder = {"pairs": [(dead, log)], "attempts": 0, "resets": 0}
+
+            def start_once():
+                holder["attempts"] += 1
+                if holder["attempts"] == 1:
+                    log.write_text(self.EADDR)
+                    raise SystemExit("node exited before ready")
+                return "started"
+
+            def on_respawn():
+                holder["resets"] += 1
+                log.unlink(missing_ok=True)
+
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                result = cu.start_cluster_with_respawn(
+                    start_once, lambda: holder["pairs"], on_respawn)
+            self.assertEqual(result, "started")
+            self.assertEqual(holder["attempts"], 2)
+            self.assertEqual(holder["resets"], 1)
+            self.assertIn("startup port collision", out.getvalue())
+
+    def test_non_collision_death_raises_immediately_no_respawn(self):
+        with tempfile.TemporaryDirectory() as td:
+            log = pathlib.Path(td) / "node.log"
+            log.write_text("FATAL bad config, no such flag\n")
+            calls = {"attempts": 0, "resets": 0}
+
+            def start_once():
+                calls["attempts"] += 1
+                raise SystemExit("node exited before ready")
+
+            def on_respawn():
+                calls["resets"] += 1
+
+            with contextlib.redirect_stdout(io.StringIO()):
+                with self.assertRaises(SystemExit):
+                    cu.start_cluster_with_respawn(
+                        start_once, [(_FakeProc(2), log)], on_respawn)
+            self.assertEqual(calls["attempts"], 1)
+            self.assertEqual(calls["resets"], 0)
+
+    def test_persistent_collision_exhausts_attempts_then_raises(self):
+        with tempfile.TemporaryDirectory() as td:
+            log = pathlib.Path(td) / "node.log"
+            log.write_text(self.EADDR)
+            calls = {"attempts": 0, "resets": 0}
+
+            def start_once():
+                calls["attempts"] += 1
+                raise SystemExit("node exited before ready")
+
+            def on_respawn():
+                calls["resets"] += 1
+                log.write_text(self.EADDR)  # next batch stolen too
+
+            with contextlib.redirect_stdout(io.StringIO()):
+                with self.assertRaises(SystemExit):
+                    cu.start_cluster_with_respawn(
+                        start_once, [(_FakeProc(1), log)], on_respawn,
+                        max_attempts=3)
+            self.assertEqual(calls["attempts"], 3)
+            self.assertEqual(calls["resets"], 2)
+
+    def test_alive_proc_with_eaddrinuse_in_log_does_not_respawn(self):
+        with tempfile.TemporaryDirectory() as td:
+            log = pathlib.Path(td) / "node.log"
+            log.write_text(self.EADDR)
+            calls = {"attempts": 0}
+
+            def start_once():
+                calls["attempts"] += 1
+                raise SystemExit("did not become ready (timeout)")
+
+            with contextlib.redirect_stdout(io.StringIO()):
+                with self.assertRaises(SystemExit):
+                    cu.start_cluster_with_respawn(
+                        start_once, [(_FakeProc(None), log)],
+                        lambda: calls.__setitem__("attempts", 99))
+            self.assertEqual(calls["attempts"], 1)
+
+    def test_wait_ready_suppressed_context_prints_nothing(self):
+        with tempfile.TemporaryDirectory() as td:
+            log = pathlib.Path(td) / "nodeX.log"
+            log.write_text("boot line\nFATAL exploded marker\n")
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                with self.assertRaises(SystemExit) as cm:
+                    cu.wait_ready("nodeX", 12345, _FakeProc(3), lambda: None,
+                                  workdir=td, log_paths=[log], timeout_s=60,
+                                  poll_s=0.01, print_context=False)
+            self.assertEqual(out.getvalue(), "")
+            self.assertFalse(hasattr(cm.exception, "_chaos_context_printed"))
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -141,7 +141,15 @@ class Chaos:
         self.sec = self.root / "secret.txt"
         self.dirs = {i: self.root / f"node{i}" for i in NODE_IDS}
         self.procs = {}  # node id -> Popen, plus "gateway"
-        # Free ports per run: several harnesses share this node.
+        self._in_startup = False
+        self._alloc_ports()
+        self.unavailability = []
+
+    def _alloc_ports(self):
+        # Free ports per run: several harnesses share this node.  The
+        # batch can still be stolen in the gap before a child binds it;
+        # startup respawns with a fresh batch (see _reset_startup), which
+        # must also rebuild the nemesis edges onto the new raft ports.
         p = cu.free_ports(7)
         self.pg = {nid: p[i] for i, nid in enumerate(NODE_IDS)}
         self.raft = {nid: p[3 + i] for i, nid in enumerate(NODE_IDS)}
@@ -153,7 +161,44 @@ class Chaos:
                     self.nem.add_edge(
                         f"{src}->{dst}", "127.0.0.1", 0, "127.0.0.1", self.raft[dst]
                     )
-        self.unavailability = []
+
+    def _proc_logs(self):
+        pairs = [(self.procs.get(nid), self.root / f"node{nid}.log")
+                 for nid in NODE_IDS]
+        pairs.append((self.procs.get("gateway"), self.root / "gateway.log"))
+        return pairs
+
+    def _reset_startup(self):
+        """Between startup respawn attempts: kill only our own procs,
+        stop the nemesis, wipe the startup node dirs and node logs
+        (logs are append-mode, so the absorbed EADDRINUSE must not
+        survive to be counted), then allocate a fresh port batch."""
+        self.kill_all()
+        self.procs.clear()
+        self.nem.stop()
+        for d in self.dirs.values():
+            if d.exists():
+                shutil.rmtree(d)
+        for _proc, logpath in self._proc_logs():
+            try:
+                logpath.unlink()
+            except OSError:
+                pass
+        self._alloc_ports()
+
+    def _start_all(self):
+        """Initial startup only (nemesis + nodes + gateway).  Later
+        mid-chaos ``start_node`` calls do not go through here and stay
+        fail-fast: every node is spawned with all peers' ports, so one
+        node's ports cannot change mid-startup."""
+        self._in_startup = True
+        try:
+            self.nem.start()
+            for nid in NODE_IDS:
+                self.start_node(nid)
+            self.start_gateway()
+        finally:
+            self._in_startup = False
 
     # -- process management -------------------------------------------
 
@@ -222,7 +267,8 @@ class Chaos:
                 c.execute("SELECT 1").fetchone()
 
         cu.wait_ready(name, port, proc, probe, workdir=self.root,
-                      log_paths=self.log_paths())
+                      log_paths=self.log_paths(),
+                      print_context=not self._in_startup)
 
     def hard_kill(self, nid):
         p = self.procs[nid]
@@ -530,10 +576,12 @@ class Chaos:
         self.root.mkdir(parents=True)
         self.sec.write_text("raft-chaos-secret")
         try:
-            self.nem.start()
-            for nid in NODE_IDS:
-                self.start_node(nid)
-            self.start_gateway()
+            # Startup-only respawn on a bind conflict (#155): a fresh
+            # port batch + wiped startup state (nemesis rebuilt onto the
+            # new raft ports), before any ingest.  Any other startup
+            # failure stays fail-fast with log tails (handler below).
+            cu.start_cluster_with_respawn(
+                self._start_all, self._proc_logs, self._reset_startup)
             acked = self.phase_baseline()
             acked = self.phase_leader_kill(acked)
             acked = self.phase_partition(acked)
