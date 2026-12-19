@@ -267,6 +267,56 @@ fn time_construction_and_formatting() {
     let today = one(&e, "SELECT current_date");
     assert_eq!(today.len(), 10, "current_date must be a DATE: {today}");
     assert!(today.contains('-'), "current_date must be a DATE: {today}");
+    // make_time: 24:00:00 is the maximum TIME, and a 60-second field
+    // carries into the next minute (PostgreSQL behaviour).
+    assert_eq!(one(&e, "SELECT make_time(24, 0, 0)"), "24:00:00");
+    assert_eq!(one(&e, "SELECT make_time(12, 0, 60)"), "12:01:00");
+    assert_eq!(one(&e, "SELECT make_time(23, 59, 60)"), "24:00:00");
+    assert_eq!(one(&e, "SELECT make_time(12, 30, 15.5)"), "12:30:15.5");
+    assert!(err(&e, "SELECT make_time(24, 0, 1)").contains("out of range"));
+    assert!(err(&e, "SELECT make_time(25, 0, 0)").contains("out of range"));
+    assert!(err(&e, "SELECT make_time(12, 60, 0)").contains("out of range"));
+    assert!(err(&e, "SELECT make_time(12, 0, 61)").contains("out of range"));
+    // make_timestamp: hour 24 and second 60 carry the same way.
+    assert_eq!(
+        one(&e, "SELECT make_timestamp(2026, 1, 1, 24, 0, 0)"),
+        "2026-01-02 00:00:00"
+    );
+    assert_eq!(
+        one(&e, "SELECT make_timestamp(2026, 1, 1, 12, 0, 60)"),
+        "2026-01-01 12:01:00"
+    );
+    // Lowercase ISO separators read exactly like uppercase ones.
+    assert_eq!(
+        one(&e, "SELECT '2024-03-10t12:00:00z'::TIMESTAMPTZ"),
+        one(&e, "SELECT '2024-03-10T12:00:00Z'::TIMESTAMPTZ")
+    );
+    assert_eq!(
+        one(&e, "SELECT '2024-03-10t12:00:00'::TIMESTAMP"),
+        "2024-03-10 12:00:00"
+    );
+    assert!(err(&e, "SELECT '2024-03-10t12:00:00++05:30'::TIMESTAMPTZ").contains("invalid"));
+    // date_trunc below the representable range is an error, never
+    // NULL; in-range truncations are unchanged.
+    assert!(err(
+        &e,
+        "SELECT date_trunc('millennium', TIMESTAMP '1999-06-15 12:00')"
+    )
+    .contains("timestamp out of range"));
+    assert_eq!(
+        one(
+            &e,
+            "SELECT date_trunc('century', TIMESTAMP '1999-06-15 12:00')"
+        ),
+        "1901-01-01 00:00:00"
+    );
+    assert_eq!(
+        one(
+            &e,
+            "SELECT date_trunc('millennium', TIMESTAMP '2024-06-15 12:00')"
+        ),
+        "2001-01-01 00:00:00"
+    );
 }
 
 #[test]

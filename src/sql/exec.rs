@@ -1786,6 +1786,63 @@ fn lock_pipeline_submit_cancellable<'a>(
     }
 }
 
+/// Secondary unique-index definitions for the UNIQUE constraints a
+/// CREATE TABLE declared, in declaration order. The constraint name
+/// is the index name (PostgreSQL's backing-index naming), so error
+/// messages and ON CONFLICT arbiter inference work unchanged.
+fn unique_constraint_index_defs(
+    table: &str,
+    enforcement: &super::catalog_meta::EnforcementState,
+) -> Vec<super::indexes::IndexDef> {
+    enforcement
+        .uniques
+        .iter()
+        .map(|u| super::indexes::IndexDef {
+            name: u.name.clone(),
+            table: table.to_string(),
+            columns: u.columns.clone(),
+            unique: true,
+        })
+        .collect()
+}
+
+/// Refuse a unique-constraint index name that is already taken by an
+/// index, table or view (relations share one namespace), and verify
+/// every definition round-trips through the canonical SQL spelling
+/// apply will re-parse — the same gates CREATE UNIQUE INDEX applies.
+/// Indexes belonging to `replacing` (an OR REPLACE target whose drop
+/// rides the same batch) do not clash.
+fn check_unique_constraint_names(
+    engine: &crate::Engine,
+    defs: &[super::indexes::IndexDef],
+    replacing: Option<&str>,
+) -> Result<()> {
+    let replaced_names: Vec<String> = match replacing {
+        Some(t) => engine
+            .indexes_for_table(t)
+            .iter()
+            .map(|i| i.def.name.clone())
+            .collect(),
+        None => Vec::new(),
+    };
+    for def in defs {
+        let rendered = def.definition_sql();
+        let parsed = super::indexes::IndexDef::parse_definition(&rendered)?;
+        if parsed != *def {
+            return Err(Error::TypeError(format!(
+                "index definition {rendered:?} does not round-trip"
+            )));
+        }
+        let index_clash = engine.index_exists(&def.name) && !replaced_names.contains(&def.name);
+        let table_clash = engine.table_exists(&def.name)
+            && !matches!(replacing, Some(t) if t.eq_ignore_ascii_case(&def.name));
+        if index_clash || table_clash || engine.view_exists(&def.name) {
+            return Err(Error::TableExists(def.name.clone()));
+        }
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 fn repl_create(
     engine: &crate::Engine,
@@ -1809,6 +1866,19 @@ fn repl_create(
             "PRIMARY KEY columns {primary_key:?} do not exist on table {name:?}"
         ))
     })?;
+    // Declared UNIQUE constraints ride the same batch as secondary
+    // unique-index records, so every node registers (and persists)
+    // the identical enforcement definition atomically with the table.
+    let unique_defs = unique_constraint_index_defs(name, enforcement);
+    check_unique_constraint_names(
+        engine,
+        &unique_defs,
+        if or_replace && engine.table_exists(name) {
+            Some(name)
+        } else {
+            None
+        },
+    )?;
     #[cfg(feature = "server")]
     if let Some(rt) = engine.raft_runtime() {
         // Raft path: serialize plan->propose->ack on the write gate
@@ -1848,6 +1918,12 @@ fn repl_create(
             entries.push(crate::repl::RecordKind::SetTableConstraints {
                 table: name.to_string(),
                 payload: enforcement.to_text(),
+            });
+        }
+        for def in &unique_defs {
+            entries.push(crate::repl::RecordKind::CreateIndex {
+                name: def.name.clone(),
+                definition: def.definition_sql(),
             });
         }
         check_token(cancel)?;
@@ -1895,6 +1971,12 @@ fn repl_create(
         entries.push(crate::repl::RecordKind::SetTableConstraints {
             table: name.to_string(),
             payload: enforcement.to_text(),
+        });
+    }
+    for def in &unique_defs {
+        entries.push(crate::repl::RecordKind::CreateIndex {
+            name: def.name.clone(),
+            definition: def.definition_sql(),
         });
     }
     let rec = engine.log_and_apply_batch_locked(entries)?;
@@ -10056,6 +10138,31 @@ fn execute_create(
             return Err(e);
         }
     }
+    // Register the declared UNIQUE constraints as secondary unique
+    // indexes (persisted under `.indexes/`, rebuilt/validated from
+    // the data like any CREATE UNIQUE INDEX). A failure rolls the
+    // whole CREATE back so an acknowledged table never silently
+    // lacks a declared constraint.
+    {
+        let unique_defs = unique_constraint_index_defs(name, enforcement);
+        if let Err(e) = check_unique_constraint_names(engine, &unique_defs, None) {
+            let _ = remove_table_everywhere(engine, &handle);
+            return Err(e);
+        }
+        let mut registered: Vec<String> = Vec::new();
+        for def in &unique_defs {
+            match engine.store_index(def) {
+                Ok(_) => registered.push(def.name.clone()),
+                Err(e) => {
+                    for n in &registered {
+                        engine.remove_index(n);
+                    }
+                    let _ = remove_table_everywhere(engine, &handle);
+                    return Err(e);
+                }
+            }
+        }
+    }
     engine.record_direct_schema_epochs(&crate::repl::RecordKind::CreateTable {
         name: name.to_string(),
         schema: schema.to_vec(),
@@ -10749,19 +10856,26 @@ fn matview_publish(
     engine: &crate::Engine,
     def: &super::matview::MatViewDef,
     cancel: Option<&CancelToken>,
+    created: bool,
 ) -> Result<()> {
     if repl_wal_ready(engine)? {
         let state = engine
             .replication()
             .ok_or_else(|| Error::Repl("replication not configured".into()))?;
         let record = matview_publish_record(def);
+        let mut records = vec![record];
+        if created {
+            if let Some(rec) = engine.object_created_record(&def.name) {
+                records.push(rec);
+            }
+        }
         #[cfg(feature = "server")]
         if let Some(rt) = engine.raft_runtime() {
             let _gate = rt.lock_write_gate();
             let _barrier = rt.pipeline_barrier_begin(&state)?;
             rt.wait_applied_through_log(&state)?;
             check_token(cancel)?;
-            rt.propose_blocking(vec![record])?;
+            rt.propose_blocking(records)?;
             return Ok(());
         }
         if !state.is_write_allowed() {
@@ -10769,7 +10883,7 @@ fn matview_publish(
         }
         let _barrier = state.pipeline_barrier_begin_cancellable(&|| check_token(cancel))?;
         let _lock = lock_repl_write_cancellable(engine, cancel)?;
-        let rec = engine.log_and_apply_batch_locked(vec![record])?;
+        let rec = engine.log_and_apply_batch_locked(records)?;
         engine.wait_ack_mode(rec.seq)?;
     } else {
         // Crash window discipline (same checkpoints as CTAS): a
@@ -10779,6 +10893,9 @@ fn matview_publish(
         batch_fault_checkpoint(BATCH_FAULT_BEFORE_LOG)?;
         engine.apply_matview_publish(def)?;
         batch_fault_after_log()?;
+        if created {
+            engine.note_object_created(&def.name)?;
+        }
     }
     Ok(())
 }
@@ -10998,7 +11115,7 @@ fn execute_create_matview(
             invalid: None,
             last_refresh_ms: super::matview::now_ms(),
         };
-        matview_publish(engine, &def, cancel)?;
+        matview_publish(engine, &def, cancel, true)?;
         Ok(QueryResult::Command {
             tag: "CREATE MATERIALIZED VIEW".to_string(),
             rows_affected: rows.len() as u64,
@@ -11045,7 +11162,7 @@ fn execute_create_matview(
             invalid: None,
             last_refresh_ms: 0,
         };
-        matview_publish(engine, &def, cancel)?;
+        matview_publish(engine, &def, cancel, true)?;
         Ok(QueryResult::Command {
             tag: "CREATE MATERIALIZED VIEW".to_string(),
             rows_affected: 0,
@@ -11392,7 +11509,7 @@ fn execute_refresh_matview(
         new_def.current_physical = physical;
         new_def.watermarks = Vec::new();
         new_def.invalid = None;
-        matview_publish(engine, &new_def, cancel)?;
+        matview_publish(engine, &new_def, cancel, false)?;
         return Ok(QueryResult::Command {
             tag: "REFRESH MATERIALIZED VIEW".to_string(),
             rows_affected: 0,
@@ -11474,7 +11591,7 @@ fn execute_refresh_matview(
     new_def.watermarks = watermarks_now;
     new_def.invalid = None;
     new_def.last_refresh_ms = super::matview::now_ms();
-    matview_publish(engine, &new_def, cancel)?;
+    matview_publish(engine, &new_def, cancel, false)?;
     Ok(QueryResult::Command {
         tag: "REFRESH MATERIALIZED VIEW".to_string(),
         rows_affected: rows.len() as u64,
@@ -14109,11 +14226,19 @@ pub(crate) fn append_partitioned(
             let mut seen = super::keyed::existing_key_set(engine, handle.name(), &pk_names)?;
             for key in &proposed_keys {
                 if !seen.insert(key.clone()) {
-                    return Err(super::keyed::unique_violation(handle.name(), &pk_names));
+                    return Err(super::keyed::unique_violation_named(
+                        &handle.pk_constraint_name(),
+                        &pk_names,
+                    ));
                 }
             }
         } else {
-            pk_index.check_batch(&proposed_keys, handle.name(), &pk_names)?;
+            pk_index.check_batch(
+                &proposed_keys,
+                handle.name(),
+                &pk_names,
+                &handle.pk_constraint_name(),
+            )?;
         }
         pk_new_keys = proposed_keys;
     }
@@ -17494,6 +17619,113 @@ fn staged_pk_intersects(
     false
 }
 
+/// Bound on the disk-overlay dirty-position set an in-block upsert
+/// will materialise as keys. Past it the classification falls back
+/// to the scan path, which is always correct, just O(table).
+const DISK_DIRTY_KEY_LIMIT: usize = 8192;
+
+/// Whether the session's disk overlay (staged tombstones/UPDATE
+/// patches from earlier statements in this block) can change the
+/// classification of any proposed row — i.e. whether scan
+/// classification is required. Returns `true` (= scan) on ANY doubt.
+///
+/// Invariant: PRIMARY KEY columns are immutable and the committed
+/// pk index holds exactly the committed-live keys, so for a
+/// proposed key K the pk-index answer differs from the
+/// session-visible (overlay-applied) answer only if the committed
+/// row carrying K sits at a dirty position: tombstoned (visible
+/// answer "no such row", index says conflict) or patched (the
+/// fast path's own pre-evaluation fetch goes through the ordinary
+/// SELECT executor and already sees patched values, but the gate
+/// stays conservative and scans). No other row can carry K, by
+/// uniqueness. So when no proposed key's stored row is dirty, the
+/// fast path's index classification IS the visible classification,
+/// and staged rows are handled separately by
+/// [`staged_pk_intersects`]. The dirty positions come from the
+/// overlay's absolute successors (see
+/// `explicit_tx_disk_overlay_dirty_current`), a superset of this
+/// block's touches: over-approximation can only force an
+/// unnecessary scan, never a wrong fast answer. Overflow,
+/// whole-partition tombstones, PK-column patches, a schema-version
+/// mismatch (concurrent ALTER since the overlay staged), an
+/// unreadable partition, or an undecodable stored key cell
+/// (NULL/unresolved symbol) all return `true`.
+fn disk_overlay_pk_intersects(
+    engine: &crate::Engine,
+    handle: &TableHandle,
+    schema: &[ColumnDef],
+    pk_indexes: &[usize],
+    proposed_rows: &[Vec<Value>],
+    dict: &Arc<SymSnapshot>,
+) -> bool {
+    if proposed_rows.is_empty() || pk_indexes.is_empty() {
+        return false;
+    }
+    let pk_names: Vec<String> = pk_indexes.iter().map(|&i| schema[i].name.clone()).collect();
+    let Some(dirty) = engine.explicit_tx_disk_overlay_dirty_current(
+        handle.name(),
+        &pk_names,
+        DISK_DIRTY_KEY_LIMIT,
+    ) else {
+        return false;
+    };
+    if dirty.overflow {
+        return true;
+    }
+    if dirty.schema_version != 0 && dirty.schema_version != handle.schema_version() {
+        return true;
+    }
+    if dirty.positions.is_empty() {
+        return false;
+    }
+    let mut dirty_keys: std::collections::HashSet<Vec<u8>> = std::collections::HashSet::new();
+    let slot_len = pk_indexes.iter().max().map_or(0, |m| m + 1);
+    for (date, positions) in &dirty.positions {
+        let snap = match handle.disk_snapshot(*date) {
+            Ok(s) => s,
+            Err(_) => return true,
+        };
+        let source = PartitionSource::Disk {
+            partition: &snap.partition,
+            row_count: snap.row_count,
+            deleted: None,
+        };
+        let mut slices: Vec<ColumnSlice<'_>> = Vec::with_capacity(pk_indexes.len());
+        for &idx in pk_indexes {
+            match source.column_slice(schema, idx) {
+                Ok(s) => slices.push(s),
+                Err(_) => return true,
+            }
+        }
+        for &pos in positions {
+            let mut row: Vec<Value> = vec![Value::Null; slot_len];
+            for (slot, &idx) in pk_indexes.iter().enumerate() {
+                let v = slice_value_at(slices[slot], pos as usize, dict, &schema[idx]);
+                if matches!(v, Value::Null) {
+                    return true;
+                }
+                // `slice_value_at` re-tags temporal cells by typmod
+                // (DATE/TIME/TIMESTAMPTZ), but proposed rows decoded
+                // by `column_data_rows` always carry plain
+                // `Value::Timestamp` — encodings must use the
+                // proposed spelling or a dirty TIMESTAMPTZ/DATE/TIME
+                // key would never match.
+                let v = match v {
+                    Value::TimestampTz(ns) | Value::Time(ns) | Value::Date(ns) => {
+                        Value::Timestamp(ns)
+                    }
+                    other => other,
+                };
+                row[idx] = v;
+            }
+            dirty_keys.insert(super::keyed::encode_key(&row, pk_indexes));
+        }
+    }
+    proposed_rows
+        .iter()
+        .any(|r| dirty_keys.contains(&super::keyed::encode_key(r, pk_indexes)))
+}
+
 /// `INSERT … ON CONFLICT` execution on a keyed table. The proposed
 /// rows arrive materialised (defaults/serial resolved by the
 /// builder capture). Under the table's delete+commit locks (always
@@ -17634,14 +17866,25 @@ fn execute_insert_on_conflict(
     // updates/deletes are invisible to the pk_index fast path. An
     // in-block disk upsert therefore keeps the O(1) pk-index
     // classification only when this block cannot have changed the
-    // answer: the pk index is not overflowed, the disk overlay for
-    // this table is untouched, and no staged row carries a proposed
-    // key. Every other in-block case classifies against a scan of
-    // the overlaid live rows, exactly as before.
+    // answer FOR THE PROPOSED KEYS: the pk index is not overflowed,
+    // no staged row carries a proposed key, and no disk-overlay
+    // dirty position carries a proposed key (see
+    // `disk_overlay_pk_intersects` for the invariant; an unbounded
+    // dirty set falls back to the scan). An earlier DELETE/UPDATE
+    // of OTHER keys no longer forces the scan. Every other in-block
+    // case classifies against a scan of the overlaid live rows,
+    // exactly as before.
     let mut use_scan_path = !fast_shape;
     if stage_in_tx && fast_shape {
         use_scan_path = scan_set.is_some()
-            || engine.explicit_tx_disk_overlay_nonempty_current(handle.name())
+            || disk_overlay_pk_intersects(
+                engine,
+                handle,
+                schema,
+                &pk_indexes,
+                &proposed_rows,
+                dict,
+            )
             || staged_pk_intersects(engine, handle, schema, &pk_indexes, &proposed_rows, dict);
     }
     struct ScanConstraint {
@@ -17673,7 +17916,7 @@ fn execute_insert_on_conflict(
     let constraint_violation = |ci: usize| -> Error {
         match &scan_constraints[ci].def {
             Some(def) => super::indexes::unique_violation_index(def),
-            None => super::keyed::unique_violation(handle.name(), &pk_names),
+            None => super::keyed::unique_violation_named(&handle.pk_constraint_name(), &pk_names),
         }
     };
     if use_scan_path {
@@ -17873,7 +18116,10 @@ fn execute_insert_on_conflict(
                         // PostgreSQL: "ON CONFLICT DO UPDATE command
                         // cannot affect row a second time" (21000); this
                         // engine surfaces the unique-violation shape.
-                        return Err(super::keyed::unique_violation(handle.name(), &pk_names));
+                        return Err(super::keyed::unique_violation_named(
+                            &handle.pk_constraint_name(),
+                            &pk_names,
+                        ));
                     }
                     batch_seen.insert(key.clone());
                     if !is_conflict(&key) {
@@ -23270,7 +23516,15 @@ fn numeric_typed_ok_or_expr(def: &AggregateDef) -> bool {
         // scale; they stay on the exact generic path.
         && (def.func == AggFunc::Count
             || !matches!(def.arg.as_ref().map(|a| a.ty()), Some(SqlType::Numeric(_)))
-            || numeric_agg_scale(def).is_some())
+            || numeric_agg_scale(def).is_some()
+            // `int_col * <decimal literal>`: the result typmod is
+            // unconstrained (the literal has no precision), but the
+            // product is an exact i128 coefficient at the literal's
+            // scale, which the typed kernels consume directly.
+            || def
+                .arg
+                .as_ref()
+                .is_some_and(agg_expr::int_dec_const_shape))
 }
 
 /// Whether a weighted aggregate (`wavg`/`vwap`/`weighted_sum`) can run
@@ -23620,6 +23874,11 @@ fn fresh_acc(def: &AggregateDef) -> Acc {
         AggFunc::Avg => {
             if let Some(scale) = numeric_agg_scale(def) {
                 Acc::AvgNum(NumSumState::new(scale))
+            } else if matches!(def.arg.as_ref().map(|a| a.ty()), Some(SqlType::Numeric(_))) {
+                // Unconstrained numeric avg (e.g. `int * <decimal
+                // literal>`): scale 0 is the unlocked placeholder, as
+                // for Sum above; the first push locks the true scale.
+                Acc::AvgNum(NumSumState::new(0))
             } else if matches!(
                 def.arg.as_ref().map(|a| a.ty()),
                 Some(SqlType::Float) | Some(SqlType::Real)
@@ -23630,7 +23889,9 @@ fn fresh_acc(def: &AggregateDef) -> Acc {
             }
         }
         AggFunc::Min => {
-            if numeric_agg_scale(def).is_some() {
+            if numeric_agg_scale(def).is_some()
+                || matches!(def.arg.as_ref().map(|a| a.ty()), Some(SqlType::Numeric(_)))
+            {
                 Acc::MinMaxNum {
                     scale: 0,
                     locked: false,
@@ -23649,7 +23910,9 @@ fn fresh_acc(def: &AggregateDef) -> Acc {
             }
         }
         AggFunc::Max => {
-            if numeric_agg_scale(def).is_some() {
+            if numeric_agg_scale(def).is_some()
+                || matches!(def.arg.as_ref().map(|a| a.ty()), Some(SqlType::Numeric(_)))
+            {
                 Acc::MinMaxNum {
                     scale: 0,
                     locked: false,
@@ -26345,7 +26608,21 @@ fn apply_kernel(
                 len,
             ),
             (Some(a), Some(b)) => kern_wfloat(a, b, accs, di, stride, gids, mask, len),
-            _ => Err(internal_err("weighted aggregate argument shape changed")),
+            // Typed routing (`weighted_typed_ok` in `agg_mode`) admits a
+            // weighted aggregate only when both operands are plain
+            // columns, and `run_agg_chunk_typed` evaluates both for
+            // every chunk, so a missing operand here can only occur on
+            // a chunk with no kept rows (e.g. an empty partition a
+            // concurrent COPY has just published, or a chunk a filter
+            // rejects wholesale).  Nothing accumulates from such a
+            // chunk: succeed instead of surfacing an internal error to
+            // a reader.  A missing operand with kept rows would be a
+            // planner-shape bug; report it as an ordinary type error,
+            // never as an internal one.
+            _ if (0..len).all(|i| !kept(mask, i)) => Ok(()),
+            _ => Err(Error::TypeError(
+                "weighted aggregate requires two arguments".into(),
+            )),
         },
         AggFunc::Count if def.star => kern_count_star(accs, di, stride, gids, mask, len),
         AggFunc::Count | AggFunc::First | AggFunc::Last => match arg {
@@ -53631,6 +53908,62 @@ mod tests {
             merge_result_column(&mut bad, ResultColumn::Long(vec![Some(1)])).is_err(),
             "mismatched column kinds must be rejected"
         );
+    }
+
+    /// A weighted aggregate whose operands are absent on a chunk with
+    /// no kept rows (empty published partition, or a chunk a filter
+    /// rejects wholesale) must accumulate nothing and succeed -- a
+    /// concurrent reader must never see an internal error for it.
+    /// With kept rows the missing operand is a planner-shape bug and
+    /// surfaces as an ordinary type error, not an internal one.
+    #[test]
+    fn weighted_kernel_missing_operands_empty_chunk_ok_kept_rows_type_error() {
+        let def = AggregateDef {
+            func: AggFunc::VWap,
+            arg: None,
+            extra_args: Vec::new(),
+            delim: None,
+            order_by: Vec::new(),
+            distinct: false,
+            star: false,
+            ty: SqlType::Float,
+        };
+        let dict = SymSnapshot::from_list(vec![]);
+        let mut accs: Vec<Acc> = Vec::new();
+        let none_masked = MaskPred::Tri(vec![0, 0, 0]);
+        apply_kernel(
+            &def,
+            None,
+            None,
+            &mut accs,
+            0,
+            1,
+            None,
+            &none_masked,
+            3,
+            &dict,
+        )
+        .expect("no kept rows: missing operands accumulate nothing");
+        let all_masked = MaskPred::All;
+        let err = apply_kernel(
+            &def,
+            None,
+            None,
+            &mut accs,
+            0,
+            1,
+            None,
+            &all_masked,
+            3,
+            &dict,
+        )
+        .expect_err("kept rows with missing operands must error");
+        let text = err.to_string();
+        assert!(
+            text.contains("weighted aggregate requires two arguments"),
+            "unexpected error: {text}"
+        );
+        assert!(!text.contains("internal"), "must not be internal: {text}");
     }
 
     #[test]
