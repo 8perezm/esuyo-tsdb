@@ -1762,7 +1762,7 @@ fn parse_timestamp_fast(text: &str) -> Option<i64> {
     let num2 = |i: usize| -> Option<i64> { Some(dig(i)? * 10 + dig(i + 1)?) };
     if b[4] != b'-'
         || b[7] != b'-'
-        || (b[10] != b' ' && b[10] != b'T')
+        || (b[10] != b' ' && b[10] != b'T' && b[10] != b't')
         || b[13] != b':'
         || b[16] != b':'
     {
@@ -1839,10 +1839,26 @@ pub(crate) fn parse_timestamp_ns(text: &str) -> Result<i64> {
     if bc_trimmed.is_some() {
         return Err(out_of_range());
     }
+    let had_z_suffix = text.ends_with(['Z', 'z']);
     let mut text = text
         .strip_suffix('Z')
         .or_else(|| text.strip_suffix('z'))
         .unwrap_or(text);
+    if had_z_suffix {
+        // `Z` after a numeric offset (`12:00:00+05:30Z`) is malformed
+        // input syntax in PostgreSQL, not a redundant designator:
+        // refuse it instead of stripping the `Z` and accepting the
+        // offset. A sign-less time field keeps the plain `Z` reading.
+        let sep = match (text.find(['T', 't']), text.find(' ')) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        };
+        if sep.is_some_and(|p| text[p + 1..].bytes().any(|b| b == b'+' || b == b'-')) {
+            return Err(invalid());
+        }
+    }
     // Trailing named UTC/GMT zone (e.g. `'2026-12-15 10:00 UTC'::timestamptz`):
     // UTC/GMT are fixed offset 0, so strip the name before parsing the wall
     // clock. Only an uppercase/mixed-case zone token is stripped.
@@ -1861,13 +1877,19 @@ pub(crate) fn parse_timestamp_ns(text: &str) -> Result<i64> {
     if text.is_empty() {
         return Err(invalid());
     }
-    // Split date and optional time on 'T' or the first space after the date.
-    let (date_part, time_part) = match text.find('T') {
-        Some(pos) => (&text[..pos], Some(&text[pos + 1..])),
-        None => match text.find(' ') {
-            Some(pos) => (&text[..pos], Some(text[pos + 1..].trim())),
-            None => (text, None),
-        },
+    // Split date and optional time on 'T'/'t' (PostgreSQL accepts the
+    // lowercase ISO separator) or the first space after the date,
+    // whichever comes first: a 't' inside a later zone token is not
+    // the separator.
+    let t_pos = text.find(['T', 't']);
+    let sp_pos = text.find(' ');
+    let (date_part, time_part) = match (t_pos, sp_pos) {
+        (Some(pos), _) if sp_pos.is_none_or(|sp| pos < sp) => {
+            (&text[..pos], Some(&text[pos + 1..]))
+        }
+        (_, Some(pos)) => (&text[..pos], Some(text[pos + 1..].trim())),
+        (Some(pos), None) => (&text[..pos], Some(&text[pos + 1..])),
+        (None, None) => (text, None),
     };
     let mut date_fields = date_part.split('-');
     let year: i64 = date_fields
@@ -1920,7 +1942,12 @@ pub(crate) fn parse_timestamp_ns(text: &str) -> Result<i64> {
                     let suffix = time[pos..].trim();
                     let sign: i64 = if suffix.starts_with('-') { -1 } else { 1 };
                     let body = &suffix[1..];
-                    if body.is_empty() {
+                    if body.is_empty() || !body.bytes().all(|b| b.is_ascii_digit() || b == b':') {
+                        // A second sign (`++05:30`, `+-05:30`) or any
+                        // other junk in the offset body is malformed
+                        // input syntax, as PostgreSQL reports it --
+                        // `i64::from_str` would otherwise accept a
+                        // leading `+` on the first field.
                         return Err(invalid());
                     }
                     let parse_part =
@@ -1984,17 +2011,11 @@ pub(crate) fn parse_timestamp_ns(text: &str) -> Result<i64> {
         if fields.next().is_some() {
             return Err(invalid());
         }
-        if !(0..24).contains(&hour) || !(0..60).contains(&minute) {
-            return Err(range());
-        }
         let (second_str, frac_str) = match second_field.trim().split_once('.') {
             Some((s, f)) => (s, Some(f)),
             None => (second_field.trim(), None),
         };
         let second: i64 = second_str.parse().map_err(|_| invalid())?;
-        if !(0..60).contains(&second) {
-            return Err(range());
-        }
         secs = hour * 3600 + minute * 60 + second;
         if let Some(frac) = frac_str {
             if frac.is_empty() || !frac.bytes().all(|b| b.is_ascii_digit()) {
@@ -2008,6 +2029,21 @@ pub(crate) fn parse_timestamp_ns(text: &str) -> Result<i64> {
                 digits.push('0');
             }
             sub_ns = digits.parse().map_err(|_| invalid())?;
+        }
+        // Field ranges follow PostgreSQL's timestamp input: hour
+        // 24 is accepted only as exactly 24:00:00 (second field
+        // rounding to zero microseconds, as in make_timestamp),
+        // and a second field of 60 (after that rounding) carries
+        // into the next minute. The fast paths above decline these
+        // shapes and land here, so the hot path is unchanged.
+        let sec_us =
+            second.saturating_mul(1_000_000) + (sub_ns as f64 / 1000.0).round_ties_even() as i64;
+        if !(0..=24).contains(&hour)
+            || !(0..60).contains(&minute)
+            || !(0..=60_000_000).contains(&sec_us)
+            || (hour == 24 && (minute != 0 || sec_us != 0))
+        {
+            return Err(range());
         }
     }
     timestamp_ns_from_parts(days, secs, sub_ns, offset_ns).ok_or_else(|| {
@@ -2142,6 +2178,9 @@ pub(crate) fn parse_time_ns(text: &str) -> Result<i64> {
         return Err(invalid());
     }
     // Datetime text: keep the part after the date separator.
+    // (Only uppercase `T` here, as before: PostgreSQL rejects a
+    // `T`/`t` separator in TIME input altogether, so the lowercase
+    // extension for timestamps does not apply to this parser.)
     if let Some(pos) = s.find('T') {
         if s[..pos].contains('-') {
             s = &s[pos + 1..];
@@ -2242,14 +2281,58 @@ pub(crate) fn format_timestamptz_ns(ns: i64, zone: crate::sql::tz::Zone) -> Stri
     format_timestamptz_ns_precision(ns, zone, 6)
 }
 
+/// Format an exact i128 wall reading the way
+/// [`format_timestamp_ns_precision`] formats an in-range one. Only
+/// the range-edge window (within one zone offset of either end)
+/// produces a wall reading outside the `i64` instant range; the
+/// civil date still fits an `i64` day count there, so the split is
+/// exact. The fractional part follows the same rule (trailing
+/// zeros trimmed, at most `digits` digits).
+fn format_wall128_precision(wall128: i128, digits: usize) -> String {
+    let days = wall128.div_euclid(i128::from(NS_PER_DAY)) as i64;
+    let rem = wall128.rem_euclid(i128::from(NS_PER_DAY)) as i64;
+    let (year, month, day) = civil_from_days(days);
+    let secs = rem / NS_PER_SECOND;
+    let sub = rem % NS_PER_SECOND;
+    let mut out = format!(
+        "{year:04}-{month:02}-{day:02} {:02}:{:02}:{:02}",
+        secs / 3600,
+        (secs % 3600) / 60,
+        secs % 60
+    );
+    if digits > 0 {
+        let frac9 = format!("{sub:09}");
+        let take = digits.min(9);
+        let frac = frac9[..take].trim_end_matches('0');
+        if !frac.is_empty() {
+            out.push_str(&format!(".{frac}"));
+        }
+    }
+    out
+}
+
+/// Format a TIMESTAMPTZ instant's exact wall reading in `zone`
+/// (saturating only where the i128 form is not used, i.e. never on
+/// the display paths): the in-range reading takes the plain
+/// formatter, an edge reading falls outside the `i64` instant
+/// range and is formatted exactly instead of clamped onto the
+/// range end.
+fn format_timestamptz_wall(ns: i64, zone: &crate::sql::tz::Zone, digits: usize) -> String {
+    let off = zone.offset_at(ns);
+    let wall128 = i128::from(ns) + i128::from(off) * 1_000_000_000;
+    match i64::try_from(wall128) {
+        Ok(wall) => format_timestamp_ns_precision(wall, digits),
+        Err(_) => format_wall128_precision(wall128, digits),
+    }
+}
+
 /// [`format_timestamptz_ns`] with an explicit fractional-digit count.
 pub(crate) fn format_timestamptz_ns_precision(
     ns: i64,
     zone: crate::sql::tz::Zone,
     digits: usize,
 ) -> String {
-    let wall = zone.utc_to_wall(ns);
-    let base = format_timestamp_ns_precision(wall, digits);
+    let base = format_timestamptz_wall(ns, &zone, digits);
     format!(
         "{base}{}",
         crate::sql::tz::format_offset(zone.offset_at(ns))
@@ -2285,8 +2368,11 @@ pub(crate) fn format_time_iso(ns: i64) -> String {
 /// `YYYY-MM-DDTHH:MM:SS[.fraction]±HH:MM[:SS]` — always a colon-form
 /// offset, as `to_json`/`to_jsonb`/`row_to_json` produce.
 pub(crate) fn format_timestamptz_iso(ns: i64, zone: crate::sql::tz::Zone) -> String {
-    let wall = zone.utc_to_wall(ns);
-    let mut out = format_timestamp_iso(wall);
+    let wall128 = zone.utc_to_wall128(ns);
+    let mut out = match i64::try_from(wall128) {
+        Ok(wall) => format_timestamp_iso(wall),
+        Err(_) => trim_fraction(&format_wall128_precision(wall128, 6)).replacen(' ', "T", 1),
+    };
     let off = crate::sql::tz::format_offset(zone.offset_at(ns));
     if off.len() == 3 {
         // `+HH` -> `+HH:00` (JSON always carries minutes).
@@ -2310,9 +2396,16 @@ pub(crate) fn text_has_zone_offset(text: &str) -> bool {
     if lower.ends_with(" utc") || lower.ends_with(" gmt") {
         return true;
     }
-    // Offset sign must appear after the time separator (or start the
-    // time field, as in `'2026-12-15 +00'`).
-    let Some(start) = t.find('T').or_else(|| t.find(' ')).map(|p| p + 1) else {
+    // Offset sign must appear after the time separator (`T`, `t` or
+    // space, whichever comes first; or start the time field, as in
+    // `'2026-12-15 +00'`).
+    let sep = match (t.find(['T', 't']), t.find(' ')) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
+    };
+    let Some(start) = sep.map(|p| p + 1) else {
         // No date/time separator: a date-only string (`YYYY-MM-DD`,
         // whose hyphens are field separators, not signs) carries no
         // offset designator and reads in the session zone, as
@@ -2405,7 +2498,7 @@ fn attached_offset_fast(text: &str) -> bool {
     let mut last_ws: Option<usize> = None;
     for (i, &c) in b.iter().enumerate() {
         match c {
-            b'T' => {
+            b'T' | b't' => {
                 if first_t.is_none() {
                     first_t = Some(i);
                 }
@@ -2422,12 +2515,15 @@ fn attached_offset_fast(text: &str) -> bool {
             _ => {}
         }
     }
-    // Mirror `text_has_zone_offset`: with no `T`/space separator
+    // Mirror `text_has_zone_offset`: with no `T`/`t`/space separator
     // there is no time field, so a sign in the date fields (the
-    // hyphens of `YYYY-MM-DD`) is not an offset sign.
-    let time_start = match first_t {
-        Some(p) => Some(p + 1),
-        None => first_space.map(|p| p + 1),
+    // hyphens of `YYYY-MM-DD`) is not an offset sign. The separator
+    // is whichever of `T`/`t` and space comes first.
+    let time_start = match (first_t, first_space) {
+        (Some(a), Some(b)) => Some(a.min(b) + 1),
+        (Some(p), None) => Some(p + 1),
+        (None, Some(p)) => Some(p + 1),
+        (None, None) => None,
     };
     let has_sign = match time_start {
         Some(start) => b
@@ -2493,7 +2589,7 @@ fn parse_timestamptz_fast(text: &str, zone: &crate::sql::tz::Zone) -> Option<i64
     let num2 = |i: usize| -> Option<i64> { Some(dig(i)? * 10 + dig(i + 1)?) };
     if b[4] != b'-'
         || b[7] != b'-'
-        || (b[10] != b' ' && b[10] != b'T')
+        || (b[10] != b' ' && b[10] != b'T' && b[10] != b't')
         || b[13] != b':'
         || b[16] != b':'
     {
@@ -2612,7 +2708,7 @@ fn parse_timestamptz_fast(text: &str, zone: &crate::sql::tz::Zone) -> Option<i64
 fn parse_date_attached_offset_ns(text: &str) -> Option<i64> {
     let t = text.trim();
     if t.bytes()
-        .any(|b| b == b' ' || b == b'T' || b.is_ascii_whitespace())
+        .any(|b| b == b' ' || b == b'T' || b == b't' || b.is_ascii_whitespace())
     {
         return None;
     }
@@ -2664,8 +2760,18 @@ pub(crate) fn parse_timestamptz_ns(text: &str, zone: crate::sql::tz::Zone) -> Re
                     return Ok(wall.saturating_sub(off_ns));
                 }
             } else if tok == "Z" || tok == "z" {
-                if let Ok(wall) = parse_timestamp_ns(head) {
-                    return Ok(wall);
+                // A spaced `Z`/`z` after a head that already carries
+                // a numeric offset (`12:00:00+05:30 Z`) is malformed
+                // input syntax in PostgreSQL, not a redundant
+                // designator: refuse it through the general parser
+                // below (the same guard `parse_timestamp_ns` applies
+                // to the attached `+05:30Z` form), for every date/
+                // time separator (`T`, `t` and space alike). Only a
+                // sign-less head keeps the plain `Z` reading.
+                if !text_has_zone_offset(head) {
+                    if let Ok(wall) = parse_timestamp_ns(head) {
+                        return Ok(wall);
+                    }
                 }
             } else if (tok.as_bytes()[0].is_ascii_alphabetic() || tok.starts_with('<'))
                 && !text_has_zone_offset(head)
@@ -2723,49 +2829,77 @@ pub(crate) fn pg_days_to_date_ns(days: i32) -> Result<i64> {
 /// ISO week (PG `date_trunc('week',...)`), `quarter` to the first
 /// day of the calendar quarter.
 pub(crate) fn date_trunc_ns(unit: &str, ns: i64) -> Result<i64> {
+    let out = date_trunc_i128(unit, i128::from(ns))?;
+    // A truncation below the representable range (e.g. millennium of
+    // 1999 is 1001-01-01, century of 1678 is 1601-01-01) is reported
+    // the way every other out-of-range result in this engine is --
+    // `make_timestamp`, literal parsing and date arithmetic all raise
+    // `timestamp out of range` (22008) instead of saturating onto
+    // i64::MIN, the NULL sentinel (which rendered as SQL NULL), or
+    // wrapping. i64::MIN itself is the sentinel, never a value.
+    if out <= i128::from(i64::MIN) || out > i128::from(i64::MAX) {
+        return Err(Error::TypeError(format!(
+            "timestamp out of range: date_trunc({:?}, {})",
+            unit.trim().to_ascii_lowercase(),
+            format_timestamp_ns(ns)
+        )));
+    }
+    Ok(out as i64)
+}
+
+/// `date_trunc` on an i128 wall reading, with no range check: the
+/// zoned path uses it only where the wall reading itself falls
+/// outside the i64 instant range near the edges (within one zone
+/// offset of either end), and range-checks the converted-back
+/// instant instead.
+pub(crate) fn date_trunc_i128(unit: &str, v: i128) -> Result<i128> {
     let unit = unit.trim().to_ascii_lowercase();
-    match unit.as_str() {
-        "microsecond" | "microseconds" => Ok(ns - ns.rem_euclid(1_000)),
-        "millisecond" | "milliseconds" => Ok(ns - ns.rem_euclid(1_000_000)),
-        "second" | "seconds" => Ok(ns - ns.rem_euclid(NS_PER_SECOND)),
-        "minute" | "minutes" => Ok(ns - ns.rem_euclid(60 * NS_PER_SECOND)),
-        "hour" | "hours" => Ok(ns - ns.rem_euclid(3600 * NS_PER_SECOND)),
-        "day" | "days" => Ok(start_of_day_ns(ns)),
+    let days_i64 = v.div_euclid(i128::from(NS_PER_DAY)) as i64;
+    let out: i128 = match unit.as_str() {
+        "microsecond" | "microseconds" => v - v.rem_euclid(1_000),
+        "millisecond" | "milliseconds" => v - v.rem_euclid(1_000_000),
+        "second" | "seconds" => v - v.rem_euclid(i128::from(NS_PER_SECOND)),
+        "minute" | "minutes" => v - v.rem_euclid(60 * i128::from(NS_PER_SECOND)),
+        "hour" | "hours" => v - v.rem_euclid(3600 * i128::from(NS_PER_SECOND)),
+        "day" | "days" => v.div_euclid(i128::from(NS_PER_DAY)) * i128::from(NS_PER_DAY),
         "week" | "weeks" => {
             // ISO weeks start on Monday; epoch day 0 (1970-01-01) was
             // a Thursday, i.e. 3 with Monday = 0.
-            let days = ns.div_euclid(NS_PER_DAY);
+            let days = v.div_euclid(i128::from(NS_PER_DAY));
             let dow = (days + 3).rem_euclid(7);
-            Ok(days.saturating_sub(dow).saturating_mul(NS_PER_DAY))
+            (days - dow) * i128::from(NS_PER_DAY)
         }
         "month" | "months" | "quarter" | "quarters" | "year" | "years" => {
-            let (year, month, _) = civil_from_days(ns.div_euclid(NS_PER_DAY));
+            let (year, month, _) = civil_from_days(days_i64);
             let (ty, tm) = match unit.as_str() {
                 "year" | "years" => (year, 1),
                 "quarter" | "quarters" => (year, (i64::from(month) - 1) / 3 * 3 + 1),
                 _ => (year, i64::from(month)),
             };
-            Ok(days_from_civil(ty, tm, 1).saturating_mul(NS_PER_DAY))
+            i128::from(days_from_civil(ty, tm, 1)) * i128::from(NS_PER_DAY)
         }
         // PostgreSQL decade/century/millennium: truncate the year to
         // the start of the period containing it. Centuries and
         // millennia are 1-based (2001–2100 is the 21st century), so
         // the boundary year is `floor((year-1)/span)*span + 1`.
         "decade" | "decades" | "century" | "centuries" | "millennium" | "millennia" => {
-            let (year, _, _) = civil_from_days(ns.div_euclid(NS_PER_DAY));
+            let (year, _, _) = civil_from_days(days_i64);
             let ty = match unit.as_str() {
-                "decade" | "decades" => year.div_euclid(10).saturating_mul(10),
-                "century" | "centuries" => (year - 1).div_euclid(100).saturating_mul(100) + 1,
-                _ => (year - 1).div_euclid(1_000).saturating_mul(1_000) + 1,
+                "decade" | "decades" => year.div_euclid(10) * 10,
+                "century" | "centuries" => (year - 1).div_euclid(100) * 100 + 1,
+                _ => (year - 1).div_euclid(1_000) * 1_000 + 1,
             };
-            Ok(days_from_civil(ty, 1, 1).saturating_mul(NS_PER_DAY))
+            i128::from(days_from_civil(ty, 1, 1)) * i128::from(NS_PER_DAY)
         }
-        other => Err(Error::Unsupported(format!(
-            "date_trunc unit {other:?} \
-             (supported: microsecond, millisecond, second, minute, hour, day, week, \
-              month, quarter, year, decade, century, millennium)"
-        ))),
-    }
+        other => {
+            return Err(Error::Unsupported(format!(
+                "date_trunc unit {other:?} \
+                 (supported: microsecond, millisecond, second, minute, hour, day, week, \
+                  month, quarter, year, decade, century, millennium)"
+            )));
+        }
+    };
+    Ok(out)
 }
 
 /// A parsed `extract(part FROM ts)` field.
@@ -3466,6 +3600,204 @@ mod tests {
         assert_eq!(extract_part_ns("quarter", ns).expect("quarter"), 4);
         assert_eq!(extract_part_ns("dow", ns).expect("dow"), 5);
         assert_eq!(extract_part_ns("week", ns).expect("week"), 50);
+    }
+
+    #[test]
+    fn date_trunc_out_of_range_is_error_not_sentinel() {
+        // Truncations whose result predates the representable range
+        // (millennium of 1999 is 1001-01-01, century of 1678 is
+        // 1601-01-01, decade of 1677 is 1670-01-01) must be a clear
+        // out-of-range error, like make_timestamp and literal
+        // parsing -- never i64::MIN (the NULL sentinel, which used
+        // to render as SQL NULL) and never a wrapped value.
+        let mut checked = 0u64;
+        for (input, unit) in [
+            ("1999-06-15 12:00:00", "millennium"),
+            ("2000-06-15 12:00:00", "millennium"),
+            ("1800-06-15 12:00:00", "millennium"),
+            ("1678-06-15 12:00:00", "century"),
+            ("1677-10-15 12:00:00", "decade"),
+            ("1677-12-15 12:00:00", "year"),
+            ("1677-09-21 00:12:43.145224193", "microsecond"),
+            ("1677-09-21 00:12:43.145224193", "second"),
+            ("1677-09-21 00:12:43.145224193", "day"),
+            ("1677-09-21 00:12:43.145224193", "month"),
+        ] {
+            let ns = parse_timestamp_ns(input).expect("ts");
+            let err = date_trunc_ns(unit, ns).expect_err("out of range");
+            let msg = format!("{err:?}");
+            assert!(
+                msg.contains("timestamp out of range"),
+                "{unit} of {input}: {msg}"
+            );
+            checked += 1;
+        }
+        // Representable truncations near the edges stay exact.
+        for (input, unit, expected) in [
+            ("1999-06-15 12:00:00", "century", "1901-01-01 00:00:00"),
+            ("1999-06-15 12:00:00", "decade", "1990-01-01 00:00:00"),
+            ("2001-06-15 12:00:00", "millennium", "2001-01-01 00:00:00"),
+            ("1678-01-01 00:00:00", "year", "1678-01-01 00:00:00"),
+            (
+                "2262-04-11 23:47:16.854775807",
+                "year",
+                "2262-01-01 00:00:00",
+            ),
+            (
+                "2262-04-11 23:47:16.854775807",
+                "second",
+                "2262-04-11 23:47:16",
+            ),
+            ("1677-10-01 12:34:56.123456", "month", "1677-10-01 00:00:00"),
+        ] {
+            let ns = parse_timestamp_ns(input).expect("ts");
+            assert_eq!(
+                format_timestamp_ns(date_trunc_ns(unit, ns).expect("trunc")),
+                expected,
+                "date_trunc({unit:?}, {input:?})"
+            );
+            checked += 1;
+        }
+        assert!(checked >= 16, "checked={checked}");
+    }
+
+    #[test]
+    fn parse_lowercase_t_and_z_separators() {
+        let utc = crate::sql::tz::Zone::utc();
+        let plain = parse_timestamp_ns("2024-03-10 12:00:00").expect("plain");
+        // Every lowercase combination reads exactly like its
+        // uppercase counterpart, in the plain parser, both fast
+        // paths, the timestamptz classifier and the attached-offset
+        // classifier.
+        for text in [
+            "2024-03-10t12:00:00",
+            "2024-03-10t12:00:00z",
+            "2024-03-10t12:00:00Z",
+            "2024-03-10T12:00:00z",
+            "2024-03-10 12:00:00z",
+            "2024-03-10t12:00:00.123456z",
+        ] {
+            let want = if text.contains(".123456") {
+                plain + 123_456_000
+            } else {
+                plain
+            };
+            assert_eq!(parse_timestamp_ns(text).expect(text), want, "{text:?}");
+            assert_eq!(
+                parse_timestamptz_ns(text, utc.clone()).expect(text),
+                want,
+                "{text:?} timestamptz"
+            );
+            assert!(
+                text_has_zone_offset(text) || !text.ends_with(['z', 'Z']),
+                "{text:?}"
+            );
+        }
+        // Lowercase separator with a numeric offset (attached and
+        // spaced) and with a named zone token.
+        let off = parse_timestamp_ns("2024-03-10 12:00:00+05:30").expect("off");
+        assert_eq!(
+            parse_timestamptz_ns("2024-03-10t12:00:00+05:30", utc.clone()).expect("t+off"),
+            off
+        );
+        assert_eq!(
+            parse_timestamptz_ns("2024-03-10t12:00:00 +05:30", utc.clone()).expect("t spaced off"),
+            off
+        );
+        assert!(parse_timestamptz_fast("2024-03-10t12:00:00+05:30", &utc).is_some());
+        assert!(parse_timestamptz_fast("2024-03-10t12:00:00z", &utc).is_some());
+        assert_eq!(parse_timestamp_fast("2024-03-10t12:00:00"), Some(plain));
+        // `++` offset forms stay refused in every separator case.
+        for text in [
+            "2024-03-10t12:00:00++05:30",
+            "2024-03-10T12:00:00++05:30",
+            "2024-03-10t12:00:00+05:30Z",
+            "2024-03-10++05:30",
+        ] {
+            assert!(
+                parse_timestamptz_ns(text, utc.clone()).is_err(),
+                "{text:?} must be refused"
+            );
+        }
+        // A spaced `Z`/`z` after a numeric offset is malformed in
+        // every separator and offset spelling (PostgreSQL 22007):
+        // the spaced-token route must refuse it exactly like the
+        // attached `+05:30Z` form above, in the timestamptz parser
+        // and the plain parser alike. A spaced `Z` after a
+        // sign-less time stays accepted with the plain reading.
+        for text in [
+            "2024-03-10t12:00:00+05:30 Z",
+            "2024-03-10t12:00:00+05:30 z",
+            "2024-03-10T12:00:00+05:30 Z",
+            "2024-03-10 12:00:00+05:30 Z",
+            "2024-03-10t12:00:00+0530 Z",
+            "2024-03-10t12:00:00-08 z",
+            "2024-03-10t12:00:00+05 Z",
+            "2024-03-10t12:00:00+05:30  Z",
+            "2024-03-10t12:00:00+05:30\tZ",
+            "2024-03-10t12:00:00.123456+05:30 Z",
+        ] {
+            assert!(
+                parse_timestamptz_ns(text, utc.clone()).is_err(),
+                "{text:?} must be refused (timestamptz)"
+            );
+            assert!(
+                parse_timestamp_ns(text).is_err(),
+                "{text:?} must be refused (timestamp)"
+            );
+        }
+        for text in [
+            "2024-03-10t12:00:00 Z",
+            "2024-03-10T12:00:00 z",
+            "2024-03-10 12:00:00 Z",
+        ] {
+            assert_eq!(
+                parse_timestamptz_ns(text, utc.clone()).expect(text),
+                plain,
+                "{text:?} spaced Z keeps the plain reading"
+            );
+        }
+        // A date-only string glued to an offset still goes through
+        // the date-attached route, and a lowercase `t` never makes
+        // that route swallow a datetime.
+        assert!(parse_date_attached_offset_ns("2024-03-10t12:00:00+05:30").is_none());
+        assert!(parse_date_attached_offset_ns("2024-03-10+05:30").is_some());
+        // TIME input rejects a `t` separator in PostgreSQL; the
+        // lowercase extension above is for timestamps only, and
+        // this parser keeps its pre-existing uppercase-`T` reading.
+        assert!(parse_time_ns("2024-03-10t12:00:00").is_err());
+        // Hour 24 and second 60 carry, in every separator case.
+        let next = parse_timestamp_ns("2024-03-11 00:00:00").expect("next");
+        for text in [
+            "2024-03-10t24:00:00z",
+            "2024-03-10 23:59:60",
+            "2024-03-10T23:59:60Z",
+        ] {
+            assert_eq!(parse_timestamp_ns(text).expect(text), next, "{text:?}");
+        }
+        // A sub-microsecond tail on 24:00:00 rounds to zero at
+        // PostgreSQL's microsecond precision (the stored ns value
+        // keeps the digits, as everywhere in this engine).
+        assert_eq!(
+            format_timestamp_ns(
+                parse_timestamp_ns("2024-03-10 24:00:00.0000001").expect("24:00:00.1us")
+            ),
+            "2024-03-11 00:00:00"
+        );
+        assert_eq!(
+            parse_timestamptz_ns("2024-03-10t24:00:00+05:30", utc.clone()).expect("24 off"),
+            next - 5 * 3600 * NS_PER_SECOND - 1800 * NS_PER_SECOND
+        );
+        for text in [
+            "2024-03-10 24:00:01",
+            "2024-03-10 24:01:00",
+            "2024-03-10 24:00:00.000001",
+        ] {
+            assert!(
+                parse_timestamp_ns(text).is_err(),
+                "{text:?} must be refused"
+            );
+        }
     }
 
     #[test]

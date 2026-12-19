@@ -747,9 +747,12 @@ fn tx_dml_validate_unique(
             .iter()
             .map(|row| crate::sql::keyed::encode_key(row, &pk_indexes))
             .collect();
-        handle
-            .pk_index()
-            .check_batch(&keys, handle.name(), &pk_names)?;
+        handle.pk_index().check_batch(
+            &keys,
+            handle.name(),
+            &pk_names,
+            &handle.pk_constraint_name(),
+        )?;
     }
     let disk_rows_needed = full_pk_needed || !unique_defs.is_empty();
     if !disk_rows_needed {
@@ -762,16 +765,16 @@ fn tx_dml_validate_unique(
             HashSet::with_capacity(disk_rows.len() + staged_rows.len());
         for row in &disk_rows {
             if !seen.insert(crate::sql::keyed::encode_key(row, &pk_indexes)) {
-                return Err(crate::sql::keyed::unique_violation(
-                    handle.name(),
+                return Err(crate::sql::keyed::unique_violation_named(
+                    &handle.pk_constraint_name(),
                     &pk_names,
                 ));
             }
         }
         for row in staged_rows {
             if !seen.insert(crate::sql::keyed::encode_key(row, &pk_indexes)) {
-                return Err(crate::sql::keyed::unique_violation(
-                    handle.name(),
+                return Err(crate::sql::keyed::unique_violation_named(
+                    &handle.pk_constraint_name(),
                     &pk_names,
                 ));
             }

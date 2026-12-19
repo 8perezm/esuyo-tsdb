@@ -2595,6 +2595,16 @@ impl TableHandle {
         !self.primary_key.is_empty()
     }
 
+    /// The PRIMARY KEY constraint name: the declared
+    /// `CONSTRAINT <name>` when one was given, else PostgreSQL's
+    /// default `<table>_pkey`. Used in duplicate-key error messages
+    /// and ON CONFLICT ON CONSTRAINT resolution.
+    pub fn pk_constraint_name(&self) -> String {
+        self.enforcement()
+            .pk_name
+            .unwrap_or_else(|| super::keyed::pk_constraint_name(&self.name))
+    }
+
     /// Schema indexes of the PRIMARY KEY columns, in key order.
     /// Columns missing from the schema (a stale handle across an
     /// ALTER that we refuse for keyed tables) are skipped, never
