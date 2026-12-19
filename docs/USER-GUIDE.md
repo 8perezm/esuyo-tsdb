@@ -3112,8 +3112,14 @@ Writes go to the leader's PostgreSQL port; reads work on either node
 guarantees). The default `--ack-mode local` acknowledges a write after
 the leader's local WAL append; `--ack-mode replicas=1` additionally
 waits for a replica's ack (on timeout the statement fails for the
-client but the record stays logged and applied on the leader, so
-replaying it is safe). WAL defaults: `--wal-sync batch`,
+client with `XX000` — `ack-mode replicas=<n> timeout after <ms>ms
+waiting for seq <seq>; the record is logged and applied locally but
+was not acknowledged by enough replicas` — but the record stays
+logged and applied on the leader and normally replicates afterwards,
+so the outcome is unknown: do not blindly replay an `INSERT`/`COPY`,
+which writes a new record and can duplicate rows. Re-read the effect
+(count or key lookup) first, or use a keyed
+`INSERT … ON CONFLICT … DO NOTHING`). WAL defaults: `--wal-sync batch`,
 `--wal-segment-bytes 67108864` — see
 [`docs/REPLICATION.md`](REPLICATION.md#cli-flags).
 
