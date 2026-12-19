@@ -921,7 +921,10 @@ Key columns may be `BOOLEAN`, `SMALLINT`, `INTEGER`, `BIGINT`/`LONG`,
 `SYMBOL`/`VARCHAR`/`TEXT`, `TIMESTAMP`, `NUMERIC` or `UUID`
 (`REAL`/`DOUBLE` keys are refused with `0A000`: their on-disk NULL
 sentinel is NaN, which cannot take part in a NOT NULL key). The
-constraint is named `{table}_pkey`, as in PostgreSQL.
+constraint is named `{table}_pkey` by default, as in PostgreSQL, or
+by an explicit `CONSTRAINT <name> PRIMARY KEY (...)` declaration;
+the declared name is the one used in error messages and in
+`pg_constraint` / `information_schema.table_constraints`.
 
 **Enforcement.** Duplicate keys fail the whole statement with
 `23505` (`duplicate key value violates unique constraint
@@ -956,7 +959,8 @@ list may instead name exactly the columns of any `CREATE UNIQUE
 INDEX` — that index becomes the arbiter (`DO UPDATE` then updates
 the row matched by the index, the proposed PRIMARY KEY is not
 inserted), on keyed and unkeyed tables alike; `ON CONSTRAINT`
-still accepts only the PRIMARY KEY's `{table}_pkey` name. With no
+accepts the PRIMARY KEY's name (declared or default) and the name
+of any UNIQUE constraint, column-level or table-level. With no
 target, `DO NOTHING` catches conflicts on the PRIMARY KEY *and* on
 every secondary UNIQUE index (rows matching any unique index are
 skipped). With a target, an arbiter-index hit decides the row
@@ -3819,6 +3823,20 @@ CREATE TABLE instruments (
   and must be immutable (volatile functions are refused with `42P17`;
   aggregates/windows with `42803`). `ALTER TABLE … ADD COLUMN …
   GENERATED` is supported and computes the value for existing rows.
+* **UNIQUE** constraints may be declared at table level
+  (`UNIQUE (a, b)`, optionally `CONSTRAINT <name> UNIQUE (...)`) or at
+  column level (`c INT UNIQUE`); several may coexist with each other
+  and with a PRIMARY KEY. A violation is `23505`, with the constraint
+  name in the message (default `<table>_<cols>_key`). Rows with a
+  NULL in any constrained column are exempt (NULLs distinct, as in
+  PostgreSQL); `UNIQUE NULLS NOT DISTINCT`, `INCLUDE (...)` and
+  deferrable UNIQUE constraints are refused with `0A000` at DDL time.
+  A UNIQUE constraint is enforced by a same-named backing unique
+  index, so it works as an `ON CONFLICT` arbiter (by column list or
+  `ON CONSTRAINT <name>`), and `ALTER TABLE ... DROP CONSTRAINT
+  <name>` removes it (index included). It appears in
+  `information_schema.table_constraints` / `key_column_usage` and in
+  `pg_constraint` like a PRIMARY KEY.
 * **FOREIGN KEY / REFERENCES are refused with `0A000`** at DDL time —
   they are never silently accepted as no-ops. Deferrable constraints
   and parent-side FK actions are not implemented.
