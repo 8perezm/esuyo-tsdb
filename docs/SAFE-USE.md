@@ -93,10 +93,12 @@ see [UPGRADING.md](UPGRADING.md) and for backup/restore and monitoring see
 
 * **Cluster power-loss behaviour.** Measured on this build with a
   3-node cluster holding ~0.5–1M rows (~10k WAL records) on an SSD
-  host: a restarted node typically listens again within ~1–4 s and
-  the first write is accepted ~2–4 s after the restart starts
-  (medians over 10 restart cycles per scenario; includes leader
-  re-election when the leader was the node restarted). Stale
+  host: a restarted node typically listens again within a few seconds
+  (medians of ~1.5–5 s over 10 restart cycles per scenario under
+  host load) and the first write is accepted a few seconds after the
+  restart starts when the leader was the node restarted (medians up
+  to ~7 s, includes leader re-election); restarting a follower does
+  not block writes, which the leader keeps serving. Stale
   persisted checkpoints and torn WAL/state tails recovered in the
   same range in tests. Your numbers will vary with dataset and WAL
   tail size, host load, and how much apply catch-up is owed — run
