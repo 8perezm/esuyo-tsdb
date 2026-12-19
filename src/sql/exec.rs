@@ -12028,7 +12028,7 @@ pub(crate) fn append_partitioned(
     // overflow 53400 — all before anything is logged. On success
     // the batch keys join the index (the replicated apply path
     // maintains it too; insertion is idempotent per key).
-    let mut _pk_delete_guard: Option<parking_lot::ReentrantMutexGuard<'_, ()>> = None;
+    let mut _pk_delete_guard: Option<crate::sql::catalog::TrackedGuard<'_>> = None;
     let mut pk_new_keys: Vec<Vec<u8>> = Vec::new();
     if handle.is_keyed() {
         _pk_delete_guard = Some(handle.delete_guard(cancel)?);
