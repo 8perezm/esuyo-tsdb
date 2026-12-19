@@ -1282,6 +1282,7 @@ pub fn execute_plan<'a>(
             dict,
             now_ns,
             stats,
+            None,
         ),
         // ALTER execution (task B5): leader pre-builds unlocked
         // (INSERTs keep flowing), then the kind-14/15/16 marker
@@ -4840,6 +4841,7 @@ fn scan_staged_update_partition(
     dict: &SymSnapshot,
     now_ns: i64,
     cancel: Option<&CancelToken>,
+    batch: Option<&BatchConflictUpdate>,
 ) -> Result<Option<StagedUpdateScan>> {
     let n = cols.first().map_or(0, ColumnData::len);
     if n == 0 {
@@ -4878,30 +4880,49 @@ fn scan_staged_update_partition(
             dict,
             now_ns,
         };
-        let tri = match where_expr {
-            None => vec![1i8; end - start],
-            Some(expr) => eval_tri(expr, &chunk)?,
-        };
-        let matched_local: Vec<usize> = tri
-            .iter()
-            .enumerate()
-            .filter(|(_, t)| **t == 1)
-            .map(|(i, _)| i)
-            .collect();
-        if matched_local.is_empty() {
-            start = end;
-            continue;
-        }
-        let per_assignment = eval_update_assignments(
-            engine,
-            schema,
-            handle,
-            assignments,
-            &chunk,
-            &matched_local,
-            dict,
-            now_ns,
-        )?;
+        let (matched_local, per_assignment): (Vec<usize>, Vec<(usize, Vec<Value>)>) =
+            if let Some(batch) = batch {
+                let phys: Vec<u32> = (start as u32..end as u32).collect();
+                match batch_chunk_hits(batch, &chunk, schema, dict, &phys, &|_| false)? {
+                    None => {
+                        start = end;
+                        continue;
+                    }
+                    Some((phys_matched, per_assignment)) => (
+                        phys_matched
+                            .iter()
+                            .map(|p| (*p - start as u32) as usize)
+                            .collect(),
+                        per_assignment,
+                    ),
+                }
+            } else {
+                let tri = match where_expr {
+                    None => vec![1i8; end - start],
+                    Some(expr) => eval_tri(expr, &chunk)?,
+                };
+                let matched_local: Vec<usize> = tri
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, t)| **t == 1)
+                    .map(|(i, _)| i)
+                    .collect();
+                if matched_local.is_empty() {
+                    start = end;
+                    continue;
+                }
+                let per_assignment = eval_update_assignments(
+                    engine,
+                    schema,
+                    handle,
+                    assignments,
+                    &chunk,
+                    &matched_local,
+                    dict,
+                    now_ns,
+                )?;
+                (matched_local, per_assignment)
+            };
         let phys_matched: Vec<u32> = matched_local.iter().map(|&i| (start + i) as u32).collect();
         for (col_idx, values) in &per_assignment {
             let map = new_values.entry(*col_idx).or_default();
@@ -7546,6 +7567,7 @@ fn scan_update_partition(
     pruning: &Pruning,
     conjuncts: &[Expr],
     explicit_tx_active: bool,
+    batch: Option<&BatchConflictUpdate>,
 ) -> Result<Option<UpdatePartitionScan>> {
     use crate::partition::{current_layout_desc, live_generation_name};
 
@@ -7608,6 +7630,11 @@ fn scan_update_partition(
             dict,
             now_ns,
             |chunk, phys| {
+                if let Some(batch) = batch {
+                    return batch_chunk_hits(batch, chunk, schema, dict, phys, &|pos| {
+                        deleted.as_ref().is_some_and(|d| d.is_deleted(pos as usize))
+                    });
+                }
                 let tri = match where_expr {
                     None => vec![1i8; chunk.len],
                     Some(expr) => eval_tri_for_rows(expr, chunk, &|_| true)?,
@@ -7796,6 +7823,7 @@ fn execute_update(
     dict: &Arc<SymSnapshot>,
     now_ns: i64,
     stats: &mut ExecStats,
+    batch: Option<&BatchConflictUpdate>,
 ) -> Result<QueryResult> {
     use crate::partition::{
         current_layout_desc, encode_updated_patches, live_generation_name, updated_patch_file_name,
@@ -7847,6 +7875,7 @@ fn execute_update(
             dict,
             now_ns,
             stats,
+            batch,
         );
     }
     let schema = handle.schema();
@@ -7954,6 +7983,7 @@ fn execute_update(
             &pruning,
             &conjuncts,
             explicit_tx_active,
+            batch,
         )
     };
     let scans: Vec<Result<Option<UpdatePartitionScan>>> = if parallel_parts {
@@ -8013,6 +8043,7 @@ fn execute_update(
             dict,
             now_ns,
             cancel,
+            batch,
         )?
         else {
             continue;
@@ -8617,6 +8648,7 @@ fn execute_update_mem(
     dict: &Arc<SymSnapshot>,
     now_ns: i64,
     stats: &ExecStats,
+    batch: Option<&BatchConflictUpdate>,
 ) -> Result<QueryResult> {
     use crate::sql::catalog::MemColumn;
 
@@ -8687,27 +8719,47 @@ fn execute_update_mem(
                 dict,
                 now_ns,
             };
-            let tri = match where_expr {
-                None => vec![1i8; end - start],
-                Some(expr) => eval_tri_for_rows(expr, &chunk, &|_| true)?,
-            };
-            let matched_local: Vec<usize> = tri
-                .iter()
-                .enumerate()
-                .filter(|(_, t)| **t == 1)
-                .map(|(i, _)| i)
-                .collect();
+            let (matched_local, per_assignment): (Vec<usize>, Vec<(usize, Vec<Value>)>) =
+                if let Some(batch) = batch {
+                    let phys: Vec<u32> = (start as u32..end as u32).collect();
+                    match batch_chunk_hits(batch, &chunk, schema, dict, &phys, &|_| false)? {
+                        None => (Vec::new(), Vec::new()),
+                        Some((phys_matched, per_assignment)) => (
+                            phys_matched
+                                .iter()
+                                .map(|p| (*p - start as u32) as usize)
+                                .collect(),
+                            per_assignment,
+                        ),
+                    }
+                } else {
+                    let tri = match where_expr {
+                        None => vec![1i8; end - start],
+                        Some(expr) => eval_tri_for_rows(expr, &chunk, &|_| true)?,
+                    };
+                    let matched_local: Vec<usize> = tri
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, t)| **t == 1)
+                        .map(|(i, _)| i)
+                        .collect();
+                    let per_assignment = if matched_local.is_empty() {
+                        Vec::new()
+                    } else {
+                        eval_update_assignments(
+                            engine,
+                            schema,
+                            handle,
+                            assignments,
+                            &chunk,
+                            &matched_local,
+                            dict,
+                            now_ns,
+                        )?
+                    };
+                    (matched_local, per_assignment)
+                };
             if !matched_local.is_empty() {
-                let per_assignment = eval_update_assignments(
-                    engine,
-                    schema,
-                    handle,
-                    assignments,
-                    &chunk,
-                    &matched_local,
-                    dict,
-                    now_ns,
-                )?;
                 for (col_idx, values) in per_assignment {
                     let col_new = new_values.entry(col_idx).or_default();
                     let col_merged = merged.entry(col_idx).or_default();
@@ -10816,6 +10868,7 @@ fn execute_update_from(
             dict,
             now_ns,
             stats,
+            None,
         );
         _commit_guard = Some(handle.commit_guard());
         let result = result?;
@@ -12744,7 +12797,7 @@ pub(crate) fn append_partitioned(
     // overflow 53400 — all before anything is logged. On success
     // the batch keys join the index (the replicated apply path
     // maintains it too; insertion is idempotent per key).
-    let mut _pk_delete_guard: Option<parking_lot::ReentrantMutexGuard<'_, ()>> = None;
+    let mut _pk_delete_guard: Option<crate::sql::catalog::TrackedGuard<'_>> = None;
     let mut pk_new_keys: Vec<Vec<u8>> = Vec::new();
     if handle.is_keyed() {
         _pk_delete_guard = Some(handle.delete_guard(cancel)?);
@@ -15894,6 +15947,206 @@ pub(crate) fn build_insert_partitions(
     })
 }
 
+/// Conflict-update batches larger than this take the batched path
+/// (one snapshot + one UPDATE scan); smaller ones keep the historic
+/// per-row path so single-row upserts are byte-for-byte the old code.
+const BATCH_CONFLICT_THRESHOLD: usize = 16;
+
+/// One batched ON CONFLICT update action: the precomputed new values
+/// for its assigned columns, or `None` when the DO UPDATE WHERE did
+/// not hold for the row (the row is then not touched).
+struct BatchConflictAction {
+    new_values: Option<Vec<(usize, Value)>>,
+}
+
+/// A whole `ON CONFLICT DO UPDATE` conflict set, applied by ONE
+/// ordinary UPDATE scan: map from arbiter key (canonical
+/// `encode_key` on the fast PK path, order-encoded on the scan
+/// path) to the action slot. Values are precomputed by the caller
+/// (Phase-1 semantics: EXCLUDED and existing row both substituted),
+/// so the scan only matches keys and patches positions.
+struct BatchConflictUpdate {
+    arbiter_indexes: Vec<usize>,
+    ordered: bool,
+    by_key: std::collections::HashMap<Vec<u8>, usize>,
+    actions: Vec<BatchConflictAction>,
+}
+
+/// Phase-1 snapshot of live rows plus a canonical-key to row index.
+type SnapshotIndex = (
+    Option<Vec<Vec<Value>>>,
+    Option<std::collections::HashMap<Vec<u8>, usize>>,
+);
+
+/// Value of column `idx` at local row `li` of a mutation chunk.
+fn chunk_value_at(
+    chunk: &ChunkView<'_>,
+    schema: &[ColumnDef],
+    idx: usize,
+    li: usize,
+    dict: &SymSnapshot,
+) -> Result<Value> {
+    match chunk.slices.get(idx).and_then(|s| s.as_ref()) {
+        Some(ChunkCol::Storage(slice)) => Ok(slice_value_at(*slice, li, dict, &schema[idx])),
+        Some(_) => Ok(chunk.column_vector(idx)?.get_value(li, dict)),
+        None => Err(Error::UnknownColumn(format!("column index {idx}"))),
+    }
+}
+
+/// Arbiter key of local row `li` under `batch` (`None` for a
+/// NULL-component key on the order-encoded path, which can never
+/// conflict). Fast-path encoding de-retags timestamp-family values
+/// to `Timestamp`, the form proposed rows carry.
+fn batch_key_of(
+    batch: &BatchConflictUpdate,
+    chunk: &ChunkView<'_>,
+    schema: &[ColumnDef],
+    dict: &SymSnapshot,
+    li: usize,
+) -> Result<Option<Vec<u8>>> {
+    let mut row = vec![Value::Null; schema.len()];
+    for &idx in &batch.arbiter_indexes {
+        let mut v = chunk_value_at(chunk, schema, idx, li, dict)?;
+        if !batch.ordered {
+            match v {
+                Value::Date(ns) | Value::Time(ns) | Value::TimestampTz(ns) => {
+                    v = Value::Timestamp(ns);
+                }
+                _ => {}
+            }
+        }
+        row[idx] = v;
+    }
+    if batch.ordered {
+        Ok(super::indexes::ordered_key_of(&row, &batch.arbiter_indexes))
+    } else {
+        Ok(Some(super::keyed::encode_key(&row, &batch.arbiter_indexes)))
+    }
+}
+
+/// Batched hits for one mutation chunk, in the shape of
+/// [`UpdateTaskHits`]: physical positions whose arbiter key is in
+/// the batch (and whose precomputed WHERE held), with their new
+/// values aligned per assigned column.
+fn batch_chunk_hits(
+    batch: &BatchConflictUpdate,
+    chunk: &ChunkView<'_>,
+    schema: &[ColumnDef],
+    dict: &SymSnapshot,
+    phys: &[u32],
+    is_deleted: &dyn Fn(u32) -> bool,
+) -> Result<UpdateTaskHits> {
+    let mut matched: Vec<u32> = Vec::new();
+    let mut per_col: BTreeMap<usize, Vec<Value>> = BTreeMap::new();
+    for (li, &pos) in phys.iter().enumerate().take(chunk.len) {
+        if is_deleted(pos) {
+            continue;
+        }
+        let Some(key) = batch_key_of(batch, chunk, schema, dict, li)? else {
+            continue;
+        };
+        let Some(&slot) = batch.by_key.get(&key) else {
+            continue;
+        };
+        let Some(new_values) = &batch.actions[slot].new_values else {
+            continue;
+        };
+        matched.push(pos);
+        for (col_idx, v) in new_values {
+            per_col.entry(*col_idx).or_default().push(v.clone());
+        }
+    }
+    if matched.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some((matched, per_col.into_iter().collect())))
+}
+
+/// Whether `expr` needs chunk-level evaluation (aggregate, window
+/// or subquery): such RETURNING items keep the per-row path, whose
+/// UPDATE capture evaluates them over the post-update row chunk.
+fn expr_contains_special(expr: &Expr) -> bool {
+    match expr {
+        Expr::Aggregate { .. }
+        | Expr::Window { .. }
+        | Expr::ScalarSubquery { .. }
+        | Expr::Exists { .. }
+        | Expr::InSubquery { .. }
+        | Expr::AnyAllSubquery { .. } => true,
+        Expr::Literal(_) | Expr::Default | Expr::Column { .. } => false,
+        Expr::Unary { expr, .. } => expr_contains_special(expr),
+        Expr::Binary { left, right, .. } | Expr::IsDistinctFrom { left, right, .. } => {
+            expr_contains_special(left) || expr_contains_special(right)
+        }
+        Expr::IsNull { expr, .. } => expr_contains_special(expr),
+        Expr::InList { expr, list, .. } => {
+            expr_contains_special(expr) || list.iter().any(expr_contains_special)
+        }
+        Expr::Between {
+            expr, low, high, ..
+        } => {
+            expr_contains_special(expr) || expr_contains_special(low) || expr_contains_special(high)
+        }
+        Expr::Like { expr, pattern, .. } => {
+            expr_contains_special(expr) || expr_contains_special(pattern)
+        }
+        Expr::Case {
+            operand,
+            whens,
+            else_result,
+            ..
+        } => {
+            operand.as_deref().is_some_and(expr_contains_special)
+                || whens
+                    .iter()
+                    .any(|(a, b)| expr_contains_special(a) || expr_contains_special(b))
+                || else_result.as_deref().is_some_and(expr_contains_special)
+        }
+        Expr::Cast { expr, .. } | Expr::Extract { expr, .. } => expr_contains_special(expr),
+        Expr::Function { args, .. } => args.iter().any(expr_contains_special),
+        Expr::StrictNull { args, body, .. } => {
+            args.iter().any(expr_contains_special) || expr_contains_special(body)
+        }
+    }
+}
+
+/// RETURNING rows for one batched update: `existing` (the Phase-1
+/// snapshot row) with the precomputed new values applied, projected
+/// through the RETURNING items by literal substitution. Callers
+/// gate this with [`expr_contains_special`].
+fn batch_returning_rows(
+    returning: &[ProjectionItem],
+    existing: &[Value],
+    new_values: &[(usize, Value)],
+    dict: &SymSnapshot,
+    now_ns: i64,
+) -> Result<Vec<Vec<Value>>> {
+    if returning.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut post = existing.to_vec();
+    for (col_idx, v) in new_values {
+        if *col_idx < post.len() {
+            post[*col_idx] = v.clone();
+        }
+    }
+    let chunk = ChunkView {
+        slices: Vec::new(),
+        len: 1,
+        deleted: None,
+        base_row: 0,
+        dict,
+        now_ns,
+    };
+    let mut row = Vec::with_capacity(returning.len());
+    for item in returning {
+        let sub = super::keyed::substitute_excluded(&item.expr, 0, &post);
+        let vector = eval_expr(&sub, &chunk)?;
+        row.push(vector.get_value(0, dict));
+    }
+    Ok(vec![row])
+}
+
 /// `INSERT … ON CONFLICT` execution on a keyed table. The proposed
 /// rows arrive materialised (defaults/serial resolved by the
 /// builder capture). Under the table's delete+commit locks (always
@@ -15983,6 +16236,13 @@ fn execute_insert_on_conflict(
     let mut actions: Vec<Action> = Vec::with_capacity(proposed_rows.len());
     let mut batch_seen: std::collections::HashSet<Vec<u8>> = std::collections::HashSet::new();
     let mut any_update = false;
+    // Phase-1 captures for the batched Phase-2 path (indexed by
+    // proposed row): the existing row, the evaluated new values and
+    // the DO UPDATE WHERE verdict. Filled on both Phase-1 paths so
+    // the batched apply needs no re-evaluation.
+    let mut captured_existing: Vec<Option<Vec<Value>>> = vec![None; proposed_rows.len()];
+    let mut captured_new: Vec<Option<Vec<(usize, Value)>>> = vec![None; proposed_rows.len()];
+    let mut captured_where: Vec<Option<bool>> = vec![None; proposed_rows.len()];
     // ── Constraint set + arbiter (MED-2) ───────────────────────
     // The fast path below (keyed table, PRIMARY KEY arbiter or
     // no-target, no UNIQUE secondary index) keeps its O(1)
@@ -16151,15 +16411,22 @@ fn execute_insert_on_conflict(
                             dict: dict.as_ref(),
                             now_ns,
                         };
-                        for (_, e) in assignments {
+                        let mut new_values: Vec<(usize, Value)> =
+                            Vec::with_capacity(assignments.len());
+                        for (col_idx, e) in assignments {
                             let sub = super::keyed::substitute_excluded(e, n, proposed);
                             let sub = super::keyed::substitute_excluded(&sub, 0, existing_row);
-                            eval_expr(&sub, &chunk)?;
+                            let vector = eval_expr(&sub, &chunk)?;
+                            new_values.push((*col_idx, vector.get_value(0, dict)));
                         }
+                        captured_new[i] = Some(new_values);
+                        captured_existing[i] = Some(existing_row.clone());
                         if let Some(w) = where_expr {
                             let sub = super::keyed::substitute_excluded(w, n, proposed);
                             let sub = super::keyed::substitute_excluded(&sub, 0, existing_row);
-                            eval_bool_literal_expr(&sub, dict, now_ns)?;
+                            captured_where[i] = Some(eval_bool_literal_expr(&sub, dict, now_ns)?);
+                        } else {
+                            captured_where[i] = Some(true);
                         }
                         actions.push(Action::Update(i));
                         continue;
@@ -16189,6 +16456,33 @@ fn execute_insert_on_conflict(
         // row. Nothing has mutated yet, so any error here — NULL key (above),
         // within-batch duplicate, evaluation failure — aborts the whole
         // statement cleanly.
+        // Batched Phase 1: with more than the threshold of conflicts,
+        // snapshot the live rows ONCE and index them by canonical
+        // key, instead of a per-row pk_lookup_sql SELECT (each a
+        // full partition scan). First row per key wins, matching
+        // the lookup's scan order.
+        let (snapshot_rows, snapshot_map): SnapshotIndex =
+            if matches!(oc.action, OnConflictActionPlan::DoUpdate { .. }) {
+                let conflict_count = proposed_rows
+                    .iter()
+                    .filter(|row| is_conflict(&super::keyed::encode_key(row, &pk_indexes)))
+                    .count();
+                if conflict_count > BATCH_CONFLICT_THRESHOLD {
+                    let all_cols: Vec<String> = schema.iter().map(|c| c.name.clone()).collect();
+                    let rows = super::keyed::scan_rows(engine, &insert.table, &all_cols)?;
+                    let mut map: std::collections::HashMap<Vec<u8>, usize> =
+                        std::collections::HashMap::with_capacity(rows.len());
+                    for (ri, row) in rows.iter().enumerate() {
+                        map.entry(super::keyed::encode_key(row, &pk_indexes))
+                            .or_insert(ri);
+                    }
+                    (Some(rows), Some(map))
+                } else {
+                    (None, None)
+                }
+            } else {
+                (None, None)
+            };
         for (i, proposed) in proposed_rows.iter().enumerate() {
             check_token(cancel)?;
             let key = super::keyed::encode_key(proposed, &pk_indexes);
@@ -16218,21 +16512,44 @@ fn execute_insert_on_conflict(
                         continue;
                     }
                     any_update = true;
-                    // Fetch the stored row for pre-evaluation (the apply
-                    // phase re-evaluates through `execute_update`).
-                    let sql =
-                        super::keyed::pk_lookup_sql(schema, &pk_indexes, &insert.table, proposed);
-                    let existing_row: Vec<Value> = match engine.execute(&sql)? {
-                        QueryResult::Rows(rs) => rs.rows().into_iter().next().ok_or_else(|| {
-                            Error::TypeError(format!(
-                                "internal: ON CONFLICT row vanished for {:?} during pre-evaluation",
-                                handle.name()
-                            ))
-                        })?,
-                        other => {
-                            return Err(Error::TypeError(format!(
-                                "internal: ON CONFLICT pre-evaluation scan returned {other:?}"
-                            )))
+                    // Fetch the stored row for pre-evaluation: from
+                    // the one-time snapshot when batched, else the
+                    // historic per-row lookup.
+                    let existing_row: Vec<Value> = match (&snapshot_rows, &snapshot_map) {
+                        (Some(rows), Some(map)) => {
+                            let key = super::keyed::encode_key(proposed, &pk_indexes);
+                            match map.get(&key) {
+                                Some(&ri) => rows[ri].clone(),
+                                None => {
+                                    return Err(Error::TypeError(format!(
+                                        "internal: ON CONFLICT row vanished for {:?} during pre-evaluation",
+                                        handle.name()
+                                    )))
+                                }
+                            }
+                        }
+                        _ => {
+                            let sql = super::keyed::pk_lookup_sql(
+                                schema,
+                                &pk_indexes,
+                                &insert.table,
+                                proposed,
+                            );
+                            match engine.execute(&sql)? {
+                                QueryResult::Rows(rs) => {
+                                    rs.rows().into_iter().next().ok_or_else(|| {
+                                        Error::TypeError(format!(
+                                            "internal: ON CONFLICT row vanished for {:?} during pre-evaluation",
+                                            handle.name()
+                                        ))
+                                    })?
+                                }
+                                other => {
+                                    return Err(Error::TypeError(format!(
+                                        "internal: ON CONFLICT pre-evaluation scan returned {other:?}"
+                                    )))
+                                }
+                            }
                         }
                     };
                     let chunk = ChunkView {
@@ -16243,18 +16560,120 @@ fn execute_insert_on_conflict(
                         dict: dict.as_ref(),
                         now_ns,
                     };
-                    for (_, e) in assignments {
+                    let mut new_values: Vec<(usize, Value)> = Vec::with_capacity(assignments.len());
+                    for (col_idx, e) in assignments {
                         let sub = super::keyed::substitute_excluded(e, n, proposed);
                         let sub = super::keyed::substitute_excluded(&sub, 0, &existing_row);
-                        eval_expr(&sub, &chunk)?;
+                        let vector = eval_expr(&sub, &chunk)?;
+                        new_values.push((*col_idx, vector.get_value(0, dict)));
                     }
+                    captured_new[i] = Some(new_values);
+                    captured_existing[i] = Some(existing_row.clone());
                     if let Some(w) = where_expr {
                         let sub = super::keyed::substitute_excluded(w, n, proposed);
                         let sub = super::keyed::substitute_excluded(&sub, 0, &existing_row);
-                        eval_bool_literal_expr(&sub, dict, now_ns)?;
+                        captured_where[i] = Some(eval_bool_literal_expr(&sub, dict, now_ns)?);
+                    } else {
+                        captured_where[i] = Some(true);
                     }
                     actions.push(Action::Update(i));
                 }
+            }
+        }
+    }
+    // ── Batched Phase 2 plan ────────────────────────────────
+    // With more than the threshold of updates, apply them through
+    // ONE execute_update scan keyed by the arbiter (precomputed
+    // Phase-1 values), instead of one execute_update per row (each
+    // rescanning every partition and committing its own patches).
+    // Eligibility keeps every exotic shape on the per-row path:
+    // generated columns, sequence-allocating SET/WHERE, arbiter
+    // types outside the plain scalar set, and RETURNING items that
+    // need chunk-level evaluation.
+    let batch_arbiter_indexes: Vec<usize> = if use_scan_path {
+        oc.arbiter_indexes.clone()
+    } else {
+        pk_indexes.clone()
+    };
+    let mut batch_update: Option<BatchConflictUpdate> = None;
+    if let OnConflictActionPlan::DoUpdate {
+        assignments,
+        where_expr,
+    } = &oc.action
+    {
+        let update_idxs: Vec<usize> = actions
+            .iter()
+            .filter_map(|a| match a {
+                Action::Update(i) => Some(*i),
+                _ => None,
+            })
+            .collect();
+        let types_ok = batch_arbiter_indexes.iter().all(|&idx| {
+            matches!(
+                schema[idx].ty,
+                ColumnType::Bool
+                    | ColumnType::Short
+                    | ColumnType::Int
+                    | ColumnType::Long
+                    | ColumnType::Real
+                    | ColumnType::Float
+                    | ColumnType::Symbol
+                    | ColumnType::Timestamp
+                    | ColumnType::Numeric
+                    | ColumnType::Uuid
+            )
+        });
+        let eligible = update_idxs.len() > BATCH_CONFLICT_THRESHOLD
+            && handle.enforcement().generated.is_empty()
+            && !assignments.iter().any(|(_, e)| expr_uses_sequence(e))
+            && !where_expr.as_ref().is_some_and(expr_uses_sequence)
+            && types_ok
+            && insert
+                .returning
+                .iter()
+                .all(|item| !expr_contains_special(&item.expr))
+            && update_idxs
+                .iter()
+                .all(|&i| captured_existing[i].is_some() && captured_new[i].is_some());
+        if eligible {
+            let ordered = use_scan_path;
+            let mut by_key: std::collections::HashMap<Vec<u8>, usize> =
+                std::collections::HashMap::with_capacity(update_idxs.len());
+            let mut batch_actions: Vec<BatchConflictAction> = Vec::with_capacity(update_idxs.len());
+            let mut build_ok = true;
+            for &i in &update_idxs {
+                for (col_idx, v) in captured_new[i].as_ref().unwrap() {
+                    check_update_serial_null(&schema[*col_idx], v)?;
+                }
+                let key = if ordered {
+                    super::indexes::ordered_key_of(&proposed_rows[i], &batch_arbiter_indexes)
+                } else {
+                    Some(super::keyed::encode_key(
+                        &proposed_rows[i],
+                        &batch_arbiter_indexes,
+                    ))
+                };
+                let Some(key) = key else {
+                    build_ok = false;
+                    break;
+                };
+                let slot = batch_actions.len();
+                by_key.insert(key, slot);
+                batch_actions.push(BatchConflictAction {
+                    new_values: if captured_where[i] == Some(true) {
+                        captured_new[i].clone()
+                    } else {
+                        None
+                    },
+                });
+            }
+            if build_ok {
+                batch_update = Some(BatchConflictUpdate {
+                    arbiter_indexes: batch_arbiter_indexes.clone(),
+                    ordered,
+                    by_key,
+                    actions: batch_actions,
+                });
             }
         }
     }
@@ -16269,64 +16688,130 @@ fn execute_insert_on_conflict(
     if capture {
         super::keyed::capture_begin();
     }
+    // Dictionary for the batched scan: the same selection the
+    // per-row loop makes for its first inner update (the single
+    // batched update has no intra-statement predecessors, so the
+    // pre-statement snapshot decodes every predecessor patch).
+    let batch_dict: Arc<SymSnapshot> =
+        if engine.explicit_tx_is_active_current() && engine.replication().is_some() {
+            let sid = super::sequences::current_session_id();
+            match engine.explicit_tx_staged_snapshot(sid) {
+                Some(snap) => snap,
+                None => engine.symbol_snapshot(),
+            }
+        } else if let Some(snap) = super::keyed::capture_overlay_snapshot() {
+            snap
+        } else {
+            engine.symbol_snapshot()
+        };
     let mut outcomes: Vec<Outcome> = Vec::with_capacity(actions.len());
     let mut updated_count: u64 = 0;
     let mut apply_err: Option<Error> = None;
-    for action in &actions {
-        match action {
-            Action::Skipped => outcomes.push(Outcome::Skipped),
-            Action::Inserted(i) => outcomes.push(Outcome::Inserted(*i)),
-            Action::Update(i) => {
-                let proposed = &proposed_rows[*i];
-                let OnConflictActionPlan::DoUpdate {
-                    assignments,
-                    where_expr,
-                } = &oc.action
-                else {
-                    unreachable!("Update action implies DO UPDATE plan")
-                };
-                let substituted: Vec<(usize, Expr)> = assignments
-                    .iter()
-                    .map(|(idx, e)| (*idx, super::keyed::substitute_excluded(e, n, proposed)))
-                    .collect();
-                // Arbiter-key columns of the conflicting stored row
-                // equal the proposed row's by definition of the
-                // conflict (PRIMARY KEY on the fast path, the
-                // matched unique index on the scan path — MED-2).
-                let where_indexes: &[usize] = if use_scan_path {
-                    &oc.arbiter_indexes
-                } else {
-                    &pk_indexes
-                };
-                let pk_where = super::keyed::pk_equality_where(schema, where_indexes, proposed)
-                    .ok_or_else(|| {
-                        Error::TypeError(
-                            "internal: cannot build ON CONFLICT arbiter equality".into(),
-                        )
-                    });
-                // Dictionary snapshot for this inner UPDATE: an
-                // earlier inner update of
-                // THIS statement may have encoded brand-new symbols
-                // into its seeded patch, and the next inner update
-                // decodes that predecessor patch — and evaluates
-                // WHERE/assignments against rows it touched —
-                // against the snapshot it is handed. The source must
-                // be the SAME detached snapshot that encoded those
-                // cells, never a refresh of the live dictionary:
-                // - explicit-tx block: the block's stable dual
-                //   snapshot (tagged arena ids, append-only arena);
-                // - autocommit capture: the capture frame's ONE
-                //   statement overlay (built append-only by
-                //   `publish_captured_successors`), falling back to
-                //   the live snapshot before the first publish;
-                // - standalone: the live snapshot (append-only
-                //   superset, so a refresh sees every id encoded so far).
-                // A live refresh on a detached engine would either
-                // miss tagged ids (`UPDATE patch symbol id N does
-                // not resolve`) or silently resolve them to an
-                // unrelated live symbol at the same numeric id.
-                let fresh_dict =
-                    if engine.explicit_tx_is_active_current() && engine.replication().is_some() {
+    if let Some(batch) = &batch_update {
+        // Release the commit guard around execute_update
+        // (seal-settle deadlock — see decl comment).
+        _commit_guard = None;
+        let referenced_cols: BTreeSet<usize> = batch.arbiter_indexes.iter().copied().collect();
+        let step = execute_update(
+            engine,
+            &insert.table,
+            &[],
+            None,
+            &referenced_cols,
+            &[],
+            &batch_dict,
+            now_ns,
+            stats,
+            Some(batch),
+        );
+        _commit_guard = Some(handle.commit_guard());
+        match step {
+            Ok(result) => {
+                let (affected, _) = rows_affected_and_rows(result)?;
+                updated_count += affected;
+                for action in &actions {
+                    match action {
+                        Action::Skipped => outcomes.push(Outcome::Skipped),
+                        Action::Inserted(i) => outcomes.push(Outcome::Inserted(*i)),
+                        Action::Update(i) => {
+                            if captured_where[*i] == Some(true) {
+                                let rows = batch_returning_rows(
+                                    &insert.returning,
+                                    captured_existing[*i].as_ref().unwrap(),
+                                    captured_new[*i].as_ref().unwrap(),
+                                    &batch_dict,
+                                    now_ns,
+                                )?;
+                                outcomes.push(Outcome::Updated(rows));
+                            } else {
+                                outcomes.push(Outcome::Updated(Vec::new()));
+                            }
+                        }
+                    }
+                }
+            }
+            Err(e) => {
+                apply_err = Some(e);
+            }
+        }
+    }
+    if apply_err.is_none() && batch_update.is_none() {
+        for action in &actions {
+            match action {
+                Action::Skipped => outcomes.push(Outcome::Skipped),
+                Action::Inserted(i) => outcomes.push(Outcome::Inserted(*i)),
+                Action::Update(i) => {
+                    let proposed = &proposed_rows[*i];
+                    let OnConflictActionPlan::DoUpdate {
+                        assignments,
+                        where_expr,
+                    } = &oc.action
+                    else {
+                        unreachable!("Update action implies DO UPDATE plan")
+                    };
+                    let substituted: Vec<(usize, Expr)> = assignments
+                        .iter()
+                        .map(|(idx, e)| (*idx, super::keyed::substitute_excluded(e, n, proposed)))
+                        .collect();
+                    // Arbiter-key columns of the conflicting stored row
+                    // equal the proposed row's by definition of the
+                    // conflict (PRIMARY KEY on the fast path, the
+                    // matched unique index on the scan path — MED-2).
+                    let where_indexes: &[usize] = if use_scan_path {
+                        &oc.arbiter_indexes
+                    } else {
+                        &pk_indexes
+                    };
+                    let pk_where = super::keyed::pk_equality_where(schema, where_indexes, proposed)
+                        .ok_or_else(|| {
+                            Error::TypeError(
+                                "internal: cannot build ON CONFLICT arbiter equality".into(),
+                            )
+                        });
+                    // Dictionary snapshot for this inner UPDATE: an
+                    // earlier inner update of
+                    // THIS statement may have encoded brand-new symbols
+                    // into its seeded patch, and the next inner update
+                    // decodes that predecessor patch — and evaluates
+                    // WHERE/assignments against rows it touched —
+                    // against the snapshot it is handed. The source must
+                    // be the SAME detached snapshot that encoded those
+                    // cells, never a refresh of the live dictionary:
+                    // - explicit-tx block: the block's stable dual
+                    //   snapshot (tagged arena ids, append-only arena);
+                    // - autocommit capture: the capture frame's ONE
+                    //   statement overlay (built append-only by
+                    //   `publish_captured_successors`), falling back to
+                    //   the live snapshot before the first publish;
+                    // - standalone: the live snapshot (append-only
+                    //   superset, so a refresh sees every id encoded so far).
+                    // A live refresh on a detached engine would either
+                    // miss tagged ids (`UPDATE patch symbol id N does
+                    // not resolve`) or silently resolve them to an
+                    // unrelated live symbol at the same numeric id.
+                    let fresh_dict = if engine.explicit_tx_is_active_current()
+                        && engine.replication().is_some()
+                    {
                         let sid = super::sequences::current_session_id();
                         match engine.explicit_tx_staged_snapshot(sid) {
                             Some(snap) => snap,
@@ -16337,49 +16822,51 @@ fn execute_insert_on_conflict(
                     } else {
                         engine.symbol_snapshot()
                     };
-                // Release the commit guard around execute_update
-                // (seal-settle deadlock — see decl comment).
-                _commit_guard = None;
-                let step = (|| -> Result<Vec<Vec<Value>>> {
-                    let pk_where = pk_where?;
-                    let full_where = match where_expr {
-                        None => pk_where,
-                        Some(w) => Expr::Binary {
-                            op: BinaryOp::And,
-                            left: Box::new(pk_where),
-                            right: Box::new(super::keyed::substitute_excluded(w, n, proposed)),
-                            ty: SqlType::Bool,
-                        },
-                    };
-                    let mut referenced_cols = BTreeSet::new();
-                    for (_, e) in &substituted {
-                        e.collect_columns(&mut referenced_cols);
-                    }
-                    full_where.collect_columns(&mut referenced_cols);
-                    for item in &insert.returning {
-                        item.expr.collect_columns(&mut referenced_cols);
-                    }
-                    let result = execute_update(
-                        engine,
-                        &insert.table,
-                        &substituted,
-                        Some(&full_where),
-                        &referenced_cols,
-                        &insert.returning,
-                        &fresh_dict,
-                        now_ns,
-                        stats,
-                    )?;
-                    let (affected, rows) = rows_affected_and_rows(result)?;
-                    updated_count += affected;
-                    Ok(rows)
-                })();
-                _commit_guard = Some(handle.commit_guard());
-                match step {
-                    Ok(rows) => outcomes.push(Outcome::Updated(rows)),
-                    Err(e) => {
-                        apply_err = Some(e);
-                        break;
+                    // Release the commit guard around execute_update
+                    // (seal-settle deadlock — see decl comment).
+                    _commit_guard = None;
+                    let step = (|| -> Result<Vec<Vec<Value>>> {
+                        let pk_where = pk_where?;
+                        let full_where = match where_expr {
+                            None => pk_where,
+                            Some(w) => Expr::Binary {
+                                op: BinaryOp::And,
+                                left: Box::new(pk_where),
+                                right: Box::new(super::keyed::substitute_excluded(w, n, proposed)),
+                                ty: SqlType::Bool,
+                            },
+                        };
+                        let mut referenced_cols = BTreeSet::new();
+                        for (_, e) in &substituted {
+                            e.collect_columns(&mut referenced_cols);
+                        }
+                        full_where.collect_columns(&mut referenced_cols);
+                        for item in &insert.returning {
+                            item.expr.collect_columns(&mut referenced_cols);
+                        }
+                        let result = execute_update(
+                            engine,
+                            &insert.table,
+                            &substituted,
+                            Some(&full_where),
+                            &referenced_cols,
+                            &insert.returning,
+                            &fresh_dict,
+                            now_ns,
+                            stats,
+                            None,
+                        )?;
+                        let (affected, rows) = rows_affected_and_rows(result)?;
+                        updated_count += affected;
+                        Ok(rows)
+                    })();
+                    _commit_guard = Some(handle.commit_guard());
+                    match step {
+                        Ok(rows) => outcomes.push(Outcome::Updated(rows)),
+                        Err(e) => {
+                            apply_err = Some(e);
+                            break;
+                        }
                     }
                 }
             }
@@ -21137,6 +21624,42 @@ fn canon_symbol(idx: u32, dict: &SymSnapshot) -> u32 {
     } else {
         SYMBOL_NULL
     }
+}
+
+/// Effective (merged) key for a symbol id under a possibly-dual
+/// snapshot: untagged ids keep their live id, a tagged id whose text
+/// also exists live maps to that live id (the plain/tagged twin
+/// merge), and a tagged-only id maps to `base_len + overlay_index`
+/// in the merged id space. Unresolvable and NULL ids canonicalise
+/// to `SYMBOL_NULL`, exactly as the generic value path resolves a
+/// missing index to NULL. Callers pass a per-statement cache keyed
+/// by the raw tagged id, so the text resolution runs once per
+/// distinct tagged id, never per row. The result is always
+/// `< dict.len()` (or `SYMBOL_NULL`), so dense slot arrays sized by
+/// the dictionary stay in bounds and plain/tagged spellings of one
+/// text share one slot.
+fn effective_symbol_id(idx: u32, dict: &SymSnapshot, cache: &mut FxHashMap<u32, u32>) -> u32 {
+    if idx == SYMBOL_NULL || !dict.resolves_id(idx) {
+        return SYMBOL_NULL;
+    }
+    if !(dict.is_dual() && idx & crate::sql::catalog::ARENA_TAG != 0) {
+        return idx;
+    }
+    if let Some(&eff) = cache.get(&idx) {
+        return eff;
+    }
+    let eff = match dict.get_str(idx).and_then(|s| dict.resolve(s)) {
+        Some(live) if live & crate::sql::catalog::ARENA_TAG == 0 => live,
+        _ => match dict
+            .base_len()
+            .checked_add((idx & !crate::sql::catalog::ARENA_TAG) as usize)
+        {
+            Some(v) if v < u32::MAX as usize => v as u32,
+            _ => SYMBOL_NULL,
+        },
+    };
+    cache.insert(idx, eff);
+    eff
 }
 
 /// SoA-friendly per-group accumulator for the typed path. First/Last
@@ -31636,8 +32159,14 @@ fn compute_window_columns(
     let mut identity_cache = WindowIdentityCache::new();
     for (wi, def) in plan.windows.iter().enumerate() {
         let t0 = exec_profile_enabled().then(std::time::Instant::now);
-        let col =
-            compute_window_column_fast(def, rel, &mut perm_cache, &mut identity_cache, cancel);
+        let col = compute_window_column_fast(
+            def,
+            rel,
+            dict,
+            &mut perm_cache,
+            &mut identity_cache,
+            cancel,
+        );
         // The fast path reports cancellation as a decline (`None`);
         // surface it here instead of falling through to generic.
         check_token(cancel)?;
@@ -32694,6 +33223,7 @@ fn window_sliding_rows_sum<F: FnMut(usize, WVal)>(
 fn compute_window_column_fast(
     def: &WindowDef,
     rel: &Relation,
+    dict: &SymSnapshot,
     perm_cache: &mut WindowPermCache,
     identity_cache: &mut WindowIdentityCache,
     cancel: Option<&CancelToken>,
@@ -32844,7 +33374,15 @@ fn compute_window_column_fast(
     // generic path's prefix-sum arithmetic (no permutation
     // build/clone, no per-row enum dispatch). Any shape or ordering
     // mismatch falls through to the generic code below.
-    if def.ty == SqlType::Float && default_col.is_none() {
+    // A dual snapshot's tagged ids would split a plain/tagged twin
+    // pair of one text into two storage-order segments here, so
+    // the identity path declines whenever tagged partition ids are
+    // present; the counting-sort arm below merges them through
+    // [`effective_symbol_id`] instead.
+    let part_tagged = dict.is_dual()
+        && matches!(&part_col, Some(WinCol::S(ids))
+            if ids.iter().take(n).any(|&id| id & crate::sql::catalog::ARENA_TAG != 0));
+    if def.ty == SqlType::Float && default_col.is_none() && !part_tagged {
         let float_arg: Option<&[f64]> = match &arg_col {
             Some(WinCol::F(v)) if v.len() >= n => Some(*v),
             _ => None,
@@ -33334,6 +33872,36 @@ fn compute_window_column_fast(
         match &part_col {
             None => perm.extend(0..n as u32),
             Some(WinCol::S(ids)) => {
+                // Tagged dual ids (ARENA_TAG | index) would size
+                // the counting array at ~2^31 slots, and grouping
+                // by raw id would split a plain/tagged pair of one
+                // text into two partitions. Remap the column to
+                // effective ids first (twins merge on the live id,
+                // tagged-only texts take their merged-space slot;
+                // resolution is cached per distinct tagged id), and
+                // let the plain counting/sparse arms below run on
+                // the remapped slice unchanged. A merely sparse
+                // *plain* id range keeps the sort-perm arm as before.
+                let eff_ids: Vec<u32>;
+                let ids: &[u32] = if dict.is_dual()
+                    && ids
+                        .iter()
+                        .take(n)
+                        .any(|&id| id & crate::sql::catalog::ARENA_TAG != 0)
+                {
+                    let mut cache = fx_map_with_capacity(64);
+                    let mut eff = Vec::with_capacity(n);
+                    for (i, &id) in ids.iter().take(n).enumerate() {
+                        if i & (CHUNK_ROWS - 1) == 0 && cancel.is_some_and(|t| t.is_cancelled()) {
+                            return None;
+                        }
+                        eff.push(effective_symbol_id(id, dict, &mut cache));
+                    }
+                    eff_ids = eff;
+                    &eff_ids
+                } else {
+                    ids
+                };
                 // Counting sort by symbol id (NULL group last).
                 let mut max_id: Option<u32> = None;
                 for (i, &id) in ids.iter().take(n).enumerate() {
@@ -33344,19 +33912,10 @@ fn compute_window_column_fast(
                         max_id = Some(max_id.map_or(id, |m: u32| m.max(id)));
                     }
                 }
-                // Tagged dual ids (ARENA_TAG | index)
-                // would size this array at ~2^31 slots. Decline
-                // to the generic window path when tagged ids are
-                // present: the generic path partitions by resolved
-                // value, merging plain/tagged spellings of one text
-                // that raw-id grouping would split. A merely sparse
-                // *plain* id range (e.g. one freshly interned symbol
-                // at id ~200k among ids < 1000 after a large-dict
-                // prefix) stays on the typed path via a sort perm
-                // instead — there is no decline gate for plain ids
-                // and the full range is counting-sorted, so declining
-                // plain ranges would regress typed windows exactly
-                // on large-dict tables.
+                // Safety decline: a tagged id reaching here was not
+                // remapped (non-dual snapshot), so counting-sort
+                // would allocate ~2^31 slots. The generic path
+                // partitions by resolved value instead.
                 if max_id.is_some_and(|m| m >= crate::sql::catalog::ARENA_TAG) {
                     return None;
                 }
@@ -51827,6 +52386,124 @@ mod tests {
         // No rows kept (large dict): sparse; saturating_mul avoids wrap.
         assert!(!dense_slot_path_worth_prefix(0, 0, 5001));
         assert!(dense_slot_path_worth_prefix(usize::MAX, 256, 5001));
+    }
+
+    /// Issue #111: the typed window kernel on a dual snapshot must
+    /// merge a plain/tagged twin pair (same text, committed id and
+    /// `ARENA_TAG | overlay_index`) into one partition, keep a
+    /// tagged-only symbol as its own partition, and keep NULL as
+    /// its own partition. Grouping by raw id would split the twin
+    /// (two `row_number` 1s for AAA) — the regression this guards.
+    /// The `lag` shape additionally covers the identity-order
+    /// kernel, which must also not split the twin.
+    #[test]
+    fn window_fast_dual_snapshot_merges_tagged_twin() {
+        let live = Arc::new(crate::symbol::SharedSymbols::from_list(&[
+            "AAA".to_string(),
+            "BBB".to_string(),
+            "CCC".to_string(),
+        ]));
+        let overlay = Arc::new(crate::symbol::SharedSymbols::from_list(&[
+            "AAA".to_string(),
+            "ZZZ".to_string(),
+        ]));
+        let dict = SymSnapshot::dual_merged(live, 3, overlay);
+        assert!(dict.is_dual());
+        let tag = crate::sql::catalog::ARENA_TAG;
+        let col = |idx: usize, name: &str, ty: SqlType| Expr::Column {
+            idx,
+            name: name.to_string(),
+            ty,
+        };
+        // Rows: AAA(id0) qty10 px1.0, BBB(id1) qty30 px3.0,
+        // AAA twin(TAG|0) qty15 px1.5, ZZZ only(TAG|1) qty5 px0.5,
+        // AAA(id0) qty20 px2.0, NULL qty1 px9.9.
+        let rel = Relation {
+            cols: vec![
+                RelCol::Symbol(vec![0, 1, tag, tag | 1, 0, SYMBOL_NULL]),
+                RelCol::Long(vec![10, 30, 15, 5, 20, 1]),
+                RelCol::Float(vec![1.0, 3.0, 1.5, 0.5, 2.0, 9.9]),
+            ],
+            len: 6,
+        };
+        let order = vec![crate::sql::plan::WindowOrder {
+            expr: col(1, "qty", SqlType::Long),
+            desc: false,
+            nulls_first: None,
+        }];
+        let rn_def = WindowDef {
+            func: WindowFunc::RowNumber,
+            arg: None,
+            star: false,
+            offset: 0,
+            default: None,
+            partition_by: vec![col(0, "sym", SqlType::Symbol)],
+            order_by: order.clone(),
+            frame: None,
+            collect_order: Vec::new(),
+            ty: SqlType::Long,
+        };
+        let mut perm_cache = WindowPermCache::new();
+        let mut identity_cache = WindowIdentityCache::new();
+        let out = compute_window_column_fast(
+            &rn_def,
+            &rel,
+            &dict,
+            &mut perm_cache,
+            &mut identity_cache,
+            None,
+        )
+        .expect("row_number must stay on the typed kernel for a dual snapshot");
+        match out {
+            RelCol::Long(v) => {
+                assert_eq!(v, vec![1, 1, 2, 1, 3, 1], "twin row_number partitions")
+            }
+            _ => panic!("expected Long row_number column"),
+        }
+
+        // Identity-order shape (float lag): storage order here is
+        // plain AAA, twin AAA, tagged-only ZZZ — non-decreasing raw
+        // ids, so the identity kernel would split AAA at the twin
+        // boundary if it ran; it must decline and merge instead.
+        let rel2 = Relation {
+            cols: vec![
+                RelCol::Symbol(vec![0, tag, tag | 1]),
+                RelCol::Long(vec![10, 15, 5]),
+                RelCol::Float(vec![1.0, 1.5, 0.5]),
+            ],
+            len: 3,
+        };
+        let lag_def = WindowDef {
+            func: WindowFunc::Lag,
+            arg: Some(col(2, "px", SqlType::Float)),
+            star: false,
+            offset: 1,
+            default: None,
+            partition_by: vec![col(0, "sym", SqlType::Symbol)],
+            order_by: order,
+            frame: None,
+            collect_order: Vec::new(),
+            ty: SqlType::Float,
+        };
+        let mut perm_cache = WindowPermCache::new();
+        let mut identity_cache = WindowIdentityCache::new();
+        let out = compute_window_column_fast(
+            &lag_def,
+            &rel2,
+            &dict,
+            &mut perm_cache,
+            &mut identity_cache,
+            None,
+        )
+        .expect("lag must stay on the typed kernel for a dual snapshot");
+        match out {
+            RelCol::Float(v) => {
+                assert!(v[0].is_nan(), "first AAA row lag is NULL, got {v:?}");
+                assert_eq!(v[1], 1.0, "twin row lag is the committed predecessor");
+                assert!(v[2].is_nan(), "ZZZ lag is NULL, got {v:?}");
+            }
+            _ => panic!("expected Float lag column"),
+        }
     }
 
     /// Dense single-symbol merge (perf-queries Q6): groups come out in

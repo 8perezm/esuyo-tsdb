@@ -392,6 +392,21 @@ pub fn create_snapshot_opts(
         .root()
         .ok_or_else(|| Error::Repl("snapshots require an on-disk engine".into()))?
         .to_path_buf();
+    // Best-effort pre-drain BEFORE taking the barrier/write lock
+    // (wedge3): the locked settle below waits for the single
+    // bg-seal/bg-vacuum workers to publish every queued job, and
+    // while it waits it holds `repl_write_lock`, freezing SM apply
+    // (and every statement waiting on an apply reply) for the whole
+    // drain — under sustained load that queue makes snapshot phase 1
+    // a multi-second apply freeze, the wedge signature.  Draining
+    // first with no locks held lets applies/publishes flow normally;
+    // the locked settle then only covers jobs scheduled in the small
+    // window between this drain and lock acquisition.  Correctness
+    // is unchanged: the locked drain below is still authoritative.
+    let pre_settle_t0 = std::time::Instant::now();
+    crate::bg_seal::wait_all_settled(&root);
+    crate::bg_vacuum::wait_all_settled(&root);
+    let pre_settle_ms = pre_settle_t0.elapsed().as_millis();
     // Drain pipelined INSERTs first: the snapshot copies at
     // `applied_seq`, and an appended-but-unapplied record must not
     // sit ahead of that point (its rows would be neither in the
@@ -411,6 +426,7 @@ pub fn create_snapshot_opts(
     // from being scheduled, and the publish path never takes
     // either lock (nor `seal_publish`, taken below only AFTER the
     // drain, so the worker cannot be blocked on it while we wait).
+    let locked_settle_t0 = std::time::Instant::now();
     crate::bg_seal::wait_all_settled(&root);
     // Same drain for background VACUUM publishes: a `VacuumPartition`
     // record advances `applied_seq` at schedule time, so capturing seq
@@ -418,6 +434,16 @@ pub fn create_snapshot_opts(
     // seq that already includes the record (the follower would then
     // skip the record on replay and miss the publish entirely).
     crate::bg_vacuum::wait_all_settled(&root);
+    let locked_settle_ms = locked_settle_t0.elapsed().as_millis();
+    // Phase-1 timing (wedge3): the locked settle is the only phase-1
+    // step whose duration scales with bg-worker queue depth while
+    // `repl_write_lock` is held; log slow snapshots so a recurrence
+    // is attributable from the node log alone.
+    if pre_settle_ms > 1000 || locked_settle_ms > 1000 {
+        eprintln!(
+            "esuyo-server: snapshot settle pre_ms={pre_settle_ms} locked_ms={locked_settle_ms}"
+        );
+    }
     // Also block generation flips from the background seal/vacuum
     // workers: their publishes do not take `repl_write_lock`, so
     // without this guard they could rename/delete generation files

@@ -758,6 +758,161 @@ fn multirow_upsert_cross_partition_survives_restart() {
     );
 }
 
+/// Batched-path regression: an upsert with more conflicts than the
+/// batch threshold applies every update (and skip/insert) exactly
+/// once, with RETURNING in input order — the one-scan apply must
+/// not drop same-partition conflicts the way the old K1 bug did.
+#[test]
+fn large_batched_upsert_mixed_outcomes_both_backends() {
+    both_backends(|engine| {
+        ok(
+            engine,
+            "CREATE TABLE t (id LONG PRIMARY KEY, v LONG, n LONG, s SYMBOL)",
+        );
+        let preload: Vec<String> = (0..40)
+            .map(|i| format!("({i},{i},{},'old{i}')", 100 + i))
+            .collect();
+        ok(
+            engine,
+            &format!("INSERT INTO t VALUES {}", preload.join(",")),
+        );
+        let rows: Vec<String> = (10..50)
+            .map(|i| format!("({i},{},{},'new{i}')", 1000 + i, 1))
+            .collect();
+        let ret = value_rows(
+            engine,
+            &format!(
+                "INSERT INTO t VALUES {} ON CONFLICT (id) DO UPDATE \
+                 SET v = EXCLUDED.v, n = t.n + EXCLUDED.n, s = EXCLUDED.s \
+                 WHERE t.v < 35 RETURNING id, v, n, s",
+                rows.join(",")
+            ),
+        );
+        let mut expected_ret: Vec<Vec<Value>> = Vec::new();
+        for i in 10..35 {
+            expected_ret.push(vec![l(i), l(1000 + i), l(101 + i), t(&format!("new{i}"))]);
+        }
+        for i in 40..50 {
+            expected_ret.push(vec![l(i), l(1000 + i), l(1), t(&format!("new{i}"))]);
+        }
+        assert_eq!(ret, expected_ret, "RETURNING must merge in input order");
+        let stored = value_rows(engine, "SELECT id, v, n, s FROM t ORDER BY id");
+        let mut expected: Vec<Vec<Value>> = Vec::new();
+        for i in 0..50 {
+            if i < 10 || (35..40).contains(&i) {
+                expected.push(vec![l(i), l(i), l(100 + i), t(&format!("old{i}"))]);
+            } else if i < 35 {
+                expected.push(vec![l(i), l(1000 + i), l(101 + i), t(&format!("new{i}"))]);
+            } else {
+                expected.push(vec![l(i), l(1000 + i), l(1), t(&format!("new{i}"))]);
+            }
+        }
+        assert_eq!(stored, expected);
+    });
+}
+
+/// A duplicate arbiter key inside one large DO UPDATE statement
+/// errors the whole statement and applies nothing.
+#[test]
+fn large_batched_upsert_duplicate_in_statement_is_atomic() {
+    both_backends(|engine| {
+        ok(engine, "CREATE TABLE t (id LONG PRIMARY KEY, v LONG)");
+        let preload: Vec<String> = (0..30).map(|i| format!("({i},{i})")).collect();
+        ok(
+            engine,
+            &format!("INSERT INTO t VALUES {}", preload.join(",")),
+        );
+        let mut rows: Vec<String> = (0..25).map(|i| format!("({i},{})", 100 + i)).collect();
+        rows.push("(3,999)".to_string());
+        let err = engine
+            .execute(&format!(
+                "INSERT INTO t VALUES {} ON CONFLICT (id) DO UPDATE SET v = EXCLUDED.v",
+                rows.join(",")
+            ))
+            .expect_err("within-batch duplicate must error");
+        assert!(
+            matches!(err, Error::UniqueViolation(_)),
+            "expected UniqueViolation, got {err:?}"
+        );
+        assert_eq!(
+            value_rows(engine, "SELECT id, v FROM t ORDER BY id"),
+            (0..30).map(|i| vec![l(i), l(i)]).collect::<Vec<_>>(),
+            "failed statement must apply nothing"
+        );
+    });
+}
+
+/// Batched apply under a composite PRIMARY KEY and under a
+/// secondary UNIQUE arbiter (the scan path).
+#[test]
+fn large_batched_upsert_composite_pk_and_secondary_arbiter() {
+    both_backends(|engine| {
+        ok(
+            engine,
+            "CREATE TABLE c (a LONG, b LONG, v LONG, PRIMARY KEY (a, b))",
+        );
+        let preload: Vec<String> = (0..30).map(|i| format!("({i},{}, {i})", 2 * i)).collect();
+        ok(
+            engine,
+            &format!("INSERT INTO c VALUES {}", preload.join(",")),
+        );
+        let rows: Vec<String> = (0..30)
+            .map(|i| format!("({i},{},{})", 2 * i, 500 + i))
+            .collect();
+        let n = affected(
+            engine,
+            &format!(
+                "INSERT INTO c VALUES {} ON CONFLICT (a, b) DO UPDATE SET v = EXCLUDED.v",
+                rows.join(",")
+            ),
+        );
+        assert_eq!(n, 30);
+        assert_eq!(
+            value_rows(engine, "SELECT a, b, v FROM c ORDER BY a"),
+            (0..30)
+                .map(|i| vec![l(i), l(2 * i), l(500 + i)])
+                .collect::<Vec<_>>()
+        );
+
+        ok(
+            engine,
+            "CREATE TABLE u (id LONG PRIMARY KEY, code LONG, v LONG)",
+        );
+        ok(engine, "CREATE UNIQUE INDEX uq_u_code ON u (code)");
+        let preload: Vec<String> = (0..30)
+            .map(|i| format!("({},{},{i})", 1000 + i, i))
+            .collect();
+        ok(
+            engine,
+            &format!("INSERT INTO u VALUES {}", preload.join(",")),
+        );
+        let rows: Vec<String> = (0..30)
+            .map(|i| format!("({},{},{})", 2000 + i, i, 700 + i))
+            .collect();
+        let ret = value_rows(
+            engine,
+            &format!(
+                "INSERT INTO u VALUES {} ON CONFLICT (code) DO UPDATE \
+                 SET v = EXCLUDED.v RETURNING id, code, v",
+                rows.join(",")
+            ),
+        );
+        assert_eq!(
+            ret,
+            (0..30)
+                .map(|i| vec![l(1000 + i), l(i), l(700 + i)])
+                .collect::<Vec<_>>(),
+            "secondary-arbiter updates keep the stored row's PK"
+        );
+        assert_eq!(
+            value_rows(engine, "SELECT id, code, v FROM u ORDER BY code"),
+            (0..30)
+                .map(|i| vec![l(1000 + i), l(i), l(700 + i)])
+                .collect::<Vec<_>>()
+        );
+    });
+}
+
 /// Tiny deterministic PRNG (xorshift64*) for the property test.
 struct Rng(u64);
 impl Rng {
