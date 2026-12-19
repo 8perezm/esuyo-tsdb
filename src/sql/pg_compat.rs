@@ -10492,11 +10492,34 @@ fn all_constraints(engine: &crate::Engine) -> Vec<super::catalog_meta::TableCons
                     && c.kind == super::catalog_meta::ConstraintKind::PrimaryKey
             })
         {
-            out.push(TableConstraint::new(
+            let mut tc = TableConstraint::new(
                 handle.name().to_string(),
                 super::catalog_meta::ConstraintKind::PrimaryKey,
                 handle.primary_key().to_vec(),
-            ));
+            );
+            if let Some(n) = &state.pk_name {
+                tc.name = n.clone();
+            }
+            out.push(tc);
+        }
+        // Declared UNIQUE constraints live in the enforcement state
+        // (enforcement itself rides the same-named secondary unique
+        // index).
+        for u in &state.uniques {
+            if !out.iter().any(|c| {
+                c.table == handle.name()
+                    && c.name == u.name
+                    && c.kind == super::catalog_meta::ConstraintKind::Unique
+            }) {
+                out.push(TableConstraint {
+                    table: handle.name().to_string(),
+                    name: u.name.clone(),
+                    kind: super::catalog_meta::ConstraintKind::Unique,
+                    columns: u.columns.clone(),
+                    ref_table: None,
+                    ref_columns: Vec::new(),
+                });
+            }
         }
     }
     out.sort_by(|a, b| a.table.cmp(&b.table).then(a.name.cmp(&b.name)));
@@ -11280,6 +11303,20 @@ fn build_virtual_defs(engine: &crate::Engine, users: &[UserInfo]) -> Vec<VDef> {
             index.def.unique,
         )
     };
+    // A declared UNIQUE constraint is enforced by a same-named
+    // secondary unique index, but in the catalog views it is ONE
+    // relation: the constraint backing index (500_000 range). The
+    // secondary-index loops below skip constraint-backed indexes so
+    // pg_class / pg_index / pg_indexes never publish the same index
+    // twice under two oids.
+    let constraint_backed_unique: std::collections::HashSet<(String, String)> = index_constraints
+        .iter()
+        .filter(|c| c.kind == ConstraintKind::Unique)
+        .map(|c| (c.table.clone(), c.name.clone()))
+        .collect();
+    let is_constraint_backed = |index: &std::sync::Arc<super::indexes::SecondaryIndex>| -> bool {
+        constraint_backed_unique.contains(&(index.def.table.clone(), index.def.name.clone()))
+    };
 
     // --- pg_namespace ---
     defs.push((
@@ -11416,6 +11453,9 @@ fn build_virtual_defs(engine: &crate::Engine, users: &[UserInfo]) -> Vec<VDef> {
     // `\d <table>` and pg_get_indexdef resolve through
     // pg_index.indexrelid, which is exactly `sec_oid_of(index)`.
     for index in sec_indexes.iter() {
+        if is_constraint_backed(index) {
+            continue;
+        }
         let schema = users
             .iter()
             .find(|u| u.name.eq_ignore_ascii_case(&index.def.table))
@@ -12415,6 +12455,9 @@ fn build_virtual_defs(engine: &crate::Engine, users: &[UserInfo]) -> Vec<VDef> {
     // definition registry keyed by the same synthetic oid.
     if let Some(def) = defs.iter_mut().find(|(n, _, _)| n == "pg_index") {
         for index in sec_indexes.iter() {
+            if is_constraint_backed(index) {
+                continue;
+            }
             let table = &index.def.table;
             let owner = users.iter().find(|u| u.name.eq_ignore_ascii_case(table));
             let relid = owner.map_or(0, |u| u.oid);
@@ -12678,6 +12721,9 @@ fn build_virtual_defs(engine: &crate::Engine, users: &[UserInfo]) -> Vec<VDef> {
     // without rows here the _key_columns join drops secondary indexes
     //.
     for index in sec_indexes.iter() {
+        if is_constraint_backed(index) {
+            continue;
+        }
         let owner = users
             .iter()
             .find(|u| u.name.eq_ignore_ascii_case(&index.def.table));
@@ -13396,6 +13442,9 @@ fn build_virtual_defs(engine: &crate::Engine, users: &[UserInfo]) -> Vec<VDef> {
             ]);
         }
         for index in &sec_indexes {
+            if is_constraint_backed(index) {
+                continue;
+            }
             pg_indexes_rows.push(vec![
                 txt("public"),
                 txt(&index.def.table),
@@ -13426,6 +13475,9 @@ fn build_virtual_defs(engine: &crate::Engine, users: &[UserInfo]) -> Vec<VDef> {
     {
         let mut stat_rows: Vec<Vec<Value>> = Vec::new();
         for index in sec_indexes.iter() {
+            if is_constraint_backed(index) {
+                continue;
+            }
             let (idx_scan, idx_tup_read) = index.stats();
             stat_rows.push(vec![
                 lng(table_oid(engine, &index.def.table)),
@@ -13511,6 +13563,9 @@ fn build_virtual_defs(engine: &crate::Engine, users: &[UserInfo]) -> Vec<VDef> {
             }
         }
         for index in sec_indexes.iter() {
+            if is_constraint_backed(index) {
+                continue;
+            }
             if let Some(refobjid) = relation_oid(&index.def.table) {
                 push_dep(PG_CLASS_OID, sec_oid_of(index), PG_CLASS_OID, refobjid, "a");
             }

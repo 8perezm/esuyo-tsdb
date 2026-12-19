@@ -2424,17 +2424,27 @@ impl crate::Engine {
         if from > last {
             return Ok(());
         }
+        if from < wal.first_seq() {
+            return Err(Error::LogGap(format!(
+                "raft startup tx scan missing seq {from} (first={}, last={last})",
+                wal.first_seq()
+            )));
+        }
         // txid → scan state (table, touched dates, in-place first-touch starts)
         let mut open: HashMap<u64, WalScanOpenTx> = HashMap::new();
         let mut saw_tx = false;
-        let mut seq = from;
-        while seq <= last {
-            let Some(record) = wal.read_at(seq)? else {
-                return Err(Error::LogGap(format!(
-                    "raft startup tx scan missing seq {seq} (first={}, last={last})",
-                    wal.first_seq()
-                )));
-            };
+        let replay_floor = state.replay_floor();
+        let mut visited: u64 = 0;
+        // Batched scan: `for_each_in_range` reads each WAL segment once
+        // instead of reopening it per record (`read_at`). The tail
+        // above the persisted applied watermark can be thousands of
+        // records after a hard stop, and the per-record open+seek+
+        // read dominated restart-to-listening on a loaded host (the
+        // same cost `scan_membership` was batched for). The visitor
+        // only folds scan state, so holding the WAL lock for the
+        // visit is safe; all file surgery below runs after the scan.
+        wal.for_each_in_range(from, last, |record| {
+            visited += 1;
             let mut kinds: Vec<&crate::repl::record::RecordKind> = Vec::new();
             match &record.kind {
                 crate::repl::record::RecordKind::Batch { entries } => {
@@ -2446,7 +2456,7 @@ impl crate::Engine {
                 // A table dropped or renamed away before the on-disk
                 // floor took its transactions' rows with it; the name
                 // may now be another table's.
-                if record.seq <= state.replay_floor() {
+                if record.seq <= replay_floor {
                     if let Some(name) = crate::repl::apply::removed_table_name(kind) {
                         open.retain(|_, tx| tx.table != name);
                     }
@@ -2505,7 +2515,13 @@ impl crate::Engine {
                     _ => {}
                 }
             }
-            seq += 1;
+        })?;
+        if visited != last - from + 1 {
+            return Err(Error::LogGap(format!(
+                "raft startup tx scan missing seq {} (first={}, last={last})",
+                from + visited,
+                wal.first_seq()
+            )));
         }
         for (txid, scan) in &open {
             if let Ok(handle) = self.lookup_table(&scan.table) {
