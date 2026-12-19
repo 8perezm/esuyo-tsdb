@@ -999,27 +999,28 @@ pub fn execute_plan<'a>(
         LogicalPlan::Insert(ins) => Some(ins.table.as_str()),
         _ => None,
     };
-    let touched_handle: Option<Arc<TableHandle>> = if writer_in_tx || !writer_tables.is_empty() {
-        // Merge: resolve the REAL catalog handle, bypassing this
-        // session's in-memory shadow view — touch identity/generation
-        // must describe the catalog table. If the statement resolved
-        // to a private shadow (in-memory table inside a block), skip
-        // touch tracking entirely: the shadow commit precheck
-        // (base handle + rewrite generation + row counts) already
-        // fails COMMIT with 40001 if the real table changed under
-        // the block, and recording the real generation here would
-        // spuriously fail same-session publish-first ALTERs, which
-        // are ordered statements in the block, not races.
-        touch_table.and_then(|t| {
-            let real = engine.lookup_table_real(t).ok()?;
-            match engine.lookup_table(t) {
-                Ok(view) if Arc::ptr_eq(&view, &real) => Some(real),
-                _ => None,
-            }
-        })
-    } else {
-        None
-    };
+    let touched_handle: Option<Arc<TableHandle>> =
+        if writer_in_tx || !writer_tables.is_empty() || matches!(plan, LogicalPlan::Insert(_)) {
+            // Merge: resolve the REAL catalog handle, bypassing this
+            // session's in-memory shadow view — touch identity/generation
+            // must describe the catalog table. If the statement resolved
+            // to a private shadow (in-memory table inside a block), skip
+            // touch tracking entirely: the shadow commit precheck
+            // (base handle + rewrite generation + row counts) already
+            // fails COMMIT with 40001 if the real table changed under
+            // the block, and recording the real generation here would
+            // spuriously fail same-session publish-first ALTERs, which
+            // are ordered statements in the block, not races.
+            touch_table.and_then(|t| {
+                let real = engine.lookup_table_real(t).ok()?;
+                match engine.lookup_table(t) {
+                    Ok(view) if Arc::ptr_eq(&view, &real) => Some(real),
+                    _ => None,
+                }
+            })
+        } else {
+            None
+        };
     let touched_layout_generation = touched_handle
         .as_ref()
         .map(|h| h.layout_generation())
@@ -1034,6 +1035,56 @@ pub fn execute_plan<'a>(
         )? {
             if !preexisting {
                 writer_new.push(table);
+            }
+        }
+    }
+    // INSERT target lock: a ROW EXCLUSIVE lock on the target for
+    // an autocommit INSERT statement, conflicting only with ACCESS
+    // EXCLUSIVE DDL. This serializes an autocommit INSERT —
+    // notably INSERT ... SELECT, whose source scan can run long
+    // after the target handle was resolved — against a racing
+    // DROP/ALTER/RENAME of the target: the DDL waits until the
+    // insert finishes (then applies cleanly), or the insert
+    // waits behind in-flight DDL and then fails the retired-
+    // handle check below instead of appending into an orphaned
+    // or replacement table. Explicit-block inserts deliberately
+    // do NOT take it: a block must not pin the target against a
+    // concurrent ALTER for the block's lifetime — the staged
+    // commit-time layout validation already fails such a COMMIT
+    // with 40001 (and blocking there would deadlock the
+    // legitimate interleaving). Tuple locks and concurrent
+    // inserts are unaffected (see `LockMode::RowExclusive`).
+    let insert_target: Option<String> = match plan {
+        LogicalPlan::Insert(ins) if !writer_in_tx && engine.lookup_table(&ins.table).is_ok() => {
+            Some(ins.table.clone())
+        }
+        _ => None,
+    };
+    let mut insert_new: Vec<String> = Vec::new();
+    if let Some(table) = &insert_target {
+        match engine.acquire_current_lock(
+            table,
+            super::locks::LockMode::RowExclusive,
+            super::locks::LockWait::Wait,
+            stats.cancel_token(),
+        ) {
+            Ok(super::locks::AcquireOutcome::Granted { preexisting }) => {
+                if !preexisting {
+                    insert_new.push(table.clone());
+                }
+            }
+            Ok(super::locks::AcquireOutcome::Skipped) => {
+                unreachable!("LockWait::Wait never skips")
+            }
+            Err(e) => {
+                if !writer_in_tx {
+                    for t in &writer_new {
+                        engine
+                            .lock_manager()
+                            .release(super::locks::current_lock_key(), t);
+                    }
+                }
+                return Err(e);
             }
         }
     }
@@ -1072,6 +1123,11 @@ pub fn execute_plan<'a>(
             Err(e) => {
                 if !writer_in_tx {
                     for t in &ddl_new {
+                        engine
+                            .lock_manager()
+                            .release(super::locks::current_lock_key(), t);
+                    }
+                    for t in &insert_new {
                         engine
                             .lock_manager()
                             .release(super::locks::current_lock_key(), t);
@@ -1513,6 +1569,13 @@ pub fn execute_plan<'a>(
     // the one-table case of this loop.)
     if !writer_new.is_empty() && !writer_in_tx {
         for table in &writer_new {
+            engine
+                .lock_manager()
+                .release(super::locks::current_lock_key(), table);
+        }
+    }
+    if !insert_new.is_empty() && !writer_in_tx {
+        for table in &insert_new {
             engine
                 .lock_manager()
                 .release(super::locks::current_lock_key(), table);
@@ -20115,7 +20178,22 @@ pub(crate) fn try_fast_insert(
     if let Err(e) = check_fast_insert_budget(engine, estimate) {
         return Some(Err(e));
     }
-    Some((|| {
+    // INSERT target lock (see the execute_plan RowExclusive
+    // acquisition): the fast path bypasses execute_plan, so take
+    // the same statement lock here, after the handle-independent
+    // checks and before resolving/appending, releasing it on
+    // every exit (this path is autocommit-only).
+    let insert_lock_new = match engine.acquire_current_lock(
+        &parsed.table,
+        super::locks::LockMode::RowExclusive,
+        super::locks::LockWait::Wait,
+        cancel,
+    ) {
+        Ok(super::locks::AcquireOutcome::Granted { preexisting }) => !preexisting,
+        Ok(super::locks::AcquireOutcome::Skipped) => unreachable!("Wait never skips"),
+        Err(e) => return Some(Err(e)),
+    };
+    let fast_result = (|| {
         check_token(cancel)?;
         let (handle, mut builder, target_types) = fast_builder(engine, &parsed)?;
         resolve_fast_numbers(&mut parsed, &target_types)?;
@@ -20130,7 +20208,13 @@ pub(crate) fn try_fast_insert(
         let total = builder.total_rows();
         append_partitioned(engine, &handle, builder.take_partitions(), cancel)?;
         Ok(total)
-    })())
+    })();
+    if insert_lock_new {
+        engine
+            .lock_manager()
+            .release(super::locks::current_lock_key(), &parsed.table);
+    }
+    Some(fast_result)
 }
 
 pub(crate) struct InsertManyOutcome {

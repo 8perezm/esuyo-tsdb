@@ -182,6 +182,18 @@ pub struct EngineOptions {
     /// torn-append recovery; writes are logged before apply (leader) or
     /// rejected (replica). `None` keeps the pre-Phase-5 behaviour.
     pub replication: Option<std::sync::Arc<crate::repl::ReplState>>,
+    /// Power-loss durability for a disk engine WITHOUT replication
+    /// (embedded/library use): when `true` (the default), every
+    /// successful autocommit write statement (and explicit
+    /// `COMMIT`) fsyncs the symbol dictionary and column files
+    /// before it returns, so an acknowledged write survives a
+    /// power loss. Set `false` only when the caller syncs in
+    /// batches itself via [`Engine::sync`] (or accepts loss on
+    /// power failure). Ignored for in-memory engines and for
+    /// replicated engines, where the WAL sync policy
+    /// (`--wal-sync` / `WalSync`) already governs durability and
+    /// no per-statement column fsync is added.
+    pub sync_on_commit: bool,
     /// Auto-vacuum waste-ratio threshold (DELETE design D2): a
     /// partition is swept when tombstoned rows exceed this fraction
     /// of its physical rows. Auto-vacuum is OFF by default: the
@@ -230,6 +242,7 @@ impl Default for EngineOptions {
             partition_cache_capacity: 1024,
             decoded_cache_bytes: 512 * 1024 * 1024,
             replication: None,
+            sync_on_commit: true,
             vacuum_min_waste_ratio: ratio,
             vacuum_min_waste_bytes: bytes,
             query_memory_limit_bytes: mem_budget::env_limit(mem_budget::QUERY_LIMIT_ENV)
@@ -378,6 +391,22 @@ pub struct Engine {
     /// Table-granularity row locks (`sql::locks`) behind
     /// `SELECT ... FOR UPDATE/SHARE/...` locking clauses.
     pub(crate) row_locks: Arc<locks::LockManager>,
+}
+
+/// Whether `sql` is an `INSERT ... SELECT` shape (including the
+/// `WITH ... INSERT ... SELECT` form): the stale-handle retry in
+/// `execute_with_stats_token` must not re-resolve such a statement
+/// against a replacement table after racing DDL — the retry would
+/// silently retarget rows computed from the old generation's
+/// source snapshot (or fail with a type error against the new
+/// schema). The caller receives the retryable `SchemaChanged`
+/// error instead and decides consciously. A false positive (the
+/// word SELECT inside a string literal of a VALUES insert) only
+/// forfeits the transparent retry, never correctness.
+fn is_insert_select_statement(sql: &str, kind: crate::ops::StatementKind) -> bool {
+    use crate::ops::StatementKind;
+    matches!(kind, StatementKind::Insert | StatementKind::With)
+        && sql.to_ascii_uppercase().contains("SELECT")
 }
 
 impl Engine {
@@ -1416,6 +1445,28 @@ impl Engine {
         self.options.use_attributes
     }
 
+    /// Fsync the symbol dictionary and every column file of every
+    /// disk table, making all writes applied so far power-loss
+    /// durable. This is the explicit durability point for embedded
+    /// (library-mode) disk engines opened without replication when
+    /// `sync_on_commit` is `false`: batch writes, then call `sync`
+    /// once per durability point instead of paying an fsync per
+    /// statement. With the default `sync_on_commit: true` every
+    /// autocommit write already syncs before returning, so an
+    /// explicit call is only needed after direct `Table` appends.
+    /// No-op for in-memory engines; replicated engines normally
+    /// rely on the WAL sync instead.
+    pub fn sync(&self) -> Result<()> {
+        let handles: Vec<Arc<TableHandle>> = match self.catalog.read() {
+            Ok(g) => g.values().cloned().collect(),
+            Err(p) => p.into_inner().values().cloned().collect(),
+        };
+        for handle in &handles {
+            handle.flush_disk()?;
+        }
+        Ok(())
+    }
+
     /// Whether this engine's tables live on disk.
     pub fn is_on_disk(&self) -> bool {
         self.backend.is_disk()
@@ -1575,6 +1626,7 @@ impl Engine {
                 Err(Error::SchemaChanged(ref msg))
                     if msg.contains("(stale handle)")
                         && attempt <= SCHEMA_CHANGED_RESOLVE_RETRIES
+                        && !is_insert_select_statement(sql, kind)
                         && !self.explicit_tx_is_active_current() =>
                 {
                     std::thread::yield_now();
@@ -1585,6 +1637,33 @@ impl Engine {
         };
         match outcome {
             Ok(v) => {
+                // Library-mode durability (see `EngineOptions::
+                // sync_on_commit`): a disk engine with no WAL
+                // attached fsyncs before acking a write, so the
+                // ack means the rows survive power loss.
+                // Replicated engines skip this entirely — their
+                // acks ride the WAL sync. Inside an explicit
+                // block the staged rows are not on disk yet; the
+                // sync happens at its COMMIT (kind == Commit,
+                // evaluated after the block has ended).
+                if self.options.sync_on_commit
+                    && self.options.replication.is_none()
+                    && self.is_on_disk()
+                    && !self.is_read_only()
+                    && (kind.is_write()
+                        || matches!(
+                            kind,
+                            crate::ops::StatementKind::Commit | crate::ops::StatementKind::Other
+                        ))
+                    && (kind == crate::ops::StatementKind::Commit
+                        || !self.explicit_tx_is_active_current())
+                {
+                    if let Err(e) = self.sync() {
+                        self.metrics
+                            .record_statement(kind, true, started.elapsed(), 0);
+                        return Err(e);
+                    }
+                }
                 let rows = match &v.0 {
                     QueryResult::Command { tag, rows_affected } if tag == "INSERT" => {
                         *rows_affected
@@ -2876,5 +2955,162 @@ mod stale_handle_tests {
             other => panic!("expected rows, got {other:?}"),
         };
         assert_eq!(rows[0][0], Value::Long(2));
+    }
+
+    #[test]
+    fn insert_select_is_not_retried_after_stale_handle() {
+        let engine = Engine::in_memory();
+        engine.execute("CREATE TABLE src (id LONG)").expect("src");
+        engine.execute("CREATE TABLE dst (id LONG)").expect("dst");
+        engine
+            .execute("INSERT INTO src VALUES (1), (2)")
+            .expect("seed");
+        // A stale-handle failure mid-statement must surface for
+        // INSERT ... SELECT: re-resolving would silently retarget
+        // the rows (computed from the old generation) at a
+        // replacement table. The caller gets the retryable error
+        // and decides consciously.
+        set_stale_handle_once();
+        let err = engine
+            .execute("INSERT INTO dst SELECT id FROM src")
+            .expect_err("insert-select must not transparently retry");
+        assert!(
+            matches!(err, Error::SchemaChanged(_)),
+            "expected SchemaChanged, got {err:?}"
+        );
+        // Plain VALUES inserts keep the transparent retry.
+        set_stale_handle_once();
+        engine
+            .execute("INSERT INTO dst VALUES (7)")
+            .expect("values retry");
+        let rows = match engine.execute("SELECT COUNT(*) FROM dst").expect("count") {
+            QueryResult::Rows(rs) => rs.rows(),
+            other => panic!("expected rows, got {other:?}"),
+        };
+        assert_eq!(rows[0][0], Value::Long(1));
+    }
+
+    #[test]
+    fn disk_engine_syncs_insert_before_ack_by_default() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let engine = Engine::open(dir.path()).expect("open");
+        engine
+            .execute("CREATE TABLE t (id LONG, px DOUBLE)")
+            .expect("create");
+        crate::table::set_sync_recording(true);
+        let _ = crate::table::take_synced_files();
+        engine
+            .execute("INSERT INTO t VALUES (1, 2.5)")
+            .expect("insert");
+        let synced = crate::table::take_synced_files();
+        crate::table::set_sync_recording(false);
+        assert!(
+            synced
+                .iter()
+                .any(|p| p.file_name().is_some_and(|n| n == "px")),
+            "default disk engine must fsync column files before ack; synced={synced:?}"
+        );
+    }
+
+    #[test]
+    fn sync_on_commit_false_defers_until_engine_sync() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let engine = Engine::open_with_options(
+            dir.path(),
+            EngineOptions {
+                sync_on_commit: false,
+                ..EngineOptions::default()
+            },
+        )
+        .expect("open");
+        engine
+            .execute("CREATE TABLE t (id LONG, px DOUBLE)")
+            .expect("create");
+        crate::table::set_sync_recording(true);
+        let _ = crate::table::take_synced_files();
+        engine
+            .execute("INSERT INTO t VALUES (1, 2.5)")
+            .expect("insert");
+        let synced = crate::table::take_synced_files();
+        assert!(
+            !synced
+                .iter()
+                .any(|p| p.file_name().is_some_and(|n| n == "px")),
+            "sync_on_commit=false must not fsync columns per insert; synced={synced:?}"
+        );
+        engine.sync().expect("explicit sync");
+        let synced_after = crate::table::take_synced_files();
+        crate::table::set_sync_recording(false);
+        assert!(
+            synced_after
+                .iter()
+                .any(|p| p.file_name().is_some_and(|n| n == "px")),
+            "Engine::sync must fsync column files; synced={synced_after:?}"
+        );
+    }
+
+    #[test]
+    fn insert_select_ddl_race_serializes_on_target() {
+        let engine = Arc::new(Engine::in_memory());
+        engine
+            .execute("CREATE TABLE src (id LONG, px DOUBLE)")
+            .expect("src");
+        engine
+            .execute("CREATE TABLE dst (id LONG, px DOUBLE)")
+            .expect("dst");
+        let mut i = 0i64;
+        while i < 300_000 {
+            let end = (i + 1000).min(300_000);
+            let vals: Vec<String> = (i..end).map(|j| format!("({j}, {j}.5)")).collect();
+            engine
+                .execute(&format!("INSERT INTO src VALUES {}", vals.join(",")))
+                .expect("seed");
+            i = end;
+        }
+        let insert_done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let e2 = Arc::clone(&engine);
+        let done2 = Arc::clone(&insert_done);
+        let inserter = std::thread::spawn(move || {
+            let r = e2.execute("INSERT INTO dst SELECT id, px FROM src");
+            done2.store(true, std::sync::atomic::Ordering::SeqCst);
+            r
+        });
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        let saw_insert_done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let e3 = Arc::clone(&engine);
+        let done3 = Arc::clone(&insert_done);
+        let saw3 = Arc::clone(&saw_insert_done);
+        let dropper = std::thread::spawn(move || {
+            let r = e3.execute("DROP TABLE dst");
+            saw3.store(
+                done3.load(std::sync::atomic::Ordering::SeqCst),
+                std::sync::atomic::Ordering::SeqCst,
+            );
+            r
+        });
+        let ins = inserter.join().expect("insert thread");
+        let ddl = dropper.join().expect("drop thread");
+        assert!(
+            matches!(
+                ins,
+                Ok(QueryResult::Command {
+                    rows_affected: 300_000,
+                    ..
+                })
+            ),
+            "insert must complete against the pre-DDL table, got {ins:?}"
+        );
+        assert!(ddl.is_ok(), "drop must then apply cleanly, got {ddl:?}");
+        assert!(
+            saw_insert_done.load(std::sync::atomic::Ordering::SeqCst),
+            "DROP must wait behind the in-flight INSERT (DDL returned while insert still running)"
+        );
+        assert!(
+            matches!(
+                engine.execute("SELECT COUNT(*) FROM dst"),
+                Err(Error::TableNotFound(_))
+            ),
+            "dst stays dropped"
+        );
     }
 }

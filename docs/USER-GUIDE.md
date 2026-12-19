@@ -2637,6 +2637,27 @@ a locking clause is never silently ignored:
   `KeyShareLock`, `granted = true`; `relation` is the table's oid —
   tuple/page columns are `NULL` because locks are table-granular).
 
+An autocommit `INSERT` additionally takes a `RowExclusiveLock` on
+its **target** table for the statement. (Inside an explicit block
+the insert takes no target lock: a concurrent ALTER still succeeds
+mid-block and the block's `COMMIT` then fails with `40001`,
+discarding the staged rows — the block never pins the target.)
+The lock conflicts only with the ACCESS EXCLUSIVE lock that
+`DROP TABLE`/`ALTER TABLE`/`RENAME`/`TRUNCATE` take on the same
+table, so concurrent inserts and tuple locks are never blocked by
+it, while DDL replacing the target waits until the insert
+finishes — and an insert that queued behind in-flight DDL fails
+with SQLSTATE `40001` rather than writing into a replacement
+table. For autocommit `INSERT … SELECT` this is the visible case:
+DDL on the **target** is serialized after the insert (rows land
+in the pre-DDL table, then the DDL applies, as in PostgreSQL),
+and a `40001` failure is never transparently retried against a
+replacement table inside the same statement — retry it yourself
+only after checking the current schema. DDL on a **source** table
+of the `SELECT` is not blocked: the statement reads its pre-DDL
+snapshot, which gives the same result as running entirely before
+that DDL.
+
 ## Catalog and monitoring views for clients
 
 ORMs, Grafana, DBeaver, pgAdmin and pgjdbc discover schema and activity
