@@ -19,10 +19,13 @@ update); v3 added the NULL boolean storage sentinel (`BOOL_NULL` = 2, which a
 v2 binary would misread as `true`); v4 adds materialized views (WAL kinds
 34/35/36 plus the on-disk matview registry). Disk format v4 is the standalone
 downgrade fence for materialized views: a v3 binary cannot decode the matview
-publish/drop/rename records, so an old binary opening a matview-bearing data
-directory refuses to open it outright (instead of silently answering
-`table not found: "mv"`), the same stop-all contract the protocol handshake
-provides for streaming peers. A v4 binary opens v1, v2 and v3 directories
+publish/drop/rename records. An old binary opening a matview-bearing data
+directory still starts, but it skips every table and partition stored in
+format 4 with a warning (`unsupported on-disk format: version 4 ... stop every
+node, upgrade all binaries, then restart`), leaves those files untouched, and
+answers `table not found` for the views; the other tables keep working.
+Upgrade every binary before creating the first materialized view. The
+protocol handshake provides the stop-all contract for streaming peers. A v4 binary opens v1, v2 and v3 directories
 normally and keeps writing to them.
 
 Two guards make a mixed-version deployment fail closed:

@@ -10521,7 +10521,7 @@ fn matview_build_staging(
     Ok(staging)
 }
 
-/// The kind-33 publish record for `def`.
+/// The kind-34 publish record for `def`.
 fn matview_publish_record(def: &super::matview::MatViewDef) -> crate::repl::RecordKind {
     crate::repl::RecordKind::MatViewPublish {
         name: def.name.clone(),
@@ -10548,7 +10548,7 @@ fn matview_publish_record(def: &super::matview::MatViewDef) -> crate::repl::Reco
 
 /// Publish a fully built matview generation: standalone applies
 /// the swap locally (record persisted first — the crash commit
-/// point); replicated nodes log/propose the kind-33 record and
+/// point); replicated nodes log/propose the kind-34 record and
 /// every node's apply performs the same swap (replicas never
 /// recompute).
 fn matview_publish(
