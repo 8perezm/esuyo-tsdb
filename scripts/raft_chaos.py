@@ -202,28 +202,27 @@ class Chaos:
         self.wait_pg(self.gw_port, "gateway", proc=p)
         print(f"  started gateway pid={p.pid}")
 
+    def log_paths(self):
+        return [self.root / f"{n}.log"
+                for n in ("node1", "node2", "node3", "gateway")]
+
     def wait_pg(self, port, name, proc=None):
-        for _ in range(150):
-            if proc is not None and proc.poll() is not None:
-                tail = ""
-                try:
-                    tail = (self.root / f"{name}.log").read_text(errors="replace")[-500:]
-                except Exception:
-                    pass
-                raise SystemExit(
-                    f"{name} exited code={proc.returncode} before listening "
-                    f"on {port}\n{tail}"
-                )
-            try:
-                psycopg.connect(
-                    f"host=127.0.0.1 port={port} user=esuyo dbname=esuyo "
-                    f"connect_timeout=2",
-                    autocommit=True,
-                ).close()
-                return
-            except Exception:
-                time.sleep(0.2)
-        raise SystemExit(f"{name} did not come up on port {port}")
+        # Readiness is a real trivial query, not a bare connect: under
+        # load a node can be listening while its startup heal is still
+        # running, and the previous short poll then reported a spurious
+        # "did not come up".  cu.wait_ready fails fast (with log tails)
+        # if the process died, and otherwise waits a load-scaled
+        # bounded timeout (120s idle, up to 180s at high load).
+        def probe():
+            with psycopg.connect(
+                f"host=127.0.0.1 port={port} user=esuyo dbname=esuyo "
+                f"connect_timeout=5",
+                autocommit=True,
+            ) as c:
+                c.execute("SELECT 1").fetchone()
+
+        cu.wait_ready(name, port, proc, probe, workdir=self.root,
+                      log_paths=self.log_paths())
 
     def hard_kill(self, nid):
         p = self.procs[nid]
@@ -354,8 +353,12 @@ class Chaos:
         )
 
     def gw_create(self):
-        deadline = time.time() + 30
-        while time.time() < deadline:
+        # The first statement through the gateway cannot succeed until
+        # the cluster has a leader; retry with backoff for a bounded,
+        # load-scaled budget (120s, up to 180s at high load), printing
+        # why each attempt is being retried.  A lost client-side race
+        # that was actually applied shows as "already exists": success.
+        def create_once():
             try:
                 with psycopg.connect(
                     f"host=127.0.0.1 port={self.gw_port} user=esuyo dbname=esuyo "
@@ -363,12 +366,14 @@ class Chaos:
                     autocommit=True,
                 ) as c:
                     c.execute("CREATE TABLE trades (ts TIMESTAMP, sym SYMBOL, px DOUBLE, qty LONG)")
-                    return
             except Exception as e:
                 if "already exists" in str(e):
                     return
-            time.sleep(0.3)
-        raise SystemExit("CREATE TABLE via gateway never succeeded")
+                raise
+
+        cu.retry_until("CREATE TABLE via gateway", create_once,
+                       workdir=self.root, log_paths=self.log_paths(),
+                       procs=[self.procs.get("gateway")])
 
     def run_ingest(self, start, stop):
         ing = Ingest(start, stop, self.gw_port)
@@ -539,6 +544,13 @@ class Chaos:
             wins = ", ".join(f"{w:.2f}s" for w in self.unavailability)
             print(f"RAFT CHAOS SEED {self.seed} PASSED "
                   f"(final={acked}, unavailability=[{wins}])")
+        except BaseException as e:
+            # Any failure must be diagnosable from the log alone: work
+            # dir plus the tail of every node/gateway log.
+            if not getattr(e, "_chaos_context_printed", False):
+                print(cu.failure_context(self.root, self.log_paths()),
+                      flush=True)
+            raise
         finally:
             self.kill_all()
             self.nem.stop()

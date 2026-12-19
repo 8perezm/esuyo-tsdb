@@ -128,30 +128,27 @@ class Cluster:
         self.wait_pg(self.gw_port, "gateway", proc=p)
         print(f"  started gateway pid={p.pid}")
 
+    def log_paths(self):
+        return [self.root / f"{n}.log"
+                for n in ("leader", "r1", "r2", "gateway")]
+
     def wait_pg(self, port, name, proc=None):
-        # Fail fast if the process died (e.g. refused to open its data
-        # dir) instead of polling a dead port for minutes.
-        # 600 polls (~2 min): a restarted node recovers its log while the
-        # shared test host may be running other builds.
-        for _ in range(600):
-            if proc is not None and proc.poll() is not None:
-                tail = ""
-                try:
-                    tail = (self.root / f"{name}.log").read_text(errors="replace")[-500:]
-                except Exception:
-                    pass
-                raise SystemExit(
-                    f"{name} exited with code {proc.returncode} before listening on {port}\n{tail}"
-                )
-            try:
-                psycopg.connect(
-                    f"host=127.0.0.1 port={port} user=esuyo dbname=esuyo connect_timeout=2",
-                    autocommit=True,
-                ).close()
-                return
-            except Exception:
-                time.sleep(0.2)
-        raise SystemExit(f"{name} did not come up on port {port}")
+        # Readiness is a real trivial query, not a bare connect: under
+        # load a node can be listening while its startup heal is still
+        # running, and the previous short poll then reported a spurious
+        # "did not come up".  cu.wait_ready fails fast (with log tails)
+        # if the process died, and otherwise waits a load-scaled
+        # bounded timeout (120s idle, up to 180s at high load).
+        def probe():
+            with psycopg.connect(
+                f"host=127.0.0.1 port={port} user=esuyo dbname=esuyo "
+                f"connect_timeout=5",
+                autocommit=True,
+            ) as c:
+                c.execute("SELECT 1").fetchone()
+
+        cu.wait_ready(name, port, proc, probe, workdir=self.root,
+                      log_paths=self.log_paths())
 
     def hard_kill(self, name):
         p = self.procs[name]
@@ -354,19 +351,23 @@ def main():
         # Let replica streamers connect (ack=replicas=1 needs >=1 ack).
         cl.wait_replica_count("leader", 1, timeout=20)
 
-        for _try in range(20):
+        # The first statement through the gateway cannot succeed until
+        # the cluster has a leader; retry with backoff for a bounded,
+        # load-scaled budget (120s, up to 180s at high load), printing
+        # why each attempt is being retried.  A lost client-side race
+        # that was actually applied shows as "already exists": success.
+        def create_once():
             try:
                 with cl.conn(cl.gw_port) as c:
                     c.execute("CREATE TABLE trades (ts TIMESTAMP, sym SYMBOL, px DOUBLE, qty LONG)")
-                break
             except Exception as e:
                 if "already exists" in str(e):
-                    # An earlier attempt timed out client-side but was applied.
-                    break
-                print(f"  create retry ({e})")
-                time.sleep(0.5)
-        else:
-            raise SystemExit("CREATE TABLE via gateway never succeeded")
+                    return
+                raise
+
+        cu.retry_until("CREATE TABLE via gateway", create_once,
+                       workdir=root, log_paths=cl.log_paths(),
+                       procs=[cl.procs.get("gateway")])
 
         print("[chaos] baseline ingest 500 through gateway")
         ing = Ingest(cl, 0, 500)
@@ -465,6 +466,12 @@ def main():
             assert not only_a and not only_b and not diff, f"DATA FILES DIFFER {base_name} vs {name}"
 
         print(f"CHAOS SEED {seed} PASSED (final rows={n})")
+    except BaseException as e:
+        # Any failure must be diagnosable from the log alone: work dir
+        # plus the tail of every node/gateway log.
+        if not getattr(e, "_chaos_context_printed", False):
+            print(cu.failure_context(root, cl.log_paths()), flush=True)
+        raise
     finally:
         cl.kill_all()
 

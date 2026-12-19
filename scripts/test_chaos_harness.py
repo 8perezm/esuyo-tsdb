@@ -4,10 +4,13 @@ Run with:  python3 -m unittest scripts/test_chaos_harness.py -v
 (or ``python3 scripts/test_chaos_harness.py``).  No psycopg, no server, no
 Linux-only syscalls are required, so these also run on the laptop.
 """
+import contextlib
+import io
 import os
 import pathlib
 import sys
 import tempfile
+import time
 import unittest
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
@@ -80,6 +83,135 @@ class PortAndProcessTests(unittest.TestCase):
         finally:
             cu.terminate_all([a, b])
         self.assertIsNotNone(b.poll())
+
+
+class _FakeProc:
+    def __init__(self, returncode=None):
+        self._rc = returncode
+        self.pid = 424242
+
+    def poll(self):
+        return self._rc
+
+    @property
+    def returncode(self):
+        return self._rc
+
+
+class ReadinessTests(unittest.TestCase):
+    def test_scaled_timeout_grows_with_load_and_caps(self):
+        self.assertEqual(cu.scaled_timeout(120.0, 180.0, load=0.0), 120.0)
+        self.assertEqual(cu.scaled_timeout(120.0, 180.0, load=2.0), 120.0)
+        self.assertGreater(cu.scaled_timeout(120.0, 180.0, load=6.0), 120.0)
+        self.assertEqual(cu.scaled_timeout(120.0, 180.0, load=19.0), 180.0)
+        self.assertEqual(cu.scaled_timeout(120.0, 180.0, load=None)
+                         if cu.load1() is None else
+                         cu.scaled_timeout(120.0, 180.0, load=0.0), 120.0)
+
+    def test_wait_ready_succeeds_after_slow_start(self):
+        calls = []
+
+        def probe():
+            calls.append(1)
+            if len(calls) < 4:
+                raise RuntimeError("still healing")
+
+        with contextlib.redirect_stdout(io.StringIO()):
+            attempts = cu.wait_ready("nodeX", 12345, _FakeProc(None), probe,
+                                     timeout_s=10, poll_s=0.01)
+        self.assertEqual(attempts, 4)
+        self.assertEqual(len(calls), 4)
+
+    def test_wait_ready_fails_fast_when_process_died(self):
+        with tempfile.TemporaryDirectory() as td:
+            log = pathlib.Path(td) / "nodeX.log"
+            log.write_text("boot line\nFATAL exploded marker\n")
+            start = time.monotonic()
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                with self.assertRaises(SystemExit) as cm:
+                    cu.wait_ready("nodeX", 12345, _FakeProc(3),
+                                  lambda: None, workdir=td,
+                                  log_paths=[log], timeout_s=60,
+                                  poll_s=0.01)
+            self.assertLess(time.monotonic() - start, 5)
+            self.assertIn("exited code=3", str(cm.exception))
+            printed = out.getvalue()
+            self.assertIn(str(td), printed)
+            self.assertIn("FATAL exploded marker", printed)
+
+    def test_wait_ready_times_out_when_still_starting(self):
+        with tempfile.TemporaryDirectory() as td:
+            log = pathlib.Path(td) / "nodeX.log"
+            log.write_text("startup heal in progress\n")
+
+            def probe():
+                raise RuntimeError("connection refused")
+
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                with self.assertRaises(SystemExit) as cm:
+                    cu.wait_ready("nodeX", 12345, _FakeProc(None), probe,
+                                  workdir=td, log_paths=[log],
+                                  timeout_s=0.3, poll_s=0.05)
+            self.assertIn("did not become ready", str(cm.exception))
+            self.assertIn("startup heal in progress", out.getvalue())
+
+    def test_retry_until_succeeds_after_transient_failures(self):
+        state = {"n": 0}
+
+        def fn():
+            state["n"] += 1
+            if state["n"] < 3:
+                raise RuntimeError("no leader yet")
+            return "created"
+
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            result = cu.retry_until("CREATE TABLE via gateway", fn,
+                                    timeout_s=10, initial_delay_s=0.01,
+                                    max_delay_s=0.02)
+        self.assertEqual(result, "created")
+        self.assertEqual(state["n"], 3)
+        self.assertIn("no leader yet", out.getvalue())
+
+    def test_retry_until_is_bounded(self):
+        def fn():
+            raise RuntimeError("still no leader")
+
+        out = io.StringIO()
+        start = time.monotonic()
+        with contextlib.redirect_stdout(out):
+            with self.assertRaises(SystemExit) as cm:
+                cu.retry_until("CREATE TABLE via gateway", fn,
+                               workdir="/tmp/somewhere",
+                               timeout_s=0.3, initial_delay_s=0.05,
+                               max_delay_s=0.05)
+        self.assertLess(time.monotonic() - start, 5)
+        self.assertIn("never succeeded", str(cm.exception))
+
+    def test_retry_until_fails_fast_when_watched_process_died(self):
+        calls = []
+
+        def fn():
+            calls.append(1)
+            return "ok"
+
+        with contextlib.redirect_stdout(io.StringIO()):
+            with self.assertRaises(SystemExit) as cm:
+                cu.retry_until("CREATE TABLE via gateway", fn,
+                               procs=[_FakeProc(2)], timeout_s=60)
+        self.assertIn("exited code=2", str(cm.exception))
+        self.assertEqual(calls, [])
+
+    def test_log_tail_keeps_only_last_lines(self):
+        with tempfile.TemporaryDirectory() as td:
+            log = pathlib.Path(td) / "n.log"
+            log.write_text("\n".join(f"line{i}" for i in range(100)))
+            tail = cu.log_tail(log, max_lines=5)
+            self.assertEqual(tail.splitlines(),
+                             [f"line{i}" for i in range(95, 100)])
+            self.assertEqual(cu.log_tail(log.with_name("missing.log")), "")
 
 
 class SchemaAuditTests(unittest.TestCase):
