@@ -284,6 +284,29 @@ def check_batch(count, batch, tag=""):
     return None
 
 
+def reconcile_retry(count, lo, hi):
+    """Decide what a retrying ingest thread may do after a failed batch.
+
+    Precondition (the harness invariant): this thread is the only writer,
+    and the leader's row count is the exact length of the deterministic
+    prefix it holds -- verified before the retrying phase starts and kept
+    true by every batch boundary below. A failed execute is therefore
+    reconciled against the leader count, never retried blindly:
+
+    * ``count == lo`` -- the batch never landed; retrying cannot duplicate.
+    * ``count == hi`` -- the batch landed but its ack failed (e.g. an
+      ack-mode timeout after log+apply); advance without re-executing,
+      or the retry duplicates the batch.
+    * anything else -- a partial batch, a batch beyond ``hi``, or a count
+      below ``lo`` (rows lost): fail loudly instead of guessing.
+    """
+    if count == lo:
+        return "retry"
+    if count == hi:
+        return "advance"
+    return "fail"
+
+
 def monitor_status(error, alive, batches, last_batches, quiet_s, hang_after_s=20):
     """Classify a bounded ingest run (used by disk-full mode).
 
