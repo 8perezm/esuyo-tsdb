@@ -2119,15 +2119,46 @@ impl crate::Engine {
                             Ok(None) => {
                                 // Already compressed: idempotent replay
                                 // iff the live descriptor is exactly the
-                                // expected post-event descriptor.
+                                // expected post-event descriptor, or the
+                                // already-applied compress was superseded
+                                // by a later logged layout event (see
+                                // `compress_replay_accepts_superseded`):
+                                // a lagging checkpoint replays this record
+                                // against the later epoch's descriptor.
                                 let cur = handle.current_layout_desc_for_date(*date)?;
                                 if cur != *expected_desc || cur.codec_crc != *plan_id {
-                                    return Err(self.layout_mismatch(
-                                        record_seq,
-                                        &format!(
-                                            "CompressPartition replay for {table:?} at {date}: live layout {cur:?} != expected {expected_desc:?}"
-                                        ),
-                                    ));
+                                    // Re-derive only on this mismatch path
+                                    // (never on the exact/post path).
+                                    let derived = if cur.epoch > expected_desc.epoch
+                                        && cur.body_crc != expected_desc.body_crc
+                                    {
+                                        handle.disk_table_clone().and_then(|t| {
+                                            crate::partition::derive_layout_desc(
+                                                &t.partition_path_bg(*date),
+                                            )
+                                            .ok()
+                                        })
+                                    } else {
+                                        None
+                                    };
+                                    if !compress_replay_accepts_superseded(
+                                        &cur,
+                                        expected_desc,
+                                        *plan_id,
+                                        derived.as_ref(),
+                                    ) {
+                                        return Err(self.layout_mismatch(
+                                            record_seq,
+                                            &format!(
+                                                "CompressPartition replay for {table:?} at {date}: live layout {cur:?} != expected {expected_desc:?}"
+                                            ),
+                                        ));
+                                    }
+                                    eprintln!(
+                                        "[repl] CompressPartition replay for {table:?} at {date}: \
+                                         already superseded by later layout epoch {} (expected {})",
+                                        cur.epoch, expected_desc.epoch
+                                    );
                                 }
                             }
                             Ok(Some(src)) => {
@@ -6516,6 +6547,42 @@ fn slice_cell_key(slice: &ColumnSlice<'_>, row: usize) -> Result<CellKey> {
     key.ok_or_else(|| missing_cell(0, row))
 }
 
+/// True when a `CompressPartition` replay finds the live compressed
+/// generation already superseded by a later logged layout event, so
+/// the compress record itself is already applied here and must not
+/// fence. Narrow by construction: the live epoch is strictly ahead
+/// of the record's expected epoch, the payload identity is unchanged
+/// (same body rows, same parted offsets, same `codec_crc`, and the
+/// record's `plan_id` is that codec CRC), and the body CRC is either
+/// the expected content CRC (a content-preserving re-publish) or
+/// exactly the run-based CRC re-derived from the live generation
+/// (the descriptor shape a torn-seal heal over a compressed
+/// generation used to write, and compressed vacuum publishes write).
+/// Anything else — a flipped codec/parted/row count, a body CRC that
+/// is neither expected nor re-derived, an epoch that is not ahead —
+/// still fences loudly. Later records fence themselves when replay
+/// reaches them, mirroring the `SealPartition` arm's
+/// `live_epoch >= expected` rule.
+fn compress_replay_accepts_superseded(
+    cur: &crate::partition::LayoutDesc,
+    expected: &crate::partition::LayoutDesc,
+    plan_id: u32,
+    derived: Option<&crate::partition::LayoutDesc>,
+) -> bool {
+    cur.epoch > expected.epoch
+        && cur.body_rows == expected.body_rows
+        && cur.parted_crc == expected.parted_crc
+        && cur.codec_crc == expected.codec_crc
+        && plan_id == expected.codec_crc
+        && (cur.body_crc == expected.body_crc
+            || derived.is_some_and(|d| {
+                d.body_rows == cur.body_rows
+                    && d.parted_crc == cur.parted_crc
+                    && d.body_crc == cur.body_crc
+                    && d.codec_crc == cur.codec_crc
+            }))
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::mpsc;
@@ -6539,6 +6606,74 @@ mod tests {
     /// the set for the same reason: with the epoch-marker fault armed
     /// by a sibling, its marker checkpoint persists nothing.
     static CHECKPOINT_TEST_SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    /// The superseded-replay predicate accepts exactly the shapes a
+    /// later logged event can leave over an applied compress (the
+    /// legacy torn-seal-heal descriptor: epoch ahead, run-based body
+    /// CRC re-derived from the live generation; and a content-CRC
+    /// re-publish) and fences every single-field deviation from them.
+    #[test]
+    fn compress_replay_accepts_superseded_heal_shape_only() {
+        use crate::partition::LayoutDesc;
+        let expected = LayoutDesc {
+            epoch: 3,
+            body_rows: 4000,
+            parted_crc: 0x1111_2222,
+            body_crc: 0x3333_4444,
+            codec_crc: 0x5555_6666,
+        };
+        let derived_run_based = LayoutDesc {
+            epoch: 0,
+            body_rows: 4000,
+            parted_crc: 0x1111_2222,
+            body_crc: 0x7777_8888,
+            codec_crc: 0x5555_6666,
+        };
+        let heal_shape = LayoutDesc {
+            epoch: 4,
+            body_crc: 0x7777_8888,
+            ..expected
+        };
+        let mut n = 0;
+        let mut check = |cur: &LayoutDesc, plan_id: u32, derived: Option<&LayoutDesc>| {
+            n += 1;
+            compress_replay_accepts_superseded(cur, &expected, plan_id, derived)
+        };
+        // Legit supersessions.
+        assert!(check(
+            &heal_shape,
+            expected.codec_crc,
+            Some(&derived_run_based)
+        ));
+        let content_republish = LayoutDesc {
+            epoch: 5,
+            ..expected
+        };
+        assert!(check(&content_republish, expected.codec_crc, None));
+        // Hostile deviations fence.
+        let mut v = heal_shape;
+        v.codec_crc ^= 1;
+        assert!(!check(&v, expected.codec_crc, Some(&derived_run_based)));
+        let mut v = heal_shape;
+        v.parted_crc ^= 1;
+        assert!(!check(&v, expected.codec_crc, Some(&derived_run_based)));
+        let mut v = heal_shape;
+        v.body_rows += 5;
+        assert!(!check(&v, expected.codec_crc, Some(&derived_run_based)));
+        let mut v = heal_shape;
+        v.body_crc ^= 1;
+        assert!(!check(&v, expected.codec_crc, Some(&derived_run_based)));
+        let mut v = heal_shape;
+        v.epoch = 2;
+        assert!(!check(&v, expected.codec_crc, Some(&derived_run_based)));
+        assert!(!check(
+            &heal_shape,
+            expected.codec_crc ^ 1,
+            Some(&derived_run_based)
+        ));
+        assert!(!check(&heal_shape, expected.codec_crc, None));
+        assert_eq!(n, 9, "shape probes examined");
+    }
 
     /// Regression test for the finisher/barrier deadlock that hung
     /// `backup_snapshot` under snapshot load (traced cycle: a

@@ -1074,9 +1074,20 @@ pub fn seal_partition_dir(
 
 /// A fully built, not-yet-published sealed generation.
 pub(crate) struct BuiltGeneration {
-    /// Generation directory the body was read from (may later receive
-    /// late rows that must be merged as a tail).
+    /// Live generation directory the body was read from (superseded
+    /// at publish; may later receive late rows merged as a tail).
     pub source_storage: PathBuf,
+    /// Decoded raw mirror of a compressed source generation, kept
+    /// alive for tail merges and deleted when this struct drops
+    /// (publish consumes it, rebuilds drop it, recovery GCs any
+    /// `.seal-decoded-*` leftover from a hard kill). `None` for raw
+    /// sources, where `source_storage` itself is the read dir.
+    pub decoded_dir: Option<PathBuf>,
+    /// Physical rows visible in the read source at build time
+    /// (manifest rows for a compressed source). A tail merge may
+    /// never read past this from a decoded mirror: rows appended
+    /// after the mirror was taken are not in it.
+    pub source_rows: usize,
     pub tmp_dir: PathBuf,
     pub gen_name: String,
     pub body_rows: usize,
@@ -1090,6 +1101,22 @@ pub(crate) struct BuiltGeneration {
     /// Live UPDATE overlay at build time (baked into the body; GC'd
     /// at publish like `deleted`).
     pub updated: Option<std::sync::Arc<crate::partition::UpdatedState>>,
+}
+
+impl BuiltGeneration {
+    /// Directory permuted/tail reads come from: the decoded mirror
+    /// for a compressed source, the live generation otherwise.
+    pub(crate) fn read_dir(&self) -> &Path {
+        self.decoded_dir.as_deref().unwrap_or(&self.source_storage)
+    }
+}
+
+impl Drop for BuiltGeneration {
+    fn drop(&mut self) {
+        if let Some(dir) = &self.decoded_dir {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
 }
 
 /// Build the sealed generation for the first `target_rows` rows of a
@@ -1118,17 +1145,36 @@ pub(crate) fn build_sealed_generation(
     }
     let ts_def = schema.iter().find(|c| c.is_timestamp_column());
     let storage = resolve_storage_dir(root);
-    let physical = match std::fs::metadata(storage.join(&cluster_def.name)) {
-        Ok(meta) => (meta.len() / cluster_def.width() as u64) as usize,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => 0,
-        Err(e) => return Err(Error::Io(e)),
+    let gen_name = generation_name(next_generation(root));
+    // A compressed source generation has no raw column files for the
+    // streaming permute to read: materialise a decoded raw mirror
+    // (exactly like `seal_partition_dir`) and build from it. The
+    // mirror lives in `BuiltGeneration::decoded_dir`, so tail merges
+    // read the same decoded bytes the body was built from; physical
+    // rows are the manifest rows (R1), never a file length.
+    let plan = crate::partition::CompressionPlan::load(&storage, schema)?;
+    let (read_dir, decoded_dir) = match &plan {
+        Some(_) => {
+            let mirror = root.join(format!(".seal-decoded-{gen_name}"));
+            crate::compression::materialize_decoded_generation(&storage, root, schema, &mirror)?;
+            (mirror.clone(), Some(mirror))
+        }
+        None => (storage.clone(), None),
+    };
+    let physical = match &plan {
+        Some(plan) => plan.rows_usize(),
+        None => match std::fs::metadata(storage.join(&cluster_def.name)) {
+            Ok(meta) => (meta.len() / cluster_def.width() as u64) as usize,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => 0,
+            Err(e) => return Err(Error::Io(e)),
+        },
     };
     let rows = target_rows.min(physical);
     let deleted = crate::partition::load_deleted_state(root, rows as u64)?;
     let updated = crate::partition::load_updated_state(root, rows as u64, schema)?;
     let prev_layout = crate::partition::current_layout_desc(root)?;
     let (perm, offsets, num_symbols) = compute_perm_streaming(
-        &storage,
+        &read_dir,
         cluster_def,
         ts_def,
         rows,
@@ -1136,8 +1182,6 @@ pub(crate) fn build_sealed_generation(
         updated.as_deref(),
     )?;
     let body_rows = perm.len();
-
-    let gen_name = generation_name(next_generation(root));
     let tmp_dir = root.join(format!(".seal-tmp-{gen_name}"));
     if tmp_dir.exists() {
         let _ = std::fs::remove_dir_all(&tmp_dir);
@@ -1158,7 +1202,7 @@ pub(crate) fn build_sealed_generation(
             .and_then(|s| s.patches.iter().find(|p| p.name == def.name));
         if def.is_variable_numeric() {
             write_permuted_var_column(
-                &storage,
+                &read_dir,
                 def,
                 &perm,
                 &tmp_dir.join(&def.name),
@@ -1168,7 +1212,7 @@ pub(crate) fn build_sealed_generation(
             )?;
         } else {
             write_permuted_column(
-                &storage,
+                &read_dir,
                 def,
                 &perm,
                 &tmp_dir.join(&def.name),
@@ -1191,6 +1235,8 @@ pub(crate) fn build_sealed_generation(
     }
     Ok(BuiltGeneration {
         source_storage: storage,
+        decoded_dir,
+        source_rows: physical,
         tmp_dir,
         gen_name,
         body_rows,
@@ -1223,13 +1269,19 @@ pub(crate) fn merge_tail(
     from_row: usize,
     to_row: usize,
 ) -> Result<()> {
-    merge_tail_into(
-        &built.source_storage,
-        &built.tmp_dir,
-        schema,
-        from_row,
-        to_row,
-    )
+    // A decoded mirror is a snapshot: rows appended to the live
+    // generation after it was taken are not in it, and silently
+    // skipping them would lose acked rows. Refuse loudly instead;
+    // the caller's fence check rebuilds from a fresh fence (a new
+    // mirror then includes the rows, or a layout change fences).
+    if built.decoded_dir.is_some() && to_row > built.source_rows {
+        return Err(Error::CorruptColumnFile(format!(
+            "seal tail merge over a compressed source needs rows past the decoded mirror \
+             ({} > {}); rebuild required",
+            to_row, built.source_rows
+        )));
+    }
+    merge_tail_into(built.read_dir(), &built.tmp_dir, schema, from_row, to_row)
 }
 
 /// [`merge_tail`] over explicit directories (vacuum publish reuses it
@@ -1594,7 +1646,7 @@ pub(crate) fn publish_built_generation(
         date: None,
         rows: built.body_rows,
         symbols: built.num_symbols,
-        generation: built.gen_name,
+        generation: built.gen_name.clone(),
         already_sealed: false,
         elapsed_ms: 0,
     })
