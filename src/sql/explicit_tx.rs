@@ -252,6 +252,12 @@ pub(crate) struct ShadowStmtSnapshot {
     table: String,
     parts: BTreeMap<Date, Vec<MemColumn>>,
     old_bytes: u64,
+    /// Owning session, re-entered before the PK-index rebuild scan in
+    /// [`Engine::restore_shadow_stmt_snapshot`] so the scan resolves
+    /// this session's shadow (the scan's own view install keys off
+    /// the thread-local current session, which is the default id
+    /// when the restore runs outside an entered statement).
+    session_id: u64,
 }
 
 /// One savepoint's snapshot of the staging buffer: per-(table,
@@ -1065,7 +1071,11 @@ impl crate::Engine {
             st.bytes = st.bytes.saturating_add(bytes);
         }
         // Keyed shadow: build the PK index from the shadow's own rows.
+        // Enter the owning session so the rebuild scan's shadow view
+        // resolves this session's shadow (see
+        // `explicit_tx_rollback_to_savepoint`).
         if shadow.is_keyed() {
+            let _session = crate::sql::sequences::enter_session(session_id);
             let _view = install_shadow_map(Some(Arc::clone(&shadows)));
             super::keyed::rebuild_pk_index(self, &shadow);
         }
@@ -1095,6 +1105,7 @@ impl crate::Engine {
             table: key,
             parts,
             old_bytes,
+            session_id,
         })
     }
 
@@ -1103,6 +1114,13 @@ impl crate::Engine {
         if let Some(h) = handle {
             h.replace_mem_partitions(snap.parts.clone());
             if h.is_keyed() {
+                // The rebuild scan installs its own shadow view keyed
+                // by the thread-local current session; without
+                // re-entering the owning session it would scan the
+                // LIVE table and rebuild the shadow's PK index from
+                // committed rows (staged inserts lost, staged deletes
+                // resurrected in the index).
+                let _session = crate::sql::sequences::enter_session(snap.session_id);
                 let _view = install_shadow_map(Some(Arc::clone(&snap.shadows)));
                 super::keyed::rebuild_pk_index(self, &h);
             }
@@ -1230,17 +1248,47 @@ impl crate::Engine {
         };
         // Snapshot logical live counts so a later ROLLBACK can restore the
         // estimate even though non-tx UPDATE/DELETE were applied in place.
-        let mut live_at_begin = BTreeMap::new();
-        {
+        // Collect the handles under the catalog lock, then count WITHOUT
+        // holding it: `row_count_total` takes the per-table publish gate
+        // (read), while an ALTER publish holds that gate (write) across
+        // `swap_table_handle`, which takes the catalog write lock last.
+        // Holding the catalog read across the count inverted that order
+        // (catalog -> publish vs publish -> catalog) and wedged the
+        // engine when a BEGIN raced an ALTER publish.
+        let handles: Vec<(String, std::sync::Arc<crate::sql::catalog::TableHandle>)> = {
             let catalog = self
                 .catalog()
                 .read()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            for (name, handle) in catalog.iter() {
-                if !crate::sql::pg_compat::is_virtual_name(name) {
-                    live_at_begin.insert(name.clone(), handle.row_count_total());
+            catalog
+                .iter()
+                .filter(|(name, _)| !crate::sql::pg_compat::is_virtual_name(name))
+                .map(|(name, handle)| (name.clone(), std::sync::Arc::clone(handle)))
+                .collect()
+        };
+        let mut live_at_begin = BTreeMap::new();
+        for (name, handle) in handles {
+            // A swap racing the count retires the cloned handle, whose
+            // publish-gate reads then fail (count 0). Re-resolve the
+            // live handle by name and recount on it so the recorded
+            // estimate stays the live count; a table dropped in the
+            // race keeps the 0. Bounded: three attempts cover a
+            // retried swap without pinning BEGIN behind repeated DDL.
+            let mut handle = handle;
+            let mut count = 0usize;
+            for _ in 0..3 {
+                if handle.is_retired() {
+                    match self.lookup_table(&name) {
+                        Ok(fresh) => handle = fresh,
+                        Err(_) => break,
+                    }
+                }
+                count = handle.row_count_total();
+                if !handle.is_retired() {
+                    break;
                 }
             }
+            live_at_begin.insert(name, count);
         }
         let mut map = self.explicit_txs_lock();
         let st = map.entry(session_id).or_default();
@@ -1904,6 +1952,14 @@ impl crate::Engine {
         let shadows_map = Arc::clone(&st.shadows);
         drop(map);
         if !restored_shadows.is_empty() {
+            // Re-enter the owning session: the rebuild scan installs
+            // its shadow view from the thread-local current session,
+            // which is the default id on the wire session-command
+            // path, so without this the scan reads the LIVE table
+            // and the shadow's PK index is rebuilt from committed
+            // rows — staged inserts invisible to later PK checks,
+            // staged deletes still enforced.
+            let _session = crate::sql::sequences::enter_session(session_id);
             let _view = install_shadow_map(Some(shadows_map));
             for h in &restored_shadows {
                 if h.is_keyed() {
@@ -4972,6 +5028,79 @@ mod tests {
         );
     }
 
+    /// Live-count semantics under a racing ALTER swap: BEGIN clones
+    /// the handles, drops the catalog guard, then counts. If the
+    /// ALTER publish (paused at its gate via the schema_alter hook)
+    /// swaps and retires the cloned handle while the count waits on
+    /// the publish gate, the recorded count must come from the live
+    /// handle — not 0 read off the retired clone (`live_at_begin`
+    /// feeds ROLLBACK's `n_live_tup` correction). N/A deadlock-wise:
+    /// catalog stays free throughout (asserted by the schema_alter
+    /// BEGIN race test); this test pins the count value.
+    #[test]
+    fn begin_live_count_survives_concurrent_alter_swap() {
+        use std::sync::Arc;
+
+        let _serialize = crate::lock(&crate::schema_alter::ALTER_PUBLISH_PAUSE_TEST_LOCK);
+        let dir = tempfile::tempdir().expect("tx dir");
+        let engine = Arc::new(crate::Engine::open(dir.path()).expect("open"));
+        engine
+            .execute("CREATE TABLE tb (ts TIMESTAMP, n LONG)")
+            .expect("create");
+        engine
+            .execute("INSERT INTO tb VALUES ('2026-12-11 10:00:00', 1), ('2026-12-11 11:00:00', 2)")
+            .expect("insert");
+
+        crate::schema_alter::arm_alter_publish_pause_for("tb");
+        let alter_engine = Arc::clone(&engine);
+        let (alter_tx, alter_rx) = std::sync::mpsc::channel();
+        let alter_thread = std::thread::spawn(move || {
+            let r = alter_engine.execute("ALTER TABLE tb ADD COLUMN c LONG");
+            let _ = alter_tx.send(r.map(|_| ()));
+        });
+        let waited = std::time::Instant::now();
+        while !crate::schema_alter::alter_publish_pause_reached() {
+            assert!(
+                waited.elapsed() < std::time::Duration::from_secs(20),
+                "ALTER publish pause never reached"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+
+        const S: u64 = 424_243;
+        let begin_engine = Arc::clone(&engine);
+        let (begin_tx, begin_rx) = std::sync::mpsc::channel();
+        let begin_thread = std::thread::spawn(move || {
+            begin_engine.explicit_tx_begin(S);
+            let _ = begin_tx.send(());
+        });
+        // Let BEGIN clone + reach the publish-gate wait in its count.
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        crate::schema_alter::release_alter_publish_pause();
+        alter_rx
+            .recv_timeout(std::time::Duration::from_secs(20))
+            .expect("ALTER deadlocked against BEGIN")
+            .expect("alter ok");
+        begin_rx
+            .recv_timeout(std::time::Duration::from_secs(20))
+            .expect("BEGIN deadlocked against ALTER");
+        let _ = alter_thread.join();
+        let _ = begin_thread.join();
+
+        let recorded = {
+            let map = engine.explicit_txs_lock();
+            map.get(&S)
+                .and_then(|st| st.live_at_begin.get("tb").copied())
+        };
+        eprintln!("begin_live_count: live_at_begin[tb]={recorded:?} (expect Some(2))");
+        assert_eq!(
+            recorded,
+            Some(2),
+            "BEGIN live count must come from the live handle after the swap, not 0 off the retired clone"
+        );
+        engine.explicit_tx_rollback(S);
+    }
+
     /// Batched ON CONFLICT DO UPDATE (more conflicts than the
     /// batch threshold) inside an explicit-tx block on a standalone
     /// engine: the staged patches are visible in-block and vanish
@@ -5188,6 +5317,244 @@ mod tests {
             other => panic!("unexpected {other:?}"),
         };
         assert_eq!(rows, vec![vec![Some("NEWMEM".to_string())]]);
+    }
+
+    // --- In-memory shadow PK index vs savepoint rollback ---
+    //
+    // Rolling back to a savepoint restores the shadow partitions and
+    // rebuilds the shadow's PK index. The rebuild scan must read the
+    // restored SHADOW rows; rebuilding from the live table instead
+    // resurrects staged deletes in the index and drops staged
+    // inserts from it, so a later plain INSERT / ON CONFLICT in the
+    // same block wrongly refuses a freed key, or accepts/wrongly
+    // inserts a duplicate of a staged key (N>=4 interleavings).
+
+    fn mem_pk_engine() -> crate::Engine {
+        let e = crate::Engine::in_memory();
+        e.execute("CREATE TABLE t (id LONG PRIMARY KEY, v LONG)")
+            .expect("create t");
+        e.execute("INSERT INTO t VALUES (1, 10), (2, 20), (3, 30)")
+            .expect("seed t");
+        e
+    }
+
+    fn mem_rows(e: &crate::Engine, sql: &str) -> Vec<Vec<Option<String>>> {
+        select_text(e, sql)
+    }
+
+    /// DELETE, savepoint, rolled-back insert, then plain INSERT of
+    /// the deleted key must succeed (the rollback-to rebuild must
+    /// not resurrect the staged delete in the PK index).
+    #[test]
+    fn mem_pk_delete_reinsert_after_savepoint_rollback() {
+        let e = mem_pk_engine();
+        const A: u64 = 9401;
+        e.explicit_tx_begin(A);
+        e.explicit_tx_savepoint(A, "sp0").expect("sp0");
+        e.execute_in_session("DELETE FROM t WHERE id = 1", A)
+            .expect("delete 1");
+        e.explicit_tx_savepoint(A, "sp1").expect("sp1");
+        e.execute_in_session("INSERT INTO t VALUES (50, 500)", A)
+            .expect("insert 50");
+        e.explicit_tx_rollback_to_savepoint(A, "sp1")
+            .expect("rollback to sp1");
+        e.execute_in_session("INSERT INTO t VALUES (1, 999)", A)
+            .expect("re-insert of staged-deleted key after rollback-to");
+        e.explicit_tx_commit(A, None).expect("commit");
+        assert_eq!(
+            mem_rows(&e, "SELECT id, v FROM t ORDER BY id"),
+            vec![
+                vec![Some("1".into()), Some("999".into())],
+                vec![Some("2".into()), Some("20".into())],
+                vec![Some("3".into()), Some("30".into())],
+            ],
+            "committed contents (N=1 interleaving)"
+        );
+        assert_eq!(
+            mem_rows(&e, "SELECT id FROM t GROUP BY id HAVING count(*) > 1"),
+            Vec::<Vec<Option<String>>>::new(),
+            "no duplicate PK after commit"
+        );
+    }
+
+    /// INSERT, savepoint, DELETE, rollback-to: the restored staged
+    /// insert must be enforced again by a later plain INSERT and
+    /// skipped by DO NOTHING (the rollback-to rebuild must not drop
+    /// the staged insert from the PK index).
+    #[test]
+    fn mem_pk_staged_insert_enforced_after_savepoint_rollback() {
+        let e = mem_pk_engine();
+        const A: u64 = 9402;
+        e.explicit_tx_begin(A);
+        e.execute_in_session("INSERT INTO t VALUES (9, 90)", A)
+            .expect("insert 9");
+        e.explicit_tx_savepoint(A, "sp1").expect("sp1");
+        e.execute_in_session("DELETE FROM t WHERE id = 9", A)
+            .expect("delete 9");
+        e.explicit_tx_rollback_to_savepoint(A, "sp1")
+            .expect("rollback to sp1");
+        let err = e
+            .execute_in_session("INSERT INTO t VALUES (9, 91)", A)
+            .expect_err("duplicate of restored staged insert must fail");
+        assert!(
+            matches!(err, Error::UniqueViolation(_)),
+            "expected UniqueViolation (23505) at statement, got {err:?}"
+        );
+        e.explicit_tx_rollback_to_savepoint(A, "sp1")
+            .expect("rollback to sp1 clears the aborted statement");
+        let r = e
+            .execute_in_session(
+                "INSERT INTO t VALUES (9, 92) ON CONFLICT (id) DO NOTHING",
+                A,
+            )
+            .expect("DO NOTHING on restored staged insert");
+        match r {
+            crate::QueryResult::Command { rows_affected, .. } => {
+                assert_eq!(rows_affected, 0, "DO NOTHING must skip the staged key")
+            }
+            other => panic!("unexpected result {other:?}"),
+        }
+        e.explicit_tx_commit(A, None).expect("commit");
+        assert_eq!(
+            mem_rows(&e, "SELECT id, v FROM t ORDER BY id"),
+            vec![
+                vec![Some("1".into()), Some("10".into())],
+                vec![Some("2".into()), Some("20".into())],
+                vec![Some("3".into()), Some("30".into())],
+                vec![Some("9".into()), Some("90".into())],
+            ],
+            "one staged row survives, no duplicate (N=1 interleaving)"
+        );
+    }
+
+    /// Composite PK: a key inserted by an earlier upsert in the block
+    /// must be seen by a later DO NOTHING after a savepoint rollback.
+    #[test]
+    fn mem_composite_pk_upsert_seen_after_savepoint_rollback() {
+        let e = crate::Engine::in_memory();
+        e.execute("CREATE TABLE t (a LONG, b LONG, v LONG, PRIMARY KEY (a, b))")
+            .expect("create t");
+        e.execute("INSERT INTO t VALUES (1, 1, 10), (2, 2, 20)")
+            .expect("seed t");
+        const A: u64 = 9403;
+        e.explicit_tx_begin(A);
+        e.execute_in_session(
+            "INSERT INTO t VALUES (9, 9, 90) ON CONFLICT (a, b) DO UPDATE SET v = EXCLUDED.v",
+            A,
+        )
+        .expect("upsert inserts (9,9)");
+        e.explicit_tx_savepoint(A, "sp1").expect("sp1");
+        e.execute_in_session("INSERT INTO t VALUES (10, 10, 100)", A)
+            .expect("insert (10,10)");
+        e.explicit_tx_rollback_to_savepoint(A, "sp1")
+            .expect("rollback to sp1");
+        let r = e
+            .execute_in_session(
+                "INSERT INTO t VALUES (9, 9, 91) ON CONFLICT (a, b) DO NOTHING",
+                A,
+            )
+            .expect("DO NOTHING on staged upsert key");
+        match r {
+            crate::QueryResult::Command { rows_affected, .. } => {
+                assert_eq!(rows_affected, 0, "DO NOTHING must skip (9,9)")
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+        let r = e
+            .execute_in_session(
+                "INSERT INTO t VALUES (9, 9, 92) ON CONFLICT (a, b) DO UPDATE SET v = EXCLUDED.v",
+                A,
+            )
+            .expect("DO UPDATE on staged upsert key");
+        match r {
+            crate::QueryResult::Command { rows_affected, .. } => {
+                assert_eq!(rows_affected, 1, "DO UPDATE must update (9,9)")
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+        e.explicit_tx_commit(A, None).expect("commit");
+        assert_eq!(
+            mem_rows(&e, "SELECT a, b, v FROM t ORDER BY a, b"),
+            vec![
+                vec![Some("1".into()), Some("1".into()), Some("10".into())],
+                vec![Some("2".into()), Some("2".into()), Some("20".into())],
+                vec![Some("9".into()), Some("9".into()), Some("92".into())],
+            ],
+            "no duplicate composite PK, (10,10) rolled back (N=1 interleaving)"
+        );
+    }
+
+    /// A failed statement restores the shadow snapshot (statement
+    /// abort) and rebuilds its PK index; the restored staged insert
+    /// must stay enforced after a following rollback-to.
+    #[test]
+    fn mem_pk_abort_restore_keeps_staged_insert_enforced() {
+        let e = mem_pk_engine();
+        const A: u64 = 9404;
+        e.explicit_tx_begin(A);
+        e.execute_in_session("INSERT INTO t VALUES (9, 90)", A)
+            .expect("insert 9");
+        e.explicit_tx_savepoint(A, "sp0").expect("sp0");
+        let err = e
+            .execute_in_session("INSERT INTO t VALUES (9, 91)", A)
+            .expect_err("duplicate staged insert must fail");
+        assert!(
+            matches!(err, Error::UniqueViolation(_)),
+            "expected UniqueViolation (23505), got {err:?}"
+        );
+        e.explicit_tx_rollback_to_savepoint(A, "sp0")
+            .expect("rollback to sp0");
+        let r = e
+            .execute_in_session(
+                "INSERT INTO t VALUES (9, 92) ON CONFLICT (id) DO NOTHING",
+                A,
+            )
+            .expect("DO NOTHING after abort-restore + rollback-to");
+        match r {
+            crate::QueryResult::Command { rows_affected, .. } => {
+                assert_eq!(rows_affected, 0, "staged key 9 must still be taken")
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+        e.explicit_tx_commit(A, None).expect("commit");
+        assert_eq!(
+            mem_rows(&e, "SELECT id FROM t GROUP BY id HAVING count(*) > 1"),
+            Vec::<Vec<Option<String>>>::new(),
+            "no duplicate PK after commit (N=1 interleaving)"
+        );
+    }
+
+    /// Secondary UNIQUE on a shadow table: delete-then-reinsert of
+    /// the unique code inside a block, across a savepoint rollback.
+    #[test]
+    fn mem_secondary_unique_after_savepoint_rollback() {
+        let e = crate::Engine::in_memory();
+        e.execute("CREATE TABLE t (id LONG PRIMARY KEY, code LONG, v LONG)")
+            .expect("create t");
+        e.execute("CREATE UNIQUE INDEX t_code_uq ON t (code)")
+            .expect("unique index");
+        e.execute("INSERT INTO t VALUES (1, 10, 100), (2, 20, 200)")
+            .expect("seed t");
+        const A: u64 = 9405;
+        e.explicit_tx_begin(A);
+        e.execute_in_session("DELETE FROM t WHERE code = 10", A)
+            .expect("delete code 10");
+        e.explicit_tx_savepoint(A, "sp1").expect("sp1");
+        e.execute_in_session("INSERT INTO t VALUES (9, 99, 900)", A)
+            .expect("insert code 99");
+        e.explicit_tx_rollback_to_savepoint(A, "sp1")
+            .expect("rollback to sp1");
+        e.execute_in_session("INSERT INTO t VALUES (9, 10, 999)", A)
+            .expect("re-insert of staged-deleted code after rollback-to");
+        e.explicit_tx_commit(A, None).expect("commit");
+        assert_eq!(
+            mem_rows(&e, "SELECT id, code, v FROM t ORDER BY id"),
+            vec![
+                vec![Some("2".into()), Some("20".into()), Some("200".into())],
+                vec![Some("9".into()), Some("10".into()), Some("999".into())],
+            ],
+            "committed contents (N=1 interleaving)"
+        );
     }
 
     // --- Issue #125: the INSERT half of an in-block keyed upsert
