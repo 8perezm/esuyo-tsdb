@@ -2119,9 +2119,35 @@ impl crate::Engine {
                             Ok(None) => {
                                 // Already compressed: idempotent replay
                                 // iff the live descriptor is exactly the
-                                // expected post-event descriptor.
+                                // expected post-event descriptor, or a
+                                // later logged layout event already
+                                // bumped the epoch past it. The second
+                                // case is a restart replaying from a
+                                // lagged checkpoint against on-disk
+                                // state that includes the records
+                                // behind this one (a SEAL after this
+                                // COMPRESS publishes epoch+1 over the
+                                // compressed generation): the epoch
+                                // fence mirrors SealPartition's
+                                // already-published rule above, and
+                                // those later records fence themselves
+                                // when replay reaches them. At the
+                                // expected epoch itself the payload
+                                // must match exactly — same epoch with
+                                // a different codec/body is a genuinely
+                                // different layout and fences loudly.
                                 let cur = handle.current_layout_desc_for_date(*date)?;
-                                if cur != *expected_desc || cur.codec_crc != *plan_id {
+                                let exact_post = cur == *expected_desc && cur.codec_crc == *plan_id;
+                                let superseded = cur.epoch > expected_desc.epoch;
+                                if exact_post || superseded {
+                                    if superseded {
+                                        eprintln!(
+                                            "[repl] CompressPartition replay for {table:?} at {date} \
+                                             already superseded by later layout epoch {} (expected {})",
+                                            cur.epoch, expected_desc.epoch
+                                        );
+                                    }
+                                } else {
                                     return Err(self.layout_mismatch(
                                         record_seq,
                                         &format!(
@@ -2131,50 +2157,70 @@ impl crate::Engine {
                                 }
                             }
                             Ok(Some(src)) => {
-                                if src != *source_desc {
+                                // Already-applied replay over a raw live
+                                // generation: the persisted descriptor is
+                                // exactly this event's post-state (a later
+                                // ALTER flipped a rebuilt raw generation
+                                // over the compressed one without
+                                // rewriting `.layout`), or later logged
+                                // layout events bumped the epoch past it
+                                // (lagged-checkpoint restart replay; see
+                                // the `Ok(None)` arm). Same-epoch
+                                // mismatches still fence below.
+                                let already_post =
+                                    src == *expected_desc && src.codec_crc == *plan_id;
+                                let superseded = src.epoch > expected_desc.epoch;
+                                if already_post || superseded {
+                                    eprintln!(
+                                        "[repl] CompressPartition replay for {table:?} at {date} \
+                                         already applied over raw generation (live epoch {}, expected {})",
+                                        src.epoch, expected_desc.epoch
+                                    );
+                                } else if src != *source_desc {
                                     return Err(self.layout_mismatch(
                                         record_seq,
                                         &format!(
                                             "CompressPartition for {table:?} at {date}: source layout {src:?} != recorded {source_desc:?}"
                                         ),
                                     ));
-                                }
-                                let opts = crate::compression::CompressOptions {
-                                    suite: crate::compress::SuiteConfig {
-                                        suite: *suite,
-                                        ..crate::compress::DEFAULT_SUITE
-                                    },
-                                    require_closed: true,
-                                    publish_lock: Some(handle.commit_lock_arc()),
-                                };
-                                let outcome =
-                                    handle.compress_partition_date(*date, &opts).map_err(|e| {
-                                        self.layout_mismatch(
+                                } else {
+                                    let opts = crate::compression::CompressOptions {
+                                        suite: crate::compress::SuiteConfig {
+                                            suite: *suite,
+                                            ..crate::compress::DEFAULT_SUITE
+                                        },
+                                        require_closed: true,
+                                        publish_lock: Some(handle.commit_lock_arc()),
+                                    };
+                                    let outcome =
+                                        handle.compress_partition_date(*date, &opts).map_err(|e| {
+                                            self.layout_mismatch(
+                                                record_seq,
+                                                &format!(
+                                                    "CompressPartition for {table:?} at {date} failed locally: {e}"
+                                                ),
+                                            )
+                                        })?;
+                                    if outcome.codec_crc != expected_desc.codec_crc
+                                        || outcome.codec_crc != *plan_id
+                                    {
+                                        return Err(self.layout_mismatch(
                                             record_seq,
                                             &format!(
-                                                "CompressPartition for {table:?} at {date} failed locally: {e}"
+                                                "CompressPartition for {table:?} at {date}: codec_crc {:08x} != expected {:08x}",
+                                                outcome.codec_crc, expected_desc.codec_crc
                                             ),
-                                        )
-                                    })?;
-                                if outcome.codec_crc != expected_desc.codec_crc
-                                    || outcome.codec_crc != *plan_id
-                                {
-                                    return Err(self.layout_mismatch(
-                                        record_seq,
-                                        &format!(
-                                            "CompressPartition for {table:?} at {date}: codec_crc {:08x} != expected {:08x}",
-                                            outcome.codec_crc, expected_desc.codec_crc
-                                        ),
-                                    ));
-                                }
-                                let cur = handle.current_layout_desc_for_date(*date)?;
-                                if cur != *expected_desc {
-                                    return Err(self.layout_mismatch(
-                                        record_seq,
-                                        &format!(
-                                            "CompressPartition for {table:?} at {date}: published layout {cur:?} != expected {expected_desc:?}"
-                                        ),
-                                    ));
+                                        ));
+                                    }
+                                    let cur = handle.current_layout_desc_for_date(*date)?;
+                                    if cur != *expected_desc {
+                                        return Err(self.layout_mismatch(
+                                            record_seq,
+                                            &format!(
+                                                "CompressPartition for {table:?} at {date}: published layout {cur:?} != expected {expected_desc:?}"
+                                            ),
+                                        ));
+                                    }
                                 }
                             }
                             Err(e) => {
@@ -8496,5 +8542,138 @@ mod tests {
             .execute("INSERT INTO cap VALUES ('2026-01-05 11:00:00', 'CCC', 3.0)")
             .expect("insert after rollback");
         assert_eq!(handle.physical_row_count_for_date(date).expect("rows"), 3);
+    }
+
+    /// CompressPartition replay after a lagged checkpoint: the record
+    /// must accept (a) the exact post-event layout, (b) the post-event
+    /// layout persisted over a raw generation flipped by a later
+    /// ALTER, and (c) an epoch already superseded by a later logged
+    /// layout event (a SEAL after the COMPRESS bumps epoch+1 over the
+    /// compressed generation, rewriting body_crc). A same-epoch
+    /// codec mismatch and an epoch ahead of the live layout are
+    /// genuinely different layouts and must still fence.
+    #[test]
+    fn compress_replay_accepts_applied_and_superseded_but_fences_mismatch() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().to_path_buf();
+        let state = ReplState::new(
+            root.clone(),
+            ReplConfig {
+                mode: ReplMode::Manual,
+                node_id: "compress-replay-test".to_string(),
+                initial_role: Some(Role::Leader),
+                ..Default::default()
+            },
+        )
+        .expect("repl state");
+        let _ = state.set_role(Role::Leader);
+        let engine = Arc::new(
+            Engine::open_with_options(
+                &root,
+                EngineOptions {
+                    replication: Some(Arc::clone(&state)),
+                    ..Default::default()
+                },
+            )
+            .expect("engine"),
+        );
+        engine
+            .execute("CREATE TABLE cap (ts TIMESTAMP, sym SYMBOL, px DOUBLE) CLUSTER BY (sym)")
+            .expect("create");
+        engine
+            .execute(
+                "INSERT INTO cap VALUES \
+                 ('2026-01-05 09:00:00', 'AAA', 1.0), \
+                 ('2026-01-05 10:00:00', 'BBB', 2.0), \
+                 ('2026-01-06 09:00:00', 'AAA', 3.0)",
+            )
+            .expect("insert");
+        crate::bg_seal::wait_all_settled(&root);
+        crate::bg_vacuum::wait_all_settled(&root);
+
+        let date = Date::new(2026, 1, 5).expect("date");
+        let handle = engine.lookup_table("cap").expect("handle");
+        let source_desc = handle
+            .current_layout_desc_for_date(date)
+            .expect("source layout");
+        engine
+            .execute("COMPRESS TABLE cap FOR DATE '2026-01-05'")
+            .expect("compress");
+        crate::bg_seal::wait_all_settled(&root);
+        crate::bg_vacuum::wait_all_settled(&root);
+        let post = engine
+            .lookup_table("cap")
+            .expect("handle")
+            .current_layout_desc_for_date(date)
+            .expect("post layout");
+        assert_eq!(post.epoch, source_desc.epoch + 1, "compress bumps epoch");
+        assert_ne!(post.codec_crc, 0, "compress sets codec_crc");
+
+        let record = |expected_desc: crate::partition::LayoutDesc| {
+            crate::repl::RecordKind::CompressPartition {
+                table: "cap".to_string(),
+                date,
+                source_desc,
+                expected_desc,
+                suite: crate::compress::SUITE_VERSION,
+                plan_id: expected_desc.codec_crc,
+            }
+        };
+
+        // (a) Exact post-event replay over the compressed generation.
+        engine
+            .log_and_apply_locked(record(post))
+            .expect("exact post-event replay must be idempotent");
+
+        // (b) A later ALTER flips a rebuilt raw generation over the
+        // compressed one (`.layout` still names the post-event
+        // descriptor): replaying the compress record accepts it.
+        engine
+            .execute("ALTER TABLE cap ADD COLUMN zz SYMBOL DEFAULT 'ZZ1' NOT NULL")
+            .expect("alter");
+        crate::bg_seal::wait_all_settled(&root);
+        crate::bg_vacuum::wait_all_settled(&root);
+        engine
+            .log_and_apply_locked(record(post))
+            .expect("post-event layout over raw generation must replay");
+
+        // (c) A later SEAL-after-COMPRESS bumped the epoch past the
+        // record's expected epoch and rewrote body_crc (the
+        // superseded on-disk state a lagged-checkpoint restart
+        // replays against): accept, do not fail-stop.
+        let part_root = root.join("2026.01.05").join("cap");
+        let mut bumped = post;
+        bumped.epoch += 1;
+        bumped.body_crc ^= 0x9e37_79b9;
+        bumped
+            .write_atomic(&part_root)
+            .expect("write bumped layout");
+        engine
+            .log_and_apply_locked(record(post))
+            .expect("superseded-epoch replay must be idempotent");
+
+        // Negative: same epoch as live, different codec_crc — a
+        // genuinely different layout. Must fence loudly.
+        let mut bad_codec = bumped;
+        bad_codec.codec_crc ^= 1;
+        let err = engine
+            .log_and_apply_locked(record(bad_codec))
+            .expect_err("same-epoch codec mismatch must fence");
+        assert!(
+            err.to_string().contains("CompressPartition"),
+            "unexpected error: {err}"
+        );
+
+        // Negative: expected epoch ahead of the live layout — this
+        // compress never applied here. Must fence loudly.
+        let mut future = bumped;
+        future.epoch += 1;
+        let err = engine
+            .log_and_apply_locked(record(future))
+            .expect_err("epoch ahead of live layout must fence");
+        assert!(
+            err.to_string().contains("CompressPartition"),
+            "unexpected error: {err}"
+        );
     }
 }
