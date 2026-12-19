@@ -51584,6 +51584,7 @@ mod tests {
             partition_by: vec![col(0, "sym", SqlType::Symbol)],
             order_by: order.clone(),
             frame: None,
+            collect_order: Vec::new(),
             ty: SqlType::Long,
         };
         let mut perm_cache = WindowPermCache::new();
@@ -51625,6 +51626,7 @@ mod tests {
             partition_by: vec![col(0, "sym", SqlType::Symbol)],
             order_by: order,
             frame: None,
+            collect_order: Vec::new(),
             ty: SqlType::Float,
         };
         let mut perm_cache = WindowPermCache::new();
