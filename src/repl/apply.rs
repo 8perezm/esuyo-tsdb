@@ -3850,6 +3850,136 @@ impl crate::Engine {
         }
     }
 
+    /// Re-establish a materialized-view staging table that this
+    /// node's catalog no longer holds although its CREATE record
+    /// sits in the local WAL below `before_seq`.
+    ///
+    /// How the gap opens (raft restart mid-refresh): a follower
+    /// applies `CREATE_TABLE __mvstage_src_…`, is killed before the
+    /// staging `APPEND`/`MatViewPublish`, and restarts. Raft-mode
+    /// open never replays the WAL: discovery sweeps every staging
+    /// directory the persisted matview records do not name as
+    /// `current_physical` (an unsubmitted refresh build looks like
+    /// a crash orphan), so the table is neither on disk nor in the
+    /// catalog, while the persisted applied watermark already
+    /// covers its CREATE — openraft therefore never re-delivers
+    /// the CREATE, only the APPEND, which then finds no table.
+    /// With the schema epoch persisted the append was silently
+    /// dropped (the view then publishes stale contents); without
+    /// it (epoch persist lost in the set-applied/commit window)
+    /// the append fail-stopped the node as a LogGap claiming no
+    /// CREATE in the log. The WAL is the authority that proves the
+    /// lifecycle: scan it backwards from the append for the
+    /// nearest lifecycle record naming this staging table. A
+    /// CREATE (with no intervening DROP/publish/rename) rebuilds
+    /// the handle exactly as the CREATE apply does; anything else
+    /// (or no CREATE retained) falls through to the existing
+    /// unknown-table handling. Failure-path only: the hot path
+    /// never scans.
+    fn reconstruct_matview_staging_table(
+        &self,
+        table: &str,
+        before_seq: u64,
+    ) -> Option<Arc<TableHandle>> {
+        if !crate::sql::matview::is_matview_staging(table) || before_seq == 0 {
+            return None;
+        }
+        let state = self.replication()?;
+        let wal = state.wal()?;
+        let first = wal.first_seq().max(1);
+        // (seq, schema, cluster_by, primary_key) of the CREATE found.
+        type FoundCreate = (u64, Vec<crate::types::ColumnDef>, Option<String>, Vec<u32>);
+        let mut found: Option<FoundCreate> = None;
+        let mut hi = before_seq - 1;
+        'scan: while hi >= first {
+            let lo = hi.saturating_sub(511).max(first);
+            let frames = wal.read_range_raw(lo, hi).ok()?;
+            if frames.is_empty() {
+                return None;
+            }
+            for frame in frames.iter().rev() {
+                let rec = match crate::repl::log::decode_frame_bytes(frame) {
+                    Ok(Some(r)) => r,
+                    _ => return None,
+                };
+                let entries: Vec<&RecordKind> = match &rec.kind {
+                    RecordKind::Batch { entries } => entries.iter().rev().collect(),
+                    other => vec![other],
+                };
+                for entry in entries {
+                    match entry {
+                        RecordKind::CreateTable {
+                            name,
+                            schema,
+                            cluster_by,
+                            primary_key,
+                        } if name == table => {
+                            found = Some((
+                                rec.seq,
+                                schema.clone(),
+                                cluster_by.clone(),
+                                primary_key.clone(),
+                            ));
+                            break 'scan;
+                        }
+                        RecordKind::DropTable { name } if name == table => return None,
+                        RecordKind::MatViewPublish { physical, .. } if physical == table => {
+                            return None
+                        }
+                        RecordKind::RenameTable {
+                            old_name, new_name, ..
+                        } if old_name == table || new_name == table => return None,
+                        _ => {}
+                    }
+                }
+            }
+            if lo == first {
+                break;
+            }
+            hi = lo - 1;
+        }
+        let (create_seq, schema, cluster_by, primary_key) = found?;
+        let mut schema_owned = schema.clone();
+        crate::types::normalize_column_ids(&mut schema_owned);
+        let pk_names = crate::sql::keyed::primary_key_names(&schema_owned, &primary_key);
+        let handle = self
+            .make_table_handle_cluster_pk(
+                table.to_string(),
+                schema_owned.clone(),
+                cluster_by.clone(),
+                pk_names,
+            )
+            .ok()?;
+        if !self.register_table(Arc::clone(&handle)) {
+            let existing = self.lookup_table(table).ok()?;
+            return (existing.schema() == schema_owned.as_slice()).then_some(existing);
+        }
+        let _ = handle.ensure_epoch_partition();
+        if !primary_key.is_empty() {
+            if let Some(root) = self.root() {
+                let _ = crate::sql::keyed::write_primary_key_file(root, table, &primary_key);
+            }
+        }
+        // Re-commit the epoch the restart lost/swept so later
+        // dropped-table replays keep skipping correctly.
+        let _ = self.commit_schema_epochs(
+            &state,
+            &RecordKind::CreateTable {
+                name: table.to_string(),
+                schema,
+                cluster_by,
+                primary_key,
+            },
+            create_seq,
+        );
+        eprintln!(
+            "[repl] reconstructed matview staging table {table:?} from its \
+             CREATE_TABLE record at seq {create_seq} (restart orphan sweep \
+             had removed it before the APPEND at seq {before_seq} applied)"
+        );
+        self.lookup_table(table).ok().or(Some(handle))
+    }
+
     /// Positionally apply one Append. Returns the publish target
     /// `(handle, date, visible_rows)` for the caller to publish
     /// after the whole record applied (see
@@ -3867,27 +3997,30 @@ impl crate::Engine {
     ) -> Result<Option<PublishTarget>> {
         let handle = match self.lookup_table(table) {
             Ok(handle) => handle,
-            Err(_) => {
-                // A replay that reaches an Append for a table which has
-                // since been dropped is a no-op: the DROP later in the
-                // same suffix removes it again. A node that never saw
-                // the CREATE, however, must fail loudly. Only a WAL can
-                // prove the lifecycle was seen; on a stream-less engine
-                // an unknown Append is always a genuine gap (the
-                // original Append behaviour). Schema-record helpers
-                // intentionally treat no-WAL as replay, so gate here.
-                let has_wal = self
-                    .replication()
-                    .as_ref()
-                    .is_some_and(|s| s.wal().is_some());
-                if has_wal && table_lifecycle_known(self, table, 0, record_seq) {
-                    return Ok(None);
-                }
-                return Err(Error::LogGap(format!(
-                    "Append to unknown table {table:?} at {date} start_row={start_row}: \
+            Err(_) => match self.reconstruct_matview_staging_table(table, record_seq) {
+                Some(handle) => handle,
+                None => {
+                    // A replay that reaches an Append for a table which has
+                    // since been dropped is a no-op: the DROP later in the
+                    // same suffix removes it again. A node that never saw
+                    // the CREATE, however, must fail loudly. Only a WAL can
+                    // prove the lifecycle was seen; on a stream-less engine
+                    // an unknown Append is always a genuine gap (the
+                    // original Append behaviour). Schema-record helpers
+                    // intentionally treat no-WAL as replay, so gate here.
+                    let has_wal = self
+                        .replication()
+                        .as_ref()
+                        .is_some_and(|s| s.wal().is_some());
+                    if has_wal && table_lifecycle_known(self, table, 0, record_seq) {
+                        return Ok(None);
+                    }
+                    return Err(Error::LogGap(format!(
+                        "Append to unknown table {table:?} at {date} start_row={start_row}: \
                      no CREATE in this node's log"
-                )));
-            }
+                    )));
+                }
+            },
         };
         // A record at or below the applied watermark is a re-apply. A
         // stale generation (name reset later) is already skipped whole
@@ -8282,6 +8415,193 @@ mod tests {
             matches!(&err, Error::LogGap(m) if m.contains("ahead of current rows=0")),
             "expected LogGap from replay, got {err:?}"
         );
+    }
+
+    /// Regression: a raft-mode restart between a matview staging
+    /// CREATE and its APPEND leaves the staging table swept away
+    /// by discovery while the persisted applied watermark already
+    /// covers the CREATE, so openraft re-delivers only the APPEND.
+    /// The append must reconstruct the staging table from its
+    /// CREATE record in the local WAL and land its rows — with the
+    /// schema epoch persisted it previously dropped the rows
+    /// silently; with the epoch persist lost (fault-armed CREATE)
+    /// it previously fail-stopped as `LogGap … no CREATE in this
+    /// node's log`. N=4 cases: both restart variants, a genuine
+    /// no-CREATE gap (must still LogGap), and an ordinary
+    /// dropped-table append (must still skip silently).
+    #[test]
+    fn raft_restart_mid_refresh_staging_append_reconstructs_from_wal() {
+        use std::path::Path;
+
+        use crate::{ColumnData, ColumnDef, ColumnType, Error, QueryResult};
+
+        let schema = vec![
+            ColumnDef::new("ts", ColumnType::Timestamp).expect("c"),
+            ColumnDef::new("qty", ColumnType::Long).expect("c"),
+        ];
+        let date = Date::new(1970, 1, 1).expect("date");
+        let staging = "__mvstage_src_999_0";
+        let make_state = |root: &Path, node: &str| -> Arc<ReplState> {
+            ReplState::new(
+                root.to_path_buf(),
+                ReplConfig {
+                    mode: ReplMode::Raft,
+                    node_id: node.to_string(),
+                    initial_role: Some(Role::Leader),
+                    ..Default::default()
+                },
+            )
+            .expect("repl state")
+        };
+        let open_engine = |root: &Path, state: &Arc<ReplState>| -> Arc<Engine> {
+            Arc::new(
+                Engine::open_with_options(
+                    root,
+                    EngineOptions {
+                        replication: Some(Arc::clone(state)),
+                        ..Default::default()
+                    },
+                )
+                .expect("open"),
+            )
+        };
+        let create_kind = || RecordKind::CreateTable {
+            name: staging.to_string(),
+            schema: schema.clone(),
+            cluster_by: None,
+            primary_key: Vec::new(),
+        };
+        let append_kind = || RecordKind::Append {
+            table: staging.to_string(),
+            date,
+            start_row: 0,
+            columns: vec![ColumnData::Timestamp(vec![10]), ColumnData::Long(vec![7])],
+        };
+        // One restart scenario: apply CREATE (epoch commit faulted
+        // away when `fault_epoch`), checkpoint the watermark past
+        // the CREATE (as a concurrent checkpoint persisting
+        // `applied_seq` does), drop the engine (the kill), reopen
+        // in raft mode (discovery sweep, no WAL replay), then
+        // deliver only the APPEND — openraft's view, since its
+        // applied watermark already covers the CREATE. The row
+        // must land exactly once.
+        let scenario = |label: &str, fault_epoch: bool| {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let root = dir.path().to_path_buf();
+            let state = make_state(&root, "probe");
+            let engine = open_engine(&root, &state);
+            let wal = state.wal().expect("wal phase1");
+            let create = wal.append_no_wait(create_kind(), 1).expect("append create");
+            if fault_epoch {
+                set_epoch_marker_fault(true);
+            }
+            let r1 = engine.apply_log_record(&create);
+            if fault_epoch {
+                set_epoch_marker_fault(false);
+            }
+            r1.expect("phase1 create apply");
+            state.mark_synced().expect("mark synced");
+            drop(engine);
+            drop(state);
+            drop(wal);
+            let state2 = make_state(&root, "probe");
+            let engine2 = open_engine(&root, &state2);
+            assert!(
+                !engine2.table_exists(staging),
+                "{label}: discovery sweep must have removed the staging table"
+            );
+            let wal2 = state2.wal().expect("wal phase2");
+            let append = wal2
+                .append_no_wait(append_kind(), 1)
+                .expect("append append");
+            engine2
+                .apply_log_record(&append)
+                .unwrap_or_else(|e| panic!("{label}: staging append after restart failed: {e:?}"));
+            let rows = match engine2
+                .execute(&format!("SELECT qty FROM {staging}"))
+                .expect("query reconstructed staging")
+            {
+                QueryResult::Rows(rs) => rs
+                    .to_text_rows()
+                    .into_iter()
+                    .map(|r| r.into_iter().next().flatten().unwrap_or_default())
+                    .collect::<Vec<_>>(),
+                other => panic!("{label}: expected rows, got {other:?}"),
+            };
+            assert_eq!(rows, vec!["7"], "{label}: append rows must land once");
+            eprintln!("PROBE {label}: reconstructed, rows={rows:?}");
+            drop(engine2);
+            drop(state2);
+        };
+        let mut n = 0;
+        scenario("epoch-persisted", false);
+        n += 1;
+        scenario("epoch-lost", true);
+        n += 1;
+
+        // Edge 1: a staging append with no CREATE anywhere in the
+        // WAL is a genuine gap and must still fail loudly.
+        {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let root = dir.path().to_path_buf();
+            let state = make_state(&root, "probe-gap");
+            let engine = open_engine(&root, &state);
+            let wal = state.wal().expect("wal");
+            let append = wal.append_no_wait(append_kind(), 1).expect("append append");
+            let err = engine.apply_log_record(&append).expect_err("gap must fail");
+            assert!(
+                matches!(&err, Error::LogGap(m) if m.contains("no CREATE in this node's log")),
+                "expected LogGap no-CREATE, got {err:?}"
+            );
+            n += 1;
+        }
+
+        // Edge 2: an ordinary table created and dropped earlier in
+        // the log keeps the silent-skip replay behaviour (the
+        // reconstruction is staging-only).
+        {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let root = dir.path().to_path_buf();
+            let state = make_state(&root, "probe-drop");
+            let engine = open_engine(&root, &state);
+            let wal = state.wal().expect("wal");
+            let mk_append = |table: &str| RecordKind::Append {
+                table: table.to_string(),
+                date,
+                start_row: 0,
+                columns: vec![ColumnData::Timestamp(vec![10]), ColumnData::Long(vec![7])],
+            };
+            let create = wal
+                .append_no_wait(
+                    RecordKind::CreateTable {
+                        name: "ordinary_t".to_string(),
+                        schema: schema.clone(),
+                        cluster_by: None,
+                        primary_key: Vec::new(),
+                    },
+                    1,
+                )
+                .expect("append create");
+            engine.apply_log_record(&create).expect("apply create");
+            let drop = wal
+                .append_no_wait(
+                    RecordKind::DropTable {
+                        name: "ordinary_t".to_string(),
+                    },
+                    1,
+                )
+                .expect("append drop");
+            engine.apply_log_record(&drop).expect("apply drop");
+            let append = wal
+                .append_no_wait(mk_append("ordinary_t"), 1)
+                .expect("append append");
+            engine
+                .apply_log_record(&append)
+                .expect("dropped-table append must skip silently");
+            n += 1;
+        }
+        eprintln!("raft_restart_mid_refresh_staging_append_reconstructs_from_wal N={n}");
+        assert_eq!(n, 4, "every case must have run");
     }
 
     /// F-R1 kill -9 regression: a chunked DELETE's staging anchor must
