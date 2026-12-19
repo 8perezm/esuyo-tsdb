@@ -1176,3 +1176,111 @@ async fn raft_concurrent_multitable_tx_abort_does_not_deadlock() {
     pg.shutdown().await;
     cluster.stop_all().await;
 }
+
+/// Issue #125: a keyed upsert inside BEGIN ... ROLLBACK on a Raft
+/// leader must leave NO trace on any node (the diverted path on
+/// pristine main proposed an Append for the insert half at flush,
+/// so followers applied the rolled-back rows too). A COMMIT control
+/// then lands both halves identically on all three nodes.
+#[tokio::test(flavor = "multi_thread")]
+async fn raft_keyed_upsert_rollback_leaves_no_trace() {
+    let mut cluster = Cluster::start(3).await;
+    let leader_idx = cluster.wait_leader(Duration::from_secs(20)).await;
+    let leader = cluster.nodes[leader_idx].eng();
+    leader
+        .execute("CREATE TABLE kt (id LONG PRIMARY KEY, v LONG)")
+        .expect("create kt on leader");
+    leader
+        .execute("INSERT INTO kt VALUES (1, 10), (2, 20)")
+        .expect("seed kt");
+    let seed_seq = cluster.nodes[leader_idx].st().applied_seq();
+    for node in &cluster.nodes {
+        wait_seq(&node.st(), seed_seq, "kt seed");
+    }
+    let seed_rows = vec![
+        vec![Some("1".to_string()), Some("10".to_string())],
+        vec![Some("2".to_string()), Some("20".to_string())],
+    ];
+    for node in &cluster.nodes {
+        assert_eq!(
+            engine_text_rows(&node.eng(), "SELECT id, v FROM kt ORDER BY id"),
+            seed_rows,
+            "node {} seed",
+            node.id
+        );
+    }
+
+    let pg_cfg = PgConfig {
+        listen: "127.0.0.1:0".parse().expect("listen"),
+        auth: AuthMode::Trust,
+        ..Default::default()
+    };
+    let pg = pg_start(Arc::clone(&leader), pg_cfg)
+        .await
+        .expect("pg start");
+    let addr = pg.local_addr();
+    let writer = connect(addr).await;
+
+    // Rolled-back mixed upsert: update of id 1 plus inserts 3, 4.
+    exec_ok(&writer, "BEGIN").await;
+    exec_ok(
+        &writer,
+        "INSERT INTO kt VALUES (1, 111), (3, 30), (4, 40) \
+         ON CONFLICT (id) DO UPDATE SET v = EXCLUDED.v",
+    )
+    .await;
+    exec_ok(&writer, "ROLLBACK").await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    for node in &cluster.nodes {
+        assert_eq!(
+            engine_text_rows(&node.eng(), "SELECT id, v FROM kt ORDER BY id"),
+            seed_rows,
+            "node {} must be empty of rolled-back upsert rows (N=1 case)",
+            node.id
+        );
+    }
+    eprintln!("raft_keyed_upsert_rollback_leaves_no_trace rollback arm N=3 nodes");
+
+    // COMMIT control: both halves land identically everywhere.
+    exec_ok(&writer, "BEGIN").await;
+    exec_ok(
+        &writer,
+        "INSERT INTO kt VALUES (1, 111), (3, 30), (4, 40) \
+         ON CONFLICT (id) DO UPDATE SET v = EXCLUDED.v",
+    )
+    .await;
+    exec_ok(&writer, "COMMIT").await;
+    let commit_seq = cluster.nodes[leader_idx].st().applied_seq();
+    let want = vec![
+        vec![Some("1".to_string()), Some("111".to_string())],
+        vec![Some("2".to_string()), Some("20".to_string())],
+        vec![Some("3".to_string()), Some("30".to_string())],
+        vec![Some("4".to_string()), Some("40".to_string())],
+    ];
+    for node in &cluster.nodes {
+        wait_seq(&node.st(), commit_seq, "upsert commit applied");
+        assert_eq!(
+            engine_text_rows(&node.eng(), "SELECT id, v FROM kt ORDER BY id"),
+            want,
+            "node {} committed upsert (N=1 case)",
+            node.id
+        );
+    }
+
+    pg.shutdown().await;
+    cluster.stop_all().await;
+    drop(leader);
+    for node in &mut cluster.nodes {
+        node.engine.take();
+        node.state.take();
+    }
+
+    // verify-data (offline checksum audit) must be clean on every
+    // node's data dir once the engines are dropped.
+    for node in &cluster.nodes {
+        let root = node._dir.path().join("data");
+        let report = esuyo_tsdb::verify_data_dir(&root)
+            .unwrap_or_else(|e| panic!("verify-data node {}: {e}", node.id));
+        eprintln!("verify-data node {} partitions={}", node.id, report.len());
+    }
+}
