@@ -1326,6 +1326,104 @@ measure real bytes: `pg_relation_size('<index>')` (sidecar /
 and `pg_total_relation_size('<table>')` (partition-directory
 bytes, folded at plan time for literal arguments).
 
+## Materialized views: CREATE / REFRESH / DROP
+
+A materialized view stores the *result* of a query in an ordinary
+table, so reads are as fast as table scans and the defining query
+runs only when you refresh:
+
+```sql
+CREATE TABLE ticks (ts TIMESTAMP, sym SYMBOL, qty LONG) CLUSTER BY (sym);
+INSERT INTO ticks VALUES ('2026-12-11 10:15:00', 'AAA', 5);
+CREATE MATERIALIZED VIEW hourly AS
+  SELECT ts, sym, SUM(qty), COUNT(*) FROM ticks SAMPLE BY 1h;
+
+SELECT * FROM hourly;                 -- reads the stored rows
+INSERT INTO ticks VALUES ('2026-12-11 10:45:00', 'AAA', 7);
+-- hourly does NOT change yet; REFRESH recomputes + swaps in place:
+REFRESH MATERIALIZED VIEW hourly;
+```
+
+Supported forms:
+
+- `CREATE MATERIALIZED VIEW [IF NOT EXISTS] <name> AS <query>
+  [WITH [NO] DATA]` — with data by default; `WITH NO DATA`
+  creates the view unpopulated (reads then fail with PostgreSQL's
+  SQLSTATE `55000`, “has not been populated”, until the first
+  `REFRESH`).
+- `REFRESH MATERIALIZED VIEW [CONCURRENTLY] <name>
+  [WITH [NO] DATA]` — recompute and atomically swap the new
+  contents in when replacing. `CONCURRENTLY` is accepted (and
+  ignored: the swap is atomic either way, so readers always see
+  either the whole old generation or the whole new one, including
+  *during* a refresh). `WITH NO DATA` unpopulates the view.
+- `DROP MATERIALIZED VIEW [IF EXISTS] <name>[, ...] [CASCADE]`.
+- `ALTER MATERIALIZED VIEW <name> RENAME TO <new_name>` (plain
+  `ALTER TABLE <name> RENAME TO …` on a materialized view does
+  the same thing).
+
+Materialized views are read-only relations: `INSERT`, `UPDATE`,
+`DELETE`, `TRUNCATE` and `COPY … FROM` against one are refused
+with SQLSTATE `42809` (`wrong_object_type`), and `DROP TABLE`
+needs `DROP MATERIALIZED VIEW`. Dropping a *source* table that a
+matview depends on is refused with `2BP01` unless you add
+`CASCADE` (which drops the dependent views too). `ALTER TABLE`
+on the view itself is refused (only the rename above is
+supported); altering a *source* table re-validates the defining
+query — if it no longer plans, the view is marked
+stale/invalid: reads keep serving the last good contents, but
+`REFRESH` fails with a “stale/invalid” error naming the problem
+until you fix the source schema or drop and recreate the view.
+
+Catalog visibility matches PostgreSQL: rows in `pg_matviews`
+(including the `ispopulated` flag and the defining query in
+`definition`), `pg_class` rows with `relkind = 'm'`, and psql
+`\dm` lists them. One deliberate deviation: esuyo also lists
+matviews in `information_schema.tables` with
+`table_type = 'MATERIALIZED VIEW'` and `is_insertable_into =
+'NO'` (PostgreSQL omits them there).
+
+### Refresh atomicity, replication, backup
+
+A refresh builds the new contents into a staging table and
+publishes by swapping the catalog handle under the view's name,
+so a crash at any point leaves either the whole old generation
+or the whole new one — never a partial view (orphan staging
+tables are cleaned up at startup). On replicated nodes the
+*leader* computes the refresh; the results replicate as
+ordinary staging-table writes plus one publish record, and
+replicas never recompute the defining query. Snapshots and
+offline backups carry each view's definition (`.matviews/`)
+together with its data.
+
+### Incremental refresh for append-only time buckets
+
+When a view is a single-table time-bucket aggregation —
+`SAMPLE BY <interval>` (calendar-aligned, no `ALIGN TO FIRST` /
+zone) or `GROUP BY date_trunc(<unit>, <ts>)`, optionally with
+symbol keys — `REFRESH` is *incremental* as long as the source
+has only been appended to since the last refresh: per-partition
+row-count/generation watermarks prove append-only-ness, only
+the buckets that received new rows are recomputed (any
+aggregate, including `avg`, is exact because the bucket is
+recomputed from its source rows), and the rest of the stored
+result is kept verbatim. Deletes, updates, seals and `ALTER`s
+of the source move the generation fingerprint and fall back to
+a full refresh — incremental is an optimization, never a
+correctness fork. Other query shapes always full-refresh.
+
+`WITH (AUTO_REFRESH = '<interval>')` (e.g. `'1s'`, `'5m'`, `'1h'`
+on `CREATE MATERIALIZED VIEW`) requests opportunistic background
+refreshing: the check runs at statement entry on that engine —
+there is no background thread, so a view auto-refreshes only
+when statements are arriving, and checks are skipped inside
+explicit transaction blocks. Treat it as “keep it warm while
+the system is busy”, not as a scheduler; explicit `REFRESH`
+remains the guarantee. For the same reason, do not issue
+`CREATE`/`REFRESH MATERIALIZED VIEW` inside an explicit
+transaction block: the refresh publishes through the normal
+replication/apply path rather than transaction staging.
+
 ## Loading data with COPY
 
 Bulk loads use PostgreSQL `COPY` in text, CSV or binary format — over

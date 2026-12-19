@@ -709,11 +709,13 @@ fields such as `synced_seq` and `needs_snapshot`, `.seq` sequence
 high-water files, `.deleted` pointers / bitmaps and `.layout`
 descriptors, new WAL record kinds (DELETE commit 17, sequence
 allocation 18, explicit `setval` 19, compression layout event 20,
-vacuum layout event 21, UPDATE commit 22), numeric data tags (8–10) and
-the UUID column data tag 12 (replication protocol v5; older peers are
-refused at handshake), cluster generations, and Raft state. This build also
-stamps every `.schema` file with an `ESUYO-FORMAT-<n>` on-disk format
-marker; a marker this build cannot read is a hard refusal. See
+vacuum layout event 21, UPDATE commit 22, materialized-view publish/drop/
+rename 34/35/36), numeric data tags (8–10) and the UUID column data tag 12
+(replication protocol v5; older peers are refused at handshake), cluster
+generations, and Raft state. This build also stamps every `.schema` file
+with an `ESUYO-FORMAT-<n>` on-disk format marker (v3, bumped for matviews
+so a v2 binary refuses a matview-bearing directory); a marker this build
+cannot read is a hard refusal. See
 `UPGRADING.md` for the exact stop-all procedure.
 
 ### Direction of compatibility
@@ -721,7 +723,7 @@ marker; a marker this build cannot read is a hard refusal. See
 | Operation | Result |
 |---|---|
 | New binary opens an **old** data directory | **Supported.** All old spellings are read and no rewrite is performed (schema v1/v2-without-typmod, WAL frames v1/v2, old record kinds/tags, old `.repl_state` without the new fields, absent `.seq`/`.deleted`/`.layout`). Rows compare equal and the new build keeps writing. |
-| Old binary opens a **new** data directory | **Refused (no downgrade).** The v2 `.schema` format marker is not a valid column line for a v1 reader, so the table is skipped/refused rather than read with stale UPDATE values. Do not restore a new-build backup into an old build. |
+| Old binary opens a **new** data directory | **Refused (no downgrade).** The v3 `.schema` format marker (bumped for materialized views) exceeds a v1/v2 reader's maximum, so the directory is refused outright rather than silently answering `table not found: "mv"` for a view the old binary cannot decode. Do not restore a new-build backup into an old build. |
 | New leader + new follower, or old leader + old follower | **Supported** (same protocol version). |
 | Old leader + new follower | **Refused at the replication handshake** (protocol version mismatch); the reverse is refused the same way. |
 
