@@ -1873,6 +1873,81 @@ fn backup_staging_dir(dest: &Path) -> PathBuf {
     cand
 }
 
+/// Provenance marker written FIRST inside every backup staging
+/// tree this build creates. Cleanup never infers "this is one of
+/// ours" from a directory's shape: a staging sibling is swept only
+/// when its name is exactly `.<dest-name>.staging-<pid>-…` for the
+/// destination being retried, the pid in the name is dead, and the
+/// marker inside is a regular (non-symlink) file whose magic
+/// header, pid and destination all match. Anything absent or
+/// ambiguous is left untouched and the retry refuses instead —
+/// deleting a user's directory is never the price of un-wedging a
+/// retry. The marker is removed before publish, so a published
+/// backup is byte-for-byte the tree earlier builds produce (the
+/// manifest digest never covers it, and older verify/restore code
+/// never sees it).
+fn write_backup_staging_marker(staging: &Path, dest: &Path) -> OpsResult<()> {
+    use std::io::Write;
+    create_dir_0700(staging)?;
+    let dest_s: String = dest
+        .display()
+        .to_string()
+        .chars()
+        .map(|c| {
+            if c == '\n' || c == '\r' || c == '\t' {
+                '?'
+            } else {
+                c
+            }
+        })
+        .collect();
+    let body = format!(
+        "{BACKUP_STAGING_MARKER_MAGIC}\npid={}\ndest={dest_s}\n",
+        std::process::id()
+    );
+    let path = staging.join(BACKUP_STAGING_MARKER_NAME);
+    let mut f = fs::OpenOptions::new()
+        .create(true)
+        .truncate(true)
+        .write(true)
+        .open(&path)?;
+    f.write_all(body.as_bytes())?;
+    f.sync_all()?;
+    drop(f);
+    set_file_mode_0600(&path);
+    Ok(())
+}
+
+/// Whether `staging` carries a valid provenance marker for exactly
+/// `dest` and `pid` (see [`write_backup_staging_marker`]).
+fn backup_staging_marker_matches(staging: &Path, dest: &Path, pid: u64) -> bool {
+    let path = staging.join(BACKUP_STAGING_MARKER_NAME);
+    let Ok(meta) = fs::symlink_metadata(&path) else {
+        return false;
+    };
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return false;
+    }
+    let Ok(text) = fs::read_to_string(&path) else {
+        return false;
+    };
+    let mut lines = text.lines();
+    if lines.next() != Some(BACKUP_STAGING_MARKER_MAGIC) {
+        return false;
+    }
+    let mut pid_ok = false;
+    let mut dest_ok = false;
+    for line in lines {
+        if let Some(v) = line.strip_prefix("pid=") {
+            pid_ok = v.trim().parse::<u64>() == Ok(pid);
+        } else if let Some(v) = line.strip_prefix("dest=") {
+            dest_ok = v == dest.display().to_string()
+                || resolved_lexical(Path::new(v)) == resolved_lexical(dest);
+        }
+    }
+    pid_ok && dest_ok
+}
+
 /// Publish a verified staging tree onto `dest` with one rename.
 /// The caller holds the destination lock and has already verified
 /// the staging tree (manifest fsynced inside it). Precondition
@@ -1884,8 +1959,31 @@ fn backup_staging_dir(dest: &Path) -> PathBuf {
 /// rename so the published name is durable.
 fn publish_backup_staging(staging: &Path, dest: &Path) -> OpsResult<()> {
     ensure_target_available(dest)?;
-    if dest.exists() {
-        fs::remove_dir_all(dest)?;
+    // Drop the provenance marker before the rename: it exists only
+    // to prove ownership of a not-yet-published staging tree, and
+    // a published backup must keep the exact on-disk shape (and
+    // manifest digest) earlier builds produce.
+    match fs::remove_file(staging.join(BACKUP_STAGING_MARKER_NAME)) {
+        Ok(()) => {}
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(OpsError::Io(e)),
+    }
+    match fs::symlink_metadata(dest) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(invalid(format!(
+                    "target {} is a symbolic link (symlink); refusing to \
+                     replace it — choose a real directory path",
+                    dest.display()
+                )));
+            }
+            // `ensure_target_available` above passed, so this is an
+            // empty placeholder (or a lone root `.lock`) created
+            // for this run — never user data.
+            fs::remove_dir_all(dest)?;
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(OpsError::Io(e)),
     }
     fs::rename(staging, dest)?;
     if let Some(parent) = dest.parent().filter(|p| !p.as_os_str().is_empty()) {
@@ -1894,51 +1992,19 @@ fn publish_backup_staging(staging: &Path, dest: &Path) -> OpsResult<()> {
     Ok(())
 }
 
-/// Sweep a *legacy* manifest-less partial destination left by a
-/// killed pre-staging backup (which wrote `dest/data/…` directly).
-/// Only the exact recognised shape is removed: `dest` is a
-/// directory, it carries **no manifest** (a tree with a manifest is
-/// a complete or corrupt backup and is never deleted here), and
-/// every entry is the `data/` tree, a lone root `.lock`, or a
-/// manifest temp file. Anything else is left for
-/// [`ensure_target_available`] to refuse untouched. The caller must
-/// hold the destination lock, so no live backup can own the tree.
-fn sweep_legacy_partial_backup_dest(dest: &Path) {
-    let Ok(meta) = fs::metadata(dest) else {
-        return;
-    };
-    if !meta.is_dir() || dest.join(BACKUP_MANIFEST_NAME).exists() {
-        return;
-    }
-    let Ok(entries) = fs::read_dir(dest) else {
-        return;
-    };
-    let mut has_data = false;
-    for entry in entries.flatten() {
-        let name = entry.file_name();
-        let name = name.to_string_lossy();
-        if name == BACKUP_DATA_DIR {
-            if !entry.path().is_dir() {
-                return;
-            }
-            has_data = true;
-        } else if name == DATA_DIR_LOCK_NAME
-            || name.starts_with(&format!("{BACKUP_MANIFEST_NAME}.tmp-"))
-        {
-            continue;
-        } else {
-            return;
-        }
-    }
-    if has_data {
-        eprintln!(
-            "esuyo-server: removing incomplete backup left at {} (no manifest; \
-             left by a killed backup before staging publish)",
-            dest.display()
-        );
-        let _ = fs::remove_dir_all(dest);
-    }
-}
+// There is deliberately no sweep of the destination itself.
+// A pre-existing tree at the destination — a complete backup, a
+// partial tree left by a direct-write build that predates
+// staging, or a user directory that merely contains a `data/`
+// subdirectory — cannot be told apart by shape, and deleting it
+// would destroy user data. Such a destination is refused by
+// `ensure_target_available` with a message telling the user to
+// remove it themselves; the cost is one manual delete after an
+// upgrade for trees wedged by the old direct-write builds,
+// which is far cheaper than deleting a user path. Only staging
+// siblings positively provenanced by
+// `write_backup_staging_marker` are ever swept (see
+// `cleanup_orphan_backup_staging`).
 
 /// Unique suffix for temp names (manifest tmp, archive tmp): pid +
 /// wall-clock nanos + a process counter, so concurrent backups in
@@ -1977,39 +2043,57 @@ fn pid_alive(pid: u64) -> bool {
     }
 }
 
-/// Sweep orphan backup staging trees in `parent` (LOW-2): entries
-/// named `.<name>.staging-<pid>-<ts>` (written by `backup_online`)
-/// whose embedded pid is dead are leftovers of a killed backup —
-/// remove them. Live-pid (or unparseable) entries are untouched, so
-/// a concurrent process's in-flight backup is never disturbed.
-/// Best-effort: sweep failures never fail the caller's operation.
-pub fn cleanup_orphan_backup_staging(parent: &Path) {
+/// Sweep orphan backup staging trees for one destination:
+/// entries in `parent` named exactly
+/// `.<dest-name>.staging-<pid>-<suffix>` whose pid is dead AND
+/// which carry a valid provenance marker for this destination
+/// and pid (see [`write_backup_staging_marker`]) are leftovers
+/// of a killed backup — remove them. Everything else is
+/// untouched: a staging-shaped name alone proves nothing (a
+/// user's hidden directory can look like that), a marker with a
+/// missing/wrong pid or destination proves nothing, symlinked
+/// entries are never followed, and live-pid entries belong to a
+/// concurrent backup that must not be disturbed. An unswept
+/// orphan is a space leak, never a wedged destination (the
+/// destination itself stays absent), so refusing to sweep is
+/// always the safe side. Best-effort: sweep failures never fail
+/// the caller's operation. The caller must hold the destination
+/// lock.
+pub fn cleanup_orphan_backup_staging(parent: &Path, dest: &Path) {
+    let dest_name = dest
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "backup".to_string());
+    let prefix = format!(".{dest_name}.staging-");
     let Ok(entries) = fs::read_dir(parent) else {
         return;
     };
     for entry in entries.flatten() {
         let name = entry.file_name().to_string_lossy().into_owned();
-        let Some(rest) = name.strip_prefix('.') else {
+        let Some(rest) = name.strip_prefix(&prefix) else {
             continue;
         };
-        let Some(idx) = rest.find(".staging-") else {
-            continue;
-        };
-        let pid_s = &rest[idx + ".staging-".len()..];
-        let pid_digits: String = pid_s.chars().take_while(|c| c.is_ascii_digit()).collect();
-        if pid_digits.is_empty() {
+        let pid_digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+        if pid_digits.is_empty() || !rest[pid_digits.len()..].starts_with('-') {
             continue;
         }
         let Ok(pid) = pid_digits.parse::<u64>() else {
             continue;
         };
-        if pid_alive(pid) {
+        if pid == 0 || pid == u64::from(std::process::id()) || pid_alive(pid) {
             continue;
         }
         let path = entry.path();
-        if path.is_dir() {
-            let _ = fs::remove_dir_all(&path);
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            continue;
         }
+        if !backup_staging_marker_matches(&path, dest, pid) {
+            continue;
+        }
+        let _ = fs::remove_dir_all(&path);
     }
 }
 
@@ -2085,6 +2169,12 @@ const DATA_DIR_LOCK_NAME: &str = ".lock";
 
 /// Manifest file name at the root of a backup directory.
 pub const BACKUP_MANIFEST_NAME: &str = ".esuyo-backup-manifest";
+/// Provenance marker file name at the root of a backup staging
+/// tree (written first, removed before publish; never part of a
+/// published backup). See `write_backup_staging_marker`.
+pub const BACKUP_STAGING_MARKER_NAME: &str = ".esuyo-backup-in-progress";
+/// Magic first line of the staging provenance marker.
+const BACKUP_STAGING_MARKER_MAGIC: &str = "esuyo-backup-in-progress\t1";
 /// Subdirectory of a backup directory holding the copied tree.
 pub const BACKUP_DATA_DIR: &str = "data";
 
@@ -2323,7 +2413,9 @@ fn is_root_lock_file(path: &Path) -> bool {
     path.file_name()
         .map(|n| n == DATA_DIR_LOCK_NAME)
         .unwrap_or(false)
-        && path.is_file()
+        && fs::symlink_metadata(path)
+            .map(|m| m.is_file() && !m.file_type().is_symlink())
+            .unwrap_or(false)
 }
 
 /// Refuse a target that exists and is not an empty directory. A
@@ -2332,8 +2424,19 @@ fn is_root_lock_file(path: &Path) -> bool {
 /// lets the post-lock re-check pass over the lock file the offline
 /// run itself just created).
 fn ensure_target_available(dest: &Path) -> OpsResult<()> {
-    match fs::metadata(dest) {
+    // `symlink_metadata`, never `metadata`: a symlink destination
+    // must be refused as a symlink, not silently followed (and
+    // certainly never unlinked/replaced over the user's tree).
+    match fs::symlink_metadata(dest) {
         Ok(m) => {
+            if m.file_type().is_symlink() {
+                return Err(invalid(format!(
+                    "target {} is a symbolic link (symlink); refusing to \
+                     use it as a backup or restore destination — choose a \
+                     real directory path",
+                    dest.display()
+                )));
+            }
             if !m.is_dir() {
                 return Err(invalid(format!(
                     "target {} exists and is not a directory",
@@ -2346,7 +2449,10 @@ fn ensure_target_available(dest: &Path) -> OpsResult<()> {
                     continue;
                 }
                 return Err(invalid(format!(
-                    "refusing to overwrite non-empty target {}",
+                    "refusing to overwrite non-empty target {}: remove it \
+                     yourself if it is an incomplete backup or a directory \
+                     you no longer need — a backup never deletes a \
+                     pre-existing destination",
                     dest.display()
                 )));
             }
@@ -3263,13 +3369,18 @@ pub fn backup_data_dir_allow_corrupt(
     // Exclusive destination lock (in-process + cross-process):
     // a concurrent backup to this destination is refused here.
     let _dest_lock = lock_backup_dest(dest)?;
-    if let Some(parent) = dest.parent().filter(|p| !p.as_os_str().is_empty()) {
-        cleanup_orphan_backup_staging(parent);
+    // Sweep only positively-provenanced staging siblings of this
+    // exact destination (dead pid + valid marker; see
+    // `cleanup_orphan_backup_staging`). The destination itself is
+    // never swept: a pre-existing tree there is refused below,
+    // untouched, whatever its shape.
+    {
+        let parent = dest
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        cleanup_orphan_backup_staging(parent, dest);
     }
-    // A killed pre-staging run may have left a manifest-less partial
-    // tree at the destination itself; sweep that exact shape (under
-    // the lock just taken) so the retry is not wedged forever.
-    sweep_legacy_partial_backup_dest(dest);
     ensure_target_available(dest)?;
     // Hold the source lock for the whole run (refuses while a
     // server holds it); taken only after the cheap refusals above
@@ -3388,6 +3499,9 @@ pub fn backup_data_dir_allow_corrupt(
     // sibling the next run sweeps. Disarmed only after the verified
     // staging tree is renamed onto the destination.
     let staging = backup_staging_dir(dest);
+    // Provenance first: if this run is killed, the marker is what
+    // lets a retry sweep this staging tree — and only this tree.
+    write_backup_staging_marker(&staging, dest)?;
     let mut partial_guard = PartialDestGuard::new(&staging);
     let data_root = staging.join(BACKUP_DATA_DIR);
     create_dir_0700(&data_root)?;
@@ -4810,10 +4924,16 @@ pub fn backup_online(
     // from another process — is refused here, so this run's failure
     // cleanup can never delete a sibling's completed backup.
     let _dest_lock = lock_backup_dest(dest)?;
-    if let Some(parent) = dest.parent().filter(|p| !p.as_os_str().is_empty()) {
-        cleanup_orphan_backup_staging(parent);
+    // Sweep only positively-provenanced staging siblings of this
+    // exact destination; the destination itself is never swept
+    // (see the offline path).
+    {
+        let parent = dest
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        cleanup_orphan_backup_staging(parent, dest);
     }
-    sweep_legacy_partial_backup_dest(dest);
     ensure_target_available(dest)?;
 
     // Resolve + verify the incremental parent up front (broken
@@ -4843,6 +4963,11 @@ pub fn backup_online(
     // partial tree at the destination that wedges every retry.
     let staging = backup_staging_dir(dest);
     let publish = backup_staging_dir(dest);
+    // Provenance first, in both staging trees: if this server is
+    // killed mid-backup, the markers are what let a retry sweep
+    // exactly these trees — and nothing else in the parent.
+    write_backup_staging_marker(&staging, dest)?;
+    write_backup_staging_marker(&publish, dest)?;
     let mut publish_guard = PartialDestGuard::new(&publish);
 
     let inner = (|| -> OpsResult<BackupReport> {
@@ -4865,6 +4990,13 @@ pub fn backup_online(
                     crate::Error::Io(ioe) => OpsError::Io(ioe),
                     other => invalid(format!("online backup snapshot failed: {other}")),
                 })?;
+        // The snapshot staging marker has done its job (it proves
+        // ownership only while the capture is in flight, when a
+        // kill would orphan the tree); remove it before this tree
+        // is scanned/opened as a data tree. A kill after this
+        // point leaks the staging tree instead of sweeping it —
+        // safe, and the destination is never wedged either way.
+        let _ = fs::remove_file(staging.join(BACKUP_STAGING_MARKER_NAME));
         sync_tree_files(&staging)?;
         tighten_tree_modes(&staging);
 
@@ -5941,32 +6073,70 @@ mod tests {
         assert!(restore_backup(&backup, &target).is_ok());
     }
 
-    /// Killed-backup retry: a destination left
-    /// manifest-less by a killed backup must not wedge retries.
-    /// Covers the legacy direct-write partial shape (`dest/data/…`
-    /// with no manifest), a complete backup (never deleted: retry
-    /// refuses, manifest byte-identical), unrelated junk (refused,
-    /// untouched), and dead-pid staging siblings (swept) vs
-    /// live-pid staging siblings (untouched).
+    /// Killed-backup retry must never delete anything that is
+    /// not positively provenanced as this build's own staging.
+    /// Covers: a user directory holding only `data/` (with and
+    /// without a root `.lock`) refused byte-identical; the legacy
+    /// direct-write partial shape at the destination refused (it
+    /// cannot be told from user data — the user removes it);
+    /// a complete backup (never deleted: retry refuses, manifest
+    /// byte-identical); unrelated junk (refused, untouched); a
+    /// symlink destination (refused, link and target intact);
+    /// a stale destination lock file beside an absent destination
+    /// (does not wedge); dead-pid staging siblings WITH a valid
+    /// marker (swept) vs without a marker, with a mismatched
+    /// marker, for a different destination, or with a live pid
+    /// (all untouched).
     #[test]
-    fn backup_retry_sweeps_legacy_partial_but_never_complete_or_junk() {
+    fn backup_retry_never_deletes_unprovenanced_and_sweeps_only_marked_staging() {
         let tmp = tempfile::tempdir().unwrap();
         let src = tmp.path().join("data");
         fs::create_dir_all(&src).unwrap();
         write_tree(&src);
 
-        // Legacy partial: dest/data tree, no manifest (as a killed
-        // pre-staging run left it). Retry succeeds without any
-        // manual deletion and the result verifies.
-        let dest = tmp.path().join("bk-legacy");
-        fs::create_dir_all(dest.join(BACKUP_DATA_DIR).join("2026.12.11/trades")).unwrap();
+        // User directory holding only data/ (exactly the shape a
+        // manifest-less partial backup has): refused, and every
+        // byte survives. Shape is not provenance.
+        let user = tmp.path().join("bk-user");
+        fs::create_dir_all(user.join(BACKUP_DATA_DIR).join("2026.12.11/trades")).unwrap();
         fs::write(
-            dest.join(BACKUP_DATA_DIR).join("2026.12.11/trades/px"),
-            b"partial",
+            user.join(BACKUP_DATA_DIR).join("2026.12.11/trades/px"),
+            b"my important user data",
         )
         .unwrap();
-        backup_data_dir(&src, &dest).expect("retry over legacy partial must succeed");
-        assert!(verify_backup(&dest).is_ok(), "retried backup must verify");
+        let err = backup_data_dir(&src, &user).unwrap_err();
+        assert!(err.to_string().contains("non-empty"), "{err}");
+        assert!(err.to_string().contains("remove it"), "{err}");
+        assert_eq!(
+            fs::read(user.join(BACKUP_DATA_DIR).join("2026.12.11/trades/px")).unwrap(),
+            b"my important user data",
+            "a user directory must never be deleted by a backup attempt"
+        );
+        assert!(!user.join(BACKUP_MANIFEST_NAME).exists());
+
+        // Same, plus a root .lock: still refused, still intact.
+        let user_lock = tmp.path().join("bk-user-lock");
+        fs::create_dir_all(user_lock.join(BACKUP_DATA_DIR)).unwrap();
+        fs::write(
+            user_lock.join(BACKUP_DATA_DIR).join("report.txt"),
+            b"report",
+        )
+        .unwrap();
+        fs::write(user_lock.join(DATA_DIR_LOCK_NAME), b"my app lock").unwrap();
+        let err = backup_data_dir(&src, &user_lock).unwrap_err();
+        assert!(err.to_string().contains("non-empty"), "{err}");
+        assert_eq!(
+            fs::read(user_lock.join(BACKUP_DATA_DIR).join("report.txt")).unwrap(),
+            b"report"
+        );
+
+        // A real complete backup, for the kept-complete check.
+        let dest = tmp.path().join("bk-complete");
+        backup_data_dir(&src, &dest).expect("backup to a fresh destination");
+        assert!(
+            !dest.join(BACKUP_STAGING_MARKER_NAME).exists(),
+            "the staging marker must not survive into a published backup"
+        );
 
         // Complete backup: retry refuses and deletes nothing.
         let before = fs::read(dest.join(BACKUP_MANIFEST_NAME)).unwrap();
@@ -5990,21 +6160,104 @@ mod tests {
 
         #[cfg(unix)]
         {
-            // Dead-pid staging sibling: swept by the retry.
+            // Symlink destination: refused as a symlink; the link
+            // and the target tree survive byte-identical.
+            let real = tmp.path().join("bk-link-real");
+            fs::create_dir_all(real.join(BACKUP_DATA_DIR)).unwrap();
+            fs::write(real.join(BACKUP_DATA_DIR).join("keep.txt"), b"keep me").unwrap();
+            let link = tmp.path().join("bk-link");
+            std::os::unix::fs::symlink(&real, &link).unwrap();
+            let err = backup_data_dir(&src, &link).unwrap_err();
+            assert!(err.to_string().contains("symlink"), "{err}");
+            assert!(link.symlink_metadata().unwrap().file_type().is_symlink());
+            assert_eq!(
+                fs::read(real.join(BACKUP_DATA_DIR).join("keep.txt")).unwrap(),
+                b"keep me"
+            );
+            assert!(!real.join(BACKUP_MANIFEST_NAME).exists());
+
+            // Stale lock file beside an absent destination: the
+            // flock is free, so the backup succeeds (a stale lock
+            // file alone never wedges a retry).
+            let dest_stale = tmp.path().join("bk-stale");
+            fs::write(tmp.path().join(".bk-stale.backup-lock"), b"stale lock\n").unwrap();
+            backup_data_dir(&src, &dest_stale).expect("backup beside a stale lock file");
+            assert!(verify_backup(&dest_stale).is_ok());
+
+            // Dead-pid staging sibling WITH a valid marker for
+            // this exact destination: swept by the retry (this
+            // is the killed-run wedge fix).
+            let dest_dead = tmp.path().join("bk-dead");
             let dead = tmp.path().join(".bk-dead.staging-9999999999-1");
             fs::create_dir_all(&dead).unwrap();
             fs::write(dead.join("junk"), b"x").unwrap();
-            let dest_dead = tmp.path().join("bk-dead");
-            backup_data_dir(&src, &dest_dead).expect("backup with dead staging sibling");
-            assert!(!dead.exists(), "dead-pid staging must be swept");
+            fs::write(
+                dead.join(BACKUP_STAGING_MARKER_NAME),
+                format!(
+                    "{BACKUP_STAGING_MARKER_MAGIC}\npid=9999999999\ndest={}\n",
+                    dest_dead.display()
+                ),
+            )
+            .unwrap();
+            backup_data_dir(&src, &dest_dead).expect("backup with marked dead staging sibling");
+            assert!(!dead.exists(), "marked dead-pid staging must be swept");
             assert!(verify_backup(&dest_dead).is_ok());
 
-            // Live-pid staging sibling (this process): untouched.
+            // Dead-pid staging-shaped directory WITHOUT a marker:
+            // a user's hidden directory that merely looks like
+            // staging. Untouched, and the backup still succeeds.
+            let unmarked = tmp.path().join(".bk-unmarked.staging-9999999999-1");
+            fs::create_dir_all(&unmarked).unwrap();
+            fs::write(unmarked.join("precious.txt"), b"do not delete").unwrap();
+            let dest_unmarked = tmp.path().join("bk-unmarked");
+            backup_data_dir(&src, &dest_unmarked)
+                .expect("backup beside unmarked staging lookalike");
+            assert_eq!(
+                fs::read(unmarked.join("precious.txt")).unwrap(),
+                b"do not delete",
+                "an unmarked staging-shaped directory must never be swept"
+            );
+            assert!(!dest_unmarked.join(BACKUP_STAGING_MARKER_NAME).exists());
+            let _ = fs::remove_dir_all(&unmarked);
+
+            // Marker present but naming a different pid: ambiguous
+            // provenance, never swept.
+            let wrong_pid = tmp.path().join(".bk-wrongpid.staging-9999999999-1");
+            fs::create_dir_all(&wrong_pid).unwrap();
+            fs::write(wrong_pid.join("precious.txt"), b"do not delete").unwrap();
+            fs::write(
+                wrong_pid.join(BACKUP_STAGING_MARKER_NAME),
+                format!(
+                    "{BACKUP_STAGING_MARKER_MAGIC}\npid=12345\ndest={}\n",
+                    tmp.path().join("bk-wrongpid").display()
+                ),
+            )
+            .unwrap();
+            let dest_wrong = tmp.path().join("bk-wrongpid");
+            backup_data_dir(&src, &dest_wrong).expect("backup beside mismarked staging lookalike");
+            assert_eq!(
+                fs::read(wrong_pid.join("precious.txt")).unwrap(),
+                b"do not delete",
+                "a marker whose pid does not match the staging name must not be swept"
+            );
+            let _ = fs::remove_dir_all(&wrong_pid);
+
+            // Live-pid staging sibling (this process), even with a
+            // valid marker: untouched.
             let live = tmp
                 .path()
                 .join(format!(".bk-live.staging-{}-1", std::process::id()));
             fs::create_dir_all(&live).unwrap();
             fs::write(live.join("junk"), b"x").unwrap();
+            fs::write(
+                live.join(BACKUP_STAGING_MARKER_NAME),
+                format!(
+                    "{BACKUP_STAGING_MARKER_MAGIC}\npid={}\ndest={}\n",
+                    std::process::id(),
+                    tmp.path().join("bk-live").display()
+                ),
+            )
+            .unwrap();
             let dest_live = tmp.path().join("bk-live");
             backup_data_dir(&src, &dest_live).expect("backup beside live staging");
             assert!(

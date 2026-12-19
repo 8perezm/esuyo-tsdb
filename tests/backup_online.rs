@@ -21,6 +21,7 @@ use esuyo_tsdb::ops::{
     archive_wal_segments, archive_wal_segments_with_lineage, backup_online,
     cleanup_orphan_backup_staging, crc32c, restore_backup, restore_backup_until, verify_backup,
     verify_backup_deep, OnlineBackupOptions, BACKUP_DATA_DIR, BACKUP_MANIFEST_NAME,
+    BACKUP_STAGING_MARKER_NAME,
 };
 use esuyo_tsdb::{Engine, EngineOptions, QueryResult, ReplConfig, ReplMode, ReplState, Role};
 
@@ -1410,24 +1411,44 @@ fn online_backup_verify_integrity_and_legacy_downgrade() {
     assert_eq!(t_rows(&engine).len(), 3);
 }
 
-/// LOW-2: orphan staging trees from a dead pid are swept; a live
-/// pid's staging is untouched.
+/// LOW-2: orphan staging trees from a dead pid are swept only
+/// when they carry this build's provenance marker for the exact
+/// destination; a live pid's staging and an unmarked staging-
+/// shaped directory are untouched.
 #[cfg(unix)]
 #[test]
 fn low2_orphan_staging_sweep_removes_dead_keeps_live() {
     let tmp = tempfile::tempdir().expect("tempdir");
     let parent = tmp.path().to_path_buf();
+    let dest = parent.join("bk");
     let dead = parent.join(".bk.staging-999999999-1712345678");
     fs::create_dir_all(&dead).expect("dead staging");
     fs::write(dead.join("junk"), b"x").expect("junk");
+    fs::write(
+        dead.join(BACKUP_STAGING_MARKER_NAME),
+        format!(
+            "esuyo-backup-in-progress\t1\npid=999999999\ndest={}\n",
+            dest.display()
+        ),
+    )
+    .expect("dead staging marker");
     let live = parent.join(format!(".bk.staging-{}-1712345678", std::process::id()));
     fs::create_dir_all(&live).expect("live staging");
     fs::write(live.join("junk"), b"x").expect("junk");
+    // Same dead-pid shape, no marker: not provenanced, never swept.
+    let unmarked = parent.join(".bk.staging-999999998-1712345678");
+    fs::create_dir_all(&unmarked).expect("unmarked staging lookalike");
+    fs::write(unmarked.join("precious.txt"), b"do not delete").expect("precious");
 
-    cleanup_orphan_backup_staging(&parent);
+    cleanup_orphan_backup_staging(&parent, &dest);
 
-    assert!(!dead.exists(), "dead-pid staging must be swept");
+    assert!(!dead.exists(), "marked dead-pid staging must be swept");
     assert!(live.exists(), "live-pid staging must be untouched");
+    assert_eq!(
+        fs::read(unmarked.join("precious.txt")).expect("unmarked staging intact"),
+        b"do not delete",
+        "an unmarked staging-shaped directory must never be swept"
+    );
 }
 
 /// LOW-3: backup trees are tightened to 0700 dirs / 0600 files

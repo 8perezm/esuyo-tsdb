@@ -3283,9 +3283,14 @@ mid-run publishes nothing (it is built in a hidden staging
 directory, the manifest written last and fsynced there, and the
 finished tree renamed onto the destination): the destination
 stays absent/empty, never mistaken for a complete backup, and a
-retry to the same destination succeeds without manual cleanup.
-A destination that already holds a complete backup is refused
-and left byte-identical. For a whole Raft cluster, back up/restore all nodes
+retry to the same destination succeeds without manual cleanup
+(the retry sweeps only its own provenanced, dead-pid staging
+tree — never a directory identified by shape alone). Any
+pre-existing destination tree is refused and left
+byte-identical, including one holding a complete backup or a
+user directory that merely contains a `data/` subdirectory;
+the error tells you to remove it yourself. A symlink
+destination is refused as a symlink, never replaced. For a whole Raft cluster, back up/restore all nodes
 while stopped — restoring one node beside its live original
 duplicates identity/state lineage. To rebuild *one* member of a
 live cluster from an online backup, restore it into that node's

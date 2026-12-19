@@ -191,18 +191,32 @@ hidden staging sibling (`<dest-parent>/.<dest-name>.staging-<pid>-…`),
 write the manifest there last (after every data file was fsynced),
 verify the staging tree, and only then publish it onto the
 destination with one atomic rename — the manifest *at the
-destination* is the completion marker. A backup killed mid-run
-therefore leaves the destination absent or empty (never a
-half-written tree that looks like a backup), and the next run to
-that destination — holding the destination lock — sweeps the
-dead-pid staging sibling and succeeds: no manual deletion is
-needed. A manifest-less partial tree in the exact legacy shape
-(`<dest>/data/…` with no manifest, left by an older build that
-wrote the destination directly) is likewise swept on retry. A
-destination that carries a manifest is a complete (or corrupt)
-backup and is **never** deleted by a retry: the retry refuses it
-as a non-empty target and the tree is left byte-identical —
-verify it, restore from it, or remove it yourself.
+destination* is the completion marker. Each staging tree first
+gets a small provenance marker file (`.esuyo-backup-in-progress`,
+naming the pid and the exact destination; it is removed before
+the publish rename, so a published backup keeps its usual shape
+and manifest digest). A backup killed mid-run therefore leaves
+the destination absent or empty (never a half-written tree that
+looks like a backup), and the next run to that destination —
+holding the destination lock — sweeps only a staging sibling
+that is positively provenanced: exactly
+`.<dest-name>.staging-<dead-pid>-…` in the destination's parent,
+not a symlink, carrying a valid marker for this destination and
+pid. It then succeeds: no manual deletion is needed. Cleanup
+never infers ownership from a directory's shape, and the
+destination itself is never swept: any pre-existing tree at the
+destination — a complete backup, a manifest-less partial tree
+left by an older direct-write build, or an ordinary user
+directory that merely contains a `data/` subdirectory — is
+refused as a non-empty target and left byte-identical, with an
+error telling you to remove it yourself if you no longer need
+it. (That one manual delete after an upgrade is the price for
+trees wedged by the old direct-write builds; it is far cheaper
+than ever deleting a user path.) A symlink destination is
+likewise refused as a symlink — never followed, unlinked, or
+replaced. A destination that carries a manifest is a complete
+(or corrupt) backup: verify it, restore from it, or remove it
+yourself.
 In SQL directly:
 
 ```sql
@@ -447,9 +461,13 @@ Guarantees:
   untouched — then copies and re-verifies the restored tree
   (`RESTORE files=N bytes=M dest=...`).
 - Both refuse a destination/target that exists and is non-empty
-  (backup destination included), refuse source/destination overlap
+  (backup destination included), refuse a symlink
+  destination/target (checked with `symlink_metadata`, never
+  followed or replaced), refuse source/destination overlap
   (one inside the other), and refuse symlink/special files in the
-  source tree.
+  source tree. A refused non-empty target is left byte-identical;
+  the error names the directory and tells you to remove it
+  yourself if it is an incomplete backup left by an older build.
 - `backup` holds the **source** data-directory lock for the whole
   run and `restore` holds the **target's**, so both refuse —
   exit 1, "… is locked by another process …; stop the running
@@ -785,10 +803,15 @@ wrong, and the destination itself is only ever replaced by the
 single publish rename of a verified tree. Orphan staging trees
 left by a killed backup (`<dest-parent>/.<name>.staging-<pid>-…`,
 both the snapshot-capture and the publish staging trees) are
-swept on the next backup to that destination when their pid is
-dead; a manifest-less legacy partial tree at the destination
-(`<dest>/data/…`, no manifest) is swept the same way, while a
-destination carrying a manifest is never deleted. The offline
+swept on the next backup to that destination only when their pid
+is dead and they carry the provenance marker this build writes
+first into every staging tree; anything else in the parent —
+including a hidden directory that merely has a staging-like
+name — is left untouched. The destination itself is never
+swept or deleted: a pre-existing tree there (complete backup,
+legacy manifest-less partial, or user data) is refused
+byte-identical, and a symlink destination is refused as a
+symlink. The offline
 path is unchanged and
 still requires a stopped directory (data-dir lock enforced);
 restore/verify accept v1 (offline), v2 and v3
