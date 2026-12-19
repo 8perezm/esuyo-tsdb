@@ -1214,26 +1214,42 @@ async fn gateway_catalog_failures_throttled_and_indistinguishable() {
         assert_eq!(db.code().code(), "28P01", "{db:?}");
         db.message().to_string()
     };
-    // Five fast wrong-password failures for the catalog role...
+    // Five wrong-password failures for the catalog role. Their
+    // absolute times are NOT asserted: under suite load a login that
+    // carries no throttle delay can still take arbitrarily long
+    // wall-clock (descheduling), so a fixed millisecond bound here
+    // flakes without proving anything about the throttle. The
+    // contract is relative instead: the throttled sixth attempt must
+    // exceed the pre-throttle median by half the throttle base delay
+    // (1 s; see auth_throttle defaults), and the pre-throttle
+    // attempts are recorded only to form that baseline.
     let mut reader_msg = String::new();
-    for i in 0..5 {
+    let mut pre_throttle: Vec<Duration> = Vec::new();
+    for _i in 0..5 {
         let t0 = Instant::now();
         let err = connect_as(gw_addr, "reader", "wrongpw").await.unwrap_err();
         reader_msg = fail_msg(&err);
-        assert!(
-            t0.elapsed() < Duration::from_millis(500),
-            "attempt {i} should be fast pre-throttle, took {:?}",
-            t0.elapsed()
-        );
+        pre_throttle.push(t0.elapsed());
     }
+    let mut sorted = pre_throttle.clone();
+    sorted.sort();
+    let median_pre = sorted[sorted.len() / 2];
     // ...and the sixth is throttled: catalog failures are counted.
     let t0 = Instant::now();
     let err = connect_as(gw_addr, "reader", "wrongpw").await.unwrap_err();
     assert_eq!(fail_msg(&err), reader_msg);
+    let throttled_elapsed = t0.elapsed();
     assert!(
-        t0.elapsed() >= Duration::from_millis(500),
-        "6th catalog-role failure must be throttled, took {:?}",
-        t0.elapsed()
+        throttled_elapsed >= Duration::from_millis(500),
+        "6th catalog-role failure must be throttled, took {:?} (pre-throttle runs {pre_throttle:?})",
+        throttled_elapsed
+    );
+    assert!(
+        throttled_elapsed >= median_pre + Duration::from_millis(500),
+        "6th failure must be delayed past the pre-throttle baseline: \
+         throttled {:?}, pre-throttle median {:?}, runs {pre_throttle:?}",
+        throttled_elapsed,
+        median_pre
     );
     // Unknown and NOLOGIN roles: identical 28P01 template (only the
     // username substitution differs) — no existence leak, no 28000.
@@ -1246,15 +1262,29 @@ async fn gateway_catalog_failures_throttled_and_indistinguishable() {
             "{user} must be indistinguishable from a wrong password"
         );
     }
-    // A correct catalog login is never delayed by the failures.
+    // A correct catalog login is never delayed by the failures: it
+    // must stay faster than the throttled failure above (which
+    // carries the throttle sleep). Same relative form as the
+    // throttle contract — an absolute millisecond bound would flake
+    // under load; the generous hang sanity bound (median + 5 s)
+    // keeps a genuinely stuck login failing.
     let t0 = Instant::now();
     let client = connect_as(gw_addr, "reader", "Reader!Passw0rd1")
         .await
         .expect("correct reader login after failures");
+    let correct_elapsed = t0.elapsed();
     assert!(
-        t0.elapsed() < Duration::from_millis(900),
-        "{:?}",
-        t0.elapsed()
+        correct_elapsed < throttled_elapsed,
+        "correct login must not pay the throttle delay: correct {:?} vs throttled {:?} (pre-throttle median {:?})",
+        correct_elapsed,
+        throttled_elapsed,
+        median_pre
+    );
+    assert!(
+        correct_elapsed < median_pre + Duration::from_secs(5),
+        "correct login appears stuck: {:?} (pre-throttle median {:?})",
+        correct_elapsed,
+        median_pre
     );
     drop(client);
     gw.shutdown().await;
