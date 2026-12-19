@@ -288,12 +288,16 @@ fn make_timestamp_wall_ns(
             "date field value out of range: {year}-{month:02}-{day:02}"
         )));
     }
+    // PostgreSQL validates the second field after rounding it to
+    // microseconds (rint): 60.0000001 is accepted (rounds to exactly
+    // 60s and carries), 60.000001 is not; hour 24 requires minute 0
+    // and a second field that rounds to zero.
+    let sec_us = (second * 1_000_000.0).round_ties_even();
     if !second.is_finite()
         || !(0..=24).contains(&hour)
         || !(0..=59).contains(&minute)
-        || second < 0.0
-        || second > 60.0
-        || (hour == 24 && (minute != 0 || second != 0.0))
+        || !(0.0..=60_000_000.0).contains(&sec_us)
+        || (hour == 24 && (minute != 0 || sec_us != 0.0))
     {
         return Err(Error::TypeError(format!(
             "time field value out of range: {hour}:{minute:02}:{}",
@@ -1979,18 +1983,26 @@ pub(crate) fn apply_extra(
                 let h = int_arg(arg(args, 0), "make_time hour")?;
                 let m = int_arg(arg(args, 1), "make_time min")?;
                 let s = num(arg(args, 2))?;
-                if !(0..=23).contains(&h)
+                // PostgreSQL make_time: hour 24 is accepted only as
+                // exactly 24:00:00 after rounding the second field to
+                // microseconds, and a second field of 60 (after that
+                // rounding) carries into the next minute -- so
+                // make_time(12,0,60) is 12:01:00 and
+                // make_time(23,59,60) is the maximum TIME 24:00:00.
+                let sec_us = (s * 1_000_000.0).round_ties_even();
+                if !(0..=24).contains(&h)
                     || !(0..=59).contains(&m)
                     || !s.is_finite()
-                    || !(0.0..60.0).contains(&s)
+                    || !(0.0..=60_000_000.0).contains(&sec_us)
+                    || (h == 24 && (m != 0 || sec_us != 0.0))
                 {
                     return Err(Error::TypeError(format!(
                         "time field value out of range: {h}:{m:02}:{s}"
                     )));
                 }
                 // PG stores TIME at microsecond resolution (rounded).
-                let total_us = ((h as i128 * 3600 + m as i128 * 60) as f64 + s) * 1_000_000.0;
-                Value::Time((total_us.round() as i64) * 1000)
+                let total_us = (h * 3600 + m * 60) * 1_000_000 + sec_us as i64;
+                Value::Time(total_us * 1000)
             }
         }
         "make_timestamp" => {
@@ -2172,6 +2184,33 @@ mod tests {
         assert_eq!(extract_int_field("month", ns).unwrap(), 1);
         assert_eq!(extract_int_field("day", ns).unwrap(), 1);
         assert_eq!(extract_int_field("hour", ns).unwrap(), 0);
+    }
+
+    #[test]
+    fn make_timestamp_hour24_and_second60_carry() {
+        let next_midnight = match make_timestamp_value(2024, 1, 2, 0, 0, 0.0).unwrap() {
+            Value::Timestamp(ns) => ns,
+            other => panic!("expected timestamp, got {other:?}"),
+        };
+        // Hour 24 with zero minute/second is the next midnight.
+        assert_eq!(
+            make_timestamp_value(2024, 1, 1, 24, 0, 0.0).unwrap(),
+            Value::Timestamp(next_midnight)
+        );
+        // A second field of 60 carries into the next minute.
+        assert_eq!(
+            make_timestamp_value(2024, 1, 1, 12, 0, 60.0).unwrap(),
+            make_timestamp_value(2024, 1, 1, 12, 1, 0.0).unwrap()
+        );
+        // Validation happens on the second field rounded to
+        // microseconds: values that round to 60s (or to 0 at hour
+        // 24) are accepted, values a microsecond past are refused.
+        assert!(make_timestamp_value(2024, 1, 1, 24, 0, 0.0000001).is_ok());
+        assert!(make_timestamp_value(2024, 1, 1, 12, 0, 60.0000001).is_ok());
+        assert!(make_timestamp_value(2024, 1, 1, 24, 0, 0.000001).is_err());
+        assert!(make_timestamp_value(2024, 1, 1, 12, 0, 60.000001).is_err());
+        assert!(make_timestamp_value(2024, 1, 1, 24, 1, 0.0).is_err());
+        assert!(make_timestamp_value(2024, 1, 1, 25, 0, 0.0).is_err());
     }
 
     #[test]

@@ -970,6 +970,34 @@ fn grouped_weighted_aggregates_over_empty_input_return_no_rows() {
     assert_eq!(got.len(), 2);
 }
 
+/// Weighted aggregates over a completely empty table (the chunk a
+/// concurrent writer has just published can have zero groups and zero
+/// kept rows) must succeed: grouped forms return no rows, the
+/// ungrouped form returns one all-NULL row.
+#[test]
+fn grouped_weighted_aggregates_over_empty_table_return_no_rows() {
+    let engine = Engine::in_memory();
+    ok(
+        &engine,
+        "CREATE TABLE e (ts TIMESTAMP, sym SYMBOL, px DOUBLE, qty LONG, \
+         m NUMERIC(12,4), w NUMERIC(12,4))",
+    );
+    for sql in [
+        "SELECT sym, vwap(px, qty) FROM e GROUP BY sym",
+        "SELECT sym, wavg(w, m) FROM e GROUP BY sym",
+        "SELECT sym, weighted_sum(qty, px) FROM e GROUP BY sym",
+    ] {
+        let got = text_rows(&engine, sql);
+        assert!(got.is_empty(), "expected no rows for {sql}, got {got:?}");
+    }
+    let got = text_rows(&engine, "SELECT vwap(px, qty), wavg(w, m) FROM e");
+    assert_eq!(got.len(), 1, "ungrouped weighted over empty table");
+    assert!(
+        got[0].iter().all(|c| c.is_none()),
+        "expected NULLs, got {got:?}"
+    );
+}
+
 /// Child mode of the thread-count check: prints a digest of the same
 /// queries the parent runs, so two `RAYON_NUM_THREADS` settings can be
 /// compared byte-for-byte.

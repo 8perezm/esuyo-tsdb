@@ -2931,6 +2931,7 @@ CREATE ROLE bob NOLOGIN;
 GRANT SELECT, INSERT ON t TO alice;
 GRANT SELECT (a, b), UPDATE (a) ON t TO alice;            -- column-level (per privilege)
 GRANT ALL ON ALL TABLES IN SCHEMA public TO analyst;       -- currently-existing tables
+GRANT CREATE ON SCHEMA public TO analyst;                  -- let analyst create new objects in public
 GRANT SELECT ON t TO PUBLIC;
 REVOKE INSERT ON t FROM alice;
 REVOKE SELECT (a) ON t FROM alice;
@@ -2947,8 +2948,20 @@ requires `SELECT` (including `COPY (SELECT ...)`). The creator of a
 table, view or function owns it and implicitly holds every privilege
 on it; DDL on an existing object (`DROP`/`ALTER`/`RENAME TABLE`,
 `SEAL`, `VACUUM`, `CREATE INDEX` on it, ...) requires ownership or
-superuser. Any login role may `CREATE TABLE`/`VIEW`/`FUNCTION` (it
-becomes the owner) — there is no per-schema `CREATE` privilege.
+superuser. Creating new objects in `public` (the only user schema)
+additionally needs the schema `CREATE` privilege, as in PostgreSQL
+18: by default only the schema owner (the bootstrap user) and
+superusers hold it, while `PUBLIC` receives `USAGE` only. Grant it
+with `GRANT CREATE ON SCHEMA public TO <role>` (or `TO PUBLIC`, or
+through a role the grantee inherits); `GRANT USAGE ON SCHEMA public`
+alone does not allow creation. The check applies to `CREATE TABLE`
+(including `AS` and `IF NOT EXISTS`/`OR REPLACE` forms), `CREATE
+VIEW`, `CREATE MATERIALIZED VIEW`, `CREATE SEQUENCE`, `CREATE
+FUNCTION` and `CREATE INDEX` (which also needs table ownership);
+existing objects are not affected — a role that loses the grant
+keeps and can still use everything it already owns, it just cannot
+create new objects until the grant is restored. `REFRESH
+MATERIALIZED VIEW` needs ownership only, not schema `CREATE`.
 
 `REVOKE` follows PostgreSQL's dependency model: the default is
 `RESTRICT` (refused with `2BP01` while another role's grant was made

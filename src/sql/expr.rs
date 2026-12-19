@@ -4388,8 +4388,59 @@ pub fn apply_function_scalar(
             };
             Ok(Value::Bool(ok))
         }
+        "has_schema_privilege" => {
+            use super::roles::{SCHEMA_PRIV_ALL, SCHEMA_PRIV_CREATE, SCHEMA_PRIV_USAGE};
+            let text_of = |i: usize| -> Option<String> {
+                args.get(i).and_then(|a| scalar_to_text_string(*a, dict))
+            };
+            let ident = super::roles::current_identity();
+            let cur = ident.current_user.clone();
+            let unpacked: Option<(String, String, String)> = match args.len() {
+                2 => text_of(0).zip(text_of(1)).map(|(s, p)| (cur.clone(), s, p)),
+                3 => text_of(1)
+                    .zip(text_of(2))
+                    .map(|(s, p)| (text_of(0).unwrap_or_else(|| cur.clone()), s, p)),
+                _ => None,
+            };
+            let Some((user, schema, priv_text)) = unpacked else {
+                return Ok(Value::Null);
+            };
+            let bit = match priv_text.trim().to_ascii_uppercase().as_str() {
+                "CREATE" => SCHEMA_PRIV_CREATE,
+                "USAGE" => SCHEMA_PRIV_USAGE,
+                "ALL" | "ALL PRIVILEGES" => SCHEMA_PRIV_ALL,
+                _ => return Ok(Value::Null),
+            };
+            let schema = schema
+                .trim_matches('"')
+                .rsplit('.')
+                .next()
+                .unwrap_or(&schema)
+                .to_ascii_lowercase();
+            let snap = if user == ident.current_user {
+                (*ident).clone()
+            } else {
+                let (effective, superuser) = ident.catalog.effective_set(&user);
+                super::roles::IdentitySnapshot {
+                    login_user: user.clone(),
+                    session_user: user.clone(),
+                    current_user: user.clone(),
+                    effective,
+                    superuser,
+                    catalog: ident.catalog.clone(),
+                    bootstrap_user: ident.bootstrap_user.clone(),
+                    registered: ident.registered,
+                }
+            };
+            let ok = if bit == SCHEMA_PRIV_ALL {
+                crate::Engine::snapshot_has_schema_priv(&snap, &schema, SCHEMA_PRIV_CREATE)
+                    && crate::Engine::snapshot_has_schema_priv(&snap, &schema, SCHEMA_PRIV_USAGE)
+            } else {
+                crate::Engine::snapshot_has_schema_priv(&snap, &schema, bit)
+            };
+            Ok(Value::Bool(ok))
+        }
         "has_database_privilege"
-        | "has_schema_privilege"
         | "has_type_privilege"
         | "has_sequence_privilege"
         | "pg_type_is_visible"
