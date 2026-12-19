@@ -295,28 +295,63 @@ impl<'a> Interner<'a> {
     }
 
     /// Merge symbols restored from a build marker file (tmp reuse /
-    /// crash replay) into the staged state. Provisional ids come
-    /// from the marker's base; a base clash with symbols already
-    /// staged here is a hard error, never a silent remap.
+    /// crash replay) into the staged state. Every symbol's id is
+    /// verified against the marker's own base: a symbol already
+    /// staged here or already live in the dictionary must sit
+    /// exactly at `base + i`, and a symbol appended here must land
+    /// exactly there too. Any mismatch is a hard `CorruptLog`,
+    /// never a silent remap. Markers from different partitions or
+    /// generations may legitimately carry different bases (a node
+    /// killed mid-publish holds a mix); each marker is checked
+    /// against its own base, so a base difference alone is not an
+    /// error when every id still matches its marker.
     fn restore_staged(&self, base: usize, symbols: &[String]) -> Result<()> {
-        let Interner::StagedDb { state, .. } = self else {
+        let Interner::StagedDb { db, state } = self else {
             return Ok(());
         };
         let mut st = state.lock().unwrap_or_else(|p| p.into_inner());
-        if !st.pending.is_empty() && st.base != base {
-            return Err(Error::CorruptLog(format!(
-                "staged ALTER symbols base {} != marker base {base}",
-                st.base
-            )));
+        // A fresh staged state adopts the marker's base so appends
+        // land on their provisional ids. When some marker symbols
+        // are already live (an earlier attempt flushed them), the
+        // current base already accounts for them and is kept.
+        if st.pending.is_empty()
+            && st.by_symbol.is_empty()
+            && symbols.iter().all(|s| db.resolve_symbol(s).is_none())
+        {
+            st.base = base;
         }
-        st.base = base;
         for (i, symbol) in symbols.iter().enumerate() {
-            if st.by_symbol.contains_key(symbol) {
+            let want = u32::try_from(base + i)
+                .map_err(|_| Error::CorruptLog("staged ALTER symbols base overflow".to_string()))?;
+            if let Some(&existing) = st.by_symbol.get(symbol) {
+                if existing != want {
+                    return Err(Error::CorruptLog(format!(
+                        "staged ALTER symbol {symbol:?} staged at {existing}, marker \
+                         base {base} puts it at {want} (dictionary diverged)"
+                    )));
+                }
                 continue;
             }
-            let idx = u32::try_from(base + i)
+            if let Some(existing) = db.resolve_symbol(symbol) {
+                if existing != want {
+                    return Err(Error::CorruptLog(format!(
+                        "staged ALTER symbol {symbol:?} interned at {existing}, marker \
+                         base {base} puts it at {want} (dictionary diverged)"
+                    )));
+                }
+                continue;
+            }
+            let got = u32::try_from(st.base + st.pending.len())
                 .map_err(|_| Error::CorruptLog("staged ALTER symbols base overflow".to_string()))?;
-            st.by_symbol.insert(symbol.clone(), idx);
+            if got != want {
+                return Err(Error::CorruptLog(format!(
+                    "staged ALTER symbol {symbol:?} would be staged at {got}, marker \
+                     base {base} puts it at {want} (staged base {} with {} pending)",
+                    st.base,
+                    st.pending.len()
+                )));
+            }
+            st.by_symbol.insert(symbol.clone(), want);
             st.pending.push(symbol.clone());
         }
         Ok(())
@@ -404,13 +439,28 @@ fn write_alter_symbols_marker(dir: &Path, interner: &Interner) -> Result<()> {
 
 /// Flush a published generation's staged-symbol marker into the
 /// live dictionary (crash replay of a flipped partition whose
-/// publish died before the flush). No-op when the ctx interner is
-/// live or the generation carries no marker.
+/// publish died before the flush). The marker is replayed through
+/// a FRESH staged interner, independent of the caller's ctx: live
+/// generations of different partitions can carry markers from
+/// different ALTERs with different bases, and each marker's ids
+/// are verified against its own base. The marker is then also
+/// merged into the caller's ctx (id-verified by `restore_staged`)
+/// so a publish that continues with fresh builds in the same run
+/// keeps assigning provisional ids after the flushed ones.
+/// No-op for mem engines or when the generation carries no marker.
 fn flush_alter_symbols_from_gen(ctx: &AlterCtx, live_dir: &Path) -> Result<()> {
-    if let Some((base, symbols)) = read_alter_symbols_marker(&live_dir.join(ALTER_SYMBOLS_FILE))? {
-        ctx.interner.restore_staged(base, &symbols)?;
-        ctx.interner.flush_staged()?;
-    }
+    let Some((base, symbols)) = read_alter_symbols_marker(&live_dir.join(ALTER_SYMBOLS_FILE))?
+    else {
+        return Ok(());
+    };
+    let db = match &ctx.interner {
+        Interner::Db(db) | Interner::StagedDb { db, .. } => *db,
+        Interner::Mem(_) => return Ok(()),
+    };
+    let fresh = Interner::staged(db, db.symbol_count());
+    fresh.restore_staged(base, &symbols)?;
+    fresh.flush_staged()?;
+    ctx.interner.restore_staged(base, &symbols)?;
     Ok(())
 }
 
@@ -4416,25 +4466,58 @@ pub(crate) fn apply_alter_table_record(
         if handle.schema() == final_schema && handle.cluster_by() == final_cluster_by {
             let mut old_schema = handle.schema().to_vec();
             engine.adjust_indexes_for_alter(table, &mut old_schema, final_schema, &retyped_ids);
-            // Idempotent-complete replay. A crash may have landed the
-            // final `.schema` and generation flip before the tombstone
-            // pointer was rebound (§22.2); finish that from this
-            // ALTER's live-gen marker. No-op when the marker is absent
-            // or the pointer is already current, and a later seal
-            // leaves its marker in the superseded generation (no match).
+            // Idempotent-complete replay, finished PER PARTITION via
+            // `publish_partition` (the same roll-forward the journal
+            // recovery path uses). The catalog being at the final
+            // version does NOT prove every partition is: a kill
+            // between partition publishes (or a staged-flush failure
+            // after the flips) leaves lagging partitions at the
+            // expected version — or flipped but schema-pending —
+            // while the catalog handle already carries the final
+            // schema. Those partitions must be published here;
+            // merely sweeping superseded generations strands them,
+            // and the NEXT alter then fail-stops permanently on the
+            // version mismatch. `publish_partition` is idempotent
+            // per partition (already-final partitions redo only
+            // attrs/tombstones/marker flush, flipped-pending ones
+            // redo schema/attrs, expected-version ones build+flip),
+            // so replaying it for every partition converges the
+            // dictionary, `.schema`, `.layout` set and tombstones.
             if !handle.is_in_memory() {
                 if let Backend::Disk { db } = engine.backend() {
+                    // Heal every live generation's staged marker
+                    // (fresh interner per marker) before any ctx
+                    // snapshots a provisional base, and before the
+                    // sweep below can delete a superseded generation.
+                    flush_live_generation_alter_symbols(engine, table)?;
+                    for (date, _) in scan_partitions(db.root(), table) {
+                        handle.flush_disk_date(date)?;
+                    }
+                    handle.drop_disk_writers();
+                    let spec = AlterSpec {
+                        txid: _txid,
+                        table: table.to_string(),
+                        expected_version,
+                        final_schema: final_schema.to_vec(),
+                        final_cluster_by: final_cluster_by.map(str::to_string),
+                        ops: ops.to_vec(),
+                    };
                     let ctx = AlterCtx::for_engine(engine);
-                    for (_, part_root) in scan_partitions(db.root(), table) {
-                        carry_forward_alter_tombstones(&part_root, _txid)?;
-                        carry_forward_alter_updated(&part_root, _txid)?;
-                        // A publish that crashed after the flips but
-                        // before its staged flush / superseded-gen GC
-                        // completes both here, so replay converges to
-                        // the same dictionary and `.layout` set.
-                        flush_alter_symbols_from_gen(&ctx, &resolve_storage_dir(&part_root))?;
-                        let live = resolve_storage_dir(&part_root);
-                        if let Ok(rd) = fs::read_dir(&part_root) {
+                    let partitions = scan_partitions(db.root(), table);
+                    for (date, part_root) in &partitions {
+                        publish_partition(&ctx, &spec, handle.table_id(), part_root, *date, None)?;
+                    }
+                    // Durable before the sweep deletes the markers'
+                    // generations, exactly as in `publish_and_swap`.
+                    // A failure here (e.g. the staged `sym` fsync)
+                    // propagates: the next replay re-runs this branch
+                    // and completes the same publishes, so a node
+                    // whose flush failed transiently converges on
+                    // restart instead of wedging behind the others.
+                    ctx.interner.flush_staged()?;
+                    for (_, part_root) in &partitions {
+                        let live = resolve_storage_dir(part_root);
+                        if let Ok(rd) = fs::read_dir(part_root) {
                             for entry in rd.flatten() {
                                 let path = entry.path();
                                 let is_gen = path
@@ -4446,7 +4529,7 @@ pub(crate) fn apply_alter_table_record(
                                 }
                             }
                         }
-                        sync_dir_best_effort(&part_root);
+                        sync_dir_best_effort(part_root);
                     }
                 }
             }
@@ -5827,5 +5910,188 @@ mod staged_symbol_tests {
             db.resolve_symbol("HEALED"),
             Some(u32::try_from(base).unwrap())
         );
+    }
+
+    /// Marker replay is per-marker independent: replaying two live
+    /// generations whose markers carry different bases through ONE
+    /// shared ctx must flush each marker against its own base (the
+    /// shared staged ctx used to hard-error on the second base).
+    /// A stale/foreign marker still fails loudly (see the tamper
+    /// cases in the cluster harness): ids are verified, never remapped.
+    #[test]
+    fn marker_replay_is_independent_per_marker() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().join("db");
+        let engine = crate::Engine::open(&root).expect("open engine");
+        engine
+            .execute("CREATE TABLE t (ts TIMESTAMP, sym SYMBOL, n LONG)")
+            .expect("create");
+        engine
+            .execute("INSERT INTO t VALUES ('2026-12-11 10:00:00', 'A', 1)")
+            .expect("insert");
+        let db = match engine.backend() {
+            Backend::Disk { db } => db,
+            Backend::Mem { .. } => panic!("disk engine expected"),
+        };
+        let base = db.symbol_count();
+        // Two generations with markers of successive bases, as a
+        // node killed mid-publish can legitimately hold (one
+        // partition flipped by the later ALTER, the other still on
+        // the earlier ALTER's generation).
+        let gen_a = root.join("gen-marker-a");
+        let gen_b = root.join("gen-marker-b");
+        fs::create_dir_all(&gen_a).expect("gen a");
+        fs::create_dir_all(&gen_b).expect("gen b");
+        fs::write(
+            gen_a.join(ALTER_SYMBOLS_FILE),
+            format!("base={base}\nMARKER_A\n"),
+        )
+        .expect("marker a");
+        fs::write(
+            gen_b.join(ALTER_SYMBOLS_FILE),
+            format!("base={}\nMARKER_B\n", base + 1),
+        )
+        .expect("marker b");
+        let ctx = AlterCtx {
+            planner: &engine,
+            dict: engine.symbol_snapshot(),
+            interner: Interner::staged(db, base),
+        };
+        flush_alter_symbols_from_gen(&ctx, &gen_a).expect("replay marker a");
+        flush_alter_symbols_from_gen(&ctx, &gen_b).expect("replay marker b");
+        assert_eq!(
+            db.resolve_symbol("MARKER_A"),
+            Some(u32::try_from(base).unwrap())
+        );
+        assert_eq!(
+            db.resolve_symbol("MARKER_B"),
+            Some(u32::try_from(base + 1).unwrap())
+        );
+        let sym = fs::read_to_string(root.join("sym")).expect("read sym");
+        assert!(
+            sym.contains("MARKER_A\nMARKER_B\n"),
+            "both durable: {sym:?}"
+        );
+        // 100 further successive marker pairs (bases base+2+2k and
+        // base+3+2k), replayed through the same shared ctx: every
+        // marker lands on its own base's ids, byte-identical order.
+        for k in 0..100usize {
+            let ga = root.join(format!("gen-loop-a-{k}"));
+            let gb = root.join(format!("gen-loop-b-{k}"));
+            fs::create_dir_all(&ga).expect("gen loop a");
+            fs::create_dir_all(&gb).expect("gen loop b");
+            fs::write(
+                ga.join(ALTER_SYMBOLS_FILE),
+                format!("base={}\nLOOP{k}A\n", base + 2 + 2 * k),
+            )
+            .expect("marker loop a");
+            fs::write(
+                gb.join(ALTER_SYMBOLS_FILE),
+                format!("base={}\nLOOP{k}B\n", base + 3 + 2 * k),
+            )
+            .expect("marker loop b");
+            flush_alter_symbols_from_gen(&ctx, &ga).expect("replay loop a");
+            flush_alter_symbols_from_gen(&ctx, &gb).expect("replay loop b");
+            assert_eq!(
+                db.resolve_symbol(&format!("LOOP{k}A")),
+                Some(u32::try_from(base + 2 + 2 * k).unwrap())
+            );
+            assert_eq!(
+                db.resolve_symbol(&format!("LOOP{k}B")),
+                Some(u32::try_from(base + 3 + 2 * k).unwrap())
+            );
+        }
+        assert_eq!(db.symbol_count(), base + 202, "100 pairs flushed in order");
+    }
+
+    fn copy_dir_all(src: &Path, dst: &Path) {
+        fs::create_dir_all(dst).expect("mkdir dst");
+        for entry in fs::read_dir(src).expect("read_dir") {
+            let entry = entry.expect("entry");
+            let to = dst.join(entry.file_name());
+            if entry.file_type().expect("type").is_dir() {
+                copy_dir_all(&entry.path(), &to);
+            } else {
+                fs::copy(entry.path(), to).expect("copy file");
+            }
+        }
+    }
+
+    /// Idempotent-complete replay must finish a lagging partition:
+    /// a kill between partition publishes leaves the catalog at the
+    /// final version while one partition is still at the expected
+    /// version. Replaying the ALTER record then has to publish that
+    /// partition (schema + rows), not merely sweep generations —
+    /// otherwise the NEXT alter fail-stops on the version mismatch
+    /// and the node never converges.
+    #[test]
+    fn idempotent_replay_publishes_a_lagging_partition() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().join("db");
+        let engine = crate::Engine::open(&root).expect("open engine");
+        engine
+            .execute("CREATE TABLE t (ts TIMESTAMP, sym SYMBOL, n LONG)")
+            .expect("create");
+        engine
+            .execute(
+                "INSERT INTO t VALUES ('2026-12-01 10:00:00', 'A', 1), \
+                 ('2026-12-02 10:00:00', 'B', 2)",
+            )
+            .expect("insert");
+        let handle = engine.lookup_table("t").expect("handle");
+        let expected_version = handle.schema_version();
+        let partitions = scan_partitions(&root, "t");
+        assert!(
+            partitions.len() >= 2,
+            "seeded partitions: {}",
+            partitions.len()
+        );
+        let lagging_root = partitions.last().expect("partition").1.clone();
+        // Snapshot the lagging partition at the expected version.
+        let snap = dir.path().join("snap-lagging");
+        copy_dir_all(&lagging_root, &snap);
+        engine
+            .execute("ALTER TABLE t ADD COLUMN d SYMBOL DEFAULT 'NEWDEF' NOT NULL")
+            .expect("alter");
+        let handle = engine.lookup_table("t").expect("handle after alter");
+        let final_schema = handle.schema().to_vec();
+        let new_col_id = final_schema.last().expect("new column").id;
+        let final_cluster = handle.cluster_by().map(|s| s.to_string());
+        // Rewind the lagging partition to its pre-ALTER state, as a
+        // kill between the two partition publishes leaves it: the
+        // catalog is at the final version, this partition is not.
+        fs::remove_dir_all(&lagging_root).expect("remove lagging");
+        copy_dir_all(&snap, &lagging_root);
+        let before = read_schema_file_full(&lagging_root.join(".schema")).expect("schema");
+        assert_eq!(before.version, expected_version);
+        apply_alter_table_record(
+            &engine,
+            999_001,
+            "t",
+            expected_version,
+            &final_schema,
+            final_cluster.as_deref(),
+            &[AlterOp::AddColumn { id: new_col_id }],
+            1,
+        )
+        .expect("idempotent replay finishes the lagging partition");
+        let after = read_schema_file_full(&lagging_root.join(".schema")).expect("schema");
+        assert_eq!(
+            after.version,
+            expected_version + 1,
+            "lagging partition published by the replay"
+        );
+        // Rows from both partitions read back with the new column.
+        match engine.execute("SELECT d FROM t") {
+            Ok(crate::QueryResult::Rows(rs)) => {
+                let rows = rs.to_text_rows();
+                assert_eq!(rows.len(), 2, "both rows visible: {rows:?}");
+                assert!(
+                    rows.iter().all(|r| r[0].as_deref() == Some("NEWDEF")),
+                    "new column default everywhere: {rows:?}"
+                );
+            }
+            other => panic!("unexpected result: {other:?}"),
+        }
     }
 }
