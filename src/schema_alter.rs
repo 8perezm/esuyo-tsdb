@@ -345,6 +345,20 @@ impl<'a> Interner<'a> {
                 )));
             }
         }
+        // The flush must be DURABLE before the publish that carries
+        // these symbols is allowed to complete (handle swap, then
+        // the superseded-generation sweep, then the apply returning
+        // so `applied_seq` advances past this ALTER). Interning only
+        // appends to the dictionary `BufWriter`: without this flush
+        // a node killed after applying this ALTER but before any
+        // later dictionary flush (next publish's writer flush or an
+        // INSERT commit) restarts with a dictionary file that lacks
+        // the symbol, while its schema files already carry the new
+        // version — the ALTER record is never replayed again, so
+        // the symbol is lost and the NEXT alter's provisional base
+        // is short by one (silent divergence). `flush` fsyncs the
+        // `sym` file and is a no-op when nothing new was interned.
+        db.flush_symbols()?;
         Ok(())
     }
 }
@@ -396,6 +410,44 @@ fn flush_alter_symbols_from_gen(ctx: &AlterCtx, live_dir: &Path) -> Result<()> {
     if let Some((base, symbols)) = read_alter_symbols_marker(&live_dir.join(ALTER_SYMBOLS_FILE))? {
         ctx.interner.restore_staged(base, &symbols)?;
         ctx.interner.flush_staged()?;
+    }
+    Ok(())
+}
+
+/// Re-flush the staged symbols recorded in `table`'s CURRENT live
+/// generations, before a new ALTER's provisional base is taken.
+///
+/// This is the recovery path for a node that applied the previous
+/// ALTER (schema files flipped, `applied_seq` past its record) but
+/// lost the flushed symbols before they reached the `sym` file —
+/// a kill between the in-memory flush and any later dictionary
+/// flush, on a binary whose staged flush did not fsync. The
+/// previous ALTER's record is never replayed again in that state,
+/// and its marker still sits in the live generation (the sweep
+/// that deletes it runs only inside the NEXT publish), so flushing
+/// it here, in log order before the next ALTER builds, restores
+/// the dictionary length every node's provisional ids were baked
+/// against. A fresh ctx per partition keeps each marker's base
+/// verification independent; a marker whose symbols are already
+/// interned at their provisional ids resolves as a no-op, and a
+/// genuine base mismatch still fails loudly (`CorruptLog` from
+/// `flush_staged`) rather than remapping. The staged interner is
+/// constructed explicitly (not via `AlterCtx::for_engine`, whose
+/// live variant on standalone engines would make the flush a
+/// no-op): standalone builds write no marker, so this is inert
+/// there, and a marker found in a live generation is by
+/// construction a staged build's record. No-op for mem engines.
+fn flush_live_generation_alter_symbols(engine: &crate::Engine, table: &str) -> Result<()> {
+    let Backend::Disk { db } = engine.backend() else {
+        return Ok(());
+    };
+    for (_, part_root) in scan_partitions(db.root(), table) {
+        let ctx = AlterCtx {
+            planner: engine,
+            dict: engine.symbol_snapshot(),
+            interner: Interner::staged(db, db.symbol_count()),
+        };
+        flush_alter_symbols_from_gen(&ctx, &resolve_storage_dir(&part_root))?;
     }
     Ok(())
 }
@@ -3860,6 +3912,13 @@ pub(crate) fn leader_prebuild_alter(
         final_cluster_by: final_cluster_by.map(str::to_string),
         ops: ops.to_vec(),
     };
+    // Heal any staged symbol the live generation still records but
+    // the dictionary file lacks (kill after the previous ALTER
+    // applied, before its symbols were flushed) BEFORE the ctx
+    // below snapshots the provisional base — otherwise this
+    // leader bakes ids against a short dictionary and the
+    // mismatch surfaces only as silent divergence at publish.
+    flush_live_generation_alter_symbols(engine, table)?;
     let ctx = AlterCtx::for_engine(engine);
 
     // SET SORTED scan validation.
@@ -4462,6 +4521,14 @@ pub(crate) fn apply_alter_table_record(
         engine.swap_table_handle(table, new_handle);
         return Ok(());
     }
+    // Same heal as the leader prebuild, on the apply path: a
+    // restarted follower whose dictionary file lost the previous
+    // ALTER's staged symbols (its record already applied, so it
+    // is never replayed) re-flushes them from the live-generation
+    // markers BEFORE this ALTER's ctx snapshots its provisional
+    // base. Without this the base is short by the missing count
+    // and the flush verification passes against the wrong base.
+    flush_live_generation_alter_symbols(engine, table)?;
     let ctx = AlterCtx::for_engine(engine);
     publish_and_swap(engine, &ctx, &spec, &handle)
 }
@@ -5687,5 +5754,78 @@ mod staged_symbol_tests {
         }
         let sym = fs::read_to_string(root.join("sym")).expect("read sym");
         assert!(sym.contains("SADEF\n"), "standalone interns live: {sym:?}");
+    }
+
+    /// The staged flush must be durable in the `sym` FILE, not only
+    /// in the dictionary BufWriter: a kill after this ALTER applied
+    /// (before any later flush) restarts from the file, and a
+    /// symbol that exists only in the buffer is lost while the
+    /// schema already carries the new version.
+    #[test]
+    fn staged_flush_is_durable_in_sym_file() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db = Database::open(dir.path()).expect("open db");
+        assert_eq!(db.intern_symbol("A").expect("live intern"), 0);
+        db.flush().expect("flush");
+        let staged = Interner::staged(&db, db.symbol_count());
+        assert_eq!(staged.intern("NEW1").expect("staged"), 1);
+        staged.flush_staged().expect("flush staged");
+        // No db.flush() here: flush_staged itself must have pushed
+        // the buffered append to the OS (and fsynced it).
+        assert_eq!(
+            fs::read_to_string(dir.path().join("sym")).expect("read sym"),
+            "A\nNEW1\n",
+            "staged flush must leave the sym file durable"
+        );
+    }
+
+    /// Heal path: a restarted node whose dictionary file lacks the
+    /// previous ALTER's staged symbol (in-memory flush lost to a
+    /// kill; the ALTER record itself already applied, so it is
+    /// never replayed) re-flushes it from the live generation's
+    /// marker before the next ALTER takes its provisional base.
+    #[test]
+    fn live_generation_marker_heals_missing_staged_symbol() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().join("db");
+        let engine = crate::Engine::open(&root).expect("open engine");
+        engine
+            .execute("CREATE TABLE t (ts TIMESTAMP, sym SYMBOL, n LONG)")
+            .expect("create");
+        engine
+            .execute("INSERT INTO t VALUES ('2026-12-11 10:00:00', 'A', 1)")
+            .expect("insert");
+        let db = match engine.backend() {
+            Backend::Disk { db } => db,
+            Backend::Mem { .. } => panic!("disk engine expected"),
+        };
+        let base = db.symbol_count();
+        // Simulate the lost buffered flush: the live generation
+        // carries the previous ALTER's marker, the dictionary
+        // (in memory and in its file) does not have the symbol.
+        let partitions = scan_partitions(&root, "t");
+        assert!(!partitions.is_empty(), "at least one partition");
+        for (_, part_root) in &partitions {
+            let live = resolve_storage_dir(part_root);
+            fs::write(
+                live.join(ALTER_SYMBOLS_FILE),
+                format!("base={base}\nHEALED\n"),
+            )
+            .expect("write marker");
+        }
+        assert!(db.resolve_symbol("HEALED").is_none(), "symbol lost");
+        flush_live_generation_alter_symbols(&engine, "t").expect("heal flush");
+        assert_eq!(
+            db.resolve_symbol("HEALED"),
+            Some(u32::try_from(base).unwrap())
+        );
+        let sym = fs::read_to_string(root.join("sym")).expect("read sym");
+        assert!(sym.contains("HEALED\n"), "healed symbol durable: {sym:?}");
+        // Idempotent: a second heal resolves to the same id.
+        flush_live_generation_alter_symbols(&engine, "t").expect("heal again");
+        assert_eq!(
+            db.resolve_symbol("HEALED"),
+            Some(u32::try_from(base).unwrap())
+        );
     }
 }

@@ -9220,19 +9220,26 @@ fn execute_alter(
         let state = engine
             .replication()
             .ok_or_else(|| Error::Repl("replication not configured".into()))?;
-        // The leader pre-build interns materialised symbols
-        // (DEFAULT / USING outputs) into the LIVE dictionary and
-        // the tmp generations it bakes are reused verbatim at
-        // publish, on every node. It must therefore run with the
-        // write path quiesced (gate + barrier on Raft, barrier +
-        // repl write lock on manual replication): an unlocked
-        // pre-build lets a concurrent new-symbol write take the
-        // next id on the leader between the pre-build's interning
-        // and the AlterTable record, while followers intern the
-        // default only at apply — permanently divergent
-        // dictionaries. Build errors still abort BEFORE the
-        // marker is logged/proposed, just under the locks; the
-        // tradeoff is that writes wait out the build.
+        // The leader pre-build STAGES materialised symbols
+        // (DEFAULT / USING outputs) at provisional ids
+        // (base + position) without touching the live dictionary;
+        // the tmp generations it bakes record those ids in a
+        // `.alter-symbols` marker. Every node flushes its staged
+        // symbols into the live dictionary at publish — after the
+        // AlterTable record commits — verifying each lands on its
+        // provisional id and fsyncing the dictionary before the
+        // publish completes. It must therefore run with the write
+        // path quiesced (gate + barrier on Raft, barrier + repl
+        // write lock on manual replication): an unlocked pre-build
+        // lets a concurrent new-symbol write take the next live
+        // id on the leader between the pre-build's base snapshot
+        // and publish, so the flush verification would (rightly)
+        // fail instead of converging — and on followers, whose
+        // base is their own live dictionary length, a drift the
+        // leader did not take would diverge permanently. Build
+        // errors still abort BEFORE the marker is logged/proposed,
+        // just under the locks; the tradeoff is that writes wait
+        // out the build.
         #[cfg(feature = "server")]
         if let Some(rt) = engine.raft_runtime() {
             let _gate = rt.lock_write_gate();
