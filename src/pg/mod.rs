@@ -1322,8 +1322,13 @@ impl StartupHandler for EnumStartupHandler {
             // Create the session state now so the role identity is
             // registered (and counted) for the connection's lifetime.
             let _ = session_state(&*client, &self.inner.engine);
+            // Register only once ReadyForQuery: with SCRAM the wire
+            // pid is assigned only after the SASL exchange, so
+            // registering in an earlier auth round would give
+            // pg_stat_activity a pid-0 row. `handle_sql`
+            // also registers lazily on the first statement.
+            register_pg_session(client);
         }
-        register_pg_session(client);
         Ok(())
     }
 }
@@ -1483,7 +1488,7 @@ struct SessionState {
     skip_until_sync: bool,
     /// Sequence number assigned to the next deferred execute in
     /// this sync cycle (reset at Sync / simple Query). Describe
-    /// markers and batch `first_seq`s are expressed in it.
+    /// markers and batch `first_seq` s are expressed in it.
     deferred_execute_seq: usize,
     /// Pending deferred Describe(portal) responses (Phase 7d,
     /// Bug #16): execute sequence numbers whose NoData must be
@@ -1646,7 +1651,7 @@ where
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum SessionCmd {
     Set(Vec<(String, String)>),
-    /// `SET LOCAL ...`: transactional-scope only (review N21).
+    /// `SET LOCAL...`: transactional-scope only.
     SetLocal(Vec<(String, String)>),
     /// `SET ROLE` / `SET SESSION AUTHORIZATION` / `RESET ROLE`: falls
     /// through to the engine, which owns role-session identity.
@@ -2483,11 +2488,29 @@ fn map_engine_error(e: &EngineError) -> ErrorInfo {
         EngineError::UnknownColumn(_) => "42703",
         EngineError::TableExists(_) => "42P07",
         EngineError::DivisionByZero => "22012",
+        EngineError::Overflow(msg)
+            if msg.contains("timestamp out of range") || msg.contains("date out of range") =>
+        {
+            "22008"
+        }
         EngineError::FloatDomain(msg) if msg.starts_with("cannot take logarithm") => "2201E",
         EngineError::FloatDomain(_) => "2201F",
         EngineError::Overflow(_) => "22003",
+        // PostgreSQL reports an invalid `date_trunc` unit as
+        // `invalid_parameter_value` (22023), not feature-not-supported.
+        EngineError::Unsupported(msg) if msg.starts_with("date_trunc unit") => "22023",
         EngineError::Unsupported(_) => "0A000",
         EngineError::UndefinedFunction(_) => "42883",
+        // A rejected temporal cast from pg_cast is `cannot_coerce`
+        // (42846), not a generic datatype mismatch (42804).
+        EngineError::TypeError(msg)
+            if msg.starts_with("cannot cast type ")
+                || (msg.starts_with("cannot cast ")
+                    && (msg.contains(" to interval")
+                        || msg.starts_with("cannot cast interval to"))) =>
+        {
+            "42846"
+        }
         // PostgreSQL raises these impossible-frame-ordering errors as
         // `windowing_error` (42P20), not a generic datatype mismatch.
         EngineError::TypeError(msg)
@@ -2508,7 +2531,7 @@ fn map_engine_error(e: &EngineError) -> ErrorInfo {
         {
             // PostgreSQL reports malformed json/jsonb input, and malformed
             // literal/parameter input phrased by the engine as
-            // "invalid long literal: ...", as 22P02
+            // "invalid long literal:...", as 22P02
             // (invalid_text_representation), not a generic type error
             // (review round 2: deferred INSERT decode must match PG).
             "22P02"
@@ -2534,7 +2557,7 @@ fn map_engine_error(e: &EngineError) -> ErrorInfo {
             }
         }
         // PostgreSQL: a well-formed datetime literal whose field
-        // values are impossible (month 13, hour 25, ...) is 22008
+        // values are impossible (month 13, hour 25,...) is 22008
         // (datetime_field_overflow), as is a value outside the
         // representable timestamp range.
         EngineError::TypeError(msg)
@@ -2555,7 +2578,13 @@ fn map_engine_error(e: &EngineError) -> ErrorInfo {
         EngineError::TypeError(msg) if msg.starts_with("cannot take logarithm") => "2201E",
         EngineError::TypeError(msg) if msg.starts_with("cannot take square root") => "2201F",
         EngineError::TypeError(msg) => {
-            if msg.contains("overflow") {
+            if msg.starts_with("timestamp out of range")
+                || msg.contains("date field value out of range")
+                || msg.contains("time field value out of range")
+            {
+                // PostgreSQL datetime_field_overflow / datetime_value_out_of_range.
+                "22008"
+            } else if msg.contains("overflow") {
                 "22003"
             } else if msg.contains("division by zero") {
                 "22012"
@@ -2804,7 +2833,7 @@ fn put_pg_binary_array_elem(
     buf: &mut BytesMut,
     array_oid: u32,
     leaf: &str,
-    zone: crate::sql::tz::Zone,
+    zone: &crate::sql::tz::Zone,
 ) {
     match array_oid {
         1000 => buf.put_u8(u8::from(
@@ -2836,7 +2865,7 @@ fn put_pg_binary_array_elem(
             buf.put_i64(us);
         }
         1185 => {
-            let us = crate::sql::value::parse_timestamptz_ns(leaf, zone)
+            let us = crate::sql::value::parse_timestamptz_ns(leaf, zone.clone())
                 .map(|ns| ns.div_euclid(1_000).saturating_sub(PG_EPOCH_US))
                 .unwrap_or(0);
             buf.put_i64(us);
@@ -2869,7 +2898,12 @@ fn put_pg_binary_array_elem(
 /// prefix (`-1` for NULL) and the element's binary representation.
 /// Falls back to the raw text bytes for unparseable input (defensive;
 /// the engine only ever stores canonical array-literal text here).
-fn put_pg_binary_array(buf: &mut BytesMut, array_oid: u32, text: &str, zone: crate::sql::tz::Zone) {
+fn put_pg_binary_array(
+    buf: &mut BytesMut,
+    array_oid: u32,
+    text: &str,
+    zone: &crate::sql::tz::Zone,
+) {
     let Some(elem_oid) = pg_array_elem_oid(array_oid) else {
         buf.put_slice(text.as_bytes());
         return;
@@ -3231,7 +3265,7 @@ fn encode_row_bytes(
     let mut buf = BytesMut::with_capacity(row_capacity_hint(fields));
     for (idx, field) in fields.iter().enumerate() {
         let value = values.get(idx).unwrap_or(&Value::Null);
-        encode_field(&mut buf, value, field, digits, zone);
+        encode_field(&mut buf, value, field, digits, zone.clone());
     }
     DataRowOwned { data: buf }
 }
@@ -3397,7 +3431,7 @@ fn encode_field(
                         is_null = true;
                     }
                 } else if array_binary_encodable(oid) {
-                    put_pg_binary_array(buf, oid, s, zone);
+                    put_pg_binary_array(buf, oid, s, &zone);
                 } else {
                     buf.put_slice(s.as_bytes());
                 }
@@ -3528,15 +3562,15 @@ impl RowBatchStream {
         let fields = &self.fields;
         let hint = self.hint;
         let digits = self.digits;
-        let zone = self.zone;
+        let zone = self.zone.clone();
         let batch: Vec<BytesMut> = if end - self.idx >= ROW_BATCH_PARALLEL_MIN {
             (self.idx..end)
                 .into_par_iter()
-                .map(|i| encode_row_with_hint(&rs, i, fields, hint, digits, zone).data)
+                .map(|i| encode_row_with_hint(&rs, i, fields, hint, digits, zone.clone()).data)
                 .collect()
         } else {
             (self.idx..end)
-                .map(|i| encode_row_with_hint(&rs, i, fields, hint, digits, zone).data)
+                .map(|i| encode_row_with_hint(&rs, i, fields, hint, digits, zone.clone()).data)
                 .collect()
         };
         self.batch = batch;
@@ -3682,7 +3716,7 @@ fn encode_field_from_column(
                                 is_null = true;
                             }
                         } else if array_binary_encodable(oid) {
-                            put_pg_binary_array(buf, oid, s, zone);
+                            put_pg_binary_array(buf, oid, s, &zone);
                         } else {
                             buf.put_slice(s.as_bytes());
                         }
@@ -3801,8 +3835,10 @@ fn encode_row_with_hint(
     let mut buf = BytesMut::with_capacity(hint);
     for (idx, field) in fields.iter().enumerate() {
         match rs.columns.get(idx) {
-            Some(col) => encode_field_from_column(&mut buf, col, row_idx, field, digits, zone),
-            None => encode_field(&mut buf, &Value::Null, field, digits, zone),
+            Some(col) => {
+                encode_field_from_column(&mut buf, col, row_idx, field, digits, zone.clone())
+            }
+            None => encode_field(&mut buf, &Value::Null, field, digits, zone.clone()),
         }
     }
     DataRowOwned { data: buf }
@@ -4923,7 +4959,7 @@ where
 /// (scripts/review_limits7/pg_settings_dump.py), lower-cased and sorted;
 /// the same names (original case) are in tests/pg_user_settable.txt.
 /// fix: the round-1 hand list missed 38
-/// of these (work_mem, jit, enable_*, ...) — a compatibility regression
+/// of these (work_mem, jit, enable_*,...) — a compatibility regression
 /// vs main/PG. Accepted-but-unimplemented names are stored for SHOW
 /// with no effect, exactly as on main.
 const PG_USER_SETTABLE_NAMES: &[&str] = &[
@@ -6120,6 +6156,13 @@ where
 {
     let started = std::time::Instant::now();
     let backend_pid = client.pid_and_secret_key().0;
+    // Single source of truth for backend identity: the BackendKeyData
+    // pid from `pid_and_secret_key()` is also what `pg_backend_pid()`
+    // reports, what CancelRequest uses, and what we register here for
+    // pg_stat_activity / pg_cancel_backend / pg_terminate_backend.
+    // (SCRAM assigns the pid after startup, so registration must be
+    // lazy.)
+    register_pg_session(client);
     let sessions = crate::sql::sessions::registry();
     if sessions.is_terminated(backend_pid) {
         return Response::Error(Box::new(err_info(
@@ -6257,7 +6300,7 @@ impl Drop for StreamStatementRecorder {
 }
 
 /// Log preview for one statement: first 500 chars, but truncated at
-/// the first standalone `PASSWORD` keyword so `CREATE/ALTER ROLE ...
+/// the first standalone `PASSWORD` keyword so `CREATE/ALTER ROLE...
 /// PASSWORD '<pw>'` literals never reach the log in plaintext.
 /// (A false positive — e.g. the word inside a string literal — only
 /// shortens the log line.)
@@ -7222,8 +7265,8 @@ where
                     )));
                 }
             }
-            // `INSERT ... RETURNING` (pgjdbc generated keys) and
-            // `DELETE ... RETURNING` both produce rows, but keep their
+            // `INSERT... RETURNING` (pgjdbc generated keys) and
+            // `DELETE... RETURNING` both produce rows, but keep their
             // DML command tags (`INSERT 0 n` / `DELETE n`) instead of
             // SELECT's. Both the simple and extended protocol reach this
             // arm through `handle_sql_inner`.
@@ -7902,7 +7945,7 @@ where
     }
 }
 
-/// Column definitions for a projected SELECT used by `COPY (SELECT ...)`.
+/// Column definitions for a projected SELECT used by `COPY (SELECT...)`.
 /// The COPY encoders only need the column type (binary field codec) and
 /// name (CSV/TEXT header), so a planner output type converts directly.
 fn copy_out_column_defs(sel: &crate::sql::plan::SelectPlan) -> Vec<crate::types::ColumnDef> {
@@ -8094,9 +8137,9 @@ where
 /// Execute a COPY TO STDOUT as a SELECT over the target columns and
 /// encode the result rows in the requested wire format.
 ///
-/// Plain table COPY and simple `COPY (SELECT ...)` (projection + WHERE)
+/// Plain table COPY and simple `COPY (SELECT...)` (projection + WHERE)
 /// stream in bounded memory over a consistent partition snapshot.
-/// Shapes that need the whole result (ORDER BY, GROUP BY, ...) keep the
+/// Shapes that need the whole result (ORDER BY, GROUP BY,...) keep the
 /// original materialise-then-encode path. Both paths check the statement
 /// cancellation token. Live subscriptions are handed to
 /// [`subscription_response`] before any of this runs.
@@ -8978,7 +9021,12 @@ where
                 let set_owned = set.clone();
                 let engine = inner.engine.clone();
                 let tok = token.clone();
+                // carry the session zone into the blocking
+                // thread (its thread-local would default to UTC and
+                // mis-read every naive temporal parameter).
+                let zone_name = resolve_session_zone_name(&session);
                 match run_engine_blocking_typed(engine, token.clone(), move |e| {
+                    let _zone_guard = crate::sql::tz::enter_zone(&zone_name);
                     let _limit = crate::sql::mem_budget::LimitOverride::new(query_limit);
                     e.execute_params_typed_cancel_in_session(
                         &sql_owned,
@@ -9027,7 +9075,11 @@ where
             let hints_owned = d.param_oids.clone();
             let sets_owned = d.sets.clone();
             let tok = token.clone();
+            // carry the session zone into the coalesced batch
+            // thread (see the sequential fallback above).
+            let zone_name = resolve_session_zone_name(&session);
             let handle = tokio::task::spawn_blocking(move || {
+                let _zone_guard = crate::sql::tz::enter_zone(&zone_name);
                 let _limit = crate::sql::mem_budget::LimitOverride::new(query_limit);
                 crate::sql::exec::try_execute_insert_many(
                     &engine,
@@ -11495,6 +11547,32 @@ mod tests {
                 "step size must not be zero".to_string()
             )),
             "22023"
+        );
+        // out-of-range datetime fields / timestamps are
+        // 22008 (datetime_field_overflow / datetime_value_out_of_range).
+        for msg in [
+            "timestamp out of range: \"0044-06-15 12:00:00 BC\" (supported range is 1677-09-21 00:12:43.145224193 to 2262-04-11 23:47:16.854775807)",
+            "date field value out of range: 2024-02-30",
+            "time field value out of range: 0:60:00",
+        ] {
+            assert_eq!(
+                code_of(&EngineError::TypeError(msg.to_string())),
+                "22008",
+                "{msg}"
+            );
+        }
+        assert_eq!(
+            code_of(&EngineError::Overflow("timestamp out of range".to_string())),
+            "22008"
+        );
+        assert_eq!(
+            code_of(&EngineError::Overflow("date out of range".to_string())),
+            "22008"
+        );
+        assert_eq!(
+            code_of(&EngineError::Overflow("integer overflow".to_string())),
+            "22003",
+            "other overflows keep numeric_value_out_of_range"
         );
     }
 

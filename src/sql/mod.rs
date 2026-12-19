@@ -58,6 +58,7 @@ pub(crate) mod sequences;
 pub mod sessions;
 #[cfg(feature = "server")]
 pub(crate) mod subscription;
+pub(crate) mod to_char_temporal;
 pub(crate) mod ts_syntax;
 pub(crate) mod tvf;
 pub(crate) mod tx;

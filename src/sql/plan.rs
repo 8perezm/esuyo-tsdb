@@ -59,7 +59,7 @@ pub enum LogicalPlan {
         /// declared by the CREATE (see `catalog_meta`).
         enforcement: EnforcementState,
     },
-    /// `CREATE TABLE <name> [(<col>[, ...])] AS <query>`
+    /// `CREATE TABLE <name> [(<col>[,...])] AS <query>`
     /// (PG `CREATE TABLE AS`): the storage schema is derived at
     /// execution from the query's output names/types; optional
     /// explicit column names rename the outputs positionally.
@@ -77,7 +77,7 @@ pub enum LogicalPlan {
         /// The source query.
         query: Box<QueryPlan>,
     },
-    /// `TRUNCATE [TABLE] <name>[, ...] [RESTART IDENTITY]`.
+    /// `TRUNCATE [TABLE] <name>[,...] [RESTART IDENTITY]`.
     Truncate {
         /// Table names (normalized).
         tables: Vec<String>,
@@ -97,13 +97,13 @@ pub enum LogicalPlan {
         /// execution, so it survives the stored-SQL and
         /// replication-record shapes unchanged).
         query_sql: String,
-        /// Explicit `CREATE VIEW name (c1, c2, ...)` column names
+        /// Explicit `CREATE VIEW name (c1, c2,...)` column names
         /// (normalized), empty when no list was given.
         columns: Vec<String>,
         /// `OR REPLACE` was given.
         or_replace: bool,
     },
-    /// `DROP VIEW [IF EXISTS] <name>[, ...]`.
+    /// `DROP VIEW [IF EXISTS] <name>[,...]`.
     DropView {
         /// View names (normalized).
         names: Vec<String>,
@@ -160,7 +160,7 @@ pub enum LogicalPlan {
         /// `OR REPLACE` was given.
         or_replace: bool,
     },
-    /// `DROP FUNCTION [IF EXISTS] name[(types)][, ...]`. A target
+    /// `DROP FUNCTION [IF EXISTS] name[(types)][,...]`. A target
     /// with `arg_types: None` named no signature (PostgreSQL
     /// resolves it only when the overload is unique; enforced at
     /// execution).
@@ -181,14 +181,14 @@ pub enum LogicalPlan {
         /// `IF NOT EXISTS` was given.
         if_not_exists: bool,
     },
-    /// `DROP INDEX [IF EXISTS] <name>[, ...]`.
+    /// `DROP INDEX [IF EXISTS] <name>[,...]`.
     DropIndex {
         /// Index names (normalized).
         names: Vec<String>,
         /// `IF EXISTS` was given.
         if_exists: bool,
     },
-    /// `UPDATE <table> SET ... FROM <source> [WHERE ...]`:
+    /// `UPDATE <table> SET... FROM <source> [WHERE...]`:
     /// assignments/WHERE are planned over the combined
     /// target++source scope (source columns offset by the target
     /// width) and materialised per matched pair at execution.
@@ -205,7 +205,7 @@ pub enum LogicalPlan {
         /// `RETURNING` projection over the target (post-update) row.
         returning: Vec<ProjectionItem>,
     },
-    /// `DELETE FROM <table> USING <source> [WHERE ...]`.
+    /// `DELETE FROM <table> USING <source> [WHERE...]`.
     DeleteUsing {
         /// Target table name (normalized).
         table: String,
@@ -230,7 +230,7 @@ pub enum LogicalPlan {
         /// Partition date, or `None` for all partitions.
         date: Option<Date>,
     },
-    /// `VACUUM [(ANALYZE|VERBOSE)] [TABLE] t[, ...] [FOR DATE '<date>']`
+    /// `VACUUM [(ANALYZE|VERBOSE)] [TABLE] t[,...] [FOR DATE '<date>']`
     /// (DELETE design §9). Empty `tables` = all tables.
     Vacuum {
         /// Table names (normalized); empty = every table.
@@ -267,7 +267,7 @@ pub enum LogicalPlan {
     },
     /// `INSERT`.
     Insert(Box<InsertPlan>),
-    /// `DELETE FROM <table> [AS <alias>] [WHERE <condition>] [RETURNING ...]`
+    /// `DELETE FROM <table> [AS <alias>] [WHERE <condition>] [RETURNING...]`
     /// (design §2.1/§5.1): one target table, predicate planned with
     /// the same rules as a SELECT `WHERE` over that table.
     /// `referenced_cols` indexes the target schema (column pruning
@@ -281,11 +281,11 @@ pub enum LogicalPlan {
         /// Schema column indexes the predicate references.
         referenced_cols: BTreeSet<usize>,
         /// `RETURNING` projection over the deleted rows (empty = none).
-        /// Planned exactly like `INSERT ... RETURNING`, so column lists,
+        /// Planned exactly like `INSERT... RETURNING`, so column lists,
         /// `*`, expressions and aliases all work with correct result types.
         returning: Vec<ProjectionItem>,
     },
-    /// `UPDATE <table> SET col = expr [, ...] [WHERE ...] [RETURNING ...]`
+    /// `UPDATE <table> SET col = expr [,...] [WHERE...] [RETURNING...]`
     /// (UPDATE design §2): `assignments` are `(schema column index,
     /// expression)` in statement order; every RHS is evaluated over the
     /// pre-update row (PostgreSQL semantics — `SET a=b, b=a` swaps).
@@ -306,7 +306,7 @@ pub enum LogicalPlan {
     },
     /// `SELECT` (a single select, or a UNION of selects).
     Select(Box<QueryPlan>),
-    /// `ALTER TABLE ...` (design §4, task B3 planning; execution is
+    /// `ALTER TABLE...` (design §4, task B3 planning; execution is
     /// wired in task B5 — until then execution returns
     /// [`Error::Unsupported`], never a silent no-op).
     Alter(Box<AlterPlan>),
@@ -404,7 +404,7 @@ pub enum AlterAction {
         /// Destination column id.
         dst_id: u32,
     },
-    /// Retype (`ALTER COLUMN ... [SET DATA] TYPE ... [USING ...]`).
+    /// Retype (`ALTER COLUMN... [SET DATA] TYPE... [USING...]`).
     RetypeColumn {
         /// Column name.
         column: String,
@@ -417,7 +417,7 @@ pub enum AlterAction {
         /// USING expression text (`None` = implicit cast rules).
         using_sql: Option<String>,
     },
-    /// `ALTER COLUMN ... SET DEFAULT <expr>` (schema-only; no WAL op —
+    /// `ALTER COLUMN... SET DEFAULT <expr>` (schema-only; no WAL op —
     /// the change rides in `final_schema`).
     SetDefault {
         /// Column name.
@@ -427,7 +427,7 @@ pub enum AlterAction {
         /// Resolved default (`None` = clear, SQL `DEFAULT NULL`).
         default: Option<ColumnDefault>,
     },
-    /// `ALTER COLUMN ... DROP DEFAULT` (schema-only, as `SetDefault`).
+    /// `ALTER COLUMN... DROP DEFAULT` (schema-only, as `SetDefault`).
     DropDefault {
         /// Column name.
         column: String,
@@ -493,26 +493,26 @@ pub enum AlterAction {
     },
     /// `REPAIR PARTITIONS` (custom form).
     RepairPartitions,
-    /// `ALTER COLUMN ... SET NOT NULL` (schema-state only).
+    /// `ALTER COLUMN... SET NOT NULL` (schema-state only).
     SetNotNull {
         /// Column name.
         column: String,
         /// Column id.
         column_id: u32,
     },
-    /// `ALTER COLUMN ... DROP NOT NULL`.
+    /// `ALTER COLUMN... DROP NOT NULL`.
     DropNotNull {
         /// Column name.
         column: String,
         /// Column id.
         column_id: u32,
     },
-    /// `ALTER TABLE ... ADD CONSTRAINT <name> CHECK (...)`.
+    /// `ALTER TABLE... ADD CONSTRAINT <name> CHECK (...)`.
     AddConstraint {
         /// Constraint name.
         name: String,
     },
-    /// `ALTER TABLE ... DROP CONSTRAINT <name>`.
+    /// `ALTER TABLE... DROP CONSTRAINT <name>`.
     DropConstraint {
         /// Constraint name.
         name: String,
@@ -567,7 +567,7 @@ pub struct ValuesPlan {
     pub exprs: Vec<Option<Box<Expr>>>,
     /// Unified output types (one per column).
     pub output_types: Vec<SqlType>,
-    /// Output column names (`column1`, `column2`, ... unless renamed
+    /// Output column names (`column1`, `column2`,... unless renamed
     /// by a table-function fixup).
     pub output_names: Vec<String>,
     /// `ORDER BY` over the whole list (columns index the output).
@@ -768,16 +768,16 @@ pub enum SourcePlan {
         name: String,
         /// Alias, when given.
         alias: Option<String>,
-        /// Optional column-alias renames from `alias(c1, c2, ...)`.
+        /// Optional column-alias renames from `alias(c1, c2,...)`.
         column_aliases: Vec<String>,
     },
-    /// A derived table `(SELECT ...) [AS] alias`.
+    /// A derived table `(SELECT...) [AS] alias`.
     Derived {
         /// Inner query.
         query: Box<QueryPlan>,
         /// Effective qualifier (alias, may be empty when omitted).
         qualifier: String,
-        /// Optional column-alias renames from `alias(c1, c2, ...)`.
+        /// Optional column-alias renames from `alias(c1, c2,...)`.
         column_aliases: Vec<String>,
         /// Set when this derived source is a stored view expansion:
         /// the view's normalized name. The privilege checker uses it
@@ -795,7 +795,7 @@ pub enum SourcePlan {
         alias: Option<String>,
         /// Optional column-alias renames at the reference site.
         column_aliases: Vec<String>,
-        /// Column renames from the CTE definition (`WITH x(a, b) AS ...`).
+        /// Column renames from the CTE definition (`WITH x(a, b) AS...`).
         cte_column_aliases: Vec<String>,
     },
     /// A binary join.
@@ -809,7 +809,7 @@ pub enum SourcePlan {
         /// `ON` expression planned over temp schema `left ++ right`
         /// (pre-`USING`-merge), or `None` for cross joins / `USING`.
         on: Option<Expr>,
-        /// `USING (col, ...)` column names (normalized), when present.
+        /// `USING (col,...)` column names (normalized), when present.
         using: Vec<String>,
         /// Output schema of this join (for `USING`, the right side's
         /// join columns are merged into the left's and dropped).
@@ -891,7 +891,7 @@ pub enum OnConflictActionPlan {
 pub enum InsertSource {
     /// `VALUES (...)` rows of planned constant expressions.
     Values(Vec<Vec<Expr>>),
-    /// `INSERT ... SELECT ...`.
+    /// `INSERT... SELECT...`.
     Query(Box<QueryPlan>),
 }
 
@@ -910,7 +910,7 @@ pub struct AggregateDef {
     /// Aggregate function.
     pub func: AggFunc,
     /// Argument expression (`None` for `count(*)`). For ordered-set
-    /// aggregates this is the `WITHIN GROUP (ORDER BY ...)` expression.
+    /// aggregates this is the `WITHIN GROUP (ORDER BY...)` expression.
     pub arg: Option<Expr>,
     /// Extra arguments: the fraction for `percentile_*`, the second
     /// operand (`value` / `size`) for `wavg`/`vwap`/`weighted_sum`.
@@ -967,7 +967,7 @@ pub struct SamplePlan {
     pub key_cols: Vec<usize>,
 }
 
-/// One `LATEST ON ... [PARTITION BY ...]` clause, resolved.
+/// One `LATEST ON... [PARTITION BY...]` clause, resolved.
 #[derive(Debug, Clone, PartialEq)]
 pub struct LatestPlan {
     /// Timestamp column index.
@@ -1180,7 +1180,7 @@ pub struct SelectPlan {
     pub latest_on: Option<LatestPlan>,
     /// Window-function registry (ids referenced by [`Expr::Window`]).
     pub windows: Vec<WindowDef>,
-    /// `SELECT ... FOR UPDATE/SHARE/...` locking clauses (empty for
+    /// `SELECT... FOR UPDATE/SHARE/...` locking clauses (empty for
     /// a plain select). Acquired by the engine entry point before
     /// execution; see `super::locks` for the table-granularity
     /// guarantee.
@@ -1195,7 +1195,7 @@ impl SelectPlan {
 
     /// Output column types.
     pub fn output_types(&self) -> Vec<SqlType> {
-        // W1: under `SAMPLE BY ... FILL(LINEAR)`, integral-result
+        // W1: under `SAMPLE BY... FILL(LINEAR)`, integral-result
         // aggregates projected directly (count, integer sums/min/max)
         // interpolate in float and therefore report `float8`. The
         // executor converts those aggregate columns to `Float` in
@@ -1457,7 +1457,7 @@ fn find_column(schema: &[ColumnDef], ident: &sast::Ident) -> Option<usize> {
 /// PostgreSQL cast-matrix restrictions that the type-erased runtime
 /// cannot see (integer widths and TIME/DATE both travel as `Long` /
 /// midnight `Timestamp` scalars): explicit `CAST`/`::` pairs with no
-/// PostgreSQL cast are refused here with a `cannot cast type ...`
+/// PostgreSQL cast are refused here with a `cannot cast type...`
 /// error (wire 42846, M3). Internal planner-inserted casts bypass
 /// this check.
 fn validate_explicit_cast(from: SqlType, target: SqlType, is_literal: bool) -> Result<()> {
@@ -1507,7 +1507,7 @@ fn validate_explicit_cast(from: SqlType, target: SqlType, is_literal: bool) -> R
 pub(crate) fn sql_type_from_data_type(dt: &sast::DataType) -> Result<SqlType> {
     let printed = dt.to_string().to_ascii_uppercase();
     // Array types print with trailing `[]` per dimension
-    // (`DATE[]`, `TIMESTAMP WITH TIME ZONE[]`, ...). One dimension
+    // (`DATE[]`, `TIMESTAMP WITH TIME ZONE[]`,...). One dimension
     // maps to `SqlType::Array` of the element type; multi-dim
     // arrays are refused rather than misread.
     let mut dims = 0usize;
@@ -2862,7 +2862,7 @@ fn plan_create(
     let mut schema = Vec::with_capacity(ct.columns.len());
     // PRIMARY KEY detection: column-level `PRIMARY KEY` options plus
     // the table-level constraint above. NOT NULL / NULL, DEFAULT,
-    // CHECK and GENERATED ... STORED are recorded into the
+    // CHECK and GENERATED... STORED are recorded into the
     // enforcement state (see `catalog_meta`); REFERENCES / FOREIGN
     // KEY are refused with 0A000; every other column option keeps
     // the historical refusal.
@@ -3157,7 +3157,7 @@ fn plan_create(
     })
 }
 
-/// Plan `TRUNCATE [TABLE] <name>[, ...] [RESTART IDENTITY]`.
+/// Plan `TRUNCATE [TABLE] <name>[,...] [RESTART IDENTITY]`.
 fn plan_truncate(tr: &sast::Truncate) -> Result<LogicalPlan> {
     if tr.partitions.is_some() {
         return unsupported("TRUNCATE ... PARTITION");
@@ -3182,7 +3182,7 @@ fn plan_truncate(tr: &sast::Truncate) -> Result<LogicalPlan> {
     })
 }
 
-/// Plan `CREATE [OR REPLACE] VIEW <name> [(<col>[, ...])] AS <query>`.
+/// Plan `CREATE [OR REPLACE] VIEW <name> [(<col>[,...])] AS <query>`.
 /// The defining query is validated by planning it now (PostgreSQL
 /// validates view definitions at CREATE) and stored as SQL text for
 /// plan-time expansion. Materialized/secure views are unsupported;
@@ -3310,7 +3310,7 @@ fn matview_auto_refresh_from_options(options: &sast::CreateTableOptions) -> Resu
 }
 
 /// Plan `CREATE [UNIQUE] INDEX [IF NOT EXISTS] name ON table
-/// (col[, ...])`. The table and columns are resolved against the
+/// (col[,...])`. The table and columns are resolved against the
 /// catalog now (PostgreSQL validates at CREATE); an unnamed index
 /// gets the PostgreSQL default name `{table}_{cols}_idx`.
 /// CONCURRENTLY, partial predicates, INCLUDE columns, non-btree
@@ -3623,7 +3623,9 @@ pub(crate) const BUILTIN_FUNCTION_NAMES: &[&str] = &[
     "lpad",
     "ltrim",
     "make_date",
+    "make_time",
     "make_timestamp",
+    "make_timestamptz",
     "mavg",
     "mcount",
     "md5",
@@ -3873,7 +3875,9 @@ fn is_builtin_function_name(name: &str) -> bool {
             | "lpad"
             | "ltrim"
             | "make_date"
+            | "make_time"
             | "make_timestamp"
+            | "make_timestamptz"
             | "mavg"
             | "mcount"
             | "mdev"
@@ -4360,7 +4364,7 @@ fn fixup_table_function_outputs(
     Ok(())
 }
 
-/// Plan `CREATE [OR REPLACE] FUNCTION ...`.
+/// Plan `CREATE [OR REPLACE] FUNCTION...`.
 fn plan_create_function(
     engine: &crate::Engine,
     cf: &sast::CreateFunction,
@@ -4387,7 +4391,7 @@ fn plan_create_function(
     Ok(LogicalPlan::CreateFunction { func, or_replace })
 }
 
-/// Plan `DROP FUNCTION [IF EXISTS] name[(types)][, ...]`.
+/// Plan `DROP FUNCTION [IF EXISTS] name[(types)][,...]`.
 /// Signature resolution and dependency checks happen at execution
 /// (they need the then-current registry, like view drops).
 fn plan_drop_function(df: &sast::DropFunction) -> Result<LogicalPlan> {
@@ -5159,7 +5163,7 @@ fn plan_alter_actions(
                 let col_name = def.name.clone();
                 let id = next_id;
                 next_id += 1;
-                // ADD COLUMN ... NOT NULL without a usable default
+                // ADD COLUMN... NOT NULL without a usable default
                 // would leave NULLs in existing rows (23502).
                 if not_null
                     && default.is_none()
@@ -5210,6 +5214,20 @@ fn plan_alter_actions(
                 let op = if let Some(expr) = generated_sql {
                     AlterOp::AddColumnGenerated { id, expr }
                 } else if let Some(expr) = expr_default_sql {
+                    // ship the leader-resolved instant literal
+                    // for statement-constant temporal fills so
+                    // follower replay materialises the same bytes
+                    // (see `resolved_temporal_fill_literal`). The
+                    // enforcement default registered above keeps the
+                    // original expression for future inserts.
+                    let expr = crate::schema_alter::resolved_temporal_fill_literal(
+                        working.last().expect("column just pushed"),
+                        &expr,
+                        engine,
+                        &dict,
+                        now_ns,
+                    )
+                    .unwrap_or(expr);
                     AlterOp::AddColumnExprDefault { id, expr }
                 } else {
                     AlterOp::AddColumn { id }
@@ -5231,7 +5249,7 @@ fn plan_alter_actions(
                 // notice and succeeds); without it the error is kept. A
                 // skipped action emits no op and leaves `working`
                 // untouched, so later actions in the same ALTER resolve
-                // against the correct schema (mirrors ADD ... IF NOT EXISTS).
+                // against the correct schema (mirrors ADD... IF NOT EXISTS).
                 let idx = if let Some(idx) = find_working(&working, &name) {
                     idx
                 } else if if_exists {
@@ -5781,7 +5799,7 @@ fn plan_alter_actions(
         }
     }
 
-    // A DROP COLUMN ... CASCADE that removes every column would leave a
+    // A DROP COLUMN... CASCADE that removes every column would leave a
     // zero-column table. The columnar partitioned storage requires at
     // least one column, so refuse cleanly at plan time (0A000) instead
     // of letting `validate_schema` fail late with XX000 "empty schema"
@@ -6037,6 +6055,31 @@ fn classify_default(
         }
         return Ok(ClassifiedDefault::Expr(expr_ast.to_string()));
     }
+    // a constant temporal default whose kind differs from the
+    // target column's kind (TIMESTAMP '...' into TIMESTAMPTZ, DATE
+    // into TIMESTAMPTZ, TIMESTAMPTZ into TIMESTAMP/DATE,...) must
+    // NOT freeze at DDL time: PostgreSQL applies the assignment
+    // cast with the *inserting* session's zone. Store it as an
+    // expression default and evaluate (and convert) per row.
+    if ty == ColumnType::Timestamp
+        && matches!(
+            planned.ty(),
+            SqlType::Timestamp | SqlType::TimestampTz | SqlType::Date | SqlType::Time
+        )
+    {
+        let target_kind = if typmod == crate::types::TIMESTAMPTZ_TYPMOD {
+            SqlType::TimestampTz
+        } else if typmod == crate::types::DATE_TYPMOD {
+            SqlType::Date
+        } else if typmod == crate::types::TIME_TYPMOD {
+            SqlType::Time
+        } else {
+            SqlType::Timestamp
+        };
+        if planned.ty() != target_kind {
+            return Ok(ClassifiedDefault::Expr(expr_ast.to_string()));
+        }
+    }
     Ok(ClassifiedDefault::Const(eval_alter_default(
         engine, ty, typmod, expr_ast, dict, now_ns,
     )?))
@@ -6046,7 +6089,7 @@ fn classify_default(
 /// typed [`ColumnDefault`]. The cast rules are INSERT's exactly:
 /// the evaluated value round-trips through
 /// [`super::exec::push_typed`] and the stored default is read back
-/// out of the typed column, so `ALTER ... SET DEFAULT` and INSERT
+/// out of the typed column, so `ALTER... SET DEFAULT` and INSERT
 /// can never disagree. `NULL` evaluates to no default.
 fn eval_alter_default(
     engine: &crate::Engine,
@@ -6079,7 +6122,9 @@ fn eval_alter_default(
         typmod,
     };
     let mut col = super::exec::empty_column_for_def(&template);
-    let raw = super::exec::RawScalar::from_value(&value);
+    // tag by the planned type (a TIMESTAMPTZ default may travel
+    // as `Value::Timestamp` instant ns).
+    let raw = super::exec::RawScalar::from_value_typed(&value, planned.ty());
     super::exec::push_typed(&mut col, &template, &raw)?;
     // Note: `DEFAULT ''` on a symbol column stores `Symbol("")`,
     // which the v2 wire codec encodes as "no default" (empty) —
@@ -6234,7 +6279,19 @@ pub(crate) fn default_result_pushable(result: SqlType, target: ColumnType) -> bo
                 | SqlType::Text
                 | SqlType::Null
         ),
-        Timestamp => matches!(result, SqlType::Timestamp | SqlType::Text | SqlType::Null),
+        // every temporal result kind is storable in a temporal
+        // column — the ingest funnel applies the session-zone
+        // assignment cast (TIMESTAMP<->TIMESTAMPTZ, DATE/TIME), exactly
+        // as PostgreSQL does for GENERATED/DEFAULT expressions.
+        Timestamp => matches!(
+            result,
+            SqlType::Timestamp
+                | SqlType::TimestampTz
+                | SqlType::Date
+                | SqlType::Time
+                | SqlType::Text
+                | SqlType::Null
+        ),
         Numeric => matches!(
             result,
             SqlType::Short
@@ -7131,13 +7188,13 @@ fn expr_contains_subquery(expr: &Expr) -> bool {
     false
 }
 
-/// Plan `DELETE FROM <table> [AS <alias>] [WHERE ...] [RETURNING ...]`
+/// Plan `DELETE FROM <table> [AS <alias>] [WHERE...] [RETURNING...]`
 /// (design §2.1, task 2). Exactly one plain-table target; the predicate is
 /// planned with the same `ExprPlanner` configuration as a SELECT
 /// `WHERE` (`allow_agg = false`, `allow_window = false`), plus an
 /// explicit subquery rejection. `RETURNING` is planned against the same
 /// (possibly aliased) target columns as the predicate, sharing the
-/// `INSERT ... RETURNING` planner. Every other DELETE surface
+/// `INSERT... RETURNING` planner. Every other DELETE surface
 /// (`USING`, MySQL `ORDER BY`/`LIMIT`, multi-table
 /// lists, joins, `OUTPUT`, hints, `ON CLUSTER`, `ONLY`/inheritance)
 /// is [`Error::Unsupported`] — rejected loudly, never approximated.
@@ -7145,7 +7202,7 @@ fn plan_delete(engine: &crate::Engine, del: &sast::Delete, ctx: &PlanCtx) -> Res
     if !del.tables.is_empty() {
         return unsupported("multi-table DELETE");
     }
-    // DELETE ... USING delegates after the shared surface checks
+    // DELETE... USING delegates after the shared surface checks
     // below (see the settings check).
     if del.output.is_some() {
         return unsupported("DELETE ... OUTPUT");
@@ -7276,7 +7333,7 @@ fn plan_delete(engine: &crate::Engine, del: &sast::Delete, ctx: &PlanCtx) -> Res
         e.collect_columns(&mut referenced_cols);
     }
     // RETURNING is planned against the same columns as the predicate,
-    // so a table alias (`DELETE FROM t AS x ... RETURNING x.c`) resolves
+    // so a table alias (`DELETE FROM t AS x... RETURNING x.c`) resolves
     // exactly as it does in the WHERE clause. Expressions, `*`, `t.*`
     // and aliases all work; result types come from the planned expressions.
     let returning = match &del.returning {
@@ -7298,8 +7355,8 @@ fn plan_delete(engine: &crate::Engine, del: &sast::Delete, ctx: &PlanCtx) -> Res
     })
 }
 
-/// Plan `UPDATE <table> [AS <alias>] SET col = expr [, ...]
-/// [WHERE ...] [RETURNING ...]` (UPDATE design §2.1). Mirrors
+/// Plan `UPDATE <table> [AS <alias>] SET col = expr [,...]
+/// [WHERE...] [RETURNING...]` (UPDATE design §2.1). Mirrors
 /// [`plan_delete`]: one plain-table target, `WHERE` planned like a
 /// SELECT predicate (no aggregates/windows/subqueries), `RETURNING`
 /// shared with INSERT/DELETE. Every other UPDATE surface (`FROM`,
@@ -7312,7 +7369,7 @@ fn plan_delete(engine: &crate::Engine, del: &sast::Delete, ctx: &PlanCtx) -> Res
 /// the column default per row (serial `nextval` allocates there).
 #[allow(clippy::too_many_lines)]
 fn plan_update(engine: &crate::Engine, upd: &sast::Update, ctx: &PlanCtx) -> Result<LogicalPlan> {
-    // UPDATE ... FROM delegates after the shared surface checks
+    // UPDATE... FROM delegates after the shared surface checks
     // below (see the joins check).
     if upd.output.is_some() {
         return unsupported("UPDATE ... OUTPUT");
@@ -7407,7 +7464,7 @@ fn plan_update(engine: &crate::Engine, upd: &sast::Update, ctx: &PlanCtx) -> Res
         let col_idx = match &assignment.target {
             sast::AssignmentTarget::ColumnName(name) => {
                 let col_name = object_name_last(name)?;
-                // Column aliases (`UPDATE t AS x(a) SET a = ...`) are
+                // Column aliases (`UPDATE t AS x(a) SET a =...`) are
                 // honoured through `columns`, whose names were rewritten.
                 match columns.iter().position(|c| c.name == col_name) {
                     Some(idx) => idx,
@@ -7940,7 +7997,7 @@ fn plan_query(engine: &crate::Engine, query: &sast::Query, ctx: &PlanCtx) -> Res
     if query.for_clause.is_some() {
         return unsupported("locking clauses (FOR XML/JSON)");
     }
-    // `SELECT ... FOR UPDATE/SHARE/...`: extract the locking
+    // `SELECT... FOR UPDATE/SHARE/...`: extract the locking
     // clauses (sqlparser carries FOR UPDATE/FOR SHARE with
     // OF/NOWAIT/SKIP LOCKED; the NO KEY UPDATE / KEY SHARE
     // spellings are widened to them by the pre-parser rewrite in
@@ -8894,7 +8951,7 @@ fn finalize_select_plan(mut plan: SelectPlan) -> Result<QueryPlan> {
     Ok(QueryPlan::Select(Box::new(plan)))
 }
 
-/// `SELECT DISTINCT ON (k...) ... ORDER BY k..., ...`: add a hidden
+/// `SELECT DISTINCT ON (k...)... ORDER BY k...,...`: add a hidden
 /// `row_number() OVER (PARTITION BY k... ORDER BY <query order>)`
 /// projection to the inner plan and wrap it in an outer derived
 /// select keeping `rn = 1`, re-applying order (by hidden column
@@ -9178,7 +9235,7 @@ fn rollup_rewrite(mut plan: SelectPlan) -> Result<QueryPlan> {
     Ok(QueryPlan::Select(Box::new(outer)))
 }
 
-/// Apply `alias(c1, c2, ...)` column renames positionally. These are
+/// Apply `alias(c1, c2,...)` column renames positionally. These are
 /// FROM-clause renames: they change the output `name` only, never
 /// `physical_name` (the privilege collector needs the physical name
 /// — review R6-1).
@@ -9714,7 +9771,7 @@ fn plan_table_factor(
                     col.underlying = Some(table.clone());
                 }
                 // R5-3: the view's own column list renames first;
-                // use-site `AS alias(c1, ...)` renames on top of it.
+                // use-site `AS alias(c1,...)` renames on top of it.
                 let view_cols = engine.view_columns(&table);
                 if !view_cols.is_empty() {
                     apply_relation_column_aliases(&mut cols, &view_cols)?;
@@ -11708,7 +11765,7 @@ fn window_range_interval_ns(ast: &AstExpr) -> Result<Option<i64>> {
         }
         AstExpr::Value(v) => match &**v {
             // An untyped string literal coerces to `interval` in
-            // PostgreSQL frame bounds (`RANGE BETWEEN '1 minute' ...`
+            // PostgreSQL frame bounds (`RANGE BETWEEN '1 minute'...`
             // is not valid PG, but `'1 minute'::interval` reaches the
             // interval arm below; a plain literal is accepted here
             // only when it parses as a fixed-length interval).
@@ -12195,7 +12252,7 @@ struct ExprPlanner<'a> {
     allow_window: bool,
     /// `WINDOW name AS (...)` definitions of the owning SELECT (empty
     /// outside a SELECT projection/ORDER BY). Named-window references
-    /// (`OVER name`, `OVER (name ...)`) resolve against this list.
+    /// (`OVER name`, `OVER (name...)`) resolve against this list.
     named_windows: &'a [sast::NamedWindowDefinition],
     /// Current expression nesting depth (Finding 8); flat AND/OR
     /// chains do not accumulate depth (see `plan_and_or`).
@@ -13399,7 +13456,7 @@ fn wrap_filter_arg(filter: &Option<Expr>, arg: Expr) -> Expr {
 }
 
 /// The filtered argument for `count(*) FILTER (WHERE p)`: counts the
-/// non-NULL `1`s, i.e. exactly the rows passing the filter.
+/// non-NULL `1` s, i.e. exactly the rows passing the filter.
 fn filter_count_arg(filter: &Option<Expr>) -> Expr {
     wrap_filter_arg(filter, Expr::Literal(Value::Long(1)))
 }
@@ -13590,13 +13647,18 @@ impl<'a> ExprPlanner<'a> {
                 // context in PG, so width checks skip literals.
                 let is_literal = matches!(inner, Expr::Literal(_));
                 validate_explicit_cast(inner.ty(), target, is_literal)?;
+                // Temporal casts must follow pg_cast exactly:
+                // time->date/timestamp(/tz), date->time/interval,
+                // interval->date/timestamp(/tz), timestamp(/tz)->interval
+                // are all refused with 42846.
+                super::value::validate_temporal_cast(inner.ty(), target)?;
                 Ok(Expr::Cast {
                     expr: Box::new(inner),
                     target,
                 })
             }
             AstExpr::Array(array) => {
-                // `ARRAY[expr, ...]` constructor: plan elements,
+                // `ARRAY[expr,...]` constructor: plan elements,
                 // unify to one element type, and evaluate through
                 // the synthetic `__array_ctor` function (which casts
                 // each element to the element type at runtime).
@@ -13654,43 +13716,19 @@ impl<'a> ExprPlanner<'a> {
             }
             AstExpr::Extract { field, expr, .. } => {
                 let inner = self.plan(expr, allow_agg)?;
-                if inner.ty() == SqlType::Interval {
-                    // Interval fields are validated at evaluation.
-                    return Ok(Expr::Extract {
-                        field: field.to_string().to_ascii_lowercase(),
-                        expr: Box::new(inner),
-                    });
-                }
-                if !is_timestampish(inner.ty()) {
+                if !is_timestampish(inner.ty()) && inner.ty() != SqlType::Interval {
                     return type_error(format!(
                         "EXTRACT requires a timestamp argument, got {}",
                         inner.ty()
                     ));
                 }
-                if inner.ty() == SqlType::Time {
-                    let f = field.to_string().to_ascii_lowercase();
-                    let ok = matches!(
-                        f.trim(),
-                        "hour"
-                            | "hours"
-                            | "minute"
-                            | "minutes"
-                            | "second"
-                            | "seconds"
-                            | "epoch"
-                            | "millisecond"
-                            | "milliseconds"
-                            | "microsecond"
-                            | "microseconds"
-                    );
-                    if !ok {
-                        return type_error(format!(
-                            "EXTRACT field {f:?} is not supported for time"
-                        ));
-                    }
-                }
+                // PostgreSQL's full field×type matrix:
+                // an unsupported unit is 0A000, not a silently computed
+                // value and not a generic 42804 type error.
+                let f = field.to_string().to_ascii_lowercase();
+                super::value::validate_extract_unit(&f, inner.ty(), false)?;
                 Ok(Expr::Extract {
-                    field: field.to_string().to_ascii_lowercase(),
+                    field: f,
                     expr: Box::new(inner),
                 })
             }
@@ -14840,7 +14878,7 @@ impl<'a> ExprPlanner<'a> {
             sast::FunctionArguments::List(list) => {
                 // `array_agg(x ORDER BY y)` / `string_agg(x, d ORDER BY y)`:
                 // capture the inline ORDER BY as aggregate ordering. Other
-                // clauses (WITHIN GROUP, LIMIT, ...) stay unsupported.
+                // clauses (WITHIN GROUP, LIMIT,...) stay unsupported.
                 let mut order = Vec::new();
                 for clause in &list.clauses {
                     let sast::FunctionArgumentClause::OrderBy(items) = clause else {
@@ -14874,7 +14912,7 @@ impl<'a> ExprPlanner<'a> {
             Some(sast::DuplicateTreatment::All) | None => false,
         };
 
-        // Aggregate `FILTER (WHERE ...)`: planned over the input rows
+        // Aggregate `FILTER (WHERE...)`: planned over the input rows
         // (no nested aggregates or window functions), boolean-typed.
         // The aggregate planners below fold it into the aggregate
         // argument as `CASE WHEN <filter> THEN <arg> END`, which every
@@ -15051,7 +15089,7 @@ impl<'a> ExprPlanner<'a> {
             return Ok(Expr::Function {
                 name: "now".to_string(),
                 args: Vec::new(),
-                ty: SqlType::Timestamp,
+                ty: SqlType::TimestampTz,
             });
         }
         // Review N14: clock_timestamp()/statement_timestamp() are
@@ -15061,7 +15099,7 @@ impl<'a> ExprPlanner<'a> {
             return Ok(Expr::Function {
                 name: "now".to_string(),
                 args: Vec::new(),
-                ty: SqlType::Timestamp,
+                ty: SqlType::TimestampTz,
             });
         }
         self.plan_scalar_function(&name, &arg_asts, allow_agg)
@@ -15317,7 +15355,7 @@ impl<'a> ExprPlanner<'a> {
         }
         // F2: inlining clones each argument at every parameter
         // reference (the STRICT guard clones it once more), so a
-        // volatile argument (random(), gen_random_uuid(), ...)
+        // volatile argument (random(), gen_random_uuid(),...)
         // bound to a multi-use parameter would be evaluated
         // multiple times where PostgreSQL evaluates it once.
         // Refuse with a clear error instead of answering wrongly.
@@ -15385,7 +15423,7 @@ impl<'a> ExprPlanner<'a> {
         Expr::Window { id, ty }
     }
 
-    /// Resolve `OVER name` / `OVER (name ...)` / chained named windows
+    /// Resolve `OVER name` / `OVER (name...)` / chained named windows
     /// against the owning SELECT's `WINDOW` definitions, following
     /// PostgreSQL's merge rules: a referencing window may add a
     /// PARTITION BY / ORDER BY / frame only when the referenced window
@@ -15440,7 +15478,7 @@ impl<'a> ExprPlanner<'a> {
         };
         let (base, base_exclude) = self.resolve_window_spec_inner(&base_raw, seen, true)?;
         // PostgreSQL refuses to *copy* a window definition that
-        // carries a frame clause (`OVER (w)`, `w2 AS (w ...)`):
+        // carries a frame clause (`OVER (w)`, `w2 AS (w...)`):
         // `cannot copy window "w" because it has a frame clause`
         // (42P20). A bare `OVER w` reference is not a copy and
         // keeps the frame (including its EXCLUDE).
@@ -15527,7 +15565,7 @@ impl<'a> ExprPlanner<'a> {
         if exclude != WindowExclude::None && raw_spec.window_frame.is_none() {
             return type_error("EXCLUDE requires an explicit window frame");
         }
-        // `OVER (w ...)` copies the named window; bare `OVER w`
+        // `OVER (w...)` copies the named window; bare `OVER w`
         // merely references it (see `resolve_window_spec_inner`).
         let is_copy = matches!(over, sast::WindowType::WindowSpec(_));
         let (spec, named_exclude) = self.resolve_window_spec(&raw_spec, is_copy)?;
@@ -16252,7 +16290,7 @@ impl<'a> ExprPlanner<'a> {
         }))
     }
 
-    /// Plan the ordered-set (`percentile_* ... WITHIN GROUP`) and
+    /// Plan the ordered-set (`percentile_*... WITHIN GROUP`) and
     /// two-operand weighted aggregates. Both keep their extra operands
     /// on the `AggregateDef` so the executor can evaluate them beside
     /// the primary argument.
@@ -16451,7 +16489,7 @@ impl<'a> ExprPlanner<'a> {
             };
             return Ok(self.register_aggregate(def));
         }
-        // `string_agg(value, delim[, ...])`: the delimiter is carried
+        // `string_agg(value, delim[,...])`: the delimiter is carried
         // as a literal on the def (describe.c always passes a literal);
         // ORDER BY forms and non-literal delimiters are unsupported.
         let mut agg_delim: Option<String> = None;
@@ -16623,9 +16661,15 @@ impl<'a> ExprPlanner<'a> {
                         let idx = PARAMS
                             .iter()
                             .position(|p| p.eq_ignore_ascii_case(&pname.value))
+                            // Report a client-safe message: the raw
+                            // sqlparser `Ident` debug leaked a `Span`
+                            //. PostgreSQL reports an
+                            // unknown named argument as undefined
+                            // function (42883).
                             .ok_or_else(|| {
-                                Error::TypeError(format!(
-                                    "function {name} has no parameter {pname:?}"
+                                Error::UndefinedFunction(format!(
+                                    "function {name} has no parameter named {:?}",
+                                    pname.value
                                 ))
                             })?;
                         if slots[idx].is_some() {
@@ -16749,9 +16793,14 @@ impl<'a> ExprPlanner<'a> {
             }
             "now" => {
                 arity((0, 0))?;
-                SqlType::Timestamp
+                // PG types now as timestamptz (absolute
+                // instant). Typing it plain Timestamp made the
+                // funnel re-read the instant as a session-zone wall
+                // time on ingest (DEFAULT now() into a timestamptz
+                // column under a non-UTC zone stored instant+offset).
+                SqlType::TimestampTz
             }
-            // Client-introspection helpers .
+            // Client-introspection helpers.
             "chr" => {
                 arity((1, 1))?;
                 if !arg_tys[0].is_integer() && arg_tys[0] != SqlType::Null {
@@ -17135,7 +17184,7 @@ impl<'a> ExprPlanner<'a> {
                 } else {
                     require_numeric(arg_tys[0], name)?;
                 }
-                SqlType::Timestamp
+                SqlType::TimestampTz
             }
             "regex_match" | "regex_match_ci" | "regex_not_match" | "regex_not_match_ci" => {
                 arity((2, 2))?;
@@ -17643,6 +17692,18 @@ impl<'a> ExprPlanner<'a> {
                 }
                 SqlType::Date
             }
+            "make_time" => {
+                arity((3, 3))?;
+                for ty in &arg_tys[..2] {
+                    if !ty.is_integer() && *ty != SqlType::Null {
+                        return type_error("make_time requires integer hour and minute");
+                    }
+                }
+                if !arg_tys[2].is_numeric() && arg_tys[2] != SqlType::Null {
+                    return type_error("make_time requires a numeric second");
+                }
+                SqlType::Time
+            }
             "make_timestamp" => {
                 arity((6, 6))?;
                 for ty in &arg_tys[..5] {
@@ -17652,6 +17713,19 @@ impl<'a> ExprPlanner<'a> {
                 }
                 require_numeric(arg_tys[5], name)?;
                 SqlType::Timestamp
+            }
+            "make_timestamptz" => {
+                arity((6, 7))?;
+                for ty in &arg_tys[..5] {
+                    if !ty.is_integer() && *ty != SqlType::Null {
+                        return type_error("make_timestamptz requires integer year..minute");
+                    }
+                }
+                require_numeric(arg_tys[5], name)?;
+                if arg_tys.len() == 7 && !is_textish(arg_tys[6]) && arg_tys[6] != SqlType::Null {
+                    return type_error("make_timestamptz zone must be text");
+                }
+                SqlType::TimestampTz
             }
             "make_interval" => {
                 // Positional form (named notation is reordered
@@ -17670,6 +17744,14 @@ impl<'a> ExprPlanner<'a> {
                 SqlType::Interval
             }
             "age" => {
+                // PostgreSQL has `age(timestamp, timestamp)` and
+                // `age(timestamp)`; `age(interval)` does not exist and
+                // is reported as 42883, not an arity type error.
+                if arg_tys.len() == 1 && arg_tys[0] == SqlType::Interval {
+                    return Err(Error::UndefinedFunction(
+                        "function age(interval) does not exist".into(),
+                    ));
+                }
                 arity((2, 2))?;
                 let ok_pair = (is_timestampish(arg_tys[0]) && is_timestampish(arg_tys[1]))
                     || (arg_tys[0] == SqlType::Interval
@@ -17717,6 +17799,7 @@ impl<'a> ExprPlanner<'a> {
         {
             if let Expr::Literal(Value::Text(field)) = &args[0] {
                 let field = field.to_ascii_lowercase();
+                super::value::validate_extract_unit(&field, arg_tys[1], name == "date_part")?;
                 let inner = args.into_iter().nth(1).expect("two args");
                 let ex = Expr::Extract {
                     field,
@@ -18169,7 +18252,7 @@ mod tests {
             plan_err(&e, "ALTER TABLE tless ADD COLUMN ts2 TIMESTAMP"),
             Error::DependentColumn(_)
         ));
-        // ...but a second TIMESTAMP on a table that has a designated
+        //...but a second TIMESTAMP on a table that has a designated
         // column is fine.
         let p = alter_plan(&e, "ALTER TABLE t ADD COLUMN ts2 TIMESTAMP");
         assert_eq!(p.final_schema[3].ty, ColumnType::Timestamp);
@@ -18357,7 +18440,7 @@ mod tests {
         let e = std_engine();
         // Clauses the generic parser surfaces on the Delete node:
         // each must be Unsupported at plan time (§2.1/D10), never a
-        // silent approximation. (A plain `DELETE ... USING <table>`
+        // silent approximation. (A plain `DELETE... USING <table>`
         // is supported now — see tests/keyed_tables.rs.)
         for sql in [
             "DELETE FROM t, t WHERE n > 1",
