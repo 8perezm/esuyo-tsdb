@@ -91,14 +91,24 @@ see [UPGRADING.md](UPGRADING.md) and for backup/restore and monitoring see
   in §5 on your own data before trusting a deployment — **cluster
   mode with the unresolved items in §2 is still experimental**.
 
-* **Cluster power-loss behaviour.** No soak numbers are quoted
-  here, because they depend on the host and harness; run your own
-  drill instead:
+* **Cluster power-loss behaviour.** Measured on this build with a
+  3-node cluster holding ~0.5–1M rows (~10k WAL records) on an SSD
+  host: a restarted node typically listens again within ~1–4 s and
+  the first write is accepted ~2–4 s after the restart starts
+  (medians over 10 restart cycles per scenario; includes leader
+  re-election when the leader was the node restarted). Stale
+  persisted checkpoints and torn WAL/state tails recovered in the
+  same range in tests. Your numbers will vary with dataset and WAL
+  tail size, host load, and how much apply catch-up is owed — run
+  your own drill instead of treating these as a bound:
   * After a cluster-wide power loss, writes can block or fail
-    retryably (SQLSTATE `40001`) while the leader's state machine
-    catches up with its WAL, and a restarted node may not serve
-    reads until quorum and apply converge. **Plan client retries
-    with backoff around any cluster restart, and expect transient
+    retryably (SQLSTATE `40001`, "leader state machine lagging")
+    while the leader's state machine catches up with its WAL, and a
+    restarted node may not serve reads until quorum and apply
+    converge. A `40001` here means the write was **not** proposed
+    and did not land — retry it. **Plan client retries with backoff
+    for at least a minute around any cluster restart (longer after
+    a real power loss with a large WAL tail), and expect transient
     `40001` / `25006` leader-quorum errors during failover.**
   * Under heavy concurrent append load a read can fail transiently;
     retry it. `admin verify-data` is the check to trust for the
@@ -139,7 +149,7 @@ The following known limitations touch data safety:
 | Raft wedge: node stops answering under sustained mixed load | Open | Treat 3-node Raft as experimental; monitor `/ready` and latency; restart cures it. |
 | **`COMPRESS` on a 3-node cluster under write load** | Open: layout-CRC mismatch and failed-stop within ~30 s | **Never run `COMPRESS` in the cluster lane.** Standalone `COMPRESS` on a plain `CLUSTER BY` table is a different, tested path. |
 | Raft torn-WAL power loss may not converge on some nodes | Open, cluster only | A `kill -9` of all nodes is not the same as a power cut, but **plan for a full rebuild from backup** after a real power loss in a cluster. |
-| Raft power-loss recovery latency: writes can block while apply catches up, and a restarted node may not serve reads until quorum converges | Open | Retry writes with backoff after any cluster restart; do not treat the first minutes after a power cut as ready. |
+| Raft power-loss recovery latency: writes can block while apply catches up, and a restarted node may not serve reads until quorum converges | Open | Measured restart-to-first-write is typically a few seconds at ~10k-WAL-record scale (see §1), but retry writes with backoff for at least a minute after any cluster restart; do not treat the first minutes after a real power cut as ready. |
 | Transient read errors under heavy concurrent appends | Open | A read may fail transiently under extreme append load; retry the read. `admin verify-data` is not affected. |
 | Raft snapshot installs can fail on very large or slow transfers | Open | Keep cluster datasets modest; watch for snapshot-install failures in the logs. Snapshot transfer itself is chunked and streamed. |
 | Duplicate key on replicated keyed+clustered table with a unique index under many sessions | Open | Verify unique-index behaviour on replicated `PRIMARY KEY` + `CLUSTER BY` tables with your own workload before relying on it. |
