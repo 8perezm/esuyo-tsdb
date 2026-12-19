@@ -551,6 +551,24 @@ fn sql_backup_to_statement_and_refusals() {
         .replace('\'', "''");
     match leader.execute(&format!("BACKUP TO '{dest_sql}'")) {
         Ok(QueryResult::Rows(rs)) => {
+            // Pin the full column-name list, in order: the
+            // count-only assertion went stale at 6 when the
+            // trailing manifest_sha256 column was added.
+            assert_eq!(
+                rs.column_names(),
+                [
+                    "dest",
+                    "wal_seq",
+                    "term",
+                    "files",
+                    "bytes",
+                    "source_corrupt",
+                    "manifest_sha256"
+                ]
+                .map(str::to_string)
+                .as_slice(),
+                "BACKUP TO column names"
+            );
             let rows = rs.to_text_rows();
             assert_eq!(rows.len(), 1);
             assert_eq!(
@@ -1609,7 +1627,24 @@ fn online_backup_refuses_missing_and_zero_length_live_columns() {
     // SQL ALLOW CORRUPT ships it marked, marker in the result row.
     let marked = tmp.path().join("backup-missing-marked");
     let rows = match leader.execute(&format!("BACKUP TO '{}' ALLOW CORRUPT", marked.display())) {
-        Ok(QueryResult::Rows(rs)) => rs.to_text_rows(),
+        Ok(QueryResult::Rows(rs)) => {
+            assert_eq!(
+                rs.column_names(),
+                [
+                    "dest",
+                    "wal_seq",
+                    "term",
+                    "files",
+                    "bytes",
+                    "source_corrupt",
+                    "manifest_sha256"
+                ]
+                .map(str::to_string)
+                .as_slice(),
+                "BACKUP TO column names"
+            );
+            rs.to_text_rows()
+        }
         other => panic!("ALLOW CORRUPT backup of missing column failed: {other:?}"),
     };
     assert_eq!(

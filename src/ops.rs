@@ -1800,24 +1800,24 @@ fn lock_backup_dest(dest: &Path) -> OpsResult<DestLock<'static>> {
     Ok(DestLock { guard, file })
 }
 
-/// Removes a partially built offline-backup destination on any exit
-/// that is not a verified success: a backup that fails (or unwinds)
-/// after creating `dest` must not leave a manifest-less tree that a
-/// later run refuses as a non-empty target. A pre-existing empty
-/// destination directory is emptied again (its lone root `.lock`
-/// file, if any, is kept); a destination this run created is
-/// removed outright. Disarm on success.
+/// Removes a partially built backup *staging* tree on any exit that
+/// is not a verified, published success. Both backup paths build
+/// into a hidden sibling staging directory (`.<name>.staging-<pid>-…`)
+/// and publish with one atomic rename onto the destination only
+/// after the staging tree verifies, so the destination itself is
+/// never half-written: a graceful failure removes the staging tree,
+/// and a SIGKILLed run leaves only the (dead-pid) staging sibling,
+/// which the next run sweeps under the destination lock — the
+/// destination is never wedged. Disarm after the rename publishes.
 struct PartialDestGuard {
-    dest: PathBuf,
-    existed: bool,
+    staging: PathBuf,
     armed: bool,
 }
 
 impl PartialDestGuard {
-    fn new(dest: &Path, existed: bool) -> Self {
+    fn new(staging: &Path) -> Self {
         PartialDestGuard {
-            dest: dest.to_path_buf(),
-            existed,
+            staging: staging.to_path_buf(),
             armed: true,
         }
     }
@@ -1832,11 +1832,111 @@ impl Drop for PartialDestGuard {
         if !self.armed {
             return;
         }
-        if self.existed {
-            cleanup_failed_restore(&self.dest);
+        let _ = fs::remove_dir_all(&self.staging);
+    }
+}
+
+/// Hidden sibling staging directory for a backup to `dest`:
+/// `.<dest-name>.staging-<pid>-<millis>` in the destination's parent
+/// (same filesystem, so the publish rename is atomic). Leftovers of
+/// a killed run are recognised by [`cleanup_orphan_backup_staging`].
+fn backup_staging_dir(dest: &Path) -> PathBuf {
+    // A process counter rides along with pid+millis: the online
+    // path allocates its snapshot staging and its publish staging
+    // back-to-back, usually inside the same millisecond, and the
+    // two must never collide (the exists-loop below only sees
+    // directories already created on disk).
+    static STAGING_COUNTER: AtomicU64 = AtomicU64::new(0);
+    let base = dest
+        .parent()
+        .map(|p| p.to_path_buf())
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| PathBuf::from("."));
+    let name = dest
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "backup".to_string());
+    let n = STAGING_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let mut cand = base.join(format!(
+        ".{name}.staging-{}-{}-{n}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis())
+            .unwrap_or(0)
+    ));
+    let mut k = 0;
+    while cand.exists() {
+        k += 1;
+        cand = base.join(format!(".{name}.staging-{}-{k}", std::process::id()));
+    }
+    cand
+}
+
+/// Publish a verified staging tree onto `dest` with one rename.
+/// The caller holds the destination lock and has already verified
+/// the staging tree (manifest fsynced inside it). Precondition
+/// re-checked here: `dest` is absent or empty (a lone root `.lock`
+/// does not count) — such an empty placeholder is removed first so
+/// the rename lands on a free name on every platform. A destination
+/// carrying a manifest (a complete backup) is never removed: the
+/// re-check refuses it. The parent directory is synced after the
+/// rename so the published name is durable.
+fn publish_backup_staging(staging: &Path, dest: &Path) -> OpsResult<()> {
+    ensure_target_available(dest)?;
+    if dest.exists() {
+        fs::remove_dir_all(dest)?;
+    }
+    fs::rename(staging, dest)?;
+    if let Some(parent) = dest.parent().filter(|p| !p.as_os_str().is_empty()) {
+        crate::partition::sync_dir_best_effort(parent);
+    }
+    Ok(())
+}
+
+/// Sweep a *legacy* manifest-less partial destination left by a
+/// killed pre-staging backup (which wrote `dest/data/…` directly).
+/// Only the exact recognised shape is removed: `dest` is a
+/// directory, it carries **no manifest** (a tree with a manifest is
+/// a complete or corrupt backup and is never deleted here), and
+/// every entry is the `data/` tree, a lone root `.lock`, or a
+/// manifest temp file. Anything else is left for
+/// [`ensure_target_available`] to refuse untouched. The caller must
+/// hold the destination lock, so no live backup can own the tree.
+fn sweep_legacy_partial_backup_dest(dest: &Path) {
+    let Ok(meta) = fs::metadata(dest) else {
+        return;
+    };
+    if !meta.is_dir() || dest.join(BACKUP_MANIFEST_NAME).exists() {
+        return;
+    }
+    let Ok(entries) = fs::read_dir(dest) else {
+        return;
+    };
+    let mut has_data = false;
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if name == BACKUP_DATA_DIR {
+            if !entry.path().is_dir() {
+                return;
+            }
+            has_data = true;
+        } else if name == DATA_DIR_LOCK_NAME
+            || name.starts_with(&format!("{BACKUP_MANIFEST_NAME}.tmp-"))
+        {
+            continue;
         } else {
-            let _ = fs::remove_dir_all(&self.dest);
+            return;
         }
+    }
+    if has_data {
+        eprintln!(
+            "esuyo-server: removing incomplete backup left at {} (no manifest; \
+             left by a killed backup before staging publish)",
+            dest.display()
+        );
+        let _ = fs::remove_dir_all(dest);
     }
 }
 
@@ -3166,6 +3266,10 @@ pub fn backup_data_dir_allow_corrupt(
     if let Some(parent) = dest.parent().filter(|p| !p.as_os_str().is_empty()) {
         cleanup_orphan_backup_staging(parent);
     }
+    // A killed pre-staging run may have left a manifest-less partial
+    // tree at the destination itself; sweep that exact shape (under
+    // the lock just taken) so the retry is not wedged forever.
+    sweep_legacy_partial_backup_dest(dest);
     ensure_target_available(dest)?;
     // Hold the source lock for the whole run (refuses while a
     // server holds it); taken only after the cheap refusals above
@@ -3277,15 +3381,17 @@ pub fn backup_data_dir_allow_corrupt(
         ..SourceCheck::default()
     };
     refuse_corrupt_source(&pre_check, allow_corrupt)?;
-    let dest_existed = dest.exists();
-    // Any failure from here on (copy error, manifest write, the
-    // post-write verify) removes the partial destination instead
-    // of leaving a manifest-less tree behind; disarmed only after
-    // the written backup verifies.
-    let mut partial_guard = PartialDestGuard::new(dest, dest_existed);
-    let data_root = dest.join(BACKUP_DATA_DIR);
+    // Build into a hidden staging sibling and publish by rename:
+    // any failure from here on (copy error, manifest write, the
+    // post-write verify) removes only the staging tree, and a kill
+    // leaves the destination absent/empty with a dead-pid staging
+    // sibling the next run sweeps. Disarmed only after the verified
+    // staging tree is renamed onto the destination.
+    let staging = backup_staging_dir(dest);
+    let mut partial_guard = PartialDestGuard::new(&staging);
+    let data_root = staging.join(BACKUP_DATA_DIR);
     create_dir_0700(&data_root)?;
-    set_dir_mode_0700(dest);
+    set_dir_mode_0700(&staging);
     for rel in &dirs {
         create_dir_0700(&data_root.join(rel_path_from_slash(rel)?))?;
     }
@@ -3388,20 +3494,16 @@ pub fn backup_data_dir_allow_corrupt(
         manifest.total_bytes += outcome.entry.size;
         if let Some(msg) = outcome.corrupt {
             if !allow_corrupt {
-                // Strict mode: remove the partial destination so a
-                // refused backup never masquerades as a
-                // (manifest-less) tree a later run must clean.
+                // Strict mode: return the refusal; the staging
+                // guard removes the partial staging tree on drop,
+                // so a refused backup never masquerades as a tree
+                // at the destination a later run must clean.
                 let first = SourceCheck {
                     corrupt: vec![msg],
                     ..SourceCheck::default()
                 };
                 let err = refuse_corrupt_source(&first, false)
                     .expect_err("non-empty corrupt list must refuse");
-                if dest_existed {
-                    cleanup_failed_restore(dest);
-                } else {
-                    let _ = fs::remove_dir_all(dest);
-                }
                 return Err(err);
             }
             corrupt_during.push(msg);
@@ -3415,10 +3517,11 @@ pub fn backup_data_dir_allow_corrupt(
     manifest.source_corrupt = all_corrupt.clone();
     source.corrupt = all_corrupt;
 
-    write_manifest(dest, &manifest)?;
-    tighten_tree_modes(dest);
-    // Verify what we just wrote before reporting success.
-    let verify = verify_backup(dest)?;
+    write_manifest(&staging, &manifest)?;
+    tighten_tree_modes(&staging);
+    // Verify what we just wrote before publishing it.
+    let verify = verify_backup(&staging)?;
+    publish_backup_staging(&staging, dest)?;
     partial_guard.disarm();
     Ok(BackupReport {
         dest: dest.to_path_buf(),
@@ -4710,8 +4813,8 @@ pub fn backup_online(
     if let Some(parent) = dest.parent().filter(|p| !p.as_os_str().is_empty()) {
         cleanup_orphan_backup_staging(parent);
     }
+    sweep_legacy_partial_backup_dest(dest);
     ensure_target_available(dest)?;
-    let dest_existed = dest.exists();
 
     // Resolve + verify the incremental parent up front (broken
     // chains fail before any copying).
@@ -4732,31 +4835,15 @@ pub fn backup_online(
         None => None,
     };
 
-    let staging = {
-        let base = dest
-            .parent()
-            .map(|p| p.to_path_buf())
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or_else(|| PathBuf::from("."));
-        let name = dest
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_else(|| "backup".to_string());
-        let mut cand = base.join(format!(
-            ".{name}.staging-{}-{}",
-            std::process::id(),
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map(|d| d.as_millis())
-                .unwrap_or(0)
-        ));
-        let mut n = 0;
-        while cand.exists() {
-            n += 1;
-            cand = base.join(format!(".{name}.staging-{}-{n}", std::process::id()));
-        }
-        cand
-    };
+    // Snapshot capture staging (`staging`) plus the tree that will
+    // be published (`publish`): both hidden siblings of the
+    // destination, both swept (dead pid) by the next run under the
+    // destination lock. A kill anywhere before the publish rename
+    // leaves the destination absent/empty — never a manifest-less
+    // partial tree at the destination that wedges every retry.
+    let staging = backup_staging_dir(dest);
+    let publish = backup_staging_dir(dest);
+    let mut publish_guard = PartialDestGuard::new(&publish);
 
     let inner = (|| -> OpsResult<BackupReport> {
         let snap_opts = crate::repl::snapshot::SnapshotCopyOptions {
@@ -4824,12 +4911,14 @@ pub fn backup_online(
         let (dirs, staging_files) = collect_tree(&staging)?;
         let staging_set: BTreeSet<String> = staging_files.into_iter().collect();
 
-        // Ship: move non-referenced files into dest/data, record
+        // Ship: move non-referenced files into publish/data, record
         // referenced ones by manifest entry only. Sizes/CRCs are
-        // recomputed from the staging bytes actually shipped.
-        let data_root = dest.join(BACKUP_DATA_DIR);
+        // recomputed from the staging bytes actually shipped. The
+        // publish tree is renamed onto the destination only after
+        // it verifies (below), so the destination is never partial.
+        let data_root = publish.join(BACKUP_DATA_DIR);
         create_dir_0700(&data_root)?;
-        set_dir_mode_0700(dest);
+        set_dir_mode_0700(&publish);
         for rel in &dirs {
             create_dir_0700(&data_root.join(rel_path_from_slash(rel)?))?;
         }
@@ -4920,9 +5009,9 @@ pub fn backup_online(
             });
         }
         manifest.files.sort_by(|a, b| a.rel.cmp(&b.rel));
-        write_manifest(dest, &manifest)?;
-        tighten_tree_modes(dest);
-        let verify = verify_backup(dest)?;
+        write_manifest(&publish, &manifest)?;
+        tighten_tree_modes(&publish);
+        let verify = verify_backup(&publish)?;
         Ok(BackupReport {
             dest: dest.to_path_buf(),
             files: verify.files,
@@ -4941,16 +5030,21 @@ pub fn backup_online(
 
     let _ = fs::remove_dir_all(&staging);
     match inner {
-        Ok(r) => Ok(r),
+        Ok(r) => {
+            // Publish atomically: one rename of the verified tree
+            // onto the destination. Until this instant the
+            // destination holds nothing (or a pre-existing empty
+            // placeholder), so a kill can never wedge it; the
+            // publish guard is disarmed only after the rename.
+            publish_backup_staging(&publish, dest)?;
+            publish_guard.disarm();
+            Ok(r)
+        }
         Err(e) => {
-            // No partial backup may look complete: the manifest is
-            // only renamed in at the end, and everything created
-            // here is removed on failure.
-            if dest_existed {
-                cleanup_failed_restore(dest);
-            } else {
-                let _ = fs::remove_dir_all(dest);
-            }
+            // No partial backup may look complete and nothing is
+            // left at the destination: the publish guard removes
+            // the publish staging tree on drop; the snapshot
+            // staging tree was removed above.
             Err(e)
         }
     }
@@ -5845,6 +5939,81 @@ mod tests {
         // Once released, both operations work again.
         assert!(backup_data_dir(&src, &dest).is_ok());
         assert!(restore_backup(&backup, &target).is_ok());
+    }
+
+    /// Killed-backup retry: a destination left
+    /// manifest-less by a killed backup must not wedge retries.
+    /// Covers the legacy direct-write partial shape (`dest/data/…`
+    /// with no manifest), a complete backup (never deleted: retry
+    /// refuses, manifest byte-identical), unrelated junk (refused,
+    /// untouched), and dead-pid staging siblings (swept) vs
+    /// live-pid staging siblings (untouched).
+    #[test]
+    fn backup_retry_sweeps_legacy_partial_but_never_complete_or_junk() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("data");
+        fs::create_dir_all(&src).unwrap();
+        write_tree(&src);
+
+        // Legacy partial: dest/data tree, no manifest (as a killed
+        // pre-staging run left it). Retry succeeds without any
+        // manual deletion and the result verifies.
+        let dest = tmp.path().join("bk-legacy");
+        fs::create_dir_all(dest.join(BACKUP_DATA_DIR).join("2026.12.11/trades")).unwrap();
+        fs::write(
+            dest.join(BACKUP_DATA_DIR).join("2026.12.11/trades/px"),
+            b"partial",
+        )
+        .unwrap();
+        backup_data_dir(&src, &dest).expect("retry over legacy partial must succeed");
+        assert!(verify_backup(&dest).is_ok(), "retried backup must verify");
+
+        // Complete backup: retry refuses and deletes nothing.
+        let before = fs::read(dest.join(BACKUP_MANIFEST_NAME)).unwrap();
+        let err = backup_data_dir(&src, &dest).unwrap_err();
+        assert!(err.to_string().contains("non-empty"), "{err}");
+        assert_eq!(
+            fs::read(dest.join(BACKUP_MANIFEST_NAME)).unwrap(),
+            before,
+            "a complete backup must never be deleted by a retry"
+        );
+        assert!(verify_backup(&dest).is_ok());
+
+        // Unrelated junk: refused and left byte-identical.
+        let junk = tmp.path().join("bk-junk");
+        fs::create_dir_all(&junk).unwrap();
+        fs::write(junk.join("keep.txt"), b"user data").unwrap();
+        let err = backup_data_dir(&src, &junk).unwrap_err();
+        assert!(err.to_string().contains("non-empty"), "{err}");
+        assert_eq!(fs::read(junk.join("keep.txt")).unwrap(), b"user data");
+        assert!(!junk.join(BACKUP_DATA_DIR).exists());
+
+        #[cfg(unix)]
+        {
+            // Dead-pid staging sibling: swept by the retry.
+            let dead = tmp.path().join(".bk-dead.staging-9999999999-1");
+            fs::create_dir_all(&dead).unwrap();
+            fs::write(dead.join("junk"), b"x").unwrap();
+            let dest_dead = tmp.path().join("bk-dead");
+            backup_data_dir(&src, &dest_dead).expect("backup with dead staging sibling");
+            assert!(!dead.exists(), "dead-pid staging must be swept");
+            assert!(verify_backup(&dest_dead).is_ok());
+
+            // Live-pid staging sibling (this process): untouched.
+            let live = tmp
+                .path()
+                .join(format!(".bk-live.staging-{}-1", std::process::id()));
+            fs::create_dir_all(&live).unwrap();
+            fs::write(live.join("junk"), b"x").unwrap();
+            let dest_live = tmp.path().join("bk-live");
+            backup_data_dir(&src, &dest_live).expect("backup beside live staging");
+            assert!(
+                live.join("junk").is_file(),
+                "live staging must be untouched"
+            );
+            assert!(verify_backup(&dest_live).is_ok());
+            let _ = fs::remove_dir_all(&live);
+        }
     }
 
     /// Recompute a manifest's end-line CRC32C from its body lines

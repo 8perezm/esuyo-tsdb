@@ -3262,8 +3262,13 @@ backup (the restored tree reports that seq, not 0; offline restores
 print `applied_seq=-` and replay their copied WAL/state on open);
 destinations/targets must not exist, or must be empty directories.
 `verify` is read-only and safe to run any time. A backup killed
-mid-run has no manifest (it is written last and fsynced) and is
-refused as incomplete — never mistaken for a complete backup. For a whole Raft cluster, back up/restore all nodes
+mid-run publishes nothing (it is built in a hidden staging
+directory, the manifest written last and fsynced there, and the
+finished tree renamed onto the destination): the destination
+stays absent/empty, never mistaken for a complete backup, and a
+retry to the same destination succeeds without manual cleanup.
+A destination that already holds a complete backup is refused
+and left byte-identical. For a whole Raft cluster, back up/restore all nodes
 while stopped — restoring one node beside its live original
 duplicates identity/state lineage. To rebuild *one* member of a
 live cluster from an online backup, restore it into that node's

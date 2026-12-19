@@ -186,11 +186,23 @@ wait for it to finish or choose a different destination" error and
 writes/deletes nothing, so a failing sibling can never delete a
 completed backup. The lock file is intentionally left behind (it is
 never unlinked: removing a held lock file would let a third backup
-lock a fresh inode concurrently). A backup killed mid-run has no
-manifest — the manifest is the completion marker, renamed in last
-after every data file was fsynced — and is refused by
-verify/restore as incomplete; its staging/destination leftovers are
-removed by the next run under the destination lock.
+lock a fresh inode concurrently). Both backup paths build into a
+hidden staging sibling (`<dest-parent>/.<dest-name>.staging-<pid>-…`),
+write the manifest there last (after every data file was fsynced),
+verify the staging tree, and only then publish it onto the
+destination with one atomic rename — the manifest *at the
+destination* is the completion marker. A backup killed mid-run
+therefore leaves the destination absent or empty (never a
+half-written tree that looks like a backup), and the next run to
+that destination — holding the destination lock — sweeps the
+dead-pid staging sibling and succeeds: no manual deletion is
+needed. A manifest-less partial tree in the exact legacy shape
+(`<dest>/data/…` with no manifest, left by an older build that
+wrote the destination directly) is likewise swept on retry. A
+destination that carries a manifest is a complete (or corrupt)
+backup and is **never** deleted by a retry: the retry refuses it
+as a non-empty target and the tree is left byte-identical —
+verify it, restore from it, or remove it yourself.
 In SQL directly:
 
 ```sql
@@ -214,9 +226,13 @@ directory (monitoring, ticket, printed log) — it is the anchor a
 later `admin verify` output can be compared against.
 `--rate-limit-mb-s` throttles the copy (MiB/s, server-side). Progress
 is reported by the library API (`OnlineBackupOptions::progress`),
-not streamed over the wire. A backup killed mid-run has no manifest
-(it is renamed in last) and is refused by `verify`/`restore` as
-incomplete; a failed backup removes everything it created.
+not streamed over the wire. A backup killed mid-run publishes
+nothing: the destination stays absent/empty (the manifest is
+written last inside the hidden staging tree and only reaches the
+destination with the final rename), so `verify`/`restore` never
+see a partial backup at the destination and a retry to the same
+destination succeeds without manual cleanup. A failed backup
+removes everything it created (its staging trees).
 
 Library engines need replication state for the cut: every
 `esuyo-server` disk engine has it; a library engine opened without
@@ -669,22 +685,30 @@ nodes' Raft configuration, never from the backup):
 
 1. Take an online backup from any node of the old cluster (leader or
    follower; verify it without `--allow-corrupt` marks, §2 above).
-2. Restore it into each new node's fresh data dir
-   (`admin restore <backup> <data-dir>`); or restore into just the
-   first node and start the others empty — both converge (step 4).
+2. Restore it into the smallest-id node's fresh data dir
+   (`admin restore <backup> <data-dir>`) and start the other
+   nodes empty — the restored seed heals them by snapshot
+   install (step 4). (Restoring into a larger-id node and
+   starting it is refused: see "Joining an existing Raft
+   cluster from a restored backup" below.)
 3. Start all nodes with the **new** peer set (their usual
-   `--raft-peer` flags / Raft config, e.g. ids 21/22/23). The
+   `--raft-peer` flags / Raft config, e.g. ids 21/22/23). A
    restored node recognizes the restored-backup shape (empty WAL,
    `applied_seq` == the seeded snapshot base, no Raft meta coverage
    yet) and seeds its log base at `wal_seq`: WAL floor reset to
-   `wal_seq`, base log id recorded as purged/snapshot/committed —
-   **and** the configured peer set persisted as its voting
-   membership plus an uncommitted vote for itself in the backup
-   term. (Membership seeding is load-bearing: Openraft treats any
-   node carrying a log id as already initialized, so the normal
-   bootstrap `initialize()` is skipped; without a persisted
-   membership the restored node would be a voteless learner that can
-   never campaign and no leader would ever be elected.)
+   `wal_seq`, base log id recorded as purged/snapshot/committed.
+   **Only the smallest-id restored node** — the designated
+   bootstrap node — additionally persists the configured peer set
+   as its voting membership plus an uncommitted vote for itself in
+   the backup term. (Membership seeding is load-bearing:
+   Openraft treats any node carrying a log id as already
+   initialized, so the normal bootstrap `initialize()` is skipped;
+   without a persisted membership the restored node would be a
+   voteless learner that can never campaign and no leader would
+   ever be elected. A restored node with a larger id therefore
+   cannot bootstrap the cluster by itself: for a new cluster
+   always make the restored seed the smallest-id node, or restore
+   the backup into the smallest-id node's dir.)
 4. The restored node campaigns at `term + 1`, wins over empty peers
    (longer log), and heals followers that cannot match the base by
    snapshot install; new entries append at `wal_seq + 1` everywhere.
@@ -702,6 +726,30 @@ nodes' Raft configuration, never from the backup):
 
 This seeding runs only for that exact shape — a node that already
 has log history or Raft meta coverage is untouched.
+
+**Joining an existing Raft cluster from a restored backup (new
+node id) is refused at startup.** A backup-restored tree is
+seeded only as a bootstrap on the smallest peer id (above). A
+restored node with a larger raft id refuses to start in Raft
+mode with a clear error naming the supported alternatives, and
+its tree is not modified: measured behaviour showed no safe
+seeding for this case (seeding membership/a self-vote makes the
+node campaign against the live leader and breaks `add-node`
+with `has to forward request to: None, None`; seeding only a
+fabricated log base makes the leader's catch-up-free
+AppendEntries panic the follower and the node never converges —
+in either direction, behind or ahead of the leader). To grow a
+live cluster by one node, start the new node on an **empty**
+data directory with the full peer set including itself and add
+it from the leader (`admin --addr <leader-raft> add-node
+<id>=<raft-addr> --cluster-secret-file <secret>`): snapshot
+install populates it to the leader's exact row prefix (verify
+with row dumps and `admin verify-data` `corrupt=0`). To use a
+backup's contents, bootstrap a *new* cluster from it on the
+smallest-id node (procedure above) — never inject a restored
+tree, behind or ahead, into a live cluster as a seeded member.
+Rebuilding an existing member in place (same id, stopped node,
+restore into its dir) is the separate procedure above.
 
 Do **not** start the restored copy *beside* its still-live original
 as an additional node: it shares node identity/lineage. Replace
@@ -731,10 +779,17 @@ guard held), is paceable (`--rate-limit-mb-s`) and cancellable, and
 the shipped bytes are re-CRC'd (and SHA-256'd) into a v3 manifest
 recording `wal_seq`/`term`, the WAL lineage id and base record
 CRC, and per-table logical stats. The manifest is
-renamed in last, so an interrupted backup is detectably incomplete
-rather than silently wrong. Orphan staging trees left by a killed
-backup (`<dest-parent>/.<name>.staging-<pid>-…`) are swept on the
-next backup when their pid is dead. The offline path is unchanged and
+renamed in last (inside the hidden staging tree), so an
+interrupted backup is detectably incomplete rather than silently
+wrong, and the destination itself is only ever replaced by the
+single publish rename of a verified tree. Orphan staging trees
+left by a killed backup (`<dest-parent>/.<name>.staging-<pid>-…`,
+both the snapshot-capture and the publish staging trees) are
+swept on the next backup to that destination when their pid is
+dead; a manifest-less legacy partial tree at the destination
+(`<dest>/data/…`, no manifest) is swept the same way, while a
+destination carrying a manifest is never deleted. The offline
+path is unchanged and
 still requires a stopped directory (data-dir lock enforced);
 restore/verify accept v1 (offline), v2 and v3
 (online/incremental) manifests.
