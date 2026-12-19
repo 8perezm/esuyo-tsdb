@@ -3067,6 +3067,25 @@ impl crate::Engine {
             .map_or_else(BTreeMap::new, |t| t.partitions.clone())
     }
 
+    /// Whether the calling session's disk overlay holds any staged
+    /// UPDATE/DELETE for `table`. In-block upsert classification
+    /// consults it: a non-empty overlay can change which live row a
+    /// proposed key matches, so classification must scan the
+    /// overlaid live rows instead of probing the committed index.
+    pub(crate) fn explicit_tx_disk_overlay_nonempty_current(&self, table: &str) -> bool {
+        if !self.explicit_tx_any_active.load(Ordering::Relaxed) {
+            return false;
+        }
+        let sid = crate::sql::sequences::current_session_id();
+        let key = table.to_ascii_lowercase();
+        let map = self.explicit_txs_lock();
+        map.get(&sid).is_some_and(|st| {
+            let disk = crate::lock(&st.disk);
+            disk.get(&key)
+                .is_some_and(|e| !e.deleted.is_empty() || !e.updated.is_empty())
+        })
+    }
+
     /// Replace/remove staged insert partitions for the current session
     /// (in-block disk UPDATE/DELETE acting on the session's staged rows).
     /// Statement-atomic: validates the memory bound before mutating.
@@ -5086,6 +5105,82 @@ mod tests {
             "staged-then-upsert rollback (N=1 case)"
         );
         eprintln!("keyed_upsert_commit_control_and_staged_then_upsert_disk N=3");
+    }
+
+    #[test]
+    fn keyed_upsert_in_tx_single_key_avoids_full_scan_disk() {
+        let (_d, e) = disk_keyed_engine();
+        e.execute("CREATE TABLE t(id LONG PRIMARY KEY, v LONG)")
+            .expect("create");
+        const N: u64 = 200_000;
+        let mut start = 1u64;
+        while start <= N {
+            let end = (start + 9_999).min(N);
+            let mut vals = String::new();
+            for i in start..=end {
+                if i > start {
+                    vals.push_str(", ");
+                }
+                vals.push_str(&format!("({i}, {i})"));
+            }
+            e.execute(&format!("INSERT INTO t VALUES {vals}"))
+                .expect("seed batch");
+            start = end + 1;
+        }
+        // Warm-up: one in-block upsert commits, proving the shape.
+        const A: u64 = 9780;
+        e.explicit_tx_begin(A);
+        e.execute_in_session(
+            "INSERT INTO t VALUES (100000, 999) ON CONFLICT (id) \
+             DO UPDATE SET v = EXCLUDED.v",
+            A,
+        )
+        .expect("warm upsert");
+        e.explicit_tx_commit(A, None).expect("warm commit");
+        assert_eq!(
+            select_text(&e, "SELECT v FROM t WHERE id = 100000"),
+            vec![vec![Some("999".into())]],
+            "warm-up upsert landed (N=1 case)"
+        );
+        // Best of 5 rolled-back in-block single-key upserts.
+        let mut best = std::time::Duration::MAX;
+        let mut reps = 0usize;
+        for rep in 0..5u64 {
+            let s = 9781 + rep;
+            let t0 = std::time::Instant::now();
+            e.explicit_tx_begin(s);
+            e.execute_in_session(
+                "INSERT INTO t VALUES (100000, 1000) ON CONFLICT (id) \
+                 DO UPDATE SET v = EXCLUDED.v",
+                s,
+            )
+            .expect("timed upsert");
+            e.explicit_tx_rollback(s);
+            best = best.min(t0.elapsed());
+            reps += 1;
+        }
+        assert_eq!(reps, 5, "N=5 timed reps examined");
+        // Autocommit single-key upsert floor on the same table.
+        let mut auto_best = std::time::Duration::MAX;
+        for _ in 0..3 {
+            let t0 = std::time::Instant::now();
+            e.execute(
+                "INSERT INTO t VALUES (100000, 1001) ON CONFLICT (id) \
+                 DO UPDATE SET v = EXCLUDED.v",
+            )
+            .expect("autocommit upsert");
+            auto_best = auto_best.min(t0.elapsed());
+        }
+        eprintln!(
+            "keyed_upsert_in_tx_single_key_avoids_full_scan_disk N={N} reps={reps} \
+             in_tx_best={best:?} autocommit_best={auto_best:?}"
+        );
+        assert!(
+            best < std::time::Duration::from_millis(100),
+            "in-block single-key upsert on a {N}-row keyed table took {best:?} \
+             (best of {reps}); a full-table scan classification costs far more \
+             (autocommit best {auto_best:?})"
+        );
     }
 
     #[test]

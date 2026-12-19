@@ -15109,6 +15109,70 @@ pub(crate) fn build_insert_partitions(
     })
 }
 
+/// Whether any row staged earlier in this block (plain INSERTs and
+/// accepted upsert inserts) carries a proposed arbiter key. Staged
+/// rows are invisible to the committed `pk_index`, so a hit — or any
+/// staged key cell that cannot be decoded exactly (NULL sentinel,
+/// unresolved symbol id, shape mismatch) — forces scan
+/// classification against the overlaid live rows. The probe reads
+/// only the arbiter columns of the staged buffer, never the
+/// committed table, so it stays O(staged rows), not O(table).
+fn staged_pk_intersects(
+    engine: &crate::Engine,
+    handle: &TableHandle,
+    schema: &[ColumnDef],
+    pk_indexes: &[usize],
+    proposed_rows: &[Vec<Value>],
+    dict: &Arc<SymSnapshot>,
+) -> bool {
+    if proposed_rows.is_empty() || pk_indexes.is_empty() {
+        return false;
+    }
+    let staged = engine.explicit_tx_staged_columns_current(handle.name());
+    if staged.is_empty() {
+        return false;
+    }
+    let mut decoded: Vec<Value> = Vec::with_capacity(pk_indexes.len());
+    for cols in staged.values() {
+        if cols.len() != schema.len() {
+            return true;
+        }
+        let nrows = cols.first().map_or(0, ColumnData::len);
+        if pk_indexes.iter().any(|&idx| cols[idx].len() != nrows) {
+            return true;
+        }
+        for r in 0..nrows {
+            decoded.clear();
+            for &idx in pk_indexes {
+                let v = if schema[idx].ty == ColumnType::Bool {
+                    match &cols[idx] {
+                        ColumnData::Bool(bytes) => bytes
+                            .get(r)
+                            .and_then(|b| crate::types::bool_from_stored(*b))
+                            .map(Value::Bool)
+                            .unwrap_or(Value::Null),
+                        _ => Value::Null,
+                    }
+                } else {
+                    super::constraints::column_data_value_at(&cols[idx], &schema[idx], r, dict)
+                };
+                if matches!(v, Value::Null) {
+                    return true;
+                }
+                decoded.push(v);
+            }
+            for proposed in proposed_rows {
+                if pk_indexes.iter().zip(&decoded).all(|(&idx, v)| {
+                    super::keyed::values_equal(proposed.get(idx).unwrap_or(&Value::Null), v)
+                }) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
 /// `INSERT … ON CONFLICT` execution on a keyed table. The proposed
 /// rows arrive materialised (defaults/serial resolved by the
 /// builder capture). Under the table's delete+commit locks (always
@@ -15236,12 +15300,22 @@ fn execute_insert_on_conflict(
     };
     let arbiter_is_pk =
         oc.has_target && !pk_indexes.is_empty() && set_eq(&oc.arbiter_indexes, &pk_indexes);
+    let fast_shape =
+        handle.is_keyed() && secondary_defs.is_empty() && (!oc.has_target || arbiter_is_pk);
     // Staged rows (this block's earlier inserts) and disk-overlay
-    // updates/deletes are invisible to the pk_index fast path, so
-    // an in-block disk upsert always classifies against a scan of
-    // the overlaid live rows instead.
-    let use_scan_path = stage_in_tx
-        || !(handle.is_keyed() && secondary_defs.is_empty() && (!oc.has_target || arbiter_is_pk));
+    // updates/deletes are invisible to the pk_index fast path. An
+    // in-block disk upsert therefore keeps the O(1) pk-index
+    // classification only when this block cannot have changed the
+    // answer: the pk index is not overflowed, the disk overlay for
+    // this table is untouched, and no staged row carries a proposed
+    // key. Every other in-block case classifies against a scan of
+    // the overlaid live rows, exactly as before.
+    let mut use_scan_path = !fast_shape;
+    if stage_in_tx && fast_shape {
+        use_scan_path = scan_set.is_some()
+            || engine.explicit_tx_disk_overlay_nonempty_current(handle.name())
+            || staged_pk_intersects(engine, handle, schema, &pk_indexes, &proposed_rows, dict);
+    }
     struct ScanConstraint {
         indexes: Vec<usize>,
         def: Option<super::indexes::IndexDef>,
