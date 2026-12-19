@@ -200,6 +200,7 @@ fn ownership_and_ddl() {
     e.execute("CREATE ROLE bob LOGIN PASSWORD 'Str0ng!Passw0rd'")
         .unwrap();
     // alice creates her own table and owns it
+    e.execute("GRANT CREATE ON SCHEMA public TO alice").unwrap();
     e.execute_as_user("CREATE TABLE mine (x LONG)", 9301, "alice")
         .unwrap();
     e.execute_as_user("INSERT INTO mine VALUES (1)", 9301, "alice")
@@ -839,6 +840,9 @@ async fn replication_carries_role_catalog() {
 
     // Objects created by alice after roles exist carry their owner
     // to the replica in the same atomic batch (kind 33 piggyback).
+    leader
+        .execute("GRANT CREATE ON SCHEMA public TO alice")
+        .unwrap();
     leader
         .execute_as_user("CREATE VIEW v1 AS SELECT a FROM t", 9802, "alice")
         .unwrap();
@@ -2019,6 +2023,7 @@ fn round2_owner_membership_and_granted_by() {
     }
     let sid_a = 9211;
     let sid_m = 9212;
+    e.execute("GRANT CREATE ON SCHEMA public TO alice").unwrap();
     e.execute_as_user("CREATE TABLE at (a LONG)", sid_a, "alice")
         .unwrap();
     // N1: no membership in `other` -> refused with PostgreSQL wording.
@@ -2244,6 +2249,7 @@ fn round2_function_execute_grants() {
     assert_eq!(sqlstate(&err), "42501", "{err}");
     e.execute_as_user("SELECT f1(3)", sid_a, "alice").unwrap();
     // The function owner keeps EXECUTE (and may revoke PUBLIC).
+    e.execute("GRANT CREATE ON SCHEMA public TO alice").unwrap();
     e.execute_as_user(
         "CREATE FUNCTION af(x LONG) RETURNS LONG AS $$ SELECT x $$",
         sid_a,
@@ -2723,6 +2729,7 @@ fn round4_view_acl_and_owner_rights() {
         .unwrap();
     e.execute("CREATE ROLE outsider LOGIN PASSWORD 'Str0ng!Passw0rd'")
         .unwrap();
+    e.execute("GRANT CREATE ON SCHEMA public TO owner").unwrap();
     e.execute_as_user("CREATE TABLE base (a LONG)", 10700, "owner")
         .unwrap();
     e.execute_as_user("INSERT INTO base VALUES (1), (2)", 10700, "owner")
@@ -3223,6 +3230,8 @@ fn r5_alter_view_owner_to_owner_rights() {
     e.execute("CREATE ROLE vnoaccess LOGIN PASSWORD 'Str0ng!Passw0rd'")
         .unwrap();
     e.execute("GRANT SELECT ON t TO vowner").unwrap();
+    e.execute("GRANT CREATE ON SCHEMA public TO vowner")
+        .unwrap();
     // View owned by vowner over t; reader has SELECT on the view only.
     e.execute_as_user(
         "CREATE VIEW v5 AS SELECT a, b FROM t WHERE a >= 1",
@@ -3281,6 +3290,8 @@ fn r5_view_explicit_column_list() {
     e.execute("CREATE ROLE vreader LOGIN PASSWORD 'Str0ng!Passw0rd'")
         .unwrap();
     e.execute("GRANT SELECT ON t TO vowner").unwrap();
+    e.execute("GRANT CREATE ON SCHEMA public TO vowner")
+        .unwrap();
     e.execute_as_user(
         "CREATE VIEW vcol (x, y) AS SELECT a, b FROM t",
         12201,
@@ -3318,6 +3329,8 @@ fn r5_view_with_correlated_subquery() {
     e.execute("CREATE ROLE vreader LOGIN PASSWORD 'Str0ng!Passw0rd'")
         .unwrap();
     e.execute("GRANT SELECT ON t TO vowner").unwrap();
+    e.execute("GRANT CREATE ON SCHEMA public TO vowner")
+        .unwrap();
     e.execute_as_user(
         "CREATE VIEW vcorr AS SELECT t1.a FROM t t1 \
          WHERE EXISTS (SELECT 1 FROM t t2 WHERE t2.a = t1.a AND t2.b = 'x')",
@@ -3716,6 +3729,225 @@ fn r8_array_subquery_over_cte_refused_for_unprivileged() {
         .unwrap();
     // And an authorized plain SELECT is unaffected.
     e.execute_as_user("SELECT a FROM t", sid, "col8").unwrap();
+}
+
+/// Schema CREATE privilege on `public` (the only user schema): a
+/// plain LOGIN role owns nothing and holds no schema CREATE, so
+/// every creation form is refused 42501 (PostgreSQL 18 leaves
+/// `public` CREATE with the schema owner; PUBLIC receives only
+/// USAGE). GRANT CREATE (direct, to PUBLIC, or through an inherited
+/// membership) enables creation; USAGE alone does not. A role that
+/// loses CREATE keeps the objects it already owns and can still use
+/// them; only new creations are refused.
+#[test]
+fn schema_create_denied_by_default_and_grant_enables() {
+    let e = seeded();
+    for sql in [
+        "CREATE ROLE alice LOGIN PASSWORD 'Str0ng!Passw0rd'",
+        "CREATE ROLE bob LOGIN PASSWORD 'Str0ng!Passw0rd'",
+        "CREATE ROLE carol LOGIN PASSWORD 'Str0ng!Passw0rd'",
+        "CREATE ROLE dave LOGIN PASSWORD 'Str0ng!Passw0rd'",
+        "CREATE ROLE root2 LOGIN SUPERUSER PASSWORD 'Str0ng!Passw0rd'",
+        "CREATE ROLE creators NOLOGIN",
+        "CREATE ROLE dave2 LOGIN NOINHERIT PASSWORD 'Str0ng!Passw0rd'",
+        "GRANT creators TO carol",
+        "GRANT creators TO dave2",
+    ] {
+        e.execute(sql).unwrap();
+    }
+    let sid_a = 14201;
+    for sql in [
+        "CREATE TABLE no1 (x LONG)",
+        "CREATE TABLE no2 AS SELECT a FROM t",
+        "CREATE VIEW no3 AS SELECT a FROM t",
+        "CREATE MATERIALIZED VIEW no4 AS SELECT a FROM t",
+        "CREATE SEQUENCE no5",
+        "CREATE FUNCTION no6(x LONG) RETURNS LONG AS $$ SELECT x + 1 $$",
+    ] {
+        let err = e.execute_as_user(sql, sid_a, "alice").unwrap_err();
+        assert_eq!(sqlstate(&err), "42501", "{sql}: {err}");
+    }
+    // USAGE alone never enables CREATE.
+    e.execute("GRANT USAGE ON SCHEMA public TO alice").unwrap();
+    let err = e
+        .execute_as_user("CREATE TABLE no7 (x LONG)", sid_a, "alice")
+        .unwrap_err();
+    assert_eq!(sqlstate(&err), "42501", "{err}");
+    // Direct CREATE grant enables every form; the creator owns them.
+    e.execute("GRANT CREATE ON SCHEMA public TO alice").unwrap();
+    e.execute_as_user("CREATE TABLE mine (x LONG)", sid_a, "alice")
+        .unwrap();
+    e.execute_as_user("INSERT INTO mine VALUES (1)", sid_a, "alice")
+        .unwrap();
+    e.execute_as_user("CREATE VIEW mv1 AS SELECT x FROM mine", sid_a, "alice")
+        .unwrap();
+    e.execute_as_user("CREATE SEQUENCE mq1", sid_a, "alice")
+        .unwrap();
+    // Revoking CREATE: existing owned objects stay usable, new
+    // creations are refused again.
+    e.execute("REVOKE CREATE ON SCHEMA public FROM alice")
+        .unwrap();
+    e.execute_as_user("SELECT x FROM mine", sid_a, "alice")
+        .unwrap();
+    e.execute_as_user("INSERT INTO mine VALUES (2)", sid_a, "alice")
+        .unwrap();
+    let err = e
+        .execute_as_user("CREATE TABLE no8 (x LONG)", sid_a, "alice")
+        .unwrap_err();
+    assert_eq!(sqlstate(&err), "42501", "{err}");
+    // CREATE to PUBLIC covers every role until revoked.
+    e.execute("GRANT CREATE ON SCHEMA public TO PUBLIC")
+        .unwrap();
+    e.execute_as_user("CREATE TABLE pub1 (x LONG)", 14202, "bob")
+        .unwrap();
+    e.execute("REVOKE CREATE ON SCHEMA public FROM PUBLIC")
+        .unwrap();
+    let err = e
+        .execute_as_user("CREATE TABLE no9 (x LONG)", 14202, "bob")
+        .unwrap_err();
+    assert_eq!(sqlstate(&err), "42501", "{err}");
+    // Inherited membership carries CREATE; NOINHERIT does not
+    // (until the role is assumed with SET ROLE).
+    e.execute("GRANT CREATE ON SCHEMA public TO creators")
+        .unwrap();
+    e.execute_as_user("CREATE TABLE inh1 (x LONG)", 14203, "carol")
+        .unwrap();
+    let err = e
+        .execute_as_user("CREATE TABLE no10 (x LONG)", 14204, "dave2")
+        .unwrap_err();
+    assert_eq!(sqlstate(&err), "42501", "{err}");
+    e.execute_as_user("SET ROLE creators", 14204, "dave2")
+        .unwrap();
+    e.execute_as_user("CREATE TABLE via_set (x LONG)", 14204, "dave2")
+        .unwrap();
+    e.execute_as_user("RESET ROLE", 14204, "dave2").unwrap();
+    // A superuser needs no schema grant.
+    e.execute_as_user("CREATE TABLE sup1 (x LONG)", 14205, "root2")
+        .unwrap();
+}
+
+/// CREATE INDEX needs both table ownership and schema CREATE
+/// (owner alone is not enough, PostgreSQL 18). OR REPLACE and
+/// IF NOT EXISTS forms are checked too, while REFRESH of an owned
+/// materialized view needs only ownership.
+#[test]
+fn schema_create_index_replace_and_refresh() {
+    let e = seeded();
+    e.execute("CREATE ROLE alice LOGIN PASSWORD 'Str0ng!Passw0rd'")
+        .unwrap();
+    e.execute("GRANT CREATE ON SCHEMA public TO alice").unwrap();
+    let sid = 14211;
+    e.execute_as_user("CREATE TABLE ownt (x LONG)", sid, "alice")
+        .unwrap();
+    e.execute_as_user("CREATE INDEX oi1 ON ownt (x)", sid, "alice")
+        .unwrap();
+    e.execute_as_user("CREATE VIEW ov AS SELECT x FROM ownt", sid, "alice")
+        .unwrap();
+    e.execute_as_user(
+        "CREATE MATERIALIZED VIEW om AS SELECT x FROM ownt",
+        sid,
+        "alice",
+    )
+    .unwrap();
+    e.execute("REVOKE CREATE ON SCHEMA public FROM alice")
+        .unwrap();
+    for sql in [
+        "CREATE INDEX oi2 ON ownt (x)",
+        "CREATE INDEX IF NOT EXISTS oi1 ON ownt (x)",
+        "CREATE TABLE IF NOT EXISTS ownt (x LONG)",
+        "CREATE OR REPLACE VIEW ov AS SELECT x FROM ownt",
+    ] {
+        let err = e.execute_as_user(sql, sid, "alice").unwrap_err();
+        assert_eq!(sqlstate(&err), "42501", "{sql}: {err}");
+    }
+    // REFRESH by the owner does not need schema CREATE.
+    e.execute_as_user("REFRESH MATERIALIZED VIEW om", sid, "alice")
+        .unwrap();
+    // Granting CREATE again re-enables the index form.
+    e.execute("GRANT CREATE ON SCHEMA public TO alice").unwrap();
+    e.execute_as_user("CREATE INDEX oi2 ON ownt (x)", sid, "alice")
+        .unwrap();
+}
+
+/// GRANT/REVOKE ON SCHEMA authorization: only the schema owner, a
+/// superuser, or a holder of the privilege WITH GRANT OPTION may
+/// grant; REVOKE follows the dependency model (RESTRICT refuses
+/// while a downstream grant depends on it, CASCADE removes it),
+/// and REVOKE GRANT OPTION FOR leaves the privilege itself intact.
+#[test]
+fn schema_grant_authorization_and_cascade() {
+    let e = seeded();
+    for sql in [
+        "CREATE ROLE alice LOGIN PASSWORD 'Str0ng!Passw0rd'",
+        "CREATE ROLE bob LOGIN PASSWORD 'Str0ng!Passw0rd'",
+        "CREATE ROLE carol LOGIN PASSWORD 'Str0ng!Passw0rd'",
+    ] {
+        e.execute(sql).unwrap();
+    }
+    // No privilege at all: bob may not grant.
+    let err = e
+        .execute_as_user("GRANT CREATE ON SCHEMA public TO alice", 14221, "bob")
+        .unwrap_err();
+    assert_eq!(sqlstate(&err), "42501", "{err}");
+    // WITH GRANT OPTION lets alice grant onward to bob.
+    e.execute("GRANT CREATE ON SCHEMA public TO alice WITH GRANT OPTION")
+        .unwrap();
+    e.execute_as_user("GRANT CREATE ON SCHEMA public TO bob", 14222, "alice")
+        .unwrap();
+    e.execute_as_user("CREATE TABLE b1 (x LONG)", 14221, "bob")
+        .unwrap();
+    // RESTRICT refuses while bob's grant depends on alice's;
+    // CASCADE removes bob's grant with alice's.
+    let err = e
+        .execute("REVOKE CREATE ON SCHEMA public FROM alice")
+        .unwrap_err();
+    assert_eq!(sqlstate(&err), "2BP01", "{err}");
+    e.execute("REVOKE CREATE ON SCHEMA public FROM alice CASCADE")
+        .unwrap();
+    let err = e
+        .execute_as_user("CREATE TABLE b2 (x LONG)", 14221, "bob")
+        .unwrap_err();
+    assert_eq!(sqlstate(&err), "42501", "{err}");
+    // REVOKE GRANT OPTION FOR: privilege stays, granting stops.
+    e.execute("GRANT CREATE ON SCHEMA public TO alice WITH GRANT OPTION")
+        .unwrap();
+    e.execute("REVOKE GRANT OPTION FOR CREATE ON SCHEMA public FROM alice")
+        .unwrap();
+    e.execute_as_user("CREATE TABLE a1 (x LONG)", 14222, "alice")
+        .unwrap();
+    let err = e
+        .execute_as_user("GRANT CREATE ON SCHEMA public TO carol", 14222, "alice")
+        .unwrap_err();
+    assert_eq!(sqlstate(&err), "42501", "{err}");
+    // Unsupported schema names are refused at parse time.
+    let err = e
+        .execute("GRANT CREATE ON SCHEMA nosuch TO alice")
+        .unwrap_err();
+    assert_eq!(sqlstate(&err), "42601", "{err}");
+}
+
+/// Schema grants are part of the durable role catalog: they
+/// survive a restart, and a role dropped afterwards loses them.
+#[test]
+fn schema_grants_persist_and_follow_role_drop() {
+    let dir = tempfile::tempdir().unwrap();
+    {
+        let e = Engine::open(dir.path()).unwrap();
+        e.execute("CREATE ROLE alice LOGIN PASSWORD 'Str0ng!Passw0rd'")
+            .unwrap();
+        e.execute("GRANT CREATE ON SCHEMA public TO alice").unwrap();
+    }
+    let e = Engine::open(dir.path()).unwrap();
+    e.execute_as_user("CREATE TABLE kept (x LONG)", 14231, "alice")
+        .unwrap();
+    e.execute("DROP TABLE kept").unwrap();
+    e.execute("REVOKE CREATE ON SCHEMA public FROM alice")
+        .unwrap();
+    e.execute("DROP ROLE alice").unwrap();
+    let err = e
+        .execute("GRANT CREATE ON SCHEMA public TO alice")
+        .unwrap_err();
+    assert_eq!(sqlstate(&err), "42704", "{err}");
 }
 
 /// A weak *configured* server password only warns at startup: the

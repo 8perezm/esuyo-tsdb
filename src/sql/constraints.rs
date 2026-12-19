@@ -100,10 +100,31 @@ pub(crate) fn publish_enforcement(
 ) -> Result<()> {
     let handle = engine.lookup_table(table)?;
     let name = handle.name().to_string();
+    // UNIQUE constraints removed from the state (ALTER ... DROP
+    // CONSTRAINT, or DROP COLUMN ... CASCADE) lose their backing
+    // secondary unique index. Removal is by name+table only, so a
+    // user-created index that merely shares a dropped constraint's
+    // name on another table is never touched.
+    let dropped_uniques: Vec<String> = handle
+        .enforcement()
+        .uniques
+        .iter()
+        .filter(|u| !state.uniques.iter().any(|n| n.name == u.name))
+        .map(|u| u.name.clone())
+        .collect();
     if let Some(root) = engine.root() {
         write_constraints_file(root, &name, &state)?;
     }
     handle.set_enforcement_state(state);
+    for uname in dropped_uniques {
+        let owned = engine
+            .indexes_for_table(&name)
+            .iter()
+            .any(|i| i.def.unique && i.def.name.eq_ignore_ascii_case(&uname));
+        if owned {
+            engine.remove_index(&uname);
+        }
+    }
     Ok(())
 }
 

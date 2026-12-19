@@ -1786,6 +1786,63 @@ fn lock_pipeline_submit_cancellable<'a>(
     }
 }
 
+/// Secondary unique-index definitions for the UNIQUE constraints a
+/// CREATE TABLE declared, in declaration order. The constraint name
+/// is the index name (PostgreSQL's backing-index naming), so error
+/// messages and ON CONFLICT arbiter inference work unchanged.
+fn unique_constraint_index_defs(
+    table: &str,
+    enforcement: &super::catalog_meta::EnforcementState,
+) -> Vec<super::indexes::IndexDef> {
+    enforcement
+        .uniques
+        .iter()
+        .map(|u| super::indexes::IndexDef {
+            name: u.name.clone(),
+            table: table.to_string(),
+            columns: u.columns.clone(),
+            unique: true,
+        })
+        .collect()
+}
+
+/// Refuse a unique-constraint index name that is already taken by an
+/// index, table or view (relations share one namespace), and verify
+/// every definition round-trips through the canonical SQL spelling
+/// apply will re-parse — the same gates CREATE UNIQUE INDEX applies.
+/// Indexes belonging to `replacing` (an OR REPLACE target whose drop
+/// rides the same batch) do not clash.
+fn check_unique_constraint_names(
+    engine: &crate::Engine,
+    defs: &[super::indexes::IndexDef],
+    replacing: Option<&str>,
+) -> Result<()> {
+    let replaced_names: Vec<String> = match replacing {
+        Some(t) => engine
+            .indexes_for_table(t)
+            .iter()
+            .map(|i| i.def.name.clone())
+            .collect(),
+        None => Vec::new(),
+    };
+    for def in defs {
+        let rendered = def.definition_sql();
+        let parsed = super::indexes::IndexDef::parse_definition(&rendered)?;
+        if parsed != *def {
+            return Err(Error::TypeError(format!(
+                "index definition {rendered:?} does not round-trip"
+            )));
+        }
+        let index_clash = engine.index_exists(&def.name) && !replaced_names.contains(&def.name);
+        let table_clash = engine.table_exists(&def.name)
+            && !matches!(replacing, Some(t) if t.eq_ignore_ascii_case(&def.name));
+        if index_clash || table_clash || engine.view_exists(&def.name) {
+            return Err(Error::TableExists(def.name.clone()));
+        }
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 fn repl_create(
     engine: &crate::Engine,
@@ -1809,6 +1866,19 @@ fn repl_create(
             "PRIMARY KEY columns {primary_key:?} do not exist on table {name:?}"
         ))
     })?;
+    // Declared UNIQUE constraints ride the same batch as secondary
+    // unique-index records, so every node registers (and persists)
+    // the identical enforcement definition atomically with the table.
+    let unique_defs = unique_constraint_index_defs(name, enforcement);
+    check_unique_constraint_names(
+        engine,
+        &unique_defs,
+        if or_replace && engine.table_exists(name) {
+            Some(name)
+        } else {
+            None
+        },
+    )?;
     #[cfg(feature = "server")]
     if let Some(rt) = engine.raft_runtime() {
         // Raft path: serialize plan->propose->ack on the write gate
@@ -1848,6 +1918,12 @@ fn repl_create(
             entries.push(crate::repl::RecordKind::SetTableConstraints {
                 table: name.to_string(),
                 payload: enforcement.to_text(),
+            });
+        }
+        for def in &unique_defs {
+            entries.push(crate::repl::RecordKind::CreateIndex {
+                name: def.name.clone(),
+                definition: def.definition_sql(),
             });
         }
         check_token(cancel)?;
@@ -1895,6 +1971,12 @@ fn repl_create(
         entries.push(crate::repl::RecordKind::SetTableConstraints {
             table: name.to_string(),
             payload: enforcement.to_text(),
+        });
+    }
+    for def in &unique_defs {
+        entries.push(crate::repl::RecordKind::CreateIndex {
+            name: def.name.clone(),
+            definition: def.definition_sql(),
         });
     }
     let rec = engine.log_and_apply_batch_locked(entries)?;
@@ -10051,6 +10133,31 @@ fn execute_create(
             return Err(e);
         }
     }
+    // Register the declared UNIQUE constraints as secondary unique
+    // indexes (persisted under `.indexes/`, rebuilt/validated from
+    // the data like any CREATE UNIQUE INDEX). A failure rolls the
+    // whole CREATE back so an acknowledged table never silently
+    // lacks a declared constraint.
+    {
+        let unique_defs = unique_constraint_index_defs(name, enforcement);
+        if let Err(e) = check_unique_constraint_names(engine, &unique_defs, None) {
+            let _ = remove_table_everywhere(engine, &handle);
+            return Err(e);
+        }
+        let mut registered: Vec<String> = Vec::new();
+        for def in &unique_defs {
+            match engine.store_index(def) {
+                Ok(_) => registered.push(def.name.clone()),
+                Err(e) => {
+                    for n in &registered {
+                        engine.remove_index(n);
+                    }
+                    let _ = remove_table_everywhere(engine, &handle);
+                    return Err(e);
+                }
+            }
+        }
+    }
     engine.record_direct_schema_epochs(&crate::repl::RecordKind::CreateTable {
         name: name.to_string(),
         schema: schema.to_vec(),
@@ -10744,19 +10851,26 @@ fn matview_publish(
     engine: &crate::Engine,
     def: &super::matview::MatViewDef,
     cancel: Option<&CancelToken>,
+    created: bool,
 ) -> Result<()> {
     if repl_wal_ready(engine)? {
         let state = engine
             .replication()
             .ok_or_else(|| Error::Repl("replication not configured".into()))?;
         let record = matview_publish_record(def);
+        let mut records = vec![record];
+        if created {
+            if let Some(rec) = engine.object_created_record(&def.name) {
+                records.push(rec);
+            }
+        }
         #[cfg(feature = "server")]
         if let Some(rt) = engine.raft_runtime() {
             let _gate = rt.lock_write_gate();
             let _barrier = rt.pipeline_barrier_begin(&state)?;
             rt.wait_applied_through_log(&state)?;
             check_token(cancel)?;
-            rt.propose_blocking(vec![record])?;
+            rt.propose_blocking(records)?;
             return Ok(());
         }
         if !state.is_write_allowed() {
@@ -10764,7 +10878,7 @@ fn matview_publish(
         }
         let _barrier = state.pipeline_barrier_begin_cancellable(&|| check_token(cancel))?;
         let _lock = lock_repl_write_cancellable(engine, cancel)?;
-        let rec = engine.log_and_apply_batch_locked(vec![record])?;
+        let rec = engine.log_and_apply_batch_locked(records)?;
         engine.wait_ack_mode(rec.seq)?;
     } else {
         // Crash window discipline (same checkpoints as CTAS): a
@@ -10774,6 +10888,9 @@ fn matview_publish(
         batch_fault_checkpoint(BATCH_FAULT_BEFORE_LOG)?;
         engine.apply_matview_publish(def)?;
         batch_fault_after_log()?;
+        if created {
+            engine.note_object_created(&def.name)?;
+        }
     }
     Ok(())
 }
@@ -10993,7 +11110,7 @@ fn execute_create_matview(
             invalid: None,
             last_refresh_ms: super::matview::now_ms(),
         };
-        matview_publish(engine, &def, cancel)?;
+        matview_publish(engine, &def, cancel, true)?;
         Ok(QueryResult::Command {
             tag: "CREATE MATERIALIZED VIEW".to_string(),
             rows_affected: rows.len() as u64,
@@ -11040,7 +11157,7 @@ fn execute_create_matview(
             invalid: None,
             last_refresh_ms: 0,
         };
-        matview_publish(engine, &def, cancel)?;
+        matview_publish(engine, &def, cancel, true)?;
         Ok(QueryResult::Command {
             tag: "CREATE MATERIALIZED VIEW".to_string(),
             rows_affected: 0,
@@ -11387,7 +11504,7 @@ fn execute_refresh_matview(
         new_def.current_physical = physical;
         new_def.watermarks = Vec::new();
         new_def.invalid = None;
-        matview_publish(engine, &new_def, cancel)?;
+        matview_publish(engine, &new_def, cancel, false)?;
         return Ok(QueryResult::Command {
             tag: "REFRESH MATERIALIZED VIEW".to_string(),
             rows_affected: 0,
@@ -11469,7 +11586,7 @@ fn execute_refresh_matview(
     new_def.watermarks = watermarks_now;
     new_def.invalid = None;
     new_def.last_refresh_ms = super::matview::now_ms();
-    matview_publish(engine, &new_def, cancel)?;
+    matview_publish(engine, &new_def, cancel, false)?;
     Ok(QueryResult::Command {
         tag: "REFRESH MATERIALIZED VIEW".to_string(),
         rows_affected: rows.len() as u64,
@@ -14104,11 +14221,19 @@ pub(crate) fn append_partitioned(
             let mut seen = super::keyed::existing_key_set(engine, handle.name(), &pk_names)?;
             for key in &proposed_keys {
                 if !seen.insert(key.clone()) {
-                    return Err(super::keyed::unique_violation(handle.name(), &pk_names));
+                    return Err(super::keyed::unique_violation_named(
+                        &handle.pk_constraint_name(),
+                        &pk_names,
+                    ));
                 }
             }
         } else {
-            pk_index.check_batch(&proposed_keys, handle.name(), &pk_names)?;
+            pk_index.check_batch(
+                &proposed_keys,
+                handle.name(),
+                &pk_names,
+                &handle.pk_constraint_name(),
+            )?;
         }
         pk_new_keys = proposed_keys;
     }
@@ -17786,7 +17911,7 @@ fn execute_insert_on_conflict(
     let constraint_violation = |ci: usize| -> Error {
         match &scan_constraints[ci].def {
             Some(def) => super::indexes::unique_violation_index(def),
-            None => super::keyed::unique_violation(handle.name(), &pk_names),
+            None => super::keyed::unique_violation_named(&handle.pk_constraint_name(), &pk_names),
         }
     };
     if use_scan_path {
@@ -17986,7 +18111,10 @@ fn execute_insert_on_conflict(
                         // PostgreSQL: "ON CONFLICT DO UPDATE command
                         // cannot affect row a second time" (21000); this
                         // engine surfaces the unique-violation shape.
-                        return Err(super::keyed::unique_violation(handle.name(), &pk_names));
+                        return Err(super::keyed::unique_violation_named(
+                            &handle.pk_constraint_name(),
+                            &pk_names,
+                        ));
                     }
                     batch_seen.insert(key.clone());
                     if !is_conflict(&key) {

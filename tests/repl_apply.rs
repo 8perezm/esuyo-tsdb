@@ -2025,6 +2025,102 @@ fn tx_replica_restart_keeps_open_tx() {
     assert_eq!(state.durable_applied_seq(), 5);
 }
 
+/// Startup tx scan over a long tail: the persisted applied watermark
+/// was rewound far behind an open transaction, so the restart scan
+/// must walk every record above it (hundreds of plain appends) and
+/// still find the open TxBegin/TxChunk, pin the blocked watermark,
+/// and truncate the tx tail — a scan that stops early or skips a
+/// range would leak the uncommitted rows or lose the pin.
+#[test]
+fn tx_restart_scan_finds_open_tx_behind_long_tail() {
+    let _g = tx_lock();
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path().to_path_buf();
+    let create = LogRecord::new(
+        1,
+        1,
+        RecordKind::CreateTable {
+            name: "trades".to_string(),
+            schema: trades_schema(),
+            cluster_by: None,
+            primary_key: Vec::new(),
+        },
+    );
+    const PLAIN: u64 = 300;
+    let begin_seq = PLAIN + 2;
+    {
+        let (engine, state) = repl_engine(&root, Role::Replica, "tx-long-tail");
+        let wal = state.wal().expect("wal");
+        wal.append_at(&create).expect("log create");
+        engine.apply_log_record(&create).expect("apply create");
+        for i in 0..PLAIN {
+            let rec = append_record(2 + i, i, &[(ts(i as i64), "AAPL", 1.0)]);
+            wal.append_at(&rec).expect("log plain");
+            engine.apply_log_record(&rec).expect("apply plain");
+        }
+        let begin = tx_begin(begin_seq, 55);
+        let chunk = tx_chunk(
+            begin_seq + 1,
+            55,
+            0,
+            vec![tx_part(
+                d11(),
+                TxPlacement::InPlace,
+                PLAIN,
+                &[(ts(9_000), "NVDA", 9.0), (ts(9_001), "NVDA", 10.0)],
+            )],
+        );
+        for record in [&begin, &chunk] {
+            wal.append_at(record).expect("log tx");
+            engine.apply_log_record(record).expect("apply tx");
+        }
+        assert_eq!(count(&engine, "trades"), PLAIN as i64, "tx tail invisible");
+        state.persist_state().expect("persist");
+    }
+    // Rewind the persisted watermarks to just after CREATE, as a hard
+    // stop with a lagging checkpoint would leave them.
+    let state_path = root.join(".repl_state");
+    let text = std::fs::read_to_string(&state_path).expect("read state");
+    let mut out = String::new();
+    for line in text.lines() {
+        if let Some((k, _)) = line.split_once('=') {
+            match k {
+                "applied_seq" => {
+                    out.push_str("applied_seq=1\n");
+                    continue;
+                }
+                "synced_seq" | "seal_synced_seq" => {
+                    out.push_str(&format!("{k}=0\n"));
+                    continue;
+                }
+                _ => {}
+            }
+        }
+        out.push_str(line);
+        out.push('\n');
+    }
+    std::fs::write(&state_path, out).expect("rewrite state");
+    let (engine, state) = repl_engine(&root, Role::Replica, "tx-long-tail");
+    assert_eq!(
+        count(&engine, "trades"),
+        PLAIN as i64,
+        "open tx tail must not leak after long-tail scan"
+    );
+    assert_eq!(
+        state.durable_applied_seq(),
+        begin_seq - 1,
+        "blocked watermark pinned below the open tx"
+    );
+    engine
+        .apply_log_record(&tx_commit(
+            begin_seq + 2,
+            55,
+            &[(d11(), TxPlacement::InPlace, PLAIN, 2)],
+        ))
+        .expect("commit");
+    assert_eq!(count(&engine, "trades"), PLAIN as i64 + 2);
+}
+
 /// Gap 1 (A3): a snapshot created while a COPY transaction is open
 /// must report the blocked-clamped seq in its manifest, expose none
 /// of the uncommitted rows on install, and let WAL replay after

@@ -921,7 +921,10 @@ Key columns may be `BOOLEAN`, `SMALLINT`, `INTEGER`, `BIGINT`/`LONG`,
 `SYMBOL`/`VARCHAR`/`TEXT`, `TIMESTAMP`, `NUMERIC` or `UUID`
 (`REAL`/`DOUBLE` keys are refused with `0A000`: their on-disk NULL
 sentinel is NaN, which cannot take part in a NOT NULL key). The
-constraint is named `{table}_pkey`, as in PostgreSQL.
+constraint is named `{table}_pkey` by default, as in PostgreSQL, or
+by an explicit `CONSTRAINT <name> PRIMARY KEY (...)` declaration;
+the declared name is the one used in error messages and in
+`pg_constraint` / `information_schema.table_constraints`.
 
 **Enforcement.** Duplicate keys fail the whole statement with
 `23505` (`duplicate key value violates unique constraint
@@ -956,7 +959,8 @@ list may instead name exactly the columns of any `CREATE UNIQUE
 INDEX` — that index becomes the arbiter (`DO UPDATE` then updates
 the row matched by the index, the proposed PRIMARY KEY is not
 inserted), on keyed and unkeyed tables alike; `ON CONSTRAINT`
-still accepts only the PRIMARY KEY's `{table}_pkey` name. With no
+accepts the PRIMARY KEY's name (declared or default) and the name
+of any UNIQUE constraint, column-level or table-level. With no
 target, `DO NOTHING` catches conflicts on the PRIMARY KEY *and* on
 every secondary UNIQUE index (rows matching any unique index are
 skipped). With a target, an arbiter-index hit decides the row
@@ -2927,6 +2931,7 @@ CREATE ROLE bob NOLOGIN;
 GRANT SELECT, INSERT ON t TO alice;
 GRANT SELECT (a, b), UPDATE (a) ON t TO alice;            -- column-level (per privilege)
 GRANT ALL ON ALL TABLES IN SCHEMA public TO analyst;       -- currently-existing tables
+GRANT CREATE ON SCHEMA public TO analyst;                  -- let analyst create new objects in public
 GRANT SELECT ON t TO PUBLIC;
 REVOKE INSERT ON t FROM alice;
 REVOKE SELECT (a) ON t FROM alice;
@@ -2943,8 +2948,20 @@ requires `SELECT` (including `COPY (SELECT ...)`). The creator of a
 table, view or function owns it and implicitly holds every privilege
 on it; DDL on an existing object (`DROP`/`ALTER`/`RENAME TABLE`,
 `SEAL`, `VACUUM`, `CREATE INDEX` on it, ...) requires ownership or
-superuser. Any login role may `CREATE TABLE`/`VIEW`/`FUNCTION` (it
-becomes the owner) — there is no per-schema `CREATE` privilege.
+superuser. Creating new objects in `public` (the only user schema)
+additionally needs the schema `CREATE` privilege, as in PostgreSQL
+18: by default only the schema owner (the bootstrap user) and
+superusers hold it, while `PUBLIC` receives `USAGE` only. Grant it
+with `GRANT CREATE ON SCHEMA public TO <role>` (or `TO PUBLIC`, or
+through a role the grantee inherits); `GRANT USAGE ON SCHEMA public`
+alone does not allow creation. The check applies to `CREATE TABLE`
+(including `AS` and `IF NOT EXISTS`/`OR REPLACE` forms), `CREATE
+VIEW`, `CREATE MATERIALIZED VIEW`, `CREATE SEQUENCE`, `CREATE
+FUNCTION` and `CREATE INDEX` (which also needs table ownership);
+existing objects are not affected — a role that loses the grant
+keeps and can still use everything it already owns, it just cannot
+create new objects until the grant is restored. `REFRESH
+MATERIALIZED VIEW` needs ownership only, not schema `CREATE`.
 
 `REVOKE` follows PostgreSQL's dependency model: the default is
 `RESTRICT` (refused with `2BP01` while another role's grant was made
@@ -3819,6 +3836,20 @@ CREATE TABLE instruments (
   and must be immutable (volatile functions are refused with `42P17`;
   aggregates/windows with `42803`). `ALTER TABLE … ADD COLUMN …
   GENERATED` is supported and computes the value for existing rows.
+* **UNIQUE** constraints may be declared at table level
+  (`UNIQUE (a, b)`, optionally `CONSTRAINT <name> UNIQUE (...)`) or at
+  column level (`c INT UNIQUE`); several may coexist with each other
+  and with a PRIMARY KEY. A violation is `23505`, with the constraint
+  name in the message (default `<table>_<cols>_key`). Rows with a
+  NULL in any constrained column are exempt (NULLs distinct, as in
+  PostgreSQL); `UNIQUE NULLS NOT DISTINCT`, `INCLUDE (...)` and
+  deferrable UNIQUE constraints are refused with `0A000` at DDL time.
+  A UNIQUE constraint is enforced by a same-named backing unique
+  index, so it works as an `ON CONFLICT` arbiter (by column list or
+  `ON CONSTRAINT <name>`), and `ALTER TABLE ... DROP CONSTRAINT
+  <name>` removes it (index included). It appears in
+  `information_schema.table_constraints` / `key_column_usage` and in
+  `pg_constraint` like a PRIMARY KEY.
 * **FOREIGN KEY / REFERENCES are refused with `0A000`** at DDL time —
   they are never silently accepted as no-ops. Deferrable constraints
   and parent-side FK actions are not implemented.
