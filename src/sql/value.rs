@@ -2281,14 +2281,58 @@ pub(crate) fn format_timestamptz_ns(ns: i64, zone: crate::sql::tz::Zone) -> Stri
     format_timestamptz_ns_precision(ns, zone, 6)
 }
 
+/// Format an exact i128 wall reading the way
+/// [`format_timestamp_ns_precision`] formats an in-range one. Only
+/// the range-edge window (within one zone offset of either end)
+/// produces a wall reading outside the `i64` instant range; the
+/// civil date still fits an `i64` day count there, so the split is
+/// exact. The fractional part follows the same rule (trailing
+/// zeros trimmed, at most `digits` digits).
+fn format_wall128_precision(wall128: i128, digits: usize) -> String {
+    let days = wall128.div_euclid(i128::from(NS_PER_DAY)) as i64;
+    let rem = wall128.rem_euclid(i128::from(NS_PER_DAY)) as i64;
+    let (year, month, day) = civil_from_days(days);
+    let secs = rem / NS_PER_SECOND;
+    let sub = rem % NS_PER_SECOND;
+    let mut out = format!(
+        "{year:04}-{month:02}-{day:02} {:02}:{:02}:{:02}",
+        secs / 3600,
+        (secs % 3600) / 60,
+        secs % 60
+    );
+    if digits > 0 {
+        let frac9 = format!("{sub:09}");
+        let take = digits.min(9);
+        let frac = frac9[..take].trim_end_matches('0');
+        if !frac.is_empty() {
+            out.push_str(&format!(".{frac}"));
+        }
+    }
+    out
+}
+
+/// Format a TIMESTAMPTZ instant's exact wall reading in `zone`
+/// (saturating only where the i128 form is not used, i.e. never on
+/// the display paths): the in-range reading takes the plain
+/// formatter, an edge reading falls outside the `i64` instant
+/// range and is formatted exactly instead of clamped onto the
+/// range end.
+fn format_timestamptz_wall(ns: i64, zone: &crate::sql::tz::Zone, digits: usize) -> String {
+    let off = zone.offset_at(ns);
+    let wall128 = i128::from(ns) + i128::from(off) * 1_000_000_000;
+    match i64::try_from(wall128) {
+        Ok(wall) => format_timestamp_ns_precision(wall, digits),
+        Err(_) => format_wall128_precision(wall128, digits),
+    }
+}
+
 /// [`format_timestamptz_ns`] with an explicit fractional-digit count.
 pub(crate) fn format_timestamptz_ns_precision(
     ns: i64,
     zone: crate::sql::tz::Zone,
     digits: usize,
 ) -> String {
-    let wall = zone.utc_to_wall(ns);
-    let base = format_timestamp_ns_precision(wall, digits);
+    let base = format_timestamptz_wall(ns, &zone, digits);
     format!(
         "{base}{}",
         crate::sql::tz::format_offset(zone.offset_at(ns))
@@ -2324,8 +2368,11 @@ pub(crate) fn format_time_iso(ns: i64) -> String {
 /// `YYYY-MM-DDTHH:MM:SS[.fraction]±HH:MM[:SS]` — always a colon-form
 /// offset, as `to_json`/`to_jsonb`/`row_to_json` produce.
 pub(crate) fn format_timestamptz_iso(ns: i64, zone: crate::sql::tz::Zone) -> String {
-    let wall = zone.utc_to_wall(ns);
-    let mut out = format_timestamp_iso(wall);
+    let wall128 = zone.utc_to_wall128(ns);
+    let mut out = match i64::try_from(wall128) {
+        Ok(wall) => format_timestamp_iso(wall),
+        Err(_) => trim_fraction(&format_wall128_precision(wall128, 6)).replacen(' ', "T", 1),
+    };
     let off = crate::sql::tz::format_offset(zone.offset_at(ns));
     if off.len() == 3 {
         // `+HH` -> `+HH:00` (JSON always carries minutes).
@@ -2713,8 +2760,18 @@ pub(crate) fn parse_timestamptz_ns(text: &str, zone: crate::sql::tz::Zone) -> Re
                     return Ok(wall.saturating_sub(off_ns));
                 }
             } else if tok == "Z" || tok == "z" {
-                if let Ok(wall) = parse_timestamp_ns(head) {
-                    return Ok(wall);
+                // A spaced `Z`/`z` after a head that already carries
+                // a numeric offset (`12:00:00+05:30 Z`) is malformed
+                // input syntax in PostgreSQL, not a redundant
+                // designator: refuse it through the general parser
+                // below (the same guard `parse_timestamp_ns` applies
+                // to the attached `+05:30Z` form), for every date/
+                // time separator (`T`, `t` and space alike). Only a
+                // sign-less head keeps the plain `Z` reading.
+                if !text_has_zone_offset(head) {
+                    if let Ok(wall) = parse_timestamp_ns(head) {
+                        return Ok(wall);
+                    }
                 }
             } else if (tok.as_bytes()[0].is_ascii_alphabetic() || tok.starts_with('<'))
                 && !text_has_zone_offset(head)
@@ -3660,6 +3717,44 @@ mod tests {
             assert!(
                 parse_timestamptz_ns(text, utc.clone()).is_err(),
                 "{text:?} must be refused"
+            );
+        }
+        // A spaced `Z`/`z` after a numeric offset is malformed in
+        // every separator and offset spelling (PostgreSQL 22007):
+        // the spaced-token route must refuse it exactly like the
+        // attached `+05:30Z` form above, in the timestamptz parser
+        // and the plain parser alike. A spaced `Z` after a
+        // sign-less time stays accepted with the plain reading.
+        for text in [
+            "2024-03-10t12:00:00+05:30 Z",
+            "2024-03-10t12:00:00+05:30 z",
+            "2024-03-10T12:00:00+05:30 Z",
+            "2024-03-10 12:00:00+05:30 Z",
+            "2024-03-10t12:00:00+0530 Z",
+            "2024-03-10t12:00:00-08 z",
+            "2024-03-10t12:00:00+05 Z",
+            "2024-03-10t12:00:00+05:30  Z",
+            "2024-03-10t12:00:00+05:30\tZ",
+            "2024-03-10t12:00:00.123456+05:30 Z",
+        ] {
+            assert!(
+                parse_timestamptz_ns(text, utc.clone()).is_err(),
+                "{text:?} must be refused (timestamptz)"
+            );
+            assert!(
+                parse_timestamp_ns(text).is_err(),
+                "{text:?} must be refused (timestamp)"
+            );
+        }
+        for text in [
+            "2024-03-10t12:00:00 Z",
+            "2024-03-10T12:00:00 z",
+            "2024-03-10 12:00:00 Z",
+        ] {
+            assert_eq!(
+                parse_timestamptz_ns(text, utc.clone()).expect(text),
+                plain,
+                "{text:?} spaced Z keeps the plain reading"
             );
         }
         // A date-only string glued to an offset still goes through
