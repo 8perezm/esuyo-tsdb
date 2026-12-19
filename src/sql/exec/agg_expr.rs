@@ -25,7 +25,9 @@ use super::{
 };
 use crate::decimal::Decimal;
 use crate::error::{Error, Result};
-use crate::types::{INT_NULL, LONG_NULL, NUMERIC16_NULL, NUMERIC8_NULL, SHORT_NULL};
+use crate::types::{
+    numeric_precision, INT_NULL, LONG_NULL, NUMERIC16_NULL, NUMERIC8_NULL, SHORT_NULL,
+};
 
 // ---------------------------------------------------------------------------
 // Per-row value (no `Value` allocation; Decimal is owned only on the exact
@@ -581,6 +583,185 @@ fn binary(
         _ => v,
     };
     Ok(Some(Val::Long(v)))
+}
+
+// ---------------------------------------------------------------------------
+// Integer column x decimal constant fast path
+// ---------------------------------------------------------------------------
+//
+// `sum(qty * 1.0)` has an unconstrained-numeric result typmod (the
+// literal carries no precision), so it used to stay on the generic
+// path: one `Decimal` multiplication (plus a materialised per-row
+// vector) per row.  The product of an integer value and a fixed
+// decimal constant is exactly `coeff * value` at the constant's
+// scale, so the typed kernels can consume `NumCand::Coeff` directly
+// with no per-row `Decimal` construction.  A product that overflows
+// i128 falls back to the ordinary exact `Decimal::mul` for that row,
+// and every other shape keeps the expression evaluator below.
+
+/// Static (chunk-free) shape check for `int_col * <decimal literal>`
+/// (either operand order) with an unconstrained numeric result.
+pub(crate) fn int_dec_const_shape(e: &Expr) -> bool {
+    let SqlType::Numeric(tm) = e.ty() else {
+        return false;
+    };
+    if numeric_precision(tm).is_some() {
+        return false;
+    }
+    let Expr::Binary {
+        op: BinaryOp::Multiply,
+        left,
+        right,
+        ..
+    } = e
+    else {
+        return false;
+    };
+    let int_col = |x: &Expr| match x {
+        Expr::Column { ty, .. } => matches!(ty, SqlType::Long | SqlType::Int | SqlType::Short),
+        _ => false,
+    };
+    let dec_lit = |x: &Expr| match x {
+        Expr::Literal(Value::Numeric(d)) => !d.is_special() && d.coeff_i128().is_some(),
+        _ => false,
+    };
+    (int_col(left) && dec_lit(right)) || (dec_lit(left) && int_col(right))
+}
+
+fn int_leaf_at(leaf: Leaf<'_>, i: usize) -> Option<i64> {
+    match leaf_at(leaf, i) {
+        Some(Val::Long(x)) => Some(x),
+        _ => None,
+    }
+}
+
+/// Recognise `int_leaf * dec_const` (either order) on a compiled tree
+/// whose result is an unconstrained numeric.  Returns the leaf, the
+/// constant's coefficient/scale and the constant itself (for the
+/// overflow fallback).
+fn int_dec_const_parts<'a>(
+    root: &'a Node<'a>,
+    ty: SqlType,
+) -> Option<(Leaf<'a>, i128, i32, Decimal)> {
+    let SqlType::Numeric(tm) = ty else {
+        return None;
+    };
+    if numeric_precision(tm).is_some() {
+        return None;
+    }
+    let Node::Binary {
+        op: BinaryOp::Multiply,
+        left,
+        right,
+        ..
+    } = root
+    else {
+        return None;
+    };
+    let parts = |leaf_node: &'a Node<'a>, const_node: &'a Node<'a>| {
+        let Node::Col(leaf) = leaf_node else {
+            return None;
+        };
+        if !matches!(leaf, Leaf::Long(_) | Leaf::Int(_) | Leaf::Short(_)) {
+            return None;
+        }
+        let Node::Const(Val::Dec(d)) = const_node else {
+            return None;
+        };
+        if d.is_special() {
+            return None;
+        }
+        let coeff = d.coeff_i128()?;
+        Some((*leaf, coeff, d.scale(), d.clone()))
+    };
+    parts(left, right).or_else(|| parts(right, left))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_int_dec_const(
+    compiled: &Compiled<'_>,
+    def: &AggregateDef,
+    accs: &mut [Acc],
+    di: usize,
+    stride: usize,
+    gids: Option<&[u32]>,
+    mask: &MaskPred<'_>,
+    len: usize,
+) -> Option<Result<()>> {
+    let (leaf, coeff, scale, dec_const) = int_dec_const_parts(&compiled.root, compiled.ty)?;
+    let cand = |i: usize| -> Option<Result<NumCand>> {
+        let x = int_leaf_at(leaf, i)?;
+        Some(match i128::from(x).checked_mul(coeff) {
+            Some(c) => Ok(NumCand::Coeff(c, scale)),
+            // Exact fallback for the (rare) i128-overflowing product:
+            // identical to what the generic evaluator computes.
+            None => Decimal::from_i64(x).mul(&dec_const).map(NumCand::Dec),
+        })
+    };
+    Some(match def.func {
+        AggFunc::Sum | AggFunc::Avg => kern_sum_num_cand(cand, accs, di, stride, gids, mask, len),
+        AggFunc::Min | AggFunc::Max => {
+            let mut res = Ok(());
+            for i in 0..len {
+                if !kept(mask, i) {
+                    continue;
+                }
+                let Some(c) = cand(i) else { continue };
+                let c = match c {
+                    Ok(c) => c,
+                    Err(e) => {
+                        res = Err(e);
+                        break;
+                    }
+                };
+                match acc_at(accs, gid_at(gids, i) * stride + di) {
+                    Ok(Acc::MinMaxNum {
+                        scale: s,
+                        locked,
+                        best,
+                        is_max,
+                    }) => {
+                        if let Err(e) = num_minmax_push_cand(s, locked, best, *is_max, &c) {
+                            res = Err(e);
+                            break;
+                        }
+                    }
+                    Ok(_) => {
+                        res = Err(internal_err(
+                            "expression numeric min/max accumulator mismatch",
+                        ));
+                        break;
+                    }
+                    Err(e) => {
+                        res = Err(e);
+                        break;
+                    }
+                }
+            }
+            res
+        }
+        AggFunc::Count => {
+            let mut res = Ok(());
+            for i in 0..len {
+                if !kept(mask, i) || int_leaf_at(leaf, i).is_none() {
+                    continue;
+                }
+                match acc_at(accs, gid_at(gids, i) * stride + di) {
+                    Ok(Acc::Count(n)) => *n += 1,
+                    Ok(_) => {
+                        res = Err(internal_err("expression count accumulator mismatch"));
+                        break;
+                    }
+                    Err(e) => {
+                        res = Err(e);
+                        break;
+                    }
+                }
+            }
+            res
+        }
+        _ => return None,
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -1425,6 +1606,17 @@ pub(crate) fn apply(
     // mask keeps: every kernel below checks the mask before evaluating
     // a row, matching PostgreSQL (review F-5-1). The generic path now
     // defers identically via `eval_expr_for_rows`.
+
+    // Fast path: integer column x decimal constant (unconstrained
+    // numeric result) accumulates exact i128 coefficients directly.
+    if matches!(
+        def.func,
+        AggFunc::Sum | AggFunc::Avg | AggFunc::Min | AggFunc::Max | AggFunc::Count
+    ) {
+        if let Some(res) = apply_int_dec_const(compiled, def, accs, di, stride, gids, mask, len) {
+            return res;
+        }
+    }
 
     // Fast path: one binary arithmetic op over two typed leaves, float sum.
     if matches!(def.func, AggFunc::Sum | AggFunc::Avg)
