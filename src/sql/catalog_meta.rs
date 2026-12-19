@@ -18,7 +18,7 @@
 
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
-use std::sync::{Mutex, OnceLock, RwLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
 use crate::types::{ColumnDefault, ColumnType};
 
@@ -495,27 +495,63 @@ pub struct TableInfo {
 }
 
 pub fn gather_table_info(engine: &crate::Engine) -> Vec<TableInfo> {
-    let catalog = engine
-        .catalog()
-        .read()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    // Collect the handles under the catalog lock, then count WITHOUT
+    // holding it: `row_count_total` / `partition_count` take the
+    // per-table publish gate (read), while an ALTER publish holds that
+    // gate (write) across `swap_table_handle`, which takes the catalog
+    // write lock last. Holding the catalog read across the counts
+    // inverted that order (catalog -> publish vs publish -> catalog)
+    // and deadlocked a pause-published ALTER against any client
+    // `esuyo_table_info` / `pg_*` catalog read. Same clone-then-drop
+    // pattern as `gather_users` and `explicit_tx_begin`.
+    let handles: Vec<(String, Arc<crate::sql::catalog::TableHandle>)> = {
+        let catalog = engine
+            .catalog()
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        catalog
+            .iter()
+            .filter(|(name, _)| !super::pg_compat::is_virtual_name(name))
+            .map(|(name, handle)| (name.clone(), Arc::clone(handle)))
+            .collect()
+    };
     let mut out: Vec<TableInfo> = Vec::new();
-    for (name, handle) in catalog.iter() {
-        if super::pg_compat::is_virtual_name(name) {
-            continue;
+    for (name, handle) in handles {
+        // A swap racing the counts retires the cloned handle, whose
+        // publish-gate reads then fail (count 0). Re-resolve the live
+        // handle by name and recount on it; a table dropped in the
+        // race is simply absent from the result.
+        let mut handle = handle;
+        let mut info: Option<TableInfo> = None;
+        for _ in 0..3 {
+            if handle.is_retired() {
+                match engine.lookup_table(&name) {
+                    Ok(fresh) => handle = fresh,
+                    Err(_) => {
+                        info = None;
+                        break;
+                    }
+                }
+            }
+            info = Some(TableInfo {
+                table: name.clone(),
+                designated_ts: handle
+                    .schema()
+                    .iter()
+                    .find(|c| c.is_timestamp_column())
+                    .map(|c| c.name.clone()),
+                cluster_by: handle.cluster_by().map(str::to_owned),
+                row_count: handle.row_count_total(),
+                schema_version: handle.schema_version(),
+                partition_count: handle.partition_count(),
+            });
+            if !handle.is_retired() {
+                break;
+            }
         }
-        out.push(TableInfo {
-            table: name.clone(),
-            designated_ts: handle
-                .schema()
-                .iter()
-                .find(|c| c.is_timestamp_column())
-                .map(|c| c.name.clone()),
-            cluster_by: handle.cluster_by().map(str::to_owned),
-            row_count: handle.row_count_total(),
-            schema_version: handle.schema_version(),
-            partition_count: handle.partition_count(),
-        });
+        if let Some(info) = info {
+            out.push(info);
+        }
     }
     out.sort_by(|a, b| a.table.cmp(&b.table));
     out
