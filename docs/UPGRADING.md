@@ -10,13 +10,29 @@ Older builds used earlier replication protocols, fewer WAL record
 kinds and no `.schema` format marker. This build uses protocol **6**,
 WAL record kinds up to 38 (including 20 compress, 21 vacuum and
 22 update) and writes
-`ESUYO-FORMAT-2-REQUIRES-V2-OR-NEWER` (disk format v2).
+`ESUYO-FORMAT-4-REQUIRES-V4-OR-NEWER` (disk format v4).
+
+On-disk format version history (the number lives in the single named constant
+`DISK_FORMAT_VERSION` in `src/types.rs`; every future format bump changes that
+one constant): v1 had no marker; v2 added WAL kinds 20/21/22 (compress, vacuum,
+update); v3 added the NULL boolean storage sentinel (`BOOL_NULL` = 2, which a
+v2 binary would misread as `true`); v4 adds materialized views (WAL kinds
+34/35/36 plus the on-disk matview registry). Disk format v4 is the standalone
+downgrade fence for materialized views: a v3 binary cannot decode the matview
+publish/drop/rename records. An old binary opening a matview-bearing data
+directory still starts, but it skips every table and partition stored in
+format 4 with a warning (`unsupported on-disk format: version 4 ... stop every
+node, upgrade all binaries, then restart`), leaves those files untouched, and
+answers `table not found` for the views; the other tables keep working.
+Upgrade every binary before creating the first materialized view. The
+protocol handshake provides the stop-all contract for streaming peers. A v4 binary opens v1, v2 and v3 directories
+normally and keeps writing to them.
 
 Two guards make a mixed-version deployment fail closed:
 
 1. **On-disk format marker.** Every `.schema` file this build writes starts
    with a `ESUYO-FORMAT-<n>` line. This build reads a directory without a
-   marker as format 1 and refuses any marker greater than 2 with
+   marker as format 1 and refuses any marker greater than 4 with
    `unsupported on-disk format: version <n> ... upgrade all binaries`.
    The marker deliberately has no `:` or `#`: an older binary, which has no
    marker parser, rejects the `.schema` line outright and skips/refuses the
@@ -62,12 +78,12 @@ their container CRCs and carry no sidecar verdict.)
    this directory again.
 4. Start the new server with the same `--data-dir`, `--listen`, WAL and auth
    options. The first open reads the v1 WAL and data files normally; the
-   v2 format marker is written when the next schema/generation write
+   v4 format marker is written when the next schema/generation write
    happens.
 5. Before accepting writes, compare query answers on the new build with a
    snapshot of the answers recorded on the old build (row counts and a
    representative `SELECT ... ORDER BY ...`). They must be identical.
-6. Once the v2 marker exists, the old binary will refuse the directory. To
+6. Once the v4 marker exists, the old binary will refuse the directory. To
    roll back, restore the complete backup and keep using the old binary;
    never point the old binary at a directory written by this build.
 
@@ -112,8 +128,8 @@ their container CRCs and carry no sidecar verdict.)
 
 Kinds **20** (`CompressPartition`), **21** (`VacuumPartition`) and **22**
 (`UpdateCommit`), and later kinds for views, functions, indexes, the
-role catalog, table constraints and explicit-transaction commits
-(kinds up to 38), exist only in current builds. A peer on an older
+role catalog, table constraints, explicit-transaction commits and
+materialized-view publish/drop/rename (kinds 34/35/36) (kinds up to 38), exist only in current builds. A peer on an older
 protocol cannot decode them; the handshake refusal keeps such a peer
 out entirely, and the undecodable-record guard refuses a session
 that somehow receives one.

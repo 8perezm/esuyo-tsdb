@@ -942,6 +942,63 @@ async fn raft_cluster_converges_on_committed_block_only() {
     cluster.stop_all().await;
 }
 
+/// Round-2 R2-H1 in Raft mode: every node applies the matview publish
+/// through `apply_matview_publish`. A REFRESH that retired the promoted
+/// handle made all reads on all three nodes fail 40001. After one REFRESH,
+/// 20 reads on each of the 3 nodes must see the published rows.
+#[tokio::test(flavor = "multi_thread")]
+async fn refresh_then_twenty_reads_raft() {
+    let mut cluster = Cluster::start(3).await;
+    let leader_idx = cluster.wait_leader(Duration::from_secs(20)).await;
+    let leader = cluster.nodes[leader_idx].eng();
+
+    leader
+        .execute("CREATE TABLE mvsrc (ts TIMESTAMP, sym SYMBOL, qty LONG)")
+        .expect("create source");
+    leader
+        .execute(
+            "INSERT INTO mvsrc VALUES ('2026-12-11 10:05:00','AAA',5), \
+             ('2026-12-11 11:05:00','BBB',7)",
+        )
+        .expect("insert source");
+    leader
+        .execute("CREATE MATERIALIZED VIEW mv AS SELECT ts, sym, SUM(qty) AS s FROM mvsrc GROUP BY ts, sym")
+        .expect("create matview");
+    leader
+        .execute("REFRESH MATERIALIZED VIEW mv")
+        .expect("refresh matview");
+
+    let target = cluster.nodes[leader_idx].st().applied_seq();
+    for node in &cluster.nodes {
+        wait_seq(&node.st(), target, "raft matview REFRESH applied");
+    }
+
+    let live = match leader.execute("SELECT ts, sym, SUM(qty) AS s FROM mvsrc GROUP BY ts, sym") {
+        Ok(QueryResult::Rows(rs)) => {
+            let mut rows = rs.to_text_rows();
+            rows.sort();
+            rows
+        }
+        other => panic!("live query failed: {other:?}"),
+    };
+    assert!(!live.is_empty(), "view must have published rows");
+    for node in &cluster.nodes {
+        let eng = node.eng();
+        for i in 0..20 {
+            let got = match eng.execute("SELECT * FROM mv") {
+                Ok(QueryResult::Rows(rs)) => {
+                    let mut rows = rs.to_text_rows();
+                    rows.sort();
+                    rows
+                }
+                other => panic!("node {} read {i} failed: {other:?}", node.id),
+            };
+            assert_eq!(got, live, "node {} read {i} after REFRESH", node.id);
+        }
+    }
+    cluster.stop_all().await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn raft_cluster_applies_disk_tx_dml_atomically() {
     let mut cluster = Cluster::start(3).await;

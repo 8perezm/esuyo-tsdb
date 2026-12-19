@@ -4360,7 +4360,7 @@ pub fn apply_function_scalar(
                 (Some(_), _) => Ok(Value::Null),
             }
         }
-        "pg_get_constraintdef" => {
+        "pg_get_constraintdef" | "pg_get_viewdef" => {
             // Definitions are published by the catalog view builder
             // alongside the pg_index / pg_constraint rows, so a client
             // reading those rows gets the matching definition. Objects
@@ -4399,7 +4399,6 @@ pub fn apply_function_scalar(
         | "pg_get_function_identity_arguments"
         | "pg_get_triggerdef"
         | "pg_get_ruledef"
-        | "pg_get_viewdef"
         | "pg_get_statisticsobjdef"
         | "pg_get_statisticsobjdef_columns"
         | "pg_get_publicationdef"
