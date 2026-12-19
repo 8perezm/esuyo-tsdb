@@ -3842,7 +3842,10 @@ fn publish_and_swap(
     // Constraint state is keyed by stable column ids and survives
     // the handle swap (ALTER that changes it republishes afterwards).
     new_handle.set_enforcement_state(old_handle.enforcement());
-    engine.swap_table_handle(&spec.table, new_handle);
+    // `_gate` above holds old_handle's publish write guard; retire the
+    // superseded handle through the pre-gated variant so `mark_retired`
+    // does not re-acquire the same non-reentrant gate and self-deadlock.
+    engine.swap_table_handle_pregated(&spec.table, new_handle, old_handle);
     // The publish is complete and visible: drop the superseded
     // pre-ALTER generations deterministically (the seal/vacuum
     // post-publish GC pattern), so every node that applied this

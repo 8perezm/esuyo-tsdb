@@ -7580,6 +7580,19 @@ impl crate::Engine {
                 }
                 Ok(())
             }
+            LogicalPlan::CreateMatView { query_sql, .. } => {
+                self.check_sql_tables_select(&ident, query_sql)
+            }
+            LogicalPlan::RefreshMatView { name, .. } => self.require_owner(&ident, name, name),
+            LogicalPlan::DropMatView { names, .. } => {
+                for n in names {
+                    if self.matview_exists(n) {
+                        self.require_owner(&ident, n, n)?;
+                    }
+                }
+                Ok(())
+            }
+            LogicalPlan::RenameMatView { old, .. } => self.require_owner(&ident, old, old),
             LogicalPlan::CreateFunction { func, or_replace } => {
                 let key = format!("func:{}", func.name);
                 if *or_replace

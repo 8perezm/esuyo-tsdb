@@ -366,6 +366,35 @@ pub enum Error {
     #[error("deadlock detected: {0}")]
     DeadlockDetected(String),
 
+    /// A materialized view was read before it was populated
+    /// (`CREATE MATERIALIZED VIEW ... WITH NO DATA`, or after
+    /// `REFRESH MATERIALIZED VIEW ... WITH NO DATA`). PostgreSQL
+    /// raises SQLSTATE `55000` ("object_not_in_prerequisite_state")
+    /// with the message `materialized view "name" has not been
+    /// populated`.
+    #[error("materialized view {0:?} has not been populated")]
+    MatViewNotPopulated(String),
+
+    /// A statement treated an object as the wrong kind of relation:
+    /// writing into a materialized view (INSERT/UPDATE/DELETE/
+    /// TRUNCATE), `DROP TABLE` on a materialized view, or
+    /// `DROP MATERIALIZED VIEW` on a plain table. PostgreSQL raises
+    /// SQLSTATE `42809` (`wrong_object_type`).
+    #[error("wrong object type: {0}")]
+    WrongObjectType(String),
+
+    /// A DROP was refused because named materialized views depend on
+    /// the table being dropped. PostgreSQL raises SQLSTATE `2BP01`
+    /// (`dependent_objects_still_exist`); `... CASCADE` drops the
+    /// dependents first.
+    #[error("dependent objects: {0}")]
+    DependentObjects(String),
+
+    /// A statement that cannot join an explicit transaction block (matview
+    /// DDL / REFRESH) was issued while the session is inside `BEGIN`.
+    /// PostgreSQL raises SQLSTATE `25001` (`active_sql_transaction`).
+    #[error("cannot run inside an explicit transaction block: {0}")]
+    ActiveTransaction(String),
     /// A statement PostgreSQL forbids inside a transaction block
     /// (currently `BACKUP TO`, HIGH-4) was issued inside an explicit
     /// `BEGIN`. Surfaced over PostgreSQL as SQLSTATE `25001`
