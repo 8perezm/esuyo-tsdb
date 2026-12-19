@@ -1702,7 +1702,19 @@ pub fn date_trunc_in_zone(unit: &str, instant_ns: i64, zone: &Zone) -> Result<i6
     // representable instant). Truncate the exact i128 wall reading
     // and range-check the converted-back instant instead.
     let wall128 = zone.utc_to_wall128(instant_ns);
-    if wall128 != i128::from(wall) {
+    // The truncated wall reading can also leave the i64 range while
+    // the wall reading itself is in range: in a negative-offset zone
+    // near i64::MIN the wall reading is up to one offset earlier
+    // than the instant, so truncating it (e.g. to its local day)
+    // lands below MIN even though subtracting the offset yields a
+    // representable instant. Route that shape through the same
+    // exact i128 resolution below and range-check only the
+    // converted-back instant.
+    let trunc_pre = crate::sql::value::date_trunc_i128(unit, wall128)?;
+    if wall128 != i128::from(wall)
+        || trunc_pre <= i128::from(i64::MIN)
+        || trunc_pre > i128::from(i64::MAX)
+    {
         // Resolve the truncated wall reading exactly, in i128:
         // sample the offsets in effect around it (the instant's own
         // offset first, then the usual wall probes, clamped into
@@ -1839,7 +1851,14 @@ pub fn date_trunc_in_zone_fast(unit: &str, instant_ns: i64, zone: &Zone) -> Resu
                     let sp = i128::from(span);
                     s.div_euclid(sp) * sp - i128::from(off_ns)
                 }
-                None => i128::from(date_trunc_ns(unit, shifted)?) - i128::from(off_ns),
+                // Calendar units truncate the shifted wall reading in
+                // i128: the truncated wall can sit below i64::MIN
+                // near the low edge while the converted-back instant
+                // (the range check below) is representable.
+                None => {
+                    crate::sql::value::date_trunc_i128(unit, i128::from(shifted))?
+                        - i128::from(off_ns)
+                }
             };
             if out128 <= i128::from(i64::MIN) || out128 > i128::from(i64::MAX) {
                 return Err(Error::TypeError(format!(
@@ -1856,14 +1875,22 @@ pub fn date_trunc_in_zone_fast(unit: &str, instant_ns: i64, zone: &Zone) -> Resu
             {
                 return Ok(None);
             }
-            let trunc = date_trunc_ns(unit, wall)?;
+            // Truncate in i128: near i64::MIN in a negative-offset
+            // zone the truncated wall reading falls below MIN while
+            // the instant converted back with this zone's offset is
+            // representable. Defer every such shape (and any
+            // saturated candidate) to the full path, which resolves
+            // the exact wall reading and range-checks only the
+            // converted-back instant.
+            let trunc128 = crate::sql::value::date_trunc_i128(unit, i128::from(wall))?;
+            if trunc128 <= i128::from(i64::MIN) || trunc128 > i128::from(i64::MAX) {
+                return Ok(None);
+            }
+            let trunc = trunc128 as i64;
             let off_ns = i64::from(zone.offset_at(instant_ns)) * 1_000_000_000;
             let cand = trunc.saturating_sub(off_ns);
             if cand == i64::MIN {
-                return Err(Error::TypeError(format!(
-                    "timestamp out of range: date_trunc({unit:?}, {})",
-                    crate::sql::value::format_timestamp_ns(instant_ns)
-                )));
+                return Ok(None);
             }
             if cand <= instant_ns && zone.utc_to_wall(cand) == trunc {
                 Ok(Some(cand))
@@ -3449,6 +3476,49 @@ mod tests {
             );
             assert!(rendered.starts_with("2262-"), "{unit}: {rendered}");
         }
+        // Low edge in negative-offset zones: the wall reading is
+        // in range but its day truncation (local midnight) falls
+        // below i64::MIN as a naive value, while the instant
+        // converted back (midnight plus the westward offset) is
+        // representable and must be returned, not a 22008 error
+        // raised on the wall reading. PostgreSQL 18.7 values.
+        let low = parse_timestamp_ns("1677-09-22 00:12:43.145225+00:00").expect("low instant");
+        let low2 = parse_timestamp_ns("1677-09-21 05:00:00.000000+00:00").expect("low2 instant");
+        let mut low_checked = 0u64;
+        for (zone_name, instant, expected) in [
+            ("Etc/GMT+5", low, "1677-09-21 00:00:00-05"),
+            ("Etc/GMT+12", low, "1677-09-21 00:00:00-12"),
+            ("+05:30", low, "1677-09-21 00:00:00-05:30"),
+            ("+05:45", low, "1677-09-21 00:00:00-05:45"),
+            ("America/New_York", low, "1677-09-21 00:00:00-04:56:02"),
+            ("America/St_Johns", low, "1677-09-21 00:00:00-03:30:52"),
+            ("America/St_Johns", low2, "1677-09-21 00:00:00-03:30:52"),
+            ("America/Chicago", low, "1677-09-21 00:00:00-05:50:36"),
+        ] {
+            let zone = parse_zone(zone_name).expect("zone");
+            assert_eq!(
+                format_timestamptz_ns(
+                    date_trunc_in_zone("day", instant, &zone).expect("low edge day"),
+                    zone
+                ),
+                expected,
+                "{zone_name}"
+            );
+            low_checked += 1;
+        }
+        // The same instant at week/month width truncates to a wall
+        // midnight whose converted-back instant precedes the
+        // representable range, so those stay out-of-range errors.
+        let gmt5 = parse_zone("Etc/GMT+5").expect("gmt+5");
+        for unit in ["week", "month", "quarter", "year"] {
+            let err = date_trunc_in_zone(unit, low, &gmt5).expect_err("below range");
+            assert!(
+                format!("{err:?}").contains("timestamp out of range"),
+                "{unit}: {err:?}"
+            );
+            low_checked += 1;
+        }
+        assert!(low_checked >= 12, "low_checked={low_checked}");
     }
 
     #[test]
