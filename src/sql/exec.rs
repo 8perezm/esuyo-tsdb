@@ -23265,7 +23265,15 @@ fn numeric_typed_ok_or_expr(def: &AggregateDef) -> bool {
         // scale; they stay on the exact generic path.
         && (def.func == AggFunc::Count
             || !matches!(def.arg.as_ref().map(|a| a.ty()), Some(SqlType::Numeric(_)))
-            || numeric_agg_scale(def).is_some())
+            || numeric_agg_scale(def).is_some()
+            // `int_col * <decimal literal>`: the result typmod is
+            // unconstrained (the literal has no precision), but the
+            // product is an exact i128 coefficient at the literal's
+            // scale, which the typed kernels consume directly.
+            || def
+                .arg
+                .as_ref()
+                .is_some_and(agg_expr::int_dec_const_shape))
 }
 
 /// Whether a weighted aggregate (`wavg`/`vwap`/`weighted_sum`) can run
@@ -23615,6 +23623,11 @@ fn fresh_acc(def: &AggregateDef) -> Acc {
         AggFunc::Avg => {
             if let Some(scale) = numeric_agg_scale(def) {
                 Acc::AvgNum(NumSumState::new(scale))
+            } else if matches!(def.arg.as_ref().map(|a| a.ty()), Some(SqlType::Numeric(_))) {
+                // Unconstrained numeric avg (e.g. `int * <decimal
+                // literal>`): scale 0 is the unlocked placeholder, as
+                // for Sum above; the first push locks the true scale.
+                Acc::AvgNum(NumSumState::new(0))
             } else if matches!(
                 def.arg.as_ref().map(|a| a.ty()),
                 Some(SqlType::Float) | Some(SqlType::Real)
@@ -23625,7 +23638,9 @@ fn fresh_acc(def: &AggregateDef) -> Acc {
             }
         }
         AggFunc::Min => {
-            if numeric_agg_scale(def).is_some() {
+            if numeric_agg_scale(def).is_some()
+                || matches!(def.arg.as_ref().map(|a| a.ty()), Some(SqlType::Numeric(_)))
+            {
                 Acc::MinMaxNum {
                     scale: 0,
                     locked: false,
@@ -23644,7 +23659,9 @@ fn fresh_acc(def: &AggregateDef) -> Acc {
             }
         }
         AggFunc::Max => {
-            if numeric_agg_scale(def).is_some() {
+            if numeric_agg_scale(def).is_some()
+                || matches!(def.arg.as_ref().map(|a| a.ty()), Some(SqlType::Numeric(_)))
+            {
                 Acc::MinMaxNum {
                     scale: 0,
                     locked: false,
@@ -26340,7 +26357,21 @@ fn apply_kernel(
                 len,
             ),
             (Some(a), Some(b)) => kern_wfloat(a, b, accs, di, stride, gids, mask, len),
-            _ => Err(internal_err("weighted aggregate argument shape changed")),
+            // Typed routing (`weighted_typed_ok` in `agg_mode`) admits a
+            // weighted aggregate only when both operands are plain
+            // columns, and `run_agg_chunk_typed` evaluates both for
+            // every chunk, so a missing operand here can only occur on
+            // a chunk with no kept rows (e.g. an empty partition a
+            // concurrent COPY has just published, or a chunk a filter
+            // rejects wholesale).  Nothing accumulates from such a
+            // chunk: succeed instead of surfacing an internal error to
+            // a reader.  A missing operand with kept rows would be a
+            // planner-shape bug; report it as an ordinary type error,
+            // never as an internal one.
+            _ if (0..len).all(|i| !kept(mask, i)) => Ok(()),
+            _ => Err(Error::TypeError(
+                "weighted aggregate requires two arguments".into(),
+            )),
         },
         AggFunc::Count if def.star => kern_count_star(accs, di, stride, gids, mask, len),
         AggFunc::Count | AggFunc::First | AggFunc::Last => match arg {
@@ -53626,6 +53657,62 @@ mod tests {
             merge_result_column(&mut bad, ResultColumn::Long(vec![Some(1)])).is_err(),
             "mismatched column kinds must be rejected"
         );
+    }
+
+    /// A weighted aggregate whose operands are absent on a chunk with
+    /// no kept rows (empty published partition, or a chunk a filter
+    /// rejects wholesale) must accumulate nothing and succeed -- a
+    /// concurrent reader must never see an internal error for it.
+    /// With kept rows the missing operand is a planner-shape bug and
+    /// surfaces as an ordinary type error, not an internal one.
+    #[test]
+    fn weighted_kernel_missing_operands_empty_chunk_ok_kept_rows_type_error() {
+        let def = AggregateDef {
+            func: AggFunc::VWap,
+            arg: None,
+            extra_args: Vec::new(),
+            delim: None,
+            order_by: Vec::new(),
+            distinct: false,
+            star: false,
+            ty: SqlType::Float,
+        };
+        let dict = SymSnapshot::from_list(vec![]);
+        let mut accs: Vec<Acc> = Vec::new();
+        let none_masked = MaskPred::Tri(vec![0, 0, 0]);
+        apply_kernel(
+            &def,
+            None,
+            None,
+            &mut accs,
+            0,
+            1,
+            None,
+            &none_masked,
+            3,
+            &dict,
+        )
+        .expect("no kept rows: missing operands accumulate nothing");
+        let all_masked = MaskPred::All;
+        let err = apply_kernel(
+            &def,
+            None,
+            None,
+            &mut accs,
+            0,
+            1,
+            None,
+            &all_masked,
+            3,
+            &dict,
+        )
+        .expect_err("kept rows with missing operands must error");
+        let text = err.to_string();
+        assert!(
+            text.contains("weighted aggregate requires two arguments"),
+            "unexpected error: {text}"
+        );
+        assert!(!text.contains("internal"), "must not be internal: {text}");
     }
 
     #[test]
