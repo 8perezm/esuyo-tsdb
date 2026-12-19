@@ -326,17 +326,29 @@ other fields are `bigint`. The short forms `year(ts)`, `month(ts)`,
 `day(ts)`, `hour(ts)`, `minute(ts)` and `second(ts)` are `bigint`.
 `current_date` and `date(ts)` return midnight UTC as a timestamp (there
 is no separate SQL `date` column type yet). `make_date(y, m, d)` and
-`make_timestamp(y, m, d, h, mi, s)` build one; `to_char(ts, fmt)`,
-`to_date(text, fmt)` and `to_timestamp(text, fmt)` understand the common
-codes `YYYY`, `IYYY`, `YY`, `MM`, `DD`, `DDD`, `D`, `HH24`, `HH`/`HH12`,
-`MI`, `SS`, `MS`, `US`, `AM`/`PM`, `TZ`, `OF`, `TZH`, `TZM`, `Day`, `Dy`,
-`Month`, `Mon`, `Q`, `W`, `WW`, `IW`, `RM` and `SSSS`, the `FM` prefix
-(fill mode) and the `TH` ordinal suffix, and double-quoted literals.
-Pattern matching is case-insensitive, and the output case of textual
-codes follows the pattern's case. A `TIMESTAMPTZ` argument is formatted
-in the session zone (with its abbreviation/offset for `TZ`/`OF`/`TZH`/
-`TZM`); `to_timestamp(epoch_seconds)` keeps its original one-argument
-form. Unknown codes are refused with an error.
+`make_timestamp(y, m, d, h, mi, s)` build a date/timestamp;
+`make_timestamptz(y, m, d, h, mi, s[, zone])` builds a `timestamptz`
+(6 arguments read the wall time in the session zone, 7 arguments take an
+explicit zone resolved with PostgreSQL's fixed-abbreviation-first rule;
+either form picks the second/standard occurrence for an ambiguous
+fall-back wall time, accepts `24:00:00` and `second = 60` as normalizing
+values, returns NULL if any argument is NULL, and reports bad fields or
+years outside the engine's range as `22008`). `to_char(ts, fmt)`,
+`to_date(text, fmt)`, `to_timestamp(text, fmt)` and
+`to_timestamp(epoch_seconds)` understand the common codes `YYYY`,
+`IYYY`, `YY`, `MM`, `DD`, `DDD`, `D`, `HH24`, `HH`/`HH12`, `MI`, `SS`,
+`MS`, `US`, `AM`/`PM`, `TZ`, `OF`, `TZH`, `TZM`, `Day`, `Dy`, `Month`,
+`Mon`, `Q`, `W`, `WW`, `IW`, `RM` and `SSSS`, the `FM`/`FX` prefixes and
+the `TH` ordinal suffix, and double-quoted literals. Pattern matching is
+case-insensitive, and the output case of textual codes follows the
+pattern's case. A `TIMESTAMPTZ` argument is formatted in the session
+zone (with its abbreviation/offset for `TZ`/`OF`/`TZH`/`TZM`). Both
+`to_timestamp` overloads return `timestamptz` (the 2-argument text form
+reads the parsed wall time in the session zone, as in PostgreSQL).
+`MILLISECONDS` is **not** a PostgreSQL `to_char` token (tokenization is
+greedy, so `MI` then literal text); a trailing `FM`/`FX` with no token
+after it is ignored, so `to_char(ts, 'FX')` is the empty string. Unknown
+format words are copied literally, as in PostgreSQL.
 
 Intervals for `time_bucket(interval, ts)`, `date_bin(interval, ts,
 origin)` and `xbar(interval, ts)` are text such as `'5 minutes'`,
@@ -371,21 +383,50 @@ that, the engine understands PostgreSQL time zones and the
   the host OS tz database, and an unknown zone is refused with
   `time zone "X" not recognized` (SQLSTATE `22023`). Zone names are
   accepted case-insensitively (`america/new_york`), plus `UTC`/`GMT`,
-  POSIX names such as `EST5EDT`, `Etc/GMT+5`, and fixed offsets such as
-  `+05:30`, `-0500` or `+05`. Names with surrounding whitespace are
-  refused (`22023`), as in PostgreSQL. IANA zone names are tried
-  before the classic abbreviations, again as in PostgreSQL: `CET`
-  (also a zone name) follows DST rules, while pure abbreviations
-  with no zone file (`EDT` is `-04`, even in July) are fixed offsets;
-  `Factory` is the fixed-zero zone. One deliberate deviation:
-  `localtime` is **not** mapped to the host zone (there is no host
-  tzdata by design) and is refused with `22023` like any unknown name.
+  POSIX names such as `EST5EDT`, `Etc/GMT+5`, `UTC+3`, and bare
+  offsets such as `+05:30` or `+05`. POSIX zone strings are signed
+  the PostgreSQL way — the written offset is inverted versus UTC
+  (`UTC+3` displays as `UTC+3` with abbreviation `UTC` but its
+  offset is −03; bare `+05:30` keeps its spelling, has an empty
+  abbreviation, and its offset is −05:30), while bare hours (`+05`,
+  `3`) display as `<+05>-05` with the offset as written. Four-digit
+  `±HHMM` zone names (`-0500`, `+0530`) are refused (`22023`), as
+  is `Z` used as a *session* zone name. ISO offsets inside timestamp
+  literals (`'2024-01-01 00:00:00+05:30'`) stay east of UTC as
+  written, and a spaced `+05:30` literal token is likewise east. Names
+  with surrounding whitespace are refused (`22023`), as in
+  PostgreSQL. Minutes/seconds in zone offsets must be below 60, and a
+  nonzero seconds field is refused (leap seconds), as in PostgreSQL.
+  All PostgreSQL tzdata zone names are accepted case-insensitively,
+  including the UTC aliases `Zulu`/`Universal` (shown canonically as
+  `Zulu`/`Universal`, abbreviation `UTC`). `localtime` is accepted as
+  a UTC zone with its lowercase spelling preserved (there is no host
+  tzdata dependency), and `posixrules` is accepted with PostgreSQL's
+  default `America/New_York` rules and lowercase spelling. `Z` is
+  accepted in explicit zone arguments (`AT TIME ZONE 'Z'`) as UTC, as
+  in PostgreSQL. `Factory` is a fixed-zero zone whose abbreviation is
+  `-00`.
+  **Explicit zone arguments vs the session zone:** `AT TIME ZONE`,
+  `timezone()`, 3-argument `date_trunc`, 7-argument
+  `make_timestamptz`, and named zone tokens in timestamp literals
+  resolve PostgreSQL's fixed-offset abbreviation table *first*
+  (case-insensitively), then IANA zone names: `'CET'`/`'EET'`/`'WET'`/
+  `'MET'` are fixed `+01`/`+02`/`+00`/`+01` even in summer, `'IST'` is
+  `+02`, `'EDT'` is `-04`, and so on. `SET TIME ZONE` resolves tzdata
+  names *first*, so `SET TIME ZONE 'CET'` is the DST-aware IANA zone
+  (`2024-06-15 14:00+02`, abbreviation `CEST`). One documented
+  permissiveness: legacy link names PostgreSQL rejects on some builds
+  (`EST`, `Europe/Kiev`) remain accepted with their IANA rules.
 - **`AT TIME ZONE` / `timezone(zone, ts)` both directions.** A wall
   `TIMESTAMP` yields a `TIMESTAMPTZ` instant; a `TIMESTAMPTZ` yields the
   wall reading in that zone. DST edges follow PostgreSQL: a nonexistent
   wall time (spring-forward gap) is read with the pre-transition offset,
-  and an ambiguous wall time (fall-back overlap) resolves to its first
-  occurrence (the pre-transition offset). Conversions are verified
+  and an ambiguous wall time (fall-back overlap) resolves to its second
+  occurrence (the post-transition/standard-time offset). The same rules
+  apply wherever a wall time is read in a zone: `AT TIME ZONE`,
+  `timezone(zone, ts)`, zone names in `timestamptz` literals,
+  `timestamptz ± interval` day steps, `date_trunc`/`time_bucket`, and
+  `generate_series` day steps. Conversions are verified
   against Python `zoneinfo` for every zone and transition through 2100
   (`tests/tz_transitions.txt`, `scripts/gen_tz_vectors.py`). The rules
   also continue past the compiled table's last year (2099): instants
@@ -398,7 +439,7 @@ that, the engine understands PostgreSQL time zones and the
 SELECT TIMESTAMP '2024-01-15 12:00:00' AT TIME ZONE 'America/New_York';
 -- 2024-01-15 17:00:00.000000+00   (rendered in the UTC session zone)
 SELECT TIMESTAMP '2024-11-03 01:30:00' AT TIME ZONE 'America/New_York';
--- 2024-11-03 05:30:00.000000+00   (ambiguous: EDT, first occurrence)
+-- 2024-11-03 06:30:00.000000+00   (ambiguous: EST, second occurrence)
 SELECT TIMESTAMPTZ '2024-01-15 17:00:00+00' AT TIME ZONE 'America/New_York';
 -- 2024-01-15 12:00:00.000000      (plain wall timestamp)
 ```
@@ -411,7 +452,8 @@ SELECT TIMESTAMPTZ '2024-01-15 17:00:00+00' AT TIME ZONE 'America/New_York';
   savepoint) restores the value from `BEGIN`/the savepoint, while a
   successful `COMMIT` keeps it. The interval form
   `SET TIME ZONE INTERVAL '5 hours'` is also accepted (whole seconds
-  only, no months, within ±16 h) and shows as `+05`. The session zone controls how
+  only, no months, within ±16 h) and shows as `<+05>-05`, as in
+  PostgreSQL. The session zone controls how
   `TIMESTAMPTZ` values render, how offset-less `TIMESTAMPTZ` input is
   read, `extract(...)`/`date_part(...)` on `TIMESTAMPTZ`/`TIME`, and the
   two-argument `date_trunc` on a `TIMESTAMPTZ`. Invalid zones are
@@ -468,14 +510,28 @@ SELECT TIMESTAMPTZ '2024-01-15 17:00:00+00' AT TIME ZONE 'America/New_York';
   `make_interval(...)` accepts both named (`years => 1`) and positional
   arguments, and `age(a, b)` computes the symbolic difference, as in
   PostgreSQL. `extract` also accepts `decade`/`century`/`millennium`
-  (with PostgreSQL's truncating interval rules) and `julian`.
+  (with PostgreSQL's truncating interval rules) and `julian`
+  (PostgreSQL's midnight-based value: `DATE '2024-01-15'` is
+  `2460325`, noon that day is `2460325.5`; for `TIMESTAMPTZ` the
+  field reads the session-zone wall clock, while `epoch` stays the
+  true instant). `extract(julian ...)` returns exact `numeric` with
+  PostgreSQL's scale (e.g. midnight
+  `2460311.0000000000000000000000000000`); `date_part('julian', ...)`
+  remains `double precision`.
   Interval typmods mask fields PostgreSQL-style:
   `INTERVAL '1 day 2:03:04' HOUR TO MINUTE` → `1 day 02:03:00`
   (fields above the leading one are kept; smaller fields are cut).
   `generate_series` has a `timestamptz` overload returning real
-  `TIMESTAMPTZ` rows (OID 1184): month/day steps are wall-clock steps
-  in the session zone, time steps are absolute (so an hourly series
-  visits both occurrences of a repeated hour). `DATE = TIMESTAMPTZ`
+  `TIMESTAMPTZ` rows (OID 1184): month/day steps (`interval '1 day'`)
+  are wall-clock steps in the session zone, while time steps
+  (`interval '24 hours'`, `'1 hour'`) are absolute durations (so an
+  hourly series visits both occurrences of a repeated hour, and a
+  `'24 hours'` series crosses spring-forward/fall-back by 24 absolute
+  hours, shifting wall time). `timestamptz + interval` keeps the same
+  distinction. `date_bin` supports fixed-duration strides only: day
+  and hour units (`'24 hours'`, `'1 day'`) are treated as absolute
+  24-hour units, and strides containing months or years are refused
+  with `0A000`, as in PostgreSQL. `DATE = TIMESTAMPTZ`
   compares at session-zone midnight (`(DATE '2024-01-15')::timestamptz`
   is midnight in the session zone), `TIME` casts anchor at
   `2000-01-01` (`TIME '12:30'::timestamp` → `2000-01-01 12:30:00`),
@@ -511,6 +567,50 @@ SELECT TIMESTAMPTZ '2024-01-15 17:00:00+00' AT TIME ZONE 'America/New_York';
   `pg_timezone_names`/`pg_timezone_abbrevs` catalogs are not supported
   (there is no per-database/role settings store); set the zone per
   session or at connect.
+
+- **Round-4 temporal details.** Temporal `to_char` implements the
+  full PostgreSQL pattern set for `timestamp`/`timestamptz`/`date`/
+  `time`/`interval`: `Y,YYY`, `Y3`–`Y5` (year token plus literal
+  digits), `I`/`IY`/`IYYY`/`ID`/`IW`, `J`, sub-second fields
+  (`MS`/`US`; `MILLISECONDS` is deliberately not a token, matching
+  PostgreSQL), `SSSS`/`SSSSS` (seconds past midnight), `OF`
+  (`-04`, `+05:30`), `TZ`/`TZH`/`TZM`, `RM`/`rm` blank-padded roman
+  months, `A.M.`/`P.M.`, `S` (always literal, as in PostgreSQL),
+  `FX` (a trailing `FM`/`FX` with no token after it contributes
+  nothing, so `to_char(ts, 'FX')` is `''`), and `TH`/`th` ordinal
+  suffixes. PostgreSQL's token-case
+  rules apply: a multi-letter token matches only in all-upper,
+  all-lower or Title pattern text, `AM`/`PM`/`RM`/`BC`/`CC` and the
+  zone tokens accept only upper/lower, unknown format words are
+  copied literally, and an unterminated quote copies the rest of
+  the pattern. Plain timestamps render `TZ` empty and `OF` as
+  `+00`; `DATE` takes `TZ`/`OF` from the session zone at midnight;
+  `interval`/`time` use PostgreSQL's signed fake-date fields and
+  refuse `MONTH`/`MON`/`DAY`/`DY`/`D`/`ID`/`TZ`/`OF`/`TZH`/`TZM`/
+  `BC` with `22007`. Numeric `to_char(double, pattern)` is separate
+  and unchanged. All four `intervalstyle` renderings match
+  PostgreSQL, including `sql_standard`'s compact (`-3 4:05:06`,
+  same-sign fields, time printed unsigned) versus signed-full
+  (`+0-0 +1 -2:00:00`, mixed signs) forms, `iso_8601`'s
+  per-field signs (`P-1DT-12H`), `postgres_verbose`'s `ago`
+  negation, and `postgres`'s signed-value singulars (`-1 days`).
+  `datestyle` remains validated/canonicalised only: date and
+  timestamp output always uses ISO form, regardless of the setting
+  (a known, documented deviation — there is no single formatting
+  funnel to route it through yet).
+
+- **Timestamp range / BC limit.** Timestamps are stored as `i64`
+  nanoseconds since the Unix epoch, so the representable range is
+  **1677-09-21 through 2262-04-11**. PostgreSQL's wider range (4713 BC
+  through AD 294276) is not representable; BC literals, year zero, and
+  any `make_timestamp`/`make_timestamptz`/literal year outside the
+  range are refused with SQLSTATE `22008` and a clear
+  `timestamp out of range ... (supported range is 1677-09-21 to
+  2262-04-11)` error (bad calendar/time fields in
+  `make_timestamp`/`make_timestamptz` use PostgreSQL's `date field
+  value out of range` / `time field value out of range` messages,
+  also `22008`). The BC-aware display helpers remain unreachable
+  through SQL values because no in-range BC timestamp can be stored.
 
 See [Limits](#limits-and-differences-from-postgresql) for the remaining
 small deviations (for example `timezone(zone, time)` returning the
@@ -1225,6 +1325,104 @@ measure real bytes: `pg_relation_size('<index>')` (sidecar /
 `.gidx` bytes), `pg_indexes_size('<table>')`, `pg_table_size`
 and `pg_total_relation_size('<table>')` (partition-directory
 bytes, folded at plan time for literal arguments).
+
+## Materialized views: CREATE / REFRESH / DROP
+
+A materialized view stores the *result* of a query in an ordinary
+table, so reads are as fast as table scans and the defining query
+runs only when you refresh:
+
+```sql
+CREATE TABLE ticks (ts TIMESTAMP, sym SYMBOL, qty LONG) CLUSTER BY (sym);
+INSERT INTO ticks VALUES ('2026-12-11 10:15:00', 'AAA', 5);
+CREATE MATERIALIZED VIEW hourly AS
+  SELECT ts, sym, SUM(qty), COUNT(*) FROM ticks SAMPLE BY 1h;
+
+SELECT * FROM hourly;                 -- reads the stored rows
+INSERT INTO ticks VALUES ('2026-12-11 10:45:00', 'AAA', 7);
+-- hourly does NOT change yet; REFRESH recomputes + swaps in place:
+REFRESH MATERIALIZED VIEW hourly;
+```
+
+Supported forms:
+
+- `CREATE MATERIALIZED VIEW [IF NOT EXISTS] <name> AS <query>
+  [WITH [NO] DATA]` — with data by default; `WITH NO DATA`
+  creates the view unpopulated (reads then fail with PostgreSQL's
+  SQLSTATE `55000`, “has not been populated”, until the first
+  `REFRESH`).
+- `REFRESH MATERIALIZED VIEW [CONCURRENTLY] <name>
+  [WITH [NO] DATA]` — recompute and atomically swap the new
+  contents in when replacing. `CONCURRENTLY` is accepted (and
+  ignored: the swap is atomic either way, so readers always see
+  either the whole old generation or the whole new one, including
+  *during* a refresh). `WITH NO DATA` unpopulates the view.
+- `DROP MATERIALIZED VIEW [IF EXISTS] <name>[, ...] [CASCADE]`.
+- `ALTER MATERIALIZED VIEW <name> RENAME TO <new_name>` (plain
+  `ALTER TABLE <name> RENAME TO …` on a materialized view does
+  the same thing).
+
+Materialized views are read-only relations: `INSERT`, `UPDATE`,
+`DELETE`, `TRUNCATE` and `COPY … FROM` against one are refused
+with SQLSTATE `42809` (`wrong_object_type`), and `DROP TABLE`
+needs `DROP MATERIALIZED VIEW`. Dropping a *source* table that a
+matview depends on is refused with `2BP01` unless you add
+`CASCADE` (which drops the dependent views too). `ALTER TABLE`
+on the view itself is refused (only the rename above is
+supported); altering a *source* table re-validates the defining
+query — if it no longer plans, the view is marked
+stale/invalid: reads keep serving the last good contents, but
+`REFRESH` fails with a “stale/invalid” error naming the problem
+until you fix the source schema or drop and recreate the view.
+
+Catalog visibility matches PostgreSQL: rows in `pg_matviews`
+(including the `ispopulated` flag and the defining query in
+`definition`), `pg_class` rows with `relkind = 'm'`, and psql
+`\dm` lists them. One deliberate deviation: esuyo also lists
+matviews in `information_schema.tables` with
+`table_type = 'MATERIALIZED VIEW'` and `is_insertable_into =
+'NO'` (PostgreSQL omits them there).
+
+### Refresh atomicity, replication, backup
+
+A refresh builds the new contents into a staging table and
+publishes by swapping the catalog handle under the view's name,
+so a crash at any point leaves either the whole old generation
+or the whole new one — never a partial view (orphan staging
+tables are cleaned up at startup). On replicated nodes the
+*leader* computes the refresh; the results replicate as
+ordinary staging-table writes plus one publish record, and
+replicas never recompute the defining query. Snapshots and
+offline backups carry each view's definition (`.matviews/`)
+together with its data.
+
+### Incremental refresh for append-only time buckets
+
+When a view is a single-table time-bucket aggregation —
+`SAMPLE BY <interval>` (calendar-aligned, no `ALIGN TO FIRST` /
+zone) or `GROUP BY date_trunc(<unit>, <ts>)`, optionally with
+symbol keys — `REFRESH` is *incremental* as long as the source
+has only been appended to since the last refresh: per-partition
+row-count/generation watermarks prove append-only-ness, only
+the buckets that received new rows are recomputed (any
+aggregate, including `avg`, is exact because the bucket is
+recomputed from its source rows), and the rest of the stored
+result is kept verbatim. Deletes, updates, seals and `ALTER`s
+of the source move the generation fingerprint and fall back to
+a full refresh — incremental is an optimization, never a
+correctness fork. Other query shapes always full-refresh.
+
+`WITH (AUTO_REFRESH = '<interval>')` (e.g. `'1s'`, `'5m'`, `'1h'`
+on `CREATE MATERIALIZED VIEW`) requests opportunistic background
+refreshing: the check runs at statement entry on that engine —
+there is no background thread, so a view auto-refreshes only
+when statements are arriving, and checks are skipped inside
+explicit transaction blocks. Treat it as “keep it warm while
+the system is busy”, not as a scheduler; explicit `REFRESH`
+remains the guarantee. For the same reason, do not issue
+`CREATE`/`REFRESH MATERIALIZED VIEW` inside an explicit
+transaction block: the refresh publishes through the normal
+replication/apply path rather than transaction staging.
 
 ## Loading data with COPY
 
@@ -3890,8 +4088,9 @@ Differences that will bite if you assume stock PostgreSQL behaviour:
   [Time zones, TIMESTAMPTZ, TIME and intervals](#time-zones-timestamptz-time-and-intervals)
   for zone semantics and the accepted deviations:
   `date_trunc(unit, plain_timestamp, zone)` validates the zone but
-  otherwise ignores it, `localtime` is refused (no host tzdata by
-  design), `timezone(zone, time)` returns the time-of-day unchanged, `TIMETZ`
+  otherwise ignores it, `localtime` maps to UTC with its lowercase
+  name preserved (no host tzdata by design), `timezone(zone, time)`
+  returns the time-of-day unchanged, `TIMETZ`
   is refused outright (see above), and inserting a `TIMESTAMPTZ` value into a
   plain `TIMESTAMP` column stores the instant nanoseconds unchanged on
   some paths instead of converting to the session wall reading.

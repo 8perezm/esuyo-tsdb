@@ -142,6 +142,23 @@ pub struct VacuumSpec {
     pub full: bool,
 }
 
+/// `CREATE MATERIALIZED VIEW` details the sqlparser AST cannot
+/// carry: the trailing `WITH [NO] DATA` clause (stripped before
+/// parsing), the `AUTO_REFRESH` storage parameter, and the
+/// defining query's ORIGINAL SQL text (the pre-parser strips
+/// `SAMPLE BY` from the text handed to sqlparser, so the AST
+/// rendering would lose the bucket clause every refresh needs).
+#[derive(Debug, Clone, PartialEq)]
+pub struct MatViewCreateSpec {
+    /// Defining query, original SQL text (without the trailing
+    /// `WITH [NO] DATA` / `WITH (AUTO_REFRESH…)` clauses).
+    pub query_sql: String,
+    /// `false` for `WITH NO DATA` (create unpopulated).
+    pub with_data: bool,
+    /// `WITH (AUTO_REFRESH = '<interval>')` in seconds.
+    pub auto_refresh_secs: Option<u64>,
+}
+
 /// One extracted whole-statement `BACKUP TO '<dir>'` (online backup):
 /// `BACKUP TO '<dest>' [INCREMENTAL FROM '<parent>'] [RATE LIMIT <mb/s>]`.
 /// Parsed only at statement start; the statement text is replaced by
@@ -227,6 +244,9 @@ pub struct TsExtras {
     /// insert table aliases) and consumed by INSERT planning as the
     /// qualifier for target references (DO UPDATE / RETURNING).
     pub insert_alias: Option<String>,
+    /// `CREATE MATERIALIZED VIEW` spec (see [`MatViewCreateSpec`]);
+    /// consumed by CREATE VIEW planning.
+    pub matview_create: Option<MatViewCreateSpec>,
 }
 
 /// Result of [`preparse`]: rewritten SQL plus extracted clauses.
@@ -250,6 +270,7 @@ pub struct TsCursor {
     cluster_by: Option<String>,
     alter_usings: Vec<String>,
     insert_alias: Option<String>,
+    matview_create: Option<MatViewCreateSpec>,
     scope_map: HashMap<usize, usize>,
     current_scope: Option<usize>,
     asof_next: HashMap<usize, usize>,
@@ -265,6 +286,7 @@ impl TsCursor {
             cluster_by: extras.cluster_by,
             alter_usings: extras.alter_usings,
             insert_alias: extras.insert_alias,
+            matview_create: extras.matview_create,
             scope_map: HashMap::new(),
             current_scope: None,
             asof_next: HashMap::new(),
@@ -316,6 +338,26 @@ impl TsCursor {
     /// by INSERT planning; `None` for statements without one).
     pub fn pop_insert_alias(&mut self) -> Option<String> {
         self.insert_alias.take()
+    }
+
+    /// Take the `CREATE MATERIALIZED VIEW` spec (consumed by
+    /// CREATE VIEW planning when the view is materialized).
+    pub fn pop_matview_create(&mut self) -> Option<MatViewCreateSpec> {
+        self.matview_create.take()
+    }
+
+    /// Drop leftover per-SELECT specs (SAMPLE BY / LATEST ON /
+    /// ASOF / WINDOW JOIN) extracted from a defining query that
+    /// the planner re-plans from its original text with a fresh
+    /// cursor instead of consuming this statement's specs
+    /// (`CREATE MATERIALIZED VIEW … AS <query>`). The fresh
+    /// re-plan validates/consumes them; leftovers here would
+    /// otherwise trip [`Self::finish`] as "misplaced".
+    pub fn discard_query_specs(&mut self) {
+        self.samples.clear();
+        self.latests.clear();
+        self.asofs.clear();
+        self.window_joins.clear();
     }
 
     /// Take the next stripped `ALTER ... TYPE ... USING` expression
@@ -378,6 +420,12 @@ impl TsCursor {
         if !self.alter_usings.is_empty() {
             return Err(Error::Unsupported(
                 "misplaced ALTER ... TYPE ... USING expression with no ALTER COLUMN to apply it to"
+                    .to_string(),
+            ));
+        }
+        if self.matview_create.is_some() {
+            return Err(Error::Unsupported(
+                "misplaced CREATE MATERIALIZED VIEW options with no CREATE MATERIALIZED VIEW to apply them to"
                     .to_string(),
             ));
         }
@@ -2068,6 +2116,170 @@ fn rewrite_order_by_using(sql: &str, toks: &[Tok], edits: &mut Vec<Edit>) -> Res
     Ok(())
 }
 
+/// Extract a `CREATE MATERIALIZED VIEW` spec: scan the statement
+/// head (`CREATE [OR REPLACE] MATERIALIZED VIEW [IF NOT EXISTS]
+/// <name> [WITH (<options>)] AS <query> [trailing clauses]`),
+/// pull `AUTO_REFRESH` out of any `WITH (…)` option list (before
+/// `AS` or trailing), strip a trailing `WITH [NO] DATA` / trailing
+/// `WITH (AUTO_REFRESH…)` from the text handed onward (sqlparser
+/// has no trailing-clause grammar for CREATE VIEW), and capture
+/// the defining query's original text. Returns
+/// `(rewritten_sql, spec)`; `None` when the statement is not a
+/// materialized-view creation.
+fn extract_create_matview(sql: &str) -> Option<(String, MatViewCreateSpec)> {
+    let toks = lex(sql);
+    let mut i = 0usize;
+    let word = |i: usize, w: &str| is_word(sql, toks.get(i), w);
+    if !word(i, "CREATE") {
+        return None;
+    }
+    i += 1;
+    if word(i, "OR") && word(i + 1, "REPLACE") {
+        i += 2;
+    }
+    if !(word(i, "MATERIALIZED") && word(i + 1, "VIEW")) {
+        return None;
+    }
+    i += 2;
+    if word(i, "IF") && word(i + 1, "NOT") && word(i + 2, "EXISTS") {
+        i += 3;
+    }
+    // View name: ident (. ident)*
+    ident_name(sql, toks.get(i)?)?;
+    i += 1;
+    while is_sym(toks.get(i), b'.') {
+        ident_name(sql, toks.get(i + 1)?)?;
+        i += 2;
+    }
+    let mut auto_refresh_secs: Option<u64> = None;
+    // Optional storage options WITH (<k> = <v>, …) before AS:
+    // sqlparser parses these into the AST, but the spec captures
+    // AUTO_REFRESH uniformly (including the trailing position
+    // sqlparser cannot reach).
+    if word(i, "WITH") && is_sym(toks.get(i + 1), b'(') {
+        let mut depth = 0i32;
+        let mut j = i + 1;
+        let mut close = None;
+        while j < toks.len() {
+            match toks[j].kind {
+                TokKind::Sym(b'(') => depth += 1,
+                TokKind::Sym(b')') => {
+                    depth -= 1;
+                    if depth == 0 {
+                        close = Some(j);
+                        break;
+                    }
+                }
+                _ => {}
+            }
+            j += 1;
+        }
+        let close = close?;
+        auto_refresh_secs = scan_auto_refresh(sql, &toks, i + 2, close);
+        i = close + 1;
+    }
+    // AS <query>
+    if !word(i, "AS") {
+        return None;
+    }
+    let query_start = toks[i].end;
+    // Trailing clauses: ignore a final ';', then
+    //   WITH (…AUTO_REFRESH…)  |  WITH NO DATA  |  WITH DATA
+    let mut end_tok = toks.len();
+    if end_tok > 0 && toks[end_tok - 1].kind == TokKind::Sym(b';') {
+        end_tok -= 1;
+    }
+    let mut with_data = true;
+    let mut strip_from: Option<usize> = None; // token index
+    let at = |idx: usize, w: &str| -> bool { idx < end_tok && is_word(sql, toks.get(idx), w) };
+    if end_tok >= 3 && at(end_tok - 3, "WITH") && at(end_tok - 2, "NO") && at(end_tok - 1, "DATA") {
+        with_data = false;
+        strip_from = Some(end_tok - 3);
+    } else if end_tok >= 2 && at(end_tok - 2, "WITH") && at(end_tok - 1, "DATA") {
+        strip_from = Some(end_tok - 2);
+    } else if end_tok >= 1 && toks[end_tok - 1].kind == TokKind::Sym(b')') {
+        // Trailing WITH (…) — find its matching '(' and the WITH.
+        let mut depth = 0i32;
+        let mut j = end_tok;
+        let mut open = None;
+        while j > 0 {
+            j -= 1;
+            match toks[j].kind {
+                TokKind::Sym(b')') => depth += 1,
+                TokKind::Sym(b'(') => {
+                    depth -= 1;
+                    if depth == 0 {
+                        open = Some(j);
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        if let Some(open) = open {
+            if open > 0 && is_word(sql, toks.get(open - 1), "WITH") {
+                if let Some(secs) = scan_auto_refresh(sql, &toks, open + 1, end_tok - 1) {
+                    auto_refresh_secs = Some(secs);
+                    strip_from = Some(open - 1);
+                }
+            }
+        }
+    }
+    let query_end_byte = match strip_from {
+        Some(tok_idx) => toks[tok_idx].start,
+        None => toks
+            .get(end_tok.wrapping_sub(1))
+            .map_or(sql.len(), |t| t.end),
+    };
+    if query_end_byte < query_start {
+        return None;
+    }
+    let raw_query = sql[query_start..query_end_byte].trim();
+    if raw_query.is_empty() {
+        return None;
+    }
+    let rewritten = match strip_from {
+        Some(tok_idx) => format!(
+            "{}{}",
+            sql[..toks[tok_idx].start].trim_end(),
+            if end_tok < toks.len() { ";" } else { "" }
+        ),
+        None => sql.to_string(),
+    };
+    Some((
+        rewritten,
+        MatViewCreateSpec {
+            query_sql: raw_query.to_string(),
+            with_data,
+            auto_refresh_secs,
+        },
+    ))
+}
+
+/// Scan tokens `[from, to)` for `AUTO_REFRESH = <value>` and parse
+/// the value (string literal, number, or interval-ish word).
+fn scan_auto_refresh(sql: &str, toks: &[Tok], from: usize, to: usize) -> Option<u64> {
+    let mut i = from;
+    while i < to {
+        if is_word(sql, toks.get(i), "AUTO_REFRESH") {
+            let mut j = i + 1;
+            if is_sym(toks.get(j), b'=') {
+                j += 1;
+            }
+            let tok = toks.get(j)?;
+            let text = tok_text(sql, tok).trim();
+            let text = if tok.kind == TokKind::Str {
+                unquote_string_token(text)
+            } else {
+                text.to_string()
+            };
+            return super::matview::parse_auto_refresh_secs(&text);
+        }
+        i += 1;
+    }
+    None
+}
+
 pub fn preparse(sql: &str) -> Result<Preparsed> {
     // DuckDB-style `PIVOT t ON col IN (...) USING agg(col) GROUP BY ...`
     // is not a grammar sqlparser 0.64 can express. Rewrite it to the
@@ -2080,8 +2292,28 @@ pub fn preparse(sql: &str) -> Result<Preparsed> {
             extras: TsExtras::default(),
         });
     }
+    // CREATE MATERIALIZED VIEW: strip the trailing WITH [NO]
+    // DATA (and a trailing AUTO_REFRESH option list) sqlparser
+    // cannot parse, and capture the defining query's original
+    // text (SAMPLE BY survives only here).
+    let owned_sql: String;
+    let mut mv_spec: Option<MatViewCreateSpec> = None;
+    let sql: &str = match extract_create_matview(sql) {
+        Some((rewritten, spec)) => {
+            owned_sql = rewritten;
+            mv_spec = Some(spec);
+            &owned_sql
+        }
+        None => {
+            owned_sql = sql.to_string();
+            &owned_sql
+        }
+    };
     let toks = lex(sql);
-    let mut extras = TsExtras::default();
+    let mut extras = TsExtras {
+        matview_create: mv_spec,
+        ..Default::default()
+    };
     let mut edits: Vec<Edit> = Vec::new();
     rewrite_between_symmetric(sql, &toks, &mut edits)?;
     rewrite_order_by_using(sql, &toks, &mut edits)?;

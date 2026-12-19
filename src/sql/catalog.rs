@@ -1611,6 +1611,31 @@ pub(crate) struct DiskSnapshot {
     pub updated: Option<Arc<UpdatedState>>,
 }
 
+fn watermark_mix(h: &mut u64, v: u64) {
+    *h ^= v.wrapping_add(0x9e37_79b9_7f4a_7c15);
+    *h = h.wrapping_mul(0x0000_0100_0000_01b3);
+}
+
+fn watermark_mix_bytes(h: &mut u64, bytes: &[u8]) {
+    for &b in bytes {
+        watermark_mix(h, u64::from(b));
+    }
+}
+
+/// Mix a table's schema identity into a matview source fingerprint.
+/// Any column add/drop/rename/retype/typmod change must move the
+/// fingerprint even when the physical rewrite generation resets.
+fn watermark_mix_schema(h: &mut u64, schema: &[ColumnDef], schema_version: u64) {
+    watermark_mix(h, schema_version);
+    watermark_mix(h, schema.len() as u64);
+    for col in schema {
+        watermark_mix_bytes(h, col.name.as_bytes());
+        watermark_mix_bytes(h, col.ty.as_str().as_bytes());
+        watermark_mix(h, u64::from(col.id));
+        watermark_mix(h, u64::from(col.typmod as u32));
+    }
+}
+
 impl DiskTable {
     fn lock(&self) -> std::sync::MutexGuard<'_, Table> {
         crate::lock(&self.table)
@@ -3116,6 +3141,131 @@ impl TableHandle {
         }
     }
 
+    /// Materialized-view watermark for one partition date:
+    /// `(visible rows, generation fingerprint)`. The fingerprint
+    /// moves on every non-append structural change (in-memory:
+    /// the rewrite generation bumped by DELETE/UPDATE/seal/truncate
+    /// publishes; on disk: a hash of the live generation name +
+    /// layout descriptor + tombstone/update-overlay presence, so a
+    /// seal flip, a DELETE publish or an UPDATE publish all move
+    /// it while plain appends to the tail do not). Both arms also
+    /// hash the schema identity (schema version + column layout):
+    /// an ALTER swaps in a fresh physical handle / MemTable whose
+    /// rewrite generation resets, so without it an ADD/DROP COLUMN
+    /// that preserved row count would look append-only and an
+    /// explicit REFRESH could republish stale results. Incremental
+    /// matview refresh compares fingerprints and falls back to a
+    /// full refresh on any mismatch.
+    pub(crate) fn matview_watermark(&self, date: Date) -> Result<Option<(u64, u64)>> {
+        match &self.kind {
+            TableKind::Mem(mem) => {
+                let guard = mem.read();
+                Ok(match guard.get(&date) {
+                    Some(cols) => {
+                        let rows = cols.first().map_or(0, MemColumn::len) as u64;
+                        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+                        watermark_mix_bytes(&mut h, self.name.as_bytes());
+                        watermark_mix_schema(&mut h, &self.schema, self.schema_version);
+                        watermark_mix(
+                            &mut h,
+                            mem.rewrite_generation().wrapping_add(0x9e37_79b9_7f4a_7c15),
+                        );
+                        Some((rows, h))
+                    }
+                    None => None,
+                })
+            }
+            TableKind::Disk(_) => {
+                let snaps = self.disk_snapshots_grouped(&[date]);
+                let Some(snap) = snaps.into_iter().next() else {
+                    return Ok(None);
+                };
+                let snap = snap?;
+                let root = snap.partition.path();
+                let gen_name = crate::partition::live_generation_name(root);
+                let layout = crate::partition::current_layout_desc(root)?;
+                let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+                // The physical handle name identifies the generation a
+                // matview-over-matview source was republished from.
+                watermark_mix_bytes(&mut h, self.name.as_bytes());
+                watermark_mix_schema(&mut h, &self.schema, self.schema_version);
+                watermark_mix_bytes(&mut h, gen_name.as_bytes());
+                watermark_mix(&mut h, layout.epoch);
+                watermark_mix(&mut h, layout.body_rows);
+                watermark_mix(&mut h, u64::from(layout.parted_crc));
+                watermark_mix(&mut h, u64::from(layout.body_crc));
+                watermark_mix(&mut h, u64::from(layout.codec_crc));
+                watermark_mix(&mut h, snap.row_count as u64);
+                // Overlay identity + content, not just presence: a
+                // second UPDATE/DELETE over an already-overlaid
+                // partition must move the fingerprint (otherwise an
+                // incremental refresh would append only the new tail
+                // and silently serve stale rows for rewritten ones).
+                if let Some(del) = &snap.deleted {
+                    watermark_mix(&mut h, 0xdcc1_0001);
+                    watermark_mix(&mut h, del.txid);
+                    watermark_mix(&mut h, del.snapshot_end as u64);
+                    watermark_mix(&mut h, del.deleted_count as u64);
+                    watermark_mix(&mut h, del.deleted_below(snap.row_count) as u64);
+                    watermark_mix_bytes(&mut h, &del.bitmap);
+                }
+                if let Some(upd) = &snap.updated {
+                    watermark_mix(&mut h, 0xdcc1_0002);
+                    watermark_mix(&mut h, upd.txid);
+                    watermark_mix(&mut h, upd.snapshot_end as u64);
+                    watermark_mix(&mut h, upd.file_len);
+                    watermark_mix(&mut h, u64::from(upd.file_crc32c));
+                }
+                let visible_rows = snap
+                    .deleted
+                    .as_ref()
+                    .map_or(snap.row_count, |d| d.live_below(snap.row_count));
+                Ok(Some((visible_rows as u64, h)))
+            }
+        }
+    }
+
+    /// Raw designated-timestamp values for rows `[from_row, ..)` of
+    /// one partition (materialized-view incremental tail scan).
+    /// Rows are in physical storage order — the same order the
+    /// watermark row counts address. Callers gate on fingerprint
+    /// equality, which excludes tombstone/update/seal rewrites.
+    pub(crate) fn matview_tail_timestamps(
+        &self,
+        date: Date,
+        from_row: usize,
+        ts_idx: usize,
+    ) -> Result<Vec<i64>> {
+        match &self.kind {
+            TableKind::Mem(mem) => {
+                let guard = mem.read();
+                let Some(cols) = guard.get(&date) else {
+                    return Ok(Vec::new());
+                };
+                Ok(match cols.get(ts_idx) {
+                    Some(MemColumn::Timestamp(v)) if from_row < v.len() => v[from_row..].to_vec(),
+                    _ => Vec::new(),
+                })
+            }
+            TableKind::Disk(_) => {
+                let snaps = self.disk_snapshots_grouped(&[date]);
+                let Some(snap) = snaps.into_iter().next() else {
+                    return Ok(Vec::new());
+                };
+                let snap = snap?;
+                let source = PartitionSource::Disk {
+                    partition: snap.partition.as_ref(),
+                    row_count: snap.row_count,
+                    deleted: snap.deleted.clone(),
+                };
+                Ok(match source.column_slice(&self.schema, ts_idx)? {
+                    ColumnSlice::Timestamp(v) if from_row < v.len() => v[from_row..].to_vec(),
+                    _ => Vec::new(),
+                })
+            }
+        }
+    }
+
     /// Statement-writer serialization lock for this table (see the
     /// `commit_lock` field docs).
     #[track_caller]
@@ -3179,7 +3329,24 @@ impl TableHandle {
     }
 
     /// Mark this handle superseded (catalog swap, design §2.5).
+    /// Takes the publish gate exclusively so a reader that already
+    /// passed the retired check (under the read gate) finishes or
+    /// sees a consistent pre/post state, and no snapshot can slip
+    /// between retirement and a concurrent file cleanup.
+    ///
+    /// Callers that already hold this handle's [`PublishWriteGuard`]
+    /// (disk ALTER publish) must use [`Self::mark_retired_gate_held`]
+    /// instead: [`PublishGate`] is non-reentrant, so re-acquiring the
+    /// write hold deadlocks the writer against itself.
     pub(crate) fn mark_retired(&self) {
+        let _gate = self.publish_gate.write();
+        self.mark_retired_gate_held();
+    }
+
+    /// [`Self::mark_retired`] for callers that already hold this
+    /// handle's publish write guard (the guard already excludes and
+    /// drains snapshot readers, so no second acquisition is needed).
+    fn mark_retired_gate_held(&self) {
         self.retired
             .store(true, std::sync::atomic::Ordering::SeqCst);
     }
@@ -5152,6 +5319,28 @@ impl crate::Engine {
         removed
     }
 
+    /// Remove only the catalog *name mapping* for `name`, leaving the
+    /// handle it pointed at untouched (not retired, not invalidated).
+    ///
+    /// This is for the materialized-view publish path: the staging
+    /// table's `Arc` is promoted into the catalog under the logical
+    /// view name by [`Self::swap_table_handle`] immediately before this
+    /// call. The staging key must disappear so no racing statement can
+    /// still resolve the rows under a junk name, but the very same
+    /// `Arc` is now the live view — calling [`Self::remove_table`]
+    /// here would `mark_retired()` it and make every subsequent read
+    /// fail with `40001 schema changed (stale handle)` (round-2 R2-H1).
+    /// Only handles that genuinely leave service are retired; a handle
+    /// that merely changes name keeps serving.
+    pub(crate) fn remove_table_name_only(&self, name: &str) -> Option<Arc<TableHandle>> {
+        let key = name.to_ascii_lowercase();
+        let mut catalog = match self.catalog().write() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        catalog.remove(&key)
+    }
+
     /// Atomically supersede the handle registered under `name`
     /// (ALTER/RENAME publish, design §4.3 step 5/§4.8): the old
     /// handle is retired first (new snapshot acquisitions on it
@@ -5161,6 +5350,29 @@ impl crate::Engine {
         &self,
         name: &str,
         new_handle: Arc<TableHandle>,
+    ) -> Option<Arc<TableHandle>> {
+        self.swap_table_handle_inner(name, new_handle, None)
+    }
+
+    /// [`Self::swap_table_handle`] for callers that already hold the
+    /// superseded handle's publish write guard (disk ALTER publish):
+    /// retiring that exact handle must not re-acquire its non-reentrant
+    /// gate. If the catalog entry is some other handle than the
+    /// pre-gated one, fall back to the normal gated retirement.
+    pub(crate) fn swap_table_handle_pregated(
+        &self,
+        name: &str,
+        new_handle: Arc<TableHandle>,
+        pre_gated: &Arc<TableHandle>,
+    ) -> Option<Arc<TableHandle>> {
+        self.swap_table_handle_inner(name, new_handle, Some(pre_gated))
+    }
+
+    fn swap_table_handle_inner(
+        &self,
+        name: &str,
+        new_handle: Arc<TableHandle>,
+        pre_gated: Option<&Arc<TableHandle>>,
     ) -> Option<Arc<TableHandle>> {
         let key = name.to_ascii_lowercase();
         let mut catalog = match self.catalog().write() {
@@ -5173,11 +5385,22 @@ impl crate::Engine {
         // retention check. Seed from the retired handle; the apply
         // path then advances to the alter record's own seq.
         if let Some(old) = catalog.get(&key) {
+            // Re-publishing the exact handle already registered is a
+            // no-op (Raft restart / replicated publish fallback can
+            // resolve the logical name back to the same Arc). Retiring
+            // it here would poison the live handle for every reader.
+            if Arc::ptr_eq(old, &new_handle) {
+                return None;
+            }
             new_handle.advance_publish_seq(old.publish_seq());
         }
         let old = catalog.insert(key, new_handle);
         if let Some(old) = &old {
-            old.mark_retired();
+            if pre_gated.is_some_and(|p| Arc::ptr_eq(p, old)) {
+                old.mark_retired_gate_held();
+            } else {
+                old.mark_retired();
+            }
             #[cfg(feature = "server")]
             old.publish_invalidated_live();
         }

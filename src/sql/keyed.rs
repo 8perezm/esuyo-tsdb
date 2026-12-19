@@ -459,6 +459,21 @@ pub(crate) fn existing_key_set(
 // Expression transforms (ON CONFLICT / UPDATE … FROM / DELETE … USING)
 // ---------------------------------------------------------------------------
 
+/// Retag a storage-ns temporal value by its column type: row
+/// values read back from storage travel as `Value::Timestamp`, but a
+/// TIMESTAMPTZ/DATE/TIME column's ns is an instant / day / time-of-day,
+/// not naive wall time — synthetic `col = literal` predicates built
+/// from such values must carry the matching variant or mixed temporal
+/// compares will zone-convert them a second time.
+fn tag_temporal_value(v: Value, ty: SqlType) -> Value {
+    match (ty, &v) {
+        (SqlType::TimestampTz, Value::Timestamp(ns)) => Value::TimestampTz(*ns),
+        (SqlType::Date, Value::Timestamp(ns)) => Value::Date(*ns),
+        (SqlType::Time, Value::Timestamp(ns)) => Value::Time(*ns),
+        _ => v,
+    }
+}
+
 /// Rebuild `expr` with every `Expr::Column { idx >= offset }`
 /// replaced by the literal `replacement[idx - offset]` — the
 /// `EXCLUDED` (proposed-row) half of a combined target+excluded
@@ -471,13 +486,17 @@ pub(crate) fn substitute_excluded(expr: &Expr, offset: usize, replacement: &[Val
         Expr::Literal(_) | Expr::Default | Expr::Aggregate { .. } | Expr::Window { .. } => {
             expr.clone()
         }
-        Expr::Column { idx, .. } => {
+        Expr::Column { idx, ty, .. } => {
             if *idx >= offset {
                 let v = replacement
                     .get(idx - offset)
                     .cloned()
                     .unwrap_or(Value::Null);
-                Expr::Literal(v)
+                // row values travel as plain `Value::Timestamp`
+                // storage ns; retag by the column type so a
+                // TIMESTAMPTZ/DATE/TIME column's literal does not read
+                // as naive wall time in mixed temporal compares.
+                Expr::Literal(tag_temporal_value(v, *ty))
             } else {
                 expr.clone()
             }
@@ -628,7 +647,10 @@ fn column_equals(schema: &[ColumnDef], idx: usize, value: &Value, null_safe: boo
         name: def.name.clone(),
         ty: SqlType::from_column_def(def),
     };
-    let lit = Expr::Literal(value.clone());
+    // retag the literal by the column type (see
+    // `tag_temporal_value`): storage ns for a TIMESTAMPTZ/DATE/TIME
+    // column must not read as naive wall time.
+    let lit = Expr::Literal(tag_temporal_value(value.clone(), col.ty()));
     if null_safe {
         Some(Expr::IsDistinctFrom {
             left: Box::new(col),
@@ -1010,7 +1032,7 @@ pub(crate) fn pk_lookup_sql(
 // (all-or-nothing on leader, restart replay, and every follower).
 // While capture is active on this thread, the leader record seams
 // (`log_and_apply_locked`, the pipelined INSERT submit/finish, Raft
-// `pipeline_submit`/`propose_blocking`) push their `RecordKind`s
+// `pipeline_submit`/`propose_blocking`) push their `RecordKind` s
 // into the capture buffer INSTEAD of logging/applying them. The
 // statement then flushes once ([`crate::sql::exec`] `flush_capture`):
 // one Batch frame logged and applied under the repl write lock

@@ -873,6 +873,7 @@ impl ColumnDef {
 
     /// Whether this column is a SQL `DATE`. Physically it is a TIMESTAMP
     /// at UTC midnight; the typmod marker is what distinguishes it.
+    #[inline]
     pub fn is_date(&self) -> bool {
         self.ty == ColumnType::Timestamp && self.typmod == DATE_TYPMOD
     }
@@ -880,12 +881,14 @@ impl ColumnDef {
     /// Whether this is a SQL `TIME` (time of day). Physically it is
     /// 8-byte nanoseconds since midnight; the typmod marker is what
     /// distinguishes it.
+    #[inline]
     pub fn is_time(&self) -> bool {
         self.ty == ColumnType::Timestamp && self.typmod == TIME_TYPMOD
     }
 
     /// Whether this is a SQL `TIMESTAMPTZ`. Physically it is the
     /// usual UTC epoch nanoseconds (the instant).
+    #[inline]
     pub fn is_timestamptz(&self) -> bool {
         self.ty == ColumnType::Timestamp && self.typmod == TIMESTAMPTZ_TYPMOD
     }
@@ -893,6 +896,7 @@ impl ColumnDef {
     /// Whether this column is the designated-timestamp kind (an ordinary
     /// TIMESTAMP or TIMESTAMPTZ, not a DATE or TIME). DATE and TIME
     /// columns never key daily partitions.
+    #[inline]
     pub fn is_timestamp_column(&self) -> bool {
         self.ty == ColumnType::Timestamp && self.typmod != DATE_TYPMOD && self.typmod != TIME_TYPMOD
     }
@@ -1407,22 +1411,28 @@ pub fn format_schema(schema: &[ColumnDef]) -> String {
 /// On-disk format version declared by every `.schema` file this build
 /// writes. v1 directories (written before the marker existed) carry no
 /// marker and are read as format 1. v2 adds WAL record kinds 20/21/22
-/// (compress, vacuum, update) and the per-partition state they publish.
+/// (compress, vacuum, update) and the per-partition state they publish;
 /// v3 adds the NULL boolean storage sentinel [`BOOL_NULL`] (`2`): a
 /// boolean byte may now be `2` (NULL) as well as `0`/`1`. A pre-v3 build
 /// reads byte `2` as truthy, so a data directory that can contain NULL
 /// booleans must be refused by an older binary. Bumping the marker makes
 /// every directory written by this build declare v3, which older builds
 /// (which understand at most v2) reject with an explicit, named-line
-/// error instead of silently misreading NULL booleans as `true`.
+/// error instead of silently misreading NULL booleans as `true`;
+/// v4 adds materialized views (WAL kinds 34/35/36 and the on-disk
+/// matview registry): a v3 binary cannot decode those records and would
+/// otherwise silently skip the view and answer `table not found`, so v4
+/// makes an older binary refuse to open the directory outright — the
+/// same feature gate that already fences v2 (kinds 20/21/22), v3
+/// (NULL booleans) and that streaming peers get from `PROTO_VERSION`.
 ///
 /// The marker line is deliberately *not* a `#` comment: builds that do
 /// not understand it reject the `.schema` file with an error that names
 /// the line, rather than silently reading a generation whose update
-/// overlay / compression / boolean NULLs they cannot see. A build that
-/// understands the marker refuses any version greater than
-/// [`DISK_FORMAT_VERSION`].
-pub const DISK_FORMAT_VERSION: u32 = 3;
+/// overlay / compression / boolean NULLs / materialized views they
+/// cannot see. A build that understands the marker refuses any
+/// version greater than [`DISK_FORMAT_VERSION`].
+pub const DISK_FORMAT_VERSION: u32 = 4;
 
 /// First token of the on-disk format marker line.
 pub const DISK_FORMAT_MARKER_PREFIX: &str = "ESUYO-FORMAT-";
@@ -1431,7 +1441,9 @@ pub const DISK_FORMAT_MARKER_PREFIX: &str = "ESUYO-FORMAT-";
 /// text makes the refusal message self-explaining on builds that do not
 /// recognise the marker at all.
 pub fn disk_format_marker_line() -> String {
-    format!("{DISK_FORMAT_MARKER_PREFIX}{DISK_FORMAT_VERSION}-REQUIRES-V3-OR-NEWER")
+    format!(
+        "{DISK_FORMAT_MARKER_PREFIX}{DISK_FORMAT_VERSION}-REQUIRES-V{DISK_FORMAT_VERSION}-OR-NEWER"
+    )
 }
 
 /// Render a schema with a format marker, `#table`/`#version` header
@@ -1899,8 +1911,8 @@ mod tests {
         }
         // The marker bump is what makes an older binary refuse a directory
         // that can hold the new sentinel (old builds understand at most v2).
-        assert_eq!(DISK_FORMAT_VERSION, 3);
-        assert!(disk_format_marker_line().contains("FORMAT-3"));
+        assert_eq!(DISK_FORMAT_VERSION, 4);
+        assert!(disk_format_marker_line().contains("FORMAT-4"));
     }
 
     #[test]
