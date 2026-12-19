@@ -4489,6 +4489,25 @@ impl TableHandle {
         }
     }
 
+    /// Close without sealing (replication `ClosePartition` replay
+    /// whose log position precedes overlay commits already on disk;
+    /// see `DiskTable::close_partition_no_seal`). No vacuum happens,
+    /// so no visible-watermark adjustment applies.
+    pub(crate) fn close_partition_date_no_seal(&self, date: Date) -> Result<()> {
+        match &self.kind {
+            TableKind::Mem(_) => Ok(()),
+            TableKind::Disk(disk) => {
+                let _commit = self.commit_guard();
+                {
+                    let table = disk.lock();
+                    table.close_partition_no_seal(date)?;
+                }
+                disk.invalidate_date(date);
+                Ok(())
+            }
+        }
+    }
+
     pub(crate) fn flush_disk(&self) -> Result<()> {
         match &self.kind {
             TableKind::Mem(_) => Ok(()),
