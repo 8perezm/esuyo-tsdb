@@ -2963,6 +2963,25 @@ keeps and can still use everything it already owns, it just cannot
 create new objects until the grant is restored. `REFRESH
 MATERIALIZED VIEW` needs ownership only, not schema `CREATE`.
 
+Accessing an existing object in `public` additionally needs the
+schema `USAGE` privilege, exactly as in PostgreSQL: every role
+holds it by default (the implicit `GRANT USAGE ON SCHEMA public TO
+PUBLIC`), and it is also held by the schema owner and superusers.
+If an administrator runs `REVOKE USAGE ON SCHEMA public FROM
+PUBLIC`, roles lose access to tables, views, sequences and
+functions in `public` — reads, writes, `COPY`, `TRUNCATE`, `LOCK
+TABLE`, DDL on existing objects and cursor/prepared execution all
+fail with `42501 permission denied for schema public`, even for
+the object's owner and even when the table privilege itself is
+granted — until `GRANT USAGE ON SCHEMA public TO <role>` (or `TO
+PUBLIC`) restores it. Catalogs (`pg_catalog`, `information_schema`)
+stay readable regardless. `LOCK TABLE` can only run inside a
+transaction block (`25P01` otherwise) and needs the table
+privilege for the requested mode: `ACCESS SHARE` accepts any table
+privilege, `ROW SHARE`/`ROW EXCLUSIVE` accept a write privilege
+(`INSERT`, `UPDATE`, `DELETE` or `TRUNCATE`), and the stronger
+modes need `UPDATE`, `DELETE` or `TRUNCATE`.
+
 `REVOKE` follows PostgreSQL's dependency model: the default is
 `RESTRICT` (refused with `2BP01` while another role's grant was made
 using the revoked privilege), `CASCADE` propagates the loss

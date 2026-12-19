@@ -20086,6 +20086,9 @@ pub(crate) fn try_fast_insert(
     if engine.enforcement_possible() {
         let ident = engine.session_identity_for(None);
         if engine.enforcement_active(&ident) {
+            if let Err(e) = engine.require_schema_usage(&ident) {
+                return Some(Err(e));
+            }
             // N8: explicit target column lists use column-level INSERT
             // grants; a bare INSERT still needs the table-level grant.
             if let Err(e) = engine.require_table_priv(
@@ -20163,6 +20166,13 @@ pub(crate) fn try_execute_insert_many(
     if engine.enforcement_possible() {
         let ident = engine.session_identity_for(None);
         if engine.enforcement_active(&ident) {
+            if let Err(e) = engine.require_schema_usage(&ident) {
+                return Some(Err(InsertManyFailure {
+                    error: e,
+                    committed_executes: 0,
+                    per_execute_rows: Vec::new(),
+                }));
+            }
             // N8: explicit target column lists use column-level INSERT
             // grants; a bare INSERT still needs the table-level grant.
             if let Err(e) = engine.require_table_priv(

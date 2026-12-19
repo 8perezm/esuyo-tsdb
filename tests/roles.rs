@@ -3950,6 +3950,214 @@ fn schema_grants_persist_and_follow_role_drop() {
     assert_eq!(sqlstate(&err), "42704", "{err}");
 }
 
+/// Schema USAGE is enforced on object access: revoking the implicit
+/// PUBLIC usage (with no explicit replacement) denies every statement
+/// class that touches an object in `public` with 42501
+/// `permission denied for schema public`, even for holders of the
+/// table privilege and even for the table owner (only the schema
+/// owner and superusers bypass). An explicit USAGE grant to the role
+/// or to PUBLIC restores access. The default state keeps `public`
+/// usable by everyone, exactly as PostgreSQL 18.
+#[test]
+fn schema_usage_revoked_blocks_object_access() {
+    let e = seeded();
+    for sql in [
+        "CREATE ROLE alice LOGIN PASSWORD 'Str0ng!Passw0rd'",
+        "CREATE ROLE carol LOGIN PASSWORD 'Str0ng!Passw0rd'",
+        "CREATE ROLE root2 LOGIN SUPERUSER PASSWORD 'Str0ng!Passw0rd'",
+        "GRANT SELECT, INSERT, UPDATE, DELETE, TRUNCATE ON t TO alice",
+        "CREATE VIEW v1 AS SELECT a FROM t",
+        "GRANT SELECT ON v1 TO alice",
+        "CREATE SEQUENCE s1",
+        "GRANT USAGE ON SEQUENCE s1 TO alice",
+        "CREATE FUNCTION f1(x LONG) RETURNS LONG AS $$ SELECT x + 1 $$",
+        "GRANT CREATE ON SCHEMA public TO alice",
+    ] {
+        e.execute(sql).unwrap();
+    }
+    let sid = 14301;
+    e.execute_as_user("CREATE TABLE ownt (x LONG)", sid, "alice")
+        .unwrap();
+    e.execute_as_user("CREATE MATERIALIZED VIEW om AS SELECT x FROM ownt", sid, "alice")
+        .unwrap();
+    // Default state: PUBLIC holds implicit USAGE, everything works.
+    e.execute_as_user("SELECT a FROM t", sid, "alice").unwrap();
+    e.execute("REVOKE USAGE ON SCHEMA public FROM PUBLIC")
+        .unwrap();
+    let denied = [
+        "SELECT a FROM t",
+        "SELECT a FROM public.t",
+        "INSERT INTO t VALUES (9, 'z', 9.5)",
+        "SELECT nextval('s1')",
+        "SELECT f1(1)",
+        "UPDATE t SET a = 9 WHERE a = 1",
+        "DELETE FROM t WHERE a = 1",
+        "TRUNCATE t",
+        "SELECT a FROM v1",
+        "SELECT x FROM ownt",
+        "INSERT INTO ownt VALUES (1)",
+        "CREATE INDEX oi1 ON ownt (x)",
+        "ALTER TABLE ownt ADD COLUMN y LONG",
+        "DROP TABLE ownt",
+        "REFRESH MATERIALIZED VIEW om",
+        "GRANT SELECT ON t TO carol",
+    ];
+    for sql in denied {
+        let err = e.execute_as_user(sql, sid, "alice").unwrap_err();
+        assert_eq!(sqlstate(&err), "42501", "{sql}: {err}");
+        assert!(
+            err.to_string().contains("permission denied for schema public"),
+            "{sql}: {err}"
+        );
+    }
+    // COPY probe rides the same table gate as COPY TO.
+    let err = e.check_copy_privilege(sid, "t", None, false).unwrap_err();
+    assert!(err.to_string().contains("permission denied for schema public"), "{err}");
+    // Catalog views stay readable without schema USAGE.
+    e.execute_as_user("SELECT count(*) FROM pg_class", sid, "alice")
+        .unwrap();
+    // Superusers and the bootstrap/schema owner bypass.
+    e.execute_as_user("SELECT a FROM t", 14302, "root2").unwrap();
+    e.execute("SELECT a FROM t").unwrap();
+    // An explicit USAGE grant restores the role's access only.
+    e.execute("GRANT USAGE ON SCHEMA public TO alice").unwrap();
+    e.execute_as_user("SELECT a FROM t", sid, "alice").unwrap();
+    e.execute_as_user("SELECT nextval('s1')", sid, "alice").unwrap();
+    let err = e
+        .execute_as_user("SELECT a FROM t", 14303, "carol")
+        .unwrap_err();
+    assert_eq!(sqlstate(&err), "42501", "{err}");
+    // GRANT USAGE TO PUBLIC restores access for everyone.
+    e.execute("GRANT SELECT ON t TO carol").unwrap();
+    e.execute("GRANT USAGE ON SCHEMA public TO PUBLIC").unwrap();
+    e.execute_as_user("SELECT a FROM t", 14303, "carol").unwrap();
+}
+
+/// A data directory whose catalog carries no schema-USAGE record
+/// (written before schema grants existed, or simply never revoked)
+/// opens with the PostgreSQL default: PUBLIC may use `public`. A
+/// recorded revocation persists across reopen.
+#[test]
+fn schema_usage_default_and_revocation_persist() {
+    let dir = tempfile::tempdir().unwrap();
+    {
+        let e = Engine::open(dir.path()).unwrap();
+        e.execute("CREATE TABLE t (x LONG)").unwrap();
+        e.execute("CREATE ROLE alice LOGIN PASSWORD 'Str0ng!Passw0rd'")
+            .unwrap();
+        e.execute("GRANT SELECT ON t TO alice").unwrap();
+    }
+    {
+        let e = Engine::open(dir.path()).unwrap();
+        // No SCHEMAUSAGEREVOKED record on disk: default PUBLIC USAGE.
+        e.execute_as_user("SELECT x FROM t", 14311, "alice")
+            .unwrap();
+        e.execute("REVOKE USAGE ON SCHEMA public FROM PUBLIC")
+            .unwrap();
+    }
+    {
+        let e = Engine::open(dir.path()).unwrap();
+        let err = e
+            .execute_as_user("SELECT x FROM t", 14311, "alice")
+            .unwrap_err();
+        assert_eq!(sqlstate(&err), "42501", "{err}");
+        assert!(
+            err.to_string().contains("permission denied for schema public"),
+            "{err}"
+        );
+    }
+}
+
+/// LOCK TABLE needs an explicit transaction block (25P01) and the
+/// per-mode table privilege, over both wire protocols; cursor
+/// DECLARE and prepared execution honour schema USAGE at the point
+/// PostgreSQL checks them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn lock_table_txn_and_mode_privileges_wire() {
+    let engine = Arc::new(seeded());
+    for sql in [
+        "CREATE ROLE selonly LOGIN PASSWORD 'Selonly!Passw0rd'",
+        "CREATE ROLE insl LOGIN PASSWORD 'Insl!Passw0rd9'",
+        "CREATE ROLE nonel LOGIN PASSWORD 'Nonel!Passw0rd9'",
+        "GRANT SELECT ON t TO selonly",
+        "GRANT INSERT ON t TO insl",
+    ] {
+        engine.execute(sql).unwrap();
+    }
+    let cfg = pg_config(AuthMode::Cleartext);
+    let server: ServerHandle = pg_start(engine.clone(), cfg).await.expect("pg start");
+    let addr = server.local_addr();
+    let code = |e: &tokio_postgres::Error| {
+        e.as_db_error()
+            .map(|d| d.code().code().to_string())
+            .unwrap_or_default()
+    };
+    let sel = connect_as(addr, "selonly", "Selonly!Passw0rd").await.unwrap();
+    // Autocommit: 25P01 regardless of mode or privilege.
+    let e1 = sel
+        .simple_query("LOCK TABLE t IN ACCESS SHARE MODE")
+        .await
+        .unwrap_err();
+    assert_eq!(code(&e1), "25P01", "{e1}");
+    let e2 = sel
+        .query("LOCK TABLE t IN ACCESS EXCLUSIVE MODE", &[])
+        .await
+        .unwrap_err();
+    assert_eq!(code(&e2), "25P01", "extended: {e2}");
+    // In a transaction: ACCESS SHARE is covered by SELECT,
+    // ACCESS EXCLUSIVE is not.
+    sel.simple_query("BEGIN").await.unwrap();
+    sel.simple_query("LOCK TABLE t IN ACCESS SHARE MODE")
+        .await
+        .unwrap();
+    let e3 = sel
+        .simple_query("LOCK TABLE t IN ACCESS EXCLUSIVE MODE")
+        .await
+        .unwrap_err();
+    assert_eq!(code(&e3), "42501", "{e3}");
+    let _ = sel.simple_query("ROLLBACK").await;
+    // INSERT covers ROW EXCLUSIVE but not SHARE UPDATE EXCLUSIVE.
+    let ins = connect_as(addr, "insl", "Insl!Passw0rd9").await.unwrap();
+    ins.simple_query("BEGIN").await.unwrap();
+    ins.simple_query("LOCK TABLE t IN ROW EXCLUSIVE MODE")
+        .await
+        .unwrap();
+    let e4 = ins
+        .simple_query("LOCK TABLE t IN SHARE UPDATE EXCLUSIVE MODE")
+        .await
+        .unwrap_err();
+    assert_eq!(code(&e4), "42501", "{e4}");
+    let _ = ins.simple_query("ROLLBACK").await;
+    // No privilege at all: even ACCESS SHARE is refused in a block.
+    let none = connect_as(addr, "nonel", "Nonel!Passw0rd9").await.unwrap();
+    none.simple_query("BEGIN").await.unwrap();
+    let e5 = none
+        .simple_query("LOCK TABLE t IN ACCESS SHARE MODE")
+        .await
+        .unwrap_err();
+    assert_eq!(code(&e5), "42501", "{e5}");
+    let _ = none.simple_query("ROLLBACK").await;
+    // Schema USAGE revoked: DECLARE CURSOR and prepared SELECT fail
+    // with the schema error for a SELECT holder.
+    engine
+        .execute("REVOKE USAGE ON SCHEMA public FROM PUBLIC")
+        .unwrap();
+    sel.simple_query("BEGIN").await.unwrap();
+    let e6 = sel
+        .simple_query("DECLARE c1 CURSOR FOR SELECT a FROM t")
+        .await
+        .unwrap_err();
+    assert_eq!(code(&e6), "42501", "{e6}");
+    let _ = sel.simple_query("ROLLBACK").await;
+    let stmt = sel.prepare("SELECT a FROM t").await.unwrap();
+    let e7 = sel.query(&stmt, &[]).await.unwrap_err();
+    assert_eq!(code(&e7), "42501", "{e7}");
+    drop(sel);
+    drop(ins);
+    drop(none);
+    drop(server);
+}
+
 /// A weak *configured* server password only warns at startup: the
 /// server still starts and authenticates with it (never refuses).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
