@@ -305,3 +305,82 @@ fn expr_agg_null_and_empty() {
          "SELECT SUM(CAST(px*qty AS DOUBLE)), AVG(CAST(px*qty AS DOUBLE)), MIN(CAST(px*qty AS DOUBLE)), MAX(CAST(px*qty AS DOUBLE)), COUNT(CAST(px*qty AS DOUBLE)) FROM n",
          "all-null");
 }
+
+/// `int_col * <decimal literal>` aggregates must be byte-identical
+/// (text equality, scale included) to the same aggregate over the
+/// identity-CAST twin, which forces the generic exact-decimal path.
+/// Covers zero/negative literals, negative scales, NULLs, extreme
+/// integers and a product that overflows i128 (exact fallback).
+#[test]
+fn int_times_decimal_literal_exact_text_vs_generic() {
+    let engine = Engine::in_memory();
+    engine
+        .execute("CREATE TABLE d (ts TIMESTAMP, sym SYMBOL, qty LONG, i INTEGER, s SMALLINT)")
+        .unwrap();
+    engine
+        .execute(
+            "INSERT INTO d VALUES \
+             ('2026-01-01 00:00:00', 'A', 0, 0, 0), \
+             ('2026-01-01 00:01:00', 'A', 1, -1, 2), \
+             ('2026-01-01 00:02:00', 'B', -1, 2147483647, -32767), \
+             ('2026-01-01 00:03:00', 'B', 9223372036854775807, -2147483647, 32767), \
+             ('2026-01-01 00:04:00', 'C', -9223372036854775807, 7, -7), \
+             ('2026-01-01 00:05:00', 'C', NULL, NULL, NULL), \
+             ('2026-01-01 00:06:00', 'A', 123456789, -987654321, 12345)",
+        )
+        .unwrap();
+    let literals = [
+        "1.0",
+        "0.5",
+        "0.0",
+        "-1.0",
+        "-0.25",
+        "2.50",
+        "0.1",
+        "1e10",
+        "1e-10",
+        "1000000000000000000000000000000.5",
+    ];
+    for lit in literals {
+        for col in ["qty", "i", "s"] {
+            for expr in [format!("{col} * {lit}"), format!("{lit} * {col}")] {
+                for agg in ["SUM", "AVG", "MIN", "MAX", "COUNT"] {
+                    let fast = format!("SELECT {agg}({expr}) FROM d");
+                    let slow = format!("SELECT {agg}(CAST({expr} AS NUMERIC)) FROM d");
+                    assert_eq!(
+                        rows(&engine, &fast),
+                        rows(&engine, &slow),
+                        "exact text mismatch for {fast} vs {slow}"
+                    );
+                }
+                let fast = format!(
+                    "SELECT sym, SUM({expr}), AVG({expr}) FROM d GROUP BY sym ORDER BY sym"
+                );
+                let slow = format!(
+                    "SELECT sym, SUM(CAST({expr} AS NUMERIC)), AVG(CAST({expr} AS NUMERIC)) \
+                     FROM d GROUP BY sym ORDER BY sym"
+                );
+                assert_eq!(rows(&engine, &fast), rows(&engine, &slow), "grouped {fast}");
+                let fast_f = format!("SELECT SUM({expr}) FROM d WHERE qty > 0");
+                let slow_f = format!("SELECT SUM(CAST({expr} AS NUMERIC)) FROM d WHERE qty > 0");
+                assert_eq!(
+                    rows(&engine, &fast_f),
+                    rows(&engine, &slow_f),
+                    "filtered {fast_f}"
+                );
+            }
+        }
+    }
+    // Empty input: sum/avg/min/max stay NULL, count stays 0.
+    assert_eq!(
+        rows(
+            &engine,
+            "SELECT SUM(qty * 1.0), AVG(qty * 1.0), COUNT(qty * 1.0) FROM d WHERE false"
+        ),
+        rows(
+            &engine,
+            "SELECT SUM(CAST(qty * 1.0 AS NUMERIC)), AVG(CAST(qty * 1.0 AS NUMERIC)), \
+             COUNT(CAST(qty * 1.0 AS NUMERIC)) FROM d WHERE false"
+        ),
+    );
+}
