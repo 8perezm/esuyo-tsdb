@@ -2603,6 +2603,12 @@ fn parse_timestamptz_fast(text: &str, zone: &crate::sql::tz::Zone) -> Option<i64
 /// carries no time separator, the suffix parses as a whole ISO
 /// offset token, and the prefix parses as a date on its own. Any
 /// other shape is `None` and the caller falls through unchanged.
+/// The qualifying `+` is the first sign after the date fields (a
+/// leading `+` on a signed year is not it) and the offset body
+/// after it is digits/colons alone: a second sign (`++05:30`,
+/// `+-05:30`) or trailing junk after the offset (`+05:30+`,
+/// `+05:30Z`) is malformed input PostgreSQL refuses, not an
+/// offset glued to a longer prefix.
 fn parse_date_attached_offset_ns(text: &str) -> Option<i64> {
     let t = text.trim();
     if t.bytes()
@@ -2610,16 +2616,19 @@ fn parse_date_attached_offset_ns(text: &str) -> Option<i64> {
     {
         return None;
     }
-    for (i, b) in t.bytes().enumerate() {
-        if i > 0 && b == b'+' {
-            if let Some(off_ns) = parse_iso_offset_token_ns(&t[i..]) {
-                if let Ok(wall) = parse_timestamp_ns(&t[..i]) {
-                    return Some(wall.saturating_sub(off_ns));
-                }
-            }
-        }
+    let i = t
+        .bytes()
+        .enumerate()
+        .skip(1)
+        .find(|(_, b)| *b == b'+')
+        .map(|(i, _)| i)?;
+    let body = &t[i + 1..];
+    if body.is_empty() || body.bytes().any(|b| !b.is_ascii_digit() && b != b':') {
+        return None;
     }
-    None
+    let off_ns = parse_iso_offset_token_ns(&t[i..])?;
+    let wall = parse_timestamp_ns(&t[..i]).ok()?;
+    Some(wall.saturating_sub(off_ns))
 }
 
 pub(crate) fn parse_timestamptz_ns(text: &str, zone: crate::sql::tz::Zone) -> Result<i64> {
@@ -3846,6 +3855,105 @@ mod tests {
         assert!(checked >= 70, "checked={checked}");
     }
 
+    /// Malformed offsets glued onto a date-only text are refused,
+    /// as PostgreSQL 18.7 refuses them (22007; `+05+30` is 22009
+    /// there — asserted error-only here): a doubled or mixed sign
+    /// (`++05:30`, `+-05:30`, `+ +05:30`), a sign or `Z` after the
+    /// offset, and trailing junk. Expected results are the
+    /// oracle's (`probe_pg_forms.py` on PG 18.7), not this
+    /// parser's reference. Genuine attached offsets still read
+    /// midnight at the stated offset in every session zone.
+    #[test]
+    fn parse_timestamptz_malformed_date_attached_offset_rejected() {
+        let zones = ["UTC", "America/New_York", "Asia/Kolkata"]
+            .map(|z| crate::sql::tz::parse_zone(z).expect("zone"));
+        let midnight = parse_timestamp_ns("2024-03-10").expect("wall");
+        let h = NS_PER_SECOND;
+        let mut checked = 0u64;
+        // (malformed text, PG verdict: all refuse)
+        for text in [
+            "2024-03-10++05:30",
+            "2024-03-10++05",
+            "2024-03-10++0530",
+            "2024-03-10++5:30",
+            "2024-03-10+-05:30",
+            "2024-03-10+ +05:30",
+            "2024-03-10+05:30+",
+            "2024-03-10+0530+",
+            "2024-03-10+05:30Z",
+            "2024-03-10+05:30z",
+            "2024-03-10+05:30x",
+            "2024-03-10+05:30:00Z",
+            "2024-03-10+05:30:00+00",
+            "2024-03-10+05+30",
+            "2024-03-10-05:30",
+        ] {
+            assert_eq!(
+                parse_date_attached_offset_ns(text),
+                None,
+                "{text:?} must not qualify as date-attached offset"
+            );
+            for zone in &zones {
+                assert!(
+                    parse_timestamptz_ns(text, zone.clone()).is_err(),
+                    "{text:?} must be refused"
+                );
+                checked += 1;
+            }
+        }
+        // Genuine designators: PG accepts these, midnight at the
+        // stated offset regardless of session zone.
+        for (text, off_s) in [
+            ("2024-03-10+05:30", 5 * 3600 + 1800),
+            ("2024-03-10+05", 5 * 3600),
+            ("2024-03-10+0530", 5 * 3600 + 1800),
+            ("2024-03-10+5:30", 5 * 3600 + 1800),
+            ("2024-03-10+05:30:00", 5 * 3600 + 1800),
+            ("2024-03-10+05:30:30", 5 * 3600 + 1830),
+        ] {
+            let want = midnight - off_s * h;
+            assert_eq!(
+                parse_date_attached_offset_ns(text),
+                Some(want),
+                "{text:?} helper"
+            );
+            for zone in &zones {
+                assert_eq!(
+                    parse_timestamptz_ns(text, zone.clone()).expect(text),
+                    want,
+                    "{text:?}"
+                );
+                checked += 1;
+            }
+        }
+        // Fast path (datetime shapes): genuine offsets parse;
+        // malformed fast shapes are refused by the fast parser
+        // itself. (The general wall parser's handling of a
+        // doubled sign after a time field is pre-existing main
+        // behaviour, out of scope here.)
+        let utc = crate::sql::tz::Zone::utc();
+        for text in ["2024-03-10 12:00:00+05:30", "2024-03-10T12:00:00+05:30"] {
+            assert!(
+                parse_timestamptz_fast(text, &utc).is_some(),
+                "fast path must take {text:?}"
+            );
+            checked += 1;
+        }
+        for text in [
+            "2024-03-10 12:00:00++05:30",
+            "2024-03-10 12:00:00+05:30+",
+            "2024-03-10 12:00:00+05:30Z",
+            "2024-03-10T12:00:00++05:30",
+        ] {
+            assert!(
+                parse_timestamptz_fast(text, &utc).is_none(),
+                "fast path must refuse {text:?}"
+            );
+            checked += 1;
+        }
+        assert!(checked >= 60, "checked={checked}");
+    }
+
     /// the single-pass classifier must be decision-identical
     /// to the two-scan fast path + slow scan on 200k generated
     /// timestamp strings (all shapes) across four zones: same ns
@@ -3990,7 +4098,7 @@ mod tests {
                 String::new()
             };
             let core = format!("{y:04}-{mo:02}-{d:02}{sep}{h:02}:{mi:02}:{s:02}{frac}");
-            let text = match lcg.next() % 14 {
+            let text = match lcg.next() % 15 {
                 0 => format!("{core}{}", lcg.pick(&offs)),
                 1 => format!("{core} {}", lcg.pick(&offs)),
                 2 => format!("{core} {}", lcg.pick(&toks)),
@@ -4031,7 +4139,25 @@ mod tests {
                     _ => format!("{:02}-{mo:02}-{d:02}", y.rem_euclid(100)),
                 },
                 12 => format!("{y:04}-{mo:02}-{d:02}{}", lcg.pick(&offs)),
-                _ => format!("{y:04}-{mo:02}-{d:02} {}", lcg.pick(&toks)),
+                13 => format!("{y:04}-{mo:02}-{d:02} {}", lcg.pick(&toks)),
+                // Malformed offsets glued onto the date: doubled
+                // or mixed signs, sign/Z after the offset,
+                // trailing junk. PostgreSQL refuses every one
+                // (oracle-verified; the directed test above pins
+                // the verdict, this arm pins fast/general agree).
+                _ => format!(
+                    "{y:04}-{mo:02}-{d:02}{}",
+                    lcg.pick(&[
+                        "++05:30",
+                        "+-05:30",
+                        "+ +05:30",
+                        "+05:30+",
+                        "+0530+",
+                        "+05:30Z",
+                        "+05:30x",
+                        "+05:30:00Z",
+                    ])
+                ),
             };
             let zone = &zones[(i % 4) as usize];
             cases += 1;
@@ -4100,6 +4226,16 @@ mod tests {
             "+2024-03-10",
             "24-03-10",
             "2024-3-1+05:30",
+            "2024-03-10++05:30",
+            "2024-03-10++05",
+            "2024-03-10++0530",
+            "2024-03-10+-05:30",
+            "2024-03-10+ +05:30",
+            "2024-03-10+05:30+",
+            "2024-03-10+0530+",
+            "2024-03-10+05:30Z",
+            "2024-03-10+05:30x",
+            "2024-03-10+05:30:00",
         ] {
             for zone in &zones {
                 cases += 1;
@@ -4118,7 +4254,7 @@ mod tests {
                 }
             }
         }
-        assert_eq!(cases, 200_000 + 46 * 4);
+        assert_eq!(cases, 200_000 + 56 * 4);
     }
 
     /// microbench (explicit run only): dominant-shape parse

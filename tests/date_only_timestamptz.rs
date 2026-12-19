@@ -153,3 +153,46 @@ fn date_only_timestamptz_write_paths() {
         // (pre-existing on main; see the task report).
     }
 }
+
+/// Malformed offsets glued onto a date-only text are refused, as
+/// PostgreSQL 18.7 refuses them (oracle-verified): doubled/mixed
+/// signs, a sign or `Z` after the offset, trailing junk. Genuine
+/// attached offsets still read midnight at the stated offset.
+#[test]
+fn malformed_date_attached_offset_rejected() {
+    let e = Engine::in_memory();
+    let mut checked = 0u64;
+    for zone in ["UTC", "America/New_York", "Asia/Kolkata"] {
+        ok(&e, &format!("SET TIME ZONE '{zone}'"));
+        for text in [
+            "2024-03-10++05:30",
+            "2024-03-10++05",
+            "2024-03-10++0530",
+            "2024-03-10+-05:30",
+            "2024-03-10+ +05:30",
+            "2024-03-10+05:30+",
+            "2024-03-10+0530+",
+            "2024-03-10+05:30Z",
+            "2024-03-10+05:30:00Z",
+            "2024-03-10+05:30x",
+        ] {
+            assert!(
+                e.execute(&format!("SELECT '{text}'::timestamptz")).is_err(),
+                "{zone} {text:?} must be refused"
+            );
+            checked += 1;
+        }
+        let want = match zone {
+            "UTC" => "2024-03-09 18:30:00+00",
+            "America/New_York" => "2024-03-09 13:30:00-05",
+            _ => "2024-03-10 00:00:00+05:30",
+        };
+        assert_eq!(
+            one(&e, "SELECT '2024-03-10+05:30'::timestamptz::text"),
+            want,
+            "{zone} genuine attached offset"
+        );
+        checked += 1;
+    }
+    assert!(checked >= 30, "checked={checked}");
+}
