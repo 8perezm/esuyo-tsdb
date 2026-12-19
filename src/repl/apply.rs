@@ -2115,30 +2115,85 @@ impl crate::Engine {
                             ),
                         ));
                     } else {
+                        // Justified supersession is exactly the
+                        // seal-heal shape: a SEAL applied after this
+                        // COMPRESS heals the compressed generation's
+                        // descriptor in place — same codec, same
+                        // parted table and body rows as the expected
+                        // post-state, epoch past it (one per seal),
+                        // with only `body_crc` rewritten (content CRC
+                        // replaced by the run-based derivation). Later
+                        // compress cycles over the same body likewise
+                        // re-publish the identical codec/parted/content
+                        // body at higher epochs. A lagged-checkpoint
+                        // restart replaying this record against either
+                        // state must accept it, but only when the body
+                        // is pinned: it is either the expected content
+                        // CRC itself, or the descriptor re-derived from
+                        // the live generation (the healed run-based
+                        // CRC) reproduces the live descriptor field
+                        // for field (epoch aside). The mirror raw shape
+                        // is a later raw rebuild (seal publishes over
+                        // the raw generation) that preserves the
+                        // recorded source body identity — rows,
+                        // parted/body CRCs and codec all equal to the
+                        // source descriptor, only the epoch advanced
+                        // past the expected post-state; the content
+                        // body CRC in that identity pins the bytes,
+                        // so the rebuild is the same body at a later
+                        // epoch. Any other epoch-ahead layout — a
+                        // different codec, a parted/body rebuild
+                        // (vacuum removing tombstones, an ALTER
+                        // flip) — is not justified by this record and
+                        // fences loudly below.
+                        let seal_heal_superseded = |live: &crate::partition::LayoutDesc| {
+                            let heal_shape = live.epoch > expected_desc.epoch
+                                && live.codec_crc == *plan_id
+                                && live.codec_crc == expected_desc.codec_crc
+                                && live.parted_crc == expected_desc.parted_crc
+                                && live.body_rows == expected_desc.body_rows;
+                            let raw_preserved = live.epoch > expected_desc.epoch
+                                && live.body_rows == source_desc.body_rows
+                                && live.parted_crc == source_desc.parted_crc
+                                && live.body_crc == source_desc.body_crc
+                                && live.codec_crc == source_desc.codec_crc;
+                            if raw_preserved {
+                                return true;
+                            }
+                            if !heal_shape {
+                                return false;
+                            }
+                            if live.body_crc == expected_desc.body_crc {
+                                return true;
+                            }
+                            let Some((part_root, _schema)) = handle.vacuum_root_schema(*date)
+                            else {
+                                return false;
+                            };
+                            match crate::partition::derive_layout_desc(&part_root) {
+                                Ok(d) => {
+                                    d.codec_crc == live.codec_crc
+                                        && d.parted_crc == live.parted_crc
+                                        && d.body_rows == live.body_rows
+                                        && d.body_crc == live.body_crc
+                                }
+                                Err(_) => false,
+                            }
+                        };
                         match handle.validate_compressible(*date) {
                             Ok(None) => {
                                 // Already compressed: idempotent replay
                                 // iff the live descriptor is exactly the
-                                // expected post-event descriptor, or a
-                                // later logged layout event already
-                                // bumped the epoch past it. The second
-                                // case is a restart replaying from a
-                                // lagged checkpoint against on-disk
-                                // state that includes the records
-                                // behind this one (a SEAL after this
-                                // COMPRESS publishes epoch+1 over the
-                                // compressed generation): the epoch
-                                // fence mirrors SealPartition's
-                                // already-published rule above, and
-                                // those later records fence themselves
-                                // when replay reaches them. At the
-                                // expected epoch itself the payload
-                                // must match exactly — same epoch with
-                                // a different codec/body is a genuinely
-                                // different layout and fences loudly.
+                                // expected post-event descriptor, or it
+                                // is the seal-heal supersession above.
+                                // At the expected epoch itself the
+                                // payload must match exactly — same
+                                // epoch with a different codec/body is
+                                // a genuinely different layout and
+                                // fences loudly.
                                 let cur = handle.current_layout_desc_for_date(*date)?;
                                 let exact_post = cur == *expected_desc && cur.codec_crc == *plan_id;
-                                let superseded = cur.epoch > expected_desc.epoch;
+                                let superseded = seal_heal_superseded(&cur);
                                 if exact_post || superseded {
                                     if superseded {
                                         eprintln!(
@@ -2162,14 +2217,14 @@ impl crate::Engine {
                                 // exactly this event's post-state (a later
                                 // ALTER flipped a rebuilt raw generation
                                 // over the compressed one without
-                                // rewriting `.layout`), or later logged
-                                // layout events bumped the epoch past it
-                                // (lagged-checkpoint restart replay; see
-                                // the `Ok(None)` arm). Same-epoch
-                                // mismatches still fence below.
+                                // rewriting `.layout`), or it is the
+                                // seal-heal supersession (see the
+                                // `Ok(None)` arm). Same-epoch mismatches
+                                // and unjustified epoch-ahead layouts
+                                // still fence below.
                                 let already_post =
                                     src == *expected_desc && src.codec_crc == *plan_id;
-                                let superseded = src.epoch > expected_desc.epoch;
+                                let superseded = seal_heal_superseded(&src);
                                 if already_post || superseded {
                                     eprintln!(
                                         "[repl] CompressPartition replay for {table:?} at {date} \
@@ -8625,6 +8680,33 @@ mod tests {
             .log_and_apply_locked(record(post))
             .expect("exact post-event replay must be idempotent");
 
+        // (c) A later SEAL-after-COMPRESS bumped the epoch past the
+        // record's expected epoch and rewrote body_crc with the
+        // run-based derivation from the live generation (the healed
+        // on-disk state a lagged-checkpoint restart replays
+        // against): accept, do not fail-stop. This runs while the
+        // live generation is still the compressed one, which is the
+        // generation the seal heal derives from.
+        let part_root = root.join("2026.01.05").join("cap");
+        let storage = crate::partition::resolve_storage_dir(&part_root);
+        let parted = crate::attributes::PartedIndex::load(&storage, "sym")
+            .expect("parted load")
+            .expect("parted present");
+        let mut bumped = post;
+        bumped.epoch += 1;
+        bumped.body_crc = crate::partition::body_crc(
+            parted.offsets(),
+            &crate::partition::dictionary_strings(&part_root),
+        );
+        bumped
+            .write_atomic(&part_root)
+            .expect("write bumped layout");
+        engine
+            .log_and_apply_locked(record(post))
+            .expect("superseded-epoch replay must be idempotent");
+        // Restore the post-event descriptor for case (b).
+        post.write_atomic(&part_root).expect("restore post layout");
+
         // (b) A later ALTER flips a rebuilt raw generation over the
         // compressed one (`.layout` still names the post-event
         // descriptor): replaying the compress record accepts it.
@@ -8636,21 +8718,6 @@ mod tests {
         engine
             .log_and_apply_locked(record(post))
             .expect("post-event layout over raw generation must replay");
-
-        // (c) A later SEAL-after-COMPRESS bumped the epoch past the
-        // record's expected epoch and rewrote body_crc (the
-        // superseded on-disk state a lagged-checkpoint restart
-        // replays against): accept, do not fail-stop.
-        let part_root = root.join("2026.01.05").join("cap");
-        let mut bumped = post;
-        bumped.epoch += 1;
-        bumped.body_crc ^= 0x9e37_79b9;
-        bumped
-            .write_atomic(&part_root)
-            .expect("write bumped layout");
-        engine
-            .log_and_apply_locked(record(post))
-            .expect("superseded-epoch replay must be idempotent");
 
         // Negative: same epoch as live, different codec_crc — a
         // genuinely different layout. Must fence loudly.
@@ -8675,5 +8742,320 @@ mod tests {
             err.to_string().contains("CompressPartition"),
             "unexpected error: {err}"
         );
+    }
+
+    /// Compressed-table fixture for the replay-fence tests below:
+    /// returns the tempdir, root, engine, partition date, and the
+    /// raw source / compressed post layout descriptors.
+    fn compress_replay_setup() -> (
+        tempfile::TempDir,
+        std::path::PathBuf,
+        Arc<Engine>,
+        Date,
+        crate::partition::LayoutDesc,
+        crate::partition::LayoutDesc,
+    ) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().to_path_buf();
+        let state = ReplState::new(
+            root.clone(),
+            ReplConfig {
+                mode: ReplMode::Manual,
+                node_id: "compress-replay-fence-test".to_string(),
+                initial_role: Some(Role::Leader),
+                ..Default::default()
+            },
+        )
+        .expect("repl state");
+        let _ = state.set_role(Role::Leader);
+        let engine = Arc::new(
+            Engine::open_with_options(
+                &root,
+                EngineOptions {
+                    replication: Some(Arc::clone(&state)),
+                    ..Default::default()
+                },
+            )
+            .expect("engine"),
+        );
+        engine
+            .execute("CREATE TABLE cap (ts TIMESTAMP, sym SYMBOL, px DOUBLE) CLUSTER BY (sym)")
+            .expect("create");
+        engine
+            .execute(
+                "INSERT INTO cap VALUES \
+                 ('2026-01-05 09:00:00', 'AAA', 1.0), \
+                 ('2026-01-05 10:00:00', 'BBB', 2.0), \
+                 ('2026-01-06 09:00:00', 'AAA', 3.0)",
+            )
+            .expect("insert");
+        crate::bg_seal::wait_all_settled(&root);
+        crate::bg_vacuum::wait_all_settled(&root);
+        let date = Date::new(2026, 1, 5).expect("date");
+        let source = engine
+            .lookup_table("cap")
+            .expect("handle")
+            .current_layout_desc_for_date(date)
+            .expect("source layout");
+        engine
+            .execute("COMPRESS TABLE cap FOR DATE '2026-01-05'")
+            .expect("compress");
+        crate::bg_seal::wait_all_settled(&root);
+        crate::bg_vacuum::wait_all_settled(&root);
+        let post = engine
+            .lookup_table("cap")
+            .expect("handle")
+            .current_layout_desc_for_date(date)
+            .expect("post layout");
+        (dir, root, engine, date, source, post)
+    }
+
+    fn compress_replay_record(
+        date: Date,
+        source: crate::partition::LayoutDesc,
+        expected: crate::partition::LayoutDesc,
+    ) -> crate::repl::RecordKind {
+        crate::repl::RecordKind::CompressPartition {
+            table: "cap".to_string(),
+            date,
+            source_desc: source,
+            expected_desc: expected,
+            suite: crate::compress::SUITE_VERSION,
+            plan_id: expected.codec_crc,
+        }
+    }
+
+    fn compress_replay_write(root: &std::path::Path, desc: crate::partition::LayoutDesc) {
+        desc.write_atomic(&root.join("2026.01.05").join("cap"))
+            .expect("write layout");
+    }
+
+    fn assert_compress_fences(
+        engine: &Engine,
+        date: Date,
+        source: crate::partition::LayoutDesc,
+        expected: crate::partition::LayoutDesc,
+        what: &str,
+    ) {
+        let err = engine
+            .log_and_apply_locked(compress_replay_record(date, source, expected))
+            .expect_err(what);
+        assert!(
+            err.to_string().contains("CompressPartition"),
+            "unexpected error for {what}: {err}"
+        );
+    }
+
+    /// An epoch-ahead layout from a different codec/plan is not the
+    /// seal-heal supersession: replay must fence, not silently accept.
+    #[test]
+    fn compress_replay_fences_epoch_ahead_different_codec() {
+        let (_dir, root, engine, date, source, post) = compress_replay_setup();
+        let mut live = post;
+        live.epoch += 1;
+        live.codec_crc ^= 0x1234_5678;
+        live.body_crc ^= 0xdead_beef;
+        compress_replay_write(&root, live);
+        assert_compress_fences(
+            &engine,
+            date,
+            source,
+            post,
+            "different codec at epoch ahead must fence",
+        );
+    }
+
+    /// A seal/vacuum rebuild that removed tombstones produces a
+    /// genuinely different body at a later epoch: replaying the
+    /// earlier compress record against it must fence.
+    #[test]
+    fn compress_replay_fences_seal_vacuum_tombstone_supersession() {
+        let (_dir, root, engine, date, source, post) = compress_replay_setup();
+        for sql in [
+            "DELETE FROM cap WHERE px = 2.0",
+            "VACUUM TABLE cap FOR DATE '2026-01-05'",
+            "SEAL TABLE cap",
+        ] {
+            engine.execute(sql).expect("statement");
+        }
+        crate::bg_seal::wait_all_settled(&root);
+        crate::bg_vacuum::wait_all_settled(&root);
+        let mut live = engine
+            .lookup_table("cap")
+            .expect("handle")
+            .current_layout_desc_for_date(date)
+            .expect("live layout");
+        if live.epoch <= post.epoch {
+            live.epoch = post.epoch + 1;
+        }
+        compress_replay_write(&root, live);
+        assert_compress_fences(
+            &engine,
+            date,
+            source,
+            post,
+            "seal/vacuum tombstone supersession must fence",
+        );
+    }
+
+    /// A second compress with different parameters (different codec
+    /// and parted table at epoch+1) does not justify replaying the
+    /// first compress record: it must fence.
+    #[test]
+    fn compress_replay_fences_epoch_ahead_other_params() {
+        let (_dir, root, engine, date, source, post) = compress_replay_setup();
+        let mut live = post;
+        live.epoch += 1;
+        live.codec_crc = post.codec_crc.wrapping_add(7);
+        live.body_crc ^= 0x0f0f_0f0f;
+        live.parted_crc ^= 0x0000_00ff;
+        compress_replay_write(&root, live);
+        assert_compress_fences(
+            &engine,
+            date,
+            source,
+            post,
+            "other-params epoch-ahead layout must fence",
+        );
+    }
+
+    /// An ALTER between propose and replay rebuilds a raw generation
+    /// with a different body: replaying the compress record against
+    /// that layout must fence.
+    #[test]
+    fn compress_replay_fences_alter_superseded_layout() {
+        let (_dir, root, engine, date, source, post) = compress_replay_setup();
+        engine
+            .execute("ALTER TABLE cap ADD COLUMN zz SYMBOL DEFAULT 'ZZ1' NOT NULL")
+            .expect("alter");
+        crate::bg_seal::wait_all_settled(&root);
+        crate::bg_vacuum::wait_all_settled(&root);
+        let mut live = engine
+            .lookup_table("cap")
+            .expect("handle")
+            .current_layout_desc_for_date(date)
+            .expect("live layout");
+        if live.epoch <= post.epoch {
+            live.epoch = post.epoch + 1;
+        }
+        live.body_crc ^= 0x5a5a_5a5a;
+        compress_replay_write(&root, live);
+        assert_compress_fences(
+            &engine,
+            date,
+            source,
+            post,
+            "ALTER-superseded layout must fence",
+        );
+    }
+
+    /// Positive control: the genuine seal-heal supersession — the
+    /// descriptor a seal over the compressed generation derives from
+    /// the live generation (epoch+1, same codec/parted/rows, body_crc
+    /// replaced by the run-based derivation) — still replays.
+    #[test]
+    fn compress_replay_accepts_seal_heal_superseded_layout() {
+        let (_dir, root, engine, date, source, post) = compress_replay_setup();
+        let part_root = root.join("2026.01.05").join("cap");
+        let storage = crate::partition::resolve_storage_dir(&part_root);
+        let parted = crate::attributes::PartedIndex::load(&storage, "sym")
+            .expect("parted load")
+            .expect("parted present");
+        let run_body_crc = crate::partition::body_crc(
+            parted.offsets(),
+            &crate::partition::dictionary_strings(&part_root),
+        );
+        let mut healed = post;
+        healed.epoch += 1;
+        healed.body_crc = run_body_crc;
+        compress_replay_write(&root, healed);
+        engine
+            .log_and_apply_locked(compress_replay_record(date, source, post))
+            .expect("seal-heal superseded replay must be idempotent");
+        // A second seal heals the same generation again at epoch+2
+        // with the same derived body: still the heal's output.
+        let mut healed2 = healed;
+        healed2.epoch += 1;
+        compress_replay_write(&root, healed2);
+        engine
+            .log_and_apply_locked(compress_replay_record(date, source, post))
+            .expect("twice-healed superseded replay must be idempotent");
+        // Later compress cycles over the same body re-publish the
+        // identical codec/parted/content body at a much higher
+        // epoch: still the same layout identity, still replayable.
+        let mut republished = post;
+        republished.epoch += 5;
+        compress_replay_write(&root, republished);
+        engine
+            .log_and_apply_locked(compress_replay_record(date, source, post))
+            .expect("multi-epoch republished-body replay must be idempotent");
+    }
+
+    /// Later raw publishes (seals over a raw generation) advance the
+    /// epoch while preserving the recorded source body identity —
+    /// same rows, parted/body CRCs and codec(0), only the epoch
+    /// moved. Replaying the compress record against that layout is
+    /// justified supersession, not a different body: accept.
+    #[test]
+    fn compress_replay_accepts_raw_supersession_preserving_source_body() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().to_path_buf();
+        let state = ReplState::new(
+            root.clone(),
+            ReplConfig {
+                mode: ReplMode::Manual,
+                node_id: "compress-replay-raw-test".to_string(),
+                initial_role: Some(Role::Leader),
+                ..Default::default()
+            },
+        )
+        .expect("repl state");
+        let _ = state.set_role(Role::Leader);
+        let engine = Arc::new(
+            Engine::open_with_options(
+                &root,
+                EngineOptions {
+                    replication: Some(Arc::clone(&state)),
+                    ..Default::default()
+                },
+            )
+            .expect("engine"),
+        );
+        engine
+            .execute("CREATE TABLE cap (ts TIMESTAMP, sym SYMBOL, px DOUBLE) CLUSTER BY (sym)")
+            .expect("create");
+        engine
+            .execute(
+                "INSERT INTO cap VALUES \
+                 ('2026-01-05 09:00:00', 'AAA', 1.0), \
+                 ('2026-01-05 10:00:00', 'BBB', 2.0), \
+                 ('2026-01-06 09:00:00', 'AAA', 3.0)",
+            )
+            .expect("insert");
+        crate::bg_seal::wait_all_settled(&root);
+        crate::bg_vacuum::wait_all_settled(&root);
+        let date = Date::new(2026, 1, 5).expect("date");
+        engine
+            .close_partition("cap", date)
+            .expect("close partition");
+        crate::bg_seal::wait_all_settled(&root);
+        crate::bg_vacuum::wait_all_settled(&root);
+        let source = engine
+            .lookup_table("cap")
+            .expect("handle")
+            .current_layout_desc_for_date(date)
+            .expect("source layout");
+        let mut post = source;
+        post.epoch += 1;
+        post.codec_crc = 0x0bad_5eed;
+        // The persisted descriptor is the recorded source body at a
+        // later epoch (raw seal publishes advanced only the epoch
+        // counter), over the still-raw live generation.
+        let mut live = source;
+        live.epoch = post.epoch + 2;
+        compress_replay_write(&root, live);
+        engine
+            .log_and_apply_locked(compress_replay_record(date, source, post))
+            .expect("raw supersession preserving the source body must replay");
     }
 }
