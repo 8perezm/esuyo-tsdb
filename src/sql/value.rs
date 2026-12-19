@@ -125,7 +125,7 @@ impl SqlType {
     }
 
     /// Element type for a PostgreSQL array type OID (`1185` ->
-    /// `TIMESTAMPTZ`, `1182` -> `DATE`, ...). `None` for OIDs that are
+    /// `TIMESTAMPTZ`, `1182` -> `DATE`,...). `None` for OIDs that are
     /// not array types this engine models.
     pub fn from_array_oid(oid: u32) -> Option<Self> {
         Some(match oid {
@@ -1486,7 +1486,7 @@ pub(crate) fn float_to_i64_round(f: f64) -> Result<i64> {
 /// command completion tag (Postgres-style, e.g. `INSERT`).
 #[derive(Debug, Clone, PartialEq)]
 pub enum QueryResult {
-    /// A `SELECT` (or `INSERT ... SELECT`'s inner query) result.
+    /// A `SELECT` (or `INSERT... SELECT`'s inner query) result.
     Rows(ResultSet),
     /// A DDL/DML statement that produces no rows.
     Command {
@@ -1818,6 +1818,27 @@ pub(crate) fn parse_timestamp_ns(text: &str) -> Result<i64> {
     let invalid = || Error::TypeError(format!("invalid input syntax for type timestamp: {text:?}"));
     let range = || Error::TypeError(format!("date/time field value out of range: {text:?}"));
     let text = text.trim();
+    // PG supports BC dates (and years outside the i64-nanosecond
+    // timestamp range); this engine's range is 1677-09-21..2262-04-11,
+    // so refuse BC literals clearly as out of range (SQLSTATE 22008)
+    // rather than reporting invalid syntax.
+    let out_of_range = || {
+        Error::TypeError(format!(
+            "timestamp out of range: {text:?} (supported range is 1677-09-21 00:12:43.145224193 to 2262-04-11 23:47:16.854775807)"
+        ))
+    };
+    // every BC suffix ends in C/c; skip the four probes otherwise.
+    let bc_trimmed = if text.ends_with(['C', 'c']) {
+        text.strip_suffix(" BC")
+            .or_else(|| text.strip_suffix(" bc"))
+            .or_else(|| text.strip_suffix(" Bc"))
+            .or_else(|| text.strip_suffix(" bC"))
+    } else {
+        None
+    };
+    if bc_trimmed.is_some() {
+        return Err(out_of_range());
+    }
     let mut text = text
         .strip_suffix('Z')
         .or_else(|| text.strip_suffix('z'))
@@ -1863,6 +1884,9 @@ pub(crate) fn parse_timestamp_ns(text: &str) -> Result<i64> {
         .ok_or_else(invalid)?;
     if date_fields.next().is_some() || !(0..=9999).contains(&year) {
         return Err(invalid());
+    }
+    if year == 0 {
+        return Err(out_of_range());
     }
     let date = Date::new(year as u16, month as u8, day as u8).map_err(|_| range())?;
     let days = days_from_civil(
@@ -1988,7 +2012,7 @@ pub(crate) fn parse_timestamp_ns(text: &str) -> Result<i64> {
     }
     timestamp_ns_from_parts(days, secs, sub_ns, offset_ns).ok_or_else(|| {
         Error::TypeError(format!(
-            "timestamp out of range: {text:?} (supported range is 1677-09-21 to 2262-04-11)"
+            "timestamp out of range: {text:?} (supported range is 1677-09-21 00:12:43.145224193 to 2262-04-11 23:47:16.854775807)"
         ))
     })
 }
@@ -2289,16 +2313,370 @@ pub(crate) fn text_has_zone_offset(text: &str) -> bool {
     // Offset sign must appear after the time separator (or start the
     // time field, as in `'2026-12-15 +00'`).
     let Some(start) = t.find('T').or_else(|| t.find(' ')).map(|p| p + 1) else {
+        // No date/time separator: a date-only string (`YYYY-MM-DD`,
+        // whose hyphens are field separators, not signs) carries no
+        // offset designator and reads in the session zone, as
+        // PostgreSQL does. A `+` offset glued straight onto the
+        // date is handled by the caller before this classifier is
+        // consulted for the wall-time route.
         return false;
     };
     let rest = &t[start..];
     rest.bytes().any(|b| b == b'+' || b == b'-')
 }
 
+/// Parse a spaced numeric offset token from a timestamptz literal
+/// (`+05:30`, `-0500`, `+05`) as written (ISO-east, literal
+/// rule) into nanoseconds. `None` when not that shape.
+fn parse_iso_offset_token_ns(tok: &str) -> Option<i64> {
+    let (sign, body) = match tok.strip_prefix('-') {
+        Some(r) => (-1i64, r),
+        None => (1i64, tok.strip_prefix('+')?),
+    };
+    if body.is_empty() {
+        return None;
+    }
+    let (h, m, sec): (i64, i64, i64) = if body.contains(':') {
+        let mut it = body.split(':');
+        let h: i64 = it.next()?.parse().ok()?;
+        let m: i64 = it.next()?.parse().ok()?;
+        let sec: i64 = match it.next() {
+            Some(x) => x.parse().ok()?,
+            None => 0,
+        };
+        if it.next().is_some() {
+            return None;
+        }
+        (h, m, sec)
+    } else if body.len() == 4 && body.bytes().all(|b| b.is_ascii_digit()) {
+        (body[..2].parse().ok()?, body[2..].parse().ok()?, 0)
+    } else if body.len() <= 2 && body.bytes().all(|b| b.is_ascii_digit()) {
+        (body.parse().ok()?, 0, 0)
+    } else {
+        return None;
+    };
+    if !(0..24).contains(&h) || !(0..60).contains(&m) || !(0..60).contains(&sec) {
+        return None;
+    }
+    Some(sign * (h * 3600 + m * 60 + sec) * NS_PER_SECOND)
+}
+
 /// Parse a TIMESTAMPTZ literal: with an explicit offset/`Z` the
 /// instant is direct; without one the wall time is read in `zone`
-/// (PostgreSQL session-zone rule), with fold=0 DST resolution.
+/// (PostgreSQL session-zone rule), with PostgreSQL DST resolution
+/// (second occurrence in an overlap).
+///
+/// A *spaced* trailing token is a zone designator:
+/// numeric tokens stay ISO-east as written (`00:00:00 +05:30`),
+/// while named tokens are zone names with POSIX signs
+/// (`00:00:00 UTC+3` is UTC−03, `00:00:00 America/New_York` reads
+/// the wall time in that zone). Attached numeric offsets keep the
+/// existing east reading via [`parse_timestamp_ns`].
+/// single-pass attached-offset classifier for the
+/// fast path. Returns true exactly when the condition held:
+/// `text_has_zone_offset(trimmed)` and the last whitespace token
+/// is not a standalone `+`/`-` designator or `Z`/`z`. One forward
+/// byte pass collects first-`T`, first-` `, last-whitespace and
+/// sign-after-time-start — the facts `text_has_zone_offset` and
+/// the `rfind` token probe derived from separate scans.
+/// Non-ASCII text keeps the two-scan logic verbatim
+/// (unicode whitespace handling); equivalence of the ASCII pass
+/// is pinned by the 200k-case differential fuzz in `mod tests`.
+fn attached_offset_fast(text: &str) -> bool {
+    let trimmed = text.trim();
+    if !trimmed.is_ascii() {
+        if !text_has_zone_offset(trimmed) {
+            return false;
+        }
+        return match trimmed.rfind(|c: char| c.is_whitespace()) {
+            Some(sp) => {
+                let tok = trimmed[sp..].trim_start();
+                !(tok.starts_with(['+', '-'])
+                    || tok.eq_ignore_ascii_case("z")
+                    || tok.chars().next().is_some_and(|c| c.is_alphabetic()))
+            }
+            None => true,
+        };
+    }
+    let b = trimmed.as_bytes();
+    let ends_z = matches!(b.last(), Some(b'Z' | b'z'));
+    let mut first_t: Option<usize> = None;
+    let mut first_space: Option<usize> = None;
+    let mut last_ws: Option<usize> = None;
+    for (i, &c) in b.iter().enumerate() {
+        match c {
+            b'T' => {
+                if first_t.is_none() {
+                    first_t = Some(i);
+                }
+            }
+            b' ' => {
+                if first_space.is_none() {
+                    first_space = Some(i);
+                }
+                last_ws = Some(i);
+            }
+            b'\t' | b'\n' | 0x0b | 0x0c | b'\r' => {
+                last_ws = Some(i);
+            }
+            _ => {}
+        }
+    }
+    // Mirror `text_has_zone_offset`: with no `T`/space separator
+    // there is no time field, so a sign in the date fields (the
+    // hyphens of `YYYY-MM-DD`) is not an offset sign.
+    let time_start = match first_t {
+        Some(p) => Some(p + 1),
+        None => first_space.map(|p| p + 1),
+    };
+    let has_sign = match time_start {
+        Some(start) => b
+            .iter()
+            .enumerate()
+            .any(|(i, &c)| i > start && (c == b'+' || c == b'-')),
+        None => false,
+    };
+    if !(ends_z || has_sign) {
+        return false;
+    }
+    match last_ws {
+        None => true,
+        Some(sp) => {
+            let tok = &b[sp + 1..];
+            // An alphabetic last token is a named zone designator
+            // (`... PST`, `... UTC+3`, `... America/New_York`): the
+            // spaced-token scan below reads it (POSIX signs inside
+            // the name included), the direct wall parse cannot.
+            !(tok.first().is_some_and(|c| c.is_ascii_alphabetic())
+                || tok.first() == Some(&b'+')
+                || tok.first() == Some(&b'-')
+                || tok.eq_ignore_ascii_case(b"z"))
+        }
+    }
+}
+
+/// fast path for the dominant timestamptz text shape
+/// `YYYY-MM-DD[ T]HH:MM:SS[.frac][Z|z|±HH[:MM[:SS]]|±HHMM]` and
+/// the offset-less form (read in `zone`): one pass over the bytes,
+/// zero allocation, returning `None` for ANY deviation so the
+/// caller falls through to the full parser below (which then
+/// reproduces results and errors byte-identically for every
+/// other shape, including all error cases). Accepted ranges
+/// mirror the general parser's (hour<24, min/sec<60, offset
+/// h<24 m/s<60, leap-aware day validation, year != 0); anything
+/// outside them is a `None`, never a converted instant.
+fn parse_timestamptz_fast(text: &str, zone: &crate::sql::tz::Zone) -> Option<i64> {
+    if !text.is_ascii() {
+        return None;
+    }
+    let b = text.as_bytes();
+    let mut lo = 0usize;
+    let mut hi = b.len();
+    while lo < hi && matches!(b[lo], b' ' | b'\t' | b'\n' | 0x0b | 0x0c | b'\r') {
+        lo += 1;
+    }
+    while hi > lo && matches!(b[hi - 1], b' ' | b'\t' | b'\n' | 0x0b | 0x0c | b'\r') {
+        hi -= 1;
+    }
+    let b = &b[lo..hi];
+    if b.len() < 19 {
+        return None;
+    }
+    let dig = |i: usize| -> Option<i64> {
+        let c = *b.get(i)?;
+        if c.is_ascii_digit() {
+            Some((c - b'0') as i64)
+        } else {
+            None
+        }
+    };
+    let num2 = |i: usize| -> Option<i64> { Some(dig(i)? * 10 + dig(i + 1)?) };
+    if b[4] != b'-'
+        || b[7] != b'-'
+        || (b[10] != b' ' && b[10] != b'T')
+        || b[13] != b':'
+        || b[16] != b':'
+    {
+        return None;
+    }
+    let year = dig(0)? * 1000 + dig(1)? * 100 + dig(2)? * 10 + dig(3)?;
+    if year == 0 {
+        return None;
+    }
+    let month = num2(5)?;
+    let day = num2(8)?;
+    let hour = num2(11)?;
+    let minute = num2(14)?;
+    let second = num2(17)?;
+    if !(0..24).contains(&hour) || !(0..60).contains(&minute) || !(0..60).contains(&second) {
+        return None;
+    }
+    let mut sub_ns: i64 = 0;
+    let mut idx = 19usize;
+    if b.get(idx) == Some(&b'.') {
+        idx += 1;
+        let start = idx;
+        let mut val: i64 = 0;
+        let mut scale: i64 = 100_000_000;
+        while let Some(c) = b.get(idx) {
+            if !c.is_ascii_digit() {
+                break;
+            }
+            if idx - start < 9 {
+                val += ((c - b'0') as i64) * scale;
+                scale /= 10;
+            }
+            idx += 1;
+        }
+        if idx == start || idx - start > 9 {
+            return None;
+        }
+        sub_ns = val;
+    }
+    let days = days_from_civil_validated(year, month, day)?;
+    let secs = hour * 3600 + minute * 60 + second;
+    if idx == b.len() {
+        // Offset-less: wall time read in the session zone.
+        let wall = timestamp_ns_from_parts(days, secs, sub_ns, 0)?;
+        return Some(zone.wall_to_utc(wall));
+    }
+    match b[idx] {
+        b'Z' | b'z' => {
+            if idx + 1 == b.len() {
+                timestamp_ns_from_parts(days, secs, sub_ns, 0)
+            } else {
+                None
+            }
+        }
+        b'+' | b'-' => {
+            let sign: i64 = if b[idx] == b'-' { -1 } else { 1 };
+            let rest = &b[idx + 1..];
+            let (oh, om, os, used): (i64, i64, i64, usize) = if rest.len() >= 5
+                && rest[2] == b':'
+                && rest[0].is_ascii_digit()
+                && rest[1].is_ascii_digit()
+                && rest[3].is_ascii_digit()
+                && rest[4].is_ascii_digit()
+            {
+                let h = (rest[0] - b'0') as i64 * 10 + (rest[1] - b'0') as i64;
+                let m = (rest[3] - b'0') as i64 * 10 + (rest[4] - b'0') as i64;
+                if rest.len() == 5 {
+                    (h, m, 0, 5)
+                } else if rest.len() == 8
+                    && rest[5] == b':'
+                    && rest[6].is_ascii_digit()
+                    && rest[7].is_ascii_digit()
+                {
+                    let s = (rest[6] - b'0') as i64 * 10 + (rest[7] - b'0') as i64;
+                    (h, m, s, 8)
+                } else {
+                    return None;
+                }
+            } else if rest.len() == 4 && rest.iter().all(|c| c.is_ascii_digit()) {
+                let h = (rest[0] - b'0') as i64 * 10 + (rest[1] - b'0') as i64;
+                let m = (rest[2] - b'0') as i64 * 10 + (rest[3] - b'0') as i64;
+                (h, m, 0, 4)
+            } else if rest.len() == 2 && rest.iter().all(|c| c.is_ascii_digit()) {
+                let h = (rest[0] - b'0') as i64 * 10 + (rest[1] - b'0') as i64;
+                (h, 0, 0, 2)
+            } else {
+                return None;
+            };
+            if used != rest.len()
+                || !(0..24).contains(&oh)
+                || !(0..60).contains(&om)
+                || !(0..60).contains(&os)
+            {
+                return None;
+            }
+            let offset_ns = sign * (oh * 3600 + om * 60 + os) * NS_PER_SECOND;
+            timestamp_ns_from_parts(days, secs, sub_ns, offset_ns)
+        }
+        _ => None,
+    }
+}
+
+/// A numeric offset glued straight onto a date-only text
+/// (`2024-03-10+05:30`): PostgreSQL reads midnight at that offset.
+/// Only a `+` suffix qualifies (a `-` there is a field separator
+/// continuation and invalid input syntax in PostgreSQL), the text
+/// carries no time separator, the suffix parses as a whole ISO
+/// offset token, and the prefix parses as a date on its own. Any
+/// other shape is `None` and the caller falls through unchanged.
+/// The qualifying `+` is the first sign after the date fields (a
+/// leading `+` on a signed year is not it) and the offset body
+/// after it is digits/colons alone: a second sign (`++05:30`,
+/// `+-05:30`) or trailing junk after the offset (`+05:30+`,
+/// `+05:30Z`) is malformed input PostgreSQL refuses, not an
+/// offset glued to a longer prefix.
+fn parse_date_attached_offset_ns(text: &str) -> Option<i64> {
+    let t = text.trim();
+    if t.bytes()
+        .any(|b| b == b' ' || b == b'T' || b.is_ascii_whitespace())
+    {
+        return None;
+    }
+    let i = t
+        .bytes()
+        .enumerate()
+        .skip(1)
+        .find(|(_, b)| *b == b'+')
+        .map(|(i, _)| i)?;
+    let body = &t[i + 1..];
+    if body.is_empty() || body.bytes().any(|b| !b.is_ascii_digit() && b != b':') {
+        return None;
+    }
+    let off_ns = parse_iso_offset_token_ns(&t[i..])?;
+    let wall = parse_timestamp_ns(&t[..i]).ok()?;
+    Some(wall.saturating_sub(off_ns))
+}
+
 pub(crate) fn parse_timestamptz_ns(text: &str, zone: crate::sql::tz::Zone) -> Result<i64> {
+    if let Some(ns) = parse_timestamptz_fast(text, &zone) {
+        return Ok(ns);
+    }
+    if let Some(ns) = parse_date_attached_offset_ns(text) {
+        return Ok(ns);
+    }
+    let trimmed = text.trim();
+    // attached-offset fast path,
+    // classifier single-pass: text COPY and multi-row VALUES
+    // literals carry the offset attached to the time
+    // (`... 12:00:00+00`). When an explicit offset is present and
+    // the last whitespace token is not a standalone designator
+    // (does not start with `+`/`-`, not `Z`/`z`), the token scan
+    // below can only fall through to `parse_timestamp_ns(text)` —
+    // take it directly. Standalone tokens (`...+05:30`, `... Z`,
+    // `... PST`, `... BC`) keep the full scan below unchanged.
+    if attached_offset_fast(text) {
+        return parse_timestamp_ns(text);
+    }
+    if let Some(sp) = trimmed.rfind(|c: char| c.is_whitespace()) {
+        let (head, tok) = (&trimmed[..sp], trimmed[sp..].trim_start());
+        if !head.is_empty() && !tok.is_empty() {
+            if tok.eq_ignore_ascii_case("BC") {
+                return Err(Error::TypeError(format!(
+                    "timestamp out of range: {trimmed:?} (supported range is 1677-09-21 00:12:43.145224193 to 2262-04-11 23:47:16.854775807)"
+                )));
+            }
+            if let Some(off_ns) = parse_iso_offset_token_ns(tok) {
+                if let Ok(wall) = parse_timestamp_ns(head) {
+                    return Ok(wall.saturating_sub(off_ns));
+                }
+            } else if tok == "Z" || tok == "z" {
+                if let Ok(wall) = parse_timestamp_ns(head) {
+                    return Ok(wall);
+                }
+            } else if (tok.as_bytes()[0].is_ascii_alphabetic() || tok.starts_with('<'))
+                && !text_has_zone_offset(head)
+            {
+                if let Ok(wall) = parse_timestamp_ns(head) {
+                    let z = crate::sql::tz::parse_zone_explicit(tok)?;
+                    return Ok(z.wall_to_utc(wall));
+                }
+            }
+        }
+    }
     if text_has_zone_offset(text) {
         return parse_timestamp_ns(text);
     }
@@ -2342,7 +2720,7 @@ pub(crate) fn pg_days_to_date_ns(days: i32) -> Result<i64> {
 /// `date_trunc(unit, ts)` (UTC) with PostgreSQL semantics for
 /// `second`/`minute`/`hour`/`day`/`week`/`month`/`quarter`/`year`
 /// (plurals accepted, as in PG).  `week` truncates to Monday of the
-/// ISO week (PG `date_trunc('week', ...)`), `quarter` to the first
+/// ISO week (PG `date_trunc('week',...)`), `quarter` to the first
 /// day of the calendar quarter.
 pub(crate) fn date_trunc_ns(unit: &str, ns: i64) -> Result<i64> {
     let unit = unit.trim().to_ascii_lowercase();
@@ -2406,9 +2784,9 @@ pub(crate) enum ExtractPart {
     Hour,
     Minute,
     Second,
-    /// PostgreSQL `dow`: Sunday = 0 .. Saturday = 6.
+    /// PostgreSQL `dow`: Sunday = 0.. Saturday = 6.
     Dow,
-    /// PostgreSQL `isodow`: Monday = 1 .. Sunday = 7.
+    /// PostgreSQL `isodow`: Monday = 1.. Sunday = 7.
     IsoDow,
     /// Day of year, 1-based.
     Doy,
@@ -2423,20 +2801,34 @@ pub(crate) enum ExtractPart {
     Milliseconds,
     /// The seconds field times 1 000 000, as PostgreSQL.
     Microseconds,
-    /// `year / 10` (truncating), as PostgreSQL.
+    /// `floor(astronomical_year / 10)`, as PostgreSQL.
     Decade,
-    /// `(year-1)/100+1` for positive years, as PostgreSQL.
+    /// Calendar century of the astronomical year, as PostgreSQL:
+    /// `(y-1)/100+1` for `y > 0`, `floor((y-1)/100)` otherwise.
     Century,
-    /// `(year-1)/1000+1` for positive years, as PostgreSQL.
+    /// Calendar millennium, analogous to [`ExtractPart::Century`].
     Millennium,
 }
 
+/// PostgreSQL display year for an astronomical year: years ≤ 0 are
+/// BC, so astronomical −43 displays as −44 (44 BC), 0 as −1 (1 BC).
 #[inline]
-fn century_of(year: i64) -> i64 {
+pub(crate) fn display_year_of(astro_year: i64) -> i64 {
+    if astro_year <= 0 {
+        astro_year - 1
+    } else {
+        astro_year
+    }
+}
+
+#[inline]
+pub(crate) fn century_of(year: i64) -> i64 {
+    // `year` is the astronomical year (0 = 1 BC). Oracle-verified
+    // 1 BC → −1, 100 BC → −1, 101 BC → −2.
     if year > 0 {
         (year - 1) / 100 + 1
     } else {
-        year / 100
+        (year - 1).div_euclid(100)
     }
 }
 
@@ -2445,8 +2837,90 @@ fn millennium_of(year: i64) -> i64 {
     if year > 0 {
         (year - 1) / 1000 + 1
     } else {
-        year / 1000
+        (year - 1).div_euclid(1000)
     }
+}
+
+/// PostgreSQL `extract(julian …)`: days since the Julian epoch
+/// with the day starting at midnight — for unix day `d`
+/// and within-day fraction `f`, `d + 2440588 + f`. Applied to the
+/// wall-clock reading for timestamptz (session zone), to the naive
+/// reading for timestamp/date.
+pub(crate) fn pg_julian(ns: i64) -> f64 {
+    ns.div_euclid(NS_PER_DAY) as f64
+        + 2_440_588.0
+        + ns.rem_euclid(NS_PER_DAY) as f64 / NS_PER_DAY as f64
+}
+
+/// Exact PostgreSQL `extract(julian FROM...)` numeric result.
+///
+/// PostgreSQL computes `numeric_add(date2j, numeric_div(time_usec,
+/// 86400000000))` where `select_div_scale` uses base-10000 digit
+/// groups and at least 16 significant digits. Reproduce that scale
+/// and rounding directly so the displayed numeric has the same
+/// fractional digits as PG 18 (28 for midnight, 20 or 24 depending
+/// on the leading digit of the time field). `date_only` returns the
+/// bare integer day (dscale 0), matching `extract(julian FROM date)`.
+pub(crate) fn pg_julian_numeric(ns: i64, date_only: bool) -> Decimal {
+    let day = ns.div_euclid(NS_PER_DAY) + 2_440_588;
+    if date_only {
+        return Decimal::from_i128(i128::from(day));
+    }
+    // PostgreSQL TIMESTAMP stores microseconds; the time-of-day
+    // numerator is the positive microsecond count within the day.
+    let rem_ns = ns.rem_euclid(NS_PER_DAY);
+    let time_usec = (rem_ns / 1_000) as i128;
+    const DENOM: i128 = 86_400_000_000; // SECS_PER_DAY * 1_000_000
+                                        // Base-10000 weight/first digit of the denominator 86400000000
+                                        // is weight 2, first digit 864. For the numerator, derive the
+                                        // leading group from its decimal digit count.
+    let digits = if time_usec == 0 {
+        0usize
+    } else {
+        time_usec.to_string().len()
+    };
+    let (weight1, firstdigit1) = if digits == 0 {
+        (0i32, 0i128)
+    } else {
+        let w = ((digits - 1) / 4) as i32;
+        let lead_len = (digits - 1) % 4 + 1;
+        let scale = 10i128.pow((digits - lead_len) as u32);
+        (w, time_usec / scale)
+    };
+    let mut qweight = weight1 - 2;
+    if firstdigit1 <= 864 {
+        qweight -= 1;
+    }
+    let rscale = (16 - qweight * 4).clamp(0, 28) as usize;
+    // Long division of time_usec / DENOM to rscale fractional digits,
+    // rounded half away from zero (PG numeric division rounding).
+    let mut rem = time_usec;
+    let mut frac: Vec<u8> = Vec::with_capacity(rscale);
+    for _ in 0..rscale {
+        rem *= 10;
+        let d = (rem / DENOM) as u8;
+        rem %= DENOM;
+        frac.push(b'0' + d);
+    }
+    let mut int_day = day;
+    if rem * 2 >= DENOM {
+        let mut carry = true;
+        for b in frac.iter_mut().rev() {
+            if *b == b'9' {
+                *b = b'0';
+            } else {
+                *b += 1;
+                carry = false;
+                break;
+            }
+        }
+        if carry {
+            int_day += 1;
+        }
+    }
+    let frac_str = std::str::from_utf8(&frac).unwrap_or("0");
+    let text = format!("{int_day}.{frac_str}");
+    Decimal::parse(&text).unwrap_or_else(|_| Decimal::from_i128(i128::from(int_day)))
 }
 
 impl ExtractPart {
@@ -2507,7 +2981,8 @@ impl ExtractPart {
     #[inline]
     pub(crate) fn apply(self, ns: i64) -> i64 {
         match self {
-            ExtractPart::Year => split_ns(ns).0,
+            // PG `year` is the *display* year (44 BC → −44).
+            ExtractPart::Year => display_year_of(split_ns(ns).0),
             ExtractPart::Month => i64::from(split_ns(ns).1),
             ExtractPart::Day => i64::from(split_ns(ns).2),
             ExtractPart::Hour | ExtractPart::Minute | ExtractPart::Second => {
@@ -2534,7 +3009,7 @@ impl ExtractPart {
                 let thursday = days + 3 - dow_mon;
                 let iso_year = civil_from_days(thursday).0;
                 if self == ExtractPart::IsoYear {
-                    iso_year
+                    display_year_of(iso_year)
                 } else {
                     // ISO week from day-of-year and ISO weekday:
                     // (doy - isodow + 10) / 7.  Dec 28 is always in the
@@ -2559,7 +3034,9 @@ impl ExtractPart {
             ExtractPart::Quarter => (i64::from(split_ns(ns).1) - 1) / 3 + 1,
             ExtractPart::Milliseconds => ns.rem_euclid(60 * NS_PER_SECOND) / 1_000_000,
             ExtractPart::Microseconds => ns.rem_euclid(60 * NS_PER_SECOND) / 1_000,
-            ExtractPart::Decade => split_ns(ns).0 / 10,
+            // floor division on the astronomical year:
+            // 1 BC (astro 0) → 0, 9 BC (astro −8) → −1, 44 BC → −5.
+            ExtractPart::Decade => split_ns(ns).0.div_euclid(10),
             ExtractPart::Century => century_of(split_ns(ns).0),
             ExtractPart::Millennium => millennium_of(split_ns(ns).0),
         }
@@ -2582,6 +3059,172 @@ impl ExtractPart {
 pub(crate) fn extract_part_ns(part: &str, ns: i64) -> Result<i64> {
     let part = ExtractPart::parse(part).map_err(Error::Unsupported)?;
     Ok(part.apply(ns))
+}
+
+/// Reject temporal casts PostgreSQL does not define (`pg_cast`, oracle
+/// 18.7). Casts to `text` (I/O) and everything not involving a temporal
+/// source are outside this matrix and stay permitted. An illegal cast
+/// is `cannot_coerce` (42846) in PostgreSQL.
+pub(crate) fn validate_temporal_cast(from: SqlType, to: SqlType) -> Result<()> {
+    let temporal = |t: SqlType| {
+        matches!(
+            t,
+            SqlType::Date
+                | SqlType::Time
+                | SqlType::Timestamp
+                | SqlType::TimestampTz
+                | SqlType::Interval
+        )
+    };
+    if !temporal(from) || to == SqlType::Text || to == SqlType::Null || from == SqlType::Null {
+        return Ok(());
+    }
+    let allowed = match from {
+        SqlType::Date => matches!(
+            to,
+            SqlType::Timestamp | SqlType::TimestampTz | SqlType::Date
+        ),
+        SqlType::Time => matches!(to, SqlType::Interval | SqlType::Time),
+        SqlType::Timestamp => matches!(
+            to,
+            SqlType::Date | SqlType::Time | SqlType::TimestampTz | SqlType::Timestamp
+        ),
+        SqlType::TimestampTz => matches!(
+            to,
+            SqlType::Date | SqlType::Time | SqlType::Timestamp | SqlType::TimestampTz
+        ),
+        SqlType::Interval => matches!(to, SqlType::Time | SqlType::Interval),
+        _ => true,
+    };
+    if allowed {
+        Ok(())
+    } else {
+        Err(Error::TypeError(format!(
+            "cannot cast type {} to {}",
+            pg_temporal_type_name(from),
+            pg_temporal_type_name(to)
+        )))
+    }
+}
+
+/// The PostgreSQL display name of the source type in an `extract`
+/// "unit not supported for type" error (oracle 18.7).
+pub(crate) fn pg_temporal_type_name(ty: SqlType) -> &'static str {
+    match ty {
+        SqlType::Timestamp => "timestamp without time zone",
+        SqlType::TimestampTz => "timestamp with time zone",
+        SqlType::Date => "date",
+        SqlType::Time => "time without time zone",
+        SqlType::Interval => "interval",
+        _ => "unknown",
+    }
+}
+
+/// Validate an `extract`/`date_part` field against its source type using
+/// PostgreSQL 18's full field×type matrix (oracle-verified on PG 18.7).
+///
+/// * timestamp / timestamptz: every calendar and time field; `timezone*`
+///   only on timestamptz.
+/// * date: calendar fields + `epoch` + `julian`, never clock fields or
+///   `timezone*`.
+/// * time: only clock fields (`hour`…`microsecond`) + `epoch`.
+/// * interval: symbolic date/time fields + `epoch` + `week` (which PG
+///   defines as 0), but no `doy`/`dow`/`isodow`/`isoyear`/`julian`/`timezone*`.
+///
+/// An unsupported combination is a `feature_not_supported` (0A000) in
+/// PostgreSQL; the engine's `Error::Unsupported` maps to that SQLSTATE.
+pub(crate) fn validate_extract_unit(field: &str, ty: SqlType, date_part: bool) -> Result<()> {
+    let f = field.trim().to_ascii_lowercase();
+    let time_field = matches!(
+        f.as_str(),
+        "hour"
+            | "hours"
+            | "minute"
+            | "minutes"
+            | "second"
+            | "seconds"
+            | "millisecond"
+            | "milliseconds"
+            | "microsecond"
+            | "microseconds"
+    );
+    let tz_field = matches!(
+        f.as_str(),
+        "timezone" | "timezone_hour" | "timezone_hours" | "timezone_minute" | "timezone_minutes"
+    );
+    let calendar_field = matches!(
+        f.as_str(),
+        "year"
+            | "years"
+            | "month"
+            | "months"
+            | "day"
+            | "days"
+            | "quarter"
+            | "quarters"
+            | "week"
+            | "weeks"
+            | "doy"
+            | "dow"
+            | "isodow"
+            | "isoyear"
+            | "decade"
+            | "decades"
+            | "century"
+            | "centuries"
+            | "millennium"
+            | "millennia"
+    );
+    // Only validate *recognised* PostgreSQL temporal fields. A completely
+    // unknown field (e.g. "fortnight") is rejected downstream by the
+    // existing `extract part` path, whose error text existing tests rely
+    // on; is about fields PG recognises but disallows for a type.
+    let known = time_field || tz_field || calendar_field || f == "julian" || f == "epoch";
+    if !known {
+        return Ok(());
+    }
+    let ok = match ty {
+        SqlType::TimestampTz => {
+            time_field || tz_field || calendar_field || f == "julian" || f == "epoch"
+        }
+        SqlType::Timestamp => time_field || calendar_field || f == "julian" || f == "epoch",
+        // `date_part(text, date)` is more permissive than
+        // `extract(field FROM date)`: PG returns 0 for clock fields on a
+        // DATE through the function form (oracle 18.7), while EXTRACT
+        // rejects them with 0A000.
+        SqlType::Date => {
+            calendar_field || f == "julian" || f == "epoch" || (date_part && time_field)
+        }
+        SqlType::Time => time_field || f == "epoch",
+        SqlType::Interval => time_field || calendar_field || f == "epoch",
+        _ => false,
+    };
+    // Interval rejects the purely-calendar day-of-year/weekday fields and
+    // `julian`/`timezone*` even though it accepts year/month/day/quarter.
+    let ok = ok
+        && !(ty == SqlType::Interval
+            && matches!(
+                f.as_str(),
+                "doy"
+                    | "dow"
+                    | "isodow"
+                    | "isoyear"
+                    | "julian"
+                    | "timezone"
+                    | "timezone_hour"
+                    | "timezone_hours"
+                    | "timezone_minute"
+                    | "timezone_minutes"
+            ));
+    if ok {
+        Ok(())
+    } else {
+        Err(Error::Unsupported(format!(
+            "unit {:?} not supported for type {}",
+            field.trim(),
+            pg_temporal_type_name(ty)
+        )))
+    }
 }
 
 /// Current time as ns since the Unix epoch.
@@ -2855,7 +3498,7 @@ mod tests {
         ]);
         assert_eq!(col, text_col);
         assert_eq!(text_col, col);
-        // ...and a differing text breaks equality.
+        //...and a differing text breaks equality.
         let other_text = ResultColumn::Text(vec![
             Some("AAA".to_string()),
             Some("CCC".to_string()),
@@ -3064,6 +3707,585 @@ mod tests {
                 other => panic!("expected Unsupported, got {other:?}"),
             }
             assert_eq!(ExtractPart::parse(field).unwrap_err(), want);
+        }
+    }
+
+    /// the attached-offset fast path must agree with the
+    /// spaced-token path and with pristine main's offset-first check
+    /// for every explicit-offset shape; offset-less text still reads
+    /// in the supplied zone; BC still refuses. A drive-by failure of
+    /// any arm here was the shape of the COPY/INSERT
+    /// regressions.
+    #[test]
+    fn parse_timestamptz_attached_offset_paths() {
+        let zone = crate::sql::tz::Zone::utc();
+        let wall = parse_timestamp_ns("2024-06-15 12:00:00").expect("parse");
+        for text in [
+            "2024-06-15 12:00:00+00",
+            "2024-06-15 12:00:00Z",
+            "2024-06-15 12:00:00 +00",
+            "2024-06-15 12:00:00 +0000",
+            "2024-06-15 12:00:00 +00:00",
+        ] {
+            assert_eq!(
+                parse_timestamptz_ns(text, zone.clone()).expect(text),
+                wall,
+                "{text}"
+            );
+        }
+        let expect = wall - (5 * 3600 + 1800) * NS_PER_SECOND;
+        assert_eq!(
+            parse_timestamptz_ns("2024-06-15 12:00:00+05:30", zone.clone()).expect("attached"),
+            expect
+        );
+        assert_eq!(
+            parse_timestamptz_ns("2024-06-15 12:00:00 +05:30", zone.clone()).expect("spaced"),
+            expect
+        );
+        let ny = crate::sql::tz::parse_zone("America/New_York").expect("zone");
+        assert_eq!(
+            parse_timestamptz_ns("2024-06-15 12:00:00", ny).expect("offset-less"),
+            wall + 4 * 3600 * NS_PER_SECOND,
+            "offset-less June wall reads in EDT"
+        );
+        assert!(parse_timestamptz_ns("2024-01-01 12:00:00+00 BC", zone.clone()).is_err());
+        assert!(parse_timestamptz_ns("2024-01-01 12:00:00 BC", zone).is_err());
+    }
+
+    /// A date-only timestamptz text carries no offset designator:
+    /// PostgreSQL reads it as midnight in the session zone (oracle
+    /// PG 18.7, `SET TIME ZONE x; SELECT 'D'::timestamptz` gives the
+    /// midnight wall time with x's offset at that instant). The
+    /// offsets below were read off that oracle. Trailing/leading
+    /// spaces and single-digit month/day forms read the same way.
+    #[test]
+    fn parse_timestamptz_date_only_reads_in_session_zone() {
+        // (session zone, date, offset seconds east at local midnight)
+        let cases: [(&str, &str, i64); 14] = [
+            ("America/New_York", "2024-03-10", -5 * 3600),
+            ("America/New_York", "2024-11-03", -4 * 3600),
+            ("America/New_York", "2024-06-15", -4 * 3600),
+            ("Asia/Kolkata", "2024-03-10", 5 * 3600 + 1800),
+            ("Asia/Kathmandu", "2024-03-10", 5 * 3600 + 2700),
+            ("Europe/London", "2024-03-31", 0),
+            ("Europe/London", "2024-04-15", 3600),
+            ("Australia/Lord_Howe", "2024-04-07", 11 * 3600),
+            ("Australia/Lord_Howe", "2024-10-06", 10 * 3600 + 1800),
+            ("Pacific/Chatham", "2024-04-07", 13 * 3600 + 2700),
+            ("Pacific/Chatham", "2024-09-29", 12 * 3600 + 2700),
+            ("Etc/GMT+5", "2024-03-10", -5 * 3600),
+            ("Etc/GMT-8", "2024-03-10", 8 * 3600),
+            ("UTC", "2024-03-10", 0),
+        ];
+        let mut checked = 0u64;
+        for &(zname, date, offset_s) in &cases {
+            let zone = crate::sql::tz::parse_zone(zname).expect("zone");
+            let wall = parse_timestamp_ns(date).expect("date wall");
+            let want = wall - offset_s * NS_PER_SECOND;
+            assert_eq!(
+                i64::from(zone.offset_at(want)),
+                offset_s,
+                "oracle offset table stale for {zname} {date}"
+            );
+            let (y, m, d) = (&date[0..4], &date[5..7], &date[8..10]);
+            let md = m.trim_start_matches('0');
+            let dd = d.trim_start_matches('0');
+            for text in [
+                date.to_string(),
+                format!("{date} "),
+                format!("  {date}  "),
+                format!("{y}-{md}-{dd}"),
+            ] {
+                assert_eq!(
+                    parse_timestamptz_ns(&text, zone.clone()).expect(&text),
+                    want,
+                    "{zname} {text:?} must be session-zone midnight"
+                );
+                checked += 1;
+            }
+        }
+        // Genuine designators on a date-only text still win over the
+        // session zone: attached `+` offsets, spaced offsets, `Z`,
+        // UTC/GMT names, and spaced named zones (fixed, IANA and
+        // POSIX-signed), all as PostgreSQL 18.7 reads them.
+        let ny = crate::sql::tz::parse_zone("America/New_York").expect("ny");
+        let midnight = parse_timestamp_ns("2024-03-10").expect("wall");
+        let h = NS_PER_SECOND;
+        for (text, want) in [
+            ("2024-03-10+05:30", midnight - (5 * 3600 + 1800) * h),
+            ("2024-03-10+05", midnight - 5 * 3600 * h),
+            ("2024-03-10+0530", midnight - (5 * 3600 + 1800) * h),
+            ("2024-3-1+05:30", {
+                let w = parse_timestamp_ns("2024-03-01").expect("wall");
+                w - (5 * 3600 + 1800) * h
+            }),
+            ("2024-03-10 +05:30", midnight - (5 * 3600 + 1800) * h),
+            ("2024-03-10Z", midnight),
+            ("2024-03-10 UTC", midnight),
+            ("2024-03-10 GMT", midnight),
+            ("2024-03-10 PST", midnight + 8 * 3600 * h),
+            ("2024-03-10 America/New_York", midnight + 5 * 3600 * h),
+            // POSIX sign: UTC+3 is UTC-03, Etc/GMT+5 is UTC-05.
+            ("2024-03-10 UTC+3", midnight + 3 * 3600 * h),
+            ("2024-03-10 Etc/GMT+5", midnight + 5 * 3600 * h),
+            ("2024-03-10 12:00:00 UTC+3", {
+                let w = parse_timestamp_ns("2024-03-10 12:00:00").expect("wall");
+                w + 3 * 3600 * h
+            }),
+        ] {
+            assert_eq!(
+                parse_timestamptz_ns(text, ny.clone()).expect(text),
+                want,
+                "{text:?}"
+            );
+            checked += 1;
+        }
+        // A `-` glued to the date is not an offset designator in
+        // PostgreSQL (invalid input syntax); keep refusing it, and
+        // keep refusing impossible dates and BC.
+        for text in [
+            "2024-03-10-05:30",
+            "2024-02-30",
+            "2024-03-10 BC",
+            "2024-03-10 12:00:00 <-03>3",
+        ] {
+            assert!(parse_timestamptz_ns(text, ny.clone()).is_err(), "{text}");
+            checked += 1;
+        }
+        assert!(checked >= 70, "checked={checked}");
+    }
+
+    /// Malformed offsets glued onto a date-only text are refused,
+    /// as PostgreSQL 18.7 refuses them (22007; `+05+30` is 22009
+    /// there — asserted error-only here): a doubled or mixed sign
+    /// (`++05:30`, `+-05:30`, `+ +05:30`), a sign or `Z` after the
+    /// offset, and trailing junk. Expected results are the
+    /// oracle's (`probe_pg_forms.py` on PG 18.7), not this
+    /// parser's reference. Genuine attached offsets still read
+    /// midnight at the stated offset in every session zone.
+    #[test]
+    fn parse_timestamptz_malformed_date_attached_offset_rejected() {
+        let zones = ["UTC", "America/New_York", "Asia/Kolkata"]
+            .map(|z| crate::sql::tz::parse_zone(z).expect("zone"));
+        let midnight = parse_timestamp_ns("2024-03-10").expect("wall");
+        let h = NS_PER_SECOND;
+        let mut checked = 0u64;
+        // (malformed text, PG verdict: all refuse)
+        for text in [
+            "2024-03-10++05:30",
+            "2024-03-10++05",
+            "2024-03-10++0530",
+            "2024-03-10++5:30",
+            "2024-03-10+-05:30",
+            "2024-03-10+ +05:30",
+            "2024-03-10+05:30+",
+            "2024-03-10+0530+",
+            "2024-03-10+05:30Z",
+            "2024-03-10+05:30z",
+            "2024-03-10+05:30x",
+            "2024-03-10+05:30:00Z",
+            "2024-03-10+05:30:00+00",
+            "2024-03-10+05+30",
+            "2024-03-10-05:30",
+        ] {
+            assert_eq!(
+                parse_date_attached_offset_ns(text),
+                None,
+                "{text:?} must not qualify as date-attached offset"
+            );
+            for zone in &zones {
+                assert!(
+                    parse_timestamptz_ns(text, zone.clone()).is_err(),
+                    "{text:?} must be refused"
+                );
+                checked += 1;
+            }
+        }
+        // Genuine designators: PG accepts these, midnight at the
+        // stated offset regardless of session zone.
+        for (text, off_s) in [
+            ("2024-03-10+05:30", 5 * 3600 + 1800),
+            ("2024-03-10+05", 5 * 3600),
+            ("2024-03-10+0530", 5 * 3600 + 1800),
+            ("2024-03-10+5:30", 5 * 3600 + 1800),
+            ("2024-03-10+05:30:00", 5 * 3600 + 1800),
+            ("2024-03-10+05:30:30", 5 * 3600 + 1830),
+        ] {
+            let want = midnight - off_s * h;
+            assert_eq!(
+                parse_date_attached_offset_ns(text),
+                Some(want),
+                "{text:?} helper"
+            );
+            for zone in &zones {
+                assert_eq!(
+                    parse_timestamptz_ns(text, zone.clone()).expect(text),
+                    want,
+                    "{text:?}"
+                );
+                checked += 1;
+            }
+        }
+        // Fast path (datetime shapes): genuine offsets parse;
+        // malformed fast shapes are refused by the fast parser
+        // itself. (The general wall parser's handling of a
+        // doubled sign after a time field is pre-existing main
+        // behaviour, out of scope here.)
+        let utc = crate::sql::tz::Zone::utc();
+        for text in ["2024-03-10 12:00:00+05:30", "2024-03-10T12:00:00+05:30"] {
+            assert!(
+                parse_timestamptz_fast(text, &utc).is_some(),
+                "fast path must take {text:?}"
+            );
+            checked += 1;
+        }
+        for text in [
+            "2024-03-10 12:00:00++05:30",
+            "2024-03-10 12:00:00+05:30+",
+            "2024-03-10 12:00:00+05:30Z",
+            "2024-03-10T12:00:00++05:30",
+        ] {
+            assert!(
+                parse_timestamptz_fast(text, &utc).is_none(),
+                "fast path must refuse {text:?}"
+            );
+            checked += 1;
+        }
+        assert!(checked >= 60, "checked={checked}");
+    }
+
+    /// the single-pass classifier must be decision-identical
+    /// to the two-scan fast path + slow scan on 200k generated
+    /// timestamp strings (all shapes) across four zones: same ns
+    /// or same error. The reference below is the body verbatim.
+    #[test]
+    fn parse_timestamptz_fuzz_vs_old() {
+        use crate::sql::tz::Zone;
+        fn old_parse(text: &str, zone: Zone) -> Result<i64> {
+            // Reference semantics are PostgreSQL's, verified against
+            // the 18.7 oracle (not the pre-fix branch behaviour):
+            // date-attached `+` offsets and alphabetic named-zone
+            // tokens go through their dedicated arms below.
+            if let Some(ns) = parse_date_attached_offset_ns(text) {
+                return Ok(ns);
+            }
+            let trimmed = text.trim();
+            if text_has_zone_offset(trimmed) {
+                match trimmed.rfind(|c: char| c.is_whitespace()) {
+                    Some(sp) => {
+                        let tok = trimmed[sp..].trim_start();
+                        if !(tok.starts_with(['+', '-'])
+                            || tok.eq_ignore_ascii_case("z")
+                            || tok.chars().next().is_some_and(|c| c.is_alphabetic()))
+                        {
+                            return parse_timestamp_ns(text);
+                        }
+                    }
+                    None => return parse_timestamp_ns(text),
+                }
+            }
+            if let Some(sp) = trimmed.rfind(|c: char| c.is_whitespace()) {
+                let (head, tok) = (&trimmed[..sp], trimmed[sp..].trim_start());
+                if !head.is_empty() && !tok.is_empty() {
+                    if tok.eq_ignore_ascii_case("BC") {
+                        return Err(Error::TypeError(format!(
+                            "timestamp out of range: {trimmed:?} (supported range is 1677-09-21 00:12:43.145224193 to 2262-04-11 23:47:16.854775807)"
+                        )));
+                    }
+                    if let Some(off_ns) = parse_iso_offset_token_ns(tok) {
+                        if let Ok(wall) = parse_timestamp_ns(head) {
+                            return Ok(wall.saturating_sub(off_ns));
+                        }
+                    } else if tok == "Z" || tok == "z" {
+                        if let Ok(wall) = parse_timestamp_ns(head) {
+                            return Ok(wall);
+                        }
+                    } else if (tok.as_bytes()[0].is_ascii_alphabetic() || tok.starts_with('<'))
+                        && !text_has_zone_offset(head)
+                    {
+                        if let Ok(wall) = parse_timestamp_ns(head) {
+                            let z = crate::sql::tz::parse_zone_explicit(tok)?;
+                            return Ok(z.wall_to_utc(wall));
+                        }
+                    }
+                }
+            }
+            if text_has_zone_offset(text) {
+                return parse_timestamp_ns(text);
+            }
+            let wall = parse_timestamp_ns(text)?;
+            Ok(zone.wall_to_utc(wall))
+        }
+        struct Lcg(u64);
+        impl Lcg {
+            fn next(&mut self) -> u64 {
+                let mut x = self.0;
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                self.0 = x;
+                x
+            }
+            fn pick<'a, T>(&mut self, xs: &'a [T]) -> &'a T {
+                &xs[(self.next() % xs.len() as u64) as usize]
+            }
+        }
+        let zones = [
+            Zone::utc(),
+            crate::sql::tz::parse_zone("America/New_York").expect("ny"),
+            crate::sql::tz::parse_zone("Asia/Kathmandu").expect("ktm"),
+            crate::sql::tz::parse_zone("+05:30").expect("pos"),
+        ];
+        let years = [
+            0i64, 1, 999, 1677, 1678, 1900, 1969, 1999, 2023, 2024, 2025, 2262, 2263, 9999,
+        ];
+        let offs = [
+            "+00",
+            "-05:30",
+            "+05:30",
+            "Z",
+            "z",
+            "+0000",
+            "-0500",
+            "+14:00",
+            "-12",
+            "+5",
+            "",
+            "+25:00",
+            "+24:00",
+            "+23:60",
+            "+00:00:60",
+            "+00:00:00",
+            "+23:59:59",
+            "-00:30",
+            "+000",
+            "+00:",
+            "+:00",
+        ];
+        let toks = [
+            "UTC",
+            "PST",
+            "EST",
+            "GMT",
+            "America/New_York",
+            "Asia/Tokyo",
+            "UTC+3",
+            "<-03>3",
+            "XYZ",
+            "BC",
+            "AD",
+            "UTC-3",
+        ];
+        let garbage = "0123456789-:TZz+/. abcXYZ<>PSTBC\t";
+        let gchars: Vec<char> = garbage.chars().collect();
+        let mut lcg = Lcg(0x9E37_79B9_7F4A_7C15);
+        let mut cases = 0u64;
+        for i in 0..200_000u64 {
+            let y = *lcg.pick(&years);
+            let mo = lcg.next() % 15;
+            let d = lcg.next() % 33;
+            let h = lcg.next() % 26;
+            let mi = lcg.next() % 61;
+            let s = lcg.next() % 62;
+            let sep = if lcg.next().is_multiple_of(4) {
+                'T'
+            } else {
+                ' '
+            };
+            let frac = if lcg.next().is_multiple_of(3) {
+                format!(".{:09}", lcg.next() % 1_000_000_000)
+            } else {
+                String::new()
+            };
+            let core = format!("{y:04}-{mo:02}-{d:02}{sep}{h:02}:{mi:02}:{s:02}{frac}");
+            let text = match lcg.next() % 15 {
+                0 => format!("{core}{}", lcg.pick(&offs)),
+                1 => format!("{core} {}", lcg.pick(&offs)),
+                2 => format!("{core} {}", lcg.pick(&toks)),
+                3 => {
+                    if lcg.next().is_multiple_of(2) {
+                        format!("  {core}  ")
+                    } else {
+                        core
+                    }
+                }
+                4 => format!("{y:04}-{mo:02}-{d:02}"),
+                5 => format!("{core} {}", lcg.pick(&["X", "+", "-", ".", "UTC+3x", "Zz"])),
+                6 => {
+                    let len = 1 + (lcg.next() % 28) as usize;
+                    (0..len)
+                        .map(|_| gchars[(lcg.next() % gchars.len() as u64) as usize])
+                        .collect()
+                }
+                7 => format!("{core}{}", lcg.pick(&offs)),
+                8 => format!("{core} {} {}", lcg.pick(&offs), lcg.pick(&toks)),
+                9 => format!("{core}{} {}", lcg.pick(&offs), lcg.pick(&toks)),
+                // Date-only shapes the identity reference used to
+                // share with the fast path only by construction:
+                // trailing-space dates, signed/2-digit years,
+                // offsets glued onto the date, and named zones
+                // (with signs inside the name) after the date.
+                10 => {
+                    let date = format!("{y:04}-{mo:02}-{d:02}");
+                    match lcg.next() % 3 {
+                        0 => format!("{date} "),
+                        1 => format!("  {date}"),
+                        _ => format!("{date}  "),
+                    }
+                }
+                11 => match lcg.next() % 3 {
+                    0 => format!("+{y:04}-{mo:02}-{d:02}"),
+                    1 => format!("-{y:04}-{mo:02}-{d:02}"),
+                    _ => format!("{:02}-{mo:02}-{d:02}", y.rem_euclid(100)),
+                },
+                12 => format!("{y:04}-{mo:02}-{d:02}{}", lcg.pick(&offs)),
+                13 => format!("{y:04}-{mo:02}-{d:02} {}", lcg.pick(&toks)),
+                // Malformed offsets glued onto the date: doubled
+                // or mixed signs, sign/Z after the offset,
+                // trailing junk. PostgreSQL refuses every one
+                // (oracle-verified; the directed test above pins
+                // the verdict, this arm pins fast/general agree).
+                _ => format!(
+                    "{y:04}-{mo:02}-{d:02}{}",
+                    lcg.pick(&[
+                        "++05:30",
+                        "+-05:30",
+                        "+ +05:30",
+                        "+05:30+",
+                        "+0530+",
+                        "+05:30Z",
+                        "+05:30x",
+                        "+05:30:00Z",
+                    ])
+                ),
+            };
+            let zone = &zones[(i % 4) as usize];
+            cases += 1;
+            let a = parse_timestamptz_ns(&text, zone.clone());
+            let b = old_parse(&text, zone.clone());
+            match (a, b) {
+                (Ok(x), Ok(y)) => assert_eq!(x, y, "ns mismatch for {text:?}"),
+                (Err(e1), Err(e2)) => {
+                    assert_eq!(
+                        format!("{e1:?}"),
+                        format!("{e2:?}"),
+                        "error mismatch for {text:?}"
+                    )
+                }
+                (a, b) => panic!("result kind mismatch for {text:?}: new={a:?} old={b:?}"),
+            }
+        }
+        assert_eq!(cases, 200_000);
+        // directed near-misses for the fast-path shape: leap
+        // validity, field ranges, offset forms/ranges, fraction
+        // truncation (>9 digits falls back), boundary years.
+        for text in [
+            "2024-02-29 12:00:00+00",
+            "2023-02-29 12:00:00+00",
+            "2024-02-30 12:00:00+00",
+            "2024-04-31 12:00:00Z",
+            "2024-01-01 24:00:00+00",
+            "2024-01-01 23:60:00+00",
+            "2024-01-01 23:59:60+00",
+            "2024-01-01 23:59:59+24:00",
+            "2024-01-01 23:59:59+23:59:59",
+            "2024-01-01 23:59:59+23:59:60",
+            "2024-01-01 23:59:59.1234567895+00",
+            "2024-01-01 23:59:59.123456789+05:30",
+            "2024-01-01T23:59:59-0000",
+            "2024-01-01 23:59:59+00:00:00",
+            "2024-01-01 23:59:59+0",
+            "2024-01-01 23:59:59+000",
+            "2024-01-01 23:59:59z",
+            "2024-01-01 23:59:59Zz",
+            "0000-01-01 00:00:00+00",
+            "1677-09-21 00:12:43.145224193+00",
+            "1677-09-21 00:12:43.145224192+00",
+            "2262-04-11 23:47:16.854775807+00",
+            "2262-04-11 23:47:16.854775808+00",
+            "9999-12-31 23:59:59+00",
+            "2024-01-01 12:00:00",
+            "2024-01-01T12:00:00",
+            " 2024-01-01 12:00:00+00 ",
+            "2024-01-01 12:00:00.000000001-05:30",
+            "2024-01-01 12:00:00+00 BC",
+            "2024-01-01 12:00:00 PST",
+            "2024-01-01 12:00:00 +00",
+            "2024-01-01t12:00:00+00",
+            "2024-1-01 12:00:00+00",
+            "2024-01-01 12:00:00.+00",
+            "2024-03-10",
+            "2024-03-10 ",
+            "2024-03-10+05:30",
+            "2024-03-10+05",
+            "2024-03-10-05:30",
+            "2024-03-10 PST",
+            "2024-03-10 UTC+3",
+            "2024-03-10 America/New_York",
+            "2024-03-10 Etc/GMT+5",
+            "+2024-03-10",
+            "24-03-10",
+            "2024-3-1+05:30",
+            "2024-03-10++05:30",
+            "2024-03-10++05",
+            "2024-03-10++0530",
+            "2024-03-10+-05:30",
+            "2024-03-10+ +05:30",
+            "2024-03-10+05:30+",
+            "2024-03-10+0530+",
+            "2024-03-10+05:30Z",
+            "2024-03-10+05:30x",
+            "2024-03-10+05:30:00",
+        ] {
+            for zone in &zones {
+                cases += 1;
+                let a = parse_timestamptz_ns(text, zone.clone());
+                let b = old_parse(text, zone.clone());
+                match (a, b) {
+                    (Ok(x), Ok(y)) => assert_eq!(x, y, "directed ns mismatch for {text:?}"),
+                    (Err(e1), Err(e2)) => assert_eq!(
+                        format!("{e1:?}"),
+                        format!("{e2:?}"),
+                        "directed error mismatch for {text:?}"
+                    ),
+                    (a, b) => {
+                        panic!("directed kind mismatch for {text:?}: new={a:?} old={b:?}")
+                    }
+                }
+            }
+        }
+        assert_eq!(cases, 200_000 + 56 * 4);
+    }
+
+    /// microbench (explicit run only): dominant-shape parse
+    /// cost, fast path vs the general parser main uses.
+    /// `cargo test --release --lib parse_timestamptz_microbench -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn parse_timestamptz_microbench() {
+        let zone = crate::sql::tz::Zone::utc();
+        let texts = [
+            "2024-06-15 12:00:00+00",
+            "2024-06-15 12:00:00.123456+05:30",
+            "2024-06-15 12:00:00Z",
+            "2024-06-15 12:00:00",
+        ];
+        for text in texts {
+            let n = 200_000u64;
+            let t0 = std::time::Instant::now();
+            let mut acc: i64 = 0;
+            for _ in 0..n {
+                acc ^= parse_timestamptz_ns(text, zone.clone()).expect("parse");
+            }
+            let fast_ns = t0.elapsed().as_nanos() as f64 / n as f64;
+            let t0 = std::time::Instant::now();
+            for _ in 0..n {
+                acc ^= parse_timestamp_ns(text).unwrap_or(0);
+            }
+            let gen_ns = t0.elapsed().as_nanos() as f64 / n as f64;
+            eprintln!(
+                "MICROBENCH {text:?} tstz_fast={fast_ns:.1}ns general={gen_ns:.1}ns acc={acc}"
+            );
         }
     }
 }

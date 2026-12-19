@@ -501,6 +501,18 @@ fn fused_cmp_pred<'a>(
         (Vector::Const(cv), _) => (&rv, cv, rev_cmp_local(op)),
         _ => return Ok(None),
     };
+    // a mixed TIMESTAMPTZ vs TIMESTAMP/DATE compare must not
+    // fuse into the raw-ns kernel below: the plain side is read in
+    // the session zone first (mirrors the `eval_tri`/`eval_binary`
+    // zoned skips). Declining makes the caller materialize the
+    // generic tri mask, which converts per row.
+    let mixed_temporal = (left.ty() == SqlType::TimestampTz
+        && matches!(right.ty(), SqlType::Timestamp | SqlType::Date))
+        || (right.ty() == SqlType::TimestampTz
+            && matches!(left.ty(), SqlType::Timestamp | SqlType::Date));
+    if mixed_temporal {
+        return Ok(None);
+    }
     Ok(match col_vec {
         Vector::FloatSlice(s) => {
             super::expr::const_f64_of(const_val).map(|c| FusedPred::CmpF64(s, c, eff_op))
@@ -2312,7 +2324,7 @@ fn wait_bg_seals(engine: &crate::Engine, table: &str, dates: &[Date]) -> Result<
 /// Canonical-coordinate reserve barrier (group commit × bg-seal): if a
 /// pending background seal of any touched partition will VACUUM
 /// tombstones, its publish shrinks that partition's physical row
-/// count, so it must land BEFORE this statement reserves `start_row`s
+/// count, so it must land BEFORE this statement reserves `start_row` s
 /// (the seed is read after the wait, and the pipeline counters were
 /// cleared by the seal-logging barrier). Non-vacuum seals leave the
 /// count unchanged and never block here, so a rollover burst into the
@@ -2403,7 +2415,7 @@ struct CompressPlan {
 /// compressed) is refused — it may still receive rows. The
 /// unqualified form skips an open newest day and covers every other
 /// eligible day. A newest day that is already closed (library
-/// `close_partition`, older WAL replay, ...) stays eligible, as do
+/// `close_partition`, older WAL replay,...) stays eligible, as do
 /// already-compressed days (idempotent no-ops, reported as 0 newly
 /// compressed). A live tombstone refuses unless the impending close
 /// itself seals-and-vacuums it (valid clustered seal column on an
@@ -3652,8 +3664,8 @@ fn validate_captured_update_patch(
 /// Revalidate the records buffered by a statement under capture before
 /// they are logged/applied as one `Batch` frame.
 ///
-/// The captured plan (layout descriptors, `snapshot_end`s, reserved
-/// `start_row`s and auto-seal epochs) was computed while other threads
+/// The captured plan (layout descriptors, `snapshot_end` s, reserved
+/// `start_row` s and auto-seal epochs) was computed while other threads
 /// could still publish a background seal/vacuum. Callers invoke this
 /// after `wait_layout_settled` under the transport's write gate/repl
 /// write lock, so any mismatch here means a layout event raced the
@@ -4129,9 +4141,10 @@ fn whole_partition_proof(
                 high,
                 negated: false,
             } if is_designated_column(inner, designated_idx) => {
+                let col_ty = designated_col_ty(inner);
                 let (Some(l), Some(h)) = (
-                    const_timestamp(low, dict, now_ns),
-                    const_timestamp(high, dict, now_ns),
+                    const_timestamp_for(low, col_ty, dict, now_ns),
+                    const_timestamp_for(high, col_ty, dict, now_ns),
                 ) else {
                     return false;
                 };
@@ -4346,10 +4359,10 @@ fn delete_scan_pool_for_statement() -> (Option<&'static rayon::ThreadPool>, bool
 }
 
 // ---------------------------------------------------------------------------
-// DELETE ... RETURNING support
+// DELETE... RETURNING support
 // ---------------------------------------------------------------------------
 
-/// Documented hard cap on the rows a single `DELETE ... RETURNING` may
+/// Documented hard cap on the rows a single `DELETE... RETURNING` may
 /// materialise. The deleted rows are captured column-wise from the
 /// statement snapshot before the commit marker so the result is exactly
 /// the rows this statement removes; a cap keeps that capture bounded. A
@@ -4995,7 +5008,7 @@ fn scan_staged_update_partition(
                 Some(v) => v.clone(),
                 None => slice_value_at(slice, row, dict, def),
             };
-            push_typed(&mut new_col, def, &RawScalar::from_value(&v))?;
+            push_typed(&mut new_col, def, &RawScalar::from_value_for_def(&v, def))?;
         }
         replacement[col_idx] = new_col;
     }
@@ -5035,7 +5048,11 @@ fn scan_staged_update_partition(
                     Some(v) => v.clone(),
                     None => slice_value_at(slice, p, dict, def),
                 };
-                push_typed(&mut captured[idx], def, &RawScalar::from_value(&v))?;
+                push_typed(
+                    &mut captured[idx],
+                    def,
+                    &RawScalar::from_value_for_def(&v, def),
+                )?;
             }
         }
         Some(captured)
@@ -5363,6 +5380,13 @@ fn execute_delete(
         let (scan_pool, gentle_scan) = delete_scan_pool_for_statement();
         let yield_between_chunks =
             gentle_scan || std::env::var("ESUYO_DELETE_YIELD").is_ok_and(|v| v == "1");
+        // capture the session zone HERE, on the executing
+        // thread. `scan_chunks` runs under `pool.install` (below) or
+        // on rayon workers; a capture inside it would read those
+        // threads' default UTC thread-local and silently evaluate
+        // mixed temporal compares in the wrong zone (mirrors the
+        // UPDATE scan at the execute_update pool install).
+        let zone = super::tz::current_zone();
         let scan_chunks = || -> Result<Vec<DeleteChunkHits>> {
             let scan_one = |task: &MutationTask<'_>| -> Result<DeleteChunkHits> {
                 check_token(cancel)?;
@@ -5427,16 +5451,13 @@ fn execute_delete(
             if seq_sensitive {
                 tasks.iter().map(scan_one).collect()
             } else {
-                {
-                    let zone = super::tz::current_zone();
-                    tasks
-                        .par_iter()
-                        .map(|t| {
-                            let _zone_guard = super::tz::enter_zone_value(zone);
-                            scan_one(t)
-                        })
-                        .collect()
-                }
+                tasks
+                    .par_iter()
+                    .map(|t| {
+                        let _zone_guard = super::tz::enter_zone_value(&zone);
+                        scan_one(t)
+                    })
+                    .collect()
             }
         };
         let chunk_hits = match scan_pool {
@@ -6407,7 +6428,7 @@ fn ship_delete_records_raft(
 /// counts (`mem_handle`): the marker applies (and shrinks the mem
 /// columns) ahead of any INSERT that reserved after the barrier
 /// dropped but before the marker's finish applied, so those
-/// reservations must name post-shrink `start_row`s, not stale
+/// reservations must name post-shrink `start_row` s, not stale
 /// pre-shrink ones. A failed recheck/cancel after chunks shipped ships a
 /// `DeleteAbort` (off-gate) and returns the recheck error — nothing
 /// was published anywhere. A marker that indexed but failed to
@@ -6695,7 +6716,7 @@ fn commit_delete_replicated(
 // UPDATE execution (UPDATE design §§2-8; mirrors DELETE §§5-8)
 // ---------------------------------------------------------------------------
 
-/// Documented hard cap on rows one `UPDATE ... RETURNING` may
+/// Documented hard cap on rows one `UPDATE... RETURNING` may
 /// materialise (env `ESUYO_UPDATE_RETURNING_MAX_ROWS` overrides).
 pub const UPDATE_RETURNING_MAX_ROWS: usize = 1_000_000;
 
@@ -6775,6 +6796,8 @@ fn raw_scalar_to_value(v: RawScalar<'_>) -> Value {
         RawScalar::Long(n) => Value::Long(n),
         RawScalar::Float(f) => Value::Float(f),
         RawScalar::Timestamp(ns) => Value::Timestamp(ns),
+        RawScalar::TimestampTz(ns) => Value::TimestampTz(ns),
+        RawScalar::Date(ns) => Value::Date(ns),
         RawScalar::Text(s) => Value::Text(s.to_string()),
         RawScalar::OwnedText(s) => Value::Text(s),
         RawScalar::Numeric(d) => Value::Numeric(d),
@@ -7036,7 +7059,7 @@ fn successor_columns(
         let mut values = empty_column_for_def(def);
         for (&pos, v) in cells {
             positions.push(pos);
-            push_typed(&mut values, def, &RawScalar::from_value(v))?;
+            push_typed(&mut values, def, &RawScalar::from_value_for_def(v, def))?;
         }
         out.push((col_idx, positions, values));
     }
@@ -7349,21 +7372,163 @@ fn eval_update_assignments(
         }
         let mut values = Vec::with_capacity(matched_local.len());
         if matches!(expr, Expr::Default) {
+            // expression defaults (now, CURRENT_DATE, and
+            // zone-sensitive literal defaults stored as expressions)
+            // evaluate per row here too, with the assignment cast —
+            // previously they silently produced NULL on UPDATE.
+            let expr_default = {
+                let state = handle.enforcement();
+                if state.expr_defaults.iter().any(|(id, _)| *id == def.id) {
+                    let compiled = super::constraints::compile_enforcement(engine, schema, &state)?;
+                    compiled.expr_defaults[*col_idx].clone()
+                } else {
+                    None
+                }
+            };
             for _ in matched_local {
                 let scalar = resolve_default_scalar(schema, Some(&sequences), *col_idx)?;
                 let v = match scalar {
                     Some(s) => raw_scalar_to_value(s),
-                    None => Value::Null,
+                    None => match &expr_default {
+                        Some(e) => convert_temporal_assignment(
+                            &eval_row_default(e, dict, now_ns)?,
+                            e.ty(),
+                            def,
+                        )
+                        .into_owned(),
+                        None => Value::Null,
+                    },
                 };
                 check_update_serial_null(def, &v)?;
                 values.push(v);
             }
         } else {
             let vector = eval_expr(expr, chunk)?;
-            for &li in matched_local {
-                let v = vector.get_scalar(li, dict).to_value(dict);
-                check_update_serial_null(def, &v)?;
-                values.push(v);
+            let src_ty = expr.ty();
+            // Hoist the temporal assignment-cast decision out of the
+            // per-row loop. The cast is a pure function of the
+            // planned source type and the target column (the arms of
+            // `convert_temporal_assignment`), so decide once per
+            // assignment whether a row can need it at all:
+            //
+            // - `Skip`: the cast borrows every value unchanged. That
+            //   is exact for a source outside {Timestamp, Date,
+            //   TimestampTz} (no cast arm matches it) and for a
+            //   TimestampTz source into a non-temporal column (every
+            //   arm needs a timestamptz/date/time/timestamp target).
+            // - `WallToUtc`: a plain TIMESTAMP or DATE source into a
+            //   TIMESTAMPTZ column — the one arm that converts
+            //   through the session zone. The zone is looked up once
+            //   and the converted value memoised by input ns (one
+            //   entry), so a constant SET expression converts once
+            //   per chunk; varying inputs simply miss and convert
+            //   exactly as before.
+            // - `Generic`: every remaining temporal pairing, still
+            //   applied through `convert_temporal_assignment`.
+            //
+            // Non-temporal runtime values (NULL, text, numbers)
+            // borrow unchanged in every mode, and the NULL sentinel
+            // passes through untouched, exactly as in the cast.
+            #[derive(Clone, Copy, PartialEq)]
+            enum TemporalMode {
+                Skip,
+                WallToUtc,
+                Generic,
+            }
+            let mode = match src_ty {
+                SqlType::Timestamp if def.is_timestamptz() => TemporalMode::WallToUtc,
+                SqlType::Date if def.is_timestamptz() => TemporalMode::WallToUtc,
+                SqlType::Timestamp | SqlType::Date => TemporalMode::Generic,
+                SqlType::TimestampTz
+                    if def.is_timestamptz()
+                        || def.is_date()
+                        || def.is_time()
+                        || def.is_timestamp_column() =>
+                {
+                    TemporalMode::Generic
+                }
+                _ => TemporalMode::Skip,
+            };
+            // The serial NULL check can only fire for a serial
+            // target column; decide that once too.
+            let serial_null_check = matches!(def.default, Some(ColumnDefault::NextVal(_)));
+            let zone = (mode == TemporalMode::WallToUtc).then(super::tz::current_zone);
+            let temporal_ns = |value: &Value| match value {
+                Value::Timestamp(ns)
+                | Value::TimestampTz(ns)
+                | Value::Date(ns)
+                | Value::Time(ns) => Some(*ns),
+                _ => None,
+            };
+            if let Some(scalar) = vector.const_scalar() {
+                // A broadcast vector yields the same scalar on every
+                // row: materialise and convert once, then clone the
+                // result into each row's slot.
+                let v = scalar.to_value(dict);
+                if serial_null_check {
+                    check_update_serial_null(def, &v)?;
+                }
+                let converted = match (mode, temporal_ns(&v)) {
+                    (TemporalMode::WallToUtc, Some(ns)) if ns != TIMESTAMP_NULL => {
+                        Value::TimestampTz(
+                            zone.as_ref()
+                                .expect("wall-to-utc mode holds the zone")
+                                .wall_to_utc(ns),
+                        )
+                    }
+                    (TemporalMode::Generic, Some(ns)) if ns != TIMESTAMP_NULL => {
+                        convert_temporal_assignment(&v, src_ty, def).into_owned()
+                    }
+                    _ => v,
+                };
+                values = vec![converted; matched_local.len()];
+            } else if mode == TemporalMode::Skip {
+                for &li in matched_local {
+                    let v = vector.get_scalar(li, dict).to_value(dict);
+                    if serial_null_check {
+                        check_update_serial_null(def, &v)?;
+                    }
+                    values.push(v);
+                }
+            } else if mode == TemporalMode::WallToUtc {
+                let zone = zone.as_ref().expect("wall-to-utc mode holds the zone");
+                // The sentinel doubles as "cache empty": it never
+                // reaches the conversion branch below.
+                let mut cache_ns = TIMESTAMP_NULL;
+                let mut cache_value = Value::Null;
+                for &li in matched_local {
+                    let v = vector.get_scalar(li, dict).to_value(dict);
+                    if serial_null_check {
+                        check_update_serial_null(def, &v)?;
+                    }
+                    match temporal_ns(&v) {
+                        Some(ns) if ns != TIMESTAMP_NULL => {
+                            if ns == cache_ns {
+                                values.push(cache_value.clone());
+                            } else {
+                                let converted = Value::TimestampTz(zone.wall_to_utc(ns));
+                                cache_ns = ns;
+                                cache_value = converted.clone();
+                                values.push(converted);
+                            }
+                        }
+                        _ => values.push(v),
+                    }
+                }
+            } else {
+                for &li in matched_local {
+                    let v = vector.get_scalar(li, dict).to_value(dict);
+                    if serial_null_check {
+                        check_update_serial_null(def, &v)?;
+                    }
+                    let v = match temporal_ns(&v) {
+                        Some(ns) if ns != TIMESTAMP_NULL => {
+                            convert_temporal_assignment(&v, src_ty, def).into_owned()
+                        }
+                        _ => v,
+                    };
+                    values.push(v);
+                }
             }
         }
         out.push((*col_idx, values));
@@ -7404,7 +7569,12 @@ fn eval_update_assignments(
                     out.push((i, Vec::with_capacity(matched_local.len())));
                 }
                 if let Some((_, values)) = out.iter_mut().find(|(idx, _)| *idx == i) {
-                    values.push(row_values[i].clone());
+                    // assignment cast from the generated
+                    // expression's planned type, as for assignments.
+                    let gen_ty = gen.as_ref().expect("checked is_some").0.ty();
+                    let gv = convert_temporal_assignment(&row_values[i], gen_ty, &schema[i])
+                        .into_owned();
+                    values.push(gv);
                 }
             }
         }
@@ -7479,7 +7649,7 @@ fn scan_update_partition(
     // for the WAL record (built from the decoded `Value` merge);
     // standalone commits merge predecessor patch bytes verbatim in
     // `successor_patches_standalone` below, so the predecessor is
-    // never decoded to `Value`s. Explicit transactions always build
+    // never decoded to `Value` s. Explicit transactions always build
     // the typed successor over the overlay predecessor so a second
     // UPDATE in the same block merges cleanly and COMMIT can ship
     // portable values.
@@ -7845,7 +8015,7 @@ fn execute_update(
     // predecessor overlay), so scan them in parallel and merge the
     // per-partition results in date order. `ESUYO_MUTATION_LEGACY_SCAN`
     // keeps the old sequential full scan for differential tests.
-    // Sequence-allocating expressions (SET ... = DEFAULT / nextval,
+    // Sequence-allocating expressions (SET... = DEFAULT / nextval,
     // or the same in WHERE) are order-sensitive across partitions
     // too: parallel scans would allocate serial values in
     // nondeterministic partition order, so they stay sequential here
@@ -7884,7 +8054,7 @@ fn execute_update(
             parts
                 .par_iter()
                 .map(|part| {
-                    let _zone_guard = super::tz::enter_zone_value(zone);
+                    let _zone_guard = super::tz::enter_zone_value(&zone);
                     scan_part(part)
                 })
                 .collect::<Vec<_>>()
@@ -8105,7 +8275,11 @@ fn execute_update(
                         Some(v) => v.clone(),
                         None => slice_value_at(slice, pos as usize, dict, def),
                     };
-                    push_typed(&mut captured[idx], def, &RawScalar::from_value(&v))?;
+                    push_typed(
+                        &mut captured[idx],
+                        def,
+                        &RawScalar::from_value_for_def(&v, def),
+                    )?;
                 }
             }
         }
@@ -8773,7 +8947,11 @@ fn execute_update_mem(
                         Some(v) => v.clone(),
                         None => slice_value_at(slice, pos as usize, dict, def),
                     };
-                    push_typed(&mut captured[idx], def, &RawScalar::from_value(&v))?;
+                    push_typed(
+                        &mut captured[idx],
+                        def,
+                        &RawScalar::from_value_for_def(&v, def),
+                    )?;
                 }
             }
         }
@@ -10084,7 +10262,11 @@ fn execute_create_table_as(
     let inserted = rows.len() as u64;
     let load_step = (|| -> Result<()> {
         for row in &rows {
-            let scalars: Vec<RawScalar<'_>> = row.iter().map(RawScalar::from_value).collect();
+            let scalars: Vec<RawScalar<'_>> = row
+                .iter()
+                .enumerate()
+                .map(|(j, v)| RawScalar::from_value_for_def(v, &schema[j]))
+                .collect();
             builder.push_row(&scalars)?;
         }
         append_partitioned(
@@ -12101,7 +12283,20 @@ pub(crate) enum RawScalar<'a> {
     Bool(bool),
     Long(i64),
     Float(f64),
+    /// Plain TIMESTAMP wall-clock ns (no zone attached). TIME values
+    /// also travel here (ns since midnight), as before: no assignment
+    /// conversion distinguishes them at the ingest funnel.
     Timestamp(i64),
+    /// TIMESTAMPTZ instant ns: tagged so the ingest funnel
+    /// (`push_typed`/`partition_date`) can apply the session-zone
+    /// assignment cast when the target is a plain TIMESTAMP/DATE/TIME
+    /// column. Untagged instants were indistinguishable from wall
+    /// times — the root cause of the bound-parameter bug.
+    TimestampTz(i64),
+    /// DATE calendar-day ns (UTC-midnight encoding of the date);
+    /// tagged like `TimestampTz` so assignment into a TIMESTAMPTZ
+    /// column reads midnight in the session zone.
+    Date(i64),
     Text(&'a str),
     OwnedText(String),
     /// Exact decimal (owned; expression/COPY-decoded values).
@@ -12111,6 +12306,7 @@ pub(crate) enum RawScalar<'a> {
 }
 
 impl<'a> RawScalar<'a> {
+    #[inline]
     pub(crate) fn from_value(v: &'a Value) -> Self {
         match v {
             Value::Null => RawScalar::Null,
@@ -12119,10 +12315,12 @@ impl<'a> RawScalar<'a> {
             Value::Float(f) => RawScalar::Float(*f),
             Value::Text(s) => RawScalar::Text(s.as_str()),
             Value::Timestamp(ns) => RawScalar::Timestamp(*ns),
-            // DATE is stored as midnight ns; the raw executor layer is
-            // type-erased and the planned result type re-tags it on output.
-            // TIME/TIMESTAMPTZ likewise travel as their storage ns.
-            Value::Date(ns) | Value::Time(ns) | Value::TimestampTz(ns) => RawScalar::Timestamp(*ns),
+            // TIMESTAMPTZ/DATE keep their tag so `push_typed` can
+            // apply the assignment cast; TIME travels as its storage
+            // ns (no tagged variant, as before).
+            Value::TimestampTz(ns) => RawScalar::TimestampTz(*ns),
+            Value::Date(ns) => RawScalar::Date(*ns),
+            Value::Time(ns) => RawScalar::Timestamp(*ns),
             // INTERVAL has no storage column; render PG text so uses
             // against typed columns fail with a type error, not a
             // silent zero.
@@ -12131,6 +12329,50 @@ impl<'a> RawScalar<'a> {
             }
             Value::Numeric(d) => RawScalar::Numeric(d.clone()),
             Value::Uuid(u) => RawScalar::Uuid(*u),
+        }
+    }
+
+    /// Tag a temporal `Value` by its *planned* type, not its
+    /// variant: TIMESTAMPTZ/DATE/TIME results frequently travel as
+    /// `Value::Timestamp` storage ns, so the variant alone cannot
+    /// drive the assignment cast in `push_typed`. Non-temporal types
+    /// fall back to [`Self::from_value`].
+    #[inline]
+    pub(crate) fn from_value_typed(v: &'a Value, ty: SqlType) -> Self {
+        match v {
+            Value::Timestamp(ns) | Value::TimestampTz(ns) | Value::Date(ns) | Value::Time(ns) => {
+                match ty {
+                    SqlType::TimestampTz => RawScalar::TimestampTz(*ns),
+                    SqlType::Date => RawScalar::Date(*ns),
+                    SqlType::Timestamp | SqlType::Time => RawScalar::Timestamp(*ns),
+                    _ => Self::from_value(v),
+                }
+            }
+            _ => Self::from_value(v),
+        }
+    }
+
+    /// Tag a temporal `Value` that already holds *target storage* ns
+    /// by the target column's temporal kind, so `push_typed`'s
+    /// assignment cast is the identity for it. Used where storage
+    /// values (successor/capture/proposed rows) re-enter ingest:
+    /// tagging by variant would misread a TIMESTAMPTZ column's
+    /// instant (which travels as `Value::Timestamp`) as wall time.
+    #[inline]
+    pub(crate) fn from_value_for_def(v: &'a Value, def: &ColumnDef) -> Self {
+        match v {
+            Value::Timestamp(ns) | Value::TimestampTz(ns) | Value::Date(ns) | Value::Time(ns)
+                if def.ty == ColumnType::Timestamp =>
+            {
+                if def.is_timestamptz() {
+                    RawScalar::TimestampTz(*ns)
+                } else if def.is_date() {
+                    RawScalar::Date(*ns)
+                } else {
+                    RawScalar::Timestamp(*ns)
+                }
+            }
+            _ => Self::from_value(v),
         }
     }
 
@@ -12180,14 +12422,18 @@ impl<'a> RawScalar<'a> {
                 Some(Some(x)) => RawScalar::Timestamp(*x),
                 _ => RawScalar::Null,
             },
-            // DATE is stored as midnight ns; the raw executor layer is
-            // type-erased and retags it, matching `Value::Date` handling.
+            // DATE/TIMESTAMPTZ keep their tag so the ingest
+            // funnel applies the assignment cast; TIME travels as
+            // its storage ns, like `Value::Time`.
             RC::Date(v) => match v.get(i) {
-                Some(Some(x)) => RawScalar::Timestamp(*x),
+                Some(Some(x)) => RawScalar::Date(*x),
                 _ => RawScalar::Null,
             },
-            // TIME/TIMESTAMPTZ travel as their storage ns, like `Value`.
-            RC::Time(v) | RC::TimestampTz(v) => match v.get(i) {
+            RC::TimestampTz(v) => match v.get(i) {
+                Some(Some(x)) => RawScalar::TimestampTz(*x),
+                _ => RawScalar::Null,
+            },
+            RC::Time(v) => match v.get(i) {
                 Some(Some(x)) => RawScalar::Timestamp(*x),
                 _ => RawScalar::Null,
             },
@@ -12216,7 +12462,7 @@ impl<'a> RawScalar<'a> {
             RawScalar::Long(_) => "long",
             RawScalar::Float(_) => "double",
             RawScalar::Text(_) | RawScalar::OwnedText(_) => "text",
-            RawScalar::Timestamp(_) => "timestamp",
+            RawScalar::Timestamp(_) | RawScalar::TimestampTz(_) | RawScalar::Date(_) => "timestamp",
             RawScalar::Numeric(_) => "numeric",
             RawScalar::Uuid(_) => "uuid",
         }
@@ -12238,7 +12484,9 @@ impl<'a> RawScalar<'a> {
             RawScalar::Bool(b) => if *b { "t" } else { "f" }.to_string(),
             RawScalar::Long(v) => v.to_string(),
             RawScalar::Float(f) => format_float(*f),
-            RawScalar::Timestamp(ns) => format_timestamp_ns(*ns),
+            RawScalar::Timestamp(ns) | RawScalar::TimestampTz(ns) | RawScalar::Date(ns) => {
+                format_timestamp_ns(*ns)
+            }
             RawScalar::Text(s) => (*s).to_string(),
             RawScalar::OwnedText(s) => s.clone(),
             RawScalar::Numeric(d) => d.to_display_string(),
@@ -12350,7 +12598,7 @@ fn raw_to_decimal(v: &RawScalar<'_>) -> Result<Option<Decimal>> {
                 "cannot insert boolean into NUMERIC column".into(),
             ))
         }
-        RawScalar::Timestamp(_) => {
+        RawScalar::Timestamp(_) | RawScalar::TimestampTz(_) | RawScalar::Date(_) => {
             return Err(Error::TypeError(
                 "cannot insert timestamp into NUMERIC column".into(),
             ))
@@ -12387,6 +12635,196 @@ fn push_numeric16(out: &mut Vec<i128>, def: &ColumnDef, v: &RawScalar<'_>) -> Re
 
 /// Convert one scalar into the typed column vector for `def`,
 /// mirroring the old `coerce_for_column` + storage-builder semantics.
+/// Assignment-cast conversion for temporal values entering a column
+/// PostgreSQL applies the session-zone assignment cast when a
+/// plain TIMESTAMP (or DATE) is stored into a TIMESTAMPTZ column and
+/// vice versa, but `RawScalar` erases that distinction, so the VALUES /
+/// UPDATE paths must convert the evaluated `Value` before erasure.
+/// Mirrors `cast_expr_scalar`'s temporal arms. Returns a borrow when no
+/// conversion applies (the common INSERT path stays allocation-free).
+fn convert_temporal_assignment<'v>(
+    v: &'v Value,
+    src: SqlType,
+    def: &ColumnDef,
+) -> std::borrow::Cow<'v, Value> {
+    use std::borrow::Cow;
+    let zone = || super::tz::current_zone();
+    // The evaluated Value alone cannot drive this: TIMESTAMPTZ/TIME travel
+    // as Timestamp scalars, so an instant may arrive labelled
+    // Value::Timestamp. The planned source type `src` is authoritative.
+    let ns = match v {
+        Value::Timestamp(ns) | Value::TimestampTz(ns) | Value::Date(ns) | Value::Time(ns) => ns,
+        _ => return Cow::Borrowed(v),
+    };
+    if *ns == TIMESTAMP_NULL {
+        return Cow::Borrowed(v);
+    }
+    // identity arms whose value already carries
+    // the exact output variant need no re-tagging — borrow instead of
+    // allocating an owned copy per row. Guards mirror the match arms
+    // below one-to-one (same src/target pairs, same output variant).
+    match (src, v) {
+        (SqlType::Timestamp, Value::Timestamp(_))
+            if !def.is_timestamptz() && !def.is_date() && !def.is_time() =>
+        {
+            return Cow::Borrowed(v);
+        }
+        (SqlType::Date, Value::Date(_)) if !def.is_timestamptz() => {
+            return Cow::Borrowed(v);
+        }
+        (SqlType::TimestampTz, Value::TimestampTz(_)) if def.is_timestamptz() => {
+            return Cow::Borrowed(v);
+        }
+        _ => {}
+    }
+    // also normalise the variant to the source type on the
+    // identity arms, so a TIMESTAMPTZ source travelling as
+    // `Value::Timestamp` (instant) re-tags correctly downstream
+    // (`RawScalar::from_value` in the successor merge) instead of
+    // being re-read as wall time by `push_typed`.
+    match src {
+        SqlType::Timestamp | SqlType::Date if def.is_timestamptz() => {
+            Cow::Owned(Value::TimestampTz(zone().wall_to_utc(*ns)))
+        }
+        SqlType::Timestamp if def.is_date() => {
+            Cow::Owned(Value::Date(crate::sql::value::start_of_day_ns(*ns)))
+        }
+        SqlType::Timestamp if def.is_time() => {
+            Cow::Owned(Value::Time(ns.rem_euclid(86_400_000_000_000)))
+        }
+        SqlType::Timestamp => Cow::Owned(Value::Timestamp(*ns)),
+        SqlType::Date => Cow::Owned(Value::Date(*ns)),
+        SqlType::TimestampTz if def.is_timestamptz() => Cow::Owned(Value::TimestampTz(*ns)),
+        SqlType::TimestampTz if def.is_date() => Cow::Owned(Value::Date(
+            crate::sql::value::start_of_day_ns(zone().utc_to_wall(*ns)),
+        )),
+        SqlType::TimestampTz if def.is_time() => Cow::Owned(Value::Time(
+            zone().utc_to_wall(*ns).rem_euclid(86_400_000_000_000),
+        )),
+        SqlType::TimestampTz if def.is_timestamp_column() => {
+            Cow::Owned(Value::Timestamp(zone().utc_to_wall(*ns)))
+        }
+        _ => Cow::Borrowed(v),
+    }
+}
+
+// The ONE central assignment-cast conversion: storage ns for
+// a temporal source of kind `src` entering column `def`, through
+// the session zone. `push_typed` and `PartitionedColumns::
+// partition_date` both funnel through here, so every ingest path
+// (fast INSERT, bound parameters, executemany, INSERT..SELECT,
+// COPY-decoded scalars, defaults, generated columns) converts
+// identically. The NULL sentinel passes through untouched.
+// one-entry thread-local memo for the
+// zone-converting arms of `convert_temporal_ns`. INSERT..SELECT of
+// a constant wall literal into a TIMESTAMPTZ column re-converts the
+// same (zone, source kind, target typmod, ns) per row; pristine main
+// pushed the raw ns, so the per-row `wall_to_utc` (66 ns measured)
+// showed up as +30 % on that path. The key carries the full session
+// `super::tz::Zone` value, the source kind and the target typmod,
+// so a zone change, a different target class or a varying value
+// always misses — the same completeness argument as the UPDATE
+// cast cache, one entry deep. Zone-free arms never consult it.
+type TemporalConvMemo = std::cell::RefCell<Option<(super::tz::Zone, u8, i32, i64, i64)>>;
+thread_local! {
+    static TEMPORAL_CONV_MEMO: TemporalConvMemo =
+        const { std::cell::RefCell::new(None) };
+}
+
+fn sql_type_disc(src: SqlType) -> u8 {
+    match src {
+        SqlType::Timestamp => 1,
+        SqlType::TimestampTz => 2,
+        SqlType::Date => 3,
+        SqlType::Time => 4,
+        _ => 0,
+    }
+}
+
+fn temporal_memo<F: FnOnce(&super::tz::Zone) -> i64>(
+    zone: &super::tz::Zone,
+    src_disc: u8,
+    typmod: i32,
+    ns: i64,
+    compute: F,
+) -> i64 {
+    if let Some(out) = TEMPORAL_CONV_MEMO.with(|m| {
+        let m = m.borrow();
+        match m.as_ref() {
+            Some((z, s, t, n, out)) if z == zone && *s == src_disc && *t == typmod && *n == ns => {
+                Some(*out)
+            }
+            _ => None,
+        }
+    }) {
+        return out;
+    }
+    let out = compute(zone);
+    TEMPORAL_CONV_MEMO.with(|m| {
+        *m.borrow_mut() = Some((zone.clone(), src_disc, typmod, ns, out));
+    });
+    out
+}
+
+fn convert_temporal_ns(src: SqlType, ns: i64, def: &ColumnDef) -> i64 {
+    if ns == TIMESTAMP_NULL || def.ty != ColumnType::Timestamp {
+        return ns;
+    }
+    // decide the conversion per (source kind,
+    // target kind) pair BEFORE any session-zone lookup, and resolve
+    // the zone only in the arms that actually convert. Identity
+    // arms (already-typed same-kind values — storage values copied
+    // through `from_value_for_def`, INSERT..SELECT/COPY re-pushes,
+    // successor merges) and the zone-free DATE/TIME arms return
+    // without touching the thread-local zone at all; the shape
+    // fetched `current_zone()` unconditionally, costing a zone
+    // lookup per value per row even for no-op conversions.
+    if def.is_timestamptz() {
+        match src {
+            SqlType::TimestampTz => ns,
+            SqlType::Timestamp | SqlType::Date => {
+                let zone = super::tz::current_zone();
+                temporal_memo(&zone, sql_type_disc(src), def.typmod, ns, |z| {
+                    z.wall_to_utc(ns)
+                })
+            }
+            _ => ns,
+        }
+    } else if def.is_date() {
+        match src {
+            SqlType::TimestampTz => {
+                let zone = super::tz::current_zone();
+                temporal_memo(&zone, sql_type_disc(src), def.typmod, ns, |z| {
+                    crate::sql::value::start_of_day_ns(z.utc_to_wall(ns))
+                })
+            }
+            SqlType::Timestamp | SqlType::Date => crate::sql::value::start_of_day_ns(ns),
+            _ => ns,
+        }
+    } else if def.is_time() {
+        match src {
+            SqlType::TimestampTz => {
+                let zone = super::tz::current_zone();
+                temporal_memo(&zone, sql_type_disc(src), def.typmod, ns, |z| {
+                    z.utc_to_wall(ns).rem_euclid(86_400_000_000_000)
+                })
+            }
+            SqlType::Timestamp | SqlType::Date => ns.rem_euclid(86_400_000_000_000),
+            _ => ns,
+        }
+    } else {
+        match src {
+            SqlType::TimestampTz => {
+                let zone = super::tz::current_zone();
+                temporal_memo(&zone, sql_type_disc(src), def.typmod, ns, |z| {
+                    z.utc_to_wall(ns)
+                })
+            }
+            _ => ns,
+        }
+    }
+}
+
 pub(crate) fn push_typed(col: &mut ColumnData, def: &ColumnDef, v: &RawScalar<'_>) -> Result<()> {
     match (def.ty, col) {
         (ColumnType::Bool, ColumnData::Bool(out)) => match v {
@@ -12535,7 +12973,28 @@ pub(crate) fn push_typed(col: &mut ColumnData, def: &ColumnDef, v: &RawScalar<'_
         },
         (ColumnType::Timestamp, ColumnData::Timestamp(out)) => match v {
             RawScalar::Null => out.push(TIMESTAMP_NULL),
-            RawScalar::Timestamp(ns) => out.push(*ns),
+            // the tagged source kind drives the session-zone
+            // assignment cast, centrally, for every ingest path.
+            // the funnel-identity (source, target) pairs push
+            // the ns directly, as pristine main did — the funnel
+            // returns `ns` unchanged for exactly these pairs
+            // (TimestampTz->timestamptz, Timestamp/Date->plain
+            // timestamp; the NULL sentinel rides along as the ns
+            // value itself). Converting pairs keep the funnel.
+            RawScalar::Timestamp(ns)
+                if !def.is_timestamptz() && !def.is_date() && !def.is_time() =>
+            {
+                out.push(*ns)
+            }
+            RawScalar::Timestamp(ns) => out.push(convert_temporal_ns(SqlType::Timestamp, *ns, def)),
+            RawScalar::TimestampTz(ns) if def.is_timestamptz() => out.push(*ns),
+            RawScalar::TimestampTz(ns) => {
+                out.push(convert_temporal_ns(SqlType::TimestampTz, *ns, def))
+            }
+            RawScalar::Date(ns) if !def.is_timestamptz() && !def.is_date() && !def.is_time() => {
+                out.push(*ns)
+            }
+            RawScalar::Date(ns) => out.push(convert_temporal_ns(SqlType::Date, *ns, def)),
             RawScalar::Text(_) | RawScalar::OwnedText(_) => {
                 // Typmod-marked TIME/TIMESTAMPTZ columns parse their
                 // text form (session zone for offset-less tstz);
@@ -12606,6 +13065,121 @@ pub(crate) fn push_typed(col: &mut ColumnData, def: &ColumnDef, v: &RawScalar<'_
     Ok(())
 }
 
+/// chunk-level temporal append plan: decided ONCE per column
+/// per INSERT..SELECT statement from (source kind, target kind),
+/// mirroring `convert_temporal_ns` arm-for-arm. The memo in
+/// `convert_temporal_ns` stays for the scalar paths (VALUES
+/// literals, bound params, defaults); the bulk path resolves the
+/// zone once and converts with a register-cached tight loop
+/// (constant columns convert once per run of equal values).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TemporalPlan {
+    Identity,
+    WallToUtc,
+    UtcToWall,
+    UtcToWallDate,
+    StartOfDay,
+    UtcToWallTime,
+    RemEuclid,
+}
+
+fn temporal_plan(src: SqlType, def: &ColumnDef) -> Option<TemporalPlan> {
+    if def.ty != ColumnType::Timestamp {
+        return None;
+    }
+    Some(if def.is_timestamptz() {
+        match src {
+            SqlType::TimestampTz => TemporalPlan::Identity,
+            SqlType::Timestamp | SqlType::Date => TemporalPlan::WallToUtc,
+            _ => TemporalPlan::Identity,
+        }
+    } else if def.is_date() {
+        match src {
+            SqlType::TimestampTz => TemporalPlan::UtcToWallDate,
+            SqlType::Timestamp | SqlType::Date => TemporalPlan::StartOfDay,
+            _ => TemporalPlan::Identity,
+        }
+    } else if def.is_time() {
+        match src {
+            SqlType::TimestampTz => TemporalPlan::UtcToWallTime,
+            SqlType::Timestamp | SqlType::Date => TemporalPlan::RemEuclid,
+            _ => TemporalPlan::Identity,
+        }
+    } else {
+        match src {
+            SqlType::TimestampTz => TemporalPlan::UtcToWall,
+            _ => TemporalPlan::Identity,
+        }
+    })
+}
+
+fn apply_temporal_plan(
+    plan: TemporalPlan,
+    ns: i64,
+    zone: &crate::sql::tz::Zone,
+    cache: &mut (i64, i64, bool),
+) -> i64 {
+    if ns == TIMESTAMP_NULL {
+        return TIMESTAMP_NULL;
+    }
+    match plan {
+        TemporalPlan::Identity => ns,
+        TemporalPlan::StartOfDay => crate::sql::value::start_of_day_ns(ns),
+        TemporalPlan::RemEuclid => ns.rem_euclid(86_400_000_000_000),
+        TemporalPlan::WallToUtc
+        | TemporalPlan::UtcToWall
+        | TemporalPlan::UtcToWallDate
+        | TemporalPlan::UtcToWallTime => {
+            if cache.2 && cache.0 == ns {
+                return cache.1;
+            }
+            let out = match plan {
+                TemporalPlan::WallToUtc => zone.wall_to_utc(ns),
+                TemporalPlan::UtcToWall => zone.utc_to_wall(ns),
+                TemporalPlan::UtcToWallDate => {
+                    crate::sql::value::start_of_day_ns(zone.utc_to_wall(ns))
+                }
+                _ => zone.utc_to_wall(ns).rem_euclid(86_400_000_000_000),
+            };
+            *cache = (ns, out, true);
+            out
+        }
+    }
+}
+
+fn append_temporal_slice(
+    out: &mut Vec<i64>,
+    vals: &[Option<i64>],
+    plan: TemporalPlan,
+    zone: &crate::sql::tz::Zone,
+) {
+    if plan == TemporalPlan::Identity {
+        out.extend(vals.iter().map(|v| v.unwrap_or(TIMESTAMP_NULL)));
+        return;
+    }
+    let mut cache = (0i64, 0i64, false);
+    for v in vals {
+        out.push(match v {
+            None => TIMESTAMP_NULL,
+            Some(ns) => apply_temporal_plan(plan, *ns, zone, &mut cache),
+        });
+    }
+}
+
+/// Temporal source slice + ingest source kind for a result column,
+/// mirroring `RawScalar::from_result_column` tagging (TIME travels
+/// as `Timestamp`). `None` for non-temporal result columns.
+fn result_temporal_src(col: &crate::ResultColumn) -> Option<(SqlType, &[Option<i64>])> {
+    use crate::ResultColumn as RC;
+    match col {
+        RC::Timestamp(v) => Some((SqlType::Timestamp, v)),
+        RC::TimestampTz(v) => Some((SqlType::TimestampTz, v)),
+        RC::Date(v) => Some((SqlType::Date, v)),
+        RC::Time(v) => Some((SqlType::Timestamp, v)),
+        _ => None,
+    }
+}
+
 fn column_len(col: &ColumnData) -> usize {
     match col {
         ColumnData::Bool(v) => v.len(),
@@ -12664,7 +13238,18 @@ fn resolve_default_scalar(
             // builders always carry the engine's allocator.
             None => Ok(Some(RawScalar::Null)),
         },
-        other => Ok(other.as_ref().map(default_raw_scalar)),
+        other => Ok(other.as_ref().map(default_raw_scalar).map(|s| {
+            // a frozen `ColumnDefault::Timestamp` already holds
+            // target-storage ns (converted at DDL by `push_typed`), so
+            // re-tag it by the target kind — `push_typed`'s cast then
+            // stays the identity instead of re-reading an instant as
+            // wall time (or vice versa).
+            match s {
+                RawScalar::Timestamp(ns) if def.is_timestamptz() => RawScalar::TimestampTz(ns),
+                RawScalar::Timestamp(ns) if def.is_date() => RawScalar::Date(ns),
+                other => other,
+            }
+        })),
     }
 }
 
@@ -12705,9 +13290,21 @@ fn eval_row_default_for(
     now_ns: i64,
 ) -> Result<Option<RawScalar<'static>>> {
     if let (Some(expr), Some(dict)) = (expr_defaults.get(idx).and_then(|e| e.as_ref()), eval_dict) {
-        Ok(Some(value_to_owned_scalar(eval_row_default(
-            expr, dict, now_ns,
-        )?)))
+        // tag by the planned expression type so `push_typed`
+        // applies the assignment cast (e.g. CURRENT_DATE into a
+        // TIMESTAMPTZ column, now() into a plain TIMESTAMP column).
+        let v = eval_row_default(expr, dict, now_ns)?;
+        Ok(Some(match &v {
+            Value::Timestamp(ns) | Value::TimestampTz(ns) | Value::Date(ns) | Value::Time(ns) => {
+                match expr.ty() {
+                    SqlType::TimestampTz => RawScalar::TimestampTz(*ns),
+                    SqlType::Date => RawScalar::Date(*ns),
+                    SqlType::Timestamp | SqlType::Time => RawScalar::Timestamp(*ns),
+                    _ => value_to_owned_scalar(v),
+                }
+            }
+            _ => value_to_owned_scalar(v),
+        }))
     } else {
         Ok(None)
     }
@@ -12722,9 +13319,9 @@ fn value_to_owned_scalar(v: Value) -> RawScalar<'static> {
         Value::Long(n) => RawScalar::Long(n),
         Value::Float(f) => RawScalar::Float(f),
         Value::Text(s) => RawScalar::OwnedText(s),
-        Value::Timestamp(ns) | Value::Date(ns) | Value::Time(ns) | Value::TimestampTz(ns) => {
-            RawScalar::Timestamp(ns)
-        }
+        Value::Timestamp(ns) | Value::Time(ns) => RawScalar::Timestamp(ns),
+        Value::TimestampTz(ns) => RawScalar::TimestampTz(ns),
+        Value::Date(ns) => RawScalar::Date(ns),
         Value::Interval(iv) => RawScalar::OwnedText(super::tz::format_interval_postgres(iv)),
         Value::Numeric(d) => RawScalar::Numeric(d),
         Value::Uuid(u) => RawScalar::Uuid(u),
@@ -12839,7 +13436,7 @@ impl PartitionedColumns {
     }
 
     /// Capture the materialised (default-resolved) row of every subsequent
-    /// push, in schema order, for `INSERT ... RETURNING`.
+    /// push, in schema order, for `INSERT... RETURNING`.
     pub(crate) fn enable_returning_capture(&mut self) {
         if self.capture.is_none() {
             self.capture = Some(self.schema.iter().map(empty_column_for_def).collect());
@@ -12899,7 +13496,25 @@ impl PartitionedColumns {
                     RawScalar::Null => Err(Error::TypeError(
                         "cannot insert NULL into the designated timestamp column".into(),
                     )),
-                    RawScalar::Timestamp(ns) => Ok((date_of_timestamp_ns(*ns)?, Some(*ns))),
+                    RawScalar::Timestamp(ns) => {
+                        let s = convert_temporal_ns(SqlType::Timestamp, *ns, &self.schema[didx]);
+                        Ok((date_of_timestamp_ns(s)?, Some(s)))
+                    }
+                    RawScalar::TimestampTz(ns) => {
+                        // funnel-identity into a timestamptz
+                        // designated column stores the ns directly.
+                        let def = &self.schema[didx];
+                        let s = if def.is_timestamptz() {
+                            *ns
+                        } else {
+                            convert_temporal_ns(SqlType::TimestampTz, *ns, def)
+                        };
+                        Ok((date_of_timestamp_ns(s)?, Some(s)))
+                    }
+                    RawScalar::Date(ns) => {
+                        let s = convert_temporal_ns(SqlType::Date, *ns, &self.schema[didx]);
+                        Ok((date_of_timestamp_ns(s)?, Some(s)))
+                    }
                     RawScalar::Text(t) => {
                         // The designated column stores this ns
                         // directly (push_row fast path), so parse it
@@ -12985,7 +13600,7 @@ impl PartitionedColumns {
                     if let ColumnData::Timestamp(out) = &mut cols[idx] {
                         out.push(ns);
                         // The designated column takes this fast path and
-                        // `continue`s below, so mirror the value into the
+                        // `continue` s below, so mirror the value into the
                         // RETURNING capture too or its columns desync.
                         if let Some(rc) = self.capture.as_mut() {
                             if let ColumnData::Timestamp(cap) = &mut rc[idx] {
@@ -13106,7 +13721,24 @@ impl PartitionedColumns {
                 Ok(()) => {
                     for (i, def) in self.schema.iter().enumerate() {
                         if self.generated[i].is_some() {
-                            let v = value_to_owned_scalar(row_values[i].clone());
+                            // tag by the generated expression's
+                            // planned type so push_typed applies the
+                            // assignment cast for the target column.
+                            let gen_ty = self.generated[i]
+                                .as_ref()
+                                .map_or(SqlType::Null, |(e, _)| e.ty());
+                            let v = match &row_values[i] {
+                                Value::Timestamp(ns)
+                                | Value::TimestampTz(ns)
+                                | Value::Date(ns)
+                                | Value::Time(ns) => match gen_ty {
+                                    SqlType::TimestampTz => RawScalar::TimestampTz(*ns),
+                                    SqlType::Date => RawScalar::Date(*ns),
+                                    SqlType::Timestamp | SqlType::Time => RawScalar::Timestamp(*ns),
+                                    _ => value_to_owned_scalar(row_values[i].clone()),
+                                },
+                                _ => value_to_owned_scalar(row_values[i].clone()),
+                            };
                             if let Err(e) = push_typed(&mut cols[i], def, &v) {
                                 push_result = Err(e);
                                 break;
@@ -13185,6 +13817,143 @@ impl PartitionedColumns {
             .into_iter()
             .filter_map(|d| self.by_date.remove(&d).map(|cols| (d, cols)))
             .collect()
+    }
+
+    /// bulk INSERT..SELECT eligibility. The per-row
+    /// `push_row` loop remains the fallback unless every schema
+    /// column is targeted by a source column, there are no
+    /// generated columns and no RETURNING capture, and every
+    /// temporal target column reads a temporal source slice.
+    /// Defaults/serial/GENERATED/RETURNING semantics therefore
+    /// stay on the untouched per-row path.
+    pub(crate) fn bulk_eligible(&self, cols: &[crate::ResultColumn], nrows: usize) -> bool {
+        if self.capture.is_some() || self.has_generated {
+            return false;
+        }
+        self.schema.iter().enumerate().all(|(j, def)| {
+            let Some(pos) = self.target_map.get(j).copied().flatten() else {
+                return false;
+            };
+            let Some(col) = cols.get(pos) else {
+                return false;
+            };
+            if def.ty == ColumnType::Timestamp {
+                match result_temporal_src(col) {
+                    Some((_, slice)) => slice.len() >= nrows,
+                    None => false,
+                }
+            } else {
+                true
+            }
+        })
+    }
+
+    /// append a whole INSERT..SELECT result set through
+    /// per-column temporal plans decided once (zone resolved
+    /// once), instead of per-row `push_row` + `push_typed` +
+    /// memo lookup. Rows are appended in same-date runs into the
+    /// same partitioned columns `push_row` builds; designated
+    /// routing uses the same converted ns and `date_of` as
+    /// `partition_date`. On error the builder is discarded by
+    /// the caller before anything is appended to the table
+    /// (the INSERT..SELECT build is all-or-nothing), so no
+    /// per-run rollback is needed here.
+    pub(crate) fn push_rows_bulk(
+        &mut self,
+        cols: &[crate::ResultColumn],
+        nrows: usize,
+        cancel: Option<&crate::CancelToken>,
+    ) -> Result<()> {
+        enum ColPlan {
+            Temporal(TemporalPlan, usize),
+            Other(usize),
+        }
+        let mut plans: Vec<ColPlan> = Vec::with_capacity(self.schema.len());
+        let mut needs_zone = false;
+        for (j, def) in self.schema.iter().enumerate() {
+            let pos = self.target_map[j].expect("bulk eligibility: targeted");
+            if def.ty == ColumnType::Timestamp {
+                let (src, _) = result_temporal_src(&cols[pos]).expect("bulk eligibility: temporal");
+                let plan = temporal_plan(src, def).expect("temporal def");
+                needs_zone |= matches!(
+                    plan,
+                    TemporalPlan::WallToUtc
+                        | TemporalPlan::UtcToWall
+                        | TemporalPlan::UtcToWallDate
+                        | TemporalPlan::UtcToWallTime
+                );
+                plans.push(ColPlan::Temporal(plan, pos));
+            } else {
+                plans.push(ColPlan::Other(pos));
+            }
+        }
+        let zone = if needs_zone {
+            super::tz::current_zone()
+        } else {
+            super::tz::Zone::utc()
+        };
+        let desig_plan: Option<(usize, TemporalPlan)> = self.designated.map(|d| match plans[d] {
+            ColPlan::Temporal(p, pos) => (pos, p),
+            ColPlan::Other(_) => unreachable!("designated is a timestamp column"),
+        });
+        let mut cache = (0i64, 0i64, false);
+        let date_at = |ri: usize, cache: &mut (i64, i64, bool)| -> Result<Date> {
+            match desig_plan {
+                None => Ok(Date::new(1970, 1, 1)?),
+                Some((pos, plan)) => {
+                    let (_, slice) = result_temporal_src(&cols[pos])
+                        .expect("bulk eligibility: designated temporal");
+                    match slice.get(ri) {
+                        Some(Some(x)) => {
+                            let stored = apply_temporal_plan(plan, *x, &zone, cache);
+                            date_of_timestamp_ns(stored)
+                        }
+                        _ => Err(Error::TypeError(
+                            "cannot insert NULL into the designated timestamp column".to_string(),
+                        )),
+                    }
+                }
+            }
+        };
+        let mut ri = 0usize;
+        while ri < nrows {
+            check_token(cancel)?;
+            let date = date_at(ri, &mut cache)?;
+            let mut end = ri + 1;
+            while end < nrows && date_at(end, &mut cache)? == date {
+                end += 1;
+            }
+            let cols_out = match self.by_date.get_mut(&date) {
+                Some(c) => c,
+                None => {
+                    self.ordered_dates.push(date);
+                    let c: Vec<ColumnData> = self.schema.iter().map(empty_column_for_def).collect();
+                    self.by_date.insert(date, c);
+                    self.by_date.get_mut(&date).expect("just inserted")
+                }
+            };
+            for (j, plan) in plans.iter().enumerate() {
+                let def = &self.schema[j];
+                match plan {
+                    ColPlan::Temporal(tp, pos) => {
+                        let (_, slice) =
+                            result_temporal_src(&cols[*pos]).expect("bulk eligibility");
+                        if let ColumnData::Timestamp(out) = &mut cols_out[j] {
+                            append_temporal_slice(out, &slice[ri..end], *tp, &zone);
+                        }
+                    }
+                    ColPlan::Other(pos) => {
+                        for k in ri..end {
+                            let s = RawScalar::from_result_column(&cols[*pos], k);
+                            push_typed(&mut cols_out[j], def, &s)?;
+                        }
+                    }
+                }
+            }
+            self.total_rows += (end - ri) as u64;
+            ri = end;
+        }
+        Ok(())
     }
 }
 
@@ -13686,7 +14455,7 @@ pub(crate) fn append_partitioned(
 }
 
 /// Raft leader append of partitioned typed columns, pipelined
-/// (Phase 7b): reserve positional `start_row`s and enqueue the
+/// (Phase 7b): reserve positional `start_row` s and enqueue the
 /// write under the pipeline submit lock (so Raft log order equals
 /// reservation order — the SM applies appends positionally), then
 /// await THIS write's commit+apply reply WITHOUT holding any lock,
@@ -15756,7 +16525,7 @@ pub(crate) struct BuiltInsert {
     pub(crate) total: u64,
     pub(crate) capture_returning: bool,
     pub(crate) returning_cols: Vec<ColumnData>,
-    /// `INSERT ... ON CONFLICT` on a keyed table: `returning_cols`
+    /// `INSERT... ON CONFLICT` on a keyed table: `returning_cols`
     /// holds the materialised proposed rows and the statement runs
     /// through `execute_insert_on_conflict` instead of a plain append.
     pub(crate) upsert: bool,
@@ -16315,6 +17084,11 @@ pub(crate) fn build_insert_partitions(
             };
             // Building rows is side-effect free, so cancellation is
             // honoured throughout; nothing is appended on cancel.
+            // temporal values are tagged by their planned type
+            // (`from_value_typed` below) and the ingest funnel applies
+            // the session-zone assignment cast centrally — this also
+            // covers bound parameters, which substitute to typed
+            // literals before planning.
             for (ri, row) in rows.iter().enumerate() {
                 if ri & (CHUNK_ROWS - 1) == 0 {
                     stats.check_cancel()?;
@@ -16337,7 +17111,7 @@ pub(crate) fn build_insert_partitions(
                     if matches!(expr, Expr::Default) {
                         scalars.push(RawScalar::Default);
                     } else {
-                        scalars.push(RawScalar::from_value(value));
+                        scalars.push(RawScalar::from_value_typed(value, expr.ty()));
                     }
                 }
                 builder.push_row(&scalars)?;
@@ -16349,7 +17123,7 @@ pub(crate) fn build_insert_partitions(
             // source table are visible here exactly as committed
             // ones are (the transactions design notes read-your-own-writes); the
             // result then stages invisibly like any other INSERT.
-            // Full SELECT first so INSERT INTO t SELECT ... FROM t reads
+            // Full SELECT first so INSERT INTO t SELECT... FROM t reads
             // a consistent snapshot. The SELECT runs under the same
             // token; the append below is the point of no return.
             let mut inner_stats = ExecStats {
@@ -16363,16 +17137,27 @@ pub(crate) fn build_insert_partitions(
             // cell per row (50M allocations for a 10M-row INSERT..SELECT).
             // One reusable scratch vector borrows each cell instead.
             let nrows = rs.row_count();
-            let mut scalars: Vec<RawScalar<'_>> = Vec::with_capacity(rs.columns.len());
-            for ri in 0..nrows {
-                if ri & (CHUNK_ROWS - 1) == 0 {
-                    stats.check_cancel()?;
+            // chunk-level append when eligible (per-column
+            // temporal plans decided once, zone resolved once);
+            // per-row `push_row` otherwise (defaults, GENERATED,
+            // RETURNING capture, non-temporal sources).
+            if builder.bulk_eligible(&rs.columns, nrows) {
+                builder.push_rows_bulk(&rs.columns, nrows, stats.cancel_token())?;
+            } else {
+                let mut scalars: Vec<RawScalar<'_>> = Vec::with_capacity(rs.columns.len());
+                for ri in 0..nrows {
+                    if ri & (CHUNK_ROWS - 1) == 0 {
+                        stats.check_cancel()?;
+                    }
+                    scalars.clear();
+                    for col in rs.columns.iter() {
+                        // `from_result_column` tags temporal cells by
+                        // result-column kind; the ingest funnel applies
+                        // the assignment cast centrally in `push_typed`.
+                        scalars.push(RawScalar::from_result_column(col, ri));
+                    }
+                    builder.push_row(&scalars)?;
                 }
-                scalars.clear();
-                for col in &rs.columns {
-                    scalars.push(RawScalar::from_result_column(col, ri));
-                }
-                builder.push_row(&scalars)?;
             }
         }
     }
@@ -17409,7 +18194,7 @@ fn execute_insert_on_conflict(
             for &i in &inserted_idxs {
                 let scalars: Vec<RawScalar<'_>> = target_indexes
                     .iter()
-                    .map(|&idx| RawScalar::from_value(&proposed_rows[i][idx]))
+                    .map(|&idx| RawScalar::from_value_for_def(&proposed_rows[i][idx], &schema[idx]))
                     .collect();
                 builder.push_row(&scalars)?;
             }
@@ -17540,9 +18325,9 @@ fn execute_insert_on_conflict(
 }
 
 /// Evaluate a `RETURNING` projection over captured column-wise rows.
-/// Shared by `INSERT ... RETURNING` (materialised values, run after the
+/// Shared by `INSERT... RETURNING` (materialised values, run after the
 /// append so a fresh symbol snapshot resolves just-interned strings) and
-/// `DELETE ... RETURNING` (values captured from the statement snapshot
+/// `DELETE... RETURNING` (values captured from the statement snapshot
 /// before the commit marker). Column types come from the planned
 /// expressions, so the pgwire `RowDescription` is correct on both
 /// simple and extended protocols.
@@ -17663,7 +18448,7 @@ pub(crate) fn returning_result_in(
 // `INSERT INTO t [(cols)] VALUES (...), (...)` with literal values
 // (strings incl. `E'...'`, numbers, TRUE/FALSE, NULL, DEFAULT, typed
 // strings) and `$n` / `?` placeholders, plus trailing `::type` casts. Anything
-// else (expressions, RETURNING, ON CONFLICT, INSERT ... SELECT,
+// else (expressions, RETURNING, ON CONFLICT, INSERT... SELECT,
 // subqueries) returns `None` and the caller falls back to the AST
 // path, preserving its exact semantics and errors.
 
@@ -18577,8 +19362,16 @@ fn apply_fast_cast<'a>(raw: RawScalar<'a>, kind: &FastCast) -> Result<RawScalar<
                 other.kind()
             ))),
         },
+        // casts compose on the tagged source kind — a
+        // TIMESTAMPTZ instant cast to TIMESTAMP reads the session
+        // wall clock, a naive TIMESTAMP cast to TIMESTAMPTZ reads
+        // wall time in the session zone (previously both were the
+        // identity on the erased ns, the root cause for casts).
         FastCast::Timestamp => match &raw {
-            RawScalar::Timestamp(ns) => Ok(RawScalar::Timestamp(*ns)),
+            RawScalar::Timestamp(ns) | RawScalar::Date(ns) => Ok(RawScalar::Timestamp(*ns)),
+            RawScalar::TimestampTz(ns) => Ok(RawScalar::Timestamp(
+                super::tz::current_zone().utc_to_wall(*ns),
+            )),
             RawScalar::Text(t) => Ok(RawScalar::Timestamp(parse_timestamp_ns(t)?)),
             RawScalar::OwnedText(t) => Ok(RawScalar::Timestamp(parse_timestamp_ns(t)?)),
             other => Err(Error::TypeError(format!(
@@ -18587,12 +19380,15 @@ fn apply_fast_cast<'a>(raw: RawScalar<'a>, kind: &FastCast) -> Result<RawScalar<
             ))),
         },
         FastCast::TimestampTz => match &raw {
-            RawScalar::Timestamp(ns) => Ok(RawScalar::Timestamp(*ns)),
-            RawScalar::Text(t) => Ok(RawScalar::Timestamp(parse_timestamptz_ns(
+            RawScalar::Timestamp(ns) | RawScalar::Date(ns) => Ok(RawScalar::TimestampTz(
+                super::tz::current_zone().wall_to_utc(*ns),
+            )),
+            RawScalar::TimestampTz(ns) => Ok(RawScalar::TimestampTz(*ns)),
+            RawScalar::Text(t) => Ok(RawScalar::TimestampTz(parse_timestamptz_ns(
                 t,
                 super::tz::current_zone(),
             )?)),
-            RawScalar::OwnedText(t) => Ok(RawScalar::Timestamp(parse_timestamptz_ns(
+            RawScalar::OwnedText(t) => Ok(RawScalar::TimestampTz(parse_timestamptz_ns(
                 t,
                 super::tz::current_zone(),
             )?)),
@@ -18602,18 +19398,28 @@ fn apply_fast_cast<'a>(raw: RawScalar<'a>, kind: &FastCast) -> Result<RawScalar<
             ))),
         },
         FastCast::Date => match &raw {
-            RawScalar::Timestamp(ns) => Ok(RawScalar::Timestamp(
-                crate::sql::value::start_of_day_ns(*ns),
-            )),
-            RawScalar::Text(t) => Ok(RawScalar::Timestamp(parse_date_ns(t)?)),
-            RawScalar::OwnedText(t) => Ok(RawScalar::Timestamp(parse_date_ns(t)?)),
+            RawScalar::Timestamp(ns) | RawScalar::Date(ns) => {
+                Ok(RawScalar::Date(crate::sql::value::start_of_day_ns(*ns)))
+            }
+            RawScalar::TimestampTz(ns) => Ok(RawScalar::Date(crate::sql::value::start_of_day_ns(
+                super::tz::current_zone().utc_to_wall(*ns),
+            ))),
+            RawScalar::Text(t) => Ok(RawScalar::Date(parse_date_ns(t)?)),
+            RawScalar::OwnedText(t) => Ok(RawScalar::Date(parse_date_ns(t)?)),
             other => Err(Error::TypeError(format!(
                 "cannot use {} as a date",
                 other.kind()
             ))),
         },
         FastCast::Time => match &raw {
-            RawScalar::Timestamp(ns) => Ok(RawScalar::Timestamp(ns.rem_euclid(86_400_000_000_000))),
+            RawScalar::Timestamp(ns) | RawScalar::Date(ns) => {
+                Ok(RawScalar::Timestamp(ns.rem_euclid(86_400_000_000_000)))
+            }
+            RawScalar::TimestampTz(ns) => Ok(RawScalar::Timestamp(
+                super::tz::current_zone()
+                    .utc_to_wall(*ns)
+                    .rem_euclid(86_400_000_000_000),
+            )),
             RawScalar::Text(t) => Ok(RawScalar::Timestamp(parse_time_ns(t)?)),
             RawScalar::OwnedText(t) => Ok(RawScalar::Timestamp(parse_time_ns(t)?)),
             other => Err(Error::TypeError(format!(
@@ -18656,9 +19462,9 @@ pub(crate) fn param_value_to_raw(value: &Value, hint: Option<u32>) -> Result<Raw
             if hint == Some(OID_TIMESTAMPTZ) {
                 // Offset-less text into a timestamptz parameter reads
                 // in the session zone, as PostgreSQL.
-                RawScalar::Timestamp(parse_timestamptz_ns(s, super::tz::current_zone())?)
+                RawScalar::TimestampTz(parse_timestamptz_ns(s, super::tz::current_zone())?)
             } else if hint == Some(OID_DATE) {
-                RawScalar::Timestamp(parse_date_ns(s)?)
+                RawScalar::Date(parse_date_ns(s)?)
             } else if hint == Some(OID_TIME) {
                 RawScalar::Timestamp(parse_time_ns(s)?)
             } else if matches!(hint, Some(o) if OID_TS.contains(&o)) {
@@ -18690,7 +19496,13 @@ pub(crate) fn param_value_to_raw(value: &Value, hint: Option<u32>) -> Result<Raw
             }
         }
         Value::Timestamp(ns) => RawScalar::Timestamp(*ns),
-        Value::Date(ns) | Value::Time(ns) | Value::TimestampTz(ns) => RawScalar::Timestamp(*ns),
+        // keep the decoded kind — this is the fix for the
+        // fast INSERT / executemany path: a naive TIMESTAMP param
+        // (OID 1114, binary or inferred) is wall time, a TIMESTAMPTZ
+        // param (OID 1184) is an instant, a DATE is a calendar day.
+        Value::Date(ns) => RawScalar::Date(*ns),
+        Value::Time(ns) => RawScalar::Timestamp(*ns),
+        Value::TimestampTz(ns) => RawScalar::TimestampTz(*ns),
         Value::Interval(iv) => RawScalar::OwnedText(crate::sql::tz::format_interval_postgres(*iv)),
         Value::Numeric(d) => RawScalar::Numeric(d.clone()),
         Value::Uuid(u) => RawScalar::Uuid(*u),
@@ -18744,7 +19556,7 @@ fn resolve_fast_value(value: &mut FastValue, ty: Option<ColumnType>) -> Result<(
         FastValue::Number(raw) => {
             // A bare numeric literal is `numeric` in PostgreSQL, so a
             // negative zero is unsigned by the time it reaches a DOUBLE
-            // column (`INSERT ... VALUES (-0.0)` stores +0.0; verified
+            // column (`INSERT... VALUES (-0.0)` stores +0.0; verified
             // against PG 18.7). `float_number`/`Decimal::parse` both
             // canonicalise the zero sign, matching that cast.
             let resolved = match ty {
@@ -18817,7 +19629,11 @@ fn push_fast_row<'a>(
     // One scratch Vec for the whole statement: a fresh allocation per
     // row (1000/10000 rows per INSERT) showed up as pure overhead.
     scalars.clear();
-    for t in template_row {
+    for t in template_row.iter() {
+        // tagged temporal scalars (typed literals, casts and
+        // bound parameters alike) convert centrally in `push_typed`;
+        // the per-template special case here only saw shallow
+        // literal casts and missed every parameter.
         scalars.push(eval_fast_value(t, sql, params, hints)?);
     }
     builder.push_row(scalars)
@@ -18846,7 +19662,7 @@ fn fast_write_reject(engine: &crate::Engine) -> Option<Error> {
 /// row plus one `FastValue` per cell) plus owned text/number payload
 /// bytes. Borrowed text ranges into the SQL string add nothing (the
 /// string already exists). Limits-batch: the fast path bypasses the
-/// parser entirely, so without this check `INSERT ... VALUES`
+/// parser entirely, so without this check `INSERT... VALUES`
 /// literals were never charged to any memory budget.
 fn fast_insert_estimate(parsed: &FastInsert) -> u64 {
     fn value_bytes(v: &FastValue) -> u64 {
@@ -19183,6 +19999,44 @@ fn const_timestamp(expr: &Expr, dict: &SymSnapshot, now_ns: i64) -> Option<i64> 
     }
 }
 
+/// `const_timestamp` re-expressed in the *designated column's*
+/// storage terms. A TIMESTAMP/DATE constant compared against a
+/// TIMESTAMPTZ column is read as wall time in the session zone
+/// (PostgreSQL's mixed compare), and a TIMESTAMPTZ constant against
+/// a TIMESTAMP column is read as its session-zone wall time; using
+/// the raw ns as a partition bound would prune the partition that
+/// holds the converted instant near midnight boundaries.
+fn const_timestamp_for(
+    expr: &Expr,
+    col_ty: SqlType,
+    dict: &SymSnapshot,
+    now_ns: i64,
+) -> Option<i64> {
+    let ns = const_timestamp(expr, dict, now_ns)?;
+    if ns == TIMESTAMP_NULL {
+        return Some(ns);
+    }
+    let zone = super::tz::current_zone();
+    let src = expr.ty();
+    Some(match (src, col_ty) {
+        (SqlType::TimestampTz, SqlType::Timestamp) => zone.utc_to_wall(ns),
+        (SqlType::TimestampTz, SqlType::Date) => {
+            crate::sql::value::start_of_day_ns(zone.utc_to_wall(ns))
+        }
+        (SqlType::Timestamp | SqlType::Date, SqlType::TimestampTz) => zone.wall_to_utc(ns),
+        (SqlType::Timestamp, SqlType::Date) => crate::sql::value::start_of_day_ns(ns),
+        (SqlType::Text, SqlType::TimestampTz) => zone.wall_to_utc(ns),
+        _ => ns,
+    })
+}
+
+fn designated_col_ty(expr: &Expr) -> SqlType {
+    match expr {
+        Expr::Column { ty, .. } => *ty,
+        other => other.ty(),
+    }
+}
+
 /// Flatten top-level `AND` conjuncts.
 fn collect_conjuncts<'a>(expr: &'a Expr, out: &mut Vec<&'a Expr>) {
     // Iterative in-order flattening (Finding 8); conjuncts are
@@ -19306,10 +20160,11 @@ fn prune_from_where(
                 negated: false,
             } => {
                 if is_designated_column(expr, designated_idx) {
-                    if let Some(lo) = const_timestamp(low, dict, now_ns) {
+                    let col_ty = designated_col_ty(expr);
+                    if let Some(lo) = const_timestamp_for(low, col_ty, dict, now_ns) {
                         raise_lo(&mut pruning.lo, lo);
                     }
-                    if let Some(hi) = const_timestamp(high, dict, now_ns) {
+                    if let Some(hi) = const_timestamp_for(high, col_ty, dict, now_ns) {
                         lower_hi(&mut pruning.hi, hi);
                     }
                 }
@@ -19321,8 +20176,9 @@ fn prune_from_where(
             } if is_designated_column(expr, designated_idx) => {
                 let mut dates = BTreeSet::new();
                 let mut all_const = true;
+                let col_ty = designated_col_ty(expr);
                 for elem in list {
-                    match const_timestamp(elem, dict, now_ns) {
+                    match const_timestamp_for(elem, col_ty, dict, now_ns) {
                         Some(ns) => {
                             if let Ok(date) = date_of_timestamp_ns(ns) {
                                 dates.insert(date);
@@ -19362,12 +20218,12 @@ fn normalize_cmp(
     now_ns: i64,
 ) -> (Option<BinaryOp>, Option<i64>) {
     if is_designated_column(left, designated_idx) {
-        if let Some(ts) = const_timestamp(right, dict, now_ns) {
+        if let Some(ts) = const_timestamp_for(right, designated_col_ty(left), dict, now_ns) {
             return (Some(*op), Some(ts));
         }
     }
     if is_designated_column(right, designated_idx) {
-        if let Some(ts) = const_timestamp(left, dict, now_ns) {
+        if let Some(ts) = const_timestamp_for(left, designated_col_ty(right), dict, now_ns) {
             let flipped = match op {
                 BinaryOp::Gt => BinaryOp::Lt,
                 BinaryOp::Lt => BinaryOp::Gt,
@@ -21216,7 +22072,7 @@ fn merge_agg(dst: &mut AggState, src: AggState, dict: &SymSnapshot) -> Result<()
     if let (Some(dst_seen), Some(src_seen)) = (&mut dst.seen, &src.seen) {
         dst_seen.extend(src_seen.iter().cloned());
     }
-    // For COUNT(DISTINCT ..) the merged count is the size of the union,
+    // For COUNT(DISTINCT..) the merged count is the size of the union,
     // not the sum of per-chunk counts.
     let distinct_count = dst.seen.as_ref().map(|seen| seen.len() as u64);
     match (&mut dst.kind, src.kind) {
@@ -21572,7 +22428,7 @@ fn median_even_values(a: &Value, b: &Value) -> Result<Value> {
 /// Homogeneous `Float`/`Long`/`Timestamp`/`Date` inputs (the shape a
 /// single typed column produces) are selected with
 /// `select_nth_unstable` (introselect, O(n) average) on the raw
-/// scalars instead of sorting `Value`s: the comparator is the exact
+/// scalars instead of sorting `Value` s: the comparator is the exact
 /// total order the sort would have used (`f64::partial_cmp` on
 /// non-NaN values, integer order otherwise), and the even-count
 /// averaging arithmetic is identical. NaN or `-0.0` floats, NULLs and
@@ -25320,7 +26176,7 @@ fn kern_minmax_i_values<T: Copy, F: Fn(T) -> Option<i64>>(
 /// the flat per-group accumulator array (stride = number of defs);
 /// `gids` is `None` for the ungrouped single-group case.
 /// Welford kernel: fold a numeric argument column into per-group
-/// `(n, mean, m2)` accumulators without per-row `Value`s.
+/// `(n, mean, m2)` accumulators without per-row `Value` s.
 #[allow(clippy::too_many_arguments)]
 fn kern_welford<F: Fn(usize) -> Option<f64>>(
     get: F,
@@ -29162,7 +30018,7 @@ fn finalize_direct_chunks(
 }
 
 // ---------------------------------------------------------------------------
-// Bounded partial selection for ORDER BY ... LIMIT
+// Bounded partial selection for ORDER BY... LIMIT
 // ---------------------------------------------------------------------------
 
 /// Offer `item` to a bounded max-heap of at most `k` elements. `greater(a, b)`
@@ -29641,7 +30497,7 @@ pub fn execute_select<'a>(
                     .par_iter()
                     .zip(scanned_dates.par_iter())
                     .map(|(source, date)| {
-                        let _zone_guard = super::tz::enter_zone_value(zone);
+                        let _zone_guard = super::tz::enter_zone_value(&zone);
                         attr_selection(
                             &handle,
                             *date,
@@ -30705,7 +31561,7 @@ fn run_select<'a>(
     // Direct column-wise row output (Phase 7c Q11) for plain row
     // queries; DISTINCT keeps the Entry path (dedup needs rows).
     let direct_rows = !plan.is_aggregate && !plan.distinct;
-    // ORDER BY ... LIMIT with a bounded candidate set: reduce each chunk
+    // ORDER BY... LIMIT with a bounded candidate set: reduce each chunk
     // to its local top-K before retaining it, so `outputs` holds O(chunks*K)
     // rows rather than the whole scanned table. The global stable sort in
     // `finalize_direct_chunks` then runs on the small merged candidate set.
@@ -30832,7 +31688,7 @@ fn run_select<'a>(
     let collected: Vec<Result<TaskOutput>> = tasks
         .par_iter()
         .map(|task| {
-            let _zone_guard = super::tz::enter_zone_value(zone);
+            let _zone_guard = super::tz::enter_zone_value(&zone);
             run_task(task)
         })
         .map(|out| {
@@ -30934,7 +31790,7 @@ fn merge_typed_dense_sym(
         order
             .par_iter()
             .map(|&slot| -> Result<(u32, Vec<Acc>)> {
-                let _zone_guard = super::tz::enter_zone_value(zone);
+                let _zone_guard = super::tz::enter_zone_value(&zone);
                 let mut accs: Vec<Acc> = defs.iter().map(fresh_acc).collect();
                 for &packed in &slot_refs[slot as usize] {
                     let ci = (packed >> 32) as usize;
@@ -32241,7 +33097,7 @@ fn run_plan_over_relation(
     let collected: Vec<Result<TaskOutput>> = ranges
         .par_iter()
         .map(|range| -> Result<TaskOutput> {
-            let _zone_guard = super::tz::enter_zone_value(zone);
+            let _zone_guard = super::tz::enter_zone_value(&zone);
             check_token(cancel)?;
             let chunk = relation_chunk(rel, range.clone(), dict_ref, now_ns);
             if plan.is_aggregate {
@@ -37235,9 +38091,9 @@ fn apply_sample_fill(
         let first_ts = value_to_ts(grows[0].first().unwrap_or(&Value::Null)).unwrap_or(i64::MIN);
         let last_ts =
             value_to_ts(grows[grows.len() - 1].first().unwrap_or(&Value::Null)).unwrap_or(i64::MIN);
-        let total_steps = match fill_zone {
+        let total_steps = match fill_zone.as_ref() {
             Some(z) => {
-                match zoned_steps_between(&z, first_ts, last_ts, sample.interval_ns, 5_000_000) {
+                match zoned_steps_between(z, first_ts, last_ts, sample.interval_ns, 5_000_000) {
                     // `None` = absurd range: report it exactly like the
                     // over-cap arithmetic total below.
                     Some(steps) => steps + 1,
@@ -37344,13 +38200,13 @@ fn apply_sample_fill(
                                 // is only over the (usually zero-length)
                                 // anchor-to-segment bases. Plain: exact
                                 // instant division, as before.
-                                let (step_a, total_a) = match fill_zone {
+                                let (step_a, total_a) = match fill_zone.as_ref() {
                                     Some(z) => {
                                         let mut cache = zoned_step_cache.borrow_mut();
                                         let pre =
                                             *cache.entry((*pa_b, seg_pb)).or_insert_with(|| {
                                                 zoned_steps_between(
-                                                    &z,
+                                                    z,
                                                     *pa_b,
                                                     seg_pb,
                                                     sample.interval_ns,
@@ -37361,7 +38217,7 @@ fn apply_sample_fill(
                                         let post =
                                             *cache.entry((seg_nb, *na_b)).or_insert_with(|| {
                                                 zoned_steps_between(
-                                                    &z,
+                                                    z,
                                                     seg_nb,
                                                     *na_b,
                                                     sample.interval_ns,
@@ -37449,13 +38305,13 @@ fn apply_sample_fill(
                 let nb = value_to_ts(next_row.first().unwrap_or(&Value::Null)).unwrap_or(i64::MIN);
                 let prev_agg: Vec<Value> = prev_row.get(agg_off..).unwrap_or(&[]).to_vec();
                 let next_agg: Vec<Value> = next_row.get(agg_off..).unwrap_or(&[]).to_vec();
-                match fill_zone {
+                match fill_zone.as_ref() {
                     Some(z) => {
                         // Wall-space stepping: enumerate the zone's
                         // bucket boundaries between the observed
                         // labels (23 h spring day, repeated fall-back
                         // hour) instead of dividing instants.
-                        let labels = zoned_boundaries_between(&z, pb, nb, sample.interval_ns);
+                        let labels = zoned_boundaries_between(z, pb, nb, sample.interval_ns);
                         let total = labels.len() as i128 + 1;
                         for (idx, b) in labels.into_iter().enumerate() {
                             let s = idx as i128 + 1;
@@ -37877,7 +38733,7 @@ fn finish_sample_by(
                 (0..prefs.len())
                     .into_par_iter()
                     .map(|i| {
-                        let _zone_guard = super::tz::enter_zone_value(zone);
+                        let _zone_guard = super::tz::enter_zone_value(&zone);
                         build_sample_column(slice, pos_of(prefs[i]), tys[i])
                     })
                     .collect()
@@ -39390,7 +40246,7 @@ fn try_sample_by_parted(
     let per_slice: Vec<Vec<Value>> = match work
         .par_iter()
         .map(|w| -> Result<Vec<Vec<Value>>> {
-            let _zone_guard = super::tz::enter_zone_value(zone);
+            let _zone_guard = super::tz::enter_zone_value(&zone);
             check_token(cancel_token.as_deref())?;
             let source = &sources[w.source];
             let pi = &parteds[w.source];
@@ -39967,7 +40823,7 @@ fn try_sample_by_streaming(
     let outcomes: Vec<Result<Option<Vec<Vec<Value>>>>> = segments
         .par_iter()
         .map(|seg| -> Result<Option<Vec<Vec<Value>>>> {
-            let _zone_guard = super::tz::enter_zone_value(zone);
+            let _zone_guard = super::tz::enter_zone_value(&zone);
             check_token(cancel_token_stream.as_deref())?;
             let source = &sources[seg.source_idx];
             let info = &infos[seg.source_idx];
@@ -40229,7 +41085,7 @@ fn sample_by_materialized_rows(
                 } else {
                     0
                 };
-                buckets.push(match sample_zone {
+                buckets.push(match sample_zone.as_ref() {
                     // ALIGN TO FIRST OBSERVATION with a zone buckets
                     // in absolute instant space from the anchor
                     // instant (the non-zoned align-first rule): a
@@ -40238,7 +41094,7 @@ fn sample_by_materialized_rows(
                     Some(_) if sample.align_first => {
                         bucket_start_ns(ts, sample.interval_ns, anchor)
                     }
-                    Some(zone) => zoned_bucket_label(&zone, ts, sample.interval_ns),
+                    Some(zone) => zoned_bucket_label(zone, ts, sample.interval_ns),
                     None => bucket_start_ns(ts, sample.interval_ns, anchor),
                 });
             }
@@ -40485,7 +41341,7 @@ fn nk_finalize(plan: NkAggPlan, acc: &NkAcc, idx: usize) -> Value {
 /// onto another kernel (e.g. a WHERE tautology) may visit rows in
 /// a different order and thus answer First/Last from the other
 /// end when storage order differs from timestamp order. See
-/// USER-GUIDE, "SAMPLE BY ... first()/last() visit order".
+/// USER-GUIDE, "SAMPLE BY... first()/last() visit order".
 /// Cancellation is checked every
 /// `CHUNK_ROWS` rows in each partition. Returns `None` for anything
 /// outside the covered shape so the serial kernel keeps ownership.
@@ -41917,7 +42773,7 @@ fn try_latest_on_fast(
 fn literal_for_type(value: Value, ty: SqlType) -> Expr {
     if value.is_null() {
         // Preserve the planned type: a bare NULL literal types as
-        // `unknown` (varchar on the wire), but `(SELECT int_col ...)`
+        // `unknown` (varchar on the wire), but `(SELECT int_col...)`
         // must report int4 even when the value is NULL.
         return if ty == SqlType::Null {
             Expr::Literal(Value::Null)
@@ -42231,7 +43087,7 @@ fn rewrite_expr(
     })
 }
 
-/// Rewrite subqueries in a `JOIN ... ON` tree (derived/CTE bodies are
+/// Rewrite subqueries in a `JOIN... ON` tree (derived/CTE bodies are
 /// rewritten when they execute, via [`execute_query`]).
 fn rewrite_source(
     engine: &crate::Engine,
@@ -43286,7 +44142,7 @@ fn materialize_table(
 
 /// Convert one result column into the relation column
 /// [`relation_from_rows`] would build from the same cells (after
-/// [`ResultSet::rows`] renders them as `Value`s). Returns `None` for
+/// [`ResultSet::rows`] renders them as `Value` s). Returns `None` for
 /// a (declared type, column variant) pair with no exact typed
 /// conversion; the caller then falls back to the row-wise path, so
 /// observable semantics never change. Symbol-typed outputs resolve
@@ -46339,7 +47195,7 @@ fn execute_asof_join(
     let results: Vec<(Option<usize>, u64)> = (0..left_rel.len)
         .into_par_iter()
         .map(|i| -> Result<(Option<usize>, u64)> {
-            let _zone_guard = super::tz::enter_zone_value(zone);
+            let _zone_guard = super::tz::enter_zone_value(&zone);
             check_token(cancel_token.as_deref())?;
             let mut examined: u64 = 0;
             let Some(lt) = left_times.get(i).copied().flatten() else {
@@ -46519,7 +47375,7 @@ impl WArg {
 }
 
 /// Evaluate `expr` over `rel` into a typed [`WArg`] column (chunked,
-/// mirroring [`eval_over_relation`] but without per-row `Value`s for
+/// mirroring [`eval_over_relation`] but without per-row `Value` s for
 /// the common numeric/timestamp/bool shapes).
 fn eval_warg(
     rel: &Relation,
@@ -47266,7 +48122,7 @@ fn execute_window_join(
     // Direct typed path (the materialised path below remains the
     // fallback for every shape it does not cover): single symbol key,
     // plain-column times/arguments, base-table right side located
-    // through its group/parted indexes — no per-row `Value`s, no
+    // through its group/parted indexes — no per-row `Value` s, no
     // key hashing, no re-sorting of already-ordered sequences.
     if right_preds.is_empty() {
         if let Some(result) = try_window_join_direct(
@@ -47486,7 +48342,7 @@ fn execute_window_join(
         .collect::<Vec<WGroup>>()
         .into_par_iter()
         .map(|g| {
-            let _zone_guard = super::tz::enter_zone_value(zone);
+            let _zone_guard = super::tz::enter_zone_value(&zone);
             sweep_window_group(
                 &g,
                 w,
@@ -47582,7 +48438,7 @@ fn try_build_window_join_columns<'s>(
     let kept_opts: Vec<Option<u32>> = match (0..left_rel.len)
         .into_par_iter()
         .map(|i| -> Result<Option<u32>> {
-            let _zone_guard = super::tz::enter_zone_value(zone);
+            let _zone_guard = super::tz::enter_zone_value(&zone);
             if i & (CHUNK_ROWS - 1) == 0 {
                 check_token(cancel)?;
             }
@@ -47800,7 +48656,7 @@ fn finish_window_join<'s>(
     let mut entries: Vec<Entry> = (0..left_rel.len)
         .into_par_iter()
         .map(|i| -> Result<Option<Entry>> {
-            let _zone_guard = super::tz::enter_zone_value(zone);
+            let _zone_guard = super::tz::enter_zone_value(&zone);
             if i & (CHUNK_ROWS - 1) == 0 {
                 check_token(cancel)?;
             }
@@ -48390,7 +49246,7 @@ fn wj_transpose_part(
     let per_chunk: Vec<Vec<WjPart>> = (0..nchunks)
         .into_par_iter()
         .map(|ci| -> Result<Vec<WjPart>> {
-            let _zone_guard = super::tz::enter_zone_value(zone);
+            let _zone_guard = super::tz::enter_zone_value(&zone);
             check_token(cancel)?;
             let start = ci * CHUNK_ROWS;
             let end = (start + CHUNK_ROWS).min(rows);
@@ -49573,7 +50429,7 @@ fn try_window_join_direct(
     let per_key: Vec<WjKeyOut> = match distinct
         .par_iter()
         .map(|&sid| -> Result<WjKeyOut> {
-            let _zone_guard = super::tz::enter_zone_value(zone);
+            let _zone_guard = super::tz::enter_zone_value(&zone);
             let seg_slice = &flat[offsets[sid as usize]..offsets[sid as usize + 1]];
             let mut segs: Vec<WjSeg> = Vec::with_capacity(parts.len());
             for (pi, part) in parts.iter().enumerate() {
@@ -50024,7 +50880,7 @@ fn try_asof_direct(
         let chunked: Vec<AsofMatchChunk> = match ranges
             .par_iter()
             .map(|range| -> Result<AsofMatchChunk> {
-                let _zone_guard = super::tz::enter_zone_value(zone);
+                let _zone_guard = super::tz::enter_zone_value(&zone);
                 check_token(cancel_token.as_deref())?;
                 let mut cursors: Vec<Option<AsofCursor>> = vec![None; dict.len()];
                 let mut out: AsofMatchChunk = Vec::with_capacity(range.end - range.start);
@@ -50084,7 +50940,7 @@ fn try_asof_direct(
         match (0..left_rel.len)
             .into_par_iter()
             .map(|i| -> Result<(Option<(usize, usize)>, u64)> {
-                let _zone_guard = super::tz::enter_zone_value(zone);
+                let _zone_guard = super::tz::enter_zone_value(&zone);
                 check_token(cancel_token.as_deref())?;
                 let mut examined: u64 = 0;
                 let mut found: Option<(usize, usize)> = None;
@@ -50647,7 +51503,7 @@ fn try_execute_join_streaming(
     let outputs = tasks
         .par_iter()
         .map(|task| {
-            let _zone_guard = super::tz::enter_zone_value(zone);
+            let _zone_guard = super::tz::enter_zone_value(&zone);
             check_token(cancel_token.as_deref())?;
             stream_join_task(
                 &sources[task.source],
@@ -51482,7 +52338,7 @@ fn try_execute_asof_streaming_agg(
     let chunk_out = ranges
         .par_iter()
         .map(|range| -> Result<(TaskOutput, u64)> {
-            let _zone_guard = super::tz::enter_zone_value(zone);
+            let _zone_guard = super::tz::enter_zone_value(&zone);
             check_token(cancel_token.as_deref())?;
             let left_chunk = relation_chunk(&left_rel, range.clone(), dict_ref, now_ns);
             let chunk_len = left_chunk.len;
@@ -51760,7 +52616,7 @@ fn execute_select_complex(
     let collected: Vec<Result<TaskOutput>> = ranges
         .par_iter()
         .map(|range| -> Result<TaskOutput> {
-            let _zone_guard = super::tz::enter_zone_value(zone);
+            let _zone_guard = super::tz::enter_zone_value(&zone);
             check_token(cancel_token.as_deref())?;
             let chunk = relation_chunk(&rel, range.clone(), dict_ref, now_ns);
             if plan.is_aggregate {
@@ -52144,7 +53000,7 @@ fn execute_setop(
 // ---------------------------------------------------------------------------
 
 /// Bounded-memory, partition-by-partition scanner for the simple
-/// single-table SELECT shape used by `COPY ... TO STDOUT`.
+/// single-table SELECT shape used by `COPY... TO STDOUT`.
 ///
 /// The constructor acquires one consistent snapshot of every scanned
 /// partition (published watermark + tombstone bitmap) under a single
@@ -53162,6 +54018,217 @@ mod tests {
             // 2 days x 12 rows, minus the two tombstoned qty=4 rows.
             assert_eq!(rows, 22, "after {ddl}");
         }
+    }
+
+    /// the one-entry conversion memo must never return a
+    /// stale instant across a session-zone change, and varying
+    /// values must miss. (Negative control shape: the
+    /// cross-statement scratch cache failed exactly this probe.)
+    #[test]
+    fn temporal_memo_zone_and_varying() {
+        let mut tstz = ColumnDef::new("ts", ColumnType::Timestamp).expect("def");
+        tstz.typmod = crate::types::TIMESTAMPTZ_TYPMOD;
+        let wall = parse_timestamp_ns("2024-06-15 12:00:00").expect("parse");
+        crate::sql::tz::set_current_zone("America/New_York").expect("zone");
+        let ny = convert_temporal_ns(SqlType::Timestamp, wall, &tstz);
+        // June in New York is EDT (-4): wall 12:00 -> 16:00Z.
+        assert_eq!(
+            ny,
+            parse_timestamp_ns("2024-06-15 16:00:00").expect("parse")
+        );
+        assert_eq!(convert_temporal_ns(SqlType::Timestamp, wall, &tstz), ny);
+        crate::sql::tz::set_current_zone("UTC").expect("zone");
+        assert_eq!(convert_temporal_ns(SqlType::Timestamp, wall, &tstz), wall);
+        crate::sql::tz::set_current_zone("America/New_York").expect("zone");
+        assert_eq!(convert_temporal_ns(SqlType::Timestamp, wall, &tstz), ny);
+        assert_eq!(
+            convert_temporal_ns(SqlType::Timestamp, wall + 3_600_000_000_000, &tstz),
+            ny + 3_600_000_000_000
+        );
+        assert_eq!(
+            convert_temporal_ns(SqlType::TimestampTz, wall, &tstz),
+            wall,
+            "identity arm unchanged"
+        );
+        assert_eq!(
+            convert_temporal_ns(SqlType::Timestamp, TIMESTAMP_NULL, &tstz),
+            TIMESTAMP_NULL,
+            "NULL sentinel passthrough"
+        );
+        crate::sql::tz::set_current_zone("UTC").expect("zone reset");
+    }
+
+    /// `push_typed` funnel-identity arms store the ns directly
+    /// (pristine-main shape); converting pairs still take the
+    /// session-zone funnel.
+    #[test]
+    fn push_typed_identity_arms_match_funnel() {
+        crate::sql::tz::set_current_zone("America/New_York").expect("zone");
+        let mut tstz = ColumnDef::new("ts", ColumnType::Timestamp).expect("def");
+        tstz.typmod = crate::types::TIMESTAMPTZ_TYPMOD;
+        let plain = ColumnDef::new("ts", ColumnType::Timestamp).expect("def");
+        let ns = parse_timestamp_ns("2024-06-15 12:00:00").expect("parse");
+        let hour = 3_600_000_000_000i64;
+        let pushed = |def: &ColumnDef, v: RawScalar<'_>| -> i64 {
+            let mut col = ColumnData::Timestamp(Vec::new());
+            push_typed(&mut col, def, &v).expect("push");
+            let ColumnData::Timestamp(out) = col else {
+                panic!("timestamp column");
+            };
+            out[0]
+        };
+        assert_eq!(pushed(&tstz, RawScalar::TimestampTz(ns)), ns);
+        assert_eq!(pushed(&plain, RawScalar::Timestamp(ns)), ns);
+        assert_eq!(pushed(&plain, RawScalar::Date(ns)), ns);
+        // Converting pairs under EDT (-4): wall 12:00 -> 16:00Z instant.
+        assert_eq!(pushed(&tstz, RawScalar::Timestamp(ns)), ns + 4 * hour);
+        assert_eq!(pushed(&tstz, RawScalar::Date(ns)), ns + 4 * hour);
+        crate::sql::tz::set_current_zone("UTC").expect("zone reset");
+    }
+
+    /// the bulk INSERT..SELECT append (`push_rows_bulk`)
+    /// must produce byte-identical partitions to the per-row
+    /// `push_row` loop for every (source kind × target kind)
+    /// temporal plan, with nulls, sentinel values and
+    /// DST-adjacent instants, under several session zones
+    /// (incl. DST transitions and POSIX offsets). Values are
+    /// storage-ns, so BC/infinity shapes reduce to range-edge
+    /// ns (this engine stores no BC or infinite timestamps).
+    /// Negative control: a mutated plan must NOT match the
+    /// per-value funnel output.
+    #[test]
+    fn bulk_append_matches_push_row() {
+        use crate::ResultColumn as RC;
+        fn tdef(name: &str, typmod: i32) -> ColumnDef {
+            let mut d = ColumnDef::new(name, ColumnType::Timestamp).expect("def");
+            d.typmod = typmod;
+            d
+        }
+        struct Lcg(u64);
+        impl Lcg {
+            fn next(&mut self) -> u64 {
+                let mut x = self.0;
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                self.0 = x;
+                x
+            }
+        }
+        let schema = vec![
+            ColumnDef::new("id", ColumnType::Long).expect("def"),
+            tdef("ts", crate::types::TIMESTAMPTZ_TYPMOD),
+            ColumnDef::new("wall", ColumnType::Timestamp).expect("def"),
+            tdef("d", crate::types::DATE_TYPMOD),
+            tdef("t", crate::types::TIME_TYPMOD),
+            tdef("w2c", crate::types::TIMESTAMPTZ_TYPMOD),
+            ColumnDef::new("p2w", ColumnType::Timestamp).expect("def"),
+            tdef("d2w", crate::types::DATE_TYPMOD),
+            tdef("t2w", crate::types::TIME_TYPMOD),
+            tdef("d3", crate::types::DATE_TYPMOD),
+        ];
+        let n = 100_000usize;
+        let dst_bases = [
+            parse_timestamp_ns("2024-03-10 07:00:00").expect("dst spring"),
+            parse_timestamp_ns("2024-11-03 06:00:00").expect("dst fall"),
+            parse_timestamp_ns("2024-04-07 14:00:00").expect("apia edge"),
+        ];
+        let mut lcg = Lcg(0x2545_F491_4F6C_DD1D);
+        let gen = |lcg: &mut Lcg| -> Vec<Option<i64>> {
+            (0..n)
+                .map(|_| {
+                    let r = lcg.next() % 100;
+                    if r < 5 {
+                        None
+                    } else if r < 6 {
+                        Some(TIMESTAMP_NULL)
+                    } else if r < 16 {
+                        let base = dst_bases[(lcg.next() % 3) as usize];
+                        let span = 6 * 86_400_000_000_000i64;
+                        Some(base + (lcg.next() % (2 * span as u64)) as i64 - span)
+                    } else {
+                        let v =
+                            (lcg.next() % 16_000_000_000_000_000) as i64 - 8_000_000_000_000_000;
+                        Some(v)
+                    }
+                })
+                .collect()
+        };
+        // Designated column must never be NULL/sentinel-out-of-date:
+        // keep the same generator but force in-range present values.
+        let mk_cols = |lcg: &mut Lcg| -> Vec<crate::ResultColumn> {
+            let ts: Vec<Option<i64>> = (0..n)
+                .map(|_| {
+                    let v = (lcg.next() % 16_000_000_000_000_000) as i64 - 8_000_000_000_000_000;
+                    Some(v)
+                })
+                .collect();
+            vec![
+                RC::Long((0..n as i64).map(Some).collect()),
+                RC::TimestampTz(ts),
+                RC::Timestamp(gen(lcg)),
+                RC::Date(gen(lcg)),
+                RC::Time(gen(lcg)),
+                RC::Timestamp(gen(lcg)),
+                RC::TimestampTz(gen(lcg)),
+                RC::TimestampTz(gen(lcg)),
+                RC::TimestampTz(gen(lcg)),
+                RC::Timestamp(gen(lcg)),
+            ]
+        };
+        for zone_name in [
+            "America/New_York",
+            "Asia/Kathmandu",
+            "Pacific/Apia",
+            "+05:30",
+            "UTC",
+        ] {
+            crate::sql::tz::set_current_zone(zone_name).expect("zone");
+            let cols = mk_cols(&mut lcg);
+            let targets: Vec<usize> = (0..schema.len()).collect();
+            let mut a =
+                PartitionedColumns::new_with_sequences(schema.clone(), &targets, Some(1), None);
+            let mut b =
+                PartitionedColumns::new_with_sequences(schema.clone(), &targets, Some(1), None);
+            for ri in 0..n {
+                let scalars: Vec<RawScalar<'_>> = cols
+                    .iter()
+                    .map(|c| RawScalar::from_result_column(c, ri))
+                    .collect();
+                a.push_row(&scalars).expect("push_row");
+            }
+            assert!(
+                b.bulk_eligible(&cols, n),
+                "bulk must be eligible ({zone_name})"
+            );
+            b.push_rows_bulk(&cols, n, None).expect("bulk");
+            assert_eq!(
+                format!("{:?}", a.take_partitions()),
+                format!("{:?}", b.take_partitions()),
+                "bulk != per-row under {zone_name}"
+            );
+        }
+        // Negative control: mutated plan (Identity instead of
+        // WallToUtc) must differ from the funnel under a DST zone;
+        // the correct plan must match it exactly.
+        crate::sql::tz::set_current_zone("America/New_York").expect("zone");
+        let zone = crate::sql::tz::current_zone();
+        let tstz = tdef("ts", crate::types::TIMESTAMPTZ_TYPMOD);
+        let base = parse_timestamp_ns("2024-06-15 12:00:00").expect("parse");
+        let wall_slice: Vec<Option<i64>> = (0..1_000)
+            .map(|i| Some(base + i * 60_000_000_000))
+            .collect();
+        let mut expect = Vec::new();
+        for v in &wall_slice {
+            expect.push(convert_temporal_ns(SqlType::Timestamp, v.unwrap(), &tstz));
+        }
+        let mut mutated = Vec::new();
+        append_temporal_slice(&mut mutated, &wall_slice, TemporalPlan::Identity, &zone);
+        assert_ne!(mutated, expect, "mutated plan must differ under NY");
+        let mut correct = Vec::new();
+        append_temporal_slice(&mut correct, &wall_slice, TemporalPlan::WallToUtc, &zone);
+        assert_eq!(correct, expect);
+        crate::sql::tz::set_current_zone("UTC").expect("zone reset");
     }
 
     /// Design §5.1 on the single SQL/COPY ingest point: writing a
