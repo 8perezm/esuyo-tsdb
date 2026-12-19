@@ -1407,6 +1407,7 @@ impl ReplState {
             let mut g = self.lock_inner();
             if seq > g.last_write_seq {
                 g.last_write_seq = seq;
+                crate::rt_watchdog::note_progress();
             }
         }
         self.changed.notify_all();
