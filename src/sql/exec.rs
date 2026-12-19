@@ -17489,6 +17489,113 @@ fn staged_pk_intersects(
     false
 }
 
+/// Bound on the disk-overlay dirty-position set an in-block upsert
+/// will materialise as keys. Past it the classification falls back
+/// to the scan path, which is always correct, just O(table).
+const DISK_DIRTY_KEY_LIMIT: usize = 8192;
+
+/// Whether the session's disk overlay (staged tombstones/UPDATE
+/// patches from earlier statements in this block) can change the
+/// classification of any proposed row — i.e. whether scan
+/// classification is required. Returns `true` (= scan) on ANY doubt.
+///
+/// Invariant: PRIMARY KEY columns are immutable and the committed
+/// pk index holds exactly the committed-live keys, so for a
+/// proposed key K the pk-index answer differs from the
+/// session-visible (overlay-applied) answer only if the committed
+/// row carrying K sits at a dirty position: tombstoned (visible
+/// answer "no such row", index says conflict) or patched (the
+/// fast path's own pre-evaluation fetch goes through the ordinary
+/// SELECT executor and already sees patched values, but the gate
+/// stays conservative and scans). No other row can carry K, by
+/// uniqueness. So when no proposed key's stored row is dirty, the
+/// fast path's index classification IS the visible classification,
+/// and staged rows are handled separately by
+/// [`staged_pk_intersects`]. The dirty positions come from the
+/// overlay's absolute successors (see
+/// `explicit_tx_disk_overlay_dirty_current`), a superset of this
+/// block's touches: over-approximation can only force an
+/// unnecessary scan, never a wrong fast answer. Overflow,
+/// whole-partition tombstones, PK-column patches, a schema-version
+/// mismatch (concurrent ALTER since the overlay staged), an
+/// unreadable partition, or an undecodable stored key cell
+/// (NULL/unresolved symbol) all return `true`.
+fn disk_overlay_pk_intersects(
+    engine: &crate::Engine,
+    handle: &TableHandle,
+    schema: &[ColumnDef],
+    pk_indexes: &[usize],
+    proposed_rows: &[Vec<Value>],
+    dict: &Arc<SymSnapshot>,
+) -> bool {
+    if proposed_rows.is_empty() || pk_indexes.is_empty() {
+        return false;
+    }
+    let pk_names: Vec<String> = pk_indexes.iter().map(|&i| schema[i].name.clone()).collect();
+    let Some(dirty) = engine.explicit_tx_disk_overlay_dirty_current(
+        handle.name(),
+        &pk_names,
+        DISK_DIRTY_KEY_LIMIT,
+    ) else {
+        return false;
+    };
+    if dirty.overflow {
+        return true;
+    }
+    if dirty.schema_version != 0 && dirty.schema_version != handle.schema_version() {
+        return true;
+    }
+    if dirty.positions.is_empty() {
+        return false;
+    }
+    let mut dirty_keys: std::collections::HashSet<Vec<u8>> = std::collections::HashSet::new();
+    let slot_len = pk_indexes.iter().max().map_or(0, |m| m + 1);
+    for (date, positions) in &dirty.positions {
+        let snap = match handle.disk_snapshot(*date) {
+            Ok(s) => s,
+            Err(_) => return true,
+        };
+        let source = PartitionSource::Disk {
+            partition: &snap.partition,
+            row_count: snap.row_count,
+            deleted: None,
+        };
+        let mut slices: Vec<ColumnSlice<'_>> = Vec::with_capacity(pk_indexes.len());
+        for &idx in pk_indexes {
+            match source.column_slice(schema, idx) {
+                Ok(s) => slices.push(s),
+                Err(_) => return true,
+            }
+        }
+        for &pos in positions {
+            let mut row: Vec<Value> = vec![Value::Null; slot_len];
+            for (slot, &idx) in pk_indexes.iter().enumerate() {
+                let v = slice_value_at(slices[slot], pos as usize, dict, &schema[idx]);
+                if matches!(v, Value::Null) {
+                    return true;
+                }
+                // `slice_value_at` re-tags temporal cells by typmod
+                // (DATE/TIME/TIMESTAMPTZ), but proposed rows decoded
+                // by `column_data_rows` always carry plain
+                // `Value::Timestamp` — encodings must use the
+                // proposed spelling or a dirty TIMESTAMPTZ/DATE/TIME
+                // key would never match.
+                let v = match v {
+                    Value::TimestampTz(ns) | Value::Time(ns) | Value::Date(ns) => {
+                        Value::Timestamp(ns)
+                    }
+                    other => other,
+                };
+                row[idx] = v;
+            }
+            dirty_keys.insert(super::keyed::encode_key(&row, pk_indexes));
+        }
+    }
+    proposed_rows
+        .iter()
+        .any(|r| dirty_keys.contains(&super::keyed::encode_key(r, pk_indexes)))
+}
+
 /// `INSERT … ON CONFLICT` execution on a keyed table. The proposed
 /// rows arrive materialised (defaults/serial resolved by the
 /// builder capture). Under the table's delete+commit locks (always
@@ -17629,14 +17736,25 @@ fn execute_insert_on_conflict(
     // updates/deletes are invisible to the pk_index fast path. An
     // in-block disk upsert therefore keeps the O(1) pk-index
     // classification only when this block cannot have changed the
-    // answer: the pk index is not overflowed, the disk overlay for
-    // this table is untouched, and no staged row carries a proposed
-    // key. Every other in-block case classifies against a scan of
-    // the overlaid live rows, exactly as before.
+    // answer FOR THE PROPOSED KEYS: the pk index is not overflowed,
+    // no staged row carries a proposed key, and no disk-overlay
+    // dirty position carries a proposed key (see
+    // `disk_overlay_pk_intersects` for the invariant; an unbounded
+    // dirty set falls back to the scan). An earlier DELETE/UPDATE
+    // of OTHER keys no longer forces the scan. Every other in-block
+    // case classifies against a scan of the overlaid live rows,
+    // exactly as before.
     let mut use_scan_path = !fast_shape;
     if stage_in_tx && fast_shape {
         use_scan_path = scan_set.is_some()
-            || engine.explicit_tx_disk_overlay_nonempty_current(handle.name())
+            || disk_overlay_pk_intersects(
+                engine,
+                handle,
+                schema,
+                &pk_indexes,
+                &proposed_rows,
+                dict,
+            )
             || staged_pk_intersects(engine, handle, schema, &pk_indexes, &proposed_rows, dict);
     }
     struct ScanConstraint {
