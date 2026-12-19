@@ -81,7 +81,9 @@ impl TableConstraint {
         let table = table.into();
         let name = match (kind, columns.first()) {
             (ConstraintKind::PrimaryKey, _) => format!("{table}_pkey"),
-            (ConstraintKind::Unique, Some(c)) => format!("{table}_{c}_key"),
+            (ConstraintKind::Unique, Some(_)) => {
+                format!("{}_{}_key", table, columns.join("_"))
+            }
             (ConstraintKind::ForeignKey, Some(c)) => format!("{table}_{c}_fkey"),
             (ConstraintKind::Check, Some(c)) => format!("{table}_{c}_check"),
             (ConstraintKind::NotNull, Some(c)) => format!("{table}_{c}_not_null"),
@@ -119,6 +121,18 @@ pub struct CheckDef {
     pub columns: Vec<String>,
 }
 
+/// One declared table-level UNIQUE constraint: its name and the
+/// constrained columns in declaration order. Enforcement rides the
+/// secondary unique-index machinery under the same name (the index
+/// definition is the durable enforcement record in `.indexes/`);
+/// this record carries the constraint identity for the catalog views
+/// and for replication/discovery alongside the index.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UniqueDef {
+    pub name: String,
+    pub columns: Vec<String>,
+}
+
 /// The enforcement state of one table: NOT NULL column ids, CHECK
 /// constraints, volatile DEFAULT expressions, and GENERATED ALWAYS
 /// AS (...) STORED expressions. Column-keyed entries use stable
@@ -139,6 +153,13 @@ pub struct EnforcementState {
     /// `(column id, expression SQL)` GENERATED ALWAYS AS (...) STORED
     /// expressions, computed on INSERT (builder) and UPDATE.
     pub generated: Vec<(u32, String)>,
+    /// Explicit PRIMARY KEY constraint name (`CONSTRAINT <name>
+    /// PRIMARY KEY ...`), when declared; `None` keeps PostgreSQL's
+    /// default `<table>_pkey`.
+    pub pk_name: Option<String>,
+    /// Declared UNIQUE constraints (table-level and column-level),
+    /// in declaration order.
+    pub uniques: Vec<UniqueDef>,
 }
 
 impl EnforcementState {
@@ -149,6 +170,8 @@ impl EnforcementState {
             && self.checks.is_empty()
             && self.expr_defaults.is_empty()
             && self.generated.is_empty()
+            && self.pk_name.is_none()
+            && self.uniques.is_empty()
     }
 
     /// Generated-expression column ids of this table.
@@ -178,6 +201,13 @@ impl EnforcementState {
         }
         for (id, expr) in &self.generated {
             out.push_str(&format!("gen {id} {}\n", pct_encode(expr)));
+        }
+        if let Some(name) = &self.pk_name {
+            out.push_str(&format!("pkn {}\n", pct_encode(name)));
+        }
+        for u in &self.uniques {
+            let cols: Vec<String> = u.columns.iter().map(|x| pct_encode(x)).collect();
+            out.push_str(&format!("uq {} {}\n", pct_encode(&u.name), cols.join(",")));
         }
         out
     }
@@ -229,6 +259,29 @@ impl EnforcementState {
                     if let (Some(id), false) = (id, expr.is_empty()) {
                         state.generated.retain(|(i, _)| *i != id);
                         state.generated.push((id, expr));
+                    }
+                }
+                Some("pkn") => {
+                    let name = parts.next().map(pct_decode).unwrap_or_default();
+                    if !name.is_empty() {
+                        state.pk_name = Some(name);
+                    }
+                }
+                Some("uq") => {
+                    let name = parts.next().map(pct_decode).unwrap_or_default();
+                    let cols = parts
+                        .next()
+                        .unwrap_or("")
+                        .split(',')
+                        .filter(|s| !s.is_empty())
+                        .map(pct_decode)
+                        .collect::<Vec<String>>();
+                    if !name.is_empty() && !cols.is_empty() {
+                        state.uniques.retain(|u| u.name != name);
+                        state.uniques.push(UniqueDef {
+                            name,
+                            columns: cols,
+                        });
                     }
                 }
                 _ => {}
