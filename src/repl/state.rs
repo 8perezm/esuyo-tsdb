@@ -2104,6 +2104,10 @@ impl ReplState {
             None => (0, 0),
         };
         let mut rows = vec![
+            // Build version (issue #196), first so `admin status`
+            // mis-matched-version mistakes are visible at a glance.
+            // Independent of the PG `server_version` parameter.
+            ("version".to_string(), crate::VERSION.to_string()),
             ("role".to_string(), g.role.as_str().to_string()),
             ("term".to_string(), g.term.to_string()),
             ("node_id".to_string(), g.node_id.clone()),

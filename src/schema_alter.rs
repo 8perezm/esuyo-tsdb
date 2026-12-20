@@ -714,25 +714,23 @@ fn classify(old: &[ColumnDef], final_schema: &[ColumnDef], ops: &[AlterOp]) -> V
 /// as metadata-only would leave reads pointed at a missing file
 /// (design §4.3 step 3: "renamed/reord. -> hardlink (new name)").
 ///
-/// A DROP COLUMN (an old column id absent from the final schema) is
-/// likewise NOT metadata-only (#192): the live generation would keep
-/// the dropped column's file (and, on a compressed generation, its
-/// `.compression` manifest line and encoded container), so the
-/// manifest would list more columns than the new `.schema` and every
-/// reader/recovery/`verify-data` would refuse the tree. Forcing the
-/// generation-rebuild path (the ADD COLUMN path) makes
-/// `build_partition` hardlink only the surviving columns — decoding
-/// a compressed source through its raw mirror first — so the
-/// published generation carries exactly the final schema's files
-/// and no stale manifest/container.
+/// A DROP COLUMN (an old column id absent from the final schema)
+/// needs more care than this predicate (#192, #200): on a
+/// *compressed* live generation the dropped column's `.compression`
+/// manifest line and encoded container would survive a
+/// metadata-only publish, so the manifest would list more columns
+/// than the new `.schema` and every reader/recovery/`verify-data`
+/// would refuse the tree. On a *raw* live generation nothing reads
+/// the dropped column's orphaned file back — readers iterate the
+/// schema's columns — so DROP is the O(1) metadata-only edit it was
+/// before #192, independent of row count. Round 1 forced the
+/// rebuild for every DROP and regressed uncompressed tables (#200);
+/// the per-partition discriminator is
+/// [`partition_live_gen_names_dropped`], consulted at both decision
+/// points ([`publish_partition`] under the commit lock, and
+/// `leader_prebuild_alter` per partition) — never here.
 fn is_metadata_only(actions: &[ColAction], old: &[ColumnDef], final_schema: &[ColumnDef]) -> bool {
     if !actions.iter().all(|a| matches!(a, ColAction::Link { .. })) {
-        return false;
-    }
-    if old
-        .iter()
-        .any(|c| !final_schema.iter().any(|f| f.id == c.id))
-    {
         return false;
     }
     !old.iter().any(|c| {
@@ -741,6 +739,64 @@ fn is_metadata_only(actions: &[ColAction], old: &[ColumnDef], final_schema: &[Co
             .find(|f| f.id == c.id)
             .is_some_and(|f| f.name != c.name)
     })
+}
+
+/// Column ids present in `old` but absent from `final_schema` (the
+/// DROP COLUMN set of one ALTER, per basis schema).
+fn dropped_column_ids(old: &[ColumnDef], final_schema: &[ColumnDef]) -> Vec<u32> {
+    old.iter()
+        .filter(|c| !final_schema.iter().any(|f| f.id == c.id))
+        .map(|c| c.id)
+        .collect()
+}
+
+/// Whether `part_root`'s live generation carries state that names a
+/// dropped column and is validated against the schema on read, so a
+/// metadata-only DROP would strand it (#192):
+///
+/// - a `.compression` manifest: it lists one line per basis-schema
+///   column id (including the dropped one) and `CompressionPlan::load`
+///   hard-errors on a count/id mismatch against the new `.schema`;
+/// - a root `.layout` with `codec_crc != 0`: that descriptor is only
+///   ever written for a compressed generation (it fences the
+///   manifest + containers), so the same manifest state is present
+///   even if the manifest file itself were the torn write.
+///
+/// Everything else that mentions columns survives a metadata-only
+/// DROP unchanged, as it did before #192: the dropped column's raw
+/// file (and its `<col>.gidx` sidecar, loaded only for surviving
+/// grouped columns named in `.attrs`) becomes an unreferenced
+/// orphan; `<cluster>.parted` and the `.layout` body/parted CRCs
+/// describe the untouched survivor body (the clustering column
+/// itself cannot be dropped — plan-time refusal); `.attrs`/`.cluster`
+/// are rewritten by both publish paths; a live tombstone binds
+/// generation + layout descriptor, both unchanged; and a live
+/// UPDATE patch on the dropped column is refused before either
+/// decision point (`validate_alter_against_updated`).
+///
+/// This is an O(1) stat/parse of two small files, evaluated per
+/// partition. At publish time it runs under `commit_lock` +
+/// publish gate, and COMPRESS publishes under the same commit lock
+/// (its `publish_lock`), so no COMPRESS can land between this check
+/// and the `.schema` write; a COMPRESS that published earlier in
+/// the window (after the leader prebuild check) is seen here and
+/// forces exactly this partition onto the rebuild path.
+fn partition_live_gen_names_dropped(
+    part_root: &Path,
+    old: &[ColumnDef],
+    final_schema: &[ColumnDef],
+) -> bool {
+    if dropped_column_ids(old, final_schema).is_empty() {
+        return false;
+    }
+    let storage = resolve_storage_dir(part_root);
+    if crate::compression::generation_is_compressed(&storage) {
+        return true;
+    }
+    matches!(
+        crate::partition::LayoutDesc::read_from(part_root),
+        Ok(Some(desc)) if desc.codec_crc != 0
+    )
 }
 
 fn op_ids(ops: &[AlterOp], pick: fn(&AlterOp) -> Option<u32>) -> HashSet<u32> {
@@ -3297,7 +3353,18 @@ fn publish_partition(
         &spec.ops,
     )?;
 
-    if is_metadata_only(&actions, &basis, &spec.final_schema) {
+    // Per-partition DROP discriminator (#192/#200): a DROP is
+    // metadata-only on this partition unless its live generation
+    // names the dropped column in schema-validated state (a
+    // compressed manifest / codec-fenced layout). Decided here,
+    // per partition, under the caller's commit lock + publish
+    // gate — the same lock COMPRESS publishes under — so a
+    // COMPRESS that landed after the leader prebuild check is
+    // honoured (rebuild) and none can land before the `.schema`
+    // write below.
+    if is_metadata_only(&actions, &basis, &spec.final_schema)
+        && !partition_live_gen_names_dropped(part_root, &basis, &spec.final_schema)
+    {
         // Metadata-only ALTER (§4.3): no generation build; the
         // commit is the `.schema` rewrite (atomic per partition),
         // plus `.attrs`. SET GROUPED materialises `.gidx` into the
@@ -4311,9 +4378,6 @@ pub(crate) fn leader_prebuild_alter(
             validate_alter_against_updated(engine, &part_root, handle.schema(), final_schema, ops)?;
         }
     }
-    if is_metadata_only(&actions, handle.schema(), final_schema) {
-        return Ok(()); // metadata-only: nothing to build
-    }
     let root = match engine.backend() {
         Backend::Disk { db } => db.root().to_path_buf(),
         Backend::Mem { .. } => unreachable!("mem handled above"),
@@ -4327,6 +4391,19 @@ pub(crate) fn leader_prebuild_alter(
     let fill_plans = build_fill_plans(engine, handle.schema(), ops)?;
     let build_started = std::time::Instant::now();
     for (date, part_root) in scan_partitions(&root, table) {
+        // Per-partition decision (#192/#200): a partition whose
+        // live generation does not name a dropped column (and
+        // whose actions are all Link) is metadata-only — build
+        // nothing for it; `publish_partition` re-decides under the
+        // commit lock, so a COMPRESS landing after this check
+        // still forces the rebuild there (and the tmp-reuse
+        // generation check in `build_partition` discards any
+        // build a racing COMPRESS flip made stale).
+        if is_metadata_only(&actions, handle.schema(), final_schema)
+            && !partition_live_gen_names_dropped(&part_root, handle.schema(), final_schema)
+        {
+            continue;
+        }
         build_partition(
             &ctx,
             &spec,
@@ -6135,6 +6212,181 @@ mod tombstone_carry_tests {
             gathered.map(|(n, _)| n),
             Some(2),
             "gather must count the live handle after the swap, not 0 off the retired clone"
+        );
+    }
+
+    /// #200 race, named direction: a COMPRESS that publishes
+    /// between the DROP's leader-prebuild check and its publish
+    /// must turn that partition into a rebuild (#192), not a
+    /// metadata-only publish over a fresh compression manifest.
+    /// Serialised deterministically: prebuild (builds nothing on
+    /// the raw generation) -> COMPRESS TABLE -> apply the ALTER
+    /// record (publish path only, no second prebuild).
+    #[test]
+    fn drop_prebuild_then_compress_then_apply_rebuilds() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().join("db");
+        let engine = crate::Engine::open(&root).expect("open");
+        engine
+            .execute("CREATE TABLE t (ts TIMESTAMP, sym SYMBOL, px DOUBLE, n LONG)")
+            .expect("create");
+        engine
+            .execute(
+                "INSERT INTO t VALUES ('2026-12-11 10:00:00', 'A', 1.5, 1), \
+                 ('2026-12-11 11:00:00', 'B', 2.5, 2), ('2026-12-11 12:00:00', 'A', 3.5, 3)",
+            )
+            .expect("insert");
+        engine
+            .close_partition("t", Date::new(2026, 12, 11).expect("date"))
+            .expect("close");
+        let part_root = root.join("2026.12.11").join("t");
+        let storage = resolve_storage_dir(&part_root);
+        assert!(
+            !crate::compression::generation_is_compressed(&storage),
+            "setup: partition starts raw"
+        );
+
+        let handle = engine.lookup_table("t").expect("handle");
+        let expected_version = handle.schema_version();
+        let final_schema: Vec<ColumnDef> = handle
+            .schema()
+            .iter()
+            .filter(|c| c.name != "px")
+            .cloned()
+            .collect();
+        let ops = vec![AlterOp::DropColumn { id: 3 }];
+        let txid = 777_001;
+        leader_prebuild_alter(
+            &engine,
+            txid,
+            "t",
+            expected_version,
+            &final_schema,
+            None,
+            &ops,
+        )
+        .expect("prebuild");
+        assert!(
+            !alter_tmp_dir(&part_root, txid).exists(),
+            "uncompressed DROP prebuild must build nothing (#200)"
+        );
+
+        // COMPRESS publishes in the window between check and publish.
+        engine
+            .execute("COMPRESS TABLE t FOR DATE '2026-12-11'")
+            .expect("compress");
+        let compressed_storage = resolve_storage_dir(&part_root);
+        assert!(
+            crate::compression::generation_is_compressed(&compressed_storage),
+            "setup: COMPRESS published a manifest"
+        );
+        let compressed_gen = crate::partition::live_generation_name(&part_root);
+
+        apply_alter_table_record(
+            &engine,
+            txid,
+            "t",
+            expected_version,
+            &final_schema,
+            None,
+            &ops,
+            1,
+        )
+        .expect("apply DROP after racing COMPRESS");
+
+        let live = resolve_storage_dir(&part_root);
+        assert!(
+            !crate::compression::generation_is_compressed(&live),
+            "raced COMPRESS + DROP must publish a raw rebuilt generation"
+        );
+        assert_ne!(
+            crate::partition::live_generation_name(&part_root),
+            compressed_gen,
+            "DROP must rebuild (flip) the generation COMPRESS published"
+        );
+        assert_eq!(
+            text_rows(&engine, "SELECT sym, n FROM t ORDER BY n"),
+            vec![
+                vec![Some("A".into()), Some("1".into())],
+                vec![Some("B".into()), Some("2".into())],
+                vec![Some("A".into()), Some("3".into())],
+            ],
+            "rows survive the raced COMPRESS + DROP"
+        );
+        drop(engine);
+        let engine = crate::Engine::open(&root).expect("reopen");
+        assert_eq!(
+            text_rows(&engine, "SELECT count(*) FROM t"),
+            vec![vec![Some("3".into())]],
+            "reopen reads the rebuilt generation"
+        );
+    }
+
+    /// #200 race, reverse order: a COMPRESS build that encoded the
+    /// pre-DROP schema must not publish over a metadata-only DROP
+    /// (which flipped no generation and rewrote no layout, so the
+    /// gen/layout fences cannot see it). The publish-time schema
+    /// identity recheck discards it with a retryable
+    /// `SchemaChanged` instead of stranding a stale manifest.
+    #[test]
+    fn stale_compress_publish_after_metadata_drop_is_refused() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().join("db");
+        let engine = crate::Engine::open(&root).expect("open");
+        engine
+            .execute("CREATE TABLE t (ts TIMESTAMP, sym SYMBOL, px DOUBLE, n LONG)")
+            .expect("create");
+        engine
+            .execute(
+                "INSERT INTO t VALUES ('2026-12-11 10:00:00', 'A', 1.5, 1), \
+                 ('2026-12-11 11:00:00', 'B', 2.5, 2)",
+            )
+            .expect("insert");
+        engine
+            .close_partition("t", Date::new(2026, 12, 11).expect("date"))
+            .expect("close");
+        let old_schema = engine.lookup_table("t").expect("handle").schema().to_vec();
+        let gen_before = crate::partition::live_generation_name(&root.join("2026.12.11").join("t"));
+
+        engine
+            .execute("ALTER TABLE t DROP COLUMN px")
+            .expect("metadata-only DROP on the raw generation");
+        let part_root = root.join("2026.12.11").join("t");
+        assert_eq!(
+            crate::partition::live_generation_name(&part_root),
+            gen_before,
+            "raw DROP stays metadata-only: same live generation"
+        );
+
+        // The stale compress (pre-DROP schema) publishes now.
+        let err = crate::compression::compress_partition_dir(
+            &part_root,
+            &old_schema,
+            &crate::compression::CompressOptions::default(),
+        )
+        .expect_err("stale-schema COMPRESS publish must be refused");
+        assert!(
+            err.to_string()
+                .contains("schema changed during compression"),
+            "expected the schema-identity refusal, got: {err}"
+        );
+        let live = resolve_storage_dir(&part_root);
+        assert!(
+            !crate::compression::generation_is_compressed(&live),
+            "refused COMPRESS must not strand a manifest over the new schema"
+        );
+        assert_eq!(
+            text_rows(&engine, "SELECT sym, n FROM t ORDER BY n"),
+            vec![
+                vec![Some("A".into()), Some("1".into())],
+                vec![Some("B".into()), Some("2".into())],
+            ]
+        );
+        drop(engine);
+        let engine = crate::Engine::open(&root).expect("reopen");
+        assert_eq!(
+            text_rows(&engine, "SELECT count(*) FROM t"),
+            vec![vec![Some("2".into())]]
         );
     }
 }

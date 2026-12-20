@@ -478,6 +478,27 @@ fn revalidate_before_publish(
     if live_storage != storage {
         return Err(changed("live generation flipped"));
     }
+    // Schema identity (#200 race): a metadata-only ALTER (DROP
+    // COLUMN on a raw generation) flips no generation and rewrites
+    // no layout descriptor, so the gen/layout fences above cannot
+    // see it — but this build encoded the pre-ALTER schema and
+    // publishing it would strand a manifest naming the dropped
+    // column over the new `.schema`. Discard (retryable) when the
+    // on-disk schema's column ids/names/types no longer match the
+    // schema this build encoded.
+    // (A missing `.schema` — hand-built fixture dirs — skips the
+    // check: no engine ALTER publish can have happened there.)
+    let schema_path = root.join(".schema");
+    if schema_path.exists() {
+        let on_disk = crate::types::read_schema_file(&schema_path)?;
+        let same_shape = on_disk.len() == schema.len()
+            && on_disk.iter().zip(schema.iter()).all(|(a, b)| {
+                a.id == b.id && a.name == b.name && a.ty == b.ty && a.typmod == b.typmod
+            });
+        if !same_shape {
+            return Err(changed("schema changed during compression"));
+        }
+    }
     if CompressionPlan::load(&live_storage, schema)?.is_some() {
         return Err(changed("generation already compressed concurrently"));
     }

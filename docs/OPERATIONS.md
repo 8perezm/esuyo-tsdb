@@ -4,6 +4,8 @@ This document covers the operability surface of `esuyo-server` and
 `esuyo-gateway`: the optional HTTP `/health` / `/ready` / `/metrics`
 endpoint, and offline backup/restore of a data directory.
 
+To identify a build, read either binary's `--version` output (also in its startup log line and in `admin status`): `X.Y.Z` is the semantic version, a `+<short sha>` suffix means the build is that many commits past the `X.Y.0` release tag, and `-dirty` means the tracked tree had uncommitted changes at build time.
+
 ## 1. Health, readiness and metrics endpoint
 
 Both binaries accept:
@@ -800,6 +802,262 @@ as an additional node: it shares node identity/lineage. Replace
 the original node with the restored copy, or give it a fresh
 identity and let it bootstrap empty.
 
+### Recovering a cluster that cannot elect a leader (fenced nodes)
+
+This section covers one specific failure: a Raft cluster in which
+the only nodes that could form a majority are *fenced*, so no
+leader is ever elected and writes are refused. It happens after an
+upgrade when a node was fenced by an older build (see
+[A node whose log no longer matches its state](RAFT.md#a-node-whose-log-no-longer-matches-its-state)):
+the older build recorded the fence but not the commit point the
+current build needs before a fenced node may vote. A fenced node
+with no recorded commit point never votes and never campaigns, so
+an election that needs its vote can never succeed. In a three-node
+cluster the other two nodes still form a majority and elect a
+leader that heals the fenced node — leave such a cluster alone
+and let it heal. The deadlock is specific to clusters where every
+majority needs a legacy-fenced node's vote, above all a two-node
+cluster.
+
+Run every command in this section from the directory in which you
+built the server, and use `./target/release/esuyo-server` — the
+binary produced by the documented release build (see `docs/RAFT.md`)
+— in every command below.
+
+Symptoms:
+
+- No node reports `raft_state=leader` for minutes, and writes
+  fail with "not leader" / "current leader unknown".
+- Either one node's term keeps climbing as it campaigns alone
+  (the other node is the fenced one), or every term stays frozen
+  (every node is fenced, so nobody campaigns).
+
+**Warning — a wrong reset can discard acknowledged data.**
+Resetting a node means losing everything stored only on that
+node. Never reset the node that holds the most committed data,
+and never edit a meta file until you have identified that node
+with `admin status` (procedure A) or verified that every node's
+data is identical (procedure B). If neither check comes out
+clean, stop and contact support rather than editing files.
+
+#### Confirm the diagnosis
+
+1. Stop client writes. Start the nodes if they are not running,
+   and ask each one for its status over its Raft listener (ports
+   as in your usual run commands, see `docs/RAFT.md`):
+
+   ```
+   ./target/release/esuyo-server admin --addr 127.0.0.1:26433 --cluster-secret-file secret.txt status
+   ./target/release/esuyo-server admin --addr 127.0.0.1:26533 --cluster-secret-file secret.txt status
+   ```
+
+   Confirm that no node reports `raft_state=leader`, and record
+   each node's `applied_seq`, `last_log_index` and `wal_last_seq`.
+   Those three numbers decide which procedure below applies.
+2. Stop every node and confirm the processes are gone. The fence
+   lives in the sibling meta file next to each data directory
+   (`<data-dir>.raft_meta.json`, outside the data directory):
+
+   ```
+   grep -o '"fenced":[^,]*' node1.raft_meta.json
+   grep -o '"fenced":[^,]*' node2.raft_meta.json
+   ```
+
+   The diagnosis is confirmed when the node(s) whose vote the
+   election needs show `"fenced":true` and the file carries no
+   `"fenced_committed"` entry with a value (the older build
+   wrote none). If a node shows `"fenced":false`, it is not
+   fenced and this procedure does not apply to it.
+
+#### Procedure A — the keeper node still has its log
+
+Use this when at least one node reports `wal_last_seq` above 0
+(its log survived). Do not use this procedure when every node
+reports `wal_last_seq=0`; use procedure B instead. That node is
+the keeper: work out which one
+from the status output above — the highest `applied_seq`, then
+the highest `last_log_index`. In a two-node cluster this is the
+node whose log contains every acknowledged write; the other
+node's copies are rebuilt from it. If the two nodes tie on both
+numbers, either can be the keeper (the step-5 checks below
+confirm the result either way); pick the smaller node id.
+
+1. With every node stopped, take an offline backup of **every**
+   node (§2 runbook), not only of the keeper, so that a wrong
+   keeper choice can still be undone. For a two-node example:
+
+   ```
+   ./target/release/esuyo-server admin backup node1 backup-node1
+   ./target/release/esuyo-server admin backup node2 backup-node2
+   ```
+
+   (In a larger cluster, back up each node's data directory the
+   same way.) A backup covers that node's data directory —
+   including `.repl_state` and the WAL inside it — but **not**
+   the sibling Raft meta file next to it,
+   `<data-dir>.raft_meta.json` (for example,
+   `node1.raft_meta.json` beside the `node1` data directory).
+   Copy that file too, before you edit or delete anything, for
+   every node:
+
+   ```
+   cp node1.raft_meta.json node1.raft_meta.json.before-recovery
+   cp node2.raft_meta.json node2.raft_meta.json.before-recovery
+   ```
+
+   Keep the backups and the meta copies until the cluster is
+   verified below.
+
+   **If verification fails, or you picked the wrong keeper:**
+   stop writes and every node, then restore from the backups
+   (§2): restore each backup into a fresh, empty directory,
+   put the saved meta file back beside the restored directory
+   under the name that directory implies, and start the
+   restored nodes **instead of** the originals — never start a
+   restored copy beside a live original. For the example above:
+
+   ```
+   ./target/release/esuyo-server admin restore backup-node1 node1-restored
+   ./target/release/esuyo-server admin restore backup-node2 node2-restored
+   cp node1.raft_meta.json.before-recovery node1-restored.raft_meta.json
+   cp node2.raft_meta.json.before-recovery node2-restored.raft_meta.json
+   ```
+
+   Then start each restored node with its usual flags (with
+   `--data-dir` pointing at its restored directory) and stop
+   and contact support if the restored cluster does not match
+   the status numbers and counts recorded during the diagnosis.
+2. Reset each non-keeper node: delete its data directory **and**
+   its sibling meta file, so it starts again empty and unfenced.
+   Before running these deletions, confirm again from the status
+   numbers that the node you are about to reset is not the
+   keeper: if the node you reset holds acknowledged entries
+   that the keeper lacks, those acknowledged entries — and the
+   only copy of that acknowledged data and log — are lost for
+   good. For node2, with node1 as keeper:
+
+   ```
+   rm -rf node2
+   rm node2.raft_meta.json
+   ```
+
+   Check the paths twice before running this: everything under
+   them is discarded. Writes that were never acknowledged and
+   existed only on a reset node are lost; acknowledged writes
+   are not, because the keeper's log holds them (that is what
+   the status check in step 1 of the diagnosis established).
+3. With every node still stopped, clear the fence on the keeper
+   only, leaving its data, WAL and the rest of the meta file
+   untouched:
+
+   ```
+   sed -i 's/"fenced":true/"fenced":false/' node1.raft_meta.json
+   ```
+
+4. Start the keeper first, then the reset nodes, each with its
+   usual flags. The keeper campaigns, the empty nodes vote for
+   the longer log and catch up by log replication or snapshot.
+5. Verify before resuming writes: `admin status` (commands
+   above) shows exactly one `raft_state=leader`; issue one probe
+   write on the leader; then, on every node, confirm the row
+   counts and a checksum agree, and that `applied_seq` has
+   caught up to the leader's. A freshly restarted node can
+   briefly show fewer rows while its log replays — judge it by
+   its caught-up `applied_seq`, not by the first count you see.
+   Compare, per table, on each node:
+
+   ```sql
+   SELECT COUNT(*), SUM(id) FROM your_table;
+   ```
+
+   (Use a column that exists in your table; the point is that
+   the same query returns the same result on every node.)
+
+Clearing the fence on the keeper alone is **not** enough: a
+keeper that stays fenced never campaigns, and a fenced peer
+never votes for it. Either reset the peer as in step 2 or clear
+its fence too — then verify as in step 5 either way. If no
+leader appears within about 30 seconds, or
+the counts disagree after catch-up, stop writes and contact
+support. Do not then reset the keeper: it is the copy the
+recovery depends on.
+
+#### Procedure B — every node's log was reset (`applied_seq` and `wal_last_seq` are 0 everywhere)
+
+Use this when the diagnosis numbers show `applied_seq=0`,
+`wal_last_seq=0` and `last_log_index=0` on **every** node: each
+node's log was discarded when it was fenced (the discarded
+segments were copied to `<wal>/damaged-<unix seconds>/` —
+preserve that directory until recovery is verified). There is
+no log left to elect on or to rebuild a wiped node from, but
+each data directory still holds its rows.
+
+1. While the fenced nodes are running, compare every table on
+   every node with the same count/checksum query as in
+   procedure A step 5. Continue **only if every result is
+   identical on every node**. If any table differs, stop and
+   contact support: do not clear any fence, because electing
+   either node could then lose rows only the other one holds,
+   and neither log can recreate them.
+2. Stop every node, confirm the processes are gone, and take an
+   offline backup of each data directory (§2 runbook):
+
+   ```
+   ./target/release/esuyo-server admin backup node1 backup-node1
+   ./target/release/esuyo-server admin backup node2 backup-node2
+   ```
+
+   As in procedure A step 1, each backup covers that node's
+   data directory but **not** its sibling Raft meta file
+   (`<data-dir>.raft_meta.json`, for example
+   `node1.raft_meta.json`), so copy that file for every node
+   before editing anything:
+
+   ```
+   cp node1.raft_meta.json node1.raft_meta.json.before-recovery
+   cp node2.raft_meta.json node2.raft_meta.json.before-recovery
+   ```
+
+   **If verification fails:** stop writes and every node, then
+   follow the restore in procedure A step 1
+   (`./target/release/esuyo-server admin restore` each backup
+   into a fresh, empty directory, put the saved
+   meta file back beside its restored directory, and start the
+   restored nodes instead of the originals — never beside a
+   live original), and contact support if the restored cluster
+   does not match the diagnosis.
+3. With every node still stopped, clear the fence in **every**
+   node's meta file:
+
+   ```
+   sed -i 's/"fenced":true/"fenced":false/' node1.raft_meta.json
+   sed -i 's/"fenced":true/"fenced":false/' node2.raft_meta.json
+   ```
+
+   Do not delete any data directory in this procedure.
+4. Start every node. An election can now happen; the elected
+   leader keeps its data directory's rows and the followers keep
+   theirs (verified identical in step 1).
+5. Verify as in procedure A step 5: one leader in `admin
+   status`, one probe write on the leader, and identical
+   counts/checksums with caught-up `applied_seq` on every node.
+
+#### When to contact support instead
+
+Stop and contact support, without editing meta files or
+deleting data directories, when any of these holds:
+
+- the status numbers do not match either procedure (for
+  example, the highest `applied_seq` is tied but the nodes'
+  row counts or checksums differ);
+- in procedure B, any table's count or checksum differs
+  between nodes;
+- no leader is elected within about 30 seconds of following
+  the procedure, or a probe write is not applied identically
+  by every node;
+- a node fails to start, or reports errors about its log,
+  WAL or meta file.
+
 ## 3. How online backup stays consistent
 
 A running server's column files are memory-mapped and appended in
@@ -1184,8 +1442,36 @@ Enforcement, in order:
    that disagree on the row count, a variable-length column whose
    offset entries and data blob disagree, and a compressed
    partition whose files disagree with its manifest are all
-   reported as `LENGTH …` lines naming the counts. Exit 0 = clean,
-   1 = any mismatch, corrupt sidecar or length problem, 2 = usage
+   reported as `LENGTH …` lines naming the counts. Beyond the
+   column data it also audits the metadata files the engine relies
+   on when opening a tree — each partition's attribute flags
+   (`.attrs`), its sealed-layout descriptor (`.layout`) and symbol
+   partition index (`<symbol>.parted`), the table's cluster setting
+   (`<table>.cluster`), the replication state file (`.repl_state`),
+   the symbol dictionary (`sym`): it must have no duplicate entries
+   and no torn or unterminated final line, must be readable text,
+   and must contain every symbol id the columns actually use — and
+   the `.schema` table header of each partition. Metadata that
+   disagrees with the column data, cannot be parsed, or was cut
+   short is reported as a `META <partition> <details>` line and
+   counts as corruption. One shape is reported as a `WARN …` line
+   instead and does not affect the exit code: after
+   `ALTER TABLE … DROP COLUMN` (or a column type change), the
+   published layout descriptor still describes the pre-ALTER
+   columns, because ALTER does not rewrite it — the engine loads
+   that shape cleanly, so it is stale by construction, not damage.
+   Files the engine can rebuild from the data itself are not
+   flagged merely for being absent. The same metadata audit, with
+   the same `META`/`WARN` classification, is part of the offline
+   backup pre-check, so a backup is refused (unless run with
+   `--allow-corrupt`) exactly when verify-data would report
+   corruption, and accepted in the `WARN` shape above. The checks are
+   structural cross-checks against the data, not checksums: a
+   same-length rewrite that keeps every cross-check passing (for
+   example different text on a dictionary line) cannot be detected,
+   because the dictionary carries no checksum of its own. Exit 0 =
+   clean, 1 = any mismatch, corrupt sidecar, length problem or
+   metadata problem, 2 = usage
    error. The summary line reports `partitions=N corrupt=M
    unprotected=K`; when K is above zero it also prints
    `K partitions unprotected (no checksum yet)`. Unprotected

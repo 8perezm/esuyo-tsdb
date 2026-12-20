@@ -1,0 +1,637 @@
+//! Compute `ESUYO_VERSION` (semantic `X.Y.Z`) from git tags.
+//!
+//! Scheme (issue #196): tags are plain `X.Y.0` (no `v` prefix) on
+//! `main` at a major/minor change. The patch number is the number of
+//! commits reachable from `HEAD` since the latest such tag, so every
+//! commit on `main` gets a distinct version (`0.1.37`, ...). A build
+//! from a commit past the tag carries build metadata
+//! (`0.1.37+<short sha>`); a dirty tracked tree adds `-dirty` before
+//! the metadata (`0.1.37-dirty+<short sha>`, and `0.1.0-dirty` exactly
+//! on a tag). Without usable git metadata (source tarball, `git`
+//! missing from `PATH`, a shallow clone, no reachable `X.Y.0` tag, or
+//! a tag that does not parse) the build falls back to the `version`
+//! field of `Cargo.toml` and says so in a `cargo:warning`; the build
+//! itself never fails for version reasons.
+//!
+//! The pure parsing/formatting helpers below (`parse_baseline_tag`,
+//! `parse_describe`, `format_version`, `compute_version`) have no I/O
+//! and are unit-tested directly; `compute_for_dir` is the thin `git`
+//! caller over them and is unit-tested against temporary repositories
+//! built by the tests themselves. Callers must trim CR/LF everywhere:
+//! `git` output and `.git` files may carry CRLF on Windows.
+
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+/// A parsed `git describe` result against an `X.Y.0` baseline tag.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Described {
+    major: u64,
+    minor: u64,
+    /// Commits reachable from HEAD since the tag (0 at the tag).
+    ahead: u64,
+    /// Short commit id from `git describe` (`-g<sha>`), when past it.
+    short: Option<String>,
+}
+
+/// Parse a baseline tag of exactly the form `X.Y.0`: three
+/// dot-separated decimal components, the third equal to 0, no `v`
+/// prefix, no suffix. Anything else (`v1.2.0`, `1.2`, `1.2.3`,
+/// `release-1`, `1.2.0-rc1`) is not a baseline tag.
+fn parse_baseline_tag(s: &str) -> Option<(u64, u64)> {
+    let s = s.trim();
+    let mut parts = s.split('.');
+    let major = parse_digits(parts.next()?)?;
+    let minor = parse_digits(parts.next()?)?;
+    let patch = parse_digits(parts.next()?)?;
+    if parts.next().is_some() || patch != 0 {
+        return None;
+    }
+    Some((major, minor))
+}
+
+fn parse_digits(s: &str) -> Option<u64> {
+    if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    s.parse::<u64>().ok()
+}
+
+/// Parse `git describe --tags --match '[0-9]*.[0-9]*.0'` output:
+/// either the tag itself (`0.1.0`) or `<tag>-<ahead>-g<short>`
+/// (`0.1.0-37-gabc1234`). A trailing `-dirty` (present only if a
+/// caller adds `--dirty`; this build script detects dirtiness
+/// itself) is tolerated and ignored here.
+fn parse_describe(s: &str) -> Option<Described> {
+    let s = s.trim().strip_suffix("-dirty").unwrap_or_else(|| s.trim());
+    if let Some((major, minor)) = parse_baseline_tag(s) {
+        return Some(Described {
+            major,
+            minor,
+            ahead: 0,
+            short: None,
+        });
+    }
+    let mut it = s.split('-');
+    let tag = it.next()?;
+    let (major, minor) = parse_baseline_tag(tag)?;
+    let ahead = parse_digits(it.next()?)?;
+    let g = it.next()?;
+    if it.next().is_some() {
+        return None;
+    }
+    let short = g.strip_prefix('g')?;
+    if short.len() < 4 || short.len() > 40 || !short.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    Some(Described {
+        major,
+        minor,
+        ahead,
+        short: Some(short.to_string()),
+    })
+}
+
+/// Format the version string for one described state: the patch
+/// number is the commit count past the `X.Y.0` tag; past-tag builds
+/// carry `+<short sha>` build metadata and a dirty tree carries the
+/// `-dirty` pre-release marker ahead of any metadata.
+fn format_version(d: &Described, dirty: bool) -> String {
+    let mut out = format!("{}.{}.{}", d.major, d.minor, d.ahead);
+    if dirty {
+        out.push_str("-dirty");
+    }
+    if d.ahead > 0 {
+        if let Some(short) = &d.short {
+            out.push('+');
+            out.push_str(short);
+        }
+    }
+    out
+}
+
+/// Pure top-level computation: use the described version when
+/// `describe` parses, else the `Cargo.toml` fallback verbatim
+/// (trimmed). `dirty` only affects the described form; a tarball
+/// fallback has no tree state to report.
+fn compute_version(fallback: &str, describe: Option<&str>, dirty: bool) -> String {
+    if let Some(d) = describe.and_then(parse_describe) {
+        return format_version(&d, dirty);
+    }
+    fallback.trim().to_string()
+}
+
+struct Computed {
+    version: String,
+    /// Human-readable reason when the fallback was used.
+    warning: Option<String>,
+}
+
+fn git_output(dir: &Path, args: &[&str]) -> Option<String> {
+    // GIT_OPTIONAL_LOCKS=0: status must not refresh/write the index.
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .args(args)
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    Some(String::from_utf8_lossy(&out.stdout).trim().to_string())
+}
+
+/// Compute the version for the checkout at `dir`. Never fails: any
+/// git problem (missing binary, not a repository, shallow clone, no
+/// matching tag, unparsable describe output) yields `fallback` plus
+/// a warning string for the caller to surface.
+fn compute_for_dir(dir: &Path, fallback: &str) -> Computed {
+    let fallback = fallback.trim().to_string();
+    let warn = |reason: String| Computed {
+        version: fallback.clone(),
+        warning: Some(reason),
+    };
+
+    // A shallow clone cannot count commits since the tag honestly.
+    // `git rev-parse` answers this for worktrees and submodules too;
+    // a missing binary fails every command below the same way.
+    match git_output(dir, &["rev-parse", "--is-shallow-repository"]) {
+        Some(v) if v == "true" => {
+            return warn(format!(
+                "shallow git checkout: cannot count commits since the latest \
+                 X.Y.0 tag; falling back to Cargo.toml version {fallback}"
+            ));
+        }
+        Some(_) => {}
+        None => {
+            return warn(format!(
+                "git is unavailable or {dir:?} is not a git checkout; \
+                 falling back to Cargo.toml version {fallback}"
+            ));
+        }
+    }
+
+    let describe = git_output(
+        dir,
+        &[
+            "describe",
+            "--tags",
+            "--match",
+            "[0-9]*.[0-9]*.0",
+            "--abbrev=7",
+            "HEAD",
+        ],
+    );
+    let describe = match describe {
+        Some(d) => d,
+        None => {
+            return warn(format!(
+                "no X.Y.0 tag reachable from HEAD; falling back to \
+                 Cargo.toml version {fallback}"
+            ));
+        }
+    };
+    if parse_describe(&describe).is_none() {
+        return warn(format!(
+            "nearest X.Y.0 tag {describe:?} does not parse; falling back \
+             to Cargo.toml version {fallback}"
+        ));
+    }
+
+    // Dirty = tracked changes (staged or not). Untracked files do not
+    // invalidate a version. `--porcelain` lines are trimmed of any CR
+    // (CRLF checkouts / Windows) before the emptiness test.
+    let status = git_output(dir, &["status", "--porcelain", "--untracked-files=no"]);
+    let dirty = match &status {
+        Some(s) => s.lines().any(|l| !l.trim().is_empty()),
+        None => {
+            return warn(format!(
+                "git status failed; falling back to Cargo.toml version {fallback}"
+            ));
+        }
+    };
+
+    Computed {
+        version: compute_version(&fallback, Some(&describe), dirty),
+        warning: None,
+    }
+}
+
+/// Resolve the real git directory for a checkout whose `.git` may be
+/// a directory (normal clone) or a file holding `gitdir: <path>`
+/// (linked worktree / submodule). Relative targets resolve against
+/// the checkout root; CR/LF around the line is stripped.
+fn resolve_git_dir(manifest: &Path) -> Option<PathBuf> {
+    let dot = manifest.join(".git");
+    let meta = std::fs::metadata(&dot).ok()?;
+    if meta.is_dir() {
+        return Some(dot);
+    }
+    let text = std::fs::read_to_string(&dot).ok()?;
+    let line = text.lines().next()?.trim();
+    let target = line.strip_prefix("gitdir:")?.trim();
+    if target.is_empty() {
+        return None;
+    }
+    let p = PathBuf::from(target);
+    Some(if p.is_absolute() { p } else { manifest.join(p) })
+}
+
+fn read_trimmed(path: &Path) -> Option<String> {
+    let text = std::fs::read_to_string(path).ok()?;
+    Some(text.trim().to_string())
+}
+
+/// Files (and the tags directory) cargo should rerun this script
+/// for: `HEAD`, the ref it points at when that ref file exists, and
+/// `packed-refs` when it exists, in both the worktree gitdir and the
+/// common dir (linked worktrees keep `HEAD` per-worktree but refs and
+/// `packed-refs` in the common dir). Only existing paths are emitted
+/// — watching a path that does not exist would rerun the script on
+/// every build. A created/deleted loose tag still lands via the
+/// `refs/tags` directory entry.
+fn rerun_paths(manifest: &Path) -> Vec<PathBuf> {
+    let mut out: Vec<PathBuf> = Vec::new();
+    let mut push = |p: PathBuf| {
+        if p.exists() && !out.contains(&p) {
+            out.push(p);
+        }
+    };
+    let Some(gitdir) = resolve_git_dir(manifest) else {
+        return out;
+    };
+    // A `.git` FILE (worktree/submodule pointer) is worth watching;
+    // a `.git` directory is not (its index and logs change far more
+    // often than HEAD, and only HEAD/refs matter here).
+    let dot_git = manifest.join(".git");
+    if dot_git.is_file() {
+        push(dot_git);
+    }
+    let head = gitdir.join("HEAD");
+    push(head.clone());
+
+    let common = read_trimmed(&gitdir.join("commondir"))
+        .map(|rel| {
+            let p = PathBuf::from(rel);
+            if p.is_absolute() {
+                p
+            } else {
+                gitdir.join(p)
+            }
+        })
+        .unwrap_or_else(|| gitdir.clone());
+
+    if let Some(head_text) = read_trimmed(&head) {
+        if let Some(refname) = head_text.strip_prefix("ref:") {
+            let refname = refname.trim();
+            if !refname.is_empty() {
+                push(gitdir.join(refname));
+                push(common.join(refname));
+            }
+        }
+    }
+    push(gitdir.join("packed-refs"));
+    push(common.join("packed-refs"));
+    push(common.join("refs").join("tags"));
+    push(gitdir.join("refs").join("tags"));
+    out
+}
+
+fn main() {
+    let manifest =
+        PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap_or_else(|_| ".".to_string()));
+    let fallback = std::env::var("CARGO_PKG_VERSION").unwrap_or_else(|_| "0.1.0".to_string());
+
+    for path in rerun_paths(&manifest) {
+        println!("cargo:rerun-if-changed={}", path.display());
+    }
+    // The git paths above catch version changes (new commit/tag). The
+    // source-tree paths below make `-dirty` honest at rebuild time: a
+    // source edit already forces recompilation, so rerunning this
+    // script then costs one `git status` and no extra rebuild, while
+    // a no-op build (nothing edited) reruns nothing. Without them a
+    // clean->dirty edit would keep reporting the cached clean version
+    // (verified on dev-02, semver-196 harness phase 1 follow-up).
+    for rel in ["src", "Cargo.toml", "build.rs"] {
+        let p = manifest.join(rel);
+        if p.exists() {
+            println!("cargo:rerun-if-changed={}", p.display());
+        }
+    }
+
+    let computed = compute_for_dir(&manifest, &fallback);
+    if let Some(w) = &computed.warning {
+        println!("cargo:warning={w}");
+    }
+    println!("cargo:rustc-env=ESUYO_VERSION={}", computed.version);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+
+    // --- pure parsing/formatting (N cases counted in the harness) ---
+
+    #[test]
+    fn parse_baseline_tag_cases() {
+        let good: [(&str, (u64, u64)); 4] = [
+            ("0.1.0", (0, 1)),
+            ("1.0.0", (1, 0)),
+            ("0.12.0", (0, 12)),
+            (" 2.3.0\r\n", (2, 3)),
+        ];
+        for (s, want) in good {
+            assert_eq!(parse_baseline_tag(s), Some(want), "tag {s:?}");
+        }
+        let bad = [
+            "v1.0.0",
+            "1.0",
+            "1.0.1",
+            "1.0.0.0",
+            "a.b.0",
+            "1..0",
+            "-1.0.0",
+            "1.0.0-rc1",
+            "",
+            "release-foo",
+            "99999999999999999999999.0.0",
+        ];
+        for s in bad {
+            assert_eq!(parse_baseline_tag(s), None, "tag {s:?} must not parse");
+        }
+    }
+
+    #[test]
+    fn parse_describe_and_format_cases() {
+        let d = parse_describe("0.1.0").expect("exact");
+        assert_eq!(format_version(&d, false), "0.1.0");
+        assert_eq!(format_version(&d, true), "0.1.0-dirty");
+
+        let d = parse_describe("0.1.0-37-gabc1234").expect("ahead");
+        assert_eq!(format_version(&d, false), "0.1.37+abc1234");
+        assert_eq!(format_version(&d, true), "0.1.37-dirty+abc1234");
+
+        let d = parse_describe("1.0.0-1-gdeadbee-dirty\r\n").expect("dirty suffix tolerated");
+        assert_eq!(format_version(&d, true), "1.0.1-dirty+deadbee");
+
+        for s in [
+            "v0.1.0-3-gabc1234",
+            "0.1.1-3-gabc1234",
+            "0.1.0-x-gabc1234",
+            "0.1.0-3-abc1234",
+            "0.1.0-3-gxyz",
+            "0.1.0-3-gabc",
+            "0.1.0-3-gabc1234-extra",
+            "foo",
+            "",
+        ] {
+            assert_eq!(parse_describe(s), None, "describe {s:?} must not parse");
+        }
+    }
+
+    #[test]
+    fn compute_version_fallback_cases() {
+        assert_eq!(compute_version("0.1.0", None, false), "0.1.0");
+        assert_eq!(compute_version("0.1.0", Some("nonsense"), true), "0.1.0");
+        assert_eq!(
+            compute_version("0.1.0", Some("0.1.0-2-g00aa11b"), false),
+            "0.1.2+00aa11b"
+        );
+        assert_eq!(compute_version(" 9.9.0 ", None, false), "9.9.0");
+    }
+
+    // --- temporary git repositories (real git, no mocks) ---
+
+    fn tempdir(tag: &str) -> PathBuf {
+        let n = SEQ.fetch_add(1, Ordering::SeqCst);
+        let dir =
+            std::env::temp_dir().join(format!("esuyo-semver-{tag}-{}-{n}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("tempdir");
+        dir
+    }
+
+    fn git(dir: &Path, args: &[&str]) {
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .env("GIT_AUTHOR_NAME", "semver-test")
+            .env("GIT_AUTHOR_EMAIL", "semver-test@example.invalid")
+            .env("GIT_COMMITTER_NAME", "semver-test")
+            .env("GIT_COMMITTER_EMAIL", "semver-test@example.invalid")
+            .args(args)
+            .output()
+            .expect("spawn git");
+        assert!(
+            out.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    fn commit(dir: &Path, file: &str, content: &str, msg: &str) {
+        std::fs::write(dir.join(file), content).expect("write tracked file");
+        git(dir, &["add", file]);
+        git(dir, &["commit", "-q", "-m", msg]);
+    }
+
+    fn init_repo(tag: &str) -> PathBuf {
+        let dir = tempdir(tag);
+        git(&dir, &["init", "-q", "-b", "main"]);
+        dir
+    }
+
+    #[test]
+    fn repo_no_tag_falls_back() {
+        let dir = init_repo("notag");
+        commit(&dir, "f.txt", "one\n", "one");
+        let c = compute_for_dir(&dir, "0.1.0");
+        assert_eq!(c.version, "0.1.0");
+        assert!(
+            c.warning.is_some(),
+            "no-tag fallback must warn: {c:?}",
+            c = c.version
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn repo_exact_tag_and_commits_after() {
+        let dir = init_repo("exact");
+        commit(&dir, "f.txt", "one\n", "one");
+        git(&dir, &["tag", "0.1.0"]);
+        let c = compute_for_dir(&dir, "0.1.0");
+        assert_eq!(c.version, "0.1.0");
+        assert_eq!(c.warning, None);
+
+        for i in 0..3 {
+            commit(&dir, "f.txt", &format!("c{i}\n"), &format!("c{i}"));
+        }
+        let c = compute_for_dir(&dir, "0.1.0");
+        assert!(
+            c.version.starts_with("0.1.3+"),
+            "3 commits past 0.1.0 must give 0.1.3+<sha>, got {}",
+            c.version
+        );
+        assert_eq!(
+            c.version.len(),
+            "0.1.3+".len() + 7,
+            "short sha: {}",
+            c.version
+        );
+        assert_eq!(c.warning, None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn repo_dirty_tree() {
+        let dir = init_repo("dirty");
+        commit(&dir, "f.txt", "one\n", "one");
+        git(&dir, &["tag", "0.2.0"]);
+        commit(&dir, "f.txt", "two\n", "two");
+        std::fs::write(dir.join("f.txt"), "three\n").expect("dirty write");
+        let c = compute_for_dir(&dir, "0.2.0");
+        assert!(
+            c.version.starts_with("0.2.1-dirty+"),
+            "dirty past-tag build must be 0.2.1-dirty+<sha>, got {}",
+            c.version
+        );
+        // An untracked file alone is NOT dirtiness.
+        git(&dir, &["checkout", "-q", "--", "f.txt"]);
+        std::fs::write(dir.join("untracked.txt"), "u\n").expect("untracked");
+        let c = compute_for_dir(&dir, "0.2.0");
+        assert!(
+            c.version.starts_with("0.2.1+") && !c.version.contains("-dirty"),
+            "untracked-only tree must stay clean, got {}",
+            c.version
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn repo_unparsable_tag_is_skipped() {
+        let dir = init_repo("badtag");
+        commit(&dir, "f.txt", "one\n", "one");
+        git(&dir, &["tag", "0.1.0"]);
+        commit(&dir, "f.txt", "two\n", "two");
+        git(&dir, &["tag", "release-foo"]);
+        let c = compute_for_dir(&dir, "0.1.0");
+        assert!(
+            c.version.starts_with("0.1.1+"),
+            "unparsable nearer tag must be skipped for the 0.1.0 baseline, got {}",
+            c.version
+        );
+        assert_eq!(c.warning, None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn repo_detached_head() {
+        let dir = init_repo("detached");
+        commit(&dir, "f.txt", "one\n", "one");
+        git(&dir, &["tag", "0.1.0"]);
+        commit(&dir, "f.txt", "two\n", "two");
+        let sha = git_output(&dir, &["rev-parse", "HEAD"]).expect("head sha");
+        git(&dir, &["checkout", "-q", "--detach", &sha]);
+        let c = compute_for_dir(&dir, "0.1.0");
+        assert!(
+            c.version.starts_with("0.1.1+"),
+            "detached HEAD must still describe, got {}",
+            c.version
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn repo_shallow_clone_falls_back() {
+        let dir = init_repo("shallow-src");
+        commit(&dir, "f.txt", "one\n", "one");
+        git(&dir, &["tag", "0.1.0"]);
+        commit(&dir, "f.txt", "two\n", "two");
+        commit(&dir, "f.txt", "three\n", "three");
+        let dest = tempdir("shallow-dest");
+        let _ = std::fs::remove_dir_all(&dest);
+        let out = Command::new("git")
+            .args([
+                "clone",
+                "-q",
+                "--depth",
+                "1",
+                "--no-tags",
+                &format!("file://{}", dir.display()),
+                &dest.display().to_string(),
+            ])
+            .output()
+            .expect("spawn git clone");
+        assert!(
+            out.status.success(),
+            "shallow clone failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let c = compute_for_dir(&dest, "0.1.0");
+        assert_eq!(c.version, "0.1.0", "shallow clone must fall back");
+        let w = c.warning.expect("shallow fallback must warn");
+        assert!(w.contains("shallow"), "warning must say shallow: {w}");
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&dest);
+    }
+
+    #[test]
+    fn repo_worktree_dot_git_file() {
+        let dir = init_repo("wt-main");
+        commit(&dir, "f.txt", "one\n", "one");
+        git(&dir, &["tag", "0.1.0"]);
+        commit(&dir, "f.txt", "two\n", "two");
+        let wt = tempdir("wt-linked");
+        let _ = std::fs::remove_dir_all(&wt);
+        git(
+            &dir,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "--detach",
+                wt.to_str().expect("utf8"),
+                "HEAD",
+            ],
+        );
+        assert!(
+            wt.join(".git").is_file(),
+            "linked worktree .git must be a file"
+        );
+        let c = compute_for_dir(&wt, "0.1.0");
+        assert!(
+            c.version.starts_with("0.1.1+"),
+            "worktree (.git file) must describe like the main checkout, got {}",
+            c.version
+        );
+        let paths = rerun_paths(&wt);
+        assert!(
+            paths.iter().any(|p| p.ends_with("HEAD")),
+            "rerun paths must include a HEAD file: {paths:?}"
+        );
+        assert!(
+            paths.iter().all(|p| p.exists()),
+            "rerun paths must exist (no perpetual reruns): {paths:?}"
+        );
+        git(
+            &dir,
+            &["worktree", "remove", "--force", wt.to_str().expect("utf8")],
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&wt);
+    }
+
+    #[test]
+    fn not_a_repo_falls_back() {
+        let dir = tempdir("no-repo");
+        let c = compute_for_dir(&dir, "0.1.0");
+        assert_eq!(c.version, "0.1.0");
+        assert!(c.warning.is_some());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
