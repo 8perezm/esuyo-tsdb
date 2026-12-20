@@ -99,8 +99,8 @@ pub(crate) fn note_bars_fastpath_hit() {
 use super::plan::{
     sample_linear_float_agg_flags, AggregateDef, AlterPlan, CombinedColumn, FrameBound, InsertPlan,
     InsertSource, JoinType, LogicalPlan, OnConflictActionPlan, OrderItem, ProjectionItem,
-    QueryPlan, SamplePlan, SelectPlan, SetOpKind, SetOpPlan, SourcePlan, UnionPlan, ValuesPlan,
-    WindowDef, WindowExclude, WindowFrame, WindowFunc, WindowJoinPlan,
+    QueryPlan, SamplePlan, SelectPlan, SetOpKind, SetOpPlan, SourcePlan, TableSamplePlan,
+    UnionPlan, ValuesPlan, WindowDef, WindowExclude, WindowFrame, WindowFunc, WindowJoinPlan,
 };
 use super::sequences::SequenceAllocator;
 use super::ts_syntax::FillSpec;
@@ -37437,6 +37437,12 @@ fn compute_window_columns_generic(
             Some(a) => eval_over_relation(rel, a, dict, now_ns, cancel)?,
             None => vec![Value::Null; n],
         };
+        // Second operand of the two-operand window aggregates
+        // (`corr/covar_*/regr_*`); all-NULL when the def has none.
+        let arg2_vals: Vec<Value> = match &def.arg2 {
+            Some(a) => eval_over_relation(rel, a, dict, now_ns, cancel)?,
+            None => vec![Value::Null; n],
+        };
         let default_vals: Option<Vec<Value>> = match &def.default {
             Some(d) => Some(eval_over_relation(rel, d, dict, now_ns, cancel)?),
             None => None,
@@ -38204,7 +38210,16 @@ fn compute_window_columns_generic(
                                             let a = s1[r + 1] - s1[l];
                                             let b = s2[r + 1] - s2[l];
                                             let denom = if sample { c - 1 } else { c } as f64;
-                                            let var = clamp_var((b - a * a / c as f64) / denom);
+                                            // A single-value population
+                                            // frame has variance exactly
+                                            // 0; prefix-sum cancellation
+                                            // would otherwise leave a
+                                            // tiny positive residue.
+                                            let var = if c == 1 {
+                                                0.0
+                                            } else {
+                                                clamp_var((b - a * a / c as f64) / denom)
+                                            };
                                             if var.is_finite() && huge[r + 1] == huge[l] {
                                                 Value::Float(if is_stddev {
                                                     var.sqrt()
@@ -38332,6 +38347,315 @@ fn compute_window_columns_generic(
                                         Value::Text(format_pg_array_literal(&vals, elem_ty))
                                     }
                                     None => Value::Null,
+                                };
+                            }
+                        }
+                        AggFunc::Corr
+                        | AggFunc::CovarSamp
+                        | AggFunc::CovarPop
+                        | AggFunc::Ext(
+                            ExtAggFunc::RegrSlope
+                            | ExtAggFunc::RegrIntercept
+                            | ExtAggFunc::RegrCount
+                            | ExtAggFunc::RegrAvgx
+                            | ExtAggFunc::RegrAvgy
+                            | ExtAggFunc::RegrSxx
+                            | ExtAggFunc::RegrSyy
+                            | ExtAggFunc::RegrSxy
+                            | ExtAggFunc::RegrR2,
+                        ) => {
+                            // Two-operand window aggregates over shifted
+                            // prefix sums, the pair kernel shaped like
+                            // the stddev arm above and finalizing with
+                            // the same formulas as the scalar
+                            // `corr/covar_*` (`financial.rs` Moment) and
+                            // `regr_*` (`ext_agg.rs`) aggregates: pairs
+                            // with a NULL operand on either side are
+                            // skipped, a non-finite operand in the frame
+                            // makes the statistic NaN (per-variable for
+                            // avgx/avgy/sxx/syy, both variables for the
+                            // cross statistics), and `regr_count` counts
+                            // the pairs (0 on an empty frame).
+                            let num_at = |v: &Value| -> Option<f64> {
+                                match v {
+                                    Value::Float(f) => Some(*f),
+                                    Value::Long(x) => Some(*x as f64),
+                                    Value::Numeric(d) if !d.is_special() => Some(d.to_f64()),
+                                    _ => None,
+                                }
+                            };
+                            // Operand order follows the scalar
+                            // aggregates: the first user operand is Y
+                            // and the second is X (`regr_slope(b, a)`
+                            // is the slope of b on a), so the kernel's
+                            // `x` comes from `arg2` and its `y` from
+                            // `arg`. `corr`/`covar_*` are symmetric.
+                            let pair_at = |row: usize| -> (Option<f64>, Option<f64>) {
+                                (num_at(&arg2_vals[row]), num_at(&arg_vals[row]))
+                            };
+                            let (mut shift_x, mut shift_y) = (0.0f64, 0.0f64);
+                            let (mut seen_x, mut seen_y) = (false, false);
+                            for &row in &sorted {
+                                let (x, y) = pair_at(row);
+                                if !seen_x {
+                                    if let Some(v) = x.filter(|v| v.is_finite()) {
+                                        shift_x = v;
+                                        seen_x = true;
+                                    }
+                                }
+                                if !seen_y {
+                                    if let Some(v) = y.filter(|v| v.is_finite()) {
+                                        shift_y = v;
+                                        seen_y = true;
+                                    }
+                                }
+                                if seen_x && seen_y {
+                                    break;
+                                }
+                            }
+                            let mut cnt_pair = vec![0u64; m + 1];
+                            let mut cnt_both = vec![0u64; m + 1];
+                            let mut cnt_x = vec![0u64; m + 1];
+                            let mut cnt_y = vec![0u64; m + 1];
+                            let mut nfin_x = vec![0u64; m + 1];
+                            let mut nfin_y = vec![0u64; m + 1];
+                            let mut sx_b = vec![0f64; m + 1];
+                            let mut sy_b = vec![0f64; m + 1];
+                            let mut sxx_b = vec![0f64; m + 1];
+                            let mut syy_b = vec![0f64; m + 1];
+                            let mut sxy_b = vec![0f64; m + 1];
+                            let mut sx_x = vec![0f64; m + 1];
+                            let mut sxx_x = vec![0f64; m + 1];
+                            let mut sy_y = vec![0f64; m + 1];
+                            let mut syy_y = vec![0f64; m + 1];
+                            for (i, &row) in sorted.iter().enumerate() {
+                                if i & (CHUNK_ROWS - 1) == 0 {
+                                    check_token(cancel)?;
+                                }
+                                cnt_pair[i + 1] = cnt_pair[i];
+                                cnt_both[i + 1] = cnt_both[i];
+                                cnt_x[i + 1] = cnt_x[i];
+                                cnt_y[i + 1] = cnt_y[i];
+                                nfin_x[i + 1] = nfin_x[i];
+                                nfin_y[i + 1] = nfin_y[i];
+                                sx_b[i + 1] = sx_b[i];
+                                sy_b[i + 1] = sy_b[i];
+                                sxx_b[i + 1] = sxx_b[i];
+                                syy_b[i + 1] = syy_b[i];
+                                sxy_b[i + 1] = sxy_b[i];
+                                sx_x[i + 1] = sx_x[i];
+                                sxx_x[i + 1] = sxx_x[i];
+                                sy_y[i + 1] = sy_y[i];
+                                syy_y[i + 1] = syy_y[i];
+                                let (xn, yn) = pair_at(row);
+                                if let (Some(x), Some(y)) = (xn, yn) {
+                                    cnt_pair[i + 1] += 1;
+                                    if x.is_finite() {
+                                        let dx = x - shift_x;
+                                        cnt_x[i + 1] += 1;
+                                        sx_x[i + 1] += dx;
+                                        sxx_x[i + 1] += dx * dx;
+                                    } else {
+                                        nfin_x[i + 1] += 1;
+                                    }
+                                    if y.is_finite() {
+                                        let dy = y - shift_y;
+                                        cnt_y[i + 1] += 1;
+                                        sy_y[i + 1] += dy;
+                                        syy_y[i + 1] += dy * dy;
+                                    } else {
+                                        nfin_y[i + 1] += 1;
+                                    }
+                                    if x.is_finite() && y.is_finite() {
+                                        let dx = x - shift_x;
+                                        let dy = y - shift_y;
+                                        cnt_both[i + 1] += 1;
+                                        sx_b[i + 1] += dx;
+                                        sy_b[i + 1] += dy;
+                                        sxx_b[i + 1] += dx * dx;
+                                        syy_b[i + 1] += dy * dy;
+                                        sxy_b[i + 1] += dx * dy;
+                                    }
+                                }
+                            }
+                            let centered = |s2: f64, s1: f64, nn: u64| -> f64 {
+                                let raw = s2 - s1 * s1 / nn as f64;
+                                if raw.is_finite() {
+                                    raw.max(0.0)
+                                } else {
+                                    raw
+                                }
+                            };
+                            let is_regr_count = matches!(func, AggFunc::Ext(ExtAggFunc::RegrCount));
+                            for (pos, &row) in sorted.iter().enumerate() {
+                                if pos & (CHUNK_ROWS - 1) == 0 {
+                                    check_token(cancel)?;
+                                }
+                                result[row] = match frame_range(pos) {
+                                    Some((l, r)) => {
+                                        let np = cnt_pair[r + 1] - cnt_pair[l];
+                                        let nb = cnt_both[r + 1] - cnt_both[l];
+                                        let nx = cnt_x[r + 1] - cnt_x[l];
+                                        let ny = cnt_y[r + 1] - cnt_y[l];
+                                        let xnf = nfin_x[r + 1] > nfin_x[l];
+                                        let ynf = nfin_y[r + 1] > nfin_y[l];
+                                        if is_regr_count {
+                                            Value::Long(np as i64)
+                                        } else if np == 0 {
+                                            Value::Null
+                                        } else {
+                                            let ssx = sx_b[r + 1] - sx_b[l];
+                                            let ssy = sy_b[r + 1] - sy_b[l];
+                                            let ssxx = sxx_b[r + 1] - sxx_b[l];
+                                            let ssyy = syy_b[r + 1] - syy_b[l];
+                                            let ssxy = sxy_b[r + 1] - sxy_b[l];
+                                            let cxx_b =
+                                                if nb > 0 { centered(ssxx, ssx, nb) } else { 0.0 };
+                                            let cyy_b =
+                                                if nb > 0 { centered(ssyy, ssy, nb) } else { 0.0 };
+                                            let cxy_b = if nb > 0 {
+                                                ssxy - ssx * ssy / nb as f64
+                                            } else {
+                                                0.0
+                                            };
+                                            match func {
+                                                AggFunc::Corr => {
+                                                    if xnf || ynf {
+                                                        Value::Float(f64::NAN)
+                                                    } else if nb < 2 {
+                                                        Value::Null
+                                                    } else {
+                                                        let prod = cxx_b * cyy_b;
+                                                        let denom = if prod.is_finite() {
+                                                            prod.max(0.0).sqrt()
+                                                        } else {
+                                                            prod.sqrt()
+                                                        };
+                                                        if denom == 0.0 {
+                                                            Value::Null
+                                                        } else {
+                                                            let c = cxy_b / denom;
+                                                            Value::Float(if c.is_finite() {
+                                                                c.clamp(-1.0, 1.0)
+                                                            } else {
+                                                                c
+                                                            })
+                                                        }
+                                                    }
+                                                }
+                                                AggFunc::CovarPop => {
+                                                    if xnf || ynf {
+                                                        Value::Float(f64::NAN)
+                                                    } else {
+                                                        Value::Float(cxy_b / nb as f64)
+                                                    }
+                                                }
+                                                AggFunc::CovarSamp => {
+                                                    if xnf || ynf {
+                                                        Value::Float(f64::NAN)
+                                                    } else if nb < 2 {
+                                                        Value::Null
+                                                    } else {
+                                                        Value::Float(cxy_b / (nb - 1) as f64)
+                                                    }
+                                                }
+                                                AggFunc::Ext(ExtAggFunc::RegrAvgx) => {
+                                                    if xnf {
+                                                        Value::Float(f64::NAN)
+                                                    } else {
+                                                        Value::Float(
+                                                            shift_x
+                                                                + (sx_x[r + 1] - sx_x[l])
+                                                                    / nx as f64,
+                                                        )
+                                                    }
+                                                }
+                                                AggFunc::Ext(ExtAggFunc::RegrAvgy) => {
+                                                    if ynf {
+                                                        Value::Float(f64::NAN)
+                                                    } else {
+                                                        Value::Float(
+                                                            shift_y
+                                                                + (sy_y[r + 1] - sy_y[l])
+                                                                    / ny as f64,
+                                                        )
+                                                    }
+                                                }
+                                                AggFunc::Ext(ExtAggFunc::RegrSxx) => {
+                                                    if xnf {
+                                                        Value::Float(f64::NAN)
+                                                    } else {
+                                                        Value::Float(centered(
+                                                            sxx_x[r + 1] - sxx_x[l],
+                                                            sx_x[r + 1] - sx_x[l],
+                                                            nx,
+                                                        ))
+                                                    }
+                                                }
+                                                AggFunc::Ext(ExtAggFunc::RegrSyy) => {
+                                                    if ynf {
+                                                        Value::Float(f64::NAN)
+                                                    } else {
+                                                        Value::Float(centered(
+                                                            syy_y[r + 1] - syy_y[l],
+                                                            sy_y[r + 1] - sy_y[l],
+                                                            ny,
+                                                        ))
+                                                    }
+                                                }
+                                                AggFunc::Ext(ExtAggFunc::RegrSxy) => {
+                                                    if xnf || ynf {
+                                                        Value::Float(f64::NAN)
+                                                    } else {
+                                                        Value::Float(cxy_b)
+                                                    }
+                                                }
+                                                AggFunc::Ext(
+                                                    ExtAggFunc::RegrSlope
+                                                    | ExtAggFunc::RegrIntercept,
+                                                ) => {
+                                                    if xnf || ynf {
+                                                        Value::Float(f64::NAN)
+                                                    } else if nb < 2 || cxx_b == 0.0 {
+                                                        Value::Null
+                                                    } else {
+                                                        let slope = cxy_b / cxx_b;
+                                                        let v = if matches!(
+                                                            func,
+                                                            AggFunc::Ext(ExtAggFunc::RegrSlope)
+                                                        ) {
+                                                            slope
+                                                        } else {
+                                                            (shift_y + ssy / nb as f64)
+                                                                - slope
+                                                                    * (shift_x + ssx / nb as f64)
+                                                        };
+                                                        Value::Float(v)
+                                                    }
+                                                }
+                                                AggFunc::Ext(ExtAggFunc::RegrR2) => {
+                                                    if xnf || ynf {
+                                                        Value::Float(f64::NAN)
+                                                    } else if nb < 2 || cxx_b == 0.0 {
+                                                        Value::Null
+                                                    } else if cyy_b == 0.0 {
+                                                        Value::Float(1.0)
+                                                    } else {
+                                                        let rr = cxy_b / (cxx_b * cyy_b).sqrt();
+                                                        Value::Float(rr.clamp(-1.0, 1.0).powi(2))
+                                                    }
+                                                }
+                                                _ => Value::Null,
+                                            }
+                                        }
+                                    }
+                                    None => {
+                                        if is_regr_count {
+                                            Value::Long(0)
+                                        } else {
+                                            Value::Null
+                                        }
+                                    }
                                 };
                             }
                         }
@@ -44070,6 +44394,72 @@ fn filter_relation(
     })
 }
 
+/// Per-call counter mixed into unseeded TABLESAMPLE seeds so two
+/// unseeded scans in the same nanosecond-bucketed statement still
+/// draw different samples.
+static TABLESAMPLE_CALL_COUNTER: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+/// Deterministic uniform draw in [0, 1) from a seed and a position,
+/// via the splitmix64 finalizer. `REPEATABLE(seed)` scans get the
+/// same bits for the same row position on every run; the row *set* a
+/// seeded sample returns is stable for a given table state but is
+/// not (and cannot be) PostgreSQL's set — only the 0%/100% extremes
+/// and the seeded reproducibility are contractual.
+fn tablesample_uniform(seed_bits: u64, pos: u64) -> f64 {
+    let mut z = seed_bits ^ pos.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^= z >> 31;
+    ((z >> 11) as f64) / ((1u64 << 53) as f64)
+}
+
+/// Apply one `TABLESAMPLE` clause to a materialised base-table
+/// relation: BERNOULLI draws per row, SYSTEM draws per 256-row block
+/// (our materialisation block). PostgreSQL draws its blocks from
+/// physical page layout, which we do not model; the methods agree
+/// on the percentage contract, not on which rows land in the sample.
+fn filter_tablesample(rel: &Relation, sample: &TableSamplePlan, now_ns: i64) -> Relation {
+    if sample.percent >= 100.0 {
+        return rel.clone();
+    }
+    if sample.percent <= 0.0 {
+        let none: Vec<Option<usize>> = Vec::new();
+        return Relation {
+            len: 0,
+            cols: rel.cols.iter().map(|c| c.gather(&none)).collect(),
+        };
+    }
+    let seed_bits = match sample.seed {
+        Some(seed) => seed.to_bits(),
+        None => {
+            let n = TABLESAMPLE_CALL_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            (now_ns as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+                ^ n.wrapping_mul(0xBF58_476D_1CE4_E5B9)
+        }
+    };
+    let threshold = sample.percent / 100.0;
+    let mut keep: Vec<Option<usize>> = Vec::with_capacity(rel.len);
+    for i in 0..rel.len {
+        let pos = if sample.system {
+            (i / 256) as u64
+        } else {
+            i as u64
+        };
+        keep.push(if tablesample_uniform(seed_bits, pos) < threshold {
+            Some(i)
+        } else {
+            None
+        });
+    }
+    let kept: Vec<usize> = keep.into_iter().flatten().collect();
+    let opt: Vec<Option<usize>> = kept.iter().map(|&i| Some(i)).collect();
+    Relation {
+        len: kept.len(),
+        cols: rel.cols.iter().map(|c| c.gather(&opt)).collect(),
+    }
+}
+
 /// Output schema of a source node (mirrors the planner's computation;
 /// join outputs are stored on the node).
 fn source_output_columns(
@@ -44081,6 +44471,7 @@ fn source_output_columns(
             name,
             alias,
             column_aliases,
+            ..
         } => {
             let handle = engine.lookup_table(name)?;
             let qualifier = alias.clone().unwrap_or_else(|| name.clone());
@@ -45069,8 +45460,15 @@ fn execute_source(
     stats: &mut ExecStats,
 ) -> Result<Relation> {
     match source {
-        SourcePlan::Table { name, .. } => {
-            materialize_table(engine, name, needed, preds, dict, now_ns, stats)
+        SourcePlan::Table { name, sample, .. } => {
+            let rel = materialize_table(engine, name, needed, preds, dict, now_ns, stats)?;
+            match sample {
+                None => Ok(rel),
+                Some(s) => {
+                    let sampled = filter_tablesample(&rel, s, now_ns);
+                    filter_relation(&sampled, preds, dict.as_ref(), now_ns, stats.cancel_token())
+                }
+            }
         }
         SourcePlan::Derived { query, .. } | SourcePlan::CteRef { query, .. } => {
             let rel = materialize_query_relation(engine, query, dict, now_ns, stats)?;
@@ -47592,23 +47990,33 @@ fn execute_asof_join(
     // the right table. (Following lookups always take the
     // materialised path below.)
     if decomp.residuals.is_empty() && !decomp.following {
-        if let SourcePlan::Table { name, .. } = right {
-            if let Some(result) = try_asof_direct(
-                engine,
-                name,
-                &decomp,
-                effective_strict,
-                tolerance_ns,
-                &left_rel,
-                &right_out,
-                lwidth,
-                &right_needed,
-                dict_ref,
-                now_ns,
-                stats,
-            ) {
-                let rel = result?;
-                return filter_relation(&rel, &post_preds, dict_ref, now_ns, stats.cancel_token());
+        if let SourcePlan::Table { name, sample, .. } = right {
+            // A sampled right side declines the direct path so the
+            // materialised path applies the TABLESAMPLE filter.
+            if sample.is_none() {
+                if let Some(result) = try_asof_direct(
+                    engine,
+                    name,
+                    &decomp,
+                    effective_strict,
+                    tolerance_ns,
+                    &left_rel,
+                    &right_out,
+                    lwidth,
+                    &right_needed,
+                    dict_ref,
+                    now_ns,
+                    stats,
+                ) {
+                    let rel = result?;
+                    return filter_relation(
+                        &rel,
+                        &post_preds,
+                        dict_ref,
+                        now_ns,
+                        stats.cancel_token(),
+                    );
+                }
             }
         }
     }
@@ -50467,11 +50875,18 @@ fn try_window_join_direct(
     let prof = exec_profile_enabled();
     let t_prof = prof.then(std::time::Instant::now);
     let SourcePlan::Table {
-        name: right_name, ..
+        name: right_name,
+        sample,
+        ..
     } = right
     else {
         return None;
     };
+    // A sampled right side must go through the materialised path,
+    // which applies the TABLESAMPLE filter in `execute_source`.
+    if sample.is_some() {
+        return None;
+    }
     let w = match plan.source.as_ref().map(|s| s.as_ref()) {
         Some(SourcePlan::Join {
             window: Some(w), ..
@@ -53331,15 +53746,34 @@ fn execute_union(
     stats: &mut ExecStats,
 ) -> Result<ResultSet> {
     let dict_ref: &SymSnapshot = dict.as_ref();
-    let left_rs = execute_query(engine, &union.left, dict, now_ns, stats)?;
-    let right_rs = execute_query(engine, &union.right, dict, now_ns, stats)?;
+    // A `WITH RECURSIVE` body union (`recursive_name` set) is iterated
+    // by `execute_recursive_union`: its accumulated rows ride the
+    // ordinary union tail below as the left operand (the right operand
+    // is empty), with `all` forced so the tail does not re-deduplicate
+    // a UNION result the loop already deduplicated.
+    let forced_all = union.recursive_name.is_some();
+    let all = union.all || forced_all;
+    let (left_rs, right_rs) = if let Some(rec_name) = &union.recursive_name {
+        let rows = execute_recursive_union(engine, union, rec_name, dict, now_ns, stats)?;
+        let names = union.left.output_names();
+        let types = union.output_types.clone();
+        (
+            ResultSet::from_rows(names.clone(), &types, rows)?,
+            ResultSet::from_rows(names, &types, Vec::new())?,
+        )
+    } else {
+        (
+            execute_query(engine, &union.left, dict, now_ns, stats)?,
+            execute_query(engine, &union.right, dict, now_ns, stats)?,
+        )
+    };
     // UNION ALL without ORDER BY: concat column-wise instead of
     // materialising every cell as a `Value` row and rebuilding the
     // columns (three clones per text/symbol cell on the generic
     // path). Only when operand column kinds already match (or are
     // the symbol/text pair `append_result_columns` reconciles);
     // anything needing numeric unification stays on the generic path.
-    if union.all && union.order_by.is_empty() {
+    if all && union.order_by.is_empty() {
         let compatible = left_rs.columns.len() == right_rs.columns.len()
             && left_rs
                 .columns
@@ -53387,7 +53821,7 @@ fn execute_union(
     let mut rows = left_rs.rows();
     rows.extend(right_rs.rows());
 
-    if !union.all {
+    if !all {
         let mut seen: HashSet<Vec<KeyVal>> = HashSet::new();
         let mut deduped: Vec<Vec<Value>> = Vec::with_capacity(rows.len());
         for (ri, row) in rows.into_iter().enumerate() {
@@ -53443,6 +53877,182 @@ fn execute_union(
     let entries = apply_offset_limit(entries, union.offset, union.limit);
     let out_rows: Vec<Vec<Value>> = entries.into_iter().map(|e| e.values).collect();
     ResultSet::from_rows(names, &types, out_rows)
+}
+
+/// Default `WITH RECURSIVE` iteration cap (one iteration = one
+/// evaluation of the recursive term over the working table).
+/// PostgreSQL imposes no cap; ours bounds runaway recursion (a
+/// `UNION ALL` cycle or a forgotten termination condition) with a
+/// clean 54001 instead of an endless loop. Override with the
+/// `ESUYO_MAX_RECURSIVE_ITERATIONS` environment variable.
+const DEFAULT_MAX_RECURSIVE_ITERATIONS: usize = 100_000;
+
+/// Accumulated-row cap for one recursive CTE evaluation.
+const MAX_RECURSIVE_ROWS: usize = 10_000_000;
+
+fn max_recursive_iterations() -> usize {
+    std::env::var("ESUYO_MAX_RECURSIVE_ITERATIONS")
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .filter(|n| *n >= 1)
+        .unwrap_or(DEFAULT_MAX_RECURSIVE_ITERATIONS)
+}
+
+/// Execute a `WITH RECURSIVE` body union: evaluate the
+/// non-recursive term, then repeatedly evaluate the recursive term
+/// with its self-reference bound to the working table (the rows the
+/// previous iteration produced; for `UNION` (distinct) only rows not
+/// already in the accumulated result feed the next round, which is
+/// what makes cyclic graph walks terminate). Rows are returned in
+/// iteration order, normalised to the union's output types; the
+/// caller's union tail applies any outer ORDER BY/LIMIT.
+fn execute_recursive_union(
+    engine: &crate::Engine,
+    union: &UnionPlan,
+    rec_name: &str,
+    dict: &Arc<SymSnapshot>,
+    now_ns: i64,
+    stats: &mut ExecStats,
+) -> Result<Vec<Vec<Value>>> {
+    let names = union.left.output_names();
+    let types = union.output_types.clone();
+    let first = execute_query(engine, &union.left, dict, now_ns, stats)?;
+    let mut result_rows = ResultSet::from_rows(names.clone(), &types, first.rows())?.rows();
+    let mut seen: HashSet<Vec<KeyVal>> = HashSet::new();
+    if !union.all {
+        let mut deduped: Vec<Vec<Value>> = Vec::with_capacity(result_rows.len());
+        for row in result_rows {
+            if seen.insert(row.iter().map(KeyVal::of).collect()) {
+                deduped.push(row);
+            }
+        }
+        result_rows = deduped;
+    }
+    let mut working = result_rows.clone();
+    let cap = max_recursive_iterations();
+    let mut iterations = 0usize;
+    while !working.is_empty() {
+        if iterations >= cap {
+            return Err(Error::StackDepthExceeded(format!(
+                "WITH RECURSIVE exceeded the iteration limit of {cap} iterations \
+                 (set ESUYO_MAX_RECURSIVE_ITERATIONS to raise it)"
+            )));
+        }
+        iterations += 1;
+        stats.check_cancel()?;
+        let term = rewrite_recursive_ref(&union.right, rec_name, &names, &types, &working);
+        let rs = execute_query(engine, &term, dict, now_ns, stats)?;
+        let mut new_rows = ResultSet::from_rows(names.clone(), &types, rs.rows())?.rows();
+        if !union.all {
+            new_rows.retain(|row| seen.insert(row.iter().map(KeyVal::of).collect()));
+        }
+        if new_rows.is_empty() {
+            break;
+        }
+        result_rows.extend(new_rows.iter().cloned());
+        if result_rows.len() > MAX_RECURSIVE_ROWS {
+            return Err(Error::StackDepthExceeded(format!(
+                "WITH RECURSIVE produced more than {MAX_RECURSIVE_ROWS} rows"
+            )));
+        }
+        working = new_rows;
+    }
+    Ok(result_rows)
+}
+
+/// Clone the recursive term with every `CteRef` to `name` rebound to
+/// a `VALUES` relation holding the current working rows. A nested
+/// recursive CTE of the same name shadows the outer one and is left
+/// untouched.
+fn rewrite_recursive_ref(
+    q: &QueryPlan,
+    name: &str,
+    out_names: &[String],
+    out_types: &[SqlType],
+    rows: &[Vec<Value>],
+) -> QueryPlan {
+    match q {
+        QueryPlan::Select(sel) => {
+            let mut sel = (**sel).clone();
+            if let Some(src) = &mut sel.source {
+                rewrite_recursive_source(src, name, out_names, out_types, rows);
+            }
+            QueryPlan::Select(Box::new(sel))
+        }
+        QueryPlan::Union(u) => {
+            if u.recursive_name.as_deref() == Some(name) {
+                return q.clone();
+            }
+            QueryPlan::Union(Box::new(UnionPlan {
+                left: Box::new(rewrite_recursive_ref(
+                    &u.left, name, out_names, out_types, rows,
+                )),
+                right: Box::new(rewrite_recursive_ref(
+                    &u.right, name, out_names, out_types, rows,
+                )),
+                all: u.all,
+                recursive_name: u.recursive_name.clone(),
+                output_types: u.output_types.clone(),
+                order_by: u.order_by.clone(),
+                limit: u.limit,
+                offset: u.offset,
+            }))
+        }
+        QueryPlan::SetOp(s) => QueryPlan::SetOp(Box::new(SetOpPlan {
+            left: Box::new(rewrite_recursive_ref(
+                &s.left, name, out_names, out_types, rows,
+            )),
+            right: Box::new(rewrite_recursive_ref(
+                &s.right, name, out_names, out_types, rows,
+            )),
+            op: s.op,
+            all: s.all,
+            output_types: s.output_types.clone(),
+            order_by: s.order_by.clone(),
+            limit: s.limit,
+            offset: s.offset,
+        })),
+        QueryPlan::Values(_) => q.clone(),
+    }
+}
+
+fn rewrite_recursive_source(
+    src: &mut SourcePlan,
+    name: &str,
+    out_names: &[String],
+    out_types: &[SqlType],
+    rows: &[Vec<Value>],
+) {
+    match src {
+        SourcePlan::CteRef { query, name: n, .. } if n == name => {
+            let width = out_types.len();
+            let mut values: Vec<Value> = Vec::with_capacity(rows.len() * width);
+            for r in rows {
+                values.extend(r.iter().cloned());
+            }
+            **query = QueryPlan::Values(Box::new(ValuesPlan {
+                width,
+                values,
+                exprs: vec![None; rows.len() * width],
+                output_types: out_types.to_vec(),
+                output_names: out_names.to_vec(),
+                order_by: Vec::new(),
+                limit: None,
+                offset: 0,
+            }));
+        }
+        SourcePlan::CteRef { query, .. } => {
+            **query = rewrite_recursive_ref(query, name, out_names, out_types, rows);
+        }
+        SourcePlan::Derived { query, .. } => {
+            **query = rewrite_recursive_ref(query, name, out_names, out_types, rows);
+        }
+        SourcePlan::Join { left, right, .. } => {
+            rewrite_recursive_source(left, name, out_names, out_types, rows);
+            rewrite_recursive_source(right, name, out_names, out_types, rows);
+        }
+        SourcePlan::Table { .. } => {}
+    }
 }
 
 /// Execute `left INTERSECT [ALL] right` / `left EXCEPT [ALL] right`.
@@ -54348,6 +54958,7 @@ mod tests {
         let rn_def = WindowDef {
             func: WindowFunc::RowNumber,
             arg: None,
+            arg2: None,
             star: false,
             offset: 0,
             default: None,
@@ -54390,6 +55001,7 @@ mod tests {
         let lag_def = WindowDef {
             func: WindowFunc::Lag,
             arg: Some(col(2, "px", SqlType::Float)),
+            arg2: None,
             star: false,
             offset: 1,
             default: None,

@@ -2057,7 +2057,17 @@ Standard `OVER (PARTITION BY ... ORDER BY ...)` with `row_number()`,
 `lag(x[, offset[, default]])`, `lead(...)`, `first_value(x)`,
 `last_value(x)`, `nth_value(x, n)`, and `sum`/`avg`/`min`/`max`/
 `count`/`stddev_samp`/`stddev_pop`/`var_samp`/`var_pop`/`median` over a
-frame (`stddev` and `variance` are aliases of the sample forms).
+frame (`stddev` and `variance` are aliases of the sample forms). The
+two-argument aggregates `corr(y, x)`, `covar_pop(y, x)`,
+`covar_samp(y, x)` and the `regr_*` family also work as window
+functions (first argument Y, second X, as in the scalar forms). The
+esuyo-extension aggregates `first(x)` and `last(x)` read the frame's
+first/last row exactly like `first_value`/`last_value` (PostgreSQL has
+no such functions). A window function inside an aggregate argument,
+and nested aggregates, refuse with PostgreSQL's `42803` ("aggregate
+function calls cannot contain window function calls" / "aggregate
+function calls cannot be nested"); window functions still cannot be
+combined with `GROUP BY` in the same SELECT (see below).
 `percent_rank` is `(rank-1)/(partition_rows-1)` (0 for a one-row
 partition), `cume_dist` is `(rows preceding or peer)/partition_rows`,
 `ntile(n)` splits the partition into `n` buckets as equal as possible
@@ -3845,9 +3855,20 @@ EXPLAIN (ANALYZE, FORMAT JSON) SELECT * FROM trades;
   an escaped escape is one literal occurrence (`'!' SIMILAR TO '!!'
   ESCAPE '!'` is true); a non-backslash escape makes `\` an ordinary
   character. An invalid/overlong ESCAPE is an error, not a guess.
-- `TABLESAMPLE` is refused (`0A000`) rather than silently returning
-  all rows. `encode()`/`decode()` are refused because `BYTEA` is not
-  supported — use `to_hex()`/`md5()` for hex output.
+- `TABLESAMPLE BERNOULLI(p)` / `SYSTEM(p)` with optional
+  `REPEATABLE(seed)` is supported on base tables (and materialized
+  views): `p` must be a constant percentage in 0–100 (`2202H`
+  outside that range) and the seed a constant number. Sampling runs
+  over the materialized rows in storage order — per row for
+  BERNOULLI, per 256-row block for SYSTEM — so the sampled *set*
+  differs from PostgreSQL's page-based draw even under the same
+  seed; `0%` and `100%` are exact and repeated `REPEATABLE` scans
+  reproduce the same sample. On CTE and view references it refuses
+  with `0A000` ("TABLESAMPLE clause can only be applied to tables
+  and materialized views"), and on a derived table it is a syntax
+  error, both as in PostgreSQL. `encode()`/`decode()` are refused
+  because `BYTEA` is not supported — use `to_hex()`/`md5()` for hex
+  output.
 
 ```sql
 SELECT sym, qty FROM trades ORDER BY qty USING <;
@@ -4054,15 +4075,16 @@ Differences that will bite if you assume stock PostgreSQL behaviour:
   query shapes" above (unsupported shapes fail with `0A000` rather
   than returning wrong rows; narrow catalog-query rewrites for
   psql/JDBC also exist — see [`docs/PROTOCOL.md`](PROTOCOL.md)),
-  recursive CTEs, temporary tables, `FOREIGN KEY` / `REFERENCES`
+  temporary tables, `FOREIGN KEY` / `REFERENCES`
   constraints, `COPY (SELECT …)`, server-side
   `COPY` files unless enabled with `--copy-dir`, `COPY` into keyed tables.
   `PRIMARY KEY`, `ON CONFLICT`, `TRUNCATE`, `CREATE TABLE AS`,
   `UPDATE … FROM`, `DELETE … USING` and views **are** supported — see
   [Keyed tables](#keyed-tables-primary-key-on-conflict-truncate-ctas-update--from-delete--using-views).
   Unknown features fail with `0A000` and the connection stays usable.
-- **Report-style SQL refusals** (`0A000`): `TABLESAMPLE` is refused
-  rather than silently returning all rows; `encode()`/`decode()` are
+- **Report-style SQL refusals** (`0A000`): `TABLESAMPLE` on CTE/view
+  references is refused `0A000` (base-table `BERNOULLI`/`SYSTEM`
+  sampling with optional `REPEATABLE` is supported); `encode()`/`decode()` are
   refused (no `BYTEA`). Dynamic `PIVOT` (`IN (ANY)`, `IN (SELECT …)`)
   and the statement form of `PIVOT` without an explicit `IN` list/`GROUP BY` are
   refused; `WITH TIES`/`PERCENT` on `FETCH`, `FORMAT YAML`/`XML` on
@@ -4219,7 +4241,7 @@ one place.
 | 7 | `TINYINT`/`MEDIUMINT`/`HUGEINT` accepted as `bigint`; `UNSIGNED` stripped | Imported DDL keeps working; PG rejects these spellings |
 | 8 | `bigint`-vs-`double` comparison follows the engine's exact total order | Can differ from PG's lossy convert-to-float8 above 2^53 |
 | 9 | Variable-tier NULL is a zero-length offset span, not a `u64::MAX` / kind-0 sentinel | Unambiguous because no value encodes to zero bytes; torn/corrupt offsets are hard errors |
-| 10 | `WITH RECURSIVE` is not implemented (`0A000`); plain `WITH` is supported | Recursive CTEs must be rewritten iteratively by the application |
+| 10 | `WITH RECURSIVE` (`UNION`/`UNION ALL` of non-recursive then recursive terms) is supported; `SEARCH`/`CYCLE` clauses are refused with a parse error | Recursion is materialised iteratively — 100,000 iterations and 10,000,000 accumulated rows by default (override with `ESUYO_MAX_RECURSIVE_ITERATIONS`), exceeding either fails with `54001`. In particular an infinite recursion under an outer `LIMIT` errors instead of returning the limited prefix, where PostgreSQL streams lazily |
 | 11 | Row order where PostgreSQL leaves it unspecified may differ | `string_agg`/`array_agg` without `ORDER BY`, `GROUP BY` output order, `GROUPING SETS`/`ROLLUP` row order and ties under `ORDER BY` follow storage order here; add an explicit `ORDER BY` for portable output |
 | 12 | `stddev`/`variance` families return `double precision` for integer and numeric inputs alike | PG returns exact `numeric` for integer/numeric arguments (see also #5) |
 | 13 | Table columns declared `TEXT` report the `varchar` OID (1043) on the wire | `TEXT`/`VARCHAR`/`SYMBOL` share one dictionary-encoded storage type; plain text *expressions* (literals, `lower`, `concat`, `to_char`, …) correctly report `text` (25) |

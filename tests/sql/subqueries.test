@@ -119,8 +119,10 @@ AAPL	20
 MSFT	30
 NVDA	40
 
-statement error
+query I
 WITH RECURSIVE r AS (SELECT 1 AS n) SELECT n FROM r
+----
+1
 
 query T rowsort
 SELECT sym FROM trades UNION ALL SELECT sym FROM quotes

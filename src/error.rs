@@ -272,6 +272,18 @@ pub enum Error {
     #[error("{0}")]
     GroupingError(String),
 
+    /// A recursive CTE referenced itself where PostgreSQL forbids it
+    /// (more than once in the recursive term, or inside its
+    /// non-recursive term). Surfaced as SQLSTATE `42P19`
+    /// (`invalid_recursion`).
+    #[error("{0}")]
+    InvalidRecursion(String),
+
+    /// A `TABLESAMPLE` percentage outside 0–100. Surfaced as
+    /// SQLSTATE `2202H` (`invalid_tablesample_argument`).
+    #[error("{0}")]
+    InvalidTablesampleArgument(String),
+
     /// A column reference invalid in its context (e.g. naming a
     /// generated column in COPY). Surfaced as SQLSTATE `42P10`
     /// (`invalid_column_reference`).

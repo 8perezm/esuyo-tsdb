@@ -2706,6 +2706,8 @@ fn map_engine_error(e: &EngineError) -> ErrorInfo {
         EngineError::DuplicateObject(_) => "42710",
         EngineError::InvalidObjectDefinition(_) => "42P17",
         EngineError::GroupingError(_) => "42803",
+        EngineError::InvalidRecursion(_) => "42P19",
+        EngineError::InvalidTablesampleArgument(_) => "2202H",
         EngineError::InvalidColumnReference(_) => "42P10",
         EngineError::ConflictTargetMismatch(_) => "42P10",
         EngineError::PkIndexLimit(_) => "53400",
