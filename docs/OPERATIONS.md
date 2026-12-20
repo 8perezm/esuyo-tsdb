@@ -258,7 +258,10 @@ Library engines need replication state for the cut: every
 Before copying, both backup paths check every partition's column
 files against its `.checksums` sidecar (§6.3): each recorded file
 must reach its recorded (checkpointed) length with a matching
-prefix CRC32C. Manifest CRCs alone are self-consistent — they are
+prefix CRC32C, and (offline) every column of a partition must hold
+the same number of complete rows, as in §6.3 item 4 — this catches
+a truncated column even when no sidecar exists yet. Manifest CRCs
+alone are self-consistent — they are
 computed from whatever bytes were copied — so without this check a
 damaged source (truncated/zeroed/bit-rotted column file) would be
 backed up silently and even pass `verify --deep`.
@@ -1155,11 +1158,27 @@ Enforcement, in order:
    `unverified` (no sidecar), `missing-file`, `sidecar-corrupt`,
    or `in-memory`. Read-only; modifies nothing.
 4. **`esuyo-server admin verify-data <data-dir>`**: the same check
-   offline over the whole tree, pure read (no lock, no recovery).
-   Exit 0 = clean (sidecar-less partitions report `NO-SIDECAR
-   unverified`), 1 = any mismatch or corrupt sidecar, 2 = usage
-   error. Run it after suspected media errors and before trusting
-   a restored directory.
+   offline over the whole tree, pure read (no lock, no recovery),
+   plus a column-length audit that needs no sidecar: every column
+   of a partition must hold the same number of complete rows. A
+   column file truncated by whole rows or by part of a row, columns
+   that disagree on the row count, a variable-length column whose
+   offset entries and data blob disagree, and a compressed
+   partition whose files disagree with its manifest are all
+   reported as `LENGTH …` lines naming the counts. Exit 0 = clean,
+   1 = any mismatch, corrupt sidecar or length problem, 2 = usage
+   error. The summary line reports `partitions=N corrupt=M
+   unprotected=K`; when K is above zero it also prints
+   `K partitions unprotected (no checksum yet)`. Unprotected
+   partitions are raw partitions that have not been checkpointed
+   or sealed yet, so they have no sidecar to compare against:
+   unequal or partial column lengths in them are still caught by
+   the length audit, but same-length damage inside their files
+   cannot be detected until the next checkpoint or seal writes a
+   sidecar (compressed partitions are protected by their container
+   checksums instead and are never counted unprotected). Run it
+   after suspected media errors and before trusting a restored
+   directory.
 
 Torn-tail healing (startup replay only): when WAL overlap
 verification finds a divergently torn append tail above the

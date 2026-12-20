@@ -471,6 +471,166 @@ fn backup_restore_roundtrip_query_identical_and_corruption_detected() {
     assert!(!target.exists());
 }
 
+/// Offline backup must refuse a stopped tree whose columns have
+/// unequal row counts (the same audit `admin verify-data` runs),
+/// instead of silently shipping the truncated column as healthy.
+/// The empty epoch partition beside the data partition stays clean.
+#[test]
+fn offline_backup_refuses_unequal_column_lengths() {
+    let tmp = tempfile::tempdir().unwrap();
+    let data = tmp.path().join("data");
+    {
+        let engine = Engine::open(&data).unwrap();
+        engine
+            .execute("CREATE TABLE trades (ts TIMESTAMP, sym SYMBOL, px DOUBLE, qty LONG)")
+            .unwrap();
+        engine
+            .execute("INSERT INTO trades VALUES ('2026-12-11 10:00:00', 'AAPL', 191.5, 10), ('2026-12-11 10:01:00', 'MSFT', 402.25, 20)")
+            .unwrap();
+    }
+    wait_data_dir_unlocked(&data);
+
+    // Negative control: the healthy tree backs up fine (N=2 backups).
+    let healthy = tmp.path().join("backup-healthy");
+    backup_data_dir(&data, &healthy).unwrap();
+
+    // Force the sidecar-less (never-checkpointed) state: with a
+    // sidecar present, recorded lengths already refuse truncations
+    // and extensions ship as partially verified, so the length
+    // audit's added guard is the no-sidecar case.
+    fn remove_sidecars(dir: &Path) {
+        for entry in fs::read_dir(dir).unwrap() {
+            let entry = entry.unwrap();
+            let path = entry.path();
+            if path.is_dir() {
+                remove_sidecars(&path);
+            } else if path.file_name().is_some_and(|n| n == ".checksums") {
+                fs::remove_file(&path).unwrap();
+            }
+        }
+    }
+    remove_sidecars(&data);
+
+    // Truncate px by one whole row (8 bytes) in the open partition.
+    let victim = data.join("2026.12.11").join("trades").join("px");
+    let bytes = fs::read(&victim).unwrap();
+    assert_eq!(bytes.len(), 16, "px holds 2 rows");
+    fs::write(&victim, &bytes[..8]).unwrap();
+
+    let refused = tmp.path().join("backup-refused");
+    let err = backup_data_dir(&data, &refused).unwrap_err();
+    assert!(
+        err.to_string().contains("unequal row counts"),
+        "backup refusal must name the length problem: {err}"
+    );
+    assert!(!refused.exists(), "refused backup leaves no destination");
+    eprintln!("offline-backup length-audit cases examined: N=2");
+}
+
+/// CLI-level contract for `admin verify-data` (issues #50/#65):
+/// exit codes and the exact `LENGTH` / unprotected lines. A healthy
+/// sidecar-less tree passes (rc=0) but prints
+/// `N partitions unprotected (no checksum yet)`; truncating one
+/// column by a whole row, then by a partial row, flips rc to 1 with
+/// the exact `LENGTH …` texts.
+#[test]
+fn verify_data_cli_length_and_unprotected_lines() {
+    fn remove_sidecars(dir: &Path) {
+        for entry in fs::read_dir(dir).unwrap() {
+            let entry = entry.unwrap();
+            let path = entry.path();
+            if path.is_dir() {
+                remove_sidecars(&path);
+            } else if path.file_name().is_some_and(|n| n == ".checksums") {
+                fs::remove_file(&path).unwrap();
+            }
+        }
+    }
+    fn run_verify_data(data: &Path) -> (bool, String) {
+        let out = Command::new(env!("CARGO_BIN_EXE_esuyo-server"))
+            .args(["admin", "verify-data"])
+            .arg(data)
+            .output()
+            .unwrap();
+        (
+            out.status.success(),
+            format!(
+                "{}{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            ),
+        )
+    }
+
+    let tmp = tempfile::tempdir().unwrap();
+    let data = tmp.path().join("data");
+    {
+        let engine = Engine::open(&data).unwrap();
+        engine
+            .execute("CREATE TABLE trades (ts TIMESTAMP, sym SYMBOL, px DOUBLE, qty LONG)")
+            .unwrap();
+        engine
+            .execute("INSERT INTO trades VALUES ('2026-12-11 10:00:00', 'AAPL', 191.5, 10), ('2026-12-11 10:01:00', 'MSFT', 402.25, 20)")
+            .unwrap();
+    }
+    wait_data_dir_unlocked(&data);
+    // Force the #65 state deterministically: no .checksums sidecars
+    // anywhere (as if never checkpointed/sealed), lengths intact.
+    remove_sidecars(&data);
+
+    // Case 1 (healthy, sidecar-less): rc=0, exact unprotected line,
+    // and the summary carries the same count.
+    let (ok, text) = run_verify_data(&data);
+    assert!(ok, "healthy sidecar-less tree must pass rc=0:\n{text}");
+    let n: usize = text
+        .lines()
+        .find_map(|l| l.strip_suffix(" partitions unprotected (no checksum yet)"))
+        .and_then(|head| head.trim().parse().ok())
+        .unwrap_or_else(|| panic!("exact unprotected line missing:\n{text}"));
+    assert!(n >= 1, "at least the data partition is unprotected: {text}");
+    assert!(
+        text.contains(&format!("{n} partitions unprotected (no checksum yet)")),
+        "exact unprotected line text:\n{text}"
+    );
+    assert!(
+        text.contains(&format!("unprotected={n} root=")),
+        "summary must carry unprotected={n}:\n{text}"
+    );
+    assert!(
+        !text.contains("LENGTH "),
+        "healthy tree has no LENGTH lines:\n{text}"
+    );
+
+    // Case 2 (whole-row truncation of px): rc=1, exact LENGTH line.
+    let victim = data.join("2026.12.11").join("trades").join("px");
+    let bytes = fs::read(&victim).unwrap();
+    assert_eq!(bytes.len(), 16, "px holds 2 rows");
+    fs::write(&victim, &bytes[..8]).unwrap();
+    let (ok, text) = run_verify_data(&data);
+    assert!(!ok, "whole-row truncation must fail rc=1:\n{text}");
+    assert!(
+        text.contains("columns have unequal row counts: ts=2, sym=2, px=1, qty=2"),
+        "exact unequal-counts LENGTH text:\n{text}"
+    );
+    assert!(
+        text.lines().any(|l| l.starts_with("LENGTH ")),
+        "LENGTH-prefixed line:\n{text}"
+    );
+
+    // Case 3 (partial-row truncation of px): rc=1, exact
+    // whole-number-of-rows LENGTH text.
+    fs::write(&victim, &bytes[..9]).unwrap();
+    let (ok, text) = run_verify_data(&data);
+    assert!(!ok, "partial-row truncation must fail rc=1:\n{text}");
+    assert!(
+        text.contains(
+            "length 9 is not a whole number of rows (width 8: 1 complete row(s) + 1 trailing byte(s) of a partial row)"
+        ),
+        "exact partial-row LENGTH text:\n{text}"
+    );
+    eprintln!("verify-data CLI cases examined: N=3");
+}
+
 // ---------------------------------------------------------------------------
 // Binaries end-to-end: server flags + admin backup/restore CLI,
 // gateway readiness semantics, non-loopback refusal
