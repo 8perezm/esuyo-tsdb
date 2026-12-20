@@ -1304,6 +1304,24 @@ impl crate::Engine {
         // Batch carrying one, no other trigger here fires either
         // (vacuum_watch only watches top-level seal/close kinds).
         let is_vacuum_record = matches!(&record.kind, RecordKind::VacuumPartition { .. });
+        // A TxDmlCommit checkpoints synchronously here ONLY when it
+        // carries deletes/updates: those are positional (tombstone /
+        // patch overlays a later seal may bake in), so the DELETE
+        // rationale above applies. A pure-insert TxDmlCommit lands
+        // through the same idempotent `apply_append` as a plain
+        // Append record, which never checkpoints at apply time — the
+        // WAL owns its durability (ack still waits for the WAL
+        // fsync under `wal-sync=always`), the leader caller runs the
+        // throttled detached checkpoint after apply, and startup
+        // replay checkpoints once at the end. Checkpointing every
+        // pure-insert commit instead paid an O(tree bytes) sidecar
+        // CRC sweep + whole-tree sync per COMMIT (#209), which also
+        // invalidated the checksum-verdict memo so the next BEGIN
+        // re-read every column file.
+        let txdml_positional = matches!(&record.kind, RecordKind::TxDmlCommit(c)
+            if c.tables
+                .iter()
+                .any(|t| !t.deletes.is_empty() || !t.updates.is_empty()));
         if !is_vacuum_record
             && (removes_a_table_name(&record.kind)
                 || matches!(
@@ -1311,8 +1329,8 @@ impl crate::Engine {
                     RecordKind::DeleteCommit { .. }
                         | RecordKind::DeleteCommitMarker { .. }
                         | RecordKind::UpdateCommit { .. }
-                        | RecordKind::TxDmlCommit(_)
                 )
+                || txdml_positional
                 || !delete_markers.is_empty()
                 || vacuumed)
         {
@@ -8420,6 +8438,174 @@ mod tests {
             "detached checkpoint must advance synced_seq to {last_seq}; state file: {}",
             std::fs::read_to_string(&state_path).unwrap_or_default()
         );
+    }
+
+    /// Regression (#209): a pure-insert `TxDmlCommit` must NOT run
+    /// the synchronous apply-time checkpoint (O(tree bytes) sidecar
+    /// CRC sweep + whole-tree sync on every COMMIT, and the sidecar
+    /// rewrite invalidated the checksum-verdict memo so the next
+    /// BEGIN re-read every column file). It lands through the same
+    /// idempotent `apply_append` as a plain Append, which never
+    /// checkpoints at apply time; the WAL owns durability and
+    /// startup replay checkpoints once at the end. Deterministic
+    /// counter assertion, not timing: the persisted `synced_seq`
+    /// watermark must not advance and no `.checksums` sidecar may
+    /// appear across pure-insert commits, while an explicit
+    /// checkpoint (the replay-end form) still certifies them.
+    /// Pre-fix this fails: the first TxDmlCommit checkpoints
+    /// synchronously, advancing `synced_seq` and writing the sidecar.
+    #[test]
+    fn pure_insert_txdml_commit_skips_sync_checkpoint() {
+        let _serial = crate::lock(&CHECKPOINT_TEST_SERIAL);
+        use crate::repl::record::{TxDmlInsertPartition, TxDmlTableCommit};
+        use crate::{ColumnData, ColumnDef, ColumnType};
+        use std::path::Path;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().to_path_buf();
+        let date = Date::new(2026, 12, 11).expect("date");
+        let schema = vec![
+            ColumnDef::new("ts", ColumnType::Timestamp).expect("c"),
+            ColumnDef::new("sym", ColumnType::Symbol).expect("c"),
+            ColumnDef::new("px", ColumnType::Float).expect("c"),
+        ];
+        let state = ReplState::new(
+            root.clone(),
+            ReplConfig {
+                mode: ReplMode::Manual,
+                node_id: "txdml-ckpt".to_string(),
+                initial_role: Some(Role::Leader),
+                ..Default::default()
+            },
+        )
+        .expect("repl state");
+        let _ = state.set_role(Role::Leader);
+        let engine = Arc::new(
+            Engine::open_with_options(
+                &root,
+                EngineOptions {
+                    replication: Some(Arc::clone(&state)),
+                    ..Default::default()
+                },
+            )
+            .expect("engine"),
+        );
+        let wal = state.wal().expect("wal open");
+        let state_path = root.join(".repl_state");
+        let synced = |root: &Path| -> u64 {
+            let text = std::fs::read_to_string(root.join(".repl_state")).expect("state file");
+            text.lines()
+                .find_map(|l| l.strip_prefix("synced_seq="))
+                .and_then(|v| v.trim().parse().ok())
+                .expect("synced_seq field")
+        };
+        let sidecar: &Path = &root.join("2026.12.11").join("trades").join(".checksums");
+
+        let create = wal
+            .append_no_wait(
+                RecordKind::CreateTable {
+                    name: "trades".to_string(),
+                    schema: schema.clone(),
+                    cluster_by: None,
+                    primary_key: Vec::new(),
+                },
+                1,
+            )
+            .expect("append create");
+        engine.apply_log_record(&create).expect("apply create");
+        let append = wal
+            .append_no_wait(
+                RecordKind::Append {
+                    table: "trades".to_string(),
+                    date,
+                    start_row: 0,
+                    columns: vec![
+                        ColumnData::Timestamp(vec![
+                            1_765_440_000_000_000_000,
+                            1_765_440_000_100_000_000,
+                        ]),
+                        ColumnData::SymbolStr(vec![
+                            Some("AAPL".to_string()),
+                            Some("MSFT".to_string()),
+                        ]),
+                        ColumnData::Float(vec![1.5, 2.5]),
+                    ],
+                },
+                1,
+            )
+            .expect("append rows");
+        engine.apply_log_record(&append).expect("apply append");
+        // The plain Append must not have checkpointed either: the
+        // watermark still lags the applied Append.
+        let synced_after_append = synced(&root);
+        assert!(
+            synced_after_append < append.seq,
+            "plain Append must not checkpoint at apply time (synced={synced_after_append}, append seq={})",
+            append.seq
+        );
+        let _ = create.seq;
+
+        let insert_commit = |txid: u64, start_row: u64| {
+            RecordKind::TxDmlCommit(TxDmlCommit {
+                txid,
+                now_ns: 1,
+                tables: vec![TxDmlTableCommit {
+                    table: "trades".to_string(),
+                    schema_version: 1,
+                    deletes: Vec::new(),
+                    updates: Vec::new(),
+                    inserts: vec![TxDmlInsertPartition {
+                        date,
+                        start_row,
+                        columns: vec![
+                            ColumnData::Timestamp(vec![1_765_440_000_200_000_000]),
+                            ColumnData::SymbolStr(vec![Some("NVDA".to_string())]),
+                            ColumnData::Float(vec![3.5]),
+                        ],
+                    }],
+                }],
+            })
+        };
+        let count = |engine: &Engine| -> i64 {
+            match engine.execute("SELECT COUNT(*) FROM trades") {
+                Ok(crate::QueryResult::Rows(rs)) => match rs.rows().first().and_then(|r| r.first())
+                {
+                    Some(crate::Value::Long(n)) => *n,
+                    other => panic!("unexpected count value {other:?}"),
+                },
+                other => panic!("unexpected count result {other:?}"),
+            }
+        };
+
+        // Two pure-insert commits in a row: rows land and are
+        // visible, but neither may checkpoint synchronously.
+        let mut last_seq = append.seq;
+        for (txid, start_row) in [(77u64, 2u64), (78u64, 3u64)] {
+            let rec = wal
+                .append_no_wait(insert_commit(txid, start_row), 1)
+                .expect("append txdml");
+            engine.apply_log_record(&rec).expect("apply txdml");
+            last_seq = rec.seq;
+            assert_eq!(
+                synced(&root),
+                synced_after_append,
+                "pure-insert TxDmlCommit must not advance synced_seq \
+                 (synchronous O(tree) checkpoint per COMMIT, #209)"
+            );
+            assert!(
+                !sidecar.exists(),
+                "pure-insert TxDmlCommit must not rewrite .checksums sidecars"
+            );
+        }
+        assert_eq!(count(&engine), 4, "both TxDmlCommit inserts landed");
+
+        // The replay-end certification still works on demand:
+        // checkpoint_applied writes the sidecar and certifies the
+        // applied prefix (startup replay calls it once at the end).
+        engine.checkpoint_applied().expect("checkpoint");
+        assert_eq!(synced(&root), last_seq);
+        assert!(sidecar.exists(), "checkpoint must write the sidecar");
+        let _ = &state_path;
     }
 
     /// Bounded checkpoint sync (perf fix): `sync_filesystem` syncs
