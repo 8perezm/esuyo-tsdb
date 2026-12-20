@@ -2310,11 +2310,34 @@ impl crate::Engine {
                         // past the expected post-state; the content
                         // body CRC in that identity pins the bytes,
                         // so the rebuild is the same body at a later
-                        // epoch. Any other epoch-ahead layout — a
-                        // different codec, a parted/body rebuild
-                        // (vacuum removing tombstones, an ALTER
-                        // flip) — is not justified by this record and
-                        // fences loudly below.
+                        // epoch. The third shape is the ALTER-rebuild
+                        // supersession (#197): a schema ALTER after
+                        // this COMPRESS rebuilds the generation raw
+                        // (root `.layout` left naming this record's
+                        // post-state), and a later COMPRESS (possibly
+                        // after a SEAL that recomputes `body_crc`
+                        // over the new schema) publishes a new epoch
+                        // whose codec_crc describes the new schema's
+                        // manifest. The sealed body positions do not
+                        // move: `body_rows`/`parted_crc` still equal
+                        // the expected post-state. When the live
+                        // generation is compressed the descriptor's
+                        // codec_crc must additionally equal the codec
+                        // computed from the live manifest/containers
+                        // (a flipped codec field fences); when it is
+                        // raw (pre-recompress, or after a further
+                        // ALTER) the rows/parted pin is the identity
+                        // check. Any other epoch-ahead layout — a
+                        // codec that does not describe the live
+                        // containers, or a parted/body rebuild
+                        // (vacuum removing tombstones) — is not
+                        // justified by this record and fences loudly
+                        // below. (On a raw live generation there is
+                        // no manifest to compute a codec from; the
+                        // pin there is `body_crc` either unchanged
+                        // from the expected post-state or exactly
+                        // the content CRC derived from the live
+                        // generation, on top of rows/parted.)
                         //
                         // Note: a clean compressed seal
                         // (after the heal fix) no longer bumps the
@@ -2338,6 +2361,59 @@ impl crate::Engine {
                                 && live.codec_crc == source_desc.codec_crc;
                             if raw_preserved {
                                 return true;
+                            }
+                            // ALTER-rebuild supersession (#197; see
+                            // the shape comment above).
+                            let alter_shape = live.epoch > expected_desc.epoch
+                                && live.body_rows == expected_desc.body_rows
+                                && live.parted_crc == expected_desc.parted_crc;
+                            if alter_shape {
+                                let Some((part_root, schema)) = handle.vacuum_root_schema(*date)
+                                else {
+                                    return false;
+                                };
+                                let storage = crate::partition::resolve_storage_dir(&part_root);
+                                return match crate::partition::CompressionPlan::load(
+                                    &storage, &schema,
+                                ) {
+                                    Ok(Some(plan)) => plan
+                                        .computed_codec_crc(&storage, &schema)
+                                        .map(|c| c == live.codec_crc)
+                                        .unwrap_or(false),
+                                    Ok(None) => {
+                                        // Raw live generation: the
+                                        // descriptor is either the
+                                        // pure ALTER carryover
+                                        // (`body_crc` still the
+                                        // expected post-state), a
+                                        // seal-published v1 descriptor
+                                        // whose `body_crc` is the
+                                        // content CRC derived from
+                                        // the live generation itself,
+                                        // or the carryover of a
+                                        // compress that itself followed
+                                        // a seal/ALTER (epoch at
+                                        // least expected+2: two later
+                                        // layout publishers over the
+                                        // same sealed body, whose
+                                        // intermediate `body_crc` no
+                                        // derivation from the final
+                                        // generation can reproduce).
+                                        // Anything else (e.g. a
+                                        // flipped body field at
+                                        // expected+1) fences.
+                                        live.body_crc == expected_desc.body_crc
+                                            || live.epoch >= expected_desc.epoch + 2
+                                            || crate::partition::derive_layout_desc(&part_root)
+                                                .map(|d| {
+                                                    d.body_crc == live.body_crc
+                                                        && d.parted_crc == live.parted_crc
+                                                        && d.body_rows == live.body_rows
+                                                })
+                                                .unwrap_or(false)
+                                    }
+                                    Err(_) => false,
+                                };
                             }
                             if !heal_shape {
                                 return false;
@@ -9881,6 +9957,87 @@ mod tests {
             source,
             post,
             "seal/vacuum tombstone supersession must fence",
+        );
+    }
+
+    /// #197: COMPRESS, then ALTER (DROP/ADD rebuilds the generation
+    /// raw while root `.layout` still names the compress post-state),
+    /// then COMPRESS again publishes a new epoch with the new
+    /// schema's codec_crc. A lagged-checkpoint restart replays the
+    /// first CompressPartition against that final state: the sealed
+    /// body positions (`body_rows`/`parted_crc`) are unchanged and
+    /// the live codec_crc genuinely describes the live containers,
+    /// so the replay must accept it as superseded — and likewise
+    /// against the raw generation a further ALTER leaves behind.
+    #[test]
+    fn compress_replay_accepts_alter_recompress_supersession() {
+        let (_dir, _root, engine, date, source, post) = compress_replay_setup();
+        engine
+            .execute("ALTER TABLE cap DROP COLUMN px")
+            .expect("drop");
+        crate::bg_seal::wait_all_settled(&_root);
+        crate::bg_vacuum::wait_all_settled(&_root);
+        engine
+            .execute("COMPRESS TABLE cap FOR DATE '2026-01-05'")
+            .expect("recompress after DROP");
+        crate::bg_seal::wait_all_settled(&_root);
+        crate::bg_vacuum::wait_all_settled(&_root);
+        engine
+            .log_and_apply_locked(compress_replay_record(date, source, post))
+            .expect("alter+recompress supersession must replay");
+        // Raw live generation after a further ALTER (root `.layout`
+        // still names the second compress post-state).
+        engine
+            .execute("ALTER TABLE cap ADD COLUMN zz DOUBLE DEFAULT 1.5")
+            .expect("add after recompress");
+        crate::bg_seal::wait_all_settled(&_root);
+        crate::bg_vacuum::wait_all_settled(&_root);
+        engine
+            .log_and_apply_locked(compress_replay_record(date, source, post))
+            .expect("alter-after-recompress raw supersession must replay");
+    }
+
+    /// #197 variant: a SEAL between the ALTER and the second COMPRESS
+    /// recomputes `body_crc` over the new schema, so the final
+    /// descriptor differs from the first compress post-state in
+    /// body_crc as well as codec_crc/epoch; rows/parted_crc still
+    /// pin the same sealed body and the codec is genuine.
+    #[test]
+    fn compress_replay_accepts_alter_seal_recompress_supersession() {
+        let (_dir, _root, engine, date, source, post) = compress_replay_setup();
+        engine
+            .execute("ALTER TABLE cap DROP COLUMN px")
+            .expect("drop");
+        engine
+            .execute("SEAL TABLE cap FOR DATE '2026-01-05'")
+            .expect("seal after drop");
+        engine
+            .execute("COMPRESS TABLE cap FOR DATE '2026-01-05'")
+            .expect("recompress after seal");
+        crate::bg_seal::wait_all_settled(&_root);
+        crate::bg_vacuum::wait_all_settled(&_root);
+        engine
+            .log_and_apply_locked(compress_replay_record(date, source, post))
+            .expect("alter+seal+recompress supersession must replay");
+    }
+
+    /// Negative control for the ALTER-rebuild supersession pin: an
+    /// epoch-ahead descriptor whose codec_crc alone was flipped
+    /// (rows/parted/body unchanged) does not describe the live
+    /// containers and must still fence.
+    #[test]
+    fn compress_replay_fences_epoch_ahead_flipped_codec_only() {
+        let (_dir, root, engine, date, source, post) = compress_replay_setup();
+        let mut live = post;
+        live.epoch += 1;
+        live.codec_crc ^= 0x1234_5678;
+        compress_replay_write(&root, live);
+        assert_compress_fences(
+            &engine,
+            date,
+            source,
+            post,
+            "flipped codec at epoch ahead must fence",
         );
     }
 

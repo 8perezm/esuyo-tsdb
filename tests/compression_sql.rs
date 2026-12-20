@@ -910,3 +910,159 @@ fn drop_timestamp_column_on_compressed_generation_is_refused_intact() {
     let engine = Engine::open(&root).expect("reopen after refused DROP");
     assert_eq!(text_rows(&engine, SELECT_ALL), before);
 }
+
+/// #197: COMPRESS, then an ALTER (or DELETE/UPDATE/SEAL), then
+/// COMPRESS again on a replicated (WAL-logged) engine must leave a
+/// tree the next open accepts. Before the fix the lagged-checkpoint
+/// replay of the first CompressPartition fenced on the final
+/// descriptor (`live layout epoch N != expected epoch N-1 /
+/// codec_crc differs`) even though live reads and verify-data were
+/// clean. Each variant reopens the same root through a fresh
+/// replicated engine (full WAL replay against the final disk state)
+/// and requires identical rows plus a clean offline audit.
+#[test]
+fn alter_then_recompress_reopens_cleanly_replicated() {
+    const COMPRESS11: &str = "COMPRESS TABLE t FOR DATE '2026-12-11'";
+    let variants: &[(&str, &[&str], &str)] = &[
+        (
+            "drop+recompress",
+            &["ALTER TABLE t DROP COLUMN px", COMPRESS11],
+            "SELECT ts, sym, n FROM t ORDER BY ts, sym, n",
+        ),
+        (
+            "add+recompress",
+            &[
+                "ALTER TABLE t ADD COLUMN extra DOUBLE DEFAULT 7.5",
+                COMPRESS11,
+            ],
+            "SELECT ts, sym, px, n, extra FROM t ORDER BY ts, sym, n",
+        ),
+        (
+            "rename+recompress",
+            &["ALTER TABLE t RENAME COLUMN px TO price", COMPRESS11],
+            "SELECT ts, sym, price, n FROM t ORDER BY ts, sym, n",
+        ),
+        (
+            "retype+recompress",
+            &[
+                "ALTER TABLE t ALTER COLUMN n SET DATA TYPE DOUBLE",
+                COMPRESS11,
+            ],
+            "SELECT ts, sym, px, n FROM t ORDER BY ts, sym, n",
+        ),
+        (
+            "drop+seal+recompress",
+            &[
+                "ALTER TABLE t DROP COLUMN px",
+                "SEAL TABLE t FOR DATE '2026-12-11'",
+                COMPRESS11,
+            ],
+            "SELECT ts, sym, n FROM t ORDER BY ts, sym, n",
+        ),
+        (
+            "drop+recompress+add",
+            &[
+                "ALTER TABLE t DROP COLUMN px",
+                COMPRESS11,
+                "ALTER TABLE t ADD COLUMN zz DOUBLE DEFAULT 1.5",
+            ],
+            "SELECT ts, sym, n, zz FROM t ORDER BY ts, sym, n",
+        ),
+        (
+            "update+seal+recompress",
+            &[
+                "UPDATE t SET px = 1.25 WHERE n < -490",
+                "SEAL TABLE t FOR DATE '2026-12-11'",
+                COMPRESS11,
+            ],
+            "SELECT ts, sym, px, n FROM t ORDER BY ts, sym, n",
+        ),
+        (
+            "delete+seal+recompress",
+            &[
+                "DELETE FROM t WHERE n < -490",
+                "SEAL TABLE t FOR DATE '2026-12-11'",
+                COMPRESS11,
+            ],
+            "SELECT ts, sym, px, n FROM t ORDER BY ts, sym, n",
+        ),
+    ];
+    for (label, steps, select) in variants {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().to_path_buf();
+        let expected: Vec<Vec<Option<String>>> = {
+            let (engine, _state) = repl_engine(&root, Role::Leader, "leader197");
+            ok(
+                &engine,
+                "CREATE TABLE t (ts TIMESTAMP, sym SYMBOL, px DOUBLE, n LONG) CLUSTER BY (sym)",
+            );
+            seed_day(&engine, 11, 300);
+            engine
+                .close_partition("t", Date::new(2026, 12, 11).expect("date"))
+                .expect("close");
+            ok(&engine, COMPRESS11);
+            assert!(
+                has_manifest(&root, "2026.12.11"),
+                "{label}: setup compressed"
+            );
+            for step in *steps {
+                ok(&engine, step);
+            }
+            text_rows(&engine, select)
+        };
+        // Reopen through a fresh replicated engine: startup replays
+        // the WAL (incl. both CompressPartition records) against the
+        // final disk state. This is the #197 brick point.
+        let (engine, _state) = repl_engine(&root, Role::Leader, "leader197");
+        assert_eq!(
+            text_rows(&engine, select),
+            expected,
+            "{label}: rows after replicated reopen"
+        );
+        drop(engine);
+        let reports = esuyo_tsdb::verify_data_dir(&root).expect("verify_data_dir");
+        for (_, report) in &reports {
+            assert!(
+                report.length_issues.is_empty() && report.wal_issues.is_empty(),
+                "{label}: verify-data findings: length={:?} wal={:?}",
+                report.length_issues,
+                report.wal_issues
+            );
+        }
+    }
+}
+
+/// #197 companion: DELETE (live tombstone) then COMPRESS on the
+/// already-compressed partition is an idempotent no-op (no second
+/// CompressPartition logged) and the tree must still reopen with
+/// the delete overlay intact.
+#[test]
+fn delete_then_compress_refused_and_reopens_replicated() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path().to_path_buf();
+    let expected: Vec<Vec<Option<String>>> = {
+        let (engine, _state) = repl_engine(&root, Role::Leader, "leader197d");
+        ok(
+            &engine,
+            "CREATE TABLE t (ts TIMESTAMP, sym SYMBOL, px DOUBLE, n LONG) CLUSTER BY (sym)",
+        );
+        seed_day(&engine, 11, 300);
+        engine
+            .close_partition("t", Date::new(2026, 12, 11).expect("date"))
+            .expect("close");
+        ok(&engine, "COMPRESS TABLE t FOR DATE '2026-12-11'");
+        ok(&engine, "DELETE FROM t WHERE n < -490");
+        let expected = text_rows(&engine, SELECT_ALL);
+        // Already compressed: COMPRESS is an idempotent no-op (0
+        // newly compressed) — it must not error, must not log a
+        // second CompressPartition, and must leave the delete
+        // overlay intact.
+        let (tag, affected) = tag_of(&ok(&engine, "COMPRESS TABLE t FOR DATE '2026-12-11'"));
+        assert_eq!(tag, "COMPRESS TABLE");
+        assert_eq!(affected, 0, "already-compressed partition is a no-op");
+        assert_eq!(text_rows(&engine, SELECT_ALL), expected);
+        expected
+    };
+    let (engine, _state) = repl_engine(&root, Role::Leader, "leader197d");
+    assert_eq!(text_rows(&engine, SELECT_ALL), expected);
+}
