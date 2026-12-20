@@ -2380,6 +2380,30 @@ async fn set_config_through_gateway_is_client_private_and_discarded() {
         Some("BACK")
     );
 
+    // #181: a multi-byte character spanning byte 5 of the third
+    // argument used to panic the gateway worker (`s[..5]` byte
+    // slice) and drop this connection. It must now be an ordinary
+    // protocol error and the connection stays usable.
+    for sql in [
+        "SELECT set_config('a.b','1',aaéé)",
+        "SELECT set_config('a.b','1',éééé)",
+        "SELECT set_config('a.b','1',aaa€a)",
+        "SELECT set_config('a.b','1',aa🦀a)",
+    ] {
+        let msgs = raw.roundtrip(&[query_frame(sql)]).await;
+        assert!(
+            error_code(&msgs).is_some(),
+            "#181 {sql}: expected protocol error, got {msgs:?}"
+        );
+    }
+    assert_eq!(
+        simple_value(&mut raw, "SELECT current_setting('sess176.gw', true)")
+            .await
+            .as_deref(),
+        Some("BACK"),
+        "#181: gateway connection survives multi-byte set_config arguments"
+    );
+
     gw.shutdown().await;
     cluster.proxy.shutdown().await;
 }

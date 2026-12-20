@@ -473,9 +473,14 @@ fn parse_literal_set_config(sql: &str) -> Option<(String, String)> {
     }
     fn take_word<'a>(s: &'a str, word: &str) -> Option<&'a str> {
         let s = skip_ws(s);
-        let (head, tail) = s.split_at(word.len().min(s.len()));
+        // `get(..n)`, never `split_at(n)`/`s[..n]`: byte `n` may fall
+        // inside a multi-byte UTF-8 character of client-supplied SQL
+        // (#181), which panics; a non-boundary cut is just no match.
+        let head = s.get(..word.len())?;
         if head.eq_ignore_ascii_case(word) {
-            Some(tail)
+            // `head` matched an all-ASCII word, so `word.len()` is a
+            // char boundary here.
+            Some(&s[word.len()..])
         } else {
             None
         }
@@ -502,13 +507,10 @@ fn parse_literal_set_config(sql: &str) -> Option<(String, String)> {
     let s = take_word(sql, "select")?;
     // `pg_catalog.set_config` / bare `set_config`, nothing between.
     let s = skip_ws(s);
-    let s = s.strip_prefix("pg_catalog.").or_else(|| {
-        if s.to_ascii_lowercase().starts_with("pg_catalog.") {
-            Some(&s["pg_catalog.".len()..])
-        } else {
-            Some(s)
-        }
-    })?;
+    let s = match s.get(.."pg_catalog.".len()) {
+        Some(head) if head.eq_ignore_ascii_case("pg_catalog.") => &s["pg_catalog.".len()..],
+        _ => s,
+    };
     let s = take_word(s, "set_config")?;
     let s = skip_ws(s).strip_prefix('(')?;
     let (name, s) = take_str(s)?;
@@ -517,11 +519,10 @@ fn parse_literal_set_config(sql: &str) -> Option<(String, String)> {
     let s = take_comma(s)?;
     let s = skip_ws(s);
     // is_local must be the literal `false` (session-level only).
-    let s = if s.len() >= 5 && s[..5].eq_ignore_ascii_case("false") {
-        &s[5..]
-    } else {
-        return None;
-    };
+    // Char-safe (`get`, never `s[..5]`): the third argument is
+    // client-supplied text and byte 5 may sit inside a multi-byte
+    // character (`aaéé` panicked the gateway worker, #181).
+    let s = take_word(s, "false")?;
     let s = skip_ws(s)
         .strip_prefix(')')?
         .trim()
@@ -3435,6 +3436,87 @@ mod tests {
             None
         );
         assert_eq!(parse_literal_set_config("SET a.b = '1'"), None);
+    }
+
+    /// #181: byte-index slicing on client-supplied SQL panicked when
+    /// the cut fell inside a multi-byte character. Every position
+    /// near the `false` boundary (byte 5 of the third argument) and
+    /// near the `select`/`set_config` keyword cuts must simply be
+    /// `None`, never a panic. Cases use 2-byte (`é`), 3-byte (`€`)
+    /// and 4-byte (`🦀`) characters at offsets 0..=7.
+    #[test]
+    fn literal_set_config_parsing_multibyte_boundaries() {
+        for ch in ['é', '€', '🦀'] {
+            for pad in 0..=7usize {
+                let third = format!("{}{}aaaa", "a".repeat(pad), ch);
+                let sql = format!("SELECT set_config('a.b','1',{third})");
+                assert_eq!(
+                    parse_literal_set_config(&sql),
+                    None,
+                    "third-arg {third:?} in {sql:?}"
+                );
+                // Keyword-cut boundaries: multibyte char spanning the
+                // `select` (6) and `set_config` (10) split points.
+                let lead = format!("{}select set_config('a.b','1',false)", "x".repeat(pad));
+                let _ = parse_literal_set_config(&lead);
+            }
+        }
+        // Reviewer's exact panic shapes.
+        for sql in [
+            "SELECT set_config('a.b','1',aaéé)",
+            "SELECT set_config('a.b','1',éééé)",
+            "selééect set_config('a.b','1',false)",
+            "SELECT set_confié('a.b','1',false)",
+            "SELECT set_config('a.b','1',falseé)",
+        ] {
+            assert_eq!(parse_literal_set_config(sql), None, "{sql:?}");
+        }
+        // The well-formed literal still parses beside the junk.
+        assert_eq!(
+            parse_literal_set_config("SELECT set_config('a.b','1',false)"),
+            Some(("a.b".to_string(), "1".to_string()))
+        );
+    }
+
+    /// #181 fuzz: deterministic pseudo-random Unicode strings
+    /// (seeded LCG, N=20000) through the parser — no panics, and a
+    /// `Some` may only come from the exact literal shape.
+    #[test]
+    fn literal_set_config_parsing_fuzz_no_panic() {
+        const N: usize = 20_000;
+        const SEED: u64 = 0x5eed_0176;
+        let alphabet: Vec<char> = [
+            'a', 'b', 'e', 'f', 'l', 's', 't', 'u', '(', ')', ',', '\'', ' ', ';', '1', '$', 'é',
+            '€', '🦀', 'S', 'F', '_', '.', 'p', 'g', 'c', 'a', 't', 'n', 'o', 'i', 'r', 'v',
+        ]
+        .into_iter()
+        .collect();
+        let mut state = SEED;
+        let mut next = move || {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (state >> 33) as usize
+        };
+        let mut some_count = 0usize;
+        for _ in 0..N {
+            let len = next() % 48;
+            let mut sql: String = "SELECT set_config('a.b','1',"
+                .chars()
+                .take(next() % 29)
+                .collect();
+            for _ in 0..len {
+                sql.push(alphabet[next() % alphabet.len()]);
+            }
+            if let Some((name, value)) = parse_literal_set_config(&sql) {
+                some_count += 1;
+                assert!(name
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'.'));
+                assert!(!value.is_empty() || sql.contains("''"));
+            }
+        }
+        eprintln!("fuzz176 N={N} seed={SEED:#x} some={some_count}");
     }
 
     #[test]

@@ -54,8 +54,14 @@ impl SessionGucState {
     fn set(&mut self, name: &str, value: &str, is_local: bool) {
         if is_local {
             // PostgreSQL `SET LOCAL` / `set_config(..., true)` outside
-            // a transaction block has no lasting effect.
+            // a transaction block has no lasting effect on the value,
+            // but a custom (dotted) placeholder becomes DEFINED at its
+            // boot value `""` (#182: `current_setting(x, true)` then
+            // reads `''`, not NULL).
             if !self.tx_active {
+                if name.contains('.') {
+                    self.values.entry(name.to_string()).or_default();
+                }
                 return;
             }
             if !self.local_names.iter().any(|n| n == name) {
@@ -219,10 +225,17 @@ impl SessionGucStore {
         }
         let state = Arc::new(Mutex::new(SessionGucState::default()));
         sessions.insert(sid, Arc::clone(&state));
-        self.order
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .push_back(sid);
+        {
+            let mut order = self.order.lock().unwrap_or_else(|p| p.into_inner());
+            order.push_back(sid);
+            // Safety bound (#183): never let the eviction order grow
+            // past live sessions by more than the cap, even if a
+            // disconnect path forgot `remove`.
+            if order.len() > SESSION_CAP * 2 {
+                let live = &sessions;
+                *order = order.drain(..).filter(|o| live.contains_key(o)).collect();
+            }
+        }
         state
     }
 
@@ -236,6 +249,12 @@ impl SessionGucStore {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .remove(&sid);
+        // Keep the eviction order bounded by live sessions too
+        // (#183): a disconnected id must not linger in `order`.
+        let mut order = self.order.lock().unwrap_or_else(|p| p.into_inner());
+        if order.contains(&sid) {
+            *order = order.drain(..).filter(|o| *o != sid).collect();
+        }
     }
 }
 
@@ -518,5 +537,45 @@ mod tests {
         g.discard_all();
         assert_eq!(g.get("x.y").as_deref(), Some(""));
         assert!(!g.tx_active);
+    }
+
+    /// #182: a custom placeholder referenced by a transaction-local
+    /// set outside a transaction is DEFINED at `""` (PG), so
+    /// `current_setting(x, true)` reads `""`, not NULL — while the
+    /// local value itself is not applied.
+    #[test]
+    fn local_outside_tx_defines_custom_placeholder() {
+        let store = SessionGucStore::default();
+        let s = store.state_for(176_101);
+        let mut g = SessionGucState::lock(&s);
+        assert_eq!(g.get("ph176.x"), None);
+        g.set("ph176.x", "LOCAL", true);
+        assert_eq!(g.get("ph176.x").as_deref(), Some(""));
+        // An existing session value is not overwritten by the
+        // out-of-transaction local form.
+        g.set("ph176.x", "SESS", false);
+        g.set("ph176.x", "LOCAL2", true);
+        assert_eq!(g.get("ph176.x").as_deref(), Some("SESS"));
+    }
+
+    /// #183: 100,000 create/set/remove cycles leave both the
+    /// session map and the eviction-order queue empty (bounded).
+    #[test]
+    fn store_stays_bounded_over_100k_sessions() {
+        let store = SessionGucStore::default();
+        for sid in 0..100_000u64 {
+            let s = store.state_for(1_000_000 + sid);
+            SessionGucState::lock(&s).set("x.y", "v", false);
+            store.remove(1_000_000 + sid);
+        }
+        let sessions = store.sessions.lock().unwrap();
+        let order = store.order.lock().unwrap();
+        assert_eq!(sessions.len(), 0, "sessions map not empty");
+        assert_eq!(order.len(), 0, "order queue not drained");
+        eprintln!(
+            "store176 cycles=100000 sessions={} order={}",
+            sessions.len(),
+            order.len()
+        );
     }
 }
