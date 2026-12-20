@@ -206,8 +206,9 @@ pid. It then succeeds: no manual deletion is needed. Cleanup
 never infers ownership from a directory's shape, and the
 destination itself is never swept: any pre-existing tree at the
 destination — a complete backup, a manifest-less partial tree
-left by an older direct-write build, or an ordinary user
-directory that merely contains a `data/` subdirectory — is
+left by an older direct-write build, an ordinary user
+directory that merely contains a `data/` subdirectory, or a
+directory holding only a `.lock` file — is
 refused as a non-empty target and left byte-identical, with an
 error telling you to remove it yourself if you no longer need
 it. (That one manual delete after an upgrade is the price for
@@ -475,6 +476,9 @@ Guarantees:
   copying a torn mix of live files. The root `.lock` file is lock
   state, not data: it is never backed up or counted (a directory
   holding only `.lock` still counts as an empty restore target).
+  For a backup destination that tolerance does not apply: any
+  pre-existing entry there, `.lock` included, refuses the backup
+  and is left byte-identical.
 - A failed restore removes everything it created: a target it
   created is deleted outright, and a pre-existing empty target is
   emptied again (including the lock file the restore created), so

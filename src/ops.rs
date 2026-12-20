@@ -1951,12 +1951,13 @@ fn backup_staging_marker_matches(staging: &Path, dest: &Path, pid: u64) -> bool 
 /// Publish a verified staging tree onto `dest` with one rename.
 /// The caller holds the destination lock and has already verified
 /// the staging tree (manifest fsynced inside it). Precondition
-/// re-checked here: `dest` is absent or empty (a lone root `.lock`
-/// does not count) — such an empty placeholder is removed first so
-/// the rename lands on a free name on every platform. A destination
-/// carrying a manifest (a complete backup) is never removed: the
-/// re-check refuses it. The parent directory is synced after the
-/// rename so the published name is durable.
+/// re-checked here: `dest` is absent or a zero-entry directory
+/// (for a backup destination a lone root `.lock` counts as an
+/// entry and refuses) — such an empty placeholder is removed
+/// first so the rename lands on a free name on every platform. A
+/// destination carrying a manifest (a complete backup) is never
+/// removed: the re-check refuses it. The parent directory is
+/// synced after the rename so the published name is durable.
 fn publish_backup_staging(staging: &Path, dest: &Path) -> OpsResult<()> {
     ensure_target_available(dest)?;
     // Drop the provenance marker before the rename: it exists only
@@ -1977,10 +1978,13 @@ fn publish_backup_staging(staging: &Path, dest: &Path) -> OpsResult<()> {
                     dest.display()
                 )));
             }
-            // `ensure_target_available` above passed, so this is an
-            // empty placeholder (or a lone root `.lock`) created
-            // for this run — never user data.
-            fs::remove_dir_all(dest)?;
+            // `ensure_target_available` above passed, so this is a
+            // zero-entry placeholder directory. `remove_dir` (not
+            // `remove_dir_all`) is deliberate: it fails rather than
+            // deleting anything if an entry appeared after the
+            // re-check, so publish can never delete a pre-existing
+            // destination entry such as a lone root `.lock`.
+            fs::remove_dir(dest)?;
         }
         Err(e) if e.kind() == io::ErrorKind::NotFound => {}
         Err(e) => return Err(OpsError::Io(e)),
@@ -2418,12 +2422,28 @@ fn is_root_lock_file(path: &Path) -> bool {
             .unwrap_or(false)
 }
 
-/// Refuse a target that exists and is not an empty directory. A
-/// lone root `.lock` file does not count as data, so a directory
-/// holding only the lock file is still an empty target (this also
-/// lets the post-lock re-check pass over the lock file the offline
-/// run itself just created).
+/// Refuse a target that exists and is not an empty directory.
+/// For a backup destination ANY pre-existing entry counts,
+/// including a root `.lock` file: a backup holds the source lock
+/// and a sibling destination lock, never `<dest>/.lock`, so a
+/// lone `.lock` in a backup destination is somebody else's file,
+/// never this run's placeholder — publish must not delete it.
 fn ensure_target_available(dest: &Path) -> OpsResult<()> {
+    ensure_target_available_inner(dest, false)
+}
+
+/// Restore counterpart of [`ensure_target_available`]: a lone
+/// root `.lock` file does not count as data here, because
+/// `lock_for_offline` may have just created it under the target
+/// lock (and a pre-existing unlocked `.lock` in an otherwise
+/// empty directory is lock state, not data). Any other entry —
+/// including `.lock` as a directory or symlink, or `.lock` beside
+/// another entry — still refuses the restore untouched.
+fn ensure_restore_target_available(dest: &Path) -> OpsResult<()> {
+    ensure_target_available_inner(dest, true)
+}
+
+fn ensure_target_available_inner(dest: &Path, allow_lone_lock: bool) -> OpsResult<()> {
     // `symlink_metadata`, never `metadata`: a symlink destination
     // must be refused as a symlink, not silently followed (and
     // certainly never unlinked/replaced over the user's tree).
@@ -2445,7 +2465,7 @@ fn ensure_target_available(dest: &Path) -> OpsResult<()> {
             }
             for entry in fs::read_dir(dest)? {
                 let path = entry?.path();
-                if is_root_lock_file(&path) {
+                if allow_lone_lock && is_root_lock_file(&path) {
                     continue;
                 }
                 return Err(invalid(format!(
@@ -4663,7 +4683,7 @@ fn restore_backup_inner(
     // was verified is caught here, and the lock file just created
     // does not count as target content.
     let lock_guard = lock_for_offline("restore into", dest)?;
-    if let Err(e) = ensure_target_available(dest) {
+    if let Err(e) = ensure_restore_target_available(dest) {
         // Refused non-empty target: put it back exactly as found
         // (drop the lock first so the lock file can be removed).
         drop(lock_guard);
@@ -6267,6 +6287,117 @@ mod tests {
             assert!(verify_backup(&dest_live).is_ok());
             let _ = fs::remove_dir_all(&live);
         }
+    }
+
+    /// A backup destination holding only a root `.lock` entry is
+    /// NOT empty: a backup never creates `<dest>/.lock` (it holds
+    /// the source lock and a sibling destination lock), so any
+    /// pre-existing entry at the destination — a regular `.lock`
+    /// file, a `.lock` directory, a `.lock` symlink, or `.lock`
+    /// beside any other entry — refuses the backup byte-identical.
+    /// Restore keeps its older behaviour: an empty directory whose
+    /// only entry is a regular `.lock` (the file `lock_for_offline`
+    /// itself creates) is still an empty restore target, while a
+    /// non-empty restore target is refused untouched.
+    #[test]
+    fn backup_destination_lone_lock_refused_restore_still_tolerates_it() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("data");
+        fs::create_dir_all(&src).unwrap();
+        write_tree(&src);
+
+        // Lone regular `.lock` file: refused, byte-identical.
+        let lone = tmp.path().join("bk-lone-lock");
+        fs::create_dir_all(&lone).unwrap();
+        fs::write(lone.join(DATA_DIR_LOCK_NAME), b"my precious lock").unwrap();
+        let err = backup_data_dir(&src, &lone).unwrap_err();
+        assert!(err.to_string().contains("non-empty"), "{err}");
+        assert!(err.to_string().contains("remove it yourself"), "{err}");
+        assert_eq!(
+            fs::read(lone.join(DATA_DIR_LOCK_NAME)).unwrap(),
+            b"my precious lock",
+            "a lone .lock at a backup destination must never be deleted"
+        );
+        assert!(!lone.join(BACKUP_MANIFEST_NAME).exists());
+
+        // `.lock` as a directory: refused, intact.
+        let lockdir = tmp.path().join("bk-lock-dir");
+        fs::create_dir_all(lockdir.join(DATA_DIR_LOCK_NAME)).unwrap();
+        fs::write(lockdir.join(DATA_DIR_LOCK_NAME).join("keep.txt"), b"keep").unwrap();
+        let err = backup_data_dir(&src, &lockdir).unwrap_err();
+        assert!(err.to_string().contains("non-empty"), "{err}");
+        assert_eq!(
+            fs::read(lockdir.join(DATA_DIR_LOCK_NAME).join("keep.txt")).unwrap(),
+            b"keep"
+        );
+
+        // `.lock` as a symlink: refused; link and target intact.
+        #[cfg(unix)]
+        {
+            let linkdest = tmp.path().join("bk-lock-symlink");
+            fs::create_dir_all(&linkdest).unwrap();
+            let target = tmp.path().join("lock-target");
+            fs::write(&target, b"target bytes").unwrap();
+            std::os::unix::fs::symlink(&target, linkdest.join(DATA_DIR_LOCK_NAME)).unwrap();
+            let err = backup_data_dir(&src, &linkdest).unwrap_err();
+            assert!(err.to_string().contains("non-empty"), "{err}");
+            assert!(linkdest
+                .join(DATA_DIR_LOCK_NAME)
+                .symlink_metadata()
+                .unwrap()
+                .file_type()
+                .is_symlink());
+            assert_eq!(fs::read(&target).unwrap(), b"target bytes");
+        }
+
+        // `.lock` plus another entry: refused, both intact.
+        let plus = tmp.path().join("bk-lock-plus");
+        fs::create_dir_all(&plus).unwrap();
+        fs::write(plus.join(DATA_DIR_LOCK_NAME), b"lock bytes").unwrap();
+        fs::write(plus.join("keep.txt"), b"user data").unwrap();
+        let err = backup_data_dir(&src, &plus).unwrap_err();
+        assert!(err.to_string().contains("non-empty"), "{err}");
+        assert_eq!(
+            fs::read(plus.join(DATA_DIR_LOCK_NAME)).unwrap(),
+            b"lock bytes"
+        );
+        assert_eq!(fs::read(plus.join("keep.txt")).unwrap(), b"user data");
+
+        // Positive control: a pre-created EMPTY directory is still a
+        // valid backup destination (only entries are refused).
+        let emptydest = tmp.path().join("bk-empty");
+        fs::create_dir_all(&emptydest).unwrap();
+        backup_data_dir(&src, &emptydest).expect("backup into an empty directory");
+        assert!(verify_backup(&emptydest).is_ok());
+
+        // Restore is unchanged: an empty directory holding only a
+        // regular `.lock` is an empty restore target.
+        let backup = tmp.path().join("bk-good");
+        backup_data_dir(&src, &backup).expect("backup to a fresh destination");
+        let rlock = tmp.path().join("restore-lone-lock");
+        fs::create_dir_all(&rlock).unwrap();
+        fs::write(rlock.join(DATA_DIR_LOCK_NAME), b"lock state").unwrap();
+        restore_backup(&backup, &rlock).expect("restore into a directory holding only .lock");
+        assert_eq!(
+            fs::read(rlock.join(DATA_DIR_LOCK_NAME)).unwrap(),
+            b"lock state",
+            "the pre-existing restore-target lock file stays"
+        );
+        assert_eq!(fs::read(rlock.join("sym")).unwrap(), b"AAPL\nMSFT\n");
+
+        // Restore into a non-empty directory: refused, untouched,
+        // and the lock file the attempt created is removed again.
+        let rnonempty = tmp.path().join("restore-nonempty");
+        fs::create_dir_all(&rnonempty).unwrap();
+        fs::write(rnonempty.join("keep.txt"), b"user data").unwrap();
+        let err = restore_backup(&backup, &rnonempty).unwrap_err();
+        assert!(err.to_string().contains("non-empty"), "{err}");
+        assert_eq!(fs::read(rnonempty.join("keep.txt")).unwrap(), b"user data");
+        assert!(
+            !rnonempty.join(DATA_DIR_LOCK_NAME).exists(),
+            "a refused restore leaves the target as found"
+        );
+        assert!(!rnonempty.join("sym").exists());
     }
 
     /// Recompute a manifest's end-line CRC32C from its body lines

@@ -3293,8 +3293,9 @@ retry to the same destination succeeds without manual cleanup
 (the retry sweeps only its own provenanced, dead-pid staging
 tree — never a directory identified by shape alone). Any
 pre-existing destination tree is refused and left
-byte-identical, including one holding a complete backup or a
-user directory that merely contains a `data/` subdirectory;
+byte-identical, including one holding a complete backup, a
+user directory that merely contains a `data/` subdirectory, or
+only a `.lock` file;
 the error tells you to remove it yourself. A symlink
 destination is refused as a symlink, never replaced. For a whole Raft cluster, back up/restore all nodes
 while stopped — restoring one node beside its live original

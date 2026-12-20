@@ -632,6 +632,98 @@ fn sql_backup_to_statement_and_refusals() {
 }
 
 #[test]
+fn online_backup_refuses_destination_holding_only_lock_file() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let data = tmp.path().join("data");
+    let (leader, _state) = repl_leader(&data);
+    ok(&leader, CREATE_T);
+    ok(
+        &leader,
+        "INSERT INTO t (ts, sym, px, qty) VALUES ('2026-12-11 10:00:00', 'A', 1.0, 1)",
+    );
+    fn dest_sql(dest: &Path) -> String {
+        dest.to_string_lossy()
+            .replace('\\', "/")
+            .replace('\'', "''")
+    }
+    fn backup_to(leader: &Engine, dest: &Path) -> Result<QueryResult, String> {
+        leader
+            .execute(&format!("BACKUP TO '{}'", dest_sql(dest)))
+            .map_err(|e| e.to_string())
+    }
+
+    // Lone regular `.lock` file at the destination: refused
+    // byte-identical (an online backup never creates `<dest>/.lock`).
+    let lone = tmp.path().join("bk-lone-lock");
+    fs::create_dir_all(&lone).expect("dest dir");
+    fs::write(lone.join(".lock"), b"my precious lock").expect("lock file");
+    let err = backup_to(&leader, &lone).expect_err("lone .lock destination must refuse");
+    assert!(err.contains("non-empty"), "{err}");
+    assert!(err.contains("remove it yourself"), "{err}");
+    assert_eq!(
+        fs::read(lone.join(".lock")).expect("lock file survives"),
+        b"my precious lock"
+    );
+    assert!(!lone.join(BACKUP_MANIFEST_NAME).exists());
+
+    // `.lock` as a directory: refused, intact.
+    let lockdir = tmp.path().join("bk-lock-dir");
+    fs::create_dir_all(lockdir.join(".lock")).expect("dest dir");
+    fs::write(lockdir.join(".lock").join("keep.txt"), b"keep").expect("keep file");
+    let err = backup_to(&leader, &lockdir).expect_err(".lock directory must refuse");
+    assert!(err.contains("non-empty"), "{err}");
+    assert_eq!(
+        fs::read(lockdir.join(".lock").join("keep.txt")).expect("keep file survives"),
+        b"keep"
+    );
+
+    // `.lock` as a symlink: refused; link and target intact.
+    #[cfg(unix)]
+    {
+        let linkdest = tmp.path().join("bk-lock-symlink");
+        fs::create_dir_all(&linkdest).expect("dest dir");
+        let target = tmp.path().join("lock-target");
+        fs::write(&target, b"target bytes").expect("target file");
+        std::os::unix::fs::symlink(&target, linkdest.join(".lock")).expect("symlink");
+        let err = backup_to(&leader, &linkdest).expect_err(".lock symlink must refuse");
+        assert!(err.contains("non-empty"), "{err}");
+        assert!(linkdest
+            .join(".lock")
+            .symlink_metadata()
+            .expect("link metadata")
+            .file_type()
+            .is_symlink());
+        assert_eq!(fs::read(&target).expect("target survives"), b"target bytes");
+    }
+
+    // `.lock` plus another entry: refused, both intact.
+    let plus = tmp.path().join("bk-lock-plus");
+    fs::create_dir_all(&plus).expect("dest dir");
+    fs::write(plus.join(".lock"), b"lock bytes").expect("lock file");
+    fs::write(plus.join("keep.txt"), b"user data").expect("keep file");
+    let err = backup_to(&leader, &plus).expect_err(".lock plus entry must refuse");
+    assert!(err.contains("non-empty"), "{err}");
+    assert_eq!(
+        fs::read(plus.join(".lock")).expect("lock survives"),
+        b"lock bytes"
+    );
+    assert_eq!(
+        fs::read(plus.join("keep.txt")).expect("keep file survives"),
+        b"user data"
+    );
+
+    // Positive controls: an absent destination and a pre-created
+    // empty directory still succeed and verify.
+    let absent = tmp.path().join("bk-absent");
+    backup_to(&leader, &absent).expect("backup to an absent destination");
+    verify_backup(&absent).expect("verify absent-destination backup");
+    let empty = tmp.path().join("bk-empty");
+    fs::create_dir_all(&empty).expect("empty dest dir");
+    backup_to(&leader, &empty).expect("backup into an empty directory");
+    verify_backup(&empty).expect("verify empty-directory backup");
+}
+
+#[test]
 fn online_backup_rate_limited_still_verifies() {
     let tmp = tempfile::tempdir().expect("tempdir");
     let data = tmp.path().join("data");
