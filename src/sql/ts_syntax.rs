@@ -1,4 +1,4 @@
-//! Pre-parser for QuestDB-style time-series SQL extensions that
+//! Pre-parser for time-series SQL extensions (SAMPLE BY, LATEST ON, ASOF-style joins) that
 //! `sqlparser` cannot parse:
 //!
 //! * `SAMPLE BY <interval> [FILL(...)] [ALIGN TO CALENDAR|FIRST OBSERVATION]`
