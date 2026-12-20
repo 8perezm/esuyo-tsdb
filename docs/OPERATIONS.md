@@ -817,6 +817,11 @@ and let it heal. The deadlock is specific to clusters where every
 majority needs a legacy-fenced node's vote, above all a two-node
 cluster.
 
+Run every command in this section from the directory in which you
+built the server, and use `./target/release/esuyo-server` — the
+binary produced by the documented release build (see `docs/RAFT.md`)
+— in every command below.
+
 Symptoms:
 
 - No node reports `raft_state=leader` for minutes, and writes
@@ -840,8 +845,8 @@ clean, stop and contact support rather than editing files.
    as in your usual run commands, see `docs/RAFT.md`):
 
    ```
-   ./esuyo-server admin --addr 127.0.0.1:26433 --cluster-secret-file secret.txt status
-   ./esuyo-server admin --addr 127.0.0.1:26533 --cluster-secret-file secret.txt status
+   ./target/release/esuyo-server admin --addr 127.0.0.1:26433 --cluster-secret-file secret.txt status
+   ./target/release/esuyo-server admin --addr 127.0.0.1:26533 --cluster-secret-file secret.txt status
    ```
 
    Confirm that no node reports `raft_state=leader`, and record
@@ -865,7 +870,9 @@ clean, stop and contact support rather than editing files.
 #### Procedure A — the keeper node still has its log
 
 Use this when at least one node reports `wal_last_seq` above 0
-(its log survived). That node is the keeper: work out which one
+(its log survived). Do not use this procedure when every node
+reports `wal_last_seq=0`; use procedure B instead. That node is
+the keeper: work out which one
 from the status output above — the highest `applied_seq`, then
 the highest `last_log_index`. In a two-node cluster this is the
 node whose log contains every acknowledged write; the other
@@ -873,12 +880,59 @@ node's copies are rebuilt from it. If the two nodes tie on both
 numbers, either can be the keeper (the step-5 checks below
 confirm the result either way); pick the smaller node id.
 
-1. With every node stopped, take an offline backup of the keeper
-   (§2 runbook): `esuyo-server admin backup <keeper-data-dir>
-   <backup-dest>`. Keep it until the cluster is verified below.
+1. With every node stopped, take an offline backup of **every**
+   node (§2 runbook), not only of the keeper, so that a wrong
+   keeper choice can still be undone. For a two-node example:
+
+   ```
+   ./target/release/esuyo-server admin backup node1 backup-node1
+   ./target/release/esuyo-server admin backup node2 backup-node2
+   ```
+
+   (In a larger cluster, back up each node's data directory the
+   same way.) A backup covers that node's data directory —
+   including `.repl_state` and the WAL inside it — but **not**
+   the sibling Raft meta file next to it,
+   `<data-dir>.raft_meta.json` (for example,
+   `node1.raft_meta.json` beside the `node1` data directory).
+   Copy that file too, before you edit or delete anything, for
+   every node:
+
+   ```
+   cp node1.raft_meta.json node1.raft_meta.json.before-recovery
+   cp node2.raft_meta.json node2.raft_meta.json.before-recovery
+   ```
+
+   Keep the backups and the meta copies until the cluster is
+   verified below.
+
+   **If verification fails, or you picked the wrong keeper:**
+   stop writes and every node, then restore from the backups
+   (§2): restore each backup into a fresh, empty directory,
+   put the saved meta file back beside the restored directory
+   under the name that directory implies, and start the
+   restored nodes **instead of** the originals — never start a
+   restored copy beside a live original. For the example above:
+
+   ```
+   ./target/release/esuyo-server admin restore backup-node1 node1-restored
+   ./target/release/esuyo-server admin restore backup-node2 node2-restored
+   cp node1.raft_meta.json.before-recovery node1-restored.raft_meta.json
+   cp node2.raft_meta.json.before-recovery node2-restored.raft_meta.json
+   ```
+
+   Then start each restored node with its usual flags (with
+   `--data-dir` pointing at its restored directory) and stop
+   and contact support if the restored cluster does not match
+   the status numbers and counts recorded during the diagnosis.
 2. Reset each non-keeper node: delete its data directory **and**
    its sibling meta file, so it starts again empty and unfenced.
-   For node2, with node1 as keeper:
+   Before running these deletions, confirm again from the status
+   numbers that the node you are about to reset is not the
+   keeper: if the node you reset holds acknowledged entries
+   that the keeper lacks, those acknowledged entries — and the
+   only copy of that acknowledged data and log — are lost for
+   good. For node2, with node1 as keeper:
 
    ```
    rm -rf node2
@@ -890,8 +944,9 @@ confirm the result either way); pick the smaller node id.
    existed only on a reset node are lost; acknowledged writes
    are not, because the keeper's log holds them (that is what
    the status check in step 1 of the diagnosis established).
-3. Clear the fence on the keeper only, leaving its data, WAL and
-   the rest of the meta file untouched:
+3. With every node still stopped, clear the fence on the keeper
+   only, leaving its data, WAL and the rest of the meta file
+   untouched:
 
    ```
    sed -i 's/"fenced":true/"fenced":false/' node1.raft_meta.json
@@ -916,10 +971,11 @@ confirm the result either way); pick the smaller node id.
    (Use a column that exists in your table; the point is that
    the same query returns the same result on every node.)
 
-Resetting only the other node, or clearing the fence only on the
-keeper, is **not** enough — both halves are required: a keeper
-that stays fenced never campaigns, and a fenced peer never
-votes for it. If no leader appears within about 30 seconds, or
+Clearing the fence on the keeper alone is **not** enough: a
+keeper that stays fenced never campaigns, and a fenced peer
+never votes for it. Either reset the peer as in step 2 or clear
+its fence too — then verify as in step 5 either way. If no
+leader appears within about 30 seconds, or
 the counts disagree after catch-up, stop writes and contact
 support. Do not then reset the keeper: it is the copy the
 recovery depends on.
@@ -942,8 +998,34 @@ each data directory still holds its rows.
    either node could then lose rows only the other one holds,
    and neither log can recreate them.
 2. Stop every node, confirm the processes are gone, and take an
-   offline backup of each data directory (§2 runbook).
-3. Clear the fence in **every** node's meta file:
+   offline backup of each data directory (§2 runbook):
+
+   ```
+   ./target/release/esuyo-server admin backup node1 backup-node1
+   ./target/release/esuyo-server admin backup node2 backup-node2
+   ```
+
+   As in procedure A step 1, each backup covers that node's
+   data directory but **not** its sibling Raft meta file
+   (`<data-dir>.raft_meta.json`, for example
+   `node1.raft_meta.json`), so copy that file for every node
+   before editing anything:
+
+   ```
+   cp node1.raft_meta.json node1.raft_meta.json.before-recovery
+   cp node2.raft_meta.json node2.raft_meta.json.before-recovery
+   ```
+
+   **If verification fails:** stop writes and every node, then
+   follow the restore in procedure A step 1
+   (`./target/release/esuyo-server admin restore` each backup
+   into a fresh, empty directory, put the saved
+   meta file back beside its restored directory, and start the
+   restored nodes instead of the originals — never beside a
+   live original), and contact support if the restored cluster
+   does not match the diagnosis.
+3. With every node still stopped, clear the fence in **every**
+   node's meta file:
 
    ```
    sed -i 's/"fenced":true/"fenced":false/' node1.raft_meta.json
