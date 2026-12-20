@@ -49,6 +49,7 @@ Options:
   --log-routing              Log every routing decision to stderr
   --metrics-listen <addr|off>  HTTP /health+/ready+/metrics listen address (default off); loopback only unless --metrics-allow-non-loopback
   --metrics-allow-non-loopback  Allow --metrics-listen on a non-loopback address (explicit opt-in)
+  -v, --version              Show version and exit
   -h, --help                 Show this help
 ";
 
@@ -254,6 +255,15 @@ fn resolve_password(file: &Option<String>, env: &str) -> Result<Option<String>, 
 }
 
 fn main() -> ExitCode {
+    // `--version` is answered before any runtime setup so it works on
+    // a bare invocation (no --node, no password).
+    if matches!(
+        std::env::args().nth(1).as_deref(),
+        Some("--version") | Some("-v")
+    ) {
+        println!("esuyo-gateway {}", esuyo_tsdb::VERSION);
+        return ExitCode::SUCCESS;
+    }
     // Explicit 64 MiB worker stacks (H-1 defence in depth, as in
     // esuyo-server): `#[tokio::main]` offers no stack-size knob.
     match tokio::runtime::Builder::new_multi_thread()
@@ -374,7 +384,8 @@ async fn run_main() -> ExitCode {
         }
     };
     eprintln!(
-        "[gateway] listening on {} with {} node(s): {}",
+        "[gateway] {} listening on {} with {} node(s): {}",
+        esuyo_tsdb::VERSION,
         handle.local_addr(),
         args.nodes.len(),
         args.nodes

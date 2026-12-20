@@ -3455,6 +3455,27 @@ pub struct PartitionChecksumReport {
     /// [`verify_data_dir`]): a partition whose physical rows are behind
     /// a WAL Append that startup replay would refuse (`LogGap`).
     pub wal_issues: Vec<String>,
+    /// Offline-only metadata findings (only populated by
+    /// [`verify_data_dir`]): damage to the small descriptor files that
+    /// steer reads — `.attrs` (sorted/cluster flags), `.layout`
+    /// (layout descriptor), `<sym>.parted` slices, the `.schema`
+    /// table-id header — plus, attached to the first report (or a
+    /// synthetic root-only report), root-level problems in `sym`
+    /// (the symbol dictionary), `.repl_state`, and `<table>.cluster`.
+    /// Live reports leave this empty (a running writer's descriptors
+    /// can be mid-publish).
+    pub meta_issues: Vec<String>,
+    /// WARN-class offline metadata findings: shapes the engine
+    /// itself loads as intentionally stale (e.g. a `.layout`
+    /// descriptor pair both copies of which still describe the
+    /// pre-`ALTER TABLE ... DROP COLUMN` body — the ALTER publish
+    /// does not rewrite `.layout`). Reported as `WARN` lines by
+    /// `admin verify-data`; deliberately NOT corruption: they do
+    /// not change the exit code and `is_clean` ignores them. A
+    /// false positive (refusing a healthy tree) is worse than a
+    /// miss, so anything that cannot be classified safely lands
+    /// here rather than in `meta_issues`.
+    pub meta_warns: Vec<String>,
 }
 
 impl PartitionChecksumReport {
@@ -3503,6 +3524,7 @@ impl PartitionChecksumReport {
         self.corruption().is_none()
             && self.length_issues.is_empty()
             && self.wal_issues.is_empty()
+            && self.meta_issues.is_empty()
             && !self.columns.iter().any(|(_, s)| {
                 matches!(
                     s,
@@ -3619,6 +3641,8 @@ pub fn verify_partition_checksums_report(
         length_issues: Vec::new(),
         compressed: false,
         wal_issues: Vec::new(),
+        meta_issues: Vec::new(),
+        meta_warns: Vec::new(),
     };
     // A compressed generation legitimately has no raw column files for
     // its encoded fixed columns; only raw generations must carry every
@@ -3891,6 +3915,861 @@ fn compressed_length_issues(storage: &Path, schema: &[ColumnDef]) -> Vec<String>
         }
     }
     issues
+}
+
+/// Offline metadata audit for one partition (see
+/// [`PartitionChecksumReport::meta_issues`]): `.attrs`, `.layout`,
+/// `<symbol>.parted`, the `.schema` `#table` header, and — for every
+/// symbol column — that each non-null id is covered by the shared
+/// dictionary (`dict_len`; `None` when the dictionary file is missing
+/// or unreadable, in which case any used id is flagged). `table_cluster`
+/// is the trimmed contents of `<root>/<table>.cluster` when that file
+/// exists and parses as a single token.
+///
+/// Load behaviour this mirrors (measured by damaging each file on a
+/// release build): a malformed `.layout` or `.parted` fails the boot
+/// or the query (`CorruptColumnFile`); a structurally valid but wrong
+/// `.parted` boundary silently serves wrong slices; a `sorted=1` flag
+/// on an untouched open partition is trusted verbatim; a missing
+/// `.layout` is derived (never flagged). Checks are linear-time and
+/// read-only; the expensive ones (body CRC, symbol scans) only run
+/// where the descriptors claim sealed/clustered state.
+/// Returns `(issues, warns)`: `issues` are META-class findings
+/// (corruption), `warns` are WARN-class (see
+/// [`PartitionChecksumReport::meta_warns`]). This one function is
+/// the single rule shared by `admin verify-data` and the offline
+/// backup pre-check (which refuses only on `issues`), so the two
+/// gates cannot disagree about a tree: a shape classified WARN
+/// here passes both, a shape classified META fails both.
+pub(crate) fn metadata_issues(
+    part_root: &Path,
+    storage: &Path,
+    schema: &[ColumnDef],
+    dict_len: Option<usize>,
+    table_cluster: Option<&str>,
+) -> (Vec<String>, Vec<String>) {
+    let mut issues = Vec::new();
+    let mut warns = Vec::new();
+    attrs_issues(part_root, storage, schema, &mut issues);
+    layout_issues(part_root, storage, schema, &mut issues, &mut warns);
+    schema_header_issues(part_root, &mut issues);
+    for def in schema.iter().filter(|d| d.ty == ColumnType::Symbol) {
+        parted_and_coverage_issues(storage, def, dict_len, &mut issues);
+    }
+    if let Some(cfg) = table_cluster {
+        // Sealed cluster config cross-check: a partition whose live
+        // parted index and `.attrs` cluster line agree on column C
+        // while `<table>.cluster` names a different column has one
+        // of the two files damaged (the seal writers keep them equal).
+        let attrs_cluster = attributes::read_cluster(part_root);
+        if let Some(attrs_col) = &attrs_cluster {
+            if attrs_col != cfg {
+                for def in schema.iter().filter(|d| d.ty == ColumnType::Symbol) {
+                    if let Ok(Some(pi)) = PartedIndex::load(storage, &def.name) {
+                        if pi.body_rows() > 0 && def.name == *attrs_col {
+                            issues.push(format!(
+                                "<table>.cluster names {cfg:?} but this partition's sealed \
+                                 cluster column is {attrs_col:?}"
+                            ));
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    (issues, warns)
+}
+
+/// `.attrs` audit: strict record shapes, no duplicate records, every
+/// named column must exist (cluster column must be a symbol column),
+/// the `#end` CRC trailer (when present — pre-trailer files are
+/// accepted, the engine ignores the trailer) must match, and a
+/// `sorted=1` flag on the timestamp column must be true of the raw
+/// timestamp file (the engine trusts it on untouched open partitions;
+/// recovery repairs it on sealed ones, which is exactly why the
+/// offline check belongs here).
+fn attrs_issues(part_root: &Path, storage: &Path, schema: &[ColumnDef], issues: &mut Vec<String>) {
+    let path = part_root.join(".attrs");
+    let bytes = match fs::read(&path) {
+        Ok(b) => b,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
+        Err(e) => {
+            issues.push(format!(".attrs unreadable: {e}"));
+            return;
+        }
+    };
+    let text = match std::str::from_utf8(&bytes) {
+        Ok(t) => t,
+        Err(_) => {
+            issues.push(".attrs is not valid UTF-8".to_string());
+            return;
+        }
+    };
+    // Every writer terminates the file with a newline; a missing one
+    // means the tail was cut (the loader would silently drop the
+    // partial final record — and with it any flags it carried).
+    if !bytes.ends_with(b"\n") {
+        issues.push(".attrs does not end with a newline (truncated?)".to_string());
+    }
+    let mut malformed_lines = 0usize;
+    let mut seen_sorted: Vec<&str> = Vec::new();
+    let mut seen_grouped: Vec<&str> = Vec::new();
+    let mut cluster_lines = 0usize;
+    let mut trailer: Option<(usize, &str)> = None; // (byte offset of line, hex)
+    let mut offset = 0usize;
+    for line in text.split_inclusive('\n') {
+        let trimmed = line.trim();
+        if let Some(hex) = trimmed.strip_prefix("#end ") {
+            trailer = Some((offset, hex.trim()));
+        } else if !trimmed.is_empty() && !trimmed.starts_with('#') {
+            let toks: Vec<&str> = trimmed.split_whitespace().collect();
+            match toks.as_slice() {
+                ["sorted", col, flag] if *flag == "0" || *flag == "1" => {
+                    if seen_sorted.contains(col) {
+                        issues.push(format!(
+                            ".attrs has a duplicate `sorted` record for {col:?}"
+                        ));
+                    }
+                    seen_sorted.push(col);
+                    if !schema.iter().any(|d| d.name == *col) {
+                        issues.push(format!(
+                            ".attrs `sorted` record names column {col:?} which is not in the schema"
+                        ));
+                    }
+                    if *flag == "1" {
+                        if let Some(def) = schema
+                            .iter()
+                            .find(|d| d.is_timestamp_column() && d.name == *col)
+                        {
+                            let ts_path = storage.join(&def.name);
+                            if ts_path.is_file() && is_sorted_i64_file(&ts_path) == Some(false) {
+                                issues.push(format!(
+                                    ".attrs claims column {col:?} is sorted but its data \
+                                     is not in non-decreasing order"
+                                ));
+                            }
+                        }
+                    }
+                }
+                ["grouped", col, flag] if *flag == "0" || *flag == "1" => {
+                    if seen_grouped.contains(col) {
+                        issues.push(format!(
+                            ".attrs has a duplicate `grouped` record for {col:?}"
+                        ));
+                    }
+                    seen_grouped.push(col);
+                    if !schema.iter().any(|d| d.name == *col) {
+                        issues.push(format!(
+                            ".attrs `grouped` record names column {col:?} which is not in the schema"
+                        ));
+                    }
+                }
+                ["cluster", col] => {
+                    cluster_lines += 1;
+                    if cluster_lines > 1 {
+                        issues.push(".attrs has more than one `cluster` record".to_string());
+                    }
+                    match schema.iter().find(|d| d.name == *col) {
+                        Some(def) if def.ty == ColumnType::Symbol => {}
+                        Some(_) => issues.push(format!(
+                            ".attrs `cluster` record names {col:?}, which is not a symbol column"
+                        )),
+                        None => issues.push(format!(
+                            ".attrs `cluster` record names column {col:?} which is not in the schema"
+                        )),
+                    }
+                }
+                _ => {
+                    malformed_lines += 1;
+                    if malformed_lines <= 16 {
+                        issues.push(format!(".attrs has a malformed record line {trimmed:?}"));
+                    } else if malformed_lines == 17 {
+                        // Cap the flood: a 1 MB garbage `.attrs` must
+                        // not become 100k META lines. One summary
+                        // issue still fails the partition.
+                        issues.push(
+                            ".attrs has further malformed record lines \
+                             (suppressed after 16)"
+                                .to_string(),
+                        );
+                        break;
+                    }
+                }
+            }
+        }
+        offset += line.len();
+    }
+    if let Some((at, hex)) = trailer {
+        let want = u32::from_str_radix(hex, 16).ok().filter(|_| hex.len() == 8);
+        match want {
+            None => issues.push(format!(".attrs `#end` trailer is malformed: {hex:?}")),
+            Some(want) if crc32c_fast(&bytes[..at]) != want => {
+                issues.push(
+                    ".attrs `#end` trailer CRC mismatch (file contents were altered \
+                     after the flags were written)"
+                        .to_string(),
+                );
+            }
+            _ => {}
+        }
+    }
+}
+
+/// `.layout` audit: the persisted descriptor must parse (the engine
+/// refuses boot otherwise) and, when it describes a sealed body, must
+/// agree with the live generation it names — `.parted` offsets CRC,
+/// full-body content CRC (raw generations), and codec CRC. A torn
+/// seal publish (CURRENT flipped, root `.layout` not yet rewritten)
+/// is exempted exactly when the generation's own marker descriptor
+/// matches the live generation: startup heals that shape.
+fn layout_issues(
+    part_root: &Path,
+    storage: &Path,
+    schema: &[ColumnDef],
+    issues: &mut Vec<String>,
+    warns: &mut Vec<String>,
+) {
+    let desc = match LayoutDesc::read_from(part_root) {
+        Ok(Some(d)) => d,
+        Ok(None) => return, // absent derives at load; never flagged
+        Err(e) => {
+            issues.push(format!(".layout invalid: {e}"));
+            return;
+        }
+    };
+    // ALTER-built generation: the ALTER publish flips CURRENT to a
+    // rebuilt generation WITHOUT rewriting the root `.layout`
+    // (only the seal/compress flip writers do), so the descriptor's
+    // body/parted/codec CRCs describe the pre-ALTER body and are
+    // stale by construction. The parse check above still applies
+    // (that shape is class-A damage everywhere); the value
+    // comparisons below are skipped. A later SEAL/COMPRESS of the
+    // partition publishes a fresh descriptor in a generation
+    // without the marker, restoring full validation.
+    if storage.join(".alter-complete").exists() {
+        return;
+    }
+    // Live parted index (any symbol column) + its offsets CRC.
+    let mut live_parted: Option<(String, PartedIndex, u32)> = None;
+    for def in schema.iter().filter(|d| d.ty == ColumnType::Symbol) {
+        if let Ok(Some(pi)) = PartedIndex::load(storage, &def.name) {
+            let mut buf = Vec::with_capacity(pi.offsets().len() * 8);
+            for &o in pi.offsets() {
+                buf.extend_from_slice(&o.to_le_bytes());
+            }
+            live_parted = Some((def.name.clone(), pi, crc32c_fast(&buf)));
+            break;
+        }
+    }
+    let compressed = crate::compression::generation_is_compressed(storage);
+    // Stale-descriptor pair (WARN class): the root `.layout` and the
+    // live generation's marker copy are byte-identical descriptors
+    // (every field, epoch included), yet disagree with the live body
+    // CRC. That is exactly the shape an ALTER publish leaves:
+    // `ALTER TABLE ... DROP COLUMN` (and TYPE changes) rebuild the
+    // live generation over the new schema WITHOUT rewriting either
+    // `.layout` copy — only the seal/compress flip writers rewrite
+    // them, and they rewrite both together. The loader
+    // (`current_layout_desc`) returns the persisted descriptor
+    // verbatim and never recomputes `body_crc`; it is only a fence
+    // token inside delete/update pointers, so a stale pair loads
+    // cleanly and serves correct data. A false positive (refusing
+    // a healthy tree) is worse than a miss, so body-CRC mismatches
+    // in this shape are WARN, never META. Single-file damage
+    // breaks the pair (root != marker) and stays META below; the
+    // torn-publish exemption (marker matches live, root stale) is
+    // checked first and stays silent, as before. Parted/rows/codec
+    // comparisons are NOT downgraded: ALTER publishes preserve
+    // rows and offsets, and codec damage keeps its own checks.
+    let pair_consistent =
+        storage != part_root && matches!(LayoutDesc::read_from(storage), Ok(Some(m)) if m == desc);
+    let push_body_crc_finding = |issues: &mut Vec<String>, warns: &mut Vec<String>, msg: String| {
+        if pair_consistent {
+            warns.push(format!(
+                "{msg} — root and generation-marker `.layout` agree with each \
+                 other but not with the live body: the descriptor pair is stale \
+                 by construction (an ALTER publish does not rewrite `.layout`); \
+                 the engine loads this shape cleanly"
+            ));
+        } else {
+            issues.push(msg);
+        }
+    };
+    // Torn-publish exemption: the generation marker descriptor
+    // matches the live generation on every field the root descriptor
+    // is being compared on (epoch deliberately excluded).
+    let marker_matches =
+        |body_rows: u64, parted_crc: u32, body_crc: Option<u32>, codec_crc: u32| {
+            let Ok(Some(marker)) = LayoutDesc::read_from(storage) else {
+                return false;
+            };
+            marker.body_rows == body_rows
+                && marker.parted_crc == parted_crc
+                && body_crc.is_none_or(|c| marker.body_crc == c)
+                && (codec_crc == 0 || marker.codec_crc == codec_crc)
+        };
+    if desc.body_rows == 0 {
+        // Two legitimate shapes: an unsealed/epoch-only descriptor
+        // (all CRCs zero, no parted), and a seal (or compress) of an
+        // EMPTY partition (parted present with body 0; its CRCs are
+        // over the empty offsets/body and are nonzero). A nonzero
+        // codec_crc is legitimate on a compressed generation in
+        // both shapes and is validated like any other generation.
+        match &live_parted {
+            Some((_, pi, pi_crc)) => {
+                if pi.body_rows() != 0 || *pi_crc != desc.parted_crc {
+                    if !marker_matches(pi.body_rows() as u64, *pi_crc, None, desc.codec_crc) {
+                        issues.push(format!(
+                            ".layout disagrees with the live parted index (layout \
+                             body_rows=0 parted_crc={:#010x}, live body_rows={} \
+                             parted_crc={:#010x})",
+                            desc.parted_crc,
+                            pi.body_rows(),
+                            pi_crc
+                        ));
+                    }
+                } else if !compressed {
+                    match body_content_crc(storage, schema, 0) {
+                        Ok(computed) if computed != desc.body_crc => {
+                            if !marker_matches(0, *pi_crc, Some(computed), desc.codec_crc) {
+                                push_body_crc_finding(
+                                    issues,
+                                    warns,
+                                    format!(
+                                        ".layout body_crc={:#010x} does not match the sealed \
+                                         body content (computed {computed:#010x} over 0 rows)",
+                                        desc.body_crc
+                                    ),
+                                );
+                            }
+                        }
+                        Ok(_) => {}
+                        Err(e) => push_body_crc_finding(
+                            issues,
+                            warns,
+                            format!(".layout body content unreadable over 0 rows: {e}"),
+                        ),
+                    }
+                }
+            }
+            None => {
+                if desc.parted_crc != 0 || desc.body_crc != 0 {
+                    issues.push(format!(
+                        ".layout records body_rows=0 but non-zero parted/body CRCs \
+                         (parted_crc={:#010x} body_crc={:#010x}) with no live \
+                         parted index",
+                        desc.parted_crc, desc.body_crc
+                    ));
+                }
+            }
+        }
+        if desc.codec_crc != 0 {
+            let computed = match CompressionPlan::load(storage, schema) {
+                Ok(Some(plan)) => plan.computed_codec_crc(storage, schema).ok(),
+                _ => None,
+            };
+            let (m_rows, m_parted_crc) = match &live_parted {
+                Some((_, pi, pi_crc)) => (pi.body_rows() as u64, *pi_crc),
+                None => (0, desc.parted_crc),
+            };
+            if computed != Some(desc.codec_crc)
+                && !marker_matches(m_rows, m_parted_crc, None, computed.unwrap_or(0))
+            {
+                issues.push(format!(
+                    ".layout codec_crc={:#010x} does not match the live compression \
+                     manifest and containers",
+                    desc.codec_crc
+                ));
+            }
+        }
+        return;
+    }
+    let Some((_, pi, pi_crc)) = &live_parted else {
+        issues.push(format!(
+            ".layout records {} sealed body rows but the live generation has \
+             no valid parted index",
+            desc.body_rows
+        ));
+        return;
+    };
+    if (pi.body_rows() as u64) != desc.body_rows || *pi_crc != desc.parted_crc {
+        if !marker_matches(pi.body_rows() as u64, *pi_crc, None, desc.codec_crc) {
+            issues.push(format!(
+                ".layout disagrees with the live parted index (layout body_rows={} \
+                 parted_crc={:#010x}, live body_rows={} parted_crc={:#010x})",
+                desc.body_rows,
+                desc.parted_crc,
+                pi.body_rows(),
+                pi_crc
+            ));
+        }
+        // Body/codec comparisons need the rows to line up; the
+        // mismatch above already flags this partition.
+        return;
+    }
+    if !compressed {
+        // Raw generation: the persisted body_crc is the full-body
+        // content CRC over the first body_rows rows.
+        match body_content_crc(storage, schema, desc.body_rows) {
+            Ok(computed) if computed != desc.body_crc => {
+                if !marker_matches(
+                    pi.body_rows() as u64,
+                    *pi_crc,
+                    Some(computed),
+                    desc.codec_crc,
+                ) {
+                    push_body_crc_finding(
+                        issues,
+                        warns,
+                        format!(
+                            ".layout body_crc={:#010x} does not match the sealed body \
+                             content (computed {computed:#010x} over {} rows)",
+                            desc.body_crc, desc.body_rows
+                        ),
+                    );
+                }
+            }
+            Ok(_) => {}
+            Err(e) => push_body_crc_finding(
+                issues,
+                warns,
+                format!(".layout body content unreadable: {e}"),
+            ),
+        }
+    }
+    // Compressed generations carry a content body_crc the derived
+    // run-based CRC cannot reproduce (see the seal-heal notes), so
+    // body_crc is never compared there; codec_crc is.
+    if desc.codec_crc != 0 {
+        let codec_ok = match CompressionPlan::load(storage, schema) {
+            Ok(Some(plan)) => plan
+                .computed_codec_crc(storage, schema)
+                .map(|c| c == desc.codec_crc)
+                .unwrap_or(false),
+            _ => false,
+        };
+        if !codec_ok && !marker_matches(pi.body_rows() as u64, *pi_crc, None, 0) {
+            issues.push(format!(
+                ".layout codec_crc={:#010x} does not match the live compression \
+                 manifest and containers",
+                desc.codec_crc
+            ));
+        }
+    }
+    let rows = live_partition_rows(part_root, schema) as u64;
+    if desc.body_rows > rows
+        && !marker_matches(pi.body_rows() as u64, *pi_crc, None, desc.codec_crc)
+    {
+        issues.push(format!(
+            ".layout body_rows={} exceeds the partition's {rows} rows",
+            desc.body_rows
+        ));
+    }
+}
+
+/// `.schema` `#table` header audit: when present it must be the
+/// name-derived stable table id every writer stamps (a flipped digit
+/// silently re-identifies the table). `#version` has no offline
+/// redundancy and is not checked here.
+fn schema_header_issues(part_root: &Path, issues: &mut Vec<String>) {
+    // Writers terminate every line (and the file) with `\n`; a
+    // missing final newline means the tail was cut — the schema
+    // reader silently drops the partial last column line.
+    if let Ok(bytes) = fs::read(part_root.join(".schema")) {
+        if !bytes.is_empty() && !bytes.ends_with(b"\n") {
+            issues.push(".schema does not end with a newline (truncated?)".to_string());
+        }
+    }
+    let Some(table) = part_root.file_name().and_then(|n| n.to_str()) else {
+        return;
+    };
+    if let Ok(parsed) = crate::types::read_schema_file_full(&part_root.join(".schema")) {
+        if let Some(id) = parsed.table_id {
+            let want = crate::types::stable_table_id(table);
+            if id != want {
+                issues.push(format!(
+                    ".schema #table id {id} does not match table {table:?} ({want})"
+                ));
+            }
+        }
+    }
+}
+
+/// Streaming audit of one symbol column: `.parted` structural load,
+/// parted-slice contents against the raw ids (raw generations only —
+/// an encoded `.cz` column has no raw bytes to compare), and
+/// dictionary coverage of every non-null id.
+fn parted_and_coverage_issues(
+    storage: &Path,
+    def: &ColumnDef,
+    dict_len: Option<usize>,
+    issues: &mut Vec<String>,
+) {
+    use std::io::Read as _;
+    let parted = match PartedIndex::load(storage, &def.name) {
+        Ok(pi) => pi,
+        Err(e) => {
+            issues.push(format!(
+                "parted index for {col:?} invalid: {e}",
+                col = def.name
+            ));
+            None
+        }
+    };
+    let col_path = storage.join(&def.name);
+    let Ok(file) = File::open(&col_path) else {
+        return; // absent (encoded column or missing file): length audit owns it
+    };
+    let offsets: Vec<u64> = parted
+        .as_ref()
+        .map(|pi| pi.offsets().to_vec())
+        .unwrap_or_default();
+    let body_rows = parted.as_ref().map_or(0, |pi| pi.body_rows());
+    let num_symbols = parted.as_ref().map_or(0, |pi| pi.num_symbols());
+    let mut reader = std::io::BufReader::with_capacity(64 * 1024, file);
+    let mut buf = [0u8; 64 * 1024];
+    let mut row: u64 = 0;
+    let mut slot: usize = 0;
+    let mut parted_flagged = false;
+    let mut coverage_flagged = false;
+    loop {
+        let n = match reader.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(_) => break,
+        };
+        for chunk in buf[..n].as_chunks::<4>().0 {
+            let id = u32::from_le_bytes(*chunk);
+            if id != crate::types::SYMBOL_NULL && !coverage_flagged {
+                match dict_len {
+                    Some(len) if (id as usize) >= len => {
+                        issues.push(format!(
+                            "symbol column {col:?} uses dictionary id {id} but the \
+                             dictionary holds only {len} entries",
+                            col = def.name
+                        ));
+                        coverage_flagged = true;
+                    }
+                    None => {
+                        issues.push(format!(
+                            "symbol column {col:?} uses dictionary id {id} but the \
+                             symbol dictionary is missing or unreadable",
+                            col = def.name
+                        ));
+                        coverage_flagged = true;
+                    }
+                    _ => {}
+                }
+            }
+            if parted.is_some() && row < body_rows as u64 && !parted_flagged {
+                while slot + 1 < offsets.len() && offsets[slot + 1] <= row {
+                    slot += 1;
+                }
+                let expected = if slot < num_symbols {
+                    slot as u32
+                } else {
+                    crate::types::SYMBOL_NULL
+                };
+                if id != expected {
+                    issues.push(format!(
+                        "parted slice for symbol slot {slot} in column {col:?} \
+                         contains row {row} with dictionary id {id} (expected {expected})",
+                        col = def.name
+                    ));
+                    parted_flagged = true;
+                }
+            }
+            row += 1;
+        }
+        if n < buf.len() {
+            break;
+        }
+    }
+    if let Some(pi) = &parted {
+        if pi.body_rows() as u64 > row {
+            issues.push(format!(
+                "parted index for {col:?} claims {} body rows but the column \
+                 holds only {row}",
+                pi.body_rows(),
+                col = def.name
+            ));
+        }
+    }
+}
+
+/// Read `<root>/sym` once: returns (dictionary length, issues). A
+/// missing file yields `(None, [])` — per-partition coverage flags it
+/// only when a column actually uses ids (an absent dictionary beside
+/// no symbol data is what a fresh/read-only open creates anyway).
+pub(crate) fn sym_dictionary_audit(root: &Path) -> (Option<usize>, Vec<String>) {
+    let path = root.join("sym");
+    let bytes = match fs::read(&path) {
+        Ok(b) => b,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return (None, Vec::new()),
+        Err(e) => return (None, vec![format!("symbol dictionary unreadable: {e}")]),
+    };
+    let text = match std::str::from_utf8(&bytes) {
+        Ok(t) => t,
+        Err(_) => {
+            return (
+                None,
+                vec![
+                    "symbol dictionary `sym` is not valid UTF-8 (the server refuses \
+                     to open it)"
+                        .to_string(),
+                ],
+            );
+        }
+    };
+    let mut issues = Vec::new();
+    if !bytes.is_empty() && bytes.last() != Some(&b'\n') {
+        issues.push(
+            "symbol dictionary `sym` has a final line without a trailing newline \
+             (a torn append; the server truncates it on open)"
+                .to_string(),
+        );
+    }
+    if bytes.contains(&b'\r') {
+        issues.push(
+            "symbol dictionary `sym` contains CR bytes (symbols can never contain them)"
+                .to_string(),
+        );
+    }
+    let mut seen = std::collections::HashSet::new();
+    let mut dups = 0usize;
+    let mut first_dup: Option<&str> = None;
+    for line in text.lines() {
+        if !seen.insert(line) {
+            dups += 1;
+            if first_dup.is_none() {
+                first_dup = Some(line);
+            }
+        }
+    }
+    if dups > 0 {
+        issues.push(format!(
+            "symbol dictionary `sym` contains {dups} duplicate entries (first: {first_dup:?}); \
+             interning can never produce duplicates"
+        ));
+    }
+    (Some(text.lines().count()), issues)
+}
+
+/// Dictionary length only (backup pre-check reuse; `None` when the
+/// file is missing or not valid UTF-8 — see [`sym_dictionary_audit`]
+/// for the issue-producing variant).
+pub(crate) fn sym_dictionary_len(root: &Path) -> Option<usize> {
+    let bytes = fs::read(root.join("sym")).ok()?;
+    let text = std::str::from_utf8(&bytes).ok()?;
+    Some(text.lines().count())
+}
+
+/// `.repl_state` audit: strict key=value shape (the loader silently
+/// defaults unparseable numbers and drops malformed lines), no
+/// duplicated singleton keys, numeric fields must parse, mode/role
+/// must be known spellings, `seal_synced_seq <= synced_seq`, and —
+/// when `wal_max_seq` is given (WAL records exist) — the persisted
+/// applied/synced seqs must not run ahead of the retained log.
+/// Absence is fine (fresh defaults, legacy dirs). Unknown keys are
+/// ignored (forward compatibility, matching the loader).
+pub(crate) fn repl_state_issues(root: &Path, wal_max_seq: Option<u64>) -> Vec<String> {
+    let path = root.join(".repl_state");
+    let text = match fs::read_to_string(&path) {
+        Ok(t) => t,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Vec::new(),
+        Err(e) => return vec![format!(".repl_state unreadable: {e}")],
+    };
+    let mut issues = Vec::new();
+    // The writer terminates every line (and the file) with `\n`; a
+    // missing final newline means the tail was cut and the partial
+    // last key is silently lost by the loader.
+    if !text.is_empty() && !text.ends_with('\n') {
+        issues.push(".repl_state does not end with a newline (truncated?)".to_string());
+    }
+    const NUMERIC: [&str; 9] = [
+        "term",
+        "applied_seq",
+        "synced_seq",
+        "seal_synced_seq",
+        "last_write_seq",
+        "acked_floor",
+        "snap_base_seq",
+        "snap_base_term",
+        "needs_snapshot_seq",
+    ];
+    let mut seen: Vec<String> = Vec::new();
+    let mut values: std::collections::HashMap<String, String> = HashMap::new();
+    for line in text.lines() {
+        if line.trim().is_empty() {
+            continue;
+        }
+        let Some((k, v)) = line.split_once('=') else {
+            issues.push(format!(
+                ".repl_state line without `key=value` shape: {line:?} (the loader \
+                 silently ignores it)"
+            ));
+            continue;
+        };
+        let key = k.trim();
+        // Keys are `[a-z][a-z0-9_]*` by construction. Anything else
+        // (e.g. NUL bytes splicing two keys together) makes the
+        // loader silently ignore the line and default the real key.
+        let key_ok = !key.is_empty()
+            && key.bytes().next().is_some_and(|b| b.is_ascii_lowercase())
+            && key
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_');
+        if !key_ok {
+            issues.push(format!(
+                ".repl_state has a malformed key {key:?} (the loader silently \
+                 ignores the line)"
+            ));
+        }
+        // Raw control bytes (NULs from a zeroed range) are never
+        // written; tab is legitimate only inside `name_epoch` values.
+        if line.chars().any(|c| (c as u32) < 0x20 && c != '\t') {
+            issues.push(format!(
+                ".repl_state line contains raw control bytes: {line:?}"
+            ));
+        }
+        if key != "name_epoch" {
+            if seen.iter().any(|s| s == key) {
+                issues.push(format!(".repl_state repeats the `{key}` key"));
+            }
+            seen.push(key.to_string());
+            values.insert(key.to_string(), v.trim().to_string());
+        }
+        if NUMERIC.contains(&key) && v.trim().parse::<u64>().is_err() {
+            issues.push(format!(
+                ".repl_state `{key}` value {v:?} is not a number (the loader \
+                 silently defaults it to 0)"
+            ));
+        }
+        if key == "snap_base_crc" {
+            let t = v.trim();
+            if t.is_empty() || t.len() > 8 || !t.bytes().all(|b| b.is_ascii_hexdigit()) {
+                issues.push(format!(
+                    ".repl_state `snap_base_crc` value {v:?} is not hex"
+                ));
+            }
+        }
+        if key == "mode" && !matches!(v.trim(), "manual" | "raft") {
+            issues.push(format!(".repl_state `mode` value {v:?} is not manual/raft"));
+        }
+        if key == "role"
+            && !matches!(
+                v.trim(),
+                "leader" | "replica" | "standby" | "follower" | "standalone" | "fenced"
+            )
+        {
+            issues.push(format!(
+                ".repl_state `role` value {v:?} is not a known role"
+            ));
+        }
+        if key == "name_epoch" {
+            let mut parts = v.trim_end().split('\t');
+            let ok = matches!((parts.next(), parts.next(), parts.next(), parts.next()),
+                (Some(name), Some(seq), Some(id), None)
+                if !name.is_empty()
+                    && name.len() % 2 == 0
+                    && name.bytes().all(|b| b.is_ascii_hexdigit())
+                    && seq.parse::<u64>().is_ok()
+                    && id.parse::<u64>().is_ok());
+            if !ok {
+                issues.push(format!(
+                    ".repl_state `name_epoch` entry is malformed: {v:?} (the loader \
+                     silently ignores it)"
+                ));
+            }
+        }
+    }
+    let num = |k: &str| values.get(k).and_then(|v| v.parse::<u64>().ok());
+    if let (Some(seal), Some(synced)) = (num("seal_synced_seq"), num("synced_seq")) {
+        if seal > synced {
+            issues.push(format!(
+                ".repl_state seal_synced_seq={seal} is ahead of synced_seq={synced} \
+                 (the seal watermark can never pass the data watermark)"
+            ));
+        }
+    }
+    if let Some(max) = wal_max_seq {
+        if let Some(applied) = num("applied_seq") {
+            if applied > max {
+                issues.push(format!(
+                    ".repl_state applied_seq={applied} is ahead of the retained \
+                     WAL (max seq {max})"
+                ));
+            }
+        }
+        if let Some(synced) = num("synced_seq") {
+            if synced > max {
+                issues.push(format!(
+                    ".repl_state synced_seq={synced} is ahead of the retained \
+                     WAL (max seq {max})"
+                ));
+            }
+        }
+    }
+    issues
+}
+
+/// `<root>/<table>.cluster` audit for one table: content must be a
+/// single token (the writer emits `<col>\n`); when the table's schema
+/// is known the column must exist and be a symbol column (the loader
+/// silently drops the config otherwise, unsticking future seals).
+pub(crate) fn cluster_file_issues(
+    root: &Path,
+    table: &str,
+    schema: Option<&[ColumnDef]>,
+) -> Vec<String> {
+    let path = root.join(format!("{table}.cluster"));
+    let text = match fs::read_to_string(&path) {
+        Ok(t) => t,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Vec::new(),
+        Err(e) => return vec![format!("{table}.cluster unreadable: {e}")],
+    };
+    let mut issues = Vec::new();
+    // The writer emits exactly `<col>\n`; a missing final newline
+    // means the file was cut short.
+    if !text.is_empty() && !text.ends_with('\n') {
+        issues.push(format!(
+            "{table}.cluster does not end with a newline (truncated?)"
+        ));
+    }
+    let col = text.trim();
+    if col.is_empty() || col.split_whitespace().count() != 1 {
+        issues.push(format!(
+            "{table}.cluster does not contain exactly one column name: {text:?}"
+        ));
+        return issues;
+    }
+    if let Some(schema) = schema {
+        match schema.iter().find(|d| d.name == col) {
+            Some(def) if def.ty == ColumnType::Symbol => {}
+            Some(_) => issues.push(format!(
+                "{table}.cluster names {col:?}, which is not a symbol column \
+                 (the loader silently drops the cluster config)"
+            )),
+            None => issues.push(format!(
+                "{table}.cluster names column {col:?} which is not in the schema \
+                 (the loader silently drops the cluster config)"
+            )),
+        }
+    }
+    issues
+}
+
+/// Trimmed single-token contents of `<root>/<table>.cluster`, when
+/// the file exists in that shape (the shape issue itself is reported
+/// by [`cluster_file_issues`]).
+pub(crate) fn read_cluster_config(root: &Path, table: &str) -> Option<String> {
+    let text = fs::read_to_string(root.join(format!("{table}.cluster"))).ok()?;
+    let col = text.trim();
+    if col.is_empty() || col.split_whitespace().count() != 1 {
+        return None;
+    }
+    Some(col.to_string())
 }
 
 /// Per-file sidecar verdict (see [`ColumnChecksumStatus`]).
@@ -4799,6 +5678,10 @@ fn wal_append_behind_issues(
 pub fn verify_data_dir(root: &Path) -> Result<Vec<(PathBuf, PartitionChecksumReport)>> {
     let mut out = Vec::new();
     let mut wal_parts: Vec<WalPartitionMeta> = Vec::new();
+    // Root symbol dictionary, read once: its length bounds every
+    // symbol id below, and its own damage is a root-level issue.
+    let (dict_len, mut root_issues) = sym_dictionary_audit(root);
+    let mut table_schemas: Vec<(String, Vec<ColumnDef>)> = Vec::new();
     let Ok(date_dirs) = fs::read_dir(root) else {
         return Ok(out);
     };
@@ -4832,6 +5715,21 @@ pub fn verify_data_dir(root: &Path) -> Result<Vec<(PathBuf, PartitionChecksumRep
             // without a checksum sidecar.
             report.length_issues = column_length_issues(&storage, &schema);
             let table_name = table_entry.file_name().to_string_lossy().into_owned();
+            // Offline-only metadata audit (descriptors + dictionary
+            // coverage); see `metadata_issues`.
+            let cluster_cfg = read_cluster_config(root, &table_name);
+            let (meta_issues, meta_warns) = metadata_issues(
+                &part_root,
+                &storage,
+                &schema,
+                dict_len,
+                cluster_cfg.as_deref(),
+            );
+            report.meta_issues = meta_issues;
+            report.meta_warns = meta_warns;
+            if !table_schemas.iter().any(|(t, _)| *t == table_name) {
+                table_schemas.push((table_name.clone(), schema.clone()));
+            }
             let raw_generation = !crate::compression::generation_is_compressed(&storage);
             let eligible = raw_generation
                 && !part_root.join(CURRENT_FILE).exists()
@@ -4848,17 +5746,63 @@ pub fn verify_data_dir(root: &Path) -> Result<Vec<(PathBuf, PartitionChecksumRep
         }
     }
     out.sort_by(|a, b| a.0.cmp(&b.0));
-    if let Some(state) = read_repl_watermark(root) {
-        let wal_dir = root.join("wal");
-        if wal_dir.is_dir() {
-            let records = crate::repl::log::scan_wal_dir_read_only(&wal_dir)?;
+    // Root-level metadata: `.repl_state` shape/ordering (+ WAL range
+    // when the log is present) and each `<table>.cluster` file.
+    // Tables with a `.cluster` file but no surviving partition get a
+    // shape-only check via the directory scan below.
+    let wal_dir = root.join("wal");
+    let watermark = read_repl_watermark(root);
+    let mut wal_max_seq: Option<u64> = None;
+    if wal_dir.is_dir() && (watermark.is_some() || root.join(".repl_state").is_file()) {
+        let records = crate::repl::log::scan_wal_dir_read_only(&wal_dir)?;
+        wal_max_seq = records.iter().map(|r| r.seq).max();
+        if let Some(state) = &watermark {
             let heal_floors = read_heal_proof(root);
-            let issues = wal_append_behind_issues(&state, &records, &wal_parts, &heal_floors);
+            let issues = wal_append_behind_issues(state, &records, &wal_parts, &heal_floors);
             for (part_root, report) in &mut out {
                 if let Some(list) = issues.get(part_root) {
                     report.wal_issues.extend(list.iter().cloned());
                 }
             }
+        }
+    }
+    root_issues.extend(repl_state_issues(root, wal_max_seq));
+    let mut cluster_checked: Vec<String> = Vec::new();
+    for (table, schema) in &table_schemas {
+        root_issues.extend(cluster_file_issues(root, table, Some(schema)));
+        cluster_checked.push(table.clone());
+    }
+    if let Ok(entries) = fs::read_dir(root) {
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if let Some(table) = name.strip_suffix(".cluster") {
+                if !cluster_checked.iter().any(|t| t == table) {
+                    root_issues.extend(cluster_file_issues(root, table, None));
+                }
+            }
+        }
+    }
+    if !root_issues.is_empty() {
+        if let Some(first) = out.first_mut() {
+            first.1.meta_issues.extend(root_issues);
+        } else {
+            // No partitions at all: surface root damage on a synthetic
+            // root-only report instead of staying silent.
+            out.push((
+                root.to_path_buf(),
+                PartitionChecksumReport {
+                    storage: root.to_path_buf(),
+                    sidecar: ChecksumsSidecarState::Absent,
+                    columns: Vec::new(),
+                    length_issues: Vec::new(),
+                    // `compressed: true` only keeps this synthetic
+                    // report out of the unprotected count.
+                    compressed: true,
+                    wal_issues: Vec::new(),
+                    meta_issues: root_issues,
+                    meta_warns: Vec::new(),
+                },
+            ));
         }
     }
     Ok(out)
@@ -11832,6 +12776,8 @@ mod tests {
             format!("mode=manual\nrole=leader\nterm=1\nnode_id=t\napplied_seq={applied}\nsynced_seq={synced}\n"),
         )
         .expect("repl state");
+        // Dictionary covering `write_raw_partition`'s symbol ids 0..2.
+        std::fs::write(root.join("sym"), b"A\nB\n").expect("sym dictionary");
     }
 
     fn write_wal_frames(root: &Path, records: &[crate::repl::LogRecord]) {
@@ -12176,6 +13122,8 @@ mod tests {
         );
         put("nvar~var", vec![1, 2, 3, 4, 5, 6, 7]);
         crate::types::write_schema_file(&part.join(".schema"), &schema).expect("schema file");
+        // Root symbol dictionary covering ids 0..3 (metadata audit).
+        std::fs::write(dir.path().join("sym"), b"A\nB\nC\n").expect("dict");
         let root = dir.path().to_path_buf();
 
         let mut n = 0usize;
@@ -12320,6 +13268,9 @@ mod tests {
         )
         .expect("compress");
         let data_root = dir.path().to_path_buf();
+        // Root dictionary covering the fixture's ids 0..50 (metadata audit).
+        let dict: String = (0..50).map(|i| format!("S{i}\n")).collect();
+        std::fs::write(data_root.join("sym"), dict).expect("dict");
         let storage = resolve_storage_dir(&root);
 
         let mut n = 0usize;
@@ -12422,5 +13373,443 @@ mod tests {
             n >= 4,
             "expected at least 4 compressed tamper cases, got {n}"
         );
+    }
+
+    /// Offline metadata audit: damage to `.attrs`, `.layout`,
+    /// `sym.parted`, `<table>.cluster`, `.repl_state`, the `sym`
+    /// dictionary, and the `.schema` `#table` header must be flagged
+    /// (each is a shape the load paths refuse, silently misread, or
+    /// silently repair away from the operator's knowledge), while a
+    /// healthy sealed+clustered tree passes clean.
+    #[test]
+    fn verify_data_dir_flags_metadata_damage() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().to_path_buf();
+        let mk = |name: &str, ty: ColumnType| ColumnDef {
+            name: name.to_string(),
+            ty,
+            id: 0,
+            default: None,
+            typmod: -1,
+        };
+        let schema = vec![
+            mk("ts", ColumnType::Timestamp),
+            mk("sym", ColumnType::Symbol),
+            mk("s2", ColumnType::Symbol),
+            mk("px", ColumnType::Float),
+        ];
+        let part = root.join("2026.01.02").join("t");
+        std::fs::create_dir_all(&part).expect("mkdir");
+        // Physical ts is NOT sorted (seal clusters by symbol first);
+        // sym ids are clustered [AAA AAA BBB CCC] = [0 0 1 2].
+        let ts = [10i64, 20, 15, 40];
+        let sym = [0u32, 0, 1, 2];
+        std::fs::write(
+            part.join("ts"),
+            ts.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>(),
+        )
+        .expect("ts");
+        std::fs::write(
+            part.join("sym"),
+            sym.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>(),
+        )
+        .expect("sym");
+        std::fs::write(
+            part.join("s2"),
+            [0u32; 4]
+                .iter()
+                .flat_map(|v| v.to_le_bytes())
+                .collect::<Vec<_>>(),
+        )
+        .expect("s2");
+        std::fs::write(
+            part.join("px"),
+            [1f64, 2f64, 3f64, 4f64]
+                .iter()
+                .flat_map(|v| v.to_le_bytes())
+                .collect::<Vec<_>>(),
+        )
+        .expect("px");
+        crate::types::write_schema_file(&part.join(".schema"), &schema).expect("schema");
+        // Dictionary, cluster config, repl state.
+        let dict_orig = b"AAA\nBBB\nCCC\n".to_vec();
+        std::fs::write(root.join("sym"), &dict_orig).expect("dict");
+        std::fs::write(root.join("t.cluster"), b"sym\n").expect("cluster cfg");
+        let repl_orig = b"mode=manual\nrole=standalone\nterm=1\nnode_id=n1\n\
+applied_seq=9\nsynced_seq=9\nseal_synced_seq=9\nlast_write_seq=9\nacked_floor=0\n\
+leader=\nneeds_snapshot_seq=0\nneeds_snapshot_reason=\nlineage_id=abc123\n";
+        std::fs::write(root.join(".repl_state"), repl_orig).expect("repl state");
+        // .attrs: sorted ts = 0 (truthful), cluster sym.
+        let attrs_with = |sorted_ts: bool, cluster: Option<&str>| {
+            let mut flags = BTreeMap::new();
+            flags.insert("ts".to_string(), sorted_ts);
+            attributes::format_attrs_full(&flags, &BTreeMap::new(), cluster)
+        };
+        let attrs_orig = attrs_with(false, Some("sym"));
+        std::fs::write(part.join(".attrs"), &attrs_orig).expect("attrs");
+        // .parted + .layout describing the sealed body.
+        let offsets = vec![0u64, 2, 3, 4, 4];
+        let pi = PartedIndex::new(offsets.clone(), 4, 3).expect("parted");
+        pi.save(&part, "sym").expect("save parted");
+        let parted_crc_of = |offs: &[u64]| {
+            let mut buf = Vec::new();
+            for o in offs {
+                buf.extend_from_slice(&o.to_le_bytes());
+            }
+            crc32c_fast(&buf)
+        };
+        let body_crc = body_content_crc(&part, &schema, 4).expect("body crc");
+        let layout_orig = LayoutDesc {
+            epoch: 2,
+            body_rows: 4,
+            parted_crc: parted_crc_of(&offsets),
+            body_crc,
+            codec_crc: 0,
+        };
+        layout_orig.write_atomic(&part).expect("layout");
+
+        let mut n = 0usize;
+        let reports = verify_data_dir(&root).expect("verify healthy");
+        n += 1;
+        assert_eq!(reports.len(), 1, "{reports:?}");
+        assert!(
+            reports[0].1.meta_issues.is_empty(),
+            "healthy sealed+clustered tree must have no metadata issues: {:?}",
+            reports[0].1.meta_issues
+        );
+        assert!(reports[0].1.is_clean(), "{:?}", reports[0].1);
+
+        let check = |tag: &str, needle: &str| {
+            let reports = verify_data_dir(&root).expect("verify tampered");
+            let all: Vec<String> = reports
+                .iter()
+                .flat_map(|(_, r)| r.meta_issues.iter().cloned())
+                .collect();
+            assert!(
+                all.iter().any(|i| i.contains(needle)),
+                "{tag}: expected metadata issue containing {needle:?}, got {all:?}"
+            );
+            assert!(
+                !reports[0].1.is_clean(),
+                "{tag}: tampered tree must not be clean"
+            );
+        };
+        // --- .attrs ---
+        std::fs::write(part.join(".attrs"), attrs_with(true, Some("sym"))).expect("attrs");
+        check(
+            "attrs sorted=1 on unsorted ts",
+            "not in non-decreasing order",
+        );
+        n += 1;
+        let mut bad_trailer = attrs_orig.clone();
+        let last = bad_trailer.len() - 2;
+        bad_trailer.replace_range(
+            last..last + 1,
+            if &bad_trailer[last..last + 1] == "0" {
+                "1"
+            } else {
+                "0"
+            },
+        );
+        std::fs::write(part.join(".attrs"), &bad_trailer).expect("attrs");
+        check("attrs trailer flip", "trailer CRC mismatch");
+        n += 1;
+        std::fs::write(
+            part.join(".attrs"),
+            "# esuyo-tsdb partition attributes v1\nsorted ts 0\nbogus x\n#end 00000000\n",
+        )
+        .expect("attrs");
+        check("attrs malformed line", "malformed record");
+        n += 1;
+        std::fs::write(part.join(".attrs"), attrs_with(false, Some("nope"))).expect("attrs");
+        check(
+            "attrs cluster unknown column",
+            "`cluster` record names column",
+        );
+        n += 1;
+        std::fs::write(part.join(".attrs"), &attrs_orig).expect("attrs restore");
+        // --- .layout ---
+        let mut d = layout_orig;
+        d.body_crc ^= 1;
+        d.write_atomic(&part).expect("layout");
+        check("layout body_crc flip", "body_crc=");
+        n += 1;
+        let mut d = layout_orig;
+        d.body_rows = 3;
+        d.write_atomic(&part).expect("layout");
+        check(
+            "layout body_rows shrink",
+            "disagrees with the live parted index",
+        );
+        n += 1;
+        std::fs::write(part.join(".layout"), b"v1 2 4").expect("layout");
+        check("layout truncate", ".layout invalid");
+        n += 1;
+        layout_orig.write_atomic(&part).expect("layout restore");
+        // --- .parted semantic boundary shift (layout updated to match,
+        // so only the slice-content check can catch it) ---
+        let shifted = vec![0u64, 1, 3, 4, 4];
+        PartedIndex::new(shifted.clone(), 4, 3)
+            .expect("parted")
+            .save(&part, "sym")
+            .expect("save shifted parted");
+        let mut d = layout_orig;
+        d.parted_crc = parted_crc_of(&shifted);
+        d.write_atomic(&part).expect("layout");
+        check("parted boundary shift", "parted slice");
+        n += 1;
+        // Restore parted + layout.
+        pi.save(&part, "sym").expect("parted restore");
+        layout_orig.write_atomic(&part).expect("layout restore");
+        std::fs::write(part.join("sym.parted"), b"ESUYOPD1\0\0").expect("parted truncate");
+        check("parted truncate", "parted index for");
+        n += 1;
+        pi.save(&part, "sym").expect("parted restore");
+        // --- dictionary coverage / shape ---
+        let mut bad_sym = sym
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect::<Vec<u8>>();
+        bad_sym[12..16].copy_from_slice(&7u32.to_le_bytes());
+        std::fs::write(part.join("sym"), &bad_sym).expect("sym col");
+        check("dictionary coverage", "dictionary id 7");
+        n += 1;
+        std::fs::write(
+            part.join("sym"),
+            sym.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>(),
+        )
+        .expect("sym col restore");
+        std::fs::write(root.join("sym"), b"AAA\nBBB\nCCC\nAAA\n").expect("dict dup");
+        check("dictionary duplicate", "duplicate entries");
+        n += 1;
+        std::fs::write(root.join("sym"), b"AAA\nBBB\nCC").expect("dict torn");
+        check("dictionary torn final line", "trailing newline");
+        n += 1;
+        std::fs::remove_file(root.join("sym")).expect("dict delete");
+        check("dictionary missing", "dictionary is missing");
+        n += 1;
+        std::fs::write(root.join("sym"), &dict_orig).expect("dict restore");
+        // --- <table>.cluster ---
+        std::fs::write(root.join("t.cluster"), b"nope\n").expect("cluster cfg");
+        check("cluster cfg unknown column", "not in the schema");
+        n += 1;
+        std::fs::write(root.join("t.cluster"), b"s2\n").expect("cluster cfg");
+        check(
+            "cluster cfg wrong symbol column",
+            "<table>.cluster names \"s2\"",
+        );
+        n += 1;
+        std::fs::write(root.join("t.cluster"), b"sym\n").expect("cluster cfg restore");
+        // --- .repl_state (via verify; WAL-range via direct call) ---
+        let repl_seal = String::from_utf8(repl_orig.to_vec())
+            .expect("utf8")
+            .replace("seal_synced_seq=9", "seal_synced_seq=99");
+        std::fs::write(root.join(".repl_state"), &repl_seal).expect("repl");
+        check("repl seal ahead of synced", "ahead of synced_seq");
+        n += 1;
+        let repl_bad_num = String::from_utf8(repl_orig.to_vec())
+            .expect("utf8")
+            .replace("applied_seq=9", "applied_seq=abc");
+        std::fs::write(root.join(".repl_state"), &repl_bad_num).expect("repl");
+        check("repl unparseable applied_seq", "is not a number");
+        n += 1;
+        std::fs::write(root.join(".repl_state"), repl_orig).expect("repl restore");
+        let ahead = repl_state_issues(&root, Some(9))
+            .into_iter()
+            .any(|i| i.contains("ahead of the retained"));
+        assert!(!ahead, "healthy repl state must pass the WAL-range check");
+        let mut many = String::from_utf8(repl_orig.to_vec()).expect("utf8");
+        many = many.replace("applied_seq=9", "applied_seq=5000");
+        std::fs::write(root.join(".repl_state"), &many).expect("repl");
+        let issues = repl_state_issues(&root, Some(9));
+        assert!(
+            issues
+                .iter()
+                .any(|i| i.contains("ahead of the retained WAL")),
+            "applied ahead of WAL must flag: {issues:?}"
+        );
+        n += 1;
+        std::fs::write(root.join(".repl_state"), repl_orig).expect("repl restore");
+        // --- .schema #table header ---
+        let schema_orig = std::fs::read(part.join(".schema")).expect("schema bytes");
+        let want_id = crate::types::stable_table_id("t");
+        std::fs::write(
+            part.join(".schema"),
+            crate::types::format_schema_with_header(&schema, want_id + 1, 1),
+        )
+        .expect("schema tamper");
+        check("schema #table flip", "#table id");
+        n += 1;
+        std::fs::write(part.join(".schema"), &schema_orig).expect("schema restore");
+        // --- truncated tails (writers always terminate lines) ---
+        let mut short_schema = schema_orig.clone();
+        short_schema.pop();
+        std::fs::write(part.join(".schema"), &short_schema).expect("schema truncate");
+        check(
+            "schema truncated tail",
+            ".schema does not end with a newline",
+        );
+        n += 1;
+        std::fs::write(part.join(".schema"), &schema_orig).expect("schema restore");
+        std::fs::write(root.join("t.cluster"), b"sym").expect("cluster cfg");
+        check("cluster cfg truncated tail", "does not end with a newline");
+        n += 1;
+        std::fs::write(root.join("t.cluster"), b"sym\n").expect("cluster cfg restore");
+        std::fs::write(part.join(".attrs"), b"# esuyo-tsdb").expect("attrs truncate");
+        check("attrs truncated tail", ".attrs does not end with a newline");
+        n += 1;
+        std::fs::write(part.join(".attrs"), &attrs_orig).expect("attrs restore");
+        let repl_spliced = String::from_utf8(repl_orig.to_vec())
+            .expect("utf8")
+            .replace(
+                "synced_seq=9\nseal_synced_seq=9",
+                "synced_s\u{0}l_synced_seq=9",
+            );
+        std::fs::write(root.join(".repl_state"), &repl_spliced).expect("repl splice");
+        check("repl spliced key", "malformed key");
+        n += 1;
+        std::fs::write(root.join(".repl_state"), repl_orig).expect("repl restore");
+
+        // Restored tree verifies clean again.
+        let reports = verify_data_dir(&root).expect("verify restored");
+        assert!(
+            reports[0].1.is_clean(),
+            "restored: {:?}",
+            reports[0].1.meta_issues
+        );
+        eprintln!("verify_data_dir metadata-audit cases examined: N={n}");
+        assert!(n >= 18, "expected at least 18 metadata cases, got {n}");
+    }
+
+    /// Regression (issue #187): `ALTER TABLE ... DROP COLUMN`
+    /// publishes the rebuilt generation WITHOUT rewriting either
+    /// `.layout` copy, so root and generation-marker descriptors
+    /// both still describe the pre-ALTER body while the live schema
+    /// no longer has the dropped column. The engine loads that
+    /// shape cleanly (`current_layout_desc` never recomputes
+    /// `body_crc`), so verify-data must WARN, not report corruption.
+    /// Breaking the pair (root-only damage, the seal/compress
+    /// damage shape) must stay META.
+    #[test]
+    fn verify_data_dir_warns_stale_layout_pair_after_drop_column() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().to_path_buf();
+        let mk = |name: &str, ty: ColumnType| ColumnDef {
+            name: name.to_string(),
+            ty,
+            id: 0,
+            default: None,
+            typmod: -1,
+        };
+        let schema_with_px = vec![
+            mk("ts", ColumnType::Timestamp),
+            mk("sym", ColumnType::Symbol),
+            mk("px", ColumnType::Float),
+        ];
+        let schema_after_drop = vec![
+            mk("ts", ColumnType::Timestamp),
+            mk("sym", ColumnType::Symbol),
+        ];
+        let part = root.join("2026.01.02").join("t");
+        let gen = part.join("gen-000001");
+        std::fs::create_dir_all(&gen).expect("mkdir gen");
+        std::fs::write(part.join("CURRENT"), b"gen-000001\n").expect("current");
+        std::fs::write(root.join("sym"), b"AAA\nBBB\n").expect("dictionary");
+        // Live generation files (pre-DROP column set still on disk).
+        std::fs::write(
+            gen.join("ts"),
+            [10i64, 20, 15]
+                .iter()
+                .flat_map(|v| v.to_le_bytes())
+                .collect::<Vec<_>>(),
+        )
+        .expect("ts");
+        std::fs::write(
+            gen.join("sym"),
+            [0u32, 0, 1]
+                .iter()
+                .flat_map(|v| v.to_le_bytes())
+                .collect::<Vec<_>>(),
+        )
+        .expect("sym");
+        std::fs::write(
+            gen.join("px"),
+            [1f64, 2f64, 3f64]
+                .iter()
+                .flat_map(|v| v.to_le_bytes())
+                .collect::<Vec<_>>(),
+        )
+        .expect("px");
+        let offsets = vec![0u64, 2, 3, 3];
+        PartedIndex::new(offsets.clone(), 3, 2)
+            .expect("parted")
+            .save(&gen, "sym")
+            .expect("save parted");
+        // Descriptor pair written for the pre-DROP schema.
+        let stored_body_crc = body_content_crc(&gen, &schema_with_px, 3).expect("body crc");
+        let mut offset_bytes = Vec::new();
+        for o in &offsets {
+            offset_bytes.extend_from_slice(&o.to_le_bytes());
+        }
+        let desc = LayoutDesc {
+            epoch: 1,
+            body_rows: 3,
+            parted_crc: crc32c_fast(&offset_bytes),
+            body_crc: stored_body_crc,
+            codec_crc: 0,
+        };
+        desc.write_atomic(&part).expect("root layout");
+        desc.write_atomic(&gen).expect("marker layout");
+        // DROP COLUMN lands: px file unlinked, schema version bumped.
+        std::fs::remove_file(gen.join("px")).expect("drop px file");
+        std::fs::write(
+            part.join(".schema"),
+            crate::types::format_schema_with_header(
+                &schema_after_drop,
+                crate::types::stable_table_id("t"),
+                2,
+            ),
+        )
+        .expect("schema after drop");
+
+        let mut n = 0usize;
+        let reports = verify_data_dir(&root).expect("verify");
+        n += 1;
+        assert_eq!(reports.len(), 1, "{reports:?}");
+        let r = &reports[0].1;
+        assert!(
+            r.meta_issues.is_empty(),
+            "stale descriptor pair must not be corruption: {:?}",
+            r.meta_issues
+        );
+        assert!(
+            r.meta_warns.iter().any(|w| w.contains(".layout body_crc=")),
+            "expected a stale-pair WARN, got {:?}",
+            r.meta_warns
+        );
+        assert!(r.is_clean(), "WARN must not dirty the report: {r:?}");
+
+        // Root-only damage breaks the pair: META again.
+        let mut damaged = desc;
+        damaged.body_crc ^= 1;
+        damaged.write_atomic(&part).expect("damaged root layout");
+        let reports = verify_data_dir(&root).expect("verify damaged");
+        n += 1;
+        let r = &reports[0].1;
+        assert!(
+            r.meta_issues
+                .iter()
+                .any(|i| i.contains(".layout body_crc=")),
+            "root-only body_crc damage must stay META: {:?}",
+            r.meta_issues
+        );
+        assert!(
+            r.meta_warns.is_empty(),
+            "broken pair must not WARN: {:?}",
+            r.meta_warns
+        );
+        assert!(!r.is_clean(), "damaged tree must not be clean");
+        eprintln!("verify_data_dir stale-layout-pair cases examined: N={n}");
+        assert!(n >= 2, "expected at least 2 cases, got {n}");
     }
 }

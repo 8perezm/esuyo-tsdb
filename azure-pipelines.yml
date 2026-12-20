@@ -105,6 +105,13 @@ jobs:
     displayName: clippy
     timeoutInMinutes: 45
     steps:
+      # Full history + tags so build.rs can compute the semver
+      # version from the latest X.Y.0 tag (falls back to the
+      # Cargo.toml version, never fails, if git data is unusable).
+      - checkout: self
+        fetchDepth: 0
+        fetchTags: true
+        displayName: Checkout (full history and tags)
       - task: Cache@2
         inputs:
           key: 'cargo | "$(Agent.OS)" | Cargo.lock'
@@ -128,6 +135,10 @@ jobs:
     displayName: test
     timeoutInMinutes: 90
     steps:
+      - checkout: self
+        fetchDepth: 0
+        fetchTags: true
+        displayName: Checkout (full history and tags)
       - task: Cache@2
         inputs:
           key: 'cargo | "$(Agent.OS)" | Cargo.lock'
@@ -177,6 +188,10 @@ jobs:
     displayName: psycopg client check
     timeoutInMinutes: 30
     steps:
+      - checkout: self
+        fetchDepth: 0
+        fetchTags: true
+        displayName: Checkout (full history and tags)
       - task: Cache@2
         inputs:
           key: 'cargo | "$(Agent.OS)" | Cargo.lock'
@@ -223,6 +238,10 @@ jobs:
     displayName: benchmark regression gate
     timeoutInMinutes: 45
     steps:
+      - checkout: self
+        fetchDepth: 0
+        fetchTags: true
+        displayName: Checkout (full history and tags)
       - task: Cache@2
         inputs:
           key: 'cargo | "$(Agent.OS)" | Cargo.lock'
