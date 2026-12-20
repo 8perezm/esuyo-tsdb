@@ -1,4 +1,4 @@
-//! Pre-parser for QuestDB-style time-series SQL extensions that
+//! Pre-parser for time-series SQL extensions (SAMPLE BY, LATEST ON, ASOF-style joins) that
 //! `sqlparser` cannot parse:
 //!
 //! * `SAMPLE BY <interval> [FILL(...)] [ALIGN TO CALENDAR|FIRST OBSERVATION]`
@@ -13,7 +13,7 @@
 //! depth plus `SELECT` scopes are tracked so clauses are found per
 //! SELECT scope (including inside subqueries, CTE bodies and derived
 //! tables). Extracted clauses are removed from the text handed to
-//! `sqlparser` (ASOF/LT joins are rewritten to the Snowflake-style
+//! `sqlparser` (ASOF/LT joins are rewritten to the
 //! `ASOF JOIN ... MATCH_CONDITION (...)` form sqlparser understands)
 //! and carried to the planner in a [`TsCursor`], keyed by SELECT
 //! scope (scope ids assigned in textual `SELECT`-token order; the
@@ -2281,12 +2281,12 @@ fn scan_auto_refresh(sql: &str, toks: &[Tok], from: usize, to: usize) -> Option<
 }
 
 pub fn preparse(sql: &str) -> Result<Preparsed> {
-    // DuckDB-style `PIVOT t ON col IN (...) USING agg(col) GROUP BY ...`
+    // Statement-form `PIVOT t ON col IN (...) USING agg(col) GROUP BY ...`
     // is not a grammar sqlparser 0.64 can express. Rewrite it to the
     // equivalent SELECT with conditional aggregates (see sql/pivot.rs)
     // before the normal lex/parse pass, exactly like the other custom
     // statement forms handled here.
-    if let Some(rewritten) = super::pivot::rewrite_duckdb(sql)? {
+    if let Some(rewritten) = super::pivot::rewrite_pivot_statement(sql)? {
         return Ok(Preparsed {
             sql: rewritten,
             extras: TsExtras::default(),
