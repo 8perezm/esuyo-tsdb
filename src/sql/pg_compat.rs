@@ -363,12 +363,13 @@ impl crate::Engine {
                 "files",
                 "bytes",
                 "source_corrupt",
+                "manifest_sha256",
             ]
             .iter()
             .enumerate()
             .map(|(i, name)| ResultColumnDesc {
                 name: name.to_string(),
-                ty: if i == 0 || i == 5 {
+                ty: if i == 0 || i == 5 || i == 6 {
                     SqlType::Text
                 } else {
                     SqlType::Long
