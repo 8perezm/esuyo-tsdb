@@ -2095,8 +2095,11 @@ ignored by the ranking functions and `ntile`, as in PostgreSQL.
 
 Frames: `ROWS BETWEEN ...` with offsets works fully. `RANGE` supports
 the `UNBOUNDED`/`CURRENT ROW` bounds and offset bounds
-(`RANGE BETWEEN <offset> PRECEDING AND ...`); `GROUPS` is not
-supported. An offset `RANGE` frame requires exactly one `ORDER BY`
+(`RANGE BETWEEN <offset> PRECEDING AND ...`), and `GROUPS` frames
+count peer groups instead of rows. `EXCLUDE CURRENT ROW`, `EXCLUDE
+GROUP`, `EXCLUDE TIES` and `EXCLUDE NO OTHERS` frames are supported
+for the window aggregates listed above, the two-argument aggregates
+included. An offset `RANGE` frame requires exactly one `ORDER BY`
 expression, and the offset must match its key type: an interval for a
 `TIMESTAMP` key (fixed-length units only — week/day/hour/minute/
 second/ms/us/ns; calendar units such as month/year are refused

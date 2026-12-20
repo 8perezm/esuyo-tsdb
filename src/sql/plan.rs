@@ -16932,15 +16932,9 @@ impl<'a> ExprPlanner<'a> {
                     // Two-operand aggregates (`corr(y, x)`, `covar_*`,
                     // `regr_*`): both operands ride on the window def
                     // (`arg`/`arg2`, user order) and the generic
-                    // executor accumulates the pair sums over the frame.
-                    // EXCLUDE is refused here rather than silently
-                    // ignored by the pair kernel.
-                    if exclude != WindowExclude::None {
-                        return unsupported(format!(
-                            "window EXCLUDE with {} OVER (...)",
-                            agg.as_str()
-                        ));
-                    }
+                    // executor accumulates the pair sums over the frame,
+                    // subtracting any EXCLUDEd peer interval from the
+                    // prefix sums.
                     if distinct {
                         return unsupported(format!(
                             "{} (DISTINCT ...) OVER (...) (distinct window aggregates)",

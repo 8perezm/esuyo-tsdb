@@ -507,3 +507,255 @@ fn tablesample_refusals_match_pg_shapes() {
         "syntax error at or near \"ROWS\"",
     );
 }
+
+#[test]
+fn two_operand_window_infinities_match_pg() {
+    // Every non-finite shape, expected values from PostgreSQL 18.7
+    // (scalar and window finals agree on the same pair set). Table
+    // e: (x, y) = (1, 2), (2, 4), (Infinity, 6), (4, -Infinity).
+    let engine = Engine::in_memory();
+    ok(&engine, "CREATE TABLE e (id INT, x DOUBLE, y DOUBLE)");
+    ok(
+        &engine,
+        "INSERT INTO e VALUES (1, 1.0, 2.0), (2, 2.0, 4.0), \
+         (3, 'Infinity', 6.0), (4, 4.0, '-Infinity')",
+    );
+    let cum = "OVER (ORDER BY id ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW)";
+    let one = "OVER (ORDER BY id ROWS BETWEEN CURRENT ROW AND CURRENT ROW)";
+    // regr_avgx over x: 1, 1.5, +Inf, +Inf (the mean keeps the sign).
+    assert_eq!(
+        text_rows(
+            &engine,
+            &format!("SELECT id, regr_avgx(y, x) {cum} FROM e ORDER BY id")
+        ),
+        vec![
+            row!(Some("1"), Some("1")),
+            row!(Some("2"), Some("1.5")),
+            row!(Some("3"), Some("Infinity")),
+            row!(Some("4"), Some("Infinity")),
+        ]
+    );
+    // regr_avgy(x, y): the second argument is x here, so this is the
+    // mean of the x column again.
+    assert_eq!(
+        text_rows(
+            &engine,
+            &format!("SELECT id, regr_avgy(x, y) {cum} FROM e ORDER BY id")
+        ),
+        vec![
+            row!(Some("1"), Some("1")),
+            row!(Some("2"), Some("1.5")),
+            row!(Some("3"), Some("Infinity")),
+            row!(Some("4"), Some("Infinity")),
+        ]
+    );
+    // regr_sxx cum: 0, 0.5, NaN, NaN.
+    assert_eq!(
+        text_rows(
+            &engine,
+            &format!("SELECT id, regr_sxx(y, x) {cum} FROM e ORDER BY id")
+        ),
+        vec![
+            row!(Some("1"), Some("0")),
+            row!(Some("2"), Some("0.5")),
+            row!(Some("3"), Some("NaN")),
+            row!(Some("4"), Some("NaN")),
+        ]
+    );
+    // One-pair slope: NULL, NULL, NaN (Sxx is NaN, not 0), NULL
+    // (Sxx is 0 for the finite x of row 4).
+    assert_eq!(
+        text_rows(
+            &engine,
+            &format!("SELECT id, regr_slope(y, x) {one} FROM e ORDER BY id")
+        ),
+        vec![
+            row!(Some("1"), None),
+            row!(Some("2"), None),
+            row!(Some("3"), Some("NaN")),
+            row!(Some("4"), None),
+        ]
+    );
+    // One-pair r2: NULL, NULL, 1 (Syy = 0 while Sxx is NaN), NULL.
+    assert_eq!(
+        text_rows(
+            &engine,
+            &format!("SELECT id, regr_r2(y, x) {one} FROM e ORDER BY id")
+        ),
+        vec![
+            row!(Some("1"), None),
+            row!(Some("2"), None),
+            row!(Some("3"), Some("1")),
+            row!(Some("4"), None),
+        ]
+    );
+    // One-pair corr: NULL everywhere (a zero centered sum on one side).
+    assert_eq!(
+        text_rows(
+            &engine,
+            &format!("SELECT id, corr(y, x) {one} FROM e ORDER BY id")
+        ),
+        vec![
+            row!(Some("1"), None),
+            row!(Some("2"), None),
+            row!(Some("3"), None),
+            row!(Some("4"), None),
+        ]
+    );
+    // One-pair covar_pop: 0, 0, NaN, NaN. covar_samp: NULL (N < 2).
+    assert_eq!(
+        text_rows(
+            &engine,
+            &format!(
+                "SELECT id, covar_pop(y, x) {one}, covar_samp(y, x) {one} \
+                 FROM e ORDER BY id"
+            )
+        ),
+        vec![
+            row!(Some("1"), Some("0"), None),
+            row!(Some("2"), Some("0"), None),
+            row!(Some("3"), Some("NaN"), None),
+            row!(Some("4"), Some("NaN"), None),
+        ]
+    );
+    // Cumulative corr/covar/regr_slope/regr_r2/regr_sxy/regr_syy:
+    // NaN from the first non-finite pair onwards.
+    for (label, expr) in [
+        ("corr", "corr(y, x)"),
+        ("covar_pop", "covar_pop(y, x)"),
+        ("regr_slope", "regr_slope(y, x)"),
+        ("regr_intercept", "regr_intercept(y, x)"),
+        ("regr_r2", "regr_r2(y, x)"),
+        ("regr_sxy", "regr_sxy(y, x)"),
+        ("regr_syy", "regr_syy(y, x)"),
+    ] {
+        let rows = text_rows(
+            &engine,
+            &format!("SELECT id, {expr} {cum} FROM e ORDER BY id"),
+        );
+        if label == "regr_syy" {
+            // y is finite through row 3 (Syy = 8); -Infinity joins at row 4.
+            assert_eq!(rows[2][1].as_deref(), Some("8"), "{label} row 3");
+        } else {
+            assert_eq!(rows[2][1].as_deref(), Some("NaN"), "{label} row 3");
+        }
+        assert_eq!(rows[3][1].as_deref(), Some("NaN"), "{label} row 4");
+    }
+    // Both infinities in x cancel to a NaN mean.
+    assert_eq!(
+        text_rows(
+            &engine,
+            "SELECT regr_avgx(y, x) OVER (ORDER BY id ROWS BETWEEN \
+             UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING) FROM \
+             (SELECT 1 AS id, 'Infinity'::DOUBLE AS x, 1.0 AS y \
+              UNION ALL SELECT 2, '-Infinity'::DOUBLE, 2.0) s ORDER BY id",
+        ),
+        vec![row!(Some("NaN")), row!(Some("NaN"))]
+    );
+    // regr_count counts pairs including non-finite ones.
+    assert_eq!(
+        text_rows(
+            &engine,
+            &format!("SELECT id, regr_count(y, x) {cum} FROM e ORDER BY id")
+        ),
+        vec![
+            row!(Some("1"), Some("1")),
+            row!(Some("2"), Some("2")),
+            row!(Some("3"), Some("3")),
+            row!(Some("4"), Some("4")),
+        ]
+    );
+}
+
+#[test]
+fn two_operand_window_exclude_and_groups_frames() {
+    let engine = Engine::in_memory();
+    build(&engine);
+    // EXCLUDE CURRENT ROW over the whole partition: corr of the
+    // other four rows; PG agrees (row 5's NULL a contributes no pair
+    // in any case, and excluding the current row from row 4 leaves
+    // (10,2),(9,0),(8,2)).
+    assert_eq!(
+        text_rows(
+            &engine,
+            "SELECT id, corr(a, b) OVER (ORDER BY id ROWS BETWEEN \
+             UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING \
+             EXCLUDE CURRENT ROW) FROM p ORDER BY id"
+        ),
+        vec![
+            row!(Some("1"), Some("-0.9285714285714285")),
+            row!(Some("2"), Some("-0.8660254037844385")),
+            row!(Some("3"), Some("-0.5765566601970552")),
+            row!(Some("4"), Some("0")),
+            row!(Some("5"), Some("-0.581675050747111")),
+        ]
+    );
+    // EXCLUDE NO OTHERS is the plain frame.
+    assert_eq!(
+        text_rows(
+            &engine,
+            "SELECT id, regr_count(a, b) OVER (ORDER BY id ROWS BETWEEN \
+             UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING \
+             EXCLUDE NO OTHERS) FROM p ORDER BY id"
+        ),
+        vec![
+            row!(Some("1"), Some("4")),
+            row!(Some("2"), Some("4")),
+            row!(Some("3"), Some("4")),
+            row!(Some("4"), Some("4")),
+            row!(Some("5"), Some("4")),
+        ]
+    );
+    // EXCLUDE GROUP with ties on id: each peer group is the row
+    // itself (id is unique), so this matches EXCLUDE CURRENT ROW.
+    assert_eq!(
+        text_rows(
+            &engine,
+            "SELECT id, covar_pop(a, b) OVER (ORDER BY id ROWS BETWEEN \
+             UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING \
+             EXCLUDE GROUP) FROM p ORDER BY id"
+        ),
+        vec![
+            row!(Some("1"), Some("-1.4444444444444446")),
+            row!(Some("2"), Some("-0.6666666666666666")),
+            row!(Some("3"), Some("-1.2222222222222223")),
+            row!(Some("4"), Some("0")),
+            row!(Some("5"), Some("-0.9375")),
+        ]
+    );
+    // EXCLUDE TIES keeps the current row: with unique ids it is the
+    // plain frame.
+    assert_eq!(
+        text_rows(
+            &engine,
+            "SELECT id, corr(a, b) OVER (ORDER BY id ROWS BETWEEN \
+             UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING \
+             EXCLUDE TIES) FROM p ORDER BY id"
+        ),
+        vec![
+            row!(Some("1"), Some("-0.581675050747111")),
+            row!(Some("2"), Some("-0.581675050747111")),
+            row!(Some("3"), Some("-0.581675050747111")),
+            row!(Some("4"), Some("-0.581675050747111")),
+            row!(Some("5"), Some("-0.581675050747111")),
+        ]
+    );
+    // GROUPS frames are supported (peer groups by id = rows here):
+    // sum over the group window matches ROWS on unique keys.
+    assert_eq!(
+        text_rows(
+            &engine,
+            "SELECT id, sum(b) OVER (ORDER BY id GROUPS BETWEEN \
+             1 PRECEDING AND 1 FOLLOWING) FROM \
+             (SELECT 1 AS id, 1.0 AS b UNION ALL SELECT 2, 2.0 \
+              UNION ALL SELECT 3, 3.0 UNION ALL SELECT 4, 1.0) s \
+             ORDER BY id"
+        ),
+        vec![
+            row!(Some("1"), Some("3.0")),
+            row!(Some("2"), Some("6.0")),
+            row!(Some("3"), Some("6.0")),
+            row!(Some("4"), Some("4.0")),
+        ]
+    );
+}

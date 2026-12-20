@@ -38366,16 +38366,23 @@ fn compute_window_columns_generic(
                         ) => {
                             // Two-operand window aggregates over shifted
                             // prefix sums, the pair kernel shaped like
-                            // the stddev arm above and finalizing with
-                            // the same formulas as the scalar
-                            // `corr/covar_*` (`financial.rs` Moment) and
-                            // `regr_*` (`ext_agg.rs`) aggregates: pairs
-                            // with a NULL operand on either side are
-                            // skipped, a non-finite operand in the frame
-                            // makes the statistic NaN (per-variable for
-                            // avgx/avgy/sxx/syy, both variables for the
-                            // cross statistics), and `regr_count` counts
-                            // the pairs (0 on an empty frame).
+                            // the stddev arm above. Pairs with a NULL
+                            // operand on either side are skipped, and
+                            // `regr_count` counts the pairs (0 on an
+                            // empty frame). Non-finite operands follow
+                            // PostgreSQL's float8 transition/final
+                            // functions per statistic (verified against
+                            // a PG 18.7 oracle): the centered sums
+                            // Sxx/Syy become NaN when their own variable
+                            // is non-finite in the frame, Sxy becomes
+                            // NaN when either variable is, the means
+                            // avgx/avgy keep the sign of an infinity
+                            // (NaN when both signs or a NaN appear),
+                            // and the guards (`Sxx = 0`, `Syy = 0`)
+                            // are applied to those centered sums before
+                            // any division, so e.g. a one-pair frame
+                            // with x = Infinity gives corr NULL (Syy = 0),
+                            // slope NaN (Sxx = NaN), r2 1.0 (Syy = 0).
                             let num_at = |v: &Value| -> Option<f64> {
                                 match v {
                                     Value::Float(f) => Some(*f),
@@ -38419,10 +38426,16 @@ fn compute_window_columns_generic(
                             let mut cnt_y = vec![0u64; m + 1];
                             let mut nfin_x = vec![0u64; m + 1];
                             let mut nfin_y = vec![0u64; m + 1];
+                            // Per-variable non-finite detail (NaN count
+                            // and signed infinity sum: (#pos - #neg)),
+                            // so the means can tell +Inf / -Inf / NaN
+                            // apart inside a frame from prefix diffs.
+                            let mut nan_x = vec![0u64; m + 1];
+                            let mut nan_y = vec![0u64; m + 1];
+                            let mut sinf_x = vec![0i64; m + 1];
+                            let mut sinf_y = vec![0i64; m + 1];
                             let mut sx_b = vec![0f64; m + 1];
                             let mut sy_b = vec![0f64; m + 1];
-                            let mut sxx_b = vec![0f64; m + 1];
-                            let mut syy_b = vec![0f64; m + 1];
                             let mut sxy_b = vec![0f64; m + 1];
                             let mut sx_x = vec![0f64; m + 1];
                             let mut sxx_x = vec![0f64; m + 1];
@@ -38438,10 +38451,12 @@ fn compute_window_columns_generic(
                                 cnt_y[i + 1] = cnt_y[i];
                                 nfin_x[i + 1] = nfin_x[i];
                                 nfin_y[i + 1] = nfin_y[i];
+                                nan_x[i + 1] = nan_x[i];
+                                nan_y[i + 1] = nan_y[i];
+                                sinf_x[i + 1] = sinf_x[i];
+                                sinf_y[i + 1] = sinf_y[i];
                                 sx_b[i + 1] = sx_b[i];
                                 sy_b[i + 1] = sy_b[i];
-                                sxx_b[i + 1] = sxx_b[i];
-                                syy_b[i + 1] = syy_b[i];
                                 sxy_b[i + 1] = sxy_b[i];
                                 sx_x[i + 1] = sx_x[i];
                                 sxx_x[i + 1] = sxx_x[i];
@@ -38457,6 +38472,13 @@ fn compute_window_columns_generic(
                                         sxx_x[i + 1] += dx * dx;
                                     } else {
                                         nfin_x[i + 1] += 1;
+                                        if x.is_nan() {
+                                            nan_x[i + 1] += 1;
+                                        } else if x > 0.0 {
+                                            sinf_x[i + 1] += 1;
+                                        } else {
+                                            sinf_x[i + 1] -= 1;
+                                        }
                                     }
                                     if y.is_finite() {
                                         let dy = y - shift_y;
@@ -38465,6 +38487,13 @@ fn compute_window_columns_generic(
                                         syy_y[i + 1] += dy * dy;
                                     } else {
                                         nfin_y[i + 1] += 1;
+                                        if y.is_nan() {
+                                            nan_y[i + 1] += 1;
+                                        } else if y > 0.0 {
+                                            sinf_y[i + 1] += 1;
+                                        } else {
+                                            sinf_y[i + 1] -= 1;
+                                        }
                                     }
                                     if x.is_finite() && y.is_finite() {
                                         let dx = x - shift_x;
@@ -38472,8 +38501,6 @@ fn compute_window_columns_generic(
                                         cnt_both[i + 1] += 1;
                                         sx_b[i + 1] += dx;
                                         sy_b[i + 1] += dy;
-                                        sxx_b[i + 1] += dx * dx;
-                                        syy_b[i + 1] += dy * dy;
                                         sxy_b[i + 1] += dx * dy;
                                     }
                                 }
@@ -38487,162 +38514,266 @@ fn compute_window_columns_generic(
                                 }
                             };
                             let is_regr_count = matches!(func, AggFunc::Ext(ExtAggFunc::RegrCount));
+                            // Frame quantities are prefix differences over
+                            // [l, r]; an EXCLUDE clause removes one peer
+                            // interval (two for EXCLUDE TIES, which keeps
+                            // the current row), so every quantity below is
+                            // diff(l, r) minus the excluded interval diffs.
+                            let qu = |arr: &[u64],
+                                      l: usize,
+                                      r: usize,
+                                      s1: Option<(usize, usize)>,
+                                      s2: Option<(usize, usize)>|
+                             -> u64 {
+                                let mut v = arr[r + 1] - arr[l];
+                                if let Some((a, b)) = s1 {
+                                    v -= arr[b + 1] - arr[a];
+                                }
+                                if let Some((a, b)) = s2 {
+                                    v -= arr[b + 1] - arr[a];
+                                }
+                                v
+                            };
+                            let qi = |arr: &[i64],
+                                      l: usize,
+                                      r: usize,
+                                      s1: Option<(usize, usize)>,
+                                      s2: Option<(usize, usize)>|
+                             -> i64 {
+                                let mut v = arr[r + 1] - arr[l];
+                                if let Some((a, b)) = s1 {
+                                    v -= arr[b + 1] - arr[a];
+                                }
+                                if let Some((a, b)) = s2 {
+                                    v -= arr[b + 1] - arr[a];
+                                }
+                                v
+                            };
+                            let qf = |arr: &[f64],
+                                      l: usize,
+                                      r: usize,
+                                      s1: Option<(usize, usize)>,
+                                      s2: Option<(usize, usize)>|
+                             -> f64 {
+                                let mut v = arr[r + 1] - arr[l];
+                                if let Some((a, b)) = s1 {
+                                    v -= arr[b + 1] - arr[a];
+                                }
+                                if let Some((a, b)) = s2 {
+                                    v -= arr[b + 1] - arr[a];
+                                }
+                                v
+                            };
                             for (pos, &row) in sorted.iter().enumerate() {
                                 if pos & (CHUNK_ROWS - 1) == 0 {
                                     check_token(cancel)?;
                                 }
                                 result[row] = match frame_range(pos) {
                                     Some((l, r)) => {
-                                        let np = cnt_pair[r + 1] - cnt_pair[l];
-                                        let nb = cnt_both[r + 1] - cnt_both[l];
-                                        let nx = cnt_x[r + 1] - cnt_x[l];
-                                        let ny = cnt_y[r + 1] - cnt_y[l];
-                                        let xnf = nfin_x[r + 1] > nfin_x[l];
-                                        let ynf = nfin_y[r + 1] > nfin_y[l];
+                                        // Excluded interval(s) for an
+                                        // EXCLUDE clause, intersected with
+                                        // the frame [l, r].
+                                        let (sub1, sub2) = match exclude_mode {
+                                            WindowExclude::None => (None, None),
+                                            WindowExclude::CurrentRow => {
+                                                if l <= pos && pos <= r {
+                                                    (Some((pos, pos)), None)
+                                                } else {
+                                                    (None, None)
+                                                }
+                                            }
+                                            WindowExclude::Group => {
+                                                let ps =
+                                                    peer_start.get(pos).copied().unwrap_or(pos);
+                                                let pe = peer_end.get(pos).copied().unwrap_or(pos);
+                                                let a = ps.max(l);
+                                                let b = pe.min(r);
+                                                if a <= b {
+                                                    (Some((a, b)), None)
+                                                } else {
+                                                    (None, None)
+                                                }
+                                            }
+                                            WindowExclude::Ties => {
+                                                let ps =
+                                                    peer_start.get(pos).copied().unwrap_or(pos);
+                                                let pe = peer_end.get(pos).copied().unwrap_or(pos);
+                                                let a = ps.max(l);
+                                                let b = pe.min(r);
+                                                if a > b {
+                                                    (None, None)
+                                                } else if a <= pos && pos <= b {
+                                                    let left = if a < pos {
+                                                        Some((a, pos - 1))
+                                                    } else {
+                                                        None
+                                                    };
+                                                    let right = if pos < b {
+                                                        Some((pos + 1, b))
+                                                    } else {
+                                                        None
+                                                    };
+                                                    (left, right)
+                                                } else {
+                                                    (Some((a, b)), None)
+                                                }
+                                            }
+                                        };
+                                        let np = qu(&cnt_pair, l, r, sub1, sub2);
+                                        let nb = qu(&cnt_both, l, r, sub1, sub2);
+                                        let nx = qu(&cnt_x, l, r, sub1, sub2);
+                                        let ny = qu(&cnt_y, l, r, sub1, sub2);
+                                        let nfx = qu(&nfin_x, l, r, sub1, sub2);
+                                        let nfy = qu(&nfin_y, l, r, sub1, sub2);
                                         if is_regr_count {
                                             Value::Long(np as i64)
                                         } else if np == 0 {
                                             Value::Null
                                         } else {
-                                            let ssx = sx_b[r + 1] - sx_b[l];
-                                            let ssy = sy_b[r + 1] - sy_b[l];
-                                            let ssxx = sxx_b[r + 1] - sxx_b[l];
-                                            let ssyy = syy_b[r + 1] - syy_b[l];
-                                            let ssxy = sxy_b[r + 1] - sxy_b[l];
-                                            let cxx_b =
-                                                if nb > 0 { centered(ssxx, ssx, nb) } else { 0.0 };
-                                            let cyy_b =
-                                                if nb > 0 { centered(ssyy, ssy, nb) } else { 0.0 };
+                                            let ssx = qf(&sx_b, l, r, sub1, sub2);
+                                            let ssy = qf(&sy_b, l, r, sub1, sub2);
+                                            let ssxy = qf(&sxy_b, l, r, sub1, sub2);
+                                            let sx_x_d = qf(&sx_x, l, r, sub1, sub2);
+                                            let sxx_x_d = qf(&sxx_x, l, r, sub1, sub2);
+                                            let sy_y_d = qf(&sy_y, l, r, sub1, sub2);
+                                            let syy_y_d = qf(&syy_y, l, r, sub1, sub2);
                                             let cxy_b = if nb > 0 {
                                                 ssxy - ssx * ssy / nb as f64
                                             } else {
                                                 0.0
                                             };
+                                            // PostgreSQL centered sums over
+                                            // ALL pairs: a variable that is
+                                            // non-finite anywhere in the
+                                            // frame has a NaN centered sum,
+                                            // and the cross sum is NaN when
+                                            // either variable is non-finite.
+                                            let cxx_pg = if nfx > 0 {
+                                                f64::NAN
+                                            } else {
+                                                centered(sxx_x_d, sx_x_d, nx)
+                                            };
+                                            let cyy_pg = if nfy > 0 {
+                                                f64::NAN
+                                            } else {
+                                                centered(syy_y_d, sy_y_d, ny)
+                                            };
+                                            let cxy_pg =
+                                                if nfx > 0 || nfy > 0 { f64::NAN } else { cxy_b };
+                                            // Means over all pairs: NaN
+                                            // poisons, opposite infinities
+                                            // cancel to NaN, a single sign
+                                            // of infinity wins.
+                                            let mean_pg = |nf: u64,
+                                                           nn: u64,
+                                                           si: i64,
+                                                           shift: f64,
+                                                           s_d: f64,
+                                                           nfin_cnt: u64|
+                                             -> f64 {
+                                                if nn > 0 {
+                                                    f64::NAN
+                                                } else {
+                                                    let total_inf = nfin_cnt as i64 - nn as i64;
+                                                    let npos = (total_inf + si) / 2;
+                                                    let nneg = (total_inf - si) / 2;
+                                                    if npos > 0 && nneg > 0 {
+                                                        f64::NAN
+                                                    } else if npos > 0 {
+                                                        f64::INFINITY
+                                                    } else if nneg > 0 {
+                                                        f64::NEG_INFINITY
+                                                    } else {
+                                                        shift + s_d / nf as f64
+                                                    }
+                                                }
+                                            };
+                                            let xnan = qu(&nan_x, l, r, sub1, sub2);
+                                            let ynan = qu(&nan_y, l, r, sub1, sub2);
+                                            let xsinf = qi(&sinf_x, l, r, sub1, sub2);
+                                            let ysinf = qi(&sinf_y, l, r, sub1, sub2);
+                                            let avgx_pg =
+                                                mean_pg(nx, xnan, xsinf, shift_x, sx_x_d, nfx);
+                                            let avgy_pg =
+                                                mean_pg(ny, ynan, ysinf, shift_y, sy_y_d, nfy);
                                             match func {
                                                 AggFunc::Corr => {
-                                                    if xnf || ynf {
-                                                        Value::Float(f64::NAN)
-                                                    } else if nb < 2 {
+                                                    if cxx_pg == 0.0 || cyy_pg == 0.0 {
                                                         Value::Null
                                                     } else {
-                                                        let prod = cxx_b * cyy_b;
+                                                        let prod = cxx_pg * cyy_pg;
                                                         let denom = if prod.is_finite() {
                                                             prod.max(0.0).sqrt()
                                                         } else {
                                                             prod.sqrt()
                                                         };
-                                                        if denom == 0.0 {
-                                                            Value::Null
+                                                        let c = cxy_pg / denom;
+                                                        Value::Float(if c.is_finite() {
+                                                            c.clamp(-1.0, 1.0)
                                                         } else {
-                                                            let c = cxy_b / denom;
-                                                            Value::Float(if c.is_finite() {
-                                                                c.clamp(-1.0, 1.0)
-                                                            } else {
-                                                                c
-                                                            })
-                                                        }
+                                                            c
+                                                        })
                                                     }
                                                 }
                                                 AggFunc::CovarPop => {
-                                                    if xnf || ynf {
-                                                        Value::Float(f64::NAN)
-                                                    } else {
-                                                        Value::Float(cxy_b / nb as f64)
-                                                    }
+                                                    Value::Float(cxy_pg / np as f64)
                                                 }
                                                 AggFunc::CovarSamp => {
-                                                    if xnf || ynf {
-                                                        Value::Float(f64::NAN)
-                                                    } else if nb < 2 {
+                                                    if np < 2 {
                                                         Value::Null
                                                     } else {
-                                                        Value::Float(cxy_b / (nb - 1) as f64)
+                                                        Value::Float(cxy_pg / (np - 1) as f64)
                                                     }
                                                 }
                                                 AggFunc::Ext(ExtAggFunc::RegrAvgx) => {
-                                                    if xnf {
-                                                        Value::Float(f64::NAN)
-                                                    } else {
-                                                        Value::Float(
-                                                            shift_x
-                                                                + (sx_x[r + 1] - sx_x[l])
-                                                                    / nx as f64,
-                                                        )
-                                                    }
+                                                    Value::Float(avgx_pg)
                                                 }
                                                 AggFunc::Ext(ExtAggFunc::RegrAvgy) => {
-                                                    if ynf {
-                                                        Value::Float(f64::NAN)
-                                                    } else {
-                                                        Value::Float(
-                                                            shift_y
-                                                                + (sy_y[r + 1] - sy_y[l])
-                                                                    / ny as f64,
-                                                        )
-                                                    }
+                                                    Value::Float(avgy_pg)
                                                 }
                                                 AggFunc::Ext(ExtAggFunc::RegrSxx) => {
-                                                    if xnf {
-                                                        Value::Float(f64::NAN)
-                                                    } else {
-                                                        Value::Float(centered(
-                                                            sxx_x[r + 1] - sxx_x[l],
-                                                            sx_x[r + 1] - sx_x[l],
-                                                            nx,
-                                                        ))
-                                                    }
+                                                    Value::Float(cxx_pg)
                                                 }
                                                 AggFunc::Ext(ExtAggFunc::RegrSyy) => {
-                                                    if ynf {
-                                                        Value::Float(f64::NAN)
-                                                    } else {
-                                                        Value::Float(centered(
-                                                            syy_y[r + 1] - syy_y[l],
-                                                            sy_y[r + 1] - sy_y[l],
-                                                            ny,
-                                                        ))
-                                                    }
+                                                    Value::Float(cyy_pg)
                                                 }
                                                 AggFunc::Ext(ExtAggFunc::RegrSxy) => {
-                                                    if xnf || ynf {
-                                                        Value::Float(f64::NAN)
-                                                    } else {
-                                                        Value::Float(cxy_b)
-                                                    }
+                                                    Value::Float(cxy_pg)
                                                 }
                                                 AggFunc::Ext(
                                                     ExtAggFunc::RegrSlope
                                                     | ExtAggFunc::RegrIntercept,
                                                 ) => {
-                                                    if xnf || ynf {
-                                                        Value::Float(f64::NAN)
-                                                    } else if nb < 2 || cxx_b == 0.0 {
+                                                    if cxx_pg == 0.0 {
                                                         Value::Null
                                                     } else {
-                                                        let slope = cxy_b / cxx_b;
+                                                        let slope = cxy_pg / cxx_pg;
                                                         let v = if matches!(
                                                             func,
                                                             AggFunc::Ext(ExtAggFunc::RegrSlope)
                                                         ) {
                                                             slope
                                                         } else {
-                                                            (shift_y + ssy / nb as f64)
-                                                                - slope
-                                                                    * (shift_x + ssx / nb as f64)
+                                                            avgy_pg - slope * avgx_pg
                                                         };
                                                         Value::Float(v)
                                                     }
                                                 }
                                                 AggFunc::Ext(ExtAggFunc::RegrR2) => {
-                                                    if xnf || ynf {
-                                                        Value::Float(f64::NAN)
-                                                    } else if nb < 2 || cxx_b == 0.0 {
+                                                    if cxx_pg == 0.0 {
                                                         Value::Null
-                                                    } else if cyy_b == 0.0 {
+                                                    } else if cyy_pg == 0.0 {
                                                         Value::Float(1.0)
                                                     } else {
-                                                        let rr = cxy_b / (cxx_b * cyy_b).sqrt();
-                                                        Value::Float(rr.clamp(-1.0, 1.0).powi(2))
+                                                        let rr = cxy_pg / (cxx_pg * cyy_pg).sqrt();
+                                                        Value::Float(
+                                                            (if rr.is_finite() {
+                                                                rr.clamp(-1.0, 1.0)
+                                                            } else {
+                                                                rr
+                                                            })
+                                                            .powi(2),
+                                                        )
                                                     }
                                                 }
                                                 _ => Value::Null,
