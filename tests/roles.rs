@@ -355,6 +355,57 @@ fn discard_all_restores_login_identity() {
     assert_eq!(rows[0][1].as_deref(), Some("esuyo"), "{rows:?}");
 }
 
+/// #176 (embedded path): `set_config` values are keyed by session
+/// id. Two embedded sessions interleaved on one engine/thread see
+/// only their own values; `DISCARD ALL` (embedded `stmt_discard`)
+/// and generic `RESET` clear them; the transaction-local form
+/// reverts on ROLLBACK.
+#[test]
+fn set_config_per_session_embedded() {
+    let e = seeded();
+    let (sa, sb) = (176_410u64, 176_411u64);
+    let cur = |e: &Engine, sid: u64| -> Option<String> {
+        let r = e
+            .execute_in_session("SELECT current_setting('sess176.emb', true)", sid)
+            .unwrap();
+        rows_text(&r)[0][0].clone()
+    };
+    e.execute_in_session("SELECT set_config('sess176.emb', 'AAA', false)", sa)
+        .unwrap();
+    assert_eq!(cur(&e, sb), None, "session B must not see A's set_config");
+    e.execute_in_session("SELECT set_config('sess176.emb', 'BBB', false)", sb)
+        .unwrap();
+    assert_eq!(cur(&e, sa).as_deref(), Some("AAA"));
+    assert_eq!(cur(&e, sb).as_deref(), Some("BBB"));
+
+    // Embedded DISCARD ALL clears only that session's values
+    // (custom dotted GUCs stay defined at "", as in PostgreSQL).
+    e.execute_in_session("DISCARD ALL", sa).unwrap();
+    assert_eq!(cur(&e, sa).as_deref(), Some(""));
+    assert_eq!(cur(&e, sb).as_deref(), Some("BBB"));
+
+    // Generic embedded RESET name / RESET ALL.
+    e.execute_in_session("SELECT set_config('sess176.emb', 'AAA2', false)", sa)
+        .unwrap();
+    e.execute_in_session("RESET sess176.emb", sa).unwrap();
+    assert_eq!(cur(&e, sa).as_deref(), Some(""));
+    e.execute_in_session("RESET ALL", sb).unwrap();
+    assert_eq!(cur(&e, sb).as_deref(), Some(""));
+
+    // Negative control: a value set by the session stays visible to
+    // that session's later statements. (Embedded SQL BEGIN does not
+    // open an explicit transaction — only the wire layer drives
+    // `explicit_tx_begin` — so tx-local rollback is covered by the
+    // wire test in `pg_protocol`.)
+    e.execute_in_session("SELECT set_config('sess176.emb', 'SESS', false)", sa)
+        .unwrap();
+    assert_eq!(cur(&e, sa).as_deref(), Some("SESS"));
+
+    // SHOW (embedded) sees the session value.
+    let r = e.execute_in_session("SHOW sess176.emb", sa).unwrap();
+    assert_eq!(rows_text(&r)[0][0].as_deref(), Some("SESS"));
+}
+
 /// Reconciliation of the frozen `is_superuser` GUC with the
 /// identity reset paths: `DISCARD ALL` /
 /// `SET SESSION AUTHORIZATION DEFAULT` /

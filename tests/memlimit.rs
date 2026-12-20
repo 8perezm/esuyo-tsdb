@@ -687,6 +687,62 @@ mod wire {
         );
     }
 
+    /// #171: `set_config('esuyo_query_memory_limit', ...)` compares
+    /// against the OPERATOR ceiling, not the session's current
+    /// (possibly lowered) statement guard. Raising back up to a
+    /// value still at or below the operator limit is allowed;
+    /// anything above it (or `0`) is 42501.
+    #[tokio::test]
+    async fn set_config_memory_limit_compares_against_operator_ceiling() {
+        let (addr, _server) = setup_roles(100_000, 0).await;
+        let plain = connect_as(addr, "plain").await;
+
+        plain
+            .simple_query("SET esuyo_query_memory_limit = '50000'")
+            .await
+            .expect("plain may lower");
+        assert_eq!(show_limit(&plain).await, "50000");
+
+        // 80000 is above the current 50000 guard but below the
+        // 100000 operator ceiling: must be allowed (#171).
+        plain
+            .simple_query("SELECT set_config('esuyo_query_memory_limit', '80000', false)")
+            .await
+            .expect("set_config up to the operator ceiling must succeed");
+        assert_eq!(show_limit(&plain).await, "80000");
+        let rows = plain
+            .query("SELECT current_setting('esuyo_query_memory_limit')", &[])
+            .await
+            .expect("current_setting");
+        assert_eq!(rows[0].get::<_, String>(0), "80000");
+
+        // Above the operator ceiling (and disabling) stay refused.
+        let (code, msg) = err_code_msg(
+            &plain,
+            "SELECT set_config('esuyo_query_memory_limit', '200000', false)",
+        )
+        .await;
+        assert_eq!(code.as_deref(), Some("42501"), "above ceiling: {msg}");
+        let (code, msg) = err_code_msg(
+            &plain,
+            "SELECT set_config('esuyo_query_memory_limit', '0', false)",
+        )
+        .await;
+        assert_eq!(code.as_deref(), Some("42501"), "disable: {msg}");
+        assert_eq!(
+            show_limit(&plain).await,
+            "80000",
+            "refusals leave the value unchanged"
+        );
+
+        // RESET forgets the set_config value as well (#176 store).
+        plain
+            .simple_query("RESET esuyo_query_memory_limit")
+            .await
+            .expect("reset");
+        assert_eq!(show_limit(&plain).await, "100000");
+    }
+
     #[tokio::test]
     async fn superuser_may_raise_and_set_role_plain_is_gated() {
         let (addr, _server) = setup_roles(100_000, 0).await;

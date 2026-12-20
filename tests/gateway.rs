@@ -2282,6 +2282,79 @@ async fn close_deallocate_discard_reprepare_no_e26000() {
     cluster.proxy.shutdown().await;
 }
 
+/// #176 through the gateway: a literal
+/// `SELECT set_config('name', 'value', false)` is session state —
+/// visible to the same gateway client afterwards, invisible to a
+/// second client, and forgotten after `DISCARD ALL` through the
+/// gateway (the backend session is reset, never shared).
+#[tokio::test(flavor = "multi_thread")]
+async fn set_config_through_gateway_is_client_private_and_discarded() {
+    let cluster = Cluster3::start().await;
+    let gw = start(gw_config(&cluster, AuthMode::Trust, None, 1000))
+        .await
+        .expect("gateway");
+    let addr = gw.local_addr();
+
+    async fn simple_value(raw: &mut RawClient, sql: &str) -> Option<String> {
+        let msgs = raw.roundtrip(&[query_frame(sql)]).await;
+        assert!(error_code(&msgs).is_none(), "{sql}: {msgs:?}");
+        let rows = data_rows(&msgs);
+        rows.first().and_then(|r| r.first().cloned()).flatten()
+    }
+
+    let mut raw = RawClient::connect(addr).await;
+    raw_set_consistency(&mut raw, "leader").await;
+    assert_eq!(
+        simple_value(&mut raw, "SELECT set_config('sess176.gw', 'GWVAL', false)")
+            .await
+            .as_deref(),
+        Some("GWVAL")
+    );
+    assert_eq!(
+        simple_value(&mut raw, "SELECT current_setting('sess176.gw', true)")
+            .await
+            .as_deref(),
+        Some("GWVAL"),
+        "same client reads its set_config value back"
+    );
+
+    // A second gateway client must not see the first client's value.
+    let mut raw2 = RawClient::connect(addr).await;
+    raw_set_consistency(&mut raw2, "leader").await;
+    assert_eq!(
+        simple_value(&mut raw2, "SELECT current_setting('sess176.gw', true)").await,
+        None,
+        "second client must not see the first client's set_config"
+    );
+
+    // DISCARD ALL through the gateway forgets it for that client,
+    // and the client can set a fresh value afterwards.
+    let msgs = raw.roundtrip(&[query_frame("DISCARD ALL")]).await;
+    assert!(error_code(&msgs).is_none(), "discard: {msgs:?}");
+    assert_eq!(
+        simple_value(&mut raw, "SELECT current_setting('sess176.gw', true)")
+            .await
+            .as_deref(),
+        Some(""),
+        "DISCARD ALL through the gateway forgets set_config values (custom GUC back to boot '')"
+    );
+    assert_eq!(
+        simple_value(&mut raw, "SELECT set_config('sess176.gw', 'BACK', false)")
+            .await
+            .as_deref(),
+        Some("BACK")
+    );
+    assert_eq!(
+        simple_value(&mut raw, "SELECT current_setting('sess176.gw', true)")
+            .await
+            .as_deref(),
+        Some("BACK")
+    );
+
+    gw.shutdown().await;
+    cluster.proxy.shutdown().await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn failed_parse_not_recorded_as_present_no_e26000() {
     // A Parse the backend rejects must not be recorded as present

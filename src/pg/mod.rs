@@ -4813,10 +4813,19 @@ fn resolve_statement_timeout(
     inner: &ServerInner,
     session: &Arc<std::sync::Mutex<SessionState>>,
 ) -> u64 {
-    let raw = lock_session(session)
-        .params
-        .get("statement_timeout")
-        .cloned();
+    let (raw, sid) = {
+        let guard = lock_session(session);
+        (
+            guard.params.get("statement_timeout").cloned(),
+            guard.seq_session_id,
+        )
+    };
+    // A `set_config('statement_timeout', ...)` lands in the session
+    // GUC store (#176), not `params`; the store wins when present.
+    let raw = inner
+        .engine
+        .session_guc_get(sid, "statement_timeout")
+        .or(raw);
     match raw.as_deref().and_then(parse_statement_timeout_value) {
         Some(ms) => ms,
         None => inner.config.statement_timeout_ms,
@@ -5481,6 +5490,11 @@ fn resolve_query_memory_limit(
             guard.seq_session_id,
         )
     };
+    // `set_config(...)` writes land in the session GUC store (#176).
+    let raw = inner
+        .engine
+        .session_guc_get(sid, "esuyo_query_memory_limit")
+        .or(raw);
     let operator = inner.config.query_memory_limit_bytes;
     match raw.as_deref().and_then(crate::sql::mem_budget::parse_limit) {
         Some(v)
@@ -5509,6 +5523,11 @@ fn resolve_result_memory_limit(
             guard.seq_session_id,
         )
     };
+    // `set_config(...)` writes land in the session GUC store (#176).
+    let raw = inner
+        .engine
+        .session_guc_get(sid, "esuyo_result_memory_limit")
+        .or(raw);
     let operator = inner.config.result_memory_limit_bytes;
     match raw.as_deref().and_then(parse_result_memory_limit_value) {
         Some(v)
@@ -6875,6 +6894,18 @@ where
                     }
                 }
             }
+            // Mirror into the session GUC store (#176) so SHOW /
+            // current_setting / resolvers see one latest value.
+            {
+                let sid = lock_session(&session).seq_session_id;
+                for (name, value) in &report_pairs {
+                    if value.eq_ignore_ascii_case("DEFAULT") {
+                        inner.engine.session_guc_reset(sid, Some(name));
+                    } else {
+                        inner.engine.session_guc_set(sid, name, value, false);
+                    }
+                }
+            }
             feed_reported_params(client, &report_pairs).await;
             return Response::Execution(Tag::new("SET"));
         }
@@ -6946,6 +6977,18 @@ where
                     }
                 }
             }
+            // Mirror into the session GUC store as transaction-local
+            // values (#176; the store's tx hooks revert them).
+            {
+                let sid = lock_session(&session).seq_session_id;
+                for (name, value) in &report_pairs {
+                    if value.eq_ignore_ascii_case("DEFAULT") {
+                        inner.engine.session_guc_reset(sid, Some(name));
+                    } else {
+                        inner.engine.session_guc_set(sid, name, value, true);
+                    }
+                }
+            }
             feed_reported_params(client, &report_pairs).await;
             return Response::Execution(Tag::new("SET"));
         }
@@ -6959,12 +7002,15 @@ where
                 )));
             }
             let mut guard = lock_session(&session);
-            match name {
+            let sid = guard.seq_session_id;
+            match &name {
                 None => guard.params.clear(),
                 Some(n) => {
-                    guard.params.remove(&n);
+                    guard.params.remove(n);
                 }
             }
+            // Mirror into the session GUC store (#176).
+            inner.engine.session_guc_reset(sid, name.as_deref());
             return Response::Execution(Tag::new("RESET"));
         }
         SessionCmd::Show(name) => {
@@ -6981,8 +7027,13 @@ where
                 return text_query_response(vec![name], vec![vec![v.to_string()]], result_format);
             }
             let session_value = {
-                let guard = lock_session(&session);
-                guard.params.get(&name).cloned()
+                let (sid, param) = {
+                    let guard = lock_session(&session);
+                    (guard.seq_session_id, guard.params.get(&name).cloned())
+                };
+                // `set_config(...)` values live in the session GUC
+                // store (#176) and win over the params mirror.
+                inner.engine.session_guc_get(sid, &name).or(param)
             };
             let value = session_value
                 .or_else(|| {
@@ -7005,10 +7056,17 @@ where
             };
         }
         SessionCmd::ShowAll => {
-            let overrides = {
+            let mut overrides = {
                 let guard = lock_session(&session);
                 guard.params.clone()
             };
+            // Overlay the session GUC store (#176; set_config wins).
+            {
+                let sid = lock_session(&session).seq_session_id;
+                for (k, v) in inner.engine.session_guc_all(sid) {
+                    overrides.insert(k, v);
+                }
+            }
             let mut rows: Vec<Vec<String>> = Vec::new();
             let guc_sid = lock_session(&session).seq_session_id;
             for name in inner.all_setting_names() {
@@ -7026,6 +7084,19 @@ where
                         .unwrap_or_default()
                 };
                 rows.push(vec![name.to_string(), value, String::new()]);
+            }
+            // Custom (dotted) session values also appear, as in
+            // PostgreSQL's SHOW ALL (#176 store + params mirror).
+            {
+                let known = inner.all_setting_names();
+                let mut extras: Vec<(&String, &String)> = overrides
+                    .iter()
+                    .filter(|(k, _)| !known.contains(&k.as_str()))
+                    .collect();
+                extras.sort();
+                for (name, value) in extras {
+                    rows.push(vec![name.clone(), value.clone(), String::new()]);
+                }
             }
             return text_query_response(
                 vec![
@@ -7489,6 +7560,8 @@ where
     // engine call runs on a spawn_blocking thread, so the override is
     // installed inside the closure (thread-local) and dropped with it.
     let query_limit = resolve_query_memory_limit(inner, &session);
+    // Operator ceiling for set_config's SUSET check (#171).
+    let operator_limit = inner.config.query_memory_limit_bytes;
     // N4b: one currval namespace per pgwire connection (design §10.6).
     let seq_session_id = lock_session(&session).seq_session_id;
     let arming = arm_query_cancel(client, timeout_ms).await;
@@ -7519,6 +7592,8 @@ where
                     let _zone_guard = crate::sql::tz::enter_zone(&zone_name);
                     let _style_guard = crate::sql::tz::enter_interval_style(iv_style);
                     let _limit = crate::sql::mem_budget::LimitOverride::new(query_limit);
+                    let _operator_ceiling =
+                        crate::sql::session_guc::enter_operator_ceiling(operator_limit);
                     e.execute_params_typed_cancel_in_session(
                         &sql_owned,
                         &values,
@@ -7537,6 +7612,8 @@ where
                     let _zone_guard = crate::sql::tz::enter_zone(&zone_name);
                     let _style_guard = crate::sql::tz::enter_interval_style(iv_style);
                     let _limit = crate::sql::mem_budget::LimitOverride::new(query_limit);
+                    let _operator_ceiling =
+                        crate::sql::session_guc::enter_operator_ceiling(operator_limit);
                     e.execute_with_cancel_in_session(&sql_owned, tok, seq_session_id)
                 })
                 .await
@@ -9278,6 +9355,8 @@ where
     // engine default, so a session `SET esuyo_query_memory_limit`
     // (incl. bound-parameter payload charges) was invisible there.
     let query_limit = resolve_query_memory_limit(inner, &session);
+    // Operator ceiling for set_config's SUSET check (#171).
+    let operator_limit = inner.config.query_memory_limit_bytes;
     // The statement deadline starts when the execute entered the
     // pipeline, not at flush: arm with the remaining budget
     // (ZERO once exhausted, which fails the batch before it
@@ -9335,6 +9414,8 @@ where
                 match run_engine_blocking_typed(engine, token.clone(), move |e| {
                     let _zone_guard = crate::sql::tz::enter_zone(&zone_name);
                     let _limit = crate::sql::mem_budget::LimitOverride::new(query_limit);
+                    let _operator_ceiling =
+                        crate::sql::session_guc::enter_operator_ceiling(operator_limit);
                     e.execute_params_typed_cancel_in_session(
                         &sql_owned,
                         &set_owned,
@@ -9388,6 +9469,8 @@ where
             let handle = tokio::task::spawn_blocking(move || {
                 let _zone_guard = crate::sql::tz::enter_zone(&zone_name);
                 let _limit = crate::sql::mem_budget::LimitOverride::new(query_limit);
+                let _operator_ceiling =
+                    crate::sql::session_guc::enter_operator_ceiling(operator_limit);
                 crate::sql::exec::try_execute_insert_many(
                     &engine,
                     &sql_owned,

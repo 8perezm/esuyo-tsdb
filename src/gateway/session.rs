@@ -462,6 +462,85 @@ struct Session {
     read_only_role: bool,
 }
 
+/// Parse a whole-statement literal
+/// `SELECT set_config('name', 'value', false)` (#176 gateway replay).
+/// Returns the lower-cased name and the literal value; `None` for any
+/// other shape (non-literal arguments, `is_local = true`, extra
+/// expressions, invalid parameter name).
+fn parse_literal_set_config(sql: &str) -> Option<(String, String)> {
+    fn skip_ws(s: &str) -> &str {
+        s.trim_start()
+    }
+    fn take_word<'a>(s: &'a str, word: &str) -> Option<&'a str> {
+        let s = skip_ws(s);
+        let (head, tail) = s.split_at(word.len().min(s.len()));
+        if head.eq_ignore_ascii_case(word) {
+            Some(tail)
+        } else {
+            None
+        }
+    }
+    fn take_str(s: &str) -> Option<(String, &str)> {
+        let s = skip_ws(s);
+        let mut rest = s.strip_prefix('\'')?;
+        let mut out = String::new();
+        loop {
+            let i = rest.find('\'')?;
+            out.push_str(&rest[..i]);
+            let after = &rest[i + 1..];
+            if let Some(tail) = after.strip_prefix('\'') {
+                out.push('\'');
+                rest = tail;
+            } else {
+                return Some((out, after));
+            }
+        }
+    }
+    fn take_comma(s: &str) -> Option<&str> {
+        skip_ws(s).strip_prefix(',')
+    }
+    let s = take_word(sql, "select")?;
+    // `pg_catalog.set_config` / bare `set_config`, nothing between.
+    let s = skip_ws(s);
+    let s = s.strip_prefix("pg_catalog.").or_else(|| {
+        if s.to_ascii_lowercase().starts_with("pg_catalog.") {
+            Some(&s["pg_catalog.".len()..])
+        } else {
+            Some(s)
+        }
+    })?;
+    let s = take_word(s, "set_config")?;
+    let s = skip_ws(s).strip_prefix('(')?;
+    let (name, s) = take_str(s)?;
+    let s = take_comma(s)?;
+    let (value, s) = take_str(s)?;
+    let s = take_comma(s)?;
+    let s = skip_ws(s);
+    // is_local must be the literal `false` (session-level only).
+    let s = if s.len() >= 5 && s[..5].eq_ignore_ascii_case("false") {
+        &s[5..]
+    } else {
+        return None;
+    };
+    let s = skip_ws(s)
+        .strip_prefix(')')?
+        .trim()
+        .trim_end_matches(';')
+        .trim();
+    if !s.is_empty() {
+        return None;
+    }
+    let name = name.trim().to_ascii_lowercase();
+    if name.is_empty()
+        || !name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '.')
+    {
+        return None;
+    }
+    Some((name, value))
+}
+
 impl Session {
     fn log(&self, msg: &str) {
         if self.cfg.log_routing {
@@ -1595,6 +1674,22 @@ impl Session {
             }
             return;
         }
+        // A literal `SELECT set_config('name', 'value', false)` is
+        // session state too (#176): record it as the equivalent SET
+        // so it replays onto a fresh/switched backend like a client
+        // SET does. Transaction-local (`true`) and non-literal forms
+        // are not replayable and are skipped.
+        if let Some((name, value)) = parse_literal_set_config(trimmed) {
+            let synthetic = format!("SET {} = '{}'", name, value.replace('\'', "''"));
+            if !self
+                .session_sets
+                .last()
+                .is_some_and(|s| s.eq_ignore_ascii_case(&synthetic))
+            {
+                self.session_sets.push(synthetic);
+            }
+            return;
+        }
         // Only SET/RESET carry replayable session state. DISCARD /
         // DEALLOCATE are recorded nowhere: replaying DISCARD ALL
         // onto an existing backend would wipe its prepared
@@ -1681,7 +1776,11 @@ impl Session {
                         }
                         let hint = extract_hint(&query);
                         let virtual_kind = detect_virtual(&query);
-                        if virtual_kind.is_none() && matches!(class, Class::Session) {
+                        if virtual_kind.is_none()
+                            && (matches!(class, Class::Session)
+                                || (query.len() < 512
+                                    && query.to_ascii_lowercase().contains("set_config")))
+                        {
                             self.record_session_set(&query);
                         }
                         let invalidation = stmt_invalidation(&query);
@@ -1847,7 +1946,11 @@ impl Session {
                         if matches!(c, Class::Write | Class::Begin { read_only: false }) {
                             saw_write = true;
                         }
-                        if virtual_kind.is_none() && matches!(c, Class::Session) {
+                        if virtual_kind.is_none()
+                            && (matches!(c, Class::Session)
+                                || (piece.len() < 512
+                                    && piece.to_ascii_lowercase().contains("set_config")))
+                        {
                             self.record_session_set(piece);
                         }
                         if let Some(eff) = stmt_invalidation(piece) {
@@ -3303,6 +3406,36 @@ enum StatementStateError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn literal_set_config_parsing_for_replay() {
+        assert_eq!(
+            parse_literal_set_config("SELECT set_config('App.Name', 'v''x', false)"),
+            Some(("app.name".to_string(), "v'x".to_string()))
+        );
+        assert_eq!(
+            parse_literal_set_config("select pg_catalog.set_config('a.b','1',FALSE);"),
+            Some(("a.b".to_string(), "1".to_string()))
+        );
+        // Transaction-local and non-literal forms are not replayed.
+        assert_eq!(
+            parse_literal_set_config("SELECT set_config('a.b', '1', true)"),
+            None
+        );
+        assert_eq!(
+            parse_literal_set_config("SELECT set_config('a.b', $1, false)"),
+            None
+        );
+        assert_eq!(
+            parse_literal_set_config("SELECT set_config('a.b', '1', false), 2"),
+            None
+        );
+        assert_eq!(
+            parse_literal_set_config("SELECT set_config('a b', '1', false)"),
+            None
+        );
+        assert_eq!(parse_literal_set_config("SET a.b = '1'"), None);
+    }
 
     #[test]
     fn empty_query_response_is_a_flush_terminal() {

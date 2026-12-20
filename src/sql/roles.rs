@@ -3733,6 +3733,10 @@ impl crate::Engine {
     /// `current_user` reporting — follows the reset. A session
     /// with no registered entry keeps the bootstrap default.
     pub(crate) fn reset_session_identity_to_login(&self, sid: u64) {
+        // DISCARD ALL also forgets this session's set_config values
+        // (#176 store); callers are the wire DISCARD ALL arm and the
+        // embedded `stmt_discard`.
+        self.session_guc_discard(sid);
         let mut sessions = self.role_sessions.lock().unwrap_or_else(|p| p.into_inner());
         if let Some(s) = sessions.get_mut(&sid) {
             s.session_user = s.login_user.clone();
@@ -3752,6 +3756,7 @@ impl crate::Engine {
     /// GUC is materialised first so the capture is never a stale
     /// sentinel.
     pub(crate) fn role_tx_begin(&self, sid: u64) {
+        self.session_guc_tx_begin(sid);
         let _ = self.identity_for_session(sid);
         let mut sessions = self.role_sessions.lock().unwrap_or_else(|p| p.into_inner());
         if let Some(s) = sessions.get_mut(&sid) {
@@ -3764,6 +3769,7 @@ impl crate::Engine {
     /// COMMIT hook: a `SET LOCAL ROLE` reverts at commit (users
     /// and GUC triple); plain in-block identity changes stand.
     pub(crate) fn role_tx_commit(&self, sid: u64) {
+        self.session_guc_tx_commit(sid);
         let mut sessions = self.role_sessions.lock().unwrap_or_else(|p| p.into_inner());
         if let Some(s) = sessions.get_mut(&sid) {
             if let Some(saved) = s.local_role_saved.take() {
@@ -3780,6 +3786,7 @@ impl crate::Engine {
     /// `BEGIN` identity, GUC triple included — verbatim, never a
     /// catalog recomputation at rollback time.
     pub(crate) fn role_tx_rollback(&self, sid: u64) {
+        self.session_guc_tx_rollback(sid);
         let mut sessions = self.role_sessions.lock().unwrap_or_else(|p| p.into_inner());
         if let Some(s) = sessions.get_mut(&sid) {
             if let Some(snap) = s.tx_role_snapshot.take() {
@@ -3791,6 +3798,7 @@ impl crate::Engine {
     }
 
     pub(crate) fn role_savepoint_push(&self, sid: u64, name: &str) {
+        self.session_guc_savepoint_push(sid, name);
         let _ = self.identity_for_session(sid);
         let mut sessions = self.role_sessions.lock().unwrap_or_else(|p| p.into_inner());
         if let Some(s) = sessions.get_mut(&sid) {
@@ -3801,6 +3809,7 @@ impl crate::Engine {
     }
 
     pub(crate) fn role_savepoint_release(&self, sid: u64, name: &str) {
+        self.session_guc_savepoint_release(sid, name);
         let mut sessions = self.role_sessions.lock().unwrap_or_else(|p| p.into_inner());
         if let Some(s) = sessions.get_mut(&sid) {
             if let Some(pos) = s
@@ -3814,6 +3823,7 @@ impl crate::Engine {
     }
 
     pub(crate) fn role_savepoint_rollback_to(&self, sid: u64, name: &str) {
+        self.session_guc_savepoint_rollback_to(sid, name);
         let mut sessions = self.role_sessions.lock().unwrap_or_else(|p| p.into_inner());
         if let Some(s) = sessions.get_mut(&sid) {
             if let Some(pos) = s
@@ -3849,6 +3859,7 @@ impl crate::Engine {
 
     /// Forget a session identity (connection teardown).
     pub fn clear_role_session(&self, sid: u64) {
+        self.session_guc_remove(sid);
         self.role_sessions
             .lock()
             .unwrap_or_else(|p| p.into_inner())

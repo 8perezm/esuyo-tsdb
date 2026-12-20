@@ -55,6 +55,7 @@ pub mod roles;
 pub(crate) mod scalar_extra;
 pub(crate) mod seq_functions;
 pub(crate) mod sequences;
+pub(crate) mod session_guc;
 pub mod sessions;
 #[cfg(feature = "server")]
 pub(crate) mod subscription;
@@ -351,6 +352,9 @@ pub struct Engine {
     pub(crate) roles_file_lock: parking_lot::Mutex<()>,
     /// Registered wire-session identities keyed by pgwire session id.
     pub(crate) role_sessions: std::sync::Mutex<std::collections::HashMap<u64, roles::SessionRole>>,
+    /// Per-session GUC values (`set_config` store, #176) keyed by the
+    /// same session id; entered thread-locally per statement.
+    pub(crate) session_gucs: std::sync::Arc<session_guc::SessionGucStore>,
     /// In-flight login reservations per user (R5-4 follow-up): a
     /// startup that passed the CONNECTION LIMIT check but whose
     /// session is not registered yet still counts against the limit,
@@ -450,6 +454,7 @@ impl Engine {
             roles_ticket: std::sync::atomic::AtomicU64::new(0),
             roles_file_lock: parking_lot::Mutex::new(()),
             role_sessions: std::sync::Mutex::new(std::collections::HashMap::new()),
+            session_gucs: std::sync::Arc::new(session_guc::SessionGucStore::default()),
             role_conn_reservations: std::sync::Mutex::new(std::collections::HashMap::new()),
             terminated_role_sessions: std::sync::Mutex::new(std::collections::HashSet::new()),
             bootstrap_user: std::sync::RwLock::new(None),
@@ -518,6 +523,7 @@ impl Engine {
             roles_ticket: std::sync::atomic::AtomicU64::new(0),
             roles_file_lock: parking_lot::Mutex::new(()),
             role_sessions: std::sync::Mutex::new(std::collections::HashMap::new()),
+            session_gucs: std::sync::Arc::new(session_guc::SessionGucStore::default()),
             role_conn_reservations: std::sync::Mutex::new(std::collections::HashMap::new()),
             terminated_role_sessions: std::sync::Mutex::new(std::collections::HashSet::new()),
             bootstrap_user: std::sync::RwLock::new(None),
@@ -1772,7 +1778,9 @@ impl Engine {
         token: Option<Arc<CancelToken>>,
     ) -> Result<(QueryResult, ExecStats)> {
         let prev_identity = self.begin_statement_identity()?;
+        let (prev_guc, op_ceiling) = self.enter_statement_guc();
         let outcome = self.execute_with_stats_inner_impl(sql, token);
+        Self::leave_statement_guc(prev_guc, op_ceiling);
         roles::clear_identity_snapshot(prev_identity);
         outcome
     }
@@ -2188,16 +2196,39 @@ impl Engine {
                     && first(after1).0.eq_ignore_ascii_case("zone"));
             if w1.eq_ignore_ascii_case("intervalstyle") {
                 tz::set_current_interval_style(tz::IntervalStyle::Postgres);
+                session_guc::current_reset(Some("intervalstyle"));
                 return tag("RESET");
             }
             if w1.eq_ignore_ascii_case("datestyle") {
                 tz::set_current_datestyle("ISO, MDY");
+                session_guc::current_reset(Some("datestyle"));
+                return tag("RESET");
+            }
+            if w1.eq_ignore_ascii_case("all") && after1.trim().is_empty() {
+                // Embedded `RESET ALL`: forget this session's
+                // set_config values too (#176 store).
+                session_guc::current_reset(None);
                 return tag("RESET");
             }
             if !is_tz {
+                // `RESET ROLE` / `RESET SESSION AUTHORIZATION` are
+                // engine-owned identity statements: fall through to
+                // `try_role_statement` instead of resetting a GUC
+                // named "role"/"authorization".
+                if w1.eq_ignore_ascii_case("role") || w1.eq_ignore_ascii_case("authorization") {
+                    return Ok(None);
+                }
+                // Embedded generic `RESET <name>` for values installed
+                // by set_config in this session (#176 store).
+                let name = w1.trim().trim_matches('"').to_ascii_lowercase();
+                if !name.is_empty() && after1.trim().is_empty() {
+                    session_guc::current_reset(Some(&name));
+                    return tag("RESET");
+                }
                 return Ok(None);
             }
             tz::set_current_zone("UTC")?;
+            session_guc::current_reset(Some("timezone"));
             return tag("RESET");
         }
         if word.eq_ignore_ascii_case("show") {
@@ -2222,6 +2253,19 @@ impl Engine {
                 return Ok(Some(QueryResult::Rows(rs)));
             }
             if !is_tz {
+                // Embedded `SHOW <name>` for a value installed by
+                // set_config in this session (#176 store).
+                let name = w1.trim().trim_matches('"').to_ascii_lowercase();
+                if !name.is_empty() {
+                    if let Some(value) = session_guc::current_value(&name) {
+                        let rs = ResultSet::from_rows(
+                            vec![name],
+                            &[SqlType::Text],
+                            vec![vec![Value::Text(value)]],
+                        )?;
+                        return Ok(Some(QueryResult::Rows(rs)));
+                    }
+                }
                 return Ok(None);
             }
             let rs = ResultSet::from_rows(
@@ -2568,11 +2612,15 @@ impl Engine {
     ) -> Result<(QueryResult, ExecStats)> {
         let _budget = mem_budget::QueryGuard::enter(self.options.query_memory_limit_bytes);
         let prev_identity = self.begin_statement_identity()?;
+        // Per-session GUC state for this statement (#176); nested
+        // entry from `execute_with_stats_inner` reuses the outer one.
+        let (prev_guc, op_ceiling) = self.enter_statement_guc();
         // Scalar evaluation (`pg_notify(...)`) has no engine
         // handle; install this engine's notify hub for the
         // statement (see `notify::enter_hub`).
         let _hub = notify::enter_hub(&self.notify_hub);
         let outcome = self.execute_parsed_inner(stmt, extras, token, dict_override);
+        Self::leave_statement_guc(prev_guc, op_ceiling);
         roles::clear_identity_snapshot(prev_identity);
         outcome
     }
