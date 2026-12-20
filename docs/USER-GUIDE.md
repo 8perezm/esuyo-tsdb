@@ -2975,7 +2975,15 @@ clears, it also resets the session identity itself — after
 `DISCARD ALL`, both `session_user` and `current_user` are your
 authenticated login user again, with that user's privileges (this
 is what connection pools rely on when they run `DISCARD ALL` to
-reset a reused backend). `DISCARD ALL` cannot run inside a
+reset a reused backend). It also forgets values installed for this
+session with `set_config(name, value, false)` (and `RESET ALL` /
+`RESET name` forget them the same way), so a pooled connection never
+hands the previous client's settings to the next one. A
+`set_config(name, value, true)` is transaction-local instead, like
+`SET LOCAL`: it applies only until the end of the current
+transaction block, rolling back to a savepoint taken before it
+undoes it, and outside a transaction block it returns the value
+without applying it. `DISCARD ALL` cannot run inside a
 transaction block. The
 gateway applies your authenticated role on each backend
 connection (see [The gateway](#the-gateway)) in a way that makes

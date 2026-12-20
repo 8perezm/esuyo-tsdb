@@ -12555,9 +12555,13 @@ fn build_virtual_defs(engine: &crate::Engine, users: &[UserInfo]) -> Vec<VDef> {
         settings
             .iter()
             .map(|(n, v, t)| {
+                // The `setting` column follows the session (#176):
+                // a set_config/SET value wins over the boot default;
+                // boot_val/reset_val below stay the static defaults.
+                let current = super::expr::session_setting_value(n);
                 vec![
                     txt(n),
-                    txt(v),
+                    txt(&current),
                     nul(),
                     txt("Client Connection Defaults"),
                     txt(n),

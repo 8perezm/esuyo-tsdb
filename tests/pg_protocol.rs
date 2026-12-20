@@ -1053,6 +1053,167 @@ async fn set_show_reset_and_discard() {
     handle.shutdown().await;
 }
 
+/// #176: `set_config` values are per-session state. Two connections
+/// interleaved see only their own values; `DISCARD ALL` / `RESET ALL`
+/// / `RESET name` clear them (for that session only); the
+/// transaction-local form reverts at COMMIT/ROLLBACK and at
+/// savepoint rollback; a plain in-transaction set rolls back too.
+#[tokio::test(flavor = "multi_thread")]
+async fn set_config_is_per_session_and_cleared_by_discard_reset() {
+    let engine = seeded_engine();
+    let (addr, handle) = start_server(engine, AuthMode::Trust, None).await;
+    let mut a = connect_ok(addr, "esuyo", None).await;
+    let mut b = connect_ok(addr, "esuyo", None).await;
+
+    async fn setting(client: &mut Client, name: &str) -> Option<String> {
+        let rows = client
+            .query(&format!("SELECT current_setting('{name}', true)"), &[])
+            .await
+            .expect("current_setting probe");
+        rows[0].get::<_, Option<String>>(0)
+    }
+    async fn show(client: &mut Client, name: &str) -> String {
+        let rows = client
+            .query(&format!("SHOW {name}"), &[])
+            .await
+            .expect("SHOW probe");
+        rows[0].get::<_, String>(0)
+    }
+
+    // Isolation: interleaved writes on two connections, N=10 trials.
+    // Each connection must only ever read its own value.
+    for i in 0..10 {
+        a.query(
+            &format!("SELECT set_config('sess176.answer', 'A-{i}', false)"),
+            &[],
+        )
+        .await
+        .expect("A set_config");
+        // B legitimately still holds its own previous-trial value;
+        // the assertion is that it is never A's current value.
+        let expected_b = if i == 0 {
+            None
+        } else {
+            Some(format!("B-{}", i - 1))
+        };
+        assert_eq!(
+            setting(&mut b, "sess176.answer").await,
+            expected_b,
+            "trial {i}: B must not see A's value before setting its own"
+        );
+        b.query(
+            &format!("SELECT set_config('sess176.answer', 'B-{i}', false)"),
+            &[],
+        )
+        .await
+        .expect("B set_config");
+        assert_eq!(
+            setting(&mut a, "sess176.answer").await.as_deref(),
+            Some(format!("A-{i}").as_str()),
+            "trial {i}: A reads its own value"
+        );
+        assert_eq!(
+            setting(&mut b, "sess176.answer").await.as_deref(),
+            Some(format!("B-{i}").as_str()),
+            "trial {i}: B reads its own value"
+        );
+    }
+    // SHOW on the wire follows the same per-session values.
+    assert_eq!(show(&mut a, "sess176.answer").await, "A-9");
+    assert_eq!(show(&mut b, "sess176.answer").await, "B-9");
+
+    // DISCARD ALL on A forgets A's values (incl. application_name via
+    // set_config) and leaves B untouched.
+    a.query("SELECT set_config('application_name', 'poolA', false)", &[])
+        .await
+        .expect("A set appname");
+    a.batch_execute("DISCARD ALL").await.expect("A discard");
+    // Custom dotted GUCs stay defined at "" after DISCARD ALL
+    // (PostgreSQL placeholder semantics, measured on PG 18.7).
+    assert_eq!(setting(&mut a, "sess176.answer").await.as_deref(), Some(""));
+    assert_eq!(
+        setting(&mut a, "application_name").await.as_deref(),
+        Some("")
+    );
+    assert_eq!(
+        setting(&mut b, "sess176.answer").await.as_deref(),
+        Some("B-9"),
+        "B survives A's DISCARD ALL"
+    );
+
+    // Negative control: A can set again after DISCARD and reads it back.
+    a.query("SELECT set_config('sess176.answer', 'Aback', false)", &[])
+        .await
+        .expect("A set again");
+    assert_eq!(
+        setting(&mut a, "sess176.answer").await.as_deref(),
+        Some("Aback")
+    );
+
+    // RESET name clears just that name; RESET ALL clears the rest.
+    b.batch_execute("RESET sess176.answer")
+        .await
+        .expect("B reset name");
+    assert_eq!(setting(&mut b, "sess176.answer").await.as_deref(), Some(""));
+    a.batch_execute("RESET ALL").await.expect("A reset all");
+    assert_eq!(setting(&mut a, "sess176.answer").await.as_deref(), Some(""));
+
+    // Transaction-local form: visible inside the block, reverts at
+    // COMMIT to the session value; savepoint rollback undoes it too.
+    a.query("SELECT set_config('sess176.answer', 'SESS', false)", &[])
+        .await
+        .expect("A session set");
+    a.batch_execute("BEGIN").await.expect("begin");
+    a.query("SELECT set_config('sess176.answer', 'LOCAL', true)", &[])
+        .await
+        .expect("A local set");
+    assert_eq!(
+        setting(&mut a, "sess176.answer").await.as_deref(),
+        Some("LOCAL")
+    );
+    a.batch_execute("SAVEPOINT sp176").await.expect("savepoint");
+    a.query("SELECT set_config('sess176.answer', 'SPLOCAL', true)", &[])
+        .await
+        .expect("A sp local set");
+    a.batch_execute("ROLLBACK TO SAVEPOINT sp176")
+        .await
+        .expect("rollback to savepoint");
+    assert_eq!(
+        setting(&mut a, "sess176.answer").await.as_deref(),
+        Some("LOCAL"),
+        "savepoint rollback restores the pre-savepoint local value"
+    );
+    a.batch_execute("COMMIT").await.expect("commit");
+    assert_eq!(
+        setting(&mut a, "sess176.answer").await.as_deref(),
+        Some("SESS"),
+        "local value reverts at COMMIT"
+    );
+
+    // A plain (session) set inside a rolled-back transaction reverts.
+    a.batch_execute("BEGIN").await.expect("begin 2");
+    a.query("SELECT set_config('sess176.answer', 'INTX', false)", &[])
+        .await
+        .expect("A in-tx set");
+    a.batch_execute("ROLLBACK").await.expect("rollback");
+    assert_eq!(
+        setting(&mut a, "sess176.answer").await.as_deref(),
+        Some("SESS"),
+        "in-transaction session set reverts on ROLLBACK"
+    );
+
+    // pg_settings follows the session value too (no cross-session leak).
+    let rows = b
+        .query(
+            "SELECT setting FROM pg_settings WHERE name = 'application_name'",
+            &[],
+        )
+        .await
+        .expect("pg_settings probe");
+    assert_eq!(rows[0].get::<_, String>(0), "");
+    handle.shutdown().await;
+}
+
 /// `DISCARD ALL` resets the session identity to the login user
 /// (pooler reset semantics), enforcement included; `RESET ALL`
 /// leaves the role alone; `SET LOCAL ROLE` applies only inside
