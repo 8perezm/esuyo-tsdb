@@ -62,7 +62,12 @@ Against a Raft cluster (`--raft-id` nodes) the same polling
 works unchanged: the Raft watcher mirrors Leader→`role=Leader`
 (everything else `Replica`) plus `raft_state`/`term` into admin
 status, so after an automatic election the gateway likewise switches
-within ~2 polls — no operator promote involved. See
+within ~2 polls — no operator promote involved. (If a node stops
+answering status polls altogether — frozen or partitioned, rather
+than dead — its poll can take up to 3 seconds to time out; healthy
+nodes' answers are used as soon as they arrive, but a leader elected
+mid-round can still wait for the next round to start, adding a few
+seconds in that case.) See
 [`docs/RAFT.md`](RAFT.md); verified unchanged by
 `scripts/real_client_gateway_check.py --raft` (psycopg + pgjdbc
 through the gateway against a 3-node Raft cluster).
