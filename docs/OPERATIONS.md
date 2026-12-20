@@ -1165,8 +1165,29 @@ Enforcement, in order:
    that disagree on the row count, a variable-length column whose
    offset entries and data blob disagree, and a compressed
    partition whose files disagree with its manifest are all
-   reported as `LENGTH …` lines naming the counts. Exit 0 = clean,
-   1 = any mismatch, corrupt sidecar or length problem, 2 = usage
+   reported as `LENGTH …` lines naming the counts. Beyond the
+   column data it also audits the metadata files the engine relies
+   on when opening a tree — each partition's attribute flags
+   (`.attrs`), its sealed-layout descriptor (`.layout`) and symbol
+   partition index (`<symbol>.parted`), the table's cluster setting
+   (`<table>.cluster`), the replication state file (`.repl_state`),
+   the symbol dictionary (`sym`): it must have no duplicate entries
+   and no torn or unterminated final line, must be readable text,
+   and must contain every symbol id the columns actually use — and
+   the `.schema` table header of each partition. Metadata that
+   disagrees with the column data, cannot be parsed, or was cut
+   short is reported as a `META <partition> <details>` line and
+   counts as corruption. Files the engine can rebuild from the
+   data itself are not flagged merely for being absent. The same
+   metadata audit is part of the offline backup pre-check, so a
+   backup is refused (unless run with `--allow-corrupt`) when the
+   source tree's metadata is damaged in these ways. The checks are
+   structural cross-checks against the data, not checksums: a
+   same-length rewrite that keeps every cross-check passing (for
+   example different text on a dictionary line) cannot be detected,
+   because the dictionary carries no checksum of its own. Exit 0 =
+   clean, 1 = any mismatch, corrupt sidecar, length problem or
+   metadata problem, 2 = usage
    error. The summary line reports `partitions=N corrupt=M
    unprotected=K`; when K is above zero it also prints
    `K partitions unprotected (no checksum yet)`. Unprotected

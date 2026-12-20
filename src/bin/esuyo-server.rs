@@ -1556,6 +1556,10 @@ fn run_offline_verify_data(argv: &[String]) -> ExitCode {
                     corrupt += 1;
                     println!("WAL {} {issue}", part_root.display());
                 }
+                for issue in &report.meta_issues {
+                    corrupt += 1;
+                    println!("META {} {issue}", part_root.display());
+                }
             }
             if unprotected > 0 {
                 println!("{unprotected} partitions unprotected (no checksum yet)");
