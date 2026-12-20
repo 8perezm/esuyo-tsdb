@@ -4148,8 +4148,9 @@ Differences that will bite if you assume stock PostgreSQL behaviour:
   `SET ... TO DEFAULT` back to the operator value; a larger value or
   `0` fails with SQLSTATE `42501`
   (`permission denied to set parameter "esuyo_query_memory_limit"`),
-  including via `SET LOCAL`, `set_config(...)`, `ALTER ROLE ... SET`
-  and startup-packet `options`. The same rule applies to
+  including via `SET LOCAL`, `set_config(...)` and `ALTER ROLE ... SET`.
+  A larger value in the startup-packet `options` is not an error: it is
+  ignored and the session runs under the operator limit. The same rule applies to
   `esuyo_result_memory_limit` when the operator sets
   `--result-memory-limit-bytes` to a positive value. When the
   operator limit is `0` (no limit set), any session value is allowed.
