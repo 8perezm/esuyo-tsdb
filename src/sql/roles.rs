@@ -5327,6 +5327,47 @@ impl crate::Engine {
                     "must be superuser (or the role itself) to alter a role",
                 ));
             }
+            // Safety ceiling: a non-superuser may not raise/disable
+            // the operator per-statement memory budget through
+            // ALTER ROLE ... SET either (PostgreSQL SUSET rule,
+            // 42501), even though the SET form is stored nowhere
+            // today. RESET (restore the default) stays allowed.
+            if cur.peek_word() == Some("set") && !ident.superuser {
+                let rest = &cur.toks[cur.pos..];
+                for (i, tok) in rest.iter().enumerate() {
+                    let is_name = matches!(tok, Tok::Word(w) | Tok::Ident(w)
+                        if w.eq_ignore_ascii_case("esuyo_query_memory_limit"));
+                    if !is_name {
+                        continue;
+                    }
+                    let mut j = i + 1;
+                    match rest.get(j) {
+                        Some(Tok::Sym('=')) => j += 1,
+                        Some(Tok::Word(w)) if w == "to" => j += 1,
+                        _ => {}
+                    }
+                    let value = match rest.get(j) {
+                        Some(Tok::Str(s)) => Some(s.clone()),
+                        Some(Tok::Word(w)) => Some(w.clone()),
+                        _ => None,
+                    };
+                    let operator = self.options.query_memory_limit_bytes;
+                    let raises = operator > 0
+                        && value.as_deref().is_some_and(|v| {
+                            !v.eq_ignore_ascii_case("default")
+                                && match crate::sql::mem_budget::parse_limit(v) {
+                                    Some(0) => true,
+                                    Some(parsed) => parsed > operator,
+                                    None => false,
+                                }
+                        });
+                    if raises {
+                        return Err(permission_denied(
+                            "permission denied to set parameter \"esuyo_query_memory_limit\"",
+                        ));
+                    }
+                }
+            }
             cur.pos += 1;
             return command("ALTER ROLE");
         }

@@ -4184,6 +4184,31 @@ pub fn apply_function_scalar(
             match scalar_to_text_string(value_arg, dict) {
                 None => Ok(Value::Text(session_setting_value(&normalised))),
                 Some(value) => {
+                    // The per-statement memory budget is an
+                    // operator-set safety ceiling: a registered
+                    // non-superuser session may not raise or disable
+                    // it through set_config either (PostgreSQL SUSET
+                    // behaviour, 42501). The ceiling proxy is the
+                    // current statement guard limit (0 = no operator
+                    // limit, anything allowed); the wire SET path
+                    // enforces the exact operator value.
+                    if normalised == "esuyo_query_memory_limit" {
+                        let ident = super::roles::current_identity();
+                        if ident.registered && !ident.superuser {
+                            let ceiling = super::mem_budget::current_limit().unwrap_or(0);
+                            let raises = ceiling > 0
+                                && match super::mem_budget::parse_limit(&value) {
+                                    Some(0) => true,
+                                    Some(v) => v > ceiling,
+                                    None => false,
+                                };
+                            if raises {
+                                return Err(Error::PermissionDenied(format!(
+                                    "permission denied to set parameter \"{normalised}\""
+                                )));
+                            }
+                        }
+                    }
                     SET_CONFIG_VALUES.with(|m| {
                         m.borrow_mut().insert(normalised, value.clone());
                     });

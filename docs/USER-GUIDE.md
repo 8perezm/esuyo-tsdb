@@ -4138,6 +4138,21 @@ Differences that will bite if you assume stock PostgreSQL behaviour:
   otherwise work into errors; simple single-table `SELECT`s over disk
   tables (and `COPY ... TO STDOUT`) stream in bounded memory regardless.
   Per-session override: `SET esuyo_result_memory_limit = '64mb'`.
+- **`esuyo_query_memory_limit` is capped by the operator limit for
+  ordinary roles.** The server flag `--query-memory-limit-bytes`
+  (default: min(1/8 of physical memory, 4 GiB); `0` = no limit) bounds
+  per-statement materialisation while a query is built (SQLSTATE
+  `53200`). A superuser session may raise or disable (`0`) that budget
+  per session with `SET esuyo_query_memory_limit`. Any other role may
+  only set a smaller positive value, or `RESET` /
+  `SET ... TO DEFAULT` back to the operator value; a larger value or
+  `0` fails with SQLSTATE `42501`
+  (`permission denied to set parameter "esuyo_query_memory_limit"`),
+  including via `SET LOCAL`, `set_config(...)`, `ALTER ROLE ... SET`
+  and startup-packet `options`. The same rule applies to
+  `esuyo_result_memory_limit` when the operator sets
+  `--result-memory-limit-bytes` to a positive value. When the
+  operator limit is `0` (no limit set), any session value is allowed.
 - **Sequence calls with a `FROM` clause are refused** (`0A000`): a call
   is resolved once per call site before planning, so `SELECT nextval('s')
   FROM t` and `INSERT ... SELECT ... FROM t` cannot allocate per row;
