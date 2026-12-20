@@ -348,6 +348,12 @@ pub enum Error {
     #[error("{0}")]
     InvalidParameterValue(String),
 
+    /// A read-only server parameter was assigned (`SET is_superuser`,
+    /// `set_config('is_superuser', ...)`). PostgreSQL reports
+    /// SQLSTATE `55P02` (`parameter "is_superuser" cannot be changed`).
+    #[error("{0}")]
+    ParameterCannotBeChanged(String),
+
     /// A `NOTIFY`/`pg_notify` payload exceeded PostgreSQL's 8000-byte
     /// limit (`payload string too long`). Surfaced over PostgreSQL
     /// as SQLSTATE `54000` (program_limit_exceeded), as in PostgreSQL.

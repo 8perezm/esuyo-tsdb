@@ -290,12 +290,22 @@ fn read_only_open_serves_published_rows() {
 /// Standalone column appends flush buffers only (0 column fsyncs);
 /// the only possible sync is the pre-existing dictionary flush when
 /// the statement interns a new symbol (exactly 1, however many
-/// partitions/rows the statement touches).
+/// partitions/rows the statement touches). This engine opts out of
+/// the default sync-on-commit (`sync_on_commit: false`, batched
+/// durability via `Engine::sync()`); the default-synced behaviour
+/// is covered by the engine unit tests.
 #[test]
 fn insert_adds_no_fsyncs_standalone() {
     let _serial = SERIAL.lock().expect("serial");
     let dir = tempfile::tempdir().expect("tempdir");
-    let engine = Engine::open(dir.path()).expect("open");
+    let engine = Engine::open_with_options(
+        dir.path(),
+        esuyo_tsdb::EngineOptions {
+            sync_on_commit: false,
+            ..Default::default()
+        },
+    )
+    .expect("open");
     engine
         .execute("CREATE TABLE fsym (ts TIMESTAMP, sym SYMBOL, n LONG)")
         .expect("create");

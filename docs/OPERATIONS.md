@@ -920,7 +920,12 @@ survive. In **library mode without a WAL**, `Table::append` alone
 does not fsync column files — acked rows can be lost or torn on
 power loss (torn tails reconcile by length on reopen). Call
 `Table::sync()` (alias of `flush()`) after appends whose survival
-matters; see the crate-level docs in `src/lib.rs`.
+matters; see the crate-level docs in `src/lib.rs`. The SQL
+`Engine` surface defaults the other way: a disk engine opened
+without replication syncs before acking each autocommit write
+(`EngineOptions::sync_on_commit`, default `true`); set it to
+`false` to batch and call `engine.sync()` at your own durability
+points. Replicated/server engines are unaffected (WAL sync).
 
 ### 6.2 Directory fsyncs at publish points
 
