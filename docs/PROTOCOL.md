@@ -430,7 +430,9 @@ the fixture set.
   per-statement token (atomic flag + deadline) that the engine
   checks per partition/chunk (never per row on hot paths) across
   scans, aggregation, SAMPLE BY, ASOF JOIN, window functions,
-  LATEST ON, sorting, joins, and COPY; the blocking thread is
+  LATEST ON, sorting, joins, and COPY, and in Raft mode the leader's
+  wait for its state machine to apply the log before planning a
+  write; the blocking thread is
   awaited until it observes the cancellation, then the client gets
   SQLSTATE `57014` ("canceling statement due to user request" /
   "…statement timeout") and the connection remains usable. The

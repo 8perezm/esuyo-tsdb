@@ -1672,8 +1672,9 @@ pub(crate) fn commit_role_catalog(
             #[cfg(feature = "server")]
             if let Some(rt) = engine.raft_runtime() {
                 let _gate = rt.lock_write_gate();
-                let _barrier = rt.pipeline_barrier_begin(&state)?;
-                rt.wait_applied_through_log(&state)?;
+                let _barrier =
+                    rt.pipeline_barrier_begin_cancellable(&state, &|| check_token(cancel))?;
+                rt.wait_applied_through_log_cancellable(&state, &|| check_token(cancel))?;
                 check_token(cancel)?;
                 rt.propose_blocking(vec![record])?;
                 return Ok(());
@@ -1889,8 +1890,8 @@ fn repl_create(
         // (which do not take the write gate) and clears their
         // positional counters before the DDL proposes.
         let _gate = rt.lock_write_gate();
-        let _barrier = rt.pipeline_barrier_begin(&state)?;
-        rt.wait_applied_through_log(&state)?;
+        let _barrier = rt.pipeline_barrier_begin_cancellable(&state, &|| check_token(cancel))?;
+        rt.wait_applied_through_log_cancellable(&state, &|| check_token(cancel))?;
         let mut entries: Vec<crate::repl::RecordKind> = Vec::new();
         if engine.table_exists(name) {
             if or_replace {
@@ -2085,8 +2086,8 @@ fn repl_seal(
     #[cfg(feature = "server")]
     if let Some(rt) = engine.raft_runtime() {
         let _gate = rt.lock_write_gate();
-        let _barrier = rt.pipeline_barrier_begin(&state)?;
-        rt.wait_applied_through_log(&state)?;
+        let _barrier = rt.pipeline_barrier_begin_cancellable(&state, &|| check_token(cancel))?;
+        rt.wait_applied_through_log_cancellable(&state, &|| check_token(cancel))?;
         // Validate BEFORE proposing (under the gate, against the
         // post-barrier catalog): every date must be sealable —
         // table CLUSTER BY, or a disk partition's own persisted
@@ -2340,8 +2341,8 @@ fn raft_auto_seal_preflight(
         return Ok(());
     };
     let _gate = rt.lock_write_gate();
-    let _barrier = rt.pipeline_barrier_begin(&state)?;
-    rt.wait_applied_through_log(&state)?;
+    let _barrier = rt.pipeline_barrier_begin_cancellable(&state, &|| check_token(cancel))?;
+    rt.wait_applied_through_log_cancellable(&state, &|| check_token(cancel))?;
     raft_seal_targets_now(engine, handle, before, exclude, cancel)
 }
 
@@ -2368,8 +2369,8 @@ fn raft_post_append_auto_seal(
         .ok_or_else(|| Error::Repl("raft runtime missing".into()))?;
     rt.ensure_leader_for_write()?;
     let _gate = rt.lock_write_gate();
-    let _barrier = rt.pipeline_barrier_begin(&state)?;
-    rt.wait_applied_through_log(&state)?;
+    let _barrier = rt.pipeline_barrier_begin_cancellable(&state, &|| check_token(cancel))?;
+    rt.wait_applied_through_log_cancellable(&state, &|| check_token(cancel))?;
     raft_seal_targets_now(engine, handle, newest, &[], cancel)
 }
 
@@ -2755,8 +2756,8 @@ fn repl_compress(
     #[cfg(feature = "server")]
     if let Some(rt) = engine.raft_runtime() {
         let _gate = rt.lock_write_gate();
-        let _barrier = rt.pipeline_barrier_begin(&state)?;
-        rt.wait_applied_through_log(&state)?;
+        let _barrier = rt.pipeline_barrier_begin_cancellable(&state, &|| check_token(cancel))?;
+        rt.wait_applied_through_log_cancellable(&state, &|| check_token(cancel))?;
         // Settle bg seals scheduled by earlier applies so the
         // preflight and the recorded source descriptors name the
         // published layout, exactly as followers will see it.
@@ -3114,8 +3115,8 @@ fn repl_vacuum(
     if let Some(rt) = engine.raft_runtime() {
         rt.ensure_leader_for_write()?;
         let _gate = rt.lock_write_gate();
-        let _barrier = rt.pipeline_barrier_begin(&state)?;
-        rt.wait_applied_through_log(&state)?;
+        let _barrier = rt.pipeline_barrier_begin_cancellable(&state, &|| check_token(cancel))?;
+        rt.wait_applied_through_log_cancellable(&state, &|| check_token(cancel))?;
         let entries = vacuum_entries(engine, tables, date)?;
         if entries.is_empty() {
             return Ok(QueryResult::Command {
@@ -4132,8 +4133,9 @@ fn flush_record_capture(engine: &crate::Engine, cancel: Option<&CancelToken>) ->
                 .replication()
                 .ok_or_else(|| Error::Repl("replication not configured".into()))?;
             let _gate = rt.lock_write_gate();
-            let _barrier = rt.pipeline_barrier_begin(&state)?;
-            rt.wait_applied_through_log(&state)?;
+            let _barrier =
+                rt.pipeline_barrier_begin_cancellable(&state, &|| check_token(cancel))?;
+            rt.wait_applied_through_log_cancellable(&state, &|| check_token(cancel))?;
             wait_layout_settled(engine);
             check_token(cancel)?;
             validate_captured_records(engine, &entries, &undo)?;
@@ -6574,8 +6576,9 @@ where
             .ok_or_else(|| Error::Repl("replication not configured".into()))?;
         let marker_rx = {
             let _gate = rt.lock_write_gate();
-            let _barrier = rt.pipeline_barrier_begin(&state)?;
-            rt.wait_applied_through_log(&state)?;
+            let _barrier =
+                rt.pipeline_barrier_begin_cancellable(&state, &|| check_token(cancel))?;
+            rt.wait_applied_through_log_cancellable(&state, &|| check_token(cancel))?;
             wait_layout_settled(engine);
             match recheck() {
                 Ok(()) => match check_token(cancel) {
@@ -9171,8 +9174,8 @@ where
             .replication()
             .ok_or_else(|| Error::Repl("replication not configured".into()))?;
         let _gate = rt.lock_write_gate();
-        let _barrier = rt.pipeline_barrier_begin(&state)?;
-        rt.wait_applied_through_log(&state)?;
+        let _barrier = rt.pipeline_barrier_begin_cancellable(&state, &|| check_token(cancel))?;
+        rt.wait_applied_through_log_cancellable(&state, &|| check_token(cancel))?;
         verify()?;
         if gen != mem.rewrite_generation() {
             return Err(Error::SchemaChanged(format!(
@@ -9432,8 +9435,8 @@ fn commit_update_replicated(
             .replication()
             .ok_or_else(|| Error::Repl("replication not configured".into()))?;
         let _gate = rt.lock_write_gate();
-        let _barrier = rt.pipeline_barrier_begin(&state)?;
-        rt.wait_applied_through_log(&state)?;
+        let _barrier = rt.pipeline_barrier_begin_cancellable(&state, &|| check_token(cancel))?;
+        rt.wait_applied_through_log_cancellable(&state, &|| check_token(cancel))?;
         wait_layout_settled(engine);
         recheck()?;
         check_token(cancel)?;
@@ -9624,8 +9627,9 @@ fn execute_alter(
         #[cfg(feature = "server")]
         if let Some(rt) = engine.raft_runtime() {
             let _gate = rt.lock_write_gate();
-            let _barrier = rt.pipeline_barrier_begin(&state)?;
-            rt.wait_applied_through_log(&state)?;
+            let _barrier =
+                rt.pipeline_barrier_begin_cancellable(&state, &|| check_token(cancel))?;
+            rt.wait_applied_through_log_cancellable(&state, &|| check_token(cancel))?;
             check_alter_version(engine, &plan.table, plan.expected_version)?;
             // H1: validate under the write gate + barrier so no
             // concurrent writer can commit a violating row between
@@ -9772,8 +9776,9 @@ fn execute_repair(
         #[cfg(feature = "server")]
         if let Some(rt) = engine.raft_runtime() {
             let _gate = rt.lock_write_gate();
-            let _barrier = rt.pipeline_barrier_begin(&state)?;
-            rt.wait_applied_through_log(&state)?;
+            let _barrier =
+                rt.pipeline_barrier_begin_cancellable(&state, &|| check_token(cancel))?;
+            rt.wait_applied_through_log_cancellable(&state, &|| check_token(cancel))?;
             check_token(cancel)?;
             rt.propose_blocking(vec![kind])?;
             return Ok(alter_command());
@@ -9849,8 +9854,9 @@ fn execute_rename(
         #[cfg(feature = "server")]
         if let Some(rt) = engine.raft_runtime() {
             let _gate = rt.lock_write_gate();
-            let _barrier = rt.pipeline_barrier_begin(&state)?;
-            rt.wait_applied_through_log(&state)?;
+            let _barrier =
+                rt.pipeline_barrier_begin_cancellable(&state, &|| check_token(cancel))?;
+            rt.wait_applied_through_log_cancellable(&state, &|| check_token(cancel))?;
             recheck(engine)?;
             check_token(cancel)?;
             rt.propose_blocking(vec![kind])?;
@@ -10015,8 +10021,8 @@ fn repl_drop(
     #[cfg(feature = "server")]
     if let Some(rt) = engine.raft_runtime() {
         let _gate = rt.lock_write_gate();
-        let _barrier = rt.pipeline_barrier_begin(&state)?;
-        rt.wait_applied_through_log(&state)?;
+        let _barrier = rt.pipeline_barrier_begin_cancellable(&state, &|| check_token(cancel))?;
+        rt.wait_applied_through_log_cancellable(&state, &|| check_token(cancel))?;
         let entries = repl_drop_entries(engine, names, if_exists, cascade)?;
         if !entries.is_empty() {
             check_token(cancel)?;
@@ -10552,8 +10558,9 @@ fn execute_create_view(
         #[cfg(feature = "server")]
         if let Some(rt) = engine.raft_runtime() {
             let _gate = rt.lock_write_gate();
-            let _barrier = rt.pipeline_barrier_begin(&state)?;
-            rt.wait_applied_through_log(&state)?;
+            let _barrier =
+                rt.pipeline_barrier_begin_cancellable(&state, &|| check_token(cancel))?;
+            rt.wait_applied_through_log_cancellable(&state, &|| check_token(cancel))?;
             check_token(cancel)?;
             rt.propose_blocking(records)?;
             return Ok(QueryResult::Command {
@@ -10611,8 +10618,9 @@ fn execute_drop_view(
         #[cfg(feature = "server")]
         if let Some(rt) = engine.raft_runtime() {
             let _gate = rt.lock_write_gate();
-            let _barrier = rt.pipeline_barrier_begin(&state)?;
-            rt.wait_applied_through_log(&state)?;
+            let _barrier =
+                rt.pipeline_barrier_begin_cancellable(&state, &|| check_token(cancel))?;
+            rt.wait_applied_through_log_cancellable(&state, &|| check_token(cancel))?;
             check_token(cancel)?;
             rt.propose_blocking(records)?;
             return Ok(QueryResult::Command {
@@ -10868,8 +10876,9 @@ fn matview_publish(
         #[cfg(feature = "server")]
         if let Some(rt) = engine.raft_runtime() {
             let _gate = rt.lock_write_gate();
-            let _barrier = rt.pipeline_barrier_begin(&state)?;
-            rt.wait_applied_through_log(&state)?;
+            let _barrier =
+                rt.pipeline_barrier_begin_cancellable(&state, &|| check_token(cancel))?;
+            rt.wait_applied_through_log_cancellable(&state, &|| check_token(cancel))?;
             check_token(cancel)?;
             rt.propose_blocking(records)?;
             return Ok(());
@@ -11666,8 +11675,9 @@ fn execute_drop_matview(
         #[cfg(feature = "server")]
         if let Some(rt) = engine.raft_runtime() {
             let _gate = rt.lock_write_gate();
-            let _barrier = rt.pipeline_barrier_begin(&state)?;
-            rt.wait_applied_through_log(&state)?;
+            let _barrier =
+                rt.pipeline_barrier_begin_cancellable(&state, &|| check_token(cancel))?;
+            rt.wait_applied_through_log_cancellable(&state, &|| check_token(cancel))?;
             check_token(cancel)?;
             rt.propose_blocking(records)?;
             return Ok(QueryResult::Command {
@@ -11735,8 +11745,9 @@ fn execute_rename_matview(
         #[cfg(feature = "server")]
         if let Some(rt) = engine.raft_runtime() {
             let _gate = rt.lock_write_gate();
-            let _barrier = rt.pipeline_barrier_begin(&state)?;
-            rt.wait_applied_through_log(&state)?;
+            let _barrier =
+                rt.pipeline_barrier_begin_cancellable(&state, &|| check_token(cancel))?;
+            rt.wait_applied_through_log_cancellable(&state, &|| check_token(cancel))?;
             check_token(cancel)?;
             rt.propose_blocking(vec![record])?;
             return Ok(QueryResult::Command {
@@ -11807,8 +11818,9 @@ fn execute_create_function(
         #[cfg(feature = "server")]
         if let Some(rt) = engine.raft_runtime() {
             let _gate = rt.lock_write_gate();
-            let _barrier = rt.pipeline_barrier_begin(&state)?;
-            rt.wait_applied_through_log(&state)?;
+            let _barrier =
+                rt.pipeline_barrier_begin_cancellable(&state, &|| check_token(cancel))?;
+            rt.wait_applied_through_log_cancellable(&state, &|| check_token(cancel))?;
             check_token(cancel)?;
             rt.propose_blocking(records)?;
             return Ok(QueryResult::Command {
@@ -11911,8 +11923,9 @@ fn execute_drop_function(
         #[cfg(feature = "server")]
         if let Some(rt) = engine.raft_runtime() {
             let _gate = rt.lock_write_gate();
-            let _barrier = rt.pipeline_barrier_begin(&state)?;
-            rt.wait_applied_through_log(&state)?;
+            let _barrier =
+                rt.pipeline_barrier_begin_cancellable(&state, &|| check_token(cancel))?;
+            rt.wait_applied_through_log_cancellable(&state, &|| check_token(cancel))?;
             check_token(cancel)?;
             rt.propose_blocking(records)?;
             return Ok(QueryResult::Command {
@@ -12035,8 +12048,9 @@ fn execute_create_index(
         #[cfg(feature = "server")]
         if let Some(rt) = engine.raft_runtime() {
             let _gate = rt.lock_write_gate();
-            let _barrier = rt.pipeline_barrier_begin(&state)?;
-            rt.wait_applied_through_log(&state)?;
+            let _barrier =
+                rt.pipeline_barrier_begin_cancellable(&state, &|| check_token(cancel))?;
+            rt.wait_applied_through_log_cancellable(&state, &|| check_token(cancel))?;
             check_token(cancel)?;
             rt.propose_blocking(vec![record])?;
             return Ok(tag());
@@ -12091,8 +12105,9 @@ fn execute_drop_index(
         #[cfg(feature = "server")]
         if let Some(rt) = engine.raft_runtime() {
             let _gate = rt.lock_write_gate();
-            let _barrier = rt.pipeline_barrier_begin(&state)?;
-            rt.wait_applied_through_log(&state)?;
+            let _barrier =
+                rt.pipeline_barrier_begin_cancellable(&state, &|| check_token(cancel))?;
+            rt.wait_applied_through_log_cancellable(&state, &|| check_token(cancel))?;
             check_token(cancel)?;
             rt.propose_blocking(records)?;
             return Ok(QueryResult::Command {
@@ -14653,21 +14668,26 @@ fn raft_append_partitioned(
             }
         }
         let reserve_root = engine.root().map(|r| r.to_path_buf());
-        let starts = rt.pipeline_reserve(state, &keys_spec, &|t, d| {
-            // Canonical-coordinate seed (see the manual branch in
-            // `append_partitioned`): positional reservation is
-            // physical, and a pending VACUUMING seal of this
-            // partition must publish before the seed is read — a seal
-            // record may have applied between the pre-reserve wait
-            // above and this seed. Waiting here (under the submit
-            // lock, inner pipeline lock dropped by the reserver) is
-            // the rare raced case; the publish never takes either
-            // pipeline lock.
-            if let Some(root) = &reserve_root {
-                crate::bg_seal::wait_pending_vacuum(root, &[(t.to_string(), d)]);
-            }
-            handle.physical_row_count_for_date(d).map(|n| n as u64)
-        })?;
+        let starts = rt.pipeline_reserve_cancellable(
+            state,
+            &keys_spec,
+            &|t, d| {
+                // Canonical-coordinate seed (see the manual branch in
+                // `append_partitioned`): positional reservation is
+                // physical, and a pending VACUUMING seal of this
+                // partition must publish before the seed is read — a seal
+                // record may have applied between the pre-reserve wait
+                // above and this seed. Waiting here (under the submit
+                // lock, inner pipeline lock dropped by the reserver) is
+                // the rare raced case; the publish never takes either
+                // pipeline lock.
+                if let Some(root) = &reserve_root {
+                    crate::bg_seal::wait_pending_vacuum(root, &[(t.to_string(), d)]);
+                }
+                handle.physical_row_count_for_date(d).map(|n| n as u64)
+            },
+            &|| check_token(cancel),
+        )?;
         let mut entries: Vec<crate::repl::RecordKind> = Vec::with_capacity(partitions.len());
         for ((date, columns), start_row) in partitions.into_iter().zip(starts) {
             entries.push(crate::repl::RecordKind::Append {
@@ -14898,6 +14918,10 @@ fn raft_abort_tx(engine: &crate::Engine, txid: u64) -> Result<()> {
         .ok_or_else(|| Error::Repl("raft runtime missing".into()))?;
     let idx = {
         let _gate = rt.lock_write_gate();
+        // Cleanup path (result ignored, may run on a drop thread):
+        // deliberately the non-cancellable barrier — an abort must
+        // still land after the statement that triggered it was
+        // cancelled.
         let _barrier = rt.pipeline_barrier_begin(&state)?;
         let rx = rt.pipeline_submit(vec![RecordKind::TxAbort { txid }])?;
         rt.await_pipeline_reply(rx)?
@@ -16488,7 +16512,8 @@ impl CopyTxState {
             let _delete = handle.delete_guard(cancel)?;
             let _gate = rt.lock_write_gate();
             let t_barrier = std::time::Instant::now();
-            let _barrier = rt.pipeline_barrier_begin(&state)?;
+            let _barrier =
+                rt.pipeline_barrier_begin_cancellable(&state, &|| check_token(cancel))?;
             let _commit = handle.commit_guard();
             if timing {
                 eprintln!(
@@ -17091,7 +17116,7 @@ fn commit_txs_group_raft(
             _delete_guards.push(txs[idx].1.delete_guard(cancel)?);
         }
         let _gate = rt.lock_write_gate();
-        let _barrier = rt.pipeline_barrier_begin(&state)?;
+        let _barrier = rt.pipeline_barrier_begin_cancellable(&state, &|| check_token(cancel))?;
         for &idx in &order {
             _commit_guards.push(txs[idx].1.commit_guard());
         }
