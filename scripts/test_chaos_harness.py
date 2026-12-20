@@ -432,6 +432,116 @@ class IngestReconcileTests(unittest.TestCase):
         self.assertIn("reconcile failed", ing.last_error)
 
 
+class _FakePgError(Exception):
+    def __init__(self, msg, sqlstate="40001"):
+        super().__init__(msg)
+        self.sqlstate = sqlstate
+
+
+class _RaftFakeCluster:
+    """Scripted cluster for raft_chaos.Ingest (BATCH=50 there)."""
+
+    def __init__(self, script, count_override=None, count_unavailable=False):
+        self.script = list(script)
+        self.count_override = count_override
+        self.count_unavailable = count_unavailable
+        self.applied = 0
+        self.executed = []
+
+    def conn_factory(self):
+        cl = self
+
+        class _Conn:
+            closed = False
+
+            def execute(self, sql):
+                rows = sql.count("),(") + 1 if "VALUES" in sql else 0
+                cl.executed.append(rows)
+                outcome = cl.script.pop(0)
+                if outcome == "ok":
+                    cl.applied += rows
+                    return None
+                if outcome == "applied_then_40001":
+                    cl.applied += rows
+                    raise _FakePgError("outcome unknown: write timed out")
+                if outcome == "fail_not_applied":
+                    raise _FakePgError("connection to backend lost", "08006")
+                raise AssertionError(f"unknown scripted outcome {outcome!r}")
+
+            def close(self):
+                self.closed = True
+
+        return _Conn()
+
+    def leader_count(self):
+        if self.count_unavailable:
+            return None
+        if self.count_override is not None:
+            return self.count_override
+        return self.applied
+
+
+class RaftChaosIngestReconcileTests(unittest.TestCase):
+    """raft_chaos resume Ingest (#28/#153): a batch that errors
+    client-side after a leader kill may still have landed on the new
+    leader. The resume ingest must reconcile against the leader
+    count (never blind-retry, never halt on the first transient),
+    and must record the SQLSTATE (the old harness discarded it)."""
+
+    def _ingest(self, script, retry=True, **kw):
+        import importlib.util
+        if importlib.util.find_spec("psycopg") is None:
+            self.skipTest("psycopg not available in this environment")
+        import raft_chaos as rc
+        cl = _RaftFakeCluster(script, **kw)
+        ing = rc.Ingest(0, 100, 1, retry_transient=retry,
+                        leader_count=cl.leader_count if retry else None,
+                        conn_factory=cl.conn_factory)
+        ing.start(); ing.join(timeout=30)
+        self.assertFalse(ing.is_alive(), "ingest thread hung")
+        return cl, ing
+
+    def test_landed_batch_advances_without_reexecuting(self):
+        cl, ing = self._ingest(["applied_then_40001", "ok"])
+        self.assertEqual(cl.executed, [50, 50])
+        self.assertEqual(cl.applied, 100)
+        self.assertEqual(ing.acked, 100)
+        self.assertEqual(ing.errors, 0)
+        self.assertEqual(ing.reconciled, 1)
+        self.assertEqual(ing.retries, 0)
+        self.assertIn("sqlstate=40001", ing.last_error)
+
+    def test_not_landed_batch_retries_on_fresh_conn(self):
+        cl, ing = self._ingest(["fail_not_applied", "ok", "ok"])
+        self.assertEqual(cl.executed, [50, 50, 50])
+        self.assertEqual(cl.applied, 100)
+        self.assertEqual(ing.acked, 100)
+        self.assertEqual(ing.errors, 0)
+        self.assertEqual(ing.retries, 1)
+        self.assertIn("sqlstate=08006", ing.last_error)
+
+    def test_partial_count_fails_without_reexecuting(self):
+        cl, ing = self._ingest(["applied_then_40001"], count_override=13)
+        self.assertEqual(cl.executed, [50])
+        self.assertEqual(ing.acked, 0)
+        self.assertEqual(ing.errors, 1)
+        self.assertIn("reconcile failed", ing.last_error)
+        self.assertIn("sqlstate=40001", ing.last_error)
+
+    def test_unavailable_count_fails_without_reexecuting(self):
+        cl, ing = self._ingest(["fail_not_applied"], count_unavailable=True)
+        self.assertEqual(cl.executed, [50])
+        self.assertEqual(ing.errors, 1)
+        self.assertIn("reconcile failed", ing.last_error)
+
+    def test_non_retry_mode_records_sqlstate_and_halts(self):
+        cl, ing = self._ingest(["fail_not_applied"], retry=False)
+        self.assertEqual(cl.executed, [50])
+        self.assertEqual(ing.acked, 0)
+        self.assertEqual(ing.errors, 1)
+        self.assertIn("sqlstate=08006", ing.last_error)
+
+
 class PortRespawnTests(unittest.TestCase):
     """Startup-only respawn on a bind conflict (#155): the allocated
     batch can be stolen between free_ports() returning and a child
