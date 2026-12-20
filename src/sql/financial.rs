@@ -529,7 +529,7 @@ impl FinAggState {
                     Ok(Value::Numeric(interpolated))
                 } else {
                     // Temporal/interval inputs interpolate in their own
-                    // type (review tz3/T7); date promotes to timestamp.
+                    // type; date promotes to timestamp.
                     let temporal = |v: &Value| -> Option<Value> { interp_temporal_single(v) };
                     if n == 1 {
                         let v = ord.at(0, dict);

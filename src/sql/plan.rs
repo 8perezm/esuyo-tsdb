@@ -1602,7 +1602,7 @@ fn sql_type_from_printed(printed_up: &str, dt: &str) -> Result<SqlType> {
         // UUID/GUID is a first-class 16-byte type (KDB-PARITY item 5).
         "UUID" | "GUID" => SqlType::Uuid,
         // TIMETZ is refused rather than silently degraded to TIME
-        // with the UTC offset discarded (review tz3/T6).
+        // with the UTC offset discarded.
         "TIMETZ" | "TIME WITH TIME ZONE" => {
             return Err(Error::Unsupported(
                 "type timetz is not supported (it carries a UTC offset this engine cannot store; use TIME or TIMESTAMPTZ instead)".to_string(),
@@ -3460,8 +3460,11 @@ fn matview_auto_refresh_from_options(options: &sast::CreateTableOptions) -> Resu
 /// gets the PostgreSQL default name `{table}_{cols}_idx`.
 /// CONCURRENTLY, partial predicates, INCLUDE columns, non-btree
 /// access methods and NULLS NOT DISTINCT are refused explicitly.
-/// Column ASC/DESC and NULL ordering modifiers are accepted and
-/// ignored: equality/IN/range seeks are direction-independent.
+/// Column ASC/DESC modifiers are recorded on the definition
+/// (equality/IN/range seeks are direction-independent, but
+/// `pg_index.indoption` and pgjdbc `ASC_OR_DESC` reflection read
+/// the direction back); explicit NULL ordering keeps PostgreSQL's
+/// defaults (ASC NULLS LAST, DESC NULLS FIRST).
 fn plan_create_index(engine: &crate::Engine, ci: &sast::CreateIndex) -> Result<LogicalPlan> {
     if ci.concurrently || ci.r#async {
         return unsupported("CREATE INDEX CONCURRENTLY");
@@ -3490,6 +3493,7 @@ fn plan_create_index(engine: &crate::Engine, ci: &sast::CreateIndex) -> Result<L
     let handle = engine.lookup_table(&table)?;
     let schema = handle.schema();
     let mut columns: Vec<String> = Vec::with_capacity(ci.columns.len());
+    let mut descending: Vec<bool> = Vec::with_capacity(ci.columns.len());
     for ic in &ci.columns {
         if ic.operator_class.is_some() {
             return unsupported("index operator classes");
@@ -3518,6 +3522,10 @@ fn plan_create_index(engine: &crate::Engine, ci: &sast::CreateIndex) -> Result<L
             ));
         }
         columns.push(canonical);
+        descending.push(matches!(
+            ic.column.options.sort,
+            Some(sast::OrderBySort::Desc)
+        ));
     }
     let name = match &ci.name {
         Some(n) => object_name_last(n)?,
@@ -3530,6 +3538,7 @@ fn plan_create_index(engine: &crate::Engine, ci: &sast::CreateIndex) -> Result<L
             table,
             columns,
             unique: ci.unique,
+            descending,
         },
         if_not_exists: ci.if_not_exists,
     })
@@ -13405,7 +13414,7 @@ fn arith_result(op: BinaryOp, left: SqlType, right: SqlType) -> Result<SqlType> 
             }
             (BinaryOp::Plus, SqlType::Interval, r) if cal(r) || r == SqlType::Null => {
                 // PostgreSQL: date + interval -> timestamp (the time
-                // part is kept, not truncated to DATE; review tz3/T5).
+                // part is kept, not truncated to DATE).
                 Ok(if r == SqlType::Null || r == SqlType::Date {
                     SqlType::Timestamp
                 } else {
@@ -14124,6 +14133,7 @@ impl<'a> ExprPlanner<'a> {
                                     "conkey"
                                         | "indkey"
                                         | "indoption"
+                                        | "i_indoption"
                                         | "indclass"
                                         | "indcollation"
                                 )
@@ -14696,6 +14706,32 @@ impl<'a> ExprPlanner<'a> {
             B::GtEq => BinaryOp::GtEq,
             B::And => BinaryOp::And,
             B::Or => BinaryOp::Or,
+            // Integer bitwise ops (pgjdbc getIndexInfo reads
+            // `indoption[i] & 1` for ASC_OR_DESC): internal scalars.
+            B::BitwiseAnd | B::BitwiseOr => {
+                let left = self.plan(left_ast, allow_agg)?;
+                let right = self.plan(right_ast, allow_agg)?;
+                for (side, ty) in [("left", left.ty()), ("right", right.ty())] {
+                    if !matches!(
+                        ty,
+                        SqlType::Short | SqlType::Int | SqlType::Long | SqlType::Null
+                    ) {
+                        return type_error(format!(
+                            "bitwise operator requires integer operands ({side} is {ty})"
+                        ));
+                    }
+                }
+                return Ok(Expr::Function {
+                    name: if matches!(op, B::BitwiseAnd) {
+                        "__bitwise_and"
+                    } else {
+                        "__bitwise_or"
+                    }
+                    .to_string(),
+                    args: vec![left, right],
+                    ty: SqlType::Long,
+                });
+            }
             // `a ^ b`: PGExp in the Postgres dialect, BitwiseXor in the
             // generic dialect — either way it means exponentiation here.
             B::PGExp | B::BitwiseXor => {
@@ -16543,8 +16579,7 @@ impl<'a> ExprPlanner<'a> {
             let ty = match func {
                 AggFunc::PercentileCont => {
                     // PostgreSQL interpolates temporal/interval inputs
-                    // in their own type (date promotes to timestamp);
-                    // review tz3/T7.
+                    // in their own type (date promotes to timestamp).
                     match value.ty() {
                         SqlType::Numeric(_) => {
                             SqlType::Numeric(crate::types::NUMERIC_UNCONSTRAINED)

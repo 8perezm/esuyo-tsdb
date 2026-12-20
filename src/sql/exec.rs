@@ -1800,6 +1800,7 @@ fn unique_constraint_index_defs(
         .map(|u| super::indexes::IndexDef {
             name: u.name.clone(),
             table: table.to_string(),
+            descending: vec![false; u.columns.len()],
             columns: u.columns.clone(),
             unique: true,
         })
@@ -31494,7 +31495,7 @@ fn os_finalize_i64(kind: OsKind, func: AggFunc, p: f64, vals: &mut [i64]) -> Val
         }
         _ => {
             // PercentileCont: temporal inputs interpolate in ns and
-            // stay timestamps (review tz3/T7); numeric converts
+            // stay timestamps; numeric converts
             // through f64 like the generic `as_f64` path.
             if kind == OsKind::Ts {
                 if n == 1 {

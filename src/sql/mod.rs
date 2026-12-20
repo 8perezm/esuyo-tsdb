@@ -1952,7 +1952,12 @@ impl Engine {
                 rest = after;
             }
             let (w1, after1) = first(rest);
-            // SET intervalstyle / datestyle (review tz3/T4): validate
+            if w1.eq_ignore_ascii_case("is_superuser") {
+                return Err(crate::error::Error::ParameterCannotBeChanged(
+                    "parameter \"is_superuser\" cannot be changed".into(),
+                ));
+            }
+            // SET intervalstyle / datestyle: validate
             // eagerly (22023-style error) instead of accepting bogus
             // values silently.
             if w1.eq_ignore_ascii_case("intervalstyle") || w1.eq_ignore_ascii_case("datestyle") {
@@ -2021,6 +2026,11 @@ impl Engine {
                 rest = after;
             }
             let (w1, after1) = first(rest);
+            if w1.eq_ignore_ascii_case("is_superuser") {
+                return Err(crate::error::Error::ParameterCannotBeChanged(
+                    "parameter \"is_superuser\" cannot be changed".into(),
+                ));
+            }
             let is_tz = w1.eq_ignore_ascii_case("timezone")
                 || (w1.eq_ignore_ascii_case("time")
                     && first(after1).0.eq_ignore_ascii_case("zone"));
