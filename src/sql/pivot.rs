@@ -1,12 +1,12 @@
 //! PIVOT / UNPIVOT report-style SQL.
 //!
-//! `sqlparser` 0.64 parses the SQL-standard/BigQuery/Snowflake table
-//! factor forms `FROM t PIVOT (sum(qty) FOR sym IN ('AAPL','MSFT'))` and
+//! `sqlparser` 0.64 parses the SQL-standard table-factor forms
+//! `FROM t PIVOT (sum(qty) FOR sym IN ('AAPL','MSFT'))` and
 //! `FROM t UNPIVOT (qty FOR sym IN (aapl, msft))` directly, so these are
 //! planned as ordinary derived tables over a set of conditional
-//! aggregates — no new executor node is needed. The DuckDB statement
-//! form `PIVOT t ON sym IN (...) USING sum(qty) GROUP BY d` is not
-//! understood by `sqlparser`; [`rewrite_duckdb`] rewrites it to the
+//! aggregates — no new executor node is needed. The statement form
+//! `PIVOT t ON sym IN (...) USING sum(qty) GROUP BY d` is not
+//! understood by `sqlparser`; [`rewrite_pivot_statement`] rewrites it to the
 //! equivalent standard form before parsing (the same pre-parse approach
 //! `ts_syntax.rs` uses for other custom syntax).
 //!
@@ -391,12 +391,12 @@ pub fn unpivot_sql(
     Ok(branches.join(" UNION ALL "))
 }
 
-/// Rewrite the DuckDB statement form
+/// Rewrite the statement form
 /// `PIVOT t ON col IN (v, ...) USING agg(col) GROUP BY g, ...` into the
 /// standard `SELECT ...` form. Returns `Ok(None)` when the statement
 /// does not start with `PIVOT`; a malformed PIVOT statement yields a
 /// clear error rather than being passed to sqlparser as a parse error.
-pub fn rewrite_duckdb(sql: &str) -> Result<Option<String>> {
+pub fn rewrite_pivot_statement(sql: &str) -> Result<Option<String>> {
     let s = sql.trim().trim_end_matches(';').trim();
     if !s
         .split_whitespace()
@@ -456,18 +456,17 @@ pub fn rewrite_duckdb(sql: &str) -> Result<Option<String>> {
     }
     let on = find_kw(s, "ON", 5).ok_or_else(|| {
         Error::Unsupported(
-            "DuckDB PIVOT requires ON <column> ... USING <aggregate> GROUP BY <cols>".into(),
+            "PIVOT requires ON <column> ... USING <aggregate> GROUP BY <cols>".into(),
         )
     })?;
     let table = s[5..on].trim();
     if table.is_empty() {
         return Err(Error::Unsupported(
-            "DuckDB PIVOT requires a table name before ON".into(),
+            "PIVOT requires a table name before ON".into(),
         ));
     }
-    let using = find_kw(s, "USING", on + 2).ok_or_else(|| {
-        Error::Unsupported("DuckDB PIVOT requires a USING <aggregate> clause".into())
-    })?;
+    let using = find_kw(s, "USING", on + 2)
+        .ok_or_else(|| Error::Unsupported("PIVOT requires a USING <aggregate> clause".into()))?;
     let on_part = s[on + 2..using].trim();
     let (pivot_col, in_list) = match find_kw(on_part, "IN", 0) {
         Some(in_pos) => {
@@ -475,7 +474,7 @@ pub fn rewrite_duckdb(sql: &str) -> Result<Option<String>> {
             let list = on_part[in_pos + 2..].trim();
             if !list.starts_with('(') || !list.ends_with(')') {
                 return Err(Error::Unsupported(
-                    "DuckDB PIVOT ON col IN (...) expects a parenthesised value list".into(),
+                    "PIVOT ON col IN (...) expects a parenthesised value list".into(),
                 ));
             }
             (col, Some(list[1..list.len() - 1].trim().to_string()))
@@ -484,37 +483,34 @@ pub fn rewrite_duckdb(sql: &str) -> Result<Option<String>> {
     };
     let Some(in_list) = in_list else {
         return Err(Error::Unsupported(
-            "DuckDB PIVOT needs an explicit IN (...) list; dynamic column lists are not supported"
-                .into(),
+            "PIVOT needs an explicit IN (...) list; dynamic column lists are not supported".into(),
         ));
     };
     let group = find_kw(s, "GROUP", using + 5)
-        .ok_or_else(|| Error::Unsupported("DuckDB PIVOT requires GROUP BY <columns>".into()))?;
+        .ok_or_else(|| Error::Unsupported("PIVOT requires GROUP BY <columns>".into()))?;
     let by = find_kw(s, "BY", group + 5)
-        .ok_or_else(|| Error::Unsupported("DuckDB PIVOT requires GROUP BY <columns>".into()))?;
+        .ok_or_else(|| Error::Unsupported("PIVOT requires GROUP BY <columns>".into()))?;
     let agg = s[using + 5..group].trim();
     let group_cols = s[by + 2..].trim();
     if agg.is_empty() || group_cols.is_empty() {
         return Err(Error::Unsupported(
-            "DuckDB PIVOT requires USING <aggregate> and GROUP BY <columns>".into(),
+            "PIVOT requires USING <aggregate> and GROUP BY <columns>".into(),
         ));
     }
     // Reuse the standard planner by emitting a plain SELECT with
     // conditional aggregates. The explicit GROUP BY columns are kept,
-    // so the result is identical to DuckDB's grouped pivot.
+    // so the result matches the grouped statement-form pivot semantics.
     let mut parts: Vec<String> = Vec::new();
     for v in in_list.split(',') {
         let v = v.trim();
         if v.is_empty() {
-            return Err(Error::Unsupported(
-                "empty value in DuckDB PIVOT IN (...)".into(),
-            ));
+            return Err(Error::Unsupported("empty value in PIVOT IN (...)".into()));
         }
         parts.push(v.to_string());
     }
     if parts.len() > MAX_PIVOT_VALUES {
         return Err(Error::Unsupported(format!(
-            "DuckDB PIVOT has {} values, above the maximum of {MAX_PIVOT_VALUES}",
+            "PIVOT has {} values, above the maximum of {MAX_PIVOT_VALUES}",
             parts.len()
         )));
     }
@@ -549,20 +545,18 @@ pub fn rewrite_duckdb(sql: &str) -> Result<Option<String>> {
 fn wrap_agg_text(agg: &str, cond: &str) -> Result<String> {
     let agg = agg.trim();
     let open = agg.find('(').ok_or_else(|| {
-        Error::Unsupported(format!(
-            "DuckDB PIVOT USING expects a function call, got {agg}"
-        ))
+        Error::Unsupported(format!("PIVOT USING expects a function call, got {agg}"))
     })?;
     if !agg.ends_with(')') {
         return Err(Error::Unsupported(format!(
-            "DuckDB PIVOT USING aggregate is malformed: {agg}"
+            "PIVOT USING aggregate is malformed: {agg}"
         )));
     }
     let name = &agg[..open];
     let arg = agg[open + 1..agg.len() - 1].trim();
     if arg.is_empty() || arg.contains(',') {
         return Err(Error::Unsupported(
-            "DuckDB PIVOT aggregate needs a single column argument".into(),
+            "PIVOT aggregate needs a single column argument".into(),
         ));
     }
     Ok(format!("{}(CASE WHEN {} THEN {} END)", name, cond, arg))

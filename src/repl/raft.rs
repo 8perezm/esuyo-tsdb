@@ -2146,6 +2146,50 @@ pub struct SnapshotBuilderImpl {
     cache: SnapshotCache,
 }
 
+/// The `last_log_id` a locally built snapshot at WAL `seq` must claim.
+///
+/// The entry at `seq` (raft index `seq - 1`) keeps the term that
+/// created it forever; the node's CURRENT term is never a substitute.
+/// When the WAL record is still retained, its term wins. When it has
+/// been purged — the snapshot-rebuild-at-startup shape after a
+/// snapshot install reset the WAL — `term_at` is `None` and the only
+/// truthful source is the persisted whole `LogId` for this index:
+/// `snapshot_installed` / `purged` first (both are written from a
+/// leader-supplied snapshot), then the install crash-window
+/// `snapshot`. Fabricating the id from the current term instead
+/// claims e.g. `(term3, idx7)` over `committed (term2, idx7)`, which
+/// openraft's state validation rejects (`snapshot_last_log_id <=
+/// committed`) and the restarted node panics in a core worker.
+/// `manifest_term` (the term at snapshot-capture time) remains only
+/// as a last resort when neither source exists.
+fn snapshot_last_log_id_for(
+    seq: u64,
+    wal_term: Option<u64>,
+    meta: &RaftMeta,
+    manifest_term: u64,
+) -> Option<LogId<u64>> {
+    if seq == 0 {
+        return None;
+    }
+    let index = seq - 1;
+    if let Some(term) = wal_term {
+        return Some(make_log_id(term, meta.leader_node(term), index));
+    }
+    for persisted in [meta.snapshot_installed, meta.purged, meta.snapshot]
+        .into_iter()
+        .flatten()
+    {
+        if persisted.index == index {
+            return Some(persisted);
+        }
+    }
+    Some(make_log_id(
+        manifest_term,
+        meta.leader_node(manifest_term),
+        index,
+    ))
+}
+
 impl RaftSnapshotBuilder<TypeConfig> for SnapshotBuilderImpl {
     async fn build_snapshot(
         &mut self,
@@ -2241,17 +2285,15 @@ impl RaftSnapshotBuilder<TypeConfig> for SnapshotBuilderImpl {
         let meta_snapshot = self.meta.snapshot();
         let seq = manifest.seq;
         let membership = scan_membership(&self.state, &meta_snapshot, seq);
-        let term = self
-            .state
-            .wal()
-            .and_then(|w| w.term_at(seq))
+        // manifest.seq is a WAL seq; raft index is one less. The
+        // snapshot's last log id must never be fabricated from the
+        // current term when the covered record has been purged
+        // (see `snapshot_last_log_id_for`).
+        let wal_term = self.state.wal().and_then(|w| w.term_at(seq));
+        let last_log_id = snapshot_last_log_id_for(seq, wal_term, &meta_snapshot, manifest.term);
+        let term = last_log_id
+            .map(|l| l.leader_id.term)
             .unwrap_or(manifest.term);
-        let last_log_id = if seq == 0 {
-            None
-        } else {
-            // manifest.seq is a WAL seq; raft index is one less.
-            Some(make_log_id(term, meta_snapshot.leader_node(term), seq - 1))
-        };
         let snapshot_nonce = net::random_nonce().map_err(|e| {
             io_subject(
                 openraft::ErrorSubject::Snapshot(None),
@@ -6059,6 +6101,78 @@ mod tests {
             "save_committed not-due: N=127 elapsed={not_due_elapsed:?} spawns={spawns_after_not_due}; \
              due elapsed={due_elapsed:?} spawns_total={spawns_after_due}"
         );
+    }
+
+    /// Snapshot-rebuild term fabrication (bootstrap-from-backup
+    /// restart panic): an empty follower that installed a snapshot
+    /// covering index 7 (created in term 2 by leader 21) is stopped
+    /// and restarted in term 3. Its WAL was reset by the install, so
+    /// at startup openraft rebuilds the snapshot and `term_at(seq)`
+    /// is `None` for the purged record. The rebuilt snapshot's last
+    /// log id must be the persisted `(term2, 21, 7)` — never a
+    /// fabricated `(term3, 21, 7)` from the current term, which is
+    /// ahead of the persisted committed `(term2, 21, 7)` at the same
+    /// index and panics openraft's `snapshot_last_log_id <=
+    /// committed` validation. Deterministic: exact persisted meta
+    /// shape, no timing, no cluster.
+    #[test]
+    fn snapshot_last_log_id_for_purged_record_uses_persisted_log_id() {
+        let bad_snapshot = make_log_id(3, 21, 7);
+        let installed = make_log_id(2, 21, 7);
+        // The corrupt `snapshot` field an unfixed binary persisted on
+        // the restart rebuild (and the value the panic named).
+        let mut meta = RaftMeta {
+            purged: Some(installed),
+            snapshot_installed: Some(installed),
+            snapshot: Some(bad_snapshot),
+            ..Default::default()
+        };
+        meta.term_leaders.insert(2, 21);
+        meta.term_leaders.insert(3, 21);
+        // Exact bad shape: seq 8 (index 7), record purged, current
+        // (manifest) term 3.
+        assert_eq!(
+            snapshot_last_log_id_for(8, None, &meta, 3),
+            Some(installed),
+            "purged record: persisted term2 log id must win over current term3"
+        );
+        // Retained record: its own term wins even if a persisted id
+        // for the index exists (log may have been truncated and
+        // re-appended under a new leader).
+        assert_eq!(
+            snapshot_last_log_id_for(8, Some(2), &meta, 3),
+            Some(installed)
+        );
+        assert_eq!(
+            snapshot_last_log_id_for(8, Some(3), &meta, 3),
+            Some(bad_snapshot),
+            "retained term3 record must be reported as term3"
+        );
+        // Install crash window: only the leader-supplied snapshot id
+        // is persisted (no purged / snapshot_installed yet).
+        let mut crash = RaftMeta {
+            snapshot: Some(installed),
+            ..Default::default()
+        };
+        crash.term_leaders.insert(2, 21);
+        assert_eq!(
+            snapshot_last_log_id_for(8, None, &crash, 3),
+            Some(installed)
+        );
+        // No persisted id at a different index may be borrowed.
+        let mut other = RaftMeta {
+            purged: Some(make_log_id(2, 21, 5)),
+            ..Default::default()
+        };
+        other.term_leaders.insert(3, 21);
+        assert_eq!(
+            snapshot_last_log_id_for(8, None, &other, 3),
+            Some(make_log_id(3, 21, 7)),
+            "last-resort fallback only when nothing persisted covers the index"
+        );
+        // Empty log.
+        assert_eq!(snapshot_last_log_id_for(0, None, &meta, 3), None);
+        println!("snapshot_last_log_id_for: N=6 cases, bad shape repaired to term2");
     }
 
     /// Regression (killed-node restart, exact field signature):
