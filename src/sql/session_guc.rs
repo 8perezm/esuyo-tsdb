@@ -248,6 +248,19 @@ impl SessionGucStore {
         self.inner.lock().unwrap_or_else(|p| p.into_inner())
     }
 
+    /// Test-only (#201): live pin count for one session id.
+    #[cfg(test)]
+    pub(crate) fn live_count_for_test(&self, sid: u64) -> usize {
+        self.lock_inner().live.get(&sid).copied().unwrap_or(0)
+    }
+
+    /// Test-only (#201): `(live pins, sessions, eviction order)` sizes.
+    #[cfg(test)]
+    pub(crate) fn inner_counts_for_test(&self) -> (usize, usize, usize) {
+        let inner = self.lock_inner();
+        (inner.live.len(), inner.sessions.len(), inner.order.len())
+    }
+
     fn pinned(inner: &SessionGucInner, sid: u64) -> bool {
         sid == super::sequences::DEFAULT_SESSION_ID
             || inner.live.get(&sid).copied().unwrap_or(0) > 0
@@ -310,7 +323,7 @@ impl SessionGucStore {
         }
     }
 
-    fn existing(&self, sid: u64) -> Option<Arc<Mutex<SessionGucState>>> {
+    pub(crate) fn existing(&self, sid: u64) -> Option<Arc<Mutex<SessionGucState>>> {
         self.lock_inner().sessions.get(&sid).cloned()
     }
 
@@ -425,6 +438,24 @@ impl Drop for OperatorCeilingGuard {
     }
 }
 
+/// RAII one-shot session pin (#201): unpins its session when dropped,
+/// on every exit path including unwind. Same shape as
+/// [`OperatorCeilingGuard`] and `sequences::enter_session`. The pin is
+/// refcounted in the store, so dropping this guard never unpins a
+/// registration pin taken for a longer lifetime.
+pub(crate) struct SessionGucPinGuard<'a> {
+    engine: &'a Engine,
+    sid: u64,
+}
+
+impl Drop for SessionGucPinGuard<'_> {
+    fn drop(&mut self) {
+        // `unregister` recovers from a poisoned lock, so this is safe
+        // to run while unwinding a panic from inside the statement.
+        self.engine.session_guc_unpin(self.sid);
+    }
+}
+
 /// Enter `limit` as the operator ceiling unconditionally (wire path).
 pub(crate) fn enter_operator_ceiling(limit: u64) -> OperatorCeilingGuard {
     let prev = OPERATOR_LIMIT.with(|c| c.replace(Some(limit)));
@@ -536,6 +567,15 @@ impl Engine {
     /// (end of a one-shot embedded call).
     pub(crate) fn session_guc_unpin(&self, sid: u64) {
         self.session_gucs.unregister(sid);
+    }
+
+    /// Pin `sid` for the lifetime of the returned guard (#201): the
+    /// guard unpins on drop, including during unwind, so callers must
+    /// hold it (not call `session_guc_unpin` by hand) around work
+    /// that can panic.
+    pub(crate) fn session_guc_pin_guard(&self, sid: u64) -> SessionGucPinGuard<'_> {
+        self.session_guc_register(sid);
+        SessionGucPinGuard { engine: self, sid }
     }
 
     /// Pin an embedded session's GUC state for as long as the caller
