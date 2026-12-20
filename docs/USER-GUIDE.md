@@ -1339,6 +1339,17 @@ measure real bytes: `pg_relation_size('<index>')` (sidecar /
 and `pg_total_relation_size('<table>')` (partition-directory
 bytes, folded at plan time for literal arguments).
 
+Catalog object OIDs (`pg_class.oid`, `pg_index.indexrelid`,
+`pg_constraint.oid`) are derived deterministically from the
+object's identity (schema, name and columns), so the same schema
+reports the same OIDs on every node, after restart and after
+backup/restore, and no two objects share an OID. Two consequences
+of the identity derivation differ from PostgreSQL: renaming a
+table or index changes its OID (PostgreSQL keeps it), and
+dropping an index and recreating it with the same definition
+restores the same OID (PostgreSQL allocates a new one). Do not
+persist catalog OIDs across renames.
+
 ## Materialized views: CREATE / REFRESH / DROP
 
 A materialized view stores the *result* of a query in an ordinary
