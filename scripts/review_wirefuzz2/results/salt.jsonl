@@ -1,4 +1,0 @@
-{"phase": "salt", "case": "known-user-salt-stability", "ok": true, "detail": "salts=['M3pjTqKiKtESEFPDQFennA==', 'iwxwjbXKXkEzFO/7zmFWQw==', 'oeSm8dxp0onvH4yRJA/UiQ==', 'AxA7nLacmnKkd0qvHDHG5A==', '26GkbHeaeNTCB2EoigXgBQ==', 'VgihIQ/9b/EyjAL6FyI9xQ=='] distinct=6 iters-sample-known=4096"}
-{"phase": "salt", "case": "unknown-user-salt-stability", "ok": true, "detail": "salts=['MVY3I/JixA38lGT6P6bZfQ==', 'MVY3I/JixA38lGT6P6bZfQ==', 'MVY3I/JixA38lGT6P6bZfQ==', 'MVY3I/JixA38lGT6P6bZfQ==', 'MVY3I/JixA38lGT6P6bZfQ==', 'MVY3I/JixA38lGT6P6bZfQ=='] distinct=1"}
-{"phase": "salt", "case": "salt-oracle", "ok": true, "detail": "known distinct=6/6 ghost distinct=1/6 (distinct counts differ => 2-conn distinguisher)"}
-{"phase": "salt", "case": "ghost-after-restart", "ok": true, "detail": "salt=MVY3I/JixA38lGT6P6bZfQ== (compare pre-restart in previous record)"}

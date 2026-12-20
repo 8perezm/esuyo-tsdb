@@ -1,4 +1,0 @@
-control 1 (corrupt one moved line in agg_exec.rs): proof FAILED as required (line N=52812, items N=1005)
-control 2 (drop item fn:finalize_agg from agg_exec.rs): proof FAILED as required (line N=52812, items N=1005)
-uncorrupted tree proof: PASS (N=52812 lines, 1005 items)
-NEGATIVE CONTROL OK: both corruptions detected, clean tree passes

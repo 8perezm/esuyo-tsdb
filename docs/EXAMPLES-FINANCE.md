@@ -71,7 +71,7 @@ SAMPLE BY 15m FILL(PREV) ORDER BY ts, sym;
 
 `FILL(LINEAR)` interpolates averages correctly, but **rounds interpolated
 `count(*)` values to integers** (a gap between counts 1 and 2 renders as
-2, not 1.5) — see the acceptance report. Fill ranges follow each symbol's
+2, not 1.5). Fill ranges follow each symbol's
 first/last *observed* bucket inside the `WHERE` filter.
 
 ## 3. Latest values (LATEST ON)
@@ -236,5 +236,5 @@ WHERE kind = 'SPLIT' GROUP BY sym ORDER BY sym;
 `fills`, cross-sectional `rank()`, `EXISTS`, theta self-joins with
 `INTERVAL`, `RIGHT`/`FULL JOIN`, `INTERSECT`, `PIVOT`, `QUALIFY`,
 `LATERAL`, correlated subqueries, `RANGE … INTERVAL` frames and calendar
-month arithmetic — all run correctly despite some being absent from the
-README's supported list (see the acceptance report for the full table).
+month arithmetic — all run correctly; they are part of the supported
+SQL listed in the README and [`docs/USER-GUIDE.md`](USER-GUIDE.md).
