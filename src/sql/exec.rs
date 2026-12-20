@@ -1676,6 +1676,14 @@ fn ddl_lock_tables(engine: &crate::Engine, plan: &LogicalPlan) -> Vec<String> {
         }
         _ => {}
     }
+    // Canonical lock order (lockaudit-2, candidate k6): the caller
+    // acquires ACCESS EXCLUSIVE locks in exactly this vector's order,
+    // so multi-table DDL (TRUNCATE/DROP/VACUUM FULL) must take them in
+    // table-name order regardless of statement order. Without this,
+    // concurrent `TRUNCATE (a, b)` and `TRUNCATE (b, a)` form an AB-BA
+    // cycle in the session lock manager and the deadlock detector
+    // aborts a victim with 40P01 (proven live on a 3-node cluster).
+    out.sort();
     out
 }
 
@@ -58606,6 +58614,95 @@ mod tests {
                 "round {round}"
             );
         }
+    }
+
+    /// lockaudit-2 (candidate k6): concurrent multi-table TRUNCATEs
+    /// naming the same tables in opposite orders must not form an
+    /// AB-BA cycle in the session lock manager. `TRUNCATE (tb, ta)`
+    /// racing `TRUNCATE (ta, tb)` used to lock in statement order, so
+    /// the deadlock detector aborted a victim (40P01 — proven live on
+    /// a 3-node cluster, 30 runs). DDL lock acquisition must follow
+    /// the canonical order from `ddl_lock_tables` for both spellings:
+    /// the second session blocks on the first table, then completes.
+    #[test]
+    fn multi_table_truncate_ddl_locks_use_canonical_order() {
+        use crate::sql::locks::{LockMode, LockWait};
+        let dir = tempfile::tempdir().expect("tempdir");
+        let engine = Arc::new(crate::Engine::open(dir.path()).expect("open disk engine"));
+        engine
+            .execute("CREATE TABLE ta (id LONG PRIMARY KEY, v DOUBLE)")
+            .expect("create ta");
+        engine
+            .execute("CREATE TABLE tb (id LONG PRIMARY KEY, v DOUBLE)")
+            .expect("create tb");
+        let trunc = |tables: &[&str]| LogicalPlan::Truncate {
+            tables: tables.iter().map(|t| t.to_string()).collect(),
+            restart_identity: false,
+            if_exists: false,
+        };
+        // Canonical order regardless of statement spelling. Before the
+        // fix `ddl_lock_tables` returned statement order ([tb, ta]).
+        assert_eq!(
+            ddl_lock_tables(&engine, &trunc(&["ta", "tb"])),
+            vec!["ta".to_string(), "tb".to_string()]
+        );
+        assert_eq!(
+            ddl_lock_tables(&engine, &trunc(&["tb", "ta"])),
+            vec!["ta".to_string(), "tb".to_string()]
+        );
+        // Behavioural: this session holds ta; session B (spawned
+        // thread = distinct lock key) acquires in ddl order for the
+        // reversed spelling. Post-fix B blocks on ta (its first lock)
+        // and this session can still take tb; after release B
+        // completes. Pre-fix B held tb and waited on ta, so this
+        // session's tb request closed an AB-BA cycle and the detector
+        // aborted a victim with DeadlockDetected.
+        engine
+            .acquire_current_lock("ta", LockMode::AccessExclusive, LockWait::Wait, None)
+            .expect("hold ta");
+        let b_engine = Arc::clone(&engine);
+        let session_b = std::thread::spawn(move || {
+            let order = ddl_lock_tables(&b_engine, &trunc(&["tb", "ta"]));
+            let mut got: Vec<String> = Vec::new();
+            for t in &order {
+                match b_engine.acquire_current_lock(
+                    t,
+                    LockMode::AccessExclusive,
+                    LockWait::Wait,
+                    None,
+                ) {
+                    Ok(_) => got.push(t.clone()),
+                    Err(e) => return Err(e),
+                }
+            }
+            for t in &order {
+                b_engine
+                    .lock_manager()
+                    .release(crate::sql::locks::current_lock_key(), t);
+            }
+            Ok(got)
+        });
+        // Let B reach its first lock acquisition (blocked on ta
+        // post-fix; holding tb pre-fix).
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(
+            !session_b.is_finished(),
+            "session B finished while ta was held (deadlock-aborted?)"
+        );
+        engine
+            .acquire_current_lock("tb", LockMode::AccessExclusive, LockWait::Wait, None)
+            .expect("hold tb while B waits");
+        engine
+            .lock_manager()
+            .release(crate::sql::locks::current_lock_key(), "tb");
+        engine
+            .lock_manager()
+            .release(crate::sql::locks::current_lock_key(), "ta");
+        let got = session_b
+            .join()
+            .expect("session B thread")
+            .expect("session B acquires without deadlock abort");
+        assert_eq!(got, vec!["ta".to_string(), "tb".to_string()]);
     }
 
     /// HIGH-1 deadlock regression: concurrent COPY
