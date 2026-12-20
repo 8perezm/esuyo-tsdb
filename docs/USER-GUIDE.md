@@ -645,8 +645,11 @@ The setting applies to text query results and to text/CSV `COPY TO`.
 `SELECT ts::text` uses PostgreSQL's standard six-digit text cast and does
 **not** follow the setting. Binary results and binary `COPY` are fixed at
 microseconds by the wire protocol, so the extra digits cannot be carried
-there. Values are never truncated on storage or at ingest — only in these
-output paths when the setting is left at its default.
+there (they are truncated, not rounded). Precision typmods such as
+`TIMESTAMP(3)` or `TIMESTAMP(9)` are accepted but have no effect:
+storage is always nanoseconds and output follows the rules in this
+section. Values are never truncated on storage or at ingest — only in
+these output paths when the setting is left at its default.
 
 The following PostgreSQL client helpers are available (on disk and
 `:memory:`, and over both the simple and extended protocols):
@@ -2542,9 +2545,10 @@ Result types follow the wire type mapping in
 [`docs/PROTOCOL.md`](PROTOCOL.md#type-mapping): `LONG` → Python `int`,
 `DOUBLE` → `float`, `SYMBOL`/`VARCHAR`/`TEXT` → `str`, `TIMESTAMP` →
 `datetime`, `BOOLEAN` → `bool`. `executemany` works (pipelined batches
-are coalesced server-side). Server-side cursors (`DECLARE`) are
-rejected with `0A000` — use `fetchmany` instead; psycopg cursor objects
-without a name work normally.
+are coalesced server-side). `DECLARE`/`FETCH`/`CLOSE` work inside a
+transaction block, as in PostgreSQL (outside one they fail with
+`25P01`); psycopg's named (server-side) cursors therefore work too, as
+do unnamed cursor objects.
 
 With the default `autocommit=False`, psycopg drives a real
 `BEGIN` … `COMMIT` and the ordinary script just works: create
@@ -2968,6 +2972,25 @@ existing objects are not affected — a role that loses the grant
 keeps and can still use everything it already owns, it just cannot
 create new objects until the grant is restored. `REFRESH
 MATERIALIZED VIEW` needs ownership only, not schema `CREATE`.
+
+Accessing an existing object in `public` additionally needs the
+schema `USAGE` privilege, exactly as in PostgreSQL: every role
+holds it by default (the implicit `GRANT USAGE ON SCHEMA public TO
+PUBLIC`), and it is also held by the schema owner and superusers.
+If an administrator runs `REVOKE USAGE ON SCHEMA public FROM
+PUBLIC`, roles lose access to tables, views, sequences and
+functions in `public` — reads, writes, `COPY`, `TRUNCATE`, `LOCK
+TABLE`, DDL on existing objects and cursor/prepared execution all
+fail with `42501 permission denied for schema public`, even for
+the object's owner and even when the table privilege itself is
+granted — until `GRANT USAGE ON SCHEMA public TO <role>` (or `TO
+PUBLIC`) restores it. Catalogs (`pg_catalog`, `information_schema`)
+stay readable regardless. `LOCK TABLE` can only run inside a
+transaction block (`25P01` otherwise) and needs the table
+privilege for the requested mode: `ACCESS SHARE` accepts any table
+privilege, `ROW SHARE`/`ROW EXCLUSIVE` accept a write privilege
+(`INSERT`, `UPDATE`, `DELETE` or `TRUNCATE`), and the stronger
+modes need `UPDATE`, `DELETE` or `TRUNCATE`.
 
 `REVOKE` follows PostgreSQL's dependency model: the default is
 `RESTRICT` (refused with `2BP01` while another role's grant was made
@@ -3679,7 +3702,7 @@ SELECT ts, "AAPL_sum_qty", "AAPL_count_qty"
 FROM trades PIVOT (sum(qty), count(qty) FOR sym IN ('AAPL','MSFT'));
 ```
 
-A DuckDB-style statement form is also accepted and rewritten to the
+A statement form is also accepted and rewritten to the
 same plan; it requires an explicit `GROUP BY`:
 
 ```sql
@@ -3981,7 +4004,7 @@ Differences that will bite if you assume stock PostgreSQL behaviour:
   than returning wrong rows; narrow catalog-query rewrites for
   psql/JDBC also exist — see [`docs/PROTOCOL.md`](PROTOCOL.md)),
   recursive CTEs, temporary tables, `FOREIGN KEY` / `REFERENCES`
-  constraints, server-side cursors (`DECLARE`), `COPY (SELECT …)`, server-side
+  constraints, `COPY (SELECT …)`, server-side
   `COPY` files unless enabled with `--copy-dir`, `COPY` into keyed tables.
   `PRIMARY KEY`, `ON CONFLICT`, `TRUNCATE`, `CREATE TABLE AS`,
   `UPDATE … FROM`, `DELETE … USING` and views **are** supported — see
@@ -3990,7 +4013,7 @@ Differences that will bite if you assume stock PostgreSQL behaviour:
 - **Report-style SQL refusals** (`0A000`): `TABLESAMPLE` is refused
   rather than silently returning all rows; `encode()`/`decode()` are
   refused (no `BYTEA`). Dynamic `PIVOT` (`IN (ANY)`, `IN (SELECT …)`)
-  and DuckDB `PIVOT` without an explicit `IN` list/`GROUP BY` are
+  and the statement form of `PIVOT` without an explicit `IN` list/`GROUP BY` are
   refused; `WITH TIES`/`PERCENT` on `FETCH`, `FORMAT YAML`/`XML` on
   `EXPLAIN`, and non-`< > <= >=` ordering operators in `ORDER BY ...
   USING` are refused. See
@@ -4008,7 +4031,9 @@ Differences that will bite if you assume stock PostgreSQL behaviour:
   fractional digits; text results and text/CSV `COPY TO` render six by
   default (PostgreSQL-compatible), or nine with
   `SET esuyo_timestamp_precision = 9`. Binary wire/binary `COPY` remain
-  microsecond-fixed; `ts::text` always uses the six-digit cast. See
+  microsecond-fixed (nanoseconds truncated, not rounded);
+  `TIMESTAMP(3)`/`TIMESTAMP(9)` typmods are accepted but ignored;
+  `ts::text` always uses the six-digit cast. See
   [Timestamp precision](#timestamp-precision-and-client-introspection-helpers).
   `TIMESTAMPTZ` and `TIME` are real types now (distinct schema tokens
   `timestamptz`/`time` over the same 8-byte storage, so older binaries

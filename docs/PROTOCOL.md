@@ -81,8 +81,9 @@ answered `N` (no TLS — see deviations).
   `current_schema()`, `current_user`/`session_user`, `pg_backend_pid()`,
   `SELECT 1`, `LISTEN`/`UNLISTEN`/`NOTIFY` (async `NotificationResponse`
   delivery at protocol sync points and while idle; commit-time
-  semantics in `docs/USER-GUIDE.md`). psycopg server-side cursors
-  (`DECLARE`) are rejected with `0A000`.
+  semantics in `docs/USER-GUIDE.md`). `DECLARE`/`FETCH`/`CLOSE` work
+  inside a transaction block (outside one: `25P01`, as in PostgreSQL),
+  so psycopg server-side cursors work.
 - `COPY t [(cols)] FROM STDIN|TO STDOUT`: text, CSV and
   binary formats, both `WITH (FORMAT …, DELIMITER, NULL, QUOTE,
   ESCAPE, HEADER …, ENCODING …)` and old-style `WITH CSV HEADER`
@@ -386,8 +387,8 @@ the fixture set.
 - A zero-row `COPY … TO STDOUT` with header/binary framing can
   report a tag count off by one (pgwire counts the CopyData
   framing messages).
-- **No DECLARE/cursors**: `0A000` (`LISTEN`/`NOTIFY` are supported —
-  see above). Sequence calls
+- **Cursors**: `DECLARE`/`FETCH`/`CLOSE` inside a transaction block
+  (`LISTEN`/`NOTIFY` are supported too — see above). Sequence calls
   (`nextval`/`setval`) in a `FROM`-producing query are also `0A000`;
   `INSERT ... RETURNING` and `DELETE ... RETURNING` are both supported
   (column lists, `*`, expressions and aliases) over the simple and
@@ -430,7 +431,9 @@ the fixture set.
   per-statement token (atomic flag + deadline) that the engine
   checks per partition/chunk (never per row on hot paths) across
   scans, aggregation, SAMPLE BY, ASOF JOIN, window functions,
-  LATEST ON, sorting, joins, and COPY; the blocking thread is
+  LATEST ON, sorting, joins, and COPY, and in Raft mode the leader's
+  wait for its state machine to apply the log before planning a
+  write; the blocking thread is
   awaited until it observes the cancellation, then the client gets
   SQLSTATE `57014` ("canceling statement due to user request" /
   "…statement timeout") and the connection remains usable. The

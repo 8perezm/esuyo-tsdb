@@ -1722,7 +1722,7 @@ impl Engine {
         if let Some(r) = self.try_repl_show(sql)? {
             return Ok((r, ExecStats::default()));
         }
-        if let Some(r) = self.try_lock_table(sql) {
+        if let Some(r) = self.try_lock_table(sql)? {
             return Ok((r, ExecStats::default()));
         }
         if let Some(r) = self.try_verify_table(sql)? {
@@ -1778,20 +1778,71 @@ impl Engine {
     /// `LOCK TABLE ... [IN <mode> MODE] [NOWAIT]`: accepted as a
     /// no-op (this engine has no lock-conflict semantics to honor;
     /// pg_dump issues ACCESS SHARE locks before reading table data,
-    /// and refusing the statement would abort the dump). The lock
-    /// mode and table list are not validated beyond a non-empty
-    /// remainder.
-    fn try_lock_table(&self, sql: &str) -> Option<QueryResult> {
+    /// and refusing the statement would abort the dump). For a
+    /// registered wire identity the PostgreSQL prerequisites apply:
+    /// inside a transaction block or `25P01`, plus the per-mode
+    /// table privilege and schema USAGE. The unregistered embedded
+    /// path keeps the historical no-op acknowledgement.
+    fn try_lock_table(&self, sql: &str) -> Result<Option<QueryResult>> {
         let trimmed = sql.trim().trim_end_matches(';').trim();
         let lower = trimmed.to_ascii_lowercase();
-        let rest = lower.strip_prefix("lock table")?;
-        if !rest.starts_with(|c: char| c.is_whitespace()) || rest.trim().is_empty() {
-            return None;
+        let Some(rest) = lower.strip_prefix("lock") else {
+            return Ok(None);
+        };
+        if !rest.starts_with(|c: char| c.is_whitespace()) {
+            return Ok(None);
         }
-        Some(QueryResult::Command {
+        let rest = rest.trim();
+        let rest = rest.strip_prefix("table").unwrap_or(rest).trim_start();
+        if rest.is_empty() {
+            return Ok(None);
+        }
+        let (tables_part, mode) = match rest.find(" in ") {
+            Some(i) => {
+                let mut m = rest[i + 4..].trim().trim_end_matches("nowait").trim();
+                if let Some(stripped) = m.strip_suffix(" mode") {
+                    m = stripped.trim();
+                }
+                (
+                    &rest[..i],
+                    if m.is_empty() {
+                        "ACCESS EXCLUSIVE".to_string()
+                    } else {
+                        m.split_whitespace().collect::<Vec<_>>().join(" ")
+                    },
+                )
+            }
+            None => (rest, "ACCESS EXCLUSIVE".to_string()),
+        };
+        let tables: Vec<String> = tables_part
+            .split(',')
+            .map(|t| {
+                let t = t.trim().trim_matches('"').trim_end_matches(';').trim();
+                t.rsplit('.')
+                    .next()
+                    .unwrap_or(t)
+                    .trim_matches('"')
+                    .to_string()
+            })
+            .filter(|t| !t.is_empty())
+            .collect();
+        if let Some(ident) = roles::identity_snapshot() {
+            if ident.registered {
+                if !self.explicit_tx_is_active_current() {
+                    return Err(Error::NoActiveTransaction(
+                        "LOCK TABLE can only be used in transaction blocks".to_string(),
+                    ));
+                }
+                if self.enforcement_active(&ident) {
+                    let sid = sequences::current_session_id();
+                    self.check_lock_table_privileges(sid, &tables, &mode)?;
+                }
+            }
+        }
+        Ok(Some(QueryResult::Command {
             tag: "LOCK TABLE".to_string(),
             rows_affected: 0,
-        })
+        }))
     }
 
     /// `SHOW esuyo_applied_seq|esuyo_last_write_seq|esuyo_status|...`
