@@ -26,9 +26,13 @@ use std::sync::{Arc, Mutex};
 
 use super::Engine;
 
-/// Bound per-session GUC state like `currval` state: pgwire assigns a
-/// fresh session id per connection, and disconnects remove their entry
-/// (`clear_role_session`), so the cap only ever evicts long-gone ids.
+/// Bound on UNPINNED session GUC state (#195): at most this many
+/// disconnected/embedded session entries are retained for eviction.
+/// Pinned (live) sessions — wire connections from login to disconnect
+/// and explicitly pinned embedded sessions — are NEVER evicted, so
+/// the map can exceed the cap by the number of live sessions. That
+/// number is itself bounded by `--max-connections` on the wire, and
+/// by the caller for embedded sessions.
 const SESSION_CAP: usize = 4096;
 
 /// One session's `set_config`/`SET` values plus transaction state.
@@ -192,68 +196,132 @@ impl SessionGucState {
 }
 
 /// Engine-owned map of session id -> GUC state.
+///
+/// Eviction (#195): the cap bounds only UNPINNED entries. A session
+/// is pinned live by registration (`register_role_session` pins every
+/// wire login and embedded role session; embedded one-shot callers
+/// pin for the duration of a call) and unpinned only by removal at
+/// teardown (`clear_role_session` on wire disconnect — reached from
+/// `SessionState`'s `Drop` on every exit path — or
+/// `unregister_guc_session` for embedded callers). Evicting a pinned
+/// session was the round-2 bug: with >cap concurrent connections the
+/// oldest entry was live, its `Arc` was held nowhere between
+/// statements, and its next statement silently started from empty
+/// state. The default (sid 0) namespace is likewise never evicted.
 pub(crate) struct SessionGucStore {
-    sessions: Mutex<HashMap<u64, Arc<Mutex<SessionGucState>>>>,
-    order: Mutex<VecDeque<u64>>,
+    inner: Mutex<SessionGucInner>,
+    cap: usize,
+}
+
+#[derive(Default)]
+struct SessionGucInner {
+    sessions: HashMap<u64, Arc<Mutex<SessionGucState>>>,
+    /// Insertion order of `sessions` keys (kept in sync by
+    /// create/remove; eviction scans it oldest-first).
+    order: VecDeque<u64>,
+    /// Live session ids (refcounted pins) whose state must never be
+    /// evicted. Refcounted because nested/one-shot pins (embedded
+    /// `execute_in_session` around a call) must not unpin a session
+    /// that registration pinned for its whole lifetime.
+    live: HashMap<u64, usize>,
 }
 
 impl Default for SessionGucStore {
     fn default() -> Self {
         SessionGucStore {
-            sessions: Mutex::new(HashMap::new()),
-            order: Mutex::new(VecDeque::new()),
+            inner: Mutex::new(SessionGucInner::default()),
+            cap: SESSION_CAP,
         }
     }
 }
 
 impl SessionGucStore {
-    fn state_for(&self, sid: u64) -> Arc<Mutex<SessionGucState>> {
-        let mut sessions = self.sessions.lock().unwrap_or_else(|p| p.into_inner());
-        if let Some(s) = sessions.get(&sid) {
+    #[cfg(test)]
+    fn with_cap(cap: usize) -> Self {
+        SessionGucStore {
+            inner: Mutex::new(SessionGucInner::default()),
+            cap,
+        }
+    }
+
+    fn lock_inner(&self) -> std::sync::MutexGuard<'_, SessionGucInner> {
+        self.inner.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    fn pinned(inner: &SessionGucInner, sid: u64) -> bool {
+        sid == super::sequences::DEFAULT_SESSION_ID
+            || inner.live.get(&sid).copied().unwrap_or(0) > 0
+    }
+
+    /// Create state for `sid` if absent, evicting oldest UNPINNED
+    /// entries first so the map stays within the cap unless the excess
+    /// is all live sessions. Caller holds the inner lock.
+    fn state_locked(
+        inner: &mut SessionGucInner,
+        cap: usize,
+        sid: u64,
+    ) -> Arc<Mutex<SessionGucState>> {
+        if let Some(s) = inner.sessions.get(&sid) {
             return Arc::clone(s);
         }
-        if sessions.len() >= SESSION_CAP {
-            let mut order = self.order.lock().unwrap_or_else(|p| p.into_inner());
-            while sessions.len() >= SESSION_CAP {
-                match order.pop_front() {
-                    Some(old) => {
-                        sessions.remove(&old);
-                    }
-                    None => break,
+        if inner.sessions.len() >= cap {
+            let mut kept: VecDeque<u64> = VecDeque::with_capacity(inner.order.len());
+            for old in std::mem::take(&mut inner.order).into_iter() {
+                let evict = inner.sessions.len() >= cap
+                    && !Self::pinned(inner, old)
+                    && inner.sessions.contains_key(&old);
+                if evict {
+                    inner.sessions.remove(&old);
+                } else {
+                    kept.push_back(old);
                 }
             }
+            inner.order = kept;
         }
         let state = Arc::new(Mutex::new(SessionGucState::default()));
-        sessions.insert(sid, Arc::clone(&state));
-        {
-            let mut order = self.order.lock().unwrap_or_else(|p| p.into_inner());
-            order.push_back(sid);
-            // Safety bound (#183): never let the eviction order grow
-            // past live sessions by more than the cap, even if a
-            // disconnect path forgot `remove`.
-            if order.len() > SESSION_CAP * 2 {
-                let live = &sessions;
-                *order = order.drain(..).filter(|o| live.contains_key(o)).collect();
-            }
-        }
+        inner.sessions.insert(sid, Arc::clone(&state));
+        inner.order.push_back(sid);
         state
     }
 
+    fn state_for(&self, sid: u64) -> Arc<Mutex<SessionGucState>> {
+        let mut inner = self.lock_inner();
+        Self::state_locked(&mut inner, self.cap, sid)
+    }
+
+    /// Pin `sid` live (refcounted) and ensure its state exists.
+    fn register(&self, sid: u64) {
+        let mut inner = self.lock_inner();
+        *inner.live.entry(sid).or_default() += 1;
+        Self::state_locked(&mut inner, self.cap, sid);
+    }
+
+    /// Drop one pin on `sid` (state kept; evictable once the count
+    /// reaches zero and it is not otherwise pinned).
+    fn unregister(&self, sid: u64) {
+        let mut inner = self.lock_inner();
+        let mut zero = false;
+        if let Some(c) = inner.live.get_mut(&sid) {
+            *c = c.saturating_sub(1);
+            zero = *c == 0;
+        }
+        if zero {
+            inner.live.remove(&sid);
+        }
+    }
+
     fn existing(&self, sid: u64) -> Option<Arc<Mutex<SessionGucState>>> {
-        let sessions = self.sessions.lock().unwrap_or_else(|p| p.into_inner());
-        sessions.get(&sid).cloned()
+        self.lock_inner().sessions.get(&sid).cloned()
     }
 
     fn remove(&self, sid: u64) {
-        self.sessions
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .remove(&sid);
+        let mut inner = self.lock_inner();
+        inner.live.remove(&sid);
+        inner.sessions.remove(&sid);
         // Keep the eviction order bounded by live sessions too
         // (#183): a disconnected id must not linger in `order`.
-        let mut order = self.order.lock().unwrap_or_else(|p| p.into_inner());
-        if order.contains(&sid) {
-            *order = order.drain(..).filter(|o| *o != sid).collect();
+        if inner.order.contains(&sid) {
+            inner.order = inner.order.drain(..).filter(|o| *o != sid).collect();
         }
     }
 }
@@ -455,6 +523,37 @@ impl Engine {
         self.session_gucs.remove(sid);
     }
 
+    /// Pin one session's GUC state live (#195): registration happens
+    /// at `register_role_session` (every wire login, embedded role
+    /// session) and for the duration of each one-shot
+    /// `execute_in_session` call. A pinned session's values are never
+    /// evicted, however many other sessions intervene.
+    pub(crate) fn session_guc_register(&self, sid: u64) {
+        self.session_gucs.register(sid);
+    }
+
+    /// Unpin a session whose state stays retained but evictable
+    /// (end of a one-shot embedded call).
+    pub(crate) fn session_guc_unpin(&self, sid: u64) {
+        self.session_gucs.unregister(sid);
+    }
+
+    /// Pin an embedded session's GUC state for as long as the caller
+    /// considers the session live (#195). Embedded callers without a
+    /// connection object use this so `set_config` values survive any
+    /// number of interleaved sessions; release with
+    /// [`Self::unregister_guc_session`].
+    pub fn register_guc_session(&self, sid: u64) {
+        self.session_gucs.register(sid);
+    }
+
+    /// End a pinned embedded session: its GUC state is discarded
+    /// entirely and the memory reclaimed.
+    /// [`Self::register_guc_session`]
+    pub fn unregister_guc_session(&self, sid: u64) {
+        self.session_gucs.remove(sid);
+    }
+
     pub(crate) fn session_guc_tx_begin(&self, sid: u64) {
         let state = self.session_gucs.state_for(sid);
         SessionGucState::lock(&state).tx_begin();
@@ -568,14 +667,73 @@ mod tests {
             SessionGucState::lock(&s).set("x.y", "v", false);
             store.remove(1_000_000 + sid);
         }
-        let sessions = store.sessions.lock().unwrap();
-        let order = store.order.lock().unwrap();
-        assert_eq!(sessions.len(), 0, "sessions map not empty");
-        assert_eq!(order.len(), 0, "order queue not drained");
+        let inner = store.lock_inner();
+        assert_eq!(inner.sessions.len(), 0, "sessions map not empty");
+        assert_eq!(inner.order.len(), 0, "order queue not drained");
+        assert_eq!(inner.live.len(), 0, "live pins not drained");
         eprintln!(
-            "store176 cycles=100000 sessions={} order={}",
-            sessions.len(),
-            order.len()
+            "store176 cycles=100000 sessions={} order={} live={}",
+            inner.sessions.len(),
+            inner.order.len(),
+            inner.live.len()
         );
+    }
+
+    /// #195: with the cap lowered to 2, pinned (live) sessions keep
+    /// their values however many other sessions are created, while
+    /// unpinned entries stay bounded by the cap. On the round-2
+    /// code (evict-oldest regardless of liveness) the pinned-values
+    /// assertions fail: the first sessions are evicted and read back
+    /// empty (negative control in the round-3 harness logs).
+    #[test]
+    fn live_sessions_never_evicted_at_cap() {
+        let store = SessionGucStore::with_cap(2);
+        store.register(11);
+        store.register(12);
+        let a = store.state_for(11);
+        let b = store.state_for(12);
+        SessionGucState::lock(&a).set("x.y", "A", false);
+        SessionGucState::lock(&b).set("x.y", "B", false);
+
+        // Far more unpinned sessions than the cap: stale entries are
+        // evicted, live ones must not be.
+        for sid in 100..200u64 {
+            let s = store.state_for(sid);
+            SessionGucState::lock(&s).set("x.y", "stale", false);
+        }
+        let a2 = store.state_for(11);
+        let b2 = store.state_for(12);
+        assert_eq!(SessionGucState::lock(&a2).get("x.y").as_deref(), Some("A"));
+        assert_eq!(SessionGucState::lock(&b2).get("x.y").as_deref(), Some("B"));
+
+        // Unpinned churn stays bounded: at most cap stale entries on
+        // top of the two live ones.
+        let retained_unpinned = store
+            .lock_inner()
+            .sessions
+            .keys()
+            .filter(|s| **s >= 100)
+            .count();
+        assert!(
+            retained_unpinned <= 2,
+            "unpinned entries unbounded: {retained_unpinned}"
+        );
+
+        // A one-shot embedded pin around a call must not unpin the
+        // registration pin (refcounted, #195 wire path).
+        store.register(11);
+        store.unregister(11);
+        for sid in 200..300u64 {
+            let _ = store.state_for(sid);
+        }
+        let a3 = store.state_for(11);
+        assert_eq!(SessionGucState::lock(&a3).get("x.y").as_deref(), Some("A"));
+
+        // Removal (disconnect) frees everything: a fresh state then
+        // reads empty, and the maps drain.
+        store.remove(11);
+        store.remove(12);
+        assert!(store.existing(11).is_none() && store.existing(12).is_none());
+        eprintln!("live176 pinned_survived=2 retained_unpinned={retained_unpinned}");
     }
 }

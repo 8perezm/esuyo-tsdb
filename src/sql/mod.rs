@@ -1548,9 +1548,21 @@ impl Engine {
     /// use [`sequences::DEFAULT_SESSION_ID`] via `execute` (all such calls
     /// then share one currval namespace, which is documented in the user
     /// guide). The guard is restored even when the statement fails.
+    ///
+    /// Session GUC lifetime (#195): `session_id` is pinned live for
+    /// the duration of this call; between calls its `set_config`
+    /// state is retained but evictable once more than the store cap
+    /// (4096) other unpinned sessions intervene. Callers that hold a
+    /// session open across many interleaved sessions pin it with
+    /// [`Engine::register_guc_session`] and release it with
+    /// [`Engine::unregister_guc_session`]; wire connections are pinned
+    /// automatically at login until disconnect.
     pub fn execute_in_session(&self, sql: &str, session_id: u64) -> Result<QueryResult> {
+        self.session_guc_register(session_id);
         let _session = sequences::enter_session(session_id);
-        self.execute(sql)
+        let result = self.execute(sql);
+        self.session_guc_unpin(session_id);
+        result
     }
 
     /// Execute `sql` as a registered role session (`user` becomes the
@@ -1575,8 +1587,12 @@ impl Engine {
         token: Arc<CancelToken>,
         session_id: u64,
     ) -> Result<QueryResult> {
+        // Same #195 pinning/lifetime as `execute_in_session`.
+        self.session_guc_register(session_id);
         let _session = sequences::enter_session(session_id);
-        self.execute_with_cancel(sql, token)
+        let result = self.execute_with_cancel(sql, token);
+        self.session_guc_unpin(session_id);
+        result
     }
 
     /// Like [`Engine::execute`], also returning per-query execution

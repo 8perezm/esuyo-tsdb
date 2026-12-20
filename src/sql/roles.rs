@@ -3547,6 +3547,10 @@ impl crate::Engine {
     /// `ALTER ROLE` on another connection must not move the value
     /// `DISCARD ALL` / `... DEFAULT` restores.
     pub fn register_role_session(&self, sid: u64, user: &str) {
+        // Pinning the GUC state here makes role-session registration
+        // the single liveness point for wire logins (#195);
+        // `clear_role_session` unpins by removing the state.
+        self.session_guc_register(sid);
         let sup = self.catalog_is_superuser(user);
         let mut sessions = self.role_sessions.lock().unwrap_or_else(|p| p.into_inner());
         sessions.insert(
