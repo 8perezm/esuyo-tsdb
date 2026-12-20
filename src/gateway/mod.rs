@@ -421,8 +421,10 @@ impl ClusterState {
     /// a caller that arrives while a round is in flight waits for
     /// that round's fresh state instead of starting a second one.
     pub async fn poll_once(&self) {
+        use futures::stream::{FuturesUnordered, StreamExt as _};
+
         let _guard = self.poll_lock.lock().await;
-        let mut futs = Vec::with_capacity(self.nodes.len());
+        let mut futs = FuturesUnordered::new();
         for (idx, n) in self.nodes.iter().enumerate() {
             let secret = self.config.cluster_secret.clone();
             let addr = n.spec.repl_addr.to_string();
@@ -436,8 +438,12 @@ impl ClusterState {
                 (idx, res)
             });
         }
-        let results = futures::future::join_all(futs).await;
-        for (idx, res) in results {
+        // Apply each node's result as it arrives, not after every node has
+        // answered: one frozen or partitioned node otherwise stretches the
+        // whole round to its 3 s timeout and delays publishing a newly
+        // elected leader's status by that much (twice over, across round
+        // boundaries) even though the other nodes answered instantly.
+        while let Some((idx, res)) = futs.next().await {
             let parsed = match res {
                 Ok(Ok(text)) => parse_status_text(&text),
                 _ => None,
