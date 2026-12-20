@@ -5921,7 +5921,9 @@ pub(crate) fn heal_interrupted_alter_from_wal(engine: &crate::Engine) -> Result<
                             collect(e, seq, out);
                         }
                     }
-                    RecordKind::AlterTable { .. } | RecordKind::RenameTable { .. } => {
+                    RecordKind::AlterTable { .. }
+                    | RecordKind::RenameTable { .. }
+                    | RecordKind::CreateTable { .. } => {
                         out.push((seq, kind.clone()));
                     }
                     _ => {}
@@ -6012,6 +6014,19 @@ pub(crate) fn heal_interrupted_alter_from_wal(engine: &crate::Engine) -> Result<
                 old_name,
                 new_name,
             } => {
+                // Name reuse: a CreateTable for old_name AFTER this
+                // rename means the rename completed long ago and the
+                // old name now belongs to a fresh table (which shares
+                // the name-derived #table id, so on-disk states alone
+                // cannot tell reuse from a split rename). In-order
+                // replay owns that history; never roll it forward.
+                let reused = pending.iter().any(|(s, k)| {
+                    *s > *record_seq
+                        && matches!(k, RecordKind::CreateTable { name, .. } if name == old_name)
+                });
+                if reused {
+                    continue;
+                }
                 let old_states = heal_partition_states(&root, old_name);
                 let new_states = heal_partition_states(&root, new_name);
                 let id_of = |states: &[HealPartState]| {
