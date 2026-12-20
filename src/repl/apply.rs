@@ -854,6 +854,112 @@ fn overlay_commit_after_seq(
     false
 }
 
+/// Do any Batch-unwrapped entries of `kind` explain the layout
+/// descriptor `live` for (`table`, `date`) in the WAL-after position?
+/// Returns `(compress_explained, seal_explained)`:
+///
+/// - `compress_explained`: a later `CompressPartition` for the same
+///   partition whose `expected_desc` is *exactly* `live` (epoch,
+///   body_rows, parted_crc, body_crc and codec_crc all pinned by
+///   that record, with its `plan_id` agreeing). This is the record
+///   that published the live descriptor, so every field of `live`
+///   is log-explained.
+/// - `seal_explained`: a later `SealPartition` for the same
+///   partition whose fenced `expected_epoch` is exactly
+///   `live.epoch`. A seal record carries no descriptor, so the
+///   caller must additionally pin the remaining fields against the
+///   live generation itself (derived body/parted/rows, codec).
+fn kind_explains_layout(
+    kind: &RecordKind,
+    table: &str,
+    date: Date,
+    live: &crate::partition::LayoutDesc,
+    out: &mut (bool, bool),
+) {
+    match kind {
+        RecordKind::CompressPartition {
+            table: t,
+            date: d,
+            expected_desc,
+            plan_id,
+            ..
+        } if t == table
+            && *d == date
+            && expected_desc == live
+            && *plan_id == expected_desc.codec_crc =>
+        {
+            out.0 = true;
+        }
+        RecordKind::SealPartition {
+            table: t,
+            date: d,
+            expected_epoch: Some(epoch),
+            ..
+        } if t == table && *d == date && *epoch == live.epoch => {
+            out.1 = true;
+        }
+        RecordKind::Batch { entries } => {
+            for entry in entries {
+                kind_explains_layout(entry, table, date, live, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Scan WAL records in `(record_seq, wal.last_seq()]` for records
+/// explaining `live` (see [`kind_explains_layout`]). Same batched /
+/// per-record fallback semantics as [`overlay_commit_after_seq`]:
+/// missing, purged or undecodable records count as no-explanation
+/// and the scan continues past them. With no WAL (standalone /
+/// apply-driven engines) nothing is explained — fail closed.
+fn wal_layout_explains(
+    wal: &crate::repl::log::Wal,
+    table: &str,
+    date: Date,
+    live: &crate::partition::LayoutDesc,
+    record_seq: u64,
+) -> (bool, bool) {
+    let mut out = (false, false);
+    let last = wal.last_seq();
+    if last <= record_seq {
+        return out;
+    }
+    let mut lo = (record_seq + 1).max(wal.first_seq());
+    while lo <= last {
+        let hi = (lo + OVERLAY_SCAN_CHUNK - 1).min(last);
+        match wal.read_range_raw(lo, hi) {
+            Ok(frames) => {
+                let covered = lo + frames.len() as u64;
+                for frame in &frames {
+                    if let Ok(Some(rec)) = crate::repl::log::decode_frame_bytes(frame) {
+                        kind_explains_layout(&rec.kind, table, date, live, &mut out);
+                    }
+                }
+                if covered <= hi {
+                    for seq in covered..=hi {
+                        if let Ok(Some(rec)) = wal.read_at(seq) {
+                            kind_explains_layout(&rec.kind, table, date, live, &mut out);
+                        }
+                    }
+                }
+            }
+            Err(_) => {
+                for seq in lo..=hi {
+                    if let Ok(Some(rec)) = wal.read_at(seq) {
+                        kind_explains_layout(&rec.kind, table, date, live, &mut out);
+                    }
+                }
+            }
+        }
+        if out.0 && out.1 {
+            break;
+        }
+        lo = hi + 1;
+    }
+    out
+}
+
 impl crate::Engine {
     /// Partitions a record could VACUUM (seal away tombstoned rows).
     /// Replaying appends that precede such a seal into the already-
@@ -2284,153 +2390,178 @@ impl crate::Engine {
                             ),
                         ));
                     } else {
-                        // Justified supersession is exactly the
-                        // seal-heal shape: a SEAL applied after this
-                        // COMPRESS heals the compressed generation's
-                        // descriptor in place — same codec, same
-                        // parted table and body rows as the expected
-                        // post-state, epoch past it (one per seal),
-                        // with only `body_crc` rewritten (content CRC
-                        // replaced by the run-based derivation). Later
-                        // compress cycles over the same body likewise
-                        // re-publish the identical codec/parted/content
-                        // body at higher epochs. A lagged-checkpoint
-                        // restart replaying this record against either
-                        // state must accept it, but only when the body
-                        // is pinned: it is either the expected content
-                        // CRC itself, or the descriptor re-derived from
-                        // the live generation (the healed run-based
-                        // CRC) reproduces the live descriptor field
-                        // for field (epoch aside). The mirror raw shape
-                        // is a later raw rebuild (seal publishes over
-                        // the raw generation) that preserves the
-                        // recorded source body identity — rows,
-                        // parted/body CRCs and codec all equal to the
-                        // source descriptor, only the epoch advanced
-                        // past the expected post-state; the content
-                        // body CRC in that identity pins the bytes,
-                        // so the rebuild is the same body at a later
-                        // epoch. The third shape is the ALTER-rebuild
-                        // supersession (#197): a schema ALTER after
-                        // this COMPRESS rebuilds the generation raw
-                        // (root `.layout` left naming this record's
-                        // post-state), and a later COMPRESS (possibly
-                        // after a SEAL that recomputes `body_crc`
-                        // over the new schema) publishes a new epoch
-                        // whose codec_crc describes the new schema's
-                        // manifest. The sealed body positions do not
-                        // move: `body_rows`/`parted_crc` still equal
-                        // the expected post-state. When the live
-                        // generation is compressed the descriptor's
-                        // codec_crc must additionally equal the codec
-                        // computed from the live manifest/containers
-                        // (a flipped codec field fences); when it is
-                        // raw (pre-recompress, or after a further
-                        // ALTER) the rows/parted pin is the identity
-                        // check. Any other epoch-ahead layout — a
-                        // codec that does not describe the live
-                        // containers, or a parted/body rebuild
-                        // (vacuum removing tombstones) — is not
-                        // justified by this record and fences loudly
-                        // below. (On a raw live generation there is
-                        // no manifest to compute a codec from; the
-                        // pin there is `body_crc` either unchanged
-                        // from the expected post-state or exactly
-                        // the content CRC derived from the live
-                        // generation, on top of rows/parted.)
+                        // Justified supersession: a lagged-checkpoint
+                        // restart replays this record against a disk
+                        // state a LATER log event already published.
+                        // The fence accepts the live descriptor only
+                        // when every field is explained — by this
+                        // record's expected post-state identity
+                        // (`body_rows`/`parted_crc` never move under a
+                        // compress), by a later WAL record
+                        // (`wal_layout_explains`: a later
+                        // CompressPartition naming this exact
+                        // descriptor, or a SealPartition fencing this
+                        // exact epoch), by the live generation itself
+                        // (derived body/parted/rows, computed codec
+                        // over the live manifest/containers,
+                        // `.checksums` sidecar), or by the legacy
+                        // pins below. Anything else fences with the
+                        // pre-existing messages: fail closed. (#197
+                        // round 1 accepted any epoch-ahead descriptor
+                        // with matching rows/parted and a
+                        // genuine-looking codec; #204 showed that
+                        // ignores `body_crc`, accepts an arbitrary
+                        // raw `body_crc` at epoch+2, and serves a
+                        // foreign compressed generation wholesale.
+                        // The WAL lookahead pins the descriptor to
+                        // the record that published it.)
                         //
-                        // Note: a clean compressed seal
-                        // (after the heal fix) no longer bumps the
-                        // epoch, so the heal shape above is reachable
-                        // only from directories/logs written by the
-                        // pre-fix binary (epoch+1 per seal, run-based
-                        // body CRC; a further pre-fix seal then builds
-                        // for real over it). This predicate pins that
-                        // legacy shape exactly; it is not loosened for
-                        // any shape the fixed binary can now produce.
+                        // * Compressed live generation: `codec_crc`
+                        //   must equal the codec computed from the
+                        //   live manifest/containers (which CRC-checks
+                        //   every encoded payload, so a flipped or
+                        //   truncated container fences — and a codec
+                        //   open-time heal merely rewrote to the
+                        //   computed value is NOT accepted on that
+                        //   ground alone). Accept iff a later
+                        //   CompressPartition expected_desc is exactly
+                        //   the live descriptor (the #197 shape:
+                        //   COMPRESS -> ALTER -> [SEAL] -> COMPRESS;
+                        //   that record explains epoch, body_crc and
+                        //   codec_crc/`plan_id`), or the legacy
+                        //   seal-heal pin: same codec as this record's
+                        //   expected post-state (== `plan_id`) with
+                        //   `body_crc` either the expected content CRC
+                        //   or exactly the run-based derivation from
+                        //   the live generation (all fields). The heal
+                        //   shape is reachable only from
+                        //   directories/logs written by the pre-fix
+                        //   binary; it is pinned exactly, not loosened.
+                        // * Raw live generation: no encoded `<col>.cz`
+                        //   containers may sit in it (a compressed
+                        //   generation whose `.compression` manifest
+                        //   was deleted is not a raw generation).
+                        //   Accept iff a later CompressPartition
+                        //   expected_desc is exactly the live
+                        //   descriptor (root `.layout` left naming
+                        //   that post-state over the raw rebuild a
+                        //   further ALTER flipped in), or a later
+                        //   SealPartition fences exactly `live.epoch`
+                        //   AND the descriptor is the seal-published
+                        //   raw shape (codec 0; body/parted/rows
+                        //   exactly the derivation from the live
+                        //   generation over the current schema), or
+                        //   the legacy raw-preserved pin:
+                        //   rows/parted/body/codec exactly the
+                        //   recorded source identity AND `body_crc`
+                        //   exactly the content CRC derived from the
+                        //   live raw generation (the bytes on disk
+                        //   are the recorded body, not merely a
+                        //   copied descriptor field).
+                        //
+                        // Known residual: a wholesale foreign RAW
+                        // generation swapped in together with a
+                        // genuine later-compress descriptor and its
+                        // own internally-consistent `.checksums`
+                        // (or forged to a seal record's fenced epoch
+                        // with a self-derived body) cannot be told
+                        // from the genuine raw rebuild by any
+                        // descriptor pin — the dropped-column bytes
+                        // the recorded `body_crc` was computed over
+                        // no longer exist to re-derive it.
+                        // Compressed generations do not have this
+                        // hole: the descriptor must match a later
+                        // record exactly AND the computed codec must
+                        // describe the actual containers.
+                        let wal_explains = |live: &crate::partition::LayoutDesc| {
+                            let Some(state) = self.replication() else {
+                                return (false, false);
+                            };
+                            let Some(wal) = state.wal() else {
+                                return (false, false);
+                            };
+                            wal_layout_explains(&wal, table, *date, live, record_seq)
+                        };
                         let seal_heal_superseded = |live: &crate::partition::LayoutDesc| {
-                            let heal_shape = live.epoch > expected_desc.epoch
-                                && live.codec_crc == *plan_id
-                                && live.codec_crc == expected_desc.codec_crc
-                                && live.parted_crc == expected_desc.parted_crc
-                                && live.body_rows == expected_desc.body_rows;
-                            let raw_preserved = live.epoch > expected_desc.epoch
-                                && live.body_rows == source_desc.body_rows
-                                && live.parted_crc == source_desc.parted_crc
-                                && live.body_crc == source_desc.body_crc
-                                && live.codec_crc == source_desc.codec_crc;
-                            if raw_preserved {
-                                return true;
-                            }
-                            // ALTER-rebuild supersession (#197; see
-                            // the shape comment above).
-                            let alter_shape = live.epoch > expected_desc.epoch
-                                && live.body_rows == expected_desc.body_rows
-                                && live.parted_crc == expected_desc.parted_crc;
-                            if alter_shape {
-                                let Some((part_root, schema)) = handle.vacuum_root_schema(*date)
-                                else {
-                                    return false;
-                                };
-                                let storage = crate::partition::resolve_storage_dir(&part_root);
-                                return match crate::partition::CompressionPlan::load(
-                                    &storage, &schema,
-                                ) {
-                                    Ok(Some(plan)) => plan
-                                        .computed_codec_crc(&storage, &schema)
-                                        .map(|c| c == live.codec_crc)
-                                        .unwrap_or(false),
-                                    Ok(None) => {
-                                        // Raw live generation: the
-                                        // descriptor is either the
-                                        // pure ALTER carryover
-                                        // (`body_crc` still the
-                                        // expected post-state), a
-                                        // seal-published v1 descriptor
-                                        // whose `body_crc` is the
-                                        // content CRC derived from
-                                        // the live generation itself,
-                                        // or the carryover of a
-                                        // compress that itself followed
-                                        // a seal/ALTER (epoch at
-                                        // least expected+2: two later
-                                        // layout publishers over the
-                                        // same sealed body, whose
-                                        // intermediate `body_crc` no
-                                        // derivation from the final
-                                        // generation can reproduce).
-                                        // Anything else (e.g. a
-                                        // flipped body field at
-                                        // expected+1) fences.
-                                        live.body_crc == expected_desc.body_crc
-                                            || live.epoch >= expected_desc.epoch + 2
-                                            || crate::partition::derive_layout_desc(&part_root)
-                                                .map(|d| {
-                                                    d.body_crc == live.body_crc
-                                                        && d.parted_crc == live.parted_crc
-                                                        && d.body_rows == live.body_rows
-                                                })
-                                                .unwrap_or(false)
-                                    }
-                                    Err(_) => false,
-                                };
-                            }
-                            if !heal_shape {
+                            if live.epoch <= expected_desc.epoch {
                                 return false;
                             }
-                            if live.body_crc == expected_desc.body_crc {
-                                return true;
+                            if live.body_rows != expected_desc.body_rows
+                                || live.parted_crc != expected_desc.parted_crc
+                            {
+                                return false;
                             }
-                            let Some((part_root, _schema)) = handle.vacuum_root_schema(*date)
-                            else {
+                            let Some((part_root, schema)) = handle.vacuum_root_schema(*date) else {
                                 return false;
                             };
-                            match crate::partition::derive_layout_desc(&part_root) {
-                                Ok(d) => {
-                                    d.codec_crc == live.codec_crc
-                                        && d.parted_crc == live.parted_crc
-                                        && d.body_rows == live.body_rows
-                                        && d.body_crc == live.body_crc
+                            let storage = crate::partition::resolve_storage_dir(&part_root);
+                            // Hard `.checksums` corruption (malformed
+                            // sidecar / checkpointed bytes no longer
+                            // matching it) is never a justified
+                            // supersession. Absent/short/prefix-only
+                            // sidecars report Ok (unverified), exactly
+                            // as the recovery gate treats them.
+                            if crate::partition::verify_partition_checksums(&storage, &schema)
+                                .is_err()
+                            {
+                                return false;
+                            }
+                            let derived = crate::partition::derive_layout_desc(&part_root).ok();
+                            let derived_body_matches = derived.as_ref().is_some_and(|d| {
+                                d.body_crc == live.body_crc
+                                    && d.parted_crc == live.parted_crc
+                                    && d.body_rows == live.body_rows
+                            });
+                            let derived_full_matches = derived.as_ref().is_some_and(|d| {
+                                derived_body_matches && d.codec_crc == live.codec_crc
+                            });
+                            match crate::partition::CompressionPlan::load(&storage, &schema) {
+                                Ok(Some(plan)) => {
+                                    if !plan
+                                        .computed_codec_crc(&storage, &schema)
+                                        .map(|c| c == live.codec_crc)
+                                        .unwrap_or(false)
+                                    {
+                                        return false;
+                                    }
+                                    let (compress_explained, _seal_explained) = wal_explains(live);
+                                    if compress_explained {
+                                        return true;
+                                    }
+                                    // Legacy seal-heal pin (see the
+                                    // shape comment above).
+                                    live.codec_crc == *plan_id
+                                        && live.codec_crc == expected_desc.codec_crc
+                                        && (live.body_crc == expected_desc.body_crc
+                                            || derived_full_matches)
+                                }
+                                Ok(None) => {
+                                    // Encoded containers in a supposedly
+                                    // raw generation: a compressed
+                                    // generation missing its manifest,
+                                    // never a legitimate raw rebuild.
+                                    if schema.iter().any(|def| {
+                                        storage
+                                            .join(crate::compress::cz_file_name(&def.name))
+                                            .exists()
+                                    }) {
+                                        return false;
+                                    }
+                                    let (compress_explained, seal_explained) = wal_explains(live);
+                                    if compress_explained {
+                                        return true;
+                                    }
+                                    if seal_explained && live.codec_crc == 0 && derived_body_matches
+                                    {
+                                        return true;
+                                    }
+                                    // Legacy raw-preserved pin (see
+                                    // the shape comment above).
+                                    live.body_rows == source_desc.body_rows
+                                        && live.parted_crc == source_desc.parted_crc
+                                        && live.body_crc == source_desc.body_crc
+                                        && live.codec_crc == source_desc.codec_crc
+                                        && derived_body_matches
                                 }
                                 Err(_) => false,
                             }
@@ -9892,6 +10023,47 @@ mod tests {
             .expect("write layout");
     }
 
+    /// Replay the FIRST CompressPartition record for `date` whose
+    /// expected_desc is `expected`, read back from the WAL at its
+    /// original seq (the crash-restart position: later records are
+    /// already in the WAL after it, which is exactly what the
+    /// supersession lookahead scans). Resets the persisted floor to
+    /// just before the record first, as a lagged checkpoint would
+    /// leave it.
+    fn replay_first_compress(
+        engine: &Engine,
+        date: Date,
+        expected: crate::partition::LayoutDesc,
+    ) -> Result<()> {
+        let state = engine.replication().expect("repl state");
+        let wal = state.wal().expect("wal");
+        let last = wal.last_seq();
+        fn matches(kind: &RecordKind, date: Date, expected: &crate::partition::LayoutDesc) -> bool {
+            match kind {
+                RecordKind::CompressPartition {
+                    date: d,
+                    expected_desc,
+                    ..
+                } => *d == date && expected_desc == expected,
+                RecordKind::Batch { entries } => entries.iter().any(|e| matches(e, date, expected)),
+                _ => false,
+            }
+        }
+        let mut found = None;
+        for seq in 1..=last {
+            let rec = wal.read_at(seq).expect("read").expect("record");
+            if matches(&rec.kind, date, &expected) {
+                found = Some(rec);
+                break;
+            }
+        }
+        let rec = found.expect("first compress record must be in the WAL");
+        state
+            .force_set_applied_persisted(rec.seq - 1)
+            .expect("crash floor");
+        engine.apply_log_record(&rec)
+    }
+
     fn assert_compress_fences(
         engine: &Engine,
         date: Date,
@@ -9971,7 +10143,7 @@ mod tests {
     /// against the raw generation a further ALTER leaves behind.
     #[test]
     fn compress_replay_accepts_alter_recompress_supersession() {
-        let (_dir, _root, engine, date, source, post) = compress_replay_setup();
+        let (_dir, _root, engine, date, _source, post) = compress_replay_setup();
         engine
             .execute("ALTER TABLE cap DROP COLUMN px")
             .expect("drop");
@@ -9982,8 +10154,7 @@ mod tests {
             .expect("recompress after DROP");
         crate::bg_seal::wait_all_settled(&_root);
         crate::bg_vacuum::wait_all_settled(&_root);
-        engine
-            .log_and_apply_locked(compress_replay_record(date, source, post))
+        replay_first_compress(&engine, date, post)
             .expect("alter+recompress supersession must replay");
         // Raw live generation after a further ALTER (root `.layout`
         // still names the second compress post-state).
@@ -9992,8 +10163,7 @@ mod tests {
             .expect("add after recompress");
         crate::bg_seal::wait_all_settled(&_root);
         crate::bg_vacuum::wait_all_settled(&_root);
-        engine
-            .log_and_apply_locked(compress_replay_record(date, source, post))
+        replay_first_compress(&engine, date, post)
             .expect("alter-after-recompress raw supersession must replay");
     }
 
@@ -10004,7 +10174,7 @@ mod tests {
     /// pin the same sealed body and the codec is genuine.
     #[test]
     fn compress_replay_accepts_alter_seal_recompress_supersession() {
-        let (_dir, _root, engine, date, source, post) = compress_replay_setup();
+        let (_dir, _root, engine, date, _source, post) = compress_replay_setup();
         engine
             .execute("ALTER TABLE cap DROP COLUMN px")
             .expect("drop");
@@ -10016,8 +10186,7 @@ mod tests {
             .expect("recompress after seal");
         crate::bg_seal::wait_all_settled(&_root);
         crate::bg_vacuum::wait_all_settled(&_root);
-        engine
-            .log_and_apply_locked(compress_replay_record(date, source, post))
+        replay_first_compress(&engine, date, post)
             .expect("alter+seal+recompress supersession must replay");
     }
 
@@ -10038,6 +10207,128 @@ mod tests {
             source,
             post,
             "flipped codec at epoch ahead must fence",
+        );
+    }
+
+    /// #204 hole (a): on a compressed live generation the round-1
+    /// predicate ignored `body_crc` entirely (only the computed
+    /// codec was pinned), so flipping `body_crc` at epoch+1 over an
+    /// ALTER+recompress tree replayed cleanly. No later WAL record
+    /// explains the flipped descriptor: it must fence with the
+    /// original live-layout message.
+    #[test]
+    fn compress_replay_fences_flipped_body_crc_after_alter_recompress() {
+        let (_dir, root, engine, date, _source, post) = compress_replay_setup();
+        engine
+            .execute("ALTER TABLE cap DROP COLUMN px")
+            .expect("drop");
+        engine
+            .execute("COMPRESS TABLE cap FOR DATE '2026-01-05'")
+            .expect("recompress after DROP");
+        crate::bg_seal::wait_all_settled(&root);
+        crate::bg_vacuum::wait_all_settled(&root);
+        let mut live = engine
+            .lookup_table("cap")
+            .expect("handle")
+            .current_layout_desc_for_date(date)
+            .expect("live layout");
+        live.epoch += 1;
+        live.body_crc ^= 0x0100_0000;
+        compress_replay_write(&root, live);
+        let err = replay_first_compress(&engine, date, post)
+            .expect_err("flipped body_crc over recompress must fence");
+        assert!(
+            err.to_string().contains("live layout"),
+            "expected the original live-layout fence, got: {err}"
+        );
+    }
+
+    /// #204 hole (c): a bogus codec that open-time heal rewrites to
+    /// the genuine computed codec (bumping the epoch again) must not
+    /// become an accepted replay merely because the healed codec is
+    /// genuine. The healed descriptor (epoch past every later
+    /// CompressPartition record) is explained by no record: fence.
+    #[test]
+    fn compress_replay_fences_healed_bogus_codec_after_alter_recompress() {
+        let (_dir, root, engine, date, _source, post) = compress_replay_setup();
+        engine
+            .execute("ALTER TABLE cap DROP COLUMN px")
+            .expect("drop");
+        engine
+            .execute("COMPRESS TABLE cap FOR DATE '2026-01-05'")
+            .expect("recompress after DROP");
+        crate::bg_seal::wait_all_settled(&root);
+        crate::bg_vacuum::wait_all_settled(&root);
+        let genuine = engine
+            .lookup_table("cap")
+            .expect("handle")
+            .current_layout_desc_for_date(date)
+            .expect("live layout");
+        // Simulate the reviewer's tree + open heal: bogus codec at
+        // epoch+1 is healed to (epoch+2, genuine codec, genuine body).
+        let mut live = genuine;
+        live.epoch += 2;
+        compress_replay_write(&root, live);
+        let err =
+            replay_first_compress(&engine, date, post).expect_err("healed bogus codec must fence");
+        assert!(
+            err.to_string().contains("live layout"),
+            "expected the original live-layout fence, got: {err}"
+        );
+    }
+
+    /// #204 hole (b): on a raw live generation the round-1 predicate
+    /// accepted ANY `body_crc` at `epoch >= expected+2`. A v1-style
+    /// descriptor with an arbitrary body at epoch+3 over the raw
+    /// rebuild a further ALTER flipped in must fence.
+    #[test]
+    fn compress_replay_fences_arbitrary_body_raw_epoch_ahead() {
+        let (_dir, root, engine, date, _source, post) = compress_replay_setup();
+        engine
+            .execute("ALTER TABLE cap DROP COLUMN px")
+            .expect("drop");
+        engine
+            .execute("COMPRESS TABLE cap FOR DATE '2026-01-05'")
+            .expect("recompress after DROP");
+        engine
+            .execute("ALTER TABLE cap ADD COLUMN zz DOUBLE DEFAULT 1.5")
+            .expect("add after recompress");
+        crate::bg_seal::wait_all_settled(&root);
+        crate::bg_vacuum::wait_all_settled(&root);
+        let mut live = engine
+            .lookup_table("cap")
+            .expect("handle")
+            .current_layout_desc_for_date(date)
+            .expect("live layout");
+        live.epoch = post.epoch + 3;
+        live.body_crc = 0xfeed_face;
+        live.codec_crc = 0;
+        compress_replay_write(&root, live);
+        let err = replay_first_compress(&engine, date, post)
+            .expect_err("arbitrary raw body at epoch+3 must fence");
+        assert!(
+            err.to_string().contains("source layout"),
+            "expected the original source-layout fence, got: {err}"
+        );
+    }
+
+    /// #204 hole (a), isolated: epoch+1 with the genuine codec but a
+    /// flipped `body_crc` over the record's own compressed generation
+    /// (no later record exists). The legacy heal pin requires the
+    /// flipped body to be the run-based derivation; an arbitrary flip
+    /// is neither the expected content CRC nor the derivation: fence.
+    #[test]
+    fn compress_replay_fences_epoch_ahead_flipped_body_only() {
+        let (_dir, root, engine, date, _source, post) = compress_replay_setup();
+        let mut live = post;
+        live.epoch += 1;
+        live.body_crc ^= 0x0100_0000;
+        compress_replay_write(&root, live);
+        let err = replay_first_compress(&engine, date, post)
+            .expect_err("flipped body_crc at epoch ahead must fence");
+        assert!(
+            err.to_string().contains("CompressPartition"),
+            "unexpected error: {err}"
         );
     }
 
