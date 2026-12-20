@@ -172,13 +172,17 @@ class Chaos:
         """Between startup respawn attempts: kill only our own procs,
         stop the nemesis, wipe the startup node dirs and node logs
         (logs are append-mode, so the absorbed EADDRINUSE must not
-        survive to be counted), then allocate a fresh port batch."""
+        survive to be counted) and the root-level raft meta files
+        (persisted next to the data dirs; left behind, a restored vote
+        keeps the respawned cluster a passive learner forever), then
+        allocate a fresh port batch."""
         self.kill_all()
         self.procs.clear()
         self.nem.stop()
         for d in self.dirs.values():
             if d.exists():
                 shutil.rmtree(d)
+        cu.wipe_raft_meta_files(self.root)
         for _proc, logpath in self._proc_logs():
             try:
                 logpath.unlink()

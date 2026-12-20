@@ -403,6 +403,34 @@ class PortRespawnTests(unittest.TestCase):
                         lambda: calls.__setitem__("attempts", 99))
             self.assertEqual(calls["attempts"], 1)
 
+    def test_wipe_raft_meta_files_removes_only_root_meta(self):
+        # The server persists raft meta NEXT TO each data dir
+        # (<root>/node<N>.raft_meta.json); a respawn that wipes only the
+        # data dirs leaves the previous attempt's vote behind and the
+        # respawned cluster never elects.  The wipe must take the meta
+        # files at the root and nothing else.
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            for name in ("node1.raft_meta.json", "node2.raft_meta.json",
+                         "node3.raft_meta.json", "node1.log", "secret.txt"):
+                (root / name).write_text("x")
+            sub = root / "node1"
+            sub.mkdir()
+            (sub / "inner.raft_meta.json").write_text("x")
+            (sub / ".repl_state").write_text("x")
+            removed = cu.wipe_raft_meta_files(root)
+            self.assertEqual(removed, 3)
+            self.assertEqual(sorted(p.name for p in root.glob("*.raft_meta.json")), [])
+            self.assertTrue((root / "node1.log").exists())
+            self.assertTrue((root / "secret.txt").exists())
+            self.assertTrue((sub / "inner.raft_meta.json").exists())
+            self.assertTrue((sub / ".repl_state").exists())
+
+    def test_wipe_raft_meta_files_missing_root_is_noop(self):
+        with tempfile.TemporaryDirectory() as td:
+            gone = pathlib.Path(td) / "does-not-exist"
+            self.assertEqual(cu.wipe_raft_meta_files(gone), 0)
+
     def test_wait_ready_suppressed_context_prints_nothing(self):
         with tempfile.TemporaryDirectory() as td:
             log = pathlib.Path(td) / "nodeX.log"

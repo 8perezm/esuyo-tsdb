@@ -410,6 +410,29 @@ def bind_conflict(procs_with_logs):
     return False
 
 
+def wipe_raft_meta_files(root):
+    """Unlink the per-node raft meta files a server persists NEXT TO its
+    data dir (``<root>/node<N>.raft_meta.json``), not inside it.
+
+    A startup respawn must start from clean state.  Wiping only the data
+    dirs leaves the previous attempt's persisted vote behind; a node
+    that restores it stays passive (learner, never starts an election,
+    never dials its peers), so the respawned cluster never elects a
+    leader and the pre-ingest CREATE times out.  Callers invoke this
+    only between startup respawn attempts -- mid-chaos restarts keep
+    their meta, that state is the cluster's real history.  Returns the
+    number of files removed.
+    """
+    removed = 0
+    for p in pathlib.Path(root).glob("*.raft_meta.json"):
+        try:
+            p.unlink()
+            removed += 1
+        except OSError:
+            pass
+    return removed
+
+
 def start_cluster_with_respawn(start_once, procs_with_logs, on_respawn=None,
                                max_attempts=5):
     """Run startup ``start_once()``; on a startup bind conflict only,
