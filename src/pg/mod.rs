@@ -1676,6 +1676,9 @@ enum SessionCmd {
     ReleaseSavepoint(String),
     RollbackToSavepoint(String),
     DiscardAll,
+    /// `DISCARD TEMP|PLANS|SEQUENCES`: identity unchanged (no temp
+    /// objects or cached plans are modelled, so no state to drop).
+    DiscardOther,
     Deallocate(Option<String>),
     /// `DECLARE <name> [WITH HOLD] CURSOR [WITH HOLD] FOR <select>`.
     Declare {
@@ -2282,6 +2285,8 @@ fn classify(sql: &str) -> SessionCmd {
             let (w2, _) = first_word(rest.trim_start());
             if w2 == "ALL" {
                 SessionCmd::DiscardAll
+            } else if matches!(w2.as_str(), "TEMP" | "PLANS" | "SEQUENCES") {
+                SessionCmd::DiscardOther
             } else {
                 SessionCmd::Unsupported("DISCARD".to_string())
             }
@@ -4635,6 +4640,7 @@ impl QueryParser for PgQueryParser {
             | SessionCmd::ReleaseSavepoint(_)
             | SessionCmd::RollbackToSavepoint(_)
             | SessionCmd::DiscardAll
+            | SessionCmd::DiscardOther
             | SessionCmd::Listen(_)
             | SessionCmd::Unlisten(_)
             | SessionCmd::Notify { .. }
@@ -6243,6 +6249,7 @@ where
             Some(crate::ops::StatementKind::Rollback)
         }
         SessionCmd::DiscardAll
+        | SessionCmd::DiscardOther
         | SessionCmd::Deallocate(_)
         | SessionCmd::Declare { .. }
         | SessionCmd::Fetch { .. }
@@ -7114,6 +7121,13 @@ where
                 guard.tx_local_saved.clear();
                 guard.wrote_in_tx = false;
             }
+            // Identity component of DISCARD ALL (PostgreSQL's
+            // `SET SESSION AUTHORIZATION DEFAULT`): restore the
+            // login user so a pooled backend cannot carry the
+            // previous client's SET ROLE / session authorization
+            // — current_user, session_user and, via the invalidated
+            // cache, effective privileges and the superuser flag.
+            inner.engine.reset_session_identity_to_login(sid);
             // DISCARD ALL also drops LISTEN subscriptions (and
             // pending notifications), as in PostgreSQL.
             inner.engine.notify_unlisten(sid, None);
@@ -7125,6 +7139,12 @@ where
                 mem.clear_portals();
             }
             return Response::Execution(Tag::new("DISCARD ALL"));
+        }
+        SessionCmd::DiscardOther => {
+            // DISCARD TEMP|PLANS|SEQUENCES: no temp objects, plans
+            // or sequences are modelled; identity is unchanged, as
+            // in PostgreSQL.
+            return Response::Execution(Tag::new("DISCARD"));
         }
         SessionCmd::Listen(channel) => {
             let sid = lock_session(&session).seq_session_id;

@@ -1050,6 +1050,157 @@ async fn set_show_reset_and_discard() {
     handle.shutdown().await;
 }
 
+/// `DISCARD ALL` resets the session identity to the login user
+/// (pooler reset semantics), enforcement included; `RESET ALL`
+/// leaves the role alone; `SET LOCAL ROLE` applies only inside
+/// its transaction; a plain `SET ROLE` inside a transaction
+/// reverts on ROLLBACK.
+#[tokio::test(flavor = "multi_thread")]
+async fn discard_all_resets_role_identity() {
+    let engine = seeded_engine();
+    engine
+        .execute("CREATE ROLE plain LOGIN PASSWORD 'Str0ng!Passw0rd'")
+        .expect("create plain");
+    let (addr, handle) = start_server(engine, AuthMode::Trust, None).await;
+    let mut client = connect_ok(addr, "esuyo", None).await;
+
+    async fn identity(client: &mut Client) -> (String, String) {
+        let rows = client
+            .query("SELECT current_user, session_user", &[])
+            .await
+            .expect("identity probe");
+        (rows[0].get::<_, String>(0), rows[0].get::<_, String>(1))
+    }
+
+    // SET ROLE plain: the ungranted table is unreadable.
+    client
+        .batch_execute("SET ROLE plain")
+        .await
+        .expect("set role");
+    assert_eq!(
+        identity(&mut client).await,
+        ("plain".to_string(), "esuyo".to_string())
+    );
+    let err = client
+        .query("SELECT px FROM trades", &[])
+        .await
+        .expect_err("plain must not read trades");
+    assert_eq!(db_code(&err).as_deref(), Some("42501"));
+    // DISCARD ALL restores the login identity, enforcement included.
+    client.batch_execute("DISCARD ALL").await.expect("discard");
+    assert_eq!(
+        identity(&mut client).await,
+        ("esuyo".to_string(), "esuyo".to_string())
+    );
+    client
+        .query("SELECT px FROM trades", &[])
+        .await
+        .expect("login user reads trades again");
+    // Same for SET SESSION AUTHORIZATION.
+    client
+        .batch_execute("SET SESSION AUTHORIZATION plain")
+        .await
+        .expect("set session auth");
+    assert_eq!(
+        identity(&mut client).await,
+        ("plain".to_string(), "plain".to_string())
+    );
+    client
+        .batch_execute("DISCARD ALL")
+        .await
+        .expect("discard 2");
+    assert_eq!(
+        identity(&mut client).await,
+        ("esuyo".to_string(), "esuyo".to_string())
+    );
+    // RESET ALL leaves the assumed role in place.
+    client
+        .batch_execute("SET ROLE plain")
+        .await
+        .expect("set role 2");
+    client.batch_execute("RESET ALL").await.expect("reset all");
+    assert_eq!(
+        identity(&mut client).await,
+        ("plain".to_string(), "esuyo".to_string())
+    );
+    client
+        .batch_execute("RESET ROLE")
+        .await
+        .expect("reset role");
+    assert_eq!(
+        identity(&mut client).await,
+        ("esuyo".to_string(), "esuyo".to_string())
+    );
+    // SET LOCAL ROLE applies inside its block only (commit).
+    client.batch_execute("BEGIN").await.expect("begin");
+    client
+        .batch_execute("SET LOCAL ROLE plain")
+        .await
+        .expect("set local role");
+    assert_eq!(
+        identity(&mut client).await,
+        ("plain".to_string(), "esuyo".to_string())
+    );
+    client.batch_execute("COMMIT").await.expect("commit");
+    assert_eq!(
+        identity(&mut client).await,
+        ("esuyo".to_string(), "esuyo".to_string())
+    );
+    // SET LOCAL ROLE reverts on rollback too.
+    client.batch_execute("BEGIN").await.expect("begin 2");
+    client
+        .batch_execute("SET LOCAL ROLE plain")
+        .await
+        .expect("set local role 2");
+    client.batch_execute("ROLLBACK").await.expect("rollback");
+    assert_eq!(
+        identity(&mut client).await,
+        ("esuyo".to_string(), "esuyo".to_string())
+    );
+    // Plain SET ROLE inside a block reverts on rollback.
+    client.batch_execute("BEGIN").await.expect("begin 3");
+    client
+        .batch_execute("SET ROLE plain")
+        .await
+        .expect("set role 3");
+    assert_eq!(
+        identity(&mut client).await,
+        ("plain".to_string(), "esuyo".to_string())
+    );
+    client.batch_execute("ROLLBACK").await.expect("rollback 2");
+    assert_eq!(
+        identity(&mut client).await,
+        ("esuyo".to_string(), "esuyo".to_string())
+    );
+    // DISCARD ALL inside a block is refused (25001); the block's
+    // rollback still restores the pre-block identity.
+    client.batch_execute("BEGIN").await.expect("begin 4");
+    client
+        .batch_execute("SET ROLE plain")
+        .await
+        .expect("set role 4");
+    let err = client
+        .batch_execute("DISCARD ALL")
+        .await
+        .expect_err("discard in tx must fail");
+    assert_eq!(db_code(&err).as_deref(), Some("25001"));
+    client.batch_execute("ROLLBACK").await.expect("rollback 3");
+    assert_eq!(
+        identity(&mut client).await,
+        ("esuyo".to_string(), "esuyo".to_string())
+    );
+    // SET LOCAL ROLE outside a block has no lasting effect.
+    client
+        .batch_execute("SET LOCAL ROLE plain")
+        .await
+        .expect("set local outside tx");
+    assert_eq!(
+        identity(&mut client).await,
+        ("esuyo".to_string(), "esuyo".to_string())
+    );
+    handle.shutdown().await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn session_selects_and_unsupported_statements() {
     let (addr, handle) = start_server(seeded_engine(), AuthMode::Trust, None).await;

@@ -2000,7 +2000,20 @@ pub struct SessionRole {
     pub cached_version: u64,
     pub effective: BTreeSet<String>,
     pub superuser: bool,
+    /// `(session_user, current_user)` captured at `BEGIN`: a plain
+    /// `SET ROLE` / `SET SESSION AUTHORIZATION` inside a block is
+    /// transactional in PostgreSQL and reverts on ROLLBACK.
+    pub tx_role_snapshot: Option<(String, String)>,
+    /// Pre-`SET LOCAL ROLE` identity, restored at COMMIT and at
+    /// ROLLBACK (the latter via `tx_role_snapshot`).
+    pub local_role_saved: Option<(String, String)>,
+    /// Per-savepoint `(name, snapshot, local_saved)` stack, mirroring
+    /// the engine's savepoint stack for ROLLBACK TO / RELEASE.
+    pub savepoint_role_snapshots: RoleSavepointSnapshots,
 }
+
+/// `(name, (session_user, current_user), local_saved)` per savepoint.
+pub(crate) type RoleSavepointSnapshots = Vec<(String, (String, String), Option<(String, String)>)>;
 
 /// Snapshot installed thread-locally for one statement so expression
 /// evaluation (`current_user`, `has_table_privilege`, …) can answer
@@ -2573,6 +2586,23 @@ impl<'a> Cursor<'a> {
     }
 }
 
+/// True for `SET LOCAL ROLE ...` / `SET LOCAL SESSION ROLE ...` /
+/// `SET LOCAL SESSION AUTHORIZATION ...` (the caller already knows
+/// the first two words are `set local`). Only these LOCAL forms are
+/// role statements; `SET LOCAL <guc>` stays with the session-param
+/// handling.
+fn set_local_role_sql(sql: &str) -> bool {
+    let toks = lex(sql);
+    let word = |i: usize| -> Option<&str> {
+        match toks.get(i) {
+            Some(Tok::Word(w)) => Some(w.as_str()),
+            _ => None,
+        }
+    };
+    word(2) == Some("role")
+        || (word(2) == Some("session") && matches!(word(3), Some("role") | Some("authorization")))
+}
+
 /// Shared statement classifier for role/privilege/owner statements
 /// handled by [`Engine::try_role_statement`] instead of the SQL
 /// parser. Also used by the pgwire extended-protocol parse/describe
@@ -2593,7 +2623,9 @@ pub(crate) fn is_role_statement_sql(sql: &str) -> bool {
         || first == "grant"
         || first == "revoke"
         || (first == "set" && (second == "role" || second == "session"))
+        || (first == "set" && second == "local" && set_local_role_sql(sql))
         || (first == "reset" && (second == "role" || second == "session"))
+        || (first == "discard")
         || (first == "alter" && second == "default")
     {
         return true;
@@ -3428,6 +3460,9 @@ impl crate::Engine {
                 cached_version: u64::MAX,
                 effective: BTreeSet::new(),
                 superuser: false,
+                tx_role_snapshot: None,
+                local_role_saved: None,
+                savepoint_role_snapshots: Vec::new(),
             },
         );
         self.terminated_role_sessions
@@ -3463,6 +3498,9 @@ impl crate::Engine {
                 cached_version: u64::MAX,
                 effective: BTreeSet::new(),
                 superuser: false,
+                tx_role_snapshot: None,
+                local_role_saved: None,
+                savepoint_role_snapshots: Vec::new(),
             },
         );
         self.terminated_role_sessions
@@ -3489,6 +3527,9 @@ impl crate::Engine {
                         cached_version: u64::MAX,
                         effective: BTreeSet::new(),
                         superuser: false,
+                        tx_role_snapshot: None,
+                        local_role_saved: None,
+                        savepoint_role_snapshots: Vec::new(),
                     },
                 );
             }
@@ -3497,6 +3538,127 @@ impl crate::Engine {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .remove(&sid);
+    }
+
+    /// `DISCARD ALL` identity reset: restore the authenticated
+    /// login identity (both `session_user` and `current_user`), as
+    /// PostgreSQL's `SET SESSION AUTHORIZATION DEFAULT` component
+    /// of `DISCARD ALL` does. Invalidating the cached effective set
+    /// makes the next statement recompute privileges and the
+    /// superuser flag from the login user, so enforcement — not
+    /// only `current_user` reporting — follows the reset. A session
+    /// with no registered entry keeps the bootstrap default.
+    pub(crate) fn reset_session_identity_to_login(&self, sid: u64) {
+        let mut sessions = self.role_sessions.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(s) = sessions.get_mut(&sid) {
+            s.session_user = s.login_user.clone();
+            s.current_user = s.login_user.clone();
+            s.cached_version = u64::MAX;
+            s.tx_role_snapshot = None;
+            s.local_role_saved = None;
+            s.savepoint_role_snapshots.clear();
+        }
+    }
+
+    /// Called by the explicit-transaction hooks: capture the
+    /// identity at `BEGIN` so a ROLLBACK can revert in-block
+    /// `SET ROLE` / `SET SESSION AUTHORIZATION` changes.
+    pub(crate) fn role_tx_begin(&self, sid: u64) {
+        let mut sessions = self.role_sessions.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(s) = sessions.get_mut(&sid) {
+            s.tx_role_snapshot = Some((s.session_user.clone(), s.current_user.clone()));
+            s.local_role_saved = None;
+            s.savepoint_role_snapshots.clear();
+        }
+    }
+
+    /// COMMIT hook: a `SET LOCAL ROLE` reverts at commit; plain
+    /// in-block identity changes stand.
+    pub(crate) fn role_tx_commit(&self, sid: u64) {
+        let mut sessions = self.role_sessions.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(s) = sessions.get_mut(&sid) {
+            if let Some((su, cu)) = s.local_role_saved.take() {
+                if s.tx_role_snapshot.is_some() {
+                    s.session_user = su;
+                    s.current_user = cu;
+                    s.cached_version = u64::MAX;
+                }
+            }
+            s.tx_role_snapshot = None;
+            s.savepoint_role_snapshots.clear();
+        }
+    }
+
+    /// ROLLBACK hook (also the failed-COMMIT path): revert to the
+    /// `BEGIN` identity.
+    pub(crate) fn role_tx_rollback(&self, sid: u64) {
+        let mut sessions = self.role_sessions.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(s) = sessions.get_mut(&sid) {
+            if let Some((su, cu)) = s.tx_role_snapshot.take() {
+                s.session_user = su;
+                s.current_user = cu;
+                s.cached_version = u64::MAX;
+            }
+            s.local_role_saved = None;
+            s.savepoint_role_snapshots.clear();
+        }
+    }
+
+    pub(crate) fn role_savepoint_push(&self, sid: u64, name: &str) {
+        let mut sessions = self.role_sessions.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(s) = sessions.get_mut(&sid) {
+            let snap = (s.session_user.clone(), s.current_user.clone());
+            s.savepoint_role_snapshots
+                .push((name.to_string(), snap, s.local_role_saved.clone()));
+        }
+    }
+
+    pub(crate) fn role_savepoint_release(&self, sid: u64, name: &str) {
+        let mut sessions = self.role_sessions.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(s) = sessions.get_mut(&sid) {
+            if let Some(pos) = s
+                .savepoint_role_snapshots
+                .iter()
+                .rposition(|(n, _, _)| n == name)
+            {
+                s.savepoint_role_snapshots.truncate(pos);
+            }
+        }
+    }
+
+    pub(crate) fn role_savepoint_rollback_to(&self, sid: u64, name: &str) {
+        let mut sessions = self.role_sessions.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(s) = sessions.get_mut(&sid) {
+            if let Some(pos) = s
+                .savepoint_role_snapshots
+                .iter()
+                .rposition(|(n, _, _)| n == name)
+            {
+                let (_, (su, cu), local) = s.savepoint_role_snapshots[pos].clone();
+                s.session_user = su;
+                s.current_user = cu;
+                s.local_role_saved = local;
+                s.cached_version = u64::MAX;
+                s.savepoint_role_snapshots.truncate(pos + 1);
+            }
+        }
+    }
+
+    /// Record the pre-change identity for a `SET LOCAL ...`
+    /// identity change. Returns false when no transaction block is
+    /// open (PostgreSQL: the change has no lasting effect), in
+    /// which case the caller applies nothing.
+    fn note_local_role_change(&self, sid: u64) -> bool {
+        let mut sessions = self.role_sessions.lock().unwrap_or_else(|p| p.into_inner());
+        match sessions.get_mut(&sid) {
+            Some(s) if s.tx_role_snapshot.is_some() => {
+                if s.local_role_saved.is_none() {
+                    s.local_role_saved = Some((s.session_user.clone(), s.current_user.clone()));
+                }
+                true
+            }
+            _ => false,
+        }
     }
 
     /// Forget a session identity (connection teardown).
@@ -4470,7 +4632,9 @@ impl crate::Engine {
             || first == "grant"
             || first == "revoke"
             || (first == "set" && (second == "role" || second == "session"))
+            || (first == "set" && second == "local" && set_local_role_sql(sql))
             || (first == "reset" && (second == "role" || second == "session"))
+            || first == "discard"
             || (first == "alter" && second == "default");
         // Internal gateway channel: SELECT esuyo_role_verifier('x')
         if !is_role_stmt {
@@ -4726,6 +4890,7 @@ impl crate::Engine {
             Some(Tok::Word(w)) if w == "revoke" => self.stmt_grant(&mut cur, ident, cancel, true),
             Some(Tok::Word(w)) if w == "set" => self.stmt_set_role(&mut cur, ident),
             Some(Tok::Word(w)) if w == "reset" => self.stmt_reset_role(&mut cur, ident),
+            Some(Tok::Word(w)) if w == "discard" => self.stmt_discard(&mut cur),
             _ => Err(parse_error("unsupported role statement")),
         }
     }
@@ -5435,7 +5600,11 @@ impl crate::Engine {
 
     fn stmt_set_role(&self, cur: &mut Cursor, ident: &IdentitySnapshot) -> Result<QueryResult> {
         cur.eat_word("set");
-        if cur.eat_word("session") {
+        // `SET LOCAL ROLE` / `SET SESSION ROLE` (PostgreSQL: the
+        // SESSION form is a synonym for plain `SET ROLE`).
+        let local = cur.eat_word("local");
+        let session_kw = cur.eat_word("session");
+        if session_kw && cur.peek_word() != Some("role") {
             if !cur.eat_word("authorization") {
                 return Err(parse_error("expected AUTHORIZATION after SET SESSION"));
             }
@@ -5491,16 +5660,33 @@ impl crate::Engine {
                     "permission denied to set the session authorization floor",
                 ));
             }
+            // PostgreSQL also allows naming the current user (a
+            // session that SET ROLE'd to `plain` may set its
+            // session authorization to `plain`).
             if self.enforcement_active(ident)
                 && !ident.superuser
                 && target != ident.session_user
                 && target != ident.login_user
+                && target != ident.current_user
             {
                 return Err(permission_denied(format!(
                     "permission denied to set session authorization \"{target}\""
                 )));
             }
             let sid = crate::sql::sequences::current_session_id();
+            if local {
+                if floored {
+                    return Err(parse_error(
+                        "SET LOCAL SESSION AUTHORIZATION FLOOR is not supported",
+                    ));
+                }
+                // Outside a transaction block a LOCAL change has no
+                // lasting effect (PostgreSQL warns and applies
+                // nothing that survives the statement).
+                if !self.note_local_role_change(sid) {
+                    return command("SET");
+                }
+            }
             if floored {
                 self.set_session_authorization_floored(sid, &target);
             } else {
@@ -5512,7 +5698,12 @@ impl crate::Engine {
             // SET <other GUC> is handled by the pg layer / planner.
             return Err(parse_error("unsupported SET form in role handling"));
         }
-        let target: Option<String> = if cur.eat_word("none") || cur.eat_word("default") {
+        // PostgreSQL accepts only NONE here (`SET ROLE DEFAULT` is
+        // a syntax error, 42601, measured on PG 18.7).
+        if cur.peek_word() == Some("default") {
+            return Err(parse_error("syntax error at or near \"DEFAULT\""));
+        }
+        let target: Option<String> = if cur.eat_word("none") {
             None
         } else {
             Some(
@@ -5534,10 +5725,16 @@ impl crate::Engine {
                 cached_version: u64::MAX,
                 effective: BTreeSet::new(),
                 superuser: false,
+                tx_role_snapshot: None,
+                local_role_saved: None,
+                savepoint_role_snapshots: Vec::new(),
             });
         }
         match target {
             None => {
+                if local && !self.note_local_role_change(sid) {
+                    return command("SET");
+                }
                 let mut sessions = self.role_sessions.lock().unwrap_or_else(|p| p.into_inner());
                 if let Some(s) = sessions.get_mut(&sid) {
                     s.current_user = s.session_user.clone();
@@ -5556,8 +5753,11 @@ impl crate::Engine {
                         "role \"{t}\" does not exist"
                     )));
                 }
+                // Naming the already-current role is always allowed
+                // (PostgreSQL no-op), membership or not.
                 if self.enforcement_active(ident)
                     && !ident.superuser
+                    && t != ident.current_user
                     && !ident
                         .catalog
                         .is_member_of_any_inherit(&ident.session_user, &t)
@@ -5565,6 +5765,9 @@ impl crate::Engine {
                     return Err(permission_denied(format!(
                         "permission denied to set role \"{t}\""
                     )));
+                }
+                if local && !self.note_local_role_change(sid) {
+                    return command("SET");
                 }
                 let mut sessions = self.role_sessions.lock().unwrap_or_else(|p| p.into_inner());
                 if let Some(s) = sessions.get_mut(&sid) {
@@ -5616,6 +5819,38 @@ impl crate::Engine {
             }
         }
         command("RESET")
+    }
+
+    /// `DISCARD ALL` (embedded path; the wire layer intercepts it
+    /// earlier and applies the same identity reset alongside its
+    /// session-param clearing) and the `DISCARD TEMP|PLANS|
+    /// SEQUENCES` forms, which leave identity unchanged.
+    fn stmt_discard(&self, cur: &mut Cursor) -> Result<QueryResult> {
+        cur.eat_word("discard");
+        if cur.eat_word("all") {
+            if !cur.at_end() {
+                return Err(parse_error("unexpected tokens in DISCARD ALL"));
+            }
+            if self.explicit_tx_is_active_current() {
+                return Err(Error::InExplicitTransaction(
+                    "DISCARD ALL cannot run inside a transaction block".to_string(),
+                ));
+            }
+            let sid = crate::sql::sequences::current_session_id();
+            self.reset_session_identity_to_login(sid);
+            return command("DISCARD ALL");
+        }
+        for kw in ["temp", "plans", "sequences"] {
+            if cur.eat_word(kw) {
+                if !cur.at_end() {
+                    return Err(parse_error("unexpected tokens in DISCARD statement"));
+                }
+                return command("DISCARD");
+            }
+        }
+        Err(parse_error(
+            "expected ALL, TEMP, PLANS or SEQUENCES after DISCARD",
+        ))
     }
 
     // -- GRANT / REVOKE ------------------------------------------------

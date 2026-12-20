@@ -1766,9 +1766,19 @@ async fn session_authorization_spellings_cannot_escalate() {
         });
         // Alternate simple and extended protocol payloads.
         if i % 2 == 0 {
-            let _ = client.simple_query(sql).await;
+            let r = client.simple_query(sql).await;
+            if sql == "DISCARD ALL" {
+                // Allowed through the gateway: the backend session
+                // resets to the floored gateway login (this client),
+                // never to the backend user — proven by the identity
+                // and privilege assertions below.
+                assert!(r.is_ok(), "DISCARD ALL via gateway must succeed");
+            }
         } else {
-            let _ = client.query(sql, &[]).await;
+            let r = client.query(sql, &[]).await;
+            if sql == "DISCARD ALL" {
+                assert!(r.is_ok(), "DISCARD ALL via gateway must succeed");
+            }
         }
         let rows = client
             .query("SELECT session_user", &[])

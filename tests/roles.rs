@@ -296,6 +296,65 @@ fn membership_set_role_and_identity() {
         .unwrap();
 }
 
+/// `DISCARD ALL` restores the authenticated login identity (both
+/// session and current user, and therefore the privileges
+/// enforced), for `SET ROLE` and `SET SESSION AUTHORIZATION`
+/// alike; `DISCARD TEMP` leaves identity untouched; `SET SESSION
+/// ROLE` is a synonym for `SET ROLE`.
+#[test]
+fn discard_all_restores_login_identity() {
+    let e = seeded();
+    e.execute("CREATE ROLE plain LOGIN PASSWORD 'Str0ng!Passw0rd'")
+        .unwrap();
+    e.execute("CREATE ROLE member LOGIN PASSWORD 'Str0ng!Passw0rd'")
+        .unwrap();
+    e.execute("GRANT plain TO member").unwrap();
+    e.execute("GRANT SELECT ON t TO member").unwrap();
+    let sid = 9410;
+    let ids = |e: &Engine| {
+        let r = e
+            .execute_as_user("SELECT current_user, session_user", sid, "member")
+            .unwrap();
+        let rows = rows_text(&r);
+        (rows[0][0].clone().unwrap(), rows[0][1].clone().unwrap())
+    };
+    // SET ROLE plain: identity switches and enforcement follows.
+    e.execute_as_user("SET ROLE plain", sid, "member").unwrap();
+    assert_eq!(ids(&e), ("plain".into(), "member".into()));
+    let err = e
+        .execute_as_user("SELECT a FROM t", sid, "member")
+        .unwrap_err();
+    assert_eq!(sqlstate(&err), "42501", "{err}");
+    // DISCARD TEMP does not touch identity.
+    e.execute_as_user("DISCARD TEMP", sid, "member").unwrap();
+    assert_eq!(ids(&e), ("plain".into(), "member".into()));
+    // DISCARD ALL restores the login identity, enforcement included.
+    e.execute_as_user("DISCARD ALL", sid, "member").unwrap();
+    assert_eq!(ids(&e), ("member".into(), "member".into()));
+    e.execute_as_user("SELECT a FROM t", sid, "member").unwrap();
+    // SET SESSION ROLE is a synonym for SET ROLE.
+    e.execute_as_user("SET SESSION ROLE plain", sid, "member")
+        .unwrap();
+    assert_eq!(ids(&e), ("plain".into(), "member".into()));
+    e.execute_as_user("DISCARD ALL", sid, "member").unwrap();
+    assert_eq!(ids(&e), ("member".into(), "member".into()));
+    // SET SESSION AUTHORIZATION then DISCARD ALL also restores login
+    // (the DISCARD runs as the current session user so the test
+    // helper does not re-register the session itself).
+    let sid2 = 9411;
+    e.execute_as_user("SET SESSION AUTHORIZATION plain", sid2, "esuyo")
+        .unwrap();
+    assert_eq!(e.role_session_user(sid2).as_deref(), Some("plain"));
+    e.execute_as_user("DISCARD ALL", sid2, "plain").unwrap();
+    assert_eq!(e.role_session_user(sid2).as_deref(), Some("esuyo"));
+    let r = e
+        .execute_as_user("SELECT current_user, session_user", sid2, "esuyo")
+        .unwrap();
+    let rows = rows_text(&r);
+    assert_eq!(rows[0][0].as_deref(), Some("esuyo"), "{rows:?}");
+    assert_eq!(rows[0][1].as_deref(), Some("esuyo"), "{rows:?}");
+}
+
 #[test]
 fn catalog_views_have_real_rows() {
     let e = seeded();
