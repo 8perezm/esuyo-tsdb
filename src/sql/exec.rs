@@ -3060,6 +3060,7 @@ fn execute_backup(
         "files".to_string(),
         "bytes".to_string(),
         "source_corrupt".to_string(),
+        "manifest_sha256".to_string(),
     ];
     let types = [
         super::value::SqlType::Text,
@@ -3067,6 +3068,7 @@ fn execute_backup(
         super::value::SqlType::Long,
         super::value::SqlType::Long,
         super::value::SqlType::Long,
+        super::value::SqlType::Text,
         super::value::SqlType::Text,
     ];
     // LOW-2: an ALLOW CORRUPT backup's SQL result must
@@ -3095,6 +3097,9 @@ fn execute_backup(
         super::value::Value::Long(report.files as i64),
         super::value::Value::Long(report.bytes as i64),
         super::value::Value::Text(corrupt_marker),
+        // SHA-256 of the manifest file bytes: pin this outside the
+        // backup directory to anchor later verifies (see ops).
+        super::value::Value::Text(report.manifest_sha256.clone()),
     ];
     Ok(QueryResult::Rows(ResultSet::from_rows(
         names,

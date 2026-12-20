@@ -180,13 +180,16 @@ pub struct PgConfig {
     /// with SQLSTATE `53200` after it has been built — it does not
     /// bound the memory used to build it. `0` (the default) disables
     /// the guard entirely. Overridable per session with
-    /// `SET esuyo_result_memory_limit`.
+    /// `SET esuyo_result_memory_limit`; a positive operator value is
+    /// a ceiling non-superusers may only lower (else `42501`).
     pub result_memory_limit_bytes: u64,
     /// Per-statement materialisation budget in bytes (default 1 GiB).
     /// Unlike `result_memory_limit_bytes`, this guard runs *while* a
     /// query is built, so the offending statement is rejected before
     /// it can exhaust memory; SQLSTATE `53200`. Overridable per session
-    /// with `SET esuyo_query_memory_limit` (`0` disables).
+    /// with `SET esuyo_query_memory_limit` (`0` disables for superuser
+    /// sessions); a positive operator value is a ceiling
+    /// non-superusers may only lower (else `42501`).
     pub query_memory_limit_bytes: u64,
     /// Process-wide budget in bytes across all active statements
     /// (default 4 GiB; `0` disables).
@@ -1685,6 +1688,9 @@ enum SessionCmd {
     ReleaseSavepoint(String),
     RollbackToSavepoint(String),
     DiscardAll,
+    /// `DISCARD TEMP|PLANS|SEQUENCES`: identity unchanged (no temp
+    /// objects or cached plans are modelled, so no state to drop).
+    DiscardOther,
     Deallocate(Option<String>),
     /// `DECLARE <name> [WITH HOLD] CURSOR [WITH HOLD] FOR <select>`.
     Declare {
@@ -2291,6 +2297,8 @@ fn classify(sql: &str) -> SessionCmd {
             let (w2, _) = first_word(rest.trim_start());
             if w2 == "ALL" {
                 SessionCmd::DiscardAll
+            } else if matches!(w2.as_str(), "TEMP" | "PLANS" | "SEQUENCES") {
+                SessionCmd::DiscardOther
             } else {
                 SessionCmd::Unsupported("DISCARD".to_string())
             }
@@ -4645,6 +4653,7 @@ impl QueryParser for PgQueryParser {
             | SessionCmd::ReleaseSavepoint(_)
             | SessionCmd::RollbackToSavepoint(_)
             | SessionCmd::DiscardAll
+            | SessionCmd::DiscardOther
             | SessionCmd::Listen(_)
             | SessionCmd::Unlisten(_)
             | SessionCmd::Notify { .. }
@@ -5355,35 +5364,162 @@ fn resolve_timestamp_precision(session: &Arc<std::sync::Mutex<SessionState>>) ->
     }
 }
 
+/// Operator-set safety limits (per-statement materialisation budget
+/// and result-memory guard): an operator-set positive value is a
+/// safety ceiling. A non-superuser session may lower it (a smaller
+/// positive value) or reset it to the operator value, but may not
+/// raise it or disable it with `0`; superusers are unrestricted.
+/// When the operator value is `0` (no limit set) there is no ceiling
+/// and any session value is allowed. The superuser test uses the
+/// session's effective current user (live identity), so
+/// `SET ROLE plain` from a superuser login is gated exactly like a
+/// plain login, matching PostgreSQL's SUSET handling.
+fn safety_limit_operator(inner: &ServerInner, name: &str) -> Option<u64> {
+    match name {
+        "esuyo_query_memory_limit" => Some(inner.config.query_memory_limit_bytes),
+        "esuyo_result_memory_limit" => Some(inner.config.result_memory_limit_bytes),
+        _ => None,
+    }
+}
+
+fn safety_limit_raises(operator: u64, value: &str) -> bool {
+    if operator == 0 || value.eq_ignore_ascii_case("DEFAULT") {
+        return false;
+    }
+    match crate::sql::mem_budget::parse_limit(value) {
+        Some(0) => true,
+        Some(v) => v > operator,
+        None => false,
+    }
+}
+
+fn session_is_superuser_live(
+    inner: &ServerInner,
+    session: &Arc<std::sync::Mutex<SessionState>>,
+) -> bool {
+    let sid = lock_session(session).seq_session_id;
+    inner.engine.session_is_superuser(sid)
+}
+
+/// Reject a session `SET`/`SET LOCAL` that would raise or disable an
+/// operator-set safety limit from a non-superuser session, with
+/// PostgreSQL's SUSET error (42501, `permission denied to set
+/// parameter "..."`).
+#[allow(clippy::result_large_err)]
+fn validate_safety_limit_sets(
+    inner: &ServerInner,
+    session: &Arc<std::sync::Mutex<SessionState>>,
+    pairs: &[(String, String)],
+) -> std::result::Result<(), ErrorInfo> {
+    if !pairs
+        .iter()
+        .any(|(name, _)| safety_limit_operator(inner, name).is_some())
+    {
+        return Ok(());
+    }
+    if session_is_superuser_live(inner, session) {
+        return Ok(());
+    }
+    for (name, value) in pairs {
+        if let Some(operator) = safety_limit_operator(inner, name) {
+            if safety_limit_raises(operator, value) {
+                return Err(err_info(
+                    "42501",
+                    format!("permission denied to set parameter \"{name}\""),
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Drop stored session overrides that would raise/disable a safety
+/// limit for a non-superuser session. Covers values seeded from the
+/// startup packet (`options=-c ...`) and values stored while the
+/// session identity was still a superuser (e.g. a gateway backend
+/// connection later re-authenticated to a plain role). The resolve
+/// functions below clamp as a backstop.
+fn scrub_safety_limit_params(inner: &ServerInner, session: &Arc<std::sync::Mutex<SessionState>>) {
+    let sid = {
+        let guard = lock_session(session);
+        if !guard.params.contains_key("esuyo_query_memory_limit")
+            && !guard.params.contains_key("esuyo_result_memory_limit")
+        {
+            return;
+        }
+        guard.seq_session_id
+    };
+    if inner.engine.session_is_superuser(sid) {
+        return;
+    }
+    let mut guard = lock_session(session);
+    for name in ["esuyo_query_memory_limit", "esuyo_result_memory_limit"] {
+        let Some(operator) = safety_limit_operator(inner, name) else {
+            continue;
+        };
+        let raises = guard
+            .params
+            .get(name)
+            .is_some_and(|v| safety_limit_raises(operator, v));
+        if raises {
+            guard.params.remove(name);
+        }
+    }
+}
+
 /// Effective per-statement materialisation budget: a session
-/// `SET esuyo_query_memory_limit` overrides the server default.
+/// `SET esuyo_query_memory_limit` overrides the server default,
+/// clamped to the operator ceiling for non-superuser sessions.
 fn resolve_query_memory_limit(
     inner: &ServerInner,
     session: &Arc<std::sync::Mutex<SessionState>>,
 ) -> u64 {
-    let raw = lock_session(session)
-        .params
-        .get("esuyo_query_memory_limit")
-        .cloned();
+    let (raw, sid) = {
+        let guard = lock_session(session);
+        (
+            guard.params.get("esuyo_query_memory_limit").cloned(),
+            guard.seq_session_id,
+        )
+    };
+    let operator = inner.config.query_memory_limit_bytes;
     match raw.as_deref().and_then(crate::sql::mem_budget::parse_limit) {
+        Some(v)
+            if operator > 0
+                && (v == 0 || v > operator)
+                && !inner.engine.session_is_superuser(sid) =>
+        {
+            operator
+        }
         Some(v) => v,
-        None => inner.config.query_memory_limit_bytes,
+        None => operator,
     }
 }
 
 /// Effective per-query result memory budget: a session
-/// `SET esuyo_result_memory_limit` overrides the server default.
+/// `SET esuyo_result_memory_limit` overrides the server default,
+/// clamped to the operator ceiling for non-superuser sessions.
 fn resolve_result_memory_limit(
     inner: &ServerInner,
     session: &Arc<std::sync::Mutex<SessionState>>,
 ) -> u64 {
-    let raw = lock_session(session)
-        .params
-        .get("esuyo_result_memory_limit")
-        .cloned();
+    let (raw, sid) = {
+        let guard = lock_session(session);
+        (
+            guard.params.get("esuyo_result_memory_limit").cloned(),
+            guard.seq_session_id,
+        )
+    };
+    let operator = inner.config.result_memory_limit_bytes;
     match raw.as_deref().and_then(parse_result_memory_limit_value) {
+        Some(v)
+            if operator > 0
+                && (v == 0 || v > operator)
+                && !inner.engine.session_is_superuser(sid) =>
+        {
+            operator
+        }
         Some(v) => v,
-        None => inner.config.result_memory_limit_bytes,
+        None => operator,
     }
 }
 
@@ -6260,6 +6396,7 @@ where
             Some(crate::ops::StatementKind::Rollback)
         }
         SessionCmd::DiscardAll
+        | SessionCmd::DiscardOther
         | SessionCmd::Deallocate(_)
         | SessionCmd::Declare { .. }
         | SessionCmd::Fetch { .. }
@@ -6529,6 +6666,9 @@ where
     let is_cursor_move = matches!(&cmd, SessionCmd::Move { .. });
     let tx_status = client.transaction_status();
     let session = session_state(client, &inner.engine);
+    // Startup-seeded or pre-identity-switch safety overrides a
+    // non-superuser session may not keep (see scrub helper).
+    scrub_safety_limit_params(inner, &session);
 
     if tx_status == TransactionStatus::Error
         && !matches!(
@@ -6682,6 +6822,9 @@ where
             if let Err(e) = validate_set_names(&pairs) {
                 return Response::Error(Box::new(e));
             }
+            if let Err(e) = validate_safety_limit_sets(inner, &session, &pairs) {
+                return Response::Error(Box::new(e));
+            }
             // Validate the time zone eagerly (PostgreSQL rejects an
             // unknown zone at SET time with 22023). Accept the
             // `INTERVAL '5 hours'` form as a fixed offset, and store
@@ -6739,6 +6882,11 @@ where
             // Unknown names are rejected (42704) even outside a
             // transaction block, as PostgreSQL does (limits-batch).
             if let Err(e) = validate_set_names(&pairs) {
+                return Response::Error(Box::new(e));
+            }
+            // PostgreSQL checks the SUSET permission before the
+            // outside-transaction warning below.
+            if let Err(e) = validate_safety_limit_sets(inner, &session, &pairs) {
                 return Response::Error(Box::new(e));
             }
             // PostgreSQL SET LOCAL outside a transaction block is a
@@ -7160,6 +7308,13 @@ where
                 guard.tx_local_saved.clear();
                 guard.wrote_in_tx = false;
             }
+            // Identity component of DISCARD ALL (PostgreSQL's
+            // `SET SESSION AUTHORIZATION DEFAULT`): restore the
+            // login user so a pooled backend cannot carry the
+            // previous client's SET ROLE / session authorization
+            // — current_user, session_user and, via the invalidated
+            // cache, effective privileges and the superuser flag.
+            inner.engine.reset_session_identity_to_login(sid);
             // DISCARD ALL also drops LISTEN subscriptions (and
             // pending notifications), as in PostgreSQL.
             inner.engine.notify_unlisten(sid, None);
@@ -7171,6 +7326,12 @@ where
                 mem.clear_portals();
             }
             return Response::Execution(Tag::new("DISCARD ALL"));
+        }
+        SessionCmd::DiscardOther => {
+            // DISCARD TEMP|PLANS|SEQUENCES: no temp objects, plans
+            // or sequences are modelled; identity is unchanged, as
+            // in PostgreSQL.
+            return Response::Execution(Tag::new("DISCARD"));
         }
         SessionCmd::Listen(channel) => {
             let sid = lock_session(&session).seq_session_id;

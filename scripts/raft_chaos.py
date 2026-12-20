@@ -141,7 +141,15 @@ class Chaos:
         self.sec = self.root / "secret.txt"
         self.dirs = {i: self.root / f"node{i}" for i in NODE_IDS}
         self.procs = {}  # node id -> Popen, plus "gateway"
-        # Free ports per run: several harnesses share this node.
+        self._in_startup = False
+        self._alloc_ports()
+        self.unavailability = []
+
+    def _alloc_ports(self):
+        # Free ports per run: several harnesses share this node.  The
+        # batch can still be stolen in the gap before a child binds it;
+        # startup respawns with a fresh batch (see _reset_startup), which
+        # must also rebuild the nemesis edges onto the new raft ports.
         p = cu.free_ports(7)
         self.pg = {nid: p[i] for i, nid in enumerate(NODE_IDS)}
         self.raft = {nid: p[3 + i] for i, nid in enumerate(NODE_IDS)}
@@ -153,7 +161,48 @@ class Chaos:
                     self.nem.add_edge(
                         f"{src}->{dst}", "127.0.0.1", 0, "127.0.0.1", self.raft[dst]
                     )
-        self.unavailability = []
+
+    def _proc_logs(self):
+        pairs = [(self.procs.get(nid), self.root / f"node{nid}.log")
+                 for nid in NODE_IDS]
+        pairs.append((self.procs.get("gateway"), self.root / "gateway.log"))
+        return pairs
+
+    def _reset_startup(self):
+        """Between startup respawn attempts: kill only our own procs,
+        stop the nemesis, wipe the startup node dirs and node logs
+        (logs are append-mode, so the absorbed EADDRINUSE must not
+        survive to be counted) and the root-level raft meta files
+        (persisted next to the data dirs; left behind, a restored vote
+        keeps the respawned cluster a passive learner forever), then
+        allocate a fresh port batch."""
+        self.kill_all()
+        self.procs.clear()
+        self.nem.stop()
+        for d in self.dirs.values():
+            if d.exists():
+                shutil.rmtree(d)
+        cu.wipe_raft_meta_files(self.root)
+        for _proc, logpath in self._proc_logs():
+            try:
+                logpath.unlink()
+            except OSError:
+                pass
+        self._alloc_ports()
+
+    def _start_all(self):
+        """Initial startup only (nemesis + nodes + gateway).  Later
+        mid-chaos ``start_node`` calls do not go through here and stay
+        fail-fast: every node is spawned with all peers' ports, so one
+        node's ports cannot change mid-startup."""
+        self._in_startup = True
+        try:
+            self.nem.start()
+            for nid in NODE_IDS:
+                self.start_node(nid)
+            self.start_gateway()
+        finally:
+            self._in_startup = False
 
     # -- process management -------------------------------------------
 
@@ -202,28 +251,28 @@ class Chaos:
         self.wait_pg(self.gw_port, "gateway", proc=p)
         print(f"  started gateway pid={p.pid}")
 
+    def log_paths(self):
+        return [self.root / f"{n}.log"
+                for n in ("node1", "node2", "node3", "gateway")]
+
     def wait_pg(self, port, name, proc=None):
-        for _ in range(150):
-            if proc is not None and proc.poll() is not None:
-                tail = ""
-                try:
-                    tail = (self.root / f"{name}.log").read_text(errors="replace")[-500:]
-                except Exception:
-                    pass
-                raise SystemExit(
-                    f"{name} exited code={proc.returncode} before listening "
-                    f"on {port}\n{tail}"
-                )
-            try:
-                psycopg.connect(
-                    f"host=127.0.0.1 port={port} user=esuyo dbname=esuyo "
-                    f"connect_timeout=2",
-                    autocommit=True,
-                ).close()
-                return
-            except Exception:
-                time.sleep(0.2)
-        raise SystemExit(f"{name} did not come up on port {port}")
+        # Readiness is a real trivial query, not a bare connect: under
+        # load a node can be listening while its startup heal is still
+        # running, and the previous short poll then reported a spurious
+        # "did not come up".  cu.wait_ready fails fast (with log tails)
+        # if the process died, and otherwise waits a load-scaled
+        # bounded timeout (120s idle, up to 180s at high load).
+        def probe():
+            with psycopg.connect(
+                f"host=127.0.0.1 port={port} user=esuyo dbname=esuyo "
+                f"connect_timeout=5",
+                autocommit=True,
+            ) as c:
+                c.execute("SELECT 1").fetchone()
+
+        cu.wait_ready(name, port, proc, probe, workdir=self.root,
+                      log_paths=self.log_paths(),
+                      print_context=not self._in_startup)
 
     def hard_kill(self, nid):
         p = self.procs[nid]
@@ -354,8 +403,12 @@ class Chaos:
         )
 
     def gw_create(self):
-        deadline = time.time() + 30
-        while time.time() < deadline:
+        # The first statement through the gateway cannot succeed until
+        # the cluster has a leader; retry with backoff for a bounded,
+        # load-scaled budget (120s, up to 180s at high load), printing
+        # why each attempt is being retried.  A lost client-side race
+        # that was actually applied shows as "already exists": success.
+        def create_once():
             try:
                 with psycopg.connect(
                     f"host=127.0.0.1 port={self.gw_port} user=esuyo dbname=esuyo "
@@ -363,12 +416,14 @@ class Chaos:
                     autocommit=True,
                 ) as c:
                     c.execute("CREATE TABLE trades (ts TIMESTAMP, sym SYMBOL, px DOUBLE, qty LONG)")
-                    return
             except Exception as e:
                 if "already exists" in str(e):
                     return
-            time.sleep(0.3)
-        raise SystemExit("CREATE TABLE via gateway never succeeded")
+                raise
+
+        cu.retry_until("CREATE TABLE via gateway", create_once,
+                       workdir=self.root, log_paths=self.log_paths(),
+                       procs=[self.procs.get("gateway")])
 
     def run_ingest(self, start, stop):
         ing = Ingest(start, stop, self.gw_port)
@@ -525,10 +580,12 @@ class Chaos:
         self.root.mkdir(parents=True)
         self.sec.write_text("raft-chaos-secret")
         try:
-            self.nem.start()
-            for nid in NODE_IDS:
-                self.start_node(nid)
-            self.start_gateway()
+            # Startup-only respawn on a bind conflict (#155): a fresh
+            # port batch + wiped startup state (nemesis rebuilt onto the
+            # new raft ports), before any ingest.  Any other startup
+            # failure stays fail-fast with log tails (handler below).
+            cu.start_cluster_with_respawn(
+                self._start_all, self._proc_logs, self._reset_startup)
             acked = self.phase_baseline()
             acked = self.phase_leader_kill(acked)
             acked = self.phase_partition(acked)
@@ -539,6 +596,13 @@ class Chaos:
             wins = ", ".join(f"{w:.2f}s" for w in self.unavailability)
             print(f"RAFT CHAOS SEED {self.seed} PASSED "
                   f"(final={acked}, unavailability=[{wins}])")
+        except BaseException as e:
+            # Any failure must be diagnosable from the log alone: work
+            # dir plus the tail of every node/gateway log.
+            if not getattr(e, "_chaos_context_printed", False):
+                print(cu.failure_context(self.root, self.log_paths()),
+                      flush=True)
+            raise
         finally:
             self.kill_all()
             self.nem.stop()

@@ -2949,19 +2949,27 @@ user, and naming that login user directly is allowed for the
 switched (non-superuser) session too. Switching to any third
 role still requires superuser. `SET ROLE` is separate and
 unchanged: `RESET ROLE` only drops the assumed role, back to the
-current session user. The
+current session user. `DISCARD ALL` goes further: alongside the
+session parameters and subscriptions it
+clears, it also resets the session identity itself — after
+`DISCARD ALL`, both `session_user` and `current_user` are your
+authenticated login user again, with that user's privileges (this
+is what connection pools rely on when they run `DISCARD ALL` to
+reset a reused backend). `DISCARD ALL` cannot run inside a
+transaction block. The
 gateway applies your authenticated role on each backend
 connection (see [The gateway](#the-gateway)) in a way that makes
 your gateway login the session's floor identity: on a gateway
 backend connection, identity restores (`SET SESSION
 AUTHORIZATION DEFAULT`, `RESET SESSION AUTHORIZATION`) can only
 ever restore *your* gateway login, never the gateway's own
-backend user. The gateway refuses to
+backend user — the same applies to `DISCARD ALL`, which resets
+the backend session to your gateway login. The gateway refuses to
 record/replay client-supplied `SET ROLE` / `SET SESSION
 AUTHORIZATION` statements, and refuses a client
 `SET SESSION AUTHORIZATION` naming anyone other than the
 gateway-authenticated user (including `DEFAULT`/`RESET` forms it
-cannot attribute to your login, and `DISCARD ALL`) with
+cannot attribute to your login) with
 `42501`.
 
 ### Privileges and ownership
@@ -3319,9 +3327,17 @@ BACKUP TO 'esuyo-backup-2026-12-14';
 BACKUP TO 'esuyo-backup-2026-12-15' INCREMENTAL FROM 'esuyo-backup-2026-12-14' RATE LIMIT 50;
 ```
 
-It returns one row `(dest, wal_seq, term, files, bytes, source_corrupt)`: the backup
+It returns one row `(dest, wal_seq, term, files, bytes, source_corrupt, manifest_sha256)`: the backup
 is the exact state at that WAL seq, even though writers ran
-throughout. Incremental backups reference unchanged files in their
+throughout. `manifest_sha256` is the SHA-256 of the manifest file —
+record it outside the backup directory; `admin verify` prints the
+recomputed value for comparison, plus `integrity=sha256` (or
+`integrity=legacy_crc_only` with a `VERIFY-LEGACY-CRC-ONLY` notice
+for pre-SHA-256 backups, which still verify and restore but rest on
+CRC32C alone). A destination already in use by another backup —
+from this server or from another process — is refused with a clear
+"already in use" error and touches nothing (a sibling
+`.<dest-name>.backup-lock` file guards it across processes). Incremental backups reference unchanged files in their
 parent instead of copying them; verify/restore resolve the chain
 and refuse a broken one loudly (keep the chain together). With the
 server run under `--archive-wal <dir>`, `admin restore <backup>
@@ -3331,12 +3347,26 @@ commit timestamps, so no timestamp form). `verify --deep` also
 opens a scratch restore and compares per-table row counts and
 content CRCs with the manifest.
 
-`backup` copies then verifies its own copy (sizes + CRC32C manifest);
-`restore` verifies the whole backup before touching the target;
+`backup` copies then verifies its own copy (sizes + CRC32C/SHA-256
+manifest); `restore` verifies the whole backup before touching the
+target and prints `applied_seq=<wal_seq>` for an online/incremental
+backup (the restored tree reports that seq, not 0; offline restores
+print `applied_seq=-` and replay their copied WAL/state on open);
 destinations/targets must not exist, or must be empty directories.
 `verify` is read-only and safe to run any time. A backup killed
-mid-run has no manifest (it is written last) and is refused as
-incomplete. For a whole Raft cluster, back up/restore all nodes
+mid-run publishes nothing (it is built in a hidden staging
+directory, the manifest written last and fsynced there, and the
+finished tree renamed onto the destination): the destination
+stays absent/empty, never mistaken for a complete backup, and a
+retry to the same destination succeeds without manual cleanup
+(the retry sweeps only its own provenanced, dead-pid staging
+tree — never a directory identified by shape alone). Any
+pre-existing destination tree is refused and left
+byte-identical, including one holding a complete backup, a
+user directory that merely contains a `data/` subdirectory, or
+only a `.lock` file;
+the error tells you to remove it yourself. A symlink
+destination is refused as a symlink, never replaced. For a whole Raft cluster, back up/restore all nodes
 while stopped — restoring one node beside its live original
 duplicates identity/state lineage. To rebuild *one* member of a
 live cluster from an online backup, restore it into that node's
@@ -4127,6 +4157,22 @@ Differences that will bite if you assume stock PostgreSQL behaviour:
   otherwise work into errors; simple single-table `SELECT`s over disk
   tables (and `COPY ... TO STDOUT`) stream in bounded memory regardless.
   Per-session override: `SET esuyo_result_memory_limit = '64mb'`.
+- **`esuyo_query_memory_limit` is capped by the operator limit for
+  ordinary roles.** The server flag `--query-memory-limit-bytes`
+  (default: min(1/8 of physical memory, 4 GiB); `0` = no limit) bounds
+  per-statement materialisation while a query is built (SQLSTATE
+  `53200`). A superuser session may raise or disable (`0`) that budget
+  per session with `SET esuyo_query_memory_limit`. Any other role may
+  only set a smaller positive value, or `RESET` /
+  `SET ... TO DEFAULT` back to the operator value; a larger value or
+  `0` fails with SQLSTATE `42501`
+  (`permission denied to set parameter "esuyo_query_memory_limit"`),
+  including via `SET LOCAL`, `set_config(...)` and `ALTER ROLE ... SET`.
+  A larger value in the startup-packet `options` is not an error: it is
+  ignored and the session runs under the operator limit. The same rule applies to
+  `esuyo_result_memory_limit` when the operator sets
+  `--result-memory-limit-bytes` to a positive value. When the
+  operator limit is `0` (no limit set), any session value is allowed.
 - **Sequence calls with a `FROM` clause are refused** (`0A000`): a call
   is resolved once per call site before planning, so `SELECT nextval('s')
   FROM t` and `INSERT ... SELECT ... FROM t` cannot allocate per row;

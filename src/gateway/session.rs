@@ -1556,7 +1556,13 @@ impl Session {
                     Some(name)
                 }
             }
-            SessionAuthorization::DefaultRestore | SessionAuthorization::DiscardAll => {
+            // `DISCARD ALL` is allowed through: the backend resets
+            // identity to its session login user, which the FLOOR
+            // application rebased to this client — never to the
+            // backend user — and the recorded session SETs are
+            // cleared in `record_session_set`.
+            SessionAuthorization::DiscardAll => None,
+            SessionAuthorization::DefaultRestore => {
                 if self.cfg.backend_user.eq_ignore_ascii_case(&client_user) {
                     None
                 } else {
@@ -1574,6 +1580,19 @@ impl Session {
     fn record_session_set(&mut self, sql: &str) {
         let trimmed = sql.trim().trim_end_matches(';').trim();
         if trimmed.is_empty() {
+            return;
+        }
+        // `DISCARD ALL` forgets every recorded session SET (the
+        // backend discards them too) and resets the per-backend
+        // applied counts so a later SET replays from the start.
+        if matches!(
+            crate::sql::roles::session_authorization_form(trimmed),
+            Ok(Some(crate::sql::roles::SsaForm::DiscardAll))
+        ) {
+            self.session_sets.clear();
+            for applied in self.backend_sets_applied.values_mut() {
+                *applied = 0;
+            }
             return;
         }
         // Only SET/RESET carry replayable session state. DISCARD /

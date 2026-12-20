@@ -2604,10 +2604,10 @@ pub fn plan_statement(
             ..
         } => {
             if *query_plan {
-                return unsupported("EXPLAIN QUERY PLAN (SQLite syntax)");
+                return unsupported("EXPLAIN QUERY PLAN");
             }
             if *estimate {
-                return unsupported("EXPLAIN ESTIMATE (ClickHouse syntax)");
+                return unsupported("EXPLAIN ESTIMATE");
             }
             let mut json_flag = false;
             if let Some(f) = format {
@@ -9881,7 +9881,18 @@ fn plan_table_factor(
                 )? {
                     return Ok(r);
                 }
-                return unsupported("table-valued functions in FROM");
+                let fname = object_name_last(name).unwrap_or_else(|_| name.to_string());
+                if matches!(fname.as_str(), "generate_series" | "unnest") {
+                    return unsupported(format!(
+                        "table-valued function {fname}(...) in FROM in this form \
+                         (the plain generate_series(...)/unnest(...) forms are supported)"
+                    ));
+                }
+                return unsupported(format!(
+                    "table-valued function {fname}(...) in FROM is outside the \
+                     supported set (only generate_series(...) and unnest(...) \
+                     table functions in FROM are supported)"
+                ));
             }
             // A TABLESAMPLE modifier on a base table used to be silently
             // dropped by the `..` pattern: every row was returned with no
@@ -10029,7 +10040,21 @@ fn plan_table_factor(
             sample,
         } => {
             if *lateral {
-                return unsupported("LATERAL derived tables (correlated)");
+                let alias_text = match alias {
+                    Some(a) => norm_ident(&a.name),
+                    None => "<unnamed>".to_string(),
+                };
+                let mut sub = subquery.to_string();
+                if sub.chars().count() > 160 {
+                    sub = format!("{}...", sub.chars().take(160).collect::<String>());
+                }
+                return unsupported(format!(
+                    "LATERAL derived table {alias_text} ({sub}) cannot be \
+                     decorrelated: this LATERAL shape is outside the supported \
+                     set (uncorrelated and equality-correlated LATERAL derived \
+                     tables against preceding FROM items are supported, \
+                     including aggregate and ORDER BY/LIMIT forms)"
+                ));
             }
             if sample.is_some() {
                 return unsupported("TABLESAMPLE in FROM");

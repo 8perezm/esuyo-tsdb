@@ -7,7 +7,7 @@
 //! on-disk engines so the partition/day and sealed/unsealed paths are
 //! covered.
 
-use esuyo_tsdb::{Engine, QueryResult, SqlType};
+use esuyo_tsdb::{Engine, Error, QueryResult, SqlType};
 
 fn ok(engine: &Engine, sql: &str) -> QueryResult {
     engine
@@ -101,7 +101,7 @@ fn pivot_standard_explicit_list() {
 }
 
 #[test]
-fn pivot_duckdb_style_explicit_in() {
+fn pivot_statement_style_explicit_in() {
     both(|e| {
         seed(e);
         let got = rows(
@@ -113,7 +113,7 @@ fn pivot_duckdb_style_explicit_in() {
             vec![s("2026-01-02"), s("5"), None],
             vec![s("2026-01-03"), None, None],
         ];
-        assert_eq!(got, expected, "DuckDB-style PIVOT rows");
+        assert_eq!(got, expected, "statement-form PIVOT rows");
         // NULL and dynamic column lists are refused, not silently ignored.
         assert!(err(e, "PIVOT sales ON sym USING sum(qty) GROUP BY d").contains("explicit IN"));
         assert!(
@@ -387,5 +387,104 @@ fn pivot_over_deleted_and_updated_rows() {
                 vec![s("2026-01-03"), None, None],
             ]
         );
+    });
+}
+
+/// Statement-form PIVOT refusals name the missing clause (0A000
+/// `Error::Unsupported`) in product-neutral wording.
+#[test]
+fn pivot_statement_error_texts_are_product_neutral() {
+    both(|e| {
+        seed(e);
+        let cases: [(&str, &str); 9] = [
+            (
+                "PIVOT sales USING sum(qty) GROUP BY d",
+                "PIVOT requires ON <column> ... USING <aggregate> GROUP BY <cols>",
+            ),
+            (
+                "PIVOT ON sym IN ('AAPL') USING sum(qty) GROUP BY d",
+                "PIVOT requires a table name before ON",
+            ),
+            (
+                "PIVOT sales ON sym IN ('AAPL') GROUP BY d",
+                "PIVOT requires a USING <aggregate> clause",
+            ),
+            (
+                "PIVOT sales ON sym IN 'AAPL' USING sum(qty) GROUP BY d",
+                "PIVOT ON col IN (...) expects a parenthesised value list",
+            ),
+            (
+                "PIVOT sales ON sym USING sum(qty) GROUP BY d",
+                "PIVOT needs an explicit IN (...) list; dynamic column lists are not supported",
+            ),
+            (
+                "PIVOT sales ON sym IN ('AAPL') USING sum(qty)",
+                "PIVOT requires GROUP BY <columns>",
+            ),
+            (
+                "PIVOT sales ON sym IN ('AAPL') USING qty GROUP BY d",
+                "PIVOT USING expects a function call, got qty",
+            ),
+            (
+                "PIVOT sales ON sym IN ('AAPL') USING sum(qty, px) GROUP BY d",
+                "PIVOT aggregate needs a single column argument",
+            ),
+            (
+                "PIVOT sales ON sym IN ('AAPL',) USING sum(qty) GROUP BY d",
+                "empty value in PIVOT IN (...)",
+            ),
+        ];
+        for (sql, want) in cases {
+            let err = e
+                .execute(sql)
+                .expect_err("malformed statement-form PIVOT must refuse");
+            assert!(
+                matches!(&err, Error::Unsupported(m) if m == want),
+                "{sql}: got {err:?}"
+            );
+            assert_eq!(err.to_string(), format!("unsupported SQL: {want}"));
+        }
+    });
+}
+
+/// A refused table-valued function is named, while the supported
+/// `generate_series`/`unnest` FROM shapes keep working; EXPLAIN
+/// variant refusals carry no product name.
+#[test]
+fn tvf_and_explain_refusals_name_the_shape() {
+    both(|e| {
+        seed(e);
+        let err = e
+            .execute("SELECT * FROM crosstab('SELECT 1 AS a, 2 AS b') AS x")
+            .expect_err("crosstab in FROM must refuse");
+        assert!(
+            matches!(&err, Error::Unsupported(m)
+                if m.contains("table-valued function crosstab(...) in FROM is outside the supported set")
+                    && m.contains("generate_series(...)")
+                    && m.contains("unnest(...)")),
+            "got {err:?}"
+        );
+        assert_eq!(
+            rows(e, "SELECT * FROM generate_series(1,3) AS g ORDER BY g").len(),
+            3
+        );
+        assert_eq!(
+            rows(e, "SELECT * FROM unnest(ARRAY[1,2]) AS u ORDER BY u").len(),
+            2
+        );
+        for (sql, want) in [
+            (
+                "EXPLAIN QUERY PLAN SELECT * FROM sales",
+                "unsupported SQL: EXPLAIN QUERY PLAN",
+            ),
+            (
+                "EXPLAIN ESTIMATE SELECT * FROM sales",
+                "unsupported SQL: EXPLAIN ESTIMATE",
+            ),
+        ] {
+            let err = e.execute(sql).expect_err("EXPLAIN variant must refuse");
+            assert!(matches!(&err, Error::Unsupported(_)), "{sql}: got {err:?}");
+            assert_eq!(err.to_string(), want);
+        }
     });
 }

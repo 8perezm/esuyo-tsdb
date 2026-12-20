@@ -1,2 +1,0 @@
-CHECK $(date -u) load=$L
-SPEED_SUMMARY workload=multirow_insert fixed=863.8 main=858.6 delta_pct=+0.61 control_main_main_pct=-1.81 control_adjusted_pct=+2.43
