@@ -2794,17 +2794,11 @@ fn pg_size_pretty(mut v: i64) -> String {
     format!("{n} {}", UNITS[i.min(UNITS.len() - 1)])
 }
 
-thread_local! {
-    /// Values installed by `set_config(name, value, is_local)` on this
-    /// thread (constraints4 F6; pg_dump calls `set_config` before
-    /// dumping). Keyed by the normalised (lower-cased, trimmed) name
-    /// and consulted before the built-in defaults below, mirroring
-    /// how SET installs into the `tz` thread-locals. The `is_local`
-    /// flag is accepted but not distinguished: there is no separate
-    /// transaction-local GUC stack in the expression evaluator.
-    static SET_CONFIG_VALUES: std::cell::RefCell<std::collections::HashMap<String, String>> =
-        std::cell::RefCell::new(std::collections::HashMap::new());
-}
+// Values installed by `set_config(name, value, is_local)` live in the
+// per-session store (`super::session_guc`, #176): keyed by session id
+// on the engine and entered thread-locally per statement, so they no
+// longer survive DISCARD ALL or leak across connections sharing a
+// worker thread. Consulted before the built-in defaults below.
 
 /// The attnum-th (1-based) column/expression of the index whose
 /// canonical definition SQL is `def`
@@ -2894,7 +2888,7 @@ fn pg_index_column_text(item: &str) -> String {
     s.to_string()
 }
 
-fn session_setting_value(key: &str) -> String {
+pub(crate) fn session_setting_value(key: &str) -> String {
     let normalised = key.to_ascii_lowercase();
     let normalised = normalised.trim().to_string();
     // `is_superuser` is a read-only GUC PostgreSQL maintains from
@@ -2907,7 +2901,7 @@ fn session_setting_value(key: &str) -> String {
             "off".into()
         };
     }
-    if let Some(v) = SET_CONFIG_VALUES.with(|m| m.borrow().get(&normalised).cloned()) {
+    if let Some(v) = super::session_guc::current_value(&normalised) {
         return v;
     }
     match normalised.as_str() {
@@ -4158,7 +4152,47 @@ pub fn apply_function_scalar(
             let x = args.first().copied().unwrap_or(ScalarRef::Null);
             match scalar_to_text_string(x, dict) {
                 None => Ok(Value::Null),
-                Some(k) => Ok(Value::Text(session_setting_value(&k))),
+                Some(k) => {
+                    // PostgreSQL `current_setting(name, true)` returns
+                    // NULL (not "") for an undefined parameter.
+                    let missing_ok = !args.get(1).copied().unwrap_or(ScalarRef::Null).is_null()
+                        && args.get(1).copied().is_some_and(|a| {
+                            scalar_as_bool(a).unwrap_or_else(|| {
+                                scalar_to_text_string(a, dict).is_some_and(|t| {
+                                    matches!(
+                                        t.trim().to_ascii_lowercase().as_str(),
+                                        "true" | "t" | "on" | "yes" | "1"
+                                    )
+                                })
+                            })
+                        });
+                    let normalised = k.trim().to_ascii_lowercase();
+                    if missing_ok
+                        && super::session_guc::current_value(&normalised).is_none()
+                        && !matches!(
+                            normalised.as_str(),
+                            "server_version"
+                                | "server_encoding"
+                                | "client_encoding"
+                                | "datestyle"
+                                | "intervalstyle"
+                                | "timezone"
+                                | "integer_datetimes"
+                                | "standard_conforming_strings"
+                                | "search_path"
+                                | "is_superuser"
+                                | "transaction_isolation"
+                                | "default_transaction_isolation"
+                                | "bytea_output"
+                                | "server_version_num"
+                                | "max_index_keys"
+                                | "application_name"
+                        )
+                    {
+                        return Ok(Value::Null);
+                    }
+                    Ok(Value::Text(session_setting_value(&k)))
+                }
             }
         }
         "set_config" => {
@@ -4188,14 +4222,16 @@ pub fn apply_function_scalar(
                     // operator-set safety ceiling: a registered
                     // non-superuser session may not raise or disable
                     // it through set_config either (PostgreSQL SUSET
-                    // behaviour, 42501). The ceiling proxy is the
-                    // current statement guard limit (0 = no operator
-                    // limit, anything allowed); the wire SET path
-                    // enforces the exact operator value.
+                    // behaviour, 42501). Compare against the OPERATOR
+                    // ceiling entered for this statement (#171), not
+                    // the current (possibly session-lowered) statement
+                    // guard; absent an entered ceiling, fall back to
+                    // the guard limit (0 = no operator limit).
                     if normalised == "esuyo_query_memory_limit" {
                         let ident = super::roles::current_identity();
                         if ident.registered && !ident.superuser {
-                            let ceiling = super::mem_budget::current_limit().unwrap_or(0);
+                            let ceiling = super::session_guc::operator_ceiling()
+                                .unwrap_or_else(|| super::mem_budget::current_limit().unwrap_or(0));
                             let raises = ceiling > 0
                                 && match super::mem_budget::parse_limit(&value) {
                                     Some(0) => true,
@@ -4209,9 +4245,22 @@ pub fn apply_function_scalar(
                             }
                         }
                     }
-                    SET_CONFIG_VALUES.with(|m| {
-                        m.borrow_mut().insert(normalised, value.clone());
-                    });
+                    // `is_local` (third argument): transaction-local
+                    // in PostgreSQL; honoured by the per-session
+                    // store (#176). Text spellings PG accepts for a
+                    // bool argument are recognised too.
+                    let is_local = match args.get(2).copied().unwrap_or(ScalarRef::Null) {
+                        a if a.is_null() => false,
+                        a => scalar_as_bool(a).unwrap_or_else(|| {
+                            scalar_to_text_string(a, dict).is_some_and(|t| {
+                                matches!(
+                                    t.trim().to_ascii_lowercase().as_str(),
+                                    "true" | "t" | "on" | "yes" | "1"
+                                )
+                            })
+                        }),
+                    };
+                    super::session_guc::current_set(&normalised, &value, is_local);
                     Ok(Value::Text(value))
                 }
             }

@@ -55,6 +55,7 @@ pub mod roles;
 pub(crate) mod scalar_extra;
 pub(crate) mod seq_functions;
 pub(crate) mod sequences;
+pub(crate) mod session_guc;
 pub mod sessions;
 #[cfg(feature = "server")]
 pub(crate) mod subscription;
@@ -152,6 +153,31 @@ static STALE_HANDLE_ONCE: std::sync::atomic::AtomicBool = std::sync::atomic::Ato
 #[cfg(any(test, feature = "fault-inject"))]
 pub fn set_stale_handle_once() {
     STALE_HANDLE_ONCE.store(true, std::sync::atomic::Ordering::SeqCst);
+}
+
+// Test-only: make the next statement on this thread panic at entry,
+// so a one-shot session pin can be exercised on the unwind path
+// (#201). Thread-local (not global) so parallel tests cannot consume
+// each other's injection; consumed before any statement-entry TLS is
+// installed, so the injection itself leaks no TLS state.
+#[cfg(any(test, feature = "fault-inject"))]
+thread_local! {
+    static STATEMENT_PANIC_ONCE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Arm one injected panic for the next statement on this thread.
+#[cfg(any(test, feature = "fault-inject"))]
+pub fn set_statement_panic_once() {
+    STATEMENT_PANIC_ONCE.with(|c| c.set(true));
+}
+
+#[cfg(any(test, feature = "fault-inject"))]
+fn consume_statement_panic_once() -> bool {
+    STATEMENT_PANIC_ONCE.with(|c| {
+        let armed = c.get();
+        c.set(false);
+        armed
+    })
 }
 
 /// Options for an [`Engine`].
@@ -351,6 +377,9 @@ pub struct Engine {
     pub(crate) roles_file_lock: parking_lot::Mutex<()>,
     /// Registered wire-session identities keyed by pgwire session id.
     pub(crate) role_sessions: std::sync::Mutex<std::collections::HashMap<u64, roles::SessionRole>>,
+    /// Per-session GUC values (`set_config` store, #176) keyed by the
+    /// same session id; entered thread-locally per statement.
+    pub(crate) session_gucs: std::sync::Arc<session_guc::SessionGucStore>,
     /// In-flight login reservations per user (R5-4 follow-up): a
     /// startup that passed the CONNECTION LIMIT check but whose
     /// session is not registered yet still counts against the limit,
@@ -450,6 +479,7 @@ impl Engine {
             roles_ticket: std::sync::atomic::AtomicU64::new(0),
             roles_file_lock: parking_lot::Mutex::new(()),
             role_sessions: std::sync::Mutex::new(std::collections::HashMap::new()),
+            session_gucs: std::sync::Arc::new(session_guc::SessionGucStore::default()),
             role_conn_reservations: std::sync::Mutex::new(std::collections::HashMap::new()),
             terminated_role_sessions: std::sync::Mutex::new(std::collections::HashSet::new()),
             bootstrap_user: std::sync::RwLock::new(None),
@@ -518,6 +548,7 @@ impl Engine {
             roles_ticket: std::sync::atomic::AtomicU64::new(0),
             roles_file_lock: parking_lot::Mutex::new(()),
             role_sessions: std::sync::Mutex::new(std::collections::HashMap::new()),
+            session_gucs: std::sync::Arc::new(session_guc::SessionGucStore::default()),
             role_conn_reservations: std::sync::Mutex::new(std::collections::HashMap::new()),
             terminated_role_sessions: std::sync::Mutex::new(std::collections::HashSet::new()),
             bootstrap_user: std::sync::RwLock::new(None),
@@ -1542,7 +1573,19 @@ impl Engine {
     /// use [`sequences::DEFAULT_SESSION_ID`] via `execute` (all such calls
     /// then share one currval namespace, which is documented in the user
     /// guide). The guard is restored even when the statement fails.
+    ///
+    /// Session GUC lifetime (#195): `session_id` is pinned live for
+    /// the duration of this call; between calls its `set_config`
+    /// state is retained but evictable once more than the store cap
+    /// (4096) other unpinned sessions intervene. Callers that hold a
+    /// session open across many interleaved sessions pin it with
+    /// [`Engine::register_guc_session`] and release it with
+    /// [`Engine::unregister_guc_session`]; wire connections are pinned
+    /// automatically at login until disconnect.
     pub fn execute_in_session(&self, sql: &str, session_id: u64) -> Result<QueryResult> {
+        // RAII pin (#201): the guard unpins on every exit, including
+        // unwind from a panic inside `execute`.
+        let _pin = self.session_guc_pin_guard(session_id);
         let _session = sequences::enter_session(session_id);
         self.execute(sql)
     }
@@ -1554,6 +1597,12 @@ impl Engine {
     /// Re-registering with the *same* user preserves a prior
     /// `SET ROLE` on this session (as a real connection would);
     /// a different `user` starts a fresh session identity.
+    ///
+    /// Pin lifetime (#201 audit): the pin taken by
+    /// `register_role_session` on first registration is for the
+    /// registration's lifetime (released by `clear_role_session`),
+    /// not per call, so a panicking statement leaves exactly that
+    /// one registration pin — no extra per-call pin exists to leak.
     pub fn execute_as_user(&self, sql: &str, session_id: u64, user: &str) -> Result<QueryResult> {
         if self.role_session_user(session_id).as_deref() != Some(user) {
             self.register_role_session(session_id, user);
@@ -1569,6 +1618,9 @@ impl Engine {
         token: Arc<CancelToken>,
         session_id: u64,
     ) -> Result<QueryResult> {
+        // Same #195 pinning/lifetime as `execute_in_session`, and the
+        // same RAII pin (#201) so a panic also unpins here.
+        let _pin = self.session_guc_pin_guard(session_id);
         let _session = sequences::enter_session(session_id);
         self.execute_with_cancel(sql, token)
     }
@@ -1598,6 +1650,13 @@ impl Engine {
         sql: &str,
         token: Option<Arc<CancelToken>>,
     ) -> Result<(QueryResult, ExecStats)> {
+        // Test/fault-inject only (#201): panic at entry, before any
+        // statement-entry TLS is installed, to prove outer RAII guards
+        // (the one-shot session pin) run on unwind.
+        #[cfg(any(test, feature = "fault-inject"))]
+        if consume_statement_panic_once() {
+            panic!("injected statement panic (#201 test hook)");
+        }
         let started = std::time::Instant::now();
         let kind = crate::ops::StatementKind::from_sql(sql);
         // A concurrent ALTER/RENAME (notably a Raft follower applying a
@@ -1772,7 +1831,9 @@ impl Engine {
         token: Option<Arc<CancelToken>>,
     ) -> Result<(QueryResult, ExecStats)> {
         let prev_identity = self.begin_statement_identity()?;
+        let (prev_guc, op_ceiling) = self.enter_statement_guc();
         let outcome = self.execute_with_stats_inner_impl(sql, token);
+        Self::leave_statement_guc(prev_guc, op_ceiling);
         roles::clear_identity_snapshot(prev_identity);
         outcome
     }
@@ -2188,16 +2249,39 @@ impl Engine {
                     && first(after1).0.eq_ignore_ascii_case("zone"));
             if w1.eq_ignore_ascii_case("intervalstyle") {
                 tz::set_current_interval_style(tz::IntervalStyle::Postgres);
+                session_guc::current_reset(Some("intervalstyle"));
                 return tag("RESET");
             }
             if w1.eq_ignore_ascii_case("datestyle") {
                 tz::set_current_datestyle("ISO, MDY");
+                session_guc::current_reset(Some("datestyle"));
+                return tag("RESET");
+            }
+            if w1.eq_ignore_ascii_case("all") && after1.trim().is_empty() {
+                // Embedded `RESET ALL`: forget this session's
+                // set_config values too (#176 store).
+                session_guc::current_reset(None);
                 return tag("RESET");
             }
             if !is_tz {
+                // `RESET ROLE` / `RESET SESSION AUTHORIZATION` are
+                // engine-owned identity statements: fall through to
+                // `try_role_statement` instead of resetting a GUC
+                // named "role"/"authorization".
+                if w1.eq_ignore_ascii_case("role") || w1.eq_ignore_ascii_case("authorization") {
+                    return Ok(None);
+                }
+                // Embedded generic `RESET <name>` for values installed
+                // by set_config in this session (#176 store).
+                let name = w1.trim().trim_matches('"').to_ascii_lowercase();
+                if !name.is_empty() && after1.trim().is_empty() {
+                    session_guc::current_reset(Some(&name));
+                    return tag("RESET");
+                }
                 return Ok(None);
             }
             tz::set_current_zone("UTC")?;
+            session_guc::current_reset(Some("timezone"));
             return tag("RESET");
         }
         if word.eq_ignore_ascii_case("show") {
@@ -2222,6 +2306,19 @@ impl Engine {
                 return Ok(Some(QueryResult::Rows(rs)));
             }
             if !is_tz {
+                // Embedded `SHOW <name>` for a value installed by
+                // set_config in this session (#176 store).
+                let name = w1.trim().trim_matches('"').to_ascii_lowercase();
+                if !name.is_empty() {
+                    if let Some(value) = session_guc::current_value(&name) {
+                        let rs = ResultSet::from_rows(
+                            vec![name],
+                            &[SqlType::Text],
+                            vec![vec![Value::Text(value)]],
+                        )?;
+                        return Ok(Some(QueryResult::Rows(rs)));
+                    }
+                }
                 return Ok(None);
             }
             let rs = ResultSet::from_rows(
@@ -2568,11 +2665,15 @@ impl Engine {
     ) -> Result<(QueryResult, ExecStats)> {
         let _budget = mem_budget::QueryGuard::enter(self.options.query_memory_limit_bytes);
         let prev_identity = self.begin_statement_identity()?;
+        // Per-session GUC state for this statement (#176); nested
+        // entry from `execute_with_stats_inner` reuses the outer one.
+        let (prev_guc, op_ceiling) = self.enter_statement_guc();
         // Scalar evaluation (`pg_notify(...)`) has no engine
         // handle; install this engine's notify hub for the
         // statement (see `notify::enter_hub`).
         let _hub = notify::enter_hub(&self.notify_hub);
         let outcome = self.execute_parsed_inner(stmt, extras, token, dict_override);
+        Self::leave_statement_guc(prev_guc, op_ceiling);
         roles::clear_identity_snapshot(prev_identity);
         outcome
     }
@@ -3195,5 +3296,123 @@ mod stale_handle_tests {
             ),
             "dst stays dropped"
         );
+    }
+}
+
+/// #201: a panic inside a one-shot embedded call must release that
+/// call's session pin (the RAII `SessionGucPinGuard`), and must not
+/// disturb another session that is pinned for its whole lifetime.
+#[cfg(test)]
+mod session_pin_unwind_tests {
+    use super::*;
+    use std::panic::{catch_unwind, AssertUnwindSafe};
+
+    fn live_count(engine: &Engine, sid: u64) -> usize {
+        engine.session_gucs.live_count_for_test(sid)
+    }
+
+    #[test]
+    fn panic_releases_one_shot_pin_both_entry_points() {
+        let engine = Engine::in_memory();
+        let mut examined = 0usize;
+        // N=2: `execute_in_session` and `execute_with_cancel_in_session`.
+        for sid in [201_001u64, 201_002u64] {
+            // Normal-path control: seeding through the one-shot call
+            // leaves no pin behind once it returns.
+            let seeded = if sid == 201_001 {
+                engine.execute_in_session("SELECT set_config('panic201.x', 'V1', false)", sid)
+            } else {
+                engine.execute_with_cancel_in_session(
+                    "SELECT set_config('panic201.x', 'V2', false)",
+                    Arc::new(CancelToken::new()),
+                    sid,
+                )
+            };
+            seeded.expect("seed set_config");
+            assert_eq!(live_count(&engine, sid), 0, "normal path leaked a pin");
+
+            set_statement_panic_once();
+            let panicked = if sid == 201_001 {
+                catch_unwind(AssertUnwindSafe(|| {
+                    engine.execute_in_session("SELECT 1", sid)
+                }))
+                .is_err()
+            } else {
+                catch_unwind(AssertUnwindSafe(|| {
+                    engine.execute_with_cancel_in_session(
+                        "SELECT 1",
+                        Arc::new(CancelToken::new()),
+                        sid,
+                    )
+                }))
+                .is_err()
+            };
+            examined += 1;
+            assert!(panicked, "injected panic did not fire for sid {sid}");
+            // The leaked-pin bug (#201) leaves live=1 here forever.
+            assert_eq!(
+                live_count(&engine, sid),
+                0,
+                "panic leaked the one-shot pin for sid {sid}"
+            );
+            // State is retained-but-evictable (one entry), not pinned:
+            // the value still reads back and the live map holds no sid.
+            assert!(engine.session_gucs.existing(sid).is_some());
+            assert_eq!(
+                engine.session_guc_get(sid, "panic201.x").as_deref(),
+                Some(if sid == 201_001 { "V1" } else { "V2" })
+            );
+        }
+        let (live, sessions, order) = engine.session_gucs.inner_counts_for_test();
+        assert_eq!(live, 0, "live pins remain after both panics");
+        eprintln!("PANIC201_PIN N={examined} live={live} sessions={sessions} order={order}");
+    }
+
+    #[test]
+    fn panic_in_one_session_leaves_other_pinned_session_intact() {
+        let engine = Engine::in_memory();
+        let (other, victim) = (201_011u64, 201_012u64);
+        // `other` is pinned for its whole lifetime (registration pin);
+        // `victim` only gets a one-shot pin per call.
+        engine.register_guc_session(other);
+        engine
+            .execute_in_session("SELECT set_config('panic201.other', 'KEEP', false)", other)
+            .expect("seed other");
+        engine
+            .execute_in_session("SELECT set_config('panic201.victim', 'X', false)", victim)
+            .expect("seed victim");
+        assert_eq!(live_count(&engine, other), 1, "registration pin missing");
+        assert_eq!(live_count(&engine, victim), 0);
+
+        set_statement_panic_once();
+        let panicked = catch_unwind(AssertUnwindSafe(|| {
+            engine.execute_in_session("SELECT 1", victim)
+        }))
+        .is_err();
+        assert!(panicked, "injected panic did not fire");
+
+        // Victim's one-shot pin is gone; other's registration pin and
+        // value are exactly as before (N=1 panic, 1 other session).
+        assert_eq!(live_count(&engine, victim), 0, "panic leaked victim pin");
+        assert_eq!(
+            live_count(&engine, other),
+            1,
+            "panic disturbed other's registration pin"
+        );
+        assert_eq!(
+            engine.session_guc_get(other, "panic201.other").as_deref(),
+            Some("KEEP")
+        );
+        // And `other` still reads its value through a fresh call.
+        let r = engine
+            .execute_in_session("SELECT current_setting('panic201.other', true)", other)
+            .expect("read other");
+        let rows = match &r {
+            QueryResult::Rows(rs) => rs.rows(),
+            other_result => panic!("expected rows, got {other_result:?}"),
+        };
+        assert_eq!(rows[0][0], Value::Text("KEEP".to_string()));
+        eprintln!("PANIC201_OTHER N=1 other_live=1 victim_live=0");
+        engine.unregister_guc_session(other);
     }
 }
