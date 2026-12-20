@@ -71,6 +71,7 @@ Options:
   --raft-write-timeout-ms <n>  Write confirmation timeout; 0 = derived from election timeouts
   --metrics-listen <addr|off>  HTTP /health+/ready+/metrics listen address (default off); loopback only unless --metrics-allow-non-loopback
   --metrics-allow-non-loopback  Allow --metrics-listen on a non-loopback address (explicit opt-in)
+  -v, --version            Show version and exit
   -h, --help               Show this help
 
 Password: --password-file, else $ESUYO_PASSWORD. Required unless --auth trust.
@@ -1676,6 +1677,15 @@ fn parse_admin(argv: &[String]) -> Result<AdminArgs, String> {
 }
 
 fn main() -> ExitCode {
+    // `--version` is answered before any runtime/watchdog setup so it
+    // works on a bare invocation (no data dir, no password).
+    if matches!(
+        std::env::args().nth(1).as_deref(),
+        Some("--version") | Some("-v")
+    ) {
+        println!("esuyo-server {}", esuyo_tsdb::VERSION);
+        return ExitCode::SUCCESS;
+    }
     // F2: preallocation crosses RLIMIT_FSIZE on the first WAL record.
     // With the default disposition SIGXFSZ kills the process; ignoring
     // it turns the write into a normal EFBIG the statement can report,
@@ -2219,7 +2229,8 @@ async fn run() -> ExitCode {
     };
 
     eprintln!(
-        "esuyo-server listening on {} (user {}, auth {}, data {})",
+        "esuyo-server {} listening on {} (user {}, auth {}, data {})",
+        esuyo_tsdb::VERSION,
         config.listen,
         config.user,
         config.auth.as_str(),

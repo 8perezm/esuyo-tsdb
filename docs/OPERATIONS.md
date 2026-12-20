@@ -4,6 +4,8 @@ This document covers the operability surface of `esuyo-server` and
 `esuyo-gateway`: the optional HTTP `/health` / `/ready` / `/metrics`
 endpoint, and offline backup/restore of a data directory.
 
+To identify a build, read either binary's `--version` output (also in its startup log line and in `admin status`): `X.Y.Z` is the semantic version, a `+<short sha>` suffix means the build is that many commits past the `X.Y.0` release tag, and `-dirty` means the tracked tree had uncommitted changes at build time.
+
 ## 1. Health, readiness and metrics endpoint
 
 Both binaries accept:
