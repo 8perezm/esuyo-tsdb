@@ -3437,6 +3437,20 @@ pub struct PartitionChecksumReport {
     pub storage: PathBuf,
     pub sidecar: ChecksumsSidecarState,
     pub columns: Vec<(String, ColumnChecksumStatus)>,
+    /// Offline-only findings (only populated by [`verify_data_dir`]):
+    /// column files whose lengths do not describe the same number of
+    /// complete rows (whole-row or partial-row truncation, a variable
+    /// numeric offsets/blob pair that disagree, or a compressed
+    /// generation whose files disagree with its manifest). Live
+    /// reports (`VERIFY TABLE`, the recovery gate) leave this empty:
+    /// a running writer flushes column files one by one, so unequal
+    /// lengths can be a transient flush order, and recovery owns
+    /// torn-tail reconciliation.
+    pub length_issues: Vec<String>,
+    /// Whether this generation carries a compression manifest. A
+    /// compressed generation is protected by its container CRCs even
+    /// when it has no `.checksums` sidecar.
+    pub compressed: bool,
     /// Offline WAL/watermark cross-check findings (only populated by
     /// [`verify_data_dir`]): a partition whose physical rows are behind
     /// a WAL Append that startup replay would refuse (`LogGap`).
@@ -3474,8 +3488,20 @@ impl PartitionChecksumReport {
     /// Whether the report carries no actionable corruption: no hard
     /// corruption (see [`Self::corruption`]), no missing/short column
     /// file, and no WAL/watermark inconsistency.
+    /// Whether this partition has no checksum protection at all: a raw
+    /// generation with no `.checksums` sidecar (never checkpointed, or
+    /// pre-F3). Compressed generations carry container CRCs instead.
+    /// Same-length damage inside such a partition cannot be detected
+    /// until the next checkpoint writes a sidecar; the offline
+    /// verifier reports the count explicitly instead of staying silent
+    /// about the blind spot.
+    pub fn is_unprotected(&self) -> bool {
+        matches!(self.sidecar, ChecksumsSidecarState::Absent) && !self.compressed
+    }
+
     pub fn is_clean(&self) -> bool {
         self.corruption().is_none()
+            && self.length_issues.is_empty()
             && self.wal_issues.is_empty()
             && !self.columns.iter().any(|(_, s)| {
                 matches!(
@@ -3590,12 +3616,15 @@ pub fn verify_partition_checksums_report(
         storage: storage.to_path_buf(),
         sidecar: ChecksumsSidecarState::Absent,
         columns: Vec::with_capacity(schema.len()),
+        length_issues: Vec::new(),
+        compressed: false,
         wal_issues: Vec::new(),
     };
     // A compressed generation legitimately has no raw column files for
     // its encoded fixed columns; only raw generations must carry every
     // schema column file.
     let raw_generation = !crate::compression::generation_is_compressed(storage);
+    report.compressed = !raw_generation;
     let entries: HashMap<String, (u64, u32)> = match fs::read(storage.join(CHECKSUMS_FILE)) {
         Ok(bytes) => match parse_checksums(&bytes) {
             Ok(entries) => {
@@ -3618,6 +3647,250 @@ pub fn verify_partition_checksums_report(
         report.columns.push((name, status));
     }
     Ok(report)
+}
+
+/// Offline column-length audit for one storage directory: every
+/// column file must describe the same number of complete rows.
+///
+/// Raw generations: a fixed-width file's length must be a whole
+/// number of rows and all columns must agree on the count (a missing
+/// file counts as 0 rows, so a missing file beside non-empty columns
+/// is unequal). The variable numeric tier stores `rows + 1` offset
+/// entries plus a blob: the offsets must be whole entries, start at
+/// 0, be non-decreasing, and end exactly at the blob length.
+///
+/// Compressed generations: the manifest is the row count. Encoded
+/// columns must carry a `.cz` container of exactly the recorded
+/// payload length whose CRC matches; RAW siblings must be exactly
+/// `rows × width` bytes (absent only when the manifest declares 0
+/// rows). An unreadable/invalid manifest is itself an issue.
+///
+/// This is an offline check only (see
+/// [`PartitionChecksumReport::length_issues`]): it never fails the
+/// walk, it reports. A healthy stopped tree always passes: writers
+/// flush whole rows per column, tombstone/update overlays live in
+/// separate pointer files, ALTER backfills new columns, and sealed
+/// generations are immutable.
+pub(crate) fn column_length_issues(storage: &Path, schema: &[ColumnDef]) -> Vec<String> {
+    if crate::compression::generation_is_compressed(storage) {
+        return compressed_length_issues(storage, schema);
+    }
+    let mut issues: Vec<String> = Vec::new();
+    let mut rows_by_column: Vec<(String, u64)> = Vec::with_capacity(schema.len());
+    for def in schema {
+        let path = storage.join(&def.name);
+        let len = match fs::metadata(&path) {
+            Ok(meta) => meta.len(),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                rows_by_column.push((def.name.clone(), 0));
+                continue;
+            }
+            Err(e) => {
+                issues.push(format!("column {:?} unreadable: {e}", def.name));
+                rows_by_column.push((def.name.clone(), 0));
+                continue;
+            }
+        };
+        if def.is_variable_numeric() {
+            let partial = len % 8;
+            if partial != 0 {
+                issues.push(format!(
+                    "column {:?} length {len} is not a whole number of 8-byte \
+                     offset entries (partial offset entry: {partial} trailing \
+                     byte(s), {} complete row(s))",
+                    def.name,
+                    (len / 8).saturating_sub(1)
+                ));
+            }
+            let rows = if len == 0 {
+                0
+            } else {
+                (len / 8).saturating_sub(1)
+            };
+            rows_by_column.push((def.name.clone(), rows));
+            if len >= 8 && partial == 0 {
+                if let Some(issue) = var_offsets_issue(def, &path, storage) {
+                    issues.push(issue);
+                }
+            }
+        } else {
+            let width = def.width() as u64;
+            if width == 0 {
+                continue;
+            }
+            let partial = len % width;
+            if partial != 0 {
+                issues.push(format!(
+                    "column {:?} length {len} is not a whole number of rows \
+                     (width {width}: {} complete row(s) + {partial} trailing \
+                     byte(s) of a partial row)",
+                    def.name,
+                    len / width
+                ));
+            }
+            rows_by_column.push((def.name.clone(), len / width));
+        }
+    }
+    if rows_by_column.windows(2).any(|w| w[0].1 != w[1].1) {
+        let summary = rows_by_column
+            .iter()
+            .map(|(name, rows)| format!("{name}={rows}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        issues.push(format!("columns have unequal row counts: {summary}"));
+    }
+    issues
+}
+
+/// Variable-numeric pair audit: offsets start at 0, never decrease,
+/// and the final offset is exactly the blob length. Returns the
+/// first problem found (one issue per column is enough to flag it).
+fn var_offsets_issue(def: &ColumnDef, offsets_path: &Path, storage: &Path) -> Option<String> {
+    use std::io::{BufReader, Read as _};
+    let blob_name = crate::types::var_blob_file_name(&def.name);
+    let blob_len = fs::metadata(storage.join(&blob_name)).map_or(0, |m| m.len());
+    let file = match File::open(offsets_path) {
+        Ok(f) => f,
+        Err(e) => return Some(format!("column {:?} offsets unreadable: {e}", def.name)),
+    };
+    let mut reader = BufReader::with_capacity(64 * 1024, file);
+    let mut prev: Option<u64> = None;
+    let mut index: u64 = 0;
+    let mut last: u64 = 0;
+    loop {
+        let mut chunk = [0u8; 8];
+        match reader.read_exact(&mut chunk) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => break,
+            Err(_) => return None,
+        }
+        let value = u64::from_le_bytes(chunk);
+        if index == 0 && value != 0 {
+            return Some(format!(
+                "column {:?} offsets[0] is {value}, expected 0 (blob starts at 0)",
+                def.name
+            ));
+        }
+        if let Some(p) = prev {
+            if value < p {
+                return Some(format!(
+                    "column {:?} offsets decrease at entry {index} ({p} -> {value})",
+                    def.name
+                ));
+            }
+        }
+        prev = Some(value);
+        last = value;
+        index += 1;
+    }
+    if index == 0 {
+        return Some(format!("column {:?} offsets file is empty", def.name));
+    }
+    if last != blob_len {
+        return Some(format!(
+            "column {:?} blob {blob_name:?} length {blob_len} disagrees with \
+             final offset {last} (offsets describe {} row(s))",
+            def.name,
+            index.saturating_sub(1)
+        ));
+    }
+    None
+}
+
+/// Compressed-generation length audit (see [`column_length_issues`]).
+fn compressed_length_issues(storage: &Path, schema: &[ColumnDef]) -> Vec<String> {
+    let plan = match CompressionPlan::load(storage, schema) {
+        Ok(Some(plan)) => plan,
+        Ok(None) => {
+            return vec!["compression manifest missing from a compressed generation".to_string()];
+        }
+        Err(e) => return vec![format!("compression manifest invalid: {e}")],
+    };
+    let mut issues: Vec<String> = Vec::new();
+    for (idx, def) in schema.iter().enumerate() {
+        let Some(line) = plan.line_for(idx) else {
+            issues.push(format!(
+                "compression manifest has no line for column {:?}",
+                def.name
+            ));
+            continue;
+        };
+        if plan.is_encoded(idx) {
+            let path = storage.join(crate::compress::cz_file_name(&def.name));
+            match fs::metadata(&path) {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    issues.push(format!(
+                        "encoded column {:?} container {} missing (manifest \
+                         declares {} payload bytes for {} rows)",
+                        def.name,
+                        path.display(),
+                        line.payload_len,
+                        plan.rows
+                    ));
+                }
+                Err(e) => issues.push(format!("encoded column {:?} unreadable: {e}", def.name)),
+                Ok(meta) if meta.len() != line.payload_len => {
+                    issues.push(format!(
+                        "encoded column {:?} length {} != manifest payload_len {} \
+                         ({} rows)",
+                        def.name,
+                        meta.len(),
+                        line.payload_len,
+                        plan.rows
+                    ));
+                }
+                Ok(meta) => match crc32c_of_prefix(&path, meta.len()) {
+                    Ok(crc) if crc != line.payload_crc32c => {
+                        issues.push(format!(
+                            "encoded column {:?} payload CRC mismatch \
+                             (recorded {payload:#010x}, computed {crc:#010x})",
+                            def.name,
+                            payload = line.payload_crc32c
+                        ));
+                    }
+                    Ok(_) => {}
+                    Err(e) => issues.push(format!("encoded column {:?} unreadable: {e}", def.name)),
+                },
+            }
+        } else {
+            // RAW sibling (or an all-RAW generation): exactly
+            // `rows × width` bytes, absent only at 0 rows — the same
+            // rule the reader's cross-check enforces.
+            let expected = if def.is_variable_numeric() {
+                (plan.rows + 1) * 8
+            } else {
+                plan.rows * def.width() as u64
+            };
+            match fs::metadata(storage.join(&def.name)) {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    if plan.rows > 0 {
+                        issues.push(format!(
+                            "raw column {:?} file missing beside compression \
+                             manifest declaring {} rows",
+                            def.name, plan.rows
+                        ));
+                    }
+                }
+                Err(e) => issues.push(format!("raw column {:?} unreadable: {e}", def.name)),
+                Ok(meta) if meta.len() != expected => {
+                    issues.push(format!(
+                        "raw column {:?} length {} != manifest rows {} × width {} \
+                         (expected {expected} bytes)",
+                        def.name,
+                        meta.len(),
+                        plan.rows,
+                        if def.is_variable_numeric() {
+                            8
+                        } else {
+                            def.width()
+                        }
+                    ));
+                }
+                Ok(_) => {}
+            }
+        }
+    }
+    issues
 }
 
 /// Per-file sidecar verdict (see [`ColumnChecksumStatus`]).
@@ -4553,7 +4826,11 @@ pub fn verify_data_dir(root: &Path) -> Result<Vec<(PathBuf, PartitionChecksumRep
             }
             let schema = crate::types::read_schema_file(&schema_path)?;
             let storage = resolve_storage_dir(&part_root);
-            let report = verify_partition_checksums_report(&storage, &schema)?;
+            let mut report = verify_partition_checksums_report(&storage, &schema)?;
+            // Offline-only length audit: a stopped tree's columns must
+            // all describe the same number of complete rows, with or
+            // without a checksum sidecar.
+            report.length_issues = column_length_issues(&storage, &schema);
             let table_name = table_entry.file_name().to_string_lossy().into_owned();
             let raw_generation = !crate::compression::generation_is_compressed(&storage);
             let eligible = raw_generation
@@ -11821,6 +12098,329 @@ mod tests {
             proof.get(&("t".to_string(), "1970.01.01".to_string())),
             Some(&(7, 4, 7)),
             "highest floor must win: {proof:?}"
+        );
+    }
+
+    /// Offline length audit (issue #50): `verify_data_dir` must flag
+    /// columns with unequal row counts and partial rows even with NO
+    /// `.checksums` sidecar (an uncheckpointed/open partition), for
+    /// every column kind incl. the variable-numeric offsets/blob pair.
+    /// A healthy sidecar-less partition still passes and reports as
+    /// unprotected (issue #65 wording) — the negative control.
+    #[test]
+    fn verify_data_dir_flags_unequal_and_partial_column_lengths() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let col = |name: &str, ty: ColumnType, typmod: i32| ColumnDef {
+            name: name.to_string(),
+            ty,
+            id: 0,
+            default: None,
+            typmod,
+        };
+        let schema = vec![
+            col("ts", ColumnType::Timestamp, -1),
+            col("sym", ColumnType::Symbol, -1),
+            col("px", ColumnType::Float, -1),
+            col("b", ColumnType::Bool, -1),
+            col("sh", ColumnType::Short, -1),
+            col("i", ColumnType::Int, -1),
+            col("u", ColumnType::Uuid, -1),
+            col(
+                "nfix",
+                ColumnType::Numeric,
+                crate::types::encode_numeric_typmod(20, 2),
+            ),
+            col("nvar", ColumnType::Numeric, -1),
+        ];
+        let part = dir.path().join("2026.12.11").join("t");
+        std::fs::create_dir_all(&part).expect("mkdir");
+        let rows = 3u64;
+        let mut orig: std::collections::HashMap<String, Vec<u8>> = std::collections::HashMap::new();
+        let mut put = |name: &str, bytes: Vec<u8>| {
+            std::fs::write(part.join(name), &bytes).expect("write col");
+            orig.insert(name.to_string(), bytes);
+        };
+        put(
+            "ts",
+            (0..rows)
+                .flat_map(|r| (1000 + r as i64).to_le_bytes())
+                .collect(),
+        );
+        put(
+            "sym",
+            (0..rows).flat_map(|r| (r as u32).to_le_bytes()).collect(),
+        );
+        put(
+            "px",
+            (0..rows).flat_map(|r| (r as f64).to_le_bytes()).collect(),
+        );
+        put("b", vec![1, 0, 1]);
+        put(
+            "sh",
+            (0..rows).flat_map(|r| (r as i16).to_le_bytes()).collect(),
+        );
+        put(
+            "i",
+            (0..rows).flat_map(|r| (r as i32).to_le_bytes()).collect(),
+        );
+        put("u", vec![7u8; 16 * rows as usize]);
+        put("nfix", vec![3u8; 16 * rows as usize]);
+        // Variable pair: offsets [0,3,7,7], blob of 7 bytes (row 3 is
+        // an empty/NULL span, exactly like an all-NULL tail).
+        put(
+            "nvar",
+            [0u64, 3, 7, 7]
+                .iter()
+                .flat_map(|v| v.to_le_bytes())
+                .collect(),
+        );
+        put("nvar~var", vec![1, 2, 3, 4, 5, 6, 7]);
+        crate::types::write_schema_file(&part.join(".schema"), &schema).expect("schema file");
+        let root = dir.path().to_path_buf();
+
+        let mut n = 0usize;
+        // Negative control: healthy, sidecar-less.
+        let reports = verify_data_dir(&root).expect("verify baseline");
+        n += 1;
+        assert_eq!(reports.len(), 1);
+        let report = &reports[0].1;
+        assert!(
+            report.length_issues.is_empty(),
+            "healthy partition must have no length issues: {:?}",
+            report.length_issues
+        );
+        assert!(report.is_clean(), "healthy partition: {report:?}");
+        assert!(report.is_unprotected(), "no sidecar yet: {report:?}");
+
+        let widths: [(&str, usize); 8] = [
+            ("ts", 8),
+            ("sym", 4),
+            ("px", 8),
+            ("b", 1),
+            ("sh", 2),
+            ("i", 4),
+            ("u", 16),
+            ("nfix", 16),
+        ];
+        let check = |tag: &str, file: &str, bytes: Vec<u8>, needle: &str| {
+            std::fs::write(part.join(file), &bytes).expect("tamper");
+            let reports = verify_data_dir(&root).expect("verify tampered");
+            let report = &reports[0].1;
+            assert!(
+                !report.is_clean(),
+                "{tag}: tampered partition must not be clean: {report:?}"
+            );
+            assert!(
+                report
+                    .length_issues
+                    .iter()
+                    .any(|issue| issue.contains(needle)),
+                "{tag}: expected length issue containing {needle:?}, got {:?}",
+                report.length_issues
+            );
+            std::fs::write(part.join(file), orig[file].clone()).expect("restore");
+        };
+        for (name, width) in widths {
+            let bytes = orig[name].clone();
+            check(
+                &format!("whole-row truncate {name}"),
+                name,
+                bytes[..bytes.len() - width].to_vec(),
+                "unequal row counts",
+            );
+            n += 1;
+            if width > 1 {
+                check(
+                    &format!("partial-row truncate {name}"),
+                    name,
+                    bytes[..bytes.len() - 1].to_vec(),
+                    "partial row",
+                );
+                n += 1;
+            }
+        }
+        // Extension is also unequal (a longer column, not just shorter).
+        let mut extended = orig["px"].clone();
+        extended.extend_from_slice(&9f64.to_le_bytes());
+        check("extend px by a row", "px", extended, "unequal row counts");
+        n += 1;
+        // Variable numeric: whole offset entry, partial entry, blob
+        // truncation, and a non-monotonic offsets rewrite.
+        let nvar = orig["nvar"].clone();
+        check(
+            "nvar offsets whole-entry truncate",
+            "nvar",
+            nvar[..nvar.len() - 8].to_vec(),
+            "unequal row counts",
+        );
+        n += 1;
+        check(
+            "nvar offsets partial-entry truncate",
+            "nvar",
+            nvar[..nvar.len() - 4].to_vec(),
+            "partial offset entry",
+        );
+        n += 1;
+        let blob = orig["nvar~var"].clone();
+        check(
+            "nvar blob truncate by 1",
+            "nvar~var",
+            blob[..blob.len() - 1].to_vec(),
+            "disagrees with final offset",
+        );
+        n += 1;
+        check(
+            "nvar offsets non-monotonic",
+            "nvar",
+            [0u64, 7, 3, 7]
+                .iter()
+                .flat_map(|v| v.to_le_bytes())
+                .collect(),
+            "offsets decrease",
+        );
+        n += 1;
+
+        // Restored tree verifies clean again (N printed for the gate).
+        let reports = verify_data_dir(&root).expect("verify restored");
+        assert!(reports[0].1.is_clean(), "restored: {:?}", reports[0].1);
+        eprintln!("verify_data_dir length-audit cases examined: N={n}");
+        assert!(n >= 20, "expected at least 20 tamper cases, got {n}");
+    }
+
+    /// Offline length audit on a compressed generation (issue #50):
+    /// the manifest declares the row count; truncating a raw sibling
+    /// or an encoded `.cz` container, flipping a payload byte, or
+    /// damaging the manifest itself must all be flagged. The healthy
+    /// compressed partition passes and is NOT unprotected (container
+    /// CRCs are its checksum protection).
+    #[test]
+    fn verify_data_dir_flags_compressed_length_and_crc_damage() {
+        let _serial = crate::compression::compress_test_lock();
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().join("2026.12.11").join("ct");
+        std::fs::create_dir_all(&root).expect("mkdir");
+        let schema = all_types_schema();
+        for (name, bytes) in &all_types_values() {
+            std::fs::write(root.join(name), bytes).expect("write col");
+        }
+        std::fs::write(root.join(".closed"), b"").expect("closed marker");
+        crate::types::write_schema_file(&root.join(".schema"), &schema).expect("schema file");
+        let suite = crate::compress::SuiteConfig {
+            min_bytes: 1024,
+            ..crate::compress::DEFAULT_SUITE
+        };
+        crate::compression::compress_partition_dir(
+            &root,
+            &schema,
+            &crate::compression::CompressOptions {
+                suite,
+                require_closed: true,
+                publish_lock: None,
+            },
+        )
+        .expect("compress");
+        let data_root = dir.path().to_path_buf();
+        let storage = resolve_storage_dir(&root);
+
+        let mut n = 0usize;
+        let reports = verify_data_dir(&data_root).expect("verify healthy compressed");
+        n += 1;
+        assert_eq!(reports.len(), 1, "{reports:?}");
+        let report = &reports[0].1;
+        assert!(
+            report.length_issues.is_empty(),
+            "healthy compressed generation: {:?}",
+            report.length_issues
+        );
+        assert!(report.is_clean(), "{report:?}");
+        assert!(!report.is_unprotected(), "container CRCs protect it");
+
+        let tamper = |tag: &str, path: &Path, bytes: Vec<u8>, needle: &str| {
+            let orig_bytes = std::fs::read(path).expect("read victim");
+            std::fs::write(path, &bytes).expect("tamper");
+            let reports = verify_data_dir(&data_root).expect("verify tampered");
+            let report = &reports[0].1;
+            assert!(
+                !report.is_clean(),
+                "{tag}: tampered compressed partition must not be clean: {report:?}"
+            );
+            assert!(
+                report
+                    .length_issues
+                    .iter()
+                    .any(|issue| issue.contains(needle)),
+                "{tag}: expected issue containing {needle:?}, got {:?}",
+                report.length_issues
+            );
+            std::fs::write(path, &orig_bytes).expect("restore");
+        };
+
+        // Encoded container: truncate by one byte, then flip a byte.
+        let cz = std::fs::read_dir(&storage)
+            .expect("storage list")
+            .flatten()
+            .map(|e| e.path())
+            .find(|p| p.extension().is_some_and(|x| x == "cz"))
+            .expect("an encoded .cz container");
+        let cz_bytes = std::fs::read(&cz).expect("read cz");
+        tamper(
+            "cz truncate",
+            &cz,
+            cz_bytes[..cz_bytes.len() - 1].to_vec(),
+            "payload_len",
+        );
+        n += 1;
+        let mut flipped = cz_bytes.clone();
+        let mid = flipped.len() / 2;
+        flipped[mid] ^= 0xFF;
+        tamper("cz flip", &cz, flipped, "CRC mismatch");
+        n += 1;
+
+        // Manifest itself: a flipped digit breaks its header CRC.
+        let manifest = storage.join(crate::compress::MANIFEST_FILE_NAME);
+        let mut mbytes = std::fs::read(&manifest).expect("read manifest");
+        let pos = mbytes
+            .iter()
+            .position(|&b| b.is_ascii_digit())
+            .expect("digit in manifest");
+        mbytes[pos] = if mbytes[pos] == b'9' { b'0' } else { b'9' };
+        tamper(
+            "manifest flip",
+            &manifest,
+            mbytes,
+            "compression manifest invalid",
+        );
+        n += 1;
+
+        // A RAW sibling truncated by one byte (if the suite left one).
+        if let Some(raw) = std::fs::read_dir(&storage)
+            .expect("storage list")
+            .flatten()
+            .map(|e| e.path())
+            .find(|p| {
+                p.is_file()
+                    && schema
+                        .iter()
+                        .any(|d| Some(d.name.as_str()) == p.file_name().and_then(|n| n.to_str()))
+                    && p.metadata().is_ok_and(|m| m.len() > 1)
+            })
+        {
+            let raw_bytes = std::fs::read(&raw).expect("read raw");
+            tamper(
+                "raw sibling truncate",
+                &raw,
+                raw_bytes[..raw_bytes.len() - 1].to_vec(),
+                "manifest rows",
+            );
+            n += 1;
+        }
+
+        let reports = verify_data_dir(&data_root).expect("verify restored");
+        assert!(reports[0].1.is_clean(), "restored: {:?}", reports[0].1);
+        eprintln!("verify_data_dir compressed-audit cases examined: N={n}");
+        assert!(
+            n >= 4,
+            "expected at least 4 compressed tamper cases, got {n}"
         );
     }
 }

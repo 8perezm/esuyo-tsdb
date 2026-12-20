@@ -114,10 +114,12 @@ Backup/restore (see docs/OPERATIONS.md):
        content CRCs against the manifest.
   esuyo-server admin verify-data <data-dir>
        Verifies every partition's column files against their
-       .checksums sidecars (read-only; exit 1 on any mismatch or
-       malformed sidecar, a missing raw column or a partition that
-       is behind the WAL). Partitions without a sidecar report
-       unverified.
+       .checksums sidecars and checks that all columns hold the
+       same number of complete rows (read-only; exit 1 on any
+       mismatch, malformed sidecar, unequal or partial column
+       lengths, a missing raw column or a partition that is behind
+       the WAL). Partitions without a sidecar report unverified
+       and are counted as unprotected in the summary.
 ";
 
 /// Every working `admin` subcommand (online ops against a running
@@ -182,8 +184,11 @@ counts and content CRCs against the manifest.
         "verify-data" => "\
 Usage: esuyo-server admin verify-data <data-dir>
 Verifies every partition's column files against their .checksums
-sidecars (read-only; exit 1 on any mismatch or malformed sidecar).
-Partitions without a sidecar report unverified.
+sidecars and checks that all columns hold the same number of
+complete rows (read-only; exit 1 on any mismatch, malformed
+sidecar, or unequal/partial column lengths). Partitions without a
+sidecar report unverified and are counted as unprotected in the
+summary ('N partitions unprotected (no checksum yet)').
 "
         .to_string(),
         "cluster" => "\
@@ -1450,10 +1455,13 @@ async fn run_offline_backup_restore(argv: &[String]) -> ExitCode {
 
 /// Offline data verification (F3, durability audit):
 /// `esuyo-server admin verify-data <data-dir>` checks every
-/// partition's column files against their `.checksums` sidecars.
+/// partition's column files against their `.checksums` sidecars and
+/// audits column lengths (all columns must hold the same number of
+/// complete rows, with or without a sidecar).
 /// Pure read (no lock, no recovery): exit 1 on any checksum
-/// mismatch or malformed sidecar, 0 otherwise (partitions without
-/// a sidecar report unverified).
+/// mismatch, malformed sidecar or length issue, 0 otherwise
+/// (partitions without a sidecar report unverified and are counted
+/// as unprotected in the summary).
 fn run_offline_verify_data(argv: &[String]) -> ExitCode {
     let mut positional: Vec<String> = Vec::new();
     for tok in &argv[3..] {
@@ -1475,6 +1483,7 @@ fn run_offline_verify_data(argv: &[String]) -> ExitCode {
     match esuyo_tsdb::verify_data_dir(root) {
         Ok(reports) => {
             let mut corrupt = 0usize;
+            let mut unprotected = 0usize;
             for (part_root, report) in &reports {
                 match &report.sidecar {
                     esuyo_tsdb::ChecksumsSidecarState::Corrupt(detail) => {
@@ -1536,15 +1545,26 @@ fn run_offline_verify_data(argv: &[String]) -> ExitCode {
                         }
                     }
                 }
+                for issue in &report.length_issues {
+                    corrupt += 1;
+                    println!("LENGTH {} {issue}", part_root.display());
+                }
+                if report.is_unprotected() {
+                    unprotected += 1;
+                }
                 for issue in &report.wal_issues {
                     corrupt += 1;
                     println!("WAL {} {issue}", part_root.display());
                 }
             }
+            if unprotected > 0 {
+                println!("{unprotected} partitions unprotected (no checksum yet)");
+            }
             println!(
-                "VERIFY-DATA partitions={} corrupt={} root={}",
+                "VERIFY-DATA partitions={} corrupt={} unprotected={} root={}",
                 reports.len(),
                 corrupt,
+                unprotected,
                 root.display()
             );
             if corrupt > 0 {
