@@ -363,12 +363,13 @@ impl crate::Engine {
                 "files",
                 "bytes",
                 "source_corrupt",
+                "manifest_sha256",
             ]
             .iter()
             .enumerate()
             .map(|(i, name)| ResultColumnDesc {
                 name: name.to_string(),
-                ty: if i == 0 || i == 5 {
+                ty: if i == 0 || i == 5 || i == 6 {
                     SqlType::Text
                 } else {
                     SqlType::Long
@@ -5882,8 +5883,13 @@ fn rewrite_expr(
     // pgjdbc getTypeInfo shape:
     //  ... AND (t.typrelid = 0 OR (SELECT c.relkind = 'c'
     //        FROM pg_catalog.pg_class c WHERE c.oid = t.typrelid))
-    // Correlated scalar subqueries are unsupported by the planner. Every
-    // row of our virtual pg_type has typrelid = 0 (base types only, no
+    // Correlated scalar subqueries in general are supported: the TVF
+    // pass decorrelates equality-correlated scalar/EXISTS/IN/ANY/ALL
+    // subqueries (mixed comparisons via per-key summaries), and shapes
+    // outside that set are refused with 0A000. This pg_class shape is
+    // the exception that remains: it would correlate against the
+    // virtual catalog, which has no pg_class rows to join. Every row
+    // of our virtual pg_type has typrelid = 0 (base types only, no
     // composites), so the subquery arm is never the deciding one; answer
     // `false` and let the `typrelid = 0` arm carry the predicate.
     if let sast::Expr::Subquery(q) = expr {
@@ -5993,18 +5999,27 @@ fn rewrite_expr(
         // which the len>1 degradation below would NULL. Normalize
         // to root=CompoundIdentifier([c, conkey]), chain=[Index]
         // so the len-1 exemption (and the planner) treat it like
-        // the bare form. Literal index only: column-indexed
-        // subscripts keep the historical degradation.
+        // the bare form (any index expression, evaluated by the
+        // planner's __array_subscript lowering).
         if catalog_only && access_chain.len() == 2 {
             let normalized = match (&access_chain[0], &access_chain[1]) {
                 (
                     sast::AccessExpr::Dot(field),
-                    sast::AccessExpr::Subscript(sast::Subscript::Index { index }),
-                ) if literal_int(index).is_some() => {
+                    sast::AccessExpr::Subscript(sast::Subscript::Index { index: _ }),
+                ) => {
                     let col = dot_field_name(field).to_ascii_lowercase();
+                    // `i_indoption` is pgjdbc's derived-table alias
+                    // for pg_index.indoption (`tmp.I_INDOPTION[i]`);
+                    // column-valued indices execute too (the planner
+                    // owns the __array_subscript lowering).
                     if matches!(
                         col.as_str(),
-                        "conkey" | "indkey" | "indoption" | "indclass" | "indcollation"
+                        "conkey"
+                            | "indkey"
+                            | "indoption"
+                            | "i_indoption"
+                            | "indclass"
+                            | "indcollation"
                     ) {
                         let mut parts: Vec<sast::Ident> = match &**root {
                             sast::Expr::Identifier(id) => vec![id.clone()],
@@ -6061,7 +6076,14 @@ fn rewrite_expr(
                     // Other subscripts still degrade below.
                     if matches!(
                         root_col.as_deref(),
-                        Some("conkey" | "indkey" | "indoption" | "indclass" | "indcollation")
+                        Some(
+                            "conkey"
+                                | "indkey"
+                                | "indoption"
+                                | "i_indoption"
+                                | "indclass"
+                                | "indcollation"
+                        )
                     ) {
                         None
                     } else if is_typname && literal_int(idx_ref) == Some(0) {
@@ -11629,7 +11651,9 @@ fn build_virtual_defs(engine: &crate::Engine, users: &[UserInfo]) -> Vec<VDef> {
                     lng(if r.kind == "i" { 403 } else { 2 }),
                     lng(r.oid),
                     lng(0),
-                    lng(0),
+                    // relpages: an (empty) btree index occupies one
+                    // page in PostgreSQL; tables/views report 0 here.
+                    lng(if r.kind == "i" { 1 } else { 0 }),
                     flt(r.rows as f64),
                     lng(0),
                     lng(0),
@@ -12247,7 +12271,10 @@ fn build_virtual_defs(engine: &crate::Engine, users: &[UserInfo]) -> Vec<VDef> {
     }
 
     // --- pg_settings ---
-    let settings: [(&str, &str, &str); 15] = [
+    // No `is_superuser` row: PostgreSQL's pg_settings (pg_show_all_settings)
+    // carries no such entry (verified against PG 18.7); the value is
+    // only visible via current_setting/SHOW/ParameterStatus.
+    let settings: [(&str, &str, &str); 14] = [
         ("server_version", "16.0 (esuyo-tsdb 0.1)", "string"),
         ("server_encoding", "UTF8", "string"),
         ("client_encoding", "UTF8", "string"),
@@ -12257,7 +12284,6 @@ fn build_virtual_defs(engine: &crate::Engine, users: &[UserInfo]) -> Vec<VDef> {
         ("standard_conforming_strings", "on", "bool"),
         ("search_path", "\"$user\", public", "string"),
         ("application_name", "", "string"),
-        ("is_superuser", "on", "bool"),
         ("IntervalStyle", "postgres", "string"),
         ("default_transaction_read_only", "off", "bool"),
         ("max_index_keys", "32", "int"),
@@ -12373,6 +12399,14 @@ fn build_virtual_defs(engine: &crate::Engine, users: &[UserInfo]) -> Vec<VDef> {
             ),
             col("indcollation", ColumnType::Symbol),
             col("indclass", ColumnType::Symbol),
+            // int2vector like indkey (PG position, after indclass):
+            // pgjdbc getIndexInfo reads indoption[ordinal_position-1]
+            // bit 0 for ASC_OR_DESC.
+            col_t(
+                "indoption",
+                ColumnType::Symbol,
+                crate::types::SYMBOL_INT2VECTOR_TYPMOD,
+            ),
             col("indexprs", ColumnType::Symbol),
             col("indpred", ColumnType::Symbol),
             // PostgreSQL 11+ / 15+ columns read by SQLAlchemy 2.x and
@@ -12411,6 +12445,8 @@ fn build_virtual_defs(engine: &crate::Engine, users: &[UserInfo]) -> Vec<VDef> {
                     .map(i64::to_string)
                     .collect::<Vec<_>>()
                     .join(" ");
+                // Constraint indexes are ASC NULLS LAST per column.
+                let indoption = vec!["0"; col_positions.len()].join(" ");
                 // pg_get_indexdef has no engine handle; publish the
                 // definition alongside the row it describes.
                 super::catalog_meta::set_definition(
@@ -12440,6 +12476,7 @@ fn build_virtual_defs(engine: &crate::Engine, users: &[UserInfo]) -> Vec<VDef> {
                     txt(&indkey),
                     nul(),
                     nul(),
+                    txt(&indoption),
                     nul(),
                     nul(),
                     lng(col_positions.len() as i64), // indnkeyatts
@@ -12500,6 +12537,7 @@ fn build_virtual_defs(engine: &crate::Engine, users: &[UserInfo]) -> Vec<VDef> {
                 txt(&indkey),
                 nul(),
                 nul(),
+                txt(&index.def.indoption_sql()),
                 nul(),
                 nul(),
                 lng(col_positions.len() as i64), // indnkeyatts
@@ -13868,6 +13906,14 @@ fn virtual_schema(name: &str) -> Vec<ColumnDef> {
             ),
             col("indcollation", ColumnType::Symbol),
             col("indclass", ColumnType::Symbol),
+            // int2vector like indkey (PG position, after indclass):
+            // pgjdbc getIndexInfo reads indoption[ordinal_position-1]
+            // bit 0 for ASC_OR_DESC.
+            col_t(
+                "indoption",
+                ColumnType::Symbol,
+                crate::types::SYMBOL_INT2VECTOR_TYPMOD,
+            ),
             col("indexprs", ColumnType::Symbol),
             col("indpred", ColumnType::Symbol),
             // PostgreSQL 11+ / 15+ columns read by SQLAlchemy 2.x and
@@ -15555,6 +15601,110 @@ mod tests {
             .to_text()
             .unwrap();
         assert!(full.contains("CREATE UNIQUE INDEX"), "{full}");
+    }
+
+    #[test]
+    fn desc_index_indoption_and_pgjdbc_shape() {
+        // pgjdbc getIndexInfo derives ASC_OR_DESC from
+        // `indoption[ordinal-1] & 1`, COLUMN_NAME from
+        // pg_get_indexdef(oid, attnum), and PAGES from relpages.
+        // DESC indexes must read back exactly as in PostgreSQL.
+        let e = crate::Engine::in_memory();
+        e.execute("CREATE TABLE t (ts TIMESTAMP, a LONG, b LONG, c LONG)")
+            .expect("create");
+        e.execute("CREATE INDEX idx_mixed ON t (a DESC, b ASC)")
+            .expect("mixed desc index");
+        e.execute("CREATE UNIQUE INDEX idx_c_desc ON t (c DESC)")
+            .expect("unique desc index");
+        // indoption text (int2vector): DESC = 3, ASC = 0, 0-based.
+        let opt = |rel: &str| {
+            rows_of(
+                &e,
+                &format!(
+                    "SELECT i.indoption FROM pg_index i JOIN pg_class ic ON ic.oid = i.indexrelid WHERE ic.relname = '{rel}'"
+                ),
+            )[0][0]
+                .to_text()
+                .unwrap()
+        };
+        assert_eq!(opt("idx_mixed"), "3 0");
+        assert_eq!(opt("idx_c_desc"), "3");
+        // pgjdbc's derived-table shape, verbatim structure.
+        let r = rows_of(
+            &e,
+            "SELECT tmp.INDEX_NAME, tmp.ORDINAL_POSITION, \
+             CASE tmp.I_INDOPTION[tmp.ORDINAL_POSITION - 1] & 1::smallint \
+               WHEN 1 THEN 'D' ELSE 'A' END \
+             FROM (SELECT ci.relname AS INDEX_NAME, \
+                    (information_schema._pg_expandarray(i.indkey)).n AS ORDINAL_POSITION, \
+                    i.indoption AS I_INDOPTION \
+                   FROM pg_catalog.pg_class ct \
+                   JOIN pg_catalog.pg_index i ON ct.oid = i.indrelid \
+                   JOIN pg_catalog.pg_class ci ON ci.oid = i.indexrelid \
+                   WHERE ct.relname = 't') tmp \
+             ORDER BY tmp.INDEX_NAME, tmp.ORDINAL_POSITION",
+        );
+        let got: Vec<(String, String, char)> = r
+            .iter()
+            .map(|row| {
+                (
+                    row[0].to_text().unwrap(),
+                    row[1].to_text().unwrap(),
+                    row[2].to_text().unwrap().chars().next().unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            got,
+            vec![
+                ("idx_c_desc".to_string(), "1".to_string(), 'D'),
+                ("idx_mixed".to_string(), "1".to_string(), 'D'),
+                ("idx_mixed".to_string(), "2".to_string(), 'A'),
+            ],
+            "ASC_OR_DESC rows: {r:?}"
+        );
+        // pg_get_indexdef(oid, attnum) returns the bare column;
+        // the 1-arg form keeps DESC in the definition.
+        let oid = match &rows_of(
+            &e,
+            "SELECT indexrelid FROM pg_index i JOIN pg_class ic ON ic.oid = i.indexrelid WHERE ic.relname = 'idx_mixed'",
+        )[0][0]
+        {
+            Value::Long(n) => *n,
+            other => panic!("indexrelid: {other:?}"),
+        };
+        assert_eq!(
+            rows_of(&e, &format!("SELECT pg_get_indexdef({oid}, 1)"))[0][0].to_text(),
+            Some("a".to_string())
+        );
+        assert_eq!(
+            rows_of(&e, &format!("SELECT pg_get_indexdef({oid}, 2)"))[0][0].to_text(),
+            Some("b".to_string())
+        );
+        let full = rows_of(&e, &format!("SELECT pg_get_indexdef({oid})"))[0][0]
+            .to_text()
+            .unwrap();
+        assert!(full.contains("DESC"), "full def keeps DESC: {full}");
+        // Index relpages is 1 (one btree page), as in PostgreSQL.
+        assert_eq!(
+            rows_of(
+                &e,
+                "SELECT relpages FROM pg_class WHERE relname = 'idx_c_desc'"
+            )[0][0]
+                .to_text(),
+            Some("1".to_string())
+        );
+        // Bitwise operators exist for integer operands and refuse
+        // text operands instead of silently coercing.
+        assert_eq!(
+            rows_of(&e, "SELECT 6 & 3, 6 | 3")[0][0].to_text(),
+            Some("2".to_string())
+        );
+        assert_eq!(
+            rows_of(&e, "SELECT 6 & 3, 6 | 3")[0][1].to_text(),
+            Some("7".to_string())
+        );
+        assert!(e.execute("SELECT 'x' & 1").is_err());
     }
 
     #[test]

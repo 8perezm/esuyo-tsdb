@@ -1,9 +1,8 @@
 //! Regressions for the independent review's PIVOT / report-SQL findings.
 //!
 //! Every assertion here fails on the reviewed binary and passes after the
-//! fixes. Expected values come from PostgreSQL / DuckDB documented
-//! semantics , never
-//! from this engine.
+//! fixes. Expected values come from documented PostgreSQL semantics,
+//! never from this engine.
 
 use esuyo_tsdb::{Engine, QueryResult};
 

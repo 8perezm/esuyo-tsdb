@@ -2816,3 +2816,85 @@ async fn insert_returning_replicated_leader_and_gateway() {
     gw.shutdown().await;
     cluster.proxy.shutdown().await;
 }
+
+/// The gateway greeting reports ParameterStatus `is_superuser` for
+/// the presented user (PostgreSQL startup semantics), not a fixed
+/// value: on for the superuser bootstrap login, off for a
+/// NOSUPERUSER catalog role.
+#[tokio::test(flavor = "multi_thread")]
+async fn gateway_greeting_is_superuser_param() {
+    async fn startup_params(addr: SocketAddr, user: &str) -> Vec<(String, String)> {
+        use tokio::io::AsyncWriteExt as _;
+        let mut stream = TcpStream::connect(addr).await.expect("raw connect");
+        let mut body = Vec::new();
+        body.extend_from_slice(&196608i32.to_be_bytes());
+        body.extend_from_slice(&cstr("user"));
+        body.extend_from_slice(&cstr(user));
+        body.extend_from_slice(&cstr("database"));
+        body.extend_from_slice(&cstr("esuyo"));
+        body.push(0);
+        let mut packet = ((body.len() + 4) as i32).to_be_bytes().to_vec();
+        packet.extend_from_slice(&body);
+        stream.write_all(&packet).await.expect("startup write");
+        let mut out = Vec::new();
+        loop {
+            let (tag, payload) =
+                tokio::time::timeout(Duration::from_secs(20), read_one(&mut stream))
+                    .await
+                    .expect("startup read timeout")
+                    .expect("gateway closed during startup");
+            match tag {
+                b'S' => {
+                    let mut parts = payload.split(|b| *b == 0);
+                    let k = String::from_utf8_lossy(parts.next().unwrap_or(&[])).into_owned();
+                    let v = String::from_utf8_lossy(parts.next().unwrap_or(&[])).into_owned();
+                    out.push((k, v));
+                }
+                b'Z' => break,
+                b'E' => panic!("gateway startup refused {user}: {payload:?}"),
+                _ => {}
+            }
+        }
+        out
+    }
+
+    let cluster = Cluster3::start().await;
+    cluster
+        .leader
+        .engine
+        .execute("CREATE ROLE gwno LOGIN NOSUPERUSER PASSWORD 'Str0ng!Passw0rd'")
+        .expect("create nosuperuser role");
+    cluster
+        .leader
+        .engine
+        .execute("CREATE ROLE gwsu LOGIN SUPERUSER PASSWORD 'Str0ng!Passw0rd'")
+        .expect("create superuser role");
+    let gw = start(gw_config(&cluster, AuthMode::Trust, None, 1000))
+        .await
+        .expect("gateway");
+    let addr = gw.local_addr();
+    let get = |params: &[(String, String)]| {
+        params
+            .iter()
+            .find(|(k, _)| k == "is_superuser")
+            .map(|(_, v)| v.clone())
+    };
+    assert_eq!(
+        get(&startup_params(addr, "esuyo").await).as_deref(),
+        Some("on"),
+        "bootstrap login is_superuser"
+    );
+    assert_eq!(
+        get(&startup_params(addr, "gwsu").await).as_deref(),
+        Some("on"),
+        "SUPERUSER role is_superuser"
+    );
+    assert_eq!(
+        get(&startup_params(addr, "gwno").await).as_deref(),
+        Some("off"),
+        "NOSUPERUSER role is_superuser"
+    );
+
+    gw.shutdown().await;
+    cluster.proxy.shutdown().await;
+}

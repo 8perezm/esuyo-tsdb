@@ -151,8 +151,14 @@ Usage: esuyo-server admin backup <data-dir> <dest> [--allow-corrupt]
            [--password-file path] [--incremental-from <parent-backup>]
            [--rate-limit-mb-s <n>] [--prefer-follower] [--allow-corrupt]
 Offline backup (server stopped; enforced via the data-dir lock). dest must
-not exist or be empty. --online backs up a RUNNING server over the wire
-(SQL BACKUP TO '<dest>'); <dest> is then a server-side path.
+not exist or be empty. A destination already in use by another backup
+(in this process or another) is refused with a clear error; a sibling
+lock file .<dest-name>.backup-lock guards it across processes. The
+manifest (written last, fsynced) is the completion marker: a backup
+without one is incomplete. --online backs up a RUNNING server over the
+wire (SQL BACKUP TO '<dest>'); <dest> is then a server-side path.
+Success output reports manifest_sha256: pin it outside the backup
+directory to anchor later verifies.
 "
         .to_string(),
         "restore" => "\
@@ -164,7 +170,11 @@ from --wal-dir onto the restored base backup.
         .to_string(),
         "verify" => "\
 Usage: esuyo-server admin verify <backup-dir> [--deep]
-Verify a backup-directory manifest (read-only). --deep additionally
+Verify a backup-directory manifest (read-only): per-file SHA-256
+digests and the manifest digest are checked when recorded, plus
+CRC32C. Output reports integrity=sha256|legacy_crc_only and
+manifest_sha256. Legacy backups without SHA-256 digests still verify
+and restore, with a VERIFY-LEGACY-CRC-ONLY notice. --deep additionally
 restores into a scratch tree, opens it, and compares per-table row
 counts and content CRCs against the manifest.
 "
@@ -945,7 +955,7 @@ async fn run_online_backup_cli(
     incremental_from: Option<&str>,
     rate_limit_mb_s: u64,
     allow_corrupt: bool,
-) -> Result<(String, Option<i64>, Option<i64>, i64, i64, String), String> {
+) -> Result<(String, Option<i64>, Option<i64>, i64, i64, String, String), String> {
     let (host, port_s) = addr
         .rsplit_once(':')
         .ok_or_else(|| format!("--addr expects host:port, got {addr}"))?;
@@ -1019,6 +1029,12 @@ async fn run_online_backup_cli(
     } else {
         String::new()
     };
+    // Seventh column: manifest_sha256 (empty from older servers).
+    let manifest_sha256: String = if row.len() > 6 {
+        row.get::<_, Option<String>>(6).unwrap_or_default()
+    } else {
+        String::new()
+    };
     Ok((
         row.get::<_, String>(0),
         row.get::<_, Option<i64>>(1),
@@ -1026,6 +1042,7 @@ async fn run_online_backup_cli(
         row.get::<_, i64>(3),
         row.get::<_, i64>(4),
         corrupt_marker,
+        manifest_sha256,
     ))
 }
 
@@ -1043,7 +1060,7 @@ async fn run_online_backup_cli(
     _incremental_from: Option<&str>,
     _rate_limit_mb_s: u64,
     _allow_corrupt: bool,
-) -> Result<(String, Option<i64>, Option<i64>, i64, i64, String), String> {
+) -> Result<(String, Option<i64>, Option<i64>, i64, i64, String, String), String> {
     Err(
         "admin backup --online: this binary was built without the pg-client feature \
          (tokio-postgres); rebuild with --features pg-client to back up from a running server"
@@ -1201,29 +1218,38 @@ async fn run_offline_backup_restore(argv: &[String]) -> ExitCode {
                 )
                 .await
                 {
-                    Ok((dest, wal_seq, term, files, bytes, corrupt_marker)) => {
+                    Ok((dest, wal_seq, term, files, bytes, corrupt_marker, manifest_sha256)) => {
                         let show = |v: Option<i64>| {
                             v.map(|n| n.to_string()).unwrap_or_else(|| "-".to_string())
                         };
+                        let manifest_sha256 = if manifest_sha256.is_empty() {
+                            "-".to_string()
+                        } else {
+                            manifest_sha256
+                        };
                         if corrupt_marker.is_empty() {
                             println!(
-                                "BACKUP-ONLINE dest={} wal_seq={} term={} files={} bytes={}",
-                                dest,
-                                show(wal_seq),
-                                show(term),
-                                files,
-                                bytes
-                            );
-                        } else {
-                            // LOW-2: the primary success line
-                            // itself must carry the corrupt marker.
-                            println!(
-                                "BACKUP-ONLINE dest={} wal_seq={} term={} files={} bytes={} {}",
+                                "BACKUP-ONLINE dest={} wal_seq={} term={} files={} bytes={} \
+                                 manifest_sha256={}",
                                 dest,
                                 show(wal_seq),
                                 show(term),
                                 files,
                                 bytes,
+                                manifest_sha256
+                            );
+                        } else {
+                            // LOW-2: the primary success line
+                            // itself must carry the corrupt marker.
+                            println!(
+                                "BACKUP-ONLINE dest={} wal_seq={} term={} files={} bytes={} \
+                                 manifest_sha256={} {}",
+                                dest,
+                                show(wal_seq),
+                                show(term),
+                                files,
+                                bytes,
+                                manifest_sha256,
                                 corrupt_marker
                             );
                             eprintln!(
@@ -1257,7 +1283,7 @@ async fn run_offline_backup_restore(argv: &[String]) -> ExitCode {
                         println!(
                             "BACKUP files={} bytes={} dest={} source_verified_files={} \
                              source_partially_verified_files={} source_unverified_partitions={} \
-                             source_verified_bytes={} source_total_bytes={}",
+                             source_verified_bytes={} source_total_bytes={} manifest_sha256={}",
                             r.files,
                             r.bytes,
                             r.dest.display(),
@@ -1265,13 +1291,15 @@ async fn run_offline_backup_restore(argv: &[String]) -> ExitCode {
                             r.source_partially_verified_files,
                             r.source_unverified_partitions,
                             r.source_verified_bytes,
-                            r.source_total_bytes
+                            r.source_total_bytes,
+                            r.manifest_sha256
                         );
                     } else {
                         println!(
                             "BACKUP files={} bytes={} dest={} source_verified_files={} \
                              source_partially_verified_files={} source_unverified_partitions={} \
-                             source_corrupt_files={} source_verified_bytes={} source_total_bytes={}",
+                             source_corrupt_files={} source_verified_bytes={} source_total_bytes={} \
+                             manifest_sha256={}",
                             r.files,
                             r.bytes,
                             r.dest.display(),
@@ -1280,7 +1308,8 @@ async fn run_offline_backup_restore(argv: &[String]) -> ExitCode {
                             r.source_unverified_partitions,
                             r.source_corrupt_files.len(),
                             r.source_verified_bytes,
-                            r.source_total_bytes
+                            r.source_total_bytes,
+                            r.manifest_sha256
                         );
                         for s in &r.source_corrupt_files {
                             eprintln!("esuyo-server admin backup: source_corrupt {s}");
@@ -1333,10 +1362,14 @@ async fn run_offline_backup_restore(argv: &[String]) -> ExitCode {
             match restore_result {
                 Ok(r) => {
                     println!(
-                        "RESTORE files={} bytes={} dest={}",
+                        "RESTORE files={} bytes={} dest={} applied_seq={} manifest_sha256={}",
                         r.files,
                         r.bytes,
-                        r.dest.display()
+                        r.dest.display(),
+                        r.wal_seq
+                            .map(|v| v.to_string())
+                            .unwrap_or_else(|| "-".to_string()),
+                        r.manifest_sha256
                     );
                     ExitCode::SUCCESS
                 }
@@ -1363,19 +1396,31 @@ async fn run_offline_backup_restore(argv: &[String]) -> ExitCode {
                             v.map(|n| n.to_string()).unwrap_or_else(|| "-".to_string())
                         };
                         println!(
-                            "VERIFY-DEEP files={} bytes={} src={} kind={} wal_seq={} term={}",
+                            "VERIFY-DEEP files={} bytes={} src={} kind={} wal_seq={} term={} \
+                             integrity={} manifest_sha256={}",
                             r.files,
                             r.bytes,
                             r.src.display(),
                             r.kind,
                             show(r.wal_seq),
-                            show(r.term)
+                            show(r.term),
+                            r.integrity,
+                            r.manifest_sha256
                         );
                     } else {
                         println!(
-                            "VERIFY files={} bytes={} src={}",
+                            "VERIFY files={} bytes={} src={} integrity={} manifest_sha256={}",
                             r.files,
                             r.bytes,
+                            r.src.display(),
+                            r.integrity,
+                            r.manifest_sha256
+                        );
+                    }
+                    if r.integrity == "legacy_crc_only" {
+                        println!(
+                            "VERIFY-LEGACY-CRC-ONLY src={} backup has no SHA-256 digests; \
+                             integrity rests on CRC32C alone (legacy manifest)",
                             r.src.display()
                         );
                     }

@@ -56,7 +56,7 @@ fn month_end_clamping() {
             "2024-11-30 00:00:00",
         ),
         // DATE +/- interval follows the same calendar rules but, as
-        // in PostgreSQL, yields a TIMESTAMP (review tz3/T5).
+        // in PostgreSQL, yields a TIMESTAMP.
         (
             "SELECT DATE '2023-01-31' + interval '1 month'",
             "2023-02-28 00:00:00",
