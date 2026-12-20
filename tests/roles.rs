@@ -355,6 +355,130 @@ fn discard_all_restores_login_identity() {
     assert_eq!(rows[0][1].as_deref(), Some("esuyo"), "{rows:?}");
 }
 
+/// Reconciliation of the frozen `is_superuser` GUC with the
+/// identity reset paths: `DISCARD ALL` /
+/// `SET SESSION AUTHORIZATION DEFAULT` /
+/// `RESET SESSION AUTHORIZATION` restore the login user's frozen
+/// capture (a mid-session `ALTER ROLE ... NOSUPERUSER` on another
+/// connection must not move it), while explicitly naming the
+/// login user recomputes. Transaction-boundary paths are covered
+/// on the wire in pg_protocol. All expectations measured against
+/// PostgreSQL 18.7.
+#[test]
+fn is_superuser_guc_reconciled_tx_and_resets() {
+    let e = seeded();
+    e.execute("CREATE ROLE boss LOGIN SUPERUSER PASSWORD 'Str0ng!Passw0rd'")
+        .unwrap();
+    e.execute("CREATE ROLE plain LOGIN NOSUPERUSER PASSWORD 'Str0ng!Passw0rd'")
+        .unwrap();
+    e.execute("GRANT plain TO boss").unwrap();
+    let state = |sid: u64, user: &str| -> (String, String, String) {
+        let r = e
+            .execute_as_user(
+                "SELECT current_user, session_user, current_setting('is_superuser')",
+                sid,
+                user,
+            )
+            .unwrap();
+        let rows = rows_text(&r);
+        (
+            rows[0][0].clone().unwrap(),
+            rows[0][1].clone().unwrap(),
+            rows[0][2].clone().unwrap(),
+        )
+    };
+    let alter_boss = |sup: bool| {
+        e.execute(&format!(
+            "ALTER ROLE boss {}",
+            if sup { "SUPERUSER" } else { "NOSUPERUSER" }
+        ))
+        .unwrap();
+    };
+    let run = |sid: u64, user: &str, sql: &str| {
+        e.execute_as_user(sql, sid, user).unwrap();
+    };
+
+    // DISCARD ALL restores the login capture after SET ROLE, even
+    // when the login user was ALTERed to NOSUPERUSER meanwhile;
+    // a later RESET ROLE restores that same capture.
+    run(9412, "boss", "SET ROLE plain");
+    alter_boss(false);
+    assert_eq!(
+        state(9412, "boss"),
+        ("plain".into(), "boss".into(), "off".into())
+    );
+    run(9412, "boss", "DISCARD ALL");
+    assert_eq!(
+        state(9412, "boss"),
+        ("boss".into(), "boss".into(), "on".into())
+    );
+    run(9412, "boss", "SET ROLE plain");
+    run(9412, "boss", "RESET ROLE");
+    assert_eq!(
+        state(9412, "boss"),
+        ("boss".into(), "boss".into(), "on".into())
+    );
+    alter_boss(true);
+
+    // DISCARD ALL after SET SESSION AUTHORIZATION likewise.
+    run(9413, "boss", "SET SESSION AUTHORIZATION plain");
+    alter_boss(false);
+    run(9413, "plain", "DISCARD ALL");
+    assert_eq!(
+        state(9413, "boss"),
+        ("boss".into(), "boss".into(), "on".into())
+    );
+    alter_boss(true);
+    run(9413, "boss", "SET ROLE plain");
+    run(9413, "boss", "RESET ROLE");
+    assert_eq!(
+        state(9413, "boss"),
+        ("boss".into(), "boss".into(), "on".into())
+    );
+
+    // SET SESSION AUTHORIZATION DEFAULT restores the frozen login
+    // capture (no recomputation), as does RESET SESSION
+    // AUTHORIZATION.
+    run(9414, "boss", "SET SESSION AUTHORIZATION plain");
+    alter_boss(false);
+    run(9414, "plain", "SET SESSION AUTHORIZATION DEFAULT");
+    assert_eq!(
+        state(9414, "boss"),
+        ("boss".into(), "boss".into(), "on".into())
+    );
+    alter_boss(true);
+    run(9415, "boss", "SET SESSION AUTHORIZATION plain");
+    alter_boss(false);
+    run(9415, "plain", "RESET SESSION AUTHORIZATION");
+    assert_eq!(
+        state(9415, "boss"),
+        ("boss".into(), "boss".into(), "on".into())
+    );
+    alter_boss(true);
+
+    // Explicitly naming the login user DOES recompute.
+    run(9416, "boss", "SET SESSION AUTHORIZATION plain");
+    alter_boss(false);
+    run(9416, "plain", "SET SESSION AUTHORIZATION boss");
+    assert_eq!(
+        state(9416, "boss"),
+        ("boss".into(), "boss".into(), "off".into())
+    );
+    alter_boss(true);
+
+    // RESET ALL leaves role and GUC alone on the wire (covered
+    // in pg_protocol); here SET ROLE NONE after an ALTER restores
+    // the session capture like RESET ROLE does.
+    run(9425, "boss", "SET ROLE plain");
+    alter_boss(false);
+    run(9425, "boss", "SET ROLE NONE");
+    assert_eq!(
+        state(9425, "boss"),
+        ("boss".into(), "boss".into(), "on".into())
+    );
+    alter_boss(true);
+}
+
 #[test]
 fn catalog_views_have_real_rows() {
     let e = seeded();

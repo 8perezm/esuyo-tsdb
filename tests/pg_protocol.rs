@@ -1204,6 +1204,188 @@ async fn discard_all_resets_role_identity() {
     handle.shutdown().await;
 }
 
+/// Transaction-boundary reconciliation of the frozen
+/// `is_superuser` GUC: BEGIN / savepoint / SET LOCAL snapshots
+/// restore users AND the GUC triple verbatim — a mid-transaction
+/// `ALTER ROLE ... NOSUPERUSER` issued on a second connection
+/// must not move the restored value — and `RESET ALL` leaves
+/// role+GUC untouched. `current_setting` and `SHOW` must agree
+/// at every step. Expectations measured against PostgreSQL 18.7.
+#[tokio::test(flavor = "multi_thread")]
+async fn is_superuser_guc_reconciled_on_wire() {
+    let engine = seeded_engine();
+    engine
+        .execute("CREATE ROLE boss LOGIN SUPERUSER PASSWORD 'Str0ng!Passw0rd'")
+        .expect("create boss");
+    engine
+        .execute("CREATE ROLE plain LOGIN NOSUPERUSER PASSWORD 'Str0ng!Passw0rd'")
+        .expect("create plain");
+    engine.execute("GRANT plain TO boss").expect("grant");
+    let (addr, handle) = start_server(engine, AuthMode::Trust, None).await;
+    let mut admin = connect_ok(addr, "esuyo", None).await;
+
+    async fn state(client: &mut Client) -> (String, String, String, String) {
+        let rows = client
+            .query(
+                "SELECT current_user, session_user, current_setting('is_superuser')",
+                &[],
+            )
+            .await
+            .expect("state probe");
+        let show = client
+            .query("SHOW is_superuser", &[])
+            .await
+            .expect("show probe");
+        (
+            rows[0].get::<_, String>(0),
+            rows[0].get::<_, String>(1),
+            rows[0].get::<_, String>(2),
+            show[0].get::<_, String>(0),
+        )
+    }
+    async fn expect(client: &mut Client, cu: &str, su: &str, cs: &str, label: &str) {
+        let got = state(client).await;
+        assert_eq!(got.3, got.2, "{label}: SHOW agrees with current_setting");
+        assert_eq!(
+            (got.0.as_str(), got.1.as_str(), got.2.as_str()),
+            (cu, su, cs),
+            "{label}"
+        );
+    }
+    async fn sql(client: &mut Client, stmt: &str) {
+        client.batch_execute(stmt).await.expect(stmt);
+    }
+    async fn alter_boss(admin: &mut Client, sup: bool) {
+        admin
+            .batch_execute(&format!(
+                "ALTER ROLE boss {}",
+                if sup { "SUPERUSER" } else { "NOSUPERUSER" }
+            ))
+            .await
+            .expect("alter boss");
+    }
+
+    // ROLLBACK restores the BEGIN capture despite a mid-tx ALTER.
+    let mut c = connect_ok(addr, "boss", None).await;
+    sql(&mut c, "BEGIN").await;
+    sql(&mut c, "SET ROLE plain").await;
+    expect(&mut c, "plain", "boss", "off", "tx set role").await;
+    alter_boss(&mut admin, false).await;
+    sql(&mut c, "ROLLBACK").await;
+    expect(&mut c, "boss", "boss", "on", "tx rollback after alter").await;
+    alter_boss(&mut admin, true).await;
+
+    // ROLLBACK of SET SESSION AUTHORIZATION restores the BEGIN
+    // session capture (RESET ROLE must not resurrect it).
+    sql(&mut c, "BEGIN").await;
+    sql(&mut c, "SET SESSION AUTHORIZATION plain").await;
+    sql(&mut c, "ROLLBACK").await;
+    expect(&mut c, "boss", "boss", "on", "tx rollback set auth").await;
+    sql(&mut c, "SET ROLE plain").await;
+    sql(&mut c, "RESET ROLE").await;
+    expect(&mut c, "boss", "boss", "on", "reset role after rollback").await;
+
+    // COMMIT of SET LOCAL ROLE restores the pre-LOCAL capture
+    // despite a mid-tx ALTER.
+    sql(&mut c, "BEGIN").await;
+    sql(&mut c, "SET LOCAL ROLE plain").await;
+    expect(&mut c, "plain", "boss", "off", "set local").await;
+    alter_boss(&mut admin, false).await;
+    sql(&mut c, "COMMIT").await;
+    expect(&mut c, "boss", "boss", "on", "commit set local after alter").await;
+    alter_boss(&mut admin, true).await;
+
+    // COMMIT of SET LOCAL SESSION AUTHORIZATION restores users
+    // and the session capture.
+    sql(&mut c, "BEGIN").await;
+    sql(&mut c, "SET LOCAL SESSION AUTHORIZATION plain").await;
+    expect(&mut c, "plain", "plain", "off", "set local session auth").await;
+    sql(&mut c, "COMMIT").await;
+    expect(
+        &mut c,
+        "boss",
+        "boss",
+        "on",
+        "commit set local session auth",
+    )
+    .await;
+    sql(&mut c, "SET ROLE plain").await;
+    sql(&mut c, "RESET ROLE").await;
+    expect(
+        &mut c,
+        "boss",
+        "boss",
+        "on",
+        "reset role after local commit",
+    )
+    .await;
+
+    // ROLLBACK TO SAVEPOINT restores the savepoint capture
+    // despite a mid-tx ALTER.
+    sql(&mut c, "BEGIN").await;
+    sql(&mut c, "SAVEPOINT s1").await;
+    sql(&mut c, "SET ROLE plain").await;
+    alter_boss(&mut admin, false).await;
+    sql(&mut c, "ROLLBACK TO s1").await;
+    expect(&mut c, "boss", "boss", "on", "rollback to after alter").await;
+    sql(&mut c, "COMMIT").await;
+    alter_boss(&mut admin, true).await;
+
+    // ROLLBACK TO of SET SESSION AUTHORIZATION restores the
+    // savepoint session capture.
+    sql(&mut c, "BEGIN").await;
+    sql(&mut c, "SAVEPOINT s2").await;
+    sql(&mut c, "SET SESSION AUTHORIZATION plain").await;
+    sql(&mut c, "ROLLBACK TO s2").await;
+    sql(&mut c, "SET ROLE plain").await;
+    sql(&mut c, "RESET ROLE").await;
+    expect(&mut c, "boss", "boss", "on", "reset role after rollback to").await;
+    sql(&mut c, "COMMIT").await;
+
+    // SET LOCAL before the savepoint survives ROLLBACK TO it and
+    // reverts at COMMIT; SET LOCAL after it reverts at ROLLBACK TO.
+    sql(&mut c, "BEGIN").await;
+    sql(&mut c, "SET LOCAL ROLE plain").await;
+    sql(&mut c, "SAVEPOINT s3").await;
+    sql(&mut c, "ROLLBACK TO s3").await;
+    expect(&mut c, "plain", "boss", "off", "local survives rollback to").await;
+    sql(&mut c, "COMMIT").await;
+    expect(&mut c, "boss", "boss", "on", "commit after local+savepoint").await;
+
+    sql(&mut c, "BEGIN").await;
+    sql(&mut c, "SAVEPOINT s4").await;
+    sql(&mut c, "SET LOCAL ROLE plain").await;
+    sql(&mut c, "ROLLBACK TO s4").await;
+    expect(&mut c, "boss", "boss", "on", "local reverts at rollback to").await;
+    sql(&mut c, "COMMIT").await;
+
+    // RELEASE does not change the live GUC.
+    sql(&mut c, "BEGIN").await;
+    sql(&mut c, "SAVEPOINT s5").await;
+    sql(&mut c, "SET ROLE plain").await;
+    sql(&mut c, "RELEASE s5").await;
+    expect(&mut c, "plain", "boss", "off", "release keeps set role").await;
+    sql(&mut c, "ROLLBACK").await;
+    expect(&mut c, "boss", "boss", "on", "rollback after release").await;
+
+    // RESET ALL leaves role and GUC untouched.
+    sql(&mut c, "SET ROLE plain").await;
+    sql(&mut c, "RESET ALL").await;
+    expect(&mut c, "plain", "boss", "off", "reset all leaves role").await;
+    sql(&mut c, "RESET ROLE").await;
+    expect(&mut c, "boss", "boss", "on", "reset role after reset all").await;
+
+    // DISCARD ALL on the wire restores the login capture even
+    // after a mid-session ALTER (SHOW included).
+    alter_boss(&mut admin, false).await;
+    sql(&mut c, "SET ROLE plain").await;
+    sql(&mut c, "DISCARD ALL").await;
+    expect(&mut c, "boss", "boss", "on", "discard after alter").await;
+    alter_boss(&mut admin, true).await;
+
+    handle.shutdown().await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn session_selects_and_unsupported_statements() {
     let (addr, handle) = start_server(seeded_engine(), AuthMode::Trust, None).await;

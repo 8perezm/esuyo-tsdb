@@ -2000,13 +2000,17 @@ pub struct SessionRole {
     pub cached_version: u64,
     pub effective: BTreeSet<String>,
     pub superuser: bool,
-    /// `(session_user, current_user)` captured at `BEGIN`: a plain
+    /// Full identity captured at `BEGIN`: a plain
     /// `SET ROLE` / `SET SESSION AUTHORIZATION` inside a block is
-    /// transactional in PostgreSQL and reverts on ROLLBACK.
-    pub tx_role_snapshot: Option<(String, String)>,
+    /// transactional in PostgreSQL and reverts on ROLLBACK —
+    /// including the frozen `is_superuser` GUC triple, restored
+    /// verbatim (never recomputed from the catalog at rollback
+    /// time, so a mid-transaction `ALTER ROLE ... SUPERUSER` on
+    /// another connection cannot move it).
+    pub tx_role_snapshot: Option<SavedRoleIdentity>,
     /// Pre-`SET LOCAL ROLE` identity, restored at COMMIT and at
     /// ROLLBACK (the latter via `tx_role_snapshot`).
-    pub local_role_saved: Option<(String, String)>,
+    pub local_role_saved: Option<SavedRoleIdentity>,
     /// Per-savepoint `(name, snapshot, local_saved)` stack, mirroring
     /// the engine's savepoint stack for ROLLBACK TO / RELEASE.
     pub savepoint_role_snapshots: RoleSavepointSnapshots,
@@ -2030,10 +2034,26 @@ pub struct SessionRole {
     /// does not move it; `SET ROLE` always recomputes (even to the
     /// same user) and does not overwrite this capture.
     pub session_guc_superuser: Option<bool>,
+    /// The `is_superuser` value captured for the authenticated
+    /// login user at registration (or when the gateway FLOOR
+    /// rebases the login). PostgreSQL restores this verbatim on
+    /// `DISCARD ALL`, `SET SESSION AUTHORIZATION DEFAULT` and
+    /// `RESET SESSION AUTHORIZATION` — those forms do NOT
+    /// recompute from the catalog, so a later `ALTER ROLE ...
+    /// SUPERUSER/NOSUPERUSER` does not move them (measured on
+    /// PG 18.7). Explicit `SET SESSION AUTHORIZATION <login>`
+    /// naming the login user DOES recompute, and does not
+    /// overwrite this capture.
+    pub login_guc_superuser: Option<bool>,
 }
 
-/// `(name, (session_user, current_user), local_saved)` per savepoint.
-pub(crate) type RoleSavepointSnapshots = Vec<(String, (String, String), Option<(String, String)>)>;
+/// `(session_user, current_user, guc_superuser, guc_superuser_for,
+/// session_guc_superuser)` captured at a transaction boundary.
+pub(crate) type SavedRoleIdentity = (String, String, bool, String, Option<bool>);
+
+/// `(name, snapshot, local_saved)` per savepoint.
+pub(crate) type RoleSavepointSnapshots =
+    Vec<(String, SavedRoleIdentity, Option<SavedRoleIdentity>)>;
 
 /// Snapshot installed thread-locally for one statement so expression
 /// evaluation (`current_user`, `has_table_privilege`, …) can answer
@@ -3473,8 +3493,61 @@ impl crate::Engine {
 
     // -- sessions ---------------------------------------------------
 
+    /// Catalog SUPERUSER attribute for `user` (the same rule the
+    /// lazy GUC computation in `identity_for_session` uses).
+    fn catalog_is_superuser(&self, user: &str) -> bool {
+        let cat = self.roles_snapshot_arc();
+        if cat.roles.contains_key(user) {
+            cat.roles.get(user).is_some_and(|d| d.superuser)
+        } else {
+            user == self.bootstrap_user_name()
+        }
+    }
+
+    /// Capture the full identity (users + frozen GUC triple).
+    fn capture_role_identity(s: &SessionRole) -> SavedRoleIdentity {
+        (
+            s.session_user.clone(),
+            s.current_user.clone(),
+            s.guc_superuser,
+            s.guc_superuser_for.clone(),
+            s.session_guc_superuser,
+        )
+    }
+
+    /// Restore a captured identity verbatim (users + GUC triple);
+    /// privileges are recomputed from the catalog on next use.
+    fn restore_role_identity(s: &mut SessionRole, snap: &SavedRoleIdentity) {
+        s.session_user = snap.0.clone();
+        s.current_user = snap.1.clone();
+        s.guc_superuser = snap.2;
+        s.guc_superuser_for = snap.3.clone();
+        s.session_guc_superuser = snap.4;
+        s.cached_version = u64::MAX;
+    }
+
+    /// Restore the login user's frozen GUC capture onto `s`
+    /// (whose users must already be the login user). Without a
+    /// capture yet, clear the sentinel so the next snapshot
+    /// computes (and captures) from the catalog.
+    fn restore_login_guc(s: &mut SessionRole) {
+        if let Some(v) = s.login_guc_superuser {
+            s.guc_superuser = v;
+            s.guc_superuser_for = s.login_user.clone();
+            s.session_guc_superuser = Some(v);
+        } else {
+            s.guc_superuser_for = String::new();
+            s.session_guc_superuser = None;
+        }
+    }
+
     /// Register (or re-register) the wire identity for a session id.
+    /// The login user's `is_superuser` capture is frozen HERE, at
+    /// authentication time, matching PostgreSQL: a later
+    /// `ALTER ROLE` on another connection must not move the value
+    /// `DISCARD ALL` / `... DEFAULT` restores.
     pub fn register_role_session(&self, sid: u64, user: &str) {
+        let sup = self.catalog_is_superuser(user);
         let mut sessions = self.role_sessions.lock().unwrap_or_else(|p| p.into_inner());
         sessions.insert(
             sid,
@@ -3488,9 +3561,10 @@ impl crate::Engine {
                 tx_role_snapshot: None,
                 local_role_saved: None,
                 savepoint_role_snapshots: Vec::new(),
-                guc_superuser: false,
-                guc_superuser_for: String::new(),
-                session_guc_superuser: None,
+                guc_superuser: sup,
+                guc_superuser_for: user.to_string(),
+                session_guc_superuser: Some(sup),
+                login_guc_superuser: Some(sup),
             },
         );
         self.terminated_role_sessions
@@ -3517,17 +3591,20 @@ impl crate::Engine {
     /// the client, never the backend user.
     /// `RESET ROLE` GUC handling: restore the value captured for
     /// the session user at login / `SET SESSION AUTHORIZATION`
-    /// (no catalog recomputation). Without a capture yet, leave
-    /// `guc_superuser_for` mismatched so the next snapshot computes
-    /// from the catalog.
+    /// (no catalog recomputation). Without a capture yet, clear
+    /// the sentinel so the next snapshot computes from the
+    /// catalog (and captures it).
     fn restore_session_guc(s: &mut SessionRole) {
         if let Some(v) = s.session_guc_superuser {
             s.guc_superuser = v;
             s.guc_superuser_for = s.session_user.clone();
+        } else {
+            s.guc_superuser_for = String::new();
         }
     }
 
     pub fn set_session_authorization_floored(&self, sid: u64, target: &str) {
+        let sup = self.catalog_is_superuser(target);
         let mut sessions = self.role_sessions.lock().unwrap_or_else(|p| p.into_inner());
         sessions.insert(
             sid,
@@ -3541,9 +3618,10 @@ impl crate::Engine {
                 tx_role_snapshot: None,
                 local_role_saved: None,
                 savepoint_role_snapshots: Vec::new(),
-                guc_superuser: false,
-                guc_superuser_for: String::new(),
-                session_guc_superuser: None,
+                guc_superuser: sup,
+                guc_superuser_for: target.to_string(),
+                session_guc_superuser: Some(sup),
+                login_guc_superuser: Some(sup),
             },
         );
         self.terminated_role_sessions
@@ -3553,16 +3631,22 @@ impl crate::Engine {
     }
 
     pub fn set_session_authorization(&self, sid: u64, target: &str, login_fallback: &str) {
+        let login_sup = self.catalog_is_superuser(login_fallback);
+        // Capture the target's SUPERUSER attribute NOW, at the
+        // switch moment (PostgreSQL recomputes on
+        // SET SESSION AUTHORIZATION): a lazy capture at the next
+        // statement would wrongly observe an intervening
+        // ALTER ROLE ... SUPERUSER on another connection.
+        let target_sup = self.catalog_is_superuser(target);
         let mut sessions = self.role_sessions.lock().unwrap_or_else(|p| p.into_inner());
         match sessions.get_mut(&sid) {
             Some(s) => {
                 s.session_user = target.to_string();
                 s.current_user = target.to_string();
                 s.cached_version = u64::MAX;
-                // New session authorization: the next lazy GUC
-                // computation is the new captured session value.
-                s.guc_superuser_for = String::new();
-                s.session_guc_superuser = None;
+                s.guc_superuser = target_sup;
+                s.guc_superuser_for = target.to_string();
+                s.session_guc_superuser = Some(target_sup);
             }
             None => {
                 sessions.insert(
@@ -3577,9 +3661,54 @@ impl crate::Engine {
                         tx_role_snapshot: None,
                         local_role_saved: None,
                         savepoint_role_snapshots: Vec::new(),
-                        guc_superuser: false,
-                        guc_superuser_for: String::new(),
-                        session_guc_superuser: None,
+                        guc_superuser: target_sup,
+                        guc_superuser_for: target.to_string(),
+                        session_guc_superuser: Some(target_sup),
+                        login_guc_superuser: Some(login_sup),
+                    },
+                );
+            }
+        }
+        self.terminated_role_sessions
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(&sid);
+    }
+
+    /// `SET SESSION AUTHORIZATION DEFAULT` / `RESET SESSION
+    /// AUTHORIZATION`: restore the authenticated login user with
+    /// its FROZEN login `is_superuser` capture (PostgreSQL does
+    /// not recompute from the catalog for the DEFAULT form —
+    /// measured on PG 18.7 with a mid-session `ALTER ROLE ...
+    /// NOSUPERUSER`). Explicitly naming the login user goes
+    /// through [`Self::set_session_authorization`] and recomputes.
+    pub fn set_session_authorization_default(&self, sid: u64, login_fallback: &str) {
+        let sup = self.catalog_is_superuser(login_fallback);
+        let mut sessions = self.role_sessions.lock().unwrap_or_else(|p| p.into_inner());
+        match sessions.get_mut(&sid) {
+            Some(s) => {
+                s.session_user = s.login_user.clone();
+                s.current_user = s.login_user.clone();
+                s.cached_version = u64::MAX;
+                Self::restore_login_guc(s);
+            }
+            None => {
+                sessions.insert(
+                    sid,
+                    SessionRole {
+                        login_user: login_fallback.to_string(),
+                        session_user: login_fallback.to_string(),
+                        current_user: login_fallback.to_string(),
+                        cached_version: u64::MAX,
+                        effective: BTreeSet::new(),
+                        superuser: false,
+                        tx_role_snapshot: None,
+                        local_role_saved: None,
+                        savepoint_role_snapshots: Vec::new(),
+                        guc_superuser: sup,
+                        guc_superuser_for: login_fallback.to_string(),
+                        session_guc_superuser: Some(sup),
+                        login_guc_superuser: Some(sup),
                     },
                 );
             }
@@ -3591,12 +3720,17 @@ impl crate::Engine {
     }
 
     /// `DISCARD ALL` identity reset: restore the authenticated
-    /// login identity (both `session_user` and `current_user`), as
+    /// login identity (both `session_user` and `current_user`)
+    /// WITH its frozen login `is_superuser` capture, as
     /// PostgreSQL's `SET SESSION AUTHORIZATION DEFAULT` component
-    /// of `DISCARD ALL` does. Invalidating the cached effective set
-    /// makes the next statement recompute privileges and the
-    /// superuser flag from the login user, so enforcement — not
-    /// only `current_user` reporting — follows the reset. A session
+    /// of `DISCARD ALL` does (measured: a mid-session
+    /// `ALTER ROLE ... NOSUPERUSER` does not move it). The
+    /// session capture is reset to the login capture, so a later
+    /// `RESET ROLE` restores the login value, not a stale
+    /// pre-DISCARD session value. Invalidating the cached
+    /// effective set makes the next statement recompute
+    /// privileges from the login user, so enforcement — not only
+    /// `current_user` reporting — follows the reset. A session
     /// with no registered entry keeps the bootstrap default.
     pub(crate) fn reset_session_identity_to_login(&self, sid: u64) {
         let mut sessions = self.role_sessions.lock().unwrap_or_else(|p| p.into_inner());
@@ -3604,6 +3738,7 @@ impl crate::Engine {
             s.session_user = s.login_user.clone();
             s.current_user = s.login_user.clone();
             s.cached_version = u64::MAX;
+            Self::restore_login_guc(s);
             s.tx_role_snapshot = None;
             s.local_role_saved = None;
             s.savepoint_role_snapshots.clear();
@@ -3611,27 +3746,29 @@ impl crate::Engine {
     }
 
     /// Called by the explicit-transaction hooks: capture the
-    /// identity at `BEGIN` so a ROLLBACK can revert in-block
-    /// `SET ROLE` / `SET SESSION AUTHORIZATION` changes.
+    /// identity (users + frozen GUC triple) at `BEGIN` so a
+    /// ROLLBACK can revert in-block `SET ROLE` /
+    /// `SET SESSION AUTHORIZATION` changes verbatim. The lazy
+    /// GUC is materialised first so the capture is never a stale
+    /// sentinel.
     pub(crate) fn role_tx_begin(&self, sid: u64) {
+        let _ = self.identity_for_session(sid);
         let mut sessions = self.role_sessions.lock().unwrap_or_else(|p| p.into_inner());
         if let Some(s) = sessions.get_mut(&sid) {
-            s.tx_role_snapshot = Some((s.session_user.clone(), s.current_user.clone()));
+            s.tx_role_snapshot = Some(Self::capture_role_identity(s));
             s.local_role_saved = None;
             s.savepoint_role_snapshots.clear();
         }
     }
 
-    /// COMMIT hook: a `SET LOCAL ROLE` reverts at commit; plain
-    /// in-block identity changes stand.
+    /// COMMIT hook: a `SET LOCAL ROLE` reverts at commit (users
+    /// and GUC triple); plain in-block identity changes stand.
     pub(crate) fn role_tx_commit(&self, sid: u64) {
         let mut sessions = self.role_sessions.lock().unwrap_or_else(|p| p.into_inner());
         if let Some(s) = sessions.get_mut(&sid) {
-            if let Some((su, cu)) = s.local_role_saved.take() {
+            if let Some(saved) = s.local_role_saved.take() {
                 if s.tx_role_snapshot.is_some() {
-                    s.session_user = su;
-                    s.current_user = cu;
-                    s.cached_version = u64::MAX;
+                    Self::restore_role_identity(s, &saved);
                 }
             }
             s.tx_role_snapshot = None;
@@ -3640,14 +3777,13 @@ impl crate::Engine {
     }
 
     /// ROLLBACK hook (also the failed-COMMIT path): revert to the
-    /// `BEGIN` identity.
+    /// `BEGIN` identity, GUC triple included — verbatim, never a
+    /// catalog recomputation at rollback time.
     pub(crate) fn role_tx_rollback(&self, sid: u64) {
         let mut sessions = self.role_sessions.lock().unwrap_or_else(|p| p.into_inner());
         if let Some(s) = sessions.get_mut(&sid) {
-            if let Some((su, cu)) = s.tx_role_snapshot.take() {
-                s.session_user = su;
-                s.current_user = cu;
-                s.cached_version = u64::MAX;
+            if let Some(snap) = s.tx_role_snapshot.take() {
+                Self::restore_role_identity(s, &snap);
             }
             s.local_role_saved = None;
             s.savepoint_role_snapshots.clear();
@@ -3655,9 +3791,10 @@ impl crate::Engine {
     }
 
     pub(crate) fn role_savepoint_push(&self, sid: u64, name: &str) {
+        let _ = self.identity_for_session(sid);
         let mut sessions = self.role_sessions.lock().unwrap_or_else(|p| p.into_inner());
         if let Some(s) = sessions.get_mut(&sid) {
-            let snap = (s.session_user.clone(), s.current_user.clone());
+            let snap = Self::capture_role_identity(s);
             s.savepoint_role_snapshots
                 .push((name.to_string(), snap, s.local_role_saved.clone()));
         }
@@ -3684,11 +3821,9 @@ impl crate::Engine {
                 .iter()
                 .rposition(|(n, _, _)| n == name)
             {
-                let (_, (su, cu), local) = s.savepoint_role_snapshots[pos].clone();
-                s.session_user = su;
-                s.current_user = cu;
+                let (_, snap, local) = s.savepoint_role_snapshots[pos].clone();
+                Self::restore_role_identity(s, &snap);
                 s.local_role_saved = local;
-                s.cached_version = u64::MAX;
                 s.savepoint_role_snapshots.truncate(pos + 1);
             }
         }
@@ -3699,11 +3834,12 @@ impl crate::Engine {
     /// open (PostgreSQL: the change has no lasting effect), in
     /// which case the caller applies nothing.
     fn note_local_role_change(&self, sid: u64) -> bool {
+        let _ = self.identity_for_session(sid);
         let mut sessions = self.role_sessions.lock().unwrap_or_else(|p| p.into_inner());
         match sessions.get_mut(&sid) {
             Some(s) if s.tx_role_snapshot.is_some() => {
                 if s.local_role_saved.is_none() {
-                    s.local_role_saved = Some((s.session_user.clone(), s.current_user.clone()));
+                    s.local_role_saved = Some(Self::capture_role_identity(s));
                 }
                 true
             }
@@ -3796,6 +3932,16 @@ impl crate::Engine {
                     // must not overwrite it: RESET ROLE restores it.
                     if s.session_guc_superuser.is_none() && s.current_user == s.session_user {
                         s.session_guc_superuser = Some(s.guc_superuser);
+                    }
+                    // Same for the login capture (entries created
+                    // without an eager capture): fill it the first
+                    // time the login user itself is computed, and
+                    // never overwrite it afterwards. An explicit
+                    // `SET SESSION AUTHORIZATION <login>` recomputes
+                    // the session capture above but leaves this one
+                    // frozen, as PostgreSQL measures.
+                    if s.login_guc_superuser.is_none() && s.current_user == s.login_user {
+                        s.login_guc_superuser = Some(s.guc_superuser);
                     }
                 }
                 IdentitySnapshot {
@@ -5706,12 +5852,14 @@ impl crate::Engine {
             // so a switched-to (non-superuser) session can never
             // move its own floor.
             let floored = cur.eat_word("floor");
+            let mut is_default_form = false;
             let target = if cur.eat_word("default") {
                 if floored {
                     return Err(parse_error(
                         "SET SESSION AUTHORIZATION FLOOR requires a user name",
                     ));
                 }
+                is_default_form = true;
                 ident.login_user.clone()
             } else if cur.eat_word("none") {
                 return Err(permission_denied(
@@ -5777,6 +5925,8 @@ impl crate::Engine {
             }
             if floored {
                 self.set_session_authorization_floored(sid, &target);
+            } else if is_default_form {
+                self.set_session_authorization_default(sid, &ident.login_user);
             } else {
                 self.set_session_authorization(sid, &target, &ident.login_user);
             }
@@ -5819,6 +5969,7 @@ impl crate::Engine {
                 guc_superuser: false,
                 guc_superuser_for: String::new(),
                 session_guc_superuser: None,
+                login_guc_superuser: None,
             });
         }
         match target {
@@ -5861,15 +6012,25 @@ impl crate::Engine {
                 if local && !self.note_local_role_change(sid) {
                     return command("SET");
                 }
+                // PostgreSQL recomputes `is_superuser` on every
+                // SET ROLE, even to the same user — captured NOW,
+                // at the switch moment, so an intervening ALTER
+                // ROLE before the next statement cannot move it.
+                // The session capture is left untouched (RESET
+                // ROLE restores it), except filling it when it
+                // was never captured and the target IS the
+                // session user.
+                let sup = self.catalog_is_superuser(&t);
                 let mut sessions = self.role_sessions.lock().unwrap_or_else(|p| p.into_inner());
                 if let Some(s) = sessions.get_mut(&sid) {
+                    let is_session_user = t == s.session_user;
                     s.current_user = t;
                     s.cached_version = u64::MAX;
-                    // PostgreSQL recomputes `is_superuser` on every
-                    // SET ROLE, even to the same user; the empty
-                    // sentinel forces the next snapshot to recompute
-                    // (the session capture is left untouched).
-                    s.guc_superuser_for = String::new();
+                    s.guc_superuser = sup;
+                    s.guc_superuser_for = s.current_user.clone();
+                    if is_session_user && s.session_guc_superuser.is_none() {
+                        s.session_guc_superuser = Some(sup);
+                    }
                 }
             }
         }
@@ -5894,7 +6055,7 @@ impl crate::Engine {
             }
             let sid = crate::sql::sequences::current_session_id();
             let login = ident.login_user.clone();
-            self.set_session_authorization(sid, &login, &login);
+            self.set_session_authorization_default(sid, &login);
             return command("RESET");
         }
         if !cur.eat_word("role") {
