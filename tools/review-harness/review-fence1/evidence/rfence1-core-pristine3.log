@@ -1,2 +1,0 @@
-INITIAL rows=120 on both; pre-kill n2 committed=1 fenced=False point=None vote={'term': 1, 'node_id': 1}
-RESULT recovered=False heal_s=74.0 n1=120 n2=None post_n2=committed=None fenced=True point=None vote={'term': 1, 'node_id': 1}

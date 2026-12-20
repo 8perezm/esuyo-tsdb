@@ -102,6 +102,13 @@ pub(crate) struct IndexDef {
     pub columns: Vec<String>,
     /// `UNIQUE` was given.
     pub unique: bool,
+    /// Per-column `DESC` flags, parallel to `columns` (empty when
+    /// every column is ASC, the historical spelling). Direction does
+    /// not affect equality seeks, but PostgreSQL records it in
+    /// `pg_index.indoption` and client reflection (pgjdbc
+    /// `getIndexInfo` ASC_OR_DESC) reads it back, so the canonical
+    /// definition SQL carries it.
+    pub descending: Vec<bool>,
 }
 
 impl IndexDef {
@@ -115,10 +122,37 @@ impl IndexDef {
             quote_ident(&self.table),
             self.columns
                 .iter()
-                .map(|c| quote_ident(c))
+                .enumerate()
+                .map(|(i, c)| {
+                    if self.descending.get(i).copied().unwrap_or(false)
+                        && self.descending.len() == self.columns.len()
+                    {
+                        format!("{} DESC", quote_ident(c))
+                    } else {
+                        quote_ident(c)
+                    }
+                })
                 .collect::<Vec<_>>()
                 .join(", ")
         )
+    }
+
+    /// `pg_index.indoption` text (int2vector spelling): per column,
+    /// 3 for DESC (the DESC bit plus PostgreSQL's default
+    /// NULLS FIRST for DESC) and 0 for ASC (NULLS LAST).
+    pub(crate) fn indoption_sql(&self) -> String {
+        self.columns
+            .iter()
+            .enumerate()
+            .map(|(i, _)| {
+                if self.descending.get(i).copied().unwrap_or(false) {
+                    "3"
+                } else {
+                    "0"
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(" ")
     }
 
     /// Parse a canonical definition (see [`Self::definition_sql`])
@@ -151,6 +185,7 @@ impl IndexDef {
         };
         let table = super::plan::object_name_last(&ci.table_name)?;
         let mut columns = Vec::with_capacity(ci.columns.len());
+        let mut descending = Vec::with_capacity(ci.columns.len());
         for ic in &ci.columns {
             match &ic.column.expr {
                 sast::Expr::Identifier(id) => columns.push(super::plan::norm_ident(id)),
@@ -160,6 +195,10 @@ impl IndexDef {
                     )))
                 }
             }
+            descending.push(matches!(
+                ic.column.options.sort,
+                Some(sast::OrderBySort::Desc)
+            ));
         }
         if columns.is_empty() {
             return Err(Error::TypeError(format!(
@@ -171,6 +210,7 @@ impl IndexDef {
             table,
             columns,
             unique: ci.unique,
+            descending,
         })
     }
 

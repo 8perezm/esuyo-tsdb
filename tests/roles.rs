@@ -4247,3 +4247,123 @@ async fn weak_configured_password_warns_but_starts() {
     drop(client);
     drop(server);
 }
+
+/// `is_superuser` is a read-only GUC PostgreSQL maintains from the
+/// session's current user: on for superusers, off otherwise,
+/// flipping on SET ROLE / SET SESSION AUTHORIZATION, frozen across
+/// ALTER ROLE ... SUPERUSER for live sessions, with no pg_settings
+/// row, and rejecting SET/RESET/set_config assignments.
+#[test]
+fn is_superuser_guc_tracks_current_user_and_freezes_on_alter() {
+    let e = seeded();
+    e.execute("CREATE ROLE su1 LOGIN SUPERUSER PASSWORD 'Str0ng!Passw0rd'")
+        .unwrap();
+    e.execute("CREATE ROLE alice LOGIN NOSUPERUSER PASSWORD 'Str0ng!Passw0rd'")
+        .unwrap();
+    e.execute("CREATE ROLE carol LOGIN NOSUPERUSER PASSWORD 'Str0ng!Passw0rd'")
+        .unwrap();
+    e.execute("GRANT su1 TO alice").unwrap();
+    e.execute("GRANT carol TO su1").unwrap();
+    let setting = |sid: u64, user: &str| -> String {
+        rows_text(
+            &e.execute_as_user("SELECT current_setting('is_superuser')", sid, user)
+                .unwrap(),
+        )[0][0]
+            .clone()
+            .unwrap()
+    };
+    // Fresh logins: bootstrap and the SUPERUSER role report on;
+    // NOSUPERUSER roles report off even when a member of a superuser.
+    assert_eq!(setting(14301, "alice"), "off");
+    assert_eq!(setting(14302, "su1"), "on");
+    assert_eq!(setting(14303, "carol"), "off");
+    assert_eq!(
+        rows_text(&e.execute("SELECT current_setting('is_superuser')").unwrap())[0][0].as_deref(),
+        Some("on"),
+        "bootstrap session reports on"
+    );
+    // SET ROLE to a superuser member flips it on; RESET flips back.
+    e.execute_as_user("SET ROLE su1", 14301, "alice").unwrap();
+    assert_eq!(setting(14301, "alice"), "on");
+    e.execute_as_user("RESET ROLE", 14301, "alice").unwrap();
+    assert_eq!(setting(14301, "alice"), "off");
+    // SET ROLE to a NOSUPERUSER role flips a superuser session off.
+    e.execute_as_user("SET ROLE carol", 14311, "esuyo").unwrap();
+    assert_eq!(setting(14311, "esuyo"), "off");
+    e.execute_as_user("RESET ROLE", 14311, "esuyo").unwrap();
+    assert_eq!(setting(14311, "esuyo"), "on");
+    // SET SESSION AUTHORIZATION recomputes it too.
+    e.execute_as_user("SET SESSION AUTHORIZATION carol", 14312, "esuyo")
+        .unwrap();
+    // (Queried as carol: execute_as_user re-registers a session whose
+    // session user differs from the named user.)
+    assert_eq!(setting(14312, "carol"), "off");
+    e.execute_as_user("SET SESSION AUTHORIZATION DEFAULT", 14312, "esuyo")
+        .unwrap();
+    assert_eq!(setting(14312, "esuyo"), "on");
+    // ALTER ROLE ... SUPERUSER does not move a live session's GUC
+    // (PostgreSQL freeze); a fresh session picks the new value up.
+    assert_eq!(setting(14303, "carol"), "off");
+    e.execute("ALTER ROLE carol SUPERUSER").unwrap();
+    assert_eq!(setting(14303, "carol"), "off", "live session stays frozen");
+    assert_eq!(
+        setting(14304, "carol"),
+        "on",
+        "fresh session sees SUPERUSER"
+    );
+    e.execute("ALTER ROLE carol NOSUPERUSER").unwrap();
+    assert_eq!(setting(14305, "carol"), "off");
+    // SET ROLE recomputes even to the same user; RESET ROLE restores
+    // the value captured for the session user at login, not a fresh
+    // catalog computation (PostgreSQL's is_superuser stack rule).
+    e.execute("ALTER ROLE carol SUPERUSER").unwrap();
+    assert_eq!(setting(14303, "carol"), "off", "live session frozen");
+    e.execute_as_user("RESET ROLE", 14303, "carol").unwrap();
+    assert_eq!(
+        setting(14303, "carol"),
+        "off",
+        "RESET ROLE with no role switch changes nothing"
+    );
+    e.execute_as_user("SET ROLE carol", 14303, "carol").unwrap();
+    assert_eq!(setting(14303, "carol"), "on", "SET ROLE self recomputes");
+    e.execute("ALTER ROLE carol NOSUPERUSER").unwrap();
+    assert_eq!(setting(14303, "carol"), "on", "live session stays frozen");
+    e.execute_as_user("RESET ROLE", 14303, "carol").unwrap();
+    assert_eq!(
+        setting(14303, "carol"),
+        "off",
+        "RESET ROLE restores the login capture, even after ALTER"
+    );
+    // Same rule from the superuser side: RESET ROLE pops back to the
+    // captured login value after a switch and a catalog change.
+    assert_eq!(setting(14302, "su1"), "on");
+    e.execute("ALTER ROLE su1 NOSUPERUSER").unwrap();
+    assert_eq!(setting(14302, "su1"), "on", "live session frozen");
+    e.execute_as_user("SET ROLE carol", 14302, "su1").unwrap();
+    assert_eq!(setting(14302, "su1"), "off");
+    e.execute_as_user("RESET ROLE", 14302, "su1").unwrap();
+    assert_eq!(
+        setting(14302, "su1"),
+        "on",
+        "RESET ROLE restores the captured login value"
+    );
+    e.execute("ALTER ROLE su1 SUPERUSER").unwrap();
+    // The GUC cannot be assigned: SET, RESET and set_config all fail.
+    for sql in [
+        "SET is_superuser = off",
+        "RESET is_superuser",
+        "SELECT set_config('is_superuser', 'off', false)",
+    ] {
+        let err = e.execute(sql).unwrap_err();
+        assert!(
+            matches!(err, Error::ParameterCannotBeChanged(_)),
+            "{sql}: {err:?}"
+        );
+    }
+    // No pg_settings row, matching PostgreSQL.
+    assert!(rows_text(
+        &e.execute("SELECT setting FROM pg_settings WHERE name = 'is_superuser'")
+            .unwrap()
+    )
+    .is_empty());
+}

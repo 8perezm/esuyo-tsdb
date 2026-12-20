@@ -1,1 +1,0 @@
-fails=['dictionary diverged after rolled-back RETURNING + committed write']

@@ -121,7 +121,7 @@ impl Zone {
     }
 
     /// Timezone abbreviation (e.g. `EST`, `-05`) in effect at `ns`.
-    /// Used by `to_char` TZ patterns (review tz3/T3).
+    /// Used by `to_char` TZ patterns.
     pub fn abbrev_at(&self, ns: i64) -> String {
         match self {
             Zone::Fixed(off) => format_offset_abbrev(*off),
@@ -409,8 +409,8 @@ fn mapped_instant_ns(ns: i64) -> i64 {
 
 /// Embedded IANA transition tables (tzdata **2026f**; regenerate
 /// with `scripts/gen_tzdata.py`). chrono-tz 0.10.4's prebuilt tables
-/// diverge from IANA in LMT-era and some post-2026 rules (review
-/// tz3/T1: matches neither tzdata 2025b nor 2026f), so named-zone
+/// diverge from IANA in LMT-era and some post-2026 rules
+/// (matches neither tzdata 2025b nor 2026f), so named-zone
 /// offsets come from these tables — explicit transitions to ~2038
 /// plus the TZif POSIX footer evaluated for later instants. Zones
 /// absent from the blob fall back to chrono-tz.
@@ -1814,7 +1814,7 @@ pub fn date_trunc_in_zone_fast(unit: &str, instant_ns: i64, zone: &Zone) -> Resu
     // UTC is Named (for abbreviation/canonical-name fidelity) but its
     // offset is identically zero, so it takes the Fixed euclid path.
     // (perf recheck: the Named arm's per-row blob lookups made
-    // zoned GROUP BY truncation ~30x slower than the tz2 baseline.)
+    // zoned GROUP BY truncation ~30x slower than the previous baseline.)
     let utc_fast = matches!(zone, Zone::Named(chrono_tz::Tz::UTC));
     if utc_fast {
         return date_trunc_in_zone_fast(unit, instant_ns, &Zone::Fixed(0));
@@ -2281,7 +2281,7 @@ pub fn parse_interval_full(text: &str) -> Option<PgInterval> {
     let lowered = stripped;
     // Clock form `[days ]HH:MM:SS[.fff]`. Signs are per-component
     // (SQL-standard input): `-3 -04:05:06` is -3 days and -04:05:06
-    // (review tz3/T10; a whole-string sign must not be re-applied).
+    // (a whole-string sign must not be re-applied).
     if lowered.contains(':') && !lowered.contains(|c: char| c.is_ascii_alphabetic()) {
         let mut parts = lowered.split_whitespace();
         let first = parts.next()?;
@@ -2301,7 +2301,7 @@ pub fn parse_interval_full(text: &str) -> Option<PgInterval> {
         let mut it = clock_body.split(':');
         let h: i64 = it.next()?.parse().ok()?;
         let m: i64 = it.next()?.parse().ok()?;
-        // Seconds are optional (`12:34` is HH:MM, review tz3/T13).
+        // Seconds are optional (`12:34` is HH:MM).
         let sec_s = it.next().unwrap_or("0");
         if it.next().is_some() || !(0..60).contains(&m) || h < 0 {
             return None;
@@ -2709,7 +2709,7 @@ pub fn zone_name_from_interval_text(text: &str) -> Option<String> {
     ))
 }
 
-/// PostgreSQL `intervalstyle` values (review tz3/T4).
+/// PostgreSQL `intervalstyle` values.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum IntervalStyle {
     Postgres,
@@ -2832,7 +2832,7 @@ pub fn canonical_intervalstyle(s: &str) -> Option<String> {
     IntervalStyle::parse(s).map(|st| st.canonical().to_string())
 }
 
-/// Render an interval in the session intervalstyle (review tz3/T4).
+/// Render an interval in the session intervalstyle.
 pub fn format_interval_pg(iv: PgInterval) -> String {
     match current_interval_style() {
         IntervalStyle::Postgres => format_interval_postgres(iv),
