@@ -2868,6 +2868,7 @@ struct PartitionSourceMeta {
     rel_dir: String,
     sidecar_rel: String,
     compressed: bool,
+    schema: Vec<crate::types::ColumnDef>,
     schema_files: Vec<String>,
     entries: Vec<(String, u64, u32)>,
     sidecar_present: bool,
@@ -2895,9 +2896,8 @@ fn collect_partition_metas(root: &Path) -> OpsResult<Vec<PartitionSourceMeta>> {
         } else {
             format!("{rel_dir}/{sidecar_name}")
         };
-        let schema_files = crate::types::read_schema_file(&dir.join(".schema"))
-            .map(|schema| schema_column_files(&schema))
-            .unwrap_or_default();
+        let schema = crate::types::read_schema_file(&dir.join(".schema")).unwrap_or_default();
+        let schema_files = schema_column_files(&schema);
         let (entries, sidecar_present, sidecar_malformed) =
             match fs::read(storage.join(sidecar_name)) {
                 Ok(bytes) => match crate::partition::parse_checksums(&bytes) {
@@ -2913,6 +2913,7 @@ fn collect_partition_metas(root: &Path) -> OpsResult<Vec<PartitionSourceMeta>> {
             rel_dir,
             sidecar_rel,
             compressed: crate::compression::generation_is_compressed(&storage),
+            schema,
             schema_files,
             entries,
             sidecar_present,
@@ -3471,6 +3472,30 @@ pub fn backup_data_dir_allow_corrupt(
         let has_evidence = has_data_evidence(&meta.schema_files, &evidence_lengths);
         if let Some(c) = sealed_all_zero_columns_corrupt(src, meta, has_evidence, false) {
             pre_corrupt.push(c);
+        }
+        // Offline (stopped-tree) length audit, shared with
+        // `admin verify-data`, for partitions with NO `.checksums`
+        // sidecar: every column must hold the same number of
+        // complete rows, so a truncated column in a never-
+        // checkpointed partition cannot be silently backed up as
+        // if healthy. With a sidecar present the recorded lengths
+        // already govern (shorter-than-recorded refuses here; a
+        // column extended past a stale sidecar ships as partially
+        // verified — the established MED-2 coverage contract), so
+        // the length audit is not re-applied there. The online
+        // staged-snapshot scan (`scan_tree_source`) deliberately
+        // does not run this: a snapshot capture can legitimately
+        // see staged-short files that its live-root re-check
+        // rescues.
+        if !meta.schema.is_empty() && !meta.sidecar_present {
+            for issue in crate::partition::column_length_issues(&storage, &meta.schema) {
+                let where_ = if meta.rel_dir.is_empty() {
+                    ".".to_string()
+                } else {
+                    meta.rel_dir.clone()
+                };
+                pre_corrupt.push(format!("{where_} ({issue})"));
+            }
         }
         for name in &meta.schema_files {
             let rel_file = join_rel(&meta.rel_dir, name);
@@ -5902,7 +5927,10 @@ mod tests {
         // it beside the ts column, and the schema-presence scan
         // (round-5 HIGH A) rightly refuses a backup whose schema
         // lists a column the partition lacks.
-        fs::write(root.join("2026.12.11/trades/sym"), [0u8; 16]).unwrap();
+        // 2 rows to match ts (2 × 8 bytes): the offline backup audit
+        // refuses unequal column lengths, so the healthy fixture
+        // must itself be length-consistent (2 × u32 symbol codes).
+        fs::write(root.join("2026.12.11/trades/sym"), [0u8; 8]).unwrap();
         fs::write(root.join("2026.12.11/trades/.closed"), b"").unwrap();
     }
 
