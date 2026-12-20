@@ -2314,6 +2314,115 @@ async fn gateway_write_across_leader_kill_no_client_retry() {
     cluster.stop_all().await;
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn gateway_poll_publishes_leader_without_waiting_for_silent_node() {
+    // A gateway poll round must publish each node's status as it
+    // arrives. With one node's repl endpoint silently accepting TCP
+    // and never replying (a frozen or partitioned node), the answers
+    // from the healthy nodes must become visible immediately, not
+    // only after the silent node's 3 s poll timeout: the old
+    // join_all-then-apply round delayed publishing a newly elected
+    // leader by up to two timeouts across round boundaries.
+    let mut cluster = Cluster::start(3, RaftReadMode::ReadIndex, default_secret()).await;
+    let leader = cluster.wait_leader(Duration::from_secs(20)).await;
+    cluster.create_trades_on_leader().await;
+    for idx in 0..3 {
+        cluster.start_pg(idx).await;
+    }
+
+    // Silent repl endpoint for the (soon to be killed) leader node:
+    // accepts connections and never replies; sockets are held open.
+    let silent = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("silent bind");
+    let silent_addr = silent.local_addr().expect("silent addr");
+    let silent_task = tokio::spawn(async move {
+        let mut held = Vec::new();
+        while let Ok((sock, _)) = silent.accept().await {
+            held.push(sock);
+        }
+    });
+
+    let specs: Vec<NodeSpec> = cluster
+        .nodes
+        .iter()
+        .enumerate()
+        .map(|(idx, n)| NodeSpec {
+            pg_addr: n.pg_addr.expect("pg addr"),
+            repl_addr: if idx == leader {
+                silent_addr
+            } else {
+                n.raft_addr.parse().expect("repl addr")
+            },
+        })
+        .collect();
+    // Long poll interval: only the initial round and the explicit
+    // round below run during the test.
+    let gw = gw_start(GatewayConfig {
+        listen: "127.0.0.1:0".parse().expect("gw listen"),
+        user: "esuyo".to_string(),
+        password: None,
+        auth: AuthMode::Trust,
+        nodes: specs,
+        cluster_secret: Some(SECRET.to_vec()),
+        backend_user: "esuyo".to_string(),
+        backend_password: None,
+        backend_auth: AuthMode::Trust,
+        max_lag_records: 0,
+        max_lag_ms: 0,
+        poll_interval_ms: 60_000,
+        wait_for_seq_timeout_ms: 600,
+        max_connections: 50,
+        idle_timeout_secs: 0,
+        log_routing: false,
+        max_frame_bytes: esuyo_tsdb::gateway::proto::MAX_FRAME_BYTES,
+    })
+    .await
+    .expect("gateway start");
+    let infos = gw.cluster.snapshot().await;
+    assert!(
+        infos.iter().any(|i| i.healthy && i.role.is_some()),
+        "healthy nodes' status not published by initial poll: {infos:?}"
+    );
+
+    // Kill the leader; the survivors (both with healthy repl views)
+    // elect a new leader.
+    cluster.kill(leader).await;
+    let new_leader = cluster
+        .wait_leader_excluding(leader, Duration::from_secs(20))
+        .await;
+
+    // One explicit poll round while the silent node is still
+    // pending: the new leader must be published long before the
+    // round's silent-node timeout (3 s) elapses.
+    let cluster_state = Arc::clone(&gw.cluster);
+    let round = tokio::spawn(async move {
+        cluster_state.poll_once().await;
+    });
+    let started = std::time::Instant::now();
+    let deadline = started + Duration::from_millis(2500);
+    loop {
+        let infos = gw.cluster.snapshot().await;
+        if infos
+            .iter()
+            .any(|i| i.idx == new_leader && i.role == Some(Role::Leader))
+        {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "new leader {new_leader} not published within 2.5s of poll \
+             start (silent node blocked publication): {infos:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    eprintln!("[poll] new leader published after {:?}", started.elapsed());
+    round.abort();
+    gw.shutdown().await;
+    silent_task.abort();
+    cluster.stop_all().await;
+}
+
 fn frame_bytes(ty: u8, payload: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(payload.len() + 5);
     out.extend_from_slice(&((payload.len() + 1) as u32).to_le_bytes());
