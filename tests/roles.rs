@@ -3950,6 +3950,229 @@ fn schema_grants_persist_and_follow_role_drop() {
     assert_eq!(sqlstate(&err), "42704", "{err}");
 }
 
+/// Schema USAGE is enforced on object access: revoking the implicit
+/// PUBLIC usage (with no explicit replacement) denies every statement
+/// class that touches an object in `public` with 42501
+/// `permission denied for schema public`, even for holders of the
+/// table privilege and even for the table owner (only the schema
+/// owner and superusers bypass). An explicit USAGE grant to the role
+/// or to PUBLIC restores access. The default state keeps `public`
+/// usable by everyone, exactly as PostgreSQL 18.
+#[test]
+fn schema_usage_revoked_blocks_object_access() {
+    let e = seeded();
+    for sql in [
+        "CREATE ROLE alice LOGIN PASSWORD 'Str0ng!Passw0rd'",
+        "CREATE ROLE carol LOGIN PASSWORD 'Str0ng!Passw0rd'",
+        "CREATE ROLE root2 LOGIN SUPERUSER PASSWORD 'Str0ng!Passw0rd'",
+        "GRANT SELECT, INSERT, UPDATE, DELETE, TRUNCATE ON t TO alice",
+        "CREATE VIEW v1 AS SELECT a FROM t",
+        "GRANT SELECT ON v1 TO alice",
+        "CREATE SEQUENCE s1",
+        "GRANT USAGE ON SEQUENCE s1 TO alice",
+        "CREATE FUNCTION f1(x LONG) RETURNS LONG AS $$ SELECT x + 1 $$",
+        "GRANT CREATE ON SCHEMA public TO alice",
+    ] {
+        e.execute(sql).unwrap();
+    }
+    let sid = 14301;
+    e.execute_as_user("CREATE TABLE ownt (x LONG)", sid, "alice")
+        .unwrap();
+    e.execute_as_user(
+        "CREATE MATERIALIZED VIEW om AS SELECT x FROM ownt",
+        sid,
+        "alice",
+    )
+    .unwrap();
+    // Default state: PUBLIC holds implicit USAGE, everything works.
+    e.execute_as_user("SELECT a FROM t", sid, "alice").unwrap();
+    e.execute("REVOKE USAGE ON SCHEMA public FROM PUBLIC")
+        .unwrap();
+    let denied = [
+        "SELECT a FROM t",
+        "SELECT a FROM public.t",
+        "INSERT INTO t VALUES (9, 'z', 9.5)",
+        "SELECT nextval('s1')",
+        "SELECT f1(1)",
+        "UPDATE t SET a = 9 WHERE a = 1",
+        "DELETE FROM t WHERE a = 1",
+        "TRUNCATE t",
+        "SELECT a FROM v1",
+        "SELECT x FROM ownt",
+        "INSERT INTO ownt VALUES (1)",
+        "CREATE INDEX oi1 ON ownt (x)",
+        "ALTER TABLE ownt ADD COLUMN y LONG",
+        "DROP TABLE ownt",
+        "REFRESH MATERIALIZED VIEW om",
+        "GRANT SELECT ON t TO carol",
+    ];
+    for sql in denied {
+        let err = e.execute_as_user(sql, sid, "alice").unwrap_err();
+        assert_eq!(sqlstate(&err), "42501", "{sql}: {err}");
+        assert!(
+            err.to_string()
+                .contains("permission denied for schema public"),
+            "{sql}: {err}"
+        );
+    }
+    // COPY probe rides the same table gate as COPY TO.
+    let err = e.check_copy_privilege(sid, "t", None, false).unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("permission denied for schema public"),
+        "{err}"
+    );
+    // Catalog views stay readable without schema USAGE.
+    e.execute_as_user("SELECT count(*) FROM pg_class", sid, "alice")
+        .unwrap();
+    // Superusers and the bootstrap/schema owner bypass.
+    e.execute_as_user("SELECT a FROM t", 14302, "root2")
+        .unwrap();
+    e.execute("SELECT a FROM t").unwrap();
+    // An explicit USAGE grant restores the role's access only.
+    e.execute("GRANT USAGE ON SCHEMA public TO alice").unwrap();
+    e.execute_as_user("SELECT a FROM t", sid, "alice").unwrap();
+    e.execute_as_user("SELECT nextval('s1')", sid, "alice")
+        .unwrap();
+    let err = e
+        .execute_as_user("SELECT a FROM t", 14303, "carol")
+        .unwrap_err();
+    assert_eq!(sqlstate(&err), "42501", "{err}");
+    // GRANT USAGE TO PUBLIC restores access for everyone.
+    e.execute("GRANT SELECT ON t TO carol").unwrap();
+    e.execute("GRANT USAGE ON SCHEMA public TO PUBLIC").unwrap();
+    e.execute_as_user("SELECT a FROM t", 14303, "carol")
+        .unwrap();
+}
+
+/// A data directory whose catalog carries no schema-USAGE record
+/// (written before schema grants existed, or simply never revoked)
+/// opens with the PostgreSQL default: PUBLIC may use `public`. A
+/// recorded revocation persists across reopen.
+#[test]
+fn schema_usage_default_and_revocation_persist() {
+    let dir = tempfile::tempdir().unwrap();
+    {
+        let e = Engine::open(dir.path()).unwrap();
+        e.execute("CREATE TABLE t (x LONG)").unwrap();
+        e.execute("CREATE ROLE alice LOGIN PASSWORD 'Str0ng!Passw0rd'")
+            .unwrap();
+        e.execute("GRANT SELECT ON t TO alice").unwrap();
+    }
+    {
+        let e = Engine::open(dir.path()).unwrap();
+        // No SCHEMAUSAGEREVOKED record on disk: default PUBLIC USAGE.
+        e.execute_as_user("SELECT x FROM t", 14311, "alice")
+            .unwrap();
+        e.execute("REVOKE USAGE ON SCHEMA public FROM PUBLIC")
+            .unwrap();
+    }
+    {
+        let e = Engine::open(dir.path()).unwrap();
+        let err = e
+            .execute_as_user("SELECT x FROM t", 14311, "alice")
+            .unwrap_err();
+        assert_eq!(sqlstate(&err), "42501", "{err}");
+        assert!(
+            err.to_string()
+                .contains("permission denied for schema public"),
+            "{err}"
+        );
+    }
+}
+
+/// LOCK TABLE needs an explicit transaction block (25P01) and the
+/// per-mode table privilege, over both wire protocols; cursor
+/// DECLARE and prepared execution honour schema USAGE at the point
+/// PostgreSQL checks them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn lock_table_txn_and_mode_privileges_wire() {
+    let engine = Arc::new(seeded());
+    for sql in [
+        "CREATE ROLE selonly LOGIN PASSWORD 'Selonly!Passw0rd'",
+        "CREATE ROLE insl LOGIN PASSWORD 'Insl!Passw0rd9'",
+        "CREATE ROLE nonel LOGIN PASSWORD 'Nonel!Passw0rd9'",
+        "GRANT SELECT ON t TO selonly",
+        "GRANT INSERT ON t TO insl",
+    ] {
+        engine.execute(sql).unwrap();
+    }
+    let cfg = pg_config(AuthMode::Cleartext);
+    let server: ServerHandle = pg_start(engine.clone(), cfg).await.expect("pg start");
+    let addr = server.local_addr();
+    let code = |e: &tokio_postgres::Error| {
+        e.as_db_error()
+            .map(|d| d.code().code().to_string())
+            .unwrap_or_default()
+    };
+    let sel = connect_as(addr, "selonly", "Selonly!Passw0rd")
+        .await
+        .unwrap();
+    // Autocommit: 25P01 regardless of mode or privilege.
+    let e1 = sel
+        .simple_query("LOCK TABLE t IN ACCESS SHARE MODE")
+        .await
+        .unwrap_err();
+    assert_eq!(code(&e1), "25P01", "{e1}");
+    let e2 = sel
+        .query("LOCK TABLE t IN ACCESS EXCLUSIVE MODE", &[])
+        .await
+        .unwrap_err();
+    assert_eq!(code(&e2), "25P01", "extended: {e2}");
+    // In a transaction: ACCESS SHARE is covered by SELECT,
+    // ACCESS EXCLUSIVE is not.
+    sel.simple_query("BEGIN").await.unwrap();
+    sel.simple_query("LOCK TABLE t IN ACCESS SHARE MODE")
+        .await
+        .unwrap();
+    let e3 = sel
+        .simple_query("LOCK TABLE t IN ACCESS EXCLUSIVE MODE")
+        .await
+        .unwrap_err();
+    assert_eq!(code(&e3), "42501", "{e3}");
+    let _ = sel.simple_query("ROLLBACK").await;
+    // INSERT covers ROW EXCLUSIVE but not SHARE UPDATE EXCLUSIVE.
+    let ins = connect_as(addr, "insl", "Insl!Passw0rd9").await.unwrap();
+    ins.simple_query("BEGIN").await.unwrap();
+    ins.simple_query("LOCK TABLE t IN ROW EXCLUSIVE MODE")
+        .await
+        .unwrap();
+    let e4 = ins
+        .simple_query("LOCK TABLE t IN SHARE UPDATE EXCLUSIVE MODE")
+        .await
+        .unwrap_err();
+    assert_eq!(code(&e4), "42501", "{e4}");
+    let _ = ins.simple_query("ROLLBACK").await;
+    // No privilege at all: even ACCESS SHARE is refused in a block.
+    let none = connect_as(addr, "nonel", "Nonel!Passw0rd9").await.unwrap();
+    none.simple_query("BEGIN").await.unwrap();
+    let e5 = none
+        .simple_query("LOCK TABLE t IN ACCESS SHARE MODE")
+        .await
+        .unwrap_err();
+    assert_eq!(code(&e5), "42501", "{e5}");
+    let _ = none.simple_query("ROLLBACK").await;
+    // Schema USAGE revoked: DECLARE CURSOR and prepared SELECT fail
+    // with the schema error for a SELECT holder.
+    engine
+        .execute("REVOKE USAGE ON SCHEMA public FROM PUBLIC")
+        .unwrap();
+    sel.simple_query("BEGIN").await.unwrap();
+    let e6 = sel
+        .simple_query("DECLARE c1 CURSOR FOR SELECT a FROM t")
+        .await
+        .unwrap_err();
+    assert_eq!(code(&e6), "42501", "{e6}");
+    let _ = sel.simple_query("ROLLBACK").await;
+    let stmt = sel.prepare("SELECT a FROM t").await.unwrap();
+    let e7 = sel.query(&stmt, &[]).await.unwrap_err();
+    assert_eq!(code(&e7), "42501", "{e7}");
+    drop(sel);
+    drop(ins);
+    drop(none);
+    drop(server);
+}
+
 /// A weak *configured* server password only warns at startup: the
 /// server still starts and authenticates with it (never refuses).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -3964,4 +4187,124 @@ async fn weak_configured_password_warns_but_starts() {
         .expect("weak configured password still authenticates");
     drop(client);
     drop(server);
+}
+
+/// `is_superuser` is a read-only GUC PostgreSQL maintains from the
+/// session's current user: on for superusers, off otherwise,
+/// flipping on SET ROLE / SET SESSION AUTHORIZATION, frozen across
+/// ALTER ROLE ... SUPERUSER for live sessions, with no pg_settings
+/// row, and rejecting SET/RESET/set_config assignments.
+#[test]
+fn is_superuser_guc_tracks_current_user_and_freezes_on_alter() {
+    let e = seeded();
+    e.execute("CREATE ROLE su1 LOGIN SUPERUSER PASSWORD 'Str0ng!Passw0rd'")
+        .unwrap();
+    e.execute("CREATE ROLE alice LOGIN NOSUPERUSER PASSWORD 'Str0ng!Passw0rd'")
+        .unwrap();
+    e.execute("CREATE ROLE carol LOGIN NOSUPERUSER PASSWORD 'Str0ng!Passw0rd'")
+        .unwrap();
+    e.execute("GRANT su1 TO alice").unwrap();
+    e.execute("GRANT carol TO su1").unwrap();
+    let setting = |sid: u64, user: &str| -> String {
+        rows_text(
+            &e.execute_as_user("SELECT current_setting('is_superuser')", sid, user)
+                .unwrap(),
+        )[0][0]
+            .clone()
+            .unwrap()
+    };
+    // Fresh logins: bootstrap and the SUPERUSER role report on;
+    // NOSUPERUSER roles report off even when a member of a superuser.
+    assert_eq!(setting(14301, "alice"), "off");
+    assert_eq!(setting(14302, "su1"), "on");
+    assert_eq!(setting(14303, "carol"), "off");
+    assert_eq!(
+        rows_text(&e.execute("SELECT current_setting('is_superuser')").unwrap())[0][0].as_deref(),
+        Some("on"),
+        "bootstrap session reports on"
+    );
+    // SET ROLE to a superuser member flips it on; RESET flips back.
+    e.execute_as_user("SET ROLE su1", 14301, "alice").unwrap();
+    assert_eq!(setting(14301, "alice"), "on");
+    e.execute_as_user("RESET ROLE", 14301, "alice").unwrap();
+    assert_eq!(setting(14301, "alice"), "off");
+    // SET ROLE to a NOSUPERUSER role flips a superuser session off.
+    e.execute_as_user("SET ROLE carol", 14311, "esuyo").unwrap();
+    assert_eq!(setting(14311, "esuyo"), "off");
+    e.execute_as_user("RESET ROLE", 14311, "esuyo").unwrap();
+    assert_eq!(setting(14311, "esuyo"), "on");
+    // SET SESSION AUTHORIZATION recomputes it too.
+    e.execute_as_user("SET SESSION AUTHORIZATION carol", 14312, "esuyo")
+        .unwrap();
+    // (Queried as carol: execute_as_user re-registers a session whose
+    // session user differs from the named user.)
+    assert_eq!(setting(14312, "carol"), "off");
+    e.execute_as_user("SET SESSION AUTHORIZATION DEFAULT", 14312, "esuyo")
+        .unwrap();
+    assert_eq!(setting(14312, "esuyo"), "on");
+    // ALTER ROLE ... SUPERUSER does not move a live session's GUC
+    // (PostgreSQL freeze); a fresh session picks the new value up.
+    assert_eq!(setting(14303, "carol"), "off");
+    e.execute("ALTER ROLE carol SUPERUSER").unwrap();
+    assert_eq!(setting(14303, "carol"), "off", "live session stays frozen");
+    assert_eq!(
+        setting(14304, "carol"),
+        "on",
+        "fresh session sees SUPERUSER"
+    );
+    e.execute("ALTER ROLE carol NOSUPERUSER").unwrap();
+    assert_eq!(setting(14305, "carol"), "off");
+    // SET ROLE recomputes even to the same user; RESET ROLE restores
+    // the value captured for the session user at login, not a fresh
+    // catalog computation (PostgreSQL's is_superuser stack rule).
+    e.execute("ALTER ROLE carol SUPERUSER").unwrap();
+    assert_eq!(setting(14303, "carol"), "off", "live session frozen");
+    e.execute_as_user("RESET ROLE", 14303, "carol").unwrap();
+    assert_eq!(
+        setting(14303, "carol"),
+        "off",
+        "RESET ROLE with no role switch changes nothing"
+    );
+    e.execute_as_user("SET ROLE carol", 14303, "carol").unwrap();
+    assert_eq!(setting(14303, "carol"), "on", "SET ROLE self recomputes");
+    e.execute("ALTER ROLE carol NOSUPERUSER").unwrap();
+    assert_eq!(setting(14303, "carol"), "on", "live session stays frozen");
+    e.execute_as_user("RESET ROLE", 14303, "carol").unwrap();
+    assert_eq!(
+        setting(14303, "carol"),
+        "off",
+        "RESET ROLE restores the login capture, even after ALTER"
+    );
+    // Same rule from the superuser side: RESET ROLE pops back to the
+    // captured login value after a switch and a catalog change.
+    assert_eq!(setting(14302, "su1"), "on");
+    e.execute("ALTER ROLE su1 NOSUPERUSER").unwrap();
+    assert_eq!(setting(14302, "su1"), "on", "live session frozen");
+    e.execute_as_user("SET ROLE carol", 14302, "su1").unwrap();
+    assert_eq!(setting(14302, "su1"), "off");
+    e.execute_as_user("RESET ROLE", 14302, "su1").unwrap();
+    assert_eq!(
+        setting(14302, "su1"),
+        "on",
+        "RESET ROLE restores the captured login value"
+    );
+    e.execute("ALTER ROLE su1 SUPERUSER").unwrap();
+    // The GUC cannot be assigned: SET, RESET and set_config all fail.
+    for sql in [
+        "SET is_superuser = off",
+        "RESET is_superuser",
+        "SELECT set_config('is_superuser', 'off', false)",
+    ] {
+        let err = e.execute(sql).unwrap_err();
+        assert!(
+            matches!(err, Error::ParameterCannotBeChanged(_)),
+            "{sql}: {err:?}"
+        );
+    }
+    // No pg_settings row, matching PostgreSQL.
+    assert!(rows_text(
+        &e.execute("SELECT setting FROM pg_settings WHERE name = 'is_superuser'")
+            .unwrap()
+    )
+    .is_empty());
 }

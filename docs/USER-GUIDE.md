@@ -645,8 +645,11 @@ The setting applies to text query results and to text/CSV `COPY TO`.
 `SELECT ts::text` uses PostgreSQL's standard six-digit text cast and does
 **not** follow the setting. Binary results and binary `COPY` are fixed at
 microseconds by the wire protocol, so the extra digits cannot be carried
-there. Values are never truncated on storage or at ingest — only in these
-output paths when the setting is left at its default.
+there (they are truncated, not rounded). Precision typmods such as
+`TIMESTAMP(3)` or `TIMESTAMP(9)` are accepted but have no effect:
+storage is always nanoseconds and output follows the rules in this
+section. Values are never truncated on storage or at ingest — only in
+these output paths when the setting is left at its default.
 
 The following PostgreSQL client helpers are available (on disk and
 `:memory:`, and over both the simple and extended protocols):
@@ -981,10 +984,16 @@ Unqualified column references in `DO UPDATE` mean the existing
 reports inserted and updated rows merged in input order;
 `rows_affected` counts inserted + updated rows (a `DO UPDATE`
 whose `WHERE` is false counts neither). Within one batch,
-`DO NOTHING` keeps the first occurrence and skips later duplicates;
-`DO UPDATE` meeting the same key twice in one batch errors
-(`23505` shape; PostgreSQL words this "cannot affect row a second
-time"). An optional insert alias (`INSERT INTO t AS x …`, or the
+`DO NOTHING` keeps the first occurrence and skips later duplicates.
+For `DO UPDATE`, a repeated arbiter key follows the `WHERE` that
+decides whether the row is updated, as in PostgreSQL: occurrences
+whose `WHERE` does not hold leave the row untouched, so a later
+occurrence of the same key may still update it; once an occurrence
+has updated the row — or the row was inserted by this same
+statement — any later occurrence of that key fails the whole
+statement with `21000` ("ON CONFLICT DO UPDATE command cannot
+affect row a second time"), whatever its own `WHERE` says. An
+optional insert alias (`INSERT INTO t AS x …`, or the
 bare form `INSERT INTO t x …`) qualifies target references in the
 `DO UPDATE` clause, its `WHERE`, and `RETURNING`.
 
@@ -2536,9 +2545,10 @@ Result types follow the wire type mapping in
 [`docs/PROTOCOL.md`](PROTOCOL.md#type-mapping): `LONG` → Python `int`,
 `DOUBLE` → `float`, `SYMBOL`/`VARCHAR`/`TEXT` → `str`, `TIMESTAMP` →
 `datetime`, `BOOLEAN` → `bool`. `executemany` works (pipelined batches
-are coalesced server-side). Server-side cursors (`DECLARE`) are
-rejected with `0A000` — use `fetchmany` instead; psycopg cursor objects
-without a name work normally.
+are coalesced server-side). `DECLARE`/`FETCH`/`CLOSE` work inside a
+transaction block, as in PostgreSQL (outside one they fail with
+`25P01`); psycopg's named (server-side) cursors therefore work too, as
+do unnamed cursor objects.
 
 With the default `autocommit=False`, psycopg drives a real
 `BEGIN` … `COMMIT` and the ordinary script just works: create
@@ -2636,6 +2646,27 @@ a locking clause is never silently ignored:
   `mode` one of `UpdateLock`/`NoKeyUpdateLock`/`ShareLock`/
   `KeyShareLock`, `granted = true`; `relation` is the table's oid —
   tuple/page columns are `NULL` because locks are table-granular).
+
+An autocommit `INSERT` additionally takes a `RowExclusiveLock` on
+its **target** table for the statement. (Inside an explicit block
+the insert takes no target lock: a concurrent ALTER still succeeds
+mid-block and the block's `COMMIT` then fails with `40001`,
+discarding the staged rows — the block never pins the target.)
+The lock conflicts only with the ACCESS EXCLUSIVE lock that
+`DROP TABLE`/`ALTER TABLE`/`RENAME`/`TRUNCATE` take on the same
+table, so concurrent inserts and tuple locks are never blocked by
+it, while DDL replacing the target waits until the insert
+finishes — and an insert that queued behind in-flight DDL fails
+with SQLSTATE `40001` rather than writing into a replacement
+table. For autocommit `INSERT … SELECT` this is the visible case:
+DDL on the **target** is serialized after the insert (rows land
+in the pre-DDL table, then the DDL applies, as in PostgreSQL),
+and a `40001` failure is never transparently retried against a
+replacement table inside the same statement — retry it yourself
+only after checking the current schema. DDL on a **source** table
+of the `SELECT` is not blocked: the statement reads its pre-DDL
+snapshot, which gives the same result as running entirely before
+that DDL.
 
 ## Catalog and monitoring views for clients
 
@@ -2962,6 +2993,25 @@ existing objects are not affected — a role that loses the grant
 keeps and can still use everything it already owns, it just cannot
 create new objects until the grant is restored. `REFRESH
 MATERIALIZED VIEW` needs ownership only, not schema `CREATE`.
+
+Accessing an existing object in `public` additionally needs the
+schema `USAGE` privilege, exactly as in PostgreSQL: every role
+holds it by default (the implicit `GRANT USAGE ON SCHEMA public TO
+PUBLIC`), and it is also held by the schema owner and superusers.
+If an administrator runs `REVOKE USAGE ON SCHEMA public FROM
+PUBLIC`, roles lose access to tables, views, sequences and
+functions in `public` — reads, writes, `COPY`, `TRUNCATE`, `LOCK
+TABLE`, DDL on existing objects and cursor/prepared execution all
+fail with `42501 permission denied for schema public`, even for
+the object's owner and even when the table privilege itself is
+granted — until `GRANT USAGE ON SCHEMA public TO <role>` (or `TO
+PUBLIC`) restores it. Catalogs (`pg_catalog`, `information_schema`)
+stay readable regardless. `LOCK TABLE` can only run inside a
+transaction block (`25P01` otherwise) and needs the table
+privilege for the requested mode: `ACCESS SHARE` accepts any table
+privilege, `ROW SHARE`/`ROW EXCLUSIVE` accept a write privilege
+(`INSERT`, `UPDATE`, `DELETE` or `TRUNCATE`), and the stronger
+modes need `UPDATE`, `DELETE` or `TRUNCATE`.
 
 `REVOKE` follows PostgreSQL's dependency model: the default is
 `RESTRICT` (refused with `2BP01` while another role's grant was made
@@ -3673,7 +3723,7 @@ SELECT ts, "AAPL_sum_qty", "AAPL_count_qty"
 FROM trades PIVOT (sum(qty), count(qty) FOR sym IN ('AAPL','MSFT'));
 ```
 
-A DuckDB-style statement form is also accepted and rewritten to the
+A statement form is also accepted and rewritten to the
 same plan; it requires an explicit `GROUP BY`:
 
 ```sql
@@ -3975,7 +4025,7 @@ Differences that will bite if you assume stock PostgreSQL behaviour:
   than returning wrong rows; narrow catalog-query rewrites for
   psql/JDBC also exist — see [`docs/PROTOCOL.md`](PROTOCOL.md)),
   recursive CTEs, temporary tables, `FOREIGN KEY` / `REFERENCES`
-  constraints, server-side cursors (`DECLARE`), `COPY (SELECT …)`, server-side
+  constraints, `COPY (SELECT …)`, server-side
   `COPY` files unless enabled with `--copy-dir`, `COPY` into keyed tables.
   `PRIMARY KEY`, `ON CONFLICT`, `TRUNCATE`, `CREATE TABLE AS`,
   `UPDATE … FROM`, `DELETE … USING` and views **are** supported — see
@@ -3984,7 +4034,7 @@ Differences that will bite if you assume stock PostgreSQL behaviour:
 - **Report-style SQL refusals** (`0A000`): `TABLESAMPLE` is refused
   rather than silently returning all rows; `encode()`/`decode()` are
   refused (no `BYTEA`). Dynamic `PIVOT` (`IN (ANY)`, `IN (SELECT …)`)
-  and DuckDB `PIVOT` without an explicit `IN` list/`GROUP BY` are
+  and the statement form of `PIVOT` without an explicit `IN` list/`GROUP BY` are
   refused; `WITH TIES`/`PERCENT` on `FETCH`, `FORMAT YAML`/`XML` on
   `EXPLAIN`, and non-`< > <= >=` ordering operators in `ORDER BY ...
   USING` are refused. See
@@ -4002,7 +4052,9 @@ Differences that will bite if you assume stock PostgreSQL behaviour:
   fractional digits; text results and text/CSV `COPY TO` render six by
   default (PostgreSQL-compatible), or nine with
   `SET esuyo_timestamp_precision = 9`. Binary wire/binary `COPY` remain
-  microsecond-fixed; `ts::text` always uses the six-digit cast. See
+  microsecond-fixed (nanoseconds truncated, not rounded);
+  `TIMESTAMP(3)`/`TIMESTAMP(9)` typmods are accepted but ignored;
+  `ts::text` always uses the six-digit cast. See
   [Timestamp precision](#timestamp-precision-and-client-introspection-helpers).
   `TIMESTAMPTZ` and `TIME` are real types now (distinct schema tokens
   `timestamptz`/`time` over the same 8-byte storage, so older binaries

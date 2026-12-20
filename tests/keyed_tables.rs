@@ -241,6 +241,8 @@ fn on_conflict_wrong_target_and_within_batch_do_update() {
             "expected ConflictTargetMismatch (42P10), got {err:?}"
         );
         ok(engine, "INSERT INTO t VALUES (1, 1)");
+        // Both occurrences update the same row: PostgreSQL raises
+        // 21000 "cannot affect row a second time" and applies nothing.
         let err = engine
             .execute(
                 "INSERT INTO t VALUES (1, 2), (1, 3) \
@@ -248,8 +250,150 @@ fn on_conflict_wrong_target_and_within_batch_do_update() {
             )
             .expect_err("within-batch DO UPDATE duplicate must error");
         assert!(
-            matches!(err, Error::UniqueViolation(_)),
-            "expected UniqueViolation, got {err:?}"
+            matches!(err, Error::TypeError(ref m) if m.contains("cannot affect row a second time")),
+            "expected TypeError (21000), got {err:?}"
+        );
+        assert_eq!(
+            value_rows(engine, "SELECT id, v FROM t ORDER BY id"),
+            vec![vec![l(1), l(1)]]
+        );
+    });
+}
+
+/// Within-statement duplicate arbiter keys follow the DO UPDATE
+/// WHERE (PostgreSQL 18.7 verified): an occurrence whose WHERE does
+/// not hold leaves the row untouched, so a later occurrence of the
+/// same key may still update it; once an occurrence HAS updated the
+/// row (or the row was inserted by this statement), any later
+/// occurrence errors 21000 whatever its own WHERE says.
+#[test]
+fn on_conflict_do_update_duplicate_where_semantics() {
+    both_backends(|engine| {
+        ok(engine, "CREATE TABLE t (id LONG PRIMARY KEY, v LONG)");
+        ok(engine, "INSERT INTO t VALUES (1, 10)");
+        // false, false (WHERE on the existing row): succeeds, no-op.
+        let n = affected(
+            engine,
+            "INSERT INTO t VALUES (1, 20), (1, 30) \
+             ON CONFLICT (id) DO UPDATE SET v = EXCLUDED.v WHERE t.v < 5",
+        );
+        assert_eq!(n, 0);
+        assert_eq!(
+            value_rows(engine, "SELECT id, v FROM t ORDER BY id"),
+            vec![vec![l(1), l(10)]]
+        );
+        // false, true (WHERE on EXCLUDED): second occurrence updates.
+        let n = affected(
+            engine,
+            "INSERT INTO t VALUES (1, 20), (1, 30) \
+             ON CONFLICT (id) DO UPDATE SET v = EXCLUDED.v WHERE EXCLUDED.v > 25",
+        );
+        assert_eq!(n, 1);
+        assert_eq!(
+            value_rows(engine, "SELECT id, v FROM t ORDER BY id"),
+            vec![vec![l(1), l(30)]]
+        );
+        // true, false: first updates, second still errors 21000.
+        let err = engine
+            .execute(
+                "INSERT INTO t VALUES (1, 20), (1, 30) \
+                 ON CONFLICT (id) DO UPDATE SET v = EXCLUDED.v WHERE EXCLUDED.v < 25",
+            )
+            .expect_err("second occurrence after an update must error");
+        assert!(
+            matches!(err, Error::TypeError(ref m) if m.contains("cannot affect row a second time")),
+            "expected TypeError (21000), got {err:?}"
+        );
+        assert_eq!(
+            value_rows(engine, "SELECT id, v FROM t ORDER BY id"),
+            vec![vec![l(1), l(30)]],
+            "failed statement must apply nothing"
+        );
+        // Row inserted by this statement: any second occurrence errors.
+        let err = engine
+            .execute(
+                "INSERT INTO t VALUES (7, 20), (7, 30) \
+                 ON CONFLICT (id) DO UPDATE SET v = EXCLUDED.v WHERE EXCLUDED.v > 100",
+            )
+            .expect_err("duplicate of statement-inserted row must error");
+        assert!(
+            matches!(err, Error::TypeError(ref m) if m.contains("cannot affect row a second time")),
+            "expected TypeError (21000), got {err:?}"
+        );
+        assert_eq!(
+            value_rows(engine, "SELECT id, v FROM t ORDER BY id"),
+            vec![vec![l(1), l(30)]]
+        );
+        // SET is not evaluated for a WHERE-false occurrence.
+        let n = affected(
+            engine,
+            "INSERT INTO t VALUES (1, 20) \
+             ON CONFLICT (id) DO UPDATE SET v = 1 / (t.v - 30) WHERE t.v < 5",
+        );
+        assert_eq!(n, 0);
+    });
+}
+
+/// The same duplicate-WHERE rule on the scan path: secondary UNIQUE
+/// index arbiter and table-level UNIQUE constraint arbiter.
+#[test]
+fn on_conflict_do_update_duplicate_where_secondary_arbiters() {
+    both_backends(|engine| {
+        ok(
+            engine,
+            "CREATE TABLE ti (id LONG PRIMARY KEY, code LONG, v LONG)",
+        );
+        ok(engine, "CREATE UNIQUE INDEX ti_code_uq ON ti (code)");
+        ok(engine, "INSERT INTO ti VALUES (1, 100, 10)");
+        let n = affected(
+            engine,
+            "INSERT INTO ti VALUES (2, 100, 20), (3, 100, 30) \
+             ON CONFLICT (code) DO UPDATE SET v = EXCLUDED.v WHERE ti.v < 5",
+        );
+        assert_eq!(n, 0);
+        let n = affected(
+            engine,
+            "INSERT INTO ti VALUES (2, 100, 20), (3, 100, 30) \
+             ON CONFLICT (code) DO UPDATE SET v = EXCLUDED.v WHERE EXCLUDED.v > 25",
+        );
+        assert_eq!(n, 1);
+        assert_eq!(
+            value_rows(engine, "SELECT id, code, v FROM ti ORDER BY id"),
+            vec![vec![l(1), l(100), l(30)]]
+        );
+        // A standalone unique INDEX name is not a constraint:
+        // ON CONFLICT ON CONSTRAINT <index> raises 42704 (PG 18.7).
+        let err = engine
+            .execute(
+                "INSERT INTO ti VALUES (5, 500, 50) \
+                 ON CONFLICT ON CONSTRAINT ti_code_uq DO NOTHING",
+            )
+            .expect_err("index name must not resolve as a constraint");
+        assert!(
+            matches!(err, Error::UndefinedObject(_)),
+            "expected UndefinedObject (42704), got {err:?}"
+        );
+
+        ok(
+            engine,
+            "CREATE TABLE tt (id LONG PRIMARY KEY, code LONG, v LONG, UNIQUE (code))",
+        );
+        ok(engine, "INSERT INTO tt VALUES (1, 100, 10)");
+        let n = affected(
+            engine,
+            "INSERT INTO tt VALUES (2, 100, 20), (3, 100, 30) \
+             ON CONFLICT DO NOTHING",
+        );
+        assert_eq!(n, 0, "no-target DO NOTHING catches the UNIQUE constraint");
+        let n = affected(
+            engine,
+            "INSERT INTO tt VALUES (2, 100, 20), (3, 100, 30) \
+             ON CONFLICT (code) DO UPDATE SET v = EXCLUDED.v WHERE EXCLUDED.v > 25",
+        );
+        assert_eq!(n, 1);
+        assert_eq!(
+            value_rows(engine, "SELECT id, code, v FROM tt ORDER BY id"),
+            vec![vec![l(1), l(100), l(30)]]
         );
     });
 }
@@ -831,8 +975,8 @@ fn large_batched_upsert_duplicate_in_statement_is_atomic() {
             ))
             .expect_err("within-batch duplicate must error");
         assert!(
-            matches!(err, Error::UniqueViolation(_)),
-            "expected UniqueViolation, got {err:?}"
+            matches!(err, Error::TypeError(ref m) if m.contains("cannot affect row a second time")),
+            "expected TypeError (21000), got {err:?}"
         );
         assert_eq!(
             value_rows(engine, "SELECT id, v FROM t ORDER BY id"),
