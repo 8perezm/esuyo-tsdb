@@ -3067,11 +3067,35 @@ impl<'e> DepCollector<'e> {
 pub fn pg_proc_rows(engine: &crate::Engine) -> Vec<Vec<Value>> {
     const NS_PUBLIC: i64 = 2200;
     let oid_of = |ty: SqlType| Value::Long(sql_type_oid(ty));
-    engine
-        .all_user_functions()
+    let functions = engine.all_user_functions();
+    // Collision-free function OIDs in their own [900k, 1M) class
+    // range (the previous positional counter from 600_001 sat
+    // inside the secondary-index range and shifted whenever a
+    // function was added). Identity is the signature, so the
+    // assignment is creation-order independent like every other
+    // probed class in `pg_compat`.
+    let function_oids: std::collections::HashMap<String, i64> = super::pg_compat::assign_class_oids(
+        functions
+            .iter()
+            .map(|f| {
+                let signature = f.signature();
+                let primary =
+                    super::pg_compat::synthetic_oid(900_000, std::slice::from_ref(&signature));
+                (signature, primary)
+            })
+            .collect(),
+        900_000,
+        1_000_000,
+        super::pg_compat::OID_OVERFLOW_FUNCTIONS.0,
+        super::pg_compat::OID_OVERFLOW_FUNCTIONS.1,
+    );
+    functions
         .into_iter()
-        .enumerate()
-        .map(|(i, f)| {
+        .map(|f| {
+            let func_oid = function_oids
+                .get(&f.signature())
+                .copied()
+                .unwrap_or_else(|| super::pg_compat::synthetic_oid(900_000, &[f.signature()]));
             let nargs = f.params.len();
             let typed = f
                 .params
@@ -3142,7 +3166,7 @@ pub fn pg_proc_rows(engine: &crate::Engine) -> Vec<Vec<Value>> {
                 Value::Text(defaults.join(" "))
             };
             vec![
-                Value::Long(600_001 + i as i64),                // oid
+                Value::Long(func_oid),                          // oid
                 Value::Text(f.name.clone()),                    // proname
                 Value::Long(NS_PUBLIC),                         // pronamespace
                 Value::Long(10),                                // proowner
