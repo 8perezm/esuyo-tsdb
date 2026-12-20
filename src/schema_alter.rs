@@ -713,8 +713,26 @@ fn classify(old: &[ColumnDef], final_schema: &[ColumnDef], ops: &[AlterOp]) -> V
 /// generation build that hardlinks under the final name — treating it
 /// as metadata-only would leave reads pointed at a missing file
 /// (design §4.3 step 3: "renamed/reord. -> hardlink (new name)").
+///
+/// A DROP COLUMN (an old column id absent from the final schema) is
+/// likewise NOT metadata-only (#192): the live generation would keep
+/// the dropped column's file (and, on a compressed generation, its
+/// `.compression` manifest line and encoded container), so the
+/// manifest would list more columns than the new `.schema` and every
+/// reader/recovery/`verify-data` would refuse the tree. Forcing the
+/// generation-rebuild path (the ADD COLUMN path) makes
+/// `build_partition` hardlink only the surviving columns — decoding
+/// a compressed source through its raw mirror first — so the
+/// published generation carries exactly the final schema's files
+/// and no stale manifest/container.
 fn is_metadata_only(actions: &[ColAction], old: &[ColumnDef], final_schema: &[ColumnDef]) -> bool {
     if !actions.iter().all(|a| matches!(a, ColAction::Link { .. })) {
+        return false;
+    }
+    if old
+        .iter()
+        .any(|c| !final_schema.iter().any(|f| f.id == c.id))
+    {
         return false;
     }
     !old.iter().any(|c| {

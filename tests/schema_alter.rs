@@ -1352,6 +1352,83 @@ fn alter_publish_fault_rolls_back_manual() {
     }
 }
 
+/// #192 kill-point matrix for DROP COLUMN on a COMPRESSED
+/// generation: a fault at EVERY ALTER publish checkpoint must fail
+/// the DROP cleanly (standalone rollback, like ADD COLUMN) leaving
+/// the old compressed schema readable in-process and after a
+/// restart — never a manifest/schema mismatch. Before the fix the
+/// DROP was metadata-only and left exactly that mismatch.
+#[cfg(feature = "fault-inject")]
+#[test]
+fn drop_column_on_compressed_publish_fault_rolls_back_standalone() {
+    let _g = alter_test_lock();
+    for point in PUBLISH_FAULT_POINTS {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().join("db");
+        let mut expected_count: usize;
+        {
+            let engine = Engine::open(&root).expect("open");
+            ok(
+                &engine,
+                "CREATE TABLE t (ts TIMESTAMP, sym SYMBOL, n LONG, px DOUBLE)",
+            );
+            for start in (0..400).step_by(200) {
+                let values: Vec<String> = (start..start + 200)
+                    .map(|i| {
+                        format!(
+                            "('2026-12-11 10:{:02}:{:02}', 'S{}', {}, {:.2})",
+                            (i / 60) % 60,
+                            i % 60,
+                            i % 37,
+                            i as i64 - 200,
+                            100.0 + (i % 100) as f64 * 0.01
+                        )
+                    })
+                    .collect();
+                ok(
+                    &engine,
+                    &format!("INSERT INTO t VALUES {}", values.join(", ")),
+                );
+            }
+            engine
+                .close_partition("t", Date::new(2026, 12, 11).expect("date"))
+                .expect("close");
+            ok(&engine, "COMPRESS TABLE t FOR DATE '2026-12-11'");
+            let part = root.join("2026.12.11").join("t");
+            let gen = fs::read_to_string(part.join("CURRENT")).expect("CURRENT");
+            assert!(
+                part.join(gen.trim()).join(".compression").is_file(),
+                "setup: partition must be compressed before DROP"
+            );
+            let before = value_rows(&engine, "SELECT ts, sym, n, px FROM t ORDER BY ts, sym, n");
+            expected_count = before.len();
+            set_alter_fault(point);
+            let res = engine.execute("ALTER TABLE t DROP COLUMN px");
+            set_alter_fault(0);
+            assert!(
+                res.is_err(),
+                "fault point {point}: DROP unexpectedly succeeded"
+            );
+            // Old compressed shape still readable in-process.
+            let after = value_rows(&engine, "SELECT ts, sym, n, px FROM t ORDER BY ts, sym, n");
+            assert_eq!(after, before, "fault point {point}: old rows changed");
+            // Old shape still writable (fresh date).
+            ok(
+                &engine,
+                "INSERT INTO t VALUES ('2026-12-12 10:00:00', 'NEW', 1, 1.5)",
+            );
+            expected_count += 1;
+        }
+        let engine = Engine::open(&root).expect("reopen");
+        let rows = value_rows(&engine, "SELECT px FROM t");
+        assert_eq!(
+            rows.len(),
+            expected_count,
+            "fault point {point}: failed DROP changed the schema at restart"
+        );
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Review fix 3: poison-skip replay safety
 // ---------------------------------------------------------------------------

@@ -663,3 +663,250 @@ fn snapshot_of_compressed_partition_installs_and_converges() {
         "installed snapshot must match the leader exactly (no truncated raw siblings)"
     );
 }
+
+fn sorted_text_rows(mut rows: Vec<Vec<Option<String>>>) -> Vec<Vec<Option<String>>> {
+    rows.sort();
+    rows
+}
+
+/// The live generation of `date` after an ALTER must not carry the
+/// dropped column's file, and a surviving `.compression` manifest
+/// (if the rebuild re-compressed) must list exactly the new
+/// schema's columns (#192). Before the fix the DROP was
+/// metadata-only: the manifest kept the dropped column, queries
+/// failed with "compression manifest has 4 columns but schema has
+/// 3", and reopening the engine failed outright.
+fn assert_live_gen_consistent_after_drop(root: &Path, date: &str, dropped: &str, ncols: usize) {
+    let gen = live_gen(root, date, "t");
+    assert!(
+        !gen.join(dropped).exists(),
+        "dropped column file {dropped} must not remain in live gen {}",
+        gen.display()
+    );
+    assert!(
+        !gen.join(format!("{dropped}.cz")).exists(),
+        "dropped column container {dropped}.cz must not remain in live gen {}",
+        gen.display()
+    );
+    let manifest = gen.join(".compression");
+    if manifest.is_file() {
+        let text = std::fs::read_to_string(&manifest).expect("manifest readable");
+        let lines = text
+            .lines()
+            .filter(|l| l.starts_with("C ") || l.starts_with("C\t"))
+            .count();
+        assert_eq!(
+            lines, ncols,
+            "surviving manifest must list exactly the new schema's {ncols} columns"
+        );
+    }
+}
+
+#[test]
+fn drop_column_on_compressed_generation_rebuilds_consistently() {
+    // Middle (px, DOUBLE), last (n, LONG) and symbol (sym) drops.
+    for (dropped, dropped_idx, select_sql) in [
+        ("px", 2usize, "SELECT ts, sym, n FROM t"),
+        ("n", 3usize, "SELECT ts, sym, px FROM t"),
+        ("sym", 1usize, "SELECT ts, px, n FROM t"),
+    ] {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().to_path_buf();
+        let expected: Vec<Vec<Option<String>>> = {
+            let engine = Engine::open(&root).expect("open");
+            ok(
+                &engine,
+                "CREATE TABLE t (ts TIMESTAMP, sym SYMBOL, px DOUBLE, n LONG)",
+            );
+            seed_day(&engine, 11, 800);
+            engine
+                .close_partition("t", Date::new(2026, 12, 11).expect("date"))
+                .expect("close");
+            ok(&engine, "COMPRESS TABLE t FOR DATE '2026-12-11'");
+            assert!(
+                has_manifest(&root, "2026.12.11"),
+                "setup: day 11 must be compressed before DROP {dropped}"
+            );
+            let before = text_rows(&engine, SELECT_ALL);
+            let expected: Vec<Vec<Option<String>>> = before
+                .iter()
+                .map(|row| {
+                    row.iter()
+                        .enumerate()
+                        .filter(|(i, _)| *i != dropped_idx)
+                        .map(|(_, v)| v.clone())
+                        .collect()
+                })
+                .collect();
+            ok(&engine, &format!("ALTER TABLE t DROP COLUMN {dropped}"));
+            let after = text_rows(&engine, select_sql);
+            assert_eq!(
+                sorted_text_rows(after),
+                sorted_text_rows(expected.clone()),
+                "DROP {dropped} on compressed gen: live rows must be the pre-DROP rows minus {dropped}"
+            );
+            assert_live_gen_consistent_after_drop(&root, "2026.12.11", dropped, 3);
+            expected
+        };
+        // Restart returns the same data (before the fix, reopen
+        // failed on the stale manifest).
+        let engine = Engine::open(&root).expect("reopen after DROP on compressed gen");
+        assert_eq!(
+            sorted_text_rows(text_rows(&engine, select_sql)),
+            sorted_text_rows(expected),
+            "DROP {dropped}: rows after restart"
+        );
+        drop(engine);
+        // Offline checksum/LENGTH audit accepts the tree.
+        let reports = esuyo_tsdb::verify_data_dir(&root).expect("verify_data_dir");
+        for (_, report) in &reports {
+            assert!(
+                report.length_issues.is_empty() && report.wal_issues.is_empty(),
+                "verify-data findings after DROP {dropped}: length={:?} wal={:?}",
+                report.length_issues,
+                report.wal_issues
+            );
+        }
+    }
+}
+
+#[test]
+fn drop_column_on_compressed_with_delete_overlay() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path().to_path_buf();
+    let expected: Vec<Vec<Option<String>>> = {
+        let engine = Engine::open(&root).expect("open");
+        ok(
+            &engine,
+            "CREATE TABLE t (ts TIMESTAMP, sym SYMBOL, px DOUBLE, n LONG)",
+        );
+        seed_day(&engine, 11, 800);
+        engine
+            .close_partition("t", Date::new(2026, 12, 11).expect("date"))
+            .expect("close");
+        ok(&engine, "COMPRESS TABLE t FOR DATE '2026-12-11'");
+        ok(&engine, "DELETE FROM t WHERE n < -490");
+        let expected = text_rows(&engine, "SELECT ts, sym, n FROM t");
+        assert!(
+            !expected.is_empty() && expected.len() < 800,
+            "delete overlay live"
+        );
+        ok(&engine, "ALTER TABLE t DROP COLUMN px");
+        assert_eq!(
+            sorted_text_rows(text_rows(&engine, "SELECT ts, sym, n FROM t")),
+            sorted_text_rows(expected.clone()),
+            "delete overlay must survive DROP px on a compressed gen"
+        );
+        assert_live_gen_consistent_after_drop(&root, "2026.12.11", "px", 3);
+        expected
+    };
+    let engine = Engine::open(&root).expect("reopen");
+    assert_eq!(
+        sorted_text_rows(text_rows(&engine, "SELECT ts, sym, n FROM t")),
+        sorted_text_rows(expected),
+        "delete overlay after restart"
+    );
+}
+
+#[test]
+fn drop_column_after_two_compressed_generations() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path().to_path_buf();
+    let expected: Vec<Vec<Option<String>>> = {
+        let engine = Engine::open(&root).expect("open");
+        ok(
+            &engine,
+            "CREATE TABLE t (ts TIMESTAMP, sym SYMBOL, px DOUBLE, n LONG)",
+        );
+        seed_day(&engine, 11, 600);
+        seed_day(&engine, 12, 600);
+        for day in [11u8, 12u8] {
+            engine
+                .close_partition("t", Date::new(2026, 12, day).expect("date"))
+                .expect("close");
+            ok(
+                &engine,
+                &format!("COMPRESS TABLE t FOR DATE '2026-12-{day:02}'"),
+            );
+        }
+        assert!(has_manifest(&root, "2026.12.11") && has_manifest(&root, "2026.12.12"));
+        let expected = text_rows(&engine, "SELECT ts, sym, n FROM t");
+        assert_eq!(expected.len(), 1200);
+        ok(&engine, "ALTER TABLE t DROP COLUMN px");
+        assert_eq!(
+            sorted_text_rows(text_rows(&engine, "SELECT ts, sym, n FROM t")),
+            sorted_text_rows(expected.clone())
+        );
+        for date in ["2026.12.11", "2026.12.12"] {
+            assert_live_gen_consistent_after_drop(&root, date, "px", 3);
+        }
+        expected
+    };
+    let engine = Engine::open(&root).expect("reopen");
+    assert_eq!(
+        sorted_text_rows(text_rows(&engine, "SELECT ts, sym, n FROM t")),
+        sorted_text_rows(expected)
+    );
+}
+
+#[test]
+fn drop_then_add_same_name_on_compressed_generation() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path().to_path_buf();
+    let engine = Engine::open(&root).expect("open");
+    ok(
+        &engine,
+        "CREATE TABLE t (ts TIMESTAMP, sym SYMBOL, px DOUBLE, n LONG)",
+    );
+    seed_day(&engine, 11, 800);
+    engine
+        .close_partition("t", Date::new(2026, 12, 11).expect("date"))
+        .expect("close");
+    ok(&engine, "COMPRESS TABLE t FOR DATE '2026-12-11'");
+    ok(&engine, "ALTER TABLE t DROP COLUMN px");
+    ok(&engine, "ALTER TABLE t ADD COLUMN px DOUBLE DEFAULT 9.5");
+    let rows = text_rows(&engine, "SELECT px FROM t");
+    assert_eq!(rows.len(), 800);
+    for row in &rows {
+        let v: f64 = row[0]
+            .as_deref()
+            .expect("px present")
+            .parse()
+            .expect("px numeric");
+        assert!(
+            (v - 9.5).abs() < 1e-9,
+            "re-added px must carry the default, got {v}"
+        );
+    }
+}
+
+#[test]
+fn drop_timestamp_column_on_compressed_generation_is_refused_intact() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path().to_path_buf();
+    let before: Vec<Vec<Option<String>>> = {
+        let engine = Engine::open(&root).expect("open");
+        ok(
+            &engine,
+            "CREATE TABLE t (ts TIMESTAMP, sym SYMBOL, px DOUBLE, n LONG)",
+        );
+        seed_day(&engine, 11, 400);
+        engine
+            .close_partition("t", Date::new(2026, 12, 11).expect("date"))
+            .expect("close");
+        ok(&engine, "COMPRESS TABLE t FOR DATE '2026-12-11'");
+        let before = text_rows(&engine, SELECT_ALL);
+        assert!(
+            engine.execute("ALTER TABLE t DROP COLUMN ts").is_err(),
+            "DROP of the designated timestamp column must be refused"
+        );
+        assert_eq!(text_rows(&engine, SELECT_ALL), before);
+        assert!(
+            has_manifest(&root, "2026.12.11"),
+            "refused DROP must leave the compressed generation intact"
+        );
+        before
+    };
+    let engine = Engine::open(&root).expect("reopen after refused DROP");
+    assert_eq!(text_rows(&engine, SELECT_ALL), before);
+}
