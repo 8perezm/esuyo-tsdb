@@ -660,6 +660,25 @@ do not edit it in place.
 
 ### Raft / replication cautions
 
+Automatic failover timing, at the production defaults: when a leader
+dies, the survivors elect a new leader in about 2 seconds and writes
+resume on it (see `docs/RAFT.md` for the budget breakdown). A leader
+that is frozen or partitioned rather than dead is detected the same
+way — through missed heartbeats — after which the majority elects a
+new leader while the frozen node is unreachable; when it comes back
+it rejoins as a follower and catches up. Through the gateway, leader
+discovery after an election is normally within a poll or two, but if
+a node stops answering status polls altogether (frozen or
+partitioned, rather than dead), that node's poll can take up to
+3 seconds to time out, so discovery of a leader elected mid-round
+can take a few seconds longer; answers from healthy nodes are used
+as soon as they arrive. A client connected directly to a node must
+expect a connection failure, a not-leader error, or a write timeout
+during the election window and reconnect or retry against the new
+leader; a write issued through the gateway during an election is
+retried onto the new leader without client retry (see
+`docs/GATEWAY.md`).
+
 An **offline** backup contains everything in the data dir except
 the `.lock` file, including `.repl_state`, the WAL directory and
 any Raft state files. An **online** backup ships the data tree

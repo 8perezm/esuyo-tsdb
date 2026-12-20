@@ -92,19 +92,65 @@ def files_digest(base):
     return out
 
 
+def _error_text(e):
+    """Full client-visible error incl. SQLSTATE when psycopg exposes it
+    (the pre-#28 harness discarded the exception entirely, so a resume
+    failure could not be classified from the log)."""
+    code = getattr(e, "sqlstate", None)
+    if not code:
+        code = getattr(getattr(e, "diag", None), "sqlstate", None)
+    return f"sqlstate={code} {e!r}" if code else repr(e)
+
+
 class Ingest(threading.Thread):
     """Inserts batches [next, ...) through the gateway until stop_at
-    or the first error (outcome of that batch is then unknown)."""
+    or the first error (outcome of that batch is then unknown).
 
-    def __init__(self, start_row, stop_at, gw_port):
+    With retry_transient (the resume ingests after a leader kill /
+    partition heal / cold restart), a failed batch is NOT retried
+    blindly and does NOT halt the run: its outcome is unknown (the
+    batch may have landed on the new leader despite a client-visible
+    40001/08006/57P03-class error), so the leader row count is
+    reconciled first via leader_count() (cu.reconcile_retry, the same
+    discipline chaos_cluster.Ingest got in #156): count == next ->
+    batch never landed, safe to retry; count == hi -> batch landed,
+    advance without re-executing; anything else -> explicit failure.
+    Every error is recorded in last_error with its SQLSTATE.
+    """
+
+    def __init__(self, start_row, stop_at, gw_port, retry_transient=False,
+                 leader_count=None, conn_factory=None):
         super().__init__(daemon=True)
         self.gw_port = gw_port
         self.next = start_row
         self.acked = start_row
         self.stop_at = stop_at
         self.errors = 0
+        self.retries = 0
+        self.reconciled = 0
+        self.last_error = None
+        self.retry_transient = retry_transient
+        self.leader_count = leader_count
+        self.conn_factory = conn_factory
         self.halt = False
         self.first_ack_after = None  # set by watcher loop in main
+
+    def _connect(self):
+        if self.conn_factory is not None:
+            return self.conn_factory()
+        return psycopg.connect(
+            f"host=127.0.0.1 port={self.gw_port} user=esuyo "
+            f"dbname=esuyo connect_timeout=5",
+            autocommit=True,
+        )
+
+    def _reconcile_count(self):
+        if self.leader_count is None:
+            return None
+        try:
+            return self.leader_count()
+        except Exception:
+            return None
 
     def run(self):
         c = None
@@ -112,17 +158,50 @@ class Ingest(threading.Thread):
             hi = min(self.next + BATCH, self.stop_at)
             try:
                 if c is None or c.closed:
-                    c = psycopg.connect(
-                        f"host=127.0.0.1 port={self.gw_port} user=esuyo "
-                        f"dbname=esuyo connect_timeout=5",
-                        autocommit=True,
-                    )
+                    c = self._connect()
                 c.execute(batch_sql(self.next, hi))
                 self.next = hi
                 self.acked = hi
                 if self.first_ack_after is None:
                     self.first_ack_after = time.time()
-            except Exception:
+            except Exception as e:
+                self.last_error = _error_text(e)
+                print(f"  ingest error at {self.next} "
+                      f"[{time.strftime('%H:%M:%S', time.gmtime())}]: {self.last_error}")
+                if self.retry_transient and self.leader_count is not None \
+                        and self.retries < 30:
+                    try:
+                        if c is not None:
+                            c.close()
+                    except Exception:
+                        pass
+                    c = None
+                    count = self._reconcile_count()
+                    action = None if count is None else cu.reconcile_retry(count, self.next, hi)
+                    if action == "advance":
+                        self.reconciled += 1
+                        print(f"  ingest reconciled at {self.next}: leader count={count} "
+                              f"already includes batch to {hi}; advancing without retry")
+                        self.next = hi
+                        self.acked = hi
+                        if self.first_ack_after is None:
+                            self.first_ack_after = time.time()
+                        time.sleep(0.5)
+                        continue
+                    if action == "retry":
+                        self.retries += 1
+                        print(f"  ingest retry at {self.next}: leader count={count} "
+                              f"shows batch did not land")
+                        time.sleep(0.5)
+                        continue
+                    self.errors += 1
+                    self.last_error = (
+                        f"ingest reconcile failed at {self.next}: "
+                        f"leader count={count} for batch [{self.next},{hi}) "
+                        f"after error {self.last_error}")
+                    print(f"  {self.last_error}")
+                    self.halt = True
+                    continue
                 self.errors += 1
                 c = None
                 self.halt = True  # unknown outcome: caller settles
@@ -278,7 +357,8 @@ class Chaos:
         p = self.procs[nid]
         # Only the Popen we started (and its own process group on POSIX).
         cu.terminate(p)
-        print(f"  killed node {nid} (pid {p.pid})")
+        print(f"  killed node {nid} (pid {p.pid}) "
+              f"at {time.strftime('%H:%M:%S', time.gmtime())} UTC")
 
     def kill_all(self):
         for name, p in list(self.procs.items()):
@@ -425,8 +505,26 @@ class Chaos:
                        workdir=self.root, log_paths=self.log_paths(),
                        procs=[self.procs.get("gateway")])
 
-    def run_ingest(self, start, stop):
-        ing = Ingest(start, stop, self.gw_port)
+    def leader_count_reconcile(self, tries=15):
+        """Exact row count on the current Raft leader (direct node
+        read, never via the gateway), or None after `tries` attempts.
+        Used to reconcile a resume-ingest batch whose client-visible
+        outcome is unknown."""
+        for _ in range(tries):
+            lid = self.leader_of()
+            if lid is not None:
+                try:
+                    return self.pg_count(lid)
+                except Exception:
+                    pass
+            time.sleep(0.4)
+        return None
+
+    def run_ingest(self, start, stop, retry_transient=False):
+        ing = Ingest(start, stop, self.gw_port,
+                     retry_transient=retry_transient,
+                     leader_count=self.leader_count_reconcile
+                     if retry_transient else None)
         ing.start()
         ing.join(timeout=180)
         assert not ing.is_alive(), "ingest thread stuck"
@@ -463,7 +561,8 @@ class Chaos:
               f"(client acked {ing.acked})")
         # Resume; measure kill -> first acked batch on the new leader.
         target = settled + 1000
-        ing2 = Ingest(settled, target, self.gw_port)
+        ing2 = Ingest(settled, target, self.gw_port, retry_transient=True,
+                      leader_count=self.leader_count_reconcile)
         t_resume = time.time()
         ing2.start()
         while ing2.is_alive():
@@ -476,7 +575,9 @@ class Chaos:
             window = time.time() - t_kill
         self.unavailability.append(window)
         ing2.join(timeout=180)
-        assert ing2.acked == target and ing2.errors == 0, (ing2.errors, ing2.acked)
+        assert ing2.acked == target and ing2.errors == 0, (
+            ing2.errors, ing2.acked, ing2.last_error,
+            f"retries={ing2.retries} reconciled={ing2.reconciled}")
         print(f"    resumed to {target}; unavailability window {window:.2f}s "
               f"(kill->first ack; settle itself took {t_resume - t_kill:.2f}s incl. "
               f"guards)")
@@ -501,8 +602,10 @@ class Chaos:
         print(f"    healed; settled={settled} (partitioned ingest acked={ing.acked} "
               f"errors={ing.errors})")
         target = settled + 500
-        ing2 = self.run_ingest(settled, target)
-        assert ing2.errors == 0 and ing2.acked == target
+        ing2 = self.run_ingest(settled, target, retry_transient=True)
+        assert ing2.errors == 0 and ing2.acked == target, (
+            ing2.errors, ing2.acked, ing2.last_error,
+            f"retries={ing2.retries} reconciled={ing2.reconciled}")
         self.wait_counts(target)
         self.assert_prefix(target)
         return target
@@ -548,8 +651,10 @@ class Chaos:
         settled = self.settle_count(leader, min_wait=3.0)
         assert settled == acked, f"cold restart count {settled} != acked {acked}"
         target = settled + 500
-        ing = self.run_ingest(settled, target)
-        assert ing.errors == 0 and ing.acked == target
+        ing = self.run_ingest(settled, target, retry_transient=True)
+        assert ing.errors == 0 and ing.acked == target, (
+            ing.errors, ing.acked, ing.last_error,
+            f"retries={ing.retries} reconciled={ing.reconciled}")
         self.wait_counts(target)
         print(f"    cold restart intact at {acked}, resumed to {target}")
         return target
