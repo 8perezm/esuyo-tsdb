@@ -47,15 +47,24 @@
 //! ```
 //! # Durability contract (library mode)
 //!
-//! Used as a library with no WAL attached, [`Table::append`] by
-//! itself does **not** fsync the column files: an acknowledged
-//! append can still be lost (or torn, reconciling by length on
-//! reopen) on power loss. Call [`Table::sync`] (an alias for
-//! [`Table::flush`]) after appends whose survival matters — it
-//! fsyncs the symbol dictionary and every column file. In server
-//! mode a WAL is attached instead: acks ride the WAL fsync and
-//! replay reconstructs the column files, so per-append `sync()`
-//! is not required.
+//! Two library surfaces, two explicit contracts:
+//!
+//! * **Direct table API:** used as a library with no WAL attached,
+//!   [`Table::append`] by itself does **not** fsync the column
+//!   files: an acknowledged append can still be lost (or torn,
+//!   reconciling by length on reopen) on power loss. Call
+//!   [`Table::sync`] (an alias for [`Table::flush`]) after appends
+//!   whose survival matters — it fsyncs the symbol dictionary and
+//!   every column file.
+//! * **SQL engine:** [`Engine::open`] on disk with no replication
+//!   attached defaults to `sync_on_commit: true`: every autocommit
+//!   write statement (and explicit `COMMIT`) fsyncs before it
+//!   returns, so an acknowledged write survives power loss. Set
+//!   `EngineOptions::sync_on_commit` to `false` to batch writes
+//!   and call [`Engine::sync`] at your own durability points
+//!   instead. In server mode a WAL is attached instead: acks ride
+//!   the WAL fsync and replay reconstructs the column files, so
+//!   per-statement column syncs are not added there.
 //!
 //! Bit rot in checkpointed (closed) partitions is detected via
 //! per-partition `.checksums` sidecars (F3): scans refuse with a

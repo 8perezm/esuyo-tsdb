@@ -984,10 +984,16 @@ Unqualified column references in `DO UPDATE` mean the existing
 reports inserted and updated rows merged in input order;
 `rows_affected` counts inserted + updated rows (a `DO UPDATE`
 whose `WHERE` is false counts neither). Within one batch,
-`DO NOTHING` keeps the first occurrence and skips later duplicates;
-`DO UPDATE` meeting the same key twice in one batch errors
-(`23505` shape; PostgreSQL words this "cannot affect row a second
-time"). An optional insert alias (`INSERT INTO t AS x …`, or the
+`DO NOTHING` keeps the first occurrence and skips later duplicates.
+For `DO UPDATE`, a repeated arbiter key follows the `WHERE` that
+decides whether the row is updated, as in PostgreSQL: occurrences
+whose `WHERE` does not hold leave the row untouched, so a later
+occurrence of the same key may still update it; once an occurrence
+has updated the row — or the row was inserted by this same
+statement — any later occurrence of that key fails the whole
+statement with `21000` ("ON CONFLICT DO UPDATE command cannot
+affect row a second time"), whatever its own `WHERE` says. An
+optional insert alias (`INSERT INTO t AS x …`, or the
 bare form `INSERT INTO t x …`) qualifies target references in the
 `DO UPDATE` clause, its `WHERE`, and `RETURNING`.
 
@@ -2641,6 +2647,27 @@ a locking clause is never silently ignored:
   `KeyShareLock`, `granted = true`; `relation` is the table's oid —
   tuple/page columns are `NULL` because locks are table-granular).
 
+An autocommit `INSERT` additionally takes a `RowExclusiveLock` on
+its **target** table for the statement. (Inside an explicit block
+the insert takes no target lock: a concurrent ALTER still succeeds
+mid-block and the block's `COMMIT` then fails with `40001`,
+discarding the staged rows — the block never pins the target.)
+The lock conflicts only with the ACCESS EXCLUSIVE lock that
+`DROP TABLE`/`ALTER TABLE`/`RENAME`/`TRUNCATE` take on the same
+table, so concurrent inserts and tuple locks are never blocked by
+it, while DDL replacing the target waits until the insert
+finishes — and an insert that queued behind in-flight DDL fails
+with SQLSTATE `40001` rather than writing into a replacement
+table. For autocommit `INSERT … SELECT` this is the visible case:
+DDL on the **target** is serialized after the insert (rows land
+in the pre-DDL table, then the DDL applies, as in PostgreSQL),
+and a `40001` failure is never transparently retried against a
+replacement table inside the same statement — retry it yourself
+only after checking the current schema. DDL on a **source** table
+of the `SELECT` is not blocked: the statement reads its pre-DDL
+snapshot, which gives the same result as running entirely before
+that DDL.
+
 ## Catalog and monitoring views for clients
 
 ORMs, Grafana, DBeaver, pgAdmin and pgjdbc discover schema and activity
@@ -2967,6 +2994,25 @@ keeps and can still use everything it already owns, it just cannot
 create new objects until the grant is restored. `REFRESH
 MATERIALIZED VIEW` needs ownership only, not schema `CREATE`.
 
+Accessing an existing object in `public` additionally needs the
+schema `USAGE` privilege, exactly as in PostgreSQL: every role
+holds it by default (the implicit `GRANT USAGE ON SCHEMA public TO
+PUBLIC`), and it is also held by the schema owner and superusers.
+If an administrator runs `REVOKE USAGE ON SCHEMA public FROM
+PUBLIC`, roles lose access to tables, views, sequences and
+functions in `public` — reads, writes, `COPY`, `TRUNCATE`, `LOCK
+TABLE`, DDL on existing objects and cursor/prepared execution all
+fail with `42501 permission denied for schema public`, even for
+the object's owner and even when the table privilege itself is
+granted — until `GRANT USAGE ON SCHEMA public TO <role>` (or `TO
+PUBLIC`) restores it. Catalogs (`pg_catalog`, `information_schema`)
+stay readable regardless. `LOCK TABLE` can only run inside a
+transaction block (`25P01` otherwise) and needs the table
+privilege for the requested mode: `ACCESS SHARE` accepts any table
+privilege, `ROW SHARE`/`ROW EXCLUSIVE` accept a write privilege
+(`INSERT`, `UPDATE`, `DELETE` or `TRUNCATE`), and the stronger
+modes need `UPDATE`, `DELETE` or `TRUNCATE`.
+
 `REVOKE` follows PostgreSQL's dependency model: the default is
 `RESTRICT` (refused with `2BP01` while another role's grant was made
 using the revoked privilege), `CASCADE` propagates the loss
@@ -3262,9 +3308,17 @@ BACKUP TO 'esuyo-backup-2026-12-14';
 BACKUP TO 'esuyo-backup-2026-12-15' INCREMENTAL FROM 'esuyo-backup-2026-12-14' RATE LIMIT 50;
 ```
 
-It returns one row `(dest, wal_seq, term, files, bytes, source_corrupt)`: the backup
+It returns one row `(dest, wal_seq, term, files, bytes, source_corrupt, manifest_sha256)`: the backup
 is the exact state at that WAL seq, even though writers ran
-throughout. Incremental backups reference unchanged files in their
+throughout. `manifest_sha256` is the SHA-256 of the manifest file —
+record it outside the backup directory; `admin verify` prints the
+recomputed value for comparison, plus `integrity=sha256` (or
+`integrity=legacy_crc_only` with a `VERIFY-LEGACY-CRC-ONLY` notice
+for pre-SHA-256 backups, which still verify and restore but rest on
+CRC32C alone). A destination already in use by another backup —
+from this server or from another process — is refused with a clear
+"already in use" error and touches nothing (a sibling
+`.<dest-name>.backup-lock` file guards it across processes). Incremental backups reference unchanged files in their
 parent instead of copying them; verify/restore resolve the chain
 and refuse a broken one loudly (keep the chain together). With the
 server run under `--archive-wal <dir>`, `admin restore <backup>
@@ -3274,12 +3328,26 @@ commit timestamps, so no timestamp form). `verify --deep` also
 opens a scratch restore and compares per-table row counts and
 content CRCs with the manifest.
 
-`backup` copies then verifies its own copy (sizes + CRC32C manifest);
-`restore` verifies the whole backup before touching the target;
+`backup` copies then verifies its own copy (sizes + CRC32C/SHA-256
+manifest); `restore` verifies the whole backup before touching the
+target and prints `applied_seq=<wal_seq>` for an online/incremental
+backup (the restored tree reports that seq, not 0; offline restores
+print `applied_seq=-` and replay their copied WAL/state on open);
 destinations/targets must not exist, or must be empty directories.
 `verify` is read-only and safe to run any time. A backup killed
-mid-run has no manifest (it is written last) and is refused as
-incomplete. For a whole Raft cluster, back up/restore all nodes
+mid-run publishes nothing (it is built in a hidden staging
+directory, the manifest written last and fsynced there, and the
+finished tree renamed onto the destination): the destination
+stays absent/empty, never mistaken for a complete backup, and a
+retry to the same destination succeeds without manual cleanup
+(the retry sweeps only its own provenanced, dead-pid staging
+tree — never a directory identified by shape alone). Any
+pre-existing destination tree is refused and left
+byte-identical, including one holding a complete backup, a
+user directory that merely contains a `data/` subdirectory, or
+only a `.lock` file;
+the error tells you to remove it yourself. A symlink
+destination is refused as a symlink, never replaced. For a whole Raft cluster, back up/restore all nodes
 while stopped — restoring one node beside its live original
 duplicates identity/state lineage. To rebuild *one* member of a
 live cluster from an online backup, restore it into that node's

@@ -1026,7 +1026,10 @@ async fn set_show_reset_and_discard() {
         .batch_execute("RESET timezone")
         .await
         .expect("reset tz");
-    let rows = client.query("SHOW timezone", &[]).await.expect("show tz2");
+    let rows = client
+        .query("SHOW timezone", &[])
+        .await
+        .expect("show timezone");
     assert_eq!(rows[0].get::<_, String>(0), "UTC");
     client.batch_execute("DISCARD ALL").await.expect("discard");
     // Limits-batch: application_name now has a registered default
@@ -2928,6 +2931,74 @@ async fn pgwire_binary_copy_date_and_interval() {
         vec![vec![Some("2024-01-15".to_string())]],
         "4-byte PG day count must decode to 2024-01-15"
     );
+
+    handle.shutdown().await;
+}
+
+/// Startup ParameterStatus `is_superuser` reports the login user's
+/// own SUPERUSER attribute (PostgreSQL), SHOW/current_setting agree,
+/// and SET/RESET on the read-only GUC fail with SQLSTATE 55P02.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pgwire_is_superuser_status_show_and_rejected_writes() {
+    let engine = Arc::new(Engine::in_memory());
+    for sql in [
+        "CREATE ROLE wsu LOGIN SUPERUSER PASSWORD 'Str0ng!Passw0rd'",
+        "CREATE ROLE walice LOGIN NOSUPERUSER PASSWORD 'Str0ng!Passw0rd'",
+    ] {
+        engine
+            .execute(sql)
+            .unwrap_or_else(|e| panic!("seed {sql}: {e}"));
+    }
+    let (addr, handle) = start_server(Arc::clone(&engine), AuthMode::Trust, None).await;
+    fn param_status(msgs: &[(u8, Vec<u8>)], name: &str) -> Option<String> {
+        msgs.iter()
+            .filter(|(kind, _)| *kind == b'S')
+            .filter_map(|(_, payload)| {
+                let mut parts = payload.split(|b| *b == 0);
+                let k = parts.next()?;
+                let v = parts.next()?;
+                (String::from_utf8_lossy(k) == name)
+                    .then(|| String::from_utf8_lossy(v).into_owned())
+            })
+            .next_back()
+    }
+    for (user, expect) in [("esuyo", "on"), ("wsu", "on"), ("walice", "off")] {
+        let (_stream, msgs) = raw_connect(addr, user).await;
+        assert_eq!(
+            param_status(&msgs, "is_superuser").as_deref(),
+            Some(expect),
+            "{user} startup ParameterStatus is_superuser: {msgs:?}"
+        );
+    }
+    // SHOW and current_setting agree with the login identity, and
+    // writes to the read-only GUC are rejected with 55P02.
+    let (mut stream, _msgs) = raw_connect(addr, "walice").await;
+    let show = raw_simple(&mut stream, "SHOW is_superuser").await;
+    let row: Vec<Vec<Option<String>>> = show
+        .iter()
+        .filter(|(kind, _)| *kind == b'D')
+        .map(|(_, payload)| decode_text_row(payload))
+        .collect();
+    assert_eq!(row, vec![vec![Some("off".to_string())]], "SHOW: {show:?}");
+    let cs = raw_simple(&mut stream, "SELECT current_setting('is_superuser')").await;
+    let row: Vec<Vec<Option<String>>> = cs
+        .iter()
+        .filter(|(kind, _)| *kind == b'D')
+        .map(|(_, payload)| decode_text_row(payload))
+        .collect();
+    assert_eq!(
+        row,
+        vec![vec![Some("off".to_string())]],
+        "current_setting: {cs:?}"
+    );
+    for sql in ["SET is_superuser = on", "RESET is_superuser"] {
+        let msgs = raw_simple(&mut stream, sql).await;
+        assert_eq!(
+            error_code(&msgs).as_deref(),
+            Some("55P02"),
+            "{sql}: {msgs:?}"
+        );
+    }
 
     handle.shutdown().await;
 }

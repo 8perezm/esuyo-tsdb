@@ -1,9 +1,0 @@
-A early snapshot: n1 meta committed=1 fenced=False fenced_committed=None
-B acked 300 rows: n1 committed=230 fenced=False fenced_committed=None n2 committed=230 fenced=False fenced_committed=None
-C restored stale n1 (committed=1 fenced=False fenced_committed=None); wiped n2 data, kept meta (committed=230 fenced=False fenced_committed=None)
-write on 23610 failed: ReadOnlySqlTransaction
-write on 23612 failed: UndefinedTable
-write acked on n1; n1 count=101 n2 count=101
-UNSAFE_LEADER_SHORT_LOG: stale leader elected, acked rows lost (count << 300)
-RESULT unsafe=True safe=False
-STALE_DONE

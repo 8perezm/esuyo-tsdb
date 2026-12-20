@@ -5049,8 +5049,9 @@ fn preserve_damaged_log(wal_dir: &std::path::Path) -> Result<std::path::PathBuf>
 /// covers the base, and followers behind the base are healed by
 /// snapshot install instead of silently diverging.
 ///
-/// Membership and vote are seeded too (when absent): without them
-/// the restored node can never bootstrap a *new* cluster. Openraft
+/// Membership and vote are seeded too — but ONLY for a bootstrap
+/// from backup, never for a join from backup. Without them the
+/// restored node can never bootstrap a *new* cluster. Openraft
 /// reports a node with any log id as "already initialized", so the
 /// smallest-id bootstrap node's `initialize()` call is skipped —
 /// and a node with no membership is a learner that neither
@@ -5064,6 +5065,25 @@ fn preserve_damaged_log(wal_dir: &std::path::Path) -> Result<std::path::PathBuf>
 /// normal election machinery take over: this node campaigns at
 /// `term + 1`, empty peers grant votes against its longer log,
 /// and snapshot install heals them to the base.
+///
+/// Bootstrap vs join is decided the same way `start_raft_node`
+/// decides who calls `initialize()`: this node is the smallest-id
+/// peer. A restored node with a larger id would be *joining* an
+/// existing cluster instead, and that is refused with a clear
+/// error before anything is mutated (measured):
+/// seeding self-membership (voters = configured peers) and a
+/// self-vote makes it campaign against the live leader and
+/// invent its own configuration, so the leader's `add-node`
+/// fails (`has to forward request to: None, None` — the leader
+/// stepped down); seeding only the fabricated base LogId makes
+/// the leader's backtracking AppendEntries panic openraft's
+/// follower handler (`entries[0] > last_log_id` assertion, the
+/// fabricated `(term, this node, base-1)` lid sorts after the
+/// leader's real entry at that index) and the node never
+/// converges. The data-safe ways to grow or rebuild a cluster
+/// are: a pristine empty node + `add-node` (snapshot install
+/// populates it), or restoring the backup as the smallest-id
+/// node of a *new* cluster (this bootstrap path).
 fn seed_backup_log_base(
     state: &ReplState,
     meta_file: &RaftMetaFile,
@@ -5091,19 +5111,49 @@ fn seed_backup_log_base(
     } else {
         state.term()
     };
+    // Bootstrap-from-backup only: this node is the designated
+    // initializer (smallest peer id, the same test
+    // `start_raft_node` uses for `initialize()`). A restored node
+    // with a larger id would be *joining* an existing cluster —
+    // and that is refused here, before anything is mutated
+    // (measured: seeding a fabricated base LogId
+    // `(term, this node, base-1)` makes the leader's backtracking
+    // AppendEntries violate openraft's follower invariant
+    // (`entries[0] > last_log_id` assertion panics the follower),
+    // while seeding no coverage cannot work either (the leader's
+    // entries at/below the base cannot be appended above the WAL
+    // floor the restored prefix implies, and the leader never
+    // snapshots to a follower that merely conflicts). The honest,
+    // data-safe answers are: grow the cluster with a pristine
+    // empty node (`add-node` + snapshot install populates it), or
+    // bootstrap a *new* cluster from the backup on its
+    // smallest-id node. Refusing at startup — restored tree
+    // untouched — is the clear error the operator needs.
+    let is_bootstrap = peers.keys().next().is_some_and(|min_id| *min_id == raft_id);
+    if !is_bootstrap {
+        return Err(Error::Repl(format!(
+            "restored backup tree (wal_seq {base_seq}, term {term}) with raft id {raft_id} \
+             cannot join an existing Raft cluster as a seeded member: a backup-restored \
+             tree is only seeded when bootstrapping a new cluster on its smallest-id \
+             node. Start this node on an empty data directory and add it with \
+             `admin add-node` (the leader's snapshot install populates it), or bootstrap \
+             a new cluster from this backup on the smallest-id node. The restored tree \
+             was not modified."
+        )));
+    }
     wal.reset_to(base_seq)?;
     let lid = make_log_id(term, raft_id, base_seq - 1);
     // The configured peers are the initial voter set of the new
     // cluster (the same set `initialize(peers_map)` installs on a
     // pristine bootstrap node).
-    let membership_seed = if meta.membership.is_none() && !peers.is_empty() {
+    let membership_seed = if is_bootstrap && meta.membership.is_none() && !peers.is_empty() {
         let voters: BTreeSet<u64> = peers.keys().copied().collect();
         let membership = Membership::new(vec![voters], peers.clone());
         Some(StoredMembership::new(Some(lid), membership))
     } else {
         None
     };
-    let vote_seed = if meta.vote.is_none() && term > 0 {
+    let vote_seed = if is_bootstrap && meta.vote.is_none() && term > 0 {
         Some(Vote::new(term, raft_id))
     } else {
         None
@@ -5123,7 +5173,8 @@ fn seed_backup_log_base(
     })?;
     eprintln!(
         "esuyo-server: raft: seeded log base at wal_seq {base_seq} (term {term}) \
-         from restored backup snapshot base; followers will converge via snapshot install"
+         from restored backup snapshot base (bootstrap-from-backup: membership+vote \
+         seeded); followers will converge via snapshot install"
     );
     Ok(())
 }
@@ -5311,8 +5362,10 @@ pub async fn start_raft_node(
     // election over empty peers, and followers that cannot match
     // the base log id are healed by a snapshot install of the
     // restored tree; new entries append at `wal_seq + 1` on every
-    // node. Works for same-id and fresh-id clusters alike (the
-    // base LogId's node id is this node's configured raft id).
+    // node. Bootstrap only: a non-smallest-id restored node joining
+    // a live cluster is refused inside `seed_backup_log_base`
+    // (see its doc comment); the base LogId's node id
+    // is this node's configured raft id.
     seed_backup_log_base(&state, &meta, cfg.raft_id, &peers_map)?;
     // A single-voter cluster has nobody to heal from: resetting would
     // only discard its log and leave it unable to elect.
@@ -5680,6 +5733,49 @@ mod tests {
         );
         let wal = state.wal().expect("wal attached");
         assert_eq!(wal.next_seq(), 11, "WAL floor must move to the base seq");
+
+        // Join-from-backup: a restored node that is
+        // NOT the smallest peer must be REFUSED clearly, before
+        // any mutation (measured: seeding membership+vote broke
+        // add-node with `has to forward request to: None, None`;
+        // seeding only the fabricated base LogId panics
+        // openraft's follower handler and never converges).
+        let root3 = dir.path().join("data3");
+        prepare(&root3, 10, 10);
+        let (_engine3, state3) = make_engine_and_state(&root3, 4);
+        _engine3.init_replication().expect("init replication 3");
+        let meta3 = RaftMetaFile::open(&state3).expect("meta open 3");
+        let peers4: BTreeMap<u64, BasicNode> = BTreeMap::from([
+            (1, BasicNode::new("127.0.0.1:1")),
+            (2, BasicNode::new("127.0.0.1:2")),
+            (3, BasicNode::new("127.0.0.1:3")),
+            (4, BasicNode::new("127.0.0.1:4")),
+        ]);
+        let err = seed_backup_log_base(&state3, &meta3, 4, &peers4)
+            .expect_err("join-from-backup must be refused clearly");
+        assert!(
+            err.to_string()
+                .contains("cannot join an existing Raft cluster"),
+            "refusal must be actionable: {err}"
+        );
+        assert!(
+            err.to_string().contains("empty data directory"),
+            "refusal must name the supported path: {err}"
+        );
+        let snap3 = meta3.snapshot();
+        assert_eq!(snap3.purged, None, "refused join must not seed coverage");
+        assert_eq!(snap3.snapshot, None, "refused join must not seed coverage");
+        assert_eq!(snap3.committed, None, "refused join must not seed coverage");
+        assert_eq!(
+            snap3.membership, None,
+            "refused join must not seed membership"
+        );
+        assert_eq!(snap3.vote, None, "refused join must not seed a vote");
+        assert_eq!(
+            state3.wal().expect("wal attached 3").next_seq(),
+            1,
+            "refused join must not move the WAL floor"
+        );
 
         // Negative: applied != snapshot base -> untouched.
         let root2 = dir.path().join("data2");
