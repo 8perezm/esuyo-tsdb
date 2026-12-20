@@ -2939,7 +2939,7 @@ switched (non-superuser) session too. Switching to any third
 role still requires superuser. `SET ROLE` is separate and
 unchanged: `RESET ROLE` only drops the assumed role, back to the
 current session user. `DISCARD ALL` goes further: alongside the
-session parameters, prepared statements and subscriptions it
+session parameters and subscriptions it
 clears, it also resets the session identity itself — after
 `DISCARD ALL`, both `session_user` and `current_user` are your
 authenticated login user again, with that user's privileges (this
