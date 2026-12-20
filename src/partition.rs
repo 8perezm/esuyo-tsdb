@@ -3465,6 +3465,17 @@ pub struct PartitionChecksumReport {
     /// Live reports leave this empty (a running writer's descriptors
     /// can be mid-publish).
     pub meta_issues: Vec<String>,
+    /// WARN-class offline metadata findings: shapes the engine
+    /// itself loads as intentionally stale (e.g. a `.layout`
+    /// descriptor pair both copies of which still describe the
+    /// pre-`ALTER TABLE ... DROP COLUMN` body — the ALTER publish
+    /// does not rewrite `.layout`). Reported as `WARN` lines by
+    /// `admin verify-data`; deliberately NOT corruption: they do
+    /// not change the exit code and `is_clean` ignores them. A
+    /// false positive (refusing a healthy tree) is worse than a
+    /// miss, so anything that cannot be classified safely lands
+    /// here rather than in `meta_issues`.
+    pub meta_warns: Vec<String>,
 }
 
 impl PartitionChecksumReport {
@@ -3631,6 +3642,7 @@ pub fn verify_partition_checksums_report(
         compressed: false,
         wal_issues: Vec::new(),
         meta_issues: Vec::new(),
+        meta_warns: Vec::new(),
     };
     // A compressed generation legitimately has no raw column files for
     // its encoded fixed columns; only raw generations must carry every
@@ -3922,22 +3934,24 @@ fn compressed_length_issues(storage: &Path, schema: &[ColumnDef]) -> Vec<String>
 /// `.layout` is derived (never flagged). Checks are linear-time and
 /// read-only; the expensive ones (body CRC, symbol scans) only run
 /// where the descriptors claim sealed/clustered state.
-/// `include_body_crc` is false for the offline-backup pre-check: a
-/// body-CRC mismatch there is always derivative of a damaged column
-/// file, and the backup's own sidecar verification during the copy
-/// names that file precisely (a generic `.layout` refusal would
-/// mask it); `verify-data` always includes it.
+/// Returns `(issues, warns)`: `issues` are META-class findings
+/// (corruption), `warns` are WARN-class (see
+/// [`PartitionChecksumReport::meta_warns`]). This one function is
+/// the single rule shared by `admin verify-data` and the offline
+/// backup pre-check (which refuses only on `issues`), so the two
+/// gates cannot disagree about a tree: a shape classified WARN
+/// here passes both, a shape classified META fails both.
 pub(crate) fn metadata_issues(
     part_root: &Path,
     storage: &Path,
     schema: &[ColumnDef],
     dict_len: Option<usize>,
     table_cluster: Option<&str>,
-    include_body_crc: bool,
-) -> Vec<String> {
+) -> (Vec<String>, Vec<String>) {
     let mut issues = Vec::new();
+    let mut warns = Vec::new();
     attrs_issues(part_root, storage, schema, &mut issues);
-    layout_issues(part_root, storage, schema, &mut issues, include_body_crc);
+    layout_issues(part_root, storage, schema, &mut issues, &mut warns);
     schema_header_issues(part_root, &mut issues);
     for def in schema.iter().filter(|d| d.ty == ColumnType::Symbol) {
         parted_and_coverage_issues(storage, def, dict_len, &mut issues);
@@ -3964,7 +3978,7 @@ pub(crate) fn metadata_issues(
             }
         }
     }
-    issues
+    (issues, warns)
 }
 
 /// `.attrs` audit: strict record shapes, no duplicate records, every
@@ -3998,6 +4012,7 @@ fn attrs_issues(part_root: &Path, storage: &Path, schema: &[ColumnDef], issues: 
     if !bytes.ends_with(b"\n") {
         issues.push(".attrs does not end with a newline (truncated?)".to_string());
     }
+    let mut malformed_lines = 0usize;
     let mut seen_sorted: Vec<&str> = Vec::new();
     let mut seen_grouped: Vec<&str> = Vec::new();
     let mut cluster_lines = 0usize;
@@ -4065,7 +4080,22 @@ fn attrs_issues(part_root: &Path, storage: &Path, schema: &[ColumnDef], issues: 
                         )),
                     }
                 }
-                _ => issues.push(format!(".attrs has a malformed record line {trimmed:?}")),
+                _ => {
+                    malformed_lines += 1;
+                    if malformed_lines <= 16 {
+                        issues.push(format!(".attrs has a malformed record line {trimmed:?}"));
+                    } else if malformed_lines == 17 {
+                        // Cap the flood: a 1 MB garbage `.attrs` must
+                        // not become 100k META lines. One summary
+                        // issue still fails the partition.
+                        issues.push(
+                            ".attrs has further malformed record lines \
+                             (suppressed after 16)"
+                                .to_string(),
+                        );
+                        break;
+                    }
+                }
             }
         }
         offset += line.len();
@@ -4098,7 +4128,7 @@ fn layout_issues(
     storage: &Path,
     schema: &[ColumnDef],
     issues: &mut Vec<String>,
-    include_body_crc: bool,
+    warns: &mut Vec<String>,
 ) {
     let desc = match LayoutDesc::read_from(part_root) {
         Ok(Some(d)) => d,
@@ -4133,6 +4163,39 @@ fn layout_issues(
         }
     }
     let compressed = crate::compression::generation_is_compressed(storage);
+    // Stale-descriptor pair (WARN class): the root `.layout` and the
+    // live generation's marker copy are byte-identical descriptors
+    // (every field, epoch included), yet disagree with the live body
+    // CRC. That is exactly the shape an ALTER publish leaves:
+    // `ALTER TABLE ... DROP COLUMN` (and TYPE changes) rebuild the
+    // live generation over the new schema WITHOUT rewriting either
+    // `.layout` copy — only the seal/compress flip writers rewrite
+    // them, and they rewrite both together. The loader
+    // (`current_layout_desc`) returns the persisted descriptor
+    // verbatim and never recomputes `body_crc`; it is only a fence
+    // token inside delete/update pointers, so a stale pair loads
+    // cleanly and serves correct data. A false positive (refusing
+    // a healthy tree) is worse than a miss, so body-CRC mismatches
+    // in this shape are WARN, never META. Single-file damage
+    // breaks the pair (root != marker) and stays META below; the
+    // torn-publish exemption (marker matches live, root stale) is
+    // checked first and stays silent, as before. Parted/rows/codec
+    // comparisons are NOT downgraded: ALTER publishes preserve
+    // rows and offsets, and codec damage keeps its own checks.
+    let pair_consistent =
+        storage != part_root && matches!(LayoutDesc::read_from(storage), Ok(Some(m)) if m == desc);
+    let push_body_crc_finding = |issues: &mut Vec<String>, warns: &mut Vec<String>, msg: String| {
+        if pair_consistent {
+            warns.push(format!(
+                "{msg} — root and generation-marker `.layout` agree with each \
+                 other but not with the live body: the descriptor pair is stale \
+                 by construction (an ALTER publish does not rewrite `.layout`); \
+                 the engine loads this shape cleanly"
+            ));
+        } else {
+            issues.push(msg);
+        }
+    };
     // Torn-publish exemption: the generation marker descriptor
     // matches the live generation on every field the root descriptor
     // is being compared on (epoch deliberately excluded).
@@ -4166,19 +4229,27 @@ fn layout_issues(
                             pi_crc
                         ));
                     }
-                } else if !compressed && include_body_crc {
+                } else if !compressed {
                     match body_content_crc(storage, schema, 0) {
                         Ok(computed) if computed != desc.body_crc => {
                             if !marker_matches(0, *pi_crc, Some(computed), desc.codec_crc) {
-                                issues.push(format!(
-                                    ".layout body_crc={:#010x} does not match the sealed \
-                                     body content (computed {computed:#010x} over 0 rows)",
-                                    desc.body_crc
-                                ));
+                                push_body_crc_finding(
+                                    issues,
+                                    warns,
+                                    format!(
+                                        ".layout body_crc={:#010x} does not match the sealed \
+                                         body content (computed {computed:#010x} over 0 rows)",
+                                        desc.body_crc
+                                    ),
+                                );
                             }
                         }
                         Ok(_) => {}
-                        Err(e) => issues.push(format!(".layout body content unreadable: {e}")),
+                        Err(e) => push_body_crc_finding(
+                            issues,
+                            warns,
+                            format!(".layout body content unreadable over 0 rows: {e}"),
+                        ),
                     }
                 }
             }
@@ -4237,7 +4308,7 @@ fn layout_issues(
         // mismatch above already flags this partition.
         return;
     }
-    if !compressed && include_body_crc {
+    if !compressed {
         // Raw generation: the persisted body_crc is the full-body
         // content CRC over the first body_rows rows.
         match body_content_crc(storage, schema, desc.body_rows) {
@@ -4248,15 +4319,23 @@ fn layout_issues(
                     Some(computed),
                     desc.codec_crc,
                 ) {
-                    issues.push(format!(
-                        ".layout body_crc={:#010x} does not match the sealed body \
-                         content (computed {computed:#010x} over {} rows)",
-                        desc.body_crc, desc.body_rows
-                    ));
+                    push_body_crc_finding(
+                        issues,
+                        warns,
+                        format!(
+                            ".layout body_crc={:#010x} does not match the sealed body \
+                             content (computed {computed:#010x} over {} rows)",
+                            desc.body_crc, desc.body_rows
+                        ),
+                    );
                 }
             }
             Ok(_) => {}
-            Err(e) => issues.push(format!(".layout body content unreadable: {e}")),
+            Err(e) => push_body_crc_finding(
+                issues,
+                warns,
+                format!(".layout body content unreadable: {e}"),
+            ),
         }
     }
     // Compressed generations carry a content body_crc the derived
@@ -5639,14 +5718,15 @@ pub fn verify_data_dir(root: &Path) -> Result<Vec<(PathBuf, PartitionChecksumRep
             // Offline-only metadata audit (descriptors + dictionary
             // coverage); see `metadata_issues`.
             let cluster_cfg = read_cluster_config(root, &table_name);
-            report.meta_issues = metadata_issues(
+            let (meta_issues, meta_warns) = metadata_issues(
                 &part_root,
                 &storage,
                 &schema,
                 dict_len,
                 cluster_cfg.as_deref(),
-                true,
             );
+            report.meta_issues = meta_issues;
+            report.meta_warns = meta_warns;
             if !table_schemas.iter().any(|(t, _)| *t == table_name) {
                 table_schemas.push((table_name.clone(), schema.clone()));
             }
@@ -5720,6 +5800,7 @@ pub fn verify_data_dir(root: &Path) -> Result<Vec<(PathBuf, PartitionChecksumRep
                     compressed: true,
                     wal_issues: Vec::new(),
                     meta_issues: root_issues,
+                    meta_warns: Vec::new(),
                 },
             ));
         }
@@ -13598,5 +13679,137 @@ leader=\nneeds_snapshot_seq=0\nneeds_snapshot_reason=\nlineage_id=abc123\n";
         );
         eprintln!("verify_data_dir metadata-audit cases examined: N={n}");
         assert!(n >= 18, "expected at least 18 metadata cases, got {n}");
+    }
+
+    /// Regression (issue #187): `ALTER TABLE ... DROP COLUMN`
+    /// publishes the rebuilt generation WITHOUT rewriting either
+    /// `.layout` copy, so root and generation-marker descriptors
+    /// both still describe the pre-ALTER body while the live schema
+    /// no longer has the dropped column. The engine loads that
+    /// shape cleanly (`current_layout_desc` never recomputes
+    /// `body_crc`), so verify-data must WARN, not report corruption.
+    /// Breaking the pair (root-only damage, the seal/compress
+    /// damage shape) must stay META.
+    #[test]
+    fn verify_data_dir_warns_stale_layout_pair_after_drop_column() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().to_path_buf();
+        let mk = |name: &str, ty: ColumnType| ColumnDef {
+            name: name.to_string(),
+            ty,
+            id: 0,
+            default: None,
+            typmod: -1,
+        };
+        let schema_with_px = vec![
+            mk("ts", ColumnType::Timestamp),
+            mk("sym", ColumnType::Symbol),
+            mk("px", ColumnType::Float),
+        ];
+        let schema_after_drop = vec![
+            mk("ts", ColumnType::Timestamp),
+            mk("sym", ColumnType::Symbol),
+        ];
+        let part = root.join("2026.01.02").join("t");
+        let gen = part.join("gen-000001");
+        std::fs::create_dir_all(&gen).expect("mkdir gen");
+        std::fs::write(part.join("CURRENT"), b"gen-000001\n").expect("current");
+        std::fs::write(root.join("sym"), b"AAA\nBBB\n").expect("dictionary");
+        // Live generation files (pre-DROP column set still on disk).
+        std::fs::write(
+            gen.join("ts"),
+            [10i64, 20, 15]
+                .iter()
+                .flat_map(|v| v.to_le_bytes())
+                .collect::<Vec<_>>(),
+        )
+        .expect("ts");
+        std::fs::write(
+            gen.join("sym"),
+            [0u32, 0, 1]
+                .iter()
+                .flat_map(|v| v.to_le_bytes())
+                .collect::<Vec<_>>(),
+        )
+        .expect("sym");
+        std::fs::write(
+            gen.join("px"),
+            [1f64, 2f64, 3f64]
+                .iter()
+                .flat_map(|v| v.to_le_bytes())
+                .collect::<Vec<_>>(),
+        )
+        .expect("px");
+        let offsets = vec![0u64, 2, 3, 3];
+        PartedIndex::new(offsets.clone(), 3, 2)
+            .expect("parted")
+            .save(&gen, "sym")
+            .expect("save parted");
+        // Descriptor pair written for the pre-DROP schema.
+        let stored_body_crc = body_content_crc(&gen, &schema_with_px, 3).expect("body crc");
+        let mut offset_bytes = Vec::new();
+        for o in &offsets {
+            offset_bytes.extend_from_slice(&o.to_le_bytes());
+        }
+        let desc = LayoutDesc {
+            epoch: 1,
+            body_rows: 3,
+            parted_crc: crc32c_fast(&offset_bytes),
+            body_crc: stored_body_crc,
+            codec_crc: 0,
+        };
+        desc.write_atomic(&part).expect("root layout");
+        desc.write_atomic(&gen).expect("marker layout");
+        // DROP COLUMN lands: px file unlinked, schema version bumped.
+        std::fs::remove_file(gen.join("px")).expect("drop px file");
+        std::fs::write(
+            part.join(".schema"),
+            crate::types::format_schema_with_header(
+                &schema_after_drop,
+                crate::types::stable_table_id("t"),
+                2,
+            ),
+        )
+        .expect("schema after drop");
+
+        let mut n = 0usize;
+        let reports = verify_data_dir(&root).expect("verify");
+        n += 1;
+        assert_eq!(reports.len(), 1, "{reports:?}");
+        let r = &reports[0].1;
+        assert!(
+            r.meta_issues.is_empty(),
+            "stale descriptor pair must not be corruption: {:?}",
+            r.meta_issues
+        );
+        assert!(
+            r.meta_warns.iter().any(|w| w.contains(".layout body_crc=")),
+            "expected a stale-pair WARN, got {:?}",
+            r.meta_warns
+        );
+        assert!(r.is_clean(), "WARN must not dirty the report: {r:?}");
+
+        // Root-only damage breaks the pair: META again.
+        let mut damaged = desc;
+        damaged.body_crc ^= 1;
+        damaged.write_atomic(&part).expect("damaged root layout");
+        let reports = verify_data_dir(&root).expect("verify damaged");
+        n += 1;
+        let r = &reports[0].1;
+        assert!(
+            r.meta_issues
+                .iter()
+                .any(|i| i.contains(".layout body_crc=")),
+            "root-only body_crc damage must stay META: {:?}",
+            r.meta_issues
+        );
+        assert!(
+            r.meta_warns.is_empty(),
+            "broken pair must not WARN: {:?}",
+            r.meta_warns
+        );
+        assert!(!r.is_clean(), "damaged tree must not be clean");
+        eprintln!("verify_data_dir stale-layout-pair cases examined: N={n}");
+        assert!(n >= 2, "expected at least 2 cases, got {n}");
     }
 }

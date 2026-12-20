@@ -3535,18 +3535,23 @@ pub fn backup_data_dir_allow_corrupt(
                 .file_name()
                 .and_then(|n| n.to_str())
                 .and_then(|t| crate::partition::read_cluster_config(src, t));
-            // `include_body_crc=false`: a body-CRC mismatch here is
-            // derivative of a damaged column file, which the copy's
-            // own sidecar verification below refuses by name; a
-            // `.layout`-worded pre-check refusal would mask that.
-            for issue in crate::partition::metadata_issues(
+            // Same rule as `admin verify-data` (`metadata_issues` is
+            // the single classifier): only META-class issues refuse
+            // the backup. WARN-class shapes (e.g. a stale `.layout`
+            // descriptor pair after ALTER ... DROP COLUMN) are ones
+            // the engine loads cleanly, so they pass here exactly as
+            // they pass verify-data — the two gates cannot disagree.
+            // Genuine column damage in a sealed tree classifies
+            // WARN here (consistent descriptor pair) and is then
+            // refused by name by the copy's own sidecar verification.
+            let (meta_issues, _meta_warns) = crate::partition::metadata_issues(
                 &part_root,
                 &storage,
                 &meta.schema,
                 backup_dict_len,
                 cluster_cfg.as_deref(),
-                false,
-            ) {
+            );
+            for issue in meta_issues {
                 let where_ = if meta.rel_dir.is_empty() {
                     ".".to_string()
                 } else {

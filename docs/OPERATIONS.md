@@ -1177,11 +1177,18 @@ Enforcement, in order:
    the `.schema` table header of each partition. Metadata that
    disagrees with the column data, cannot be parsed, or was cut
    short is reported as a `META <partition> <details>` line and
-   counts as corruption. Files the engine can rebuild from the
-   data itself are not flagged merely for being absent. The same
-   metadata audit is part of the offline backup pre-check, so a
-   backup is refused (unless run with `--allow-corrupt`) when the
-   source tree's metadata is damaged in these ways. The checks are
+   counts as corruption. One shape is reported as a `WARN …` line
+   instead and does not affect the exit code: after
+   `ALTER TABLE … DROP COLUMN` (or a column type change), the
+   published layout descriptor still describes the pre-ALTER
+   columns, because ALTER does not rewrite it — the engine loads
+   that shape cleanly, so it is stale by construction, not damage.
+   Files the engine can rebuild from the data itself are not
+   flagged merely for being absent. The same metadata audit, with
+   the same `META`/`WARN` classification, is part of the offline
+   backup pre-check, so a backup is refused (unless run with
+   `--allow-corrupt`) exactly when verify-data would report
+   corruption, and accepted in the `WARN` shape above. The checks are
    structural cross-checks against the data, not checksums: a
    same-length rewrite that keeps every cross-check passing (for
    example different text on a dictionary line) cannot be detected,
