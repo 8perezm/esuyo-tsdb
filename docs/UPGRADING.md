@@ -170,6 +170,19 @@ restore a backup only with the build that wrote it or a newer one
 that accepts its version. (`BACKUP TO` is a node-local admin
 statement and is not logged or replicated.)
 
+## Embedded library users (`esuyo_tsdb` as a crate)
+
+`EngineOptions` gained a public field, `sync_on_commit` (default `true`:
+every acknowledged write is on stable storage). Code that builds
+`EngineOptions` with an exhaustive struct literal no longer compiles
+(`missing field sync_on_commit`). Build it from the default instead:
+`EngineOptions { sync_on_commit: false, ..Default::default() }`.
+New fields can be added the same way in later builds, so prefer
+`..Default::default()` always. Single-row `INSERT` through the library is
+slower with the safe default (one flush per statement); batch with
+multi-row `INSERT`/`COPY`, or set `sync_on_commit` to `false` for bulk
+loads and call `Engine::sync()` before relying on the data.
+
 ## Checking an upgrade yourself
 
 After a stop-all upgrade, before resuming writes:

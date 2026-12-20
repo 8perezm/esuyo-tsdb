@@ -407,6 +407,12 @@ pub enum Error {
     /// (`active_sql_transaction`), as in PostgreSQL.
     #[error("{0}")]
     InExplicitTransaction(String),
+    /// A statement that can only run inside a transaction block was
+    /// issued outside one (currently `LOCK TABLE`). Surfaced over
+    /// PostgreSQL as SQLSTATE `25P01`
+    /// (`no_active_sql_transaction`), as in PostgreSQL.
+    #[error("{0}")]
+    NoActiveTransaction(String),
     /// User-controlled nesting/chaining exceeded the explicit stack
     /// depth bound (UNION legs, expression nesting, parentheses,
     /// CASE/function nesting, join chains, ...). Raised *before* any
