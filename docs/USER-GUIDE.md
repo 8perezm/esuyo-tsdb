@@ -823,7 +823,12 @@ PostgreSQL-compatible details and deviations:
   column (the serial default calls the same allocator). Calling it before
   any `nextval` on that sequence errors `55000` ("currval of sequence ...
   is not yet defined in this session"). `setval` deliberately does **not**
-  change `currval`, matching PostgreSQL.
+  change `currval`, matching PostgreSQL. `lastval()` returns the most
+  recent value this session obtained from any sequence and errors
+  `55000` when there is none. `DISCARD ALL` and `DISCARD SEQUENCES`
+  clear this session state, so `currval('...')` and `lastval()` error
+  `55000` afterwards until the next `nextval` (the sequences' values
+  themselves continue where they left off).
 - `setval` defaults to `is_called = true`; pass `false` to make the value
   itself be handed out next. Values outside the sequence's integer width
   error `22003`.
@@ -2939,7 +2944,9 @@ switched (non-superuser) session too. Switching to any third
 role still requires superuser. `SET ROLE` is separate and
 unchanged: `RESET ROLE` only drops the assumed role, back to the
 current session user. `DISCARD ALL` goes further: alongside the
-session parameters and subscriptions it
+session parameters, subscriptions, prepared statements (named and
+unnamed) and sequence state (`currval`/`lastval` become undefined
+again, as after `DISCARD SEQUENCES`) it
 clears, it also resets the session identity itself — after
 `DISCARD ALL`, both `session_user` and `current_user` are your
 authenticated login user again, with that user's privileges (this

@@ -78,7 +78,7 @@ pub(crate) fn rewrite_plan_only(stmt: &mut sast::Statement) -> Result<()> {
             .is_some_and(|ident| {
                 matches!(
                     ident.value.to_ascii_lowercase().as_str(),
-                    "nextval" | "currval" | "setval"
+                    "nextval" | "currval" | "setval" | "lastval"
                 )
             });
         if is_sequence {
@@ -119,7 +119,7 @@ impl Visitor<'_> {
             Some(ident) => ident.value.to_ascii_lowercase(),
             None => return Ok(()),
         };
-        if !matches!(name.as_str(), "nextval" | "currval" | "setval") {
+        if !matches!(name.as_str(), "nextval" | "currval" | "setval" | "lastval") {
             return Ok(());
         }
         let args: Vec<&sast::Expr> = match &f.args {
@@ -147,7 +147,7 @@ impl Visitor<'_> {
         };
         // A call is replaced by one value before the statement runs, which
         // would hand the same number to every row.
-        if self.per_row && name != "currval" {
+        if self.per_row && name != "currval" && name != "lastval" {
             return Err(Error::Unsupported(format!(
                 "{name} in a query with a FROM clause is not supported yet"
             )));
@@ -170,8 +170,38 @@ impl Visitor<'_> {
                 }
                 let (seq_id, _, def) = resolve_full(self.engine, args[0])?;
                 self.check_seq_priv(&def, "currval")?;
-                let raw = self.engine.sequences().currval(seq_id, self.session_id)?;
+                let raw = match self.engine.sequences().currval(seq_id, self.session_id) {
+                    Ok(v) => v,
+                    Err(Error::SeqUndefined(_)) => {
+                        // PostgreSQL names the sequence (quoted) in the
+                        // 55000 message; the allocator only knows its id.
+                        let display = literal_string(args[0])
+                            .map(|raw_name| {
+                                raw_name
+                                    .trim()
+                                    .rsplit('.')
+                                    .next()
+                                    .unwrap_or(&raw_name)
+                                    .trim_matches('"')
+                                    .to_ascii_lowercase()
+                            })
+                            .unwrap_or_else(|| format!("sequence_{seq_id}"));
+                        return Err(Error::SeqUndefined(format!("\"{display}\"")));
+                    }
+                    Err(e) => return Err(e),
+                };
                 display_value(raw, &def)
+            }
+            "lastval" => {
+                if !args.is_empty() {
+                    return Err(type_error_count("lastval", 0, args.len()));
+                }
+                let (seq_id, raw) = self
+                    .engine
+                    .sequences()
+                    .session_lastval(self.session_id)
+                    .ok_or(Error::LastvalUndefined)?;
+                display_value(raw, &def_for_id(self.engine, seq_id))
             }
             "setval" => {
                 if !(2..=3).contains(&args.len()) {
@@ -406,6 +436,13 @@ fn resolve_full(
 /// and width (DEFAULT `nextval('<seq>')` classification in plan.rs).
 pub(crate) fn resolve(engine: &Engine, expr: &sast::Expr) -> Result<(u64, ColumnType)> {
     resolve_full(engine, expr).map(|(id, ty, _)| (id, ty))
+}
+
+/// Standalone-sequence definition by numeric id (for `lastval`'s
+/// display mapping); `None` for serial-column sequences (unit step).
+fn def_for_id(engine: &Engine, seq_id: u64) -> Option<crate::sql::roles::SequenceDef> {
+    let cat = engine.roles_snapshot_arc();
+    cat.sequences.values().find(|d| d.id == seq_id).cloned()
 }
 
 fn type_for_id(engine: &Engine, id: u64) -> ColumnType {
