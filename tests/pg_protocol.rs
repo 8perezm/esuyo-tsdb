@@ -1365,6 +1365,172 @@ async fn discard_all_resets_role_identity() {
     handle.shutdown().await;
 }
 
+/// #167: `DISCARD ALL` deallocates every named prepared statement
+/// on the connection (a later Bind fails 26000, as PostgreSQL),
+/// clears the session's `currval`/`lastval` state (55000 until the
+/// next `nextval`), and `DEALLOCATE ALL` / `DEALLOCATE <name>` /
+/// `DISCARD SEQUENCES` do the same for their slice. Another
+/// connection's statements and sequence state are untouched, and a
+/// statement parsed *after* the discard works (negative controls).
+/// Raw extended protocol: real clients re-prepare silently and
+/// would hide a surviving statement.
+#[tokio::test(flavor = "multi_thread")]
+async fn discard_all_deallocates_statements_and_clears_currval() {
+    let engine = seeded_engine();
+    engine
+        .execute("CREATE TABLE seq167 (ts TIMESTAMP, id SERIAL, note TEXT)")
+        .expect("create seq167");
+    let (addr, handle) = start_server(engine, AuthMode::Trust, None).await;
+    let (mut a, _) = raw_connect(addr, "esuyo").await;
+    let (mut b, _) = raw_connect(addr, "esuyo").await;
+
+    async fn ext(stream: &mut TcpStream, frames: Vec<Vec<u8>>) -> Vec<(u8, Vec<u8>)> {
+        let mut blob = Vec::new();
+        for f in &frames {
+            blob.extend_from_slice(f);
+        }
+        stream.write_all(&blob).await.expect("write ext");
+        read_until_ready(stream).await
+    }
+    fn first_row(msgs: &[(u8, Vec<u8>)]) -> Vec<Option<String>> {
+        msgs.iter()
+            .find(|(k, _)| *k == b'D')
+            .map(|(_, p)| decode_text_row(p))
+            .unwrap_or_default()
+    }
+    fn err_text(msgs: &[(u8, Vec<u8>)]) -> String {
+        msgs.iter()
+            .find(|(k, _)| *k == b'E')
+            .map(|(_, p)| parse_fields(p).get(&b'M').cloned().unwrap_or_default())
+            .unwrap_or_default()
+    }
+    async fn bind_exec(stream: &mut TcpStream, stmt: &str) -> Vec<(u8, Vec<u8>)> {
+        ext(
+            stream,
+            vec![
+                bind_msg("", stmt, &[], &[], &[]),
+                execute_msg("", 0),
+                sync_msg(),
+            ],
+        )
+        .await
+    }
+    async fn parse_named(stream: &mut TcpStream, name: &str, sql: &str) -> Vec<(u8, Vec<u8>)> {
+        ext(stream, vec![parse_msg(name, sql, &[]), sync_msg()]).await
+    }
+    async fn simple_ok(stream: &mut TcpStream, sql: &str) {
+        let msgs = raw_simple(stream, sql).await;
+        assert_eq!(error_code(&msgs), None, "{sql}: {}", err_text(&msgs));
+    }
+    async fn simple_row(stream: &mut TcpStream, sql: &str) -> Vec<Option<String>> {
+        let msgs = raw_simple(stream, sql).await;
+        assert_eq!(error_code(&msgs), None, "{sql}: {}", err_text(&msgs));
+        first_row(&msgs)
+    }
+    async fn simple_err(stream: &mut TcpStream, sql: &str) -> (Option<String>, String) {
+        let msgs = raw_simple(stream, sql).await;
+        (error_code(&msgs), err_text(&msgs))
+    }
+
+    // Both connections prepare a named statement and advance the
+    // sequence, so we can prove A's discard leaves B untouched.
+    for (stream, name) in [(&mut a, "sa167"), (&mut b, "sb167")] {
+        let msgs = parse_named(stream, name, "SELECT 7").await;
+        assert_eq!(error_code(&msgs), None, "parse {name}");
+        let msgs = bind_exec(stream, name).await;
+        assert_eq!(first_row(&msgs)[0].as_deref(), Some("7"));
+        assert!(simple_row(stream, "SELECT nextval('seq167_id_seq')").await[0].is_some());
+    }
+    let b_currval = simple_row(&mut b, "SELECT currval('seq167_id_seq')").await;
+    let b_lastval = simple_row(&mut b, "SELECT lastval()").await;
+    assert!(b_currval[0].is_some() && b_lastval[0].is_some());
+
+    // DISCARD ALL on A: named statement gone (26000), currval and
+    // lastval undefined (55000 with PostgreSQL's texts).
+    simple_ok(&mut a, "DISCARD ALL").await;
+    let msgs = bind_exec(&mut a, "sa167").await;
+    assert_eq!(error_code(&msgs).as_deref(), Some("26000"));
+    assert_eq!(
+        err_text(&msgs),
+        "prepared statement \"sa167\" does not exist"
+    );
+    let (code, text) = simple_err(&mut a, "SELECT currval('seq167_id_seq')").await;
+    assert_eq!(code.as_deref(), Some("55000"));
+    assert_eq!(
+        text,
+        "currval of sequence \"seq167_id_seq\" is not yet defined in this session"
+    );
+    let (code, text) = simple_err(&mut a, "SELECT lastval()").await;
+    assert_eq!(code.as_deref(), Some("55000"));
+    assert_eq!(text, "lastval is not yet defined in this session");
+
+    // Negative control 1: B's statement and sequence state survive.
+    let msgs = bind_exec(&mut b, "sb167").await;
+    assert_eq!(error_code(&msgs), None, "B statement must survive");
+    assert_eq!(first_row(&msgs)[0].as_deref(), Some("7"));
+    assert_eq!(
+        simple_row(&mut b, "SELECT currval('seq167_id_seq')").await,
+        b_currval
+    );
+    assert_eq!(simple_row(&mut b, "SELECT lastval()").await, b_lastval);
+
+    // Negative control 2: A's sequence continues (not reset), a
+    // statement parsed after the discard works.
+    let v_after: i64 = simple_row(&mut a, "SELECT nextval('seq167_id_seq')").await[0]
+        .as_deref()
+        .unwrap()
+        .parse()
+        .expect("nextval after discard");
+    let v_before: i64 = b_currval[0].as_deref().unwrap().parse().expect("b currval");
+    assert!(
+        v_after > v_before,
+        "sequence continues: {v_after} > {v_before}"
+    );
+    assert_eq!(
+        simple_row(&mut a, "SELECT currval('seq167_id_seq')").await[0]
+            .as_deref()
+            .unwrap()
+            .parse::<i64>()
+            .unwrap(),
+        v_after
+    );
+    let msgs = parse_named(&mut a, "sa167", "SELECT 8").await;
+    assert_eq!(error_code(&msgs), None);
+    let msgs = bind_exec(&mut a, "sa167").await;
+    assert_eq!(first_row(&msgs)[0].as_deref(), Some("8"));
+
+    // DEALLOCATE ALL removes it again; DEALLOCATE <name> likewise;
+    // DEALLOCATE of a missing name is 26000 (PostgreSQL), not a no-op.
+    simple_ok(&mut a, "DEALLOCATE ALL").await;
+    let msgs = bind_exec(&mut a, "sa167").await;
+    assert_eq!(error_code(&msgs).as_deref(), Some("26000"));
+    let msgs = parse_named(&mut a, "sa167", "SELECT 9").await;
+    assert_eq!(error_code(&msgs), None);
+    simple_ok(&mut a, "DEALLOCATE sa167").await;
+    let msgs = bind_exec(&mut a, "sa167").await;
+    assert_eq!(error_code(&msgs).as_deref(), Some("26000"));
+    let (code, text) = simple_err(&mut a, "DEALLOCATE nosuch167").await;
+    assert_eq!(code.as_deref(), Some("26000"));
+    assert_eq!(text, "prepared statement \"nosuch167\" does not exist");
+
+    // DISCARD SEQUENCES clears only the sequence session state.
+    simple_ok(&mut a, "DISCARD SEQUENCES").await;
+    let (code, _) = simple_err(&mut a, "SELECT lastval()").await;
+    assert_eq!(code.as_deref(), Some("55000"));
+    simple_ok(&mut a, "SELECT nextval('seq167_id_seq')").await;
+
+    // The unnamed statement is deallocated by DISCARD ALL too.
+    let msgs = parse_named(&mut a, "", "SELECT 10").await;
+    assert_eq!(error_code(&msgs), None);
+    let msgs = bind_exec(&mut a, "").await;
+    assert_eq!(first_row(&msgs)[0].as_deref(), Some("10"));
+    simple_ok(&mut a, "DISCARD ALL").await;
+    let msgs = bind_exec(&mut a, "").await;
+    assert_eq!(error_code(&msgs).as_deref(), Some("26000"));
+
+    handle.shutdown().await;
+}
+
 /// Transaction-boundary reconciliation of the frozen
 /// `is_superuser` GUC: BEGIN / savepoint / SET LOCAL snapshots
 /// restore users AND the GUC triple verbatim — a mid-transaction

@@ -2278,6 +2278,35 @@ async fn close_deallocate_discard_reprepare_no_e26000() {
     raw_set_consistency(&mut raw, "leader").await;
     raw_bind_count(&mut raw, "s1", "1").await;
 
+    // #167: DISCARD ALL through the gateway also clears the
+    // backend session's currval/lastval state (the gateway forwards
+    // the reset to the pinned backend connection).
+    let msgs = raw
+        .roundtrip(&[query_frame(
+            "CREATE TABLE ev167 (ts TIMESTAMP, id SERIAL, note TEXT)",
+        )])
+        .await;
+    assert!(error_code(&msgs).is_none(), "create ev167: {msgs:?}");
+    let msgs = raw
+        .roundtrip(&[query_frame("SELECT nextval('ev167_id_seq')")])
+        .await;
+    assert!(error_code(&msgs).is_none(), "nextval: {msgs:?}");
+    let msgs = raw
+        .roundtrip(&[query_frame("SELECT currval('ev167_id_seq'), lastval()")])
+        .await;
+    assert!(error_code(&msgs).is_none(), "currval/lastval: {msgs:?}");
+    let msgs = raw.roundtrip(&[query_frame("DISCARD ALL")]).await;
+    assert!(
+        error_code(&msgs).is_none(),
+        "discard all (currval): {msgs:?}"
+    );
+    let msgs = raw
+        .roundtrip(&[query_frame("SELECT currval('ev167_id_seq')")])
+        .await;
+    assert_eq!(error_code(&msgs).as_deref(), Some("55000"), "{msgs:?}");
+    let msgs = raw.roundtrip(&[query_frame("SELECT lastval()")]).await;
+    assert_eq!(error_code(&msgs).as_deref(), Some("55000"), "{msgs:?}");
+
     gw.shutdown().await;
     cluster.proxy.shutdown().await;
 }
