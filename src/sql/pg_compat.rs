@@ -5882,8 +5882,13 @@ fn rewrite_expr(
     // pgjdbc getTypeInfo shape:
     //  ... AND (t.typrelid = 0 OR (SELECT c.relkind = 'c'
     //        FROM pg_catalog.pg_class c WHERE c.oid = t.typrelid))
-    // Correlated scalar subqueries are unsupported by the planner. Every
-    // row of our virtual pg_type has typrelid = 0 (base types only, no
+    // Correlated scalar subqueries in general are supported: the TVF
+    // pass decorrelates equality-correlated scalar/EXISTS/IN/ANY/ALL
+    // subqueries (mixed comparisons via per-key summaries), and shapes
+    // outside that set are refused with 0A000. This pg_class shape is
+    // the exception that remains: it would correlate against the
+    // virtual catalog, which has no pg_class rows to join. Every row
+    // of our virtual pg_type has typrelid = 0 (base types only, no
     // composites), so the subquery arm is never the deciding one; answer
     // `false` and let the `typrelid = 0` arm carry the predicate.
     if let sast::Expr::Subquery(q) = expr {
