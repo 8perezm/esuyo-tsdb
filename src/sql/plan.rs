@@ -635,6 +635,12 @@ pub struct UnionPlan {
     pub right: Box<QueryPlan>,
     /// `true` for `UNION ALL` (keep duplicates).
     pub all: bool,
+    /// `Some(name)` when this union is the body of a `WITH RECURSIVE`
+    /// CTE: `left` is the non-recursive term and `right` the recursive
+    /// term, whose self-reference (a `CteRef` to `name`, planned
+    /// against `left`'s schema) the executor rebinds to the working
+    /// table on every iteration. `None` for an ordinary union.
+    pub recursive_name: Option<String>,
     /// Unified output types (one per output column).
     pub output_types: Vec<SqlType>,
     /// `ORDER BY` over the whole union (columns index the output).
@@ -770,6 +776,9 @@ pub enum SourcePlan {
         alias: Option<String>,
         /// Optional column-alias renames from `alias(c1, c2,...)`.
         column_aliases: Vec<String>,
+        /// `TABLESAMPLE` clause, when given. Sampled scans always
+        /// take the general source path (never the legacy fast path).
+        sample: Option<TableSamplePlan>,
     },
     /// A derived table `(SELECT...) [AS] alias`.
     Derived {
@@ -967,6 +976,20 @@ pub struct SamplePlan {
     pub key_cols: Vec<usize>,
 }
 
+/// One `TABLESAMPLE` clause, resolved: the sampling method
+/// (`SYSTEM` = block sampling, `BERNOULLI` = per-row), the percentage
+/// (0–100), and the `REPEATABLE` seed when given (`None` = a fresh
+/// random seed per scan).
+#[derive(Debug, Clone, PartialEq)]
+pub struct TableSamplePlan {
+    /// `true` for `SYSTEM`, `false` for `BERNOULLI`.
+    pub system: bool,
+    /// Sample percentage, 0.0–100.0 (validated at plan time).
+    pub percent: f64,
+    /// `REPEATABLE(seed)` value when given.
+    pub seed: Option<f64>,
+}
+
 /// One `LATEST ON... [PARTITION BY...]` clause, resolved.
 #[derive(Debug, Clone, PartialEq)]
 pub struct LatestPlan {
@@ -1101,6 +1124,10 @@ pub struct WindowDef {
     pub func: WindowFunc,
     /// Value argument (`None` for row_number/rank/dense_rank/count(*)).
     pub arg: Option<Expr>,
+    /// Second value argument for the two-operand aggregates used as
+    /// window functions (`corr(y, x)`, `covar_pop/samp`, `regr_*`), in
+    /// the same order the user wrote them (`arg` is the first operand).
+    pub arg2: Option<Expr>,
     /// `count(*)` form.
     pub star: bool,
     /// Lag/lead offset (rows).
@@ -3578,6 +3605,7 @@ pub(crate) fn plan_expr_over_columns(
         aggregates: &mut aggregates,
         windows: &mut windows,
         allow_window: false,
+        in_agg_arg: false,
         named_windows: &[],
     };
     planner.plan(ast, false)
@@ -6424,6 +6452,7 @@ fn validate_alter_expr_mode(
         aggregates: &mut aggregates,
         windows: &mut windows,
         allow_window: allow_agg_window,
+        in_agg_arg: false,
         named_windows: &[],
     };
     let planned = planner.plan(ast, allow_agg_window)?;
@@ -7010,6 +7039,7 @@ fn plan_on_conflict(
                         aggregates: &mut aggregates,
                         windows: &mut windows,
                         allow_window: false,
+                        in_agg_arg: false,
                     };
                     let planned = planner.plan(&rewritten, false)?;
                     if !aggregates.is_empty() || !windows.is_empty() {
@@ -7040,6 +7070,7 @@ fn plan_on_conflict(
                         aggregates: &mut aggregates,
                         windows: &mut windows,
                         allow_window: false,
+                        in_agg_arg: false,
                     };
                     let planned = planner.plan(&rewritten, false)?;
                     if !aggregates.is_empty() || !windows.is_empty() {
@@ -7258,6 +7289,7 @@ fn plan_returning_items(
                     aggregates: &mut aggregates,
                     windows: &mut windows,
                     allow_window: false,
+                    in_agg_arg: false,
                     named_windows: &[],
                 };
                 let planned = planner.plan(ast, false)?;
@@ -7278,6 +7310,7 @@ fn plan_returning_items(
                     aggregates: &mut aggregates,
                     windows: &mut windows,
                     allow_window: false,
+                    in_agg_arg: false,
                     named_windows: &[],
                 };
                 let planned = planner.plan(expr, false)?;
@@ -7514,6 +7547,7 @@ fn plan_delete(engine: &crate::Engine, del: &sast::Delete, ctx: &PlanCtx) -> Res
                 aggregates: &mut aggregates,
                 windows: &mut windows,
                 allow_window: false,
+                in_agg_arg: false,
                 named_windows: &[],
             };
             let planned = planner.plan(ast, false)?;
@@ -7728,6 +7762,7 @@ fn plan_update(engine: &crate::Engine, upd: &sast::Update, ctx: &PlanCtx) -> Res
                 aggregates: &mut aggregates,
                 windows: &mut windows,
                 allow_window: false,
+                in_agg_arg: false,
                 named_windows: &[],
             };
             let planned = planner.plan(&assignment.value, false)?;
@@ -7758,6 +7793,7 @@ fn plan_update(engine: &crate::Engine, upd: &sast::Update, ctx: &PlanCtx) -> Res
                 aggregates: &mut aggregates,
                 windows: &mut windows,
                 allow_window: false,
+                in_agg_arg: false,
                 named_windows: &[],
             };
             let planned = planner.plan(ast, false)?;
@@ -7915,6 +7951,7 @@ fn plan_combined_expr(
         aggregates: &mut aggregates,
         windows: &mut windows,
         allow_window: false,
+        in_agg_arg: false,
     };
     let planned = planner.plan(ast, false)?;
     if !aggregates.is_empty() || !windows.is_empty() {
@@ -8153,6 +8190,7 @@ fn plan_value_expr(engine: &crate::Engine, ast: &AstExpr, ctx: &PlanCtx) -> Resu
         aggregates: &mut aggregates,
         windows: &mut windows,
         allow_window: false,
+        in_agg_arg: false,
         named_windows: &[],
     };
     planner.plan(ast, false)
@@ -8236,15 +8274,11 @@ fn plan_query(engine: &crate::Engine, query: &sast::Query, ctx: &PlanCtx) -> Res
     }
     let mut owned_ctx;
     let ctx = if let Some(with) = &query.with {
-        if with.recursive {
-            return unsupported("WITH RECURSIVE");
-        }
         owned_ctx = ctx.clone();
         for cte in &with.cte_tables {
             if cte.from.is_some() {
                 return unsupported("CTE ... FROM clause");
             }
-            let body = plan_query(engine, &cte.query, &owned_ctx)?;
             let name = norm_ident(&cte.alias.name);
             let cols: Vec<String> = cte
                 .alias
@@ -8252,6 +8286,22 @@ fn plan_query(engine: &crate::Engine, query: &sast::Query, ctx: &PlanCtx) -> Res
                 .iter()
                 .map(|c| norm_ident(&c.name))
                 .collect();
+            // A `WITH RECURSIVE` entry whose body references its own
+            // name is a recursive CTE (planned by `plan_recursive_cte`
+            // as an iterating union); any other entry — including
+            // non-recursive entries of a `WITH RECURSIVE` list — plans
+            // exactly as a plain CTE. A name already bound by an
+            // earlier CTE shadows nothing here: PostgreSQL would
+            // refuse the duplicate definition, and the lookup below
+            // keeps the first binding, as before.
+            let is_recursive_cte = with.recursive
+                && !owned_ctx.ctes.iter().any(|(n, _, _)| n == &name)
+                && query_ast_references_table(&cte.query, &name);
+            let body = if is_recursive_cte {
+                plan_recursive_cte(engine, &cte.query, &owned_ctx, &name, &cols)?
+            } else {
+                plan_query(engine, &cte.query, &owned_ctx)?
+            };
             owned_ctx.ctes.push((name, body, cols));
         }
         &owned_ctx
@@ -8269,6 +8319,351 @@ fn plan_query(engine: &crate::Engine, query: &sast::Query, ctx: &PlanCtx) -> Res
         attach_lock_specs(&mut qp, lock_specs)?;
     }
     Ok(qp)
+}
+
+/// Whether `q` mentions the relation `name` in any FROM position
+/// (directly, through derived tables, or through joins). Used to
+/// recognise the recursive entry of a `WITH RECURSIVE` list and to
+/// refuse self-references in non-recursive terms with PostgreSQL's
+/// 42P19. References hidden inside scalar subqueries in expressions
+/// are not walked: planning those without the self binding fails or
+/// binds an unrelated relation first, as before.
+fn query_ast_references_table(q: &sast::Query, name: &str) -> bool {
+    if let Some(with) = &q.with {
+        for cte in &with.cte_tables {
+            if query_ast_references_table(&cte.query, name) {
+                return true;
+            }
+        }
+    }
+    set_expr_ast_references_table(&q.body, name)
+}
+
+fn set_expr_ast_references_table(e: &sast::SetExpr, name: &str) -> bool {
+    match e {
+        sast::SetExpr::Select(select) => select
+            .from
+            .iter()
+            .any(|t| table_with_joins_ast_references_table(t, name)),
+        sast::SetExpr::Query(inner) => query_ast_references_table(inner, name),
+        sast::SetExpr::SetOperation { left, right, .. } => {
+            set_expr_ast_references_table(left, name) || set_expr_ast_references_table(right, name)
+        }
+        _ => false,
+    }
+}
+
+fn table_with_joins_ast_references_table(t: &sast::TableWithJoins, name: &str) -> bool {
+    table_factor_ast_references_table(&t.relation, name)
+        || t.joins
+            .iter()
+            .any(|j| table_factor_ast_references_table(&j.relation, name))
+}
+
+/// Count FROM-position references to `name` in one set expression
+/// (see [`query_ast_references_table`]).
+fn count_table_refs_set_expr(e: &sast::SetExpr, name: &str) -> usize {
+    match e {
+        sast::SetExpr::Select(select) => select
+            .from
+            .iter()
+            .map(|t| count_table_refs_table_with_joins(t, name))
+            .sum(),
+        sast::SetExpr::Query(inner) => {
+            let mut n = inner
+                .with
+                .as_ref()
+                .map(|w| {
+                    w.cte_tables
+                        .iter()
+                        .map(|c| count_table_refs_set_expr(&c.query.body, name))
+                        .sum::<usize>()
+                })
+                .unwrap_or(0);
+            n += count_table_refs_set_expr(&inner.body, name);
+            n
+        }
+        sast::SetExpr::SetOperation { left, right, .. } => {
+            count_table_refs_set_expr(left, name) + count_table_refs_set_expr(right, name)
+        }
+        _ => 0,
+    }
+}
+
+fn count_table_refs_table_with_joins(t: &sast::TableWithJoins, name: &str) -> usize {
+    count_table_refs_table_factor(&t.relation, name)
+        + t.joins
+            .iter()
+            .map(|j| count_table_refs_table_factor(&j.relation, name))
+            .sum::<usize>()
+}
+
+fn count_table_refs_table_factor(f: &sast::TableFactor, name: &str) -> usize {
+    match f {
+        sast::TableFactor::Table { name: obj, .. } => {
+            usize::from(object_name_last(obj).map(|n| n == name).unwrap_or(false))
+        }
+        sast::TableFactor::Derived { subquery, .. } => {
+            count_table_refs_set_expr(&subquery.body, name)
+        }
+        sast::TableFactor::NestedJoin {
+            table_with_joins, ..
+        } => count_table_refs_table_with_joins(table_with_joins, name),
+        sast::TableFactor::Pivot { table, .. } => count_table_refs_table_factor(table, name),
+        _ => 0,
+    }
+}
+
+fn table_factor_ast_references_table(f: &sast::TableFactor, name: &str) -> bool {
+    match f {
+        sast::TableFactor::Table { name: obj, .. } => {
+            object_name_last(obj).map(|n| n == name).unwrap_or(false)
+        }
+        sast::TableFactor::Derived { subquery, .. } => query_ast_references_table(subquery, name),
+        sast::TableFactor::NestedJoin {
+            table_with_joins, ..
+        } => table_with_joins_ast_references_table(table_with_joins, name),
+        sast::TableFactor::Pivot { table, .. } => table_factor_ast_references_table(table, name),
+        _ => false,
+    }
+}
+
+/// Count `CteRef` nodes to `name` in a planned query tree (the
+/// self-references of a recursive term).
+fn count_cte_refs(q: &QueryPlan, name: &str) -> usize {
+    match q {
+        QueryPlan::Select(sel) => sel
+            .source
+            .as_ref()
+            .map(|s| count_cte_refs_source(s, name))
+            .unwrap_or(0),
+        QueryPlan::Union(u) => count_cte_refs(&u.left, name) + count_cte_refs(&u.right, name),
+        QueryPlan::SetOp(s) => count_cte_refs(&s.left, name) + count_cte_refs(&s.right, name),
+        QueryPlan::Values(_) => 0,
+    }
+}
+
+fn count_cte_refs_source(s: &SourcePlan, name: &str) -> usize {
+    match s {
+        SourcePlan::CteRef { query, name: n, .. } => {
+            usize::from(n == name) + count_cte_refs(query, name)
+        }
+        SourcePlan::Derived { query, .. } => count_cte_refs(query, name),
+        SourcePlan::Join { left, right, .. } => {
+            count_cte_refs_source(left, name) + count_cte_refs_source(right, name)
+        }
+        SourcePlan::Table { .. } => 0,
+    }
+}
+
+/// Flatten a left-deep `UNION` chain into its terms (left to right)
+/// and the `ALL` flag of every union node. Non-`UNION` set operations
+/// in the chain are refused.
+fn flatten_union_terms<'a>(
+    e: &'a sast::SetExpr,
+    terms: &mut Vec<&'a sast::SetExpr>,
+    alls: &mut Vec<bool>,
+) -> Result<()> {
+    match e {
+        sast::SetExpr::SetOperation {
+            left,
+            op,
+            set_quantifier,
+            right,
+        } => {
+            if *op != sast::SetOperator::Union {
+                return unsupported(
+                    "WITH RECURSIVE terms joined by UNION (INTERSECT/EXCEPT are not supported)",
+                );
+            }
+            let all = match set_quantifier {
+                sast::SetQuantifier::All => true,
+                sast::SetQuantifier::Distinct | sast::SetQuantifier::None => false,
+                other => return unsupported(format!("set-operation quantifier {other}")),
+            };
+            flatten_union_terms(left, terms, alls)?;
+            alls.push(all);
+            terms.push(right);
+            Ok(())
+        }
+        _ => {
+            terms.push(e);
+            Ok(())
+        }
+    }
+}
+
+/// Plan a list of `UNION [ALL]` terms (all with the same quantifier)
+/// left-deep, unifying the output types like a hand-written union.
+fn plan_union_terms(
+    engine: &crate::Engine,
+    terms: &[&sast::SetExpr],
+    all: bool,
+    ctx: &PlanCtx,
+) -> Result<QueryPlan> {
+    let mut iter = terms.iter();
+    let first = iter.next().expect("at least one union term");
+    let mut folded = plan_set_operand(engine, first, ctx)?;
+    let mut unified = folded.output_types();
+    for term in iter {
+        let rp = plan_set_operand(engine, term, ctx)?;
+        let rt = rp.output_types();
+        if rt.len() != unified.len() {
+            return Err(Error::Parse(
+                "each UNION query must have the same number of columns".to_string(),
+            ));
+        }
+        let mut next = Vec::with_capacity(unified.len());
+        for (a, b) in unified.iter().zip(rt.iter()) {
+            next.push(unify_union_types(*a, *b)?);
+        }
+        unified = next;
+        folded = QueryPlan::Union(Box::new(UnionPlan {
+            left: Box::new(folded),
+            right: Box::new(rp),
+            all,
+            recursive_name: None,
+            output_types: std::mem::take(&mut unified),
+            order_by: Vec::new(),
+            limit: None,
+            offset: 0,
+        }));
+        unified = match &folded {
+            QueryPlan::Union(u) => u.output_types.clone(),
+            _ => unreachable!(),
+        };
+    }
+    Ok(folded)
+}
+
+/// Plan one recursive CTE definition: `name(cols) AS (non-recursive
+/// UNION [ALL] recursive)`. The non-recursive terms (everything
+/// before the first self-referencing term) plan against `ctx`; the
+/// recursive terms plan against `ctx` plus a placeholder binding of
+/// `name` to the non-recursive result's schema (column names from
+/// `cols` where given, else the non-recursive term's output names).
+/// The result is a [`UnionPlan`] flagged with `recursive_name`; the
+/// executor iterates it (see `execute_recursive_union`).
+fn plan_recursive_cte(
+    engine: &crate::Engine,
+    q: &sast::Query,
+    ctx: &PlanCtx,
+    name: &str,
+    cols: &[String],
+) -> Result<QueryPlan> {
+    if q.with.is_some() {
+        return unsupported("WITH RECURSIVE CTE body with a nested WITH clause");
+    }
+    if q.fetch.is_some() || q.for_clause.is_some() || !q.locks.is_empty() {
+        return unsupported("WITH RECURSIVE CTE body with FETCH/locking clauses");
+    }
+    let mut terms: Vec<&sast::SetExpr> = Vec::new();
+    let mut alls: Vec<bool> = Vec::new();
+    flatten_union_terms(&q.body, &mut terms, &mut alls)?;
+    if terms.len() < 2 {
+        return unsupported(
+            "WITH RECURSIVE CTE body must be a UNION of a non-recursive and a recursive term",
+        );
+    }
+    let all = alls[0];
+    if alls.iter().any(|a| *a != all) {
+        return unsupported("WITH RECURSIVE terms joined by a mix of UNION and UNION ALL");
+    }
+    let first_recursive = terms
+        .iter()
+        .position(|t| set_expr_ast_references_table(t, name))
+        .expect("caller verified a self-reference");
+    if first_recursive == 0 {
+        return Err(Error::InvalidRecursion(format!(
+            "recursive reference to query \"{name}\" must not appear within its non-recursive term"
+        )));
+    }
+    for term in &terms[first_recursive..] {
+        if !set_expr_ast_references_table(term, name) {
+            return unsupported(
+                "WITH RECURSIVE recursive terms after the first self-referencing term must also reference the CTE",
+            );
+        }
+    }
+    // PostgreSQL refuses more than one self-reference in the
+    // recursive terms (42P19) — checked on the AST, before planning,
+    // so the refusal wins over unrelated planning errors in the term.
+    let self_ref = terms[first_recursive..]
+        .iter()
+        .map(|t| count_table_refs_set_expr(t, name))
+        .sum::<usize>();
+    if self_ref > 1 {
+        return Err(Error::InvalidRecursion(format!(
+            "recursive reference to query \"{name}\" must not appear more than once"
+        )));
+    }
+    let (initial_terms, recursive_terms) = terms.split_at(first_recursive);
+    let initial = plan_union_terms(engine, initial_terms, all, ctx)?;
+    let initial_names = initial.output_names();
+    let initial_types = initial.output_types();
+    if !cols.is_empty() && cols.len() != initial_names.len() {
+        return Err(Error::InvalidColumnReference(format!(
+            "WITH query \"{name}\" has {} columns available but {} columns specified",
+            initial_names.len(),
+            cols.len()
+        )));
+    }
+    let effective_names: Vec<String> = (0..initial_names.len())
+        .map(|i| {
+            cols.get(i)
+                .cloned()
+                .unwrap_or_else(|| initial_names[i].clone())
+        })
+        .collect();
+    let mut recursive_ctx = ctx.clone();
+    recursive_ctx
+        .ctes
+        .push((name.to_string(), initial.clone(), effective_names));
+    let recursive = plan_union_terms(engine, recursive_terms, all, &recursive_ctx)?;
+    let recursive_types = recursive.output_types();
+    if recursive_types.len() != initial_types.len() {
+        return Err(Error::Parse(
+            "each UNION query must have the same number of columns".to_string(),
+        ));
+    }
+    let mut unified = Vec::with_capacity(initial_types.len());
+    for (a, b) in initial_types.iter().zip(recursive_types.iter()) {
+        unified.push(unify_union_types(*a, *b)?);
+    }
+    // PostgreSQL refuses more than one self-reference in the
+    // recursive term (42P19). A self-reference the source walk found
+    // but no FROM-position `CteRef` carries lives inside a scalar
+    // subquery, which the executor cannot rebind per iteration.
+    match count_cte_refs(&recursive, name) {
+        1 => {}
+        0 => {
+            return unsupported(
+                "WITH RECURSIVE self-reference outside the FROM clause of the recursive term",
+            )
+        }
+        _ => {
+            return Err(Error::InvalidRecursion(format!(
+                "recursive reference to query \"{name}\" must not appear more than once"
+            )))
+        }
+    }
+    let qp = QueryPlan::Union(Box::new(UnionPlan {
+        left: Box::new(initial),
+        right: Box::new(recursive),
+        all,
+        recursive_name: Some(name.to_string()),
+        output_types: unified,
+        order_by: Vec::new(),
+        limit: None,
+        offset: 0,
+    }));
+    apply_outer_order_limit(
+        engine,
+        qp,
+        q.order_by.as_ref(),
+        q.limit_clause.as_ref(),
+        ctx,
+    )
 }
 
 /// Attach locking clauses to the innermost `SelectPlan` of a
@@ -8348,6 +8743,7 @@ fn plan_query_body(
                     left: Box::new(lp),
                     right: Box::new(rp),
                     all,
+                    recursive_name: None,
                     output_types: unified,
                     order_by: Vec::new(),
                     limit: None,
@@ -8812,6 +9208,9 @@ fn refresh_referenced(plan: &mut SelectPlan) {
         if let Some(arg) = &def.arg {
             arg.collect_columns(&mut columns);
         }
+        if let Some(arg) = &def.arg2 {
+            arg.collect_columns(&mut columns);
+        }
         for e in &def.partition_by {
             e.collect_columns(&mut columns);
         }
@@ -9194,6 +9593,7 @@ fn distinct_on_rewrite(mut plan: SelectPlan) -> Result<QueryPlan> {
     plan.windows.push(WindowDef {
         func: WindowFunc::RowNumber,
         arg: None,
+        arg2: None,
         star: false,
         offset: 0,
         default: None,
@@ -9366,6 +9766,7 @@ fn rollup_rewrite(mut plan: SelectPlan) -> Result<QueryPlan> {
             left: Box::new(folded),
             right: Box::new(leg),
             all: true,
+            recursive_name: None,
             output_types: unified.clone(),
             order_by: Vec::new(),
             limit: None,
@@ -9858,6 +10259,104 @@ fn plan_synthetic_query(engine: &crate::Engine, sql: &str, ctx: &PlanCtx) -> Res
     }
 }
 
+/// Constant-fold a numeric literal expression (numbers, unary
+/// +/-, and +,-,*,/ over them) to `f64`. `None` for anything else.
+fn const_f64_expr(e: &sast::Expr) -> Option<f64> {
+    match e {
+        sast::Expr::Value(sast::ValueWithSpan {
+            value: sast::Value::Number(s, _),
+            ..
+        }) => s.parse::<f64>().ok(),
+        sast::Expr::UnaryOp { op, expr, .. } => {
+            let v = const_f64_expr(expr)?;
+            match op {
+                sast::UnaryOperator::Minus => Some(-v),
+                sast::UnaryOperator::Plus => Some(v),
+                _ => None,
+            }
+        }
+        sast::Expr::BinaryOp { left, op, right } => {
+            let (a, b) = (const_f64_expr(left)?, const_f64_expr(right)?);
+            match op {
+                sast::BinaryOperator::Plus => Some(a + b),
+                sast::BinaryOperator::Minus => Some(a - b),
+                sast::BinaryOperator::Multiply => Some(a * b),
+                sast::BinaryOperator::Divide => Some(a / b),
+                _ => None,
+            }
+        }
+        sast::Expr::Nested(inner) => const_f64_expr(inner),
+        _ => None,
+    }
+}
+
+/// Resolve a `TABLESAMPLE` clause to a [`TableSamplePlan`],
+/// validating the percentage the way PostgreSQL does (`2202H`
+/// outside 0–100). Only the `BERNOULLI`/`SYSTEM` methods with a
+/// constant percentage and an optional constant `REPEATABLE` seed
+/// are supported.
+fn plan_table_sample(sample: &sast::TableSampleKind) -> Result<TableSamplePlan> {
+    let s = match sample {
+        sast::TableSampleKind::BeforeTableAlias(b) | sast::TableSampleKind::AfterTableAlias(b) => b,
+    };
+    if s.bucket.is_some() || s.offset.is_some() {
+        return unsupported("TABLESAMPLE ... BUCKET / OFFSET clauses");
+    }
+    if s.modifier != sast::TableSampleModifier::TableSample {
+        return unsupported("TABLESAMPLE with the SAMPLE keyword");
+    }
+    let system = match s.name {
+        Some(sast::TableSampleMethod::Bernoulli) => false,
+        Some(sast::TableSampleMethod::System) => true,
+        // PostgreSQL's grammar requires the method name; the bare
+        // `TABLESAMPLE (50)` form is a syntax error at the "(".
+        None => return Err(Error::Parse("syntax error at or near \"(\"".to_string())),
+        other => {
+            return unsupported(format!(
+                "TABLESAMPLE method {other:?} (only BERNOULLI and SYSTEM are supported)"
+            ))
+        }
+    };
+    let quantity = s.quantity.as_ref().ok_or_else(|| {
+        Error::TypeError("TABLESAMPLE requires a percentage argument".to_string())
+    })?;
+    if quantity.unit == Some(sast::TableSampleUnit::Rows) {
+        // PostgreSQL has no ROWS unit (ClickHouse syntax the parser
+        // also accepts): a syntax error at the ROWS keyword.
+        return Err(Error::Parse("syntax error at or near \"ROWS\"".to_string()));
+    }
+    let percent = const_f64_expr(&quantity.value).ok_or_else(|| {
+        Error::TypeError("TABLESAMPLE percentage must be a constant numeric expression".to_string())
+    })?;
+    if !(0.0..=100.0).contains(&percent) {
+        return Err(Error::InvalidTablesampleArgument(
+            "sample percentage must be between 0 and 100".to_string(),
+        ));
+    }
+    let seed = match &s.seed {
+        None => None,
+        Some(seed) => {
+            if seed.modifier != sast::TableSampleSeedModifier::Repeatable {
+                return unsupported("TABLESAMPLE SEED clause (use REPEATABLE)");
+            }
+            let v = match &seed.value.value {
+                sast::Value::Number(text, _) => text.parse::<f64>().ok(),
+                _ => None,
+            };
+            Some(v.ok_or_else(|| {
+                Error::TypeError(
+                    "TABLESAMPLE REPEATABLE seed must be a constant number".to_string(),
+                )
+            })?)
+        }
+    };
+    Ok(TableSamplePlan {
+        system,
+        percent,
+        seed,
+    })
+}
+
 fn plan_table_factor(
     engine: &crate::Engine,
     factor: &sast::TableFactor,
@@ -9894,19 +10393,27 @@ fn plan_table_factor(
                      table functions in FROM are supported)"
                 ));
             }
-            // A TABLESAMPLE modifier on a base table used to be silently
-            // dropped by the `..` pattern: every row was returned with no
-            // indication the sampling was ignored. Refuse clearly rather
-            // than return a wrong answer (a sampled report must never
-            // masquerade as a full scan).
-            if sample.is_some() {
-                return unsupported(
-                    "TABLESAMPLE (BERNOULLI/SYSTEM, with or without REPEATABLE) \
-                     is not implemented; remove the TABLESAMPLE clause or use \
-                     WHERE with a deterministic predicate",
-                );
-            }
+            // PostgreSQL refuses TABLESAMPLE on CTE and view
+            // references (0A000, "can only be applied to tables and
+            // materialized views") *before* it validates the
+            // percentage, so those forms check the raw clause first.
+            // Everything else resolves (and validates) the sample
+            // here — an out-of-range percentage refuses exactly as
+            // PostgreSQL does (2202H) — and sampling itself runs in
+            // the executor on the base-table source.
             let table = object_name_last(name)?;
+            if sample.is_some()
+                && (ctx.lookup_cte(&table).is_some() || engine.view_query(&table).is_some())
+            {
+                return Err(Error::Unsupported(
+                    "TABLESAMPLE clause can only be applied to tables and materialized views"
+                        .to_string(),
+                ));
+            }
+            let sample_plan = match sample {
+                Some(s) => Some(plan_table_sample(s)?),
+                None => None,
+            };
             let (alias_name, col_aliases): (Option<String>, Vec<String>) = match alias {
                 Some(a) => (
                     Some(norm_ident(&a.name)),
@@ -10029,6 +10536,7 @@ fn plan_table_factor(
                     name: table,
                     alias: alias_name,
                     column_aliases: col_aliases,
+                    sample: sample_plan,
                 },
                 cols,
             ))
@@ -10057,7 +10565,9 @@ fn plan_table_factor(
                 ));
             }
             if sample.is_some() {
-                return unsupported("TABLESAMPLE in FROM");
+                return Err(Error::Parse(
+                    "syntax error at or near \"TABLESAMPLE\"".to_string(),
+                ));
             }
             let query = plan_query(engine, subquery, ctx)?;
             let (qualifier, col_aliases): (String, Vec<String>) = match alias {
@@ -10314,6 +10824,7 @@ fn plan_window_time(
             aggregates: &mut dummy_aggs,
             windows: &mut dummy_windows,
             allow_window: false,
+            in_agg_arg: false,
             named_windows: &[],
         };
         let planned = planner.plan(&ast, false)?;
@@ -10699,6 +11210,7 @@ fn plan_table_with_joins(
                     aggregates: &mut dummy_aggs,
                     windows: &mut dummy_windows,
                     allow_window: false,
+                    in_agg_arg: false,
                     named_windows: &[],
                 };
                 let planned = planner.plan(expr_ast, false)?;
@@ -10852,13 +11364,17 @@ fn plan_from_clause(
     // registered set-returning UDF name must take the general path
     // below: the fast path only accepts `SourcePlan::Table`.
     if from.len() == 1 && from[0].joins.is_empty() {
-        if let sast::TableFactor::Table { name, args, .. } = &from[0].relation {
+        if let sast::TableFactor::Table {
+            name, args, sample, ..
+        } = &from[0].relation
+        {
             let table = object_name_last(name)?;
             let has_table_udf = engine
                 .user_functions_named(&table)
                 .iter()
                 .any(|f| !f.is_scalar());
             if args.is_none()
+                && sample.is_none()
                 && !has_table_udf
                 && ctx.lookup_cte(&table).is_none()
                 && engine.view_query(&table).is_none()
@@ -11050,6 +11566,7 @@ fn plan_select_inner(
                 aggregates: &mut aggregates,
                 windows: &mut windows,
                 allow_window: false,
+                in_agg_arg: false,
                 named_windows: &[],
             };
             let planned = planner.plan(ast, false)?;
@@ -11098,6 +11615,7 @@ fn plan_select_inner(
                     aggregates: &mut aggregates,
                     windows: &mut windows,
                     allow_window: true,
+                    in_agg_arg: false,
                     named_windows: &select.named_window,
                 };
                 let planned = planner.plan(ast, true)?;
@@ -11118,6 +11636,7 @@ fn plan_select_inner(
                     aggregates: &mut aggregates,
                     windows: &mut windows,
                     allow_window: true,
+                    in_agg_arg: false,
                     named_windows: &select.named_window,
                 };
                 let planned = planner.plan(expr, true)?;
@@ -11234,6 +11753,7 @@ fn plan_select_inner(
                 aggregates: &mut aggregates,
                 windows: &mut windows,
                 allow_window: false,
+                in_agg_arg: false,
                 named_windows: &[],
             };
             let planned = planner.plan(ast, true)?;
@@ -11261,6 +11781,7 @@ fn plan_select_inner(
                 aggregates: &mut aggregates,
                 windows: &mut windows,
                 allow_window: true,
+                in_agg_arg: false,
                 named_windows: &select.named_window,
             };
             let planned = planner.plan(ast, true)?;
@@ -11556,6 +12077,9 @@ fn plan_select_inner(
     }
     for def in &windows {
         if let Some(arg) = &def.arg {
+            arg.collect_columns(&mut referenced_columns);
+        }
+        if let Some(arg) = &def.arg2 {
             arg.collect_columns(&mut referenced_columns);
         }
         for e in &def.partition_by {
@@ -12242,6 +12766,7 @@ fn plan_group_or_order_expr(
         aggregates,
         windows,
         allow_window,
+        in_agg_arg: false,
         named_windows,
     };
     planner.plan(ast, allow_agg)
@@ -12482,6 +13007,12 @@ struct ExprPlanner<'a> {
     /// Whether `OVER (...)` functions may be planned here (SELECT list
     /// and ORDER BY only; never WHERE/GROUP BY/HAVING/ON).
     allow_window: bool,
+    /// Whether the planner is currently inside an aggregate function's
+    /// argument (PostgreSQL refuses window calls there with 42803
+    /// "aggregate function calls cannot contain window function
+    /// calls" and nested aggregates with 42803 "aggregate function
+    /// calls cannot be nested").
+    in_agg_arg: bool,
     /// `WINDOW name AS (...)` definitions of the owning SELECT (empty
     /// outside a SELECT projection/ORDER BY). Named-window references
     /// (`OVER name`, `OVER (name...)`) resolve against this list.
@@ -15088,6 +15619,14 @@ impl<'a> ExprPlanner<'a> {
     }
 
     fn plan_function(&mut self, f: &sast::Function, allow_agg: bool) -> Result<Expr> {
+        if f.over.is_some() && self.in_agg_arg {
+            // PostgreSQL: a window call inside an aggregate argument
+            // is a grouping error (42803), wherever it is nested in
+            // the argument expression.
+            return Err(Error::GroupingError(
+                "aggregate function calls cannot contain window function calls".to_string(),
+            ));
+        }
         if f.over.is_some() && !self.allow_window {
             return Err(Error::Unsupported(
                 "window functions (OVER) are only allowed in the SELECT list and ORDER BY"
@@ -15284,6 +15823,12 @@ impl<'a> ExprPlanner<'a> {
 
         if let Some(agg) = AggFunc::from_name(&name) {
             if !allow_agg {
+                if self.in_agg_arg {
+                    // PostgreSQL: `sum(sum(x))` is a grouping error.
+                    return Err(Error::GroupingError(
+                        "aggregate function calls cannot be nested".to_string(),
+                    ));
+                }
                 return type_error(format!("aggregate function {name} is not allowed here"));
             }
             if !f.within_group.is_empty() {
@@ -15296,13 +15841,22 @@ impl<'a> ExprPlanner<'a> {
                 if !agg_order.is_empty() {
                     return unsupported(format!("inline ORDER BY with {name}"));
                 }
-                return self.plan_financial_aggregate(agg, &arg_asts, &f.within_group, filter_expr);
+                let saved_in_agg = self.in_agg_arg;
+                self.in_agg_arg = true;
+                let planned =
+                    self.plan_financial_aggregate(agg, &arg_asts, &f.within_group, filter_expr);
+                self.in_agg_arg = saved_in_agg;
+                return planned;
             }
             if agg.is_financial() {
                 if !agg_order.is_empty() {
                     return unsupported(format!("inline ORDER BY with {name}"));
                 }
-                return self.plan_financial_aggregate(agg, &arg_asts, &[], filter_expr);
+                let saved_in_agg = self.in_agg_arg;
+                self.in_agg_arg = true;
+                let planned = self.plan_financial_aggregate(agg, &arg_asts, &[], filter_expr);
+                self.in_agg_arg = saved_in_agg;
+                return planned;
             }
             if let AggFunc::Ext(ext) = agg {
                 // `json_agg`/`jsonb_agg` are collecting aggregates and
@@ -15317,9 +15871,18 @@ impl<'a> ExprPlanner<'a> {
                 // never contributes — including the two-argument functions
                 // (max_by/min_by, twap, regr_*) whose second operand is
                 // non-NULL: they check the first operand before using it.
-                return self.plan_ext_aggregate(ext, &arg_asts, distinct, &filter_expr, agg_order);
+                let saved_in_agg = self.in_agg_arg;
+                self.in_agg_arg = true;
+                let planned =
+                    self.plan_ext_aggregate(ext, &arg_asts, distinct, &filter_expr, agg_order);
+                self.in_agg_arg = saved_in_agg;
+                return planned;
             }
-            return self.plan_aggregate(agg, &arg_asts, distinct, filter_expr, agg_order);
+            let saved_in_agg = self.in_agg_arg;
+            self.in_agg_arg = true;
+            let planned = self.plan_aggregate(agg, &arg_asts, distinct, filter_expr, agg_order);
+            self.in_agg_arg = saved_in_agg;
+            return planned;
         }
         if filter_expr.is_some() {
             return type_error(format!(
@@ -15602,6 +16165,7 @@ impl<'a> ExprPlanner<'a> {
                 aggregates: &mut aggregates,
                 windows: &mut windows,
                 allow_window: false,
+                in_agg_arg: false,
                 named_windows: &[],
             };
             bp.plan(&body_ast, false)?
@@ -15872,6 +16436,21 @@ impl<'a> ExprPlanner<'a> {
                     | "min"
                     | "max"
                     | "count"
+                    | "corr"
+                    | "cor"
+                    | "covar_samp"
+                    | "covariance"
+                    | "cov"
+                    | "covar_pop"
+                    | "regr_slope"
+                    | "regr_intercept"
+                    | "regr_count"
+                    | "regr_avgx"
+                    | "regr_avgy"
+                    | "regr_sxx"
+                    | "regr_syy"
+                    | "regr_sxy"
+                    | "regr_r2"
                     | "mavg"
                     | "msum"
                     | "mmin"
@@ -15926,6 +16505,9 @@ impl<'a> ExprPlanner<'a> {
             }
         };
 
+        // Second operand for the two-operand window aggregates
+        // (`corr/covar_*/regr_*`); set by the aggregate arm below.
+        let mut arg2: Option<Expr> = None;
         let (func, arg, star, offset, default, ty): (
             WindowFunc,
             Option<Expr>,
@@ -16286,86 +16868,171 @@ impl<'a> ExprPlanner<'a> {
                         | AggFunc::VarPop
                         | AggFunc::Median
                         | AggFunc::ArrayAgg
+                        | AggFunc::First
+                        | AggFunc::Last
+                        | AggFunc::Corr
+                        | AggFunc::CovarSamp
+                        | AggFunc::CovarPop
+                        | AggFunc::Ext(
+                            ExtAggFunc::RegrSlope
+                                | ExtAggFunc::RegrIntercept
+                                | ExtAggFunc::RegrCount
+                                | ExtAggFunc::RegrAvgx
+                                | ExtAggFunc::RegrAvgy
+                                | ExtAggFunc::RegrSxx
+                                | ExtAggFunc::RegrSyy
+                                | ExtAggFunc::RegrSxy
+                                | ExtAggFunc::RegrR2
+                        )
                 ) {
                     return unsupported(format!(
-                        "window aggregate {} (only sum/avg/min/max/count/stddev/variance/median/array_agg are supported)",
+                        "window aggregate {} (only sum/avg/min/max/count/stddev/variance/median/array_agg/corr/covar_pop/covar_samp/regr_*/first/last are supported)",
                         agg.as_str()
                     ));
                 }
-                if distinct {
-                    return unsupported(format!(
-                        "{} (DISTINCT ...) OVER (...) (distinct window aggregates)",
-                        agg.as_str()
-                    ));
-                }
-                let star = arg_asts.len() == 1
-                    && matches!(
-                        arg_asts[0],
-                        sast::FunctionArg::Unnamed(sast::FunctionArgExpr::Wildcard)
-                    );
-                if star {
-                    if agg != AggFunc::Count {
-                        return type_error(format!(
-                            "{}(*) OVER (...) is not supported",
-                            agg.as_str()
-                        ));
-                    }
-                    if filter.is_some() {
-                        (
-                            WindowFunc::Agg(agg),
-                            Some(filter_count_arg(&filter)),
-                            false,
-                            0,
-                            None,
-                            SqlType::Long,
-                        )
-                    } else {
-                        (WindowFunc::Agg(agg), None, true, 0, None, SqlType::Long)
-                    }
-                } else {
+                // kdb-style `first(x)` / `last(x)` as window functions:
+                // `first` is `first_value(x)` over the frame and `last`
+                // is the last value in the frame (`last_value`), each
+                // evaluated like the PostgreSQL window functions of the
+                // same name (frame's first/last row, NULLs included),
+                // not like the scalar aggregates (first/last non-NULL
+                // in storage order). Documented in the SQL reference.
+                if matches!(agg, AggFunc::First | AggFunc::Last) {
                     if arg_asts.len() != 1 {
                         return type_error(format!(
                             "window aggregate {} expects exactly one argument",
                             agg.as_str()
                         ));
                     }
-                    let a = if agg == AggFunc::ArrayAgg && filter.is_some() {
-                        // The collecting window kernel keeps NULLs, so the
-                        // CASE-wrap used for other window aggregates would
-                        // insert spurious NULL elements.
-                        return unsupported("array_agg FILTER with OVER");
+                    let a = arg_expr(self, 0)?;
+                    let ty = a.ty();
+                    let func = if agg == AggFunc::First {
+                        WindowFunc::FirstValue
                     } else {
-                        wrap_filter_arg(&filter, arg_expr(self, 0)?)
+                        WindowFunc::LastValue
                     };
-                    let ty = match agg {
-                        AggFunc::Count => SqlType::Long,
-                        AggFunc::ArrayAgg => SqlType::Array(array_oid_for(a.ty())),
-                        AggFunc::Sum => {
-                            require_numeric(a.ty(), "sum")?;
-                            numeric_result_ty(a.ty())
-                        }
-                        AggFunc::Avg => {
-                            require_numeric(a.ty(), "avg")?;
-                            avg_result_ty(a.ty())
-                        }
-                        AggFunc::StddevSamp
-                        | AggFunc::StddevPop
-                        | AggFunc::VarSamp
-                        | AggFunc::VarPop => {
-                            require_numeric(a.ty(), agg.as_str())?;
-                            SqlType::Float
-                        }
-                        AggFunc::Median => {
-                            if a.ty().is_integer() || a.ty() == SqlType::Null {
-                                SqlType::Float
-                            } else {
-                                a.ty()
-                            }
-                        }
-                        AggFunc::Min | AggFunc::Max => a.ty(),
-                        _ => a.ty(),
+                    (func, Some(a), false, 0, None, ty)
+                } else if matches!(
+                    agg,
+                    AggFunc::Corr
+                        | AggFunc::CovarSamp
+                        | AggFunc::CovarPop
+                        | AggFunc::Ext(
+                            ExtAggFunc::RegrSlope
+                                | ExtAggFunc::RegrIntercept
+                                | ExtAggFunc::RegrCount
+                                | ExtAggFunc::RegrAvgx
+                                | ExtAggFunc::RegrAvgy
+                                | ExtAggFunc::RegrSxx
+                                | ExtAggFunc::RegrSyy
+                                | ExtAggFunc::RegrSxy
+                                | ExtAggFunc::RegrR2
+                        )
+                ) {
+                    // Two-operand aggregates (`corr(y, x)`, `covar_*`,
+                    // `regr_*`): both operands ride on the window def
+                    // (`arg`/`arg2`, user order) and the generic
+                    // executor accumulates the pair sums over the frame,
+                    // subtracting any EXCLUDEd peer interval from the
+                    // prefix sums.
+                    if distinct {
+                        return unsupported(format!(
+                            "{} (DISTINCT ...) OVER (...) (distinct window aggregates)",
+                            agg.as_str()
+                        ));
+                    }
+                    if arg_asts.len() != 2 {
+                        return type_error(format!(
+                            "window aggregate {} expects exactly two arguments",
+                            agg.as_str()
+                        ));
+                    }
+                    let a = wrap_filter_arg(&filter, arg_expr(self, 0)?);
+                    let b = arg_expr(self, 1)?;
+                    require_numeric(a.ty(), agg.as_str())?;
+                    require_numeric(b.ty(), agg.as_str())?;
+                    arg2 = Some(b);
+                    let ty = if agg == AggFunc::Ext(ExtAggFunc::RegrCount) {
+                        SqlType::Long
+                    } else {
+                        SqlType::Float
                     };
                     (WindowFunc::Agg(agg), Some(a), false, 0, None, ty)
+                } else if distinct {
+                    return unsupported(format!(
+                        "{} (DISTINCT ...) OVER (...) (distinct window aggregates)",
+                        agg.as_str()
+                    ));
+                } else {
+                    let star = arg_asts.len() == 1
+                        && matches!(
+                            arg_asts[0],
+                            sast::FunctionArg::Unnamed(sast::FunctionArgExpr::Wildcard)
+                        );
+                    if star {
+                        if agg != AggFunc::Count {
+                            return type_error(format!(
+                                "{}(*) OVER (...) is not supported",
+                                agg.as_str()
+                            ));
+                        }
+                        if filter.is_some() {
+                            (
+                                WindowFunc::Agg(agg),
+                                Some(filter_count_arg(&filter)),
+                                false,
+                                0,
+                                None,
+                                SqlType::Long,
+                            )
+                        } else {
+                            (WindowFunc::Agg(agg), None, true, 0, None, SqlType::Long)
+                        }
+                    } else {
+                        if arg_asts.len() != 1 {
+                            return type_error(format!(
+                                "window aggregate {} expects exactly one argument",
+                                agg.as_str()
+                            ));
+                        }
+                        let a = if agg == AggFunc::ArrayAgg && filter.is_some() {
+                            // The collecting window kernel keeps NULLs, so the
+                            // CASE-wrap used for other window aggregates would
+                            // insert spurious NULL elements.
+                            return unsupported("array_agg FILTER with OVER");
+                        } else {
+                            wrap_filter_arg(&filter, arg_expr(self, 0)?)
+                        };
+                        let ty = match agg {
+                            AggFunc::Count => SqlType::Long,
+                            AggFunc::ArrayAgg => SqlType::Array(array_oid_for(a.ty())),
+                            AggFunc::Sum => {
+                                require_numeric(a.ty(), "sum")?;
+                                numeric_result_ty(a.ty())
+                            }
+                            AggFunc::Avg => {
+                                require_numeric(a.ty(), "avg")?;
+                                avg_result_ty(a.ty())
+                            }
+                            AggFunc::StddevSamp
+                            | AggFunc::StddevPop
+                            | AggFunc::VarSamp
+                            | AggFunc::VarPop => {
+                                require_numeric(a.ty(), agg.as_str())?;
+                                SqlType::Float
+                            }
+                            AggFunc::Median => {
+                                if a.ty().is_integer() || a.ty() == SqlType::Null {
+                                    SqlType::Float
+                                } else {
+                                    a.ty()
+                                }
+                            }
+                            AggFunc::Min | AggFunc::Max => a.ty(),
+                            _ => a.ty(),
+                        };
+                        (WindowFunc::Agg(agg), Some(a), false, 0, None, ty)
+                    }
                 }
             }
         };
@@ -16381,6 +17048,7 @@ impl<'a> ExprPlanner<'a> {
         Ok(self.register_window(WindowDef {
             func,
             arg,
+            arg2,
             star,
             offset,
             default,
