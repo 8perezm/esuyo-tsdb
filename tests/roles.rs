@@ -3978,8 +3978,12 @@ fn schema_usage_revoked_blocks_object_access() {
     let sid = 14301;
     e.execute_as_user("CREATE TABLE ownt (x LONG)", sid, "alice")
         .unwrap();
-    e.execute_as_user("CREATE MATERIALIZED VIEW om AS SELECT x FROM ownt", sid, "alice")
-        .unwrap();
+    e.execute_as_user(
+        "CREATE MATERIALIZED VIEW om AS SELECT x FROM ownt",
+        sid,
+        "alice",
+    )
+    .unwrap();
     // Default state: PUBLIC holds implicit USAGE, everything works.
     e.execute_as_user("SELECT a FROM t", sid, "alice").unwrap();
     e.execute("REVOKE USAGE ON SCHEMA public FROM PUBLIC")
@@ -4006,23 +4010,30 @@ fn schema_usage_revoked_blocks_object_access() {
         let err = e.execute_as_user(sql, sid, "alice").unwrap_err();
         assert_eq!(sqlstate(&err), "42501", "{sql}: {err}");
         assert!(
-            err.to_string().contains("permission denied for schema public"),
+            err.to_string()
+                .contains("permission denied for schema public"),
             "{sql}: {err}"
         );
     }
     // COPY probe rides the same table gate as COPY TO.
     let err = e.check_copy_privilege(sid, "t", None, false).unwrap_err();
-    assert!(err.to_string().contains("permission denied for schema public"), "{err}");
+    assert!(
+        err.to_string()
+            .contains("permission denied for schema public"),
+        "{err}"
+    );
     // Catalog views stay readable without schema USAGE.
     e.execute_as_user("SELECT count(*) FROM pg_class", sid, "alice")
         .unwrap();
     // Superusers and the bootstrap/schema owner bypass.
-    e.execute_as_user("SELECT a FROM t", 14302, "root2").unwrap();
+    e.execute_as_user("SELECT a FROM t", 14302, "root2")
+        .unwrap();
     e.execute("SELECT a FROM t").unwrap();
     // An explicit USAGE grant restores the role's access only.
     e.execute("GRANT USAGE ON SCHEMA public TO alice").unwrap();
     e.execute_as_user("SELECT a FROM t", sid, "alice").unwrap();
-    e.execute_as_user("SELECT nextval('s1')", sid, "alice").unwrap();
+    e.execute_as_user("SELECT nextval('s1')", sid, "alice")
+        .unwrap();
     let err = e
         .execute_as_user("SELECT a FROM t", 14303, "carol")
         .unwrap_err();
@@ -4030,7 +4041,8 @@ fn schema_usage_revoked_blocks_object_access() {
     // GRANT USAGE TO PUBLIC restores access for everyone.
     e.execute("GRANT SELECT ON t TO carol").unwrap();
     e.execute("GRANT USAGE ON SCHEMA public TO PUBLIC").unwrap();
-    e.execute_as_user("SELECT a FROM t", 14303, "carol").unwrap();
+    e.execute_as_user("SELECT a FROM t", 14303, "carol")
+        .unwrap();
 }
 
 /// A data directory whose catalog carries no schema-USAGE record
@@ -4062,7 +4074,8 @@ fn schema_usage_default_and_revocation_persist() {
             .unwrap_err();
         assert_eq!(sqlstate(&err), "42501", "{err}");
         assert!(
-            err.to_string().contains("permission denied for schema public"),
+            err.to_string()
+                .contains("permission denied for schema public"),
             "{err}"
         );
     }
@@ -4092,7 +4105,9 @@ async fn lock_table_txn_and_mode_privileges_wire() {
             .map(|d| d.code().code().to_string())
             .unwrap_or_default()
     };
-    let sel = connect_as(addr, "selonly", "Selonly!Passw0rd").await.unwrap();
+    let sel = connect_as(addr, "selonly", "Selonly!Passw0rd")
+        .await
+        .unwrap();
     // Autocommit: 25P01 regardless of mode or privilege.
     let e1 = sel
         .simple_query("LOCK TABLE t IN ACCESS SHARE MODE")
