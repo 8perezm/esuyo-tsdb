@@ -135,8 +135,8 @@ no third `ReplMode` variant, no object store, no new transport.
 
 ## Alternatives considered and rejected
 
-- **Lease / ownership-token leader election with no quorum** (the QuestDB
-  Enterprise-style shape). It scales trivially but requires a strongly
+- **Lease / ownership-token leader election with no quorum** (a
+  lease-token election shape). It scales trivially but requires a strongly
   consistent external lease authority and fencing tokens honoured by every
   node and client; automatic failover then rests on lease correctness
   rather than Raft safety. Much larger and riskier than bounding the voter
