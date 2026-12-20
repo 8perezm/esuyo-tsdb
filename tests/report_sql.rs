@@ -261,15 +261,39 @@ fn fetch_first_offset_and_limit_all() {
 }
 
 #[test]
-fn tablesample_and_select_into_refused() {
+fn tablesample_supported_select_into_refused() {
     both(|e| {
         seed(e);
-        for sql in [
-            "SELECT * FROM sales TABLESAMPLE BERNOULLI (10)",
-            "SELECT * FROM sales TABLESAMPLE SYSTEM (10) REPEATABLE (42)",
-        ] {
-            assert!(err(e, sql).contains("TABLESAMPLE"), "refuse {sql}");
+        // TABLESAMPLE is supported on base tables: the sample is a
+        // subset of the table rows, 0%/100% are exact, and a seeded
+        // sample reproduces itself.
+        let all = rows(e, "SELECT sym, qty FROM sales");
+        let sampled = rows(e, "SELECT sym, qty FROM sales TABLESAMPLE BERNOULLI (10)");
+        for r in &sampled {
+            assert!(all.contains(r), "sampled row {r:?} must come from sales");
         }
+        assert_eq!(
+            rows(e, "SELECT count(*) FROM sales TABLESAMPLE BERNOULLI (0)"),
+            vec![vec![s("0")]]
+        );
+        assert_eq!(
+            rows(e, "SELECT count(*) FROM sales TABLESAMPLE BERNOULLI (100)"),
+            vec![vec![s("5")]]
+        );
+        let sys1 = rows(
+            e,
+            "SELECT sym, qty FROM sales TABLESAMPLE SYSTEM (10) REPEATABLE (42)",
+        );
+        let sys2 = rows(
+            e,
+            "SELECT sym, qty FROM sales TABLESAMPLE SYSTEM (10) REPEATABLE (42)",
+        );
+        assert_eq!(sys1, sys2, "REPEATABLE must reproduce the sample");
+        assert!(
+            err(e, "SELECT * FROM sales TABLESAMPLE BERNOULLI (101)")
+                .contains("sample percentage must be between 0 and 100"),
+            "out-of-range percentage refuses like PostgreSQL"
+        );
         assert!(err(e, "SELECT * INTO scratch FROM sales").contains("SELECT ... INTO"));
     });
 }

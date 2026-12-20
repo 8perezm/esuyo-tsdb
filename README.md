@@ -104,7 +104,11 @@ query message. Supported:
   `trim`, `strpos`/`position`, `left`, `right`
 - Aggregates: `count`, `sum`, `min`, `max`, `avg`, `first`, `last`,
   `count(DISTINCT x)`, `stddev_samp`/`stddev`, `stddev_pop`,
-  `var_samp`/`variance`, `var_pop`, `median`, `array_agg`, `string_agg`.
+  `var_samp`/`variance`, `var_pop`, `median`, `array_agg`, `string_agg`,
+  plus `corr`, `covar_pop`/`covar_samp` and the `regr_*` family — all of
+  these also work as window functions (`OVER`), as do `first`/`last`;
+  `WITH RECURSIVE` and base-table `TABLESAMPLE BERNOULLI`/`SYSTEM`
+  (with optional `REPEATABLE`) are supported.
   Result types follow PostgreSQL: `sum` of `smallint`/`integer` is
   `bigint`, of `bigint` is `numeric`, and of `numeric(p,s)` keeps
   `(p,s)`; `avg` of any integer or numeric input is `numeric` (exact
