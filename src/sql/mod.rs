@@ -1955,11 +1955,33 @@ impl Engine {
                 "esuyo_term" => s.term().to_string(),
                 _ => s.status_text(),
             },
-            None => match name {
-                "esuyo_applied_seq" | "esuyo_last_write_seq" | "esuyo_term" => "0".to_string(),
-                "esuyo_role" => "standalone".to_string(),
-                _ => "role=standalone".to_string(),
-            },
+            None => {
+                // Standalone (no replication state attached) on a
+                // disk tree: report the position recorded in the
+                // tree's `.repl_state` (a restored online/incremental
+                // backup seeds applied/synced/last-write there)
+                // instead of a hard-coded 0, so a restored tree does
+                // not misreport itself as being at seq 0. Absent or
+                // unparsable file keeps the historical 0.
+                let seeded = self
+                    .root()
+                    .and_then(|r| std::fs::read_to_string(r.join(".repl_state")).ok());
+                let get_num = |key: &str| -> String {
+                    seeded
+                        .as_deref()
+                        .and_then(|t| t.lines().find_map(|l| l.strip_prefix(&format!("{key}="))))
+                        .map(|v| v.trim().to_string())
+                        .filter(|v| v.parse::<u64>().is_ok())
+                        .unwrap_or_else(|| "0".to_string())
+                };
+                match name {
+                    "esuyo_applied_seq" => get_num("applied_seq"),
+                    "esuyo_last_write_seq" => get_num("last_write_seq"),
+                    "esuyo_term" => get_num("term"),
+                    "esuyo_role" => "standalone".to_string(),
+                    _ => "role=standalone".to_string(),
+                }
+            }
         };
         let rs = ResultSet::from_rows(
             vec![name.to_string()],
@@ -2082,7 +2104,12 @@ impl Engine {
                 rest = after;
             }
             let (w1, after1) = first(rest);
-            // SET intervalstyle / datestyle (review tz3/T4): validate
+            if w1.eq_ignore_ascii_case("is_superuser") {
+                return Err(crate::error::Error::ParameterCannotBeChanged(
+                    "parameter \"is_superuser\" cannot be changed".into(),
+                ));
+            }
+            // SET intervalstyle / datestyle: validate
             // eagerly (22023-style error) instead of accepting bogus
             // values silently.
             if w1.eq_ignore_ascii_case("intervalstyle") || w1.eq_ignore_ascii_case("datestyle") {
@@ -2151,6 +2178,11 @@ impl Engine {
                 rest = after;
             }
             let (w1, after1) = first(rest);
+            if w1.eq_ignore_ascii_case("is_superuser") {
+                return Err(crate::error::Error::ParameterCannotBeChanged(
+                    "parameter \"is_superuser\" cannot be changed".into(),
+                ));
+            }
             let is_tz = w1.eq_ignore_ascii_case("timezone")
                 || (w1.eq_ignore_ascii_case("time")
                     && first(after1).0.eq_ignore_ascii_case("zone"));

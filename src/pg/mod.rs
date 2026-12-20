@@ -476,7 +476,8 @@ impl ServerInner {
             "esuyo_timestamp_precision" => Some("6".to_string()),
             "esuyo_result_memory_limit" => Some(self.config.result_memory_limit_bytes.to_string()),
             "esuyo_query_memory_limit" => Some(self.config.query_memory_limit_bytes.to_string()),
-            "is_superuser" => Some("on".to_string()),
+            // `is_superuser` has no server-wide default: SHOW and
+            // SHOW ALL answer it from the session identity.
             "default_transaction_read_only" => Some(
                 if self
                     .replication_state()
@@ -706,7 +707,7 @@ impl ServerParameterProvider for EsuyoParamProvider {
         C: ClientInfo,
     {
         install_cancel_routing(client);
-        // Effective startup timezone/styles (review tz3/T8), so the
+        // Effective startup timezone/styles, so the
         // reported ParameterStatus matches the seeded session.
         let mut seeded: HashMap<String, String> = HashMap::new();
         seed_params_from_startup(client.metadata(), &mut seeded);
@@ -729,7 +730,15 @@ impl ServerParameterProvider for EsuyoParamProvider {
         provider.scram_iterations = SCRAM_ITERATIONS;
         if let Some(engine) = &self.engine {
             if let Some(user) = client.metadata().get(pgwire::api::METADATA_USER) {
-                provider.is_superuser = engine.role_def(user).map(|d| d.superuser).unwrap_or(false);
+                // Report the login user's own SUPERUSER attribute;
+                // the bootstrap user with no catalog row is a
+                // superuser, an unknown (trust-mode) user is not —
+                // matching the session identity registered for the
+                // connection.
+                provider.is_superuser = engine
+                    .role_def(user)
+                    .map(|d| d.superuser)
+                    .unwrap_or_else(|| user == &engine.bootstrap_user());
             }
         }
         let mut params = provider.server_parameters(client)?;
@@ -1465,7 +1474,7 @@ struct SessionState {
     tx_local_params: Vec<String>,
     /// Value each SET LOCAL name reverts to at COMMIT: the value in
     /// effect just before the first SET LOCAL, retargeted by any
-    /// later plain SET in the same block (review tz3/T11). Kept
+    /// later plain SET in the same block. Kept
     /// separate from the BEGIN snapshot so ROLLBACK still restores
     /// the untouched BEGIN values wholesale.
     tx_local_saved: Vec<(String, Option<String>)>,
@@ -1630,7 +1639,7 @@ where
             .unwrap_or_else(|| engine.bootstrap_user());
         state.auth_user = user.clone();
         engine.register_role_session(state.seq_session_id, &user);
-        // Startup timezone/styles (review tz3/T8): seed from the
+        // Startup timezone/styles: seed from the
         // startup packet metadata saved at connect time.
         let metadata = client.metadata().clone();
         seed_params_from_startup(&metadata, &mut state.params);
@@ -2694,6 +2703,7 @@ fn map_engine_error(e: &EngineError) -> ErrorInfo {
         EngineError::PkIndexLimit(_) => "53400",
         EngineError::InvalidGrantOperation(_) => "0LP01",
         EngineError::InvalidParameterValue(_) => "22023",
+        EngineError::ParameterCannotBeChanged(_) => "55P02",
         EngineError::PermissionDenied(_) => "42501",
         EngineError::UndefinedRole(_) => "42704",
         EngineError::SeqUndefined(_) => "55000",
@@ -4846,7 +4856,7 @@ fn resolve_session_interval_style(
 }
 
 /// Session `intervalstyle` entered around blocking engine calls
-/// alongside the zone (review tz3/T4).
+/// alongside the zone.
 fn enter_session_interval_style(
     session: &Arc<std::sync::Mutex<SessionState>>,
 ) -> crate::sql::tz::IntervalStyleGuard {
@@ -4854,7 +4864,7 @@ fn enter_session_interval_style(
 }
 
 /// Parse a libpq-style startup `options` string (`-c name=value`
-/// repeated; review tz3/T8).
+/// repeated).
 fn parse_options_param(s: &str) -> Vec<(String, String)> {
     // Tokenise on whitespace outside single quotes.
     let mut toks: Vec<String> = Vec::new();
@@ -4905,7 +4915,7 @@ fn parse_options_param(s: &str) -> Vec<(String, String)> {
 }
 
 /// Apply one startup parameter (validated/canonicalised where the
-/// engine has opinions) into a params map (review tz3/T8).
+/// engine has opinions) into a params map.
 fn apply_startup_param(params: &mut HashMap<String, String>, name: &str, value: &str) {
     let lower = name.trim().to_ascii_lowercase();
     match lower.as_str() {
@@ -4936,7 +4946,7 @@ fn apply_startup_param(params: &mut HashMap<String, String>, name: &str, value: 
 
 /// Seed session params from startup-packet parameters: direct
 /// `timezone`/`TimeZone`/`intervalstyle`/`datestyle` entries and
-/// `-c name=value` pairs inside `options` (review tz3/T8).
+/// `-c name=value` pairs inside `options`.
 fn seed_params_from_startup(
     metadata: &std::collections::HashMap<String, String>,
     params: &mut HashMap<String, String>,
@@ -4954,7 +4964,7 @@ fn seed_params_from_startup(
 }
 
 /// Report timezone/style SETs to the client via ParameterStatus
-/// (PostgreSQL reports these GUCs; review tz3/T8).
+/// (PostgreSQL reports these GUCs).
 async fn feed_reported_params<C>(client: &mut C, pairs: &[(String, String)])
 where
     C: ClientInfo + Sink<PgWireBackendMessage> + Unpin + Send + Sync,
@@ -5251,7 +5261,6 @@ fn accepted_set_name(name: &str) -> bool {
             | "esuyo_timestamp_precision"
             | "in_hot_standby"
             | "integer_datetimes"
-            | "is_superuser"
             | "max_index_keys"
             | "names"
             | "port"
@@ -5271,6 +5280,14 @@ fn accepted_set_name(name: &str) -> bool {
 #[allow(clippy::result_large_err)]
 fn validate_set_names(pairs: &[(String, String)]) -> std::result::Result<(), ErrorInfo> {
     for (name, _) in pairs {
+        if name == "is_superuser" {
+            // Read-only GUC (PostgreSQL 55P02), maintained by the
+            // server from the session role identity.
+            return Err(err_info(
+                "55P02",
+                "parameter \"is_superuser\" cannot be changed".to_string(),
+            ));
+        }
         if !accepted_set_name(name) {
             return Err(err_info(
                 "42704",
@@ -5282,7 +5299,7 @@ fn validate_set_names(pairs: &[(String, String)]) -> std::result::Result<(), Err
 }
 
 /// Validate `intervalstyle`/`datestyle` SET values (22023 on bogus
-/// values, review tz3/T4); canonicalises in place.
+/// values); canonicalises in place.
 #[allow(clippy::result_large_err)]
 fn validate_style_params(pairs: &mut [(String, String)]) -> std::result::Result<(), ErrorInfo> {
     for (name, value) in pairs.iter_mut() {
@@ -6703,7 +6720,7 @@ where
                     }
                     // A plain SET inside the transaction becomes the
                     // session value at COMMIT even if SET LOCAL also ran
-                    // (review tz3/T11): retarget the saved restore value.
+                    // Retarget the saved restore value.
                     for entry in guard.tx_local_saved.iter_mut() {
                         if entry.0 == name {
                             entry.1 = if is_default {
@@ -6766,7 +6783,7 @@ where
                     // First SET LOCAL on this name: the restore target
                     // is the value in effect right now (which includes
                     // any earlier plain SET in this transaction), not
-                    // necessarily the BEGIN value (review tz3/T11).
+                    // necessarily the BEGIN value.
                     if !guard.tx_local_params.contains(&name) {
                         let cur = guard.params.get(&name).cloned();
                         guard.tx_local_saved.push((name.clone(), cur));
@@ -6785,6 +6802,14 @@ where
             return Response::Execution(Tag::new("SET"));
         }
         SessionCmd::Reset(name) => {
+            if matches!(name.as_deref(), Some("is_superuser")) {
+                // PostgreSQL: `parameter "is_superuser" cannot be
+                // changed` (55P02), as for SET on it.
+                return Response::Error(Box::new(err_info(
+                    "55P02",
+                    "parameter \"is_superuser\" cannot be changed".to_string(),
+                )));
+            }
             let mut guard = lock_session(&session);
             match name {
                 None => guard.params.clear(),
@@ -6795,6 +6820,18 @@ where
             return Response::Execution(Tag::new("RESET"));
         }
         SessionCmd::Show(name) => {
+            if name == "is_superuser" {
+                // Read-only GUC maintained from the session role
+                // identity (frozen at identity switches, as in
+                // PostgreSQL); never a stored SET/startup value.
+                let sid = lock_session(&session).seq_session_id;
+                let v = if inner.engine.session_is_superuser_guc(sid) {
+                    "on"
+                } else {
+                    "off"
+                };
+                return text_query_response(vec![name], vec![vec![v.to_string()]], result_format);
+            }
             let session_value = {
                 let guard = lock_session(&session);
                 guard.params.get(&name).cloned()
@@ -6825,12 +6862,21 @@ where
                 guard.params.clone()
             };
             let mut rows: Vec<Vec<String>> = Vec::new();
+            let guc_sid = lock_session(&session).seq_session_id;
             for name in inner.all_setting_names() {
-                let value = overrides
-                    .get(name)
-                    .cloned()
-                    .or_else(|| inner.default_setting(name))
-                    .unwrap_or_default();
+                let value = if name == "is_superuser" {
+                    if inner.engine.session_is_superuser_guc(guc_sid) {
+                        "on".to_string()
+                    } else {
+                        "off".to_string()
+                    }
+                } else {
+                    overrides
+                        .get(name)
+                        .cloned()
+                        .or_else(|| inner.default_setting(name))
+                        .unwrap_or_default()
+                };
                 rows.push(vec![name.to_string(), value, String::new()]);
             }
             return text_query_response(

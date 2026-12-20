@@ -971,7 +971,7 @@ pub(crate) fn value_sql_literal(v: &Value) -> String {
 /// `column_data_rows` materialises every temporal column as
 /// `Value::Timestamp`, whose plain literal `'<wall>'` would re-parse
 /// offset-less in the *session* zone and miss the stored instant in
-/// any non-UTC session (review tz3/T2). TIMESTAMPTZ keys render with
+/// any non-UTC session. TIMESTAMPTZ keys render with
 /// their UTC offset; DATE/TIME keys keep their type keywords.
 fn value_sql_literal_for(def: &ColumnDef, v: &Value) -> String {
     if let Value::Timestamp(ns) = v {

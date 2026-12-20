@@ -1,9 +1,0 @@
-START Fri 18 Dec 10:32:34 UTC 2026
---- FIXED Fri 18 Dec 10:32:34 UTC 2026
-INITIAL rows=120 on both; pre-kill n2 committed=1 fenced=False point=None vote={'term': 1, 'node_id': 1}
-RESULT recovered=True heal_s=64.0 n1=121 n2=121 post_n2=committed=123 fenced=False point=None vote={'term': 6, 'node_id': 1}
-RC fixed=0 Fri 18 Dec 10:33:43 UTC 2026
---- PRISTINE Fri 18 Dec 10:33:43 UTC 2026
-RESULT ERROR AssertionError:n2 initial catch-up recovered=False
-RC pristine=1 Fri 18 Dec 10:35:48 UTC 2026
-ALLDONE Fri 18 Dec 10:35:48 UTC 2026

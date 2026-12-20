@@ -1266,6 +1266,17 @@ pub async fn handle_connection(
         "application_name",
         params.application_name.as_deref().unwrap_or(""),
     ));
+    // Reported GUC, as PostgreSQL sends at startup: the client's
+    // own SUPERUSER attribute (catalog role fetched above), or the
+    // configured gateway user when no catalog role authenticated.
+    let client_is_superuser = role_info
+        .as_ref()
+        .map(|info| info.superuser)
+        .unwrap_or_else(|| params.user == cfg.user);
+    greeting.extend_from_slice(&proto::msg_parameter_status(
+        "is_superuser",
+        if client_is_superuser { "on" } else { "off" },
+    ));
     greeting.extend_from_slice(&proto::msg_parameter_status("DateStyle", "ISO, MDY"));
     greeting.extend_from_slice(&proto::msg_parameter_status("integer_datetimes", "on"));
     greeting.extend_from_slice(&proto::msg_parameter_status(
