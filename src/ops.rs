@@ -3432,6 +3432,30 @@ pub fn backup_data_dir_allow_corrupt(
     let mut schema_rels: BTreeSet<String> = BTreeSet::new();
     let mut pre_corrupt: Vec<String> = Vec::new();
     let mut unverified_partitions = 0usize;
+    // Root-level metadata audit shared with `admin verify-data`
+    // (symbol dictionary shape, `.repl_state` strictness, and each
+    // `<table>.cluster`), minus the WAL-range cross-check (a backup
+    // source need not carry its WAL). All of these are definitive
+    // damage shapes on a stopped tree; none fires on a healthy one.
+    let backup_dict_len = crate::partition::sym_dictionary_len(src);
+    {
+        let (_len, sym_issues) = crate::partition::sym_dictionary_audit(src);
+        pre_corrupt.extend(sym_issues);
+        pre_corrupt.extend(crate::partition::repl_state_issues(src, None));
+        let mut seen_tables: Vec<String> = Vec::new();
+        for meta in &metas {
+            if let Some(table) = meta.part_rel.file_name().and_then(|n| n.to_str()) {
+                if !seen_tables.iter().any(|t| t == table) {
+                    seen_tables.push(table.to_string());
+                    pre_corrupt.extend(crate::partition::cluster_file_issues(
+                        src,
+                        table,
+                        Some(&meta.schema),
+                    ));
+                }
+            }
+        }
+    }
     let join_rel = |rel_dir: &str, name: &str| -> String {
         if rel_dir.is_empty() {
             name.to_string()
@@ -3489,6 +3513,45 @@ pub fn backup_data_dir_allow_corrupt(
         // rescues.
         if !meta.schema.is_empty() && !meta.sidecar_present {
             for issue in crate::partition::column_length_issues(&storage, &meta.schema) {
+                let where_ = if meta.rel_dir.is_empty() {
+                    ".".to_string()
+                } else {
+                    meta.rel_dir.clone()
+                };
+                pre_corrupt.push(format!("{where_} ({issue})"));
+            }
+        }
+        // Offline metadata audit shared with `admin verify-data`
+        // (`.attrs`/`.layout`/`.parted` damage, dictionary coverage):
+        // applied regardless of sidecar presence — a stopped tree's
+        // descriptors are complete, and the stale-sidecar append-only
+        // shape above does not disturb any of these checks. A false
+        // positive would block a healthy backup, so the audit only
+        // fires on shapes the load paths treat as damage.
+        if !meta.schema.is_empty() {
+            let part_root = src.join(&meta.part_rel);
+            let cluster_cfg = meta
+                .part_rel
+                .file_name()
+                .and_then(|n| n.to_str())
+                .and_then(|t| crate::partition::read_cluster_config(src, t));
+            // Same rule as `admin verify-data` (`metadata_issues` is
+            // the single classifier): only META-class issues refuse
+            // the backup. WARN-class shapes (e.g. a stale `.layout`
+            // descriptor pair after ALTER ... DROP COLUMN) are ones
+            // the engine loads cleanly, so they pass here exactly as
+            // they pass verify-data — the two gates cannot disagree.
+            // Genuine column damage in a sealed tree classifies
+            // WARN here (consistent descriptor pair) and is then
+            // refused by name by the copy's own sidecar verification.
+            let (meta_issues, _meta_warns) = crate::partition::metadata_issues(
+                &part_root,
+                &storage,
+                &meta.schema,
+                backup_dict_len,
+                cluster_cfg.as_deref(),
+            );
+            for issue in meta_issues {
                 let where_ = if meta.rel_dir.is_empty() {
                     ".".to_string()
                 } else {

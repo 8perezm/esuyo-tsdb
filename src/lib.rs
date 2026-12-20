@@ -165,6 +165,17 @@ pub use types::{
 };
 pub use uuid::{Uuid, UUID_NULL};
 
+/// Semantic version of this build (`X.Y.Z`, issue #196): computed by
+/// `build.rs` from the latest `X.Y.0` git tag plus the commit count
+/// since it (`X.Y.Z+<short sha>` past a tag, `-dirty` for a dirty
+/// tracked tree), falling back to the `Cargo.toml` version when no
+/// git metadata is usable. This is the one source of truth for the
+/// binaries' `--version`, their startup log line and the admin
+/// `status` output. It is deliberately NOT the PostgreSQL-compatible
+/// `server_version` / `server_version_num` protocol parameters,
+/// which clients parse and which stay fixed.
+pub const VERSION: &str = env!("ESUYO_VERSION");
+
 /// Current soft `RLIMIT_NOFILE` (unix), or a conservative fallback
 /// off unix. `u64::MAX` means unlimited. The writer-file budget in
 /// `table.rs` is derived from this value (after
