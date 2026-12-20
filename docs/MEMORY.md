@@ -110,12 +110,18 @@ opened wins, as with the decoded-column cache); the wire server also
 sets it from `PgConfig` when it starts. Per session,
 `SET esuyo_query_memory_limit` installs an override for subsequent
 statements on that connection; `RESET esuyo_query_memory_limit` or
-`SET ... = DEFAULT` restores the server default.
+`SET ... = DEFAULT` restores the server default. When the operator
+value is positive it is a safety ceiling: a superuser session may
+raise or disable it, any other role may only lower it or reset it to
+the operator value (raising it or setting `0` fails with SQLSTATE
+`42501`). When the operator value is `0`, any session value is
+allowed.
 
 `--result-memory-limit-bytes` / `SET esuyo_result_memory_limit` are a
 separate, older guard: they still reject a *finished* result over the
 given size and are off by default. They are not a substitute for the
-budgets described here.
+budgets described here. The same operator-ceiling rule applies to
+`esuyo_result_memory_limit` when the operator sets a positive value.
 
 ## What the defaults do on a 16 GiB host
 
@@ -141,9 +147,9 @@ lists raise `--query-memory-limit-bytes` /
 `ESUYO_QUERY_MEMORY_LIMIT_BYTES` (and the total, if several such
 queries run concurrently) accordingly; the estimate is
 conservative, so a refused query may in reality have fitted.
-`SET esuyo_query_memory_limit = 0` disables the guard entirely
-for the session (any client may still do this — there is no
-privilege gate on the setting; see below).
+A superuser session can disable the guard for the session with
+`SET esuyo_query_memory_limit = 0`; non-superuser sessions cannot
+raise or disable an operator-set limit (see above).
 
 ## Trade-offs and limitations
 
@@ -161,11 +167,11 @@ privilege gate on the setting; see below).
 - Streaming and top-k paths already avoid materialisation, but they are
   shape-dependent; a query that falls back from streaming is charged as
   a normal materialising query.
-- Any authenticated client can raise or disable its own session limit
-  with `SET esuyo_query_memory_limit` (deliberately not gated). An
-  operator-set server default is therefore a guard against accidents
-  and runaway queries, not against a malicious authenticated
-  client; the process-wide total budget
+- Only a superuser session can raise or disable its own session limit
+  with `SET esuyo_query_memory_limit` when the operator set a
+  positive limit; other roles can only lower it or reset it to the
+  operator value. With an operator value of `0` (no limit) any
+  session may set any value. The process-wide total budget
   (`--total-memory-limit-bytes`) still applies to every session.
 - `tests/memlimit.rs` covers the per-query and wire behaviour (including
   53200, connection reuse and continuing writes); unit tests in

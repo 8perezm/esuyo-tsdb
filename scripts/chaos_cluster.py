@@ -269,6 +269,24 @@ class Cluster:
                 time.sleep(0.3)
         raise SystemExit(f"count failed on port {port}: {last}")
 
+    def leader_count(self, tries=25):
+        """Row count on the current leader node, or None if unreadable.
+
+        Used by the ingest thread to reconcile a failed batch whose
+        outcome is unknown (see Ingest.run).  Never raises SystemExit and
+        never falls back to a gateway read: the gateway may lag or route
+        to a follower, while the leader count is exact.  Returns None
+        after `tries` attempts so the caller can fail explicitly instead
+        of retrying a batch that may already have landed.
+        """
+        for _ in range(tries):
+            try:
+                with self.conn(self.leader_port()) as c:
+                    return c.execute("SELECT count(*) FROM trades").fetchone()[0]
+            except Exception:
+                time.sleep(0.4)
+        return None
+
     def sums(self, port):
         with self.conn(port) as c:
             return c.execute("SELECT sum(px), sum(qty) FROM trades").fetchone()
@@ -308,7 +326,19 @@ class Cluster:
 class Ingest(threading.Thread):
     """Inserts through the gateway in fixed batches; halts on first
     error unless retry_transient is set (used after failover, while
-    the gateway is still converging on the new leader)."""
+    the gateway is still converging on the new leader).
+
+    A failed execute in retry mode is NOT retried blindly.  With
+    --ack-mode replicas=N a statement can be logged and applied on the
+    leader yet still report an error to the client (ack timeout: the
+    record is applied locally but was not acknowledged by enough
+    replicas).  Blindly re-executing that batch duplicates its rows and
+    breaks the deterministic prefix.  Instead the leader row count is
+    reconciled first (cu.reconcile_retry): count == next means the
+    batch never landed (safe to retry), count == hi means it landed
+    (advance without re-executing, counted in `reconciled`), and any
+    other count is an explicit failure.
+    """
 
     def __init__(self, cluster, start_row, stop_at, retry_transient=False):
         super().__init__(daemon=True)
@@ -318,9 +348,16 @@ class Ingest(threading.Thread):
         self.stop_at = stop_at
         self.errors = 0
         self.retries = 0
+        self.reconciled = 0
         self.last_error = None
         self.retry_transient = retry_transient
         self.halt = False
+
+    def _leader_count(self):
+        fn = getattr(self.cluster, "leader_count", None)
+        if fn is not None:
+            return fn()
+        return self.cluster.count(self.cluster.leader_port(), retries=3)
 
     def run(self):
         c = None
@@ -336,14 +373,38 @@ class Ingest(threading.Thread):
                 self.last_error = repr(e)
                 print(f"  ingest error at {self.next}: {e!r}")
                 if self.retry_transient and self.retries < 30:
-                    self.retries += 1
+                    # Unknown outcome: the failed batch may be logged and
+                    # applied on the leader despite the client-visible
+                    # error.  Reconcile against the leader count before
+                    # any retry; never re-execute a landed batch.
                     try:
                         if c is not None:
                             c.close()
                     except Exception:
                         pass
                     c = None
-                    time.sleep(0.5)
+                    count = self._leader_count()
+                    action = None if count is None else cu.reconcile_retry(count, self.next, hi)
+                    if action == "advance":
+                        self.reconciled += 1
+                        print(f"  ingest reconciled at {self.next}: leader count={count} "
+                              f"already includes batch to {hi}; advancing without retry")
+                        self.next = hi
+                        self.acked = hi
+                        time.sleep(0.5)
+                        continue
+                    if action == "retry":
+                        self.retries += 1
+                        print(f"  ingest retry at {self.next}: leader count={count} "
+                              f"shows batch did not land")
+                        time.sleep(0.5)
+                        continue
+                    self.errors += 1
+                    self.last_error = (f"ingest reconcile failed at {self.next}: "
+                                       f"leader count={count} for batch [{self.next},{hi}) "
+                                       f"after error {e!r}")
+                    print(f"  {self.last_error}")
+                    self.halt = True
                     continue
                 self.errors += 1
                 c = None
@@ -490,6 +551,8 @@ def main():
         ing = Ingest(cl, n_now, n_now + 1000, retry_transient=True)
         ing.start(); ing.join()
         assert ing.errors == 0 and ing.acked == n_now + 1000
+        print(f"  resume ingest done: retries={ing.retries} reconciled={ing.reconciled} "
+              f"(batches that landed despite a client-visible error)")
 
         print(f"[chaos] re-add old leader as replica of {new_leader}")
         cl.start_node("leader", "replica", follow=new_leader_repl)

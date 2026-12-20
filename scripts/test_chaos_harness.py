@@ -310,6 +310,128 @@ class InvariantDetectorTests(unittest.TestCase):
         self.assertEqual(cu.self_test(verbose=False), 0)
 
 
+class ReconcileRetryTests(unittest.TestCase):
+    """A batch that errored client-side may still have landed on the
+    leader (ack-mode timeout after log+apply).  The retry decision must
+    come from the leader count, never from blind re-execution."""
+
+    def test_not_landed_batch_retries(self):
+        self.assertEqual(cu.reconcile_retry(500, 500, 525), "retry")
+
+    def test_landed_batch_advances_without_retry(self):
+        self.assertEqual(cu.reconcile_retry(525, 500, 525), "advance")
+
+    def test_partial_batch_fails(self):
+        self.assertEqual(cu.reconcile_retry(513, 500, 525), "fail")
+
+    def test_beyond_batch_fails(self):
+        self.assertEqual(cu.reconcile_retry(550, 500, 525), "fail")
+
+    def test_lost_rows_fail(self):
+        # count below the batch start: previously acked rows are gone.
+        self.assertEqual(cu.reconcile_retry(475, 500, 525), "fail")
+        self.assertEqual(cu.reconcile_retry(0, 500, 525), "fail")
+
+
+class _FakeConn:
+    """Scripted connection: each execute consumes one scripted outcome."""
+
+    def __init__(self, cluster):
+        self.cluster = cluster
+        self.closed = False
+
+    def execute(self, sql):
+        cl = self.cluster
+        rows = sql.count("),(") + 1 if "VALUES" in sql else 0
+        cl.executed.append(rows)
+        outcome = cl.script.pop(0)
+        if outcome == "ok":
+            cl.applied += rows
+            return None
+        if outcome == "timeout_applied":
+            # Logged and applied locally, but the client sees an error.
+            cl.applied += rows
+            raise RuntimeError("ack-mode replicas=1 timeout; logged and applied locally")
+        if outcome == "fail_not_applied":
+            raise RuntimeError("connection to backend lost during batch execution")
+        if outcome == "timeout_count_override":
+            raise RuntimeError("ack-mode replicas=1 timeout; logged and applied locally")
+        raise AssertionError(f"unknown scripted outcome {outcome!r}")
+
+    def close(self):
+        self.closed = True
+
+
+class _FakeCluster:
+    def __init__(self, script, count_override=None):
+        self.script = list(script)
+        self.count_override = count_override
+        self.applied = 0
+        self.executed = []
+        self.gw_port = 1
+
+    def conn(self, port):
+        return _FakeConn(self)
+
+    def leader_port(self):
+        return 9999
+
+    def leader_count(self):
+        if self.count_override is not None:
+            return self.count_override
+        return self.applied
+
+
+class IngestReconcileTests(unittest.TestCase):
+    """Ingest(retry_transient=True) against a fake cluster (no server)."""
+
+    def _ingest(self, script, stop=50, count_override=None):
+        import importlib.util
+        if importlib.util.find_spec("psycopg") is None:
+            self.skipTest("psycopg not available in this environment")
+        import chaos_cluster as cc
+        cl = _FakeCluster(script, count_override=count_override)
+        ing = cc.Ingest(cl, 0, stop, retry_transient=True)
+        ing.start(); ing.join(timeout=30)
+        self.assertFalse(ing.is_alive(), "ingest thread hung")
+        return cl, ing
+
+    def test_timed_out_but_applied_batch_is_not_reexecuted(self):
+        # Batch 0 lands despite the ack timeout; batch 1 succeeds cleanly.
+        cl, ing = self._ingest(["timeout_applied", "ok"])
+        self.assertEqual(cl.executed, [25, 25])  # each batch executed exactly once
+        self.assertEqual(cl.applied, 50)
+        self.assertEqual(ing.acked, 50)
+        self.assertEqual(ing.errors, 0)
+        self.assertEqual(ing.reconciled, 1)
+        self.assertEqual(ing.retries, 0)
+
+    def test_not_applied_batch_is_retried(self):
+        cl, ing = self._ingest(["fail_not_applied", "ok", "ok"])
+        self.assertEqual(cl.executed, [25, 25, 25])  # batch 0 executed twice, applied once
+        self.assertEqual(cl.applied, 50)
+        self.assertEqual(ing.acked, 50)
+        self.assertEqual(ing.errors, 0)
+        self.assertEqual(ing.reconciled, 0)
+        self.assertEqual(ing.retries, 1)
+
+    def test_partial_batch_count_fails_without_retry(self):
+        cl, ing = self._ingest(["timeout_count_override"], count_override=13)
+        self.assertEqual(cl.executed, [25])  # never re-executed
+        self.assertEqual(ing.acked, 0)
+        self.assertEqual(ing.errors, 1)
+        self.assertIn("reconcile failed", ing.last_error)
+
+    def test_lost_acked_rows_fail(self):
+        # Batch 0 acked cleanly (applied=25); batch 1 errors and the leader
+        # count has dropped below the acked floor: explicit failure.
+        cl, ing = self._ingest(["ok", "timeout_count_override"], count_override=0)
+        self.assertEqual(cl.executed, [25, 25])
+        self.assertEqual(ing.acked, 25)
+        self.assertEqual(ing.errors, 1)
+        self.assertIn("reconcile failed", ing.last_error)
+
+
 class PortRespawnTests(unittest.TestCase):
     """Startup-only respawn on a bind conflict (#155): the allocated
     batch can be stolen between free_ports() returning and a child

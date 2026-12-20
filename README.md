@@ -288,8 +288,10 @@ the engine; over the wire they are truncated to microseconds.
    statement with SQLSTATE `53200` and a message naming the limit; the
    connection stays usable, other queries and `INSERT`s keep running.
    A wire session can override its per-query budget with
-   `SET esuyo_query_memory_limit = '256mb'` (`0` disables it; suffixes
-   `kb`/`mb`/`gb` accepted). `SET esuyo_result_memory_limit` remains a
+   `SET esuyo_query_memory_limit = '256mb'` (suffixes
+   `kb`/`mb`/`gb` accepted; `0` disables it for superuser sessions —
+   non-superuser sessions may only lower an operator-set limit, else
+   SQLSTATE `42501`). `SET esuyo_result_memory_limit` remains a
    separate *post*-build guard. The budgets apply only to shapes that
    materialise; fast INSERTs and streamed SELECT/COPY TO never charge,
    so their latency is unchanged. See

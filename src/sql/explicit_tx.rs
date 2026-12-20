@@ -1319,6 +1319,7 @@ impl crate::Engine {
             st.live_at_begin = live_at_begin;
         }
         drop(map);
+        self.role_tx_begin(session_id);
         self.notify_hub.tx_begin(session_id);
         self.explicit_tx_any_active.store(true, Ordering::Relaxed);
     }
@@ -1861,6 +1862,7 @@ impl crate::Engine {
                 .collect()
         };
         let disk_snaps = crate::lock(&st.disk).clone();
+        let role_snapshot_name = name.clone();
         st.savepoints.push(SavepointSnapshot {
             name,
             staged_tables,
@@ -1872,6 +1874,8 @@ impl crate::Engine {
             listen_len,
             locks,
         });
+        drop(map);
+        self.role_savepoint_push(session_id, &role_snapshot_name);
         Ok(())
     }
 
@@ -1886,15 +1890,20 @@ impl crate::Engine {
             Some(st) => st,
             None => return Err(Error::InvalidSavepoint(name)),
         };
-        match st.savepoints.iter().rposition(|sp| sp.name == name) {
+        let result = match st.savepoints.iter().rposition(|sp| sp.name == name) {
             // RELEASE destroys the named savepoint and every one
             // established after it (PostgreSQL semantics).
             Some(pos) => {
                 st.savepoints.truncate(pos);
                 Ok(())
             }
-            None => Err(Error::InvalidSavepoint(name)),
+            None => Err(Error::InvalidSavepoint(name.clone())),
+        };
+        drop(map);
+        if result.is_ok() {
+            self.role_savepoint_release(session_id, &name);
         }
+        result
     }
 
     pub(crate) fn explicit_tx_rollback_to_savepoint(
@@ -1993,6 +2002,7 @@ impl crate::Engine {
         self.notify_hub
             .tx_truncate(session_id, notify_len, listen_len);
         self.row_locks.restore_snapshot(session_id, &keep);
+        self.role_savepoint_rollback_to(session_id, &name);
         Ok(())
     }
 
@@ -2004,6 +2014,7 @@ impl crate::Engine {
     /// descriptions are returned so the wire layer can warn exactly
     /// what a ROLLBACK did not undo.
     pub(crate) fn explicit_tx_rollback(&self, session_id: u64) -> Vec<String> {
+        self.role_tx_rollback(session_id);
         let removed = {
             let mut map = self.explicit_txs_lock();
             let removed = map.remove(&session_id);
@@ -2937,9 +2948,15 @@ impl crate::Engine {
                 };
                 self.notify_hub.apply_listen_ops(session_id, &listen_ops);
                 self.publish_notifications(pid, &notifications);
+                self.role_tx_commit(session_id);
                 Ok(rows)
             }
-            Err(e) => Err(e),
+            Err(e) => {
+                // A failed COMMIT ends the block with rollback
+                // semantics for identity too.
+                self.role_tx_rollback(session_id);
+                Err(e)
+            }
         }
     }
 
