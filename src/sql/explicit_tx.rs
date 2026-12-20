@@ -1319,6 +1319,7 @@ impl crate::Engine {
             st.live_at_begin = live_at_begin;
         }
         drop(map);
+        self.role_tx_begin(session_id);
         self.notify_hub.tx_begin(session_id);
         self.explicit_tx_any_active.store(true, Ordering::Relaxed);
     }
@@ -1861,6 +1862,7 @@ impl crate::Engine {
                 .collect()
         };
         let disk_snaps = crate::lock(&st.disk).clone();
+        let role_snapshot_name = name.clone();
         st.savepoints.push(SavepointSnapshot {
             name,
             staged_tables,
@@ -1872,6 +1874,8 @@ impl crate::Engine {
             listen_len,
             locks,
         });
+        drop(map);
+        self.role_savepoint_push(session_id, &role_snapshot_name);
         Ok(())
     }
 
@@ -1886,15 +1890,20 @@ impl crate::Engine {
             Some(st) => st,
             None => return Err(Error::InvalidSavepoint(name)),
         };
-        match st.savepoints.iter().rposition(|sp| sp.name == name) {
+        let result = match st.savepoints.iter().rposition(|sp| sp.name == name) {
             // RELEASE destroys the named savepoint and every one
             // established after it (PostgreSQL semantics).
             Some(pos) => {
                 st.savepoints.truncate(pos);
                 Ok(())
             }
-            None => Err(Error::InvalidSavepoint(name)),
+            None => Err(Error::InvalidSavepoint(name.clone())),
+        };
+        drop(map);
+        if result.is_ok() {
+            self.role_savepoint_release(session_id, &name);
         }
+        result
     }
 
     pub(crate) fn explicit_tx_rollback_to_savepoint(
@@ -1993,6 +2002,7 @@ impl crate::Engine {
         self.notify_hub
             .tx_truncate(session_id, notify_len, listen_len);
         self.row_locks.restore_snapshot(session_id, &keep);
+        self.role_savepoint_rollback_to(session_id, &name);
         Ok(())
     }
 
@@ -2004,6 +2014,7 @@ impl crate::Engine {
     /// descriptions are returned so the wire layer can warn exactly
     /// what a ROLLBACK did not undo.
     pub(crate) fn explicit_tx_rollback(&self, session_id: u64) -> Vec<String> {
+        self.role_tx_rollback(session_id);
         let removed = {
             let mut map = self.explicit_txs_lock();
             let removed = map.remove(&session_id);
@@ -2937,9 +2948,15 @@ impl crate::Engine {
                 };
                 self.notify_hub.apply_listen_ops(session_id, &listen_ops);
                 self.publish_notifications(pid, &notifications);
+                self.role_tx_commit(session_id);
                 Ok(rows)
             }
-            Err(e) => Err(e),
+            Err(e) => {
+                // A failed COMMIT ends the block with rollback
+                // semantics for identity too.
+                self.role_tx_rollback(session_id);
+                Err(e)
+            }
         }
     }
 
@@ -3798,26 +3815,45 @@ mod tests {
 
         fn sync(
             lstate: &crate::repl::ReplState,
+            rstate: &crate::repl::ReplState,
             replica: &crate::Engine,
             cursor: &mut u64,
             ctx: &str,
         ) {
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
             loop {
-                let target = lstate.last_write_seq();
+                // The real condition is "the replica has applied
+                // every record the leader has written". The leader's
+                // write seq and the WAL tail can briefly disagree
+                // (a write is numbered before its record lands in
+                // the WAL), so take the max of both and retry empty
+                // reads until the deadline instead of failing on a
+                // transiently empty read under load.
+                let wal_last = lstate.wal().map(|w| w.last_seq()).unwrap_or(0);
+                let target = lstate.last_write_seq().max(wal_last);
                 if *cursor >= target {
+                    assert!(
+                        rstate.applied_seq() >= *cursor,
+                        "replica applied_seq {} behind sync cursor {cursor} at {ctx} \
+                         (target={target}, wal_last={wal_last})",
+                        rstate.applied_seq()
+                    );
                     return;
                 }
                 assert!(
                     std::time::Instant::now() < deadline,
-                    "sync deadline exceeded at {ctx} (cursor={cursor}, target={target})"
+                    "sync deadline exceeded at {ctx} (cursor={cursor}, target={target}, \
+                     wal_last={wal_last}, replica_applied={})",
+                    rstate.applied_seq()
                 );
                 let wal = lstate.wal().expect("leader wal");
                 let records = wal.read_from(*cursor, 10_000).expect("read leader wal");
-                assert!(
-                    !records.is_empty() || *cursor >= target,
-                    "no records at cursor {cursor} but target {target} at {ctx}"
-                );
+                if records.is_empty() {
+                    // Record not yet visible in the WAL: bounded
+                    // retry on the same condition, never a bare sleep.
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                    continue;
+                }
                 for rec in &records {
                     replica
                         .apply_log_record(rec)
@@ -3856,7 +3892,7 @@ mod tests {
             let ldir = tempfile::tempdir().expect("leader dir");
             let rdir = tempfile::tempdir().expect("replica dir");
             let (leader, lstate) = repl_engine(ldir.path(), Role::Leader, "leader-txcompress");
-            let (replica, _rstate) = repl_engine(rdir.path(), Role::Replica, "replica-txcompress");
+            let (replica, rstate) = repl_engine(rdir.path(), Role::Replica, "replica-txcompress");
             let mut cursor: u64 = 0;
             let ctx = format!("case {case}");
 
@@ -3868,7 +3904,7 @@ mod tests {
             leader
                 .execute("INSERT INTO maint VALUES ('2026-12-11 10:00:00', 'MSFT', 400.0)")
                 .expect("seed MSFT");
-            sync(&lstate, &replica, &mut cursor, &ctx);
+            sync(&lstate, &rstate, &replica, &mut cursor, &ctx);
 
             // Phase 1: staged-INSERT preintern site.
             let staged_sym = format!("AAPL{case}");
@@ -3894,7 +3930,7 @@ mod tests {
                 )
                 .expect("B racing insert");
             leader.explicit_tx_commit(A, None).expect("commit A");
-            sync(&lstate, &replica, &mut cursor, &ctx);
+            sync(&lstate, &rstate, &replica, &mut cursor, &ctx);
 
             // Phase 2: explicit-tx UPDATE staging site.
             let upd_sym = format!("TXUPD{case}");
@@ -3915,7 +3951,7 @@ mod tests {
                 )
                 .expect("B racing insert 2");
             leader.explicit_tx_commit(A, None).expect("commit A2");
-            sync(&lstate, &replica, &mut cursor, &ctx);
+            sync(&lstate, &rstate, &replica, &mut cursor, &ctx);
 
             // Phase 3: SEAL + VACUUM + COMPRESS over every raced
             // symbol; a diverged dictionary fences the replica here.
@@ -3936,12 +3972,33 @@ mod tests {
             leader
                 .execute("COMPRESS TABLE maint FOR DATE '2026-12-11'")
                 .expect("compress");
-            sync(&lstate, &replica, &mut cursor, &ctx);
+            sync(&lstate, &rstate, &replica, &mut cursor, &ctx);
 
+            // Bounded wait on the real condition (replica contents
+            // equal leader contents): applied rows become visible
+            // through the replica's publish path, which can lag the
+            // apply under suite load. The final assert_eq below is
+            // unchanged in strength — still exact equality — and its
+            // message dumps both sides plus seq state so a genuine
+            // divergence is diagnosable from the failure alone.
+            let converge_deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+            loop {
+                if sym_counts(&leader, "maint") == sym_counts(&replica, "maint") {
+                    break;
+                }
+                if std::time::Instant::now() >= converge_deadline {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(250));
+            }
             assert_eq!(
                 sym_counts(&leader, "maint"),
                 sym_counts(&replica, "maint"),
-                "leader/replica contents must converge in case {case}"
+                "leader/replica contents must converge in case {case} \
+                 (cursor={cursor}, target={}, wal_last={}, replica_applied={})",
+                lstate.last_write_seq(),
+                lstate.wal().map(|w| w.last_seq()).unwrap_or(0),
+                rstate.applied_seq()
             );
             assert_eq!(
                 count(&leader, "maint"),

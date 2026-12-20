@@ -477,6 +477,323 @@ mod wire {
         let n: i64 = count.get(0);
         assert_eq!(n, 1);
     }
+
+    /// Operator-set safety ceiling: the engine options and the wire
+    /// config carry the same operator limit so both layers agree.
+    /// Roles are created on the engine before the server starts;
+    /// trust login as `plain` (NOSUPERUSER) exercises the gate.
+    async fn setup_roles(
+        query_limit: u64,
+        result_limit: u64,
+    ) -> (std::net::SocketAddr, ServerHandle) {
+        let engine = Arc::new(Engine::in_memory_with_options(EngineOptions {
+            query_memory_limit_bytes: query_limit,
+            total_memory_limit_bytes: 0,
+            ..EngineOptions::default()
+        }));
+        engine
+            .execute("CREATE TABLE ml (k LONG, v LONG)")
+            .expect("create");
+        // Chunked loads stay under a small operator query budget.
+        for chunk_start in (0..20_000i64).step_by(500) {
+            let mut sql = String::from("INSERT INTO ml VALUES ");
+            for i in 0..500i64 {
+                let k = chunk_start + i;
+                if i > 0 {
+                    sql.push(',');
+                }
+                sql.push_str(&format!(
+                    "({k},{})",
+                    (k * 2_654_435_761).rem_euclid(1 << 30)
+                ));
+            }
+            engine.execute(&sql).expect("insert chunk");
+        }
+        engine
+            .execute("CREATE ROLE plain LOGIN NOSUPERUSER PASSWORD 'Str0ng!Passw0rd'")
+            .expect("create plain");
+        engine
+            .execute("GRANT SELECT ON ml TO plain")
+            .expect("grant plain");
+        let cfg = PgConfig {
+            listen: "127.0.0.1:0".parse().expect("listen"),
+            auth: AuthMode::Trust,
+            query_memory_limit_bytes: query_limit,
+            result_memory_limit_bytes: result_limit,
+            ..PgConfig::default()
+        };
+        let server = start(engine, cfg).await.expect("start pg");
+        (server.local_addr(), server)
+    }
+
+    async fn connect_as(addr: std::net::SocketAddr, user: &str) -> Client {
+        let mut cfg = Config::new();
+        cfg.host("127.0.0.1")
+            .port(addr.port())
+            .user(user)
+            .dbname("esuyo");
+        let (client, connection) = cfg.connect(NoTls).await.expect("connect");
+        tokio::spawn(async move {
+            let _ = connection.await;
+        });
+        client
+    }
+
+    async fn err_code_msg(client: &Client, sql: &str) -> (Option<String>, String) {
+        match client.simple_query(sql).await {
+            Ok(_) => (None, String::new()),
+            Err(e) => (
+                e.code().map(|c| c.code().to_string()),
+                e.as_db_error()
+                    .map(|d| d.message().to_string())
+                    .unwrap_or_default(),
+            ),
+        }
+    }
+
+    async fn show_limit(client: &Client) -> String {
+        let row = client
+            .query_one("SHOW esuyo_query_memory_limit", &[])
+            .await
+            .expect("show");
+        row.get::<_, String>(0)
+    }
+
+    async fn big_query_code(client: &Client) -> Option<String> {
+        match client.simple_query("SELECT k, v FROM ml ORDER BY v").await {
+            Ok(_) => None,
+            Err(e) => e.code().map(|c| c.code().to_string()),
+        }
+    }
+
+    #[tokio::test]
+    async fn plain_user_cannot_raise_or_disable_query_memory_limit() {
+        let (addr, _server) = setup_roles(100_000, 0).await;
+        let plain = connect_as(addr, "plain").await;
+
+        for sql in [
+            "SET esuyo_query_memory_limit = '0'",
+            "SET esuyo_query_memory_limit = '999999999'",
+        ] {
+            let (code, msg) = err_code_msg(&plain, sql).await;
+            assert_eq!(code.as_deref(), Some("42501"), "{sql} must be 42501: {msg}");
+            assert!(
+                msg.contains("permission denied to set parameter \"esuyo_query_memory_limit\""),
+                "{sql}: unexpected message: {msg}"
+            );
+            assert_eq!(show_limit(&plain).await, "100000", "{sql} must not store");
+            assert_eq!(
+                big_query_code(&plain).await.as_deref(),
+                Some("53200"),
+                "{sql} must not admit the oversized query"
+            );
+        }
+
+        // Lowering is allowed, and RESET / TO DEFAULT restore the
+        // operator value.
+        plain
+            .simple_query("SET esuyo_query_memory_limit = '50000'")
+            .await
+            .expect("plain may lower");
+        assert_eq!(show_limit(&plain).await, "50000");
+        plain
+            .simple_query("RESET esuyo_query_memory_limit")
+            .await
+            .expect("reset");
+        assert_eq!(show_limit(&plain).await, "100000");
+        plain
+            .simple_query("SET esuyo_query_memory_limit = '60000'")
+            .await
+            .expect("lower again");
+        plain
+            .simple_query("SET esuyo_query_memory_limit TO DEFAULT")
+            .await
+            .expect("to default");
+        assert_eq!(show_limit(&plain).await, "100000");
+        plain
+            .simple_query("SET esuyo_query_memory_limit = '70000'")
+            .await
+            .expect("lower again");
+        plain.simple_query("DISCARD ALL").await.expect("discard");
+        assert_eq!(show_limit(&plain).await, "100000");
+    }
+
+    #[tokio::test]
+    async fn plain_user_cannot_raise_via_set_local_tx_startup_or_set_config() {
+        let (addr, _server) = setup_roles(100_000, 0).await;
+        let plain = connect_as(addr, "plain").await;
+
+        // SET LOCAL outside a transaction: PostgreSQL checks the
+        // permission before the outside-block warning.
+        let (code, _) = err_code_msg(&plain, "SET LOCAL esuyo_query_memory_limit = '0'").await;
+        assert_eq!(code.as_deref(), Some("42501"));
+
+        // SET LOCAL inside a transaction.
+        plain.simple_query("BEGIN").await.expect("begin");
+        let (code, msg) = err_code_msg(&plain, "SET LOCAL esuyo_query_memory_limit = '0'").await;
+        assert_eq!(code.as_deref(), Some("42501"), "SET LOCAL raise: {msg}");
+        // The error aborts the block (25P02 for further commands);
+        // after ROLLBACK the operator limit applies again.
+        plain.simple_query("ROLLBACK").await.expect("rollback");
+        assert_eq!(show_limit(&plain).await, "100000");
+        assert_eq!(big_query_code(&plain).await.as_deref(), Some("53200"));
+
+        // Plain SET inside a transaction, then ROLLBACK.
+        plain.simple_query("BEGIN").await.expect("begin");
+        let (code, _) = err_code_msg(&plain, "SET esuyo_query_memory_limit = '0'").await;
+        assert_eq!(code.as_deref(), Some("42501"));
+        plain.simple_query("ROLLBACK").await.expect("rollback");
+        assert_eq!(show_limit(&plain).await, "100000");
+
+        // set_config(...) in a SELECT.
+        let (code, msg) = err_code_msg(
+            &plain,
+            "SELECT set_config('esuyo_query_memory_limit', '0', false)",
+        )
+        .await;
+        assert_eq!(code.as_deref(), Some("42501"), "set_config: {msg}");
+        assert_eq!(big_query_code(&plain).await.as_deref(), Some("53200"));
+
+        // Extended protocol SET.
+        let err = plain
+            .execute("SET esuyo_query_memory_limit = '0'", &[])
+            .await
+            .expect_err("extended SET raise must fail");
+        assert_eq!(err.code().map(|c| c.code()), Some("42501"), "{err}");
+
+        // ALTER ROLE ... SET naming the safety limit.
+        let (code, _) = err_code_msg(
+            &plain,
+            "ALTER ROLE plain SET esuyo_query_memory_limit = '0'",
+        )
+        .await;
+        assert_eq!(code.as_deref(), Some("42501"), "ALTER ROLE SET raise");
+
+        // Startup packet options.
+        let mut cfg = Config::new();
+        cfg.host("127.0.0.1")
+            .port(addr.port())
+            .user("plain")
+            .dbname("esuyo")
+            .options("-c esuyo_query_memory_limit=0");
+        let (startup_client, connection) = cfg.connect(NoTls).await.expect("startup connect");
+        tokio::spawn(async move {
+            let _ = connection.await;
+        });
+        assert_eq!(show_limit(&startup_client).await, "100000");
+        assert_eq!(
+            big_query_code(&startup_client).await.as_deref(),
+            Some("53200")
+        );
+    }
+
+    #[tokio::test]
+    async fn superuser_may_raise_and_set_role_plain_is_gated() {
+        let (addr, _server) = setup_roles(100_000, 0).await;
+        let admin = connect_as(addr, "esuyo").await;
+
+        admin
+            .simple_query("SET esuyo_query_memory_limit = '0'")
+            .await
+            .expect("superuser may disable");
+        assert_eq!(big_query_code(&admin).await, None);
+        admin
+            .simple_query("RESET esuyo_query_memory_limit")
+            .await
+            .expect("reset");
+        assert_eq!(big_query_code(&admin).await.as_deref(), Some("53200"));
+
+        // SET ROLE plain from the superuser login: the effective
+        // current user gates the SET, exactly like a plain login.
+        admin
+            .simple_query("SET ROLE plain")
+            .await
+            .expect("set role");
+        let (code, _) = err_code_msg(&admin, "SET esuyo_query_memory_limit = '0'").await;
+        assert_eq!(code.as_deref(), Some("42501"));
+        assert_eq!(big_query_code(&admin).await.as_deref(), Some("53200"));
+        admin
+            .simple_query("SET esuyo_query_memory_limit = '50000'")
+            .await
+            .expect("plain role may lower");
+        assert_eq!(show_limit(&admin).await, "50000");
+        admin.simple_query("RESET ROLE").await.expect("reset role");
+        admin
+            .simple_query("SET esuyo_query_memory_limit = '0'")
+            .await
+            .expect("superuser again may disable");
+        assert_eq!(big_query_code(&admin).await, None);
+        admin
+            .simple_query("RESET esuyo_query_memory_limit")
+            .await
+            .expect("reset limit");
+
+        // SET SESSION AUTHORIZATION plain (the identity switch a
+        // gateway backend connection performs for its client) is
+        // gated the same way.
+        admin
+            .simple_query("SET SESSION AUTHORIZATION plain")
+            .await
+            .expect("set session authorization");
+        let (code, _) = err_code_msg(&admin, "SET esuyo_query_memory_limit = '0'").await;
+        assert_eq!(code.as_deref(), Some("42501"));
+        assert_eq!(big_query_code(&admin).await.as_deref(), Some("53200"));
+        admin
+            .simple_query("RESET SESSION AUTHORIZATION")
+            .await
+            .expect("reset session authorization");
+        admin
+            .simple_query("SET esuyo_query_memory_limit = '0'")
+            .await
+            .expect("superuser again may disable");
+        assert_eq!(big_query_code(&admin).await, None);
+    }
+
+    #[tokio::test]
+    async fn plain_user_cannot_raise_result_memory_limit() {
+        let (addr, _server) = setup_roles(0, 100_000).await;
+        let plain = connect_as(addr, "plain").await;
+        assert_eq!(big_query_code(&plain).await.as_deref(), Some("53200"));
+
+        let (code, msg) = err_code_msg(&plain, "SET esuyo_result_memory_limit = '0'").await;
+        assert_eq!(code.as_deref(), Some("42501"), "{msg}");
+        assert!(
+            msg.contains("permission denied to set parameter \"esuyo_result_memory_limit\""),
+            "{msg}"
+        );
+        plain
+            .simple_query("SET esuyo_result_memory_limit = '50000'")
+            .await
+            .expect("plain may lower result limit");
+        let row = plain
+            .query_one("SHOW esuyo_result_memory_limit", &[])
+            .await
+            .expect("show result");
+        assert_eq!(row.get::<_, String>(0), "50000");
+
+        let admin = connect_as(addr, "esuyo").await;
+        admin
+            .simple_query("SET esuyo_result_memory_limit = '0'")
+            .await
+            .expect("superuser may disable result limit");
+        assert_eq!(big_query_code(&admin).await, None);
+    }
+
+    #[tokio::test]
+    async fn no_operator_limit_means_plain_user_may_set_any_value() {
+        let (addr, _server) = setup_roles(0, 0).await;
+        let plain = connect_as(addr, "plain").await;
+        plain
+            .simple_query("SET esuyo_query_memory_limit = '0'")
+            .await
+            .expect("no operator limit: 0 allowed");
+        plain
+            .simple_query("SET esuyo_query_memory_limit = '999999999'")
+            .await
+            .expect("no operator limit: huge allowed");
+        assert_eq!(show_limit(&plain).await, "999999999");
+        assert_eq!(big_query_code(&plain).await, None);
+    }
 }
 
 /// MED-1: the dense SAMPLE BY kernel's slot arrays

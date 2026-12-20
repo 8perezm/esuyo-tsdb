@@ -991,6 +991,22 @@ MALLOC_ARENA_MAX=0   esuyo-server ...   # glibc default/unlimited (the shipped b
 `malloc_trim(0)` reclaims only a small part of the retained heap and
 is not a substitute for the cap.
 
+**Operator memory ceilings.** `--query-memory-limit-bytes` and
+`--result-memory-limit-bytes` set per-session safety ceilings, not
+just defaults: when the operator value is positive, a non-superuser
+session may only lower it (a smaller positive value) or reset it to
+the operator value (`RESET` / `SET ... TO DEFAULT`); raising it or
+setting `0` (disabled) fails with SQLSTATE `42501`
+(`permission denied to set parameter "..."`). Superuser sessions are
+unrestricted. The effective current user decides, so
+`SET ROLE <plain>` from a superuser login is gated like a plain
+login until `RESET ROLE`. A startup-packet
+`options=-c esuyo_query_memory_limit=...` value above the operator
+limit is ignored for non-superuser logins. An operator value of `0`
+(no limit) leaves the setting fully client-controlled. The
+process-wide `--total-memory-limit-bytes` budget has no session
+setting and applies to every session regardless.
+
 ## 6. Durability guarantees
 
 This section is the contract for what a client acknowledgement

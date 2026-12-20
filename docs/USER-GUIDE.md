@@ -2938,19 +2938,27 @@ user, and naming that login user directly is allowed for the
 switched (non-superuser) session too. Switching to any third
 role still requires superuser. `SET ROLE` is separate and
 unchanged: `RESET ROLE` only drops the assumed role, back to the
-current session user. The
+current session user. `DISCARD ALL` goes further: alongside the
+session parameters and subscriptions it
+clears, it also resets the session identity itself — after
+`DISCARD ALL`, both `session_user` and `current_user` are your
+authenticated login user again, with that user's privileges (this
+is what connection pools rely on when they run `DISCARD ALL` to
+reset a reused backend). `DISCARD ALL` cannot run inside a
+transaction block. The
 gateway applies your authenticated role on each backend
 connection (see [The gateway](#the-gateway)) in a way that makes
 your gateway login the session's floor identity: on a gateway
 backend connection, identity restores (`SET SESSION
 AUTHORIZATION DEFAULT`, `RESET SESSION AUTHORIZATION`) can only
 ever restore *your* gateway login, never the gateway's own
-backend user. The gateway refuses to
+backend user — the same applies to `DISCARD ALL`, which resets
+the backend session to your gateway login. The gateway refuses to
 record/replay client-supplied `SET ROLE` / `SET SESSION
 AUTHORIZATION` statements, and refuses a client
 `SET SESSION AUTHORIZATION` naming anyone other than the
 gateway-authenticated user (including `DEFAULT`/`RESET` forms it
-cannot attribute to your login, and `DISCARD ALL`) with
+cannot attribute to your login) with
 `42501`.
 
 ### Privileges and ownership
@@ -4138,6 +4146,22 @@ Differences that will bite if you assume stock PostgreSQL behaviour:
   otherwise work into errors; simple single-table `SELECT`s over disk
   tables (and `COPY ... TO STDOUT`) stream in bounded memory regardless.
   Per-session override: `SET esuyo_result_memory_limit = '64mb'`.
+- **`esuyo_query_memory_limit` is capped by the operator limit for
+  ordinary roles.** The server flag `--query-memory-limit-bytes`
+  (default: min(1/8 of physical memory, 4 GiB); `0` = no limit) bounds
+  per-statement materialisation while a query is built (SQLSTATE
+  `53200`). A superuser session may raise or disable (`0`) that budget
+  per session with `SET esuyo_query_memory_limit`. Any other role may
+  only set a smaller positive value, or `RESET` /
+  `SET ... TO DEFAULT` back to the operator value; a larger value or
+  `0` fails with SQLSTATE `42501`
+  (`permission denied to set parameter "esuyo_query_memory_limit"`),
+  including via `SET LOCAL`, `set_config(...)` and `ALTER ROLE ... SET`.
+  A larger value in the startup-packet `options` is not an error: it is
+  ignored and the session runs under the operator limit. The same rule applies to
+  `esuyo_result_memory_limit` when the operator sets
+  `--result-memory-limit-bytes` to a positive value. When the
+  operator limit is `0` (no limit set), any session value is allowed.
 - **Sequence calls with a `FROM` clause are refused** (`0A000`): a call
   is resolved once per call site before planning, so `SELECT nextval('s')
   FROM t` and `INSERT ... SELECT ... FROM t` cannot allocate per row;
