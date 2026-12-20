@@ -6138,6 +6138,9 @@ impl crate::Engine {
             }
             let sid = crate::sql::sequences::current_session_id();
             self.reset_session_identity_to_login(sid);
+            // Sequence component (#167): currval/lastval become
+            // undefined in this session again, as in PostgreSQL.
+            self.sequences().clear_session_state(sid);
             return command("DISCARD ALL");
         }
         for kw in ["temp", "plans", "sequences"] {
@@ -6145,7 +6148,11 @@ impl crate::Engine {
                 if !cur.at_end() {
                     return Err(parse_error("unexpected tokens in DISCARD statement"));
                 }
-                return command("DISCARD");
+                if kw == "sequences" {
+                    let sid = crate::sql::sequences::current_session_id();
+                    self.sequences().clear_session_state(sid);
+                }
+                return command(&format!("DISCARD {}", kw.to_ascii_uppercase()));
             }
         }
         Err(parse_error(

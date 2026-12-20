@@ -145,6 +145,11 @@ struct SequenceState {
     currvals: BTreeMap<u64, BTreeMap<u64, i64>>,
     /// Session ids in order of first `nextval` use, for LRU eviction above.
     currval_order: VecDeque<u64>,
+    /// Most recent `nextval` result per session as `(seq_id, raw value)`
+    /// — the session-local state behind `lastval()` (design §10.6).
+    /// Bounded alongside `currvals` (same eviction), and cleared with
+    /// it by `DISCARD ALL` / `DISCARD SEQUENCES`.
+    lastvals: BTreeMap<u64, (u64, i64)>,
     /// Sequences whose maximum value has already been handed out. The
     /// high-water of an exhausted BIGINT sequence is `i64::MAX`, which
     /// is indistinguishable from "MAX still available" without this
@@ -235,6 +240,7 @@ impl SequenceAllocator {
             pending,
             currvals,
             currval_order,
+            lastvals,
             ..
         } = &mut *guard;
         block_sizes.clear();
@@ -243,6 +249,7 @@ impl SequenceAllocator {
         // `currval` is defined until this session calls `nextval` again.
         currvals.clear();
         currval_order.clear();
+        lastvals.clear();
         blocks.retain(|id, v| next.get(id).is_none_or(|&n| v.1 > n));
         Ok(())
     }
@@ -347,10 +354,12 @@ impl SequenceAllocator {
             while guard.currval_order.len() > CURRVAL_SESSION_CAP {
                 if let Some(old) = guard.currval_order.pop_front() {
                     guard.currvals.remove(&old);
+                    guard.lastvals.remove(&old);
                 }
             }
         }
         guard.currvals.entry(sid).or_default().insert(seq_id, value);
+        guard.lastvals.insert(sid, (seq_id, value));
         Ok(value)
     }
 
@@ -379,6 +388,28 @@ impl SequenceAllocator {
             .and_then(|by_seq| by_seq.get(&seq_id))
             .copied()
             .ok_or_else(|| Error::SeqUndefined(format!("sequence {seq_id}")))
+    }
+
+    /// Most recent `(seq_id, raw value)` this session obtained via
+    /// `nextval` — the state behind `lastval()`. `None` when the
+    /// session has not called `nextval`, or after its sequence state
+    /// was cleared (`DISCARD ALL` / `DISCARD SEQUENCES`).
+    pub(crate) fn session_lastval(&self, session_id: u64) -> Option<(u64, i64)> {
+        let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        guard.lastvals.get(&session_id).copied()
+    }
+
+    /// Forget one session's `currval`/`lastval` state (the sequence
+    /// component of `DISCARD ALL` / `DISCARD SEQUENCES`): afterwards
+    /// `currval` and `lastval()` report "not yet defined" (55000) in
+    /// this session until it calls `nextval` again, exactly as
+    /// PostgreSQL. The sequences' durable high-waters are untouched —
+    /// other sessions' state is not affected either.
+    pub(crate) fn clear_session_state(&self, session_id: u64) {
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        guard.currvals.remove(&session_id);
+        guard.lastvals.remove(&session_id);
+        guard.currval_order.retain(|&sid| sid != session_id);
     }
 
     /// Explicit `setval(seq, value, is_called)`. Sets the high-water to
@@ -627,6 +658,39 @@ mod tests {
         // Oldest sessions were evicted; the most recent survives intact.
         assert!(alloc.currval(7, 1).is_err());
         assert_eq!(alloc.currval(7, last).unwrap(), last as i64);
+    }
+
+    /// #167: clearing one session's currval/lastval state (DISCARD
+    /// ALL / DISCARD SEQUENCES) makes both undefined for that
+    /// session only; the other session and the sequence itself are
+    /// unaffected.
+    #[test]
+    fn clear_session_state_forgets_currval_and_lastval_per_session() {
+        let alloc = SequenceAllocator::new(None);
+        {
+            let _g = enter_session(1);
+            assert_eq!(alloc.next_value(7, ColumnType::Int).unwrap(), 1);
+            assert_eq!(alloc.next_value(8, ColumnType::Int).unwrap(), 1);
+        }
+        {
+            let _g = enter_session(2);
+            assert_eq!(alloc.next_value(7, ColumnType::Int).unwrap(), 2);
+        }
+        assert_eq!(alloc.session_lastval(1), Some((8, 1)));
+        assert_eq!(alloc.currval(7, 1).unwrap(), 1);
+
+        alloc.clear_session_state(1);
+        assert!(alloc.currval(7, 1).is_err(), "currval cleared");
+        assert!(alloc.currval(8, 1).is_err(), "currval cleared (seq 8)");
+        assert_eq!(alloc.session_lastval(1), None, "lastval cleared");
+        // Session 2 untouched; the sequence continues where it left off.
+        assert_eq!(alloc.currval(7, 2).unwrap(), 2);
+        assert_eq!(alloc.session_lastval(2), Some((7, 2)));
+        {
+            let _g = enter_session(1);
+            assert_eq!(alloc.next_value(7, ColumnType::Int).unwrap(), 3);
+        }
+        assert_eq!(alloc.session_lastval(1), Some((7, 3)));
     }
 
     fn seq_text(root: &std::path::Path) -> String {
