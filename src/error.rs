@@ -313,6 +313,14 @@ pub enum Error {
     #[error("currval of sequence {0} is not yet defined in this session")]
     SeqUndefined(String),
 
+    /// `lastval()` was called before any `nextval` in this session
+    /// (or after `DISCARD ALL` / `DISCARD SEQUENCES` cleared the
+    /// session's sequence state). Surfaced as SQLSTATE `55000`,
+    /// matching PostgreSQL's "lastval is not yet defined in this
+    /// session".
+    #[error("lastval is not yet defined in this session")]
+    LastvalUndefined,
+
     /// A statement would have to materialise more rows than the documented
     /// per-statement limit (currently `DELETE ... RETURNING`). The statement
     /// is rejected *before* it changes any data — nothing is deleted and no

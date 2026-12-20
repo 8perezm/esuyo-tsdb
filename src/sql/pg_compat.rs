@@ -133,6 +133,16 @@ pub(crate) const OID_OVERFLOW_VIEWS: (i64, i64) = (18_000_000, 20_000_000);
 pub(crate) const OID_OVERFLOW_ATTRDEF: (i64, i64) = (20_000_000, 22_000_000);
 pub(crate) const OID_OVERFLOW_FUNCTIONS: (i64, i64) = (22_000_000, 24_000_000);
 
+/// Base of the positional `pg_auth_members.oid` counter. Membership
+/// rows are not persisted (they are renumbered from this base on
+/// every catalog build), so the counter may move freely; it starts
+/// at 24_000_000, just above the function overflow segment
+/// `[22M, 24M)`, disjoint from every other OID class including the
+/// synthetic type input/output fallback at 1_000_000+. It previously
+/// started at 900_000, inside the function class `[900k, 1M)`, so a
+/// membership row and a user function could share an OID.
+pub(crate) const AUTH_MEMBERS_OID_BASE: i64 = 24_000_000;
+
 /// Deterministic collision-free OID assignment for one object class.
 ///
 /// `items` pairs each object's identity key with its historical
@@ -12472,7 +12482,7 @@ fn build_virtual_defs(engine: &crate::Engine, users: &[UserInfo]) -> Vec<VDef> {
                 .unwrap_or(0)
         };
         let mut member_rows: Vec<Vec<Value>> = Vec::new();
-        let mut next_oid: i64 = 900_000;
+        let mut next_oid: i64 = AUTH_MEMBERS_OID_BASE;
         for (member, granted) in &catalog.memberships {
             for (role, admin) in granted {
                 member_rows.push(vec![

@@ -1452,6 +1452,13 @@ struct SessionState {
     /// Named cursors declared in this session. Non-HOLD cursors are dropped
     /// at COMMIT/ROLLBACK; all are dropped when the session ends (Drop).
     cursors: HashMap<String, CursorState>,
+    /// Names of every statement successfully `Parse`d on this
+    /// connection (the unnamed/default name included). The pgwire
+    /// portal store exposes no "clear all statements" operation, so
+    /// `DISCARD ALL` / `DEALLOCATE ALL` remove statements by name
+    /// from this set (#167). Entries for statements since replaced,
+    /// Closed or Deallocated are harmless stale names.
+    prepared_names: std::collections::HashSet<String>,
     /// Unique per-connection sequence session (0 is reserved for embedded
     /// callers that have no pgwire session). Also keys the engine's
     /// explicit-transaction staging buffer for this connection.
@@ -1688,9 +1695,10 @@ enum SessionCmd {
     ReleaseSavepoint(String),
     RollbackToSavepoint(String),
     DiscardAll,
-    /// `DISCARD TEMP|PLANS|SEQUENCES`: identity unchanged (no temp
-    /// objects or cached plans are modelled, so no state to drop).
-    DiscardOther,
+    /// `DISCARD TEMP|PLANS|SEQUENCES` (upper-case keyword): identity
+    /// unchanged. SEQUENCES clears the session's currval/lastval
+    /// state; TEMP/PLANS have no modelled state to drop.
+    DiscardOther(&'static str),
     Deallocate(Option<String>),
     /// `DECLARE <name> [WITH HOLD] CURSOR [WITH HOLD] FOR <select>`.
     Declare {
@@ -2298,7 +2306,11 @@ fn classify(sql: &str) -> SessionCmd {
             if w2 == "ALL" {
                 SessionCmd::DiscardAll
             } else if matches!(w2.as_str(), "TEMP" | "PLANS" | "SEQUENCES") {
-                SessionCmd::DiscardOther
+                SessionCmd::DiscardOther(match w2.as_str() {
+                    "TEMP" => "TEMP",
+                    "PLANS" => "PLANS",
+                    _ => "SEQUENCES",
+                })
             } else {
                 SessionCmd::Unsupported("DISCARD".to_string())
             }
@@ -2716,7 +2728,7 @@ fn map_engine_error(e: &EngineError) -> ErrorInfo {
         EngineError::ParameterCannotBeChanged(_) => "55P02",
         EngineError::PermissionDenied(_) => "42501",
         EngineError::UndefinedRole(_) => "42704",
-        EngineError::SeqUndefined(_) => "55000",
+        EngineError::SeqUndefined(_) | EngineError::LastvalUndefined => "55000",
         EngineError::PartitionClosed(_) => "55000",
         EngineError::SchemaMismatch(_) => "55000",
         // A newline/CR in a SYMBOL/VARCHAR/TEXT value is rejected by the
@@ -4655,7 +4667,7 @@ impl QueryParser for PgQueryParser {
             | SessionCmd::ReleaseSavepoint(_)
             | SessionCmd::RollbackToSavepoint(_)
             | SessionCmd::DiscardAll
-            | SessionCmd::DiscardOther
+            | SessionCmd::DiscardOther(_)
             | SessionCmd::Listen(_)
             | SessionCmd::Unlisten(_)
             | SessionCmd::Notify { .. }
@@ -6398,7 +6410,7 @@ where
             Some(crate::ops::StatementKind::Rollback)
         }
         SessionCmd::DiscardAll
-        | SessionCmd::DiscardOther
+        | SessionCmd::DiscardOther(_)
         | SessionCmd::Deallocate(_)
         | SessionCmd::Declare { .. }
         | SessionCmd::Fetch { .. }
@@ -7284,12 +7296,11 @@ where
             return Response::Execution(Tag::new("LOCK TABLE"));
         }
         SessionCmd::DiscardAll => {
-            drop_all_cursors(&session);
             // DISCARD ALL cannot run inside a transaction block:
             // silently dropping the staged buffer under a live
             // 'Transaction' wire status would turn later writes
             // back into autocommit appends. Refuse, as PostgreSQL
-            // does, instead.
+            // does, instead — before touching any session state.
             let sid = lock_session(&session).seq_session_id;
             if tx_status == TransactionStatus::Transaction
                 || inner.engine.explicit_tx_is_active(sid)
@@ -7301,7 +7312,8 @@ where
                         .to_string(),
                 )));
             }
-            {
+            drop_all_cursors(&session);
+            let prepared_names = {
                 let mut guard = lock_session(&session);
                 guard.params.clear();
                 guard.tx_params_snapshot = None;
@@ -7309,7 +7321,8 @@ where
                 guard.tx_local_params.clear();
                 guard.tx_local_saved.clear();
                 guard.wrote_in_tx = false;
-            }
+                std::mem::take(&mut guard.prepared_names)
+            };
             // Identity component of DISCARD ALL (PostgreSQL's
             // `SET SESSION AUTHORIZATION DEFAULT`): restore the
             // login user so a pooled backend cannot carry the
@@ -7317,23 +7330,41 @@ where
             // — current_user, session_user and, via the invalidated
             // cache, effective privileges and the superuser flag.
             inner.engine.reset_session_identity_to_login(sid);
+            // Sequence component (#167): currval/lastval of this
+            // session become undefined again, as in PostgreSQL.
+            inner.engine.sequences().clear_session_state(sid);
             // DISCARD ALL also drops LISTEN subscriptions (and
             // pending notifications), as in PostgreSQL.
             inner.engine.notify_unlisten(sid, None);
+            // Prepared-statement component (#167): deallocate every
+            // named (and the unnamed) statement parsed on this
+            // connection and drop all portals, so a pooled backend
+            // cannot hand the previous client's statements to the
+            // next client. A later Bind of an old name fails 26000.
             if let Some(mem) = client
                 .portal_store()
                 .as_any()
                 .downcast_ref::<MemPortalStore<PgStatement>>()
             {
+                for name in &prepared_names {
+                    mem.rm_statement(name);
+                }
+                mem.rm_statement(pgwire::api::DEFAULT_NAME);
                 mem.clear_portals();
             }
             return Response::Execution(Tag::new("DISCARD ALL"));
         }
-        SessionCmd::DiscardOther => {
-            // DISCARD TEMP|PLANS|SEQUENCES: no temp objects, plans
-            // or sequences are modelled; identity is unchanged, as
-            // in PostgreSQL.
-            return Response::Execution(Tag::new("DISCARD"));
+        SessionCmd::DiscardOther(keyword) => {
+            // DISCARD TEMP|PLANS: no temp objects or cached plans are
+            // modelled; identity and prepared statements unchanged,
+            // as in PostgreSQL. DISCARD SEQUENCES clears only the
+            // session's currval/lastval state (the sequences' values
+            // themselves are not reset, measured against PG 18.7).
+            if keyword == "SEQUENCES" {
+                let sid = lock_session(&session).seq_session_id;
+                inner.engine.sequences().clear_session_state(sid);
+            }
+            return Response::Execution(Tag::new(&format!("DISCARD {keyword}")));
         }
         SessionCmd::Listen(channel) => {
             let sid = lock_session(&session).seq_session_id;
@@ -7367,22 +7398,52 @@ where
             return Response::Error(Box::new(err_info("42601", msg)));
         }
         SessionCmd::Deallocate(name) => {
-            if let Some(mem) = client
+            let mem = client
                 .portal_store()
                 .as_any()
-                .downcast_ref::<MemPortalStore<PgStatement>>()
-            {
-                match name {
-                    None => {
+                .downcast_ref::<MemPortalStore<PgStatement>>();
+            let deallocate_all = name.is_none();
+            match name {
+                None => {
+                    // DEALLOCATE ALL: every named statement parsed on
+                    // this connection (and the unnamed one) plus all
+                    // portals (#167; previously only the unnamed
+                    // statement was removed).
+                    let prepared_names = {
+                        let mut guard = lock_session(&session);
+                        std::mem::take(&mut guard.prepared_names)
+                    };
+                    if let Some(mem) = mem {
+                        for stmt_name in &prepared_names {
+                            mem.rm_statement(stmt_name);
+                        }
                         mem.rm_statement(pgwire::api::DEFAULT_NAME);
                         mem.clear_portals();
                     }
-                    Some(n) => {
+                }
+                Some(n) => {
+                    // PostgreSQL: DEALLOCATE of a name that does not
+                    // exist is error 26000, not a silent no-op.
+                    let known = mem.is_some_and(|m| m.get_statement(&n).is_some())
+                        || lock_session(&session).prepared_names.contains(&n);
+                    if !known {
+                        return Response::Error(Box::new(err_info(
+                            "26000",
+                            format!("prepared statement \"{n}\" does not exist"),
+                        )));
+                    }
+                    if let Some(mem) = mem {
                         mem.rm_statement(&n);
                     }
+                    lock_session(&session).prepared_names.remove(&n);
                 }
             }
-            return Response::Execution(Tag::new("DEALLOCATE"));
+            let tag = if deallocate_all {
+                "DEALLOCATE ALL"
+            } else {
+                "DEALLOCATE"
+            };
+            return Response::Execution(Tag::new(tag));
         }
         SessionCmd::CopyBad(code, msg) => {
             return Response::Error(Box::new(err_info(code, msg)));
@@ -9687,6 +9748,14 @@ impl ExtendedQueryHandler for Backend {
                 mark_extended_error(client, &self.inner);
                 return Err(e);
             }
+            // Remember the name so DISCARD ALL / DEALLOCATE ALL can
+            // remove it from the portal store (#167).
+            lock_session(&session).prepared_names.insert(
+                message
+                    .name
+                    .clone()
+                    .unwrap_or_else(|| pgwire::api::DEFAULT_NAME.to_owned()),
+            );
             client
                 .send(PgWireBackendMessage::ParseComplete(ParseComplete::new()))
                 .await?;
@@ -9710,6 +9779,14 @@ impl ExtendedQueryHandler for Backend {
                 Ok(_) => e,
             });
         }
+        // Remember the name so DISCARD ALL / DEALLOCATE ALL can
+        // remove it from the portal store (#167).
+        lock_session(&session).prepared_names.insert(
+            message
+                .name
+                .clone()
+                .unwrap_or_else(|| pgwire::api::DEFAULT_NAME.to_owned()),
+        );
         // Queue this ParseComplete after the last deferred execute
         // so far (`deferred_execute_seq` is the next execute's seq).
         let seq = lock_session(&session).deferred_execute_seq;
@@ -9856,7 +9933,19 @@ impl ExtendedQueryHandler for Backend {
                 if !skip {
                     mark_extended_error(client, &self.inner);
                 }
-                return Err(PgWireError::StatementNotFound(statement_name.to_owned()));
+                // PostgreSQL's invalid_sql_statement_name (26000)
+                // text, not pgwire's "Statement not found for name".
+                let message =
+                    if statement_name.is_empty() || statement_name == pgwire::api::DEFAULT_NAME {
+                        "unnamed prepared statement does not exist".to_string()
+                    } else {
+                        format!("prepared statement \"{statement_name}\" does not exist")
+                    };
+                return Err(PgWireError::UserError(Box::new(ErrorInfo::new(
+                    SEVERITY_ERROR.to_owned(),
+                    "26000".to_owned(),
+                    message,
+                ))));
             }
         }
 

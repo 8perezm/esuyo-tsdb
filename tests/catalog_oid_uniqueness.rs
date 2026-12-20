@@ -151,6 +151,104 @@ fn catalog_oids_unique_and_joins_phantom_free_at_300_tables() {
     );
 }
 
+/// Cross-class uniqueness: every user-object OID class published
+/// together — tables, sequences, backing and secondary indexes
+/// (all in `pg_class`), constraints, default-expression rows,
+/// user functions and role-membership rows — is globally unique
+/// across the catalogs. Before the fix, `pg_auth_members` rows
+/// were numbered positionally from 900_000, inside the function
+/// OID class `[900_000, 1_000_000)`, so a membership row and a
+/// user function shared an OID.
+#[test]
+fn catalog_oids_globally_unique_across_all_user_classes() {
+    let e = Engine::in_memory();
+    const TABLES: usize = 600;
+    for i in 0..TABLES {
+        e.execute(&format!(
+            "CREATE TABLE xot{i} (ts TIMESTAMP, a LONG, b LONG DEFAULT 7, c LONG, \
+             s SERIAL, PRIMARY KEY (a), UNIQUE (b))"
+        ))
+        .unwrap_or_else(|err| panic!("create xot{i}: {err}"));
+        e.execute(&format!("CREATE INDEX xot{i}_s ON xot{i} (c)"))
+            .unwrap_or_else(|err| panic!("create index xot{i}_s: {err}"));
+        e.execute(&format!("CREATE VIEW xov{i} AS SELECT a, b FROM xot{i}"))
+            .unwrap_or_else(|err| panic!("create view xov{i}: {err}"));
+        e.execute(&format!(
+            "CREATE FUNCTION xof{i}(x LONG) RETURNS LONG AS $$ SELECT x + 1 $$"
+        ))
+        .unwrap_or_else(|err| panic!("create function xof{i}: {err}"));
+    }
+    e.execute("CREATE ROLE xogrp NOLOGIN").unwrap();
+    for i in 0..TABLES {
+        e.execute(&format!("CREATE ROLE xom{i} NOLOGIN"))
+            .unwrap_or_else(|err| panic!("create role xom{i}: {err}"));
+        e.execute(&format!("GRANT xogrp TO xom{i}"))
+            .unwrap_or_else(|err| panic!("grant xogrp to xom{i}: {err}"));
+    }
+
+    // Collect every published OID per class. `pg_depend.objid` and
+    // `pg_type.typinput`/`typoutput` are references to OIDs owned by
+    // another catalog, not new OID classes, so they are not collected.
+    let collect = |sql: &str| -> Vec<String> {
+        text(&e, sql)
+            .iter()
+            .map(|r| r[0].clone().expect("oid"))
+            .collect()
+    };
+    let classes: Vec<(&str, Vec<String>)> = vec![
+        ("pg_class(all)", collect("SELECT oid FROM pg_class")),
+        ("pg_constraint", collect("SELECT oid FROM pg_constraint")),
+        ("pg_attrdef", collect("SELECT oid FROM pg_attrdef")),
+        ("pg_proc", collect("SELECT oid FROM pg_proc")),
+        (
+            "pg_auth_members",
+            collect("SELECT oid FROM pg_auth_members"),
+        ),
+    ];
+    // Expected membership/function counts follow from the DDL above.
+    for (name, oids) in &classes {
+        let distinct: std::collections::HashSet<&String> = oids.iter().collect();
+        assert_eq!(
+            distinct.len(),
+            oids.len(),
+            "{name}: oids distinct within the class (N={})",
+            oids.len()
+        );
+    }
+    assert_eq!(
+        classes
+            .iter()
+            .find(|(n, _)| *n == "pg_proc")
+            .map(|(_, v)| v.len()),
+        Some(TABLES),
+        "one pg_proc row per user function"
+    );
+    assert_eq!(
+        classes
+            .iter()
+            .find(|(n, _)| *n == "pg_auth_members")
+            .map(|(_, v)| v.len()),
+        Some(TABLES),
+        "one pg_auth_members row per GRANT"
+    );
+
+    // Globally unique: no OID appears in two different classes.
+    let mut owner: std::collections::HashMap<&str, &str> = std::collections::HashMap::new();
+    let mut total = 0usize;
+    for (name, oids) in &classes {
+        for oid in oids {
+            if let Some(other) = owner.insert(oid.as_str(), name) {
+                panic!("oid {oid} published by both {other} and {name}");
+            }
+            total += 1;
+        }
+    }
+    assert!(
+        total >= 5_000,
+        "cross-class check examined several thousand objects, N={total}"
+    );
+}
+
 /// Documented identity-derived OID behaviour (see the USER-GUIDE
 /// catalog note): dropping and recreating an identical index
 /// restores its OID, while renaming its table changes it, because

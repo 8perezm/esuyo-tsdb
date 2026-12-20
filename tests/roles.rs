@@ -355,6 +355,62 @@ fn discard_all_restores_login_identity() {
     assert_eq!(rows[0][1].as_deref(), Some("esuyo"), "{rows:?}");
 }
 
+/// #167 (embedded path): `DISCARD ALL` and `DISCARD SEQUENCES`
+/// clear the session's `currval`/`lastval` state — both error
+/// (55000-class variants) until the next `nextval`, in this session
+/// only; the sequence itself continues.
+#[test]
+fn discard_clears_currval_and_lastval_embedded() {
+    let e = seeded();
+    e.execute("CREATE TABLE ev (ts TIMESTAMP, id SERIAL, note TEXT)")
+        .unwrap();
+    let sid = 9420;
+    let run = |sql: &str| e.execute_as_user(sql, sid, "esuyo");
+    // Before any nextval: both undefined.
+    assert!(matches!(
+        run("SELECT currval('ev_id_seq')").unwrap_err(),
+        Error::SeqUndefined(_)
+    ));
+    assert!(matches!(
+        run("SELECT lastval()").unwrap_err(),
+        Error::LastvalUndefined
+    ));
+    let r = run("SELECT nextval('ev_id_seq')").unwrap();
+    assert_eq!(rows_text(&r)[0][0].as_deref(), Some("1"));
+    assert_eq!(
+        rows_text(&run("SELECT currval('ev_id_seq')").unwrap())[0][0].as_deref(),
+        Some("1")
+    );
+    assert_eq!(
+        rows_text(&run("SELECT lastval()").unwrap())[0][0].as_deref(),
+        Some("1")
+    );
+    // DISCARD SEQUENCES clears the session state; values continue.
+    run("DISCARD SEQUENCES").unwrap();
+    assert!(matches!(
+        run("SELECT currval('ev_id_seq')").unwrap_err(),
+        Error::SeqUndefined(_)
+    ));
+    assert!(matches!(
+        run("SELECT lastval()").unwrap_err(),
+        Error::LastvalUndefined
+    ));
+    assert_eq!(
+        rows_text(&run("SELECT nextval('ev_id_seq')").unwrap())[0][0].as_deref(),
+        Some("2")
+    );
+    // DISCARD ALL clears it again.
+    run("DISCARD ALL").unwrap();
+    assert!(matches!(
+        run("SELECT lastval()").unwrap_err(),
+        Error::LastvalUndefined
+    ));
+    assert_eq!(
+        rows_text(&run("SELECT nextval('ev_id_seq')").unwrap())[0][0].as_deref(),
+        Some("3")
+    );
+}
+
 /// Reconciliation of the frozen `is_superuser` GUC with the
 /// identity reset paths: `DISCARD ALL` /
 /// `SET SESSION AUTHORIZATION DEFAULT` /
