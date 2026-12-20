@@ -3188,13 +3188,17 @@ impl RaftRuntime {
         }
     }
 
-    fn wait_pipeline_inner<'a>(
+    /// Wait on the pipeline condvar for at most `dur`: wakes at least
+    /// every `dur` so a cancellation check can run between slices
+    /// instead of blocking until the next completion notification.
+    fn wait_pipeline_inner_timed<'a>(
         &self,
         inner: MutexGuard<'a, PipelineInner>,
+        dur: Duration,
     ) -> MutexGuard<'a, PipelineInner> {
-        match self.pipeline_cond.wait(inner) {
-            Ok(g) => g,
-            Err(p) => p.into_inner(),
+        match self.pipeline_cond.wait_timeout(inner, dur) {
+            Ok((g, _)) => g,
+            Err(p) => p.into_inner().0,
         }
     }
 
@@ -3248,21 +3252,38 @@ impl RaftRuntime {
         partitions: &[(String, Date, u64)],
         visible: &dyn Fn(&str, Date) -> Result<u64>,
     ) -> Result<Vec<u64>> {
+        self.pipeline_reserve_cancellable(state, partitions, visible, &|| Ok(()))
+    }
+
+    /// [`Self::pipeline_reserve`] with a cancellation check between
+    /// waits (before anything is reserved, so a cancelled statement
+    /// leaves no counter state behind). The check is the statement's
+    /// cancel token, whose deadline is absolute: stacked waits in one
+    /// statement share it instead of stacking fresh budgets.
+    pub fn pipeline_reserve_cancellable(
+        &self,
+        state: &ReplState,
+        partitions: &[(String, Date, u64)],
+        visible: &dyn Fn(&str, Date) -> Result<u64>,
+        check: &dyn Fn() -> Result<()>,
+    ) -> Result<Vec<u64>> {
         let mut inner = self.lock_pipeline_inner();
         loop {
+            check()?;
             if inner.barrier {
-                inner = self.wait_pipeline_inner(inner);
+                inner = self.wait_pipeline_inner_timed(inner, Duration::from_millis(200));
                 continue;
             }
             if inner.poisoned && inner.total_in_flight() > 0 {
-                inner = self.wait_pipeline_inner(inner);
+                inner = self.wait_pipeline_inner_timed(inner, Duration::from_millis(200));
                 continue;
             }
             if inner.poisoned {
                 // Drained but poisoned: resync counters against the
                 // fully-applied log before anyone reserves again.
                 drop(inner);
-                self.wait_applied_through_log(state)?;
+                self.wait_applied_through_log_cancellable(state, check)?;
+                check()?;
                 inner = self.lock_pipeline_inner();
                 if inner.barrier || (inner.poisoned && inner.total_in_flight() > 0) {
                     continue;
@@ -3284,7 +3305,8 @@ impl RaftRuntime {
             // deadlock because completers and the SM apply task need
             // only the inner lock / no locks.
             drop(inner);
-            self.wait_applied_through_log(state)?;
+            self.wait_applied_through_log_cancellable(state, check)?;
+            check()?;
             inner = self.lock_pipeline_inner();
             if inner.barrier || inner.poisoned {
                 continue;
@@ -3375,15 +3397,40 @@ impl RaftRuntime {
     /// holding the guard — pipelined appends can neither slip a
     /// stale `start_row` past the DDL nor interleave with it.
     pub fn pipeline_barrier_begin(&self, state: &ReplState) -> Result<PipelineBarrierGuard<'_>> {
-        let submit = self.lock_pipeline_submit();
+        self.pipeline_barrier_begin_cancellable(state, &|| Ok(()))
+    }
+
+    /// [`Self::pipeline_barrier_begin`] with a cancellation check
+    /// between waits (submit-lock queue, drain, and the apply wait),
+    /// honoured only before the barrier's serial section proposes
+    /// anything. On a cancel error the barrier flag is cleared (when
+    /// it was already set) and the submit lock drops with the guard,
+    /// leaving the pipeline exactly as it was.
+    pub fn pipeline_barrier_begin_cancellable(
+        &self,
+        state: &ReplState,
+        check: &dyn Fn() -> Result<()>,
+    ) -> Result<PipelineBarrierGuard<'_>> {
+        let submit = loop {
+            match self.pipeline_submit_lock.try_lock() {
+                Ok(g) => break g,
+                Err(std::sync::TryLockError::Poisoned(p)) => break p.into_inner(),
+                Err(std::sync::TryLockError::WouldBlock) => {
+                    check()?;
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+            }
+        };
+        check()?;
         {
             let mut inner = self.lock_pipeline_inner();
             while inner.total_in_flight() > 0 {
-                inner = self.wait_pipeline_inner(inner);
+                inner = self.wait_pipeline_inner_timed(inner, Duration::from_millis(200));
+                check()?;
             }
             inner.barrier = true;
         }
-        if let Err(e) = self.wait_applied_through_log(state) {
+        if let Err(e) = self.wait_applied_through_log_cancellable(state, check) {
             let mut inner = self.lock_pipeline_inner();
             inner.barrier = false;
             self.pipeline_cond.notify_all();
@@ -3484,8 +3531,26 @@ impl RaftRuntime {
     /// table-existence answers. Caller holds the write gate; the SM
     /// apply task progresses independently of the gate.
     pub fn wait_applied_through_log(&self, state: &ReplState) -> Result<()> {
+        self.wait_applied_through_log_cancellable(state, &|| Ok(()))
+    }
+
+    /// [`Self::wait_applied_through_log`] with a cancellation check
+    /// before the first slice and after every <=200 ms slice. The
+    /// check is the statement's cancel token: its deadline is
+    /// absolute (armed at statement start), so the stacked waits of
+    /// one statement share one deadline instead of stacking fresh
+    /// `write_timeout + 30 s` budgets, and a cancel/timeout returns
+    /// the token's `Cancelled` error (SQLSTATE 57014) with the
+    /// statement not proposed. With no token deadline the internal
+    /// bound is unchanged.
+    pub fn wait_applied_through_log_cancellable(
+        &self,
+        state: &ReplState,
+        check: &dyn Fn() -> Result<()>,
+    ) -> Result<()> {
         let deadline = std::time::Instant::now() + self.write_timeout + Duration::from_secs(30);
         loop {
+            check()?;
             let applied = state.applied_seq();
             let last = state.wal().map(|w| w.last_seq()).unwrap_or(0);
             if applied >= last {

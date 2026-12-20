@@ -1661,8 +1661,13 @@ enum SessionCmd {
     ShowAll,
     Begin,
     /// `LOCK TABLE ...` (pg_dump acquires ACCESS SHARE before dumping a
-    /// table). We have single-writer DML, so this is a safe no-op.
-    LockTable,
+    /// table): table names and mode, for the transaction-block and
+    /// per-mode privilege checks. The lock itself is a no-op (we have
+    /// single-writer DML).
+    LockTable {
+        tables: Vec<String>,
+        mode: String,
+    },
     Commit,
     Rollback,
     /// `SAVEPOINT <name>`: snapshots the session's staged buffer in
@@ -2054,6 +2059,47 @@ fn parse_fetch_move(rest: &str) -> (String, FetchAmount, FetchDir) {
     (cursor_name_token(t), amount, dir)
 }
 
+/// Parse `LOCK [TABLE] <t>[, <t>...] [IN <mode> MODE] [NOWAIT]` (the
+/// text after the LOCK keyword) into normalised table names (schema
+/// prefix stripped, lowercased, unquoted) and the uppercased lock
+/// mode (PostgreSQL's default is ACCESS EXCLUSIVE).
+fn parse_lock_table(rest: &str) -> (Vec<String>, String) {
+    let mut s = rest.trim().trim_end_matches(';').trim();
+    if s.len() > 5 && s[..5].eq_ignore_ascii_case("TABLE") {
+        s = s[5..].trim_start();
+    }
+    let upper = s.to_ascii_uppercase();
+    let (tables_part, mode_part) = match upper.find(" IN ") {
+        Some(i) => (&s[..i], &s[i + 4..]),
+        None => (s, ""),
+    };
+    let mut mode = mode_part
+        .trim()
+        .trim_end_matches(';')
+        .trim()
+        .to_ascii_uppercase();
+    if let Some(i) = mode.find("NOWAIT") {
+        mode = mode[..i].trim().to_string();
+    }
+    if mode.ends_with(" MODE") {
+        mode = mode[..mode.len() - 5].trim().to_string();
+    }
+    if mode.is_empty() {
+        mode = "ACCESS EXCLUSIVE".to_string();
+    }
+    let mode: String = mode.split_whitespace().collect::<Vec<_>>().join(" ");
+    let tables = tables_part
+        .split(',')
+        .map(|t| {
+            let t = t.trim().trim_matches('"').trim_end_matches(';').trim();
+            let t = t.rsplit('.').next().unwrap_or(t);
+            t.trim_matches('"').to_ascii_lowercase()
+        })
+        .filter(|t| !t.is_empty())
+        .collect();
+    (tables, mode)
+}
+
 fn classify(sql: &str) -> SessionCmd {
     let s = strip_leading_comments(sql);
     let (word, rest) = first_word(s);
@@ -2195,7 +2241,10 @@ fn classify(sql: &str) -> SessionCmd {
             }
         }
         "BEGIN" => SessionCmd::Begin,
-        "LOCK" => SessionCmd::LockTable,
+        "LOCK" => {
+            let (tables, mode) = parse_lock_table(rest);
+            SessionCmd::LockTable { tables, mode }
+        }
         "START" => {
             let (w2, _) = first_word(rest.trim_start());
             if w2 == "TRANSACTION" {
@@ -2525,6 +2574,12 @@ fn map_engine_error(e: &EngineError) -> ErrorInfo {
         EngineError::TypeError(msg) if msg.contains("more than one row returned by a subquery") => {
             "21000"
         }
+        // ON CONFLICT DO UPDATE affecting one row twice (21000).
+        EngineError::TypeError(msg)
+            if msg == "ON CONFLICT DO UPDATE command cannot affect row a second time" =>
+        {
+            "21000"
+        }
         EngineError::TypeError(msg)
             if msg.starts_with("invalid input syntax for type json")
                 || (msg.starts_with("invalid ") && msg.contains(" literal:")) =>
@@ -2617,6 +2672,7 @@ fn map_engine_error(e: &EngineError) -> ErrorInfo {
         EngineError::LockNotAvailable(_) => "55P03",
         EngineError::DeadlockDetected(_) => "40P01",
         EngineError::InExplicitTransaction(_) => "25001",
+        EngineError::NoActiveTransaction(_) => "25P01",
         // Schema-change / atomic-COPY mappings (design §6).
         EngineError::DuplicateColumn(_) => "42701",
         EngineError::DependentColumn(_) => "2BP01",
@@ -4572,7 +4628,7 @@ impl QueryParser for PgQueryParser {
             | SessionCmd::RoleSet(_)
             | SessionCmd::Reset(_)
             | SessionCmd::Begin
-            | SessionCmd::LockTable
+            | SessionCmd::LockTable { .. }
             | SessionCmd::Commit
             | SessionCmd::Rollback
             | SessionCmd::Savepoint(_)
@@ -6177,7 +6233,7 @@ where
         }
         SessionCmd::Reset(_) => Some(crate::ops::StatementKind::Reset),
         SessionCmd::Show(_) | SessionCmd::ShowAll => Some(crate::ops::StatementKind::Show),
-        SessionCmd::Begin | SessionCmd::LockTable | SessionCmd::Savepoint(_) => {
+        SessionCmd::Begin | SessionCmd::LockTable { .. } | SessionCmd::Savepoint(_) => {
             Some(crate::ops::StatementKind::Begin)
         }
         SessionCmd::Commit | SessionCmd::ReleaseSavepoint(_) => {
@@ -6488,6 +6544,33 @@ where
             }
             if let Err(e) = inner.engine.parse_one(&query) {
                 return Response::Error(Box::new(map_engine_error(&e)));
+            }
+            // PostgreSQL authorizes the cursor query at DECLARE
+            // time; plan it and run the same privilege gate the
+            // FETCH path applies. A query that cannot be planned
+            // standalone (bound parameters) falls through and is
+            // checked again at FETCH.
+            {
+                let sid = lock_session(&session).seq_session_id;
+                if let Ok((stmt, extras)) = inner.engine.parse_one(&query) {
+                    let ts_cursor = Arc::new(std::sync::Mutex::new(
+                        crate::sql::ts_syntax::TsCursor::new(extras),
+                    ));
+                    if let Ok(plan) =
+                        crate::sql::plan::plan_statement(&inner.engine, &stmt, ts_cursor.clone())
+                    {
+                        if crate::sql::ts_syntax::lock_cursor(&ts_cursor)
+                            .finish()
+                            .is_ok()
+                        {
+                            if let Err(e) =
+                                inner.engine.check_plan_privileges_for_session(sid, &plan)
+                            {
+                                return Response::Error(Box::new(map_engine_error(&e)));
+                            }
+                        }
+                    }
+                }
             }
             lock_session(&session).cursors.insert(
                 name,
@@ -6981,10 +7064,27 @@ where
                 Err(e) => Response::Error(Box::new(map_engine_error(&e))),
             };
         }
-        SessionCmd::LockTable => {
-            // pg_dump issues `LOCK TABLE <t> IN ACCESS SHARE MODE` to get a
-            // consistent snapshot. DML is serialised by the engine, so the
-            // lock has no effect; acknowledge it like PostgreSQL does.
+        SessionCmd::LockTable { tables, mode } => {
+            // PostgreSQL: LOCK TABLE only inside a transaction block
+            // (25P01), and the mode needs its table privilege. The
+            // lock itself is a no-op: pg_dump issues it (inside
+            // BEGIN) to get a consistent snapshot, and DML here is
+            // serialised by the engine.
+            let sid = lock_session(&session).seq_session_id;
+            let in_block = tx_status == TransactionStatus::Transaction
+                || inner.engine.explicit_tx_is_active(sid);
+            if !in_block {
+                return Response::Error(Box::new(err_info(
+                    "25P01",
+                    "LOCK TABLE can only be used in transaction blocks".to_string(),
+                )));
+            }
+            if let Err(e) = inner
+                .engine
+                .check_lock_table_privileges(sid, &tables, &mode)
+            {
+                return Response::Error(Box::new(map_engine_error(&e)));
+            }
             return Response::Execution(Tag::new("LOCK TABLE"));
         }
         SessionCmd::DiscardAll => {
