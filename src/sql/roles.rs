@@ -2000,6 +2000,26 @@ pub struct SessionRole {
     pub cached_version: u64,
     pub effective: BTreeSet<String>,
     pub superuser: bool,
+    /// Frozen `is_superuser` GUC value for this session: the
+    /// SUPERUSER attribute of `current_user` captured when the
+    /// session identity last changed (login, `SET ROLE`,
+    /// `SET SESSION AUTHORIZATION`). PostgreSQL recomputes the GUC
+    /// on those switches but not when the catalog changes under a
+    /// live session (`ALTER ROLE ... SUPERUSER` takes effect for
+    /// the GUC only on reconnect), so this is deliberately decoupled
+    /// from the live `superuser` enforcement bit above.
+    /// `guc_superuser_for` records the `current_user` it was
+    /// computed for; a mismatch triggers recomputation.
+    pub guc_superuser: bool,
+    pub guc_superuser_for: String,
+    /// The `is_superuser` value captured for `session_user` at
+    /// login / `SET SESSION AUTHORIZATION` (filled by the first
+    /// lazy computation for a fresh session identity). PostgreSQL's
+    /// `RESET ROLE` restores this captured value rather than
+    /// recomputing it from the catalog, so a later `ALTER ROLE`
+    /// does not move it; `SET ROLE` always recomputes (even to the
+    /// same user) and does not overwrite this capture.
+    pub session_guc_superuser: Option<bool>,
 }
 
 /// Snapshot installed thread-locally for one statement so expression
@@ -2016,6 +2036,10 @@ pub struct IdentitySnapshot {
     pub current_user: String,
     pub effective: BTreeSet<String>,
     pub superuser: bool,
+    /// Frozen `is_superuser` GUC value for the session (see
+    /// `SessionRole::guc_superuser`): what `current_setting` /
+    /// `SHOW is_superuser` report, as in PostgreSQL.
+    pub guc_superuser: bool,
     /// Shared snapshot (Arc): installing one per statement is O(1)
     /// instead of cloning every grant map (perf gate).
     pub catalog: Arc<RoleCatalog>,
@@ -2060,6 +2084,7 @@ pub fn default_identity() -> IdentitySnapshot {
         current_user: "esuyo".to_string(),
         effective: BTreeSet::from(["esuyo".to_string()]),
         superuser: true,
+        guc_superuser: true,
         catalog: Arc::new(RoleCatalog::default()),
         bootstrap_user: "esuyo".to_string(),
         registered: false,
@@ -3428,6 +3453,9 @@ impl crate::Engine {
                 cached_version: u64::MAX,
                 effective: BTreeSet::new(),
                 superuser: false,
+                guc_superuser: false,
+                guc_superuser_for: String::new(),
+                session_guc_superuser: None,
             },
         );
         self.terminated_role_sessions
@@ -3452,6 +3480,18 @@ impl crate::Engine {
     /// logged in as the backend user: from then on, `DEFAULT` /
     /// `RESET SESSION AUTHORIZATION` on that connection restore
     /// the client, never the backend user.
+    /// `RESET ROLE` GUC handling: restore the value captured for
+    /// the session user at login / `SET SESSION AUTHORIZATION`
+    /// (no catalog recomputation). Without a capture yet, leave
+    /// `guc_superuser_for` mismatched so the next snapshot computes
+    /// from the catalog.
+    fn restore_session_guc(s: &mut SessionRole) {
+        if let Some(v) = s.session_guc_superuser {
+            s.guc_superuser = v;
+            s.guc_superuser_for = s.session_user.clone();
+        }
+    }
+
     pub fn set_session_authorization_floored(&self, sid: u64, target: &str) {
         let mut sessions = self.role_sessions.lock().unwrap_or_else(|p| p.into_inner());
         sessions.insert(
@@ -3463,6 +3503,9 @@ impl crate::Engine {
                 cached_version: u64::MAX,
                 effective: BTreeSet::new(),
                 superuser: false,
+                guc_superuser: false,
+                guc_superuser_for: String::new(),
+                session_guc_superuser: None,
             },
         );
         self.terminated_role_sessions
@@ -3478,6 +3521,10 @@ impl crate::Engine {
                 s.session_user = target.to_string();
                 s.current_user = target.to_string();
                 s.cached_version = u64::MAX;
+                // New session authorization: the next lazy GUC
+                // computation is the new captured session value.
+                s.guc_superuser_for = String::new();
+                s.session_guc_superuser = None;
             }
             None => {
                 sessions.insert(
@@ -3489,6 +3536,9 @@ impl crate::Engine {
                         cached_version: u64::MAX,
                         effective: BTreeSet::new(),
                         superuser: false,
+                        guc_superuser: false,
+                        guc_superuser_for: String::new(),
+                        session_guc_superuser: None,
                     },
                 );
             }
@@ -3561,12 +3611,38 @@ impl crate::Engine {
                     s.superuser = superuser;
                     s.cached_version = cat.version;
                 }
+                // Frozen `is_superuser` GUC: recompute only when the
+                // current user changed since it was captured (login
+                // registration leaves `guc_superuser_for` empty;
+                // SET ROLE / SET SESSION AUTHORIZATION change
+                // `current_user`). A catalog change alone (ALTER
+                // ROLE ... SUPERUSER) must not move it, matching
+                // PostgreSQL.
+                if s.guc_superuser_for != s.current_user {
+                    s.guc_superuser = if cat.roles.contains_key(&s.current_user) {
+                        cat.roles.get(&s.current_user).is_some_and(|d| d.superuser)
+                    } else {
+                        s.current_user == bootstrap
+                    };
+                    s.guc_superuser_for = s.current_user.clone();
+                    // Capture the session-user value the first time a
+                    // fresh identity is computed (login / SET SESSION
+                    // AUTHORIZATION reset the capture to None, and the
+                    // statement-entry snapshot computes it before any
+                    // SET ROLE runs). Later SET ROLE recomputations —
+                    // including SET ROLE to the session user itself —
+                    // must not overwrite it: RESET ROLE restores it.
+                    if s.session_guc_superuser.is_none() && s.current_user == s.session_user {
+                        s.session_guc_superuser = Some(s.guc_superuser);
+                    }
+                }
                 IdentitySnapshot {
                     login_user: s.login_user.clone(),
                     session_user: s.session_user.clone(),
                     current_user: s.current_user.clone(),
                     effective: s.effective.clone(),
                     superuser: s.superuser,
+                    guc_superuser: s.guc_superuser,
                     catalog: cat,
                     bootstrap_user: bootstrap,
                     registered: true,
@@ -3578,6 +3654,7 @@ impl crate::Engine {
                 current_user: bootstrap.clone(),
                 effective: BTreeSet::new(),
                 superuser: true,
+                guc_superuser: true,
                 catalog: cat,
                 bootstrap_user: bootstrap,
                 registered: false,
@@ -3711,6 +3788,9 @@ impl crate::Engine {
         if !self.enforcement_active(ident) || ident.superuser {
             return Ok(());
         }
+        // Calling a function in `public` needs schema USAGE first
+        // (PostgreSQL: 42501 permission denied for schema).
+        self.require_schema_usage(ident)?;
         let acl_key = format!("func:{name}({signature_types})");
         let owner = ident
             .catalog
@@ -3792,6 +3872,94 @@ impl crate::Engine {
         }
     }
 
+    /// USAGE gate for object access in `public`: PostgreSQL refuses
+    /// any access to an object in a schema the effective user cannot
+    /// use with `42501 permission denied for schema public`, before
+    /// the per-object privilege is even consulted. The schema owner
+    /// and superusers hold USAGE implicitly (see
+    /// `snapshot_has_schema_priv`), and the default catalog state
+    /// carries the implicit PUBLIC USAGE grant, so existing data
+    /// directories behave exactly as before until an administrator
+    /// revokes PUBLIC usage without a replacement grant.
+    pub(crate) fn require_schema_usage(&self, ident: &IdentitySnapshot) -> Result<()> {
+        if !self.enforcement_active(ident) {
+            return Ok(());
+        }
+        if Self::snapshot_has_schema_priv(ident, PUBLIC_SCHEMA, SCHEMA_PRIV_USAGE) {
+            Ok(())
+        } else {
+            Err(permission_denied("permission denied for schema public"))
+        }
+    }
+
+    /// USAGE gate for one named object: virtual catalog tables
+    /// (`pg_catalog`, `information_schema`) are always usable and
+    /// never need schema USAGE.
+    pub(crate) fn require_object_schema_usage(
+        &self,
+        ident: &IdentitySnapshot,
+        table: &str,
+    ) -> Result<()> {
+        if self.is_system_table(table) {
+            return Ok(());
+        }
+        self.require_schema_usage(ident)
+    }
+
+    /// LOCK TABLE privilege gate (PostgreSQL 18.7): the requested
+    /// mode needs a matching table privilege — ACCESS SHARE accepts
+    /// any of SELECT/INSERT/UPDATE/DELETE/TRUNCATE; ROW SHARE and
+    /// ROW EXCLUSIVE accept any write privilege (INSERT included);
+    /// every stronger mode needs UPDATE, DELETE or TRUNCATE. The
+    /// schema USAGE gate runs first, as in PostgreSQL. Missing
+    /// tables report 42P01.
+    pub fn check_lock_table_privileges(
+        &self,
+        sid: u64,
+        tables: &[String],
+        mode: &str,
+    ) -> Result<()> {
+        let ident = self.identity_for_session(sid);
+        if !self.enforcement_active(&ident) {
+            return Ok(());
+        }
+        let normalized: String = mode
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .to_ascii_uppercase();
+        let mask: u8 = match normalized.as_str() {
+            "ACCESS SHARE" => PRIV_SELECT | PRIV_INSERT | PRIV_UPDATE | PRIV_DELETE | PRIV_TRUNCATE,
+            "ROW SHARE" | "ROW EXCLUSIVE" => {
+                PRIV_INSERT | PRIV_UPDATE | PRIV_DELETE | PRIV_TRUNCATE
+            }
+            _ => PRIV_UPDATE | PRIV_DELETE | PRIV_TRUNCATE,
+        };
+        for t in tables {
+            if self.is_system_table(t) {
+                continue;
+            }
+            self.require_schema_usage(&ident)?;
+            if !self.table_exists(t) && !self.view_exists(t) && !self.matview_exists(t) {
+                return Err(Error::TableNotFound(t.clone()));
+            }
+            let ok = [
+                PRIV_SELECT,
+                PRIV_INSERT,
+                PRIV_UPDATE,
+                PRIV_DELETE,
+                PRIV_TRUNCATE,
+            ]
+            .iter()
+            .filter(|b| mask & **b != 0)
+            .any(|b| Self::snapshot_has_table_priv(&ident, t, *b, None));
+            if !ok {
+                return Err(denied_table(t));
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) fn require_table_priv(
         &self,
         ident: &IdentitySnapshot,
@@ -3855,6 +4023,7 @@ impl crate::Engine {
         if !self.enforcement_active(&ident) {
             return Ok(());
         }
+        self.require_object_schema_usage(&ident, table)?;
         let bit = if from { PRIV_INSERT } else { PRIV_SELECT };
         self.require_table_priv(&ident, table, bit, columns)
     }
@@ -3874,6 +4043,10 @@ impl crate::Engine {
         if !self.enforcement_active(ident) || ident.superuser {
             return Ok(());
         }
+        // Sequence access needs schema USAGE first (42501 schema),
+        // ahead of the sequence privilege and the owner bypass for
+        // non-schema-owners.
+        self.require_schema_usage(ident)?;
         let owner = ident
             .catalog
             .owners
@@ -3918,9 +4091,11 @@ impl crate::Engine {
         if !self.enforcement_active(&ident) {
             return true;
         }
-        tables
-            .iter()
-            .all(|t| Self::snapshot_has_table_priv(&ident, t, PRIV_SELECT, None))
+        tables.iter().all(|t| {
+            (self.is_system_table(t)
+                || Self::snapshot_has_schema_priv(&ident, PUBLIC_SCHEMA, SCHEMA_PRIV_USAGE))
+                && Self::snapshot_has_table_priv(&ident, t, PRIV_SELECT, None)
+        })
     }
 
     // -- authentication support (pg frontend + gateway) ---------------
@@ -4089,6 +4264,14 @@ impl crate::Engine {
     /// gate / pg `is_superuser` parameter).
     pub fn session_is_superuser(&self, sid: u64) -> bool {
         self.identity_for_session(sid).superuser
+    }
+
+    /// The frozen `is_superuser` GUC value for session `sid` (what
+    /// `SHOW is_superuser` reports): the SUPERUSER attribute of the
+    /// session's current user captured at its last identity switch,
+    /// as in PostgreSQL — not the live enforcement bit.
+    pub fn session_is_superuser_guc(&self, sid: u64) -> bool {
+        self.identity_for_session(sid).guc_superuser
     }
 
     /// Effective (session_user, current_user) for a session.
@@ -5115,6 +5298,9 @@ impl crate::Engine {
                     if s.current_user == name {
                         s.current_user = new_name.clone();
                     }
+                    if s.guc_superuser_for == name {
+                        s.guc_superuser_for = new_name.clone();
+                    }
                     s.cached_version = u64::MAX;
                 }
             }
@@ -5436,6 +5622,9 @@ impl crate::Engine {
                 cached_version: u64::MAX,
                 effective: BTreeSet::new(),
                 superuser: false,
+                guc_superuser: false,
+                guc_superuser_for: String::new(),
+                session_guc_superuser: None,
             });
         }
         match target {
@@ -5444,6 +5633,7 @@ impl crate::Engine {
                 if let Some(s) = sessions.get_mut(&sid) {
                     s.current_user = s.session_user.clone();
                     s.cached_version = u64::MAX;
+                    Self::restore_session_guc(s);
                 }
             }
             Some(t) => {
@@ -5472,6 +5662,11 @@ impl crate::Engine {
                 if let Some(s) = sessions.get_mut(&sid) {
                     s.current_user = t;
                     s.cached_version = u64::MAX;
+                    // PostgreSQL recomputes `is_superuser` on every
+                    // SET ROLE, even to the same user; the empty
+                    // sentinel forces the next snapshot to recompute
+                    // (the session capture is left untouched).
+                    s.guc_superuser_for = String::new();
                 }
             }
         }
@@ -5511,6 +5706,7 @@ impl crate::Engine {
             Some(s) => {
                 s.current_user = s.session_user.clone();
                 s.cached_version = u64::MAX;
+                Self::restore_session_guc(s);
             }
             None => {
                 // No registered session: nothing to reset.
@@ -5837,6 +6033,7 @@ impl crate::Engine {
             if !self.table_exists(t) && !self.view_exists(t) {
                 return Err(Error::TableNotFound(t.clone()));
             }
+            self.require_object_schema_usage(ident, t)?;
             for (_bits, columns) in &specs {
                 if let Some(cols) = columns {
                     if let Ok(handle) = self.lookup_table(t) {
@@ -6368,6 +6565,7 @@ impl crate::Engine {
             if !ident.catalog.sequences.contains_key(s) {
                 return Err(Error::TableNotFound(format!("sequence \"{s}\"")));
             }
+            self.require_schema_usage(ident)?;
             if !self.grantor_may_grant_sequence(ident, s, bits) {
                 return Err(permission_denied(format!(
                     "permission denied for sequence {s}"
@@ -6568,6 +6766,7 @@ impl crate::Engine {
                 return Err(Error::UndefinedRole(g.clone()));
             }
         }
+        self.require_schema_usage(ident)?;
         if self.enforcement_active(ident) && !ident.superuser {
             for f in &funcs {
                 let acl_key = format!("func:{}({})", f.name, f.signature_types());
@@ -6825,6 +7024,7 @@ impl crate::Engine {
                 }
                 return Err(Error::TableNotFound(format!("sequence \"{n}\"")));
             }
+            self.require_schema_usage(ident)?;
             self.require_owner(ident, n, n)?;
         }
         let (cat, base, ticket) = self.mutate_catalog(|cat, _eng| {
@@ -7871,6 +8071,9 @@ impl crate::Engine {
             if !self.table_exists(t) && !self.view_exists(t) {
                 continue;
             }
+            // Schema USAGE precedes the table privilege (PostgreSQL
+            // reports the schema refusal first).
+            self.require_schema_usage(ident)?;
             let cols = cols_by_table.get(t);
             match cols {
                 Some(c) if !c.is_empty() => {
@@ -7906,6 +8109,7 @@ impl crate::Engine {
             current_user: owner.to_string(),
             effective,
             superuser,
+            guc_superuser: superuser,
             catalog: cat,
             bootstrap_user: bootstrap,
             registered: true,
@@ -8041,6 +8245,7 @@ impl crate::Engine {
             if !self.table_exists(&t) && !self.view_exists(&t) {
                 continue;
             }
+            self.require_schema_usage(ident)?;
             self.require_table_priv(ident, &t, PRIV_SELECT, None)?;
         }
         Ok(())
@@ -8150,10 +8355,14 @@ impl crate::Engine {
             // superuser) may create or drop one, and CREATE on the
             // schema is required as for every new object.
             LogicalPlan::CreateIndex { def, .. } => {
+                // Creating an index reads the existing table, so it
+                // needs USAGE on the schema as well as CREATE.
+                self.require_object_schema_usage(&ident, &def.table)?;
                 self.require_schema_create(&ident)?;
                 self.require_owner(&ident, &def.table, &def.table)
             }
             LogicalPlan::DropIndex { names, .. } => {
+                self.require_schema_usage(&ident)?;
                 for n in names {
                     let table = self
                         .indexes
@@ -8173,6 +8382,7 @@ impl crate::Engine {
             }
             LogicalPlan::Truncate { tables, .. } => {
                 for t in tables {
+                    self.require_object_schema_usage(&ident, t)?;
                     self.require_table_priv(&ident, t, PRIV_TRUNCATE, None)?;
                 }
                 Ok(())
@@ -8190,6 +8400,7 @@ impl crate::Engine {
                 self.check_sql_tables_select(&ident, query_sql)
             }
             LogicalPlan::DropView { names, .. } => {
+                self.require_schema_usage(&ident)?;
                 for n in names {
                     if self.view_exists(n) {
                         self.require_owner(&ident, n, n)?;
@@ -8201,8 +8412,12 @@ impl crate::Engine {
                 self.require_schema_create(&ident)?;
                 self.check_sql_tables_select(&ident, query_sql)
             }
-            LogicalPlan::RefreshMatView { name, .. } => self.require_owner(&ident, name, name),
+            LogicalPlan::RefreshMatView { name, .. } => {
+                self.require_schema_usage(&ident)?;
+                self.require_owner(&ident, name, name)
+            }
             LogicalPlan::DropMatView { names, .. } => {
+                self.require_schema_usage(&ident)?;
                 for n in names {
                     if self.matview_exists(n) {
                         self.require_owner(&ident, n, n)?;
@@ -8210,7 +8425,10 @@ impl crate::Engine {
                 }
                 Ok(())
             }
-            LogicalPlan::RenameMatView { old, .. } => self.require_owner(&ident, old, old),
+            LogicalPlan::RenameMatView { old, .. } => {
+                self.require_schema_usage(&ident)?;
+                self.require_owner(&ident, old, old)
+            }
             LogicalPlan::CreateFunction { func, or_replace } => {
                 self.require_schema_create(&ident)?;
                 let key = format!("func:{}", func.name);
@@ -8224,6 +8442,7 @@ impl crate::Engine {
                 Ok(())
             }
             LogicalPlan::DropFunction { targets, .. } => {
+                self.require_schema_usage(&ident)?;
                 for (name, arg_types) in targets {
                     let exists = match arg_types {
                         Some(tys) => self.user_function_by_signature(name, tys).is_some(),
@@ -8242,6 +8461,7 @@ impl crate::Engine {
                 where_expr,
                 returning,
             } => {
+                self.require_object_schema_usage(&ident, table)?;
                 let schema = self
                     .lookup_table(table)
                     .map(|h| h.schema().to_vec())
@@ -8273,6 +8493,7 @@ impl crate::Engine {
                     return Err(denied_table(table));
                 }
                 if !self.is_system_table(source_table) {
+                    self.require_schema_usage(&ident)?;
                     self.require_table_priv(&ident, source_table, PRIV_SELECT, None)?;
                 }
                 // R5-1: subqueries embedded in SET/WHERE read as the
@@ -8291,6 +8512,7 @@ impl crate::Engine {
                 where_expr,
                 returning,
             } => {
+                self.require_object_schema_usage(&ident, table)?;
                 self.require_table_priv(&ident, table, PRIV_DELETE, None)?;
                 if let Some(e) = where_expr {
                     let schema = self
@@ -8311,6 +8533,7 @@ impl crate::Engine {
                     }
                 }
                 if !self.is_system_table(source_table) {
+                    self.require_schema_usage(&ident)?;
                     self.require_table_priv(&ident, source_table, PRIV_SELECT, None)?;
                 }
                 // R5-1: subqueries embedded in WHERE read as the caller.
@@ -8320,6 +8543,7 @@ impl crate::Engine {
                 self.check_returning(&ident, table, returning)
             }
             LogicalPlan::Seal { table, .. } | LogicalPlan::Compress { table, .. } => {
+                self.require_object_schema_usage(&ident, table)?;
                 self.require_owner(&ident, table, table)
             }
             LogicalPlan::Vacuum { tables, .. } => {
@@ -8327,11 +8551,13 @@ impl crate::Engine {
                     return self.require_superuser(&ident, "vacuum all tables");
                 }
                 for t in tables {
+                    self.require_object_schema_usage(&ident, t)?;
                     self.require_owner(&ident, t, t)?;
                 }
                 Ok(())
             }
             LogicalPlan::Drop { names, .. } => {
+                self.require_schema_usage(&ident)?;
                 for n in names {
                     if self.table_exists(n) {
                         self.require_owner(&ident, n, n)?;
@@ -8340,6 +8566,7 @@ impl crate::Engine {
                 Ok(())
             }
             LogicalPlan::Insert(insert) => {
+                self.require_object_schema_usage(&ident, &insert.table)?;
                 // N8: honour column-level INSERT grants for an explicit
                 // target column list; a bare INSERT touches all columns
                 // and still needs a table-level grant.
@@ -8410,6 +8637,7 @@ impl crate::Engine {
                 referenced_cols,
                 returning,
             } => {
+                self.require_object_schema_usage(&ident, table)?;
                 self.require_table_priv(&ident, table, PRIV_DELETE, None)?;
                 // PostgreSQL: DELETE ... WHERE reads the predicate columns
                 // and therefore requires SELECT on them (a DELETE-only
@@ -8442,6 +8670,7 @@ impl crate::Engine {
                 referenced_cols,
                 returning,
             } => {
+                self.require_object_schema_usage(&ident, table)?;
                 // UPDATE privilege: table-level, or column-level on
                 // every assigned column (plus SELECT on read columns).
                 let schema = self
@@ -8478,8 +8707,14 @@ impl crate::Engine {
                 self.check_returning(&ident, table, returning)
             }
             LogicalPlan::Select(query) => self.check_query_select(&ident, query),
-            LogicalPlan::Alter(alter) => self.require_owner(&ident, &alter.table, &alter.table),
-            LogicalPlan::RenameTable { old, .. } => self.require_owner(&ident, old, old),
+            LogicalPlan::Alter(alter) => {
+                self.require_object_schema_usage(&ident, &alter.table)?;
+                self.require_owner(&ident, &alter.table, &alter.table)
+            }
+            LogicalPlan::RenameTable { old, .. } => {
+                self.require_schema_usage(&ident)?;
+                self.require_owner(&ident, old, old)
+            }
             LogicalPlan::Explain { inner, .. } => self.check_plan_privileges_for(&ident, inner),
             // BACKUP is node-local admin work: the pg layer restricts
             // it to the configured admin, and the engine re-checks

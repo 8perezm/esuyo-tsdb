@@ -44,6 +44,19 @@ use crate::CancelToken;
 #[allow(dead_code)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum LockMode {
+    /// Relation-granularity ROW EXCLUSIVE lock: taken by every
+    /// `INSERT` statement on its target table for the statement
+    /// (or the explicit block). It is the weakest mode — it
+    /// conflicts ONLY with `AccessExclusive`, so concurrent
+    /// inserts and tuple locks never block behind it, while DDL
+    /// that replaces the target (`DROP`/`ALTER`/`RENAME`/
+    /// `TRUNCATE`) waits until the insert finishes (or the insert
+    /// waits behind in-flight DDL). Without it an autocommit
+    /// `INSERT ... SELECT` could append into a handle that a
+    /// racing `DROP`/`CREATE` had already replaced. Declared
+    /// weakest so acquiring it never downgrades a stronger lock
+    /// the same session already holds on the table.
+    RowExclusive,
     KeyShare,
     NoKeyUpdate,
     Share,
@@ -76,6 +89,7 @@ impl LockMode {
     /// `WriterUpdate` displays as `UpdateLock` (see the variant).
     pub fn pg_name(self) -> &'static str {
         match self {
+            LockMode::RowExclusive => "RowExclusiveLock",
             LockMode::KeyShare => "KeyShareLock",
             LockMode::NoKeyUpdate => "NoKeyUpdateLock",
             LockMode::Share => "ShareLock",
@@ -95,6 +109,12 @@ impl LockMode {
     /// DDL intentionally does not wait behind (see the variant).
     pub fn conflicts(self, other: LockMode) -> bool {
         use LockMode::{AccessExclusive, NoKeyUpdate, Share, Update, WriterUpdate};
+        // RowExclusive conflicts only with AccessExclusive, in
+        // either direction; every other pairing is compatible, so
+        // the Update arms below must not claim it.
+        if matches!(self, LockMode::RowExclusive) || matches!(other, LockMode::RowExclusive) {
+            return matches!(self, AccessExclusive) != matches!(other, AccessExclusive);
+        }
         if matches!(
             (self, other),
             (AccessExclusive, WriterUpdate) | (WriterUpdate, AccessExclusive)
@@ -710,7 +730,9 @@ mod tests {
 
     #[test]
     fn conflict_matrix_matches_postgresql_tuple_locks() {
-        use LockMode::{AccessExclusive, KeyShare, NoKeyUpdate, Share, Update, WriterUpdate};
+        use LockMode::{
+            AccessExclusive, KeyShare, NoKeyUpdate, RowExclusive, Share, Update, WriterUpdate,
+        };
         // KeyShare conflicts only with Update.
         assert!(KeyShare.conflicts(Update) && Update.conflicts(KeyShare));
         assert!(!KeyShare.conflicts(NoKeyUpdate));
@@ -742,6 +764,27 @@ mod tests {
         assert!(!WriterUpdate.conflicts(AccessExclusive));
         assert!(!AccessExclusive.conflicts(WriterUpdate));
         assert!(WriterUpdate < Update, "explicit FOR UPDATE wins merges");
+        // RowExclusive (the INSERT target lock) conflicts ONLY with
+        // AccessExclusive: concurrent inserts and tuple locks pass,
+        // DDL replacing the table waits (and vice versa).
+        assert_eq!(RowExclusive.pg_name(), "RowExclusiveLock");
+        assert!(
+            RowExclusive < KeyShare,
+            "insert lock never downgrades a stronger hold"
+        );
+        assert!(RowExclusive.conflicts(AccessExclusive));
+        assert!(AccessExclusive.conflicts(RowExclusive));
+        for m in [
+            KeyShare,
+            NoKeyUpdate,
+            Share,
+            Update,
+            WriterUpdate,
+            RowExclusive,
+        ] {
+            assert!(!RowExclusive.conflicts(m), "RowExclusive vs {m:?}");
+            assert!(!m.conflicts(RowExclusive), "{m:?} vs RowExclusive");
+        }
     }
 
     #[test]

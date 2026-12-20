@@ -1,5 +1,0 @@
-source: src/sql/exec.rs  module: crate::sql::exec
-files written under: src/sql/exec
-unmapped items -> rest: 121 (listed in src/sql/exec.proof.json manifest / edits)
-LINE-MULTISET proof: PASS N=52813 source non-blank lines, 53466 after, added=656 removed=3 visibility_edits=709 path_rewrites=296
-ITEM-SET proof: PASS N=1006 items before, 1006 after

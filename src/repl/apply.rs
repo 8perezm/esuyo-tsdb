@@ -1587,6 +1587,76 @@ impl crate::Engine {
         Ok(())
     }
 
+    /// True when the live tombstone/update overlay on this partition
+    /// was committed by a log record AFTER `record_seq`. A lagging
+    /// checkpoint can persist an `applied_seq` behind commits whose
+    /// files already landed (crash inside the commit's checkpoint
+    /// persist), so a restart replays intervening records against a
+    /// tree that already contains their successors' effects. A
+    /// seal-performing replay at such a position (the inline seal in
+    /// `close_partition_date`, vacuum-on-seal included) would consume
+    /// the later overlay and publish a generation the first apply at
+    /// this log position never produced — breaking the positional
+    /// idempotence every later replayed record (compress fences,
+    /// tombstone positions) depends on. Unpackaged or purged history
+    /// proves nothing and reports false (the pre-existing path).
+    fn overlay_commits_after(
+        &self,
+        handle: &crate::sql::catalog::TableHandle,
+        table: &str,
+        date: Date,
+        record_seq: u64,
+    ) -> bool {
+        fn commits_txid(kind: &RecordKind, table: &str, txids: &[u64]) -> bool {
+            match kind {
+                RecordKind::TxDmlCommit(c) => {
+                    txids.contains(&c.txid) && c.tables.iter().any(|t| t.table == table)
+                }
+                RecordKind::DeleteCommit { txid, table: t, .. }
+                | RecordKind::UpdateCommit { txid, table: t, .. }
+                | RecordKind::TxCommit { txid, table: t, .. }
+                | RecordKind::DeleteCommitMarker { txid, table: t, .. } => {
+                    t == table && txids.contains(txid)
+                }
+                RecordKind::Batch { entries } => {
+                    entries.iter().any(|e| commits_txid(e, table, txids))
+                }
+                _ => false,
+            }
+        }
+        let Ok(snap) = handle.disk_snapshot(date) else {
+            return false;
+        };
+        let mut txids: Vec<u64> = Vec::new();
+        if let Some(d) = &snap.deleted {
+            if d.deleted_count > 0 {
+                txids.push(d.txid);
+            }
+        }
+        if let Some(u) = &snap.updated {
+            txids.push(u.txid);
+        }
+        if txids.is_empty() {
+            return false;
+        }
+        let Some(state) = self.replication() else {
+            return false;
+        };
+        let Some(wal) = state.wal() else {
+            return false;
+        };
+        let last = wal.last_seq();
+        if last <= record_seq {
+            return false;
+        }
+        (record_seq + 1..=last).any(|seq| {
+            wal.read_at(seq)
+                .ok()
+                .flatten()
+                .is_some_and(|r| commits_txid(&r.kind, table, &txids))
+        })
+    }
+
     /// Apply one record kind; returns publish targets
     /// `(handle, date, visible_rows)` for the caller to publish once
     /// the WHOLE record succeeded (see `apply_log_record_inner`).
@@ -1910,6 +1980,30 @@ impl crate::Engine {
                     },
                     last_refresh_ms: *last_refresh_ms,
                 };
+                // Restart window (see
+                // `reconstruct_matview_staging_for_publish`): a
+                // follower killed after the staging APPENDs applied
+                // but before this PUBLISH restarts with the staging
+                // build swept by discovery, so the physical table is
+                // absent here although its CREATE and APPENDs are in
+                // the local WAL. Rebuild it (and replay its appends)
+                // so this publish ends exactly as a from-scratch
+                // replay of the same records ends. When no eligible
+                // handle exists and reconstruction is impossible,
+                // `apply_matview_publish` fails loudly before storing
+                // the definition — never a silent stale/empty view.
+                if def.current_physical != def.name
+                    && self.lookup_table(&def.current_physical).is_err()
+                    && !self
+                        .lookup_table(&def.name)
+                        .map(|h| h.name() == def.current_physical)
+                        .unwrap_or(false)
+                {
+                    self.reconstruct_matview_staging_for_publish(
+                        &def.current_physical,
+                        record_seq,
+                    )?;
+                }
                 self.apply_matview_publish(&def)?;
             }
             RecordKind::DropMatView { name } => {
@@ -1996,6 +2090,15 @@ impl crate::Engine {
                         eprintln!(
                             "[repl] skipping ClosePartition for {table:?} at {date}: invalid cluster column"
                         );
+                    } else if self.overlay_commits_after(&handle, table, *date, record_seq) {
+                        // Replay behind disk state (see
+                        // `overlay_commits_after`): the first apply
+                        // of this close sealed with no overlay live,
+                        // so the seal part must not vacuum-filter the
+                        // later commits' tombstones now. Flush and
+                        // mark closed only; the later records replay
+                        // positionally against the untouched body.
+                        handle.close_partition_date_no_seal(*date)?;
                     } else {
                         handle.close_partition_date(*date)?;
                     }
@@ -2146,6 +2249,16 @@ impl crate::Engine {
                         // (vacuum removing tombstones, an ALTER
                         // flip) — is not justified by this record and
                         // fences loudly below.
+                        //
+                        // Note: a clean compressed seal
+                        // (after the heal fix) no longer bumps the
+                        // epoch, so the heal shape above is reachable
+                        // only from directories/logs written by the
+                        // pre-fix binary (epoch+1 per seal, run-based
+                        // body CRC; a further pre-fix seal then builds
+                        // for real over it). This predicate pins that
+                        // legacy shape exactly; it is not loosened for
+                        // any shape the fixed binary can now produce.
                         let seal_heal_superseded = |live: &crate::partition::LayoutDesc| {
                             let heal_shape = live.epoch > expected_desc.epoch
                                 && live.codec_crc == *plan_id
@@ -3870,7 +3983,7 @@ impl crate::Engine {
         &self,
         table: &str,
         before_seq: u64,
-    ) -> Option<Arc<TableHandle>> {
+    ) -> Option<(Arc<TableHandle>, u64)> {
         if !crate::sql::matview::is_matview_staging(table) || before_seq == 0 {
             return None;
         }
@@ -3942,7 +4055,8 @@ impl crate::Engine {
             .ok()?;
         if !self.register_table(Arc::clone(&handle)) {
             let existing = self.lookup_table(table).ok()?;
-            return (existing.schema() == schema_owned.as_slice()).then_some(existing);
+            return (existing.schema() == schema_owned.as_slice())
+                .then_some((existing, create_seq));
         }
         let _ = handle.ensure_epoch_partition();
         if !primary_key.is_empty() {
@@ -3965,9 +4079,188 @@ impl crate::Engine {
         eprintln!(
             "[repl] reconstructed matview staging table {table:?} from its \
              CREATE_TABLE record at seq {create_seq} (restart orphan sweep \
-             had removed it before the APPEND at seq {before_seq} applied)"
+             had removed it before seq {before_seq} applied)"
         );
-        self.lookup_table(table).ok().or(Some(handle))
+        self.lookup_table(table)
+            .ok()
+            .or(Some(handle))
+            .map(|h| (h, create_seq))
+    }
+
+    /// Rebuild a matview staging table swept away by the restart
+    /// orphan sweep, for a `MatViewPublish` that names it, replaying
+    /// the staging APPENDs the WAL holds between its CREATE and the
+    /// publish record at `publish_seq`.
+    ///
+    /// The window: a follower applies `CREATE_TABLE __mvstage_…` and
+    /// its staging `APPEND` batch, is killed before `MatViewPublish`
+    /// applies, and restarts in raft mode. Discovery deletes every
+    /// staging directory the persisted matview records do not name
+    /// (the persisted record still names the previous generation),
+    /// while the persisted applied watermark already covers the
+    /// CREATE and APPENDs, so openraft re-delivers only the PUBLISH.
+    /// Without this rebuild the publish stored the new definition
+    /// over a missing physical table (reads serve the stale previous
+    /// generation, or nothing after the next restart sweeps that
+    /// too) — silently divergent from every node that applied the
+    /// staging writes. A from-scratch replay of the same records
+    /// ends with the staging rows published, so the rebuild replays
+    /// exactly those appends, in WAL order and under their original
+    /// record seqs, ending identical on every node.
+    ///
+    /// Returns `Ok(None)` when no WAL CREATE proves the table (the
+    /// caller then lets `apply_matview_publish` fail loudly before
+    /// storing anything). A CREATE whose intervening records cannot
+    /// be replayed faithfully (a lifecycle record naming the table,
+    /// an unsupported record touching it, an undecodable frame, a
+    /// divergent append) is an `Err`: loud, never a partial publish.
+    /// The leader's refresh path emits only the CREATE, one APPEND
+    /// batch, and the PUBLISH for a staging table, so anything else
+    /// naming it between CREATE and PUBLISH is outside the proven
+    /// shape and must not be guessed at. Failure-path only: the
+    /// publish hot path never scans.
+    fn reconstruct_matview_staging_for_publish(
+        &self,
+        table: &str,
+        publish_seq: u64,
+    ) -> Result<Option<Arc<TableHandle>>> {
+        let Some((handle, create_seq)) = self.reconstruct_matview_staging_table(table, publish_seq)
+        else {
+            return Ok(None);
+        };
+        // The CREATE handle is registered (empty). Replay the WAL
+        // forward from that CREATE to just before the publish,
+        // applying this table's APPENDs under their original seqs
+        // and publishing each record's visible watermarks as the
+        // ordinary apply path did. Streaming (no collection): an
+        // error unregisters the partial build so no half-replayed
+        // staging table stays registered.
+        let replay = (|| -> Result<usize> {
+            let state = self
+                .replication()
+                .ok_or_else(|| Error::LogGap("staging reconstruction without repl state".into()))?;
+            let wal = state
+                .wal()
+                .ok_or_else(|| Error::LogGap("staging reconstruction without WAL".into()))?;
+            let mut seen_create = false;
+            let mut replayed_rows: usize = 0;
+            let mut seq = create_seq;
+            while seq < publish_seq {
+                let hi = (seq + 511).min(publish_seq - 1);
+                let frames = wal.read_range_raw(seq, hi).map_err(|e| {
+                    Error::LogGap(format!("staging replay read {table:?} at {seq}: {e}"))
+                })?;
+                if frames.is_empty() {
+                    return Err(Error::LogGap(format!(
+                        "staging replay for {table:?}: WAL range {seq}..={hi} is empty \
+                         before publish at {publish_seq}"
+                    )));
+                }
+                let mut last_seq = seq;
+                for frame in &frames {
+                    let rec = crate::repl::log::decode_frame_bytes(frame)
+                        .map_err(|e| {
+                            Error::LogGap(format!(
+                                "staging replay for {table:?}: undecodable WAL frame \
+                                 in {seq}..={hi}: {e}"
+                            ))
+                        })?
+                        .ok_or_else(|| {
+                            Error::LogGap(format!(
+                                "staging replay for {table:?}: empty WAL frame in {seq}..={hi}"
+                            ))
+                        })?;
+                    last_seq = rec.seq;
+                    let entries: Vec<&RecordKind> = match &rec.kind {
+                        RecordKind::Batch { entries } => entries.iter().collect(),
+                        other => vec![other],
+                    };
+                    let mut targets: Vec<(Date, usize)> = Vec::new();
+                    for entry in entries {
+                        match entry {
+                            RecordKind::CreateTable { name, .. } if name == table => {
+                                if seen_create {
+                                    return Err(Error::LogGap(format!(
+                                        "staging replay for {table:?}: second CREATE_TABLE \
+                                         at seq {} before publish at {publish_seq}",
+                                        rec.seq
+                                    )));
+                                }
+                                seen_create = true;
+                            }
+                            RecordKind::Append {
+                                table: t,
+                                date,
+                                start_row,
+                                columns,
+                            } if t == table => {
+                                if !seen_create {
+                                    continue;
+                                }
+                                if let Some((_, d, rows)) =
+                                    self.apply_append(t, *date, *start_row, columns, rec.seq)?
+                                {
+                                    replayed_rows += rows.saturating_sub(
+                                        match targets.iter().find(|(td, _)| *td == d) {
+                                            Some((_, prev)) => *prev,
+                                            None => 0,
+                                        },
+                                    );
+                                    match targets.iter_mut().find(|(td, _)| *td == d) {
+                                        Some((_, prev)) => *prev = (*prev).max(rows),
+                                        None => targets.push((d, rows)),
+                                    }
+                                }
+                            }
+                            _ => {
+                                let mut names: Vec<&str> = Vec::new();
+                                record_table_names(entry, &mut names);
+                                if seen_create && names.contains(&table) {
+                                    return Err(Error::LogGap(format!(
+                                        "staging replay for {table:?}: unsupported record \
+                                         at seq {} naming the staging table between its \
+                                         CREATE and publish at {publish_seq}; refusing a \
+                                         partial reconstruction",
+                                        rec.seq
+                                    )));
+                                }
+                            }
+                        }
+                    }
+                    if !targets.is_empty() {
+                        handle.publish_visible_batch_at(&targets, rec.seq);
+                    }
+                }
+                if last_seq < hi {
+                    return Err(Error::LogGap(format!(
+                        "staging replay for {table:?}: WAL range {seq}..={hi} yielded \
+                         frames only through {last_seq} before publish at {publish_seq}"
+                    )));
+                }
+                seq = hi + 1;
+            }
+            if !seen_create {
+                return Err(Error::LogGap(format!(
+                    "staging replay for {table:?}: CREATE_TABLE not found in WAL \
+                     before publish at {publish_seq}"
+                )));
+            }
+            Ok(replayed_rows)
+        })();
+        match replay {
+            Ok(rows) => {
+                eprintln!(
+                    "[repl] reconstructed matview staging table {table:?} for publish \
+                     at seq {publish_seq} (restart orphan sweep had removed it after \
+                     its APPENDs applied; replayed {rows} WAL rows)"
+                );
+                Ok(self.lookup_table(table).ok().or(Some(handle)))
+            }
+            Err(e) => {
+                let _ = self.remove_table(table);
+                Err(e)
+            }
+        }
     }
 
     /// Positionally apply one Append. Returns the publish target
@@ -3988,7 +4281,7 @@ impl crate::Engine {
         let handle = match self.lookup_table(table) {
             Ok(handle) => handle,
             Err(_) => match self.reconstruct_matview_staging_table(table, record_seq) {
-                Some(handle) => handle,
+                Some((handle, _)) => handle,
                 None => {
                     // A replay that reaches an Append for a table which has
                     // since been dropped is a no-op: the DROP later in the
@@ -8594,6 +8887,282 @@ mod tests {
         assert_eq!(n, 4, "every case must have run");
     }
 
+    /// Regression: a raft restart after the staging APPENDs applied
+    /// but before `MatViewPublish` applies leaves the publish
+    /// naming a physical table the restart orphan sweep deleted.
+    /// The publish must rebuild that staging table from the WAL
+    /// (CREATE + its APPENDs, replayed in order) and swap it in —
+    /// exactly the state a from-scratch replay ends in — never
+    /// store the new definition over a missing table while reads
+    /// silently serve the stale generation (or nothing). N=5 cases:
+    /// create-window rebuild over two appends (+ idempotent
+    /// re-apply and a second restart), refresh-window rebuild over
+    /// a live old generation, a genuine no-CREATE gap (must fail
+    /// loudly and store nothing), and an empty staging publish.
+    #[test]
+    fn raft_restart_after_staging_append_publish_reconstructs_from_wal() {
+        use std::path::Path;
+
+        use crate::{ColumnData, ColumnDef, ColumnType, Error, QueryResult};
+
+        let schema = vec![
+            ColumnDef::new("ts", ColumnType::Timestamp).expect("c"),
+            ColumnDef::new("qty", ColumnType::Long).expect("c"),
+        ];
+        let day1 = Date::new(1970, 1, 1).expect("date");
+        let day2 = Date::new(1970, 1, 2).expect("date");
+        let make_state = |root: &Path, node: &str| -> Arc<ReplState> {
+            ReplState::new(
+                root.to_path_buf(),
+                ReplConfig {
+                    mode: ReplMode::Raft,
+                    node_id: node.to_string(),
+                    initial_role: Some(Role::Leader),
+                    ..Default::default()
+                },
+            )
+            .expect("repl state")
+        };
+        let open_engine = |root: &Path, state: &Arc<ReplState>| -> Arc<Engine> {
+            Arc::new(
+                Engine::open_with_options(
+                    root,
+                    EngineOptions {
+                        replication: Some(Arc::clone(state)),
+                        ..Default::default()
+                    },
+                )
+                .expect("open"),
+            )
+        };
+        let create_kind = |name: &str| RecordKind::CreateTable {
+            name: name.to_string(),
+            schema: schema.clone(),
+            cluster_by: None,
+            primary_key: Vec::new(),
+        };
+        let append_kind = |name: &str, date: Date, ts: i64, qty: i64| RecordKind::Append {
+            table: name.to_string(),
+            date,
+            start_row: 0,
+            columns: vec![ColumnData::Timestamp(vec![ts]), ColumnData::Long(vec![qty])],
+        };
+        let publish_kind = |name: &str, physical: &str| RecordKind::MatViewPublish {
+            name: name.to_string(),
+            physical: physical.to_string(),
+            populated: true,
+            auto_refresh_secs: 0,
+            last_refresh_ms: 1,
+            invalid: String::new(),
+            query: "SELECT qty FROM src".to_string(),
+            sources: vec!["src".to_string()],
+            key_columns: Vec::new(),
+            watermarks: Vec::new(),
+        };
+        let qty_rows = |engine: &Engine, table: &str| -> Vec<String> {
+            match engine
+                .execute(&format!("SELECT qty FROM {table} ORDER BY qty"))
+                .unwrap_or_else(|e| panic!("query {table} failed: {e:?}"))
+            {
+                QueryResult::Rows(rs) => rs
+                    .to_text_rows()
+                    .into_iter()
+                    .map(|r| r.into_iter().next().flatten().unwrap_or_default())
+                    .collect(),
+                other => panic!("expected rows from {table}, got {other:?}"),
+            }
+        };
+        let mut n = 0;
+
+        // Case 1: CREATE window — CREATE + two APPENDs applied, kill,
+        // restart (sweep), then only the PUBLISH is delivered.
+        {
+            let staging = "__mvstage_src_555_0";
+            let dir = tempfile::tempdir().expect("tempdir");
+            let root = dir.path().to_path_buf();
+            let state = make_state(&root, "pub-create");
+            let engine = open_engine(&root, &state);
+            let wal = state.wal().expect("wal phase1");
+            for kind in [
+                create_kind(staging),
+                append_kind(staging, day1, 10, 7),
+                append_kind(staging, day2, 86_400_000_000_000, 8),
+            ] {
+                let rec = wal.append_no_wait(kind, 1).expect("append phase1");
+                engine.apply_log_record(&rec).expect("phase1 apply");
+            }
+            state.mark_synced().expect("mark synced");
+            drop(engine);
+            drop(state);
+            drop(wal);
+            let state2 = make_state(&root, "pub-create");
+            let engine2 = open_engine(&root, &state2);
+            assert!(
+                !engine2.table_exists(staging),
+                "discovery sweep must have removed the staging table"
+            );
+            let wal2 = state2.wal().expect("wal phase2");
+            let publish = wal2
+                .append_no_wait(publish_kind("mv_pub", staging), 1)
+                .expect("append publish");
+            engine2
+                .apply_log_record(&publish)
+                .unwrap_or_else(|e| panic!("publish after restart must reconstruct, got: {e:?}"));
+            assert_eq!(
+                qty_rows(&engine2, "mv_pub"),
+                vec!["7", "8"],
+                "rebuilt publish must serve both replayed appends"
+            );
+            assert_eq!(
+                engine2
+                    .matview_def("mv_pub")
+                    .expect("def stored")
+                    .current_physical,
+                staging,
+                "stored def must name the rebuilt physical table"
+            );
+            n += 1;
+            // Idempotent re-apply of the same PUBLISH record: the
+            // generation is already swapped in, rows must not change.
+            engine2
+                .apply_log_record(&publish)
+                .expect("re-applied publish must be a no-op");
+            assert_eq!(qty_rows(&engine2, "mv_pub"), vec!["7", "8"]);
+            n += 1;
+            drop(engine2);
+            drop(state2);
+            drop(wal2);
+            // Second restart: discovery maps the rebuilt generation
+            // onto the logical name from the persisted record.
+            let state3 = make_state(&root, "pub-create");
+            let engine3 = open_engine(&root, &state3);
+            assert_eq!(qty_rows(&engine3, "mv_pub"), vec!["7", "8"]);
+        }
+
+        // Case 2: REFRESH window — old generation live, new staging
+        // appended, kill, restart, publish must swap to the new
+        // rows, not silently keep serving the old ones.
+        {
+            let old_staging = "__mvstage_src_111_0";
+            let new_staging = "__mvstage_src_222_0";
+            let dir = tempfile::tempdir().expect("tempdir");
+            let root = dir.path().to_path_buf();
+            let state = make_state(&root, "pub-refresh");
+            let engine = open_engine(&root, &state);
+            let wal = state.wal().expect("wal phase1");
+            for kind in [
+                create_kind(old_staging),
+                append_kind(old_staging, day1, 10, 1),
+                publish_kind("mv_ref", old_staging),
+                create_kind(new_staging),
+                append_kind(new_staging, day1, 10, 2),
+            ] {
+                let rec = wal.append_no_wait(kind, 1).expect("append phase1");
+                engine.apply_log_record(&rec).expect("phase1 apply");
+            }
+            assert_eq!(qty_rows(&engine, "mv_ref"), vec!["1"]);
+            state.mark_synced().expect("mark synced");
+            drop(engine);
+            drop(state);
+            drop(wal);
+            let state2 = make_state(&root, "pub-refresh");
+            let engine2 = open_engine(&root, &state2);
+            assert!(
+                !engine2.table_exists(new_staging),
+                "sweep must have removed the unsubmitted staging build"
+            );
+            assert_eq!(
+                qty_rows(&engine2, "mv_ref"),
+                vec!["1"],
+                "old generation serves until the publish applies"
+            );
+            let wal2 = state2.wal().expect("wal phase2");
+            let publish = wal2
+                .append_no_wait(publish_kind("mv_ref", new_staging), 1)
+                .expect("append publish");
+            engine2.apply_log_record(&publish).unwrap_or_else(|e| {
+                panic!("refresh publish after restart must reconstruct, got: {e:?}")
+            });
+            assert_eq!(
+                qty_rows(&engine2, "mv_ref"),
+                vec!["2"],
+                "publish must serve the rebuilt generation, not stale rows"
+            );
+            drop(engine2);
+            drop(state2);
+            drop(wal2);
+            let state3 = make_state(&root, "pub-refresh");
+            let engine3 = open_engine(&root, &state3);
+            assert_eq!(qty_rows(&engine3, "mv_ref"), vec!["2"]);
+            n += 1;
+        }
+
+        // Case 3: genuine gap — PUBLISH naming a staging table with
+        // no CREATE anywhere in the WAL must fail loudly and store
+        // no definition.
+        {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let root = dir.path().to_path_buf();
+            let state = make_state(&root, "pub-gap");
+            let engine = open_engine(&root, &state);
+            let wal = state.wal().expect("wal");
+            let publish = wal
+                .append_no_wait(publish_kind("mv_gap", "__mvstage_src_999_9"), 1)
+                .expect("append publish");
+            let err = engine
+                .apply_log_record(&publish)
+                .expect_err("publish with no backing table and no CREATE must fail");
+            assert!(
+                matches!(&err, Error::LogGap(m) if m.contains("physical table")
+                    && m.contains("missing")),
+                "expected loud LogGap for missing physical table, got {err:?}"
+            );
+            assert!(
+                engine.matview_def("mv_gap").is_none(),
+                "no definition may be stored for a publish with no backing table"
+            );
+            n += 1;
+        }
+
+        // Case 4: empty staging generation (CREATE only, no APPENDs)
+        // swept at restart rebuilds to an empty published view.
+        {
+            let staging = "__mvstage_src_777_0";
+            let dir = tempfile::tempdir().expect("tempdir");
+            let root = dir.path().to_path_buf();
+            let state = make_state(&root, "pub-empty");
+            let engine = open_engine(&root, &state);
+            let wal = state.wal().expect("wal phase1");
+            let rec = wal
+                .append_no_wait(create_kind(staging), 1)
+                .expect("append create");
+            engine.apply_log_record(&rec).expect("phase1 create");
+            state.mark_synced().expect("mark synced");
+            drop(engine);
+            drop(state);
+            drop(wal);
+            let state2 = make_state(&root, "pub-empty");
+            let engine2 = open_engine(&root, &state2);
+            assert!(!engine2.table_exists(staging));
+            let wal2 = state2.wal().expect("wal phase2");
+            let publish = wal2
+                .append_no_wait(publish_kind("mv_empty", staging), 1)
+                .expect("append publish");
+            engine2
+                .apply_log_record(&publish)
+                .expect("empty publish must reconstruct");
+            assert_eq!(
+                qty_rows(&engine2, "mv_empty"),
+                Vec::<String>::new(),
+                "empty generation must publish as an empty view"
+            );
+            n += 1;
+        }
+
+        eprintln!("raft_restart_after_staging_append_publish_reconstructs_from_wal N={n}");
+        assert_eq!(n, 5, "every case must have run");
+    }
+
     /// F-R1 kill -9 regression: a chunked DELETE's staging anchor must
     /// stay pinned through the marker's checkpoint (so a concurrent
     /// persist cannot record `applied_seq` past the marker while the
@@ -9216,6 +9785,97 @@ mod tests {
             post,
             "seal/vacuum tombstone supersession must fence",
         );
+    }
+
+    /// Regression: a crash after a delete/update commit's
+    /// tombstone files land but before its checkpoint persists `applied_seq`
+    /// leaves the persisted floor behind the COMPRESS-time
+    /// `ClosePartition`. Restart replay re-applies that close
+    /// against a tree already carrying the commit's tombstones: the
+    /// close's inline seal vacuum-filtered them into a new
+    /// generation, and the following `CompressPartition` replay
+    /// fail-stopped on the survivor shape. The close replay must
+    /// reproduce its first apply (no overlay was live then): flush
+    /// and mark closed only, leaving the compressed body for the
+    /// compress record's idempotent skip and the commit's positional
+    /// re-apply. Fails on the pre-fix tree at the compress record.
+    #[test]
+    fn close_replay_skips_seal_over_future_tombstones() {
+        let (_dir, root, engine, date, _source, post) = compress_replay_setup();
+        // Plain DELETE/UPDATE commits stand in for the explicit-tx
+        // TxDmlCommit of the field sequence: both are overlay commits
+        // whose checkpoint is the only thing certifying the COMPRESS
+        // seq, and both sides of the replay see the same records.
+        engine
+            .execute("DELETE FROM cap WHERE px = 2.0")
+            .expect("delete");
+        engine
+            .execute("UPDATE cap SET px = px + 10.0 WHERE px = 1.0")
+            .expect("update");
+        crate::bg_seal::wait_all_settled(&root);
+        crate::bg_vacuum::wait_all_settled(&root);
+
+        let state = engine.replication().expect("repl state");
+        let wal = state.wal().expect("wal");
+        let last = wal.last_seq();
+        fn find_close(kind: &RecordKind, date: Date) -> bool {
+            match kind {
+                RecordKind::ClosePartition { table, date: d } => table == "cap" && *d == date,
+                RecordKind::Batch { entries } => entries.iter().any(|e| find_close(e, date)),
+                _ => false,
+            }
+        }
+        let mut close_seq = None;
+        for seq in 1..=last {
+            let rec = wal.read_at(seq).expect("read").expect("record");
+            if find_close(&rec.kind, date) {
+                close_seq = Some(seq);
+                break;
+            }
+        }
+        let close_seq = close_seq.expect("COMPRESS must log a ClosePartition");
+
+        // Crash floor: the TxDmlCommit checkpoint never persisted.
+        state
+            .force_set_applied_persisted(close_seq - 1)
+            .expect("crash floor");
+        for seq in close_seq..=last {
+            let rec = wal.read_at(seq).expect("read").expect("record");
+            engine
+                .apply_log_record(&rec)
+                .unwrap_or_else(|e| panic!("replay of seq {seq} must succeed: {e}"));
+        }
+        crate::bg_seal::wait_all_settled(&root);
+        crate::bg_vacuum::wait_all_settled(&root);
+
+        let handle = engine.lookup_table("cap").expect("handle");
+        assert_eq!(
+            handle.current_layout_desc_for_date(date).expect("layout"),
+            post,
+            "replay must not publish a survivor generation"
+        );
+        assert!(
+            handle.is_closed(date),
+            "close replay must still mark closed"
+        );
+        match engine
+            .execute("SELECT px FROM cap ORDER BY ts")
+            .expect("query")
+        {
+            crate::QueryResult::Rows(rs) => {
+                let got: Vec<Option<String>> = rs
+                    .to_text_rows()
+                    .into_iter()
+                    .map(|r| r.into_iter().next().flatten())
+                    .collect();
+                assert_eq!(
+                    got,
+                    vec![Some("11".to_string()), Some("3".to_string())],
+                    "tombstone consumed once, update applied exactly once"
+                );
+            }
+            other => panic!("expected rows, got {other:?}"),
+        }
     }
 
     /// A second compress with different parameters (different codec

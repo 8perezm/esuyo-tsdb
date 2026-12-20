@@ -999,27 +999,28 @@ pub fn execute_plan<'a>(
         LogicalPlan::Insert(ins) => Some(ins.table.as_str()),
         _ => None,
     };
-    let touched_handle: Option<Arc<TableHandle>> = if writer_in_tx || !writer_tables.is_empty() {
-        // Merge: resolve the REAL catalog handle, bypassing this
-        // session's in-memory shadow view — touch identity/generation
-        // must describe the catalog table. If the statement resolved
-        // to a private shadow (in-memory table inside a block), skip
-        // touch tracking entirely: the shadow commit precheck
-        // (base handle + rewrite generation + row counts) already
-        // fails COMMIT with 40001 if the real table changed under
-        // the block, and recording the real generation here would
-        // spuriously fail same-session publish-first ALTERs, which
-        // are ordered statements in the block, not races.
-        touch_table.and_then(|t| {
-            let real = engine.lookup_table_real(t).ok()?;
-            match engine.lookup_table(t) {
-                Ok(view) if Arc::ptr_eq(&view, &real) => Some(real),
-                _ => None,
-            }
-        })
-    } else {
-        None
-    };
+    let touched_handle: Option<Arc<TableHandle>> =
+        if writer_in_tx || !writer_tables.is_empty() || matches!(plan, LogicalPlan::Insert(_)) {
+            // Merge: resolve the REAL catalog handle, bypassing this
+            // session's in-memory shadow view — touch identity/generation
+            // must describe the catalog table. If the statement resolved
+            // to a private shadow (in-memory table inside a block), skip
+            // touch tracking entirely: the shadow commit precheck
+            // (base handle + rewrite generation + row counts) already
+            // fails COMMIT with 40001 if the real table changed under
+            // the block, and recording the real generation here would
+            // spuriously fail same-session publish-first ALTERs, which
+            // are ordered statements in the block, not races.
+            touch_table.and_then(|t| {
+                let real = engine.lookup_table_real(t).ok()?;
+                match engine.lookup_table(t) {
+                    Ok(view) if Arc::ptr_eq(&view, &real) => Some(real),
+                    _ => None,
+                }
+            })
+        } else {
+            None
+        };
     let touched_layout_generation = touched_handle
         .as_ref()
         .map(|h| h.layout_generation())
@@ -1034,6 +1035,56 @@ pub fn execute_plan<'a>(
         )? {
             if !preexisting {
                 writer_new.push(table);
+            }
+        }
+    }
+    // INSERT target lock: a ROW EXCLUSIVE lock on the target for
+    // an autocommit INSERT statement, conflicting only with ACCESS
+    // EXCLUSIVE DDL. This serializes an autocommit INSERT —
+    // notably INSERT ... SELECT, whose source scan can run long
+    // after the target handle was resolved — against a racing
+    // DROP/ALTER/RENAME of the target: the DDL waits until the
+    // insert finishes (then applies cleanly), or the insert
+    // waits behind in-flight DDL and then fails the retired-
+    // handle check below instead of appending into an orphaned
+    // or replacement table. Explicit-block inserts deliberately
+    // do NOT take it: a block must not pin the target against a
+    // concurrent ALTER for the block's lifetime — the staged
+    // commit-time layout validation already fails such a COMMIT
+    // with 40001 (and blocking there would deadlock the
+    // legitimate interleaving). Tuple locks and concurrent
+    // inserts are unaffected (see `LockMode::RowExclusive`).
+    let insert_target: Option<String> = match plan {
+        LogicalPlan::Insert(ins) if !writer_in_tx && engine.lookup_table(&ins.table).is_ok() => {
+            Some(ins.table.clone())
+        }
+        _ => None,
+    };
+    let mut insert_new: Vec<String> = Vec::new();
+    if let Some(table) = &insert_target {
+        match engine.acquire_current_lock(
+            table,
+            super::locks::LockMode::RowExclusive,
+            super::locks::LockWait::Wait,
+            stats.cancel_token(),
+        ) {
+            Ok(super::locks::AcquireOutcome::Granted { preexisting }) => {
+                if !preexisting {
+                    insert_new.push(table.clone());
+                }
+            }
+            Ok(super::locks::AcquireOutcome::Skipped) => {
+                unreachable!("LockWait::Wait never skips")
+            }
+            Err(e) => {
+                if !writer_in_tx {
+                    for t in &writer_new {
+                        engine
+                            .lock_manager()
+                            .release(super::locks::current_lock_key(), t);
+                    }
+                }
+                return Err(e);
             }
         }
     }
@@ -1072,6 +1123,11 @@ pub fn execute_plan<'a>(
             Err(e) => {
                 if !writer_in_tx {
                     for t in &ddl_new {
+                        engine
+                            .lock_manager()
+                            .release(super::locks::current_lock_key(), t);
+                    }
+                    for t in &insert_new {
                         engine
                             .lock_manager()
                             .release(super::locks::current_lock_key(), t);
@@ -1518,6 +1574,13 @@ pub fn execute_plan<'a>(
                 .release(super::locks::current_lock_key(), table);
         }
     }
+    if !insert_new.is_empty() && !writer_in_tx {
+        for table in &insert_new {
+            engine
+                .lock_manager()
+                .release(super::locks::current_lock_key(), table);
+        }
+    }
     // DDL locks (review N6): a same-session DROP TABLE / RENAME
     // clears the target's lock rows outright once it succeeds —
     // including a lock row this session held from before the
@@ -1672,8 +1735,9 @@ pub(crate) fn commit_role_catalog(
             #[cfg(feature = "server")]
             if let Some(rt) = engine.raft_runtime() {
                 let _gate = rt.lock_write_gate();
-                let _barrier = rt.pipeline_barrier_begin(&state)?;
-                rt.wait_applied_through_log(&state)?;
+                let _barrier =
+                    rt.pipeline_barrier_begin_cancellable(&state, &|| check_token(cancel))?;
+                rt.wait_applied_through_log_cancellable(&state, &|| check_token(cancel))?;
                 check_token(cancel)?;
                 rt.propose_blocking(vec![record])?;
                 return Ok(());
@@ -1800,6 +1864,7 @@ fn unique_constraint_index_defs(
         .map(|u| super::indexes::IndexDef {
             name: u.name.clone(),
             table: table.to_string(),
+            descending: vec![false; u.columns.len()],
             columns: u.columns.clone(),
             unique: true,
         })
@@ -1888,8 +1953,8 @@ fn repl_create(
         // (which do not take the write gate) and clears their
         // positional counters before the DDL proposes.
         let _gate = rt.lock_write_gate();
-        let _barrier = rt.pipeline_barrier_begin(&state)?;
-        rt.wait_applied_through_log(&state)?;
+        let _barrier = rt.pipeline_barrier_begin_cancellable(&state, &|| check_token(cancel))?;
+        rt.wait_applied_through_log_cancellable(&state, &|| check_token(cancel))?;
         let mut entries: Vec<crate::repl::RecordKind> = Vec::new();
         if engine.table_exists(name) {
             if or_replace {
@@ -2084,8 +2149,8 @@ fn repl_seal(
     #[cfg(feature = "server")]
     if let Some(rt) = engine.raft_runtime() {
         let _gate = rt.lock_write_gate();
-        let _barrier = rt.pipeline_barrier_begin(&state)?;
-        rt.wait_applied_through_log(&state)?;
+        let _barrier = rt.pipeline_barrier_begin_cancellable(&state, &|| check_token(cancel))?;
+        rt.wait_applied_through_log_cancellable(&state, &|| check_token(cancel))?;
         // Validate BEFORE proposing (under the gate, against the
         // post-barrier catalog): every date must be sealable —
         // table CLUSTER BY, or a disk partition's own persisted
@@ -2339,8 +2404,8 @@ fn raft_auto_seal_preflight(
         return Ok(());
     };
     let _gate = rt.lock_write_gate();
-    let _barrier = rt.pipeline_barrier_begin(&state)?;
-    rt.wait_applied_through_log(&state)?;
+    let _barrier = rt.pipeline_barrier_begin_cancellable(&state, &|| check_token(cancel))?;
+    rt.wait_applied_through_log_cancellable(&state, &|| check_token(cancel))?;
     raft_seal_targets_now(engine, handle, before, exclude, cancel)
 }
 
@@ -2367,8 +2432,8 @@ fn raft_post_append_auto_seal(
         .ok_or_else(|| Error::Repl("raft runtime missing".into()))?;
     rt.ensure_leader_for_write()?;
     let _gate = rt.lock_write_gate();
-    let _barrier = rt.pipeline_barrier_begin(&state)?;
-    rt.wait_applied_through_log(&state)?;
+    let _barrier = rt.pipeline_barrier_begin_cancellable(&state, &|| check_token(cancel))?;
+    rt.wait_applied_through_log_cancellable(&state, &|| check_token(cancel))?;
     raft_seal_targets_now(engine, handle, newest, &[], cancel)
 }
 
@@ -2754,8 +2819,8 @@ fn repl_compress(
     #[cfg(feature = "server")]
     if let Some(rt) = engine.raft_runtime() {
         let _gate = rt.lock_write_gate();
-        let _barrier = rt.pipeline_barrier_begin(&state)?;
-        rt.wait_applied_through_log(&state)?;
+        let _barrier = rt.pipeline_barrier_begin_cancellable(&state, &|| check_token(cancel))?;
+        rt.wait_applied_through_log_cancellable(&state, &|| check_token(cancel))?;
         // Settle bg seals scheduled by earlier applies so the
         // preflight and the recorded source descriptors name the
         // published layout, exactly as followers will see it.
@@ -2995,6 +3060,7 @@ fn execute_backup(
         "files".to_string(),
         "bytes".to_string(),
         "source_corrupt".to_string(),
+        "manifest_sha256".to_string(),
     ];
     let types = [
         super::value::SqlType::Text,
@@ -3002,6 +3068,7 @@ fn execute_backup(
         super::value::SqlType::Long,
         super::value::SqlType::Long,
         super::value::SqlType::Long,
+        super::value::SqlType::Text,
         super::value::SqlType::Text,
     ];
     // LOW-2: an ALLOW CORRUPT backup's SQL result must
@@ -3030,6 +3097,9 @@ fn execute_backup(
         super::value::Value::Long(report.files as i64),
         super::value::Value::Long(report.bytes as i64),
         super::value::Value::Text(corrupt_marker),
+        // SHA-256 of the manifest file bytes: pin this outside the
+        // backup directory to anchor later verifies (see ops).
+        super::value::Value::Text(report.manifest_sha256.clone()),
     ];
     Ok(QueryResult::Rows(ResultSet::from_rows(
         names,
@@ -3113,8 +3183,8 @@ fn repl_vacuum(
     if let Some(rt) = engine.raft_runtime() {
         rt.ensure_leader_for_write()?;
         let _gate = rt.lock_write_gate();
-        let _barrier = rt.pipeline_barrier_begin(&state)?;
-        rt.wait_applied_through_log(&state)?;
+        let _barrier = rt.pipeline_barrier_begin_cancellable(&state, &|| check_token(cancel))?;
+        rt.wait_applied_through_log_cancellable(&state, &|| check_token(cancel))?;
         let entries = vacuum_entries(engine, tables, date)?;
         if entries.is_empty() {
             return Ok(QueryResult::Command {
@@ -4131,8 +4201,9 @@ fn flush_record_capture(engine: &crate::Engine, cancel: Option<&CancelToken>) ->
                 .replication()
                 .ok_or_else(|| Error::Repl("replication not configured".into()))?;
             let _gate = rt.lock_write_gate();
-            let _barrier = rt.pipeline_barrier_begin(&state)?;
-            rt.wait_applied_through_log(&state)?;
+            let _barrier =
+                rt.pipeline_barrier_begin_cancellable(&state, &|| check_token(cancel))?;
+            rt.wait_applied_through_log_cancellable(&state, &|| check_token(cancel))?;
             wait_layout_settled(engine);
             check_token(cancel)?;
             validate_captured_records(engine, &entries, &undo)?;
@@ -6573,8 +6644,9 @@ where
             .ok_or_else(|| Error::Repl("replication not configured".into()))?;
         let marker_rx = {
             let _gate = rt.lock_write_gate();
-            let _barrier = rt.pipeline_barrier_begin(&state)?;
-            rt.wait_applied_through_log(&state)?;
+            let _barrier =
+                rt.pipeline_barrier_begin_cancellable(&state, &|| check_token(cancel))?;
+            rt.wait_applied_through_log_cancellable(&state, &|| check_token(cancel))?;
             wait_layout_settled(engine);
             match recheck() {
                 Ok(()) => match check_token(cancel) {
@@ -9170,8 +9242,8 @@ where
             .replication()
             .ok_or_else(|| Error::Repl("replication not configured".into()))?;
         let _gate = rt.lock_write_gate();
-        let _barrier = rt.pipeline_barrier_begin(&state)?;
-        rt.wait_applied_through_log(&state)?;
+        let _barrier = rt.pipeline_barrier_begin_cancellable(&state, &|| check_token(cancel))?;
+        rt.wait_applied_through_log_cancellable(&state, &|| check_token(cancel))?;
         verify()?;
         if gen != mem.rewrite_generation() {
             return Err(Error::SchemaChanged(format!(
@@ -9431,8 +9503,8 @@ fn commit_update_replicated(
             .replication()
             .ok_or_else(|| Error::Repl("replication not configured".into()))?;
         let _gate = rt.lock_write_gate();
-        let _barrier = rt.pipeline_barrier_begin(&state)?;
-        rt.wait_applied_through_log(&state)?;
+        let _barrier = rt.pipeline_barrier_begin_cancellable(&state, &|| check_token(cancel))?;
+        rt.wait_applied_through_log_cancellable(&state, &|| check_token(cancel))?;
         wait_layout_settled(engine);
         recheck()?;
         check_token(cancel)?;
@@ -9623,8 +9695,9 @@ fn execute_alter(
         #[cfg(feature = "server")]
         if let Some(rt) = engine.raft_runtime() {
             let _gate = rt.lock_write_gate();
-            let _barrier = rt.pipeline_barrier_begin(&state)?;
-            rt.wait_applied_through_log(&state)?;
+            let _barrier =
+                rt.pipeline_barrier_begin_cancellable(&state, &|| check_token(cancel))?;
+            rt.wait_applied_through_log_cancellable(&state, &|| check_token(cancel))?;
             check_alter_version(engine, &plan.table, plan.expected_version)?;
             // H1: validate under the write gate + barrier so no
             // concurrent writer can commit a violating row between
@@ -9771,8 +9844,9 @@ fn execute_repair(
         #[cfg(feature = "server")]
         if let Some(rt) = engine.raft_runtime() {
             let _gate = rt.lock_write_gate();
-            let _barrier = rt.pipeline_barrier_begin(&state)?;
-            rt.wait_applied_through_log(&state)?;
+            let _barrier =
+                rt.pipeline_barrier_begin_cancellable(&state, &|| check_token(cancel))?;
+            rt.wait_applied_through_log_cancellable(&state, &|| check_token(cancel))?;
             check_token(cancel)?;
             rt.propose_blocking(vec![kind])?;
             return Ok(alter_command());
@@ -9848,8 +9922,9 @@ fn execute_rename(
         #[cfg(feature = "server")]
         if let Some(rt) = engine.raft_runtime() {
             let _gate = rt.lock_write_gate();
-            let _barrier = rt.pipeline_barrier_begin(&state)?;
-            rt.wait_applied_through_log(&state)?;
+            let _barrier =
+                rt.pipeline_barrier_begin_cancellable(&state, &|| check_token(cancel))?;
+            rt.wait_applied_through_log_cancellable(&state, &|| check_token(cancel))?;
             recheck(engine)?;
             check_token(cancel)?;
             rt.propose_blocking(vec![kind])?;
@@ -10014,8 +10089,8 @@ fn repl_drop(
     #[cfg(feature = "server")]
     if let Some(rt) = engine.raft_runtime() {
         let _gate = rt.lock_write_gate();
-        let _barrier = rt.pipeline_barrier_begin(&state)?;
-        rt.wait_applied_through_log(&state)?;
+        let _barrier = rt.pipeline_barrier_begin_cancellable(&state, &|| check_token(cancel))?;
+        rt.wait_applied_through_log_cancellable(&state, &|| check_token(cancel))?;
         let entries = repl_drop_entries(engine, names, if_exists, cascade)?;
         if !entries.is_empty() {
             check_token(cancel)?;
@@ -10551,8 +10626,9 @@ fn execute_create_view(
         #[cfg(feature = "server")]
         if let Some(rt) = engine.raft_runtime() {
             let _gate = rt.lock_write_gate();
-            let _barrier = rt.pipeline_barrier_begin(&state)?;
-            rt.wait_applied_through_log(&state)?;
+            let _barrier =
+                rt.pipeline_barrier_begin_cancellable(&state, &|| check_token(cancel))?;
+            rt.wait_applied_through_log_cancellable(&state, &|| check_token(cancel))?;
             check_token(cancel)?;
             rt.propose_blocking(records)?;
             return Ok(QueryResult::Command {
@@ -10610,8 +10686,9 @@ fn execute_drop_view(
         #[cfg(feature = "server")]
         if let Some(rt) = engine.raft_runtime() {
             let _gate = rt.lock_write_gate();
-            let _barrier = rt.pipeline_barrier_begin(&state)?;
-            rt.wait_applied_through_log(&state)?;
+            let _barrier =
+                rt.pipeline_barrier_begin_cancellable(&state, &|| check_token(cancel))?;
+            rt.wait_applied_through_log_cancellable(&state, &|| check_token(cancel))?;
             check_token(cancel)?;
             rt.propose_blocking(records)?;
             return Ok(QueryResult::Command {
@@ -10867,8 +10944,9 @@ fn matview_publish(
         #[cfg(feature = "server")]
         if let Some(rt) = engine.raft_runtime() {
             let _gate = rt.lock_write_gate();
-            let _barrier = rt.pipeline_barrier_begin(&state)?;
-            rt.wait_applied_through_log(&state)?;
+            let _barrier =
+                rt.pipeline_barrier_begin_cancellable(&state, &|| check_token(cancel))?;
+            rt.wait_applied_through_log_cancellable(&state, &|| check_token(cancel))?;
             check_token(cancel)?;
             rt.propose_blocking(records)?;
             return Ok(());
@@ -11665,8 +11743,9 @@ fn execute_drop_matview(
         #[cfg(feature = "server")]
         if let Some(rt) = engine.raft_runtime() {
             let _gate = rt.lock_write_gate();
-            let _barrier = rt.pipeline_barrier_begin(&state)?;
-            rt.wait_applied_through_log(&state)?;
+            let _barrier =
+                rt.pipeline_barrier_begin_cancellable(&state, &|| check_token(cancel))?;
+            rt.wait_applied_through_log_cancellable(&state, &|| check_token(cancel))?;
             check_token(cancel)?;
             rt.propose_blocking(records)?;
             return Ok(QueryResult::Command {
@@ -11734,8 +11813,9 @@ fn execute_rename_matview(
         #[cfg(feature = "server")]
         if let Some(rt) = engine.raft_runtime() {
             let _gate = rt.lock_write_gate();
-            let _barrier = rt.pipeline_barrier_begin(&state)?;
-            rt.wait_applied_through_log(&state)?;
+            let _barrier =
+                rt.pipeline_barrier_begin_cancellable(&state, &|| check_token(cancel))?;
+            rt.wait_applied_through_log_cancellable(&state, &|| check_token(cancel))?;
             check_token(cancel)?;
             rt.propose_blocking(vec![record])?;
             return Ok(QueryResult::Command {
@@ -11806,8 +11886,9 @@ fn execute_create_function(
         #[cfg(feature = "server")]
         if let Some(rt) = engine.raft_runtime() {
             let _gate = rt.lock_write_gate();
-            let _barrier = rt.pipeline_barrier_begin(&state)?;
-            rt.wait_applied_through_log(&state)?;
+            let _barrier =
+                rt.pipeline_barrier_begin_cancellable(&state, &|| check_token(cancel))?;
+            rt.wait_applied_through_log_cancellable(&state, &|| check_token(cancel))?;
             check_token(cancel)?;
             rt.propose_blocking(records)?;
             return Ok(QueryResult::Command {
@@ -11910,8 +11991,9 @@ fn execute_drop_function(
         #[cfg(feature = "server")]
         if let Some(rt) = engine.raft_runtime() {
             let _gate = rt.lock_write_gate();
-            let _barrier = rt.pipeline_barrier_begin(&state)?;
-            rt.wait_applied_through_log(&state)?;
+            let _barrier =
+                rt.pipeline_barrier_begin_cancellable(&state, &|| check_token(cancel))?;
+            rt.wait_applied_through_log_cancellable(&state, &|| check_token(cancel))?;
             check_token(cancel)?;
             rt.propose_blocking(records)?;
             return Ok(QueryResult::Command {
@@ -12034,8 +12116,9 @@ fn execute_create_index(
         #[cfg(feature = "server")]
         if let Some(rt) = engine.raft_runtime() {
             let _gate = rt.lock_write_gate();
-            let _barrier = rt.pipeline_barrier_begin(&state)?;
-            rt.wait_applied_through_log(&state)?;
+            let _barrier =
+                rt.pipeline_barrier_begin_cancellable(&state, &|| check_token(cancel))?;
+            rt.wait_applied_through_log_cancellable(&state, &|| check_token(cancel))?;
             check_token(cancel)?;
             rt.propose_blocking(vec![record])?;
             return Ok(tag());
@@ -12090,8 +12173,9 @@ fn execute_drop_index(
         #[cfg(feature = "server")]
         if let Some(rt) = engine.raft_runtime() {
             let _gate = rt.lock_write_gate();
-            let _barrier = rt.pipeline_barrier_begin(&state)?;
-            rt.wait_applied_through_log(&state)?;
+            let _barrier =
+                rt.pipeline_barrier_begin_cancellable(&state, &|| check_token(cancel))?;
+            rt.wait_applied_through_log_cancellable(&state, &|| check_token(cancel))?;
             check_token(cancel)?;
             rt.propose_blocking(records)?;
             return Ok(QueryResult::Command {
@@ -14652,21 +14736,26 @@ fn raft_append_partitioned(
             }
         }
         let reserve_root = engine.root().map(|r| r.to_path_buf());
-        let starts = rt.pipeline_reserve(state, &keys_spec, &|t, d| {
-            // Canonical-coordinate seed (see the manual branch in
-            // `append_partitioned`): positional reservation is
-            // physical, and a pending VACUUMING seal of this
-            // partition must publish before the seed is read — a seal
-            // record may have applied between the pre-reserve wait
-            // above and this seed. Waiting here (under the submit
-            // lock, inner pipeline lock dropped by the reserver) is
-            // the rare raced case; the publish never takes either
-            // pipeline lock.
-            if let Some(root) = &reserve_root {
-                crate::bg_seal::wait_pending_vacuum(root, &[(t.to_string(), d)]);
-            }
-            handle.physical_row_count_for_date(d).map(|n| n as u64)
-        })?;
+        let starts = rt.pipeline_reserve_cancellable(
+            state,
+            &keys_spec,
+            &|t, d| {
+                // Canonical-coordinate seed (see the manual branch in
+                // `append_partitioned`): positional reservation is
+                // physical, and a pending VACUUMING seal of this
+                // partition must publish before the seed is read — a seal
+                // record may have applied between the pre-reserve wait
+                // above and this seed. Waiting here (under the submit
+                // lock, inner pipeline lock dropped by the reserver) is
+                // the rare raced case; the publish never takes either
+                // pipeline lock.
+                if let Some(root) = &reserve_root {
+                    crate::bg_seal::wait_pending_vacuum(root, &[(t.to_string(), d)]);
+                }
+                handle.physical_row_count_for_date(d).map(|n| n as u64)
+            },
+            &|| check_token(cancel),
+        )?;
         let mut entries: Vec<crate::repl::RecordKind> = Vec::with_capacity(partitions.len());
         for ((date, columns), start_row) in partitions.into_iter().zip(starts) {
             entries.push(crate::repl::RecordKind::Append {
@@ -14897,6 +14986,10 @@ fn raft_abort_tx(engine: &crate::Engine, txid: u64) -> Result<()> {
         .ok_or_else(|| Error::Repl("raft runtime missing".into()))?;
     let idx = {
         let _gate = rt.lock_write_gate();
+        // Cleanup path (result ignored, may run on a drop thread):
+        // deliberately the non-cancellable barrier — an abort must
+        // still land after the statement that triggered it was
+        // cancelled.
         let _barrier = rt.pipeline_barrier_begin(&state)?;
         let rx = rt.pipeline_submit(vec![RecordKind::TxAbort { txid }])?;
         rt.await_pipeline_reply(rx)?
@@ -16487,7 +16580,8 @@ impl CopyTxState {
             let _delete = handle.delete_guard(cancel)?;
             let _gate = rt.lock_write_gate();
             let t_barrier = std::time::Instant::now();
-            let _barrier = rt.pipeline_barrier_begin(&state)?;
+            let _barrier =
+                rt.pipeline_barrier_begin_cancellable(&state, &|| check_token(cancel))?;
             let _commit = handle.commit_guard();
             if timing {
                 eprintln!(
@@ -17090,7 +17184,7 @@ fn commit_txs_group_raft(
             _delete_guards.push(txs[idx].1.delete_guard(cancel)?);
         }
         let _gate = rt.lock_write_gate();
-        let _barrier = rt.pipeline_barrier_begin(&state)?;
+        let _barrier = rt.pipeline_barrier_begin_cancellable(&state, &|| check_token(cancel))?;
         for &idx in &order {
             _commit_guards.push(txs[idx].1.commit_guard());
         }
@@ -17817,6 +17911,16 @@ fn execute_insert_on_conflict(
     }
     let mut actions: Vec<Action> = Vec::with_capacity(proposed_rows.len());
     let mut batch_seen: std::collections::HashSet<Vec<u8>> = std::collections::HashSet::new();
+    // Fast-path DO UPDATE second-occurrence tracking (PG semantics):
+    // keys inserted by an earlier proposed row, and keys of existing
+    // rows an earlier occurrence actually updated (WHERE held). A
+    // later occurrence of either errors 21000 whatever its own WHERE
+    // says; WHERE-skipped earlier occurrences do not count, so a
+    // false-then-true pair updates on the second occurrence.
+    let mut do_update_inserted: std::collections::HashSet<Vec<u8>> =
+        std::collections::HashSet::new();
+    let mut do_update_updated: std::collections::HashSet<Vec<u8>> =
+        std::collections::HashSet::new();
     let mut any_update = false;
     // Phase-1 captures for the batched Phase-2 path (indexed by
     // proposed row): the existing row, the evaluated new values and
@@ -17937,7 +18041,13 @@ fn execute_insert_on_conflict(
             .iter()
             .map(|_| std::collections::HashSet::new())
             .collect();
-        let mut batch_arbiter_seen: std::collections::HashSet<Vec<u8>> =
+        // Arbiter keys of pre-existing rows this statement has
+        // already updated (their DO UPDATE WHERE held). A later
+        // occurrence of such a key errors (21000) regardless of its
+        // own WHERE; a key whose earlier occurrences were all
+        // WHERE-skipped may still be updated by a later one
+        // (PostgreSQL semantics, verified on PG 18.7).
+        let mut arbiter_updated: std::collections::HashSet<Vec<u8>> =
             std::collections::HashSet::new();
         for (i, proposed) in proposed_rows.iter().enumerate() {
             check_token(cancel)?;
@@ -17998,10 +18108,18 @@ fn execute_insert_on_conflict(
                     let ai = arbiter_constraint.expect("DO UPDATE requires an arbiter");
                     let arbiter_key = keys[ai].clone();
                     if let Some(k) = &arbiter_key {
-                        if !batch_arbiter_seen.insert(k.clone()) {
-                            // Same arbiter key twice in one statement
-                            // (fast-path parity): unique-violation shape.
-                            return Err(constraint_violation(ai));
+                        // Second occurrence of an arbiter key this
+                        // statement already affected: inserted by an
+                        // earlier proposed row, or updated by an
+                        // earlier occurrence whose WHERE held. Both
+                        // error 21000 whatever this occurrence's WHERE
+                        // says (PG 18.7 verified). Earlier
+                        // WHERE-skipped occurrences do not count.
+                        if batch_inserted[ai].contains(k) || arbiter_updated.contains(k) {
+                            return Err(Error::TypeError(
+                                "ON CONFLICT DO UPDATE command cannot affect row a second time"
+                                    .into(),
+                            ));
                         }
                     }
                     let arbiter_existing = arbiter_key
@@ -18018,22 +18136,33 @@ fn execute_insert_on_conflict(
                             dict: dict.as_ref(),
                             now_ns,
                         };
-                        let mut new_values: Vec<(usize, Value)> =
-                            Vec::with_capacity(assignments.len());
-                        for (col_idx, e) in assignments {
-                            let sub = super::keyed::substitute_excluded(e, n, proposed);
-                            let sub = super::keyed::substitute_excluded(&sub, 0, existing_row);
-                            let vector = eval_expr(&sub, &chunk)?;
-                            new_values.push((*col_idx, vector.get_value(0, dict)));
-                        }
-                        captured_new[i] = Some(new_values);
-                        captured_existing[i] = Some(existing_row.clone());
-                        if let Some(w) = where_expr {
+                        // WHERE first: PostgreSQL evaluates the SET
+                        // assignments only for a row the WHERE lets
+                        // through (a WHERE-false row's SET is never
+                        // evaluated — a division by zero there does
+                        // not fire).
+                        let where_ok = if let Some(w) = where_expr {
                             let sub = super::keyed::substitute_excluded(w, n, proposed);
                             let sub = super::keyed::substitute_excluded(&sub, 0, existing_row);
-                            captured_where[i] = Some(eval_bool_literal_expr(&sub, dict, now_ns)?);
+                            eval_bool_literal_expr(&sub, dict, now_ns)?
                         } else {
-                            captured_where[i] = Some(true);
+                            true
+                        };
+                        captured_where[i] = Some(where_ok);
+                        captured_existing[i] = Some(existing_row.clone());
+                        if where_ok {
+                            if let Some(k) = &arbiter_key {
+                                arbiter_updated.insert(k.clone());
+                            }
+                            let mut new_values: Vec<(usize, Value)> =
+                                Vec::with_capacity(assignments.len());
+                            for (col_idx, e) in assignments {
+                                let sub = super::keyed::substitute_excluded(e, n, proposed);
+                                let sub = super::keyed::substitute_excluded(&sub, 0, existing_row);
+                                let vector = eval_expr(&sub, &chunk)?;
+                                new_values.push((*col_idx, vector.get_value(0, dict)));
+                            }
+                            captured_new[i] = Some(new_values);
                         }
                         actions.push(Action::Update(i));
                         continue;
@@ -18107,17 +18236,22 @@ fn execute_insert_on_conflict(
                     assignments,
                     where_expr,
                 } => {
-                    if dup_in_batch {
-                        // PostgreSQL: "ON CONFLICT DO UPDATE command
-                        // cannot affect row a second time" (21000); this
-                        // engine surfaces the unique-violation shape.
-                        return Err(super::keyed::unique_violation_named(
-                            &handle.pk_constraint_name(),
-                            &pk_names,
+                    // PostgreSQL: "ON CONFLICT DO UPDATE command
+                    // cannot affect row a second time" (21000) when
+                    // this key was already inserted by an earlier
+                    // proposed row, or already updated by an earlier
+                    // occurrence whose WHERE held — whatever this
+                    // occurrence's own WHERE says. Earlier
+                    // WHERE-skipped occurrences leave the row
+                    // untouched and do not count.
+                    if do_update_inserted.contains(&key) || do_update_updated.contains(&key) {
+                        return Err(Error::TypeError(
+                            "ON CONFLICT DO UPDATE command cannot affect row a second time".into(),
                         ));
                     }
-                    batch_seen.insert(key.clone());
+                    let _ = dup_in_batch;
                     if !is_conflict(&key) {
+                        do_update_inserted.insert(key.clone());
                         actions.push(Action::Inserted(i));
                         continue;
                     }
@@ -18170,21 +18304,30 @@ fn execute_insert_on_conflict(
                         dict: dict.as_ref(),
                         now_ns,
                     };
-                    let mut new_values: Vec<(usize, Value)> = Vec::with_capacity(assignments.len());
-                    for (col_idx, e) in assignments {
-                        let sub = super::keyed::substitute_excluded(e, n, proposed);
-                        let sub = super::keyed::substitute_excluded(&sub, 0, &existing_row);
-                        let vector = eval_expr(&sub, &chunk)?;
-                        new_values.push((*col_idx, vector.get_value(0, dict)));
-                    }
-                    captured_new[i] = Some(new_values);
-                    captured_existing[i] = Some(existing_row.clone());
-                    if let Some(w) = where_expr {
+                    // WHERE first (scan-path parity): a WHERE-false
+                    // occurrence neither evaluates its SET clause nor
+                    // counts as affecting the row for a later
+                    // occurrence of the same key.
+                    let where_ok = if let Some(w) = where_expr {
                         let sub = super::keyed::substitute_excluded(w, n, proposed);
                         let sub = super::keyed::substitute_excluded(&sub, 0, &existing_row);
-                        captured_where[i] = Some(eval_bool_literal_expr(&sub, dict, now_ns)?);
+                        eval_bool_literal_expr(&sub, dict, now_ns)?
                     } else {
-                        captured_where[i] = Some(true);
+                        true
+                    };
+                    captured_where[i] = Some(where_ok);
+                    captured_existing[i] = Some(existing_row.clone());
+                    if where_ok {
+                        do_update_updated.insert(key.clone());
+                        let mut new_values: Vec<(usize, Value)> =
+                            Vec::with_capacity(assignments.len());
+                        for (col_idx, e) in assignments {
+                            let sub = super::keyed::substitute_excluded(e, n, proposed);
+                            let sub = super::keyed::substitute_excluded(&sub, 0, &existing_row);
+                            let vector = eval_expr(&sub, &chunk)?;
+                            new_values.push((*col_idx, vector.get_value(0, dict)));
+                        }
+                        captured_new[i] = Some(new_values);
                     }
                     actions.push(Action::Update(i));
                 }
@@ -20086,6 +20229,9 @@ pub(crate) fn try_fast_insert(
     if engine.enforcement_possible() {
         let ident = engine.session_identity_for(None);
         if engine.enforcement_active(&ident) {
+            if let Err(e) = engine.require_schema_usage(&ident) {
+                return Some(Err(e));
+            }
             // N8: explicit target column lists use column-level INSERT
             // grants; a bare INSERT still needs the table-level grant.
             if let Err(e) = engine.require_table_priv(
@@ -20115,7 +20261,22 @@ pub(crate) fn try_fast_insert(
     if let Err(e) = check_fast_insert_budget(engine, estimate) {
         return Some(Err(e));
     }
-    Some((|| {
+    // INSERT target lock (see the execute_plan RowExclusive
+    // acquisition): the fast path bypasses execute_plan, so take
+    // the same statement lock here, after the handle-independent
+    // checks and before resolving/appending, releasing it on
+    // every exit (this path is autocommit-only).
+    let insert_lock_new = match engine.acquire_current_lock(
+        &parsed.table,
+        super::locks::LockMode::RowExclusive,
+        super::locks::LockWait::Wait,
+        cancel,
+    ) {
+        Ok(super::locks::AcquireOutcome::Granted { preexisting }) => !preexisting,
+        Ok(super::locks::AcquireOutcome::Skipped) => unreachable!("Wait never skips"),
+        Err(e) => return Some(Err(e)),
+    };
+    let fast_result = (|| {
         check_token(cancel)?;
         let (handle, mut builder, target_types) = fast_builder(engine, &parsed)?;
         resolve_fast_numbers(&mut parsed, &target_types)?;
@@ -20130,7 +20291,13 @@ pub(crate) fn try_fast_insert(
         let total = builder.total_rows();
         append_partitioned(engine, &handle, builder.take_partitions(), cancel)?;
         Ok(total)
-    })())
+    })();
+    if insert_lock_new {
+        engine
+            .lock_manager()
+            .release(super::locks::current_lock_key(), &parsed.table);
+    }
+    Some(fast_result)
 }
 
 pub(crate) struct InsertManyOutcome {
@@ -20163,6 +20330,13 @@ pub(crate) fn try_execute_insert_many(
     if engine.enforcement_possible() {
         let ident = engine.session_identity_for(None);
         if engine.enforcement_active(&ident) {
+            if let Err(e) = engine.require_schema_usage(&ident) {
+                return Some(Err(InsertManyFailure {
+                    error: e,
+                    committed_executes: 0,
+                    per_execute_rows: Vec::new(),
+                }));
+            }
             // N8: explicit target column lists use column-level INSERT
             // grants; a bare INSERT still needs the table-level grant.
             if let Err(e) = engine.require_table_priv(
@@ -31494,7 +31668,7 @@ fn os_finalize_i64(kind: OsKind, func: AggFunc, p: f64, vals: &mut [i64]) -> Val
         }
         _ => {
             // PercentileCont: temporal inputs interpolate in ns and
-            // stay timestamps (review tz3/T7); numeric converts
+            // stay timestamps; numeric converts
             // through f64 like the generic `as_f64` path.
             if kind == OsKind::Ts {
                 if n == 1 {

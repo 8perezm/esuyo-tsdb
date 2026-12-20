@@ -102,7 +102,10 @@ The state machine is the existing column files/catalog/symbols.
 used by manual replication (`apply_kind_locked`): exact-position
 appends apply, overlapping redelivery skips, gaps are `LogGap` errors.
 The state machine therefore never contains uncommitted data, and
-client retry after an unknown outcome is idempotent (positional).
+a client retry after an unknown outcome is a new proposal, not a
+replay, and is **not** made idempotent by positional apply: the
+client must settle the outcome by reading first (below), or use an
+idempotent statement.
 
 ### Transport
 
@@ -341,7 +344,9 @@ everywhere.
   bridge failure) returns error **SQLSTATE `40001`**
   (`OutcomeUnknown`) and is never acked as committed; the client
   settles by reading the linearizable count on the (new) leader and
-  resuming — replay is safe because apply is positional/idempotent.
+  resuming from what is actually there. A blind re-execution is a
+  second proposal and can duplicate rows; positional apply makes
+  re-delivery of the same entry safe, not a client retry.
   Writes sent to a non-leader return **SQLSTATE `25006`**
   (`NotLeader`) naming the current leader's id/address.
 - **Crash recovery**: hard state + log are fsynced before any response;

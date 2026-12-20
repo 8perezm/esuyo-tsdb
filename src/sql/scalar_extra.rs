@@ -148,8 +148,8 @@ fn interval_unit_ns(unit: &str) -> Option<i128> {
     }
 }
 
-/// Session-zone day/week bucket for timestamptz inputs (review
-/// tz3/T9): `date_trunc` boundaries in the session zone.
+/// Session-zone day/week bucket for timestamptz inputs:
+/// `date_trunc` boundaries in the session zone.
 fn bucket_day_week(ns: i64, stride: i128, is_tstz: bool) -> Option<i64> {
     if !is_tstz {
         return None;
@@ -334,7 +334,7 @@ fn make_timestamp_value(
 }
 
 /// A tiny `to_char` / `to_date` / `to_timestamp` format interpreter.
-/// Pattern matching is case-insensitive (review tz3/T3); the output
+/// Pattern matching is case-insensitive; the output
 /// case of textual patterns follows the pattern's case. Only
 /// documented tokens are accepted; anything else uppercase is refused.
 fn format_token_at(bytes: &[u8], i: usize) -> Option<(&'static str, usize)> {
@@ -1872,7 +1872,7 @@ pub(crate) fn apply_extra(
                 let ts_ns = ts_arg(arg(args, 1))?;
                 let is_tstz = matches!(arg_tys.get(1), Some(SqlType::TimestampTz));
                 // Day/week buckets on timestamptz anchor to the
-                // session zone, like date_trunc (review tz3/T9).
+                // session zone, like date_trunc.
                 if let Some(b) = bucket_day_week(ts_ns, stride, is_tstz) {
                     checked_timestamp(b as i128, name)?
                 } else {
@@ -2226,7 +2226,7 @@ mod tests {
         assert_eq!(
             to_char_ts(0, "Q").unwrap(),
             Value::Text("1".into()),
-            "Q is a supported quarter code (review tz3/T3)"
+            "Q is a supported quarter code"
         );
         // PG copies unknown format text literally.
         assert_eq!(to_char_ts(0, "ZX").unwrap(), Value::Text("ZX".into()));

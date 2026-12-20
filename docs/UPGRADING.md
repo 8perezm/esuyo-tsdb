@@ -136,6 +136,29 @@ that somehow receives one.
 Deleting or vacuuming data does not lower the protocol version: once any
 node has run this build, treat the whole deployment as protocol v6.
 
+## Mixed builds inside one protocol version
+
+The stop-all rule above also covers builds that share protocol **6**
+and disk format **4**: a build-to-build change that alters seal or
+replay descriptors need not move either version number, so the
+handshake cannot refuse a mixed pair. One measured case:
+the seal-over-compressed-generation fix in this build leaves the
+layout descriptor untouched on a clean compressed seal, while a
+pre-fix node applying the same seal record performs its legacy
+in-place heal — rewriting `.layout` at `epoch + 1` with the run-based
+body CRC and publishing no new generation. In a mixed cluster the
+pre-fix node's `.layout` therefore diverges from every fixed node's
+(counts and data files can still agree at first), and after a restart
+the pre-fix node fail-stops on the replay fence while the fixed nodes
+continue without it; the divergent node cannot be repaired by
+restarting it on the fixed binary alone. Rule: **stop every node,
+upgrade all nodes together, then restart** — for this fix exactly as
+for a protocol bump. A node found with the legacy healed descriptor
+(epoch ahead of its peers with the run-based body CRC over an
+unchanged compressed generation) must be rebuilt from a fixed peer's
+snapshot after the stop-all upgrade; do not resume writes on it
+first.
+
 ## Backup manifests
 
 Backups carry a manifest (`esuyo-backup\t<n>` header). This build
@@ -146,6 +169,19 @@ newer manifest — under the stop-all/no-downgrade rule above,
 restore a backup only with the build that wrote it or a newer one
 that accepts its version. (`BACKUP TO` is a node-local admin
 statement and is not logged or replicated.)
+
+## Embedded library users (`esuyo_tsdb` as a crate)
+
+`EngineOptions` gained a public field, `sync_on_commit` (default `true`:
+every acknowledged write is on stable storage). Code that builds
+`EngineOptions` with an exhaustive struct literal no longer compiles
+(`missing field sync_on_commit`). Build it from the default instead:
+`EngineOptions { sync_on_commit: false, ..Default::default() }`.
+New fields can be added the same way in later builds, so prefer
+`..Default::default()` always. Single-row `INSERT` through the library is
+slower with the safe default (one flush per statement); batch with
+multi-row `INSERT`/`COPY`, or set `sync_on_commit` to `false` for bulk
+loads and call `Engine::sync()` before relying on the data.
 
 ## Checking an upgrade yourself
 

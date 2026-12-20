@@ -91,6 +91,50 @@ see [UPGRADING.md](UPGRADING.md) and for backup/restore and monitoring see
   in §5 on your own data before trusting a deployment — **cluster
   mode with the unresolved items in §2 is still experimental**.
 
+* **Library-mode durability (Rust embedding, no server, no WAL).**
+  The two library surfaces differ, and both contracts are
+  explicit:
+  * *SQL engine* (`Engine::open` on disk): by default
+    (`EngineOptions::sync_on_commit = true`) every autocommit
+    write statement and every explicit `COMMIT` fsyncs the
+    symbol dictionary and column files **before** returning, so
+    an acknowledged write survives a power loss — measured
+    effect: 200/200 acknowledged rows survive a simulated power
+    cut (an unsynced write of the same rows loses 200/200). The
+    price is one fsync set per statement; batch rows into
+    multi-row `INSERT`s to amortize it. To sync at your own
+    checkpoints instead, set `sync_on_commit: false` and call
+    `engine.sync()` at each durability point; writes between
+    syncs may then be lost or torn (torn tails reconcile by
+    length on reopen) exactly as `Table::append`-only usage
+    below. Server mode is unaffected: a WAL is always attached
+    there and its sync policy governs acks.
+  * *Direct table API* (`Table::append`): an append alone does
+    **not** fsync column files. Call `table.sync()` (alias of
+    `table.flush()`) after appends whose survival matters.
+  * Example (engine, batched durability):
+
+    ```rust
+    let engine = Engine::open_with_options(root, EngineOptions {
+        sync_on_commit: false,
+        ..EngineOptions::default()
+    })?;
+    engine.execute("INSERT INTO t VALUES (?, ?)")?; // acked, not yet durable
+    engine.sync()?;                                  // durable from here
+    ```
+
+* **`INSERT … SELECT` racing DDL.** An autocommit
+  `INSERT … SELECT` serializes against DDL on its **target**
+  table (the insert takes a `RowExclusiveLock`; `DROP`/`ALTER`/
+  `RENAME`/`TRUNCATE` take ACCESS EXCLUSIVE and wait), as in
+  PostgreSQL: the rows land in the pre-DDL table and the DDL
+  applies afterwards. If the DDL won the race before the insert
+  started, the insert fails with SQLSTATE `40001` instead of
+  silently retargeting a replacement table; check the current
+  schema before retrying. DDL on a **source** table is not
+  blocked — the statement reads its pre-DDL snapshot, the same
+  result as running entirely before that DDL.
+
 * **Cluster power-loss behaviour.** Measured on this build with a
   3-node cluster holding ~0.5–1M rows (~10k WAL records) on an SSD
   host: a restarted node typically listens again within a few seconds
@@ -108,7 +152,12 @@ see [UPGRADING.md](UPGRADING.md) and for backup/restore and monitoring see
     while the leader's state machine catches up with its WAL, and a
     restarted node may not serve reads until quorum and apply
     converge. A `40001` here means the write was **not** proposed
-    and did not land — retry it. **Plan client retries with backoff
+    and did not land — retry it. If the session sets
+    `statement_timeout` (or the client sends a cancel request), a
+    write waiting for apply catch-up instead fails at the client's
+    own deadline with SQLSTATE `57014` — likewise not proposed, so
+    retrying is safe; with no statement timeout the server-side
+    bound is unchanged. **Plan client retries with backoff
     for at least a minute around any cluster restart (longer after
     a real power loss with a large WAL tail), and expect transient
     `40001` / `25006` leader-quorum errors during failover.**
@@ -159,7 +208,7 @@ The following known limitations touch data safety:
 | Materialized views | Not supported | Do not use materialized views (`CREATE MATERIALIZED VIEW` is refused). |
 | Constraints | Supported (see [USER-GUIDE.md](USER-GUIDE.md)) | `NOT NULL`, `CHECK`, primary/unique/foreign keys are enforced; check the guide for the exact surface and limits rather than assuming full PostgreSQL parity. |
 | `ON CONFLICT DO NOTHING` without a target ignores secondary unique-index conflicts | Open (M) | Always name an explicit conflict target. |
-| `40001 write timed out; outcome unknown` under concurrent multi-cluster load | Open (M) | Retry with a fresh read of the row; do not assume the write did not land. |
+| Write timeouts with unknown outcome under concurrent multi-cluster load: Raft surfaces `40001` (`outcome unknown: write timed out after …; outcome unknown — it may or may not have committed; re-read the linearizable count before retrying`); manual `--ack-mode replicas=N` surfaces `XX000` (`ack-mode replicas=<n> timeout after …ms waiting for seq …; the record is logged and applied locally …`) | Open (M) | Treat the outcome as unknown: re-read the effect (count / key lookup, or the linearizable count in Raft) before retrying anything, and never blindly re-run an `INSERT`/`COPY` — a re-executed statement is a new record and duplicates rows that landed. Prefer an idempotent statement (`INSERT … ON CONFLICT (key) DO NOTHING`, target named explicitly). |
 | Transactional DML duplicate key reported at `COMMIT` not at the `INSERT` (`25P02` follows) | Open (M) | Expect a failed block and issue an explicit `ROLLBACK`. |
 | Guarded division errors on discarded rows; window `EXCLUDE` boundary differences | Open (M) | Verify window `EXCLUDE` results against your current system on boundary shapes. (A *computed* `NaN` in a standard or moving-aggregate window result stays `NaN`; the extension windows `prds`, `differ` and `mmed` keep their documented NaN rules, and a `NaN` stored in a table column reads back as NULL — see USER-GUIDE.) |
 | Backup limits: client disconnect does not cancel a running backup; orphan `.checksums-*.tmp` files; plain `verify` trusts CRC32C | Open (L/M) | Let backups finish; use `admin verify --deep`; run `admin verify-data` on every restored tree. |

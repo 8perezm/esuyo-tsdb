@@ -411,10 +411,17 @@ fn fence_of(root: &Path, table: &Table, schema_version: u64) -> Result<Fence> {
         .ok_or_else(|| Error::UnknownColumn(col.to_string()))?;
     let width = table.schema()[idx].width();
     let storage = crate::partition::resolve_storage_dir(root);
-    let rows = match std::fs::metadata(storage.join(col)) {
-        Ok(m) => (m.len() / width as u64) as usize,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => 0,
-        Err(e) => return Err(Error::Io(e)),
+    // A compressed live generation has no raw cluster file to size:
+    // its row count is the manifest count (R1), exactly as
+    // `live_partition_rows` reports it. Sizing it 0 would fence the
+    // build on an empty body.
+    let rows = match crate::partition::CompressionPlan::load(&storage, table.schema())? {
+        Some(plan) => plan.rows_usize(),
+        None => match std::fs::metadata(storage.join(col)) {
+            Ok(m) => (m.len() / width as u64) as usize,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => 0,
+            Err(e) => return Err(Error::Io(e)),
+        },
     };
     let generation = std::fs::read_to_string(root.join(crate::partition::CURRENT_FILE))
         .unwrap_or_default()
@@ -1109,16 +1116,42 @@ fn heal_torn_publish_at(
         .to_string();
     let marker = LayoutDesc::read_from(&storage).ok().flatten();
     let marker_torn = marker.is_some_and(|m| m.epoch == expected && m != live);
+    // A compressed live generation is never torn-publish evidence by
+    // itself: the compress writer carries the CONTENT `body_crc` of
+    // the raw source into `.layout`, while the descriptor derived
+    // here over a compressed generation can only recompute the
+    // RUN-BASED CRC (its raw bytes are encoded). The two never
+    // agree, so a body-CRC mismatch on a compressed generation says
+    // nothing about a torn seal; only row-count / parted / codec
+    // mismatches (and an exact generation marker) do. The
+    // generation-number heuristic is likewise seal-publish
+    // numbering (`gen == epoch + 1` for a fresh seal generation);
+    // a compressed generation's number is compress-publish
+    // numbering and must not count. With those excluded, a healthy
+    // compressed generation heals nothing and the job builds for
+    // real over the decoded mirror (see `build_sealed_generation`).
+    let compressed = plan.is_some();
     let mismatch = derived.body_rows != live.body_rows
-        || derived.body_crc != live.body_crc
+        || (!compressed && derived.body_crc != live.body_crc)
         || derived.parted_crc != live.parted_crc
         || derived.codec_crc != live.codec_crc;
     let torn = marker_torn
         || mismatch
-        || (gen_number == live.epoch + 1 && live_gen_name != fence.generation);
+        || (!compressed && gen_number == live.epoch + 1 && live_gen_name != fence.generation);
     if !torn {
         return false;
     }
+    // Persist the generation marker's exact descriptor when the
+    // marker is the torn evidence (it names the intended
+    // descriptor fsynced before the flip); the derived descriptor
+    // otherwise. Over a compressed generation the derived body CRC
+    // is run-based, so preferring the marker preserves the content
+    // CRC the writer intended.
+    let persist = if marker_torn {
+        marker.unwrap_or(derived)
+    } else {
+        derived
+    };
     let _guard = crate::cluster::seal_publish_guard();
     // Revalidate under the guard: a concurrent publish may have
     // completed (and written the root descriptor itself) while we
@@ -1136,7 +1169,7 @@ fn heal_torn_publish_at(
     // heal from it after a crash mid-heal), then `.attrs` (cluster
     // line + sorted flag, slice-triviality rule over the live
     // parted offsets), then the root `.layout` write.
-    if let Err(e) = derived.write_atomic(&storage) {
+    if let Err(e) = persist.write_atomic(&storage) {
         eprintln!(
             "[repl] torn seal publish heal failed at {}: {e}",
             root.display()
@@ -1156,7 +1189,7 @@ fn heal_torn_publish_at(
         );
         return false;
     }
-    match derived.write_atomic(root) {
+    match persist.write_atomic(root) {
         Ok(()) => {
             // Completing the layout write also makes any overlay
             // pointer bound to the pre-heal generation/layout stale;
@@ -1250,6 +1283,14 @@ fn process_job(job: &mut Job) {
         // explicit seals always rewrite (see `publish`): publish
         // counts must stay a deterministic function of the log.
         if !job.fail_fast && matches!(job.target, Target::Table(_)) && already_sealed(job) {
+            mark_done(&job.done, None);
+            return;
+        }
+        // Compressed already-sealed-clean partitions settle
+        // explicitly (see `compressed_already_sealed`): no build,
+        // no publish, no epoch bump — for record jobs too, whose
+        // replay then re-settles identically.
+        if compressed_already_sealed(&job.root, &job.schema, &job.cluster_col, &job.fence) {
             mark_done(&job.done, None);
             return;
         }
@@ -1386,6 +1427,60 @@ fn refresh_fence(job: &mut Job) -> bool {
         }
         Err(_) => false,
     }
+}
+
+/// True when the live generation is a COMPRESSED, already-sealed
+/// body over exactly the fenced rows, with no live tombstone or
+/// UPDATE overlay and no intervening publish (same generation and
+/// layout epoch as the fence). This is the inline seal's
+/// already-sealed fast path (`seal_partition_dir`): sealing again
+/// has nothing to permute, filter or bake, so the job settles as a
+/// deterministic no-op — no epoch bump, no `.layout` rewrite, the
+/// compressed generation stays live. Every node reaches the same
+/// decision from the same log-applied state (a DELETE/ALTER cannot
+/// apply past the pending seal on this partition, and appends do
+/// not change the manifest row count or layout), so replay of the
+/// `SealPartition` record after a restart settles identically and
+/// the preceding `CompressPartition` record still fences exactly.
+/// Any other compressed source (unsealed body, tombstones, an
+/// overlay, a tail past the body) falls through to the decoded-
+/// mirror build, which publishes a new raw generation at
+/// `epoch + 1` exactly like the inline seal.
+fn compressed_already_sealed(
+    root: &Path,
+    schema: &[ColumnDef],
+    cluster_col: &str,
+    fence: &Fence,
+) -> bool {
+    let storage = crate::partition::resolve_storage_dir(root);
+    if !matches!(
+        crate::partition::CompressionPlan::load(&storage, schema),
+        Ok(Some(_))
+    ) {
+        return false;
+    }
+    let Ok(Some(parted)) = crate::attributes::PartedIndex::load(&storage, cluster_col) else {
+        return false;
+    };
+    if parted.body_rows() != fence.rows {
+        return false;
+    }
+    // No intervening publish: same live generation and layout epoch
+    // the fence was taken against.
+    let live_gen =
+        std::fs::read_to_string(root.join(crate::partition::CURRENT_FILE)).unwrap_or_default();
+    if live_gen.trim() != fence.generation {
+        return false;
+    }
+    match crate::partition::current_layout_desc(root) {
+        Ok(desc) if desc.epoch == fence.layout.epoch => {}
+        _ => return false,
+    }
+    // Nothing to filter (tombstones) or bake (UPDATE overlay): the
+    // live states, not the schedule-time fence, decide.
+    crate::partition::load_deleted_state(root, fence.rows as u64).is_ok_and(|d| d.is_none())
+        && crate::partition::load_updated_state(root, fence.rows as u64, schema)
+            .is_ok_and(|u| u.is_none())
 }
 
 /// True when the live generation already holds a complete clustered body
@@ -1623,5 +1718,299 @@ mod tests {
             )),
             "error recorded but not done is not settled"
         );
+    }
+
+    fn seal_heal_schema() -> Vec<ColumnDef> {
+        vec![
+            ColumnDef::new("ts", crate::types::ColumnType::Timestamp).expect("ts def"),
+            ColumnDef::new("sym", crate::types::ColumnType::Symbol).expect("sym def"),
+            ColumnDef::new("px", crate::types::ColumnType::Float).expect("px def"),
+        ]
+    }
+
+    fn write_heal_col(dir: &Path, name: &str, bytes: &[u8]) {
+        std::fs::create_dir_all(dir).expect("mkdir");
+        std::fs::write(dir.join(name), bytes).expect("write col");
+    }
+
+    /// Raw partition sealed (epoch 1), then compressed (epoch 2):
+    /// the live `.layout` carries the CONTENT `body_crc` of the raw
+    /// sealed body plus the compress `codec_crc`. With
+    /// `seal_first == false` the raw body stays unsealed when
+    /// compressed (no `.parted` index), for the build-path tests.
+    fn sealed_then_compressed(
+        root: &Path,
+        rows: usize,
+        seal_first: bool,
+    ) -> (Vec<ColumnDef>, LayoutDesc, String) {
+        let schema = seal_heal_schema();
+        let mut ts = Vec::new();
+        let mut sym = Vec::new();
+        let mut px = Vec::new();
+        for i in 0..rows {
+            ts.extend_from_slice(
+                &(1_700_000_000_000_000_000i64 + i as i64 * 1_000_000).to_le_bytes(),
+            );
+            sym.extend_from_slice(&(((i * 37) % 100) as u32).to_le_bytes());
+            px.extend_from_slice(&(100.0 + (i % 100) as f64 * 0.01).to_le_bytes());
+        }
+        write_heal_col(root, "ts", &ts);
+        write_heal_col(root, "sym", &sym);
+        write_heal_col(root, "px", &px);
+        if seal_first {
+            crate::cluster::seal_partition_dir(root, &schema, "sym").expect("seal raw body");
+        }
+        std::fs::write(root.join(".closed"), b"").expect("closed marker");
+        crate::compression::compress_partition_dir(
+            root,
+            &schema,
+            &crate::compression::CompressOptions {
+                suite: crate::compress::SuiteConfig {
+                    min_bytes: 1024,
+                    ..crate::compress::DEFAULT_SUITE
+                },
+                require_closed: true,
+                publish_lock: None,
+            },
+        )
+        .expect("compress sealed body");
+        let live = crate::partition::current_layout_desc(root).expect("live desc");
+        let gen = std::fs::read_to_string(root.join(crate::partition::CURRENT_FILE))
+            .expect("CURRENT")
+            .trim()
+            .to_string();
+        (schema, live, gen)
+    }
+
+    fn heal_fence(gen: &str, rows: usize, layout: LayoutDesc, expected: u64) -> Fence {
+        Fence {
+            generation: gen.to_string(),
+            rows,
+            layout,
+            deleted: None,
+            updated: None,
+            schema_version: 0,
+            target_rows: Some(rows),
+            expected_epoch: Some(expected),
+        }
+    }
+
+    /// The core false positive: a healthy COMPRESSED generation at
+    /// `expected - 1` must not be read as a torn seal publish. The
+    /// derived run-based `body_crc` never equals the persisted
+    /// content CRC, so the heal must leave `.layout`/`CURRENT`
+    /// untouched and let the job build for real.
+    #[test]
+    fn heal_torn_publish_at_ignores_compressed_generation() {
+        let _serial = crate::compression::compress_test_lock();
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().join("2026.01.01").join("t");
+        let rows = 5_000usize;
+        let (schema, live, gen) = sealed_then_compressed(&root, rows, true);
+        assert_ne!(live.codec_crc, 0, "fixture generation must be compressed");
+        // Precondition that makes the old heal fire: run-based and
+        // content CRCs genuinely differ on this fixture.
+        let storage = crate::partition::resolve_storage_dir(&root);
+        let parted = crate::attributes::PartedIndex::load(&storage, "sym")
+            .expect("parted load")
+            .expect("parted present");
+        let run_based = crate::partition::body_crc(
+            parted.offsets(),
+            &crate::partition::dictionary_strings(&root),
+        );
+        assert_ne!(run_based, live.body_crc, "fixture CRCs must differ");
+
+        let expected = live.epoch + 1;
+        let fence = heal_fence(&gen, rows, live, expected);
+        assert!(
+            !heal_torn_publish_at(&root, "sym", &schema, &fence, expected),
+            "healthy compressed generation must not heal"
+        );
+        assert_eq!(
+            crate::partition::current_layout_desc(&root).expect("desc after heal"),
+            live,
+            ".layout must be unchanged (no descriptor-only epoch bump)"
+        );
+        assert_eq!(
+            std::fs::read_to_string(root.join(crate::partition::CURRENT_FILE))
+                .expect("CURRENT")
+                .trim(),
+            gen,
+            "no generation may be published by the heal"
+        );
+    }
+
+    /// The settle predicate: only the already-sealed-clean
+    /// compressed shape settles as a no-op (inline fast-path parity);
+    /// a compressed-but-unsealed body must build for real.
+    #[test]
+    fn compressed_already_sealed_only_when_sealed_clean() {
+        let _serial = crate::compression::compress_test_lock();
+        let dir = tempfile::tempdir().expect("tempdir");
+        let rows = 5_000usize;
+
+        let sealed_root = dir.path().join("2026.01.01").join("t");
+        let (schema, live, gen) = sealed_then_compressed(&sealed_root, rows, true);
+        let fence = heal_fence(&gen, rows, live, live.epoch + 1);
+        assert!(
+            compressed_already_sealed(&sealed_root, &schema, "sym", &fence),
+            "sealed-clean compressed generation must settle"
+        );
+
+        let unsealed_root = dir.path().join("2026.01.02").join("t");
+        let (schema2, live2, gen2) = sealed_then_compressed(&unsealed_root, rows, false);
+        let fence2 = heal_fence(&gen2, rows, live2, live2.epoch + 1);
+        assert!(
+            !compressed_already_sealed(&unsealed_root, &schema2, "sym", &fence2),
+            "compressed-but-unsealed generation must not settle"
+        );
+    }
+
+    /// The bg build over a compressed source materialises a decoded
+    /// mirror and publishes exactly what an inline seal publishes:
+    /// a new RAW generation at `epoch + 1` whose descriptor carries
+    /// the body-content CRC and `codec_crc == 0`. Exercised on a
+    /// compressed-but-unsealed body (the clean case settles before
+    /// ever building, see the predicate test above).
+    #[test]
+    fn bg_build_over_compressed_publishes_raw_sealed_generation() {
+        let _serial = crate::compression::compress_test_lock();
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().join("2026.01.01").join("t");
+        let rows = 5_000usize;
+        let (schema, live, gen) = sealed_then_compressed(&root, rows, false);
+        assert_ne!(live.codec_crc, 0, "fixture generation must be compressed");
+        let expected_epoch = live.epoch + 1;
+
+        let built = crate::cluster::build_sealed_generation(&root, &schema, "sym", rows, false)
+            .expect("build over compressed source");
+        assert!(
+            built.decoded_dir.is_some(),
+            "compressed source must build from a decoded mirror"
+        );
+        // Edge: a tail past the mirror snapshot must refuse loudly,
+        // never silently drop rows the mirror does not hold.
+        let tail_err = crate::cluster::merge_tail(&built, &schema, rows, rows + 1)
+            .expect_err("tail past decoded mirror must refuse");
+        assert!(
+            tail_err.to_string().contains("decoded mirror"),
+            "unexpected tail error: {tail_err}"
+        );
+
+        let out =
+            crate::cluster::publish_built_generation(&root, &schema, "sym", built, None, false)
+                .expect("publish over compressed source");
+        assert_eq!(out.rows, rows);
+        let storage = crate::partition::resolve_storage_dir(&root);
+        assert!(
+            !crate::compression::generation_is_compressed(&storage),
+            "sealed output generation must be raw"
+        );
+        let desc = crate::partition::current_layout_desc(&root).expect("published desc");
+        assert_eq!(desc.epoch, expected_epoch, "publish at prev_epoch + 1");
+        assert_eq!(desc.codec_crc, 0, "raw generation keeps v1 descriptor");
+        assert_eq!(desc.body_rows, rows as u64);
+        assert_eq!(
+            desc.body_crc,
+            crate::partition::body_content_crc(&storage, &schema, rows as u64)
+                .expect("content crc"),
+            "published body_crc must be the full-body content CRC"
+        );
+        let sym_bytes = std::fs::read(storage.join("sym")).expect("sealed sym");
+        let syms: Vec<u32> = sym_bytes
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| u32::from_le_bytes(*c))
+            .collect();
+        assert_eq!(syms.len(), rows);
+        assert!(
+            syms.windows(2).all(|w| w[0] <= w[1]),
+            "sealed body must be clustered by symbol"
+        );
+        assert!(
+            !root.join(&gen).exists(),
+            "superseded compressed generation must be removed"
+        );
+        let leftovers: Vec<String> = std::fs::read_dir(&root)
+            .expect("root entries")
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.starts_with(".seal-decoded"))
+            .collect();
+        assert!(
+            leftovers.is_empty(),
+            "decoded mirror leftovers: {leftovers:?}"
+        );
+    }
+
+    /// Negative control for the compressed recognition: a genuinely
+    /// torn RAW seal publish (CURRENT flipped, root `.layout` not
+    /// yet written, generation marker fsynced) still heals, writes
+    /// the marker's exact descriptor, and publishes no new generation.
+    #[test]
+    fn heal_torn_publish_at_completes_raw_torn_publish() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().join("2026.01.01").join("t");
+        let schema = seal_heal_schema();
+        let syms: Vec<u32> = (0..64u32).map(|i| (i * 37) % 7).collect();
+        let mut ts = Vec::new();
+        let mut sym = Vec::new();
+        let mut px = Vec::new();
+        for (i, s) in syms.iter().enumerate() {
+            ts.extend_from_slice(&(5000i64 - i as i64 * 10).to_le_bytes());
+            sym.extend_from_slice(&s.to_le_bytes());
+            px.extend_from_slice(&(i as f64).to_le_bytes());
+        }
+        write_heal_col(&root, "ts", &ts);
+        write_heal_col(&root, "sym", &sym);
+        write_heal_col(&root, "px", &px);
+        let pre = LayoutDesc {
+            epoch: 1,
+            body_rows: 0,
+            parted_crc: 0,
+            body_crc: 0,
+            codec_crc: 0,
+        };
+        pre.write_atomic(&root).expect("pre-seal layout");
+
+        let built =
+            crate::cluster::build_sealed_generation(&root, &schema, "sym", syms.len(), false)
+                .expect("build");
+        let marker = crate::cluster::layout_desc_for_body(
+            &root,
+            2,
+            &built.offsets,
+            built.body_rows,
+            built.body_crc,
+        );
+        let gen_name = built.gen_name.clone();
+        let gen_dir = root.join(&gen_name);
+        std::fs::rename(&built.tmp_dir, &gen_dir).expect("flip generation into place");
+        std::fs::write(
+            root.join(crate::partition::CURRENT_FILE),
+            format!("{gen_name}\n"),
+        )
+        .expect("flip CURRENT");
+        marker.write_atomic(&gen_dir).expect("generation marker");
+        drop(built);
+
+        let fence = heal_fence("", syms.len(), pre, 2);
+        assert!(
+            heal_torn_publish_at(&root, "sym", &schema, &fence, 2),
+            "torn raw publish must heal"
+        );
+        assert_eq!(
+            crate::partition::current_layout_desc(&root).expect("healed desc"),
+            marker,
+            "heal must persist the marker descriptor exactly"
+        );
+        let gens: Vec<String> = std::fs::read_dir(&root)
+            .expect("root entries")
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.starts_with("gen-"))
+            .collect();
+        assert_eq!(gens, vec![gen_name], "heal must not publish a generation");
     }
 }

@@ -23,6 +23,7 @@ import signal
 import socket
 import subprocess
 import tempfile
+import time
 
 _ALLOCATED_PORTS = set()
 
@@ -154,11 +155,315 @@ def free_port():
 
 
 def free_ports(n):
-    return [free_port() for _ in range(n)]
+    """Pick ``n`` free loopback ports, holding every socket bound until
+    the whole set is chosen.
+
+    Binding port 0 lets the OS pick, and keeping all sockets open until
+    the batch is complete means no other process on this shared host can
+    be handed one of these ports in between individual picks (the window
+    free_port-then-close repeated per port would leave open).  Ports are
+    released again just before the batch is returned, so a residual race
+    remains in the gap between returning and the servers binding: on a
+    shared host another process can take one of these ports in that gap.
+    Startup code must tolerate that (see ``start_cluster_with_respawn``:
+    re-running only the allocation + spawn of the whole startup with a
+    fresh batch when a process dies with a bind conflict), rather than
+    pretending the batch itself closes the race.
+    """
+    ports = []
+    socks = []
+    try:
+        for _ in range(n):
+            for _try in range(1000):
+                s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+                try:
+                    s.bind(("127.0.0.1", 0))
+                    port = s.getsockname()[1]
+                except Exception:
+                    s.close()
+                    continue
+                if port in _ALLOCATED_PORTS or port in ports:
+                    s.close()
+                    continue
+                break
+            else:
+                raise RuntimeError("could not find a free loopback port")
+            socks.append(s)
+            ports.append(port)
+    finally:
+        for s in socks:
+            s.close()
+    _ALLOCATED_PORTS.update(ports)
+    return ports
 
 
 def release_port(port):
     _ALLOCATED_PORTS.discard(port)
+
+
+# ---------------------------------------------------------------------------
+# Readiness waiting: generous bounded polls, fail fast on a dead process,
+# and always leave a diagnosable trail (work dir + node log tails).
+# ---------------------------------------------------------------------------
+
+READY_BASE_S = 120.0
+READY_CAP_S = 180.0
+
+
+def load1():
+    """1-minute load average, or None when it cannot be read."""
+    try:
+        return float(os.getloadavg()[0])
+    except Exception:
+        pass
+    try:
+        text = pathlib.Path("/proc/loadavg").read_text().split()
+        return float(text[0])
+    except Exception:
+        return None
+
+
+def scaled_timeout(base_s, cap_s, load=None):
+    """``base_s`` at idle, growing towards ``cap_s`` as load rises.
+
+    A node under startup heal on a host at load 8-19 needs far longer
+    than the same node on a quiet host; a fixed short deadline turns
+    that slowness into a spurious "did not come up" failure.  Pure
+    function of ``load`` (None means: read it now, else ``base_s``).
+    """
+    if load is None:
+        load = load1()
+    if load is None:
+        return float(base_s)
+    factor = 1.0 + max(0.0, float(load) - 2.0) / 8.0
+    return min(float(cap_s), max(float(base_s), base_s * factor))
+
+
+def _env_timeout(name):
+    raw = os.environ.get(name)
+    if not raw:
+        return None
+    try:
+        value = float(raw)
+    except ValueError:
+        return None
+    return min(600.0, max(1.0, value))
+
+
+def ready_timeout():
+    return _env_timeout("ESUYO_CHAOS_READY_TIMEOUT_S") or scaled_timeout(
+        READY_BASE_S, READY_CAP_S)
+
+
+def create_timeout():
+    return _env_timeout("ESUYO_CHAOS_CREATE_TIMEOUT_S") or scaled_timeout(
+        120.0, READY_CAP_S)
+
+
+def log_tail(path, max_lines=40, max_bytes=8000):
+    """Last lines of a log file ('' when unreadable); never raises."""
+    try:
+        data = pathlib.Path(path).read_bytes()
+    except Exception:
+        return ""
+    if len(data) > max_bytes:
+        data = data[-max_bytes:]
+    lines = data.decode("utf-8", errors="replace").splitlines()
+    return "\n".join(lines[-max_lines:])
+
+
+def failure_context(workdir, log_paths=()):
+    """Text identifying the work dir and tailing every node log."""
+    parts = [f"work dir: {workdir}"]
+    for p in log_paths:
+        parts.append(f"--- tail of {p} ---")
+        parts.append(log_tail(p) or "(empty or unreadable)")
+    return "\n".join(parts)
+
+
+def print_failure_context(workdir, log_paths=()):
+    text = failure_context(workdir, log_paths)
+    print(text, flush=True)
+    return text
+
+
+def _dead(proc):
+    return proc is not None and proc.poll() is not None
+
+
+def _fail_fast(msg, workdir, log_paths, print_context=True):
+    if print_context:
+        print_failure_context(workdir, log_paths)
+    err = SystemExit(msg)
+    if print_context:
+        err._chaos_context_printed = True
+    raise err
+
+
+def wait_ready(name, port, proc, try_once, workdir=None, log_paths=(),
+               timeout_s=None, poll_s=0.5, print_context=True):
+    """Poll ``try_once()`` until it succeeds, the process dies, or the
+    (load-scaled, bounded) timeout expires.
+
+    ``try_once`` must do the real readiness probe (connect to the SQL
+    port and run a trivial query); a bare TCP connect is not enough,
+    because a node can accept sockets while its startup heal is still
+    running.  A dead process fails fast with the log tails; a live but
+    still-starting process is waited for.  Raises SystemExit on either
+    failure, with the work dir and log tails printed.
+    """
+    timeout_s = ready_timeout() if timeout_s is None else float(timeout_s)
+    deadline = time.monotonic() + timeout_s
+    attempts = 0
+    last = None
+    while True:
+        attempts += 1
+        if _dead(proc):
+            _fail_fast(
+                f"{name} (pid {proc.pid}) exited code={proc.returncode} "
+                f"before becoming ready on port {port}",
+                workdir, log_paths, print_context=print_context)
+        try:
+            try_once()
+            if attempts > 1:
+                print(f"  {name} ready on port {port} after "
+                      f"{attempts} attempt(s)", flush=True)
+            return attempts
+        except Exception as e:  # still starting: keep waiting
+            last = e
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            _fail_fast(
+                f"{name} did not become ready on port {port} within "
+                f"{timeout_s:.0f}s (attempts={attempts}, "
+                f"load1={load1()}, last error: {last!r})",
+                workdir, log_paths, print_context=print_context)
+        time.sleep(min(poll_s, remaining))
+
+
+def retry_until(description, fn, workdir=None, log_paths=(), procs=(),
+                timeout_s=None, initial_delay_s=0.5, max_delay_s=5.0):
+    """Call ``fn()`` with growing backoff until it succeeds or the
+    bounded timeout expires; print why each attempt is being retried.
+
+    Used for the first CREATE TABLE through the gateway, which cannot
+    succeed until the cluster has elected a leader.  If any watched
+    process dies, fail fast with the log tails instead of burning the
+    whole budget.  Returns fn's result; raises SystemExit on failure.
+    """
+    timeout_s = create_timeout() if timeout_s is None else float(timeout_s)
+    deadline = time.monotonic() + timeout_s
+    delay = float(initial_delay_s)
+    attempts = 0
+    last = None
+    while True:
+        attempts += 1
+        for proc in procs:
+            if _dead(proc):
+                _fail_fast(
+                    f"{description}: watched process pid {proc.pid} "
+                    f"exited code={proc.returncode} during retry",
+                    workdir, log_paths)
+        try:
+            return fn()
+        except Exception as e:
+            last = e
+        remaining = deadline - time.monotonic()
+        elapsed = timeout_s - remaining
+        if remaining <= 0:
+            _fail_fast(
+                f"{description} never succeeded within {timeout_s:.0f}s "
+                f"after {attempts} attempt(s); last error: {last!r}",
+                workdir, log_paths)
+        print(f"  {description}: attempt {attempts} failed after "
+              f"{elapsed:.1f}s of {timeout_s:.0f}s budget: {last!r}; "
+              f"retrying in {delay:.1f}s", flush=True)
+        time.sleep(min(delay, remaining))
+        delay = min(float(max_delay_s), delay * 1.5)
+
+
+ADDR_IN_USE_MARKERS = ("address already in use", "os error 98")
+
+
+def addr_in_use_in_log(path):
+    """True if ``path`` (a node log) records a bind conflict."""
+    try:
+        text = pathlib.Path(path).read_text(errors="ignore")
+    except OSError:
+        return False
+    low = text.lower()
+    return any(m in low for m in ADDR_IN_USE_MARKERS)
+
+
+def bind_conflict(procs_with_logs):
+    """True iff some spawned proc is dead AND its log shows EADDRINUSE.
+
+    ``procs_with_logs`` is an iterable of ``(proc, log_path)`` pairs, or a
+    zero-arg callable returning one.  A live process whose log merely
+    mentions the error, and a dead process that died for any other reason,
+    are NOT bind conflicts: those stay fail-fast, never respawned.
+    """
+    pairs = procs_with_logs() if callable(procs_with_logs) else procs_with_logs
+    for proc, logpath in pairs:
+        if proc is not None and _dead(proc) and addr_in_use_in_log(logpath):
+            return True
+    return False
+
+
+def wipe_raft_meta_files(root):
+    """Unlink the per-node raft meta files a server persists NEXT TO its
+    data dir (``<root>/node<N>.raft_meta.json``), not inside it.
+
+    A startup respawn must start from clean state.  Wiping only the data
+    dirs leaves the previous attempt's persisted vote behind; a node
+    that restores it stays passive (learner, never starts an election,
+    never dials its peers), so the respawned cluster never elects a
+    leader and the pre-ingest CREATE times out.  Callers invoke this
+    only between startup respawn attempts -- mid-chaos restarts keep
+    their meta, that state is the cluster's real history.  Returns the
+    number of files removed.
+    """
+    removed = 0
+    for p in pathlib.Path(root).glob("*.raft_meta.json"):
+        try:
+            p.unlink()
+            removed += 1
+        except OSError:
+            pass
+    return removed
+
+
+def start_cluster_with_respawn(start_once, procs_with_logs, on_respawn=None,
+                               max_attempts=5):
+    """Run startup ``start_once()``; on a startup bind conflict only,
+    respawn the whole startup with a fresh port batch.
+
+    ``free_ports`` releases its sockets before returning, so another
+    process on this shared host can take one of the allocated ports in
+    the gap before a child binds it (the #155 residual).  This is
+    startup handling, not a retry inside a chaos phase: it triggers
+    only when a spawned process died with ``Address already in use`` in
+    its log, and only before any ingest has run.  ``on_respawn`` (if
+    given) runs between attempts and must kill this run's own procs,
+    wipe startup state/logs and allocate the fresh batch.
+
+    Any other failure (alive-but-not-ready timeout, a dead process with
+    no bind conflict, a non-SystemExit error) propagates immediately,
+    preserving the fail-fast behaviour and its log-tail printing in the
+    caller's handler.  Returns ``start_once()``'s result on success.
+    """
+    for attempt in range(1, int(max_attempts) + 1):
+        try:
+            return start_once()
+        except SystemExit:
+            if attempt >= max_attempts or not bind_conflict(procs_with_logs):
+                raise
+            print(f"  startup port collision (attempt {attempt}/{max_attempts}): "
+                  f"a spawned process died with Address already in use; "
+                  f"respawning startup with a fresh port batch", flush=True)
+            if on_respawn is not None:
+                on_respawn()
+    raise RuntimeError("start_cluster_with_respawn: unreachable")
 
 
 def spawn(args, logpath=None, env=None):
