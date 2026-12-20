@@ -502,15 +502,21 @@ async fn r9_acldefault_returns_aclitem_array() {
 }
 
 /// `LOCK TABLE ... IN ACCESS SHARE MODE` is how pg_dump takes its snapshot
-/// lock; with single-writer DML it is a safe no-op that must acknowledge,
-/// both in autocommit and inside an explicit transaction block.
+/// lock; with single-writer DML it is a safe no-op inside an explicit
+/// transaction block (pg_dump wraps it in BEGIN/COMMIT), while
+/// autocommit is refused `25P01` exactly as PostgreSQL refuses it.
 #[tokio::test]
 async fn r9_lock_table_access_share_is_noop() {
     let (client, _srv) = start(&["CREATE TABLE r9lock (id INT PRIMARY KEY)"]).await;
-    client
+    let err = client
         .simple_query("LOCK TABLE public.r9lock IN ACCESS SHARE MODE")
         .await
-        .expect("LOCK TABLE ACCESS SHARE");
+        .unwrap_err();
+    let code = err
+        .as_db_error()
+        .map(|d| d.code().code().to_string())
+        .unwrap_or_default();
+    assert_eq!(code, "25P01", "autocommit LOCK: {err}");
 
     // Edge case: pg_dump wraps its snapshot lock in BEGIN/COMMIT.
     for sql in [

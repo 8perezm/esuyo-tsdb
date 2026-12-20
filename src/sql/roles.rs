@@ -76,6 +76,41 @@ pub const SEQ_PRIV_USAGE: u8 = 1;
 pub const SEQ_PRIV_SELECT: u8 = 2;
 pub const SEQ_PRIV_UPDATE: u8 = 4;
 
+/// Schema privilege bits (separate space): CREATE (new objects in
+/// the schema), USAGE (access objects in the schema).
+pub const SCHEMA_PRIV_CREATE: u8 = 1;
+pub const SCHEMA_PRIV_USAGE: u8 = 2;
+pub const SCHEMA_PRIV_ALL: u8 = SCHEMA_PRIV_CREATE | SCHEMA_PRIV_USAGE;
+
+/// The single user schema. Its owner (the `schema:public` owners
+/// row, falling back to the bootstrap user) holds every schema
+/// privilege; PUBLIC holds USAGE only until CREATE is granted
+/// (PostgreSQL 15+ default for `public`).
+pub const PUBLIC_SCHEMA: &str = "public";
+
+pub(crate) fn schema_privs_to_string(bits: u8) -> String {
+    let mut out: Vec<&str> = Vec::new();
+    if bits & SCHEMA_PRIV_CREATE != 0 {
+        out.push("CREATE");
+    }
+    if bits & SCHEMA_PRIV_USAGE != 0 {
+        out.push("USAGE");
+    }
+    out.join(",")
+}
+
+fn parse_schema_privs(s: &str) -> u8 {
+    let mut bits = 0u8;
+    for p in s.split(',') {
+        match p.trim() {
+            "CREATE" => bits |= SCHEMA_PRIV_CREATE,
+            "USAGE" => bits |= SCHEMA_PRIV_USAGE,
+            _ => {}
+        }
+    }
+    bits
+}
+
 /// One standalone `CREATE SEQUENCE` object. `id` is the allocator id
 /// (stable hash of the name, so it survives restart/rename-free
 /// reloads without consuming the role oid space).
@@ -276,6 +311,18 @@ pub struct RoleCatalog {
     /// managed (a GRANT/REVOKE ran): unmanaged functions keep the
     /// PostgreSQL default PUBLIC EXECUTE.
     pub function_acl_managed: BTreeSet<String>,
+    /// (schema, grantee) -> (SCHEMA_PRIV bits, grant_option); only
+    /// `public` exists in the single-schema engine.
+    pub schema_grants: BTreeMap<(String, String), (u8, bool)>,
+    /// (schema, grantee, grantor) -> (bits, grant_option): the
+    /// grantor records behind `schema_grants` (REVOKE CASCADE /
+    /// RESTRICT dependency model, as for tables).
+    pub schema_grant_grantors: BTreeMap<(String, String, String), (u8, bool)>,
+    /// PostgreSQL 18 grants USAGE on `public` to PUBLIC implicitly;
+    /// this flag records an explicit REVOKE of that implicit grant
+    /// (a later GRANT USAGE TO PUBLIC clears it and stores an
+    /// explicit grant instead).
+    pub schema_public_usage_revoked: bool,
     pub next_oid: u64,
     /// Bumped on every mutation; per-session effective sets are cached
     /// against it (O(1) check per statement between mutations).
@@ -437,6 +484,23 @@ impl RoleCatalog {
         }
         for ((key, grantee), go) in &self.function_grants {
             out.push_str(&format!("FUNCGRANT\t{key}\t{grantee}\t{}\n", *go as u8));
+        }
+        for ((schema, grantee), (bits, go)) in &self.schema_grants {
+            out.push_str(&format!(
+                "SCHEMAGRANT\t{schema}\t{grantee}\t{}\t{}\n",
+                schema_privs_to_string(*bits),
+                *go as u8
+            ));
+        }
+        for ((schema, grantee, grantor), (bits, go)) in &self.schema_grant_grantors {
+            out.push_str(&format!(
+                "SCHEMAGRANTOR\t{schema}\t{grantee}\t{grantor}\t{}\t{}\n",
+                schema_privs_to_string(*bits),
+                *go as u8
+            ));
+        }
+        if self.schema_public_usage_revoked {
+            out.push_str("SCHEMAUSAGEREVOKED\t1\n");
         }
         out
     }
@@ -611,6 +675,30 @@ impl RoleCatalog {
                     cat.function_grants
                         .insert((f[1].to_string(), migrate_grantee(f[2])), f[3] == "1");
                 }
+                "SCHEMAGRANT" => {
+                    if f.len() != 5 {
+                        return None;
+                    }
+                    cat.schema_grants.insert(
+                        (f[1].to_string(), migrate_grantee(f[2])),
+                        (parse_schema_privs(f[3]), f[4] == "1"),
+                    );
+                }
+                "SCHEMAGRANTOR" => {
+                    if f.len() != 6 {
+                        return None;
+                    }
+                    cat.schema_grant_grantors.insert(
+                        (f[1].to_string(), migrate_grantee(f[2]), f[3].to_string()),
+                        (parse_schema_privs(f[4]), f[5] == "1"),
+                    );
+                }
+                "SCHEMAUSAGEREVOKED" => {
+                    if f.len() != 2 {
+                        return None;
+                    }
+                    cat.schema_public_usage_revoked = f[1] == "1";
+                }
                 _ => return None,
             }
         }
@@ -695,6 +783,24 @@ impl RoleCatalog {
                         .cloned()
                         .unwrap_or_else(|| "esuyo".to_string());
                     self.sequence_grant_grantors.insert((s, g, grantor), v);
+                }
+            }
+        }
+        let schema_owner = self
+            .owners
+            .get(&format!("schema:{PUBLIC_SCHEMA}"))
+            .cloned()
+            .unwrap_or_else(|| "esuyo".to_string());
+        let schema_keys: Vec<(String, String)> = self.schema_grants.keys().cloned().collect();
+        for (s, g) in schema_keys {
+            let has = self
+                .schema_grant_grantors
+                .keys()
+                .any(|(ss, gg, _)| ss == &s && gg == &g);
+            if !has {
+                if let Some(v) = self.schema_grants.get(&(s.clone(), g.clone())).copied() {
+                    self.schema_grant_grantors
+                        .insert((s, g, schema_owner.clone()), v);
                 }
             }
         }
@@ -1315,6 +1421,156 @@ impl RoleCatalog {
         Ok(())
     }
 
+    fn schema_grant_bits_go(&self, s: &str, g: &str) -> (u8, u8) {
+        let mut bits = 0u8;
+        let mut go = 0u8;
+        let mut any = false;
+        for ((ss, gg, _), (b, o)) in &self.schema_grant_grantors {
+            if ss == s && gg == g {
+                any = true;
+                bits |= b;
+                if *o {
+                    go |= b;
+                }
+            }
+        }
+        if !any {
+            if let Some((b, o)) = self.schema_grants.get(&(s.to_string(), g.to_string())) {
+                return (*b, if *o { *b } else { 0 });
+            }
+        }
+        (bits, go)
+    }
+
+    fn recompute_schema_grant(&mut self, s: &str, g: &str) {
+        if !self
+            .schema_grant_grantors
+            .keys()
+            .any(|(ss, gg, _)| ss == s && gg == g)
+        {
+            self.schema_grants.remove(&(s.to_string(), g.to_string()));
+            return;
+        }
+        let (bits, go) = self.schema_grant_bits_go(s, g);
+        if bits == 0 && go == 0 {
+            self.schema_grants.remove(&(s.to_string(), g.to_string()));
+        } else {
+            self.schema_grants
+                .insert((s.to_string(), g.to_string()), (bits, go != 0));
+        }
+    }
+
+    /// Schema-grant twin of [`Self::revoke_table_grant_cascade`]
+    /// (single schema object, so the cascade walk stays flat).
+    #[allow(clippy::too_many_arguments)]
+    fn revoke_schema_grant_cascade(
+        &mut self,
+        s: &str,
+        g: &str,
+        bits: u8,
+        grant_option_for: bool,
+        cascade: bool,
+        executor_all: bool,
+        executor: &str,
+    ) -> Result<()> {
+        if !self
+            .schema_grant_grantors
+            .keys()
+            .any(|(ss, gg, _)| ss == s && gg == g)
+        {
+            if let Some(v) = self
+                .schema_grants
+                .get(&(s.to_string(), g.to_string()))
+                .copied()
+            {
+                let grantor = self
+                    .owners
+                    .get(&format!("schema:{s}"))
+                    .cloned()
+                    .unwrap_or_else(|| "esuyo".to_string());
+                self.schema_grant_grantors
+                    .insert((s.to_string(), g.to_string(), grantor), v);
+            }
+        }
+        let has_dependents = self
+            .schema_grant_grantors
+            .iter()
+            .any(|((_, _, grantor), (rbits, _))| grantor == g && rbits & bits != 0);
+        if has_dependents && !cascade {
+            return Err(Error::DependentColumn(
+                "dependent privileges exist".to_string(),
+            ));
+        }
+        let (before_bits, before_go) = self.schema_grant_bits_go(s, g);
+        let keys: Vec<(String, String, String)> = self
+            .schema_grant_grantors
+            .keys()
+            .filter(|(ss, gg, grantor)| ss == s && gg == g && (executor_all || grantor == executor))
+            .cloned()
+            .collect();
+        for k in keys {
+            if grant_option_for {
+                if let Some(rec) = self.schema_grant_grantors.get_mut(&k) {
+                    rec.1 = false;
+                }
+            } else if let Some(rec) = self.schema_grant_grantors.get_mut(&k) {
+                rec.0 &= !bits;
+            }
+            if !grant_option_for && self.schema_grant_grantors.get(&k).is_some_and(|r| r.0 == 0) {
+                self.schema_grant_grantors.remove(&k);
+            }
+        }
+        self.recompute_schema_grant(s, g);
+        let (after_bits, after_go) = self.schema_grant_bits_go(s, g);
+        let mut pending: Vec<(String, u8)> = vec![(
+            g.to_string(),
+            (before_bits & !after_bits) | (before_go & !after_go),
+        )];
+        let mut processed: BTreeMap<String, u8> = BTreeMap::new();
+        while let Some((holder, loss)) = pending.pop() {
+            if loss == 0 {
+                continue;
+            }
+            let done = processed.entry(holder.clone()).or_default();
+            if *done & loss == loss {
+                continue;
+            }
+            *done |= loss;
+            let downstream: Vec<String> = self
+                .schema_grant_grantors
+                .iter()
+                .filter(|((ss, _, grantor), (rbits, _))| {
+                    ss == s && grantor == &holder && rbits & loss != 0
+                })
+                .map(|((_, gg, _), _)| gg.clone())
+                .collect();
+            for g2 in downstream {
+                if g2 == holder {
+                    continue;
+                }
+                let (bb, bg) = self.schema_grant_bits_go(s, &g2);
+                let key = (s.to_string(), g2.clone(), holder.clone());
+                if let Some(rec) = self.schema_grant_grantors.get_mut(&key) {
+                    rec.0 &= !loss;
+                }
+                if self
+                    .schema_grant_grantors
+                    .get(&key)
+                    .is_some_and(|r| r.0 == 0)
+                {
+                    self.schema_grant_grantors.remove(&key);
+                }
+                self.recompute_schema_grant(s, &g2);
+                let (ab, ag) = self.schema_grant_bits_go(s, &g2);
+                let nl = (bb & !ab) | (bg & !ag);
+                if nl != 0 {
+                    pending.push((g2, nl));
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// REVOKE a role membership (or its ADMIN OPTION) from `member`,
     /// cascading to memberships granted *by* `member` in the same
     /// role, transitively.
@@ -1744,6 +2000,26 @@ pub struct SessionRole {
     pub cached_version: u64,
     pub effective: BTreeSet<String>,
     pub superuser: bool,
+    /// Frozen `is_superuser` GUC value for this session: the
+    /// SUPERUSER attribute of `current_user` captured when the
+    /// session identity last changed (login, `SET ROLE`,
+    /// `SET SESSION AUTHORIZATION`). PostgreSQL recomputes the GUC
+    /// on those switches but not when the catalog changes under a
+    /// live session (`ALTER ROLE ... SUPERUSER` takes effect for
+    /// the GUC only on reconnect), so this is deliberately decoupled
+    /// from the live `superuser` enforcement bit above.
+    /// `guc_superuser_for` records the `current_user` it was
+    /// computed for; a mismatch triggers recomputation.
+    pub guc_superuser: bool,
+    pub guc_superuser_for: String,
+    /// The `is_superuser` value captured for `session_user` at
+    /// login / `SET SESSION AUTHORIZATION` (filled by the first
+    /// lazy computation for a fresh session identity). PostgreSQL's
+    /// `RESET ROLE` restores this captured value rather than
+    /// recomputing it from the catalog, so a later `ALTER ROLE`
+    /// does not move it; `SET ROLE` always recomputes (even to the
+    /// same user) and does not overwrite this capture.
+    pub session_guc_superuser: Option<bool>,
 }
 
 /// Snapshot installed thread-locally for one statement so expression
@@ -1760,6 +2036,10 @@ pub struct IdentitySnapshot {
     pub current_user: String,
     pub effective: BTreeSet<String>,
     pub superuser: bool,
+    /// Frozen `is_superuser` GUC value for the session (see
+    /// `SessionRole::guc_superuser`): what `current_setting` /
+    /// `SHOW is_superuser` report, as in PostgreSQL.
+    pub guc_superuser: bool,
     /// Shared snapshot (Arc): installing one per statement is O(1)
     /// instead of cloning every grant map (perf gate).
     pub catalog: Arc<RoleCatalog>,
@@ -1804,6 +2084,7 @@ pub fn default_identity() -> IdentitySnapshot {
         current_user: "esuyo".to_string(),
         effective: BTreeSet::from(["esuyo".to_string()]),
         superuser: true,
+        guc_superuser: true,
         catalog: Arc::new(RoleCatalog::default()),
         bootstrap_user: "esuyo".to_string(),
         registered: false,
@@ -3172,6 +3453,9 @@ impl crate::Engine {
                 cached_version: u64::MAX,
                 effective: BTreeSet::new(),
                 superuser: false,
+                guc_superuser: false,
+                guc_superuser_for: String::new(),
+                session_guc_superuser: None,
             },
         );
         self.terminated_role_sessions
@@ -3196,6 +3480,18 @@ impl crate::Engine {
     /// logged in as the backend user: from then on, `DEFAULT` /
     /// `RESET SESSION AUTHORIZATION` on that connection restore
     /// the client, never the backend user.
+    /// `RESET ROLE` GUC handling: restore the value captured for
+    /// the session user at login / `SET SESSION AUTHORIZATION`
+    /// (no catalog recomputation). Without a capture yet, leave
+    /// `guc_superuser_for` mismatched so the next snapshot computes
+    /// from the catalog.
+    fn restore_session_guc(s: &mut SessionRole) {
+        if let Some(v) = s.session_guc_superuser {
+            s.guc_superuser = v;
+            s.guc_superuser_for = s.session_user.clone();
+        }
+    }
+
     pub fn set_session_authorization_floored(&self, sid: u64, target: &str) {
         let mut sessions = self.role_sessions.lock().unwrap_or_else(|p| p.into_inner());
         sessions.insert(
@@ -3207,6 +3503,9 @@ impl crate::Engine {
                 cached_version: u64::MAX,
                 effective: BTreeSet::new(),
                 superuser: false,
+                guc_superuser: false,
+                guc_superuser_for: String::new(),
+                session_guc_superuser: None,
             },
         );
         self.terminated_role_sessions
@@ -3222,6 +3521,10 @@ impl crate::Engine {
                 s.session_user = target.to_string();
                 s.current_user = target.to_string();
                 s.cached_version = u64::MAX;
+                // New session authorization: the next lazy GUC
+                // computation is the new captured session value.
+                s.guc_superuser_for = String::new();
+                s.session_guc_superuser = None;
             }
             None => {
                 sessions.insert(
@@ -3233,6 +3536,9 @@ impl crate::Engine {
                         cached_version: u64::MAX,
                         effective: BTreeSet::new(),
                         superuser: false,
+                        guc_superuser: false,
+                        guc_superuser_for: String::new(),
+                        session_guc_superuser: None,
                     },
                 );
             }
@@ -3305,12 +3611,38 @@ impl crate::Engine {
                     s.superuser = superuser;
                     s.cached_version = cat.version;
                 }
+                // Frozen `is_superuser` GUC: recompute only when the
+                // current user changed since it was captured (login
+                // registration leaves `guc_superuser_for` empty;
+                // SET ROLE / SET SESSION AUTHORIZATION change
+                // `current_user`). A catalog change alone (ALTER
+                // ROLE ... SUPERUSER) must not move it, matching
+                // PostgreSQL.
+                if s.guc_superuser_for != s.current_user {
+                    s.guc_superuser = if cat.roles.contains_key(&s.current_user) {
+                        cat.roles.get(&s.current_user).is_some_and(|d| d.superuser)
+                    } else {
+                        s.current_user == bootstrap
+                    };
+                    s.guc_superuser_for = s.current_user.clone();
+                    // Capture the session-user value the first time a
+                    // fresh identity is computed (login / SET SESSION
+                    // AUTHORIZATION reset the capture to None, and the
+                    // statement-entry snapshot computes it before any
+                    // SET ROLE runs). Later SET ROLE recomputations —
+                    // including SET ROLE to the session user itself —
+                    // must not overwrite it: RESET ROLE restores it.
+                    if s.session_guc_superuser.is_none() && s.current_user == s.session_user {
+                        s.session_guc_superuser = Some(s.guc_superuser);
+                    }
+                }
                 IdentitySnapshot {
                     login_user: s.login_user.clone(),
                     session_user: s.session_user.clone(),
                     current_user: s.current_user.clone(),
                     effective: s.effective.clone(),
                     superuser: s.superuser,
+                    guc_superuser: s.guc_superuser,
                     catalog: cat,
                     bootstrap_user: bootstrap,
                     registered: true,
@@ -3322,6 +3654,7 @@ impl crate::Engine {
                 current_user: bootstrap.clone(),
                 effective: BTreeSet::new(),
                 superuser: true,
+                guc_superuser: true,
                 catalog: cat,
                 bootstrap_user: bootstrap,
                 registered: false,
@@ -3455,6 +3788,9 @@ impl crate::Engine {
         if !self.enforcement_active(ident) || ident.superuser {
             return Ok(());
         }
+        // Calling a function in `public` needs schema USAGE first
+        // (PostgreSQL: 42501 permission denied for schema).
+        self.require_schema_usage(ident)?;
         let acl_key = format!("func:{name}({signature_types})");
         let owner = ident
             .catalog
@@ -3485,6 +3821,143 @@ impl crate::Engine {
                 "permission denied for function {name}"
             )))
         }
+    }
+
+    /// Schema privilege test against a snapshot: superusers and
+    /// the schema owner (the `schema:<name>` owners row, else the
+    /// bootstrap user) hold every privilege; explicit grants to
+    /// the effective roles or PUBLIC count; USAGE on `public` also
+    /// comes from the implicit PUBLIC grant unless revoked.
+    pub fn snapshot_has_schema_priv(snap: &IdentitySnapshot, schema: &str, priv_bit: u8) -> bool {
+        if snap.superuser {
+            return true;
+        }
+        if schema != PUBLIC_SCHEMA {
+            return false;
+        }
+        let owner = snap
+            .catalog
+            .owners
+            .get(&format!("schema:{schema}"))
+            .cloned()
+            .unwrap_or_else(|| snap.bootstrap_user.clone());
+        if snap.effective.contains(&owner) {
+            return true;
+        }
+        if priv_bit == SCHEMA_PRIV_USAGE && !snap.catalog.schema_public_usage_revoked {
+            return true;
+        }
+        snap.effective
+            .iter()
+            .chain(std::iter::once(&PUBLIC_GRANTEE.to_string()))
+            .any(|g| {
+                snap.catalog
+                    .schema_grants
+                    .get(&(schema.to_string(), g.clone()))
+                    .is_some_and(|(bits, _)| bits & priv_bit != 0)
+            })
+    }
+
+    /// New-object gate for `public`: CREATE on the schema is
+    /// required for every creation statement (PostgreSQL 18
+    /// default). Existing objects are unaffected.
+    pub(crate) fn require_schema_create(&self, ident: &IdentitySnapshot) -> Result<()> {
+        if !self.enforcement_active(ident) {
+            return Ok(());
+        }
+        if Self::snapshot_has_schema_priv(ident, PUBLIC_SCHEMA, SCHEMA_PRIV_CREATE) {
+            Ok(())
+        } else {
+            Err(permission_denied("permission denied for schema public"))
+        }
+    }
+
+    /// USAGE gate for object access in `public`: PostgreSQL refuses
+    /// any access to an object in a schema the effective user cannot
+    /// use with `42501 permission denied for schema public`, before
+    /// the per-object privilege is even consulted. The schema owner
+    /// and superusers hold USAGE implicitly (see
+    /// `snapshot_has_schema_priv`), and the default catalog state
+    /// carries the implicit PUBLIC USAGE grant, so existing data
+    /// directories behave exactly as before until an administrator
+    /// revokes PUBLIC usage without a replacement grant.
+    pub(crate) fn require_schema_usage(&self, ident: &IdentitySnapshot) -> Result<()> {
+        if !self.enforcement_active(ident) {
+            return Ok(());
+        }
+        if Self::snapshot_has_schema_priv(ident, PUBLIC_SCHEMA, SCHEMA_PRIV_USAGE) {
+            Ok(())
+        } else {
+            Err(permission_denied("permission denied for schema public"))
+        }
+    }
+
+    /// USAGE gate for one named object: virtual catalog tables
+    /// (`pg_catalog`, `information_schema`) are always usable and
+    /// never need schema USAGE.
+    pub(crate) fn require_object_schema_usage(
+        &self,
+        ident: &IdentitySnapshot,
+        table: &str,
+    ) -> Result<()> {
+        if self.is_system_table(table) {
+            return Ok(());
+        }
+        self.require_schema_usage(ident)
+    }
+
+    /// LOCK TABLE privilege gate (PostgreSQL 18.7): the requested
+    /// mode needs a matching table privilege — ACCESS SHARE accepts
+    /// any of SELECT/INSERT/UPDATE/DELETE/TRUNCATE; ROW SHARE and
+    /// ROW EXCLUSIVE accept any write privilege (INSERT included);
+    /// every stronger mode needs UPDATE, DELETE or TRUNCATE. The
+    /// schema USAGE gate runs first, as in PostgreSQL. Missing
+    /// tables report 42P01.
+    pub fn check_lock_table_privileges(
+        &self,
+        sid: u64,
+        tables: &[String],
+        mode: &str,
+    ) -> Result<()> {
+        let ident = self.identity_for_session(sid);
+        if !self.enforcement_active(&ident) {
+            return Ok(());
+        }
+        let normalized: String = mode
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .to_ascii_uppercase();
+        let mask: u8 = match normalized.as_str() {
+            "ACCESS SHARE" => PRIV_SELECT | PRIV_INSERT | PRIV_UPDATE | PRIV_DELETE | PRIV_TRUNCATE,
+            "ROW SHARE" | "ROW EXCLUSIVE" => {
+                PRIV_INSERT | PRIV_UPDATE | PRIV_DELETE | PRIV_TRUNCATE
+            }
+            _ => PRIV_UPDATE | PRIV_DELETE | PRIV_TRUNCATE,
+        };
+        for t in tables {
+            if self.is_system_table(t) {
+                continue;
+            }
+            self.require_schema_usage(&ident)?;
+            if !self.table_exists(t) && !self.view_exists(t) && !self.matview_exists(t) {
+                return Err(Error::TableNotFound(t.clone()));
+            }
+            let ok = [
+                PRIV_SELECT,
+                PRIV_INSERT,
+                PRIV_UPDATE,
+                PRIV_DELETE,
+                PRIV_TRUNCATE,
+            ]
+            .iter()
+            .filter(|b| mask & **b != 0)
+            .any(|b| Self::snapshot_has_table_priv(&ident, t, *b, None));
+            if !ok {
+                return Err(denied_table(t));
+            }
+        }
+        Ok(())
     }
 
     pub(crate) fn require_table_priv(
@@ -3550,6 +4023,7 @@ impl crate::Engine {
         if !self.enforcement_active(&ident) {
             return Ok(());
         }
+        self.require_object_schema_usage(&ident, table)?;
         let bit = if from { PRIV_INSERT } else { PRIV_SELECT };
         self.require_table_priv(&ident, table, bit, columns)
     }
@@ -3569,6 +4043,10 @@ impl crate::Engine {
         if !self.enforcement_active(ident) || ident.superuser {
             return Ok(());
         }
+        // Sequence access needs schema USAGE first (42501 schema),
+        // ahead of the sequence privilege and the owner bypass for
+        // non-schema-owners.
+        self.require_schema_usage(ident)?;
         let owner = ident
             .catalog
             .owners
@@ -3613,9 +4091,11 @@ impl crate::Engine {
         if !self.enforcement_active(&ident) {
             return true;
         }
-        tables
-            .iter()
-            .all(|t| Self::snapshot_has_table_priv(&ident, t, PRIV_SELECT, None))
+        tables.iter().all(|t| {
+            (self.is_system_table(t)
+                || Self::snapshot_has_schema_priv(&ident, PUBLIC_SCHEMA, SCHEMA_PRIV_USAGE))
+                && Self::snapshot_has_table_priv(&ident, t, PRIV_SELECT, None)
+        })
     }
 
     // -- authentication support (pg frontend + gateway) ---------------
@@ -3784,6 +4264,14 @@ impl crate::Engine {
     /// gate / pg `is_superuser` parameter).
     pub fn session_is_superuser(&self, sid: u64) -> bool {
         self.identity_for_session(sid).superuser
+    }
+
+    /// The frozen `is_superuser` GUC value for session `sid` (what
+    /// `SHOW is_superuser` reports): the SUPERUSER attribute of the
+    /// session's current user captured at its last identity switch,
+    /// as in PostgreSQL — not the live enforcement bit.
+    pub fn session_is_superuser_guc(&self, sid: u64) -> bool {
+        self.identity_for_session(sid).guc_superuser
     }
 
     /// Effective (session_user, current_user) for a session.
@@ -4752,6 +5240,34 @@ impl crate::Engine {
                         v,
                     );
                 }
+                let scg: Vec<((String, String), (u8, bool))> = cat
+                    .schema_grants
+                    .iter()
+                    .filter(|((_, g), _)| g == &name)
+                    .map(|(k, v)| (k.clone(), *v))
+                    .collect();
+                for ((s, _), v) in scg {
+                    cat.schema_grants.remove(&(s.clone(), name.clone()));
+                    cat.schema_grants.insert((s, new_name.clone()), v);
+                }
+                let scgg: Vec<GrantorRec3> = cat
+                    .schema_grant_grantors
+                    .iter()
+                    .filter(|((_, g, gr), _)| g == &name || gr == &name)
+                    .map(|(k, v)| (k.clone(), *v))
+                    .collect();
+                for ((s, g, gr), v) in scgg {
+                    cat.schema_grant_grantors
+                        .remove(&(s.clone(), g.clone(), gr.clone()));
+                    cat.schema_grant_grantors.insert(
+                        (
+                            s,
+                            if g == name { new_name.clone() } else { g },
+                            if gr == name { new_name.clone() } else { gr },
+                        ),
+                        v,
+                    );
+                }
                 // default-privilege keys referencing the role
                 let dp: Vec<((String, String), u8)> = cat
                     .default_privs
@@ -4781,6 +5297,9 @@ impl crate::Engine {
                     }
                     if s.current_user == name {
                         s.current_user = new_name.clone();
+                    }
+                    if s.guc_superuser_for == name {
+                        s.guc_superuser_for = new_name.clone();
                     }
                     s.cached_version = u64::MAX;
                 }
@@ -4992,6 +5511,9 @@ impl crate::Engine {
                 cat.sequence_grants.retain(|(_, g), _| g != name);
                 cat.sequence_grant_grantors
                     .retain(|(_, g, gr), _| g != name && gr != name);
+                cat.schema_grants.retain(|(_, g), _| g != name);
+                cat.schema_grant_grantors
+                    .retain(|(_, g, gr), _| g != name && gr != name);
                 cat.default_privs.retain(|(c, g), _| c != name && g != name);
             }
             Ok(())
@@ -5100,6 +5622,9 @@ impl crate::Engine {
                 cached_version: u64::MAX,
                 effective: BTreeSet::new(),
                 superuser: false,
+                guc_superuser: false,
+                guc_superuser_for: String::new(),
+                session_guc_superuser: None,
             });
         }
         match target {
@@ -5108,6 +5633,7 @@ impl crate::Engine {
                 if let Some(s) = sessions.get_mut(&sid) {
                     s.current_user = s.session_user.clone();
                     s.cached_version = u64::MAX;
+                    Self::restore_session_guc(s);
                 }
             }
             Some(t) => {
@@ -5136,6 +5662,11 @@ impl crate::Engine {
                 if let Some(s) = sessions.get_mut(&sid) {
                     s.current_user = t;
                     s.cached_version = u64::MAX;
+                    // PostgreSQL recomputes `is_superuser` on every
+                    // SET ROLE, even to the same user; the empty
+                    // sentinel forces the next snapshot to recompute
+                    // (the session capture is left untouched).
+                    s.guc_superuser_for = String::new();
                 }
             }
         }
@@ -5175,6 +5706,7 @@ impl crate::Engine {
             Some(s) => {
                 s.current_user = s.session_user.clone();
                 s.cached_version = u64::MAX;
+                Self::restore_session_guc(s);
             }
             None => {
                 // No registered session: nothing to reset.
@@ -5360,7 +5892,7 @@ impl crate::Engine {
             return self.stmt_grant_membership(cur, ident, cancel, revoke, true);
         }
         let is_priv_start = priv_bit(&first_word).is_some()
-            || matches!(first_word.as_str(), "all" | "usage" | "execute");
+            || matches!(first_word.as_str(), "all" | "usage" | "execute" | "create");
         if !is_priv_start {
             return self.stmt_grant_membership(cur, ident, cancel, revoke, false);
         }
@@ -5406,6 +5938,27 @@ impl crate::Engine {
         };
         if is_sequence {
             return self.stmt_grant_sequence(cur, ident, cancel, revoke, grant_option_for);
+        }
+        // ON SCHEMA form (CREATE/USAGE privileges).
+        let is_schema = {
+            let mut found = false;
+            let mut i = cur.pos;
+            while i < cur.toks.len() {
+                if matches!(cur.toks.get(i), Some(Tok::Word(w)) if w == "on")
+                    && matches!(cur.toks.get(i + 1), Some(Tok::Word(w)) if w == "schema")
+                {
+                    found = true;
+                    break;
+                }
+                if matches!(cur.toks.get(i), Some(Tok::Word(w)) if w == "to" || w == "from") {
+                    break;
+                }
+                i += 1;
+            }
+            found
+        };
+        if is_schema {
+            return self.stmt_grant_schema(cur, ident, cancel, revoke, grant_option_for);
         }
         let specs = self.parse_privilege_list(cur)?;
         if !cur.eat_word("on") {
@@ -5480,6 +6033,7 @@ impl crate::Engine {
             if !self.table_exists(t) && !self.view_exists(t) {
                 return Err(Error::TableNotFound(t.clone()));
             }
+            self.require_object_schema_usage(ident, t)?;
             for (_bits, columns) in &specs {
                 if let Some(cols) = columns {
                     if let Ok(handle) = self.lookup_table(t) {
@@ -5584,6 +6138,166 @@ impl crate::Engine {
             if revoke {
                 cat.table_grants.retain(|_, (b, go)| *b != 0 || *go);
                 cat.column_grants.retain(|_, (b, go)| *b != 0 || *go);
+            }
+            Ok(())
+        })?;
+        let tag = if revoke { "REVOKE" } else { "GRANT" };
+        crate::sql::exec::commit_role_catalog(self, cat, &base, ticket, tag, cancel)
+    }
+
+    /// `GRANT/REVOKE (CREATE|USAGE|ALL) ON SCHEMA public TO/FROM ...`
+    /// Granting needs schema ownership/superuser or the privilege
+    /// WITH GRANT OPTION; revoking additionally allows the record's
+    /// own grantor. REVOKE follows RESTRICT/CASCADE over the
+    /// grantor records, like table grants.
+    fn stmt_grant_schema(
+        &self,
+        cur: &mut Cursor,
+        ident: &IdentitySnapshot,
+        cancel: Option<&crate::sql::cancel::CancelToken>,
+        revoke: bool,
+        grant_option_for: bool,
+    ) -> Result<QueryResult> {
+        let mut bits = 0u8;
+        loop {
+            let w = cur
+                .peek_word()
+                .map(str::to_string)
+                .ok_or_else(|| parse_error("expected schema privilege name"))?;
+            if w == "all" {
+                cur.pos += 1;
+                cur.eat_word("privileges");
+                bits |= SCHEMA_PRIV_ALL;
+            } else if w == "create" {
+                cur.pos += 1;
+                bits |= SCHEMA_PRIV_CREATE;
+            } else if w == "usage" {
+                cur.pos += 1;
+                bits |= SCHEMA_PRIV_USAGE;
+            } else {
+                return Err(parse_error(format!("unknown schema privilege {w:?}")));
+            }
+            if !cur.eat_sym(',') {
+                break;
+            }
+        }
+        if !cur.eat_word("on") {
+            return Err(parse_error("expected ON in GRANT/REVOKE"));
+        }
+        if !cur.eat_word("schema") {
+            return Err(parse_error("expected SCHEMA after ON"));
+        }
+        let schema = cur
+            .ident()
+            .ok_or_else(|| parse_error("expected schema name"))?;
+        if schema != PUBLIC_SCHEMA {
+            return Err(parse_error(format!(
+                "unsupported schema {schema:?} (only public)"
+            )));
+        }
+        if revoke {
+            if !cur.eat_word("from") {
+                return Err(parse_error("expected FROM in REVOKE"));
+            }
+        } else if !cur.eat_word("to") {
+            return Err(parse_error("expected TO in GRANT"));
+        }
+        let grantees = self.parse_grantees(cur)?;
+        let mut with_grant_option = false;
+        let mut cascade = false;
+        if !revoke {
+            if cur.eat_word("with") {
+                if !cur.eat_word("grant") || !cur.eat_word("option") {
+                    return Err(parse_error("expected GRANT OPTION after WITH"));
+                }
+                with_grant_option = true;
+            }
+        } else {
+            cascade = cur.eat_word("cascade");
+            if !cascade {
+                cur.eat_word("restrict");
+            }
+        }
+        Self::parse_granted_by(cur, ident)?;
+        if !cur.at_end() {
+            return Err(parse_error(
+                "unexpected trailing tokens in GRANT/REVOKE ON SCHEMA",
+            ));
+        }
+        for g in &grantees {
+            if g != PUBLIC_GRANTEE && self.role_def(g).is_none() {
+                return Err(Error::UndefinedRole(g.clone()));
+            }
+        }
+        let owner = ident
+            .catalog
+            .owners
+            .get(&format!("schema:{schema}"))
+            .cloned()
+            .unwrap_or_else(|| ident.bootstrap_user.clone());
+        let executor_all = ident.superuser || ident.effective.contains(&owner);
+        if self.enforcement_active(ident) && !executor_all {
+            let has_go = ident.effective.iter().any(|g| {
+                ident
+                    .catalog
+                    .schema_grants
+                    .get(&(schema.clone(), g.clone()))
+                    .is_some_and(|(have, go)| *go && (have & bits) == bits)
+            });
+            let is_grantor = revoke
+                && ident.catalog.schema_grant_grantors.iter().any(
+                    |((s, grantee, grantor), (b, _))| {
+                        s == &schema
+                            && grantor == &ident.current_user
+                            && grantees.contains(grantee)
+                            && (b & bits) == bits
+                    },
+                );
+            if !has_go && !is_grantor {
+                return Err(permission_denied("permission denied for schema public"));
+            }
+        }
+        let executor = ident.current_user.clone();
+        let schema_key = schema.clone();
+        let (cat, base, ticket) = self.mutate_catalog(|cat, _eng| {
+            for g in &grantees {
+                if revoke {
+                    cat.revoke_schema_grant_cascade(
+                        &schema_key,
+                        g,
+                        bits,
+                        grant_option_for,
+                        cascade,
+                        executor_all,
+                        &executor,
+                    )?;
+                    if g == PUBLIC_GRANTEE && !grant_option_for && bits & SCHEMA_PRIV_USAGE != 0 {
+                        cat.schema_public_usage_revoked = true;
+                    }
+                } else {
+                    if g == PUBLIC_GRANTEE && bits & SCHEMA_PRIV_USAGE != 0 {
+                        cat.schema_public_usage_revoked = false;
+                    }
+                    let entry = cat
+                        .schema_grants
+                        .entry((schema_key.clone(), g.clone()))
+                        .or_insert((0, false));
+                    entry.0 |= bits;
+                    if with_grant_option {
+                        entry.1 = true;
+                    }
+                    let rec = cat
+                        .schema_grant_grantors
+                        .entry((schema_key.clone(), g.clone(), executor.clone()))
+                        .or_insert((0, false));
+                    rec.0 |= bits;
+                    if with_grant_option {
+                        rec.1 = true;
+                    }
+                }
+            }
+            if revoke {
+                cat.schema_grants.retain(|_, (b, go)| *b != 0 || *go);
             }
             Ok(())
         })?;
@@ -5851,6 +6565,7 @@ impl crate::Engine {
             if !ident.catalog.sequences.contains_key(s) {
                 return Err(Error::TableNotFound(format!("sequence \"{s}\"")));
             }
+            self.require_schema_usage(ident)?;
             if !self.grantor_may_grant_sequence(ident, s, bits) {
                 return Err(permission_denied(format!(
                     "permission denied for sequence {s}"
@@ -6051,6 +6766,7 @@ impl crate::Engine {
                 return Err(Error::UndefinedRole(g.clone()));
             }
         }
+        self.require_schema_usage(ident)?;
         if self.enforcement_active(ident) && !ident.superuser {
             for f in &funcs {
                 let acl_key = format!("func:{}({})", f.name, f.signature_types());
@@ -6208,6 +6924,9 @@ impl crate::Engine {
                 "INCREMENT must not be zero".to_string(),
             ));
         }
+        // PostgreSQL checks schema CREATE before existence (an
+        // IF NOT EXISTS no-op still needs the privilege).
+        self.require_schema_create(ident)?;
         if self.role_def(&name).is_some() && ident.catalog.sequences.contains_key(&name) {
             if if_not_exists {
                 return command("CREATE SEQUENCE");
@@ -6305,6 +7024,7 @@ impl crate::Engine {
                 }
                 return Err(Error::TableNotFound(format!("sequence \"{n}\"")));
             }
+            self.require_schema_usage(ident)?;
             self.require_owner(ident, n, n)?;
         }
         let (cat, base, ticket) = self.mutate_catalog(|cat, _eng| {
@@ -6340,6 +7060,7 @@ impl crate::Engine {
                     .ok_or_else(|| parse_error("expected role name after FOR ROLE"))?,
             );
         }
+        let mut in_schema = false;
         if cur.eat_word("in") {
             if !cur.eat_word("schema") {
                 return Err(parse_error("expected SCHEMA after IN"));
@@ -6352,12 +7073,102 @@ impl crate::Engine {
                     "unsupported schema {schema:?} (only public)"
                 )));
             }
+            in_schema = true;
         }
         let revoke = cur.eat_word("revoke");
         if !revoke && !cur.eat_word("grant") {
             return Err(parse_error(
                 "expected GRANT or REVOKE in ALTER DEFAULT PRIVILEGES",
             ));
+        }
+        // ON SCHEMAS form: default privileges for schemas a role
+        // creates later. The engine has a single pre-existing
+        // schema and CREATE SCHEMA is not supported, so the form
+        // is parsed, authorized and accepted with no stored
+        // effect (PostgreSQL still refuses it with IN SCHEMA).
+        let on_schemas = cur
+            .toks
+            .iter()
+            .skip(cur.pos)
+            .any(|t| matches!(t, Tok::Word(w) if w == "schemas"));
+        if on_schemas {
+            loop {
+                let w = cur
+                    .peek_word()
+                    .map(str::to_string)
+                    .ok_or_else(|| parse_error("expected schema privilege name"))?;
+                if w == "all" {
+                    cur.pos += 1;
+                    cur.eat_word("privileges");
+                } else if w == "create" || w == "usage" {
+                    cur.pos += 1;
+                } else {
+                    return Err(parse_error(format!("unknown schema privilege {w:?}")));
+                }
+                if !cur.eat_sym(',') {
+                    break;
+                }
+            }
+            if !cur.eat_word("on") {
+                return Err(parse_error("expected ON in ALTER DEFAULT PRIVILEGES"));
+            }
+            if !cur.eat_word("schemas") {
+                return Err(parse_error("expected SCHEMAS after ON"));
+            }
+            if revoke {
+                if !cur.eat_word("from") {
+                    return Err(parse_error("expected FROM in ALTER DEFAULT PRIVILEGES"));
+                }
+            } else if !cur.eat_word("to") {
+                return Err(parse_error("expected TO in ALTER DEFAULT PRIVILEGES"));
+            }
+            let grantees = self.parse_grantees(cur)?;
+            if cur.eat_word("with") {
+                let _ = cur.eat_word("grant");
+                let _ = cur.eat_word("option");
+            }
+            if !cur.at_end() {
+                return Err(parse_error(
+                    "unexpected trailing tokens in ALTER DEFAULT PRIVILEGES",
+                ));
+            }
+            if in_schema {
+                return Err(Error::InvalidGrantOperation(
+                    "cannot use IN SCHEMA clause when using GRANT/REVOKE ON SCHEMAS".to_string(),
+                ));
+            }
+            let creator = match &for_role {
+                Some(r) => {
+                    if self.enforcement_active(ident)
+                        && !ident.superuser
+                        && r != &ident.current_user
+                        && !ident.catalog.is_member_of(&ident.current_user, r)
+                    {
+                        return Err(permission_denied(
+                            "must be superuser to alter default privileges for another role",
+                        ));
+                    }
+                    r.clone()
+                }
+                None => ident.current_user.clone(),
+            };
+            if self.role_def(&creator).is_none() && creator != ident.bootstrap_user {
+                return Err(Error::UndefinedRole(creator.clone()));
+            }
+            for g in &grantees {
+                if g != PUBLIC_GRANTEE && self.role_def(g).is_none() {
+                    return Err(Error::UndefinedRole(g.clone()));
+                }
+            }
+            let (cat, base, ticket) = self.mutate_catalog(|_cat, _eng| Ok(()))?;
+            return crate::sql::exec::commit_role_catalog(
+                self,
+                cat,
+                &base,
+                ticket,
+                "ALTER DEFAULT PRIVILEGES",
+                cancel,
+            );
         }
         let specs = self.parse_privilege_list(cur)?;
         let bits: u8 = specs.iter().fold(0u8, |acc, (b, _)| acc | *b);
@@ -7260,6 +8071,9 @@ impl crate::Engine {
             if !self.table_exists(t) && !self.view_exists(t) {
                 continue;
             }
+            // Schema USAGE precedes the table privilege (PostgreSQL
+            // reports the schema refusal first).
+            self.require_schema_usage(ident)?;
             let cols = cols_by_table.get(t);
             match cols {
                 Some(c) if !c.is_empty() => {
@@ -7295,6 +8109,7 @@ impl crate::Engine {
             current_user: owner.to_string(),
             effective,
             superuser,
+            guc_superuser: superuser,
             catalog: cat,
             bootstrap_user: bootstrap,
             registered: true,
@@ -7430,6 +8245,7 @@ impl crate::Engine {
             if !self.table_exists(&t) && !self.view_exists(&t) {
                 continue;
             }
+            self.require_schema_usage(ident)?;
             self.require_table_priv(ident, &t, PRIV_SELECT, None)?;
         }
         Ok(())
@@ -7534,13 +8350,19 @@ impl crate::Engine {
         }
         let ident = ident.clone();
         match plan {
-            LogicalPlan::Create { .. } => Ok(()),
+            LogicalPlan::Create { .. } => self.require_schema_create(&ident),
             // An index belongs to its table: only the table owner (or a
-            // superuser) may create or drop one (PostgreSQL rule).
+            // superuser) may create or drop one, and CREATE on the
+            // schema is required as for every new object.
             LogicalPlan::CreateIndex { def, .. } => {
+                // Creating an index reads the existing table, so it
+                // needs USAGE on the schema as well as CREATE.
+                self.require_object_schema_usage(&ident, &def.table)?;
+                self.require_schema_create(&ident)?;
                 self.require_owner(&ident, &def.table, &def.table)
             }
             LogicalPlan::DropIndex { names, .. } => {
+                self.require_schema_usage(&ident)?;
                 for n in names {
                     let table = self
                         .indexes
@@ -7554,9 +8376,13 @@ impl crate::Engine {
                 }
                 Ok(())
             }
-            LogicalPlan::CreateTableAs { query, .. } => self.check_query_select(&ident, query),
+            LogicalPlan::CreateTableAs { query, .. } => {
+                self.require_schema_create(&ident)?;
+                self.check_query_select(&ident, query)
+            }
             LogicalPlan::Truncate { tables, .. } => {
                 for t in tables {
+                    self.require_object_schema_usage(&ident, t)?;
                     self.require_table_priv(&ident, t, PRIV_TRUNCATE, None)?;
                 }
                 Ok(())
@@ -7567,12 +8393,14 @@ impl crate::Engine {
                 columns: _,
                 or_replace,
             } => {
+                self.require_schema_create(&ident)?;
                 if *or_replace && self.view_exists(name) {
                     self.require_owner(&ident, name, name)?;
                 }
                 self.check_sql_tables_select(&ident, query_sql)
             }
             LogicalPlan::DropView { names, .. } => {
+                self.require_schema_usage(&ident)?;
                 for n in names {
                     if self.view_exists(n) {
                         self.require_owner(&ident, n, n)?;
@@ -7581,10 +8409,15 @@ impl crate::Engine {
                 Ok(())
             }
             LogicalPlan::CreateMatView { query_sql, .. } => {
+                self.require_schema_create(&ident)?;
                 self.check_sql_tables_select(&ident, query_sql)
             }
-            LogicalPlan::RefreshMatView { name, .. } => self.require_owner(&ident, name, name),
+            LogicalPlan::RefreshMatView { name, .. } => {
+                self.require_schema_usage(&ident)?;
+                self.require_owner(&ident, name, name)
+            }
             LogicalPlan::DropMatView { names, .. } => {
+                self.require_schema_usage(&ident)?;
                 for n in names {
                     if self.matview_exists(n) {
                         self.require_owner(&ident, n, n)?;
@@ -7592,8 +8425,12 @@ impl crate::Engine {
                 }
                 Ok(())
             }
-            LogicalPlan::RenameMatView { old, .. } => self.require_owner(&ident, old, old),
+            LogicalPlan::RenameMatView { old, .. } => {
+                self.require_schema_usage(&ident)?;
+                self.require_owner(&ident, old, old)
+            }
             LogicalPlan::CreateFunction { func, or_replace } => {
+                self.require_schema_create(&ident)?;
                 let key = format!("func:{}", func.name);
                 if *or_replace
                     && self
@@ -7605,6 +8442,7 @@ impl crate::Engine {
                 Ok(())
             }
             LogicalPlan::DropFunction { targets, .. } => {
+                self.require_schema_usage(&ident)?;
                 for (name, arg_types) in targets {
                     let exists = match arg_types {
                         Some(tys) => self.user_function_by_signature(name, tys).is_some(),
@@ -7623,6 +8461,7 @@ impl crate::Engine {
                 where_expr,
                 returning,
             } => {
+                self.require_object_schema_usage(&ident, table)?;
                 let schema = self
                     .lookup_table(table)
                     .map(|h| h.schema().to_vec())
@@ -7654,6 +8493,7 @@ impl crate::Engine {
                     return Err(denied_table(table));
                 }
                 if !self.is_system_table(source_table) {
+                    self.require_schema_usage(&ident)?;
                     self.require_table_priv(&ident, source_table, PRIV_SELECT, None)?;
                 }
                 // R5-1: subqueries embedded in SET/WHERE read as the
@@ -7672,6 +8512,7 @@ impl crate::Engine {
                 where_expr,
                 returning,
             } => {
+                self.require_object_schema_usage(&ident, table)?;
                 self.require_table_priv(&ident, table, PRIV_DELETE, None)?;
                 if let Some(e) = where_expr {
                     let schema = self
@@ -7692,6 +8533,7 @@ impl crate::Engine {
                     }
                 }
                 if !self.is_system_table(source_table) {
+                    self.require_schema_usage(&ident)?;
                     self.require_table_priv(&ident, source_table, PRIV_SELECT, None)?;
                 }
                 // R5-1: subqueries embedded in WHERE read as the caller.
@@ -7701,6 +8543,7 @@ impl crate::Engine {
                 self.check_returning(&ident, table, returning)
             }
             LogicalPlan::Seal { table, .. } | LogicalPlan::Compress { table, .. } => {
+                self.require_object_schema_usage(&ident, table)?;
                 self.require_owner(&ident, table, table)
             }
             LogicalPlan::Vacuum { tables, .. } => {
@@ -7708,11 +8551,13 @@ impl crate::Engine {
                     return self.require_superuser(&ident, "vacuum all tables");
                 }
                 for t in tables {
+                    self.require_object_schema_usage(&ident, t)?;
                     self.require_owner(&ident, t, t)?;
                 }
                 Ok(())
             }
             LogicalPlan::Drop { names, .. } => {
+                self.require_schema_usage(&ident)?;
                 for n in names {
                     if self.table_exists(n) {
                         self.require_owner(&ident, n, n)?;
@@ -7721,6 +8566,7 @@ impl crate::Engine {
                 Ok(())
             }
             LogicalPlan::Insert(insert) => {
+                self.require_object_schema_usage(&ident, &insert.table)?;
                 // N8: honour column-level INSERT grants for an explicit
                 // target column list; a bare INSERT touches all columns
                 // and still needs a table-level grant.
@@ -7791,6 +8637,7 @@ impl crate::Engine {
                 referenced_cols,
                 returning,
             } => {
+                self.require_object_schema_usage(&ident, table)?;
                 self.require_table_priv(&ident, table, PRIV_DELETE, None)?;
                 // PostgreSQL: DELETE ... WHERE reads the predicate columns
                 // and therefore requires SELECT on them (a DELETE-only
@@ -7823,6 +8670,7 @@ impl crate::Engine {
                 referenced_cols,
                 returning,
             } => {
+                self.require_object_schema_usage(&ident, table)?;
                 // UPDATE privilege: table-level, or column-level on
                 // every assigned column (plus SELECT on read columns).
                 let schema = self
@@ -7859,8 +8707,14 @@ impl crate::Engine {
                 self.check_returning(&ident, table, returning)
             }
             LogicalPlan::Select(query) => self.check_query_select(&ident, query),
-            LogicalPlan::Alter(alter) => self.require_owner(&ident, &alter.table, &alter.table),
-            LogicalPlan::RenameTable { old, .. } => self.require_owner(&ident, old, old),
+            LogicalPlan::Alter(alter) => {
+                self.require_object_schema_usage(&ident, &alter.table)?;
+                self.require_owner(&ident, &alter.table, &alter.table)
+            }
+            LogicalPlan::RenameTable { old, .. } => {
+                self.require_schema_usage(&ident)?;
+                self.require_owner(&ident, old, old)
+            }
             LogicalPlan::Explain { inner, .. } => self.check_plan_privileges_for(&ident, inner),
             // BACKUP is node-local admin work: the pg layer restricts
             // it to the configured admin, and the engine re-checks

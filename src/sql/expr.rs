@@ -2167,7 +2167,7 @@ pub fn apply_binary_scalar(
             )
         };
         // interval / interval -> double ratio (PostgreSQL 16 has
-        // this operator; review tz3/T13).
+        // this operator).
         if op == BinaryOp::Divide {
             if let (Some(a), Some(b)) = (iv(l), iv(r)) {
                 let total_us = |v: PgInterval| -> f64 {
@@ -2307,7 +2307,7 @@ pub fn apply_binary_scalar(
                 }
                 SqlType::Date => {
                     // PostgreSQL date +/- interval yields a timestamp
-                    // (time part kept), not a DATE (review tz3/T5).
+                    // (time part kept), not a DATE.
                     tz::add_interval_to_wall(base, iv).map(Value::Timestamp)
                 }
                 SqlType::Time => Ok(Value::Time(tz::add_interval_to_time(base, iv))),
@@ -2863,9 +2863,50 @@ fn index_column_at(def: &str, attnum: usize) -> Option<String> {
     }
 }
 
+/// Bare-column form of one `pg_get_indexdef(oid, attnum)` item:
+/// PostgreSQL returns the deparsed column/expression without the
+/// index direction (`"a" DESC` -> `a`), and pgjdbc surfaces this
+/// text as COLUMN_NAME. Trailing ASC/DESC and NULLS FIRST/LAST
+/// modifiers are stripped; a simply-quoted lowercase identifier
+/// loses its quotes.
+fn pg_index_column_text(item: &str) -> String {
+    let mut s = item.trim();
+    loop {
+        let upper = s.to_ascii_uppercase();
+        let stripped = [" NULLS FIRST", " NULLS LAST", " DESC", " ASC"]
+            .iter()
+            .find_map(|suf| upper.strip_suffix(suf).map(|_| s.len() - suf.len()));
+        match stripped {
+            Some(cut) => s = s[..cut].trim_end(),
+            None => break,
+        }
+    }
+    if s.len() >= 2 && s.starts_with('"') && s.ends_with('"') {
+        let inner = &s[1..s.len() - 1];
+        let simple = !inner.is_empty()
+            && inner.chars().enumerate().all(|(i, c)| {
+                c.is_ascii_lowercase() || c == '_' || (i > 0 && (c.is_ascii_digit() || c == '$'))
+            });
+        if simple {
+            return inner.to_string();
+        }
+    }
+    s.to_string()
+}
+
 fn session_setting_value(key: &str) -> String {
     let normalised = key.to_ascii_lowercase();
     let normalised = normalised.trim().to_string();
+    // `is_superuser` is a read-only GUC PostgreSQL maintains from
+    // the session's current user (frozen at identity switches):
+    // never honour a set_config-installed value for it.
+    if normalised == "is_superuser" {
+        return if super::roles::current_identity().guc_superuser {
+            "on".into()
+        } else {
+            "off".into()
+        };
+    }
     if let Some(v) = SET_CONFIG_VALUES.with(|m| m.borrow().get(&normalised).cloned()) {
         return v;
     }
@@ -4133,6 +4174,13 @@ pub fn apply_function_scalar(
                 return Ok(Value::Null);
             };
             let normalised = name.trim().to_ascii_lowercase();
+            if normalised == "is_superuser" {
+                // PostgreSQL: `parameter "is_superuser" cannot be
+                // changed` (55P02), like SET/RESET on it.
+                return Err(Error::ParameterCannotBeChanged(
+                    "parameter \"is_superuser\" cannot be changed".into(),
+                ));
+            }
             match scalar_to_text_string(value_arg, dict) {
                 None => Ok(Value::Text(session_setting_value(&normalised))),
                 Some(value) => {
@@ -4141,6 +4189,30 @@ pub fn apply_function_scalar(
                     });
                     Ok(Value::Text(value))
                 }
+            }
+        }
+        "__bitwise_and" | "__bitwise_or" => {
+            // Internal lowering of `a & b` / `a | b` (plan.rs):
+            // strict (NULL propagates), integer operands; text
+            // forms parse, as catalog int2vector elements can
+            // arrive either way.
+            let int_arg = |a: ScalarRef<'_>| -> Option<i64> {
+                scalar_as_i64(a).or_else(|| {
+                    scalar_to_text_string(a, dict).and_then(|t| t.trim().parse::<i64>().ok())
+                })
+            };
+            let a = args.first().copied().unwrap_or(ScalarRef::Null);
+            let b = args.get(1).copied().unwrap_or(ScalarRef::Null);
+            if a.is_null() || b.is_null() {
+                return Ok(Value::Null);
+            }
+            match (int_arg(a), int_arg(b)) {
+                (Some(x), Some(y)) => Ok(Value::Long(if name == "__bitwise_and" {
+                    x & y
+                } else {
+                    x | y
+                })),
+                _ => Ok(Value::Null),
             }
         }
         "__array_subscript" => {
@@ -4157,8 +4229,34 @@ pub fn apply_function_scalar(
             let Some(idx) = scalar_as_i64(idx_arg) else {
                 return Ok(Value::Null);
             };
-            if idx < 1 {
+            // int2vector values (pg_index.indkey/indoption) are
+            // space-separated integers without braces, and
+            // PostgreSQL subscripts them 0-based (pgjdbc reads
+            // `indoption[ordinal_position - 1]`). Real arrays reach
+            // here in brace form and stay 1-based comma-split.
+            let trimmed0 = text.trim();
+            // A one-column int2vector ("3") has no separator space,
+            // so integer-token text without braces/commas is a
+            // vector too (pgjdbc subscripts indoption[0] on
+            // single-column indexes).
+            let is_vector = !trimmed0.starts_with('{')
+                && !trimmed0.contains(',')
+                && !trimmed0.is_empty()
+                && trimmed0
+                    .split_whitespace()
+                    .all(|t| t.parse::<i64>().is_ok());
+            if idx < 1 && !is_vector {
                 return Ok(Value::Null);
+            }
+            if is_vector {
+                let elems: Vec<&str> = trimmed0.split_whitespace().collect();
+                return Ok(match elems.get(idx as usize) {
+                    None => Value::Null,
+                    Some(e) => e
+                        .parse::<i64>()
+                        .map(Value::Long)
+                        .unwrap_or_else(|_| Value::Text((*e).to_string())),
+                });
             }
             let inner = text.trim();
             let inner = inner
@@ -4367,6 +4465,7 @@ pub fn apply_function_scalar(
                     current_user: user.clone(),
                     effective,
                     superuser,
+                    guc_superuser: superuser,
                     catalog: ident.catalog.clone(),
                     bootstrap_user: ident.bootstrap_user.clone(),
                     registered: ident.registered,
@@ -4388,8 +4487,60 @@ pub fn apply_function_scalar(
             };
             Ok(Value::Bool(ok))
         }
+        "has_schema_privilege" => {
+            use super::roles::{SCHEMA_PRIV_ALL, SCHEMA_PRIV_CREATE, SCHEMA_PRIV_USAGE};
+            let text_of = |i: usize| -> Option<String> {
+                args.get(i).and_then(|a| scalar_to_text_string(*a, dict))
+            };
+            let ident = super::roles::current_identity();
+            let cur = ident.current_user.clone();
+            let unpacked: Option<(String, String, String)> = match args.len() {
+                2 => text_of(0).zip(text_of(1)).map(|(s, p)| (cur.clone(), s, p)),
+                3 => text_of(1)
+                    .zip(text_of(2))
+                    .map(|(s, p)| (text_of(0).unwrap_or_else(|| cur.clone()), s, p)),
+                _ => None,
+            };
+            let Some((user, schema, priv_text)) = unpacked else {
+                return Ok(Value::Null);
+            };
+            let bit = match priv_text.trim().to_ascii_uppercase().as_str() {
+                "CREATE" => SCHEMA_PRIV_CREATE,
+                "USAGE" => SCHEMA_PRIV_USAGE,
+                "ALL" | "ALL PRIVILEGES" => SCHEMA_PRIV_ALL,
+                _ => return Ok(Value::Null),
+            };
+            let schema = schema
+                .trim_matches('"')
+                .rsplit('.')
+                .next()
+                .unwrap_or(&schema)
+                .to_ascii_lowercase();
+            let snap = if user == ident.current_user {
+                (*ident).clone()
+            } else {
+                let (effective, superuser) = ident.catalog.effective_set(&user);
+                super::roles::IdentitySnapshot {
+                    login_user: user.clone(),
+                    session_user: user.clone(),
+                    current_user: user.clone(),
+                    effective,
+                    superuser,
+                    guc_superuser: superuser,
+                    catalog: ident.catalog.clone(),
+                    bootstrap_user: ident.bootstrap_user.clone(),
+                    registered: ident.registered,
+                }
+            };
+            let ok = if bit == SCHEMA_PRIV_ALL {
+                crate::Engine::snapshot_has_schema_priv(&snap, &schema, SCHEMA_PRIV_CREATE)
+                    && crate::Engine::snapshot_has_schema_priv(&snap, &schema, SCHEMA_PRIV_USAGE)
+            } else {
+                crate::Engine::snapshot_has_schema_priv(&snap, &schema, bit)
+            };
+            Ok(Value::Bool(ok))
+        }
         "has_database_privilege"
-        | "has_schema_privilege"
         | "has_type_privilege"
         | "has_sequence_privilege"
         | "pg_type_is_visible"
@@ -4412,18 +4563,12 @@ pub fn apply_function_scalar(
                 (None, _) => Ok(Value::Null),
                 (Some(def), 0) => Ok(Value::Text(def)),
                 (Some(def), n) if n > 0 => {
-                    // R8: 3-arg form returns just the n-th key column. The
-                    // registry stores `... USING btree (a, b)`; pull the
-                    // parenthesised key list and select the n-th item.
-                    let inner = def
-                        .rfind('(')
-                        .and_then(|open| def[open + 1..].split(')').next())
-                        .map(str::to_string);
-                    let picked = inner.and_then(|list| {
-                        list.split(',')
-                            .nth((n - 1) as usize)
-                            .map(|s| s.trim().to_string())
-                    });
+                    // 3-arg form returns just the n-th key column:
+                    // PostgreSQL deparsed bare (direction modifiers
+                    // and simple quoting dropped), as pgjdbc reads
+                    // COLUMN_NAME from it.
+                    let picked =
+                        index_column_at(&def, n as usize).map(|c| pg_index_column_text(&c));
                     Ok(picked.map_or(Value::Null, Value::Text))
                 }
                 (Some(_), _) => Ok(Value::Null),

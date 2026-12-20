@@ -1602,7 +1602,7 @@ fn sql_type_from_printed(printed_up: &str, dt: &str) -> Result<SqlType> {
         // UUID/GUID is a first-class 16-byte type (KDB-PARITY item 5).
         "UUID" | "GUID" => SqlType::Uuid,
         // TIMETZ is refused rather than silently degraded to TIME
-        // with the UTC offset discarded (review tz3/T6).
+        // with the UTC offset discarded.
         "TIMETZ" | "TIME WITH TIME ZONE" => {
             return Err(Error::Unsupported(
                 "type timetz is not supported (it carries a UTC offset this engine cannot store; use TIME or TIMESTAMPTZ instead)".to_string(),
@@ -2604,10 +2604,10 @@ pub fn plan_statement(
             ..
         } => {
             if *query_plan {
-                return unsupported("EXPLAIN QUERY PLAN (SQLite syntax)");
+                return unsupported("EXPLAIN QUERY PLAN");
             }
             if *estimate {
-                return unsupported("EXPLAIN ESTIMATE (ClickHouse syntax)");
+                return unsupported("EXPLAIN ESTIMATE");
             }
             let mut json_flag = false;
             if let Some(f) = format {
@@ -2771,6 +2771,55 @@ fn declared_symbol_typmod(dt: &sast::DataType) -> Option<i32> {
     }
 }
 
+/// Bare column identifiers of a PRIMARY KEY / UNIQUE constraint
+/// column list, normalized. Qualified or expression columns keep the
+/// historical clear refusal (0A000).
+fn constraint_index_columns(cols: &[sast::IndexColumn], what: &str) -> Result<Vec<String>> {
+    let mut out = Vec::with_capacity(cols.len());
+    for ic in cols {
+        match &ic.column.expr {
+            AstExpr::Identifier(id) => out.push(norm_ident(id)),
+            AstExpr::CompoundIdentifier(_) => {
+                return unsupported(format!("qualified column names in {what} constraint"));
+            }
+            _ => {
+                return unsupported(format!("non-identifier expressions in {what} constraint"));
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Split a UNIQUE constraint (table- or column-level) into its
+/// optional explicit name and column list, refusing the modifiers
+/// the storage model cannot honour with a clear 0A000: NULLS NOT
+/// DISTINCT (unique enforcement is NULLS DISTINCT), INCLUDE,
+/// DEFERRABLE characteristics, index options, and non-btree index
+/// methods.
+fn unique_constraint_parts(uq: &sast::UniqueConstraint) -> Result<(Option<String>, Vec<String>)> {
+    if matches!(uq.nulls_distinct, sast::NullsDistinctOption::NotDistinct) {
+        return unsupported(
+            "UNIQUE NULLS NOT DISTINCT is not supported (unique constraints treat NULLs as distinct)",
+        );
+    }
+    if !uq.include.is_empty() || !uq.index_options.is_empty() {
+        return unsupported("UNIQUE INCLUDE/index options in CREATE TABLE are not supported");
+    }
+    if uq.characteristics.is_some() {
+        return unsupported("DEFERRABLE UNIQUE constraints in CREATE TABLE are not supported");
+    }
+    if matches!(uq.index_type, Some(ref t) if *t != sast::IndexType::BTree) {
+        return unsupported("UNIQUE with a non-btree index method is not supported");
+    }
+    let name = uq
+        .name
+        .clone()
+        .or_else(|| uq.index_name.clone())
+        .map(|i| norm_ident(&i));
+    let cols = constraint_index_columns(&uq.columns, "UNIQUE")?;
+    Ok((name, cols))
+}
+
 fn plan_create(
     engine: &crate::Engine,
     ct: &sast::CreateTable,
@@ -2812,12 +2861,15 @@ fn plan_create(
         });
     }
     // Table-level constraints: exactly one PRIMARY KEY (…) is
-    // supported (keyed tables), plus any number of CHECK
-    // constraints. FOREIGN KEY / REFERENCES are refused with 0A000
-    // (never silently accepted); UNIQUE and the rest keep the
-    // historical refusal.
+    // supported (keyed tables), any number of CHECK constraints,
+    // and any number of UNIQUE constraints (enforced through the
+    // secondary unique-index machinery under the constraint name).
+    // FOREIGN KEY / REFERENCES are refused with 0A000 (never
+    // silently accepted); every other form keeps a clear 0A000.
     let mut table_level_pk: Vec<String> = Vec::new();
+    let mut table_level_pk_name: Option<String> = None;
     let mut table_checks: Vec<(Option<String>, AstExpr)> = Vec::new();
+    let mut table_uniques: Vec<(Option<String>, Vec<String>)> = Vec::new();
     for constraint in &ct.constraints {
         match constraint {
             sast::TableConstraint::Check(cc) => {
@@ -2832,26 +2884,31 @@ fn plan_create(
                         .to_string(),
                 ));
             }
+            sast::TableConstraint::Unique(uq) => {
+                let (cname, cols) = unique_constraint_parts(uq)?;
+                table_uniques.push((cname, cols));
+            }
             sast::TableConstraint::PrimaryKey(pk) => {
                 if !pk.include.is_empty() || !pk.index_options.is_empty() {
                     return unsupported("PRIMARY KEY INCLUDE/index options in CREATE TABLE");
                 }
+                if pk.index_name.is_some()
+                    || matches!(pk.index_type, Some(ref t) if *t != sast::IndexType::BTree)
+                {
+                    return unsupported(
+                        "PRIMARY KEY index name/method in CREATE TABLE is not supported",
+                    );
+                }
+                if pk.characteristics.is_some() {
+                    return unsupported(
+                        "DEFERRABLE PRIMARY KEY constraints in CREATE TABLE are not supported",
+                    );
+                }
                 if !table_level_pk.is_empty() {
                     return type_error("multiple primary keys specified for table");
                 }
-                for ic in &pk.columns {
-                    match &ic.column.expr {
-                        AstExpr::Identifier(id) => table_level_pk.push(norm_ident(id)),
-                        AstExpr::CompoundIdentifier(_) => {
-                            return unsupported("qualified column names in PRIMARY KEY constraint");
-                        }
-                        _ => {
-                            return unsupported(
-                                "non-identifier expressions in PRIMARY KEY constraint",
-                            );
-                        }
-                    }
-                }
+                table_level_pk_name = pk.name.clone().map(|i| norm_ident(&i));
+                table_level_pk = constraint_index_columns(&pk.columns, "PRIMARY KEY")?;
                 if table_level_pk.is_empty() {
                     return type_error("PRIMARY KEY constraint has no columns");
                 }
@@ -2867,6 +2924,8 @@ fn plan_create(
     // KEY are refused with 0A000; every other column option keeps
     // the historical refusal.
     let mut column_level_pk: Vec<String> = Vec::new();
+    let mut column_level_pk_name: Option<String> = None;
+    let mut column_uniques: Vec<(Option<String>, Vec<String>)> = Vec::new();
     let mut pending_not_null: Vec<bool> = Vec::with_capacity(ct.columns.len());
     let mut pending_expr_default: Vec<Option<String>> = Vec::with_capacity(ct.columns.len());
     let mut pending_checks: Vec<Vec<(Option<String>, AstExpr)>> =
@@ -2881,8 +2940,23 @@ fn plan_create(
         let mut col_generated: Option<AstExpr> = None;
         for opt in &col.options {
             match &opt.option {
-                sast::ColumnOption::PrimaryKey(_) => {
+                sast::ColumnOption::PrimaryKey(pk) => {
                     column_level_pk.push(norm_ident(&col.name));
+                    if let Some(n) = &opt.name {
+                        column_level_pk_name = Some(norm_ident(n));
+                    } else if column_level_pk_name.is_none() {
+                        column_level_pk_name = pk.name.clone().map(|i| norm_ident(&i));
+                    }
+                }
+                sast::ColumnOption::Unique(uq) => {
+                    let (cname, cols) = unique_constraint_parts(uq)?;
+                    if !cols.is_empty() && cols.len() != 1 {
+                        return unsupported(
+                            "column-level UNIQUE with a column list is not supported",
+                        );
+                    }
+                    let cname = cname.or_else(|| opt.name.clone().map(|i| norm_ident(&i)));
+                    column_uniques.push((cname, vec![norm_ident(&col.name)]));
                 }
                 sast::ColumnOption::Null => {}
                 sast::ColumnOption::NotNull => col_not_null = true,
@@ -3084,9 +3158,16 @@ fn plan_create(
             }
         }
     }
+    // The PRIMARY KEY constraint name: an explicit CONSTRAINT name
+    // (table- or column-level) wins over PostgreSQL's `<table>_pkey`.
+    let pk_explicit_name = table_level_pk_name.or(column_level_pk_name);
     let mut taken_check_names: Vec<String> = Vec::new();
     if !primary_key.is_empty() {
-        taken_check_names.push(format!("{name}_pkey"));
+        taken_check_names.push(
+            pk_explicit_name
+                .clone()
+                .unwrap_or_else(|| format!("{name}_pkey")),
+        );
     }
     for (idx, col_checks) in pending_checks.iter().enumerate() {
         for (cname, cexpr) in col_checks {
@@ -3115,6 +3196,70 @@ fn plan_create(
         )?;
         taken_check_names.push(defn.name.clone());
         enforcement.checks.push(defn);
+    }
+    // Resolve the UNIQUE constraints (table-level first, then
+    // column-level) against the schema and name them PostgreSQL-style:
+    // explicit CONSTRAINT name, else `<table>_<cols joined>_key` with
+    // a numeric suffix when that name is already taken on this table.
+    // Enforcement is the secondary unique-index machinery, registered
+    // by the executor under this name; the enforcement record carries
+    // the constraint identity for catalog views and replication.
+    if !primary_key.is_empty() {
+        if let Some(n) = &pk_explicit_name {
+            enforcement.pk_name = Some(n.clone());
+        }
+    }
+    {
+        let all_uniques = table_uniques.iter().chain(column_uniques.iter());
+        for (cname, cols) in all_uniques {
+            let mut resolved: Vec<String> = Vec::with_capacity(cols.len());
+            for cand in cols {
+                match schema.iter().find(|c| &c.name == cand) {
+                    Some(def) => {
+                        if resolved.iter().any(|c| c == &def.name) {
+                            return Err(Error::InvalidColumnReference(format!(
+                                "column {:?} appears twice in unique constraint",
+                                def.name
+                            )));
+                        }
+                        resolved.push(def.name.clone());
+                    }
+                    None => {
+                        return Err(Error::UnknownColumn(format!(
+                            "column {cand:?} named in UNIQUE constraint does not exist"
+                        )));
+                    }
+                }
+            }
+            if resolved.is_empty() {
+                return type_error("UNIQUE constraint has no columns");
+            }
+            let uname = match cname {
+                Some(n) => {
+                    if taken_check_names.iter().any(|t| t == n) {
+                        return Err(Error::DuplicateObject(format!(
+                            "constraint {n:?} for relation {name:?} already exists"
+                        )));
+                    }
+                    n.clone()
+                }
+                None => {
+                    let base = format!("{name}_{}_key", resolved.join("_"));
+                    let mut candidate = base.clone();
+                    let mut n_suffix = 1;
+                    while taken_check_names.iter().any(|t| t == &candidate) {
+                        candidate = format!("{base}{n_suffix}");
+                        n_suffix += 1;
+                    }
+                    candidate
+                }
+            };
+            taken_check_names.push(uname.clone());
+            enforcement.uniques.push(super::catalog_meta::UniqueDef {
+                name: uname,
+                columns: resolved,
+            });
+        }
     }
     let generated_idxs: std::collections::HashSet<usize> = pending_generated
         .iter()
@@ -3315,8 +3460,11 @@ fn matview_auto_refresh_from_options(options: &sast::CreateTableOptions) -> Resu
 /// gets the PostgreSQL default name `{table}_{cols}_idx`.
 /// CONCURRENTLY, partial predicates, INCLUDE columns, non-btree
 /// access methods and NULLS NOT DISTINCT are refused explicitly.
-/// Column ASC/DESC and NULL ordering modifiers are accepted and
-/// ignored: equality/IN/range seeks are direction-independent.
+/// Column ASC/DESC modifiers are recorded on the definition
+/// (equality/IN/range seeks are direction-independent, but
+/// `pg_index.indoption` and pgjdbc `ASC_OR_DESC` reflection read
+/// the direction back); explicit NULL ordering keeps PostgreSQL's
+/// defaults (ASC NULLS LAST, DESC NULLS FIRST).
 fn plan_create_index(engine: &crate::Engine, ci: &sast::CreateIndex) -> Result<LogicalPlan> {
     if ci.concurrently || ci.r#async {
         return unsupported("CREATE INDEX CONCURRENTLY");
@@ -3345,6 +3493,7 @@ fn plan_create_index(engine: &crate::Engine, ci: &sast::CreateIndex) -> Result<L
     let handle = engine.lookup_table(&table)?;
     let schema = handle.schema();
     let mut columns: Vec<String> = Vec::with_capacity(ci.columns.len());
+    let mut descending: Vec<bool> = Vec::with_capacity(ci.columns.len());
     for ic in &ci.columns {
         if ic.operator_class.is_some() {
             return unsupported("index operator classes");
@@ -3373,6 +3522,10 @@ fn plan_create_index(engine: &crate::Engine, ci: &sast::CreateIndex) -> Result<L
             ));
         }
         columns.push(canonical);
+        descending.push(matches!(
+            ic.column.options.sort,
+            Some(sast::OrderBySort::Desc)
+        ));
     }
     let name = match &ci.name {
         Some(n) => object_name_last(n)?,
@@ -3385,6 +3538,7 @@ fn plan_create_index(engine: &crate::Engine, ci: &sast::CreateIndex) -> Result<L
             table,
             columns,
             unique: ci.unique,
+            descending,
         },
         if_not_exists: ci.if_not_exists,
     })
@@ -5325,11 +5479,23 @@ fn plan_alter_actions(
                     .filter(|c| c.columns.iter().any(|x| dropped_names.contains(x)))
                     .map(|c| c.name.clone())
                     .collect();
-                if (!dependent_checks.is_empty() || !dependent_generated.is_empty()) && !cascade {
-                    let what = if dependent_checks.is_empty() {
-                        "a GENERATED column expression".to_string()
-                    } else {
+                let dependent_uniques: Vec<String> = enforcement
+                    .uniques
+                    .iter()
+                    .filter(|u| u.columns.iter().any(|x| dropped_names.contains(x)))
+                    .map(|u| u.name.clone())
+                    .collect();
+                if (!dependent_checks.is_empty()
+                    || !dependent_uniques.is_empty()
+                    || !dependent_generated.is_empty())
+                    && !cascade
+                {
+                    let what = if !dependent_checks.is_empty() {
                         format!("constraint {:?}", dependent_checks[0])
+                    } else if !dependent_uniques.is_empty() {
+                        format!("constraint {:?}", dependent_uniques[0])
+                    } else {
+                        "a GENERATED column expression".to_string()
                     };
                     return Err(Error::DependentColumn(format!(
                         "cannot drop column {col_name:?} because {what} depends on it \
@@ -5340,6 +5506,9 @@ fn plan_alter_actions(
                     enforcement
                         .checks
                         .retain(|c| !dependent_checks.contains(&c.name));
+                    enforcement
+                        .uniques
+                        .retain(|u| !dependent_uniques.contains(&u.name));
                     enforcement
                         .generated
                         .retain(|(gid, _)| !drop_ids.contains(gid));
@@ -5443,6 +5612,13 @@ fn plan_alter_actions(
                 }
                 for (_, sql) in enforcement.generated.iter_mut() {
                     *sql = super::constraints::rename_ident_in_expr(sql, &col_name, &new);
+                }
+                for u in enforcement.uniques.iter_mut() {
+                    for c in u.columns.iter_mut() {
+                        if *c == col_name {
+                            *c = new.clone();
+                        }
+                    }
                 }
                 actions.push(AlterAction::RenameColumn {
                     column: col_name,
@@ -5640,8 +5816,14 @@ fn plan_alter_actions(
             RawAlterAction::AddCheck { name, expr } => {
                 let mut taken: Vec<String> =
                     enforcement.checks.iter().map(|c| c.name.clone()).collect();
+                taken.extend(enforcement.uniques.iter().map(|u| u.name.clone()));
                 if handle.is_keyed() {
-                    taken.push(format!("{table}_pkey"));
+                    taken.push(
+                        enforcement
+                            .pk_name
+                            .clone()
+                            .unwrap_or_else(|| format!("{table}_pkey")),
+                    );
                 }
                 let defn = plan_check_def(engine, &working, table, name, &expr, None, &taken)?;
                 let constraint_name = defn.name.clone();
@@ -5659,7 +5841,16 @@ fn plan_alter_actions(
                 if let Some(pos) = enforcement.checks.iter().position(|c| c.name == name) {
                     enforcement.checks.remove(pos);
                     actions.push(AlterAction::DropConstraint { name });
-                } else if handle.is_keyed() && name == format!("{table}_pkey") {
+                } else if let Some(pos) = enforcement.uniques.iter().position(|u| u.name == name) {
+                    // Dropping a UNIQUE constraint drops its backing
+                    // unique index at publish time (see
+                    // `publish_enforcement` reconciliation).
+                    enforcement.uniques.remove(pos);
+                    actions.push(AlterAction::DropConstraint { name });
+                } else if handle.is_keyed()
+                    && (name == format!("{table}_pkey")
+                        || enforcement.pk_name.as_deref() == Some(name.as_str()))
+                {
                     return Err(Error::DependentColumn(format!(
                         "cannot drop PRIMARY KEY constraint {name:?} (keyed-table DROP CONSTRAINT is not supported; see USER-GUIDE)"
                     )));
@@ -6637,7 +6828,7 @@ fn plan_on_conflict(
     let handle = engine.lookup_table(table)?;
     let schema = handle.schema().to_vec();
     let pk_names: Vec<String> = handle.primary_key().to_vec();
-    let pk_constraint = super::keyed::pk_constraint_name(handle.name());
+    let pk_constraint = handle.pk_constraint_name();
     // UNIQUE secondary indexes on the target (arbiter candidates
     // alongside the PRIMARY KEY, per PostgreSQL inference).
     let unique_defs: Vec<super::indexes::IndexDef> = engine
@@ -6709,9 +6900,25 @@ fn plan_on_conflict(
             has_target = true;
             if !pk_names.is_empty() && cname.eq_ignore_ascii_case(&pk_constraint) {
                 arbiter_indexes = indexes_of(&pk_names);
+            } else if let Some(uq) = handle
+                .enforcement()
+                .uniques
+                .iter()
+                .find(|u| u.name.eq_ignore_ascii_case(&cname))
+            {
+                // A declared UNIQUE constraint (table- or column-level;
+                // its backing unique index carries the constraint name)
+                // is a valid arbiter by name. A standalone CREATE
+                // UNIQUE INDEX name is NOT a constraint: PostgreSQL
+                // raises 42704 there (verified on PG 18.7), so index
+                // definitions are deliberately not consulted here.
+                arbiter_indexes = indexes_of(&uq.columns.clone());
             } else {
-                return Err(Error::ConflictTargetMismatch(format!(
-                    "constraint {cname:?} does not exist (PRIMARY KEY constraint is {pk_constraint:?})"
+                // PostgreSQL: `constraint "x" for table "t" does not
+                // exist`, SQLSTATE 42704 (not the 42P10 used when a
+                // named arbiter exists but does not match).
+                return Err(Error::UndefinedObject(format!(
+                    "constraint {cname:?} for table {table:?} does not exist"
                 )));
             }
         }
@@ -9674,7 +9881,18 @@ fn plan_table_factor(
                 )? {
                     return Ok(r);
                 }
-                return unsupported("table-valued functions in FROM");
+                let fname = object_name_last(name).unwrap_or_else(|_| name.to_string());
+                if matches!(fname.as_str(), "generate_series" | "unnest") {
+                    return unsupported(format!(
+                        "table-valued function {fname}(...) in FROM in this form \
+                         (the plain generate_series(...)/unnest(...) forms are supported)"
+                    ));
+                }
+                return unsupported(format!(
+                    "table-valued function {fname}(...) in FROM is outside the \
+                     supported set (only generate_series(...) and unnest(...) \
+                     table functions in FROM are supported)"
+                ));
             }
             // A TABLESAMPLE modifier on a base table used to be silently
             // dropped by the `..` pattern: every row was returned with no
@@ -9822,7 +10040,21 @@ fn plan_table_factor(
             sample,
         } => {
             if *lateral {
-                return unsupported("LATERAL derived tables (correlated)");
+                let alias_text = match alias {
+                    Some(a) => norm_ident(&a.name),
+                    None => "<unnamed>".to_string(),
+                };
+                let mut sub = subquery.to_string();
+                if sub.chars().count() > 160 {
+                    sub = format!("{}...", sub.chars().take(160).collect::<String>());
+                }
+                return unsupported(format!(
+                    "LATERAL derived table {alias_text} ({sub}) cannot be \
+                     decorrelated: this LATERAL shape is outside the supported \
+                     set (uncorrelated and equality-correlated LATERAL derived \
+                     tables against preceding FROM items are supported, \
+                     including aggregate and ORDER BY/LIMIT forms)"
+                ));
             }
             if sample.is_some() {
                 return unsupported("TABLESAMPLE in FROM");
@@ -13213,7 +13445,7 @@ fn arith_result(op: BinaryOp, left: SqlType, right: SqlType) -> Result<SqlType> 
             }
             (BinaryOp::Plus, SqlType::Interval, r) if cal(r) || r == SqlType::Null => {
                 // PostgreSQL: date + interval -> timestamp (the time
-                // part is kept, not truncated to DATE; review tz3/T5).
+                // part is kept, not truncated to DATE).
                 Ok(if r == SqlType::Null || r == SqlType::Date {
                     SqlType::Timestamp
                 } else {
@@ -13932,6 +14164,7 @@ impl<'a> ExprPlanner<'a> {
                                     "conkey"
                                         | "indkey"
                                         | "indoption"
+                                        | "i_indoption"
                                         | "indclass"
                                         | "indcollation"
                                 )
@@ -14504,6 +14737,32 @@ impl<'a> ExprPlanner<'a> {
             B::GtEq => BinaryOp::GtEq,
             B::And => BinaryOp::And,
             B::Or => BinaryOp::Or,
+            // Integer bitwise ops (pgjdbc getIndexInfo reads
+            // `indoption[i] & 1` for ASC_OR_DESC): internal scalars.
+            B::BitwiseAnd | B::BitwiseOr => {
+                let left = self.plan(left_ast, allow_agg)?;
+                let right = self.plan(right_ast, allow_agg)?;
+                for (side, ty) in [("left", left.ty()), ("right", right.ty())] {
+                    if !matches!(
+                        ty,
+                        SqlType::Short | SqlType::Int | SqlType::Long | SqlType::Null
+                    ) {
+                        return type_error(format!(
+                            "bitwise operator requires integer operands ({side} is {ty})"
+                        ));
+                    }
+                }
+                return Ok(Expr::Function {
+                    name: if matches!(op, B::BitwiseAnd) {
+                        "__bitwise_and"
+                    } else {
+                        "__bitwise_or"
+                    }
+                    .to_string(),
+                    args: vec![left, right],
+                    ty: SqlType::Long,
+                });
+            }
             // `a ^ b`: PGExp in the Postgres dialect, BitwiseXor in the
             // generic dialect — either way it means exponentiation here.
             B::PGExp | B::BitwiseXor => {
@@ -16351,8 +16610,7 @@ impl<'a> ExprPlanner<'a> {
             let ty = match func {
                 AggFunc::PercentileCont => {
                     // PostgreSQL interpolates temporal/interval inputs
-                    // in their own type (date promotes to timestamp);
-                    // review tz3/T7.
+                    // in their own type (date promotes to timestamp).
                     match value.ty() {
                         SqlType::Numeric(_) => {
                             SqlType::Numeric(crate::types::NUMERIC_UNCONSTRAINED)

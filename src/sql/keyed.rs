@@ -141,8 +141,10 @@ pub(crate) fn pk_constraint_name(table: &str) -> String {
 }
 
 /// The `UniqueViolation` error for a duplicate key, PostgreSQL-shaped:
-/// `duplicate key value violates unique constraint "{table}_pkey"`.
-pub(crate) fn unique_violation(table: &str, pk_names: &[String]) -> Error {
+/// `duplicate key value violates unique constraint "<name>"`, where
+/// `<name>` is the declared PRIMARY KEY constraint name or the
+/// `{table}_pkey` default.
+pub(crate) fn unique_violation_named(constraint_name: &str, pk_names: &[String]) -> Error {
     let detail = if pk_names.len() == 1 {
         format!(
             " ({}) already exists",
@@ -151,7 +153,7 @@ pub(crate) fn unique_violation(table: &str, pk_names: &[String]) -> Error {
     } else {
         format!(" ({}) already exists", pk_names.join(", "))
     };
-    Error::UniqueViolation(format!("{:?}{detail}", pk_constraint_name(table)))
+    Error::UniqueViolation(format!("{:?}{detail}", constraint_name))
 }
 
 // ---------------------------------------------------------------------------
@@ -799,6 +801,7 @@ impl PkIndex {
         keys: &[Vec<u8>],
         table: &str,
         pk_names: &[String],
+        constraint_name: &str,
     ) -> Result<()> {
         let inner = self.inner.lock();
         if inner.overflowed {
@@ -808,7 +811,7 @@ impl PkIndex {
         let mut fresh_bytes: usize = 0;
         for key in keys {
             if inner.set.contains(key.as_slice()) || !fresh.insert(key.as_slice()) {
-                return Err(unique_violation(table, pk_names));
+                return Err(unique_violation_named(constraint_name, pk_names));
             }
             fresh_bytes += key.len();
         }
@@ -968,7 +971,7 @@ pub(crate) fn value_sql_literal(v: &Value) -> String {
 /// `column_data_rows` materialises every temporal column as
 /// `Value::Timestamp`, whose plain literal `'<wall>'` would re-parse
 /// offset-less in the *session* zone and miss the stored instant in
-/// any non-UTC session (review tz3/T2). TIMESTAMPTZ keys render with
+/// any non-UTC session. TIMESTAMPTZ keys render with
 /// their UTC offset; DATE/TIME keys keep their type keywords.
 fn value_sql_literal_for(def: &ColumnDef, v: &Value) -> String {
     if let Value::Timestamp(ns) = v {
@@ -1285,34 +1288,36 @@ mod tests {
         let names = vec!["id".to_string()];
         let k = |n: i64| encode_key(&[Value::Long(n)], &[0]);
         // Happy path + within-batch duplicate detection.
-        idx.check_batch(&[k(1), k(2)], "t", &names).unwrap();
+        idx.check_batch(&[k(1), k(2)], "t", &names, "t_pkey")
+            .unwrap();
         assert!(matches!(
-            idx.check_batch(&[k(1), k(1)], "t", &names),
+            idx.check_batch(&[k(1), k(1)], "t", &names, "t_pkey"),
             Err(Error::UniqueViolation(_))
         ));
         idx.insert_keys(&[k(1), k(2)]);
         assert!(idx.contains(&k(1)) && idx.contains(&k(2)));
         // Existing key check + idempotent re-insert.
         assert!(matches!(
-            idx.check_batch(&[k(1)], "t", &names),
-            Err(Error::UniqueViolation(_))
+            idx.check_batch(&[k(1)], "t", &names, "my_pk"),
+            Err(Error::UniqueViolation(ref m)) if m.contains("my_pk")
         ));
         idx.insert_keys(&[k(1)]);
         assert_eq!(idx.len(), 2);
         // Count bound: 2 present + 2 fresh > 3 → clear error, index unchanged.
         assert!(matches!(
-            idx.check_batch(&[k(3), k(4)], "t", &names),
+            idx.check_batch(&[k(3), k(4)], "t", &names, "t_pkey"),
             Err(Error::PkIndexLimit(_))
         ));
         assert!(!idx.contains(&k(3)));
         // Remove frees budget.
         idx.remove_keys(&[k(1), k(99)]);
         assert!(!idx.contains(&k(1)));
-        idx.check_batch(&[k(3), k(4)], "t", &names).unwrap();
+        idx.check_batch(&[k(3), k(4)], "t", &names, "t_pkey")
+            .unwrap();
         // Byte bound.
         let tiny = PkIndex::with_limits(100, 4);
         assert!(matches!(
-            tiny.check_batch(&[k(1)], "t", &names),
+            tiny.check_batch(&[k(1)], "t", &names, "t_pkey"),
             Err(Error::PkIndexLimit(_))
         ));
         // Rebuild over bound degrades to overflow, never panics.

@@ -2146,6 +2146,50 @@ pub struct SnapshotBuilderImpl {
     cache: SnapshotCache,
 }
 
+/// The `last_log_id` a locally built snapshot at WAL `seq` must claim.
+///
+/// The entry at `seq` (raft index `seq - 1`) keeps the term that
+/// created it forever; the node's CURRENT term is never a substitute.
+/// When the WAL record is still retained, its term wins. When it has
+/// been purged — the snapshot-rebuild-at-startup shape after a
+/// snapshot install reset the WAL — `term_at` is `None` and the only
+/// truthful source is the persisted whole `LogId` for this index:
+/// `snapshot_installed` / `purged` first (both are written from a
+/// leader-supplied snapshot), then the install crash-window
+/// `snapshot`. Fabricating the id from the current term instead
+/// claims e.g. `(term3, idx7)` over `committed (term2, idx7)`, which
+/// openraft's state validation rejects (`snapshot_last_log_id <=
+/// committed`) and the restarted node panics in a core worker.
+/// `manifest_term` (the term at snapshot-capture time) remains only
+/// as a last resort when neither source exists.
+fn snapshot_last_log_id_for(
+    seq: u64,
+    wal_term: Option<u64>,
+    meta: &RaftMeta,
+    manifest_term: u64,
+) -> Option<LogId<u64>> {
+    if seq == 0 {
+        return None;
+    }
+    let index = seq - 1;
+    if let Some(term) = wal_term {
+        return Some(make_log_id(term, meta.leader_node(term), index));
+    }
+    for persisted in [meta.snapshot_installed, meta.purged, meta.snapshot]
+        .into_iter()
+        .flatten()
+    {
+        if persisted.index == index {
+            return Some(persisted);
+        }
+    }
+    Some(make_log_id(
+        manifest_term,
+        meta.leader_node(manifest_term),
+        index,
+    ))
+}
+
 impl RaftSnapshotBuilder<TypeConfig> for SnapshotBuilderImpl {
     async fn build_snapshot(
         &mut self,
@@ -2241,17 +2285,15 @@ impl RaftSnapshotBuilder<TypeConfig> for SnapshotBuilderImpl {
         let meta_snapshot = self.meta.snapshot();
         let seq = manifest.seq;
         let membership = scan_membership(&self.state, &meta_snapshot, seq);
-        let term = self
-            .state
-            .wal()
-            .and_then(|w| w.term_at(seq))
+        // manifest.seq is a WAL seq; raft index is one less. The
+        // snapshot's last log id must never be fabricated from the
+        // current term when the covered record has been purged
+        // (see `snapshot_last_log_id_for`).
+        let wal_term = self.state.wal().and_then(|w| w.term_at(seq));
+        let last_log_id = snapshot_last_log_id_for(seq, wal_term, &meta_snapshot, manifest.term);
+        let term = last_log_id
+            .map(|l| l.leader_id.term)
             .unwrap_or(manifest.term);
-        let last_log_id = if seq == 0 {
-            None
-        } else {
-            // manifest.seq is a WAL seq; raft index is one less.
-            Some(make_log_id(term, meta_snapshot.leader_node(term), seq - 1))
-        };
         let snapshot_nonce = net::random_nonce().map_err(|e| {
             io_subject(
                 openraft::ErrorSubject::Snapshot(None),
@@ -3188,13 +3230,17 @@ impl RaftRuntime {
         }
     }
 
-    fn wait_pipeline_inner<'a>(
+    /// Wait on the pipeline condvar for at most `dur`: wakes at least
+    /// every `dur` so a cancellation check can run between slices
+    /// instead of blocking until the next completion notification.
+    fn wait_pipeline_inner_timed<'a>(
         &self,
         inner: MutexGuard<'a, PipelineInner>,
+        dur: Duration,
     ) -> MutexGuard<'a, PipelineInner> {
-        match self.pipeline_cond.wait(inner) {
-            Ok(g) => g,
-            Err(p) => p.into_inner(),
+        match self.pipeline_cond.wait_timeout(inner, dur) {
+            Ok((g, _)) => g,
+            Err(p) => p.into_inner().0,
         }
     }
 
@@ -3248,21 +3294,38 @@ impl RaftRuntime {
         partitions: &[(String, Date, u64)],
         visible: &dyn Fn(&str, Date) -> Result<u64>,
     ) -> Result<Vec<u64>> {
+        self.pipeline_reserve_cancellable(state, partitions, visible, &|| Ok(()))
+    }
+
+    /// [`Self::pipeline_reserve`] with a cancellation check between
+    /// waits (before anything is reserved, so a cancelled statement
+    /// leaves no counter state behind). The check is the statement's
+    /// cancel token, whose deadline is absolute: stacked waits in one
+    /// statement share it instead of stacking fresh budgets.
+    pub fn pipeline_reserve_cancellable(
+        &self,
+        state: &ReplState,
+        partitions: &[(String, Date, u64)],
+        visible: &dyn Fn(&str, Date) -> Result<u64>,
+        check: &dyn Fn() -> Result<()>,
+    ) -> Result<Vec<u64>> {
         let mut inner = self.lock_pipeline_inner();
         loop {
+            check()?;
             if inner.barrier {
-                inner = self.wait_pipeline_inner(inner);
+                inner = self.wait_pipeline_inner_timed(inner, Duration::from_millis(200));
                 continue;
             }
             if inner.poisoned && inner.total_in_flight() > 0 {
-                inner = self.wait_pipeline_inner(inner);
+                inner = self.wait_pipeline_inner_timed(inner, Duration::from_millis(200));
                 continue;
             }
             if inner.poisoned {
                 // Drained but poisoned: resync counters against the
                 // fully-applied log before anyone reserves again.
                 drop(inner);
-                self.wait_applied_through_log(state)?;
+                self.wait_applied_through_log_cancellable(state, check)?;
+                check()?;
                 inner = self.lock_pipeline_inner();
                 if inner.barrier || (inner.poisoned && inner.total_in_flight() > 0) {
                     continue;
@@ -3284,7 +3347,8 @@ impl RaftRuntime {
             // deadlock because completers and the SM apply task need
             // only the inner lock / no locks.
             drop(inner);
-            self.wait_applied_through_log(state)?;
+            self.wait_applied_through_log_cancellable(state, check)?;
+            check()?;
             inner = self.lock_pipeline_inner();
             if inner.barrier || inner.poisoned {
                 continue;
@@ -3375,15 +3439,40 @@ impl RaftRuntime {
     /// holding the guard — pipelined appends can neither slip a
     /// stale `start_row` past the DDL nor interleave with it.
     pub fn pipeline_barrier_begin(&self, state: &ReplState) -> Result<PipelineBarrierGuard<'_>> {
-        let submit = self.lock_pipeline_submit();
+        self.pipeline_barrier_begin_cancellable(state, &|| Ok(()))
+    }
+
+    /// [`Self::pipeline_barrier_begin`] with a cancellation check
+    /// between waits (submit-lock queue, drain, and the apply wait),
+    /// honoured only before the barrier's serial section proposes
+    /// anything. On a cancel error the barrier flag is cleared (when
+    /// it was already set) and the submit lock drops with the guard,
+    /// leaving the pipeline exactly as it was.
+    pub fn pipeline_barrier_begin_cancellable(
+        &self,
+        state: &ReplState,
+        check: &dyn Fn() -> Result<()>,
+    ) -> Result<PipelineBarrierGuard<'_>> {
+        let submit = loop {
+            match self.pipeline_submit_lock.try_lock() {
+                Ok(g) => break g,
+                Err(std::sync::TryLockError::Poisoned(p)) => break p.into_inner(),
+                Err(std::sync::TryLockError::WouldBlock) => {
+                    check()?;
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+            }
+        };
+        check()?;
         {
             let mut inner = self.lock_pipeline_inner();
             while inner.total_in_flight() > 0 {
-                inner = self.wait_pipeline_inner(inner);
+                inner = self.wait_pipeline_inner_timed(inner, Duration::from_millis(200));
+                check()?;
             }
             inner.barrier = true;
         }
-        if let Err(e) = self.wait_applied_through_log(state) {
+        if let Err(e) = self.wait_applied_through_log_cancellable(state, check) {
             let mut inner = self.lock_pipeline_inner();
             inner.barrier = false;
             self.pipeline_cond.notify_all();
@@ -3484,8 +3573,26 @@ impl RaftRuntime {
     /// table-existence answers. Caller holds the write gate; the SM
     /// apply task progresses independently of the gate.
     pub fn wait_applied_through_log(&self, state: &ReplState) -> Result<()> {
+        self.wait_applied_through_log_cancellable(state, &|| Ok(()))
+    }
+
+    /// [`Self::wait_applied_through_log`] with a cancellation check
+    /// before the first slice and after every <=200 ms slice. The
+    /// check is the statement's cancel token: its deadline is
+    /// absolute (armed at statement start), so the stacked waits of
+    /// one statement share one deadline instead of stacking fresh
+    /// `write_timeout + 30 s` budgets, and a cancel/timeout returns
+    /// the token's `Cancelled` error (SQLSTATE 57014) with the
+    /// statement not proposed. With no token deadline the internal
+    /// bound is unchanged.
+    pub fn wait_applied_through_log_cancellable(
+        &self,
+        state: &ReplState,
+        check: &dyn Fn() -> Result<()>,
+    ) -> Result<()> {
         let deadline = std::time::Instant::now() + self.write_timeout + Duration::from_secs(30);
         loop {
+            check()?;
             let applied = state.applied_seq();
             let last = state.wal().map(|w| w.last_seq()).unwrap_or(0);
             if applied >= last {
@@ -4942,8 +5049,9 @@ fn preserve_damaged_log(wal_dir: &std::path::Path) -> Result<std::path::PathBuf>
 /// covers the base, and followers behind the base are healed by
 /// snapshot install instead of silently diverging.
 ///
-/// Membership and vote are seeded too (when absent): without them
-/// the restored node can never bootstrap a *new* cluster. Openraft
+/// Membership and vote are seeded too — but ONLY for a bootstrap
+/// from backup, never for a join from backup. Without them the
+/// restored node can never bootstrap a *new* cluster. Openraft
 /// reports a node with any log id as "already initialized", so the
 /// smallest-id bootstrap node's `initialize()` call is skipped —
 /// and a node with no membership is a learner that neither
@@ -4957,6 +5065,25 @@ fn preserve_damaged_log(wal_dir: &std::path::Path) -> Result<std::path::PathBuf>
 /// normal election machinery take over: this node campaigns at
 /// `term + 1`, empty peers grant votes against its longer log,
 /// and snapshot install heals them to the base.
+///
+/// Bootstrap vs join is decided the same way `start_raft_node`
+/// decides who calls `initialize()`: this node is the smallest-id
+/// peer. A restored node with a larger id would be *joining* an
+/// existing cluster instead, and that is refused with a clear
+/// error before anything is mutated (measured):
+/// seeding self-membership (voters = configured peers) and a
+/// self-vote makes it campaign against the live leader and
+/// invent its own configuration, so the leader's `add-node`
+/// fails (`has to forward request to: None, None` — the leader
+/// stepped down); seeding only the fabricated base LogId makes
+/// the leader's backtracking AppendEntries panic openraft's
+/// follower handler (`entries[0] > last_log_id` assertion, the
+/// fabricated `(term, this node, base-1)` lid sorts after the
+/// leader's real entry at that index) and the node never
+/// converges. The data-safe ways to grow or rebuild a cluster
+/// are: a pristine empty node + `add-node` (snapshot install
+/// populates it), or restoring the backup as the smallest-id
+/// node of a *new* cluster (this bootstrap path).
 fn seed_backup_log_base(
     state: &ReplState,
     meta_file: &RaftMetaFile,
@@ -4984,19 +5111,49 @@ fn seed_backup_log_base(
     } else {
         state.term()
     };
+    // Bootstrap-from-backup only: this node is the designated
+    // initializer (smallest peer id, the same test
+    // `start_raft_node` uses for `initialize()`). A restored node
+    // with a larger id would be *joining* an existing cluster —
+    // and that is refused here, before anything is mutated
+    // (measured: seeding a fabricated base LogId
+    // `(term, this node, base-1)` makes the leader's backtracking
+    // AppendEntries violate openraft's follower invariant
+    // (`entries[0] > last_log_id` assertion panics the follower),
+    // while seeding no coverage cannot work either (the leader's
+    // entries at/below the base cannot be appended above the WAL
+    // floor the restored prefix implies, and the leader never
+    // snapshots to a follower that merely conflicts). The honest,
+    // data-safe answers are: grow the cluster with a pristine
+    // empty node (`add-node` + snapshot install populates it), or
+    // bootstrap a *new* cluster from the backup on its
+    // smallest-id node. Refusing at startup — restored tree
+    // untouched — is the clear error the operator needs.
+    let is_bootstrap = peers.keys().next().is_some_and(|min_id| *min_id == raft_id);
+    if !is_bootstrap {
+        return Err(Error::Repl(format!(
+            "restored backup tree (wal_seq {base_seq}, term {term}) with raft id {raft_id} \
+             cannot join an existing Raft cluster as a seeded member: a backup-restored \
+             tree is only seeded when bootstrapping a new cluster on its smallest-id \
+             node. Start this node on an empty data directory and add it with \
+             `admin add-node` (the leader's snapshot install populates it), or bootstrap \
+             a new cluster from this backup on the smallest-id node. The restored tree \
+             was not modified."
+        )));
+    }
     wal.reset_to(base_seq)?;
     let lid = make_log_id(term, raft_id, base_seq - 1);
     // The configured peers are the initial voter set of the new
     // cluster (the same set `initialize(peers_map)` installs on a
     // pristine bootstrap node).
-    let membership_seed = if meta.membership.is_none() && !peers.is_empty() {
+    let membership_seed = if is_bootstrap && meta.membership.is_none() && !peers.is_empty() {
         let voters: BTreeSet<u64> = peers.keys().copied().collect();
         let membership = Membership::new(vec![voters], peers.clone());
         Some(StoredMembership::new(Some(lid), membership))
     } else {
         None
     };
-    let vote_seed = if meta.vote.is_none() && term > 0 {
+    let vote_seed = if is_bootstrap && meta.vote.is_none() && term > 0 {
         Some(Vote::new(term, raft_id))
     } else {
         None
@@ -5016,7 +5173,8 @@ fn seed_backup_log_base(
     })?;
     eprintln!(
         "esuyo-server: raft: seeded log base at wal_seq {base_seq} (term {term}) \
-         from restored backup snapshot base; followers will converge via snapshot install"
+         from restored backup snapshot base (bootstrap-from-backup: membership+vote \
+         seeded); followers will converge via snapshot install"
     );
     Ok(())
 }
@@ -5204,8 +5362,10 @@ pub async fn start_raft_node(
     // election over empty peers, and followers that cannot match
     // the base log id are healed by a snapshot install of the
     // restored tree; new entries append at `wal_seq + 1` on every
-    // node. Works for same-id and fresh-id clusters alike (the
-    // base LogId's node id is this node's configured raft id).
+    // node. Bootstrap only: a non-smallest-id restored node joining
+    // a live cluster is refused inside `seed_backup_log_base`
+    // (see its doc comment); the base LogId's node id
+    // is this node's configured raft id.
     seed_backup_log_base(&state, &meta, cfg.raft_id, &peers_map)?;
     // A single-voter cluster has nobody to heal from: resetting would
     // only discard its log and leave it unable to elect.
@@ -5574,6 +5734,49 @@ mod tests {
         let wal = state.wal().expect("wal attached");
         assert_eq!(wal.next_seq(), 11, "WAL floor must move to the base seq");
 
+        // Join-from-backup: a restored node that is
+        // NOT the smallest peer must be REFUSED clearly, before
+        // any mutation (measured: seeding membership+vote broke
+        // add-node with `has to forward request to: None, None`;
+        // seeding only the fabricated base LogId panics
+        // openraft's follower handler and never converges).
+        let root3 = dir.path().join("data3");
+        prepare(&root3, 10, 10);
+        let (_engine3, state3) = make_engine_and_state(&root3, 4);
+        _engine3.init_replication().expect("init replication 3");
+        let meta3 = RaftMetaFile::open(&state3).expect("meta open 3");
+        let peers4: BTreeMap<u64, BasicNode> = BTreeMap::from([
+            (1, BasicNode::new("127.0.0.1:1")),
+            (2, BasicNode::new("127.0.0.1:2")),
+            (3, BasicNode::new("127.0.0.1:3")),
+            (4, BasicNode::new("127.0.0.1:4")),
+        ]);
+        let err = seed_backup_log_base(&state3, &meta3, 4, &peers4)
+            .expect_err("join-from-backup must be refused clearly");
+        assert!(
+            err.to_string()
+                .contains("cannot join an existing Raft cluster"),
+            "refusal must be actionable: {err}"
+        );
+        assert!(
+            err.to_string().contains("empty data directory"),
+            "refusal must name the supported path: {err}"
+        );
+        let snap3 = meta3.snapshot();
+        assert_eq!(snap3.purged, None, "refused join must not seed coverage");
+        assert_eq!(snap3.snapshot, None, "refused join must not seed coverage");
+        assert_eq!(snap3.committed, None, "refused join must not seed coverage");
+        assert_eq!(
+            snap3.membership, None,
+            "refused join must not seed membership"
+        );
+        assert_eq!(snap3.vote, None, "refused join must not seed a vote");
+        assert_eq!(
+            state3.wal().expect("wal attached 3").next_seq(),
+            1,
+            "refused join must not move the WAL floor"
+        );
+
         // Negative: applied != snapshot base -> untouched.
         let root2 = dir.path().join("data2");
         prepare(&root2, 3, 10);
@@ -5898,6 +6101,78 @@ mod tests {
             "save_committed not-due: N=127 elapsed={not_due_elapsed:?} spawns={spawns_after_not_due}; \
              due elapsed={due_elapsed:?} spawns_total={spawns_after_due}"
         );
+    }
+
+    /// Snapshot-rebuild term fabrication (bootstrap-from-backup
+    /// restart panic): an empty follower that installed a snapshot
+    /// covering index 7 (created in term 2 by leader 21) is stopped
+    /// and restarted in term 3. Its WAL was reset by the install, so
+    /// at startup openraft rebuilds the snapshot and `term_at(seq)`
+    /// is `None` for the purged record. The rebuilt snapshot's last
+    /// log id must be the persisted `(term2, 21, 7)` — never a
+    /// fabricated `(term3, 21, 7)` from the current term, which is
+    /// ahead of the persisted committed `(term2, 21, 7)` at the same
+    /// index and panics openraft's `snapshot_last_log_id <=
+    /// committed` validation. Deterministic: exact persisted meta
+    /// shape, no timing, no cluster.
+    #[test]
+    fn snapshot_last_log_id_for_purged_record_uses_persisted_log_id() {
+        let bad_snapshot = make_log_id(3, 21, 7);
+        let installed = make_log_id(2, 21, 7);
+        // The corrupt `snapshot` field an unfixed binary persisted on
+        // the restart rebuild (and the value the panic named).
+        let mut meta = RaftMeta {
+            purged: Some(installed),
+            snapshot_installed: Some(installed),
+            snapshot: Some(bad_snapshot),
+            ..Default::default()
+        };
+        meta.term_leaders.insert(2, 21);
+        meta.term_leaders.insert(3, 21);
+        // Exact bad shape: seq 8 (index 7), record purged, current
+        // (manifest) term 3.
+        assert_eq!(
+            snapshot_last_log_id_for(8, None, &meta, 3),
+            Some(installed),
+            "purged record: persisted term2 log id must win over current term3"
+        );
+        // Retained record: its own term wins even if a persisted id
+        // for the index exists (log may have been truncated and
+        // re-appended under a new leader).
+        assert_eq!(
+            snapshot_last_log_id_for(8, Some(2), &meta, 3),
+            Some(installed)
+        );
+        assert_eq!(
+            snapshot_last_log_id_for(8, Some(3), &meta, 3),
+            Some(bad_snapshot),
+            "retained term3 record must be reported as term3"
+        );
+        // Install crash window: only the leader-supplied snapshot id
+        // is persisted (no purged / snapshot_installed yet).
+        let mut crash = RaftMeta {
+            snapshot: Some(installed),
+            ..Default::default()
+        };
+        crash.term_leaders.insert(2, 21);
+        assert_eq!(
+            snapshot_last_log_id_for(8, None, &crash, 3),
+            Some(installed)
+        );
+        // No persisted id at a different index may be borrowed.
+        let mut other = RaftMeta {
+            purged: Some(make_log_id(2, 21, 5)),
+            ..Default::default()
+        };
+        other.term_leaders.insert(3, 21);
+        assert_eq!(
+            snapshot_last_log_id_for(8, None, &other, 3),
+            Some(make_log_id(3, 21, 7)),
+            "last-resort fallback only when nothing persisted covers the index"
+        );
+        // Empty log.
+        assert_eq!(snapshot_last_log_id_for(0, None, &meta, 3), None);
+        println!("snapshot_last_log_id_for: N=6 cases, bad shape repaired to term2");
     }
 
     /// Regression (killed-node restart, exact field signature):

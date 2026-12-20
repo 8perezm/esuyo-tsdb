@@ -148,8 +148,8 @@ fn interval_unit_ns(unit: &str) -> Option<i128> {
     }
 }
 
-/// Session-zone day/week bucket for timestamptz inputs (review
-/// tz3/T9): `date_trunc` boundaries in the session zone.
+/// Session-zone day/week bucket for timestamptz inputs:
+/// `date_trunc` boundaries in the session zone.
 fn bucket_day_week(ns: i64, stride: i128, is_tstz: bool) -> Option<i64> {
     if !is_tstz {
         return None;
@@ -288,12 +288,16 @@ fn make_timestamp_wall_ns(
             "date field value out of range: {year}-{month:02}-{day:02}"
         )));
     }
+    // PostgreSQL validates the second field after rounding it to
+    // microseconds (rint): 60.0000001 is accepted (rounds to exactly
+    // 60s and carries), 60.000001 is not; hour 24 requires minute 0
+    // and a second field that rounds to zero.
+    let sec_us = (second * 1_000_000.0).round_ties_even();
     if !second.is_finite()
         || !(0..=24).contains(&hour)
         || !(0..=59).contains(&minute)
-        || second < 0.0
-        || second > 60.0
-        || (hour == 24 && (minute != 0 || second != 0.0))
+        || !(0.0..=60_000_000.0).contains(&sec_us)
+        || (hour == 24 && (minute != 0 || sec_us != 0.0))
     {
         return Err(Error::TypeError(format!(
             "time field value out of range: {hour}:{minute:02}:{}",
@@ -330,7 +334,7 @@ fn make_timestamp_value(
 }
 
 /// A tiny `to_char` / `to_date` / `to_timestamp` format interpreter.
-/// Pattern matching is case-insensitive (review tz3/T3); the output
+/// Pattern matching is case-insensitive; the output
 /// case of textual patterns follows the pattern's case. Only
 /// documented tokens are accepted; anything else uppercase is refused.
 fn format_token_at(bytes: &[u8], i: usize) -> Option<(&'static str, usize)> {
@@ -1868,7 +1872,7 @@ pub(crate) fn apply_extra(
                 let ts_ns = ts_arg(arg(args, 1))?;
                 let is_tstz = matches!(arg_tys.get(1), Some(SqlType::TimestampTz));
                 // Day/week buckets on timestamptz anchor to the
-                // session zone, like date_trunc (review tz3/T9).
+                // session zone, like date_trunc.
                 if let Some(b) = bucket_day_week(ts_ns, stride, is_tstz) {
                     checked_timestamp(b as i128, name)?
                 } else {
@@ -1979,18 +1983,26 @@ pub(crate) fn apply_extra(
                 let h = int_arg(arg(args, 0), "make_time hour")?;
                 let m = int_arg(arg(args, 1), "make_time min")?;
                 let s = num(arg(args, 2))?;
-                if !(0..=23).contains(&h)
+                // PostgreSQL make_time: hour 24 is accepted only as
+                // exactly 24:00:00 after rounding the second field to
+                // microseconds, and a second field of 60 (after that
+                // rounding) carries into the next minute -- so
+                // make_time(12,0,60) is 12:01:00 and
+                // make_time(23,59,60) is the maximum TIME 24:00:00.
+                let sec_us = (s * 1_000_000.0).round_ties_even();
+                if !(0..=24).contains(&h)
                     || !(0..=59).contains(&m)
                     || !s.is_finite()
-                    || !(0.0..60.0).contains(&s)
+                    || !(0.0..=60_000_000.0).contains(&sec_us)
+                    || (h == 24 && (m != 0 || sec_us != 0.0))
                 {
                     return Err(Error::TypeError(format!(
                         "time field value out of range: {h}:{m:02}:{s}"
                     )));
                 }
                 // PG stores TIME at microsecond resolution (rounded).
-                let total_us = ((h as i128 * 3600 + m as i128 * 60) as f64 + s) * 1_000_000.0;
-                Value::Time((total_us.round() as i64) * 1000)
+                let total_us = (h * 3600 + m * 60) * 1_000_000 + sec_us as i64;
+                Value::Time(total_us * 1000)
             }
         }
         "make_timestamp" => {
@@ -2175,6 +2187,33 @@ mod tests {
     }
 
     #[test]
+    fn make_timestamp_hour24_and_second60_carry() {
+        let next_midnight = match make_timestamp_value(2024, 1, 2, 0, 0, 0.0).unwrap() {
+            Value::Timestamp(ns) => ns,
+            other => panic!("expected timestamp, got {other:?}"),
+        };
+        // Hour 24 with zero minute/second is the next midnight.
+        assert_eq!(
+            make_timestamp_value(2024, 1, 1, 24, 0, 0.0).unwrap(),
+            Value::Timestamp(next_midnight)
+        );
+        // A second field of 60 carries into the next minute.
+        assert_eq!(
+            make_timestamp_value(2024, 1, 1, 12, 0, 60.0).unwrap(),
+            make_timestamp_value(2024, 1, 1, 12, 1, 0.0).unwrap()
+        );
+        // Validation happens on the second field rounded to
+        // microseconds: values that round to 60s (or to 0 at hour
+        // 24) are accepted, values a microsecond past are refused.
+        assert!(make_timestamp_value(2024, 1, 1, 24, 0, 0.0000001).is_ok());
+        assert!(make_timestamp_value(2024, 1, 1, 12, 0, 60.0000001).is_ok());
+        assert!(make_timestamp_value(2024, 1, 1, 24, 0, 0.000001).is_err());
+        assert!(make_timestamp_value(2024, 1, 1, 12, 0, 60.000001).is_err());
+        assert!(make_timestamp_value(2024, 1, 1, 24, 1, 0.0).is_err());
+        assert!(make_timestamp_value(2024, 1, 1, 25, 0, 0.0).is_err());
+    }
+
+    #[test]
     fn to_char_unknown_codes_are_literal_pg_style() {
         let ns = match make_timestamp_value(2026, 12, 11, 10, 20, 30.0).unwrap() {
             Value::Timestamp(ns) => ns,
@@ -2187,7 +2226,7 @@ mod tests {
         assert_eq!(
             to_char_ts(0, "Q").unwrap(),
             Value::Text("1".into()),
-            "Q is a supported quarter code (review tz3/T3)"
+            "Q is a supported quarter code"
         );
         // PG copies unknown format text literally.
         assert_eq!(to_char_ts(0, "ZX").unwrap(), Value::Text("ZX".into()));

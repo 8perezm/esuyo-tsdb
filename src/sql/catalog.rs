@@ -1591,6 +1591,76 @@ fn watermark_mix_schema(h: &mut u64, schema: &[ColumnDef], schema_version: u64) 
     }
 }
 
+// Fault hook (test/fault-inject only): park the first stable-count
+// attempt for one partition root between resolving its storage
+// directory and reading the count, so a test can flip the generation
+// (a background-seal publish) inside that window deterministically.
+// Root-scoped like the bg-seal pause: the state is process-global, so
+// only counts under the armed root park.
+#[cfg(any(test, feature = "fault-inject"))]
+static LIVE_COUNT_PAUSE_ROOT: Mutex<Option<std::path::PathBuf>> = Mutex::new(None);
+#[cfg(any(test, feature = "fault-inject"))]
+static LIVE_COUNT_PAUSE_REACHED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+#[cfg(any(test, feature = "fault-inject"))]
+static LIVE_COUNT_PAUSE_RELEASE: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Arm the stable-count window pause for partition roots under `root`.
+#[cfg(any(test, feature = "fault-inject"))]
+#[allow(dead_code)]
+pub(crate) fn arm_live_count_pause(root: &Path) {
+    use std::sync::atomic::Ordering::SeqCst;
+    *crate::lock(&LIVE_COUNT_PAUSE_ROOT) = Some(root.to_path_buf());
+    LIVE_COUNT_PAUSE_RELEASE.store(false, SeqCst);
+    LIVE_COUNT_PAUSE_REACHED.store(false, SeqCst);
+}
+
+/// Wait until a stable count parks inside the window (30 s safety).
+#[cfg(any(test, feature = "fault-inject"))]
+#[allow(dead_code)]
+pub(crate) fn wait_live_count_pause(timeout: std::time::Duration) -> bool {
+    use std::sync::atomic::Ordering::SeqCst;
+    let deadline = std::time::Instant::now() + timeout;
+    while std::time::Instant::now() < deadline {
+        if LIVE_COUNT_PAUSE_REACHED.load(SeqCst) {
+            return true;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    false
+}
+
+/// Release a parked stable count.
+#[cfg(any(test, feature = "fault-inject"))]
+#[allow(dead_code)]
+pub(crate) fn release_live_count_pause() {
+    LIVE_COUNT_PAUSE_RELEASE.store(true, std::sync::atomic::Ordering::SeqCst);
+}
+
+#[cfg(any(test, feature = "fault-inject"))]
+fn pause_live_count_window(root: &Path, attempt: u32) {
+    use std::sync::atomic::Ordering::SeqCst;
+    if attempt != 0 {
+        return;
+    }
+    let applies = {
+        let scoped = crate::lock(&LIVE_COUNT_PAUSE_ROOT);
+        scoped.as_ref().is_some_and(|t| root.starts_with(t))
+    };
+    if !applies {
+        return;
+    }
+    LIVE_COUNT_PAUSE_REACHED.store(true, SeqCst);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while !LIVE_COUNT_PAUSE_RELEASE.load(SeqCst) && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+}
+
+#[cfg(not(any(test, feature = "fault-inject")))]
+fn pause_live_count_window(_root: &Path, _attempt: u32) {}
+
 impl DiskTable {
     fn lock(&self) -> std::sync::MutexGuard<'_, Table> {
         crate::lock(&self.table)
@@ -1719,6 +1789,38 @@ impl DiskTable {
         Ok(loaded)
     }
 
+    /// Live row count of `date` read from a single resolved generation.
+    ///
+    /// A background-seal publish flips `CURRENT` and deletes the
+    /// superseded generation's files without holding the table lock,
+    /// so a plain construct-then-stat can resolve the old generation,
+    /// lose its files to the publish, and read 0 for a healthy
+    /// partition (missing column files stat as empty). Re-resolve
+    /// after the read: if the generation moved under us, retry on
+    /// the new one. Publishes are one-shot flips, so a few attempts
+    /// converge; persistent flipping errors rather than guessing.
+    fn stable_live_row_count(&self, date: Date) -> Result<usize> {
+        for attempt in 0..8 {
+            let part = {
+                let table = self.lock();
+                table.partition(date)?
+            };
+            let resolved_at_open = part.storage_dir().to_path_buf();
+            let root = part.path().to_path_buf();
+            pause_live_count_window(&root, attempt);
+            let rc = part.live_row_count()?;
+            if crate::partition::resolve_storage_dir(&root) == resolved_at_open {
+                return Ok(rc);
+            }
+            if attempt + 1 < 8 {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+        }
+        Err(Error::TypeError(
+            "partition generation changed repeatedly during row count".into(),
+        ))
+    }
+
     /// Current published row count for `date`, lazy-loading it from
     /// physical lengths when absent (the caller holds the handle's
     /// publish-read lock, or no publish is in flight). Read-only
@@ -1730,20 +1832,14 @@ impl DiskTable {
         // frontend lands Segment files and merges at commit), so
         // physical lengths are the visibility truth here.
         if self.read_only {
-            let physical = {
-                let table = self.lock();
-                table.partition(date)?.live_row_count()?
-            };
+            let physical = self.stable_live_row_count(date)?;
             crate::lock(&self.visible).insert(date, physical);
             return Ok(physical);
         }
         if let Some(v) = crate::lock(&self.visible).get(&date).copied() {
             return Ok(v);
         }
-        let seeded = {
-            let table = self.lock();
-            table.partition(date)?.live_row_count()?
-        };
+        let seeded = self.stable_live_row_count(date)?;
         let mut visible = crate::lock(&self.visible);
         Ok(*visible.entry(date).or_insert(seeded))
     }
@@ -2497,6 +2593,16 @@ impl TableHandle {
     /// Whether this table carries a PRIMARY KEY.
     pub fn is_keyed(&self) -> bool {
         !self.primary_key.is_empty()
+    }
+
+    /// The PRIMARY KEY constraint name: the declared
+    /// `CONSTRAINT <name>` when one was given, else PostgreSQL's
+    /// default `<table>_pkey`. Used in duplicate-key error messages
+    /// and ON CONFLICT ON CONSTRAINT resolution.
+    pub fn pk_constraint_name(&self) -> String {
+        self.enforcement()
+            .pk_name
+            .unwrap_or_else(|| super::keyed::pk_constraint_name(&self.name))
     }
 
     /// Schema indexes of the PRIMARY KEY columns, in key order.
@@ -3559,8 +3665,12 @@ impl TableHandle {
     /// Auto-seal only targets held-free older partitions, whose
     /// visible watermark equals physical at seal time (an
     /// unpublished tail would be auto-seal-held), so resetting
-    /// to the post-seal physical count is exact. Seeded-absent
-    /// entries lazy-load physical and need nothing.
+    /// to the post-seal physical count is exact. The count comes
+    /// from `stable_live_row_count`, so a concurrent background
+    /// publish flipping the generation mid-read cannot make a
+    /// healthy partition look empty (which would reset its
+    /// watermark to 0 permanently). Seeded-absent entries
+    /// lazy-load physical and need nothing.
     fn reconcile_auto_sealed_visible(&self, before: Date) {
         if self.cluster_by.is_none() {
             return;
@@ -3578,12 +3688,9 @@ impl TableHandle {
             let Some(visible) = crate::lock(&disk.visible).get(&date).copied() else {
                 continue;
             };
-            let physical = {
-                let table = disk.lock();
-                match table.partition(date).and_then(|p| p.live_row_count()) {
-                    Ok(rc) => rc,
-                    Err(_) => continue,
-                }
+            let physical = match disk.stable_live_row_count(date) {
+                Ok(rc) => rc,
+                Err(_) => continue,
             };
             if visible > physical {
                 self.set_visible_count(date, physical);
@@ -4377,6 +4484,25 @@ impl TableHandle {
                 if deleted_below > 0 {
                     self.set_visible_count(date, visible_before - deleted_below);
                 }
+                Ok(())
+            }
+        }
+    }
+
+    /// Close without sealing (replication `ClosePartition` replay
+    /// whose log position precedes overlay commits already on disk;
+    /// see `DiskTable::close_partition_no_seal`). No vacuum happens,
+    /// so no visible-watermark adjustment applies.
+    pub(crate) fn close_partition_date_no_seal(&self, date: Date) -> Result<()> {
+        match &self.kind {
+            TableKind::Mem(_) => Ok(()),
+            TableKind::Disk(disk) => {
+                let _commit = self.commit_guard();
+                {
+                    let table = disk.lock();
+                    table.close_partition_no_seal(date)?;
+                }
+                disk.invalidate_date(date);
                 Ok(())
             }
         }
