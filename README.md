@@ -80,11 +80,19 @@ query message. Supported:
   bare `DEFAULT` cells and `DEFAULT VALUES`), `INSERT ... SELECT`, and
   `INSERT ... RETURNING`; `DELETE ... RETURNING` is supported too
   (column lists, `*`, expressions, aliases; see below)
-- `SELECT` with `WHERE`, `GROUP BY`, `HAVING`, `ORDER BY`,
-  `LIMIT`/`OFFSET`, `DISTINCT`; joins (`INNER`/`JOIN`, `LEFT [OUTER]
-  JOIN`, `CROSS JOIN`, comma joins, `ON`, `USING`); scalar subqueries,
-  `IN`/`NOT IN (SELECT ...)`, `EXISTS`/`NOT EXISTS`, derived tables,
-  non-recursive `WITH` CTEs; `UNION` / `UNION ALL`
+- `SELECT` with `WHERE`, `GROUP BY` (including `ROLLUP`, `CUBE` and
+  `GROUPING SETS`), `HAVING`, `ORDER BY`,
+  `LIMIT`/`OFFSET`, `FETCH FIRST n ROWS ONLY`, `DISTINCT [ON]`;
+  joins (`INNER`/`JOIN`, `LEFT [OUTER] JOIN`, `RIGHT [OUTER] JOIN`,
+  `FULL OUTER JOIN`, `NATURAL` joins, `CROSS JOIN`, comma joins,
+  `ON`, `USING`); scalar subqueries, `IN`/`NOT IN (SELECT ...)`,
+  `EXISTS`/`NOT EXISTS`, derived tables including decorrelated
+  `LATERAL` derived tables and correlated scalar/`EXISTS`/`IN`/
+  `ANY`/`ALL` subqueries of the shapes listed in the user guide,
+  non-recursive `WITH` CTEs; `UNION` / `UNION ALL`,
+  `INTERSECT` / `EXCEPT` (each optionally `ALL`); `QUALIFY` filters
+  rows after window functions; `PIVOT` / `UNPIVOT` reshape rows and
+  columns (explicit value lists only); aggregate `FILTER (WHERE ...)`
 - Expressions: arithmetic (`+ - * / %`, `||`, `^`), comparisons,
   `AND`/`OR`/`NOT` with three-valued NULL logic, `IS [NOT] NULL`,
   `IS DISTINCT FROM`, `IN`, `[NOT] BETWEEN`, `LIKE`/`ILIKE`, `CASE`,
@@ -112,7 +120,8 @@ query message. Supported:
   `deltas`, `ratios`, `fills` over named windows
 - Window functions (`row_number()`, `rank()`, `dense_rank()`, `lag(...)`,
   `lead(...)`, `first_value`, `last_value`, and `sum`/`avg`/`min`/`max`/`count`
-  over `ROWS` frames). `last(x) OVER (...)` is not a supported window
+  over `ROWS` and `RANGE` frames (offset, `UNBOUNDED` and `CURRENT ROW`
+  bounds)). `last(x) OVER (...)` is not a supported window
   aggregate; use `LATEST ON` or `LAST(right.x)` inside a `WINDOW JOIN`.
 - Keyed tables: `PRIMARY KEY (...)` with `INSERT ... ON CONFLICT (<key>) DO
   UPDATE SET ... = excluded.<col>` (the conflict target is mandatory). Do not

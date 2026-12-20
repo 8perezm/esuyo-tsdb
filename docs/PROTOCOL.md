@@ -81,8 +81,9 @@ answered `N` (no TLS — see deviations).
   `current_schema()`, `current_user`/`session_user`, `pg_backend_pid()`,
   `SELECT 1`, `LISTEN`/`UNLISTEN`/`NOTIFY` (async `NotificationResponse`
   delivery at protocol sync points and while idle; commit-time
-  semantics in `docs/USER-GUIDE.md`). psycopg server-side cursors
-  (`DECLARE`) are rejected with `0A000`.
+  semantics in `docs/USER-GUIDE.md`). `DECLARE`/`FETCH`/`CLOSE` work
+  inside a transaction block (outside one: `25P01`, as in PostgreSQL),
+  so psycopg server-side cursors work.
 - `COPY t [(cols)] FROM STDIN|TO STDOUT`: text, CSV and
   binary formats, both `WITH (FORMAT …, DELIMITER, NULL, QUOTE,
   ESCAPE, HEADER …, ENCODING …)` and old-style `WITH CSV HEADER`
@@ -386,8 +387,8 @@ the fixture set.
 - A zero-row `COPY … TO STDOUT` with header/binary framing can
   report a tag count off by one (pgwire counts the CopyData
   framing messages).
-- **No DECLARE/cursors**: `0A000` (`LISTEN`/`NOTIFY` are supported —
-  see above). Sequence calls
+- **Cursors**: `DECLARE`/`FETCH`/`CLOSE` inside a transaction block
+  (`LISTEN`/`NOTIFY` are supported too — see above). Sequence calls
   (`nextval`/`setval`) in a `FROM`-producing query are also `0A000`;
   `INSERT ... RETURNING` and `DELETE ... RETURNING` are both supported
   (column lists, `*`, expressions and aliases) over the simple and
