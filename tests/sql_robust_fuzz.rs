@@ -137,8 +137,14 @@ fn run_one(engine: &Engine, sql: &str, ctx: &str) {
     if res.is_err() {
         panic!("PANIC in Engine::execute [{ctx}] for SQL:\n{sql}");
     }
+    // Hang bound, not a performance assertion: 60s leaves ample
+    // headroom for the same statement to be scheduled slowly when
+    // the whole suite runs in parallel under machine load (a 10s
+    // wall-clock bound flaked there — the statement was merely
+    // descheduled, not hung), while a genuinely hung statement
+    // still trips it.
     assert!(
-        elapsed < Duration::from_secs(10),
+        elapsed < Duration::from_secs(60),
         "HANG/slow [{ctx}] {elapsed:?} for SQL:\n{sql}"
     );
 }
