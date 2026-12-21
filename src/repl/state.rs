@@ -341,6 +341,15 @@ pub struct ReplState {
     /// never correctness — the authoritative check always runs
     /// under the inner lock before any return.
     applied_mirror: std::sync::atomic::AtomicU64,
+    /// Mirror of the `applied_seq` value last written to
+    /// `.repl_state` (`Self::durable` at persist time; issue #213).
+    /// Retention must never delete WAL at or above
+    /// `persisted_applied_seq + 1`: the startup tx scan
+    /// (`recover_open_txs_from_wal`) resumes at persisted
+    /// `applied_seq + 1`, so deleting past it strands a data dir
+    /// that fails to reopen with a log gap. Unlike `applied_mirror`
+    /// this is NOT advisory for retention: the clamp reads it.
+    persisted_applied_mirror: std::sync::atomic::AtomicU64,
     /// Lock-free mirror of `Inner::apply_poisoned` (likewise advisory;
     /// set once, when poisoned, and never cleared in-process).
     poison_mirror: std::sync::atomic::AtomicBool,
@@ -500,6 +509,7 @@ impl ReplState {
             changed: Condvar::new(),
             turn_changed: Condvar::new(),
             applied_mirror: Default::default(),
+            persisted_applied_mirror: Default::default(),
             poison_mirror: Default::default(),
             last_checkpoint_ms: Default::default(),
             checkpoint_in_flight: Default::default(),
@@ -523,6 +533,12 @@ impl ReplState {
                 }
             }
             state.applied_mirror.store(
+                state.lock_inner().applied_seq,
+                std::sync::atomic::Ordering::Relaxed,
+            );
+            // The just-loaded `applied_seq` is by definition the
+            // persisted one (#213 retention clamp starts here).
+            state.persisted_applied_mirror.store(
                 state.lock_inner().applied_seq,
                 std::sync::atomic::Ordering::Relaxed,
             );
@@ -718,6 +734,10 @@ impl ReplState {
 
     fn persist_locked(&self, g: &Inner) -> Result<()> {
         if self.root.as_os_str().is_empty() {
+            // Nothing is ever read back from disk for an empty root;
+            // adopt the durable value so retention is not frozen at 0.
+            self.persisted_applied_mirror
+                .store(Self::durable(g), std::sync::atomic::Ordering::Relaxed);
             return Ok(());
         }
         fs::create_dir_all(&self.root)?;
@@ -790,6 +810,11 @@ impl ReplState {
         // persisted — purge ordering (marker before WAL deletion)
         // must be power-loss safe, not just kill-safe.
         crate::partition::sync_dir(&self.root)?;
+        // The rename is journaled: the durable applied value just
+        // written is now the persisted floor retention may compact
+        // up to (#213).
+        self.persisted_applied_mirror
+            .store(Self::durable(g), std::sync::atomic::Ordering::Relaxed);
         Ok(())
     }
 
@@ -1004,6 +1029,17 @@ impl ReplState {
     /// decide what the WAL may drop.
     pub fn durable_applied_seq(&self) -> u64 {
         Self::durable(&self.lock_inner())
+    }
+
+    /// The `applied_seq` last durably written to `.repl_state`
+    /// (loaded value, then every successful `persist_locked`).
+    /// This is the lower bound the startup tx scan resumes from
+    /// (`applied_seq + 1` after a restart), so WAL retention and
+    /// manual compaction must never delete records at or above
+    /// `persisted_applied_seq() + 1` (issue #213).
+    pub fn persisted_applied_seq(&self) -> u64 {
+        self.persisted_applied_mirror
+            .load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// Current blocked watermark (`0` = no open transaction; see
@@ -2029,6 +2065,20 @@ impl ReplState {
             None => return Ok(()),
         };
         let retain_bytes = self.config.wal_retain_bytes;
+        // #213: the startup tx scan resumes at *persisted*
+        // `applied_seq + 1`, but the persisted value advances only
+        // at checkpoints (lazy by design — see `set_applied`), so
+        // it can lag the in-memory `durable_applied_seq` by a whole
+        // checkpoint window. Compact-before must therefore also be
+        // clamped to `persisted + 1`, or retention deletes records
+        // the scan still needs and the data dir fails to reopen
+        // ("raft startup tx scan missing seq ..."). Refresh the
+        // persisted value first (one state-file fsync per sweep,
+        // throttled to 1/s on the write path) so the clamp does
+        // not freeze retention at the last checkpoint; segments
+        // are deleted only strictly below the refreshed floor.
+        let _ = self.persist_state();
+        let persisted_floor = self.persisted_applied_seq().saturating_add(1);
         let applied = self.durable_applied_seq();
         let blocked = self.blocked_before_seq();
         // Never purge a seal/vacuum/close record whose publish has
@@ -2046,7 +2096,7 @@ impl ReplState {
             if blocked > 0 {
                 before = before.min(blocked);
             }
-            before
+            before.min(persisted_floor)
         };
         if retain_bytes == 0 {
             // Segment-count retention only.
