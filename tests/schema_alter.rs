@@ -3593,3 +3593,97 @@ async fn n7_manual_follower_byte_comparison_variable_retype() {
     fnode.shutdown();
     lnode.shutdown();
 }
+
+/// Issue #210: a cleanly renamed table keeps its genesis `#table`
+/// identity, so offline `verify-data` must accept it — through
+/// rename chains (t -> t2 -> t3), a rename back, and name reuse
+/// (a fresh table created under the original genesis name while
+/// the renamed table lives on under its new name). Covers a
+/// clustered, multi-partition table with a compressed partition.
+#[test]
+fn rename_table_verifies_clean_chains_and_recreate() {
+    let _g = alter_test_lock();
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path().join("db");
+    let engine = Engine::open(&root).expect("open");
+    ok(
+        &engine,
+        "CREATE TABLE t (ts TIMESTAMP, sym SYMBOL, px DOUBLE, n LONG) CLUSTER BY (sym)",
+    );
+    for (day, base) in [("2026-12-11", 0i64), ("2026-12-12", 1000)] {
+        let vals: Vec<String> = (0..12)
+            .map(|i| {
+                format!(
+                    "('{day} 10:{:02}:{:02}', 'S{}', {}.5, {})",
+                    i / 60,
+                    i % 60,
+                    i % 3,
+                    i as f64,
+                    base + i
+                )
+            })
+            .collect();
+        ok(
+            &engine,
+            &format!("INSERT INTO t VALUES {}", vals.join(", ")),
+        );
+    }
+    ok(&engine, "SEAL TABLE t FOR DATE '2026-12-11'");
+    ok(&engine, "COMPRESS TABLE t FOR DATE '2026-12-11'");
+    // Chain t -> t2 -> t3, then back t3 -> t2, then on t2 -> t4.
+    ok(&engine, "ALTER TABLE t RENAME TO t2");
+    ok(&engine, "ALTER TABLE t2 RENAME TO t3");
+    assert_eq!(value_rows(&engine, "SELECT n FROM t3 ORDER BY n").len(), 24);
+    ok(&engine, "ALTER TABLE t3 RENAME TO t2");
+    ok(&engine, "ALTER TABLE t2 RENAME TO t4");
+    // Name reuse: the genesis name `t` is free again; a fresh table
+    // there carries the same genesis id as t4's identity.
+    ok(
+        &engine,
+        "CREATE TABLE t (ts TIMESTAMP, sym SYMBOL, px DOUBLE, n LONG) CLUSTER BY (sym)",
+    );
+    ok(
+        &engine,
+        "INSERT INTO t VALUES ('2026-12-13 10:00:00', 'NEW', 1.5, 7777)",
+    );
+    assert_eq!(value_rows(&engine, "SELECT n FROM t").len(), 1);
+    assert_eq!(value_rows(&engine, "SELECT n FROM t4").len(), 24);
+    drop(engine);
+
+    // Offline audit: every partition of both tables clean, and no
+    // `#table` mismatch anywhere (the #210 failure mode).
+    let reports = esuyo_tsdb::verify_data_dir(&root).expect("verify-data");
+    assert!(!reports.is_empty(), "expected partition reports");
+    for (part, report) in &reports {
+        assert!(
+            report.is_clean(),
+            "partition {part:?} must verify clean after rename chain + recreate: {:?}",
+            report.meta_issues
+        );
+        assert!(
+            !report.meta_issues.iter().any(|i| i.contains("#table id")),
+            "no #table issue may remain on {part:?}: {:?}",
+            report.meta_issues
+        );
+    }
+    eprintln!(
+        "rename-verify cases examined: N={} partitions",
+        reports.len()
+    );
+    assert!(
+        reports.len() >= 3,
+        "expected >= 3 partitions, got {}",
+        reports.len()
+    );
+
+    // Both tables reopen with their own rows (no conflation).
+    let engine = Engine::open(&root).expect("reopen");
+    assert_eq!(
+        value_rows(&engine, "SELECT n FROM t ORDER BY n"),
+        vec![vec![Value::Long(7777)]]
+    );
+    let t4_rows = value_rows(&engine, "SELECT n FROM t4 ORDER BY n");
+    assert_eq!(t4_rows.len(), 24);
+    assert_eq!(t4_rows[0], vec![Value::Long(0)]);
+    assert_eq!(t4_rows[23], vec![Value::Long(1011)]);
+}

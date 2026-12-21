@@ -3438,6 +3438,9 @@ pub fn backup_data_dir_allow_corrupt(
     // source need not carry its WAL). All of these are definitive
     // damage shapes on a stopped tree; none fires on a healthy one.
     let backup_dict_len = crate::partition::sym_dictionary_len(src);
+    // `#table` identity acceptance is a whole-tree property shared
+    // with `admin verify-data` (see `accepted_table_ids_by_table`).
+    let accepted_by_table = crate::partition::accepted_table_ids_by_table(src);
     {
         let (_len, sym_issues) = crate::partition::sym_dictionary_audit(src);
         pre_corrupt.extend(sym_issues);
@@ -3544,12 +3547,31 @@ pub fn backup_data_dir_allow_corrupt(
             // Genuine column damage in a sealed tree classifies
             // WARN here (consistent descriptor pair) and is then
             // refused by name by the copy's own sidecar verification.
+            let accepted_fallback;
+            let accepted_ids: &[u64] = match meta
+                .part_rel
+                .file_name()
+                .and_then(|n| n.to_str())
+                .and_then(|t| accepted_by_table.get(t))
+            {
+                Some(ids) => ids,
+                None => {
+                    let table = meta
+                        .part_rel
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("");
+                    accepted_fallback = vec![crate::types::stable_table_id(table)];
+                    &accepted_fallback
+                }
+            };
             let (meta_issues, _meta_warns) = crate::partition::metadata_issues(
                 &part_root,
                 &storage,
                 &meta.schema,
                 backup_dict_len,
                 cluster_cfg.as_deref(),
+                accepted_ids,
             );
             for issue in meta_issues {
                 let where_ = if meta.rel_dir.is_empty() {

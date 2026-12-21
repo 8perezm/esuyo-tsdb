@@ -912,3 +912,68 @@ fn orphan_checksums_temps_skipped_by_offline_backup_and_swept_at_open() {
     );
     assert!(keep.exists(), "unrelated file swept");
 }
+
+/// Issue #210: a table that was renamed (and survives to backup
+/// time) must pass the offline backup pre-check, restore, verify
+/// clean in the restored tree, and reopen with its rows — the
+/// `#table` identity audit follows the table, not its current name.
+#[test]
+fn offline_backup_after_rename_restores_and_verifies() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let data = tmp.path().join("data");
+    fs::create_dir_all(&data).expect("create data dir");
+    {
+        let engine = Engine::open(&data).expect("open");
+        ok(&engine, CREATE);
+        ok(
+            &engine,
+            "INSERT INTO t VALUES ('2026-12-11 10:00:00', 'A', 1.0, 1), \
+             ('2026-12-11 10:01:00', 'B', 2.0, 2), \
+             ('2026-12-12 10:00:00', 'A', 3.0, 3)",
+        );
+        ok(&engine, "SEAL TABLE t FOR DATE '2026-12-11'");
+        ok(&engine, "COMPRESS TABLE t FOR DATE '2026-12-11'");
+        ok(&engine, "ALTER TABLE t RENAME TO t2");
+    }
+    wait_data_dir_unlocked(&data);
+
+    // verify-data on the renamed source tree is clean.
+    let reports = esuyo_tsdb::verify_data_dir(&data).expect("verify-data");
+    assert!(
+        reports.iter().all(|(_, r)| r.is_clean()),
+        "renamed source must verify clean: {:?}",
+        reports
+            .iter()
+            .flat_map(|(_, r)| r.meta_issues.iter().cloned())
+            .collect::<Vec<_>>()
+    );
+
+    let backup = tmp.path().join("backup");
+    backup_data_dir(&data, &backup).expect("offline backup of renamed table");
+    verify_backup(&backup).expect("verify backup");
+
+    let restored = tmp.path().join("restored");
+    restore_backup(&backup, &restored).expect("restore");
+    let reports = esuyo_tsdb::verify_data_dir(&restored).expect("verify restored");
+    assert!(
+        reports.iter().all(|(_, r)| r.is_clean()),
+        "restored renamed tree must verify clean"
+    );
+
+    let engine = Engine::open(&restored).expect("reopen restored");
+    let got = engine
+        .execute("SELECT qty, sym FROM t2 ORDER BY qty")
+        .expect("select renamed");
+    match got {
+        QueryResult::Rows(rs) => assert_eq!(
+            rs.to_text_rows(),
+            vec![
+                vec![Some("1".into()), Some("A".into())],
+                vec![Some("2".into()), Some("B".into())],
+                vec![Some("3".into()), Some("A".into())],
+            ]
+        ),
+        other => panic!("expected rows, got {other:?}"),
+    }
+    eprintln!("offline-backup-after-rename cases examined: N=1 backup+restore+verify");
+}

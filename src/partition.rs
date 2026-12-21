@@ -3947,12 +3947,13 @@ pub(crate) fn metadata_issues(
     schema: &[ColumnDef],
     dict_len: Option<usize>,
     table_cluster: Option<&str>,
+    accepted_table_ids: &[u64],
 ) -> (Vec<String>, Vec<String>) {
     let mut issues = Vec::new();
     let mut warns = Vec::new();
     attrs_issues(part_root, storage, schema, &mut issues);
     layout_issues(part_root, storage, schema, &mut issues, &mut warns);
-    schema_header_issues(part_root, &mut issues);
+    schema_header_issues(part_root, accepted_table_ids, &mut issues);
     for def in schema.iter().filter(|d| d.ty == ColumnType::Symbol) {
         parted_and_coverage_issues(storage, def, dict_len, &mut issues);
     }
@@ -4368,11 +4369,142 @@ fn layout_issues(
     }
 }
 
-/// `.schema` `#table` header audit: when present it must be the
-/// name-derived stable table id every writer stamps (a flipped digit
-/// silently re-identifies the table). `#version` has no offline
-/// redundancy and is not checked here.
-fn schema_header_issues(part_root: &Path, issues: &mut Vec<String>) {
+/// Parse the `name_epoch` lines of `<root>/.repl_state` (offline,
+/// read-only): table name -> table id recorded for its current
+/// generation (`0` = the name is currently absent). Malformed lines
+/// are ignored, mirroring the loader (`ReplState::load`).
+fn read_name_epoch_table_ids(root: &Path) -> HashMap<String, u64> {
+    let mut out = HashMap::new();
+    let Ok(text) = fs::read_to_string(root.join(".repl_state")) else {
+        return out;
+    };
+    for line in text.lines() {
+        let Some((key, value)) = line.split_once('=') else {
+            continue;
+        };
+        if key.trim() != "name_epoch" {
+            continue;
+        }
+        let mut parts = value.trim_end().split('\t');
+        let (Some(hex_name), Some(_seq), Some(id), None) =
+            (parts.next(), parts.next(), parts.next(), parts.next())
+        else {
+            continue;
+        };
+        if hex_name.len() % 2 != 0 {
+            continue;
+        }
+        let bytes: Option<Vec<u8>> = hex_name
+            .as_bytes()
+            .chunks(2)
+            .map(|chunk| {
+                std::str::from_utf8(chunk)
+                    .ok()
+                    .and_then(|hex| u8::from_str_radix(hex, 16).ok())
+            })
+            .collect();
+        let Some(bytes) = bytes else { continue };
+        let Ok(name) = String::from_utf8(bytes) else {
+            continue;
+        };
+        if let Ok(id) = id.parse::<u64>() {
+            out.insert(name, id);
+        }
+    }
+    out
+}
+
+/// `.schema` `#table` ids the offline audit accepts, per table name.
+///
+/// The `#table` id is the table's *identity*, not a function of its
+/// current name (#210): `stable_table_id` derives it from the name at
+/// CREATE time — the one moment every node can agree without a
+/// registry — and from then on it is carried across renames (the
+/// `RenameTable` record's `table_id`, the durable `name_epoch` map,
+/// snapshot manifests, and the startup heal's split-rename detection
+/// all treat it as the identity that survives a name change). So a
+/// clean `ALTER TABLE t RENAME TO t2` legitimately leaves every
+/// partition stamped with `stable_table_id("t")`, and an audit that
+/// demands the *current* name's id rejects every renamed table
+/// forever.
+///
+/// Accepted ids for a table are therefore:
+/// - the name-derived id of the current name (never renamed, or
+///   renamed back), and
+/// - the identity proven by the tree itself: the `name_epoch` id
+///   recorded for the current name in `.repl_state` when present
+///   (the authoritative offline evidence on a replicated/manual
+///   tree), or — when no epoch line proves otherwise — the single
+///   id every partition of the table agrees on (a standalone tree
+///   carries no epoch proof, so internal consistency is the
+///   evidence; a table-wide consistent id is exactly what a
+///   completed rename leaves behind).
+///
+/// A flipped digit is still caught whenever the tree carries
+/// redundancy against it: with an epoch line present any other id
+/// is flagged, and in an epoch-less tree a partition disagreeing
+/// with its siblings (and with the name-derived id) is flagged.
+/// What no offline audit can distinguish is a *uniformly* rewritten
+/// id in an epoch-less tree from a completed rename — the bytes are
+/// identical — so that shape is accepted, as every legitimately
+/// renamed tree requires. Name reuse after a rename (both the
+/// renamed table and a fresh table under the old name carrying the
+/// same name-derived genesis id) is a legitimate state here; the
+/// replicated consumers that must not conflate the two generations
+/// distinguish them by log position (`name_epoch` seq + stale-record
+/// skip), not by this header.
+pub(crate) fn accepted_table_ids_by_table(root: &Path) -> HashMap<String, Vec<u64>> {
+    let epochs = read_name_epoch_table_ids(root);
+    let mut distinct: HashMap<String, Vec<u64>> = HashMap::new();
+    if let Ok(date_dirs) = fs::read_dir(root) {
+        for date_entry in date_dirs.flatten() {
+            let date_path = date_entry.path();
+            if !date_path.is_dir() {
+                continue;
+            }
+            let Ok(table_dirs) = fs::read_dir(&date_path) else {
+                continue;
+            };
+            for table_entry in table_dirs.flatten() {
+                let part_root = table_entry.path();
+                if !part_root.is_dir() {
+                    continue;
+                }
+                let table = table_entry.file_name().to_string_lossy().into_owned();
+                let entry = distinct.entry(table).or_default();
+                if let Ok(parsed) = crate::types::read_schema_file_full(&part_root.join(".schema"))
+                {
+                    if let Some(id) = parsed.table_id {
+                        if !entry.contains(&id) {
+                            entry.push(id);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let mut out: HashMap<String, Vec<u64>> = HashMap::new();
+    for (table, ids) in distinct {
+        let mut accepted = vec![crate::types::stable_table_id(&table)];
+        if let Some(epoch_id) = epochs.get(&table).copied().filter(|id| *id != 0) {
+            accepted.push(epoch_id);
+        } else if ids.len() == 1 {
+            accepted.push(ids[0]);
+        }
+        accepted.sort_unstable();
+        accepted.dedup();
+        out.insert(table, accepted);
+    }
+    out
+}
+
+/// `.schema` `#table` header audit: when present, the id must be one
+/// of the table's accepted identity ids (see
+/// [`accepted_table_ids_by_table`]) — the current name's derived id,
+/// the `name_epoch`-proven identity, or the table-wide consistent
+/// identity a rename carries. `#version` has no offline redundancy
+/// and is not checked here.
+fn schema_header_issues(part_root: &Path, accepted_table_ids: &[u64], issues: &mut Vec<String>) {
     // Writers terminate every line (and the file) with `\n`; a
     // missing final newline means the tail was cut — the schema
     // reader silently drops the partial last column line.
@@ -4386,10 +4518,10 @@ fn schema_header_issues(part_root: &Path, issues: &mut Vec<String>) {
     };
     if let Ok(parsed) = crate::types::read_schema_file_full(&part_root.join(".schema")) {
         if let Some(id) = parsed.table_id {
-            let want = crate::types::stable_table_id(table);
-            if id != want {
+            if !accepted_table_ids.contains(&id) {
                 issues.push(format!(
-                    ".schema #table id {id} does not match table {table:?} ({want})"
+                    ".schema #table id {id} does not match table {table:?} \
+                     (accepted ids {accepted_table_ids:?})"
                 ));
             }
         }
@@ -5681,6 +5813,9 @@ pub fn verify_data_dir(root: &Path) -> Result<Vec<(PathBuf, PartitionChecksumRep
     // Root symbol dictionary, read once: its length bounds every
     // symbol id below, and its own damage is a root-level issue.
     let (dict_len, mut root_issues) = sym_dictionary_audit(root);
+    // `#table` identity acceptance is a whole-tree property (see
+    // `accepted_table_ids_by_table`): compute it once up front.
+    let accepted_by_table = accepted_table_ids_by_table(root);
     let mut table_schemas: Vec<(String, Vec<ColumnDef>)> = Vec::new();
     let Ok(date_dirs) = fs::read_dir(root) else {
         return Ok(out);
@@ -5718,12 +5853,21 @@ pub fn verify_data_dir(root: &Path) -> Result<Vec<(PathBuf, PartitionChecksumRep
             // Offline-only metadata audit (descriptors + dictionary
             // coverage); see `metadata_issues`.
             let cluster_cfg = read_cluster_config(root, &table_name);
+            let accepted_fallback;
+            let accepted_ids: &[u64] = match accepted_by_table.get(&table_name) {
+                Some(ids) => ids,
+                None => {
+                    accepted_fallback = vec![crate::types::stable_table_id(&table_name)];
+                    &accepted_fallback
+                }
+            };
             let (meta_issues, meta_warns) = metadata_issues(
                 &part_root,
                 &storage,
                 &schema,
                 dict_len,
                 cluster_cfg.as_deref(),
+                accepted_ids,
             );
             report.meta_issues = meta_issues;
             report.meta_warns = meta_warns;
@@ -13435,10 +13579,21 @@ mod tests {
         let dict_orig = b"AAA\nBBB\nCCC\n".to_vec();
         std::fs::write(root.join("sym"), &dict_orig).expect("dict");
         std::fs::write(root.join("t.cluster"), b"sym\n").expect("cluster cfg");
-        let repl_orig = b"mode=manual\nrole=standalone\nterm=1\nnode_id=n1\n\
+        // The `name_epoch` line (`74` = hex for "t") records t's
+        // identity in the epoch map: it is the offline redundancy the
+        // `#table` flip case below is caught against (#210 — the id
+        // follows the table identity, so a bare wrong id in an
+        // epoch-less single-partition tree is indistinguishable from
+        // a completed rename and is accepted there).
+        let repl_orig = format!(
+            "mode=manual\nrole=standalone\nterm=1\nnode_id=n1\n\
 applied_seq=9\nsynced_seq=9\nseal_synced_seq=9\nlast_write_seq=9\nacked_floor=0\n\
-leader=\nneeds_snapshot_seq=0\nneeds_snapshot_reason=\nlineage_id=abc123\n";
-        std::fs::write(root.join(".repl_state"), repl_orig).expect("repl state");
+leader=\nneeds_snapshot_seq=0\nneeds_snapshot_reason=\nlineage_id=abc123\n\
+name_epoch=74\t9\t{}\n",
+            crate::types::stable_table_id("t")
+        )
+        .into_bytes();
+        std::fs::write(root.join(".repl_state"), &repl_orig).expect("repl state");
         // .attrs: sorted ts = 0 (truthful), cluster sym.
         let attrs_with = |sorted_ts: bool, cluster: Option<&str>| {
             let mut flags = BTreeMap::new();
@@ -13613,7 +13768,7 @@ leader=\nneeds_snapshot_seq=0\nneeds_snapshot_reason=\nlineage_id=abc123\n";
         std::fs::write(root.join(".repl_state"), &repl_bad_num).expect("repl");
         check("repl unparseable applied_seq", "is not a number");
         n += 1;
-        std::fs::write(root.join(".repl_state"), repl_orig).expect("repl restore");
+        std::fs::write(root.join(".repl_state"), &repl_orig).expect("repl restore");
         let ahead = repl_state_issues(&root, Some(9))
             .into_iter()
             .any(|i| i.contains("ahead of the retained"));
@@ -13629,7 +13784,7 @@ leader=\nneeds_snapshot_seq=0\nneeds_snapshot_reason=\nlineage_id=abc123\n";
             "applied ahead of WAL must flag: {issues:?}"
         );
         n += 1;
-        std::fs::write(root.join(".repl_state"), repl_orig).expect("repl restore");
+        std::fs::write(root.join(".repl_state"), &repl_orig).expect("repl restore");
         // --- .schema #table header ---
         let schema_orig = std::fs::read(part.join(".schema")).expect("schema bytes");
         let want_id = crate::types::stable_table_id("t");
@@ -13668,7 +13823,7 @@ leader=\nneeds_snapshot_seq=0\nneeds_snapshot_reason=\nlineage_id=abc123\n";
         std::fs::write(root.join(".repl_state"), &repl_spliced).expect("repl splice");
         check("repl spliced key", "malformed key");
         n += 1;
-        std::fs::write(root.join(".repl_state"), repl_orig).expect("repl restore");
+        std::fs::write(root.join(".repl_state"), &repl_orig).expect("repl restore");
 
         // Restored tree verifies clean again.
         let reports = verify_data_dir(&root).expect("verify restored");
@@ -13679,6 +13834,145 @@ leader=\nneeds_snapshot_seq=0\nneeds_snapshot_reason=\nlineage_id=abc123\n";
         );
         eprintln!("verify_data_dir metadata-audit cases examined: N={n}");
         assert!(n >= 18, "expected at least 18 metadata cases, got {n}");
+    }
+
+    /// Issue #210: the `.schema` `#table` id is the table's identity,
+    /// carried across renames — a cleanly renamed table (or chain
+    /// a->b->c) keeps the genesis id and must verify clean, a fresh
+    /// table reusing the old name shares that genesis id legitimately
+    /// and must also verify clean, while a flipped digit caught
+    /// against redundancy (epoch line, or disagreeing siblings) is
+    /// still flagged.
+    #[test]
+    fn verify_table_id_audit_accepts_renamed_identity() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().to_path_buf();
+        let mk = |name: &str, ty: ColumnType| ColumnDef {
+            name: name.to_string(),
+            ty,
+            id: 0,
+            default: None,
+            typmod: -1,
+        };
+        // No symbol columns: `metadata_issues` then needs no data
+        // files, so crafted `.schema`-only partitions audit clean
+        // apart from the `#table` header under test.
+        let schema = vec![mk("ts", ColumnType::Timestamp), mk("n", ColumnType::Long)];
+        let write_part = |date: &str, table: &str, id: u64| -> PathBuf {
+            let part = root.join(date).join(table);
+            fs::create_dir_all(&part).expect("mkdir");
+            fs::write(
+                part.join(".schema"),
+                crate::types::format_schema_with_header(&schema, id, 1),
+            )
+            .expect("schema");
+            part
+        };
+        let audit = |part: &Path, table: &str, accepted: &HashMap<String, Vec<u64>>| {
+            let ids = accepted.get(table).map(|v| v.as_slice()).unwrap_or(&[]);
+            let (issues, _warns) = metadata_issues(part, part, &schema, None, None, ids);
+            issues
+        };
+        let stable = crate::types::stable_table_id;
+        let mut n = 0usize;
+
+        // Renamed t -> u: every partition still carries t's genesis
+        // id, consistently. No `.repl_state` (standalone shape).
+        let u1 = write_part("2026.01.01", "u", stable("t"));
+        let u2 = write_part("2026.01.02", "u", stable("t"));
+        let accepted = accepted_table_ids_by_table(&root);
+        assert!(
+            accepted["u"].contains(&stable("t")),
+            "renamed identity must be accepted: {:?}",
+            accepted["u"]
+        );
+        for part in [&u1, &u2] {
+            let issues = audit(part, "u", &accepted);
+            assert!(
+                issues.is_empty(),
+                "renamed partition must audit clean: {issues:?}"
+            );
+            n += 1;
+        }
+        // Name reuse: a fresh table under the old name `t` carries the
+        // same genesis id. Both tables verify clean (replicated
+        // consumers tell the generations apart by log position).
+        let t1 = write_part("2026.01.03", "t", stable("t"));
+        let accepted = accepted_table_ids_by_table(&root);
+        let issues = audit(&t1, "t", &accepted);
+        assert!(
+            issues.is_empty(),
+            "recreated-name table must audit clean: {issues:?}"
+        );
+        n += 1;
+        // Rename chain shape a -> b -> c: c carries a's genesis id.
+        let c1 = write_part("2026.01.04", "c", stable("a"));
+        let accepted = accepted_table_ids_by_table(&root);
+        let issues = audit(&c1, "c", &accepted);
+        assert!(
+            issues.is_empty(),
+            "chain-renamed partition must audit clean: {issues:?}"
+        );
+        n += 1;
+        // Flipped digit in ONE partition of u (epoch-less): the
+        // siblings disagree and the flip matches neither the
+        // name-derived id nor the consistent sibling id.
+        let u3 = write_part("2026.01.05", "u", stable("t") + 1);
+        let accepted = accepted_table_ids_by_table(&root);
+        let issues = audit(&u3, "u", &accepted);
+        assert!(
+            issues.iter().any(|i| i.contains("#table id")),
+            "flipped partition must be flagged: {issues:?}"
+        );
+        n += 1;
+        fs::remove_dir_all(&u3).expect("remove flipped partition");
+        // Epoch-proven identity: with a `name_epoch` line for u
+        // recording t's id, a single partition carrying a flipped id
+        // is flagged even though it is the table's only partition
+        // (`75` = hex for "u`). Exercised on a fresh tree.
+        let dir2 = tempfile::tempdir().expect("tempdir");
+        let root2 = dir2.path().to_path_buf();
+        let part2 = root2.join("2026.01.01").join("u");
+        fs::create_dir_all(&part2).expect("mkdir2");
+        fs::write(
+            part2.join(".schema"),
+            crate::types::format_schema_with_header(&schema, stable("t") + 1, 1),
+        )
+        .expect("schema2");
+        fs::write(
+            root2.join(".repl_state"),
+            format!(
+                "mode=manual\nrole=standalone\nterm=1\nnode_id=n1\napplied_seq=9\nsynced_seq=9\n\
+seal_synced_seq=9\nlast_write_seq=9\nacked_floor=0\nleader=\nneeds_snapshot_seq=0\n\
+needs_snapshot_reason=\nname_epoch=75\t9\t{}\n",
+                stable("t")
+            ),
+        )
+        .expect("repl state2");
+        let accepted2 = accepted_table_ids_by_table(&root2);
+        let ids2 = accepted2.get("u").map(|v| v.as_slice()).unwrap_or(&[]);
+        let (issues, _warns) = metadata_issues(&part2, &part2, &schema, None, None, ids2);
+        assert!(
+            issues.iter().any(|i| i.contains("#table id")),
+            "epoch-contradicting flip must be flagged: {issues:?}"
+        );
+        n += 1;
+        // The epoch-proven id itself audits clean.
+        fs::write(
+            part2.join(".schema"),
+            crate::types::format_schema_with_header(&schema, stable("t"), 1),
+        )
+        .expect("schema2 restore");
+        let accepted2 = accepted_table_ids_by_table(&root2);
+        let ids2 = accepted2.get("u").map(|v| v.as_slice()).unwrap_or(&[]);
+        let (issues, _warns) = metadata_issues(&part2, &part2, &schema, None, None, ids2);
+        assert!(
+            issues.is_empty(),
+            "epoch-proven id must audit clean: {issues:?}"
+        );
+        n += 1;
+        eprintln!("verify #table renamed-identity cases examined: N={n}");
+        assert!(n >= 7, "expected at least 7 cases, got {n}");
     }
 
     /// Regression (issue #187): `ALTER TABLE ... DROP COLUMN`
