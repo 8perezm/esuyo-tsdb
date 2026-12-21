@@ -5770,6 +5770,7 @@ pub(crate) fn recover_alter_and_rename_journals(root: &Path, db: &Database) -> R
 
 /// One partition's on-disk schema state for the startup heal scan.
 struct HealPartState {
+    date: Date,
     parsed: Option<ParsedSchema>,
     marker_txid: Option<u64>,
 }
@@ -5777,7 +5778,7 @@ struct HealPartState {
 fn heal_partition_states(root: &Path, table: &str) -> Vec<HealPartState> {
     scan_partitions(root, table)
         .into_iter()
-        .map(|(_, part_root)| {
+        .map(|(date, part_root)| {
             let parsed = read_schema_file_full(&part_root.join(".schema")).ok();
             let marker_txid =
                 fs::read_to_string(resolve_storage_dir(&part_root).join(".alter-complete"))
@@ -5789,6 +5790,7 @@ fn heal_partition_states(root: &Path, table: &str) -> Vec<HealPartState> {
                         })
                     });
             HealPartState {
+                date,
                 parsed,
                 marker_txid,
             }
@@ -5801,6 +5803,45 @@ fn heal_versions(states: &[HealPartState]) -> std::collections::BTreeSet<u64> {
         .iter()
         .filter_map(|s| s.parsed.as_ref().map(|p| p.version))
         .collect()
+}
+
+/// #211: the loud refusal for a table whose partitions sit at mixed
+/// schema versions with no surviving WAL record to roll them forward.
+/// Names the table, every partition's version, why the heal cannot
+/// prove the roll-forward (`wal_detail`), and the operator action.
+/// This path only READS partition `.schema` files; it never deletes
+/// or rewrites data.
+fn mixed_schema_error(table: &str, states: &[HealPartState], wal_detail: &str) -> Error {
+    let versions: Vec<u64> = heal_versions(states).into_iter().collect();
+    let detail: Vec<String> = states
+        .iter()
+        .map(|s| match &s.parsed {
+            Some(p) => format!("{}@v{}", s.date, p.version),
+            None => format!("{}@v?", s.date),
+        })
+        .collect();
+    Error::CorruptLog(format!(
+        "table {table:?} has partitions at mixed schema versions {versions:?} ({}) \
+         with no WAL ALTER_TABLE record left to roll forward in the local WAL \
+         ({wal_detail}); refusing to open a half-broken tree — restore this data \
+         directory from an offline backup (#211/#205)",
+        detail.join(", ")
+    ))
+}
+
+/// Fail loudly if any table's partitions are at more than one schema
+/// version. A completed ALTER publishes every partition to the final
+/// version, so a uniform tree (fresh, or ALTER long checkpointed and
+/// its WAL truncated away) never trips this; only a tree whose heal
+/// cannot be proven does.
+fn fail_if_mixed_versions(root: &Path, tables: &[String], wal_detail: &str) -> Result<()> {
+    for table in tables {
+        let states = heal_partition_states(root, table);
+        if heal_versions(&states).len() > 1 {
+            return Err(mixed_schema_error(table, &states, wal_detail));
+        }
+    }
+    Ok(())
 }
 
 /// Startup roll-forward for a replicated ALTER (or table RENAME) that
@@ -5835,6 +5876,14 @@ fn heal_versions(states: &[HealPartState]) -> std::collections::BTreeSet<u64> {
 /// instead of letting the replay-time both-names branch delete the
 /// not-yet-renamed partitions and their rows.
 ///
+/// #211: a still-mixed table whose roll-forward cannot be proven —
+/// empty/absent WAL, WAL truncated before the ALTER record, or a WAL
+/// from another data directory — fails open loudly with `CorruptLog`
+/// naming the table, each partition's version, the missing record,
+/// and the restore-from-backup action. A completed ALTER publishes
+/// every partition to one version, so uniform trees (fresh, or ALTER
+/// long checkpointed with its WAL compacted away) never trip it.
+///
 /// The scan is gated on the cheap on-disk signals above: a clean
 /// tree (one version per table, no live marker, no split rename)
 /// pays only the per-partition `.schema`/marker reads every open
@@ -5847,12 +5896,11 @@ pub(crate) fn heal_interrupted_alter_from_wal(engine: &crate::Engine) -> Result<
     let Backend::Disk { db } = engine.backend() else {
         return Ok(());
     };
-    let Some(state) = engine.replication() else {
+    // A read-only open serves another process's live tree: the writer
+    // owns this heal/refusal, and a reader must not write anywhere.
+    if db.is_read_only() {
         return Ok(());
-    };
-    let Some(wal) = state.wal() else {
-        return Ok(());
-    };
+    }
     let root = db.root().to_path_buf();
     let tables = db.tables().unwrap_or_default();
 
@@ -5887,10 +5935,37 @@ pub(crate) fn heal_interrupted_alter_from_wal(engine: &crate::Engine) -> Result<
     if !any_mixed && !any_marker && !split_rename {
         return Ok(());
     }
+    // #211: from here on the roll-forward must be PROVEN from a WAL
+    // record. Every path that lacks one — no replication/WAL attached
+    // (pure standalone: the `.tx` journal heal in `Database::open`
+    // already ran, so anything still mixed has no proof), an
+    // empty/absent WAL, or a WAL truncated before (or belonging to
+    // another data directory than) the ALTER record — fails loudly
+    // instead of opening half-broken. Marker-only and split-rename
+    // gates without mixed versions keep their existing behaviour:
+    // an `.alter-complete` marker rides along in its generation
+    // forever, and a completed rename + name reuse legitimately
+    // leaves two tables sharing a name-derived `#table` id, so
+    // neither alone proves a broken tree.
+    let Some(state) = engine.replication() else {
+        return fail_if_mixed_versions(
+            &root,
+            &tables,
+            "standalone mode has no WAL and no surviving .tx ALTER journal \
+             healed this tree",
+        );
+    };
+    let Some(wal) = state.wal() else {
+        return fail_if_mixed_versions(&root, &tables, "no local WAL is attached");
+    };
     let first = wal.first_seq();
     let last = wal.last_seq();
     if last == 0 || last < first {
-        return Ok(());
+        return fail_if_mixed_versions(
+            &root,
+            &tables,
+            &format!("local WAL is empty/absent (first_seq={first}, last_seq={last})"),
+        );
     }
     let start = if any_mixed || split_rename {
         first
@@ -5898,7 +5973,11 @@ pub(crate) fn heal_interrupted_alter_from_wal(engine: &crate::Engine) -> Result<
         state.applied_seq().saturating_add(1).max(first)
     };
     if start > last {
-        return Ok(());
+        return fail_if_mixed_versions(
+            &root,
+            &tables,
+            "no unapplied WAL records remain after the applied seq",
+        );
     }
     // Collect the schema-change records in the scan range (descending
     // into statement Batches), in log order.
@@ -6061,20 +6140,21 @@ pub(crate) fn heal_interrupted_alter_from_wal(engine: &crate::Engine) -> Result<
             _ => {}
         }
     }
-    // Anything still mixed/split after the roll-forward has no
-    // surviving log record to heal from (compacted away): fail loudly
-    // at open rather than lose rows silently during replay.
-    for table in &tables {
-        let states = heal_partition_states(&root, table);
-        if heal_versions(&states).len() > 1 {
-            return Err(Error::CorruptLog(format!(
-                "table {table:?} has partitions at mixed schema versions {:?} \
-                 with no WAL ALTER_TABLE record left to roll forward (#205)",
-                heal_versions(&states)
-            )));
-        }
-    }
-    Ok(())
+    // Anything still mixed after the roll-forward has no usable
+    // surviving log record to heal from (compacted away, truncated
+    // before the ALTER record, or a WAL that belongs to another data
+    // directory): fail loudly at open rather than lose rows silently
+    // during replay (#205, wording/detail per #211).
+    fail_if_mixed_versions(
+        &root,
+        &tables,
+        &format!(
+            "scanned seq {start}..={last} and found no usable ALTER_TABLE record \
+             for this table at this version; the record may have been compacted \
+             away, truncated before the ALTER record, or this WAL may belong to \
+             another data directory"
+        ),
+    )
 }
 
 // ---------------------------------------------------------------------------

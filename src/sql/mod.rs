@@ -582,6 +582,11 @@ impl Engine {
             engine.init_replication()?;
         } else {
             engine.recover_txdml_journals()?;
+            // #211: `Database::open` already ran the `.tx` ALTER
+            // journal roll-forward; any table still at mixed schema
+            // versions has no proof of a completed roll-forward and
+            // must refuse loudly instead of opening half-broken.
+            crate::schema_alter::heal_interrupted_alter_from_wal(&engine)?;
         }
         // Auto-vacuum sweep (DELETE design §9.6): reclaim partitions
         // whose tombstone waste clears the configured thresholds.
