@@ -4,6 +4,8 @@ This document covers the operability surface of `esuyo-server` and
 `esuyo-gateway`: the optional HTTP `/health` / `/ready` / `/metrics`
 endpoint, and offline backup/restore of a data directory.
 
+To identify a build, read either binary's `--version` output (also in its startup log line and in `admin status`): `X.Y.Z` is the semantic version, a `+<short sha>` suffix means the build is that many commits past the `X.Y.0` release tag, and `-dirty` means the tracked tree had uncommitted changes at build time.
+
 ## 1. Health, readiness and metrics endpoint
 
 Both binaries accept:
@@ -178,7 +180,46 @@ backup — it runs to completion on the server; treat client kill as
 written with tightened permissions (`0700` directories, `0600`
 files) regardless of the server umask, because a backup is a full
 data copy. Concurrent backups to the *same* destination are
-serialised: exactly one succeeds and the destination stays valid.
+exclusive: the first backup holds the destination (in-process and,
+via a sibling `.<dest-name>.backup-lock` file next to the
+destination, across processes); every other attempt is refused
+immediately with a clear "backup destination … is already in use …
+wait for it to finish or choose a different destination" error and
+writes/deletes nothing, so a failing sibling can never delete a
+completed backup. The lock file is intentionally left behind (it is
+never unlinked: removing a held lock file would let a third backup
+lock a fresh inode concurrently). Both backup paths build into a
+hidden staging sibling (`<dest-parent>/.<dest-name>.staging-<pid>-…`),
+write the manifest there last (after every data file was fsynced),
+verify the staging tree, and only then publish it onto the
+destination with one atomic rename — the manifest *at the
+destination* is the completion marker. Each staging tree first
+gets a small provenance marker file (`.esuyo-backup-in-progress`,
+naming the pid and the exact destination; it is removed before
+the publish rename, so a published backup keeps its usual shape
+and manifest digest). A backup killed mid-run therefore leaves
+the destination absent or empty (never a half-written tree that
+looks like a backup), and the next run to that destination —
+holding the destination lock — sweeps only a staging sibling
+that is positively provenanced: exactly
+`.<dest-name>.staging-<dead-pid>-…` in the destination's parent,
+not a symlink, carrying a valid marker for this destination and
+pid. It then succeeds: no manual deletion is needed. Cleanup
+never infers ownership from a directory's shape, and the
+destination itself is never swept: any pre-existing tree at the
+destination — a complete backup, a manifest-less partial tree
+left by an older direct-write build, an ordinary user
+directory that merely contains a `data/` subdirectory, or a
+directory holding only a `.lock` file — is
+refused as a non-empty target and left byte-identical, with an
+error telling you to remove it yourself if you no longer need
+it. (That one manual delete after an upgrade is the price for
+trees wedged by the old direct-write builds; it is far cheaper
+than ever deleting a user path.) A symlink destination is
+likewise refused as a symlink — never followed, unlinked, or
+replaced. A destination that carries a manifest is a complete
+(or corrupt) backup: verify it, restore from it, or remove it
+yourself.
 In SQL directly:
 
 ```sql
@@ -193,15 +234,22 @@ exactly their published visible row counts. Writers keep running
 during the copy phase; the result is the state at exactly the
 recorded `wal_seq`/term in the manifest — never a torn mix. The
 statement returns one row `(dest, wal_seq, term, files, bytes,
-source_corrupt)`: the last column is empty for a clean source and
-carries a visible `source_corrupt:<count>:<files>` marker on an
-`ALLOW CORRUPT` backup (the `admin backup --online` success line
-prints the same marker).
+source_corrupt, manifest_sha256)`: `source_corrupt` is empty for a
+clean source and carries a visible `source_corrupt:<count>:<files>`
+marker on an `ALLOW CORRUPT` backup (the `admin backup --online`
+success line prints the same marker). `manifest_sha256` is the
+SHA-256 of the manifest file bytes: pin it outside the backup
+directory (monitoring, ticket, printed log) — it is the anchor a
+later `admin verify` output can be compared against.
 `--rate-limit-mb-s` throttles the copy (MiB/s, server-side). Progress
 is reported by the library API (`OnlineBackupOptions::progress`),
-not streamed over the wire. A backup killed mid-run has no manifest
-(it is renamed in last) and is refused by `verify`/`restore` as
-incomplete; a failed backup removes everything it created.
+not streamed over the wire. A backup killed mid-run publishes
+nothing: the destination stays absent/empty (the manifest is
+written last inside the hidden staging tree and only reaches the
+destination with the final rename), so `verify`/`restore` never
+see a partial backup at the destination and a retry to the same
+destination succeeds without manual cleanup. A failed backup
+removes everything it created (its staging trees).
 
 Library engines need replication state for the cut: every
 `esuyo-server` disk engine has it; a library engine opened without
@@ -212,7 +260,10 @@ Library engines need replication state for the cut: every
 Before copying, both backup paths check every partition's column
 files against its `.checksums` sidecar (§7.3): each recorded file
 must reach its recorded (checkpointed) length with a matching
-prefix CRC32C. Manifest CRCs alone are self-consistent — they are
+prefix CRC32C, and (offline) every column of a partition must hold
+the same number of complete rows, as in §6.3 item 4 — this catches
+a truncated column even when no sidecar exists yet. Manifest CRCs
+alone are self-consistent — they are
 computed from whatever bytes were copied — so without this check a
 damaged source (truncated/zeroed/bit-rotted column file) would be
 backed up silently and even pass `verify --deep`.
@@ -416,9 +467,13 @@ Guarantees:
   untouched — then copies and re-verifies the restored tree
   (`RESTORE files=N bytes=M dest=...`).
 - Both refuse a destination/target that exists and is non-empty
-  (backup destination included), refuse source/destination overlap
+  (backup destination included), refuse a symlink
+  destination/target (checked with `symlink_metadata`, never
+  followed or replaced), refuse source/destination overlap
   (one inside the other), and refuse symlink/special files in the
-  source tree.
+  source tree. A refused non-empty target is left byte-identical;
+  the error names the directory and tells you to remove it
+  yourself if it is an incomplete backup left by an older build.
 - `backup` holds the **source** data-directory lock for the whole
   run and `restore` holds the **target's**, so both refuse —
   exit 1, "… is locked by another process …; stop the running
@@ -426,6 +481,9 @@ Guarantees:
   copying a torn mix of live files. The root `.lock` file is lock
   state, not data: it is never backed up or counted (a directory
   holding only `.lock` still counts as an empty restore target).
+  For a backup destination that tolerance does not apply: any
+  pre-existing entry there, `.lock` included, refuses the backup
+  and is left byte-identical.
 - A failed restore removes everything it created: a target it
   created is deleted outright, and a pre-existing empty target is
   emptied again (including the lock file the restore created), so
@@ -457,15 +515,38 @@ Guarantees:
    plain file I/O; cross-filesystem works too):
    `esuyo-server admin backup /var/lib/esuyo/data /mnt/backups/esuyo-2026-12-13`
 3. Verify independently at any time: `esuyo-server admin verify
-   /mnt/backups/esuyo-2026-12-13` → `VERIFY files=N bytes=M ...`,
-   exit 0. Any CRC/size/manifest mismatch exits 1 naming the file.
+   /mnt/backups/esuyo-2026-12-13` → `VERIFY files=N bytes=M src=…
+   integrity=sha256 manifest_sha256=<hex>`, exit 0. Plain verify
+   checks every file's recorded SHA-256 and the manifest digest
+   (when recorded) in addition to CRC32C, so a content change that
+   also rewrites the recorded CRC32C still fails (`SHA-256 mismatch`
+   / `manifest SHA-256 mismatch`). Any digest/size/manifest mismatch
+   exits 1 naming the file. Compare `manifest_sha256` with the value
+   printed/recorded at backup time: digests stored *inside* the
+   backup directory are unkeyed, so anyone who can rewrite the whole
+   directory can recompute them — the pinned external value is what
+   anchors the backup. Backups taken before per-file SHA-256 existed
+   (v1/v2 manifests) still verify and restore, but print a
+   `VERIFY-LEGACY-CRC-ONLY` notice and `integrity=legacy_crc_only`:
+   for those, integrity rests on CRC32C alone, which detects
+   accidental corruption but not a rewrite that fixes the CRCs.
 4. Restore into a **new, non-existent or empty** directory:
    `esuyo-server admin restore /mnt/backups/esuyo-2026-12-13 /var/lib/esuyo/data-restored`
    A non-empty target is refused unchanged.
 5. Start the server on the restored dir, then sanity-check:
    `/health` and `/ready` (with `--metrics-listen`), a `SELECT
    COUNT(*)` per table, and `SHOW esuyo_status`. Only then point
-   traffic at it and retire the old directory.
+   traffic at it and retire the old directory. A restore of an
+   online/incremental backup reports its position honestly:
+   `admin restore` prints `applied_seq=<wal_seq>` (the backup's cut
+   point) and the restored tree's seeded `.repl_state` carries that
+   applied/synced/last-write sequence, so the node reports
+   `SHOW esuyo_applied_seq` at the backup seq — not 0 — before any
+   further replication (and a follower/seed bootstrapped from it
+   resumes from that base instead of re-pulling the whole log).
+   An offline restore is a faithful copy of the stopped directory
+   (including its own `.repl_state`/WAL), prints `applied_seq=-`,
+   and replay on open advances `applied_seq` from the copied state.
 
 ### Consistency under concurrent writes (verified limits)
 
@@ -512,7 +593,8 @@ Limits, pinned by those tests:
   bootstrap follower promoted to leader continues the sequence;
   Raft mode refuses serial DDL/ingest outright (`0A000`).
 - An interrupted/tampered offline backup is detected by the manifest
-  CRC / per-file size checks; `restore` refuses a corrupt backup and
+  digest / per-file SHA-256 and size checks (legacy manifests: CRC
+  only, reported as such); `restore` refuses a corrupt backup and
   leaves a non-empty target untouched, and removes a partial tree it
   created. A failed snapshot install rolls back to the old root
   (reopening engine + WAL) and a retry succeeds; a corrupt incoming
@@ -580,6 +662,25 @@ do not edit it in place.
 
 ### Raft / replication cautions
 
+Automatic failover timing, at the production defaults: when a leader
+dies, the survivors elect a new leader in about 2 seconds and writes
+resume on it (see `docs/RAFT.md` for the budget breakdown). A leader
+that is frozen or partitioned rather than dead is detected the same
+way — through missed heartbeats — after which the majority elects a
+new leader while the frozen node is unreachable; when it comes back
+it rejoins as a follower and catches up. Through the gateway, leader
+discovery after an election is normally within a poll or two, but if
+a node stops answering status polls altogether (frozen or
+partitioned, rather than dead), that node's poll can take up to
+3 seconds to time out, so discovery of a leader elected mid-round
+can take a few seconds longer; answers from healthy nodes are used
+as soon as they arrive. A client connected directly to a node must
+expect a connection failure, a not-leader error, or a write timeout
+during the election window and reconnect or retry against the new
+leader; a write issued through the gateway during an election is
+retried onto the new leader without client retry (see
+`docs/GATEWAY.md`).
+
 An **offline** backup contains everything in the data dir except
 the `.lock` file, including `.repl_state`, the WAL directory and
 any Raft state files. An **online** backup ships the data tree
@@ -630,22 +731,30 @@ nodes' Raft configuration, never from the backup):
 
 1. Take an online backup from any node of the old cluster (leader or
    follower; verify it without `--allow-corrupt` marks, §2 above).
-2. Restore it into each new node's fresh data dir
-   (`admin restore <backup> <data-dir>`); or restore into just the
-   first node and start the others empty — both converge (step 4).
+2. Restore it into the smallest-id node's fresh data dir
+   (`admin restore <backup> <data-dir>`) and start the other
+   nodes empty — the restored seed heals them by snapshot
+   install (step 4). (Restoring into a larger-id node and
+   starting it is refused: see "Joining an existing Raft
+   cluster from a restored backup" below.)
 3. Start all nodes with the **new** peer set (their usual
-   `--raft-peer` flags / Raft config, e.g. ids 21/22/23). The
+   `--raft-peer` flags / Raft config, e.g. ids 21/22/23). A
    restored node recognizes the restored-backup shape (empty WAL,
    `applied_seq` == the seeded snapshot base, no Raft meta coverage
    yet) and seeds its log base at `wal_seq`: WAL floor reset to
-   `wal_seq`, base log id recorded as purged/snapshot/committed —
-   **and** the configured peer set persisted as its voting
-   membership plus an uncommitted vote for itself in the backup
-   term. (Membership seeding is load-bearing: Openraft treats any
-   node carrying a log id as already initialized, so the normal
-   bootstrap `initialize()` is skipped; without a persisted
-   membership the restored node would be a voteless learner that can
-   never campaign and no leader would ever be elected.)
+   `wal_seq`, base log id recorded as purged/snapshot/committed.
+   **Only the smallest-id restored node** — the designated
+   bootstrap node — additionally persists the configured peer set
+   as its voting membership plus an uncommitted vote for itself in
+   the backup term. (Membership seeding is load-bearing:
+   Openraft treats any node carrying a log id as already
+   initialized, so the normal bootstrap `initialize()` is skipped;
+   without a persisted membership the restored node would be a
+   voteless learner that can never campaign and no leader would
+   ever be elected. A restored node with a larger id therefore
+   cannot bootstrap the cluster by itself: for a new cluster
+   always make the restored seed the smallest-id node, or restore
+   the backup into the smallest-id node's dir.)
 4. The restored node campaigns at `term + 1`, wins over empty peers
    (longer log), and heals followers that cannot match the base by
    snapshot install; new entries append at `wal_seq + 1` everywhere.
@@ -664,10 +773,290 @@ nodes' Raft configuration, never from the backup):
 This seeding runs only for that exact shape — a node that already
 has log history or Raft meta coverage is untouched.
 
+**Joining an existing Raft cluster from a restored backup (new
+node id) is refused at startup.** A backup-restored tree is
+seeded only as a bootstrap on the smallest peer id (above). A
+restored node with a larger raft id refuses to start in Raft
+mode with a clear error naming the supported alternatives, and
+its tree is not modified: measured behaviour showed no safe
+seeding for this case (seeding membership/a self-vote makes the
+node campaign against the live leader and breaks `add-node`
+with `has to forward request to: None, None`; seeding only a
+fabricated log base makes the leader's catch-up-free
+AppendEntries panic the follower and the node never converges —
+in either direction, behind or ahead of the leader). To grow a
+live cluster by one node, start the new node on an **empty**
+data directory with the full peer set including itself and add
+it from the leader (`admin --addr <leader-raft> add-node
+<id>=<raft-addr> --cluster-secret-file <secret>`): snapshot
+install populates it to the leader's exact row prefix (verify
+with row dumps and `admin verify-data` `corrupt=0`). To use a
+backup's contents, bootstrap a *new* cluster from it on the
+smallest-id node (procedure above) — never inject a restored
+tree, behind or ahead, into a live cluster as a seeded member.
+Rebuilding an existing member in place (same id, stopped node,
+restore into its dir) is the separate procedure above.
+
 Do **not** start the restored copy *beside* its still-live original
 as an additional node: it shares node identity/lineage. Replace
 the original node with the restored copy, or give it a fresh
 identity and let it bootstrap empty.
+
+### Recovering a cluster that cannot elect a leader (fenced nodes)
+
+This section covers one specific failure: a Raft cluster in which
+the only nodes that could form a majority are *fenced*, so no
+leader is ever elected and writes are refused. It happens after an
+upgrade when a node was fenced by an older build (see
+[A node whose log no longer matches its state](RAFT.md#a-node-whose-log-no-longer-matches-its-state)):
+the older build recorded the fence but not the commit point the
+current build needs before a fenced node may vote. A fenced node
+with no recorded commit point never votes and never campaigns, so
+an election that needs its vote can never succeed. In a three-node
+cluster the other two nodes still form a majority and elect a
+leader that heals the fenced node — leave such a cluster alone
+and let it heal. The deadlock is specific to clusters where every
+majority needs a legacy-fenced node's vote, above all a two-node
+cluster.
+
+Run every command in this section from the directory in which you
+built the server, and use `./target/release/esuyo-server` — the
+binary produced by the documented release build (see `docs/RAFT.md`)
+— in every command below.
+
+Symptoms:
+
+- No node reports `raft_state=leader` for minutes, and writes
+  fail with "not leader" / "current leader unknown".
+- Either one node's term keeps climbing as it campaigns alone
+  (the other node is the fenced one), or every term stays frozen
+  (every node is fenced, so nobody campaigns).
+
+**Warning — a wrong reset can discard acknowledged data.**
+Resetting a node means losing everything stored only on that
+node. Never reset the node that holds the most committed data,
+and never edit a meta file until you have identified that node
+with `admin status` (procedure A) or verified that every node's
+data is identical (procedure B). If neither check comes out
+clean, stop and contact support rather than editing files.
+
+#### Confirm the diagnosis
+
+1. Stop client writes. Start the nodes if they are not running,
+   and ask each one for its status over its Raft listener (ports
+   as in your usual run commands, see `docs/RAFT.md`):
+
+   ```
+   ./target/release/esuyo-server admin --addr 127.0.0.1:26433 --cluster-secret-file secret.txt status
+   ./target/release/esuyo-server admin --addr 127.0.0.1:26533 --cluster-secret-file secret.txt status
+   ```
+
+   Confirm that no node reports `raft_state=leader`, and record
+   each node's `applied_seq`, `last_log_index` and `wal_last_seq`.
+   Those three numbers decide which procedure below applies.
+2. Stop every node and confirm the processes are gone. The fence
+   lives in the sibling meta file next to each data directory
+   (`<data-dir>.raft_meta.json`, outside the data directory):
+
+   ```
+   grep -o '"fenced":[^,]*' node1.raft_meta.json
+   grep -o '"fenced":[^,]*' node2.raft_meta.json
+   ```
+
+   The diagnosis is confirmed when the node(s) whose vote the
+   election needs show `"fenced":true` and the file carries no
+   `"fenced_committed"` entry with a value (the older build
+   wrote none). If a node shows `"fenced":false`, it is not
+   fenced and this procedure does not apply to it.
+
+#### Procedure A — the keeper node still has its log
+
+Use this when at least one node reports `wal_last_seq` above 0
+(its log survived). Do not use this procedure when every node
+reports `wal_last_seq=0`; use procedure B instead. That node is
+the keeper: work out which one
+from the status output above — the highest `applied_seq`, then
+the highest `last_log_index`. In a two-node cluster this is the
+node whose log contains every acknowledged write; the other
+node's copies are rebuilt from it. If the two nodes tie on both
+numbers, either can be the keeper (the step-5 checks below
+confirm the result either way); pick the smaller node id.
+
+1. With every node stopped, take an offline backup of **every**
+   node (§2 runbook), not only of the keeper, so that a wrong
+   keeper choice can still be undone. For a two-node example:
+
+   ```
+   ./target/release/esuyo-server admin backup node1 backup-node1
+   ./target/release/esuyo-server admin backup node2 backup-node2
+   ```
+
+   (In a larger cluster, back up each node's data directory the
+   same way.) A backup covers that node's data directory —
+   including `.repl_state` and the WAL inside it — but **not**
+   the sibling Raft meta file next to it,
+   `<data-dir>.raft_meta.json` (for example,
+   `node1.raft_meta.json` beside the `node1` data directory).
+   Copy that file too, before you edit or delete anything, for
+   every node:
+
+   ```
+   cp node1.raft_meta.json node1.raft_meta.json.before-recovery
+   cp node2.raft_meta.json node2.raft_meta.json.before-recovery
+   ```
+
+   Keep the backups and the meta copies until the cluster is
+   verified below.
+
+   **If verification fails, or you picked the wrong keeper:**
+   stop writes and every node, then restore from the backups
+   (§2): restore each backup into a fresh, empty directory,
+   put the saved meta file back beside the restored directory
+   under the name that directory implies, and start the
+   restored nodes **instead of** the originals — never start a
+   restored copy beside a live original. For the example above:
+
+   ```
+   ./target/release/esuyo-server admin restore backup-node1 node1-restored
+   ./target/release/esuyo-server admin restore backup-node2 node2-restored
+   cp node1.raft_meta.json.before-recovery node1-restored.raft_meta.json
+   cp node2.raft_meta.json.before-recovery node2-restored.raft_meta.json
+   ```
+
+   Then start each restored node with its usual flags (with
+   `--data-dir` pointing at its restored directory) and stop
+   and contact support if the restored cluster does not match
+   the status numbers and counts recorded during the diagnosis.
+2. Reset each non-keeper node: delete its data directory **and**
+   its sibling meta file, so it starts again empty and unfenced.
+   Before running these deletions, confirm again from the status
+   numbers that the node you are about to reset is not the
+   keeper: if the node you reset holds acknowledged entries
+   that the keeper lacks, those acknowledged entries — and the
+   only copy of that acknowledged data and log — are lost for
+   good. For node2, with node1 as keeper:
+
+   ```
+   rm -rf node2
+   rm node2.raft_meta.json
+   ```
+
+   Check the paths twice before running this: everything under
+   them is discarded. Writes that were never acknowledged and
+   existed only on a reset node are lost; acknowledged writes
+   are not, because the keeper's log holds them (that is what
+   the status check in step 1 of the diagnosis established).
+3. With every node still stopped, clear the fence on the keeper
+   only, leaving its data, WAL and the rest of the meta file
+   untouched:
+
+   ```
+   sed -i 's/"fenced":true/"fenced":false/' node1.raft_meta.json
+   ```
+
+4. Start the keeper first, then the reset nodes, each with its
+   usual flags. The keeper campaigns, the empty nodes vote for
+   the longer log and catch up by log replication or snapshot.
+5. Verify before resuming writes: `admin status` (commands
+   above) shows exactly one `raft_state=leader`; issue one probe
+   write on the leader; then, on every node, confirm the row
+   counts and a checksum agree, and that `applied_seq` has
+   caught up to the leader's. A freshly restarted node can
+   briefly show fewer rows while its log replays — judge it by
+   its caught-up `applied_seq`, not by the first count you see.
+   Compare, per table, on each node:
+
+   ```sql
+   SELECT COUNT(*), SUM(id) FROM your_table;
+   ```
+
+   (Use a column that exists in your table; the point is that
+   the same query returns the same result on every node.)
+
+Clearing the fence on the keeper alone is **not** enough: a
+keeper that stays fenced never campaigns, and a fenced peer
+never votes for it. Either reset the peer as in step 2 or clear
+its fence too — then verify as in step 5 either way. If no
+leader appears within about 30 seconds, or
+the counts disagree after catch-up, stop writes and contact
+support. Do not then reset the keeper: it is the copy the
+recovery depends on.
+
+#### Procedure B — every node's log was reset (`applied_seq` and `wal_last_seq` are 0 everywhere)
+
+Use this when the diagnosis numbers show `applied_seq=0`,
+`wal_last_seq=0` and `last_log_index=0` on **every** node: each
+node's log was discarded when it was fenced (the discarded
+segments were copied to `<wal>/damaged-<unix seconds>/` —
+preserve that directory until recovery is verified). There is
+no log left to elect on or to rebuild a wiped node from, but
+each data directory still holds its rows.
+
+1. While the fenced nodes are running, compare every table on
+   every node with the same count/checksum query as in
+   procedure A step 5. Continue **only if every result is
+   identical on every node**. If any table differs, stop and
+   contact support: do not clear any fence, because electing
+   either node could then lose rows only the other one holds,
+   and neither log can recreate them.
+2. Stop every node, confirm the processes are gone, and take an
+   offline backup of each data directory (§2 runbook):
+
+   ```
+   ./target/release/esuyo-server admin backup node1 backup-node1
+   ./target/release/esuyo-server admin backup node2 backup-node2
+   ```
+
+   As in procedure A step 1, each backup covers that node's
+   data directory but **not** its sibling Raft meta file
+   (`<data-dir>.raft_meta.json`, for example
+   `node1.raft_meta.json`), so copy that file for every node
+   before editing anything:
+
+   ```
+   cp node1.raft_meta.json node1.raft_meta.json.before-recovery
+   cp node2.raft_meta.json node2.raft_meta.json.before-recovery
+   ```
+
+   **If verification fails:** stop writes and every node, then
+   follow the restore in procedure A step 1
+   (`./target/release/esuyo-server admin restore` each backup
+   into a fresh, empty directory, put the saved
+   meta file back beside its restored directory, and start the
+   restored nodes instead of the originals — never beside a
+   live original), and contact support if the restored cluster
+   does not match the diagnosis.
+3. With every node still stopped, clear the fence in **every**
+   node's meta file:
+
+   ```
+   sed -i 's/"fenced":true/"fenced":false/' node1.raft_meta.json
+   sed -i 's/"fenced":true/"fenced":false/' node2.raft_meta.json
+   ```
+
+   Do not delete any data directory in this procedure.
+4. Start every node. An election can now happen; the elected
+   leader keeps its data directory's rows and the followers keep
+   theirs (verified identical in step 1).
+5. Verify as in procedure A step 5: one leader in `admin
+   status`, one probe write on the leader, and identical
+   counts/checksums with caught-up `applied_seq` on every node.
+
+#### When to contact support instead
+
+Stop and contact support, without editing meta files or
+deleting data directories, when any of these holds:
+
+- the status numbers do not match either procedure (for
+  example, the highest `applied_seq` is tied but the nodes'
+  row counts or checksums differ);
+- in procedure B, any table's count or checksum differs
+  between nodes;
+- no leader is elected within about 30 seconds of following
+  the procedure, or a probe write is not applied identically
+  by every node;
+- a node fails to start, or reports errors about its log,
+  WAL or meta file.
 
 ## 3. How online backup stays consistent
 
@@ -692,10 +1081,22 @@ guard held), is paceable (`--rate-limit-mb-s`) and cancellable, and
 the shipped bytes are re-CRC'd (and SHA-256'd) into a v3 manifest
 recording `wal_seq`/`term`, the WAL lineage id and base record
 CRC, and per-table logical stats. The manifest is
-renamed in last, so an interrupted backup is detectably incomplete
-rather than silently wrong. Orphan staging trees left by a killed
-backup (`<dest-parent>/.<name>.staging-<pid>-…`) are swept on the
-next backup when their pid is dead. The offline path is unchanged and
+renamed in last (inside the hidden staging tree), so an
+interrupted backup is detectably incomplete rather than silently
+wrong, and the destination itself is only ever replaced by the
+single publish rename of a verified tree. Orphan staging trees
+left by a killed backup (`<dest-parent>/.<name>.staging-<pid>-…`,
+both the snapshot-capture and the publish staging trees) are
+swept on the next backup to that destination only when their pid
+is dead and they carry the provenance marker this build writes
+first into every staging tree; anything else in the parent —
+including a hidden directory that merely has a staging-like
+name — is left untouched. The destination itself is never
+swept or deleted: a pre-existing tree there (complete backup,
+legacy manifest-less partial, or user data) is refused
+byte-identical, and a symlink destination is refused as a
+symlink. The offline
+path is unchanged and
 still requires a stopped directory (data-dir lock enforced);
 restore/verify accept v1 (offline), v2 and v3
 (online/incremental) manifests.
@@ -867,6 +1268,22 @@ MALLOC_ARENA_MAX=0   esuyo-server ...   # glibc default/unlimited (the shipped b
 `malloc_trim(0)` reclaims only a small part of the retained heap and
 is not a substitute for the cap.
 
+**Operator memory ceilings.** `--query-memory-limit-bytes` and
+`--result-memory-limit-bytes` set per-session safety ceilings, not
+just defaults: when the operator value is positive, a non-superuser
+session may only lower it (a smaller positive value) or reset it to
+the operator value (`RESET` / `SET ... TO DEFAULT`); raising it or
+setting `0` (disabled) fails with SQLSTATE `42501`
+(`permission denied to set parameter "..."`). Superuser sessions are
+unrestricted. The effective current user decides, so
+`SET ROLE <plain>` from a superuser login is gated like a plain
+login until `RESET ROLE`. A startup-packet
+`options=-c esuyo_query_memory_limit=...` value above the operator
+limit is ignored for non-superuser logins. An operator value of `0`
+(no limit) leaves the setting fully client-controlled. The
+process-wide `--total-memory-limit-bytes` budget has no session
+setting and applies to every session regardless.
+
 ## 6. Storage tiers: operations notes
 
 With `--tier <name>=<path>` (repeatable) the server keeps daily
@@ -976,7 +1393,12 @@ survive. In **library mode without a WAL**, `Table::append` alone
 does not fsync column files — acked rows can be lost or torn on
 power loss (torn tails reconcile by length on reopen). Call
 `Table::sync()` (alias of `flush()`) after appends whose survival
-matters; see the crate-level docs in `src/lib.rs`.
+matters; see the crate-level docs in `src/lib.rs`. The SQL
+`Engine` surface defaults the other way: a disk engine opened
+without replication syncs before acking each autocommit write
+(`EngineOptions::sync_on_commit`, default `true`); set it to
+`false` to batch and call `engine.sync()` at your own durability
+points. Replicated/server engines are unaffected (WAL sync).
 
 ### 7.2 Directory fsyncs at publish points
 
@@ -1069,11 +1491,55 @@ Enforcement, in order:
    `unverified` (no sidecar), `missing-file`, `sidecar-corrupt`,
    or `in-memory`. Read-only; modifies nothing.
 4. **`esuyo-server admin verify-data <data-dir>`**: the same check
-   offline over the whole tree, pure read (no lock, no recovery).
-   Exit 0 = clean (sidecar-less partitions report `NO-SIDECAR
-   unverified`), 1 = any mismatch or corrupt sidecar, 2 = usage
-   error. Run it after suspected media errors and before trusting
-   a restored directory.
+   offline over the whole tree, pure read (no lock, no recovery),
+   plus a column-length audit that needs no sidecar: every column
+   of a partition must hold the same number of complete rows. A
+   column file truncated by whole rows or by part of a row, columns
+   that disagree on the row count, a variable-length column whose
+   offset entries and data blob disagree, and a compressed
+   partition whose files disagree with its manifest are all
+   reported as `LENGTH …` lines naming the counts. Beyond the
+   column data it also audits the metadata files the engine relies
+   on when opening a tree — each partition's attribute flags
+   (`.attrs`), its sealed-layout descriptor (`.layout`) and symbol
+   partition index (`<symbol>.parted`), the table's cluster setting
+   (`<table>.cluster`), the replication state file (`.repl_state`),
+   the symbol dictionary (`sym`): it must have no duplicate entries
+   and no torn or unterminated final line, must be readable text,
+   and must contain every symbol id the columns actually use — and
+   the `.schema` table header of each partition. Metadata that
+   disagrees with the column data, cannot be parsed, or was cut
+   short is reported as a `META <partition> <details>` line and
+   counts as corruption. One shape is reported as a `WARN …` line
+   instead and does not affect the exit code: after
+   `ALTER TABLE … DROP COLUMN` (or a column type change), the
+   published layout descriptor still describes the pre-ALTER
+   columns, because ALTER does not rewrite it — the engine loads
+   that shape cleanly, so it is stale by construction, not damage.
+   Files the engine can rebuild from the data itself are not
+   flagged merely for being absent. The same metadata audit, with
+   the same `META`/`WARN` classification, is part of the offline
+   backup pre-check, so a backup is refused (unless run with
+   `--allow-corrupt`) exactly when verify-data would report
+   corruption, and accepted in the `WARN` shape above. The checks are
+   structural cross-checks against the data, not checksums: a
+   same-length rewrite that keeps every cross-check passing (for
+   example different text on a dictionary line) cannot be detected,
+   because the dictionary carries no checksum of its own. Exit 0 =
+   clean, 1 = any mismatch, corrupt sidecar, length problem or
+   metadata problem, 2 = usage
+   error. The summary line reports `partitions=N corrupt=M
+   unprotected=K`; when K is above zero it also prints
+   `K partitions unprotected (no checksum yet)`. Unprotected
+   partitions are raw partitions that have not been checkpointed
+   or sealed yet, so they have no sidecar to compare against:
+   unequal or partial column lengths in them are still caught by
+   the length audit, but same-length damage inside their files
+   cannot be detected until the next checkpoint or seal writes a
+   sidecar (compressed partitions are protected by their container
+   checksums instead and are never counted unprotected). Run it
+   after suspected media errors and before trusting a restored
+   directory.
 
 Torn-tail healing (startup replay only): when WAL overlap
 verification finds a divergently torn append tail above the

@@ -1216,3 +1216,42 @@ fn correlated_interactions() {
     );
     assert_eq!(fval(&rows[0][0]), Some(11.0), "timestamptz asof");
 }
+
+/// A LATERAL shape outside the decorrelation set is refused naming
+/// the alias and subquery (0A000), not the whole LATERAL feature:
+/// equality-correlated laterals keep working (covered above).
+#[test]
+fn lateral_outside_decorrelation_set_refuses_naming_the_shape() {
+    let e = Engine::in_memory();
+    setup(&e);
+    // Outer reference in the projection arithmetic (not an equality
+    // key): decorrelation declines.
+    let err = e
+        .execute(
+            "SELECT t.id, z.v FROM trades t, LATERAL \
+             (SELECT t.qty*10 AS v) z ORDER BY t.id",
+        )
+        .expect_err("non-equality outer projection must refuse");
+    assert!(
+        matches!(&err, Error::Unsupported(m)
+            if m.contains("LATERAL derived table z (")
+                && m.contains("cannot be decorrelated")
+                && m.contains("equality-correlated")),
+        "got {err:?}"
+    );
+    // Grouped LATERAL derived table: also outside the set, named.
+    let err = e
+        .execute(
+            "SELECT t.id, s.c FROM trades t, LATERAL \
+             (SELECT q.sym AS sym, count(*) AS c FROM quotes q \
+              WHERE q.sym = t.sym GROUP BY q.sym) s ORDER BY t.id",
+        )
+        .expect_err("grouped lateral must refuse");
+    assert!(
+        matches!(&err, Error::Unsupported(m)
+            if m.contains("LATERAL derived table s (")
+                && m.contains("GROUP BY")
+                && m.contains("cannot be decorrelated")),
+        "got {err:?}"
+    );
+}

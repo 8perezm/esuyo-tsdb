@@ -3289,6 +3289,9 @@ fn tier_statements_enforce_privileges() {
         &engine,
         "CREATE ROLE admin2 SUPERUSER LOGIN PASSWORD 'Str0ng!Passw0rd'",
     );
+    // Since PostgreSQL 15 semantics (main), a plain role needs CREATE
+    // on schema public to create tables.
+    ok(&engine, "GRANT CREATE ON SCHEMA public TO owner2");
 
     // Bootstrap-owned table on its own date; owner2-owned table on
     // a different date (sole table of that partition).

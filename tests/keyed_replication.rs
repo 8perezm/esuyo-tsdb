@@ -560,7 +560,7 @@ async fn wait_leader(nodes: &[RNode]) -> usize {
     }
 }
 
-fn wait_rows(node: &RNode, sql: &str, want: &[Vec<Value>]) {
+fn wait_rows(nodes: &[RNode], node: &RNode, sql: &str, want: &[Vec<Value>]) {
     let deadline = std::time::Instant::now() + Duration::from_secs(30);
     loop {
         if let Ok(QueryResult::Rows(rs)) = node.engine.execute(sql) {
@@ -570,12 +570,61 @@ fn wait_rows(node: &RNode, sql: &str, want: &[Vec<Value>]) {
         }
         assert!(
             std::time::Instant::now() < deadline,
-            "node {} did not converge for {sql:?}: want {want:?}, diag applied={} status={:?}",
+            "node {} did not converge for {sql:?}: want {want:?}, diag applied={} status={:?}\n{}",
             node.id,
             node.state.applied_seq(),
-            node.state.status_rows()
+            node.state.status_rows(),
+            dump_nodes(nodes)
         );
         std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+/// Best-effort contents/applied/leader dump of every node, for
+/// failure messages only (never on the success path).
+fn dump_nodes(nodes: &[RNode]) -> String {
+    nodes
+        .iter()
+        .map(|n| {
+            let rows = match n.engine.execute("SELECT id, v FROM t ORDER BY id") {
+                Ok(QueryResult::Rows(rs)) => format!("{:?}", rs.rows()),
+                Ok(other) => format!("{other:?}"),
+                Err(e) => format!("error {e}"),
+            };
+            format!(
+                "node{} applied={} leader={} rows={rows}",
+                n.id,
+                n.state.applied_seq(),
+                n.is_leader()
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+async fn leader_now(nodes: &[RNode]) -> Arc<Engine> {
+    let li = wait_leader(nodes).await;
+    Arc::clone(&nodes[li].engine)
+}
+
+/// Execute one write on the CURRENT leader. The leader is
+/// re-resolved before every statement (bounded wait on the real
+/// condition "a leader exists"): under load a follower can miss
+/// heartbeats past the election timeout and the cluster legitimately
+/// elects a new leader mid-test, so holding the first leader's
+/// engine for the whole test would write to a stepped-down node.
+/// Statements are never retried blindly; a failure panics with a
+/// dump of every node's contents.
+async fn rok(nodes: &[RNode], sql: &str) -> QueryResult {
+    let li = wait_leader(nodes).await;
+    let leader = Arc::clone(&nodes[li].engine);
+    match leader.execute(sql) {
+        Ok(r) => r,
+        Err(e) => panic!(
+            "statement failed on leader {}: {sql}\nerror: {e}\n{}",
+            nodes[li].id,
+            dump_nodes(nodes)
+        ),
     }
 }
 
@@ -585,60 +634,66 @@ fn wait_rows(node: &RNode, sql: &str, want: &[Vec<Value>]) {
 #[tokio::test(flavor = "multi_thread")]
 async fn raft_keyed_dml_converges_and_enforces() {
     let mut nodes = raft_cluster(3).await;
-    let li = wait_leader(&nodes).await;
-    let leader = Arc::clone(&nodes[li].engine);
 
-    ok(
-        &leader,
+    rok(
+        &nodes,
         "CREATE TABLE t (ts TIMESTAMP, sym SYMBOL, id LONG PRIMARY KEY, v LONG) CLUSTER BY (sym)",
-    );
-    ok(
-        &leader,
+    )
+    .await;
+    rok(
+        &nodes,
         "INSERT INTO t VALUES ('2026-01-01 10:00:00', 'A', 1, 10), ('2026-01-01 10:01:00', 'B', 2, 20)",
-    );
-    let err = leader
+    )
+    .await;
+    let err = leader_now(&nodes)
+        .await
         .execute("INSERT INTO t VALUES ('2026-01-01 10:02:00', 'A', 1, 99)")
         .expect_err("duplicate on raft leader must error");
     assert!(
         matches!(err, Error::UniqueViolation(_)),
-        "expected UniqueViolation, got {err:?}"
+        "expected UniqueViolation, got {err:?}\n{}",
+        dump_nodes(&nodes)
     );
     // Atomic upsert entry + date roll into a fresh partition.
-    ok(
-        &leader,
+    rok(
+        &nodes,
         "INSERT INTO t VALUES ('2026-01-02 09:00:00', 'A', 1, 11), ('2026-01-02 09:01:00', 'B', 3, 30) \
          ON CONFLICT (id) DO UPDATE SET v = EXCLUDED.v",
-    );
-    ok(&leader, "DELETE FROM t WHERE id = 2");
-    ok(
-        &leader,
+    )
+    .await;
+    rok(&nodes, "DELETE FROM t WHERE id = 2").await;
+    rok(
+        &nodes,
         "INSERT INTO t VALUES ('2026-01-02 09:02:00', 'A', 2, 21)",
-    );
+    )
+    .await;
     // K1 regression (Raft): multi-row DO UPDATE with two conflicts
     // in the 2026-01-02 partition plus one in 2026-01-01 — every
     // conflict must persist on every node.
-    ok(
-        &leader,
+    rok(
+        &nodes,
         "INSERT INTO t VALUES ('2026-01-02 10:00:00', 'A', 1, 101), ('2026-01-02 10:01:00', 'B', 2, 202), ('2026-01-02 10:02:00', 'B', 3, 303) \
          ON CONFLICT (id) DO UPDATE SET v = EXCLUDED.v",
-    );
+    )
+    .await;
 
     // Compare through a projection whose spelling is stable everywhere.
     let sql = "SELECT id, v FROM t ORDER BY id";
     let expected = vec![vec![l(1), l(101)], vec![l(2), l(202)], vec![l(3), l(303)]];
     for node in &nodes {
-        wait_rows(node, sql, &expected);
+        wait_rows(&nodes, node, sql, &expected);
     }
     // Every node (followers included) rejects the duplicate from its
     // replicated index — followers refuse writes as replicas in Raft
     // mode, so assert on the leader again after convergence and on
     // row equality above.
+    let dup = leader_now(&nodes)
+        .await
+        .execute("INSERT INTO t VALUES ('2026-01-03 00:00:00', 'A', 2, 99)");
     assert!(
-        matches!(
-            leader.execute("INSERT INTO t VALUES ('2026-01-03 00:00:00', 'A', 2, 99)"),
-            Err(Error::UniqueViolation(_))
-        ),
-        "leader must still reject duplicates after convergence"
+        matches!(dup, Err(Error::UniqueViolation(_))),
+        "leader must still reject duplicates after convergence, got {dup:?}\n{}",
+        dump_nodes(&nodes)
     );
     nodes.clear();
 }

@@ -645,8 +645,11 @@ The setting applies to text query results and to text/CSV `COPY TO`.
 `SELECT ts::text` uses PostgreSQL's standard six-digit text cast and does
 **not** follow the setting. Binary results and binary `COPY` are fixed at
 microseconds by the wire protocol, so the extra digits cannot be carried
-there. Values are never truncated on storage or at ingest — only in these
-output paths when the setting is left at its default.
+there (they are truncated, not rounded). Precision typmods such as
+`TIMESTAMP(3)` or `TIMESTAMP(9)` are accepted but have no effect:
+storage is always nanoseconds and output follows the rules in this
+section. Values are never truncated on storage or at ingest — only in
+these output paths when the setting is left at its default.
 
 The following PostgreSQL client helpers are available (on disk and
 `:memory:`, and over both the simple and extended protocols):
@@ -820,7 +823,12 @@ PostgreSQL-compatible details and deviations:
   column (the serial default calls the same allocator). Calling it before
   any `nextval` on that sequence errors `55000` ("currval of sequence ...
   is not yet defined in this session"). `setval` deliberately does **not**
-  change `currval`, matching PostgreSQL.
+  change `currval`, matching PostgreSQL. `lastval()` returns the most
+  recent value this session obtained from any sequence and errors
+  `55000` when there is none. `DISCARD ALL` and `DISCARD SEQUENCES`
+  clear this session state, so `currval('...')` and `lastval()` error
+  `55000` afterwards until the next `nextval` (the sequences' values
+  themselves continue where they left off).
 - `setval` defaults to `is_called = true`; pass `false` to make the value
   itself be handed out next. Values outside the sequence's integer width
   error `22003`.
@@ -921,7 +929,10 @@ Key columns may be `BOOLEAN`, `SMALLINT`, `INTEGER`, `BIGINT`/`LONG`,
 `SYMBOL`/`VARCHAR`/`TEXT`, `TIMESTAMP`, `NUMERIC` or `UUID`
 (`REAL`/`DOUBLE` keys are refused with `0A000`: their on-disk NULL
 sentinel is NaN, which cannot take part in a NOT NULL key). The
-constraint is named `{table}_pkey`, as in PostgreSQL.
+constraint is named `{table}_pkey` by default, as in PostgreSQL, or
+by an explicit `CONSTRAINT <name> PRIMARY KEY (...)` declaration;
+the declared name is the one used in error messages and in
+`pg_constraint` / `information_schema.table_constraints`.
 
 **Enforcement.** Duplicate keys fail the whole statement with
 `23505` (`duplicate key value violates unique constraint
@@ -956,7 +967,8 @@ list may instead name exactly the columns of any `CREATE UNIQUE
 INDEX` — that index becomes the arbiter (`DO UPDATE` then updates
 the row matched by the index, the proposed PRIMARY KEY is not
 inserted), on keyed and unkeyed tables alike; `ON CONSTRAINT`
-still accepts only the PRIMARY KEY's `{table}_pkey` name. With no
+accepts the PRIMARY KEY's name (declared or default) and the name
+of any UNIQUE constraint, column-level or table-level. With no
 target, `DO NOTHING` catches conflicts on the PRIMARY KEY *and* on
 every secondary UNIQUE index (rows matching any unique index are
 skipped). With a target, an arbiter-index hit decides the row
@@ -977,10 +989,16 @@ Unqualified column references in `DO UPDATE` mean the existing
 reports inserted and updated rows merged in input order;
 `rows_affected` counts inserted + updated rows (a `DO UPDATE`
 whose `WHERE` is false counts neither). Within one batch,
-`DO NOTHING` keeps the first occurrence and skips later duplicates;
-`DO UPDATE` meeting the same key twice in one batch errors
-(`23505` shape; PostgreSQL words this "cannot affect row a second
-time"). An optional insert alias (`INSERT INTO t AS x …`, or the
+`DO NOTHING` keeps the first occurrence and skips later duplicates.
+For `DO UPDATE`, a repeated arbiter key follows the `WHERE` that
+decides whether the row is updated, as in PostgreSQL: occurrences
+whose `WHERE` does not hold leave the row untouched, so a later
+occurrence of the same key may still update it; once an occurrence
+has updated the row — or the row was inserted by this same
+statement — any later occurrence of that key fails the whole
+statement with `21000` ("ON CONFLICT DO UPDATE command cannot
+affect row a second time"), whatever its own `WHERE` says. An
+optional insert alias (`INSERT INTO t AS x …`, or the
 bare form `INSERT INTO t x …`) qualifies target references in the
 `DO UPDATE` clause, its `WHERE`, and `RETURNING`.
 
@@ -1325,6 +1343,17 @@ measure real bytes: `pg_relation_size('<index>')` (sidecar /
 `.gidx` bytes), `pg_indexes_size('<table>')`, `pg_table_size`
 and `pg_total_relation_size('<table>')` (partition-directory
 bytes, folded at plan time for literal arguments).
+
+Catalog object OIDs (`pg_class.oid`, `pg_index.indexrelid`,
+`pg_constraint.oid`) are derived deterministically from the
+object's identity (schema, name and columns), so the same schema
+reports the same OIDs on every node, after restart and after
+backup/restore, and no two objects share an OID. Two consequences
+of the identity derivation differ from PostgreSQL: renaming a
+table or index changes its OID (PostgreSQL keeps it), and
+dropping an index and recreating it with the same definition
+restores the same OID (PostgreSQL allocates a new one). Do not
+persist catalog OIDs across renames.
 
 ## Materialized views: CREATE / REFRESH / DROP
 
@@ -2044,7 +2073,17 @@ Standard `OVER (PARTITION BY ... ORDER BY ...)` with `row_number()`,
 `lag(x[, offset[, default]])`, `lead(...)`, `first_value(x)`,
 `last_value(x)`, `nth_value(x, n)`, and `sum`/`avg`/`min`/`max`/
 `count`/`stddev_samp`/`stddev_pop`/`var_samp`/`var_pop`/`median` over a
-frame (`stddev` and `variance` are aliases of the sample forms).
+frame (`stddev` and `variance` are aliases of the sample forms). The
+two-argument aggregates `corr(y, x)`, `covar_pop(y, x)`,
+`covar_samp(y, x)` and the `regr_*` family also work as window
+functions (first argument Y, second X, as in the scalar forms). The
+esuyo-extension aggregates `first(x)` and `last(x)` read the frame's
+first/last row exactly like `first_value`/`last_value` (PostgreSQL has
+no such functions). A window function inside an aggregate argument,
+and nested aggregates, refuse with PostgreSQL's `42803` ("aggregate
+function calls cannot contain window function calls" / "aggregate
+function calls cannot be nested"); window functions still cannot be
+combined with `GROUP BY` in the same SELECT (see below).
 `percent_rank` is `(rank-1)/(partition_rows-1)` (0 for a one-row
 partition), `cume_dist` is `(rows preceding or peer)/partition_rows`,
 `ntile(n)` splits the partition into `n` buckets as equal as possible
@@ -2056,8 +2095,11 @@ ignored by the ranking functions and `ntile`, as in PostgreSQL.
 
 Frames: `ROWS BETWEEN ...` with offsets works fully. `RANGE` supports
 the `UNBOUNDED`/`CURRENT ROW` bounds and offset bounds
-(`RANGE BETWEEN <offset> PRECEDING AND ...`); `GROUPS` is not
-supported. An offset `RANGE` frame requires exactly one `ORDER BY`
+(`RANGE BETWEEN <offset> PRECEDING AND ...`), and `GROUPS` frames
+count peer groups instead of rows. `EXCLUDE CURRENT ROW`, `EXCLUDE
+GROUP`, `EXCLUDE TIES` and `EXCLUDE NO OTHERS` frames are supported
+for the window aggregates listed above, the two-argument aggregates
+included. An offset `RANGE` frame requires exactly one `ORDER BY`
 expression, and the offset must match its key type: an interval for a
 `TIMESTAMP` key (fixed-length units only — week/day/hour/minute/
 second/ms/us/ns; calendar units such as month/year are refused
@@ -2640,9 +2682,10 @@ Result types follow the wire type mapping in
 [`docs/PROTOCOL.md`](PROTOCOL.md#type-mapping): `LONG` → Python `int`,
 `DOUBLE` → `float`, `SYMBOL`/`VARCHAR`/`TEXT` → `str`, `TIMESTAMP` →
 `datetime`, `BOOLEAN` → `bool`. `executemany` works (pipelined batches
-are coalesced server-side). Server-side cursors (`DECLARE`) are
-rejected with `0A000` — use `fetchmany` instead; psycopg cursor objects
-without a name work normally.
+are coalesced server-side). `DECLARE`/`FETCH`/`CLOSE` work inside a
+transaction block, as in PostgreSQL (outside one they fail with
+`25P01`); psycopg's named (server-side) cursors therefore work too, as
+do unnamed cursor objects.
 
 With the default `autocommit=False`, psycopg drives a real
 `BEGIN` … `COMMIT` and the ordinary script just works: create
@@ -2740,6 +2783,27 @@ a locking clause is never silently ignored:
   `mode` one of `UpdateLock`/`NoKeyUpdateLock`/`ShareLock`/
   `KeyShareLock`, `granted = true`; `relation` is the table's oid —
   tuple/page columns are `NULL` because locks are table-granular).
+
+An autocommit `INSERT` additionally takes a `RowExclusiveLock` on
+its **target** table for the statement. (Inside an explicit block
+the insert takes no target lock: a concurrent ALTER still succeeds
+mid-block and the block's `COMMIT` then fails with `40001`,
+discarding the staged rows — the block never pins the target.)
+The lock conflicts only with the ACCESS EXCLUSIVE lock that
+`DROP TABLE`/`ALTER TABLE`/`RENAME`/`TRUNCATE` take on the same
+table, so concurrent inserts and tuple locks are never blocked by
+it, while DDL replacing the target waits until the insert
+finishes — and an insert that queued behind in-flight DDL fails
+with SQLSTATE `40001` rather than writing into a replacement
+table. For autocommit `INSERT … SELECT` this is the visible case:
+DDL on the **target** is serialized after the insert (rows land
+in the pre-DDL table, then the DDL applies, as in PostgreSQL),
+and a `40001` failure is never transparently retried against a
+replacement table inside the same statement — retry it yourself
+only after checking the current schema. DDL on a **source** table
+of the `SELECT` is not blocked: the statement reads its pre-DDL
+snapshot, which gives the same result as running entirely before
+that DDL.
 
 ## Catalog and monitoring views for clients
 
@@ -3011,19 +3075,37 @@ user, and naming that login user directly is allowed for the
 switched (non-superuser) session too. Switching to any third
 role still requires superuser. `SET ROLE` is separate and
 unchanged: `RESET ROLE` only drops the assumed role, back to the
-current session user. The
+current session user. `DISCARD ALL` goes further: alongside the
+session parameters, subscriptions, prepared statements (named and
+unnamed) and sequence state (`currval`/`lastval` become undefined
+again, as after `DISCARD SEQUENCES`) it
+clears, it also resets the session identity itself — after
+`DISCARD ALL`, both `session_user` and `current_user` are your
+authenticated login user again, with that user's privileges (this
+is what connection pools rely on when they run `DISCARD ALL` to
+reset a reused backend). It also forgets values installed for this
+session with `set_config(name, value, false)` (and `RESET ALL` /
+`RESET name` forget them the same way), so a pooled connection never
+hands the previous client's settings to the next one. A
+`set_config(name, value, true)` is transaction-local instead, like
+`SET LOCAL`: it applies only until the end of the current
+transaction block, rolling back to a savepoint taken before it
+undoes it, and outside a transaction block it returns the value
+without applying it. `DISCARD ALL` cannot run inside a
+transaction block. The
 gateway applies your authenticated role on each backend
 connection (see [The gateway](#the-gateway)) in a way that makes
 your gateway login the session's floor identity: on a gateway
 backend connection, identity restores (`SET SESSION
 AUTHORIZATION DEFAULT`, `RESET SESSION AUTHORIZATION`) can only
 ever restore *your* gateway login, never the gateway's own
-backend user. The gateway refuses to
+backend user — the same applies to `DISCARD ALL`, which resets
+the backend session to your gateway login. The gateway refuses to
 record/replay client-supplied `SET ROLE` / `SET SESSION
 AUTHORIZATION` statements, and refuses a client
 `SET SESSION AUTHORIZATION` naming anyone other than the
 gateway-authenticated user (including `DEFAULT`/`RESET` forms it
-cannot attribute to your login, and `DISCARD ALL`) with
+cannot attribute to your login) with
 `42501`.
 
 ### Privileges and ownership
@@ -3035,6 +3117,7 @@ CREATE ROLE bob NOLOGIN;
 GRANT SELECT, INSERT ON t TO alice;
 GRANT SELECT (a, b), UPDATE (a) ON t TO alice;            -- column-level (per privilege)
 GRANT ALL ON ALL TABLES IN SCHEMA public TO analyst;       -- currently-existing tables
+GRANT CREATE ON SCHEMA public TO analyst;                  -- let analyst create new objects in public
 GRANT SELECT ON t TO PUBLIC;
 REVOKE INSERT ON t FROM alice;
 REVOKE SELECT (a) ON t FROM alice;
@@ -3051,8 +3134,39 @@ requires `SELECT` (including `COPY (SELECT ...)`). The creator of a
 table, view or function owns it and implicitly holds every privilege
 on it; DDL on an existing object (`DROP`/`ALTER`/`RENAME TABLE`,
 `SEAL`, `VACUUM`, `CREATE INDEX` on it, ...) requires ownership or
-superuser. Any login role may `CREATE TABLE`/`VIEW`/`FUNCTION` (it
-becomes the owner) — there is no per-schema `CREATE` privilege.
+superuser. Creating new objects in `public` (the only user schema)
+additionally needs the schema `CREATE` privilege, as in PostgreSQL
+18: by default only the schema owner (the bootstrap user) and
+superusers hold it, while `PUBLIC` receives `USAGE` only. Grant it
+with `GRANT CREATE ON SCHEMA public TO <role>` (or `TO PUBLIC`, or
+through a role the grantee inherits); `GRANT USAGE ON SCHEMA public`
+alone does not allow creation. The check applies to `CREATE TABLE`
+(including `AS` and `IF NOT EXISTS`/`OR REPLACE` forms), `CREATE
+VIEW`, `CREATE MATERIALIZED VIEW`, `CREATE SEQUENCE`, `CREATE
+FUNCTION` and `CREATE INDEX` (which also needs table ownership);
+existing objects are not affected — a role that loses the grant
+keeps and can still use everything it already owns, it just cannot
+create new objects until the grant is restored. `REFRESH
+MATERIALIZED VIEW` needs ownership only, not schema `CREATE`.
+
+Accessing an existing object in `public` additionally needs the
+schema `USAGE` privilege, exactly as in PostgreSQL: every role
+holds it by default (the implicit `GRANT USAGE ON SCHEMA public TO
+PUBLIC`), and it is also held by the schema owner and superusers.
+If an administrator runs `REVOKE USAGE ON SCHEMA public FROM
+PUBLIC`, roles lose access to tables, views, sequences and
+functions in `public` — reads, writes, `COPY`, `TRUNCATE`, `LOCK
+TABLE`, DDL on existing objects and cursor/prepared execution all
+fail with `42501 permission denied for schema public`, even for
+the object's owner and even when the table privilege itself is
+granted — until `GRANT USAGE ON SCHEMA public TO <role>` (or `TO
+PUBLIC`) restores it. Catalogs (`pg_catalog`, `information_schema`)
+stay readable regardless. `LOCK TABLE` can only run inside a
+transaction block (`25P01` otherwise) and needs the table
+privilege for the requested mode: `ACCESS SHARE` accepts any table
+privilege, `ROW SHARE`/`ROW EXCLUSIVE` accept a write privilege
+(`INSERT`, `UPDATE`, `DELETE` or `TRUNCATE`), and the stronger
+modes need `UPDATE`, `DELETE` or `TRUNCATE`.
 
 `REVOKE` follows PostgreSQL's dependency model: the default is
 `RESTRICT` (refused with `2BP01` while another role's grant was made
@@ -3197,8 +3311,14 @@ Writes go to the leader's PostgreSQL port; reads work on either node
 guarantees). The default `--ack-mode local` acknowledges a write after
 the leader's local WAL append; `--ack-mode replicas=1` additionally
 waits for a replica's ack (on timeout the statement fails for the
-client but the record stays logged and applied on the leader, so
-replaying it is safe). WAL defaults: `--wal-sync batch`,
+client with `XX000` — `ack-mode replicas=<n> timeout after <ms>ms
+waiting for seq <seq>; the record is logged and applied locally but
+was not acknowledged by enough replicas` — but the record stays
+logged and applied on the leader and normally replicates afterwards,
+so the outcome is unknown: do not blindly replay an `INSERT`/`COPY`,
+which writes a new record and can duplicate rows. Re-read the effect
+(count or key lookup) first, or use a keyed
+`INSERT … ON CONFLICT … DO NOTHING`). WAL defaults: `--wal-sync batch`,
 `--wal-segment-bytes 67108864` — see
 [`docs/REPLICATION.md`](REPLICATION.md#cli-flags).
 
@@ -3343,9 +3463,17 @@ BACKUP TO 'esuyo-backup-2026-12-14';
 BACKUP TO 'esuyo-backup-2026-12-15' INCREMENTAL FROM 'esuyo-backup-2026-12-14' RATE LIMIT 50;
 ```
 
-It returns one row `(dest, wal_seq, term, files, bytes, source_corrupt)`: the backup
+It returns one row `(dest, wal_seq, term, files, bytes, source_corrupt, manifest_sha256)`: the backup
 is the exact state at that WAL seq, even though writers ran
-throughout. Incremental backups reference unchanged files in their
+throughout. `manifest_sha256` is the SHA-256 of the manifest file —
+record it outside the backup directory; `admin verify` prints the
+recomputed value for comparison, plus `integrity=sha256` (or
+`integrity=legacy_crc_only` with a `VERIFY-LEGACY-CRC-ONLY` notice
+for pre-SHA-256 backups, which still verify and restore but rest on
+CRC32C alone). A destination already in use by another backup —
+from this server or from another process — is refused with a clear
+"already in use" error and touches nothing (a sibling
+`.<dest-name>.backup-lock` file guards it across processes). Incremental backups reference unchanged files in their
 parent instead of copying them; verify/restore resolve the chain
 and refuse a broken one loudly (keep the chain together). With the
 server run under `--archive-wal <dir>`, `admin restore <backup>
@@ -3355,12 +3483,26 @@ commit timestamps, so no timestamp form). `verify --deep` also
 opens a scratch restore and compares per-table row counts and
 content CRCs with the manifest.
 
-`backup` copies then verifies its own copy (sizes + CRC32C manifest);
-`restore` verifies the whole backup before touching the target;
+`backup` copies then verifies its own copy (sizes + CRC32C/SHA-256
+manifest); `restore` verifies the whole backup before touching the
+target and prints `applied_seq=<wal_seq>` for an online/incremental
+backup (the restored tree reports that seq, not 0; offline restores
+print `applied_seq=-` and replay their copied WAL/state on open);
 destinations/targets must not exist, or must be empty directories.
 `verify` is read-only and safe to run any time. A backup killed
-mid-run has no manifest (it is written last) and is refused as
-incomplete. For a whole Raft cluster, back up/restore all nodes
+mid-run publishes nothing (it is built in a hidden staging
+directory, the manifest written last and fsynced there, and the
+finished tree renamed onto the destination): the destination
+stays absent/empty, never mistaken for a complete backup, and a
+retry to the same destination succeeds without manual cleanup
+(the retry sweeps only its own provenanced, dead-pid staging
+tree — never a directory identified by shape alone). Any
+pre-existing destination tree is refused and left
+byte-identical, including one holding a complete backup, a
+user directory that merely contains a `data/` subdirectory, or
+only a `.lock` file;
+the error tells you to remove it yourself. A symlink
+destination is refused as a symlink, never replaced. For a whole Raft cluster, back up/restore all nodes
 while stopped — restoring one node beside its live original
 duplicates identity/state lineage. To rebuild *one* member of a
 live cluster from an online backup, restore it into that node's
@@ -3758,7 +3900,7 @@ SELECT ts, "AAPL_sum_qty", "AAPL_count_qty"
 FROM trades PIVOT (sum(qty), count(qty) FOR sym IN ('AAPL','MSFT'));
 ```
 
-A DuckDB-style statement form is also accepted and rewritten to the
+A statement form is also accepted and rewritten to the
 same plan; it requires an explicit `GROUP BY`:
 
 ```sql
@@ -3850,9 +3992,20 @@ EXPLAIN (ANALYZE, FORMAT JSON) SELECT * FROM trades;
   an escaped escape is one literal occurrence (`'!' SIMILAR TO '!!'
   ESCAPE '!'` is true); a non-backslash escape makes `\` an ordinary
   character. An invalid/overlong ESCAPE is an error, not a guess.
-- `TABLESAMPLE` is refused (`0A000`) rather than silently returning
-  all rows. `encode()`/`decode()` are refused because `BYTEA` is not
-  supported — use `to_hex()`/`md5()` for hex output.
+- `TABLESAMPLE BERNOULLI(p)` / `SYSTEM(p)` with optional
+  `REPEATABLE(seed)` is supported on base tables (and materialized
+  views): `p` must be a constant percentage in 0–100 (`2202H`
+  outside that range) and the seed a constant number. Sampling runs
+  over the materialized rows in storage order — per row for
+  BERNOULLI, per 256-row block for SYSTEM — so the sampled *set*
+  differs from PostgreSQL's page-based draw even under the same
+  seed; `0%` and `100%` are exact and repeated `REPEATABLE` scans
+  reproduce the same sample. On CTE and view references it refuses
+  with `0A000` ("TABLESAMPLE clause can only be applied to tables
+  and materialized views"), and on a derived table it is a syntax
+  error, both as in PostgreSQL. `encode()`/`decode()` are refused
+  because `BYTEA` is not supported — use `to_hex()`/`md5()` for hex
+  output.
 
 ```sql
 SELECT sym, qty FROM trades ORDER BY qty USING <;
@@ -3927,6 +4080,20 @@ CREATE TABLE instruments (
   and must be immutable (volatile functions are refused with `42P17`;
   aggregates/windows with `42803`). `ALTER TABLE … ADD COLUMN …
   GENERATED` is supported and computes the value for existing rows.
+* **UNIQUE** constraints may be declared at table level
+  (`UNIQUE (a, b)`, optionally `CONSTRAINT <name> UNIQUE (...)`) or at
+  column level (`c INT UNIQUE`); several may coexist with each other
+  and with a PRIMARY KEY. A violation is `23505`, with the constraint
+  name in the message (default `<table>_<cols>_key`). Rows with a
+  NULL in any constrained column are exempt (NULLs distinct, as in
+  PostgreSQL); `UNIQUE NULLS NOT DISTINCT`, `INCLUDE (...)` and
+  deferrable UNIQUE constraints are refused with `0A000` at DDL time.
+  A UNIQUE constraint is enforced by a same-named backing unique
+  index, so it works as an `ON CONFLICT` arbiter (by column list or
+  `ON CONSTRAINT <name>`), and `ALTER TABLE ... DROP CONSTRAINT
+  <name>` removes it (index included). It appears in
+  `information_schema.table_constraints` / `key_column_usage` and in
+  `pg_constraint` like a PRIMARY KEY.
 * **FOREIGN KEY / REFERENCES are refused with `0A000`** at DDL time —
   they are never silently accepted as no-ops. Deferrable constraints
   and parent-side FK actions are not implemented.
@@ -4045,17 +4212,18 @@ Differences that will bite if you assume stock PostgreSQL behaviour:
   query shapes" above (unsupported shapes fail with `0A000` rather
   than returning wrong rows; narrow catalog-query rewrites for
   psql/JDBC also exist — see [`docs/PROTOCOL.md`](PROTOCOL.md)),
-  recursive CTEs, temporary tables, `FOREIGN KEY` / `REFERENCES`
-  constraints, server-side cursors (`DECLARE`), `COPY (SELECT …)`, server-side
+  temporary tables, `FOREIGN KEY` / `REFERENCES`
+  constraints, `COPY (SELECT …)`, server-side
   `COPY` files unless enabled with `--copy-dir`, `COPY` into keyed tables.
   `PRIMARY KEY`, `ON CONFLICT`, `TRUNCATE`, `CREATE TABLE AS`,
   `UPDATE … FROM`, `DELETE … USING` and views **are** supported — see
   [Keyed tables](#keyed-tables-primary-key-on-conflict-truncate-ctas-update--from-delete--using-views).
   Unknown features fail with `0A000` and the connection stays usable.
-- **Report-style SQL refusals** (`0A000`): `TABLESAMPLE` is refused
-  rather than silently returning all rows; `encode()`/`decode()` are
+- **Report-style SQL refusals** (`0A000`): `TABLESAMPLE` on CTE/view
+  references is refused `0A000` (base-table `BERNOULLI`/`SYSTEM`
+  sampling with optional `REPEATABLE` is supported); `encode()`/`decode()` are
   refused (no `BYTEA`). Dynamic `PIVOT` (`IN (ANY)`, `IN (SELECT …)`)
-  and DuckDB `PIVOT` without an explicit `IN` list/`GROUP BY` are
+  and the statement form of `PIVOT` without an explicit `IN` list/`GROUP BY` are
   refused; `WITH TIES`/`PERCENT` on `FETCH`, `FORMAT YAML`/`XML` on
   `EXPLAIN`, and non-`< > <= >=` ordering operators in `ORDER BY ...
   USING` are refused. See
@@ -4073,7 +4241,9 @@ Differences that will bite if you assume stock PostgreSQL behaviour:
   fractional digits; text results and text/CSV `COPY TO` render six by
   default (PostgreSQL-compatible), or nine with
   `SET esuyo_timestamp_precision = 9`. Binary wire/binary `COPY` remain
-  microsecond-fixed; `ts::text` always uses the six-digit cast. See
+  microsecond-fixed (nanoseconds truncated, not rounded);
+  `TIMESTAMP(3)`/`TIMESTAMP(9)` typmods are accepted but ignored;
+  `ts::text` always uses the six-digit cast. See
   [Timestamp precision](#timestamp-precision-and-client-introspection-helpers).
   `TIMESTAMPTZ` and `TIME` are real types now (distinct schema tokens
   `timestamptz`/`time` over the same 8-byte storage, so older binaries
@@ -4135,6 +4305,22 @@ Differences that will bite if you assume stock PostgreSQL behaviour:
   otherwise work into errors; simple single-table `SELECT`s over disk
   tables (and `COPY ... TO STDOUT`) stream in bounded memory regardless.
   Per-session override: `SET esuyo_result_memory_limit = '64mb'`.
+- **`esuyo_query_memory_limit` is capped by the operator limit for
+  ordinary roles.** The server flag `--query-memory-limit-bytes`
+  (default: min(1/8 of physical memory, 4 GiB); `0` = no limit) bounds
+  per-statement materialisation while a query is built (SQLSTATE
+  `53200`). A superuser session may raise or disable (`0`) that budget
+  per session with `SET esuyo_query_memory_limit`. Any other role may
+  only set a smaller positive value, or `RESET` /
+  `SET ... TO DEFAULT` back to the operator value; a larger value or
+  `0` fails with SQLSTATE `42501`
+  (`permission denied to set parameter "esuyo_query_memory_limit"`),
+  including via `SET LOCAL`, `set_config(...)` and `ALTER ROLE ... SET`.
+  A larger value in the startup-packet `options` is not an error: it is
+  ignored and the session runs under the operator limit. The same rule applies to
+  `esuyo_result_memory_limit` when the operator sets
+  `--result-memory-limit-bytes` to a positive value. When the
+  operator limit is `0` (no limit set), any session value is allowed.
 - **Sequence calls with a `FROM` clause are refused** (`0A000`): a call
   is resolved once per call site before planning, so `SELECT nextval('s')
   FROM t` and `INSERT ... SELECT ... FROM t` cannot allocate per row;
@@ -4192,7 +4378,7 @@ one place.
 | 7 | `TINYINT`/`MEDIUMINT`/`HUGEINT` accepted as `bigint`; `UNSIGNED` stripped | Imported DDL keeps working; PG rejects these spellings |
 | 8 | `bigint`-vs-`double` comparison follows the engine's exact total order | Can differ from PG's lossy convert-to-float8 above 2^53 |
 | 9 | Variable-tier NULL is a zero-length offset span, not a `u64::MAX` / kind-0 sentinel | Unambiguous because no value encodes to zero bytes; torn/corrupt offsets are hard errors |
-| 10 | `WITH RECURSIVE` is not implemented (`0A000`); plain `WITH` is supported | Recursive CTEs must be rewritten iteratively by the application |
+| 10 | `WITH RECURSIVE` (`UNION`/`UNION ALL` of non-recursive then recursive terms) is supported; `SEARCH`/`CYCLE` clauses are refused with a parse error | Recursion is materialised iteratively — 100,000 iterations and 10,000,000 accumulated rows by default (override with `ESUYO_MAX_RECURSIVE_ITERATIONS`), exceeding either fails with `54001`. In particular an infinite recursion under an outer `LIMIT` errors instead of returning the limited prefix, where PostgreSQL streams lazily |
 | 11 | Row order where PostgreSQL leaves it unspecified may differ | `string_agg`/`array_agg` without `ORDER BY`, `GROUP BY` output order, `GROUPING SETS`/`ROLLUP` row order and ties under `ORDER BY` follow storage order here; add an explicit `ORDER BY` for portable output |
 | 12 | `stddev`/`variance` families return `double precision` for integer and numeric inputs alike | PG returns exact `numeric` for integer/numeric arguments (see also #5) |
 | 13 | Table columns declared `TEXT` report the `varchar` OID (1043) on the wire | `TEXT`/`VARCHAR`/`SYMBOL` share one dictionary-encoded storage type; plain text *expressions* (literals, `lower`, `concat`, `to_char`, …) correctly report `text` (25) |

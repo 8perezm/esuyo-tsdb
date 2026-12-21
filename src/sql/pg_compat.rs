@@ -116,28 +116,157 @@ fn fnv1a_oid(name: &str) -> i64 {
     USER_OID_BASE + (h % USER_OID_RANGE as u64) as i64
 }
 
+/// Overflow segments for the probed OID classes below. Each class
+/// keeps its historical primary range (so a non-colliding object's
+/// OID is unchanged) and, only when probing wraps a full primary
+/// range, spills into its own disjoint segment here. Segments sit
+/// well above every historical range (tables 20k, virtual catalogs
+/// 100k/200k, sequences 300k, constraints/backing/secondary/views/
+/// attrdef/functions 400k-1M) and far below the unsigned 32-bit
+/// PostgreSQL oid limit; they never overlap each other. Total
+/// capacity per class is the primary range plus 2,000,000 slots.
+pub(crate) const OID_OVERFLOW_TABLES: (i64, i64) = (10_000_000, 12_000_000);
+pub(crate) const OID_OVERFLOW_CONSTRAINTS: (i64, i64) = (12_000_000, 14_000_000);
+pub(crate) const OID_OVERFLOW_BACKING_INDEXES: (i64, i64) = (14_000_000, 16_000_000);
+pub(crate) const OID_OVERFLOW_SECONDARY_INDEXES: (i64, i64) = (16_000_000, 18_000_000);
+pub(crate) const OID_OVERFLOW_VIEWS: (i64, i64) = (18_000_000, 20_000_000);
+pub(crate) const OID_OVERFLOW_ATTRDEF: (i64, i64) = (20_000_000, 22_000_000);
+pub(crate) const OID_OVERFLOW_FUNCTIONS: (i64, i64) = (22_000_000, 24_000_000);
+
+/// Base of the positional `pg_auth_members.oid` counter. Membership
+/// rows are not persisted (they are renumbered from this base on
+/// every catalog build), so the counter may move freely; it starts
+/// at 24_000_000, just above the function overflow segment
+/// `[22M, 24M)`, disjoint from every other OID class including the
+/// synthetic type input/output fallback at 1_000_000+. It previously
+/// started at 900_000, inside the function class `[900k, 1M)`, so a
+/// membership row and a user function could share an OID.
+pub(crate) const AUTH_MEMBERS_OID_BASE: i64 = 24_000_000;
+
+/// Deterministic collision-free OID assignment for one object class.
+///
+/// `items` pairs each object's identity key with its historical
+/// primary candidate OID. Assignment is a pure function of the
+/// object set (independent of creation/enumeration order), so the
+/// same schema yields the same OIDs on every engine, after
+/// restart, backup/restore and leader change:
+///
+/// 1. Objects whose primary candidate is unique in the set keep
+///    it, unconditionally (their slots are reserved first, so a
+///    probing chain from a colliding group can never steal a
+///    non-colliding object's historical OID).
+/// 2. The remaining colliding objects are processed in sorted key
+///    order: the first member of each candidate group keeps the
+///    candidate, later members linear-probe (+1, wrapping inside
+///    `[lo, hi)`, skipping reserved slots) to the next free slot;
+///    a full primary range spills into `[ov_lo, ov_hi)` in
+///    increasing order.
+///
+/// Duplicate keys keep the first assignment in sorted order. If
+/// both ranges are exhausted the primary candidate is returned as
+/// a last resort (a duplicate, never a hang); capacities above
+/// make that unreachable in practice.
+pub(crate) fn assign_class_oids<K: Ord + Eq + std::hash::Hash>(
+    mut items: Vec<(K, i64)>,
+    lo: i64,
+    hi: i64,
+    ov_lo: i64,
+    ov_hi: i64,
+) -> std::collections::HashMap<K, i64> {
+    items.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)));
+    items.dedup_by(|a, b| a.0 == b.0);
+    let mut used: std::collections::HashSet<i64> =
+        std::collections::HashSet::with_capacity(items.len());
+    let mut out: std::collections::HashMap<K, i64> =
+        std::collections::HashMap::with_capacity(items.len());
+    // Pass 1: reserve the primary candidate of every object whose
+    // candidate is unique in the set.
+    let mut primary_counts: std::collections::HashMap<i64, usize> =
+        std::collections::HashMap::with_capacity(items.len());
+    for (_, primary) in &items {
+        *primary_counts
+            .entry((*primary).clamp(lo, hi - 1))
+            .or_insert(0) += 1;
+    }
+    let mut colliding: Vec<(K, i64)> = Vec::new();
+    for (key, primary) in items {
+        let start = primary.clamp(lo, hi - 1);
+        if primary_counts[&start] == 1 {
+            used.insert(start);
+            out.insert(key, start);
+        } else {
+            colliding.push((key, start));
+        }
+    }
+    // Pass 2: colliding groups in sorted key order (items were
+    // sorted above, and `colliding` preserves that order). The
+    // first member of a group takes the candidate; later members
+    // probe forward to a slot that is neither used nor reserved.
+    let mut ov_hint = ov_lo;
+    for (key, start) in colliding {
+        let mut cand = start;
+        while used.contains(&cand) {
+            cand += 1;
+            if cand >= hi {
+                cand = lo;
+            }
+            if cand == start {
+                break;
+            }
+        }
+        if used.contains(&cand) {
+            // Primary range exhausted: scan the overflow segment
+            // from a monotone hint (used slots only grow).
+            let ov_start = ov_hint;
+            let mut ocand = ov_hint;
+            loop {
+                if !used.contains(&ocand) {
+                    break;
+                }
+                ocand += 1;
+                if ocand >= ov_hi {
+                    ocand = ov_lo;
+                }
+                if ocand == ov_start {
+                    break;
+                }
+            }
+            if used.contains(&ocand) {
+                cand = start;
+            } else {
+                cand = ocand;
+                ov_hint = ocand + 1;
+                if ov_hint >= ov_hi {
+                    ov_hint = ov_lo;
+                }
+            }
+        }
+        used.insert(cand);
+        out.insert(key, cand);
+    }
+    out
+}
+
 /// Assign collision-free user-table oids for `names` (any order; the
 /// assignment is deterministic in sorted-name order).
 fn assign_user_oids(names: &[String]) -> std::collections::HashMap<String, i64> {
     // Key by the lowercased lookup name: quoted mixed-case tables keep
     // their spelling for display, but catalog lookups are case-insensitive.
-    let mut sorted: Vec<String> = names.iter().map(|n| n.to_ascii_lowercase()).collect();
-    sorted.sort();
-    sorted.dedup();
-    let mut used: std::collections::HashSet<i64> = std::collections::HashSet::new();
-    let mut out = std::collections::HashMap::new();
-    for name in sorted {
-        let mut cand = fnv1a_oid(&name);
-        while used.contains(&cand) {
-            cand += 1;
-            if cand >= USER_OID_BASE + USER_OID_RANGE {
-                cand = USER_OID_BASE;
-            }
-        }
-        used.insert(cand);
-        out.insert(name, cand);
-    }
-    out
+    let items: Vec<(String, i64)> = names
+        .iter()
+        .map(|n| {
+            let key = n.to_ascii_lowercase();
+            let primary = fnv1a_oid(&key);
+            (key, primary)
+        })
+        .collect();
+    assign_class_oids(
+        items,
+        USER_OID_BASE,
+        USER_OID_BASE + USER_OID_RANGE,
+        OID_OVERFLOW_TABLES.0,
+        OID_OVERFLOW_TABLES.1,
+    )
 }
 
 /// Stable OID for a user table (see [`assign_user_oids`]). `0` when the
@@ -363,12 +492,13 @@ impl crate::Engine {
                 "files",
                 "bytes",
                 "source_corrupt",
+                "manifest_sha256",
             ]
             .iter()
             .enumerate()
             .map(|(i, name)| ResultColumnDesc {
                 name: name.to_string(),
-                ty: if i == 0 || i == 5 {
+                ty: if i == 0 || i == 5 || i == 6 {
                     SqlType::Text
                 } else {
                     SqlType::Long
@@ -5603,16 +5733,17 @@ fn pg_size_literal(engine: &crate::Engine, fname: &str, arg: &sast::Expr) -> Opt
     // one of them where the name/oid is known.
     let (index_arc, table_handle) = if let Some(oid_s) = raw.strip_prefix("\0oid:") {
         let oid: i64 = oid_s.parse().ok()?;
-        if (600_000..690_000).contains(&oid) {
-            let arc = engine.all_indexes().into_iter().find(|i| {
-                secondary_index_oid_of(&i.def.name, &i.def.table, &i.def.columns, i.def.unique)
-                    == oid
-            })?;
-            let handle = engine.lookup_table(&arc.def.table).ok()?;
-            (Some(arc), Some(handle))
-        } else {
-            return None;
-        }
+        // Resolve through the same collision-free assignment the
+        // catalog views publish (primary range and overflow alike);
+        // the plain hash candidate alone no longer identifies an
+        // index when two identities share one.
+        let arcs = engine.all_indexes();
+        let oid_map = secondary_oid_map(&arcs);
+        let arc = arcs
+            .into_iter()
+            .find(|i| oid_map.get(&secondary_index_parts_of(i)) == Some(&oid))?;
+        let handle = engine.lookup_table(&arc.def.table).ok()?;
+        (Some(arc), Some(handle))
     } else {
         let name = raw.rsplit('.').next().unwrap_or(&raw);
         match engine
@@ -5882,8 +6013,13 @@ fn rewrite_expr(
     // pgjdbc getTypeInfo shape:
     //  ... AND (t.typrelid = 0 OR (SELECT c.relkind = 'c'
     //        FROM pg_catalog.pg_class c WHERE c.oid = t.typrelid))
-    // Correlated scalar subqueries are unsupported by the planner. Every
-    // row of our virtual pg_type has typrelid = 0 (base types only, no
+    // Correlated scalar subqueries in general are supported: the TVF
+    // pass decorrelates equality-correlated scalar/EXISTS/IN/ANY/ALL
+    // subqueries (mixed comparisons via per-key summaries), and shapes
+    // outside that set are refused with 0A000. This pg_class shape is
+    // the exception that remains: it would correlate against the
+    // virtual catalog, which has no pg_class rows to join. Every row
+    // of our virtual pg_type has typrelid = 0 (base types only, no
     // composites), so the subquery arm is never the deciding one; answer
     // `false` and let the `typrelid = 0` arm carry the predicate.
     if let sast::Expr::Subquery(q) = expr {
@@ -5993,18 +6129,27 @@ fn rewrite_expr(
         // which the len>1 degradation below would NULL. Normalize
         // to root=CompoundIdentifier([c, conkey]), chain=[Index]
         // so the len-1 exemption (and the planner) treat it like
-        // the bare form. Literal index only: column-indexed
-        // subscripts keep the historical degradation.
+        // the bare form (any index expression, evaluated by the
+        // planner's __array_subscript lowering).
         if catalog_only && access_chain.len() == 2 {
             let normalized = match (&access_chain[0], &access_chain[1]) {
                 (
                     sast::AccessExpr::Dot(field),
-                    sast::AccessExpr::Subscript(sast::Subscript::Index { index }),
-                ) if literal_int(index).is_some() => {
+                    sast::AccessExpr::Subscript(sast::Subscript::Index { index: _ }),
+                ) => {
                     let col = dot_field_name(field).to_ascii_lowercase();
+                    // `i_indoption` is pgjdbc's derived-table alias
+                    // for pg_index.indoption (`tmp.I_INDOPTION[i]`);
+                    // column-valued indices execute too (the planner
+                    // owns the __array_subscript lowering).
                     if matches!(
                         col.as_str(),
-                        "conkey" | "indkey" | "indoption" | "indclass" | "indcollation"
+                        "conkey"
+                            | "indkey"
+                            | "indoption"
+                            | "i_indoption"
+                            | "indclass"
+                            | "indcollation"
                     ) {
                         let mut parts: Vec<sast::Ident> = match &**root {
                             sast::Expr::Identifier(id) => vec![id.clone()],
@@ -6061,7 +6206,14 @@ fn rewrite_expr(
                     // Other subscripts still degrade below.
                     if matches!(
                         root_col.as_deref(),
-                        Some("conkey" | "indkey" | "indoption" | "indclass" | "indcollation")
+                        Some(
+                            "conkey"
+                                | "indkey"
+                                | "indoption"
+                                | "i_indoption"
+                                | "indclass"
+                                | "indcollation"
+                        )
                     ) {
                         None
                     } else if is_typname && literal_int(idx_ref) == Some(0) {
@@ -9829,9 +9981,11 @@ fn gather_users(engine: &crate::Engine, with_stats: bool) -> Vec<UserInfo> {
         .collect()
 }
 
-/// Stable oid for a user view (`relkind='v'`). Uses a range disjoint
-/// from user tables (20k–100k), virtual catalogs (100k/200k), sequences
-/// (300k) and backing indexes (500k).
+/// Primary oid candidate for a user view (`relkind='v'`): published
+/// OIDs come from `assign_class_oids` over this candidate (see
+/// `build_virtual_defs`). Range disjoint from user tables
+/// (20k–100k), virtual catalogs (100k/200k), sequences (300k) and
+/// backing indexes (500k).
 fn view_oid(name: &str) -> i64 {
     let mut h: u64 = 1469598103934665603;
     for b in name.as_bytes() {
@@ -10500,11 +10654,34 @@ fn all_constraints(engine: &crate::Engine) -> Vec<super::catalog_meta::TableCons
                     && c.kind == super::catalog_meta::ConstraintKind::PrimaryKey
             })
         {
-            out.push(TableConstraint::new(
+            let mut tc = TableConstraint::new(
                 handle.name().to_string(),
                 super::catalog_meta::ConstraintKind::PrimaryKey,
                 handle.primary_key().to_vec(),
-            ));
+            );
+            if let Some(n) = &state.pk_name {
+                tc.name = n.clone();
+            }
+            out.push(tc);
+        }
+        // Declared UNIQUE constraints live in the enforcement state
+        // (enforcement itself rides the same-named secondary unique
+        // index).
+        for u in &state.uniques {
+            if !out.iter().any(|c| {
+                c.table == handle.name()
+                    && c.name == u.name
+                    && c.kind == super::catalog_meta::ConstraintKind::Unique
+            }) {
+                out.push(TableConstraint {
+                    table: handle.name().to_string(),
+                    name: u.name.clone(),
+                    kind: super::catalog_meta::ConstraintKind::Unique,
+                    columns: u.columns.clone(),
+                    ref_table: None,
+                    ref_columns: Vec::new(),
+                });
+            }
         }
     }
     out.sort_by(|a, b| a.table.cmp(&b.table).then(a.name.cmp(&b.name)));
@@ -11213,20 +11390,27 @@ fn view_output_columns(engine: &crate::Engine, name: &str) -> Vec<(String, SqlTy
     result.unwrap_or_default()
 }
 
-/// Stable synthetic OID for a catalog object: an FNV-1a hash of the
-/// object's identity parts, mapped into `[base + 1, base + 90_000]`.
-/// Identity-based (not positional) so the same constraint/index in
-/// any engine — and in any refresh ordering — gets the same OID,
-/// while different objects (different table/name/columns) get
-/// different OIDs. This replaces the old positional assignment
-/// (`400_000 + enumeration index`), whose collisions across engines
-/// in one process made the global definition registry in
-/// `catalog_meta` serve another engine's definition for a
-/// `pg_get_constraintdef`/`pg_get_indexdef` call (the flaky
-/// `catalog_reports_constraints_defaults_and_generated_columns`
-/// test). The ranges stay disjoint by base: constraints 400k,
-/// constraint backing indexes 500k, secondary indexes 600k.
-fn synthetic_oid(base: i64, parts: &[String]) -> i64 {
+/// Primary (pre-probing) synthetic OID candidate for a catalog
+/// object: an FNV-1a hash of the object's identity parts, mapped
+/// into `[base + 1, base + 90_000]`. Identity-based (not positional)
+/// so the same constraint/index in any engine — and in any refresh
+/// ordering — starts from the same candidate OID. This replaces the
+/// old positional assignment (`400_000 + enumeration index`), whose
+/// collisions across engines in one process made the global
+/// definition registry in `catalog_meta` serve another engine's
+/// definition for a `pg_get_constraintdef`/`pg_get_indexdef` call
+/// (the flaky `catalog_reports_constraints_defaults_and_generated_columns`
+/// test).
+///
+/// The candidate alone collides (birthday paradox in a 90,000-value
+/// range), so published OIDs come from [`assign_class_oids`], which
+/// keeps the candidate for non-colliding objects and probes in
+/// sorted identity order when two objects share one. The primary
+/// ranges stay disjoint by base and are widened to the next class
+/// base: constraints [400k, 500k), constraint backing indexes
+/// [500k, 600k), secondary indexes [600k, 700k); views use their
+/// own hash into [700k, 800k) in `view_oid`.
+pub(crate) fn synthetic_oid(base: i64, parts: &[String]) -> i64 {
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
     for part in parts {
         for b in part.bytes() {
@@ -11265,8 +11449,21 @@ fn constraint_index_oid_of(c: &super::catalog_meta::TableConstraint) -> i64 {
     synthetic_oid(500_000, &constraint_identity_parts(c))
 }
 
-/// `pg_index.indexrelid` / `pg_class.oid` for a secondary
-/// (CREATE INDEX) index (600k range).
+/// Identity parts of a secondary index (the assignment key and the
+/// `synthetic_oid` input, kept in one place so every consumer —
+/// `pg_class`, `pg_index`, the definition registry and OID-based
+/// size lookups — agrees on the same object).
+fn secondary_index_parts_of(index: &std::sync::Arc<super::indexes::SecondaryIndex>) -> Vec<String> {
+    vec![
+        index.def.name.clone(),
+        index.def.table.clone(),
+        index.def.columns.join(","),
+        index.def.unique.to_string(),
+    ]
+}
+
+/// `pg_index.indexrelid` / `pg_class.oid` primary candidate for a
+/// secondary (CREATE INDEX) index (600k range).
 fn secondary_index_oid_of(name: &str, table: &str, columns: &[String], unique: bool) -> i64 {
     synthetic_oid(
         600_000,
@@ -11276,6 +11473,35 @@ fn secondary_index_oid_of(name: &str, table: &str, columns: &[String], unique: b
             columns.join(","),
             unique.to_string(),
         ],
+    )
+}
+
+/// Assigned (collision-free) secondary-index OID map for every
+/// registered index, including constraint-backed ones (which are
+/// not published as secondary pg_class rows but must keep the same
+/// assignment everywhere an OID is resolved).
+fn secondary_oid_map(
+    indexes: &[std::sync::Arc<super::indexes::SecondaryIndex>],
+) -> std::collections::HashMap<Vec<String>, i64> {
+    assign_class_oids(
+        indexes
+            .iter()
+            .map(|index| {
+                (
+                    secondary_index_parts_of(index),
+                    secondary_index_oid_of(
+                        &index.def.name,
+                        &index.def.table,
+                        &index.def.columns,
+                        index.def.unique,
+                    ),
+                )
+            })
+            .collect(),
+        600_000,
+        700_000,
+        OID_OVERFLOW_SECONDARY_INDEXES.0,
+        OID_OVERFLOW_SECONDARY_INDEXES.1,
     )
 }
 
@@ -11290,24 +11516,99 @@ fn build_virtual_defs(engine: &crate::Engine, users: &[UserInfo]) -> Vec<VDef> {
         .iter()
         .filter(|c| matches!(c.kind, ConstraintKind::PrimaryKey | ConstraintKind::Unique))
         .collect();
-    // Identity-hashed (see `synthetic_oid`), not positional, so the
-    // OID is the same in every engine and refresh.
-    let index_oid_of =
-        |c: &super::catalog_meta::TableConstraint| -> i64 { constraint_index_oid_of(c) };
+    // Collision-free OID assignment per class (see
+    // `assign_class_oids`): identity-hashed primary candidates,
+    // probed in sorted identity order, so the OID is the same in
+    // every engine and refresh and no two published objects share
+    // one. Computed once here and shared by pg_class / pg_index /
+    // pg_constraint / pg_depend / pg_indexes and the definition
+    // registry below so every reflection join agrees.
+    let constraint_oids: std::collections::HashMap<Vec<String>, i64> = assign_class_oids(
+        constraints
+            .iter()
+            .map(|c| (constraint_identity_parts(c), constraint_oid_of(c)))
+            .collect(),
+        400_000,
+        500_000,
+        OID_OVERFLOW_CONSTRAINTS.0,
+        OID_OVERFLOW_CONSTRAINTS.1,
+    );
+    let constraint_oid_assigned = |c: &super::catalog_meta::TableConstraint| -> i64 {
+        constraint_oids
+            .get(&constraint_identity_parts(c))
+            .copied()
+            .unwrap_or_else(|| constraint_oid_of(c))
+    };
+    let backing_index_oids: std::collections::HashMap<Vec<String>, i64> = assign_class_oids(
+        index_constraints
+            .iter()
+            .map(|c| (constraint_identity_parts(c), constraint_index_oid_of(c)))
+            .collect(),
+        500_000,
+        600_000,
+        OID_OVERFLOW_BACKING_INDEXES.0,
+        OID_OVERFLOW_BACKING_INDEXES.1,
+    );
+    let index_oid_of = |c: &super::catalog_meta::TableConstraint| -> i64 {
+        backing_index_oids
+            .get(&constraint_identity_parts(c))
+            .copied()
+            .unwrap_or(0)
+    };
 
-    // Secondary indexes (CREATE INDEX): synthetic oids hashed from
-    // the index identity (600_000 range, see `synthetic_oid`),
-    // disjoint from constraint-index oids (500_000+) and constraint
-    // oids (400_000+). Shared by pg_class / pg_index / pg_indexes
-    // below so every reflection join agrees.
+    // Secondary indexes (CREATE INDEX): identity-hashed candidates
+    // (600_000 primary range, see `synthetic_oid`), disjoint from
+    // constraint-index oids (500_000+) and constraint oids
+    // (400_000+), probed collision-free over the full set.
     let sec_indexes = engine.all_indexes();
-    let sec_oid_of = |index: &std::sync::Arc<super::indexes::SecondaryIndex>| {
-        secondary_index_oid_of(
-            &index.def.name,
-            &index.def.table,
-            &index.def.columns,
-            index.def.unique,
-        )
+    let secondary_oids = secondary_oid_map(&sec_indexes);
+    let sec_oid_of = |index: &std::sync::Arc<super::indexes::SecondaryIndex>| -> i64 {
+        secondary_oids
+            .get(&secondary_index_parts_of(index))
+            .copied()
+            .unwrap_or_else(|| {
+                secondary_index_oid_of(
+                    &index.def.name,
+                    &index.def.table,
+                    &index.def.columns,
+                    index.def.unique,
+                )
+            })
+    };
+    // User views: same treatment over the view-name set.
+    let view_oids: std::collections::HashMap<String, i64> = assign_class_oids(
+        engine
+            .view_names()
+            .into_iter()
+            .map(|name| {
+                let primary = view_oid(&name);
+                (name, primary)
+            })
+            .collect(),
+        700_000,
+        800_000,
+        OID_OVERFLOW_VIEWS.0,
+        OID_OVERFLOW_VIEWS.1,
+    );
+    let view_oid_assigned = |name: &str| -> i64 {
+        view_oids
+            .get(name)
+            .copied()
+            .unwrap_or_else(|| view_oid(name))
+    };
+    // A declared UNIQUE constraint is enforced by a same-named
+    // secondary unique index, but in the catalog views it is ONE
+    // relation: the constraint backing index (500_000 range). The
+    // secondary-index loops below skip constraint-backed indexes so
+    // pg_class / pg_index / pg_indexes never publish the same index
+    // twice under two oids.
+    let constraint_backed_unique: std::collections::HashSet<(String, String)> = index_constraints
+        .iter()
+        .filter(|c| c.kind == ConstraintKind::Unique)
+        .map(|c| (c.table.clone(), c.name.clone()))
+        .collect();
+    let is_constraint_backed = |index: &std::sync::Arc<super::indexes::SecondaryIndex>| -> bool {
+        constraint_backed_unique.contains(&(index.def.table.clone(), index.def.name.clone()))
     };
 
     // --- pg_namespace ---
@@ -11445,6 +11746,9 @@ fn build_virtual_defs(engine: &crate::Engine, users: &[UserInfo]) -> Vec<VDef> {
     // `\d <table>` and pg_get_indexdef resolve through
     // pg_index.indexrelid, which is exactly `sec_oid_of(index)`.
     for index in sec_indexes.iter() {
+        if is_constraint_backed(index) {
+            continue;
+        }
         let schema = users
             .iter()
             .find(|u| u.name.eq_ignore_ascii_case(&index.def.table))
@@ -11478,7 +11782,7 @@ fn build_virtual_defs(engine: &crate::Engine, users: &[UserInfo]) -> Vec<VDef> {
             .collect();
         rels.push(RelInfo {
             name: vname.clone(),
-            oid: view_oid(&vname),
+            oid: view_oid_assigned(&vname),
             namespace: NS_PUBLIC,
             kind: "v",
             schema,
@@ -11618,7 +11922,9 @@ fn build_virtual_defs(engine: &crate::Engine, users: &[UserInfo]) -> Vec<VDef> {
                     lng(if r.kind == "i" { 403 } else { 2 }),
                     lng(r.oid),
                     lng(0),
-                    lng(0),
+                    // relpages: an (empty) btree index occupies one
+                    // page in PostgreSQL; tables/views report 0 here.
+                    lng(if r.kind == "i" { 1 } else { 0 }),
                     flt(r.rows as f64),
                     lng(0),
                     lng(0),
@@ -12205,7 +12511,7 @@ fn build_virtual_defs(engine: &crate::Engine, users: &[UserInfo]) -> Vec<VDef> {
                 .unwrap_or(0)
         };
         let mut member_rows: Vec<Vec<Value>> = Vec::new();
-        let mut next_oid: i64 = 900_000;
+        let mut next_oid: i64 = AUTH_MEMBERS_OID_BASE;
         for (member, granted) in &catalog.memberships {
             for (role, admin) in granted {
                 member_rows.push(vec![
@@ -12236,7 +12542,10 @@ fn build_virtual_defs(engine: &crate::Engine, users: &[UserInfo]) -> Vec<VDef> {
     }
 
     // --- pg_settings ---
-    let settings: [(&str, &str, &str); 15] = [
+    // No `is_superuser` row: PostgreSQL's pg_settings (pg_show_all_settings)
+    // carries no such entry (verified against PG 18.7); the value is
+    // only visible via current_setting/SHOW/ParameterStatus.
+    let settings: [(&str, &str, &str); 14] = [
         ("server_version", "16.0 (esuyo-tsdb 0.1)", "string"),
         ("server_encoding", "UTF8", "string"),
         ("client_encoding", "UTF8", "string"),
@@ -12246,7 +12555,6 @@ fn build_virtual_defs(engine: &crate::Engine, users: &[UserInfo]) -> Vec<VDef> {
         ("standard_conforming_strings", "on", "bool"),
         ("search_path", "\"$user\", public", "string"),
         ("application_name", "", "string"),
-        ("is_superuser", "on", "bool"),
         ("IntervalStyle", "postgres", "string"),
         ("default_transaction_read_only", "off", "bool"),
         ("max_index_keys", "32", "int"),
@@ -12276,9 +12584,13 @@ fn build_virtual_defs(engine: &crate::Engine, users: &[UserInfo]) -> Vec<VDef> {
         settings
             .iter()
             .map(|(n, v, t)| {
+                // The `setting` column follows the session (#176):
+                // a set_config/SET value wins over the boot default;
+                // boot_val/reset_val below stay the static defaults.
+                let current = super::expr::session_setting_value(n);
                 vec![
                     txt(n),
-                    txt(v),
+                    txt(&current),
                     nul(),
                     txt("Client Connection Defaults"),
                     txt(n),
@@ -12362,6 +12674,14 @@ fn build_virtual_defs(engine: &crate::Engine, users: &[UserInfo]) -> Vec<VDef> {
             ),
             col("indcollation", ColumnType::Symbol),
             col("indclass", ColumnType::Symbol),
+            // int2vector like indkey (PG position, after indclass):
+            // pgjdbc getIndexInfo reads indoption[ordinal_position-1]
+            // bit 0 for ASC_OR_DESC.
+            col_t(
+                "indoption",
+                ColumnType::Symbol,
+                crate::types::SYMBOL_INT2VECTOR_TYPMOD,
+            ),
             col("indexprs", ColumnType::Symbol),
             col("indpred", ColumnType::Symbol),
             // PostgreSQL 11+ / 15+ columns read by SQLAlchemy 2.x and
@@ -12400,6 +12720,8 @@ fn build_virtual_defs(engine: &crate::Engine, users: &[UserInfo]) -> Vec<VDef> {
                     .map(i64::to_string)
                     .collect::<Vec<_>>()
                     .join(" ");
+                // Constraint indexes are ASC NULLS LAST per column.
+                let indoption = vec!["0"; col_positions.len()].join(" ");
                 // pg_get_indexdef has no engine handle; publish the
                 // definition alongside the row it describes.
                 super::catalog_meta::set_definition(
@@ -12429,6 +12751,7 @@ fn build_virtual_defs(engine: &crate::Engine, users: &[UserInfo]) -> Vec<VDef> {
                     txt(&indkey),
                     nul(),
                     nul(),
+                    txt(&indoption),
                     nul(),
                     nul(),
                     lng(col_positions.len() as i64), // indnkeyatts
@@ -12444,6 +12767,9 @@ fn build_virtual_defs(engine: &crate::Engine, users: &[UserInfo]) -> Vec<VDef> {
     // definition registry keyed by the same synthetic oid.
     if let Some(def) = defs.iter_mut().find(|(n, _, _)| n == "pg_index") {
         for index in sec_indexes.iter() {
+            if is_constraint_backed(index) {
+                continue;
+            }
             let table = &index.def.table;
             let owner = users.iter().find(|u| u.name.eq_ignore_ascii_case(table));
             let relid = owner.map_or(0, |u| u.oid);
@@ -12486,6 +12812,7 @@ fn build_virtual_defs(engine: &crate::Engine, users: &[UserInfo]) -> Vec<VDef> {
                 txt(&indkey),
                 nul(),
                 nul(),
+                txt(&index.def.indoption_sql()),
                 nul(),
                 nul(),
                 lng(col_positions.len() as i64), // indnkeyatts
@@ -12627,10 +12954,10 @@ fn build_virtual_defs(engine: &crate::Engine, users: &[UserInfo]) -> Vec<VDef> {
                         .unwrap_or_default(),
                 };
                 if !def.is_empty() {
-                    super::catalog_meta::set_definition(constraint_oid_of(c), def);
+                    super::catalog_meta::set_definition(constraint_oid_assigned(c), def);
                 }
                 vec![
-                    lng(constraint_oid_of(c)),
+                    lng(constraint_oid_assigned(c)),
                     txt(&c.name),
                     lng(NS_PUBLIC),
                     txt(c.kind.pg_code()),
@@ -12699,7 +13026,11 @@ fn build_virtual_defs(engine: &crate::Engine, users: &[UserInfo]) -> Vec<VDef> {
             if idx_oid != 0 {
                 key_rows.push(vec![lng(pos), lng(ordinality), lng(idx_oid)]);
             }
-            key_rows.push(vec![lng(pos), lng(ordinality), lng(constraint_oid_of(c))]);
+            key_rows.push(vec![
+                lng(pos),
+                lng(ordinality),
+                lng(constraint_oid_assigned(c)),
+            ]);
         }
     }
     // Secondary indexes (CREATE INDEX) have no pg_constraint row, but
@@ -12707,6 +13038,9 @@ fn build_virtual_defs(engine: &crate::Engine, users: &[UserInfo]) -> Vec<VDef> {
     // without rows here the _key_columns join drops secondary indexes
     //.
     for index in sec_indexes.iter() {
+        if is_constraint_backed(index) {
+            continue;
+        }
         let owner = users
             .iter()
             .find(|u| u.name.eq_ignore_ascii_case(&index.def.table));
@@ -12784,8 +13118,12 @@ fn build_virtual_defs(engine: &crate::Engine, users: &[UserInfo]) -> Vec<VDef> {
             col("adbin", ColumnType::Symbol),
         ],
         {
-            let mut rows: Vec<Vec<Value>> = Vec::new();
-            let mut oid = 700_000i64;
+            // Identity-hashed candidates in their own [800k, 900k)
+            // class range, probed collision-free: the previous
+            // sequential counter from 700_000 collided with view
+            // OIDs and shifted whenever a default was added to an
+            // earlier table.
+            let mut entries: Vec<(Vec<String>, i64, i64, String)> = Vec::new();
             for u in users {
                 for (i, cdef) in u.schema.iter().enumerate() {
                     let expr = if let Some(sql) = expr_generated(engine, &u.name, &cdef.name) {
@@ -12802,12 +13140,35 @@ fn build_virtual_defs(engine: &crate::Engine, users: &[UserInfo]) -> Vec<VDef> {
                         expr
                     };
                     if let Some(sql) = expr {
-                        rows.push(vec![lng(oid), lng(u.oid), lng(i as i64 + 1), txt(&sql)]);
-                        oid += 1;
+                        entries.push((
+                            vec![u.name.clone(), cdef.name.clone()],
+                            u.oid,
+                            i as i64 + 1,
+                            sql,
+                        ));
                     }
                 }
             }
-            rows
+            let attrdef_oids: std::collections::HashMap<Vec<String>, i64> = assign_class_oids(
+                entries
+                    .iter()
+                    .map(|(key, _, _, _)| (key.clone(), synthetic_oid(800_000, key)))
+                    .collect(),
+                800_000,
+                900_000,
+                OID_OVERFLOW_ATTRDEF.0,
+                OID_OVERFLOW_ATTRDEF.1,
+            );
+            entries
+                .into_iter()
+                .map(|(key, relid, attnum, sql)| {
+                    let oid = attrdef_oids
+                        .get(&key)
+                        .copied()
+                        .unwrap_or_else(|| synthetic_oid(800_000, &key));
+                    vec![lng(oid), lng(relid), lng(attnum), txt(&sql)]
+                })
+                .collect()
         },
     ));
 
@@ -13425,6 +13786,9 @@ fn build_virtual_defs(engine: &crate::Engine, users: &[UserInfo]) -> Vec<VDef> {
             ]);
         }
         for index in &sec_indexes {
+            if is_constraint_backed(index) {
+                continue;
+            }
             pg_indexes_rows.push(vec![
                 txt("public"),
                 txt(&index.def.table),
@@ -13455,6 +13819,9 @@ fn build_virtual_defs(engine: &crate::Engine, users: &[UserInfo]) -> Vec<VDef> {
     {
         let mut stat_rows: Vec<Vec<Value>> = Vec::new();
         for index in sec_indexes.iter() {
+            if is_constraint_backed(index) {
+                continue;
+            }
             let (idx_scan, idx_tup_read) = index.stats();
             stat_rows.push(vec![
                 lng(table_oid(engine, &index.def.table)),
@@ -13492,12 +13859,12 @@ fn build_virtual_defs(engine: &crate::Engine, users: &[UserInfo]) -> Vec<VDef> {
             }
             let vnames = engine.view_names();
             if let Some(v) = vnames.iter().find(|v| v.as_str() == name) {
-                return Some(view_oid(v));
+                return Some(view_oid_assigned(v));
             }
             vnames
                 .iter()
                 .find(|v| v.eq_ignore_ascii_case(name))
-                .map(|v| view_oid(v))
+                .map(|v| view_oid_assigned(v))
         };
         let mut dep_rows: Vec<Vec<Value>> = Vec::new();
         let mut push_dep =
@@ -13516,7 +13883,7 @@ fn build_virtual_defs(engine: &crate::Engine, users: &[UserInfo]) -> Vec<VDef> {
                 ]);
             };
         for vname in engine.view_names() {
-            let objid = view_oid(&vname);
+            let objid = view_oid_assigned(&vname);
             for src in engine.view_sources(&vname) {
                 if let Some(refobjid) = relation_oid(&src) {
                     push_dep(PG_CLASS_OID, objid, PG_CLASS_OID, refobjid, "n");
@@ -13540,15 +13907,18 @@ fn build_virtual_defs(engine: &crate::Engine, users: &[UserInfo]) -> Vec<VDef> {
             }
         }
         for index in sec_indexes.iter() {
+            if is_constraint_backed(index) {
+                continue;
+            }
             if let Some(refobjid) = relation_oid(&index.def.table) {
                 push_dep(PG_CLASS_OID, sec_oid_of(index), PG_CLASS_OID, refobjid, "a");
             }
         }
-        for (i, c) in constraints.iter().enumerate() {
+        for c in constraints.iter() {
             if let Some(refobjid) = relation_oid(&c.table) {
                 push_dep(
                     PG_CONSTRAINT_OID,
-                    400_000 + i as i64,
+                    constraint_oid_assigned(c),
                     PG_CLASS_OID,
                     refobjid,
                     "a",
@@ -13583,7 +13953,7 @@ fn build_virtual_defs(engine: &crate::Engine, users: &[UserInfo]) -> Vec<VDef> {
     }
     for vname in engine.view_names() {
         if let Some(sql) = engine.view_query(&vname) {
-            super::catalog_meta::set_definition(view_oid(&vname), sql);
+            super::catalog_meta::set_definition(view_oid_assigned(&vname), sql);
         }
     }
 
@@ -13842,6 +14212,14 @@ fn virtual_schema(name: &str) -> Vec<ColumnDef> {
             ),
             col("indcollation", ColumnType::Symbol),
             col("indclass", ColumnType::Symbol),
+            // int2vector like indkey (PG position, after indclass):
+            // pgjdbc getIndexInfo reads indoption[ordinal_position-1]
+            // bit 0 for ASC_OR_DESC.
+            col_t(
+                "indoption",
+                ColumnType::Symbol,
+                crate::types::SYMBOL_INT2VECTOR_TYPMOD,
+            ),
             col("indexprs", ColumnType::Symbol),
             col("indpred", ColumnType::Symbol),
             // PostgreSQL 11+ / 15+ columns read by SQLAlchemy 2.x and
@@ -15117,6 +15495,273 @@ mod tests {
         assert_ne!(table_oid(&e, "aaa"), oid);
     }
 
+    /// One probed OID class at scale: plain primaries collide (the
+    /// negative control that makes the uniqueness assertion
+    /// meaningful), the probed assignment is unique, independent of
+    /// input order, within the class ranges, and preserves every
+    /// non-colliding primary candidate.
+    fn check_probed_class<K: Ord + Eq + std::hash::Hash + Clone + std::fmt::Debug>(
+        items: Vec<(K, i64)>,
+        lo: i64,
+        hi: i64,
+        ov: (i64, i64),
+    ) {
+        use std::collections::HashSet;
+        let n = items.len();
+        let primaries: Vec<i64> = items.iter().map(|(_, p)| *p).collect();
+        let uniq_primary: HashSet<i64> = primaries.iter().copied().collect();
+        assert!(
+            uniq_primary.len() < n,
+            "negative control: plain primaries must collide at this scale ({} unique of {})",
+            uniq_primary.len(),
+            n
+        );
+        let assigned = assign_class_oids(items.clone(), lo, hi, ov.0, ov.1);
+        assert_eq!(assigned.len(), n, "one oid per object");
+        let vals: HashSet<i64> = assigned.values().copied().collect();
+        assert_eq!(vals.len(), n, "assigned oids are unique");
+        let mut reversed = items.clone();
+        reversed.reverse();
+        let assigned_reversed = assign_class_oids(reversed, lo, hi, ov.0, ov.1);
+        assert_eq!(assigned, assigned_reversed, "creation-order independent");
+        let mut counts: std::collections::HashMap<i64, usize> = std::collections::HashMap::new();
+        for p in &primaries {
+            *counts.entry(*p).or_insert(0) += 1;
+        }
+        for (key, primary) in &items {
+            if counts[primary] == 1 {
+                assert_eq!(assigned[key], *primary, "non-colliding primary preserved");
+            }
+        }
+        for v in &vals {
+            assert!(
+                (*v >= lo && *v < hi) || (*v >= ov.0 && *v < ov.1),
+                "oid {v} inside class ranges"
+            );
+            assert!(
+                *v > 16_384 && *v < 4_294_967_296,
+                "oid {v} fits u32 above reserved"
+            );
+        }
+    }
+
+    #[test]
+    fn probed_oid_assignment_unique_at_50k_per_class() {
+        const N: usize = 50_000;
+        // Constraints (400k primaries) and their backing indexes
+        // (500k primaries) share the identity parts.
+        check_probed_class(
+            (0..N)
+                .map(|i| {
+                    let parts = vec![
+                        format!("t{i}"),
+                        format!("t{i}_pkey"),
+                        "p".to_string(),
+                        "a".to_string(),
+                        String::new(),
+                        String::new(),
+                    ];
+                    let primary = synthetic_oid(400_000, &parts);
+                    (parts, primary)
+                })
+                .collect(),
+            400_000,
+            500_000,
+            OID_OVERFLOW_CONSTRAINTS,
+        );
+        check_probed_class(
+            (0..N)
+                .map(|i| {
+                    let parts = vec![
+                        format!("t{i}"),
+                        format!("t{i}_pkey"),
+                        "p".to_string(),
+                        "a".to_string(),
+                        String::new(),
+                        String::new(),
+                    ];
+                    let primary = synthetic_oid(500_000, &parts);
+                    (parts, primary)
+                })
+                .collect(),
+            500_000,
+            600_000,
+            OID_OVERFLOW_BACKING_INDEXES,
+        );
+        // Secondary indexes.
+        check_probed_class(
+            (0..N)
+                .map(|i| {
+                    let parts = vec![
+                        format!("idx{i}"),
+                        format!("t{i}"),
+                        "a".to_string(),
+                        "true".to_string(),
+                    ];
+                    let primary = synthetic_oid(600_000, &parts);
+                    (parts, primary)
+                })
+                .collect(),
+            600_000,
+            700_000,
+            OID_OVERFLOW_SECONDARY_INDEXES,
+        );
+        // Views.
+        check_probed_class(
+            (0..N)
+                .map(|i| {
+                    let name = format!("v{i}");
+                    let primary = view_oid(&name);
+                    (name, primary)
+                })
+                .collect(),
+            700_000,
+            800_000,
+            OID_OVERFLOW_VIEWS,
+        );
+        // Tables through the production assignment entry point.
+        let names: Vec<String> = (0..N).map(|i| format!("t{i}")).collect();
+        let table_oids = assign_user_oids(&names);
+        assert_eq!(table_oids.len(), N);
+        let vals: std::collections::HashSet<i64> = table_oids.values().copied().collect();
+        assert_eq!(vals.len(), N, "table oids unique at 50k");
+        let mut reversed = names.clone();
+        reversed.reverse();
+        assert_eq!(assign_user_oids(&reversed), table_oids);
+    }
+
+    #[test]
+    fn probed_oid_assignment_known_pair_and_overflow_spill() {
+        // The pair that collided live under the plain hash (both
+        // candidates 600039): the earlier-sorted identity keeps the
+        // candidate, the other probes to the next free slot.
+        let parts = |name: &str| {
+            vec![
+                name.to_string(),
+                "rv121_oid".to_string(),
+                "a".to_string(),
+                "true".to_string(),
+            ]
+        };
+        let items: Vec<(Vec<String>, i64)> = ["rv121_oid_i_9", "rv121_oid_i_4612"]
+            .iter()
+            .map(|name| {
+                let p = parts(name);
+                let primary = synthetic_oid(600_000, &p);
+                assert_eq!(primary, 600_039, "negative control: plain pair collides");
+                (p, primary)
+            })
+            .collect();
+        let assigned = assign_class_oids(
+            items,
+            600_000,
+            700_000,
+            OID_OVERFLOW_SECONDARY_INDEXES.0,
+            OID_OVERFLOW_SECONDARY_INDEXES.1,
+        );
+        assert_eq!(assigned[&parts("rv121_oid_i_4612")], 600_039);
+        assert_eq!(assigned[&parts("rv121_oid_i_9")], 600_040);
+
+        // A colliding group's probe chain must not steal a third
+        // object's unique primary: A and B collide at 10, C is
+        // unique at 11, so C keeps 11 and B probes past it to 12.
+        let chained = assign_class_oids(
+            vec![
+                ("a".to_string(), 10),
+                ("b".to_string(), 10),
+                ("c".to_string(), 11),
+            ],
+            10,
+            20,
+            100,
+            110,
+        );
+        assert_eq!(chained["a"], 10);
+        assert_eq!(
+            chained["c"], 11,
+            "unique primary never stolen by a probe chain"
+        );
+        assert_eq!(chained["b"], 12);
+
+        // A full primary range spills into the overflow segment.
+        let spilled = assign_class_oids(
+            vec![
+                ("a".to_string(), 10),
+                ("b".to_string(), 10),
+                ("c".to_string(), 10),
+                ("d".to_string(), 10),
+            ],
+            10,
+            13,
+            100,
+            110,
+        );
+        assert_eq!(spilled["a"], 10);
+        assert_eq!(spilled["b"], 11);
+        assert_eq!(spilled["c"], 12);
+        assert_eq!(spilled["d"], 100, "fourth object spills to overflow");
+    }
+
+    #[test]
+    fn live_secondary_index_oids_are_unique_no_phantom_rows() {
+        let e = crate::Engine::in_memory();
+        e.execute("CREATE TABLE rv121_oid (a LONG, b LONG)")
+            .expect("create table");
+        let mut names: Vec<String> =
+            vec!["rv121_oid_i_9".to_string(), "rv121_oid_i_4612".to_string()];
+        for i in 0..5_000 {
+            names.push(format!("oidx{i}"));
+        }
+        for name in &names {
+            let unique = name.starts_with("rv121_oid_i_");
+            e.store_index(&super::super::indexes::IndexDef {
+                name: name.clone(),
+                table: "rv121_oid".to_string(),
+                columns: vec!["a".to_string()],
+                unique,
+                descending: vec![false],
+            })
+            .expect("store index");
+        }
+        match e.execute(
+            "SELECT ic.relname, ic.oid FROM pg_index i \
+             JOIN pg_class ic ON ic.oid = i.indexrelid \
+             JOIN pg_class tc ON tc.oid = i.indrelid \
+             WHERE tc.relname = 'rv121_oid' ORDER BY ic.relname",
+        ) {
+            Ok(QueryResult::Rows(rs)) => {
+                let rows = rs.to_text_rows();
+                assert_eq!(rows.len(), names.len(), "one pg_index row per index");
+                let relnames: std::collections::HashSet<&str> = rows
+                    .iter()
+                    .map(|r| r[0].as_deref().expect("relname"))
+                    .collect();
+                let oids: std::collections::HashSet<&str> =
+                    rows.iter().map(|r| r[1].as_deref().expect("oid")).collect();
+                assert_eq!(relnames.len(), names.len(), "every index published once");
+                assert_eq!(oids.len(), names.len(), "every index oid distinct");
+            }
+            other => panic!("expected pg_index rows, got {other:?}"),
+        }
+        match e.execute(
+            "SELECT pg_get_indexdef(ic.oid) FROM pg_index i \
+             JOIN pg_class ic ON ic.oid = i.indexrelid \
+             JOIN pg_class tc ON tc.oid = i.indrelid \
+             WHERE tc.relname = 'rv121_oid'",
+        ) {
+            Ok(QueryResult::Rows(rs)) => {
+                let rows = rs.to_text_rows();
+                let defs: std::collections::HashSet<&str> = rows
+                    .iter()
+                    .map(|r| r[0].as_deref().expect("definition"))
+                    .collect();
+                assert_eq!(rows.len(), names.len());
+                assert_eq!(defs.len(), names.len(), "definitions unambiguous by oid");
+            }
+            other => panic!("expected index definitions, got {other:?}"),
+        }
+    }
+
     #[test]
     fn catalog_queries_do_not_intern_into_database_dictionary() {
         // Logged-seal problem 1: virtual-catalog queries must intern
@@ -15529,6 +16174,110 @@ mod tests {
             .to_text()
             .unwrap();
         assert!(full.contains("CREATE UNIQUE INDEX"), "{full}");
+    }
+
+    #[test]
+    fn desc_index_indoption_and_pgjdbc_shape() {
+        // pgjdbc getIndexInfo derives ASC_OR_DESC from
+        // `indoption[ordinal-1] & 1`, COLUMN_NAME from
+        // pg_get_indexdef(oid, attnum), and PAGES from relpages.
+        // DESC indexes must read back exactly as in PostgreSQL.
+        let e = crate::Engine::in_memory();
+        e.execute("CREATE TABLE t (ts TIMESTAMP, a LONG, b LONG, c LONG)")
+            .expect("create");
+        e.execute("CREATE INDEX idx_mixed ON t (a DESC, b ASC)")
+            .expect("mixed desc index");
+        e.execute("CREATE UNIQUE INDEX idx_c_desc ON t (c DESC)")
+            .expect("unique desc index");
+        // indoption text (int2vector): DESC = 3, ASC = 0, 0-based.
+        let opt = |rel: &str| {
+            rows_of(
+                &e,
+                &format!(
+                    "SELECT i.indoption FROM pg_index i JOIN pg_class ic ON ic.oid = i.indexrelid WHERE ic.relname = '{rel}'"
+                ),
+            )[0][0]
+                .to_text()
+                .unwrap()
+        };
+        assert_eq!(opt("idx_mixed"), "3 0");
+        assert_eq!(opt("idx_c_desc"), "3");
+        // pgjdbc's derived-table shape, verbatim structure.
+        let r = rows_of(
+            &e,
+            "SELECT tmp.INDEX_NAME, tmp.ORDINAL_POSITION, \
+             CASE tmp.I_INDOPTION[tmp.ORDINAL_POSITION - 1] & 1::smallint \
+               WHEN 1 THEN 'D' ELSE 'A' END \
+             FROM (SELECT ci.relname AS INDEX_NAME, \
+                    (information_schema._pg_expandarray(i.indkey)).n AS ORDINAL_POSITION, \
+                    i.indoption AS I_INDOPTION \
+                   FROM pg_catalog.pg_class ct \
+                   JOIN pg_catalog.pg_index i ON ct.oid = i.indrelid \
+                   JOIN pg_catalog.pg_class ci ON ci.oid = i.indexrelid \
+                   WHERE ct.relname = 't') tmp \
+             ORDER BY tmp.INDEX_NAME, tmp.ORDINAL_POSITION",
+        );
+        let got: Vec<(String, String, char)> = r
+            .iter()
+            .map(|row| {
+                (
+                    row[0].to_text().unwrap(),
+                    row[1].to_text().unwrap(),
+                    row[2].to_text().unwrap().chars().next().unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            got,
+            vec![
+                ("idx_c_desc".to_string(), "1".to_string(), 'D'),
+                ("idx_mixed".to_string(), "1".to_string(), 'D'),
+                ("idx_mixed".to_string(), "2".to_string(), 'A'),
+            ],
+            "ASC_OR_DESC rows: {r:?}"
+        );
+        // pg_get_indexdef(oid, attnum) returns the bare column;
+        // the 1-arg form keeps DESC in the definition.
+        let oid = match &rows_of(
+            &e,
+            "SELECT indexrelid FROM pg_index i JOIN pg_class ic ON ic.oid = i.indexrelid WHERE ic.relname = 'idx_mixed'",
+        )[0][0]
+        {
+            Value::Long(n) => *n,
+            other => panic!("indexrelid: {other:?}"),
+        };
+        assert_eq!(
+            rows_of(&e, &format!("SELECT pg_get_indexdef({oid}, 1)"))[0][0].to_text(),
+            Some("a".to_string())
+        );
+        assert_eq!(
+            rows_of(&e, &format!("SELECT pg_get_indexdef({oid}, 2)"))[0][0].to_text(),
+            Some("b".to_string())
+        );
+        let full = rows_of(&e, &format!("SELECT pg_get_indexdef({oid})"))[0][0]
+            .to_text()
+            .unwrap();
+        assert!(full.contains("DESC"), "full def keeps DESC: {full}");
+        // Index relpages is 1 (one btree page), as in PostgreSQL.
+        assert_eq!(
+            rows_of(
+                &e,
+                "SELECT relpages FROM pg_class WHERE relname = 'idx_c_desc'"
+            )[0][0]
+                .to_text(),
+            Some("1".to_string())
+        );
+        // Bitwise operators exist for integer operands and refuse
+        // text operands instead of silently coercing.
+        assert_eq!(
+            rows_of(&e, "SELECT 6 & 3, 6 | 3")[0][0].to_text(),
+            Some("2".to_string())
+        );
+        assert_eq!(
+            rows_of(&e, "SELECT 6 & 3, 6 | 3")[0][1].to_text(),
+            Some("7".to_string())
+        );
+        assert!(e.execute("SELECT 'x' & 1").is_err());
     }
 
     #[test]

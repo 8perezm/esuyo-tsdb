@@ -47,15 +47,24 @@
 //! ```
 //! # Durability contract (library mode)
 //!
-//! Used as a library with no WAL attached, [`Table::append`] by
-//! itself does **not** fsync the column files: an acknowledged
-//! append can still be lost (or torn, reconciling by length on
-//! reopen) on power loss. Call [`Table::sync`] (an alias for
-//! [`Table::flush`]) after appends whose survival matters — it
-//! fsyncs the symbol dictionary and every column file. In server
-//! mode a WAL is attached instead: acks ride the WAL fsync and
-//! replay reconstructs the column files, so per-append `sync()`
-//! is not required.
+//! Two library surfaces, two explicit contracts:
+//!
+//! * **Direct table API:** used as a library with no WAL attached,
+//!   [`Table::append`] by itself does **not** fsync the column
+//!   files: an acknowledged append can still be lost (or torn,
+//!   reconciling by length on reopen) on power loss. Call
+//!   [`Table::sync`] (an alias for [`Table::flush`]) after appends
+//!   whose survival matters — it fsyncs the symbol dictionary and
+//!   every column file.
+//! * **SQL engine:** [`Engine::open`] on disk with no replication
+//!   attached defaults to `sync_on_commit: true`: every autocommit
+//!   write statement (and explicit `COMMIT`) fsyncs before it
+//!   returns, so an acknowledged write survives power loss. Set
+//!   `EngineOptions::sync_on_commit` to `false` to batch writes
+//!   and call [`Engine::sync`] at your own durability points
+//!   instead. In server mode a WAL is attached instead: acks ride
+//!   the WAL fsync and replay reconstructs the column files, so
+//!   per-statement column syncs are not added there.
 //!
 //! Bit rot in checkpointed (closed) partitions is detected via
 //! per-partition `.checksums` sidecars (F3): scans refuse with a
@@ -168,6 +177,17 @@ pub use types::{
     LONG_NULL, REAL_NULL, REAL_NULL_BITS, SHORT_NULL, SYMBOL_NULL, TIMESTAMP_NULL,
 };
 pub use uuid::{Uuid, UUID_NULL};
+
+/// Semantic version of this build (`X.Y.Z`, issue #196): computed by
+/// `build.rs` from the latest `X.Y.0` git tag plus the commit count
+/// since it (`X.Y.Z+<short sha>` past a tag, `-dirty` for a dirty
+/// tracked tree), falling back to the `Cargo.toml` version when no
+/// git metadata is usable. This is the one source of truth for the
+/// binaries' `--version`, their startup log line and the admin
+/// `status` output. It is deliberately NOT the PostgreSQL-compatible
+/// `server_version` / `server_version_num` protocol parameters,
+/// which clients parse and which stay fixed.
+pub const VERSION: &str = env!("ESUYO_VERSION");
 
 /// Current soft `RLIMIT_NOFILE` (unix), or a conservative fallback
 /// off unix. `u64::MAX` means unlimited. The writer-file budget in

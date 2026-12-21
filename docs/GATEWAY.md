@@ -62,7 +62,12 @@ Against a Raft cluster (`--raft-id` nodes) the same polling
 works unchanged: the Raft watcher mirrors Leader→`role=Leader`
 (everything else `Replica`) plus `raft_state`/`term` into admin
 status, so after an automatic election the gateway likewise switches
-within ~2 polls — no operator promote involved. See
+within ~2 polls — no operator promote involved. (If a node stops
+answering status polls altogether — frozen or partitioned, rather
+than dead — its poll can take up to 3 seconds to time out; healthy
+nodes' answers are used as soon as they arrive, but a leader elected
+mid-round can still wait for the next round to start, adding a few
+seconds in that case.) See
 [`docs/RAFT.md`](RAFT.md); verified unchanged by
 `scripts/real_client_gateway_check.py --raft` (psycopg + pgjdbc
 through the gateway against a 3-node Raft cluster).
@@ -132,9 +137,12 @@ failure), or when the backend's `25006` refusal was intercepted
 before any reply reached the client; a batch whose bytes may have
 reached a backend (outcome unknown — including a leader that
 applied it and died before replying) is **never** auto-retried — it
-surfaces `08006` and the client decides (replay would be safe
-because apply is positional/idempotent, but only the client knows
-whether to retry). Pinned batches (transaction / suspended portal)
+surfaces `08006` and the client decides. The client must treat the
+outcome as unknown: the batch may have been applied, and re-executing
+it creates a new record that can duplicate rows (positional
+idempotence only covers the cluster replaying the *same* record).
+Only the client knows whether to re-read the effect and retry what
+is absent — see *Client retry rules* below. Pinned batches (transaction / suspended portal)
 never move nodes. With no leader available, writes fail with
 **`57P03`** ("no leader available"); writes sent to a replica anyway
 would return `25006` from the backend. Client `CancelRequest`s are translated to the
@@ -327,7 +335,14 @@ gateway kills/pauses/restarts); the harness records each write as `acked`,
      applying a write but before replying); your driver may instead report
      the same drop as a local connection error with no SQLSTATE;
    - `25006` — read-only / "not leader" refusal (route changed mid-batch);
-   - `40001` — serialization / schema-change retry;
+   - `40001` — serialization / schema-change retry, and Raft
+     outcome-unknown write timeouts (`outcome unknown: write timed
+     out after …; outcome unknown — it may or may not have
+     committed`): still settle by re-reading the effect before any
+     write retry (rule 3);
+   - an `XX000` whose message is `ack-mode replicas=… timeout …
+     waiting for seq …` (manual ack-mode timeout; the record is
+     logged and applied locally) — same settle-first rule;
    - any `OperationalError` / `InterfaceError` from the driver, and any
      timeout or cancellation (`57014`) whose WAL marker may have passed.
    Everything else (constraint/type/syntax errors) is a genuine `rejected`

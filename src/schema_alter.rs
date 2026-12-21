@@ -99,6 +99,56 @@ pub fn alter_fault_armed() -> bool {
     ALTER_FAULT_POINT.load(Ordering::SeqCst) != 0
 }
 
+/// Deterministic pause at the end of the leader ALTER prebuild
+/// (all partitions built, nothing proposed yet): the kill point
+/// tests exercise without timing luck. Armed only by the
+/// `ESUYO_ALTER_PAUSE_FILE` environment variable and only in
+/// test/fault-inject builds — production binaries compile this to
+/// a no-op. While armed the hook creates the named file, then
+/// blocks until the file is removed (or 10 minutes pass).
+#[cfg(any(test, feature = "fault-inject"))]
+fn alter_prebuild_pause_hook() {
+    let Ok(path) = std::env::var("ESUYO_ALTER_PAUSE_FILE") else {
+        return;
+    };
+    let path = PathBuf::from(path);
+    if fs::write(&path, b"alter prebuild paused\n").is_err() {
+        return;
+    }
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(600);
+    while path.exists() && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+}
+
+#[cfg(not(any(test, feature = "fault-inject")))]
+fn alter_prebuild_pause_hook() {}
+
+/// Deterministic pause inside ALTER publish, after the
+/// `.alter-complete` marker is durable and before the tmp→gen
+/// rename/flip (the post-commit crash window). Armed only by the
+/// `ESUYO_ALTER_PUBLISH_PAUSE_FILE` environment variable and only
+/// in test/fault-inject builds: while the named file exists the
+/// hook blocks (10-minute cap); deleting it releases the publish.
+/// Production binaries compile this to a no-op.
+#[cfg(any(test, feature = "fault-inject"))]
+fn alter_publish_pause_hook() {
+    let Ok(path) = std::env::var("ESUYO_ALTER_PUBLISH_PAUSE_FILE") else {
+        return;
+    };
+    let path = PathBuf::from(path);
+    if !path.exists() {
+        return;
+    }
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(600);
+    while path.exists() && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+}
+
+#[cfg(not(any(test, feature = "fault-inject")))]
+fn alter_publish_pause_hook() {}
+
 fn fault_checkpoint(point: u32) -> Result<()> {
     #[cfg(any(test, feature = "fault-inject"))]
     {
@@ -117,6 +167,76 @@ fn fault_checkpoint(point: u32) -> Result<()> {
     let _ = point;
     Ok(())
 }
+
+// Deterministic pause point for the unit regression proving an ALTER
+// publish (done holding the commit lock + publish gate, ending in the
+// catalog-locked handle swap) cannot deadlock against a concurrent
+// `BEGIN` whose live-count snapshot takes the publish gate (read):
+// the pause fires right after the publish gate is taken, so the test
+// can run the BEGIN to its blocking point deterministically.
+#[cfg(test)]
+static ALTER_PUBLISH_PAUSE_ARMED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+#[cfg(test)]
+static ALTER_PUBLISH_PAUSE_REACHED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+#[cfg(test)]
+static ALTER_PUBLISH_PAUSE_RELEASE: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+#[cfg(test)]
+static ALTER_PUBLISH_PAUSE_TABLE: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+/// Serializes the pause-hook tests (BEGIN/gather races below): the pause
+/// statics are process-global, so two paused publishes at once would
+/// steal each other's arming. Hold for a whole test.
+#[cfg(test)]
+pub(crate) static ALTER_PUBLISH_PAUSE_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[cfg(test)]
+pub(crate) fn arm_alter_publish_pause_for(table: &str) {
+    ALTER_PUBLISH_PAUSE_RELEASE.store(false, Ordering::SeqCst);
+    ALTER_PUBLISH_PAUSE_REACHED.store(false, Ordering::SeqCst);
+    *crate::lock(&ALTER_PUBLISH_PAUSE_TABLE) = Some(table.to_string());
+    ALTER_PUBLISH_PAUSE_ARMED.store(true, Ordering::SeqCst);
+}
+
+#[cfg(test)]
+pub(crate) fn alter_publish_pause_reached() -> bool {
+    ALTER_PUBLISH_PAUSE_REACHED.load(Ordering::SeqCst)
+}
+
+#[cfg(test)]
+pub(crate) fn release_alter_publish_pause() {
+    ALTER_PUBLISH_PAUSE_RELEASE.store(true, Ordering::SeqCst);
+}
+
+#[cfg(test)]
+fn alter_publish_pause_after_gate(table: &str) {
+    if !ALTER_PUBLISH_PAUSE_ARMED.load(Ordering::SeqCst) {
+        return;
+    }
+    {
+        let armed_for = crate::lock(&ALTER_PUBLISH_PAUSE_TABLE);
+        if armed_for.as_deref() != Some(table) {
+            return;
+        }
+    }
+    if !ALTER_PUBLISH_PAUSE_ARMED.swap(false, Ordering::SeqCst) {
+        return;
+    }
+    ALTER_PUBLISH_PAUSE_REACHED.store(true, Ordering::SeqCst);
+    let started = std::time::Instant::now();
+    while !ALTER_PUBLISH_PAUSE_RELEASE.load(Ordering::SeqCst) {
+        if started.elapsed() > std::time::Duration::from_secs(60) {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    ALTER_PUBLISH_PAUSE_REACHED.store(false, Ordering::SeqCst);
+}
+
+#[cfg(not(test))]
+fn alter_publish_pause_after_gate(_table: &str) {}
 
 // ---------------------------------------------------------------------------
 // txid allocation (process-wide; ALTERs are rare vs COPY txids)
@@ -165,21 +285,296 @@ impl AlterSpec {
     }
 }
 
+/// File a staged ALTER build writes into its tmp generation (and
+/// which travels with the rename into the published generation):
+/// the new symbols the build materialised, in provisional-id order,
+/// so a crash-replay can flush exactly those ids after the flip.
+pub(crate) const ALTER_SYMBOLS_FILE: &str = ".alter-symbols";
+
+/// State of a staged (detached) disk interner: `base` is the live
+/// dictionary length when the build started; `pending[i]` is the
+/// symbol provisionally assigned id `base + i`. Nothing here touches
+/// the live dictionary until [`Interner::flush_staged`] runs at
+/// publish time (after the raft/WAL entry has committed), in the
+/// same order on every node, so a leader killed during the prebuild
+/// leaves no dictionary entry behind.
+pub(crate) struct StagedInternState {
+    base: usize,
+    pending: Vec<String>,
+    by_symbol: HashMap<String, u32>,
+}
+
 /// Symbol interning for values a build materialises (symbol
 /// defaults, USING outputs): the disk dictionary when the engine
-/// is disk-backed, the mem dictionary otherwise.
+/// is disk-backed, the mem dictionary otherwise. Replicated disk
+/// backends use the staged variant (see [`StagedInternState`]);
+/// standalone engines keep the live variants unchanged.
 pub(crate) enum Interner<'a> {
     Db(&'a Database),
     Mem(Arc<MemSymbols>),
+    StagedDb {
+        db: &'a Database,
+        state: std::sync::Arc<std::sync::Mutex<StagedInternState>>,
+    },
 }
 
-impl Interner<'_> {
+impl<'a> Interner<'a> {
+    /// A staged interner over `db` with provisional base `base`
+    /// (the live dictionary length at build start).
+    fn staged(db: &'a Database, base: usize) -> Self {
+        Interner::StagedDb {
+            db,
+            state: Arc::new(std::sync::Mutex::new(StagedInternState {
+                base,
+                pending: Vec::new(),
+                by_symbol: HashMap::new(),
+            })),
+        }
+    }
+
     pub fn intern(&self, symbol: &str) -> Result<u32> {
         match self {
             Interner::Db(db) => db.intern_symbol(symbol),
             Interner::Mem(mem) => mem.intern(symbol),
+            Interner::StagedDb { db, state } => {
+                if symbol.contains('\n') || symbol.contains('\r') {
+                    return Err(Error::InvalidSymbol(symbol.to_string()));
+                }
+                if let Some(existing) = db.resolve_symbol(symbol) {
+                    return Ok(existing);
+                }
+                let mut st = state.lock().unwrap_or_else(|p| p.into_inner());
+                if let Some(&existing) = st.by_symbol.get(symbol) {
+                    return Ok(existing);
+                }
+                let idx = u32::try_from(st.base + st.pending.len()).map_err(|_| {
+                    Error::InvalidSymbol("symbol dictionary exceeds u32 indexes".to_string())
+                })?;
+                st.by_symbol.insert(symbol.to_string(), idx);
+                st.pending.push(symbol.to_string());
+                Ok(idx)
+            }
         }
     }
+
+    /// `(base, pending symbols in provisional order)` for a staged
+    /// interner; `None` for the live variants.
+    fn staged_snapshot(&self) -> Option<(usize, Vec<String>)> {
+        match self {
+            Interner::StagedDb { state, .. } => {
+                let st = state.lock().unwrap_or_else(|p| p.into_inner());
+                Some((st.base, st.pending.clone()))
+            }
+            _ => None,
+        }
+    }
+
+    /// Merge symbols restored from a build marker file (tmp reuse /
+    /// crash replay) into the staged state. Every symbol's id is
+    /// verified against the marker's own base: a symbol already
+    /// staged here or already live in the dictionary must sit
+    /// exactly at `base + i`, and a symbol appended here must land
+    /// exactly there too. Any mismatch is a hard `CorruptLog`,
+    /// never a silent remap. Markers from different partitions or
+    /// generations may legitimately carry different bases (a node
+    /// killed mid-publish holds a mix); each marker is checked
+    /// against its own base, so a base difference alone is not an
+    /// error when every id still matches its marker.
+    fn restore_staged(&self, base: usize, symbols: &[String]) -> Result<()> {
+        let Interner::StagedDb { db, state } = self else {
+            return Ok(());
+        };
+        let mut st = state.lock().unwrap_or_else(|p| p.into_inner());
+        // A fresh staged state adopts the marker's base so appends
+        // land on their provisional ids. When some marker symbols
+        // are already live (an earlier attempt flushed them), the
+        // current base already accounts for them and is kept.
+        if st.pending.is_empty()
+            && st.by_symbol.is_empty()
+            && symbols.iter().all(|s| db.resolve_symbol(s).is_none())
+        {
+            st.base = base;
+        }
+        for (i, symbol) in symbols.iter().enumerate() {
+            let want = u32::try_from(base + i)
+                .map_err(|_| Error::CorruptLog("staged ALTER symbols base overflow".to_string()))?;
+            if let Some(&existing) = st.by_symbol.get(symbol) {
+                if existing != want {
+                    return Err(Error::CorruptLog(format!(
+                        "staged ALTER symbol {symbol:?} staged at {existing}, marker \
+                         base {base} puts it at {want} (dictionary diverged)"
+                    )));
+                }
+                continue;
+            }
+            if let Some(existing) = db.resolve_symbol(symbol) {
+                if existing != want {
+                    return Err(Error::CorruptLog(format!(
+                        "staged ALTER symbol {symbol:?} interned at {existing}, marker \
+                         base {base} puts it at {want} (dictionary diverged)"
+                    )));
+                }
+                continue;
+            }
+            let got = u32::try_from(st.base + st.pending.len())
+                .map_err(|_| Error::CorruptLog("staged ALTER symbols base overflow".to_string()))?;
+            if got != want {
+                return Err(Error::CorruptLog(format!(
+                    "staged ALTER symbol {symbol:?} would be staged at {got}, marker \
+                     base {base} puts it at {want} (staged base {} with {} pending)",
+                    st.base,
+                    st.pending.len()
+                )));
+            }
+            st.by_symbol.insert(symbol.clone(), want);
+            st.pending.push(symbol.clone());
+        }
+        Ok(())
+    }
+
+    /// Intern every staged symbol into the live dictionary, in
+    /// provisional order, verifying each lands on its provisional
+    /// id. Idempotent: a symbol flushed by an earlier (crashed)
+    /// attempt resolves to the same id. No-op for live interners.
+    pub fn flush_staged(&self) -> Result<()> {
+        let Interner::StagedDb { db, state } = self else {
+            return Ok(());
+        };
+        let (base, pending) = {
+            let st = state.lock().unwrap_or_else(|p| p.into_inner());
+            (st.base, st.pending.clone())
+        };
+        for (i, symbol) in pending.iter().enumerate() {
+            let expected = u32::try_from(base + i)
+                .map_err(|_| Error::CorruptLog("staged ALTER symbols base overflow".to_string()))?;
+            let got = db.intern_symbol(symbol)?;
+            if got != expected {
+                return Err(Error::CorruptLog(format!(
+                    "staged ALTER symbol {symbol:?} interned at {got}, expected \
+                     provisional id {expected} (dictionary diverged before publish)"
+                )));
+            }
+        }
+        // The flush must be DURABLE before the publish that carries
+        // these symbols is allowed to complete (handle swap, then
+        // the superseded-generation sweep, then the apply returning
+        // so `applied_seq` advances past this ALTER). Interning only
+        // appends to the dictionary `BufWriter`: without this flush
+        // a node killed after applying this ALTER but before any
+        // later dictionary flush (next publish's writer flush or an
+        // INSERT commit) restarts with a dictionary file that lacks
+        // the symbol, while its schema files already carry the new
+        // version — the ALTER record is never replayed again, so
+        // the symbol is lost and the NEXT alter's provisional base
+        // is short by one (silent divergence). `flush` fsyncs the
+        // `sym` file and is a no-op when nothing new was interned.
+        db.flush_symbols()?;
+        Ok(())
+    }
+}
+
+/// Parse an `.alter-symbols` marker (`base=<n>` line, then one
+/// symbol per line). A missing file parses as `None`.
+fn read_alter_symbols_marker(path: &Path) -> Result<Option<(usize, Vec<String>)>> {
+    let text = match fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(Error::Io(e)),
+    };
+    let mut lines = text.lines();
+    let first = lines.next().unwrap_or_default();
+    let base: usize = first
+        .strip_prefix("base=")
+        .and_then(|v| v.trim().parse().ok())
+        .ok_or_else(|| {
+            Error::CorruptLog(format!(
+                "bad staged ALTER symbols marker {}: first line {first:?}",
+                path.display()
+            ))
+        })?;
+    Ok(Some((base, lines.map(str::to_string).collect())))
+}
+
+/// Write the ctx's staged pending list as `<dir>/.alter-symbols`
+/// (fsynced). No-op for live interners.
+fn write_alter_symbols_marker(dir: &Path, interner: &Interner) -> Result<()> {
+    let Some((base, pending)) = interner.staged_snapshot() else {
+        return Ok(());
+    };
+    let mut text = format!("base={base}\n");
+    for symbol in &pending {
+        text.push_str(symbol);
+        text.push('\n');
+    }
+    let mut f = File::create(dir.join(ALTER_SYMBOLS_FILE))?;
+    f.write_all(text.as_bytes())?;
+    f.sync_all()?;
+    Ok(())
+}
+
+/// Flush a published generation's staged-symbol marker into the
+/// live dictionary (crash replay of a flipped partition whose
+/// publish died before the flush). The marker is replayed through
+/// a FRESH staged interner, independent of the caller's ctx: live
+/// generations of different partitions can carry markers from
+/// different ALTERs with different bases, and each marker's ids
+/// are verified against its own base. The marker is then also
+/// merged into the caller's ctx (id-verified by `restore_staged`)
+/// so a publish that continues with fresh builds in the same run
+/// keeps assigning provisional ids after the flushed ones.
+/// No-op for mem engines or when the generation carries no marker.
+fn flush_alter_symbols_from_gen(ctx: &AlterCtx, live_dir: &Path) -> Result<()> {
+    let Some((base, symbols)) = read_alter_symbols_marker(&live_dir.join(ALTER_SYMBOLS_FILE))?
+    else {
+        return Ok(());
+    };
+    let db = match &ctx.interner {
+        Interner::Db(db) | Interner::StagedDb { db, .. } => *db,
+        Interner::Mem(_) => return Ok(()),
+    };
+    let fresh = Interner::staged(db, db.symbol_count());
+    fresh.restore_staged(base, &symbols)?;
+    fresh.flush_staged()?;
+    ctx.interner.restore_staged(base, &symbols)?;
+    Ok(())
+}
+
+/// Re-flush the staged symbols recorded in `table`'s CURRENT live
+/// generations, before a new ALTER's provisional base is taken.
+///
+/// This is the recovery path for a node that applied the previous
+/// ALTER (schema files flipped, `applied_seq` past its record) but
+/// lost the flushed symbols before they reached the `sym` file —
+/// a kill between the in-memory flush and any later dictionary
+/// flush, on a binary whose staged flush did not fsync. The
+/// previous ALTER's record is never replayed again in that state,
+/// and its marker still sits in the live generation (the sweep
+/// that deletes it runs only inside the NEXT publish), so flushing
+/// it here, in log order before the next ALTER builds, restores
+/// the dictionary length every node's provisional ids were baked
+/// against. A fresh ctx per partition keeps each marker's base
+/// verification independent; a marker whose symbols are already
+/// interned at their provisional ids resolves as a no-op, and a
+/// genuine base mismatch still fails loudly (`CorruptLog` from
+/// `flush_staged`) rather than remapping. The staged interner is
+/// constructed explicitly (not via `AlterCtx::for_engine`, whose
+/// live variant on standalone engines would make the flush a
+/// no-op): standalone builds write no marker, so this is inert
+/// there, and a marker found in a live generation is by
+/// construction a staged build's record. No-op for mem engines.
+fn flush_live_generation_alter_symbols(engine: &crate::Engine, table: &str) -> Result<()> {
+    let Backend::Disk { db } = engine.backend() else {
+        return Ok(());
+    };
+    for (_, part_root) in scan_partitions(db.root(), table) {
+        let ctx = AlterCtx {
+            planner: engine,
+            dict: engine.symbol_snapshot(),
+            interner: Interner::staged(db, db.symbol_count()),
+        };
+        flush_alter_symbols_from_gen(&ctx, &resolve_storage_dir(&part_root))?;
+    }
+    Ok(())
 }
 
 /// Everything a build needs beyond the spec: an engine to plan
@@ -194,9 +589,19 @@ pub(crate) struct AlterCtx<'a> {
 
 impl<'a> AlterCtx<'a> {
     /// Context over a live engine (apply/pre-build paths).
+    /// Replicated disk engines stage new-symbol interning (nothing
+    /// reaches the live dictionary until publish flushes it, after
+    /// the entry committed — see [`StagedInternState`]); standalone
+    /// engines keep live interning exactly as before.
     pub fn for_engine(engine: &'a crate::Engine) -> AlterCtx<'a> {
         let interner = match engine.backend() {
-            Backend::Disk { db } => Interner::Db(db),
+            Backend::Disk { db } => {
+                if engine.replication().is_some() {
+                    Interner::staged(db, db.symbol_count())
+                } else {
+                    Interner::Db(db)
+                }
+            }
             Backend::Mem { symbols } => Interner::Mem(Arc::clone(symbols)),
         };
         AlterCtx {
@@ -313,6 +718,22 @@ fn classify(old: &[ColumnDef], final_schema: &[ColumnDef], ops: &[AlterOp]) -> V
 /// generation build that hardlinks under the final name — treating it
 /// as metadata-only would leave reads pointed at a missing file
 /// (design §4.3 step 3: "renamed/reord. -> hardlink (new name)").
+///
+/// A DROP COLUMN (an old column id absent from the final schema)
+/// needs more care than this predicate (#192, #200): on a
+/// *compressed* live generation the dropped column's `.compression`
+/// manifest line and encoded container would survive a
+/// metadata-only publish, so the manifest would list more columns
+/// than the new `.schema` and every reader/recovery/`verify-data`
+/// would refuse the tree. On a *raw* live generation nothing reads
+/// the dropped column's orphaned file back — readers iterate the
+/// schema's columns — so DROP is the O(1) metadata-only edit it was
+/// before #192, independent of row count. Round 1 forced the
+/// rebuild for every DROP and regressed uncompressed tables (#200);
+/// the per-partition discriminator is
+/// [`partition_live_gen_names_dropped`], consulted at both decision
+/// points ([`publish_partition`] under the commit lock, and
+/// `leader_prebuild_alter` per partition) — never here.
 fn is_metadata_only(actions: &[ColAction], old: &[ColumnDef], final_schema: &[ColumnDef]) -> bool {
     if !actions.iter().all(|a| matches!(a, ColAction::Link { .. })) {
         return false;
@@ -323,6 +744,64 @@ fn is_metadata_only(actions: &[ColAction], old: &[ColumnDef], final_schema: &[Co
             .find(|f| f.id == c.id)
             .is_some_and(|f| f.name != c.name)
     })
+}
+
+/// Column ids present in `old` but absent from `final_schema` (the
+/// DROP COLUMN set of one ALTER, per basis schema).
+fn dropped_column_ids(old: &[ColumnDef], final_schema: &[ColumnDef]) -> Vec<u32> {
+    old.iter()
+        .filter(|c| !final_schema.iter().any(|f| f.id == c.id))
+        .map(|c| c.id)
+        .collect()
+}
+
+/// Whether `part_root`'s live generation carries state that names a
+/// dropped column and is validated against the schema on read, so a
+/// metadata-only DROP would strand it (#192):
+///
+/// - a `.compression` manifest: it lists one line per basis-schema
+///   column id (including the dropped one) and `CompressionPlan::load`
+///   hard-errors on a count/id mismatch against the new `.schema`;
+/// - a root `.layout` with `codec_crc != 0`: that descriptor is only
+///   ever written for a compressed generation (it fences the
+///   manifest + containers), so the same manifest state is present
+///   even if the manifest file itself were the torn write.
+///
+/// Everything else that mentions columns survives a metadata-only
+/// DROP unchanged, as it did before #192: the dropped column's raw
+/// file (and its `<col>.gidx` sidecar, loaded only for surviving
+/// grouped columns named in `.attrs`) becomes an unreferenced
+/// orphan; `<cluster>.parted` and the `.layout` body/parted CRCs
+/// describe the untouched survivor body (the clustering column
+/// itself cannot be dropped — plan-time refusal); `.attrs`/`.cluster`
+/// are rewritten by both publish paths; a live tombstone binds
+/// generation + layout descriptor, both unchanged; and a live
+/// UPDATE patch on the dropped column is refused before either
+/// decision point (`validate_alter_against_updated`).
+///
+/// This is an O(1) stat/parse of two small files, evaluated per
+/// partition. At publish time it runs under `commit_lock` +
+/// publish gate, and COMPRESS publishes under the same commit lock
+/// (its `publish_lock`), so no COMPRESS can land between this check
+/// and the `.schema` write; a COMPRESS that published earlier in
+/// the window (after the leader prebuild check) is seen here and
+/// forces exactly this partition onto the rebuild path.
+fn partition_live_gen_names_dropped(
+    part_root: &Path,
+    old: &[ColumnDef],
+    final_schema: &[ColumnDef],
+) -> bool {
+    if dropped_column_ids(old, final_schema).is_empty() {
+        return false;
+    }
+    let storage = resolve_storage_dir(part_root);
+    if crate::compression::generation_is_compressed(&storage) {
+        return true;
+    }
+    matches!(
+        crate::partition::LayoutDesc::read_from(part_root),
+        Ok(Some(desc)) if desc.codec_crc != 0
+    )
 }
 
 fn op_ids(ops: &[AlterOp], pick: fn(&AlterOp) -> Option<u32>) -> HashSet<u32> {
@@ -2503,6 +2982,12 @@ fn build_partition(
             if let Some(mirror) = &decoded_mirror {
                 let _ = fs::remove_dir_all(mirror);
             }
+            // Restore the staged symbols this tmp was baked with, so
+            // publish flushes exactly the provisional ids in its files.
+            if let Some((base, symbols)) = read_alter_symbols_marker(&tmp.join(ALTER_SYMBOLS_FILE))?
+            {
+                ctx.interner.restore_staged(base, &symbols)?;
+            }
             fault_checkpoint(ALTER_FAULT_MID_BUILD)?;
             return Ok(built);
         }
@@ -2677,6 +3162,10 @@ fn build_partition(
         let mut m = File::create(tmp.join(".alter-built"))?;
         m.write_all(format!("rows0={rows0}\ngen={live_gen}\nlinked={linked_str}\n").as_bytes())?;
         m.sync_all()?;
+        // Staged symbols baked into this tmp (replicated builds):
+        // persisted beside the reuse markers so tmp reuse and
+        // crash replay flush the same provisional ids.
+        write_alter_symbols_marker(&tmp, &ctx.interner)?;
     }
     // Durability (fix 3), paid HERE while unlocked: fsync every
     // hardlinked column file (shared inode — its contents may
@@ -2741,6 +3230,10 @@ fn publish_partition(
     let final_version = spec.final_version();
 
     if parsed.version == final_version && parsed.columns == spec.final_schema {
+        // Crash replay of a publish that died before its staged
+        // flush: the live generation's marker named the symbols its
+        // files reference — flush them before anything reads them.
+        flush_alter_symbols_from_gen(ctx, &resolve_storage_dir(part_root))?;
         let actions = classify(&parsed.columns, &spec.final_schema, &spec.ops);
         write_attrs_for(
             part_root,
@@ -2786,6 +3279,10 @@ fn publish_partition(
         .iter()
         .all(|c| live_dir.join(&c.name).exists());
     if flipped_pending {
+        // Same staged-flush replay as the already-final branch: the
+        // flipped generation's files may reference symbols the live
+        // dictionary does not have yet.
+        flush_alter_symbols_from_gen(ctx, &live_dir)?;
         write_schema_file_with_header(
             &part_root.join(".schema"),
             &spec.final_schema,
@@ -2840,7 +3337,18 @@ fn publish_partition(
         &spec.ops,
     )?;
 
-    if is_metadata_only(&actions, &basis, &spec.final_schema) {
+    // Per-partition DROP discriminator (#192/#200): a DROP is
+    // metadata-only on this partition unless its live generation
+    // names the dropped column in schema-validated state (a
+    // compressed manifest / codec-fenced layout). Decided here,
+    // per partition, under the caller's commit lock + publish
+    // gate — the same lock COMPRESS publishes under — so a
+    // COMPRESS that landed after the leader prebuild check is
+    // honoured (rebuild) and none can land before the `.schema`
+    // write below.
+    if is_metadata_only(&actions, &basis, &spec.final_schema)
+        && !partition_live_gen_names_dropped(part_root, &basis, &spec.final_schema)
+    {
         // Metadata-only ALTER (§4.3): no generation build; the
         // commit is the `.schema` rewrite (atomic per partition),
         // plus `.attrs`. SET GROUPED materialises `.gidx` into the
@@ -2974,6 +3482,10 @@ fn publish_partition(
             }
         }
     }
+    // Refresh the staged-symbols marker with any symbols the delta
+    // copy materialised, so the renamed generation carries the full
+    // pending list its files reference.
+    write_alter_symbols_marker(&built.tmp, &ctx.interner)?;
     // Completion marker INSIDE the tmp gen (it travels with the
     // rename, so a flipped-but-schema-pending partition is
     // recognisable after a crash — see the branch above). The
@@ -3004,6 +3516,9 @@ fn publish_partition(
     // whole generation on power loss after ENOSPC.
     crate::partition::sync_dir(&built.tmp)?;
     fault_checkpoint(ALTER_FAULT_AFTER_MARKER)?;
+    // Deterministic post-commit kill point (test/fault-inject
+    // only): marker durable, rename/flip not yet done.
+    alter_publish_pause_hook();
     let delta_elapsed = seg.elapsed();
     seg = std::time::Instant::now();
 
@@ -3565,6 +4080,7 @@ fn publish_and_swap(
     let _layouts = engine.layout_guards_for_table(&spec.table);
     let _commit = old_handle.commit_guard();
     let _gate = old_handle.publish_write_guard();
+    alter_publish_pause_after_gate(old_handle.name());
     let table_id = if old_handle.table_id() != 0 {
         old_handle.table_id()
     } else {
@@ -3665,6 +4181,12 @@ fn publish_and_swap(
             }
         }
     }
+    // Publish committed on every partition: flush the staged
+    // symbols into the live dictionary (replicated builds) BEFORE
+    // the handle swap makes the new columns readable. Each symbol
+    // must land on the provisional id its tmp files were baked
+    // with; a mismatch is a loud divergence error, never a remap.
+    ctx.interner.flush_staged()?;
     // Visible watermarks carry over verbatim (row counts never
     // change under ALTER); seeding from the old handle — not the
     // constructor's physical scan — keeps any unpublished tail
@@ -3677,6 +4199,23 @@ fn publish_and_swap(
     // superseded handle through the pre-gated variant so `mark_retired`
     // does not re-acquire the same non-reentrant gate and self-deadlock.
     engine.swap_table_handle_pregated(&spec.table, new_handle, old_handle);
+    // The publish is complete and visible: drop the superseded
+    // pre-ALTER generations deterministically (the seal/vacuum
+    // post-publish GC pattern), so every node that applied this
+    // ALTER — restarted or not — holds the same generation set
+    // (and the same `.layout` sidecars). Best-effort like seal:
+    // a generation a live reader still mmaps is left for the
+    // next recovery cleanup. Captured-at-publish generations
+    // only: nothing created during publish is touched.
+    for snap in &snaps {
+        let live = resolve_storage_dir(&snap.part_root);
+        for gen in &snap.gens {
+            if *gen != live {
+                let _ = fs::remove_dir_all(gen);
+            }
+        }
+        sync_dir_best_effort(&snap.part_root);
+    }
     Ok(())
 }
 
@@ -3782,6 +4321,13 @@ pub(crate) fn leader_prebuild_alter(
         ops: ops.to_vec(),
         target_version: None,
     };
+    // Heal any staged symbol the live generation still records but
+    // the dictionary file lacks (kill after the previous ALTER
+    // applied, before its symbols were flushed) BEFORE the ctx
+    // below snapshots the provisional base — otherwise this
+    // leader bakes ids against a short dictionary and the
+    // mismatch surfaces only as silent divergence at publish.
+    flush_live_generation_alter_symbols(engine, table)?;
     let ctx = AlterCtx::for_engine(engine);
 
     // SET SORTED scan validation.
@@ -3822,9 +4368,6 @@ pub(crate) fn leader_prebuild_alter(
             validate_alter_against_updated(engine, &part_root, handle.schema(), final_schema, ops)?;
         }
     }
-    if is_metadata_only(&actions, handle.schema(), final_schema) {
-        return Ok(()); // metadata-only: nothing to build
-    }
     let root = match engine.backend() {
         Backend::Disk { db } => db.root().to_path_buf(),
         Backend::Mem { .. } => unreachable!("mem handled above"),
@@ -3838,6 +4381,19 @@ pub(crate) fn leader_prebuild_alter(
     let fill_plans = build_fill_plans(engine, handle.schema(), ops)?;
     let build_started = std::time::Instant::now();
     for (date, part_root) in scan_partitions(&root, table) {
+        // Per-partition decision (#192/#200): a partition whose
+        // live generation does not name a dropped column (and
+        // whose actions are all Link) is metadata-only — build
+        // nothing for it; `publish_partition` re-decides under the
+        // commit lock, so a COMPRESS landing after this check
+        // still forces the rebuild there (and the tmp-reuse
+        // generation check in `build_partition` discards any
+        // build a racing COMPRESS flip made stale).
+        if is_metadata_only(&actions, handle.schema(), final_schema)
+            && !partition_live_gen_names_dropped(&part_root, handle.schema(), final_schema)
+        {
+            continue;
+        }
         build_partition(
             &ctx,
             &spec,
@@ -3852,6 +4408,9 @@ pub(crate) fn leader_prebuild_alter(
             Some(&handle),
         )?;
     }
+    // Deterministic kill-point hook (test/fault-inject only): the
+    // build is complete and durable, the ALTER is not yet proposed.
+    alter_prebuild_pause_hook();
     if alter_timing_enabled() {
         eprintln!(
             "[esuyo-alter-timing] prebuild table={table} txid={txid} elapsed={:?}",
@@ -4302,17 +4861,71 @@ pub(crate) fn apply_alter_table_record(
         if handle.schema() == final_schema && handle.cluster_by() == final_cluster_by {
             let mut old_schema = handle.schema().to_vec();
             engine.adjust_indexes_for_alter(table, &mut old_schema, final_schema, &retyped_ids);
-            // Idempotent-complete replay. A crash may have landed the
-            // final `.schema` and generation flip before the tombstone
-            // pointer was rebound (§22.2); finish that from this
-            // ALTER's live-gen marker. No-op when the marker is absent
-            // or the pointer is already current, and a later seal
-            // leaves its marker in the superseded generation (no match).
+            // Idempotent-complete replay, finished PER PARTITION via
+            // `publish_partition` (the same roll-forward the journal
+            // recovery path uses). The catalog being at the final
+            // version does NOT prove every partition is: a kill
+            // between partition publishes (or a staged-flush failure
+            // after the flips) leaves lagging partitions at the
+            // expected version — or flipped but schema-pending —
+            // while the catalog handle already carries the final
+            // schema. Those partitions must be published here;
+            // merely sweeping superseded generations strands them,
+            // and the NEXT alter then fail-stops permanently on the
+            // version mismatch. `publish_partition` is idempotent
+            // per partition (already-final partitions redo only
+            // attrs/tombstones/marker flush, flipped-pending ones
+            // redo schema/attrs, expected-version ones build+flip),
+            // so replaying it for every partition converges the
+            // dictionary, `.schema`, `.layout` set and tombstones.
             if !handle.is_in_memory() {
                 if let Backend::Disk { db } = engine.backend() {
-                    for (_, part_root) in scan_partitions(db.root(), table) {
-                        carry_forward_alter_tombstones(&part_root, _txid)?;
-                        carry_forward_alter_updated(&part_root, _txid)?;
+                    // Heal every live generation's staged marker
+                    // (fresh interner per marker) before any ctx
+                    // snapshots a provisional base, and before the
+                    // sweep below can delete a superseded generation.
+                    flush_live_generation_alter_symbols(engine, table)?;
+                    for (date, _) in scan_partitions(db.root(), table) {
+                        handle.flush_disk_date(date)?;
+                    }
+                    handle.drop_disk_writers();
+                    let spec = AlterSpec {
+                        txid: _txid,
+                        table: table.to_string(),
+                        expected_version,
+                        final_schema: final_schema.to_vec(),
+                        final_cluster_by: final_cluster_by.map(str::to_string),
+                        ops: ops.to_vec(),
+                        target_version: None,
+                    };
+                    let ctx = AlterCtx::for_engine(engine);
+                    let partitions = scan_partitions(db.root(), table);
+                    for (date, part_root) in &partitions {
+                        publish_partition(&ctx, &spec, handle.table_id(), part_root, *date, None)?;
+                    }
+                    // Durable before the sweep deletes the markers'
+                    // generations, exactly as in `publish_and_swap`.
+                    // A failure here (e.g. the staged `sym` fsync)
+                    // propagates: the next replay re-runs this branch
+                    // and completes the same publishes, so a node
+                    // whose flush failed transiently converges on
+                    // restart instead of wedging behind the others.
+                    ctx.interner.flush_staged()?;
+                    for (_, part_root) in &partitions {
+                        let live = resolve_storage_dir(part_root);
+                        if let Ok(rd) = fs::read_dir(part_root) {
+                            for entry in rd.flatten() {
+                                let path = entry.path();
+                                let is_gen = path
+                                    .file_name()
+                                    .and_then(|n| n.to_str())
+                                    .is_some_and(crate::partition::is_generation_name);
+                                if is_gen && path != live {
+                                    let _ = fs::remove_dir_all(&path);
+                                }
+                            }
+                        }
+                        sync_dir_best_effort(part_root);
                     }
                 }
             }
@@ -4388,6 +5001,14 @@ pub(crate) fn apply_alter_table_record(
         engine.swap_table_handle(table, new_handle);
         return Ok(());
     }
+    // Same heal as the leader prebuild, on the apply path: a
+    // restarted follower whose dictionary file lost the previous
+    // ALTER's staged symbols (its record already applied, so it
+    // is never replayed) re-flushes them from the live-generation
+    // markers BEFORE this ALTER's ctx snapshots its provisional
+    // base. Without this the base is short by the missing count
+    // and the flush verification passes against the wrong base.
+    flush_live_generation_alter_symbols(engine, table)?;
     let ctx = AlterCtx::for_engine(engine);
     publish_and_swap(engine, &ctx, &spec, &handle)
 }
@@ -5252,6 +5873,319 @@ pub(crate) fn recover_alter_and_rename_journals(root: &Path, db: &Database) -> R
 }
 
 // ---------------------------------------------------------------------------
+// #205: WAL-mode roll-forward of an ALTER interrupted mid-publish
+// ---------------------------------------------------------------------------
+
+/// One partition's on-disk schema state for the startup heal scan.
+struct HealPartState {
+    parsed: Option<ParsedSchema>,
+    marker_txid: Option<u64>,
+}
+
+fn heal_partition_states(root: &Path, table: &str) -> Vec<HealPartState> {
+    scan_partitions(root, table)
+        .into_iter()
+        .map(|(_, part_root)| {
+            let parsed = read_schema_file_full(&part_root.join(".schema")).ok();
+            let marker_txid =
+                fs::read_to_string(resolve_storage_dir(&part_root).join(".alter-complete"))
+                    .ok()
+                    .and_then(|text| {
+                        text.lines().find_map(|l| {
+                            l.strip_prefix("txid=")
+                                .and_then(|v| v.trim().parse::<u64>().ok())
+                        })
+                    });
+            HealPartState {
+                parsed,
+                marker_txid,
+            }
+        })
+        .collect()
+}
+
+fn heal_versions(states: &[HealPartState]) -> std::collections::BTreeSet<u64> {
+    states
+        .iter()
+        .filter_map(|s| s.parsed.as_ref().map(|p| p.version))
+        .collect()
+}
+
+/// Startup roll-forward for a replicated ALTER (or table RENAME) that
+/// a kill interrupted mid-publish (#205).
+///
+/// The standalone twin is the `.tx` journal roll-forward above, which
+/// runs inside `Database::recover_all` before discovery. Replicated
+/// modes have no `.tx` journal: the WAL/Raft record is the marker,
+/// but discovery runs BEFORE replay and derives the catalog schema
+/// from the first partition `.schema` it finds — a partition prefix
+/// already published to the new schema therefore makes the catalog
+/// "new" while lagging partitions still carry the old `.schema`, and
+/// WAL replay then dies on the pre-ALTER Append records (their
+/// poison-skip row-count probe opens the lagging partition through
+/// the new handle) before it ever reaches the ALTER record whose
+/// idempotent-complete branch would have healed them. The same
+/// prefix state bricks a flipped-but-schema-pending tree (new
+/// generations live, every `.schema` still old, catalog from any
+/// already-published partition).
+///
+/// Fix: before any replay (manual WAL or Raft SM catch-up), if the
+/// on-disk partitions of a table disagree on schema version, carry a
+/// live `.alter-complete` marker, or sit under both names of a
+/// rename, find the pending ALTER/RENAME record in the local WAL and
+/// apply it first. `apply_alter_table_record` is idempotent per
+/// partition (already-final / flipped-pending / expected-version),
+/// so this converges every lagging partition to the recorded final
+/// schema; the in-order replay that follows re-applies the same
+/// record as a no-op and lands the pre-ALTER records as verified
+/// superseded ancestors. A table rename heal finishes the directory
+/// renames (`rename_table_fs` is existence-checked per directory)
+/// instead of letting the replay-time both-names branch delete the
+/// not-yet-renamed partitions and their rows.
+///
+/// The scan is gated on the cheap on-disk signals above: a clean
+/// tree (one version per table, no live marker, no split rename)
+/// pays only the per-partition `.schema`/marker reads every open
+/// already does elsewhere, and no WAL is read at all. The
+/// marker-only gate scans just the unapplied WAL tail (a pending
+/// flipped partition's ALTER record cannot be checkpointed applied
+/// — its apply never returned); the mixed-version and split-rename
+/// gates scan the retained WAL, which is the rare bricked case.
+pub(crate) fn heal_interrupted_alter_from_wal(engine: &crate::Engine) -> Result<()> {
+    let Backend::Disk { db } = engine.backend() else {
+        return Ok(());
+    };
+    let Some(state) = engine.replication() else {
+        return Ok(());
+    };
+    let Some(wal) = state.wal() else {
+        return Ok(());
+    };
+    let root = db.root().to_path_buf();
+    let tables = db.tables().unwrap_or_default();
+
+    // Cheap on-disk gates.
+    let mut any_mixed = false;
+    let mut any_marker = false;
+    let mut split_rename = false;
+    {
+        let mut by_table_id: HashMap<u64, String> = HashMap::new();
+        for table in &tables {
+            let states = heal_partition_states(&root, table);
+            if heal_versions(&states).len() > 1 {
+                any_mixed = true;
+            }
+            if states.iter().any(|s| s.marker_txid.is_some()) {
+                any_marker = true;
+            }
+            for s in &states {
+                if let Some(id) = s.parsed.as_ref().and_then(|p| p.table_id) {
+                    if id != 0 {
+                        match by_table_id.get(&id) {
+                            Some(other) if other != table => split_rename = true,
+                            _ => {
+                                by_table_id.entry(id).or_insert_with(|| table.clone());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if !any_mixed && !any_marker && !split_rename {
+        return Ok(());
+    }
+    let first = wal.first_seq();
+    let last = wal.last_seq();
+    if last == 0 || last < first {
+        return Ok(());
+    }
+    let start = if any_mixed || split_rename {
+        first
+    } else {
+        state.applied_seq().saturating_add(1).max(first)
+    };
+    if start > last {
+        return Ok(());
+    }
+    // Collect the schema-change records in the scan range (descending
+    // into statement Batches), in log order.
+    let mut pending: Vec<(u64, RecordKind)> = Vec::new();
+    let mut seq = start;
+    while seq <= last {
+        let to = seq.saturating_add(511).min(last);
+        let frames = wal.read_range_raw(seq, to)?;
+        if frames.is_empty() {
+            break;
+        }
+        for frame in &frames {
+            let Some(record) = crate::repl::log::decode_frame_bytes(frame)? else {
+                continue;
+            };
+            fn collect(kind: &RecordKind, seq: u64, out: &mut Vec<(u64, RecordKind)>) {
+                match kind {
+                    RecordKind::Batch { entries } => {
+                        for e in entries {
+                            collect(e, seq, out);
+                        }
+                    }
+                    RecordKind::AlterTable { .. }
+                    | RecordKind::RenameTable { .. }
+                    | RecordKind::CreateTable { .. } => {
+                        out.push((seq, kind.clone()));
+                    }
+                    _ => {}
+                }
+            }
+            collect(&record.kind, record.seq, &mut pending);
+        }
+        seq = to.saturating_add(1);
+    }
+    for (record_seq, kind) in &pending {
+        match kind {
+            RecordKind::AlterTable {
+                txid,
+                table,
+                expected_version,
+                final_schema,
+                final_cluster_by,
+                ops,
+            } => {
+                let mut final_owned = final_schema.clone();
+                crate::types::normalize_column_ids(&mut final_owned);
+                let final_version = expected_version + 1;
+                let states = heal_partition_states(&root, table);
+                if states.is_empty()
+                    || states.iter().all(|s| {
+                        s.parsed
+                            .as_ref()
+                            .is_some_and(|p| p.version == final_version && p.columns == final_owned)
+                    })
+                {
+                    continue; // already fully published
+                }
+                let pending_evidence = states.iter().any(|s| {
+                    s.parsed.as_ref().is_some_and(|p| {
+                        (p.version == final_version && p.columns == final_owned)
+                            || (p.version == *expected_version && s.marker_txid == Some(*txid))
+                    })
+                });
+                if !pending_evidence {
+                    continue;
+                }
+                eprintln!(
+                    "[repl] startup heal: rolling forward interrupted ALTER_TABLE \
+                     for {table:?} (record seq {record_seq}) before replay"
+                );
+                apply_alter_table_record(
+                    engine,
+                    *txid,
+                    table,
+                    *expected_version,
+                    final_schema,
+                    final_cluster_by.as_deref(),
+                    ops,
+                    *record_seq,
+                )?;
+                // Discovery seeded the visible watermarks against the
+                // pre-heal tree: lagging partitions were skipped
+                // (schema mismatch) and flipped partitions were
+                // seeded 0 (the old schema names a column file the
+                // new generation no longer carries, so the min-count
+                // is 0), and the publish swap carried those entries
+                // over verbatim. Re-seed absolute physical counts
+                // under the healed schema — the same contract
+                // discovery seeding uses (open runs after torn-append
+                // recovery, so physical == published here).
+                // A keyed table's index likewise may miss lagging
+                // partitions' rows: rebuild it from disk.
+                if let Ok(handle) = engine.lookup_table(table) {
+                    let mut entries: Vec<(Date, usize)> = Vec::new();
+                    for (date, part_root) in scan_partitions(&root, table) {
+                        let part = crate::partition::Partition::new(
+                            part_root,
+                            date,
+                            table.clone(),
+                            final_owned.clone(),
+                        );
+                        entries.push((date, part.physical_min_row_count()));
+                    }
+                    handle.seed_visible_entries(&entries);
+                    if handle.is_keyed() {
+                        crate::sql::keyed::rebuild_pk_index(engine, &handle);
+                    }
+                }
+            }
+            RecordKind::RenameTable {
+                txid: _,
+                table_id: _,
+                old_name,
+                new_name,
+            } => {
+                // Name reuse: a CreateTable for old_name AFTER this
+                // rename means the rename completed long ago and the
+                // old name now belongs to a fresh table (which shares
+                // the name-derived #table id, so on-disk states alone
+                // cannot tell reuse from a split rename). In-order
+                // replay owns that history; never roll it forward.
+                let reused = pending.iter().any(|(s, k)| {
+                    *s > *record_seq
+                        && matches!(k, RecordKind::CreateTable { name, .. } if name == old_name)
+                });
+                if reused {
+                    continue;
+                }
+                let old_states = heal_partition_states(&root, old_name);
+                let new_states = heal_partition_states(&root, new_name);
+                let id_of = |states: &[HealPartState]| {
+                    states
+                        .iter()
+                        .filter_map(|s| s.parsed.as_ref().and_then(|p| p.table_id))
+                        .find(|id| *id != 0)
+                };
+                let (Some(old_id), Some(new_id)) = (id_of(&old_states), id_of(&new_states)) else {
+                    continue;
+                };
+                if old_id != new_id || old_states.is_empty() || new_states.is_empty() {
+                    continue;
+                }
+                // Both handles must exist for the catalog swap below;
+                // with one missing, discovery/replay owns the rename.
+                let (Ok(old_handle), Ok(_new_handle)) =
+                    (engine.lookup_table(old_name), engine.lookup_table(new_name))
+                else {
+                    continue;
+                };
+                eprintln!(
+                    "[repl] startup heal: finishing interrupted RENAME_TABLE \
+                     {old_name:?} -> {new_name:?} (record seq {record_seq}) before replay"
+                );
+                old_handle.drop_disk_writers();
+                rename_table_fs(&root, old_name, new_name)?;
+                if let Some(retired) = engine.remove_table(old_name) {
+                    retired.mark_retired();
+                }
+            }
+            _ => {}
+        }
+    }
+    // Anything still mixed/split after the roll-forward has no
+    // surviving log record to heal from (compacted away): fail loudly
+    // at open rather than lose rows silently during replay.
+    for table in &tables {
+        let states = heal_partition_states(&root, table);
+        if heal_versions(&states).len() > 1 {
+            return Err(Error::CorruptLog(format!(
+                "table {table:?} has partitions at mixed schema versions {:?} \
+                 with no WAL ALTER_TABLE record left to roll forward (#205)",
+                heal_versions(&states)
+            )));
+        }
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
 // Tombstone carry-forward unit tests (design §22.2). The integration
 // suite exercises live ALTER through every mode; these pin the
 // fs-level recovery publish directly, including the crash-after-flip
@@ -5509,6 +6443,845 @@ mod tombstone_carry_tests {
                 !root.join("t.constraints").exists(),
                 "no constraint sidecar written from a torn journal"
             );
+        }
+    }
+
+    /// Regression: an ALTER publish (commit lock + publish gate held,
+    /// catalog write lock taken last for the handle swap) must not
+    /// deadlock against a concurrent BEGIN whose live-count snapshot
+    /// needs the publish gate (read). The BEGIN side used to hold the
+    /// catalog read lock across `row_count_total`, inverting the
+    /// publish -> catalog order: publish waited for the catalog write
+    /// lock, BEGIN waited for the publish gate, forever. Deterministic
+    /// via the publish pause hook: N = catalog `try_write` polls while
+    /// the BEGIN thread sits at its blocking point.
+    #[test]
+    fn alter_publish_vs_begin_catalog_publish_order_no_deadlock() {
+        use std::sync::Arc;
+
+        let _serialize = crate::lock(&ALTER_PUBLISH_PAUSE_TEST_LOCK);
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().join("db");
+        let engine = Arc::new(crate::Engine::open(&root).expect("open"));
+        engine
+            .execute("CREATE TABLE t (ts TIMESTAMP, n LONG)")
+            .expect("create");
+        engine
+            .execute("INSERT INTO t VALUES ('2026-12-11 10:00:00', 1), ('2026-12-11 11:00:00', 2)")
+            .expect("insert");
+
+        arm_alter_publish_pause_for("t");
+        let alter_engine = Arc::clone(&engine);
+        let (alter_tx, alter_rx) = std::sync::mpsc::channel();
+        let alter_thread = std::thread::spawn(move || {
+            let r = alter_engine.execute("ALTER TABLE t ADD COLUMN c LONG");
+            let _ = alter_tx.send(r.map(|_| ()));
+        });
+        // Wait (bounded) until the publish holds commit + publish gate.
+        let waited = std::time::Instant::now();
+        while !alter_publish_pause_reached() {
+            assert!(
+                waited.elapsed() < std::time::Duration::from_secs(20),
+                "ALTER publish pause never reached"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+
+        let begin_engine = Arc::clone(&engine);
+        let (begin_tx, begin_rx) = std::sync::mpsc::channel();
+        let begin_thread = std::thread::spawn(move || {
+            begin_engine.explicit_tx_begin(424_242);
+            let _ = begin_tx.send(());
+        });
+        // Let the BEGIN thread reach its blocking point, then probe the
+        // catalog lock: with the inversion it holds the catalog read
+        // lock for the whole probe window; fixed, it dropped the lock
+        // before counting and `try_write` succeeds at once.
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        let mut polls: u64 = 0;
+        let mut catalog_free = false;
+        let probe_start = std::time::Instant::now();
+        while probe_start.elapsed() < std::time::Duration::from_secs(2) {
+            polls += 1;
+            match engine.catalog().try_write() {
+                Ok(_guard) => {
+                    catalog_free = true;
+                    break;
+                }
+                Err(_) => std::thread::sleep(std::time::Duration::from_millis(10)),
+            }
+        }
+        eprintln!(
+            "alter_publish_vs_begin: catalog try_write polls N={polls} catalog_free={catalog_free}"
+        );
+
+        release_alter_publish_pause();
+        let alter_result = alter_rx
+            .recv_timeout(std::time::Duration::from_secs(20))
+            .expect("ALTER publish deadlocked against BEGIN (catalog/publish lock inversion)");
+        alter_result.expect("ALTER executes after release");
+        begin_rx
+            .recv_timeout(std::time::Duration::from_secs(20))
+            .expect("BEGIN deadlocked against ALTER publish (catalog/publish lock inversion)");
+        let _ = alter_thread.join();
+        let _ = begin_thread.join();
+        assert!(
+            catalog_free,
+            "BEGIN held the catalog lock across the publish-gate wait (N={polls} polls)"
+        );
+        engine.explicit_tx_rollback(424_242);
+        assert_eq!(
+            text_rows(&engine, "SELECT n, c FROM t ORDER BY n"),
+            vec![vec![Some("1".into()), None], vec![Some("2".into()), None],],
+            "ALTER published exactly once, rows intact"
+        );
+    }
+
+    /// Round-2 regression: the catalog-view gather behind
+    /// `SELECT ... FROM esuyo_table_info` used to hold the catalog
+    /// read lock across `row_count_total()` / `partition_count()`,
+    /// which take the publish gate (read) — the same inversion as
+    /// BEGIN, reachable from any client catalog query while an ALTER
+    /// publishes. Same paused publish as the BEGIN test above; N =
+    /// catalog `try_write` polls while the gather thread is at its
+    /// blocking point. Fixed: clone handles, drop the guard, count
+    /// (re-resolving a handle retired by the swap), so the catalog
+    /// stays free and the count comes from the live handle.
+    #[test]
+    fn alter_publish_vs_gather_table_info_catalog_publish_order_no_deadlock() {
+        use std::sync::Arc;
+
+        let _serialize = crate::lock(&ALTER_PUBLISH_PAUSE_TEST_LOCK);
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().join("db");
+        let engine = Arc::new(crate::Engine::open(&root).expect("open"));
+        engine
+            .execute("CREATE TABLE tg (ts TIMESTAMP, n LONG)")
+            .expect("create");
+        engine
+            .execute("INSERT INTO tg VALUES ('2026-12-11 10:00:00', 1), ('2026-12-11 11:00:00', 2)")
+            .expect("insert");
+        let before = crate::sql::catalog_meta::gather_table_info(&engine);
+        assert_eq!(
+            before.iter().find(|r| r.table == "tg").map(|r| r.row_count),
+            Some(2),
+            "sanity count before the paused publish"
+        );
+
+        arm_alter_publish_pause_for("tg");
+        let alter_engine = Arc::clone(&engine);
+        let (alter_tx, alter_rx) = std::sync::mpsc::channel();
+        let alter_thread = std::thread::spawn(move || {
+            let r = alter_engine.execute("ALTER TABLE tg ADD COLUMN c LONG");
+            let _ = alter_tx.send(r.map(|_| ()));
+        });
+        let waited = std::time::Instant::now();
+        while !alter_publish_pause_reached() {
+            assert!(
+                waited.elapsed() < std::time::Duration::from_secs(20),
+                "ALTER publish pause never reached"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+
+        let gather_engine = Arc::clone(&engine);
+        let (gather_tx, gather_rx) = std::sync::mpsc::channel();
+        let gather_thread = std::thread::spawn(move || {
+            let rows = crate::sql::catalog_meta::gather_table_info(&gather_engine);
+            let got = rows
+                .iter()
+                .find(|r| r.table == "tg")
+                .map(|r| (r.row_count, r.partition_count));
+            let _ = gather_tx.send(got);
+        });
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        let mut polls: u64 = 0;
+        let mut catalog_free = false;
+        let probe_start = std::time::Instant::now();
+        while probe_start.elapsed() < std::time::Duration::from_secs(2) {
+            polls += 1;
+            match engine.catalog().try_write() {
+                Ok(_guard) => {
+                    catalog_free = true;
+                    break;
+                }
+                Err(_) => std::thread::sleep(std::time::Duration::from_millis(10)),
+            }
+        }
+        eprintln!(
+            "alter_publish_vs_gather: catalog try_write polls N={polls} catalog_free={catalog_free}"
+        );
+
+        release_alter_publish_pause();
+        let alter_result = alter_rx
+            .recv_timeout(std::time::Duration::from_secs(20))
+            .expect(
+                "ALTER publish deadlocked against catalog gather (catalog/publish lock inversion)",
+            );
+        alter_result.expect("ALTER executes after release");
+        let gathered = gather_rx
+            .recv_timeout(std::time::Duration::from_secs(20))
+            .expect(
+                "catalog gather deadlocked against ALTER publish (catalog/publish lock inversion)",
+            );
+        let _ = alter_thread.join();
+        let _ = gather_thread.join();
+        assert!(
+            catalog_free,
+            "gather held the catalog lock across the publish-gate wait (N={polls} polls)"
+        );
+        assert_eq!(
+            gathered.map(|(n, _)| n),
+            Some(2),
+            "gather must count the live handle after the swap, not 0 off the retired clone"
+        );
+    }
+
+    /// #200 race, named direction: a COMPRESS that publishes
+    /// between the DROP's leader-prebuild check and its publish
+    /// must turn that partition into a rebuild (#192), not a
+    /// metadata-only publish over a fresh compression manifest.
+    /// Serialised deterministically: prebuild (builds nothing on
+    /// the raw generation) -> COMPRESS TABLE -> apply the ALTER
+    /// record (publish path only, no second prebuild).
+    #[test]
+    fn drop_prebuild_then_compress_then_apply_rebuilds() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().join("db");
+        let engine = crate::Engine::open(&root).expect("open");
+        engine
+            .execute("CREATE TABLE t (ts TIMESTAMP, sym SYMBOL, px DOUBLE, n LONG)")
+            .expect("create");
+        engine
+            .execute(
+                "INSERT INTO t VALUES ('2026-12-11 10:00:00', 'A', 1.5, 1), \
+                 ('2026-12-11 11:00:00', 'B', 2.5, 2), ('2026-12-11 12:00:00', 'A', 3.5, 3)",
+            )
+            .expect("insert");
+        engine
+            .close_partition("t", Date::new(2026, 12, 11).expect("date"))
+            .expect("close");
+        let part_root = root.join("2026.12.11").join("t");
+        let storage = resolve_storage_dir(&part_root);
+        assert!(
+            !crate::compression::generation_is_compressed(&storage),
+            "setup: partition starts raw"
+        );
+
+        let handle = engine.lookup_table("t").expect("handle");
+        let expected_version = handle.schema_version();
+        let final_schema: Vec<ColumnDef> = handle
+            .schema()
+            .iter()
+            .filter(|c| c.name != "px")
+            .cloned()
+            .collect();
+        let ops = vec![AlterOp::DropColumn { id: 3 }];
+        let txid = 777_001;
+        leader_prebuild_alter(
+            &engine,
+            txid,
+            "t",
+            expected_version,
+            &final_schema,
+            None,
+            &ops,
+        )
+        .expect("prebuild");
+        assert!(
+            !alter_tmp_dir(&part_root, txid).exists(),
+            "uncompressed DROP prebuild must build nothing (#200)"
+        );
+
+        // COMPRESS publishes in the window between check and publish.
+        engine
+            .execute("COMPRESS TABLE t FOR DATE '2026-12-11'")
+            .expect("compress");
+        let compressed_storage = resolve_storage_dir(&part_root);
+        assert!(
+            crate::compression::generation_is_compressed(&compressed_storage),
+            "setup: COMPRESS published a manifest"
+        );
+        let compressed_gen = crate::partition::live_generation_name(&part_root);
+
+        apply_alter_table_record(
+            &engine,
+            txid,
+            "t",
+            expected_version,
+            &final_schema,
+            None,
+            &ops,
+            1,
+        )
+        .expect("apply DROP after racing COMPRESS");
+
+        let live = resolve_storage_dir(&part_root);
+        assert!(
+            !crate::compression::generation_is_compressed(&live),
+            "raced COMPRESS + DROP must publish a raw rebuilt generation"
+        );
+        assert_ne!(
+            crate::partition::live_generation_name(&part_root),
+            compressed_gen,
+            "DROP must rebuild (flip) the generation COMPRESS published"
+        );
+        assert_eq!(
+            text_rows(&engine, "SELECT sym, n FROM t ORDER BY n"),
+            vec![
+                vec![Some("A".into()), Some("1".into())],
+                vec![Some("B".into()), Some("2".into())],
+                vec![Some("A".into()), Some("3".into())],
+            ],
+            "rows survive the raced COMPRESS + DROP"
+        );
+        drop(engine);
+        let engine = crate::Engine::open(&root).expect("reopen");
+        assert_eq!(
+            text_rows(&engine, "SELECT count(*) FROM t"),
+            vec![vec![Some("3".into())]],
+            "reopen reads the rebuilt generation"
+        );
+    }
+
+    /// #200 race, reverse order: a COMPRESS build that encoded the
+    /// pre-DROP schema must not publish over a metadata-only DROP
+    /// (which flipped no generation and rewrote no layout, so the
+    /// gen/layout fences cannot see it). The publish-time schema
+    /// identity recheck discards it with a retryable
+    /// `SchemaChanged` instead of stranding a stale manifest.
+    #[test]
+    fn stale_compress_publish_after_metadata_drop_is_refused() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().join("db");
+        let engine = crate::Engine::open(&root).expect("open");
+        engine
+            .execute("CREATE TABLE t (ts TIMESTAMP, sym SYMBOL, px DOUBLE, n LONG)")
+            .expect("create");
+        engine
+            .execute(
+                "INSERT INTO t VALUES ('2026-12-11 10:00:00', 'A', 1.5, 1), \
+                 ('2026-12-11 11:00:00', 'B', 2.5, 2)",
+            )
+            .expect("insert");
+        engine
+            .close_partition("t", Date::new(2026, 12, 11).expect("date"))
+            .expect("close");
+        let old_schema = engine.lookup_table("t").expect("handle").schema().to_vec();
+        let gen_before = crate::partition::live_generation_name(&root.join("2026.12.11").join("t"));
+
+        engine
+            .execute("ALTER TABLE t DROP COLUMN px")
+            .expect("metadata-only DROP on the raw generation");
+        let part_root = root.join("2026.12.11").join("t");
+        assert_eq!(
+            crate::partition::live_generation_name(&part_root),
+            gen_before,
+            "raw DROP stays metadata-only: same live generation"
+        );
+
+        // The stale compress (pre-DROP schema) publishes now.
+        let err = crate::compression::compress_partition_dir(
+            &part_root,
+            &old_schema,
+            &crate::compression::CompressOptions::default(),
+        )
+        .expect_err("stale-schema COMPRESS publish must be refused");
+        assert!(
+            err.to_string()
+                .contains("schema changed during compression"),
+            "expected the schema-identity refusal, got: {err}"
+        );
+        let live = resolve_storage_dir(&part_root);
+        assert!(
+            !crate::compression::generation_is_compressed(&live),
+            "refused COMPRESS must not strand a manifest over the new schema"
+        );
+        assert_eq!(
+            text_rows(&engine, "SELECT sym, n FROM t ORDER BY n"),
+            vec![
+                vec![Some("A".into()), Some("1".into())],
+                vec![Some("B".into()), Some("2".into())],
+            ]
+        );
+        drop(engine);
+        let engine = crate::Engine::open(&root).expect("reopen");
+        assert_eq!(
+            text_rows(&engine, "SELECT count(*) FROM t"),
+            vec![vec![Some("2".into())]]
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Staged (detached) ALTER symbol interning: a replicated leader
+// killed during the gated prebuild must leave no dictionary entry
+// behind; the symbols flush only at publish, in provisional order.
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod staged_symbol_tests {
+    use super::*;
+    use crate::repl::record::AlterOp;
+    use crate::types::{ColumnDef, ColumnType};
+
+    #[test]
+    fn staged_interner_never_touches_live_dict_until_flush() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db = Database::open(dir.path()).expect("open db");
+        assert_eq!(db.intern_symbol("AAPL").expect("live intern"), 0);
+        db.flush().expect("flush");
+
+        let staged = Interner::staged(&db, db.symbol_count());
+        assert_eq!(staged.intern("NEW1").expect("staged"), 1);
+        assert_eq!(staged.intern("NEW2").expect("staged"), 2);
+        assert_eq!(staged.intern("NEW1").expect("dedup"), 1);
+        assert_eq!(staged.intern("AAPL").expect("live resolve"), 0);
+        assert!(staged.intern("BAD\nSYM").is_err(), "newline rejected");
+        // Nothing reached the live dictionary or its file.
+        assert_eq!(db.symbols(), ["AAPL"], "live dict untouched by staging");
+        db.flush().expect("flush");
+        assert_eq!(
+            fs::read_to_string(dir.path().join("sym")).expect("read sym"),
+            "AAPL\n",
+            "sym file untouched by staging"
+        );
+
+        staged.flush_staged().expect("flush staged");
+        assert_eq!(db.symbols(), ["AAPL", "NEW1", "NEW2"]);
+        assert_eq!(db.resolve_symbol("NEW2"), Some(2));
+        // Idempotent: a replayed flush resolves to the same ids.
+        staged.flush_staged().expect("reflush staged");
+        assert_eq!(db.symbols(), ["AAPL", "NEW1", "NEW2"]);
+    }
+
+    #[test]
+    fn staged_flush_rejects_a_base_mismatch() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db = Database::open(dir.path()).expect("open db");
+        assert_eq!(db.intern_symbol("A").expect("live intern"), 0);
+        // Provisional base ahead of the live dictionary: the flush
+        // would land the symbol on a different id than the baked
+        // files reference — a loud error, never a silent remap.
+        let staged = Interner::staged(&db, 5);
+        assert_eq!(staged.intern("XN").expect("staged"), 5);
+        assert!(
+            matches!(staged.flush_staged(), Err(Error::CorruptLog(_))),
+            "base mismatch must fail the flush"
+        );
+    }
+
+    #[test]
+    fn staged_marker_replay_flushes_without_the_original_ctx() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().to_path_buf();
+        let db = Database::open(&root).expect("open db");
+        assert_eq!(db.intern_symbol("A").expect("live intern"), 0);
+        let gen = root.join("gen-000001");
+        fs::create_dir_all(&gen).expect("gen dir");
+        {
+            let staged = Interner::staged(&db, db.symbol_count());
+            assert_eq!(staged.intern("NEWDEF").expect("staged"), 1);
+            write_alter_symbols_marker(&gen, &staged).expect("write marker");
+        }
+        // Simulated kill: the staging ctx is gone, nothing flushed.
+        assert_eq!(db.symbols(), ["A"], "crash left no dictionary entry");
+
+        let replay = Interner::staged(&db, db.symbol_count());
+        let (base, symbols) = read_alter_symbols_marker(&gen.join(ALTER_SYMBOLS_FILE))
+            .expect("read marker")
+            .expect("marker present");
+        assert_eq!(base, 1);
+        assert_eq!(symbols, ["NEWDEF"]);
+        replay.restore_staged(base, &symbols).expect("restore");
+        replay.flush_staged().expect("flush after replay");
+        assert_eq!(db.symbols(), ["A", "NEWDEF"]);
+        assert_eq!(db.resolve_symbol("NEWDEF"), Some(1));
+    }
+
+    /// The kill-point property end to end at the fs level: a staged
+    /// build that is abandoned (leader kill -9 after the prebuild,
+    /// before any propose) leaves the live dictionary byte-identical,
+    /// while its tmp generation references the provisional ids the
+    /// marker names.
+    #[test]
+    fn abandoned_staged_build_leaves_live_dict_untouched() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().join("db");
+        let engine = crate::Engine::open(&root).expect("open engine");
+        engine
+            .execute("CREATE TABLE t (ts TIMESTAMP, sym SYMBOL, n LONG)")
+            .expect("create");
+        engine
+            .execute(
+                "INSERT INTO t VALUES ('2026-12-11 10:00:00', 'A', 1), \
+                 ('2026-12-11 11:00:00', 'B', 2)",
+            )
+            .expect("insert");
+        let handle = engine.lookup_table("t").expect("handle");
+        let db = match engine.backend() {
+            Backend::Disk { db } => db,
+            Backend::Mem { .. } => panic!("disk engine expected"),
+        };
+        let dict_before: Vec<String> = db.symbols();
+        let base = dict_before.len();
+        let ctx = AlterCtx {
+            planner: &engine,
+            dict: engine.symbol_snapshot(),
+            interner: Interner::staged(db, base),
+        };
+        let mut final_schema = handle.schema().to_vec();
+        final_schema.push(ColumnDef {
+            name: "d".to_string(),
+            ty: ColumnType::Symbol,
+            id: 4,
+            default: Some(ColumnDefault::Symbol("NEWDEF".to_string())),
+            typmod: -1,
+        });
+        let spec = AlterSpec {
+            txid: 777_001,
+            table: "t".to_string(),
+            expected_version: handle.schema_version(),
+            final_schema: final_schema.clone(),
+            final_cluster_by: None,
+            ops: vec![AlterOp::AddColumn { id: 4 }],
+            target_version: None,
+        };
+        let actions = classify(handle.schema(), &final_schema, &spec.ops);
+        let using_plans = build_using_plans(&engine, handle.schema(), &spec.ops).expect("plans");
+        let fill_plans = build_fill_plans(&engine, handle.schema(), &spec.ops).expect("plans");
+        let partitions = scan_partitions(&root, "t");
+        assert!(!partitions.is_empty(), "at least one partition");
+        // Build against the populated partition (scan order may
+        // surface an empty date dir first).
+        let (date, part_root) = partitions
+            .iter()
+            .max_by_key(|(_, p)| {
+                rows_in_storage(&resolve_storage_dir(p), handle.schema()).unwrap_or(0)
+            })
+            .expect("partition");
+        let built = build_partition(
+            &ctx,
+            &spec,
+            handle.table_id(),
+            handle.schema(),
+            &final_schema,
+            &actions,
+            &using_plans,
+            &fill_plans,
+            part_root,
+            *date,
+            Some(&handle),
+        )
+        .expect("build");
+        // Abandoned build (kill before propose): live dict untouched.
+        assert_eq!(
+            db.symbols(),
+            dict_before,
+            "prebuild must not publish dictionary entries"
+        );
+        assert!(
+            db.resolve_symbol("NEWDEF").is_none(),
+            "new default symbol must not be live before publish"
+        );
+        // The tmp references the provisional id the marker records.
+        let provisional = u32::try_from(base).expect("base fits u32");
+        let col_bytes = fs::read(built.tmp.join("d")).expect("read baked column");
+        assert_eq!(col_bytes.len(), 8, "two rows fill the default");
+        assert_eq!(
+            col_bytes,
+            [provisional.to_le_bytes(), provisional.to_le_bytes()].concat(),
+            "baked rows carry the provisional id (N=2 rows)"
+        );
+        let (mbase, msymbols) = read_alter_symbols_marker(&built.tmp.join(ALTER_SYMBOLS_FILE))
+            .expect("read marker")
+            .expect("marker present");
+        assert_eq!(mbase, base);
+        assert_eq!(msymbols, ["NEWDEF"]);
+        // Publish-side flush lands the symbol on its provisional id.
+        ctx.interner.flush_staged().expect("flush");
+        assert_eq!(db.resolve_symbol("NEWDEF"), Some(provisional));
+    }
+
+    /// Standalone (non-replicated) engines keep live interning: the
+    /// SQL path is unchanged end to end.
+    #[test]
+    fn standalone_alter_still_interns_live() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().join("db");
+        let engine = crate::Engine::open(&root).expect("open engine");
+        engine
+            .execute("CREATE TABLE t (ts TIMESTAMP, sym SYMBOL, n LONG)")
+            .expect("create");
+        engine
+            .execute("INSERT INTO t VALUES ('2026-12-11 10:00:00', 'A', 1)")
+            .expect("insert");
+        engine
+            .execute("ALTER TABLE t ADD COLUMN d SYMBOL DEFAULT 'SADEF' NOT NULL")
+            .expect("alter");
+        match engine.execute("SELECT d FROM t") {
+            Ok(crate::QueryResult::Rows(rs)) => {
+                assert_eq!(rs.to_text_rows(), vec![vec![Some("SADEF".into())]]);
+            }
+            other => panic!("unexpected result: {other:?}"),
+        }
+        let sym = fs::read_to_string(root.join("sym")).expect("read sym");
+        assert!(sym.contains("SADEF\n"), "standalone interns live: {sym:?}");
+    }
+
+    /// The staged flush must be durable in the `sym` FILE, not only
+    /// in the dictionary BufWriter: a kill after this ALTER applied
+    /// (before any later flush) restarts from the file, and a
+    /// symbol that exists only in the buffer is lost while the
+    /// schema already carries the new version.
+    #[test]
+    fn staged_flush_is_durable_in_sym_file() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db = Database::open(dir.path()).expect("open db");
+        assert_eq!(db.intern_symbol("A").expect("live intern"), 0);
+        db.flush().expect("flush");
+        let staged = Interner::staged(&db, db.symbol_count());
+        assert_eq!(staged.intern("NEW1").expect("staged"), 1);
+        staged.flush_staged().expect("flush staged");
+        // No db.flush() here: flush_staged itself must have pushed
+        // the buffered append to the OS (and fsynced it).
+        assert_eq!(
+            fs::read_to_string(dir.path().join("sym")).expect("read sym"),
+            "A\nNEW1\n",
+            "staged flush must leave the sym file durable"
+        );
+    }
+
+    /// Heal path: a restarted node whose dictionary file lacks the
+    /// previous ALTER's staged symbol (in-memory flush lost to a
+    /// kill; the ALTER record itself already applied, so it is
+    /// never replayed) re-flushes it from the live generation's
+    /// marker before the next ALTER takes its provisional base.
+    #[test]
+    fn live_generation_marker_heals_missing_staged_symbol() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().join("db");
+        let engine = crate::Engine::open(&root).expect("open engine");
+        engine
+            .execute("CREATE TABLE t (ts TIMESTAMP, sym SYMBOL, n LONG)")
+            .expect("create");
+        engine
+            .execute("INSERT INTO t VALUES ('2026-12-11 10:00:00', 'A', 1)")
+            .expect("insert");
+        let db = match engine.backend() {
+            Backend::Disk { db } => db,
+            Backend::Mem { .. } => panic!("disk engine expected"),
+        };
+        let base = db.symbol_count();
+        // Simulate the lost buffered flush: the live generation
+        // carries the previous ALTER's marker, the dictionary
+        // (in memory and in its file) does not have the symbol.
+        let partitions = scan_partitions(&root, "t");
+        assert!(!partitions.is_empty(), "at least one partition");
+        for (_, part_root) in &partitions {
+            let live = resolve_storage_dir(part_root);
+            fs::write(
+                live.join(ALTER_SYMBOLS_FILE),
+                format!("base={base}\nHEALED\n"),
+            )
+            .expect("write marker");
+        }
+        assert!(db.resolve_symbol("HEALED").is_none(), "symbol lost");
+        flush_live_generation_alter_symbols(&engine, "t").expect("heal flush");
+        assert_eq!(
+            db.resolve_symbol("HEALED"),
+            Some(u32::try_from(base).unwrap())
+        );
+        let sym = fs::read_to_string(root.join("sym")).expect("read sym");
+        assert!(sym.contains("HEALED\n"), "healed symbol durable: {sym:?}");
+        // Idempotent: a second heal resolves to the same id.
+        flush_live_generation_alter_symbols(&engine, "t").expect("heal again");
+        assert_eq!(
+            db.resolve_symbol("HEALED"),
+            Some(u32::try_from(base).unwrap())
+        );
+    }
+
+    /// Marker replay is per-marker independent: replaying two live
+    /// generations whose markers carry different bases through ONE
+    /// shared ctx must flush each marker against its own base (the
+    /// shared staged ctx used to hard-error on the second base).
+    /// A stale/foreign marker still fails loudly (see the tamper
+    /// cases in the cluster harness): ids are verified, never remapped.
+    #[test]
+    fn marker_replay_is_independent_per_marker() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().join("db");
+        let engine = crate::Engine::open(&root).expect("open engine");
+        engine
+            .execute("CREATE TABLE t (ts TIMESTAMP, sym SYMBOL, n LONG)")
+            .expect("create");
+        engine
+            .execute("INSERT INTO t VALUES ('2026-12-11 10:00:00', 'A', 1)")
+            .expect("insert");
+        let db = match engine.backend() {
+            Backend::Disk { db } => db,
+            Backend::Mem { .. } => panic!("disk engine expected"),
+        };
+        let base = db.symbol_count();
+        // Two generations with markers of successive bases, as a
+        // node killed mid-publish can legitimately hold (one
+        // partition flipped by the later ALTER, the other still on
+        // the earlier ALTER's generation).
+        let gen_a = root.join("gen-marker-a");
+        let gen_b = root.join("gen-marker-b");
+        fs::create_dir_all(&gen_a).expect("gen a");
+        fs::create_dir_all(&gen_b).expect("gen b");
+        fs::write(
+            gen_a.join(ALTER_SYMBOLS_FILE),
+            format!("base={base}\nMARKER_A\n"),
+        )
+        .expect("marker a");
+        fs::write(
+            gen_b.join(ALTER_SYMBOLS_FILE),
+            format!("base={}\nMARKER_B\n", base + 1),
+        )
+        .expect("marker b");
+        let ctx = AlterCtx {
+            planner: &engine,
+            dict: engine.symbol_snapshot(),
+            interner: Interner::staged(db, base),
+        };
+        flush_alter_symbols_from_gen(&ctx, &gen_a).expect("replay marker a");
+        flush_alter_symbols_from_gen(&ctx, &gen_b).expect("replay marker b");
+        assert_eq!(
+            db.resolve_symbol("MARKER_A"),
+            Some(u32::try_from(base).unwrap())
+        );
+        assert_eq!(
+            db.resolve_symbol("MARKER_B"),
+            Some(u32::try_from(base + 1).unwrap())
+        );
+        let sym = fs::read_to_string(root.join("sym")).expect("read sym");
+        assert!(
+            sym.contains("MARKER_A\nMARKER_B\n"),
+            "both durable: {sym:?}"
+        );
+        // 100 further successive marker pairs (bases base+2+2k and
+        // base+3+2k), replayed through the same shared ctx: every
+        // marker lands on its own base's ids, byte-identical order.
+        for k in 0..100usize {
+            let ga = root.join(format!("gen-loop-a-{k}"));
+            let gb = root.join(format!("gen-loop-b-{k}"));
+            fs::create_dir_all(&ga).expect("gen loop a");
+            fs::create_dir_all(&gb).expect("gen loop b");
+            fs::write(
+                ga.join(ALTER_SYMBOLS_FILE),
+                format!("base={}\nLOOP{k}A\n", base + 2 + 2 * k),
+            )
+            .expect("marker loop a");
+            fs::write(
+                gb.join(ALTER_SYMBOLS_FILE),
+                format!("base={}\nLOOP{k}B\n", base + 3 + 2 * k),
+            )
+            .expect("marker loop b");
+            flush_alter_symbols_from_gen(&ctx, &ga).expect("replay loop a");
+            flush_alter_symbols_from_gen(&ctx, &gb).expect("replay loop b");
+            assert_eq!(
+                db.resolve_symbol(&format!("LOOP{k}A")),
+                Some(u32::try_from(base + 2 + 2 * k).unwrap())
+            );
+            assert_eq!(
+                db.resolve_symbol(&format!("LOOP{k}B")),
+                Some(u32::try_from(base + 3 + 2 * k).unwrap())
+            );
+        }
+        assert_eq!(db.symbol_count(), base + 202, "100 pairs flushed in order");
+    }
+
+    fn copy_dir_all(src: &Path, dst: &Path) {
+        fs::create_dir_all(dst).expect("mkdir dst");
+        for entry in fs::read_dir(src).expect("read_dir") {
+            let entry = entry.expect("entry");
+            let to = dst.join(entry.file_name());
+            if entry.file_type().expect("type").is_dir() {
+                copy_dir_all(&entry.path(), &to);
+            } else {
+                fs::copy(entry.path(), to).expect("copy file");
+            }
+        }
+    }
+
+    /// Idempotent-complete replay must finish a lagging partition:
+    /// a kill between partition publishes leaves the catalog at the
+    /// final version while one partition is still at the expected
+    /// version. Replaying the ALTER record then has to publish that
+    /// partition (schema + rows), not merely sweep generations —
+    /// otherwise the NEXT alter fail-stops on the version mismatch
+    /// and the node never converges.
+    #[test]
+    fn idempotent_replay_publishes_a_lagging_partition() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().join("db");
+        let engine = crate::Engine::open(&root).expect("open engine");
+        engine
+            .execute("CREATE TABLE t (ts TIMESTAMP, sym SYMBOL, n LONG)")
+            .expect("create");
+        engine
+            .execute(
+                "INSERT INTO t VALUES ('2026-12-01 10:00:00', 'A', 1), \
+                 ('2026-12-02 10:00:00', 'B', 2)",
+            )
+            .expect("insert");
+        let handle = engine.lookup_table("t").expect("handle");
+        let expected_version = handle.schema_version();
+        let partitions = scan_partitions(&root, "t");
+        assert!(
+            partitions.len() >= 2,
+            "seeded partitions: {}",
+            partitions.len()
+        );
+        let lagging_root = partitions.last().expect("partition").1.clone();
+        // Snapshot the lagging partition at the expected version.
+        let snap = dir.path().join("snap-lagging");
+        copy_dir_all(&lagging_root, &snap);
+        engine
+            .execute("ALTER TABLE t ADD COLUMN d SYMBOL DEFAULT 'NEWDEF' NOT NULL")
+            .expect("alter");
+        let handle = engine.lookup_table("t").expect("handle after alter");
+        let final_schema = handle.schema().to_vec();
+        let new_col_id = final_schema.last().expect("new column").id;
+        let final_cluster = handle.cluster_by().map(|s| s.to_string());
+        // Rewind the lagging partition to its pre-ALTER state, as a
+        // kill between the two partition publishes leaves it: the
+        // catalog is at the final version, this partition is not.
+        fs::remove_dir_all(&lagging_root).expect("remove lagging");
+        copy_dir_all(&snap, &lagging_root);
+        let before = read_schema_file_full(&lagging_root.join(".schema")).expect("schema");
+        assert_eq!(before.version, expected_version);
+        apply_alter_table_record(
+            &engine,
+            999_001,
+            "t",
+            expected_version,
+            &final_schema,
+            final_cluster.as_deref(),
+            &[AlterOp::AddColumn { id: new_col_id }],
+            1,
+        )
+        .expect("idempotent replay finishes the lagging partition");
+        let after = read_schema_file_full(&lagging_root.join(".schema")).expect("schema");
+        assert_eq!(
+            after.version,
+            expected_version + 1,
+            "lagging partition published by the replay"
+        );
+        // Rows from both partitions read back with the new column.
+        match engine.execute("SELECT d FROM t") {
+            Ok(crate::QueryResult::Rows(rs)) => {
+                let rows = rs.to_text_rows();
+                assert_eq!(rows.len(), 2, "both rows visible: {rows:?}");
+                assert!(
+                    rows.iter().all(|r| r[0].as_deref() == Some("NEWDEF")),
+                    "new column default everywhere: {rows:?}"
+                );
+            }
+            other => panic!("unexpected result: {other:?}"),
         }
     }
 }

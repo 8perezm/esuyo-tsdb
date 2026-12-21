@@ -99,8 +99,8 @@ pub(crate) fn note_bars_fastpath_hit() {
 use super::plan::{
     sample_linear_float_agg_flags, AggregateDef, AlterPlan, CombinedColumn, FrameBound, InsertPlan,
     InsertSource, JoinType, LogicalPlan, OnConflictActionPlan, OrderItem, ProjectionItem,
-    QueryPlan, SamplePlan, SelectPlan, SetOpKind, SetOpPlan, SourcePlan, UnionPlan, ValuesPlan,
-    WindowDef, WindowExclude, WindowFrame, WindowFunc, WindowJoinPlan,
+    QueryPlan, SamplePlan, SelectPlan, SetOpKind, SetOpPlan, SourcePlan, TableSamplePlan,
+    UnionPlan, ValuesPlan, WindowDef, WindowExclude, WindowFrame, WindowFunc, WindowJoinPlan,
 };
 use super::sequences::SequenceAllocator;
 use super::ts_syntax::FillSpec;
@@ -999,27 +999,28 @@ pub fn execute_plan<'a>(
         LogicalPlan::Insert(ins) => Some(ins.table.as_str()),
         _ => None,
     };
-    let touched_handle: Option<Arc<TableHandle>> = if writer_in_tx || !writer_tables.is_empty() {
-        // Merge: resolve the REAL catalog handle, bypassing this
-        // session's in-memory shadow view — touch identity/generation
-        // must describe the catalog table. If the statement resolved
-        // to a private shadow (in-memory table inside a block), skip
-        // touch tracking entirely: the shadow commit precheck
-        // (base handle + rewrite generation + row counts) already
-        // fails COMMIT with 40001 if the real table changed under
-        // the block, and recording the real generation here would
-        // spuriously fail same-session publish-first ALTERs, which
-        // are ordered statements in the block, not races.
-        touch_table.and_then(|t| {
-            let real = engine.lookup_table_real(t).ok()?;
-            match engine.lookup_table(t) {
-                Ok(view) if Arc::ptr_eq(&view, &real) => Some(real),
-                _ => None,
-            }
-        })
-    } else {
-        None
-    };
+    let touched_handle: Option<Arc<TableHandle>> =
+        if writer_in_tx || !writer_tables.is_empty() || matches!(plan, LogicalPlan::Insert(_)) {
+            // Merge: resolve the REAL catalog handle, bypassing this
+            // session's in-memory shadow view — touch identity/generation
+            // must describe the catalog table. If the statement resolved
+            // to a private shadow (in-memory table inside a block), skip
+            // touch tracking entirely: the shadow commit precheck
+            // (base handle + rewrite generation + row counts) already
+            // fails COMMIT with 40001 if the real table changed under
+            // the block, and recording the real generation here would
+            // spuriously fail same-session publish-first ALTERs, which
+            // are ordered statements in the block, not races.
+            touch_table.and_then(|t| {
+                let real = engine.lookup_table_real(t).ok()?;
+                match engine.lookup_table(t) {
+                    Ok(view) if Arc::ptr_eq(&view, &real) => Some(real),
+                    _ => None,
+                }
+            })
+        } else {
+            None
+        };
     let touched_layout_generation = touched_handle
         .as_ref()
         .map(|h| h.layout_generation())
@@ -1034,6 +1035,56 @@ pub fn execute_plan<'a>(
         )? {
             if !preexisting {
                 writer_new.push(table);
+            }
+        }
+    }
+    // INSERT target lock: a ROW EXCLUSIVE lock on the target for
+    // an autocommit INSERT statement, conflicting only with ACCESS
+    // EXCLUSIVE DDL. This serializes an autocommit INSERT —
+    // notably INSERT ... SELECT, whose source scan can run long
+    // after the target handle was resolved — against a racing
+    // DROP/ALTER/RENAME of the target: the DDL waits until the
+    // insert finishes (then applies cleanly), or the insert
+    // waits behind in-flight DDL and then fails the retired-
+    // handle check below instead of appending into an orphaned
+    // or replacement table. Explicit-block inserts deliberately
+    // do NOT take it: a block must not pin the target against a
+    // concurrent ALTER for the block's lifetime — the staged
+    // commit-time layout validation already fails such a COMMIT
+    // with 40001 (and blocking there would deadlock the
+    // legitimate interleaving). Tuple locks and concurrent
+    // inserts are unaffected (see `LockMode::RowExclusive`).
+    let insert_target: Option<String> = match plan {
+        LogicalPlan::Insert(ins) if !writer_in_tx && engine.lookup_table(&ins.table).is_ok() => {
+            Some(ins.table.clone())
+        }
+        _ => None,
+    };
+    let mut insert_new: Vec<String> = Vec::new();
+    if let Some(table) = &insert_target {
+        match engine.acquire_current_lock(
+            table,
+            super::locks::LockMode::RowExclusive,
+            super::locks::LockWait::Wait,
+            stats.cancel_token(),
+        ) {
+            Ok(super::locks::AcquireOutcome::Granted { preexisting }) => {
+                if !preexisting {
+                    insert_new.push(table.clone());
+                }
+            }
+            Ok(super::locks::AcquireOutcome::Skipped) => {
+                unreachable!("LockWait::Wait never skips")
+            }
+            Err(e) => {
+                if !writer_in_tx {
+                    for t in &writer_new {
+                        engine
+                            .lock_manager()
+                            .release(super::locks::current_lock_key(), t);
+                    }
+                }
+                return Err(e);
             }
         }
     }
@@ -1072,6 +1123,11 @@ pub fn execute_plan<'a>(
             Err(e) => {
                 if !writer_in_tx {
                     for t in &ddl_new {
+                        engine
+                            .lock_manager()
+                            .release(super::locks::current_lock_key(), t);
+                    }
+                    for t in &insert_new {
                         engine
                             .lock_manager()
                             .release(super::locks::current_lock_key(), t);
@@ -1518,6 +1574,13 @@ pub fn execute_plan<'a>(
                 .release(super::locks::current_lock_key(), table);
         }
     }
+    if !insert_new.is_empty() && !writer_in_tx {
+        for table in &insert_new {
+            engine
+                .lock_manager()
+                .release(super::locks::current_lock_key(), table);
+        }
+    }
     // DDL locks (review N6): a same-session DROP TABLE / RENAME
     // clears the target's lock rows outright once it succeeds —
     // including a lock row this session held from before the
@@ -1613,6 +1676,14 @@ fn ddl_lock_tables(engine: &crate::Engine, plan: &LogicalPlan) -> Vec<String> {
         }
         _ => {}
     }
+    // Canonical lock order (lockaudit-2, candidate k6): the caller
+    // acquires ACCESS EXCLUSIVE locks in exactly this vector's order,
+    // so multi-table DDL (TRUNCATE/DROP/VACUUM FULL) must take them in
+    // table-name order regardless of statement order. Without this,
+    // concurrent `TRUNCATE (a, b)` and `TRUNCATE (b, a)` form an AB-BA
+    // cycle in the session lock manager and the deadlock detector
+    // aborts a victim with 40P01 (proven live on a 3-node cluster).
+    out.sort();
     out
 }
 
@@ -1672,8 +1743,9 @@ pub(crate) fn commit_role_catalog(
             #[cfg(feature = "server")]
             if let Some(rt) = engine.raft_runtime() {
                 let _gate = rt.lock_write_gate();
-                let _barrier = rt.pipeline_barrier_begin(&state)?;
-                rt.wait_applied_through_log(&state)?;
+                let _barrier =
+                    rt.pipeline_barrier_begin_cancellable(&state, &|| check_token(cancel))?;
+                rt.wait_applied_through_log_cancellable(&state, &|| check_token(cancel))?;
                 check_token(cancel)?;
                 rt.propose_blocking(vec![record])?;
                 return Ok(());
@@ -1786,6 +1858,64 @@ fn lock_pipeline_submit_cancellable<'a>(
     }
 }
 
+/// Secondary unique-index definitions for the UNIQUE constraints a
+/// CREATE TABLE declared, in declaration order. The constraint name
+/// is the index name (PostgreSQL's backing-index naming), so error
+/// messages and ON CONFLICT arbiter inference work unchanged.
+fn unique_constraint_index_defs(
+    table: &str,
+    enforcement: &super::catalog_meta::EnforcementState,
+) -> Vec<super::indexes::IndexDef> {
+    enforcement
+        .uniques
+        .iter()
+        .map(|u| super::indexes::IndexDef {
+            name: u.name.clone(),
+            table: table.to_string(),
+            descending: vec![false; u.columns.len()],
+            columns: u.columns.clone(),
+            unique: true,
+        })
+        .collect()
+}
+
+/// Refuse a unique-constraint index name that is already taken by an
+/// index, table or view (relations share one namespace), and verify
+/// every definition round-trips through the canonical SQL spelling
+/// apply will re-parse — the same gates CREATE UNIQUE INDEX applies.
+/// Indexes belonging to `replacing` (an OR REPLACE target whose drop
+/// rides the same batch) do not clash.
+fn check_unique_constraint_names(
+    engine: &crate::Engine,
+    defs: &[super::indexes::IndexDef],
+    replacing: Option<&str>,
+) -> Result<()> {
+    let replaced_names: Vec<String> = match replacing {
+        Some(t) => engine
+            .indexes_for_table(t)
+            .iter()
+            .map(|i| i.def.name.clone())
+            .collect(),
+        None => Vec::new(),
+    };
+    for def in defs {
+        let rendered = def.definition_sql();
+        let parsed = super::indexes::IndexDef::parse_definition(&rendered)?;
+        if parsed != *def {
+            return Err(Error::TypeError(format!(
+                "index definition {rendered:?} does not round-trip"
+            )));
+        }
+        let index_clash = engine.index_exists(&def.name) && !replaced_names.contains(&def.name);
+        let table_clash = engine.table_exists(&def.name)
+            && !matches!(replacing, Some(t) if t.eq_ignore_ascii_case(&def.name));
+        if index_clash || table_clash || engine.view_exists(&def.name) {
+            return Err(Error::TableExists(def.name.clone()));
+        }
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 fn repl_create(
     engine: &crate::Engine,
@@ -1809,6 +1939,19 @@ fn repl_create(
             "PRIMARY KEY columns {primary_key:?} do not exist on table {name:?}"
         ))
     })?;
+    // Declared UNIQUE constraints ride the same batch as secondary
+    // unique-index records, so every node registers (and persists)
+    // the identical enforcement definition atomically with the table.
+    let unique_defs = unique_constraint_index_defs(name, enforcement);
+    check_unique_constraint_names(
+        engine,
+        &unique_defs,
+        if or_replace && engine.table_exists(name) {
+            Some(name)
+        } else {
+            None
+        },
+    )?;
     #[cfg(feature = "server")]
     if let Some(rt) = engine.raft_runtime() {
         // Raft path: serialize plan->propose->ack on the write gate
@@ -1818,8 +1961,8 @@ fn repl_create(
         // (which do not take the write gate) and clears their
         // positional counters before the DDL proposes.
         let _gate = rt.lock_write_gate();
-        let _barrier = rt.pipeline_barrier_begin(&state)?;
-        rt.wait_applied_through_log(&state)?;
+        let _barrier = rt.pipeline_barrier_begin_cancellable(&state, &|| check_token(cancel))?;
+        rt.wait_applied_through_log_cancellable(&state, &|| check_token(cancel))?;
         let mut entries: Vec<crate::repl::RecordKind> = Vec::new();
         if engine.table_exists(name) {
             if or_replace {
@@ -1848,6 +1991,12 @@ fn repl_create(
             entries.push(crate::repl::RecordKind::SetTableConstraints {
                 table: name.to_string(),
                 payload: enforcement.to_text(),
+            });
+        }
+        for def in &unique_defs {
+            entries.push(crate::repl::RecordKind::CreateIndex {
+                name: def.name.clone(),
+                definition: def.definition_sql(),
             });
         }
         check_token(cancel)?;
@@ -1895,6 +2044,12 @@ fn repl_create(
         entries.push(crate::repl::RecordKind::SetTableConstraints {
             table: name.to_string(),
             payload: enforcement.to_text(),
+        });
+    }
+    for def in &unique_defs {
+        entries.push(crate::repl::RecordKind::CreateIndex {
+            name: def.name.clone(),
+            definition: def.definition_sql(),
         });
     }
     let rec = engine.log_and_apply_batch_locked(entries)?;
@@ -2002,8 +2157,8 @@ fn repl_seal(
     #[cfg(feature = "server")]
     if let Some(rt) = engine.raft_runtime() {
         let _gate = rt.lock_write_gate();
-        let _barrier = rt.pipeline_barrier_begin(&state)?;
-        rt.wait_applied_through_log(&state)?;
+        let _barrier = rt.pipeline_barrier_begin_cancellable(&state, &|| check_token(cancel))?;
+        rt.wait_applied_through_log_cancellable(&state, &|| check_token(cancel))?;
         // Validate BEFORE proposing (under the gate, against the
         // post-barrier catalog): every date must be sealable —
         // table CLUSTER BY, or a disk partition's own persisted
@@ -2257,8 +2412,8 @@ fn raft_auto_seal_preflight(
         return Ok(());
     };
     let _gate = rt.lock_write_gate();
-    let _barrier = rt.pipeline_barrier_begin(&state)?;
-    rt.wait_applied_through_log(&state)?;
+    let _barrier = rt.pipeline_barrier_begin_cancellable(&state, &|| check_token(cancel))?;
+    rt.wait_applied_through_log_cancellable(&state, &|| check_token(cancel))?;
     raft_seal_targets_now(engine, handle, before, exclude, cancel)
 }
 
@@ -2285,8 +2440,8 @@ fn raft_post_append_auto_seal(
         .ok_or_else(|| Error::Repl("raft runtime missing".into()))?;
     rt.ensure_leader_for_write()?;
     let _gate = rt.lock_write_gate();
-    let _barrier = rt.pipeline_barrier_begin(&state)?;
-    rt.wait_applied_through_log(&state)?;
+    let _barrier = rt.pipeline_barrier_begin_cancellable(&state, &|| check_token(cancel))?;
+    rt.wait_applied_through_log_cancellable(&state, &|| check_token(cancel))?;
     raft_seal_targets_now(engine, handle, newest, &[], cancel)
 }
 
@@ -2685,8 +2840,8 @@ fn repl_compress(
     #[cfg(feature = "server")]
     if let Some(rt) = engine.raft_runtime() {
         let _gate = rt.lock_write_gate();
-        let _barrier = rt.pipeline_barrier_begin(&state)?;
-        rt.wait_applied_through_log(&state)?;
+        let _barrier = rt.pipeline_barrier_begin_cancellable(&state, &|| check_token(cancel))?;
+        rt.wait_applied_through_log_cancellable(&state, &|| check_token(cancel))?;
         // Settle bg seals scheduled by earlier applies so the
         // preflight and the recorded source descriptors name the
         // published layout, exactly as followers will see it.
@@ -2938,6 +3093,7 @@ fn execute_backup(
         "files".to_string(),
         "bytes".to_string(),
         "source_corrupt".to_string(),
+        "manifest_sha256".to_string(),
     ];
     let types = [
         super::value::SqlType::Text,
@@ -2945,6 +3101,7 @@ fn execute_backup(
         super::value::SqlType::Long,
         super::value::SqlType::Long,
         super::value::SqlType::Long,
+        super::value::SqlType::Text,
         super::value::SqlType::Text,
     ];
     // LOW-2: an ALLOW CORRUPT backup's SQL result must
@@ -2973,6 +3130,9 @@ fn execute_backup(
         super::value::Value::Long(report.files as i64),
         super::value::Value::Long(report.bytes as i64),
         super::value::Value::Text(corrupt_marker),
+        // SHA-256 of the manifest file bytes: pin this outside the
+        // backup directory to anchor later verifies (see ops).
+        super::value::Value::Text(report.manifest_sha256.clone()),
     ];
     Ok(QueryResult::Rows(ResultSet::from_rows(
         names,
@@ -3056,8 +3216,8 @@ fn repl_vacuum(
     if let Some(rt) = engine.raft_runtime() {
         rt.ensure_leader_for_write()?;
         let _gate = rt.lock_write_gate();
-        let _barrier = rt.pipeline_barrier_begin(&state)?;
-        rt.wait_applied_through_log(&state)?;
+        let _barrier = rt.pipeline_barrier_begin_cancellable(&state, &|| check_token(cancel))?;
+        rt.wait_applied_through_log_cancellable(&state, &|| check_token(cancel))?;
         let entries = vacuum_entries(engine, tables, date)?;
         if entries.is_empty() {
             return Ok(QueryResult::Command {
@@ -4074,8 +4234,9 @@ fn flush_record_capture(engine: &crate::Engine, cancel: Option<&CancelToken>) ->
                 .replication()
                 .ok_or_else(|| Error::Repl("replication not configured".into()))?;
             let _gate = rt.lock_write_gate();
-            let _barrier = rt.pipeline_barrier_begin(&state)?;
-            rt.wait_applied_through_log(&state)?;
+            let _barrier =
+                rt.pipeline_barrier_begin_cancellable(&state, &|| check_token(cancel))?;
+            rt.wait_applied_through_log_cancellable(&state, &|| check_token(cancel))?;
             wait_layout_settled(engine);
             check_token(cancel)?;
             validate_captured_records(engine, &entries, &undo)?;
@@ -6527,8 +6688,9 @@ where
             .ok_or_else(|| Error::Repl("replication not configured".into()))?;
         let marker_rx = {
             let _gate = rt.lock_write_gate();
-            let _barrier = rt.pipeline_barrier_begin(&state)?;
-            rt.wait_applied_through_log(&state)?;
+            let _barrier =
+                rt.pipeline_barrier_begin_cancellable(&state, &|| check_token(cancel))?;
+            rt.wait_applied_through_log_cancellable(&state, &|| check_token(cancel))?;
             wait_layout_settled(engine);
             match recheck() {
                 Ok(()) => match check_token(cancel) {
@@ -9133,8 +9295,8 @@ where
             .replication()
             .ok_or_else(|| Error::Repl("replication not configured".into()))?;
         let _gate = rt.lock_write_gate();
-        let _barrier = rt.pipeline_barrier_begin(&state)?;
-        rt.wait_applied_through_log(&state)?;
+        let _barrier = rt.pipeline_barrier_begin_cancellable(&state, &|| check_token(cancel))?;
+        rt.wait_applied_through_log_cancellable(&state, &|| check_token(cancel))?;
         verify()?;
         if gen != mem.rewrite_generation() {
             return Err(Error::SchemaChanged(format!(
@@ -9394,8 +9556,8 @@ fn commit_update_replicated(
             .replication()
             .ok_or_else(|| Error::Repl("replication not configured".into()))?;
         let _gate = rt.lock_write_gate();
-        let _barrier = rt.pipeline_barrier_begin(&state)?;
-        rt.wait_applied_through_log(&state)?;
+        let _barrier = rt.pipeline_barrier_begin_cancellable(&state, &|| check_token(cancel))?;
+        rt.wait_applied_through_log_cancellable(&state, &|| check_token(cancel))?;
         wait_layout_settled(engine);
         recheck()?;
         check_token(cancel)?;
@@ -9563,24 +9725,32 @@ fn execute_alter(
         let state = engine
             .replication()
             .ok_or_else(|| Error::Repl("replication not configured".into()))?;
-        // The leader pre-build interns materialised symbols
-        // (DEFAULT / USING outputs) into the LIVE dictionary and
-        // the tmp generations it bakes are reused verbatim at
-        // publish, on every node. It must therefore run with the
-        // write path quiesced (gate + barrier on Raft, barrier +
-        // repl write lock on manual replication): an unlocked
-        // pre-build lets a concurrent new-symbol write take the
-        // next id on the leader between the pre-build's interning
-        // and the AlterTable record, while followers intern the
-        // default only at apply — permanently divergent
-        // dictionaries. Build errors still abort BEFORE the
-        // marker is logged/proposed, just under the locks; the
-        // tradeoff is that writes wait out the build.
+        // The leader pre-build STAGES materialised symbols
+        // (DEFAULT / USING outputs) at provisional ids
+        // (base + position) without touching the live dictionary;
+        // the tmp generations it bakes record those ids in a
+        // `.alter-symbols` marker. Every node flushes its staged
+        // symbols into the live dictionary at publish — after the
+        // AlterTable record commits — verifying each lands on its
+        // provisional id and fsyncing the dictionary before the
+        // publish completes. It must therefore run with the write
+        // path quiesced (gate + barrier on Raft, barrier + repl
+        // write lock on manual replication): an unlocked pre-build
+        // lets a concurrent new-symbol write take the next live
+        // id on the leader between the pre-build's base snapshot
+        // and publish, so the flush verification would (rightly)
+        // fail instead of converging — and on followers, whose
+        // base is their own live dictionary length, a drift the
+        // leader did not take would diverge permanently. Build
+        // errors still abort BEFORE the marker is logged/proposed,
+        // just under the locks; the tradeoff is that writes wait
+        // out the build.
         #[cfg(feature = "server")]
         if let Some(rt) = engine.raft_runtime() {
             let _gate = rt.lock_write_gate();
-            let _barrier = rt.pipeline_barrier_begin(&state)?;
-            rt.wait_applied_through_log(&state)?;
+            let _barrier =
+                rt.pipeline_barrier_begin_cancellable(&state, &|| check_token(cancel))?;
+            rt.wait_applied_through_log_cancellable(&state, &|| check_token(cancel))?;
             check_alter_version(engine, &plan.table, plan.expected_version)?;
             // H1: validate under the write gate + barrier so no
             // concurrent writer can commit a violating row between
@@ -9727,8 +9897,9 @@ fn execute_repair(
         #[cfg(feature = "server")]
         if let Some(rt) = engine.raft_runtime() {
             let _gate = rt.lock_write_gate();
-            let _barrier = rt.pipeline_barrier_begin(&state)?;
-            rt.wait_applied_through_log(&state)?;
+            let _barrier =
+                rt.pipeline_barrier_begin_cancellable(&state, &|| check_token(cancel))?;
+            rt.wait_applied_through_log_cancellable(&state, &|| check_token(cancel))?;
             check_token(cancel)?;
             rt.propose_blocking(vec![kind])?;
             return Ok(alter_command());
@@ -9804,8 +9975,9 @@ fn execute_rename(
         #[cfg(feature = "server")]
         if let Some(rt) = engine.raft_runtime() {
             let _gate = rt.lock_write_gate();
-            let _barrier = rt.pipeline_barrier_begin(&state)?;
-            rt.wait_applied_through_log(&state)?;
+            let _barrier =
+                rt.pipeline_barrier_begin_cancellable(&state, &|| check_token(cancel))?;
+            rt.wait_applied_through_log_cancellable(&state, &|| check_token(cancel))?;
             recheck(engine)?;
             check_token(cancel)?;
             rt.propose_blocking(vec![kind])?;
@@ -9970,8 +10142,8 @@ fn repl_drop(
     #[cfg(feature = "server")]
     if let Some(rt) = engine.raft_runtime() {
         let _gate = rt.lock_write_gate();
-        let _barrier = rt.pipeline_barrier_begin(&state)?;
-        rt.wait_applied_through_log(&state)?;
+        let _barrier = rt.pipeline_barrier_begin_cancellable(&state, &|| check_token(cancel))?;
+        rt.wait_applied_through_log_cancellable(&state, &|| check_token(cancel))?;
         let entries = repl_drop_entries(engine, names, if_exists, cascade)?;
         if !entries.is_empty() {
             check_token(cancel)?;
@@ -10087,6 +10259,31 @@ fn execute_create(
         if let Err(e) = super::constraints::publish_enforcement(engine, name, enforcement.clone()) {
             let _ = remove_table_everywhere(engine, &handle);
             return Err(e);
+        }
+    }
+    // Register the declared UNIQUE constraints as secondary unique
+    // indexes (persisted under `.indexes/`, rebuilt/validated from
+    // the data like any CREATE UNIQUE INDEX). A failure rolls the
+    // whole CREATE back so an acknowledged table never silently
+    // lacks a declared constraint.
+    {
+        let unique_defs = unique_constraint_index_defs(name, enforcement);
+        if let Err(e) = check_unique_constraint_names(engine, &unique_defs, None) {
+            let _ = remove_table_everywhere(engine, &handle);
+            return Err(e);
+        }
+        let mut registered: Vec<String> = Vec::new();
+        for def in &unique_defs {
+            match engine.store_index(def) {
+                Ok(_) => registered.push(def.name.clone()),
+                Err(e) => {
+                    for n in &registered {
+                        engine.remove_index(n);
+                    }
+                    let _ = remove_table_everywhere(engine, &handle);
+                    return Err(e);
+                }
+            }
         }
     }
     engine.record_direct_schema_epochs(&crate::repl::RecordKind::CreateTable {
@@ -10482,8 +10679,9 @@ fn execute_create_view(
         #[cfg(feature = "server")]
         if let Some(rt) = engine.raft_runtime() {
             let _gate = rt.lock_write_gate();
-            let _barrier = rt.pipeline_barrier_begin(&state)?;
-            rt.wait_applied_through_log(&state)?;
+            let _barrier =
+                rt.pipeline_barrier_begin_cancellable(&state, &|| check_token(cancel))?;
+            rt.wait_applied_through_log_cancellable(&state, &|| check_token(cancel))?;
             check_token(cancel)?;
             rt.propose_blocking(records)?;
             return Ok(QueryResult::Command {
@@ -10541,8 +10739,9 @@ fn execute_drop_view(
         #[cfg(feature = "server")]
         if let Some(rt) = engine.raft_runtime() {
             let _gate = rt.lock_write_gate();
-            let _barrier = rt.pipeline_barrier_begin(&state)?;
-            rt.wait_applied_through_log(&state)?;
+            let _barrier =
+                rt.pipeline_barrier_begin_cancellable(&state, &|| check_token(cancel))?;
+            rt.wait_applied_through_log_cancellable(&state, &|| check_token(cancel))?;
             check_token(cancel)?;
             rt.propose_blocking(records)?;
             return Ok(QueryResult::Command {
@@ -10782,19 +10981,27 @@ fn matview_publish(
     engine: &crate::Engine,
     def: &super::matview::MatViewDef,
     cancel: Option<&CancelToken>,
+    created: bool,
 ) -> Result<()> {
     if repl_wal_ready(engine)? {
         let state = engine
             .replication()
             .ok_or_else(|| Error::Repl("replication not configured".into()))?;
         let record = matview_publish_record(def);
+        let mut records = vec![record];
+        if created {
+            if let Some(rec) = engine.object_created_record(&def.name) {
+                records.push(rec);
+            }
+        }
         #[cfg(feature = "server")]
         if let Some(rt) = engine.raft_runtime() {
             let _gate = rt.lock_write_gate();
-            let _barrier = rt.pipeline_barrier_begin(&state)?;
-            rt.wait_applied_through_log(&state)?;
+            let _barrier =
+                rt.pipeline_barrier_begin_cancellable(&state, &|| check_token(cancel))?;
+            rt.wait_applied_through_log_cancellable(&state, &|| check_token(cancel))?;
             check_token(cancel)?;
-            rt.propose_blocking(vec![record])?;
+            rt.propose_blocking(records)?;
             return Ok(());
         }
         if !state.is_write_allowed() {
@@ -10802,7 +11009,7 @@ fn matview_publish(
         }
         let _barrier = state.pipeline_barrier_begin_cancellable(&|| check_token(cancel))?;
         let _lock = lock_repl_write_cancellable(engine, cancel)?;
-        let rec = engine.log_and_apply_batch_locked(vec![record])?;
+        let rec = engine.log_and_apply_batch_locked(records)?;
         engine.wait_ack_mode(rec.seq)?;
     } else {
         // Crash window discipline (same checkpoints as CTAS): a
@@ -10812,6 +11019,9 @@ fn matview_publish(
         batch_fault_checkpoint(BATCH_FAULT_BEFORE_LOG)?;
         engine.apply_matview_publish(def)?;
         batch_fault_after_log()?;
+        if created {
+            engine.note_object_created(&def.name)?;
+        }
     }
     Ok(())
 }
@@ -11031,7 +11241,7 @@ fn execute_create_matview(
             invalid: None,
             last_refresh_ms: super::matview::now_ms(),
         };
-        matview_publish(engine, &def, cancel)?;
+        matview_publish(engine, &def, cancel, true)?;
         Ok(QueryResult::Command {
             tag: "CREATE MATERIALIZED VIEW".to_string(),
             rows_affected: rows.len() as u64,
@@ -11078,7 +11288,7 @@ fn execute_create_matview(
             invalid: None,
             last_refresh_ms: 0,
         };
-        matview_publish(engine, &def, cancel)?;
+        matview_publish(engine, &def, cancel, true)?;
         Ok(QueryResult::Command {
             tag: "CREATE MATERIALIZED VIEW".to_string(),
             rows_affected: 0,
@@ -11425,7 +11635,7 @@ fn execute_refresh_matview(
         new_def.current_physical = physical;
         new_def.watermarks = Vec::new();
         new_def.invalid = None;
-        matview_publish(engine, &new_def, cancel)?;
+        matview_publish(engine, &new_def, cancel, false)?;
         return Ok(QueryResult::Command {
             tag: "REFRESH MATERIALIZED VIEW".to_string(),
             rows_affected: 0,
@@ -11507,7 +11717,7 @@ fn execute_refresh_matview(
     new_def.watermarks = watermarks_now;
     new_def.invalid = None;
     new_def.last_refresh_ms = super::matview::now_ms();
-    matview_publish(engine, &new_def, cancel)?;
+    matview_publish(engine, &new_def, cancel, false)?;
     Ok(QueryResult::Command {
         tag: "REFRESH MATERIALIZED VIEW".to_string(),
         rows_affected: rows.len() as u64,
@@ -11586,8 +11796,9 @@ fn execute_drop_matview(
         #[cfg(feature = "server")]
         if let Some(rt) = engine.raft_runtime() {
             let _gate = rt.lock_write_gate();
-            let _barrier = rt.pipeline_barrier_begin(&state)?;
-            rt.wait_applied_through_log(&state)?;
+            let _barrier =
+                rt.pipeline_barrier_begin_cancellable(&state, &|| check_token(cancel))?;
+            rt.wait_applied_through_log_cancellable(&state, &|| check_token(cancel))?;
             check_token(cancel)?;
             rt.propose_blocking(records)?;
             return Ok(QueryResult::Command {
@@ -11655,8 +11866,9 @@ fn execute_rename_matview(
         #[cfg(feature = "server")]
         if let Some(rt) = engine.raft_runtime() {
             let _gate = rt.lock_write_gate();
-            let _barrier = rt.pipeline_barrier_begin(&state)?;
-            rt.wait_applied_through_log(&state)?;
+            let _barrier =
+                rt.pipeline_barrier_begin_cancellable(&state, &|| check_token(cancel))?;
+            rt.wait_applied_through_log_cancellable(&state, &|| check_token(cancel))?;
             check_token(cancel)?;
             rt.propose_blocking(vec![record])?;
             return Ok(QueryResult::Command {
@@ -11727,8 +11939,9 @@ fn execute_create_function(
         #[cfg(feature = "server")]
         if let Some(rt) = engine.raft_runtime() {
             let _gate = rt.lock_write_gate();
-            let _barrier = rt.pipeline_barrier_begin(&state)?;
-            rt.wait_applied_through_log(&state)?;
+            let _barrier =
+                rt.pipeline_barrier_begin_cancellable(&state, &|| check_token(cancel))?;
+            rt.wait_applied_through_log_cancellable(&state, &|| check_token(cancel))?;
             check_token(cancel)?;
             rt.propose_blocking(records)?;
             return Ok(QueryResult::Command {
@@ -11831,8 +12044,9 @@ fn execute_drop_function(
         #[cfg(feature = "server")]
         if let Some(rt) = engine.raft_runtime() {
             let _gate = rt.lock_write_gate();
-            let _barrier = rt.pipeline_barrier_begin(&state)?;
-            rt.wait_applied_through_log(&state)?;
+            let _barrier =
+                rt.pipeline_barrier_begin_cancellable(&state, &|| check_token(cancel))?;
+            rt.wait_applied_through_log_cancellable(&state, &|| check_token(cancel))?;
             check_token(cancel)?;
             rt.propose_blocking(records)?;
             return Ok(QueryResult::Command {
@@ -11955,8 +12169,9 @@ fn execute_create_index(
         #[cfg(feature = "server")]
         if let Some(rt) = engine.raft_runtime() {
             let _gate = rt.lock_write_gate();
-            let _barrier = rt.pipeline_barrier_begin(&state)?;
-            rt.wait_applied_through_log(&state)?;
+            let _barrier =
+                rt.pipeline_barrier_begin_cancellable(&state, &|| check_token(cancel))?;
+            rt.wait_applied_through_log_cancellable(&state, &|| check_token(cancel))?;
             check_token(cancel)?;
             rt.propose_blocking(vec![record])?;
             return Ok(tag());
@@ -12011,8 +12226,9 @@ fn execute_drop_index(
         #[cfg(feature = "server")]
         if let Some(rt) = engine.raft_runtime() {
             let _gate = rt.lock_write_gate();
-            let _barrier = rt.pipeline_barrier_begin(&state)?;
-            rt.wait_applied_through_log(&state)?;
+            let _barrier =
+                rt.pipeline_barrier_begin_cancellable(&state, &|| check_token(cancel))?;
+            rt.wait_applied_through_log_cancellable(&state, &|| check_token(cancel))?;
             check_token(cancel)?;
             rt.propose_blocking(records)?;
             return Ok(QueryResult::Command {
@@ -14142,11 +14358,19 @@ pub(crate) fn append_partitioned(
             let mut seen = super::keyed::existing_key_set(engine, handle.name(), &pk_names)?;
             for key in &proposed_keys {
                 if !seen.insert(key.clone()) {
-                    return Err(super::keyed::unique_violation(handle.name(), &pk_names));
+                    return Err(super::keyed::unique_violation_named(
+                        &handle.pk_constraint_name(),
+                        &pk_names,
+                    ));
                 }
             }
         } else {
-            pk_index.check_batch(&proposed_keys, handle.name(), &pk_names)?;
+            pk_index.check_batch(
+                &proposed_keys,
+                handle.name(),
+                &pk_names,
+                &handle.pk_constraint_name(),
+            )?;
         }
         pk_new_keys = proposed_keys;
     }
@@ -14565,21 +14789,26 @@ fn raft_append_partitioned(
             }
         }
         let reserve_root = engine.root().map(|r| r.to_path_buf());
-        let starts = rt.pipeline_reserve(state, &keys_spec, &|t, d| {
-            // Canonical-coordinate seed (see the manual branch in
-            // `append_partitioned`): positional reservation is
-            // physical, and a pending VACUUMING seal of this
-            // partition must publish before the seed is read — a seal
-            // record may have applied between the pre-reserve wait
-            // above and this seed. Waiting here (under the submit
-            // lock, inner pipeline lock dropped by the reserver) is
-            // the rare raced case; the publish never takes either
-            // pipeline lock.
-            if let Some(root) = &reserve_root {
-                crate::bg_seal::wait_pending_vacuum(root, &[(t.to_string(), d)]);
-            }
-            handle.physical_row_count_for_date(d).map(|n| n as u64)
-        })?;
+        let starts = rt.pipeline_reserve_cancellable(
+            state,
+            &keys_spec,
+            &|t, d| {
+                // Canonical-coordinate seed (see the manual branch in
+                // `append_partitioned`): positional reservation is
+                // physical, and a pending VACUUMING seal of this
+                // partition must publish before the seed is read — a seal
+                // record may have applied between the pre-reserve wait
+                // above and this seed. Waiting here (under the submit
+                // lock, inner pipeline lock dropped by the reserver) is
+                // the rare raced case; the publish never takes either
+                // pipeline lock.
+                if let Some(root) = &reserve_root {
+                    crate::bg_seal::wait_pending_vacuum(root, &[(t.to_string(), d)]);
+                }
+                handle.physical_row_count_for_date(d).map(|n| n as u64)
+            },
+            &|| check_token(cancel),
+        )?;
         let mut entries: Vec<crate::repl::RecordKind> = Vec::with_capacity(partitions.len());
         for ((date, columns), start_row) in partitions.into_iter().zip(starts) {
             entries.push(crate::repl::RecordKind::Append {
@@ -14810,6 +15039,10 @@ fn raft_abort_tx(engine: &crate::Engine, txid: u64) -> Result<()> {
         .ok_or_else(|| Error::Repl("raft runtime missing".into()))?;
     let idx = {
         let _gate = rt.lock_write_gate();
+        // Cleanup path (result ignored, may run on a drop thread):
+        // deliberately the non-cancellable barrier — an abort must
+        // still land after the statement that triggered it was
+        // cancelled.
         let _barrier = rt.pipeline_barrier_begin(&state)?;
         let rx = rt.pipeline_submit(vec![RecordKind::TxAbort { txid }])?;
         rt.await_pipeline_reply(rx)?
@@ -14940,11 +15173,28 @@ static COPY_COMMIT_PAUSE_STATE: std::sync::atomic::AtomicU32 = std::sync::atomic
 #[cfg(any(test, feature = "fault-inject"))]
 static COPY_COMMIT_PAUSE_RELEASE: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
+/// Tx that the armed pause applies to (`0` = any committer, the
+/// legacy global behaviour). Scoping the one-shot pause to the
+/// intended transaction keeps an unrelated COPY commit running
+/// concurrently in the same test binary (the full lib suite runs
+/// tests on multiple threads) from consuming the pause and
+/// parking its own thread instead of the intended committer —
+/// that steal made the deterministic race test nondeterministic
+/// under suite load.
+#[cfg(any(test, feature = "fault-inject"))]
+static COPY_COMMIT_PAUSE_TXID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 #[cfg(any(test, feature = "fault-inject"))]
 #[allow(dead_code)] // test-only surface; unused in fault-inject lib builds
 pub(crate) fn fault_copy_commit_pause_arm() {
+    fault_copy_commit_pause_arm_for_txid(0);
+}
+
+#[cfg(any(test, feature = "fault-inject"))]
+#[allow(dead_code)] // test-only surface; unused in fault-inject lib builds
+pub(crate) fn fault_copy_commit_pause_arm_for_txid(txid: u64) {
     COPY_COMMIT_PAUSE_RELEASE.store(false, std::sync::atomic::Ordering::SeqCst);
+    COPY_COMMIT_PAUSE_TXID.store(txid, std::sync::atomic::Ordering::SeqCst);
     COPY_COMMIT_PAUSE_STATE.store(1, std::sync::atomic::Ordering::SeqCst);
 }
 
@@ -14968,11 +15218,13 @@ pub(crate) fn fault_copy_commit_pause_release() {
 }
 
 #[cfg(any(test, feature = "fault-inject"))]
-fn copy_commit_pause_checkpoint() {
+fn copy_commit_pause_checkpoint(txid: u64) {
     use std::sync::atomic::Ordering;
-    if COPY_COMMIT_PAUSE_STATE
-        .compare_exchange(1, 2, Ordering::SeqCst, Ordering::SeqCst)
-        .is_ok()
+    let armed_txid = COPY_COMMIT_PAUSE_TXID.load(Ordering::SeqCst);
+    if (armed_txid == 0 || armed_txid == txid)
+        && COPY_COMMIT_PAUSE_STATE
+            .compare_exchange(1, 2, Ordering::SeqCst, Ordering::SeqCst)
+            .is_ok()
     {
         let start = std::time::Instant::now();
         while !COPY_COMMIT_PAUSE_RELEASE.load(Ordering::SeqCst) {
@@ -14986,7 +15238,7 @@ fn copy_commit_pause_checkpoint() {
 }
 
 #[cfg(not(any(test, feature = "fault-inject")))]
-fn copy_commit_pause_checkpoint() {}
+fn copy_commit_pause_checkpoint(_txid: u64) {}
 
 /// Best-effort manual-mode COPY abort: log+apply `TX_ABORT` in the
 /// global lock order (HIGH-1): the table's delete -> commit guards
@@ -16008,7 +16260,7 @@ impl CopyTxState {
             // pause below is only allocation + journal + merge +
             // publish — live-file fsyncs are deferred past unlock.
             self.fsync_segment_files(engine, handle)?;
-            copy_commit_pause_checkpoint();
+            copy_commit_pause_checkpoint(self.txid);
             // Prepare the landed-key sort OUTSIDE the commit guard so
             // the serialized window is only membership + publish
             // (HIGH-1; parse/convert/land were never serialized).
@@ -16291,7 +16543,7 @@ impl CopyTxState {
         let state = engine
             .replication()
             .ok_or_else(|| Error::Repl("replication not configured".into()))?;
-        copy_commit_pause_checkpoint();
+        copy_commit_pause_checkpoint(self.txid);
         // Landed-key sort prepared before the barrier (outside the
         // serialization); membership verification runs under the
         // repl write lock below, before the TxCommit record
@@ -16413,7 +16665,7 @@ impl CopyTxState {
             // applied log with no INSERT able to interleave
             // between allocation and merge. INSERTs wait only for
             // this short window — streaming held nothing.
-            copy_commit_pause_checkpoint();
+            copy_commit_pause_checkpoint(self.txid);
             // Landed-key sort prepared before the write gate;
             // membership verification under gate+barrier, before
             // the TxCommit proposal (HIGH-1).
@@ -16441,7 +16693,8 @@ impl CopyTxState {
             let _delete = handle.delete_guard(cancel)?;
             let _gate = rt.lock_write_gate();
             let t_barrier = std::time::Instant::now();
-            let _barrier = rt.pipeline_barrier_begin(&state)?;
+            let _barrier =
+                rt.pipeline_barrier_begin_cancellable(&state, &|| check_token(cancel))?;
             let _commit = handle.commit_guard();
             if timing {
                 eprintln!(
@@ -17071,7 +17324,7 @@ fn commit_txs_group_raft(
             _delete_guards.push(txs[idx].1.delete_guard(cancel)?);
         }
         let _gate = rt.lock_write_gate();
-        let _barrier = rt.pipeline_barrier_begin(&state)?;
+        let _barrier = rt.pipeline_barrier_begin_cancellable(&state, &|| check_token(cancel))?;
         for &idx in &order {
             _commit_guards.push(txs[idx].1.commit_guard());
         }
@@ -17595,6 +17848,113 @@ fn staged_pk_intersects(
     false
 }
 
+/// Bound on the disk-overlay dirty-position set an in-block upsert
+/// will materialise as keys. Past it the classification falls back
+/// to the scan path, which is always correct, just O(table).
+const DISK_DIRTY_KEY_LIMIT: usize = 8192;
+
+/// Whether the session's disk overlay (staged tombstones/UPDATE
+/// patches from earlier statements in this block) can change the
+/// classification of any proposed row — i.e. whether scan
+/// classification is required. Returns `true` (= scan) on ANY doubt.
+///
+/// Invariant: PRIMARY KEY columns are immutable and the committed
+/// pk index holds exactly the committed-live keys, so for a
+/// proposed key K the pk-index answer differs from the
+/// session-visible (overlay-applied) answer only if the committed
+/// row carrying K sits at a dirty position: tombstoned (visible
+/// answer "no such row", index says conflict) or patched (the
+/// fast path's own pre-evaluation fetch goes through the ordinary
+/// SELECT executor and already sees patched values, but the gate
+/// stays conservative and scans). No other row can carry K, by
+/// uniqueness. So when no proposed key's stored row is dirty, the
+/// fast path's index classification IS the visible classification,
+/// and staged rows are handled separately by
+/// [`staged_pk_intersects`]. The dirty positions come from the
+/// overlay's absolute successors (see
+/// `explicit_tx_disk_overlay_dirty_current`), a superset of this
+/// block's touches: over-approximation can only force an
+/// unnecessary scan, never a wrong fast answer. Overflow,
+/// whole-partition tombstones, PK-column patches, a schema-version
+/// mismatch (concurrent ALTER since the overlay staged), an
+/// unreadable partition, or an undecodable stored key cell
+/// (NULL/unresolved symbol) all return `true`.
+fn disk_overlay_pk_intersects(
+    engine: &crate::Engine,
+    handle: &TableHandle,
+    schema: &[ColumnDef],
+    pk_indexes: &[usize],
+    proposed_rows: &[Vec<Value>],
+    dict: &Arc<SymSnapshot>,
+) -> bool {
+    if proposed_rows.is_empty() || pk_indexes.is_empty() {
+        return false;
+    }
+    let pk_names: Vec<String> = pk_indexes.iter().map(|&i| schema[i].name.clone()).collect();
+    let Some(dirty) = engine.explicit_tx_disk_overlay_dirty_current(
+        handle.name(),
+        &pk_names,
+        DISK_DIRTY_KEY_LIMIT,
+    ) else {
+        return false;
+    };
+    if dirty.overflow {
+        return true;
+    }
+    if dirty.schema_version != 0 && dirty.schema_version != handle.schema_version() {
+        return true;
+    }
+    if dirty.positions.is_empty() {
+        return false;
+    }
+    let mut dirty_keys: std::collections::HashSet<Vec<u8>> = std::collections::HashSet::new();
+    let slot_len = pk_indexes.iter().max().map_or(0, |m| m + 1);
+    for (date, positions) in &dirty.positions {
+        let snap = match handle.disk_snapshot(*date) {
+            Ok(s) => s,
+            Err(_) => return true,
+        };
+        let source = PartitionSource::Disk {
+            partition: &snap.partition,
+            row_count: snap.row_count,
+            deleted: None,
+        };
+        let mut slices: Vec<ColumnSlice<'_>> = Vec::with_capacity(pk_indexes.len());
+        for &idx in pk_indexes {
+            match source.column_slice(schema, idx) {
+                Ok(s) => slices.push(s),
+                Err(_) => return true,
+            }
+        }
+        for &pos in positions {
+            let mut row: Vec<Value> = vec![Value::Null; slot_len];
+            for (slot, &idx) in pk_indexes.iter().enumerate() {
+                let v = slice_value_at(slices[slot], pos as usize, dict, &schema[idx]);
+                if matches!(v, Value::Null) {
+                    return true;
+                }
+                // `slice_value_at` re-tags temporal cells by typmod
+                // (DATE/TIME/TIMESTAMPTZ), but proposed rows decoded
+                // by `column_data_rows` always carry plain
+                // `Value::Timestamp` — encodings must use the
+                // proposed spelling or a dirty TIMESTAMPTZ/DATE/TIME
+                // key would never match.
+                let v = match v {
+                    Value::TimestampTz(ns) | Value::Time(ns) | Value::Date(ns) => {
+                        Value::Timestamp(ns)
+                    }
+                    other => other,
+                };
+                row[idx] = v;
+            }
+            dirty_keys.insert(super::keyed::encode_key(&row, pk_indexes));
+        }
+    }
+    proposed_rows
+        .iter()
+        .any(|r| dirty_keys.contains(&super::keyed::encode_key(r, pk_indexes)))
+}
+
 /// `INSERT … ON CONFLICT` execution on a keyed table. The proposed
 /// rows arrive materialised (defaults/serial resolved by the
 /// builder capture). Under the table's delete+commit locks (always
@@ -17691,6 +18051,16 @@ fn execute_insert_on_conflict(
     }
     let mut actions: Vec<Action> = Vec::with_capacity(proposed_rows.len());
     let mut batch_seen: std::collections::HashSet<Vec<u8>> = std::collections::HashSet::new();
+    // Fast-path DO UPDATE second-occurrence tracking (PG semantics):
+    // keys inserted by an earlier proposed row, and keys of existing
+    // rows an earlier occurrence actually updated (WHERE held). A
+    // later occurrence of either errors 21000 whatever its own WHERE
+    // says; WHERE-skipped earlier occurrences do not count, so a
+    // false-then-true pair updates on the second occurrence.
+    let mut do_update_inserted: std::collections::HashSet<Vec<u8>> =
+        std::collections::HashSet::new();
+    let mut do_update_updated: std::collections::HashSet<Vec<u8>> =
+        std::collections::HashSet::new();
     let mut any_update = false;
     // Phase-1 captures for the batched Phase-2 path (indexed by
     // proposed row): the existing row, the evaluated new values and
@@ -17735,14 +18105,25 @@ fn execute_insert_on_conflict(
     // updates/deletes are invisible to the pk_index fast path. An
     // in-block disk upsert therefore keeps the O(1) pk-index
     // classification only when this block cannot have changed the
-    // answer: the pk index is not overflowed, the disk overlay for
-    // this table is untouched, and no staged row carries a proposed
-    // key. Every other in-block case classifies against a scan of
-    // the overlaid live rows, exactly as before.
+    // answer FOR THE PROPOSED KEYS: the pk index is not overflowed,
+    // no staged row carries a proposed key, and no disk-overlay
+    // dirty position carries a proposed key (see
+    // `disk_overlay_pk_intersects` for the invariant; an unbounded
+    // dirty set falls back to the scan). An earlier DELETE/UPDATE
+    // of OTHER keys no longer forces the scan. Every other in-block
+    // case classifies against a scan of the overlaid live rows,
+    // exactly as before.
     let mut use_scan_path = !fast_shape;
     if stage_in_tx && fast_shape {
         use_scan_path = scan_set.is_some()
-            || engine.explicit_tx_disk_overlay_nonempty_current(handle.name())
+            || disk_overlay_pk_intersects(
+                engine,
+                handle,
+                schema,
+                &pk_indexes,
+                &proposed_rows,
+                dict,
+            )
             || staged_pk_intersects(engine, handle, schema, &pk_indexes, &proposed_rows, dict);
     }
     struct ScanConstraint {
@@ -17774,7 +18155,7 @@ fn execute_insert_on_conflict(
     let constraint_violation = |ci: usize| -> Error {
         match &scan_constraints[ci].def {
             Some(def) => super::indexes::unique_violation_index(def),
-            None => super::keyed::unique_violation(handle.name(), &pk_names),
+            None => super::keyed::unique_violation_named(&handle.pk_constraint_name(), &pk_names),
         }
     };
     if use_scan_path {
@@ -17800,7 +18181,13 @@ fn execute_insert_on_conflict(
             .iter()
             .map(|_| std::collections::HashSet::new())
             .collect();
-        let mut batch_arbiter_seen: std::collections::HashSet<Vec<u8>> =
+        // Arbiter keys of pre-existing rows this statement has
+        // already updated (their DO UPDATE WHERE held). A later
+        // occurrence of such a key errors (21000) regardless of its
+        // own WHERE; a key whose earlier occurrences were all
+        // WHERE-skipped may still be updated by a later one
+        // (PostgreSQL semantics, verified on PG 18.7).
+        let mut arbiter_updated: std::collections::HashSet<Vec<u8>> =
             std::collections::HashSet::new();
         for (i, proposed) in proposed_rows.iter().enumerate() {
             check_token(cancel)?;
@@ -17861,10 +18248,18 @@ fn execute_insert_on_conflict(
                     let ai = arbiter_constraint.expect("DO UPDATE requires an arbiter");
                     let arbiter_key = keys[ai].clone();
                     if let Some(k) = &arbiter_key {
-                        if !batch_arbiter_seen.insert(k.clone()) {
-                            // Same arbiter key twice in one statement
-                            // (fast-path parity): unique-violation shape.
-                            return Err(constraint_violation(ai));
+                        // Second occurrence of an arbiter key this
+                        // statement already affected: inserted by an
+                        // earlier proposed row, or updated by an
+                        // earlier occurrence whose WHERE held. Both
+                        // error 21000 whatever this occurrence's WHERE
+                        // says (PG 18.7 verified). Earlier
+                        // WHERE-skipped occurrences do not count.
+                        if batch_inserted[ai].contains(k) || arbiter_updated.contains(k) {
+                            return Err(Error::TypeError(
+                                "ON CONFLICT DO UPDATE command cannot affect row a second time"
+                                    .into(),
+                            ));
                         }
                     }
                     let arbiter_existing = arbiter_key
@@ -17881,22 +18276,33 @@ fn execute_insert_on_conflict(
                             dict: dict.as_ref(),
                             now_ns,
                         };
-                        let mut new_values: Vec<(usize, Value)> =
-                            Vec::with_capacity(assignments.len());
-                        for (col_idx, e) in assignments {
-                            let sub = super::keyed::substitute_excluded(e, n, proposed);
-                            let sub = super::keyed::substitute_excluded(&sub, 0, existing_row);
-                            let vector = eval_expr(&sub, &chunk)?;
-                            new_values.push((*col_idx, vector.get_value(0, dict)));
-                        }
-                        captured_new[i] = Some(new_values);
-                        captured_existing[i] = Some(existing_row.clone());
-                        if let Some(w) = where_expr {
+                        // WHERE first: PostgreSQL evaluates the SET
+                        // assignments only for a row the WHERE lets
+                        // through (a WHERE-false row's SET is never
+                        // evaluated — a division by zero there does
+                        // not fire).
+                        let where_ok = if let Some(w) = where_expr {
                             let sub = super::keyed::substitute_excluded(w, n, proposed);
                             let sub = super::keyed::substitute_excluded(&sub, 0, existing_row);
-                            captured_where[i] = Some(eval_bool_literal_expr(&sub, dict, now_ns)?);
+                            eval_bool_literal_expr(&sub, dict, now_ns)?
                         } else {
-                            captured_where[i] = Some(true);
+                            true
+                        };
+                        captured_where[i] = Some(where_ok);
+                        captured_existing[i] = Some(existing_row.clone());
+                        if where_ok {
+                            if let Some(k) = &arbiter_key {
+                                arbiter_updated.insert(k.clone());
+                            }
+                            let mut new_values: Vec<(usize, Value)> =
+                                Vec::with_capacity(assignments.len());
+                            for (col_idx, e) in assignments {
+                                let sub = super::keyed::substitute_excluded(e, n, proposed);
+                                let sub = super::keyed::substitute_excluded(&sub, 0, existing_row);
+                                let vector = eval_expr(&sub, &chunk)?;
+                                new_values.push((*col_idx, vector.get_value(0, dict)));
+                            }
+                            captured_new[i] = Some(new_values);
                         }
                         actions.push(Action::Update(i));
                         continue;
@@ -17970,14 +18376,22 @@ fn execute_insert_on_conflict(
                     assignments,
                     where_expr,
                 } => {
-                    if dup_in_batch {
-                        // PostgreSQL: "ON CONFLICT DO UPDATE command
-                        // cannot affect row a second time" (21000); this
-                        // engine surfaces the unique-violation shape.
-                        return Err(super::keyed::unique_violation(handle.name(), &pk_names));
+                    // PostgreSQL: "ON CONFLICT DO UPDATE command
+                    // cannot affect row a second time" (21000) when
+                    // this key was already inserted by an earlier
+                    // proposed row, or already updated by an earlier
+                    // occurrence whose WHERE held — whatever this
+                    // occurrence's own WHERE says. Earlier
+                    // WHERE-skipped occurrences leave the row
+                    // untouched and do not count.
+                    if do_update_inserted.contains(&key) || do_update_updated.contains(&key) {
+                        return Err(Error::TypeError(
+                            "ON CONFLICT DO UPDATE command cannot affect row a second time".into(),
+                        ));
                     }
-                    batch_seen.insert(key.clone());
+                    let _ = dup_in_batch;
                     if !is_conflict(&key) {
+                        do_update_inserted.insert(key.clone());
                         actions.push(Action::Inserted(i));
                         continue;
                     }
@@ -18030,21 +18444,30 @@ fn execute_insert_on_conflict(
                         dict: dict.as_ref(),
                         now_ns,
                     };
-                    let mut new_values: Vec<(usize, Value)> = Vec::with_capacity(assignments.len());
-                    for (col_idx, e) in assignments {
-                        let sub = super::keyed::substitute_excluded(e, n, proposed);
-                        let sub = super::keyed::substitute_excluded(&sub, 0, &existing_row);
-                        let vector = eval_expr(&sub, &chunk)?;
-                        new_values.push((*col_idx, vector.get_value(0, dict)));
-                    }
-                    captured_new[i] = Some(new_values);
-                    captured_existing[i] = Some(existing_row.clone());
-                    if let Some(w) = where_expr {
+                    // WHERE first (scan-path parity): a WHERE-false
+                    // occurrence neither evaluates its SET clause nor
+                    // counts as affecting the row for a later
+                    // occurrence of the same key.
+                    let where_ok = if let Some(w) = where_expr {
                         let sub = super::keyed::substitute_excluded(w, n, proposed);
                         let sub = super::keyed::substitute_excluded(&sub, 0, &existing_row);
-                        captured_where[i] = Some(eval_bool_literal_expr(&sub, dict, now_ns)?);
+                        eval_bool_literal_expr(&sub, dict, now_ns)?
                     } else {
-                        captured_where[i] = Some(true);
+                        true
+                    };
+                    captured_where[i] = Some(where_ok);
+                    captured_existing[i] = Some(existing_row.clone());
+                    if where_ok {
+                        do_update_updated.insert(key.clone());
+                        let mut new_values: Vec<(usize, Value)> =
+                            Vec::with_capacity(assignments.len());
+                        for (col_idx, e) in assignments {
+                            let sub = super::keyed::substitute_excluded(e, n, proposed);
+                            let sub = super::keyed::substitute_excluded(&sub, 0, &existing_row);
+                            let vector = eval_expr(&sub, &chunk)?;
+                            new_values.push((*col_idx, vector.get_value(0, dict)));
+                        }
+                        captured_new[i] = Some(new_values);
                     }
                     actions.push(Action::Update(i));
                 }
@@ -19946,6 +20369,9 @@ pub(crate) fn try_fast_insert(
     if engine.enforcement_possible() {
         let ident = engine.session_identity_for(None);
         if engine.enforcement_active(&ident) {
+            if let Err(e) = engine.require_schema_usage(&ident) {
+                return Some(Err(e));
+            }
             // N8: explicit target column lists use column-level INSERT
             // grants; a bare INSERT still needs the table-level grant.
             if let Err(e) = engine.require_table_priv(
@@ -19975,7 +20401,22 @@ pub(crate) fn try_fast_insert(
     if let Err(e) = check_fast_insert_budget(engine, estimate) {
         return Some(Err(e));
     }
-    Some((|| {
+    // INSERT target lock (see the execute_plan RowExclusive
+    // acquisition): the fast path bypasses execute_plan, so take
+    // the same statement lock here, after the handle-independent
+    // checks and before resolving/appending, releasing it on
+    // every exit (this path is autocommit-only).
+    let insert_lock_new = match engine.acquire_current_lock(
+        &parsed.table,
+        super::locks::LockMode::RowExclusive,
+        super::locks::LockWait::Wait,
+        cancel,
+    ) {
+        Ok(super::locks::AcquireOutcome::Granted { preexisting }) => !preexisting,
+        Ok(super::locks::AcquireOutcome::Skipped) => unreachable!("Wait never skips"),
+        Err(e) => return Some(Err(e)),
+    };
+    let fast_result = (|| {
         check_token(cancel)?;
         let (handle, mut builder, target_types) = fast_builder(engine, &parsed)?;
         resolve_fast_numbers(&mut parsed, &target_types)?;
@@ -19990,7 +20431,13 @@ pub(crate) fn try_fast_insert(
         let total = builder.total_rows();
         append_partitioned(engine, &handle, builder.take_partitions(), cancel)?;
         Ok(total)
-    })())
+    })();
+    if insert_lock_new {
+        engine
+            .lock_manager()
+            .release(super::locks::current_lock_key(), &parsed.table);
+    }
+    Some(fast_result)
 }
 
 pub(crate) struct InsertManyOutcome {
@@ -20023,6 +20470,13 @@ pub(crate) fn try_execute_insert_many(
     if engine.enforcement_possible() {
         let ident = engine.session_identity_for(None);
         if engine.enforcement_active(&ident) {
+            if let Err(e) = engine.require_schema_usage(&ident) {
+                return Some(Err(InsertManyFailure {
+                    error: e,
+                    committed_executes: 0,
+                    per_execute_rows: Vec::new(),
+                }));
+            }
             // N8: explicit target column lists use column-level INSERT
             // grants; a bare INSERT still needs the table-level grant.
             if let Err(e) = engine.require_table_priv(
@@ -23371,7 +23825,15 @@ fn numeric_typed_ok_or_expr(def: &AggregateDef) -> bool {
         // scale; they stay on the exact generic path.
         && (def.func == AggFunc::Count
             || !matches!(def.arg.as_ref().map(|a| a.ty()), Some(SqlType::Numeric(_)))
-            || numeric_agg_scale(def).is_some())
+            || numeric_agg_scale(def).is_some()
+            // `int_col * <decimal literal>`: the result typmod is
+            // unconstrained (the literal has no precision), but the
+            // product is an exact i128 coefficient at the literal's
+            // scale, which the typed kernels consume directly.
+            || def
+                .arg
+                .as_ref()
+                .is_some_and(agg_expr::int_dec_const_shape))
 }
 
 /// Whether a weighted aggregate (`wavg`/`vwap`/`weighted_sum`) can run
@@ -23721,6 +24183,11 @@ fn fresh_acc(def: &AggregateDef) -> Acc {
         AggFunc::Avg => {
             if let Some(scale) = numeric_agg_scale(def) {
                 Acc::AvgNum(NumSumState::new(scale))
+            } else if matches!(def.arg.as_ref().map(|a| a.ty()), Some(SqlType::Numeric(_))) {
+                // Unconstrained numeric avg (e.g. `int * <decimal
+                // literal>`): scale 0 is the unlocked placeholder, as
+                // for Sum above; the first push locks the true scale.
+                Acc::AvgNum(NumSumState::new(0))
             } else if matches!(
                 def.arg.as_ref().map(|a| a.ty()),
                 Some(SqlType::Float) | Some(SqlType::Real)
@@ -23731,7 +24198,9 @@ fn fresh_acc(def: &AggregateDef) -> Acc {
             }
         }
         AggFunc::Min => {
-            if numeric_agg_scale(def).is_some() {
+            if numeric_agg_scale(def).is_some()
+                || matches!(def.arg.as_ref().map(|a| a.ty()), Some(SqlType::Numeric(_)))
+            {
                 Acc::MinMaxNum {
                     scale: 0,
                     locked: false,
@@ -23750,7 +24219,9 @@ fn fresh_acc(def: &AggregateDef) -> Acc {
             }
         }
         AggFunc::Max => {
-            if numeric_agg_scale(def).is_some() {
+            if numeric_agg_scale(def).is_some()
+                || matches!(def.arg.as_ref().map(|a| a.ty()), Some(SqlType::Numeric(_)))
+            {
                 Acc::MinMaxNum {
                     scale: 0,
                     locked: false,
@@ -26446,7 +26917,21 @@ fn apply_kernel(
                 len,
             ),
             (Some(a), Some(b)) => kern_wfloat(a, b, accs, di, stride, gids, mask, len),
-            _ => Err(internal_err("weighted aggregate argument shape changed")),
+            // Typed routing (`weighted_typed_ok` in `agg_mode`) admits a
+            // weighted aggregate only when both operands are plain
+            // columns, and `run_agg_chunk_typed` evaluates both for
+            // every chunk, so a missing operand here can only occur on
+            // a chunk with no kept rows (e.g. an empty partition a
+            // concurrent COPY has just published, or a chunk a filter
+            // rejects wholesale).  Nothing accumulates from such a
+            // chunk: succeed instead of surfacing an internal error to
+            // a reader.  A missing operand with kept rows would be a
+            // planner-shape bug; report it as an ordinary type error,
+            // never as an internal one.
+            _ if (0..len).all(|i| !kept(mask, i)) => Ok(()),
+            _ => Err(Error::TypeError(
+                "weighted aggregate requires two arguments".into(),
+            )),
         },
         AggFunc::Count if def.star => kern_count_star(accs, di, stride, gids, mask, len),
         AggFunc::Count | AggFunc::First | AggFunc::Last => match arg {
@@ -31323,7 +31808,7 @@ fn os_finalize_i64(kind: OsKind, func: AggFunc, p: f64, vals: &mut [i64]) -> Val
         }
         _ => {
             // PercentileCont: temporal inputs interpolate in ns and
-            // stay timestamps (review tz3/T7); numeric converts
+            // stay timestamps; numeric converts
             // through f64 like the generic `as_f64` path.
             if kind == OsKind::Ts {
                 if n == 1 {
@@ -37073,6 +37558,12 @@ fn compute_window_columns_generic(
             Some(a) => eval_over_relation(rel, a, dict, now_ns, cancel)?,
             None => vec![Value::Null; n],
         };
+        // Second operand of the two-operand window aggregates
+        // (`corr/covar_*/regr_*`); all-NULL when the def has none.
+        let arg2_vals: Vec<Value> = match &def.arg2 {
+            Some(a) => eval_over_relation(rel, a, dict, now_ns, cancel)?,
+            None => vec![Value::Null; n],
+        };
         let default_vals: Option<Vec<Value>> = match &def.default {
             Some(d) => Some(eval_over_relation(rel, d, dict, now_ns, cancel)?),
             None => None,
@@ -37840,7 +38331,16 @@ fn compute_window_columns_generic(
                                             let a = s1[r + 1] - s1[l];
                                             let b = s2[r + 1] - s2[l];
                                             let denom = if sample { c - 1 } else { c } as f64;
-                                            let var = clamp_var((b - a * a / c as f64) / denom);
+                                            // A single-value population
+                                            // frame has variance exactly
+                                            // 0; prefix-sum cancellation
+                                            // would otherwise leave a
+                                            // tiny positive residue.
+                                            let var = if c == 1 {
+                                                0.0
+                                            } else {
+                                                clamp_var((b - a * a / c as f64) / denom)
+                                            };
                                             if var.is_finite() && huge[r + 1] == huge[l] {
                                                 Value::Float(if is_stddev {
                                                     var.sqrt()
@@ -37968,6 +38468,446 @@ fn compute_window_columns_generic(
                                         Value::Text(format_pg_array_literal(&vals, elem_ty))
                                     }
                                     None => Value::Null,
+                                };
+                            }
+                        }
+                        AggFunc::Corr
+                        | AggFunc::CovarSamp
+                        | AggFunc::CovarPop
+                        | AggFunc::Ext(
+                            ExtAggFunc::RegrSlope
+                            | ExtAggFunc::RegrIntercept
+                            | ExtAggFunc::RegrCount
+                            | ExtAggFunc::RegrAvgx
+                            | ExtAggFunc::RegrAvgy
+                            | ExtAggFunc::RegrSxx
+                            | ExtAggFunc::RegrSyy
+                            | ExtAggFunc::RegrSxy
+                            | ExtAggFunc::RegrR2,
+                        ) => {
+                            // Two-operand window aggregates over shifted
+                            // prefix sums, the pair kernel shaped like
+                            // the stddev arm above. Pairs with a NULL
+                            // operand on either side are skipped, and
+                            // `regr_count` counts the pairs (0 on an
+                            // empty frame). Non-finite operands follow
+                            // PostgreSQL's float8 transition/final
+                            // functions per statistic (verified against
+                            // a PG 18.7 oracle): the centered sums
+                            // Sxx/Syy become NaN when their own variable
+                            // is non-finite in the frame, Sxy becomes
+                            // NaN when either variable is, the means
+                            // avgx/avgy keep the sign of an infinity
+                            // (NaN when both signs or a NaN appear),
+                            // and the guards (`Sxx = 0`, `Syy = 0`)
+                            // are applied to those centered sums before
+                            // any division, so e.g. a one-pair frame
+                            // with x = Infinity gives corr NULL (Syy = 0),
+                            // slope NaN (Sxx = NaN), r2 1.0 (Syy = 0).
+                            let num_at = |v: &Value| -> Option<f64> {
+                                match v {
+                                    Value::Float(f) => Some(*f),
+                                    Value::Long(x) => Some(*x as f64),
+                                    Value::Numeric(d) if !d.is_special() => Some(d.to_f64()),
+                                    _ => None,
+                                }
+                            };
+                            // Operand order follows the scalar
+                            // aggregates: the first user operand is Y
+                            // and the second is X (`regr_slope(b, a)`
+                            // is the slope of b on a), so the kernel's
+                            // `x` comes from `arg2` and its `y` from
+                            // `arg`. `corr`/`covar_*` are symmetric.
+                            let pair_at = |row: usize| -> (Option<f64>, Option<f64>) {
+                                (num_at(&arg2_vals[row]), num_at(&arg_vals[row]))
+                            };
+                            let (mut shift_x, mut shift_y) = (0.0f64, 0.0f64);
+                            let (mut seen_x, mut seen_y) = (false, false);
+                            for &row in &sorted {
+                                let (x, y) = pair_at(row);
+                                if !seen_x {
+                                    if let Some(v) = x.filter(|v| v.is_finite()) {
+                                        shift_x = v;
+                                        seen_x = true;
+                                    }
+                                }
+                                if !seen_y {
+                                    if let Some(v) = y.filter(|v| v.is_finite()) {
+                                        shift_y = v;
+                                        seen_y = true;
+                                    }
+                                }
+                                if seen_x && seen_y {
+                                    break;
+                                }
+                            }
+                            let mut cnt_pair = vec![0u64; m + 1];
+                            let mut cnt_both = vec![0u64; m + 1];
+                            let mut cnt_x = vec![0u64; m + 1];
+                            let mut cnt_y = vec![0u64; m + 1];
+                            let mut nfin_x = vec![0u64; m + 1];
+                            let mut nfin_y = vec![0u64; m + 1];
+                            // Per-variable non-finite detail (NaN count
+                            // and signed infinity sum: (#pos - #neg)),
+                            // so the means can tell +Inf / -Inf / NaN
+                            // apart inside a frame from prefix diffs.
+                            let mut nan_x = vec![0u64; m + 1];
+                            let mut nan_y = vec![0u64; m + 1];
+                            let mut sinf_x = vec![0i64; m + 1];
+                            let mut sinf_y = vec![0i64; m + 1];
+                            let mut sx_b = vec![0f64; m + 1];
+                            let mut sy_b = vec![0f64; m + 1];
+                            let mut sxy_b = vec![0f64; m + 1];
+                            let mut sx_x = vec![0f64; m + 1];
+                            let mut sxx_x = vec![0f64; m + 1];
+                            let mut sy_y = vec![0f64; m + 1];
+                            let mut syy_y = vec![0f64; m + 1];
+                            for (i, &row) in sorted.iter().enumerate() {
+                                if i & (CHUNK_ROWS - 1) == 0 {
+                                    check_token(cancel)?;
+                                }
+                                cnt_pair[i + 1] = cnt_pair[i];
+                                cnt_both[i + 1] = cnt_both[i];
+                                cnt_x[i + 1] = cnt_x[i];
+                                cnt_y[i + 1] = cnt_y[i];
+                                nfin_x[i + 1] = nfin_x[i];
+                                nfin_y[i + 1] = nfin_y[i];
+                                nan_x[i + 1] = nan_x[i];
+                                nan_y[i + 1] = nan_y[i];
+                                sinf_x[i + 1] = sinf_x[i];
+                                sinf_y[i + 1] = sinf_y[i];
+                                sx_b[i + 1] = sx_b[i];
+                                sy_b[i + 1] = sy_b[i];
+                                sxy_b[i + 1] = sxy_b[i];
+                                sx_x[i + 1] = sx_x[i];
+                                sxx_x[i + 1] = sxx_x[i];
+                                sy_y[i + 1] = sy_y[i];
+                                syy_y[i + 1] = syy_y[i];
+                                let (xn, yn) = pair_at(row);
+                                if let (Some(x), Some(y)) = (xn, yn) {
+                                    cnt_pair[i + 1] += 1;
+                                    if x.is_finite() {
+                                        let dx = x - shift_x;
+                                        cnt_x[i + 1] += 1;
+                                        sx_x[i + 1] += dx;
+                                        sxx_x[i + 1] += dx * dx;
+                                    } else {
+                                        nfin_x[i + 1] += 1;
+                                        if x.is_nan() {
+                                            nan_x[i + 1] += 1;
+                                        } else if x > 0.0 {
+                                            sinf_x[i + 1] += 1;
+                                        } else {
+                                            sinf_x[i + 1] -= 1;
+                                        }
+                                    }
+                                    if y.is_finite() {
+                                        let dy = y - shift_y;
+                                        cnt_y[i + 1] += 1;
+                                        sy_y[i + 1] += dy;
+                                        syy_y[i + 1] += dy * dy;
+                                    } else {
+                                        nfin_y[i + 1] += 1;
+                                        if y.is_nan() {
+                                            nan_y[i + 1] += 1;
+                                        } else if y > 0.0 {
+                                            sinf_y[i + 1] += 1;
+                                        } else {
+                                            sinf_y[i + 1] -= 1;
+                                        }
+                                    }
+                                    if x.is_finite() && y.is_finite() {
+                                        let dx = x - shift_x;
+                                        let dy = y - shift_y;
+                                        cnt_both[i + 1] += 1;
+                                        sx_b[i + 1] += dx;
+                                        sy_b[i + 1] += dy;
+                                        sxy_b[i + 1] += dx * dy;
+                                    }
+                                }
+                            }
+                            let centered = |s2: f64, s1: f64, nn: u64| -> f64 {
+                                let raw = s2 - s1 * s1 / nn as f64;
+                                if raw.is_finite() {
+                                    raw.max(0.0)
+                                } else {
+                                    raw
+                                }
+                            };
+                            let is_regr_count = matches!(func, AggFunc::Ext(ExtAggFunc::RegrCount));
+                            // Frame quantities are prefix differences over
+                            // [l, r]; an EXCLUDE clause removes one peer
+                            // interval (two for EXCLUDE TIES, which keeps
+                            // the current row), so every quantity below is
+                            // diff(l, r) minus the excluded interval diffs.
+                            let qu = |arr: &[u64],
+                                      l: usize,
+                                      r: usize,
+                                      s1: Option<(usize, usize)>,
+                                      s2: Option<(usize, usize)>|
+                             -> u64 {
+                                let mut v = arr[r + 1] - arr[l];
+                                if let Some((a, b)) = s1 {
+                                    v -= arr[b + 1] - arr[a];
+                                }
+                                if let Some((a, b)) = s2 {
+                                    v -= arr[b + 1] - arr[a];
+                                }
+                                v
+                            };
+                            let qi = |arr: &[i64],
+                                      l: usize,
+                                      r: usize,
+                                      s1: Option<(usize, usize)>,
+                                      s2: Option<(usize, usize)>|
+                             -> i64 {
+                                let mut v = arr[r + 1] - arr[l];
+                                if let Some((a, b)) = s1 {
+                                    v -= arr[b + 1] - arr[a];
+                                }
+                                if let Some((a, b)) = s2 {
+                                    v -= arr[b + 1] - arr[a];
+                                }
+                                v
+                            };
+                            let qf = |arr: &[f64],
+                                      l: usize,
+                                      r: usize,
+                                      s1: Option<(usize, usize)>,
+                                      s2: Option<(usize, usize)>|
+                             -> f64 {
+                                let mut v = arr[r + 1] - arr[l];
+                                if let Some((a, b)) = s1 {
+                                    v -= arr[b + 1] - arr[a];
+                                }
+                                if let Some((a, b)) = s2 {
+                                    v -= arr[b + 1] - arr[a];
+                                }
+                                v
+                            };
+                            for (pos, &row) in sorted.iter().enumerate() {
+                                if pos & (CHUNK_ROWS - 1) == 0 {
+                                    check_token(cancel)?;
+                                }
+                                result[row] = match frame_range(pos) {
+                                    Some((l, r)) => {
+                                        // Excluded interval(s) for an
+                                        // EXCLUDE clause, intersected with
+                                        // the frame [l, r].
+                                        let (sub1, sub2) = match exclude_mode {
+                                            WindowExclude::None => (None, None),
+                                            WindowExclude::CurrentRow => {
+                                                if l <= pos && pos <= r {
+                                                    (Some((pos, pos)), None)
+                                                } else {
+                                                    (None, None)
+                                                }
+                                            }
+                                            WindowExclude::Group => {
+                                                let ps =
+                                                    peer_start.get(pos).copied().unwrap_or(pos);
+                                                let pe = peer_end.get(pos).copied().unwrap_or(pos);
+                                                let a = ps.max(l);
+                                                let b = pe.min(r);
+                                                if a <= b {
+                                                    (Some((a, b)), None)
+                                                } else {
+                                                    (None, None)
+                                                }
+                                            }
+                                            WindowExclude::Ties => {
+                                                let ps =
+                                                    peer_start.get(pos).copied().unwrap_or(pos);
+                                                let pe = peer_end.get(pos).copied().unwrap_or(pos);
+                                                let a = ps.max(l);
+                                                let b = pe.min(r);
+                                                if a > b {
+                                                    (None, None)
+                                                } else if a <= pos && pos <= b {
+                                                    let left = if a < pos {
+                                                        Some((a, pos - 1))
+                                                    } else {
+                                                        None
+                                                    };
+                                                    let right = if pos < b {
+                                                        Some((pos + 1, b))
+                                                    } else {
+                                                        None
+                                                    };
+                                                    (left, right)
+                                                } else {
+                                                    (Some((a, b)), None)
+                                                }
+                                            }
+                                        };
+                                        let np = qu(&cnt_pair, l, r, sub1, sub2);
+                                        let nb = qu(&cnt_both, l, r, sub1, sub2);
+                                        let nx = qu(&cnt_x, l, r, sub1, sub2);
+                                        let ny = qu(&cnt_y, l, r, sub1, sub2);
+                                        let nfx = qu(&nfin_x, l, r, sub1, sub2);
+                                        let nfy = qu(&nfin_y, l, r, sub1, sub2);
+                                        if is_regr_count {
+                                            Value::Long(np as i64)
+                                        } else if np == 0 {
+                                            Value::Null
+                                        } else {
+                                            let ssx = qf(&sx_b, l, r, sub1, sub2);
+                                            let ssy = qf(&sy_b, l, r, sub1, sub2);
+                                            let ssxy = qf(&sxy_b, l, r, sub1, sub2);
+                                            let sx_x_d = qf(&sx_x, l, r, sub1, sub2);
+                                            let sxx_x_d = qf(&sxx_x, l, r, sub1, sub2);
+                                            let sy_y_d = qf(&sy_y, l, r, sub1, sub2);
+                                            let syy_y_d = qf(&syy_y, l, r, sub1, sub2);
+                                            let cxy_b = if nb > 0 {
+                                                ssxy - ssx * ssy / nb as f64
+                                            } else {
+                                                0.0
+                                            };
+                                            // PostgreSQL centered sums over
+                                            // ALL pairs: a variable that is
+                                            // non-finite anywhere in the
+                                            // frame has a NaN centered sum,
+                                            // and the cross sum is NaN when
+                                            // either variable is non-finite.
+                                            let cxx_pg = if nfx > 0 {
+                                                f64::NAN
+                                            } else {
+                                                centered(sxx_x_d, sx_x_d, nx)
+                                            };
+                                            let cyy_pg = if nfy > 0 {
+                                                f64::NAN
+                                            } else {
+                                                centered(syy_y_d, sy_y_d, ny)
+                                            };
+                                            let cxy_pg =
+                                                if nfx > 0 || nfy > 0 { f64::NAN } else { cxy_b };
+                                            // Means over all pairs: NaN
+                                            // poisons, opposite infinities
+                                            // cancel to NaN, a single sign
+                                            // of infinity wins.
+                                            let mean_pg = |nf: u64,
+                                                           nn: u64,
+                                                           si: i64,
+                                                           shift: f64,
+                                                           s_d: f64,
+                                                           nfin_cnt: u64|
+                                             -> f64 {
+                                                if nn > 0 {
+                                                    f64::NAN
+                                                } else {
+                                                    let total_inf = nfin_cnt as i64 - nn as i64;
+                                                    let npos = (total_inf + si) / 2;
+                                                    let nneg = (total_inf - si) / 2;
+                                                    if npos > 0 && nneg > 0 {
+                                                        f64::NAN
+                                                    } else if npos > 0 {
+                                                        f64::INFINITY
+                                                    } else if nneg > 0 {
+                                                        f64::NEG_INFINITY
+                                                    } else {
+                                                        shift + s_d / nf as f64
+                                                    }
+                                                }
+                                            };
+                                            let xnan = qu(&nan_x, l, r, sub1, sub2);
+                                            let ynan = qu(&nan_y, l, r, sub1, sub2);
+                                            let xsinf = qi(&sinf_x, l, r, sub1, sub2);
+                                            let ysinf = qi(&sinf_y, l, r, sub1, sub2);
+                                            let avgx_pg =
+                                                mean_pg(nx, xnan, xsinf, shift_x, sx_x_d, nfx);
+                                            let avgy_pg =
+                                                mean_pg(ny, ynan, ysinf, shift_y, sy_y_d, nfy);
+                                            match func {
+                                                AggFunc::Corr => {
+                                                    if cxx_pg == 0.0 || cyy_pg == 0.0 {
+                                                        Value::Null
+                                                    } else {
+                                                        let prod = cxx_pg * cyy_pg;
+                                                        let denom = if prod.is_finite() {
+                                                            prod.max(0.0).sqrt()
+                                                        } else {
+                                                            prod.sqrt()
+                                                        };
+                                                        let c = cxy_pg / denom;
+                                                        Value::Float(if c.is_finite() {
+                                                            c.clamp(-1.0, 1.0)
+                                                        } else {
+                                                            c
+                                                        })
+                                                    }
+                                                }
+                                                AggFunc::CovarPop => {
+                                                    Value::Float(cxy_pg / np as f64)
+                                                }
+                                                AggFunc::CovarSamp => {
+                                                    if np < 2 {
+                                                        Value::Null
+                                                    } else {
+                                                        Value::Float(cxy_pg / (np - 1) as f64)
+                                                    }
+                                                }
+                                                AggFunc::Ext(ExtAggFunc::RegrAvgx) => {
+                                                    Value::Float(avgx_pg)
+                                                }
+                                                AggFunc::Ext(ExtAggFunc::RegrAvgy) => {
+                                                    Value::Float(avgy_pg)
+                                                }
+                                                AggFunc::Ext(ExtAggFunc::RegrSxx) => {
+                                                    Value::Float(cxx_pg)
+                                                }
+                                                AggFunc::Ext(ExtAggFunc::RegrSyy) => {
+                                                    Value::Float(cyy_pg)
+                                                }
+                                                AggFunc::Ext(ExtAggFunc::RegrSxy) => {
+                                                    Value::Float(cxy_pg)
+                                                }
+                                                AggFunc::Ext(
+                                                    ExtAggFunc::RegrSlope
+                                                    | ExtAggFunc::RegrIntercept,
+                                                ) => {
+                                                    if cxx_pg == 0.0 {
+                                                        Value::Null
+                                                    } else {
+                                                        let slope = cxy_pg / cxx_pg;
+                                                        let v = if matches!(
+                                                            func,
+                                                            AggFunc::Ext(ExtAggFunc::RegrSlope)
+                                                        ) {
+                                                            slope
+                                                        } else {
+                                                            avgy_pg - slope * avgx_pg
+                                                        };
+                                                        Value::Float(v)
+                                                    }
+                                                }
+                                                AggFunc::Ext(ExtAggFunc::RegrR2) => {
+                                                    if cxx_pg == 0.0 {
+                                                        Value::Null
+                                                    } else if cyy_pg == 0.0 {
+                                                        Value::Float(1.0)
+                                                    } else {
+                                                        let rr = cxy_pg / (cxx_pg * cyy_pg).sqrt();
+                                                        Value::Float(
+                                                            (if rr.is_finite() {
+                                                                rr.clamp(-1.0, 1.0)
+                                                            } else {
+                                                                rr
+                                                            })
+                                                            .powi(2),
+                                                        )
+                                                    }
+                                                }
+                                                _ => Value::Null,
+                                            }
+                                        }
+                                    }
+                                    None => {
+                                        if is_regr_count {
+                                            Value::Long(0)
+                                        } else {
+                                            Value::Null
+                                        }
+                                    }
                                 };
                             }
                         }
@@ -43706,6 +44646,72 @@ fn filter_relation(
     })
 }
 
+/// Per-call counter mixed into unseeded TABLESAMPLE seeds so two
+/// unseeded scans in the same nanosecond-bucketed statement still
+/// draw different samples.
+static TABLESAMPLE_CALL_COUNTER: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+/// Deterministic uniform draw in [0, 1) from a seed and a position,
+/// via the splitmix64 finalizer. `REPEATABLE(seed)` scans get the
+/// same bits for the same row position on every run; the row *set* a
+/// seeded sample returns is stable for a given table state but is
+/// not (and cannot be) PostgreSQL's set — only the 0%/100% extremes
+/// and the seeded reproducibility are contractual.
+fn tablesample_uniform(seed_bits: u64, pos: u64) -> f64 {
+    let mut z = seed_bits ^ pos.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^= z >> 31;
+    ((z >> 11) as f64) / ((1u64 << 53) as f64)
+}
+
+/// Apply one `TABLESAMPLE` clause to a materialised base-table
+/// relation: BERNOULLI draws per row, SYSTEM draws per 256-row block
+/// (our materialisation block). PostgreSQL draws its blocks from
+/// physical page layout, which we do not model; the methods agree
+/// on the percentage contract, not on which rows land in the sample.
+fn filter_tablesample(rel: &Relation, sample: &TableSamplePlan, now_ns: i64) -> Relation {
+    if sample.percent >= 100.0 {
+        return rel.clone();
+    }
+    if sample.percent <= 0.0 {
+        let none: Vec<Option<usize>> = Vec::new();
+        return Relation {
+            len: 0,
+            cols: rel.cols.iter().map(|c| c.gather(&none)).collect(),
+        };
+    }
+    let seed_bits = match sample.seed {
+        Some(seed) => seed.to_bits(),
+        None => {
+            let n = TABLESAMPLE_CALL_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            (now_ns as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+                ^ n.wrapping_mul(0xBF58_476D_1CE4_E5B9)
+        }
+    };
+    let threshold = sample.percent / 100.0;
+    let mut keep: Vec<Option<usize>> = Vec::with_capacity(rel.len);
+    for i in 0..rel.len {
+        let pos = if sample.system {
+            (i / 256) as u64
+        } else {
+            i as u64
+        };
+        keep.push(if tablesample_uniform(seed_bits, pos) < threshold {
+            Some(i)
+        } else {
+            None
+        });
+    }
+    let kept: Vec<usize> = keep.into_iter().flatten().collect();
+    let opt: Vec<Option<usize>> = kept.iter().map(|&i| Some(i)).collect();
+    Relation {
+        len: kept.len(),
+        cols: rel.cols.iter().map(|c| c.gather(&opt)).collect(),
+    }
+}
+
 /// Output schema of a source node (mirrors the planner's computation;
 /// join outputs are stored on the node).
 fn source_output_columns(
@@ -43717,6 +44723,7 @@ fn source_output_columns(
             name,
             alias,
             column_aliases,
+            ..
         } => {
             let handle = engine.lookup_table(name)?;
             let qualifier = alias.clone().unwrap_or_else(|| name.clone());
@@ -44705,8 +45712,15 @@ fn execute_source(
     stats: &mut ExecStats,
 ) -> Result<Relation> {
     match source {
-        SourcePlan::Table { name, .. } => {
-            materialize_table(engine, name, needed, preds, dict, now_ns, stats)
+        SourcePlan::Table { name, sample, .. } => {
+            let rel = materialize_table(engine, name, needed, preds, dict, now_ns, stats)?;
+            match sample {
+                None => Ok(rel),
+                Some(s) => {
+                    let sampled = filter_tablesample(&rel, s, now_ns);
+                    filter_relation(&sampled, preds, dict.as_ref(), now_ns, stats.cancel_token())
+                }
+            }
         }
         SourcePlan::Derived { query, .. } | SourcePlan::CteRef { query, .. } => {
             let rel = materialize_query_relation(engine, query, dict, now_ns, stats)?;
@@ -47232,23 +48246,33 @@ fn execute_asof_join(
     // the right table. (Following lookups always take the
     // materialised path below.)
     if decomp.residuals.is_empty() && !decomp.following {
-        if let SourcePlan::Table { name, .. } = right {
-            if let Some(result) = try_asof_direct(
-                engine,
-                name,
-                &decomp,
-                effective_strict,
-                tolerance_ns,
-                &left_rel,
-                &right_out,
-                lwidth,
-                &right_needed,
-                dict_ref,
-                now_ns,
-                stats,
-            ) {
-                let rel = result?;
-                return filter_relation(&rel, &post_preds, dict_ref, now_ns, stats.cancel_token());
+        if let SourcePlan::Table { name, sample, .. } = right {
+            // A sampled right side declines the direct path so the
+            // materialised path applies the TABLESAMPLE filter.
+            if sample.is_none() {
+                if let Some(result) = try_asof_direct(
+                    engine,
+                    name,
+                    &decomp,
+                    effective_strict,
+                    tolerance_ns,
+                    &left_rel,
+                    &right_out,
+                    lwidth,
+                    &right_needed,
+                    dict_ref,
+                    now_ns,
+                    stats,
+                ) {
+                    let rel = result?;
+                    return filter_relation(
+                        &rel,
+                        &post_preds,
+                        dict_ref,
+                        now_ns,
+                        stats.cancel_token(),
+                    );
+                }
             }
         }
     }
@@ -50107,11 +51131,18 @@ fn try_window_join_direct(
     let prof = exec_profile_enabled();
     let t_prof = prof.then(std::time::Instant::now);
     let SourcePlan::Table {
-        name: right_name, ..
+        name: right_name,
+        sample,
+        ..
     } = right
     else {
         return None;
     };
+    // A sampled right side must go through the materialised path,
+    // which applies the TABLESAMPLE filter in `execute_source`.
+    if sample.is_some() {
+        return None;
+    }
     let w = match plan.source.as_ref().map(|s| s.as_ref()) {
         Some(SourcePlan::Join {
             window: Some(w), ..
@@ -52971,15 +54002,34 @@ fn execute_union(
     stats: &mut ExecStats,
 ) -> Result<ResultSet> {
     let dict_ref: &SymSnapshot = dict.as_ref();
-    let left_rs = execute_query(engine, &union.left, dict, now_ns, stats)?;
-    let right_rs = execute_query(engine, &union.right, dict, now_ns, stats)?;
+    // A `WITH RECURSIVE` body union (`recursive_name` set) is iterated
+    // by `execute_recursive_union`: its accumulated rows ride the
+    // ordinary union tail below as the left operand (the right operand
+    // is empty), with `all` forced so the tail does not re-deduplicate
+    // a UNION result the loop already deduplicated.
+    let forced_all = union.recursive_name.is_some();
+    let all = union.all || forced_all;
+    let (left_rs, right_rs) = if let Some(rec_name) = &union.recursive_name {
+        let rows = execute_recursive_union(engine, union, rec_name, dict, now_ns, stats)?;
+        let names = union.left.output_names();
+        let types = union.output_types.clone();
+        (
+            ResultSet::from_rows(names.clone(), &types, rows)?,
+            ResultSet::from_rows(names, &types, Vec::new())?,
+        )
+    } else {
+        (
+            execute_query(engine, &union.left, dict, now_ns, stats)?,
+            execute_query(engine, &union.right, dict, now_ns, stats)?,
+        )
+    };
     // UNION ALL without ORDER BY: concat column-wise instead of
     // materialising every cell as a `Value` row and rebuilding the
     // columns (three clones per text/symbol cell on the generic
     // path). Only when operand column kinds already match (or are
     // the symbol/text pair `append_result_columns` reconciles);
     // anything needing numeric unification stays on the generic path.
-    if union.all && union.order_by.is_empty() {
+    if all && union.order_by.is_empty() {
         let compatible = left_rs.columns.len() == right_rs.columns.len()
             && left_rs
                 .columns
@@ -53027,7 +54077,7 @@ fn execute_union(
     let mut rows = left_rs.rows();
     rows.extend(right_rs.rows());
 
-    if !union.all {
+    if !all {
         let mut seen: HashSet<Vec<KeyVal>> = HashSet::new();
         let mut deduped: Vec<Vec<Value>> = Vec::with_capacity(rows.len());
         for (ri, row) in rows.into_iter().enumerate() {
@@ -53083,6 +54133,182 @@ fn execute_union(
     let entries = apply_offset_limit(entries, union.offset, union.limit);
     let out_rows: Vec<Vec<Value>> = entries.into_iter().map(|e| e.values).collect();
     ResultSet::from_rows(names, &types, out_rows)
+}
+
+/// Default `WITH RECURSIVE` iteration cap (one iteration = one
+/// evaluation of the recursive term over the working table).
+/// PostgreSQL imposes no cap; ours bounds runaway recursion (a
+/// `UNION ALL` cycle or a forgotten termination condition) with a
+/// clean 54001 instead of an endless loop. Override with the
+/// `ESUYO_MAX_RECURSIVE_ITERATIONS` environment variable.
+const DEFAULT_MAX_RECURSIVE_ITERATIONS: usize = 100_000;
+
+/// Accumulated-row cap for one recursive CTE evaluation.
+const MAX_RECURSIVE_ROWS: usize = 10_000_000;
+
+fn max_recursive_iterations() -> usize {
+    std::env::var("ESUYO_MAX_RECURSIVE_ITERATIONS")
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .filter(|n| *n >= 1)
+        .unwrap_or(DEFAULT_MAX_RECURSIVE_ITERATIONS)
+}
+
+/// Execute a `WITH RECURSIVE` body union: evaluate the
+/// non-recursive term, then repeatedly evaluate the recursive term
+/// with its self-reference bound to the working table (the rows the
+/// previous iteration produced; for `UNION` (distinct) only rows not
+/// already in the accumulated result feed the next round, which is
+/// what makes cyclic graph walks terminate). Rows are returned in
+/// iteration order, normalised to the union's output types; the
+/// caller's union tail applies any outer ORDER BY/LIMIT.
+fn execute_recursive_union(
+    engine: &crate::Engine,
+    union: &UnionPlan,
+    rec_name: &str,
+    dict: &Arc<SymSnapshot>,
+    now_ns: i64,
+    stats: &mut ExecStats,
+) -> Result<Vec<Vec<Value>>> {
+    let names = union.left.output_names();
+    let types = union.output_types.clone();
+    let first = execute_query(engine, &union.left, dict, now_ns, stats)?;
+    let mut result_rows = ResultSet::from_rows(names.clone(), &types, first.rows())?.rows();
+    let mut seen: HashSet<Vec<KeyVal>> = HashSet::new();
+    if !union.all {
+        let mut deduped: Vec<Vec<Value>> = Vec::with_capacity(result_rows.len());
+        for row in result_rows {
+            if seen.insert(row.iter().map(KeyVal::of).collect()) {
+                deduped.push(row);
+            }
+        }
+        result_rows = deduped;
+    }
+    let mut working = result_rows.clone();
+    let cap = max_recursive_iterations();
+    let mut iterations = 0usize;
+    while !working.is_empty() {
+        if iterations >= cap {
+            return Err(Error::StackDepthExceeded(format!(
+                "WITH RECURSIVE exceeded the iteration limit of {cap} iterations \
+                 (set ESUYO_MAX_RECURSIVE_ITERATIONS to raise it)"
+            )));
+        }
+        iterations += 1;
+        stats.check_cancel()?;
+        let term = rewrite_recursive_ref(&union.right, rec_name, &names, &types, &working);
+        let rs = execute_query(engine, &term, dict, now_ns, stats)?;
+        let mut new_rows = ResultSet::from_rows(names.clone(), &types, rs.rows())?.rows();
+        if !union.all {
+            new_rows.retain(|row| seen.insert(row.iter().map(KeyVal::of).collect()));
+        }
+        if new_rows.is_empty() {
+            break;
+        }
+        result_rows.extend(new_rows.iter().cloned());
+        if result_rows.len() > MAX_RECURSIVE_ROWS {
+            return Err(Error::StackDepthExceeded(format!(
+                "WITH RECURSIVE produced more than {MAX_RECURSIVE_ROWS} rows"
+            )));
+        }
+        working = new_rows;
+    }
+    Ok(result_rows)
+}
+
+/// Clone the recursive term with every `CteRef` to `name` rebound to
+/// a `VALUES` relation holding the current working rows. A nested
+/// recursive CTE of the same name shadows the outer one and is left
+/// untouched.
+fn rewrite_recursive_ref(
+    q: &QueryPlan,
+    name: &str,
+    out_names: &[String],
+    out_types: &[SqlType],
+    rows: &[Vec<Value>],
+) -> QueryPlan {
+    match q {
+        QueryPlan::Select(sel) => {
+            let mut sel = (**sel).clone();
+            if let Some(src) = &mut sel.source {
+                rewrite_recursive_source(src, name, out_names, out_types, rows);
+            }
+            QueryPlan::Select(Box::new(sel))
+        }
+        QueryPlan::Union(u) => {
+            if u.recursive_name.as_deref() == Some(name) {
+                return q.clone();
+            }
+            QueryPlan::Union(Box::new(UnionPlan {
+                left: Box::new(rewrite_recursive_ref(
+                    &u.left, name, out_names, out_types, rows,
+                )),
+                right: Box::new(rewrite_recursive_ref(
+                    &u.right, name, out_names, out_types, rows,
+                )),
+                all: u.all,
+                recursive_name: u.recursive_name.clone(),
+                output_types: u.output_types.clone(),
+                order_by: u.order_by.clone(),
+                limit: u.limit,
+                offset: u.offset,
+            }))
+        }
+        QueryPlan::SetOp(s) => QueryPlan::SetOp(Box::new(SetOpPlan {
+            left: Box::new(rewrite_recursive_ref(
+                &s.left, name, out_names, out_types, rows,
+            )),
+            right: Box::new(rewrite_recursive_ref(
+                &s.right, name, out_names, out_types, rows,
+            )),
+            op: s.op,
+            all: s.all,
+            output_types: s.output_types.clone(),
+            order_by: s.order_by.clone(),
+            limit: s.limit,
+            offset: s.offset,
+        })),
+        QueryPlan::Values(_) => q.clone(),
+    }
+}
+
+fn rewrite_recursive_source(
+    src: &mut SourcePlan,
+    name: &str,
+    out_names: &[String],
+    out_types: &[SqlType],
+    rows: &[Vec<Value>],
+) {
+    match src {
+        SourcePlan::CteRef { query, name: n, .. } if n == name => {
+            let width = out_types.len();
+            let mut values: Vec<Value> = Vec::with_capacity(rows.len() * width);
+            for r in rows {
+                values.extend(r.iter().cloned());
+            }
+            **query = QueryPlan::Values(Box::new(ValuesPlan {
+                width,
+                values,
+                exprs: vec![None; rows.len() * width],
+                output_types: out_types.to_vec(),
+                output_names: out_names.to_vec(),
+                order_by: Vec::new(),
+                limit: None,
+                offset: 0,
+            }));
+        }
+        SourcePlan::CteRef { query, .. } => {
+            **query = rewrite_recursive_ref(query, name, out_names, out_types, rows);
+        }
+        SourcePlan::Derived { query, .. } => {
+            **query = rewrite_recursive_ref(query, name, out_names, out_types, rows);
+        }
+        SourcePlan::Join { left, right, .. } => {
+            rewrite_recursive_source(left, name, out_names, out_types, rows);
+            rewrite_recursive_source(right, name, out_names, out_types, rows);
+        }
+        SourcePlan::Table { .. } => {}
+    }
 }
 
 /// Execute `left INTERSECT [ALL] right` / `left EXCEPT [ALL] right`.
@@ -53738,6 +54964,62 @@ mod tests {
         );
     }
 
+    /// A weighted aggregate whose operands are absent on a chunk with
+    /// no kept rows (empty published partition, or a chunk a filter
+    /// rejects wholesale) must accumulate nothing and succeed -- a
+    /// concurrent reader must never see an internal error for it.
+    /// With kept rows the missing operand is a planner-shape bug and
+    /// surfaces as an ordinary type error, not an internal one.
+    #[test]
+    fn weighted_kernel_missing_operands_empty_chunk_ok_kept_rows_type_error() {
+        let def = AggregateDef {
+            func: AggFunc::VWap,
+            arg: None,
+            extra_args: Vec::new(),
+            delim: None,
+            order_by: Vec::new(),
+            distinct: false,
+            star: false,
+            ty: SqlType::Float,
+        };
+        let dict = SymSnapshot::from_list(vec![]);
+        let mut accs: Vec<Acc> = Vec::new();
+        let none_masked = MaskPred::Tri(vec![0, 0, 0]);
+        apply_kernel(
+            &def,
+            None,
+            None,
+            &mut accs,
+            0,
+            1,
+            None,
+            &none_masked,
+            3,
+            &dict,
+        )
+        .expect("no kept rows: missing operands accumulate nothing");
+        let all_masked = MaskPred::All;
+        let err = apply_kernel(
+            &def,
+            None,
+            None,
+            &mut accs,
+            0,
+            1,
+            None,
+            &all_masked,
+            3,
+            &dict,
+        )
+        .expect_err("kept rows with missing operands must error");
+        let text = err.to_string();
+        assert!(
+            text.contains("weighted aggregate requires two arguments"),
+            "unexpected error: {text}"
+        );
+        assert!(!text.contains("internal"), "must not be internal: {text}");
+    }
+
     #[test]
     fn mutation_tasks_expand_every_selection_variant_in_order() {
         // A contiguous range splits into CHUNK_ROWS tasks in scan order.
@@ -53932,6 +55214,7 @@ mod tests {
         let rn_def = WindowDef {
             func: WindowFunc::RowNumber,
             arg: None,
+            arg2: None,
             star: false,
             offset: 0,
             default: None,
@@ -53974,6 +55257,7 @@ mod tests {
         let lag_def = WindowDef {
             func: WindowFunc::Lag,
             arg: Some(col(2, "px", SqlType::Float)),
+            arg2: None,
             star: false,
             offset: 1,
             default: None,
@@ -57346,7 +58630,13 @@ mod tests {
         let tx_a = copytx_test_make(&engine, &handle, &keys, 0, 0);
         let mut tx_b = copytx_test_make(&engine, &handle, &keys, 100_000, 1);
 
-        fault_copy_commit_pause_arm();
+        // Arm the pause for THIS transaction only: the pause state
+        // is process-global, and an unrelated COPY commit running
+        // concurrently in the same test binary could otherwise
+        // consume the one-shot park (and release it) before the
+        // intended committer arrives, turning this deterministic
+        // interleaving into a race under suite load.
+        fault_copy_commit_pause_arm_for_txid(tx_a.txid);
         let engine_a = Arc::clone(&engine);
         let handle_a = Arc::clone(&handle);
         let first = std::thread::spawn(move || {
@@ -57357,10 +58647,12 @@ mod tests {
             }
             result
         });
-        assert!(
-            fault_copy_commit_pause_wait_reached(Duration::from_secs(30)),
-            "first committer never reached the pause checkpoint"
-        );
+        if !fault_copy_commit_pause_wait_reached(Duration::from_secs(30)) {
+            // Release before failing so a late-parking committer
+            // can never linger parked into other tests.
+            fault_copy_commit_pause_release();
+            panic!("first committer never reached the pause checkpoint");
+        }
         // Competing COPY publishes completely inside the window.
         // Release BEFORE asserting on its result so a failure here
         // can never leave the first committer parked at the barrier.
@@ -57439,6 +58731,95 @@ mod tests {
                 "round {round}"
             );
         }
+    }
+
+    /// lockaudit-2 (candidate k6): concurrent multi-table TRUNCATEs
+    /// naming the same tables in opposite orders must not form an
+    /// AB-BA cycle in the session lock manager. `TRUNCATE (tb, ta)`
+    /// racing `TRUNCATE (ta, tb)` used to lock in statement order, so
+    /// the deadlock detector aborted a victim (40P01 — proven live on
+    /// a 3-node cluster, 30 runs). DDL lock acquisition must follow
+    /// the canonical order from `ddl_lock_tables` for both spellings:
+    /// the second session blocks on the first table, then completes.
+    #[test]
+    fn multi_table_truncate_ddl_locks_use_canonical_order() {
+        use crate::sql::locks::{LockMode, LockWait};
+        let dir = tempfile::tempdir().expect("tempdir");
+        let engine = Arc::new(crate::Engine::open(dir.path()).expect("open disk engine"));
+        engine
+            .execute("CREATE TABLE ta (id LONG PRIMARY KEY, v DOUBLE)")
+            .expect("create ta");
+        engine
+            .execute("CREATE TABLE tb (id LONG PRIMARY KEY, v DOUBLE)")
+            .expect("create tb");
+        let trunc = |tables: &[&str]| LogicalPlan::Truncate {
+            tables: tables.iter().map(|t| t.to_string()).collect(),
+            restart_identity: false,
+            if_exists: false,
+        };
+        // Canonical order regardless of statement spelling. Before the
+        // fix `ddl_lock_tables` returned statement order ([tb, ta]).
+        assert_eq!(
+            ddl_lock_tables(&engine, &trunc(&["ta", "tb"])),
+            vec!["ta".to_string(), "tb".to_string()]
+        );
+        assert_eq!(
+            ddl_lock_tables(&engine, &trunc(&["tb", "ta"])),
+            vec!["ta".to_string(), "tb".to_string()]
+        );
+        // Behavioural: this session holds ta; session B (spawned
+        // thread = distinct lock key) acquires in ddl order for the
+        // reversed spelling. Post-fix B blocks on ta (its first lock)
+        // and this session can still take tb; after release B
+        // completes. Pre-fix B held tb and waited on ta, so this
+        // session's tb request closed an AB-BA cycle and the detector
+        // aborted a victim with DeadlockDetected.
+        engine
+            .acquire_current_lock("ta", LockMode::AccessExclusive, LockWait::Wait, None)
+            .expect("hold ta");
+        let b_engine = Arc::clone(&engine);
+        let session_b = std::thread::spawn(move || {
+            let order = ddl_lock_tables(&b_engine, &trunc(&["tb", "ta"]));
+            let mut got: Vec<String> = Vec::new();
+            for t in &order {
+                match b_engine.acquire_current_lock(
+                    t,
+                    LockMode::AccessExclusive,
+                    LockWait::Wait,
+                    None,
+                ) {
+                    Ok(_) => got.push(t.clone()),
+                    Err(e) => return Err(e),
+                }
+            }
+            for t in &order {
+                b_engine
+                    .lock_manager()
+                    .release(crate::sql::locks::current_lock_key(), t);
+            }
+            Ok(got)
+        });
+        // Let B reach its first lock acquisition (blocked on ta
+        // post-fix; holding tb pre-fix).
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(
+            !session_b.is_finished(),
+            "session B finished while ta was held (deadlock-aborted?)"
+        );
+        engine
+            .acquire_current_lock("tb", LockMode::AccessExclusive, LockWait::Wait, None)
+            .expect("hold tb while B waits");
+        engine
+            .lock_manager()
+            .release(crate::sql::locks::current_lock_key(), "tb");
+        engine
+            .lock_manager()
+            .release(crate::sql::locks::current_lock_key(), "ta");
+        let got = session_b
+            .join()
+            .expect("session B thread")
+            .expect("session B acquires without deadlock abort");
+        assert_eq!(got, vec!["ta".to_string(), "tb".to_string()]);
     }
 
     /// HIGH-1 deadlock regression: concurrent COPY

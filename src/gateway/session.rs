@@ -462,6 +462,86 @@ struct Session {
     read_only_role: bool,
 }
 
+/// Parse a whole-statement literal
+/// `SELECT set_config('name', 'value', false)` (#176 gateway replay).
+/// Returns the lower-cased name and the literal value; `None` for any
+/// other shape (non-literal arguments, `is_local = true`, extra
+/// expressions, invalid parameter name).
+fn parse_literal_set_config(sql: &str) -> Option<(String, String)> {
+    fn skip_ws(s: &str) -> &str {
+        s.trim_start()
+    }
+    fn take_word<'a>(s: &'a str, word: &str) -> Option<&'a str> {
+        let s = skip_ws(s);
+        // `get(..n)`, never `split_at(n)`/`s[..n]`: byte `n` may fall
+        // inside a multi-byte UTF-8 character of client-supplied SQL
+        // (#181), which panics; a non-boundary cut is just no match.
+        let head = s.get(..word.len())?;
+        if head.eq_ignore_ascii_case(word) {
+            // `head` matched an all-ASCII word, so `word.len()` is a
+            // char boundary here.
+            Some(&s[word.len()..])
+        } else {
+            None
+        }
+    }
+    fn take_str(s: &str) -> Option<(String, &str)> {
+        let s = skip_ws(s);
+        let mut rest = s.strip_prefix('\'')?;
+        let mut out = String::new();
+        loop {
+            let i = rest.find('\'')?;
+            out.push_str(&rest[..i]);
+            let after = &rest[i + 1..];
+            if let Some(tail) = after.strip_prefix('\'') {
+                out.push('\'');
+                rest = tail;
+            } else {
+                return Some((out, after));
+            }
+        }
+    }
+    fn take_comma(s: &str) -> Option<&str> {
+        skip_ws(s).strip_prefix(',')
+    }
+    let s = take_word(sql, "select")?;
+    // `pg_catalog.set_config` / bare `set_config`, nothing between.
+    let s = skip_ws(s);
+    let s = match s.get(.."pg_catalog.".len()) {
+        Some(head) if head.eq_ignore_ascii_case("pg_catalog.") => &s["pg_catalog.".len()..],
+        _ => s,
+    };
+    let s = take_word(s, "set_config")?;
+    let s = skip_ws(s).strip_prefix('(')?;
+    let (name, s) = take_str(s)?;
+    let s = take_comma(s)?;
+    let (value, s) = take_str(s)?;
+    let s = take_comma(s)?;
+    let s = skip_ws(s);
+    // is_local must be the literal `false` (session-level only).
+    // Char-safe (`get`, never `s[..5]`): the third argument is
+    // client-supplied text and byte 5 may sit inside a multi-byte
+    // character (`aaéé` panicked the gateway worker, #181).
+    let s = take_word(s, "false")?;
+    let s = skip_ws(s)
+        .strip_prefix(')')?
+        .trim()
+        .trim_end_matches(';')
+        .trim();
+    if !s.is_empty() {
+        return None;
+    }
+    let name = name.trim().to_ascii_lowercase();
+    if name.is_empty()
+        || !name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '.')
+    {
+        return None;
+    }
+    Some((name, value))
+}
+
 impl Session {
     fn log(&self, msg: &str) {
         if self.cfg.log_routing {
@@ -1266,6 +1346,17 @@ pub async fn handle_connection(
         "application_name",
         params.application_name.as_deref().unwrap_or(""),
     ));
+    // Reported GUC, as PostgreSQL sends at startup: the client's
+    // own SUPERUSER attribute (catalog role fetched above), or the
+    // configured gateway user when no catalog role authenticated.
+    let client_is_superuser = role_info
+        .as_ref()
+        .map(|info| info.superuser)
+        .unwrap_or_else(|| params.user == cfg.user);
+    greeting.extend_from_slice(&proto::msg_parameter_status(
+        "is_superuser",
+        if client_is_superuser { "on" } else { "off" },
+    ));
     greeting.extend_from_slice(&proto::msg_parameter_status("DateStyle", "ISO, MDY"));
     greeting.extend_from_slice(&proto::msg_parameter_status("integer_datetimes", "on"));
     greeting.extend_from_slice(&proto::msg_parameter_status(
@@ -1545,7 +1636,13 @@ impl Session {
                     Some(name)
                 }
             }
-            SessionAuthorization::DefaultRestore | SessionAuthorization::DiscardAll => {
+            // `DISCARD ALL` is allowed through: the backend resets
+            // identity to its session login user, which the FLOOR
+            // application rebased to this client — never to the
+            // backend user — and the recorded session SETs are
+            // cleared in `record_session_set`.
+            SessionAuthorization::DiscardAll => None,
+            SessionAuthorization::DefaultRestore => {
                 if self.cfg.backend_user.eq_ignore_ascii_case(&client_user) {
                     None
                 } else {
@@ -1563,6 +1660,35 @@ impl Session {
     fn record_session_set(&mut self, sql: &str) {
         let trimmed = sql.trim().trim_end_matches(';').trim();
         if trimmed.is_empty() {
+            return;
+        }
+        // `DISCARD ALL` forgets every recorded session SET (the
+        // backend discards them too) and resets the per-backend
+        // applied counts so a later SET replays from the start.
+        if matches!(
+            crate::sql::roles::session_authorization_form(trimmed),
+            Ok(Some(crate::sql::roles::SsaForm::DiscardAll))
+        ) {
+            self.session_sets.clear();
+            for applied in self.backend_sets_applied.values_mut() {
+                *applied = 0;
+            }
+            return;
+        }
+        // A literal `SELECT set_config('name', 'value', false)` is
+        // session state too (#176): record it as the equivalent SET
+        // so it replays onto a fresh/switched backend like a client
+        // SET does. Transaction-local (`true`) and non-literal forms
+        // are not replayable and are skipped.
+        if let Some((name, value)) = parse_literal_set_config(trimmed) {
+            let synthetic = format!("SET {} = '{}'", name, value.replace('\'', "''"));
+            if !self
+                .session_sets
+                .last()
+                .is_some_and(|s| s.eq_ignore_ascii_case(&synthetic))
+            {
+                self.session_sets.push(synthetic);
+            }
             return;
         }
         // Only SET/RESET carry replayable session state. DISCARD /
@@ -1651,7 +1777,11 @@ impl Session {
                         }
                         let hint = extract_hint(&query);
                         let virtual_kind = detect_virtual(&query);
-                        if virtual_kind.is_none() && matches!(class, Class::Session) {
+                        if virtual_kind.is_none()
+                            && (matches!(class, Class::Session)
+                                || (query.len() < 512
+                                    && query.to_ascii_lowercase().contains("set_config")))
+                        {
                             self.record_session_set(&query);
                         }
                         let invalidation = stmt_invalidation(&query);
@@ -1817,7 +1947,11 @@ impl Session {
                         if matches!(c, Class::Write | Class::Begin { read_only: false }) {
                             saw_write = true;
                         }
-                        if virtual_kind.is_none() && matches!(c, Class::Session) {
+                        if virtual_kind.is_none()
+                            && (matches!(c, Class::Session)
+                                || (piece.len() < 512
+                                    && piece.to_ascii_lowercase().contains("set_config")))
+                        {
                             self.record_session_set(piece);
                         }
                         if let Some(eff) = stmt_invalidation(piece) {
@@ -3273,6 +3407,117 @@ enum StatementStateError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn literal_set_config_parsing_for_replay() {
+        assert_eq!(
+            parse_literal_set_config("SELECT set_config('App.Name', 'v''x', false)"),
+            Some(("app.name".to_string(), "v'x".to_string()))
+        );
+        assert_eq!(
+            parse_literal_set_config("select pg_catalog.set_config('a.b','1',FALSE);"),
+            Some(("a.b".to_string(), "1".to_string()))
+        );
+        // Transaction-local and non-literal forms are not replayed.
+        assert_eq!(
+            parse_literal_set_config("SELECT set_config('a.b', '1', true)"),
+            None
+        );
+        assert_eq!(
+            parse_literal_set_config("SELECT set_config('a.b', $1, false)"),
+            None
+        );
+        assert_eq!(
+            parse_literal_set_config("SELECT set_config('a.b', '1', false), 2"),
+            None
+        );
+        assert_eq!(
+            parse_literal_set_config("SELECT set_config('a b', '1', false)"),
+            None
+        );
+        assert_eq!(parse_literal_set_config("SET a.b = '1'"), None);
+    }
+
+    /// #181: byte-index slicing on client-supplied SQL panicked when
+    /// the cut fell inside a multi-byte character. Every position
+    /// near the `false` boundary (byte 5 of the third argument) and
+    /// near the `select`/`set_config` keyword cuts must simply be
+    /// `None`, never a panic. Cases use 2-byte (`é`), 3-byte (`€`)
+    /// and 4-byte (`🦀`) characters at offsets 0..=7.
+    #[test]
+    fn literal_set_config_parsing_multibyte_boundaries() {
+        for ch in ['é', '€', '🦀'] {
+            for pad in 0..=7usize {
+                let third = format!("{}{}aaaa", "a".repeat(pad), ch);
+                let sql = format!("SELECT set_config('a.b','1',{third})");
+                assert_eq!(
+                    parse_literal_set_config(&sql),
+                    None,
+                    "third-arg {third:?} in {sql:?}"
+                );
+                // Keyword-cut boundaries: multibyte char spanning the
+                // `select` (6) and `set_config` (10) split points.
+                let lead = format!("{}select set_config('a.b','1',false)", "x".repeat(pad));
+                let _ = parse_literal_set_config(&lead);
+            }
+        }
+        // Reviewer's exact panic shapes.
+        for sql in [
+            "SELECT set_config('a.b','1',aaéé)",
+            "SELECT set_config('a.b','1',éééé)",
+            "selééect set_config('a.b','1',false)",
+            "SELECT set_confié('a.b','1',false)",
+            "SELECT set_config('a.b','1',falseé)",
+        ] {
+            assert_eq!(parse_literal_set_config(sql), None, "{sql:?}");
+        }
+        // The well-formed literal still parses beside the junk.
+        assert_eq!(
+            parse_literal_set_config("SELECT set_config('a.b','1',false)"),
+            Some(("a.b".to_string(), "1".to_string()))
+        );
+    }
+
+    /// #181 fuzz: deterministic pseudo-random Unicode strings
+    /// (seeded LCG, N=20000) through the parser — no panics, and a
+    /// `Some` may only come from the exact literal shape.
+    #[test]
+    fn literal_set_config_parsing_fuzz_no_panic() {
+        const N: usize = 20_000;
+        const SEED: u64 = 0x5eed_0176;
+        let alphabet: Vec<char> = [
+            'a', 'b', 'e', 'f', 'l', 's', 't', 'u', '(', ')', ',', '\'', ' ', ';', '1', '$', 'é',
+            '€', '🦀', 'S', 'F', '_', '.', 'p', 'g', 'c', 'a', 't', 'n', 'o', 'i', 'r', 'v',
+        ]
+        .into_iter()
+        .collect();
+        let mut state = SEED;
+        let mut next = move || {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (state >> 33) as usize
+        };
+        let mut some_count = 0usize;
+        for _ in 0..N {
+            let len = next() % 48;
+            let mut sql: String = "SELECT set_config('a.b','1',"
+                .chars()
+                .take(next() % 29)
+                .collect();
+            for _ in 0..len {
+                sql.push(alphabet[next() % alphabet.len()]);
+            }
+            if let Some((name, value)) = parse_literal_set_config(&sql) {
+                some_count += 1;
+                assert!(name
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'.'));
+                assert!(!value.is_empty() || sql.contains("''"));
+            }
+        }
+        eprintln!("fuzz176 N={N} seed={SEED:#x} some={some_count}");
+    }
 
     #[test]
     fn empty_query_response_is_a_flush_terminal() {

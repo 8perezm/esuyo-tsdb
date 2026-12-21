@@ -377,8 +377,30 @@ no longer bound by a poll-and-drain cadence.
 - `replicas=N`: the leader additionally waits until at least `N`
   replicas have acked ≥ that seq, up to `--ack-timeout-ms`. On timeout
   the statement **fails for the client** but the record stays logged and
-  locally applied (at-least-once semantics; retrying is safe because
-  apply is positional/idempotent).
+  locally applied, so it will normally replicate afterwards: the
+  outcome is **unknown**, not "not applied". Over the PostgreSQL wire
+  the client sees SQLSTATE `XX000` with the message `ack-mode
+  replicas=<n> timeout after <ms>ms waiting for seq <seq>; the record
+  is logged and applied locally but was not acknowledged by enough
+  replicas`.
+
+  Do **not** simply re-run the statement. Positional idempotence
+  (above) covers the cluster re-delivering or replaying the *same*
+  sequence number; it does not cover a client re-executing the
+  statement, which appends a *new* record — a retried `INSERT` or
+  `COPY` whose first attempt landed duplicates its rows. Treat the
+  outcome as unknown instead: re-read the effect first (a row count
+  or a key lookup on the leader) and retry only what is absent, or
+  make the statement itself idempotent with a keyed upsert such as
+  `INSERT … ON CONFLICT (id) DO NOTHING` on a `PRIMARY KEY`/`UNIQUE`
+  key (name the conflict target explicitly). Worked example, on a
+  table with `id` as its primary key:
+
+  ```sql
+  INSERT INTO trades (id, ts, sym, px) VALUES (42, '2026-12-11', 'ACME', 10.5);
+  -- times out with the error above: may or may not have landed
+  SELECT count(*) FROM trades WHERE id = 42;  -- 1 means it landed: do not retry
+  ```
 
 ### Manual failover durability
 

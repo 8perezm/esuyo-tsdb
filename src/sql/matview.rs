@@ -1008,17 +1008,39 @@ impl crate::Engine {
     /// their mmaps stay valid after unlink).
     pub(crate) fn apply_matview_publish(&self, def: &MatViewDef) -> Result<()> {
         self.drain_pending_matview_cleanup();
+        // Resolve the generation this publish names. The logical
+        // handle is only eligible when it IS that generation (its
+        // physical name is `current_physical`): an older generation
+        // still registered under the logical name must never satisfy
+        // a publish for a newer one. When no eligible handle exists
+        // the publish's backing table is missing (e.g. a raft
+        // restart swept the staging build before this record
+        // applied and no reconstruction was possible): fail loudly
+        // BEFORE persisting the definition. Storing the record
+        // anyway would leave a definition pointing at no table —
+        // reads then silently serve the stale generation or
+        // nothing, diverging from every node that applied the
+        // staging writes. The replication apply path reconstructs
+        // the staging table from the WAL before calling this, so
+        // this error fires only on a genuine gap.
         let physical_handle = if def.current_physical == def.name {
             self.lookup_table(&def.name).ok()
         } else {
-            self.lookup_table(&def.current_physical)
-                .ok()
-                .or_else(|| self.lookup_table(&def.name).ok())
+            self.lookup_table(&def.current_physical).ok().or_else(|| {
+                self.lookup_table(&def.name)
+                    .ok()
+                    .filter(|h| h.name() == def.current_physical)
+            })
+        };
+        let Some(handle) = physical_handle else {
+            return Err(Error::LogGap(format!(
+                "MatViewPublish for {:?}: physical table {:?} is missing on this node \
+                 (no backing table for the published definition); refusing to store \
+                 a definition with no data",
+                def.name, def.current_physical
+            )));
         };
         self.store_matview_def(def)?;
-        let Some(handle) = physical_handle else {
-            return Ok(());
-        };
         if def.current_physical != def.name {
             let old = self.swap_table_handle(&def.name, Arc::clone(&handle));
             if let Some(old) = old {

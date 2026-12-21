@@ -200,6 +200,7 @@ fn ownership_and_ddl() {
     e.execute("CREATE ROLE bob LOGIN PASSWORD 'Str0ng!Passw0rd'")
         .unwrap();
     // alice creates her own table and owns it
+    e.execute("GRANT CREATE ON SCHEMA public TO alice").unwrap();
     e.execute_as_user("CREATE TABLE mine (x LONG)", 9301, "alice")
         .unwrap();
     e.execute_as_user("INSERT INTO mine VALUES (1)", 9301, "alice")
@@ -293,6 +294,296 @@ fn membership_set_role_and_identity() {
         .unwrap();
     e.execute_as_user("SET SESSION AUTHORIZATION other", 9402, "esuyo")
         .unwrap();
+}
+
+/// `DISCARD ALL` restores the authenticated login identity (both
+/// session and current user, and therefore the privileges
+/// enforced), for `SET ROLE` and `SET SESSION AUTHORIZATION`
+/// alike; `DISCARD TEMP` leaves identity untouched; `SET SESSION
+/// ROLE` is a synonym for `SET ROLE`.
+#[test]
+fn discard_all_restores_login_identity() {
+    let e = seeded();
+    e.execute("CREATE ROLE plain LOGIN PASSWORD 'Str0ng!Passw0rd'")
+        .unwrap();
+    e.execute("CREATE ROLE member LOGIN PASSWORD 'Str0ng!Passw0rd'")
+        .unwrap();
+    e.execute("GRANT plain TO member").unwrap();
+    e.execute("GRANT SELECT ON t TO member").unwrap();
+    let sid = 9410;
+    let ids = |e: &Engine| {
+        let r = e
+            .execute_as_user("SELECT current_user, session_user", sid, "member")
+            .unwrap();
+        let rows = rows_text(&r);
+        (rows[0][0].clone().unwrap(), rows[0][1].clone().unwrap())
+    };
+    // SET ROLE plain: identity switches and enforcement follows.
+    e.execute_as_user("SET ROLE plain", sid, "member").unwrap();
+    assert_eq!(ids(&e), ("plain".into(), "member".into()));
+    let err = e
+        .execute_as_user("SELECT a FROM t", sid, "member")
+        .unwrap_err();
+    assert_eq!(sqlstate(&err), "42501", "{err}");
+    // DISCARD TEMP does not touch identity.
+    e.execute_as_user("DISCARD TEMP", sid, "member").unwrap();
+    assert_eq!(ids(&e), ("plain".into(), "member".into()));
+    // DISCARD ALL restores the login identity, enforcement included.
+    e.execute_as_user("DISCARD ALL", sid, "member").unwrap();
+    assert_eq!(ids(&e), ("member".into(), "member".into()));
+    e.execute_as_user("SELECT a FROM t", sid, "member").unwrap();
+    // SET SESSION ROLE is a synonym for SET ROLE.
+    e.execute_as_user("SET SESSION ROLE plain", sid, "member")
+        .unwrap();
+    assert_eq!(ids(&e), ("plain".into(), "member".into()));
+    e.execute_as_user("DISCARD ALL", sid, "member").unwrap();
+    assert_eq!(ids(&e), ("member".into(), "member".into()));
+    // SET SESSION AUTHORIZATION then DISCARD ALL also restores login
+    // (the DISCARD runs as the current session user so the test
+    // helper does not re-register the session itself).
+    let sid2 = 9411;
+    e.execute_as_user("SET SESSION AUTHORIZATION plain", sid2, "esuyo")
+        .unwrap();
+    assert_eq!(e.role_session_user(sid2).as_deref(), Some("plain"));
+    e.execute_as_user("DISCARD ALL", sid2, "plain").unwrap();
+    assert_eq!(e.role_session_user(sid2).as_deref(), Some("esuyo"));
+    let r = e
+        .execute_as_user("SELECT current_user, session_user", sid2, "esuyo")
+        .unwrap();
+    let rows = rows_text(&r);
+    assert_eq!(rows[0][0].as_deref(), Some("esuyo"), "{rows:?}");
+    assert_eq!(rows[0][1].as_deref(), Some("esuyo"), "{rows:?}");
+}
+
+/// #176 (embedded path): `set_config` values are keyed by session
+/// id. Two embedded sessions interleaved on one engine/thread see
+/// only their own values; `DISCARD ALL` (embedded `stmt_discard`)
+/// and generic `RESET` clear them; the transaction-local form
+/// reverts on ROLLBACK.
+#[test]
+fn set_config_per_session_embedded() {
+    let e = seeded();
+    let (sa, sb) = (176_410u64, 176_411u64);
+    let cur = |e: &Engine, sid: u64| -> Option<String> {
+        let r = e
+            .execute_in_session("SELECT current_setting('sess176.emb', true)", sid)
+            .unwrap();
+        rows_text(&r)[0][0].clone()
+    };
+    e.execute_in_session("SELECT set_config('sess176.emb', 'AAA', false)", sa)
+        .unwrap();
+    assert_eq!(cur(&e, sb), None, "session B must not see A's set_config");
+    e.execute_in_session("SELECT set_config('sess176.emb', 'BBB', false)", sb)
+        .unwrap();
+    assert_eq!(cur(&e, sa).as_deref(), Some("AAA"));
+    assert_eq!(cur(&e, sb).as_deref(), Some("BBB"));
+
+    // Embedded DISCARD ALL clears only that session's values
+    // (custom dotted GUCs stay defined at "", as in PostgreSQL).
+    e.execute_in_session("DISCARD ALL", sa).unwrap();
+    assert_eq!(cur(&e, sa).as_deref(), Some(""));
+    assert_eq!(cur(&e, sb).as_deref(), Some("BBB"));
+
+    // Generic embedded RESET name / RESET ALL.
+    e.execute_in_session("SELECT set_config('sess176.emb', 'AAA2', false)", sa)
+        .unwrap();
+    e.execute_in_session("RESET sess176.emb", sa).unwrap();
+    assert_eq!(cur(&e, sa).as_deref(), Some(""));
+    e.execute_in_session("RESET ALL", sb).unwrap();
+    assert_eq!(cur(&e, sb).as_deref(), Some(""));
+
+    // Negative control: a value set by the session stays visible to
+    // that session's later statements. (Embedded SQL BEGIN does not
+    // open an explicit transaction — only the wire layer drives
+    // `explicit_tx_begin` — so tx-local rollback is covered by the
+    // wire test in `pg_protocol`.)
+    e.execute_in_session("SELECT set_config('sess176.emb', 'SESS', false)", sa)
+        .unwrap();
+    assert_eq!(cur(&e, sa).as_deref(), Some("SESS"));
+
+    // SHOW (embedded) sees the session value.
+    let r = e.execute_in_session("SHOW sess176.emb", sa).unwrap();
+    assert_eq!(rows_text(&r)[0][0].as_deref(), Some("SESS"));
+}
+
+/// #167 (embedded path): `DISCARD ALL` and `DISCARD SEQUENCES`
+/// clear the session's `currval`/`lastval` state — both error
+/// (55000-class variants) until the next `nextval`, in this session
+/// only; the sequence itself continues.
+#[test]
+fn discard_clears_currval_and_lastval_embedded() {
+    let e = seeded();
+    e.execute("CREATE TABLE ev (ts TIMESTAMP, id SERIAL, note TEXT)")
+        .unwrap();
+    let sid = 9420;
+    let run = |sql: &str| e.execute_as_user(sql, sid, "esuyo");
+    // Before any nextval: both undefined.
+    assert!(matches!(
+        run("SELECT currval('ev_id_seq')").unwrap_err(),
+        Error::SeqUndefined(_)
+    ));
+    assert!(matches!(
+        run("SELECT lastval()").unwrap_err(),
+        Error::LastvalUndefined
+    ));
+    let r = run("SELECT nextval('ev_id_seq')").unwrap();
+    assert_eq!(rows_text(&r)[0][0].as_deref(), Some("1"));
+    assert_eq!(
+        rows_text(&run("SELECT currval('ev_id_seq')").unwrap())[0][0].as_deref(),
+        Some("1")
+    );
+    assert_eq!(
+        rows_text(&run("SELECT lastval()").unwrap())[0][0].as_deref(),
+        Some("1")
+    );
+    // DISCARD SEQUENCES clears the session state; values continue.
+    run("DISCARD SEQUENCES").unwrap();
+    assert!(matches!(
+        run("SELECT currval('ev_id_seq')").unwrap_err(),
+        Error::SeqUndefined(_)
+    ));
+    assert!(matches!(
+        run("SELECT lastval()").unwrap_err(),
+        Error::LastvalUndefined
+    ));
+    assert_eq!(
+        rows_text(&run("SELECT nextval('ev_id_seq')").unwrap())[0][0].as_deref(),
+        Some("2")
+    );
+    // DISCARD ALL clears it again.
+    run("DISCARD ALL").unwrap();
+    assert!(matches!(
+        run("SELECT lastval()").unwrap_err(),
+        Error::LastvalUndefined
+    ));
+    assert_eq!(
+        rows_text(&run("SELECT nextval('ev_id_seq')").unwrap())[0][0].as_deref(),
+        Some("3")
+    );
+}
+
+/// Reconciliation of the frozen `is_superuser` GUC with the
+/// identity reset paths: `DISCARD ALL` /
+/// `SET SESSION AUTHORIZATION DEFAULT` /
+/// `RESET SESSION AUTHORIZATION` restore the login user's frozen
+/// capture (a mid-session `ALTER ROLE ... NOSUPERUSER` on another
+/// connection must not move it), while explicitly naming the
+/// login user recomputes. Transaction-boundary paths are covered
+/// on the wire in pg_protocol. All expectations measured against
+/// PostgreSQL 18.7.
+#[test]
+fn is_superuser_guc_reconciled_tx_and_resets() {
+    let e = seeded();
+    e.execute("CREATE ROLE boss LOGIN SUPERUSER PASSWORD 'Str0ng!Passw0rd'")
+        .unwrap();
+    e.execute("CREATE ROLE plain LOGIN NOSUPERUSER PASSWORD 'Str0ng!Passw0rd'")
+        .unwrap();
+    e.execute("GRANT plain TO boss").unwrap();
+    let state = |sid: u64, user: &str| -> (String, String, String) {
+        let r = e
+            .execute_as_user(
+                "SELECT current_user, session_user, current_setting('is_superuser')",
+                sid,
+                user,
+            )
+            .unwrap();
+        let rows = rows_text(&r);
+        (
+            rows[0][0].clone().unwrap(),
+            rows[0][1].clone().unwrap(),
+            rows[0][2].clone().unwrap(),
+        )
+    };
+    let alter_boss = |sup: bool| {
+        e.execute(&format!(
+            "ALTER ROLE boss {}",
+            if sup { "SUPERUSER" } else { "NOSUPERUSER" }
+        ))
+        .unwrap();
+    };
+    let run = |sid: u64, user: &str, sql: &str| {
+        e.execute_as_user(sql, sid, user).unwrap();
+    };
+
+    // DISCARD ALL restores the login capture after SET ROLE, even
+    // when the login user was ALTERed to NOSUPERUSER meanwhile;
+    // a later RESET ROLE restores that same capture.
+    run(9412, "boss", "SET ROLE plain");
+    alter_boss(false);
+    assert_eq!(
+        state(9412, "boss"),
+        ("plain".into(), "boss".into(), "off".into())
+    );
+    run(9412, "boss", "DISCARD ALL");
+    assert_eq!(
+        state(9412, "boss"),
+        ("boss".into(), "boss".into(), "on".into())
+    );
+    run(9412, "boss", "SET ROLE plain");
+    run(9412, "boss", "RESET ROLE");
+    assert_eq!(
+        state(9412, "boss"),
+        ("boss".into(), "boss".into(), "on".into())
+    );
+    alter_boss(true);
+
+    // DISCARD ALL after SET SESSION AUTHORIZATION likewise.
+    run(9413, "boss", "SET SESSION AUTHORIZATION plain");
+    alter_boss(false);
+    run(9413, "plain", "DISCARD ALL");
+    assert_eq!(
+        state(9413, "boss"),
+        ("boss".into(), "boss".into(), "on".into())
+    );
+    alter_boss(true);
+    run(9413, "boss", "SET ROLE plain");
+    run(9413, "boss", "RESET ROLE");
+    assert_eq!(
+        state(9413, "boss"),
+        ("boss".into(), "boss".into(), "on".into())
+    );
+
+    // SET SESSION AUTHORIZATION DEFAULT restores the frozen login
+    // capture (no recomputation), as does RESET SESSION
+    // AUTHORIZATION.
+    run(9414, "boss", "SET SESSION AUTHORIZATION plain");
+    alter_boss(false);
+    run(9414, "plain", "SET SESSION AUTHORIZATION DEFAULT");
+    assert_eq!(
+        state(9414, "boss"),
+        ("boss".into(), "boss".into(), "on".into())
+    );
+    alter_boss(true);
+    run(9415, "boss", "SET SESSION AUTHORIZATION plain");
+    alter_boss(false);
+    run(9415, "plain", "RESET SESSION AUTHORIZATION");
+    assert_eq!(
+        state(9415, "boss"),
+        ("boss".into(), "boss".into(), "on".into())
+    );
+    alter_boss(true);
+
+    // Explicitly naming the login user DOES recompute.
+    run(9416, "boss", "SET SESSION AUTHORIZATION plain");
+    alter_boss(false);
+    run(9416, "plain", "SET SESSION AUTHORIZATION boss");
+    assert_eq!(
+        state(9416, "boss"),
+        ("boss".into(), "boss".into(), "off".into())
+    );
+    alter_boss(true);
+
+    // RESET ALL leaves role and GUC alone on the wire (covered
+    // in pg_protocol); here SET ROLE NONE after an ALTER restores
+    // the session capture like RESET ROLE does.
+    run(9425, "boss", "SET ROLE plain");
+    alter_boss(false);
+    run(9425, "boss", "SET ROLE NONE");
+    assert_eq!(
+        state(9425, "boss"),
+        ("boss".into(), "boss".into(), "on".into())
+    );
+    alter_boss(true);
 }
 
 #[test]
@@ -840,6 +1131,9 @@ async fn replication_carries_role_catalog() {
     // Objects created by alice after roles exist carry their owner
     // to the replica in the same atomic batch (kind 33 piggyback).
     leader
+        .execute("GRANT CREATE ON SCHEMA public TO alice")
+        .unwrap();
+    leader
         .execute_as_user("CREATE VIEW v1 AS SELECT a FROM t", 9802, "alice")
         .unwrap();
     leader
@@ -1214,26 +1508,42 @@ async fn gateway_catalog_failures_throttled_and_indistinguishable() {
         assert_eq!(db.code().code(), "28P01", "{db:?}");
         db.message().to_string()
     };
-    // Five fast wrong-password failures for the catalog role...
+    // Five wrong-password failures for the catalog role. Their
+    // absolute times are NOT asserted: under suite load a login that
+    // carries no throttle delay can still take arbitrarily long
+    // wall-clock (descheduling), so a fixed millisecond bound here
+    // flakes without proving anything about the throttle. The
+    // contract is relative instead: the throttled sixth attempt must
+    // exceed the pre-throttle median by half the throttle base delay
+    // (1 s; see auth_throttle defaults), and the pre-throttle
+    // attempts are recorded only to form that baseline.
     let mut reader_msg = String::new();
-    for i in 0..5 {
+    let mut pre_throttle: Vec<Duration> = Vec::new();
+    for _i in 0..5 {
         let t0 = Instant::now();
         let err = connect_as(gw_addr, "reader", "wrongpw").await.unwrap_err();
         reader_msg = fail_msg(&err);
-        assert!(
-            t0.elapsed() < Duration::from_millis(500),
-            "attempt {i} should be fast pre-throttle, took {:?}",
-            t0.elapsed()
-        );
+        pre_throttle.push(t0.elapsed());
     }
+    let mut sorted = pre_throttle.clone();
+    sorted.sort();
+    let median_pre = sorted[sorted.len() / 2];
     // ...and the sixth is throttled: catalog failures are counted.
     let t0 = Instant::now();
     let err = connect_as(gw_addr, "reader", "wrongpw").await.unwrap_err();
     assert_eq!(fail_msg(&err), reader_msg);
+    let throttled_elapsed = t0.elapsed();
     assert!(
-        t0.elapsed() >= Duration::from_millis(500),
-        "6th catalog-role failure must be throttled, took {:?}",
-        t0.elapsed()
+        throttled_elapsed >= Duration::from_millis(500),
+        "6th catalog-role failure must be throttled, took {:?} (pre-throttle runs {pre_throttle:?})",
+        throttled_elapsed
+    );
+    assert!(
+        throttled_elapsed >= median_pre + Duration::from_millis(500),
+        "6th failure must be delayed past the pre-throttle baseline: \
+         throttled {:?}, pre-throttle median {:?}, runs {pre_throttle:?}",
+        throttled_elapsed,
+        median_pre
     );
     // Unknown and NOLOGIN roles: identical 28P01 template (only the
     // username substitution differs) — no existence leak, no 28000.
@@ -1246,15 +1556,29 @@ async fn gateway_catalog_failures_throttled_and_indistinguishable() {
             "{user} must be indistinguishable from a wrong password"
         );
     }
-    // A correct catalog login is never delayed by the failures.
+    // A correct catalog login is never delayed by the failures: it
+    // must stay faster than the throttled failure above (which
+    // carries the throttle sleep). Same relative form as the
+    // throttle contract — an absolute millisecond bound would flake
+    // under load; the generous hang sanity bound (median + 5 s)
+    // keeps a genuinely stuck login failing.
     let t0 = Instant::now();
     let client = connect_as(gw_addr, "reader", "Reader!Passw0rd1")
         .await
         .expect("correct reader login after failures");
+    let correct_elapsed = t0.elapsed();
     assert!(
-        t0.elapsed() < Duration::from_millis(900),
-        "{:?}",
-        t0.elapsed()
+        correct_elapsed < throttled_elapsed,
+        "correct login must not pay the throttle delay: correct {:?} vs throttled {:?} (pre-throttle median {:?})",
+        correct_elapsed,
+        throttled_elapsed,
+        median_pre
+    );
+    assert!(
+        correct_elapsed < median_pre + Duration::from_secs(5),
+        "correct login appears stuck: {:?} (pre-throttle median {:?})",
+        correct_elapsed,
+        median_pre
     );
     drop(client);
     gw.shutdown().await;
@@ -1989,6 +2313,7 @@ fn round2_owner_membership_and_granted_by() {
     }
     let sid_a = 9211;
     let sid_m = 9212;
+    e.execute("GRANT CREATE ON SCHEMA public TO alice").unwrap();
     e.execute_as_user("CREATE TABLE at (a LONG)", sid_a, "alice")
         .unwrap();
     // N1: no membership in `other` -> refused with PostgreSQL wording.
@@ -2214,6 +2539,7 @@ fn round2_function_execute_grants() {
     assert_eq!(sqlstate(&err), "42501", "{err}");
     e.execute_as_user("SELECT f1(3)", sid_a, "alice").unwrap();
     // The function owner keeps EXECUTE (and may revoke PUBLIC).
+    e.execute("GRANT CREATE ON SCHEMA public TO alice").unwrap();
     e.execute_as_user(
         "CREATE FUNCTION af(x LONG) RETURNS LONG AS $$ SELECT x $$",
         sid_a,
@@ -2693,6 +3019,7 @@ fn round4_view_acl_and_owner_rights() {
         .unwrap();
     e.execute("CREATE ROLE outsider LOGIN PASSWORD 'Str0ng!Passw0rd'")
         .unwrap();
+    e.execute("GRANT CREATE ON SCHEMA public TO owner").unwrap();
     e.execute_as_user("CREATE TABLE base (a LONG)", 10700, "owner")
         .unwrap();
     e.execute_as_user("INSERT INTO base VALUES (1), (2)", 10700, "owner")
@@ -3193,6 +3520,8 @@ fn r5_alter_view_owner_to_owner_rights() {
     e.execute("CREATE ROLE vnoaccess LOGIN PASSWORD 'Str0ng!Passw0rd'")
         .unwrap();
     e.execute("GRANT SELECT ON t TO vowner").unwrap();
+    e.execute("GRANT CREATE ON SCHEMA public TO vowner")
+        .unwrap();
     // View owned by vowner over t; reader has SELECT on the view only.
     e.execute_as_user(
         "CREATE VIEW v5 AS SELECT a, b FROM t WHERE a >= 1",
@@ -3251,6 +3580,8 @@ fn r5_view_explicit_column_list() {
     e.execute("CREATE ROLE vreader LOGIN PASSWORD 'Str0ng!Passw0rd'")
         .unwrap();
     e.execute("GRANT SELECT ON t TO vowner").unwrap();
+    e.execute("GRANT CREATE ON SCHEMA public TO vowner")
+        .unwrap();
     e.execute_as_user(
         "CREATE VIEW vcol (x, y) AS SELECT a, b FROM t",
         12201,
@@ -3288,6 +3619,8 @@ fn r5_view_with_correlated_subquery() {
     e.execute("CREATE ROLE vreader LOGIN PASSWORD 'Str0ng!Passw0rd'")
         .unwrap();
     e.execute("GRANT SELECT ON t TO vowner").unwrap();
+    e.execute("GRANT CREATE ON SCHEMA public TO vowner")
+        .unwrap();
     e.execute_as_user(
         "CREATE VIEW vcorr AS SELECT t1.a FROM t t1 \
          WHERE EXISTS (SELECT 1 FROM t t2 WHERE t2.a = t1.a AND t2.b = 'x')",
@@ -3688,6 +4021,448 @@ fn r8_array_subquery_over_cte_refused_for_unprivileged() {
     e.execute_as_user("SELECT a FROM t", sid, "col8").unwrap();
 }
 
+/// Schema CREATE privilege on `public` (the only user schema): a
+/// plain LOGIN role owns nothing and holds no schema CREATE, so
+/// every creation form is refused 42501 (PostgreSQL 18 leaves
+/// `public` CREATE with the schema owner; PUBLIC receives only
+/// USAGE). GRANT CREATE (direct, to PUBLIC, or through an inherited
+/// membership) enables creation; USAGE alone does not. A role that
+/// loses CREATE keeps the objects it already owns and can still use
+/// them; only new creations are refused.
+#[test]
+fn schema_create_denied_by_default_and_grant_enables() {
+    let e = seeded();
+    for sql in [
+        "CREATE ROLE alice LOGIN PASSWORD 'Str0ng!Passw0rd'",
+        "CREATE ROLE bob LOGIN PASSWORD 'Str0ng!Passw0rd'",
+        "CREATE ROLE carol LOGIN PASSWORD 'Str0ng!Passw0rd'",
+        "CREATE ROLE dave LOGIN PASSWORD 'Str0ng!Passw0rd'",
+        "CREATE ROLE root2 LOGIN SUPERUSER PASSWORD 'Str0ng!Passw0rd'",
+        "CREATE ROLE creators NOLOGIN",
+        "CREATE ROLE dave2 LOGIN NOINHERIT PASSWORD 'Str0ng!Passw0rd'",
+        "GRANT creators TO carol",
+        "GRANT creators TO dave2",
+    ] {
+        e.execute(sql).unwrap();
+    }
+    let sid_a = 14201;
+    for sql in [
+        "CREATE TABLE no1 (x LONG)",
+        "CREATE TABLE no2 AS SELECT a FROM t",
+        "CREATE VIEW no3 AS SELECT a FROM t",
+        "CREATE MATERIALIZED VIEW no4 AS SELECT a FROM t",
+        "CREATE SEQUENCE no5",
+        "CREATE FUNCTION no6(x LONG) RETURNS LONG AS $$ SELECT x + 1 $$",
+    ] {
+        let err = e.execute_as_user(sql, sid_a, "alice").unwrap_err();
+        assert_eq!(sqlstate(&err), "42501", "{sql}: {err}");
+    }
+    // USAGE alone never enables CREATE.
+    e.execute("GRANT USAGE ON SCHEMA public TO alice").unwrap();
+    let err = e
+        .execute_as_user("CREATE TABLE no7 (x LONG)", sid_a, "alice")
+        .unwrap_err();
+    assert_eq!(sqlstate(&err), "42501", "{err}");
+    // Direct CREATE grant enables every form; the creator owns them.
+    e.execute("GRANT CREATE ON SCHEMA public TO alice").unwrap();
+    e.execute_as_user("CREATE TABLE mine (x LONG)", sid_a, "alice")
+        .unwrap();
+    e.execute_as_user("INSERT INTO mine VALUES (1)", sid_a, "alice")
+        .unwrap();
+    e.execute_as_user("CREATE VIEW mv1 AS SELECT x FROM mine", sid_a, "alice")
+        .unwrap();
+    e.execute_as_user("CREATE SEQUENCE mq1", sid_a, "alice")
+        .unwrap();
+    // Revoking CREATE: existing owned objects stay usable, new
+    // creations are refused again.
+    e.execute("REVOKE CREATE ON SCHEMA public FROM alice")
+        .unwrap();
+    e.execute_as_user("SELECT x FROM mine", sid_a, "alice")
+        .unwrap();
+    e.execute_as_user("INSERT INTO mine VALUES (2)", sid_a, "alice")
+        .unwrap();
+    let err = e
+        .execute_as_user("CREATE TABLE no8 (x LONG)", sid_a, "alice")
+        .unwrap_err();
+    assert_eq!(sqlstate(&err), "42501", "{err}");
+    // CREATE to PUBLIC covers every role until revoked.
+    e.execute("GRANT CREATE ON SCHEMA public TO PUBLIC")
+        .unwrap();
+    e.execute_as_user("CREATE TABLE pub1 (x LONG)", 14202, "bob")
+        .unwrap();
+    e.execute("REVOKE CREATE ON SCHEMA public FROM PUBLIC")
+        .unwrap();
+    let err = e
+        .execute_as_user("CREATE TABLE no9 (x LONG)", 14202, "bob")
+        .unwrap_err();
+    assert_eq!(sqlstate(&err), "42501", "{err}");
+    // Inherited membership carries CREATE; NOINHERIT does not
+    // (until the role is assumed with SET ROLE).
+    e.execute("GRANT CREATE ON SCHEMA public TO creators")
+        .unwrap();
+    e.execute_as_user("CREATE TABLE inh1 (x LONG)", 14203, "carol")
+        .unwrap();
+    let err = e
+        .execute_as_user("CREATE TABLE no10 (x LONG)", 14204, "dave2")
+        .unwrap_err();
+    assert_eq!(sqlstate(&err), "42501", "{err}");
+    e.execute_as_user("SET ROLE creators", 14204, "dave2")
+        .unwrap();
+    e.execute_as_user("CREATE TABLE via_set (x LONG)", 14204, "dave2")
+        .unwrap();
+    e.execute_as_user("RESET ROLE", 14204, "dave2").unwrap();
+    // A superuser needs no schema grant.
+    e.execute_as_user("CREATE TABLE sup1 (x LONG)", 14205, "root2")
+        .unwrap();
+}
+
+/// CREATE INDEX needs both table ownership and schema CREATE
+/// (owner alone is not enough, PostgreSQL 18). OR REPLACE and
+/// IF NOT EXISTS forms are checked too, while REFRESH of an owned
+/// materialized view needs only ownership.
+#[test]
+fn schema_create_index_replace_and_refresh() {
+    let e = seeded();
+    e.execute("CREATE ROLE alice LOGIN PASSWORD 'Str0ng!Passw0rd'")
+        .unwrap();
+    e.execute("GRANT CREATE ON SCHEMA public TO alice").unwrap();
+    let sid = 14211;
+    e.execute_as_user("CREATE TABLE ownt (x LONG)", sid, "alice")
+        .unwrap();
+    e.execute_as_user("CREATE INDEX oi1 ON ownt (x)", sid, "alice")
+        .unwrap();
+    e.execute_as_user("CREATE VIEW ov AS SELECT x FROM ownt", sid, "alice")
+        .unwrap();
+    e.execute_as_user(
+        "CREATE MATERIALIZED VIEW om AS SELECT x FROM ownt",
+        sid,
+        "alice",
+    )
+    .unwrap();
+    e.execute("REVOKE CREATE ON SCHEMA public FROM alice")
+        .unwrap();
+    for sql in [
+        "CREATE INDEX oi2 ON ownt (x)",
+        "CREATE INDEX IF NOT EXISTS oi1 ON ownt (x)",
+        "CREATE TABLE IF NOT EXISTS ownt (x LONG)",
+        "CREATE OR REPLACE VIEW ov AS SELECT x FROM ownt",
+    ] {
+        let err = e.execute_as_user(sql, sid, "alice").unwrap_err();
+        assert_eq!(sqlstate(&err), "42501", "{sql}: {err}");
+    }
+    // REFRESH by the owner does not need schema CREATE.
+    e.execute_as_user("REFRESH MATERIALIZED VIEW om", sid, "alice")
+        .unwrap();
+    // Granting CREATE again re-enables the index form.
+    e.execute("GRANT CREATE ON SCHEMA public TO alice").unwrap();
+    e.execute_as_user("CREATE INDEX oi2 ON ownt (x)", sid, "alice")
+        .unwrap();
+}
+
+/// GRANT/REVOKE ON SCHEMA authorization: only the schema owner, a
+/// superuser, or a holder of the privilege WITH GRANT OPTION may
+/// grant; REVOKE follows the dependency model (RESTRICT refuses
+/// while a downstream grant depends on it, CASCADE removes it),
+/// and REVOKE GRANT OPTION FOR leaves the privilege itself intact.
+#[test]
+fn schema_grant_authorization_and_cascade() {
+    let e = seeded();
+    for sql in [
+        "CREATE ROLE alice LOGIN PASSWORD 'Str0ng!Passw0rd'",
+        "CREATE ROLE bob LOGIN PASSWORD 'Str0ng!Passw0rd'",
+        "CREATE ROLE carol LOGIN PASSWORD 'Str0ng!Passw0rd'",
+    ] {
+        e.execute(sql).unwrap();
+    }
+    // No privilege at all: bob may not grant.
+    let err = e
+        .execute_as_user("GRANT CREATE ON SCHEMA public TO alice", 14221, "bob")
+        .unwrap_err();
+    assert_eq!(sqlstate(&err), "42501", "{err}");
+    // WITH GRANT OPTION lets alice grant onward to bob.
+    e.execute("GRANT CREATE ON SCHEMA public TO alice WITH GRANT OPTION")
+        .unwrap();
+    e.execute_as_user("GRANT CREATE ON SCHEMA public TO bob", 14222, "alice")
+        .unwrap();
+    e.execute_as_user("CREATE TABLE b1 (x LONG)", 14221, "bob")
+        .unwrap();
+    // RESTRICT refuses while bob's grant depends on alice's;
+    // CASCADE removes bob's grant with alice's.
+    let err = e
+        .execute("REVOKE CREATE ON SCHEMA public FROM alice")
+        .unwrap_err();
+    assert_eq!(sqlstate(&err), "2BP01", "{err}");
+    e.execute("REVOKE CREATE ON SCHEMA public FROM alice CASCADE")
+        .unwrap();
+    let err = e
+        .execute_as_user("CREATE TABLE b2 (x LONG)", 14221, "bob")
+        .unwrap_err();
+    assert_eq!(sqlstate(&err), "42501", "{err}");
+    // REVOKE GRANT OPTION FOR: privilege stays, granting stops.
+    e.execute("GRANT CREATE ON SCHEMA public TO alice WITH GRANT OPTION")
+        .unwrap();
+    e.execute("REVOKE GRANT OPTION FOR CREATE ON SCHEMA public FROM alice")
+        .unwrap();
+    e.execute_as_user("CREATE TABLE a1 (x LONG)", 14222, "alice")
+        .unwrap();
+    let err = e
+        .execute_as_user("GRANT CREATE ON SCHEMA public TO carol", 14222, "alice")
+        .unwrap_err();
+    assert_eq!(sqlstate(&err), "42501", "{err}");
+    // Unsupported schema names are refused at parse time.
+    let err = e
+        .execute("GRANT CREATE ON SCHEMA nosuch TO alice")
+        .unwrap_err();
+    assert_eq!(sqlstate(&err), "42601", "{err}");
+}
+
+/// Schema grants are part of the durable role catalog: they
+/// survive a restart, and a role dropped afterwards loses them.
+#[test]
+fn schema_grants_persist_and_follow_role_drop() {
+    let dir = tempfile::tempdir().unwrap();
+    {
+        let e = Engine::open(dir.path()).unwrap();
+        e.execute("CREATE ROLE alice LOGIN PASSWORD 'Str0ng!Passw0rd'")
+            .unwrap();
+        e.execute("GRANT CREATE ON SCHEMA public TO alice").unwrap();
+    }
+    let e = Engine::open(dir.path()).unwrap();
+    e.execute_as_user("CREATE TABLE kept (x LONG)", 14231, "alice")
+        .unwrap();
+    e.execute("DROP TABLE kept").unwrap();
+    e.execute("REVOKE CREATE ON SCHEMA public FROM alice")
+        .unwrap();
+    e.execute("DROP ROLE alice").unwrap();
+    let err = e
+        .execute("GRANT CREATE ON SCHEMA public TO alice")
+        .unwrap_err();
+    assert_eq!(sqlstate(&err), "42704", "{err}");
+}
+
+/// Schema USAGE is enforced on object access: revoking the implicit
+/// PUBLIC usage (with no explicit replacement) denies every statement
+/// class that touches an object in `public` with 42501
+/// `permission denied for schema public`, even for holders of the
+/// table privilege and even for the table owner (only the schema
+/// owner and superusers bypass). An explicit USAGE grant to the role
+/// or to PUBLIC restores access. The default state keeps `public`
+/// usable by everyone, exactly as PostgreSQL 18.
+#[test]
+fn schema_usage_revoked_blocks_object_access() {
+    let e = seeded();
+    for sql in [
+        "CREATE ROLE alice LOGIN PASSWORD 'Str0ng!Passw0rd'",
+        "CREATE ROLE carol LOGIN PASSWORD 'Str0ng!Passw0rd'",
+        "CREATE ROLE root2 LOGIN SUPERUSER PASSWORD 'Str0ng!Passw0rd'",
+        "GRANT SELECT, INSERT, UPDATE, DELETE, TRUNCATE ON t TO alice",
+        "CREATE VIEW v1 AS SELECT a FROM t",
+        "GRANT SELECT ON v1 TO alice",
+        "CREATE SEQUENCE s1",
+        "GRANT USAGE ON SEQUENCE s1 TO alice",
+        "CREATE FUNCTION f1(x LONG) RETURNS LONG AS $$ SELECT x + 1 $$",
+        "GRANT CREATE ON SCHEMA public TO alice",
+    ] {
+        e.execute(sql).unwrap();
+    }
+    let sid = 14301;
+    e.execute_as_user("CREATE TABLE ownt (x LONG)", sid, "alice")
+        .unwrap();
+    e.execute_as_user(
+        "CREATE MATERIALIZED VIEW om AS SELECT x FROM ownt",
+        sid,
+        "alice",
+    )
+    .unwrap();
+    // Default state: PUBLIC holds implicit USAGE, everything works.
+    e.execute_as_user("SELECT a FROM t", sid, "alice").unwrap();
+    e.execute("REVOKE USAGE ON SCHEMA public FROM PUBLIC")
+        .unwrap();
+    let denied = [
+        "SELECT a FROM t",
+        "SELECT a FROM public.t",
+        "INSERT INTO t VALUES (9, 'z', 9.5)",
+        "SELECT nextval('s1')",
+        "SELECT f1(1)",
+        "UPDATE t SET a = 9 WHERE a = 1",
+        "DELETE FROM t WHERE a = 1",
+        "TRUNCATE t",
+        "SELECT a FROM v1",
+        "SELECT x FROM ownt",
+        "INSERT INTO ownt VALUES (1)",
+        "CREATE INDEX oi1 ON ownt (x)",
+        "ALTER TABLE ownt ADD COLUMN y LONG",
+        "DROP TABLE ownt",
+        "REFRESH MATERIALIZED VIEW om",
+        "GRANT SELECT ON t TO carol",
+    ];
+    for sql in denied {
+        let err = e.execute_as_user(sql, sid, "alice").unwrap_err();
+        assert_eq!(sqlstate(&err), "42501", "{sql}: {err}");
+        assert!(
+            err.to_string()
+                .contains("permission denied for schema public"),
+            "{sql}: {err}"
+        );
+    }
+    // COPY probe rides the same table gate as COPY TO.
+    let err = e.check_copy_privilege(sid, "t", None, false).unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("permission denied for schema public"),
+        "{err}"
+    );
+    // Catalog views stay readable without schema USAGE.
+    e.execute_as_user("SELECT count(*) FROM pg_class", sid, "alice")
+        .unwrap();
+    // Superusers and the bootstrap/schema owner bypass.
+    e.execute_as_user("SELECT a FROM t", 14302, "root2")
+        .unwrap();
+    e.execute("SELECT a FROM t").unwrap();
+    // An explicit USAGE grant restores the role's access only.
+    e.execute("GRANT USAGE ON SCHEMA public TO alice").unwrap();
+    e.execute_as_user("SELECT a FROM t", sid, "alice").unwrap();
+    e.execute_as_user("SELECT nextval('s1')", sid, "alice")
+        .unwrap();
+    let err = e
+        .execute_as_user("SELECT a FROM t", 14303, "carol")
+        .unwrap_err();
+    assert_eq!(sqlstate(&err), "42501", "{err}");
+    // GRANT USAGE TO PUBLIC restores access for everyone.
+    e.execute("GRANT SELECT ON t TO carol").unwrap();
+    e.execute("GRANT USAGE ON SCHEMA public TO PUBLIC").unwrap();
+    e.execute_as_user("SELECT a FROM t", 14303, "carol")
+        .unwrap();
+}
+
+/// A data directory whose catalog carries no schema-USAGE record
+/// (written before schema grants existed, or simply never revoked)
+/// opens with the PostgreSQL default: PUBLIC may use `public`. A
+/// recorded revocation persists across reopen.
+#[test]
+fn schema_usage_default_and_revocation_persist() {
+    let dir = tempfile::tempdir().unwrap();
+    {
+        let e = Engine::open(dir.path()).unwrap();
+        e.execute("CREATE TABLE t (x LONG)").unwrap();
+        e.execute("CREATE ROLE alice LOGIN PASSWORD 'Str0ng!Passw0rd'")
+            .unwrap();
+        e.execute("GRANT SELECT ON t TO alice").unwrap();
+    }
+    {
+        let e = Engine::open(dir.path()).unwrap();
+        // No SCHEMAUSAGEREVOKED record on disk: default PUBLIC USAGE.
+        e.execute_as_user("SELECT x FROM t", 14311, "alice")
+            .unwrap();
+        e.execute("REVOKE USAGE ON SCHEMA public FROM PUBLIC")
+            .unwrap();
+    }
+    {
+        let e = Engine::open(dir.path()).unwrap();
+        let err = e
+            .execute_as_user("SELECT x FROM t", 14311, "alice")
+            .unwrap_err();
+        assert_eq!(sqlstate(&err), "42501", "{err}");
+        assert!(
+            err.to_string()
+                .contains("permission denied for schema public"),
+            "{err}"
+        );
+    }
+}
+
+/// LOCK TABLE needs an explicit transaction block (25P01) and the
+/// per-mode table privilege, over both wire protocols; cursor
+/// DECLARE and prepared execution honour schema USAGE at the point
+/// PostgreSQL checks them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn lock_table_txn_and_mode_privileges_wire() {
+    let engine = Arc::new(seeded());
+    for sql in [
+        "CREATE ROLE selonly LOGIN PASSWORD 'Selonly!Passw0rd'",
+        "CREATE ROLE insl LOGIN PASSWORD 'Insl!Passw0rd9'",
+        "CREATE ROLE nonel LOGIN PASSWORD 'Nonel!Passw0rd9'",
+        "GRANT SELECT ON t TO selonly",
+        "GRANT INSERT ON t TO insl",
+    ] {
+        engine.execute(sql).unwrap();
+    }
+    let cfg = pg_config(AuthMode::Cleartext);
+    let server: ServerHandle = pg_start(engine.clone(), cfg).await.expect("pg start");
+    let addr = server.local_addr();
+    let code = |e: &tokio_postgres::Error| {
+        e.as_db_error()
+            .map(|d| d.code().code().to_string())
+            .unwrap_or_default()
+    };
+    let sel = connect_as(addr, "selonly", "Selonly!Passw0rd")
+        .await
+        .unwrap();
+    // Autocommit: 25P01 regardless of mode or privilege.
+    let e1 = sel
+        .simple_query("LOCK TABLE t IN ACCESS SHARE MODE")
+        .await
+        .unwrap_err();
+    assert_eq!(code(&e1), "25P01", "{e1}");
+    let e2 = sel
+        .query("LOCK TABLE t IN ACCESS EXCLUSIVE MODE", &[])
+        .await
+        .unwrap_err();
+    assert_eq!(code(&e2), "25P01", "extended: {e2}");
+    // In a transaction: ACCESS SHARE is covered by SELECT,
+    // ACCESS EXCLUSIVE is not.
+    sel.simple_query("BEGIN").await.unwrap();
+    sel.simple_query("LOCK TABLE t IN ACCESS SHARE MODE")
+        .await
+        .unwrap();
+    let e3 = sel
+        .simple_query("LOCK TABLE t IN ACCESS EXCLUSIVE MODE")
+        .await
+        .unwrap_err();
+    assert_eq!(code(&e3), "42501", "{e3}");
+    let _ = sel.simple_query("ROLLBACK").await;
+    // INSERT covers ROW EXCLUSIVE but not SHARE UPDATE EXCLUSIVE.
+    let ins = connect_as(addr, "insl", "Insl!Passw0rd9").await.unwrap();
+    ins.simple_query("BEGIN").await.unwrap();
+    ins.simple_query("LOCK TABLE t IN ROW EXCLUSIVE MODE")
+        .await
+        .unwrap();
+    let e4 = ins
+        .simple_query("LOCK TABLE t IN SHARE UPDATE EXCLUSIVE MODE")
+        .await
+        .unwrap_err();
+    assert_eq!(code(&e4), "42501", "{e4}");
+    let _ = ins.simple_query("ROLLBACK").await;
+    // No privilege at all: even ACCESS SHARE is refused in a block.
+    let none = connect_as(addr, "nonel", "Nonel!Passw0rd9").await.unwrap();
+    none.simple_query("BEGIN").await.unwrap();
+    let e5 = none
+        .simple_query("LOCK TABLE t IN ACCESS SHARE MODE")
+        .await
+        .unwrap_err();
+    assert_eq!(code(&e5), "42501", "{e5}");
+    let _ = none.simple_query("ROLLBACK").await;
+    // Schema USAGE revoked: DECLARE CURSOR and prepared SELECT fail
+    // with the schema error for a SELECT holder.
+    engine
+        .execute("REVOKE USAGE ON SCHEMA public FROM PUBLIC")
+        .unwrap();
+    sel.simple_query("BEGIN").await.unwrap();
+    let e6 = sel
+        .simple_query("DECLARE c1 CURSOR FOR SELECT a FROM t")
+        .await
+        .unwrap_err();
+    assert_eq!(code(&e6), "42501", "{e6}");
+    let _ = sel.simple_query("ROLLBACK").await;
+    let stmt = sel.prepare("SELECT a FROM t").await.unwrap();
+    let e7 = sel.query(&stmt, &[]).await.unwrap_err();
+    assert_eq!(code(&e7), "42501", "{e7}");
+    drop(sel);
+    drop(ins);
+    drop(none);
+    drop(server);
+}
+
 /// A weak *configured* server password only warns at startup: the
 /// server still starts and authenticates with it (never refuses).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -3702,4 +4477,124 @@ async fn weak_configured_password_warns_but_starts() {
         .expect("weak configured password still authenticates");
     drop(client);
     drop(server);
+}
+
+/// `is_superuser` is a read-only GUC PostgreSQL maintains from the
+/// session's current user: on for superusers, off otherwise,
+/// flipping on SET ROLE / SET SESSION AUTHORIZATION, frozen across
+/// ALTER ROLE ... SUPERUSER for live sessions, with no pg_settings
+/// row, and rejecting SET/RESET/set_config assignments.
+#[test]
+fn is_superuser_guc_tracks_current_user_and_freezes_on_alter() {
+    let e = seeded();
+    e.execute("CREATE ROLE su1 LOGIN SUPERUSER PASSWORD 'Str0ng!Passw0rd'")
+        .unwrap();
+    e.execute("CREATE ROLE alice LOGIN NOSUPERUSER PASSWORD 'Str0ng!Passw0rd'")
+        .unwrap();
+    e.execute("CREATE ROLE carol LOGIN NOSUPERUSER PASSWORD 'Str0ng!Passw0rd'")
+        .unwrap();
+    e.execute("GRANT su1 TO alice").unwrap();
+    e.execute("GRANT carol TO su1").unwrap();
+    let setting = |sid: u64, user: &str| -> String {
+        rows_text(
+            &e.execute_as_user("SELECT current_setting('is_superuser')", sid, user)
+                .unwrap(),
+        )[0][0]
+            .clone()
+            .unwrap()
+    };
+    // Fresh logins: bootstrap and the SUPERUSER role report on;
+    // NOSUPERUSER roles report off even when a member of a superuser.
+    assert_eq!(setting(14301, "alice"), "off");
+    assert_eq!(setting(14302, "su1"), "on");
+    assert_eq!(setting(14303, "carol"), "off");
+    assert_eq!(
+        rows_text(&e.execute("SELECT current_setting('is_superuser')").unwrap())[0][0].as_deref(),
+        Some("on"),
+        "bootstrap session reports on"
+    );
+    // SET ROLE to a superuser member flips it on; RESET flips back.
+    e.execute_as_user("SET ROLE su1", 14301, "alice").unwrap();
+    assert_eq!(setting(14301, "alice"), "on");
+    e.execute_as_user("RESET ROLE", 14301, "alice").unwrap();
+    assert_eq!(setting(14301, "alice"), "off");
+    // SET ROLE to a NOSUPERUSER role flips a superuser session off.
+    e.execute_as_user("SET ROLE carol", 14311, "esuyo").unwrap();
+    assert_eq!(setting(14311, "esuyo"), "off");
+    e.execute_as_user("RESET ROLE", 14311, "esuyo").unwrap();
+    assert_eq!(setting(14311, "esuyo"), "on");
+    // SET SESSION AUTHORIZATION recomputes it too.
+    e.execute_as_user("SET SESSION AUTHORIZATION carol", 14312, "esuyo")
+        .unwrap();
+    // (Queried as carol: execute_as_user re-registers a session whose
+    // session user differs from the named user.)
+    assert_eq!(setting(14312, "carol"), "off");
+    e.execute_as_user("SET SESSION AUTHORIZATION DEFAULT", 14312, "esuyo")
+        .unwrap();
+    assert_eq!(setting(14312, "esuyo"), "on");
+    // ALTER ROLE ... SUPERUSER does not move a live session's GUC
+    // (PostgreSQL freeze); a fresh session picks the new value up.
+    assert_eq!(setting(14303, "carol"), "off");
+    e.execute("ALTER ROLE carol SUPERUSER").unwrap();
+    assert_eq!(setting(14303, "carol"), "off", "live session stays frozen");
+    assert_eq!(
+        setting(14304, "carol"),
+        "on",
+        "fresh session sees SUPERUSER"
+    );
+    e.execute("ALTER ROLE carol NOSUPERUSER").unwrap();
+    assert_eq!(setting(14305, "carol"), "off");
+    // SET ROLE recomputes even to the same user; RESET ROLE restores
+    // the value captured for the session user at login, not a fresh
+    // catalog computation (PostgreSQL's is_superuser stack rule).
+    e.execute("ALTER ROLE carol SUPERUSER").unwrap();
+    assert_eq!(setting(14303, "carol"), "off", "live session frozen");
+    e.execute_as_user("RESET ROLE", 14303, "carol").unwrap();
+    assert_eq!(
+        setting(14303, "carol"),
+        "off",
+        "RESET ROLE with no role switch changes nothing"
+    );
+    e.execute_as_user("SET ROLE carol", 14303, "carol").unwrap();
+    assert_eq!(setting(14303, "carol"), "on", "SET ROLE self recomputes");
+    e.execute("ALTER ROLE carol NOSUPERUSER").unwrap();
+    assert_eq!(setting(14303, "carol"), "on", "live session stays frozen");
+    e.execute_as_user("RESET ROLE", 14303, "carol").unwrap();
+    assert_eq!(
+        setting(14303, "carol"),
+        "off",
+        "RESET ROLE restores the login capture, even after ALTER"
+    );
+    // Same rule from the superuser side: RESET ROLE pops back to the
+    // captured login value after a switch and a catalog change.
+    assert_eq!(setting(14302, "su1"), "on");
+    e.execute("ALTER ROLE su1 NOSUPERUSER").unwrap();
+    assert_eq!(setting(14302, "su1"), "on", "live session frozen");
+    e.execute_as_user("SET ROLE carol", 14302, "su1").unwrap();
+    assert_eq!(setting(14302, "su1"), "off");
+    e.execute_as_user("RESET ROLE", 14302, "su1").unwrap();
+    assert_eq!(
+        setting(14302, "su1"),
+        "on",
+        "RESET ROLE restores the captured login value"
+    );
+    e.execute("ALTER ROLE su1 SUPERUSER").unwrap();
+    // The GUC cannot be assigned: SET, RESET and set_config all fail.
+    for sql in [
+        "SET is_superuser = off",
+        "RESET is_superuser",
+        "SELECT set_config('is_superuser', 'off', false)",
+    ] {
+        let err = e.execute(sql).unwrap_err();
+        assert!(
+            matches!(err, Error::ParameterCannotBeChanged(_)),
+            "{sql}: {err:?}"
+        );
+    }
+    // No pg_settings row, matching PostgreSQL.
+    assert!(rows_text(
+        &e.execute("SELECT setting FROM pg_settings WHERE name = 'is_superuser'")
+            .unwrap()
+    )
+    .is_empty());
 }

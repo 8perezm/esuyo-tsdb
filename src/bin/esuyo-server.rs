@@ -45,8 +45,8 @@ Options:
   --copy-chunk-rows <n>    Rows per invisible chunk during COPY FROM STDIN (default 100000; the whole COPY is atomic — a failed COPY lands zero rows)
   --copy-dir <dir>         Enable server-side COPY FROM/TO '<path>' under <dir> (Linux only). Paths are confined to this directory: symlinks, escapes, devices and FIFOs are refused. Must not be, contain, or be inside the data dir. Without this flag both statements are refused
   --copy-file-max-bytes <n>  Hard size limit for one server-side COPY file (default 1073741824)
-  --result-memory-limit-bytes <n>  Per-query result-memory guard for shapes that must materialise: REJECTS an oversized result with SQLSTATE 53200 after building it (does not bound memory). Default 0 = off; overridable per session via SET esuyo_result_memory_limit
-  --query-memory-limit-bytes <n>  Per-statement materialisation budget (bytes, 0 = off, default min(1/8 of physical memory, 4 GiB)). Oversized sorts/GROUP BY/windows/joins fail with SQLSTATE 53200 while building, leaving the server and concurrent INSERTs unaffected. Env ESUYO_QUERY_MEMORY_LIMIT_BYTES; per session SET esuyo_query_memory_limit
+  --result-memory-limit-bytes <n>  Per-query result-memory guard for shapes that must materialise: REJECTS an oversized result with SQLSTATE 53200 after building it (does not bound memory). Default 0 = off; overridable per session via SET esuyo_result_memory_limit (non-superusers may only lower an operator-set limit, else 42501)
+  --query-memory-limit-bytes <n>  Per-statement materialisation budget (bytes, 0 = off, default min(1/8 of physical memory, 4 GiB)). Oversized sorts/GROUP BY/windows/joins fail with SQLSTATE 53200 while building, leaving the server and concurrent INSERTs unaffected. Env ESUYO_QUERY_MEMORY_LIMIT_BYTES; per session SET esuyo_query_memory_limit (non-superusers may only lower an operator-set limit; raising or 0 needs superuser, else 42501)
   --total-memory-limit-bytes <n>  Process-wide budget across all active statements (bytes, 0 = off, default min(1/4 of physical memory, 4 GiB)). Env ESUYO_TOTAL_MEMORY_LIMIT_BYTES
   --log-queries            Log every query to stderr (useful for capturing real-client SQL, e.g. psql -E output)
   --role <leader|replica|standalone>  Node role (default standalone; persisted in <data-dir>/.repl_state)
@@ -76,6 +76,7 @@ Options:
   --tier-policy-scan-secs <n>  Background tier-policy scan interval in seconds (default 30)
   --metrics-listen <addr|off>  HTTP /health+/ready+/metrics listen address (default off); loopback only unless --metrics-allow-non-loopback
   --metrics-allow-non-loopback  Allow --metrics-listen on a non-loopback address (explicit opt-in)
+  -v, --version            Show version and exit
   -h, --help               Show this help
 
 Password: --password-file, else $ESUYO_PASSWORD. Required unless --auth trust.
@@ -119,10 +120,12 @@ Backup/restore (see docs/OPERATIONS.md):
        content CRCs against the manifest.
   esuyo-server admin verify-data <data-dir>
        Verifies every partition's column files against their
-       .checksums sidecars (read-only; exit 1 on any mismatch or
-       malformed sidecar, a missing raw column or a partition that
-       is behind the WAL). Partitions without a sidecar report
-       unverified.
+       .checksums sidecars and checks that all columns hold the
+       same number of complete rows (read-only; exit 1 on any
+       mismatch, malformed sidecar, unequal or partial column
+       lengths, a missing raw column or a partition that is behind
+       the WAL). Partitions without a sidecar report unverified
+       and are counted as unprotected in the summary.
 ";
 
 /// Every working `admin` subcommand (online ops against a running
@@ -156,8 +159,14 @@ Usage: esuyo-server admin backup <data-dir> <dest> [--allow-corrupt]
            [--password-file path] [--incremental-from <parent-backup>]
            [--rate-limit-mb-s <n>] [--prefer-follower] [--allow-corrupt]
 Offline backup (server stopped; enforced via the data-dir lock). dest must
-not exist or be empty. --online backs up a RUNNING server over the wire
-(SQL BACKUP TO '<dest>'); <dest> is then a server-side path.
+not exist or be empty. A destination already in use by another backup
+(in this process or another) is refused with a clear error; a sibling
+lock file .<dest-name>.backup-lock guards it across processes. The
+manifest (written last, fsynced) is the completion marker: a backup
+without one is incomplete. --online backs up a RUNNING server over the
+wire (SQL BACKUP TO '<dest>'); <dest> is then a server-side path.
+Success output reports manifest_sha256: pin it outside the backup
+directory to anchor later verifies.
 "
         .to_string(),
         "restore" => "\
@@ -169,7 +178,11 @@ from --wal-dir onto the restored base backup.
         .to_string(),
         "verify" => "\
 Usage: esuyo-server admin verify <backup-dir> [--deep]
-Verify a backup-directory manifest (read-only). --deep additionally
+Verify a backup-directory manifest (read-only): per-file SHA-256
+digests and the manifest digest are checked when recorded, plus
+CRC32C. Output reports integrity=sha256|legacy_crc_only and
+manifest_sha256. Legacy backups without SHA-256 digests still verify
+and restore, with a VERIFY-LEGACY-CRC-ONLY notice. --deep additionally
 restores into a scratch tree, opens it, and compares per-table row
 counts and content CRCs against the manifest.
 "
@@ -177,8 +190,11 @@ counts and content CRCs against the manifest.
         "verify-data" => "\
 Usage: esuyo-server admin verify-data <data-dir>
 Verifies every partition's column files against their .checksums
-sidecars (read-only; exit 1 on any mismatch or malformed sidecar).
-Partitions without a sidecar report unverified.
+sidecars and checks that all columns hold the same number of
+complete rows (read-only; exit 1 on any mismatch, malformed
+sidecar, or unequal/partial column lengths). Partitions without a
+sidecar report unverified and are counted as unprotected in the
+summary ('N partitions unprotected (no checksum yet)').
 "
         .to_string(),
         "cluster" => "\
@@ -998,7 +1014,7 @@ async fn run_online_backup_cli(
     incremental_from: Option<&str>,
     rate_limit_mb_s: u64,
     allow_corrupt: bool,
-) -> Result<(String, Option<i64>, Option<i64>, i64, i64, String), String> {
+) -> Result<(String, Option<i64>, Option<i64>, i64, i64, String, String), String> {
     let (host, port_s) = addr
         .rsplit_once(':')
         .ok_or_else(|| format!("--addr expects host:port, got {addr}"))?;
@@ -1072,6 +1088,12 @@ async fn run_online_backup_cli(
     } else {
         String::new()
     };
+    // Seventh column: manifest_sha256 (empty from older servers).
+    let manifest_sha256: String = if row.len() > 6 {
+        row.get::<_, Option<String>>(6).unwrap_or_default()
+    } else {
+        String::new()
+    };
     Ok((
         row.get::<_, String>(0),
         row.get::<_, Option<i64>>(1),
@@ -1079,6 +1101,7 @@ async fn run_online_backup_cli(
         row.get::<_, i64>(3),
         row.get::<_, i64>(4),
         corrupt_marker,
+        manifest_sha256,
     ))
 }
 
@@ -1096,7 +1119,7 @@ async fn run_online_backup_cli(
     _incremental_from: Option<&str>,
     _rate_limit_mb_s: u64,
     _allow_corrupt: bool,
-) -> Result<(String, Option<i64>, Option<i64>, i64, i64, String), String> {
+) -> Result<(String, Option<i64>, Option<i64>, i64, i64, String, String), String> {
     Err(
         "admin backup --online: this binary was built without the pg-client feature \
          (tokio-postgres); rebuild with --features pg-client to back up from a running server"
@@ -1254,29 +1277,38 @@ async fn run_offline_backup_restore(argv: &[String]) -> ExitCode {
                 )
                 .await
                 {
-                    Ok((dest, wal_seq, term, files, bytes, corrupt_marker)) => {
+                    Ok((dest, wal_seq, term, files, bytes, corrupt_marker, manifest_sha256)) => {
                         let show = |v: Option<i64>| {
                             v.map(|n| n.to_string()).unwrap_or_else(|| "-".to_string())
                         };
+                        let manifest_sha256 = if manifest_sha256.is_empty() {
+                            "-".to_string()
+                        } else {
+                            manifest_sha256
+                        };
                         if corrupt_marker.is_empty() {
                             println!(
-                                "BACKUP-ONLINE dest={} wal_seq={} term={} files={} bytes={}",
-                                dest,
-                                show(wal_seq),
-                                show(term),
-                                files,
-                                bytes
-                            );
-                        } else {
-                            // LOW-2: the primary success line
-                            // itself must carry the corrupt marker.
-                            println!(
-                                "BACKUP-ONLINE dest={} wal_seq={} term={} files={} bytes={} {}",
+                                "BACKUP-ONLINE dest={} wal_seq={} term={} files={} bytes={} \
+                                 manifest_sha256={}",
                                 dest,
                                 show(wal_seq),
                                 show(term),
                                 files,
                                 bytes,
+                                manifest_sha256
+                            );
+                        } else {
+                            // LOW-2: the primary success line
+                            // itself must carry the corrupt marker.
+                            println!(
+                                "BACKUP-ONLINE dest={} wal_seq={} term={} files={} bytes={} \
+                                 manifest_sha256={} {}",
+                                dest,
+                                show(wal_seq),
+                                show(term),
+                                files,
+                                bytes,
+                                manifest_sha256,
                                 corrupt_marker
                             );
                             eprintln!(
@@ -1310,7 +1342,7 @@ async fn run_offline_backup_restore(argv: &[String]) -> ExitCode {
                         println!(
                             "BACKUP files={} bytes={} dest={} source_verified_files={} \
                              source_partially_verified_files={} source_unverified_partitions={} \
-                             source_verified_bytes={} source_total_bytes={}",
+                             source_verified_bytes={} source_total_bytes={} manifest_sha256={}",
                             r.files,
                             r.bytes,
                             r.dest.display(),
@@ -1318,13 +1350,15 @@ async fn run_offline_backup_restore(argv: &[String]) -> ExitCode {
                             r.source_partially_verified_files,
                             r.source_unverified_partitions,
                             r.source_verified_bytes,
-                            r.source_total_bytes
+                            r.source_total_bytes,
+                            r.manifest_sha256
                         );
                     } else {
                         println!(
                             "BACKUP files={} bytes={} dest={} source_verified_files={} \
                              source_partially_verified_files={} source_unverified_partitions={} \
-                             source_corrupt_files={} source_verified_bytes={} source_total_bytes={}",
+                             source_corrupt_files={} source_verified_bytes={} source_total_bytes={} \
+                             manifest_sha256={}",
                             r.files,
                             r.bytes,
                             r.dest.display(),
@@ -1333,7 +1367,8 @@ async fn run_offline_backup_restore(argv: &[String]) -> ExitCode {
                             r.source_unverified_partitions,
                             r.source_corrupt_files.len(),
                             r.source_verified_bytes,
-                            r.source_total_bytes
+                            r.source_total_bytes,
+                            r.manifest_sha256
                         );
                         for s in &r.source_corrupt_files {
                             eprintln!("esuyo-server admin backup: source_corrupt {s}");
@@ -1386,10 +1421,14 @@ async fn run_offline_backup_restore(argv: &[String]) -> ExitCode {
             match restore_result {
                 Ok(r) => {
                     println!(
-                        "RESTORE files={} bytes={} dest={}",
+                        "RESTORE files={} bytes={} dest={} applied_seq={} manifest_sha256={}",
                         r.files,
                         r.bytes,
-                        r.dest.display()
+                        r.dest.display(),
+                        r.wal_seq
+                            .map(|v| v.to_string())
+                            .unwrap_or_else(|| "-".to_string()),
+                        r.manifest_sha256
                     );
                     ExitCode::SUCCESS
                 }
@@ -1416,19 +1455,31 @@ async fn run_offline_backup_restore(argv: &[String]) -> ExitCode {
                             v.map(|n| n.to_string()).unwrap_or_else(|| "-".to_string())
                         };
                         println!(
-                            "VERIFY-DEEP files={} bytes={} src={} kind={} wal_seq={} term={}",
+                            "VERIFY-DEEP files={} bytes={} src={} kind={} wal_seq={} term={} \
+                             integrity={} manifest_sha256={}",
                             r.files,
                             r.bytes,
                             r.src.display(),
                             r.kind,
                             show(r.wal_seq),
-                            show(r.term)
+                            show(r.term),
+                            r.integrity,
+                            r.manifest_sha256
                         );
                     } else {
                         println!(
-                            "VERIFY files={} bytes={} src={}",
+                            "VERIFY files={} bytes={} src={} integrity={} manifest_sha256={}",
                             r.files,
                             r.bytes,
+                            r.src.display(),
+                            r.integrity,
+                            r.manifest_sha256
+                        );
+                    }
+                    if r.integrity == "legacy_crc_only" {
+                        println!(
+                            "VERIFY-LEGACY-CRC-ONLY src={} backup has no SHA-256 digests; \
+                             integrity rests on CRC32C alone (legacy manifest)",
                             r.src.display()
                         );
                     }
@@ -1458,10 +1509,13 @@ async fn run_offline_backup_restore(argv: &[String]) -> ExitCode {
 
 /// Offline data verification (F3, durability audit):
 /// `esuyo-server admin verify-data <data-dir>` checks every
-/// partition's column files against their `.checksums` sidecars.
+/// partition's column files against their `.checksums` sidecars and
+/// audits column lengths (all columns must hold the same number of
+/// complete rows, with or without a sidecar).
 /// Pure read (no lock, no recovery): exit 1 on any checksum
-/// mismatch or malformed sidecar, 0 otherwise (partitions without
-/// a sidecar report unverified).
+/// mismatch, malformed sidecar or length issue, 0 otherwise
+/// (partitions without a sidecar report unverified and are counted
+/// as unprotected in the summary).
 fn run_offline_verify_data(argv: &[String]) -> ExitCode {
     let mut positional: Vec<String> = Vec::new();
     for tok in &argv[3..] {
@@ -1483,6 +1537,7 @@ fn run_offline_verify_data(argv: &[String]) -> ExitCode {
     match esuyo_tsdb::verify_data_dir(root) {
         Ok(reports) => {
             let mut corrupt = 0usize;
+            let mut unprotected = 0usize;
             for (part_root, report) in &reports {
                 match &report.sidecar {
                     esuyo_tsdb::ChecksumsSidecarState::Corrupt(detail) => {
@@ -1544,15 +1599,36 @@ fn run_offline_verify_data(argv: &[String]) -> ExitCode {
                         }
                     }
                 }
+                for issue in &report.length_issues {
+                    corrupt += 1;
+                    println!("LENGTH {} {issue}", part_root.display());
+                }
+                if report.is_unprotected() {
+                    unprotected += 1;
+                }
                 for issue in &report.wal_issues {
                     corrupt += 1;
                     println!("WAL {} {issue}", part_root.display());
                 }
+                for issue in &report.meta_issues {
+                    corrupt += 1;
+                    println!("META {} {issue}", part_root.display());
+                }
+                // WARN-class: stale-by-construction descriptors the
+                // engine loads cleanly. Reported, but never counted
+                // as corruption and never changes the exit code.
+                for warn in &report.meta_warns {
+                    println!("WARN {} {warn}", part_root.display());
+                }
+            }
+            if unprotected > 0 {
+                println!("{unprotected} partitions unprotected (no checksum yet)");
             }
             println!(
-                "VERIFY-DATA partitions={} corrupt={} root={}",
+                "VERIFY-DATA partitions={} corrupt={} unprotected={} root={}",
                 reports.len(),
                 corrupt,
+                unprotected,
                 root.display()
             );
             if corrupt > 0 {
@@ -1664,6 +1740,15 @@ fn parse_admin(argv: &[String]) -> Result<AdminArgs, String> {
 }
 
 fn main() -> ExitCode {
+    // `--version` is answered before any runtime/watchdog setup so it
+    // works on a bare invocation (no data dir, no password).
+    if matches!(
+        std::env::args().nth(1).as_deref(),
+        Some("--version") | Some("-v")
+    ) {
+        println!("esuyo-server {}", esuyo_tsdb::VERSION);
+        return ExitCode::SUCCESS;
+    }
     // F2: preallocation crosses RLIMIT_FSIZE on the first WAL record.
     // With the default disposition SIGXFSZ kills the process; ignoring
     // it turns the write into a normal EFBIG the statement can report,
@@ -2224,7 +2309,8 @@ async fn run() -> ExitCode {
     };
 
     eprintln!(
-        "esuyo-server listening on {} (user {}, auth {}, data {})",
+        "esuyo-server {} listening on {} (user {}, auth {}, data {})",
+        esuyo_tsdb::VERSION,
         config.listen,
         config.user,
         config.auth.as_str(),

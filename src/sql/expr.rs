@@ -2167,7 +2167,7 @@ pub fn apply_binary_scalar(
             )
         };
         // interval / interval -> double ratio (PostgreSQL 16 has
-        // this operator; review tz3/T13).
+        // this operator).
         if op == BinaryOp::Divide {
             if let (Some(a), Some(b)) = (iv(l), iv(r)) {
                 let total_us = |v: PgInterval| -> f64 {
@@ -2307,7 +2307,7 @@ pub fn apply_binary_scalar(
                 }
                 SqlType::Date => {
                     // PostgreSQL date +/- interval yields a timestamp
-                    // (time part kept), not a DATE (review tz3/T5).
+                    // (time part kept), not a DATE.
                     tz::add_interval_to_wall(base, iv).map(Value::Timestamp)
                 }
                 SqlType::Time => Ok(Value::Time(tz::add_interval_to_time(base, iv))),
@@ -2794,17 +2794,11 @@ fn pg_size_pretty(mut v: i64) -> String {
     format!("{n} {}", UNITS[i.min(UNITS.len() - 1)])
 }
 
-thread_local! {
-    /// Values installed by `set_config(name, value, is_local)` on this
-    /// thread (constraints4 F6; pg_dump calls `set_config` before
-    /// dumping). Keyed by the normalised (lower-cased, trimmed) name
-    /// and consulted before the built-in defaults below, mirroring
-    /// how SET installs into the `tz` thread-locals. The `is_local`
-    /// flag is accepted but not distinguished: there is no separate
-    /// transaction-local GUC stack in the expression evaluator.
-    static SET_CONFIG_VALUES: std::cell::RefCell<std::collections::HashMap<String, String>> =
-        std::cell::RefCell::new(std::collections::HashMap::new());
-}
+// Values installed by `set_config(name, value, is_local)` live in the
+// per-session store (`super::session_guc`, #176): keyed by session id
+// on the engine and entered thread-locally per statement, so they no
+// longer survive DISCARD ALL or leak across connections sharing a
+// worker thread. Consulted before the built-in defaults below.
 
 /// The attnum-th (1-based) column/expression of the index whose
 /// canonical definition SQL is `def`
@@ -2863,10 +2857,51 @@ fn index_column_at(def: &str, attnum: usize) -> Option<String> {
     }
 }
 
-fn session_setting_value(key: &str) -> String {
+/// Bare-column form of one `pg_get_indexdef(oid, attnum)` item:
+/// PostgreSQL returns the deparsed column/expression without the
+/// index direction (`"a" DESC` -> `a`), and pgjdbc surfaces this
+/// text as COLUMN_NAME. Trailing ASC/DESC and NULLS FIRST/LAST
+/// modifiers are stripped; a simply-quoted lowercase identifier
+/// loses its quotes.
+fn pg_index_column_text(item: &str) -> String {
+    let mut s = item.trim();
+    loop {
+        let upper = s.to_ascii_uppercase();
+        let stripped = [" NULLS FIRST", " NULLS LAST", " DESC", " ASC"]
+            .iter()
+            .find_map(|suf| upper.strip_suffix(suf).map(|_| s.len() - suf.len()));
+        match stripped {
+            Some(cut) => s = s[..cut].trim_end(),
+            None => break,
+        }
+    }
+    if s.len() >= 2 && s.starts_with('"') && s.ends_with('"') {
+        let inner = &s[1..s.len() - 1];
+        let simple = !inner.is_empty()
+            && inner.chars().enumerate().all(|(i, c)| {
+                c.is_ascii_lowercase() || c == '_' || (i > 0 && (c.is_ascii_digit() || c == '$'))
+            });
+        if simple {
+            return inner.to_string();
+        }
+    }
+    s.to_string()
+}
+
+pub(crate) fn session_setting_value(key: &str) -> String {
     let normalised = key.to_ascii_lowercase();
     let normalised = normalised.trim().to_string();
-    if let Some(v) = SET_CONFIG_VALUES.with(|m| m.borrow().get(&normalised).cloned()) {
+    // `is_superuser` is a read-only GUC PostgreSQL maintains from
+    // the session's current user (frozen at identity switches):
+    // never honour a set_config-installed value for it.
+    if normalised == "is_superuser" {
+        return if super::roles::current_identity().guc_superuser {
+            "on".into()
+        } else {
+            "off".into()
+        };
+    }
+    if let Some(v) = super::session_guc::current_value(&normalised) {
         return v;
     }
     match normalised.as_str() {
@@ -4117,7 +4152,47 @@ pub fn apply_function_scalar(
             let x = args.first().copied().unwrap_or(ScalarRef::Null);
             match scalar_to_text_string(x, dict) {
                 None => Ok(Value::Null),
-                Some(k) => Ok(Value::Text(session_setting_value(&k))),
+                Some(k) => {
+                    // PostgreSQL `current_setting(name, true)` returns
+                    // NULL (not "") for an undefined parameter.
+                    let missing_ok = !args.get(1).copied().unwrap_or(ScalarRef::Null).is_null()
+                        && args.get(1).copied().is_some_and(|a| {
+                            scalar_as_bool(a).unwrap_or_else(|| {
+                                scalar_to_text_string(a, dict).is_some_and(|t| {
+                                    matches!(
+                                        t.trim().to_ascii_lowercase().as_str(),
+                                        "true" | "t" | "on" | "yes" | "1"
+                                    )
+                                })
+                            })
+                        });
+                    let normalised = k.trim().to_ascii_lowercase();
+                    if missing_ok
+                        && super::session_guc::current_value(&normalised).is_none()
+                        && !matches!(
+                            normalised.as_str(),
+                            "server_version"
+                                | "server_encoding"
+                                | "client_encoding"
+                                | "datestyle"
+                                | "intervalstyle"
+                                | "timezone"
+                                | "integer_datetimes"
+                                | "standard_conforming_strings"
+                                | "search_path"
+                                | "is_superuser"
+                                | "transaction_isolation"
+                                | "default_transaction_isolation"
+                                | "bytea_output"
+                                | "server_version_num"
+                                | "max_index_keys"
+                                | "application_name"
+                        )
+                    {
+                        return Ok(Value::Null);
+                    }
+                    Ok(Value::Text(session_setting_value(&k)))
+                }
             }
         }
         "set_config" => {
@@ -4133,14 +4208,85 @@ pub fn apply_function_scalar(
                 return Ok(Value::Null);
             };
             let normalised = name.trim().to_ascii_lowercase();
+            if normalised == "is_superuser" {
+                // PostgreSQL: `parameter "is_superuser" cannot be
+                // changed` (55P02), like SET/RESET on it.
+                return Err(Error::ParameterCannotBeChanged(
+                    "parameter \"is_superuser\" cannot be changed".into(),
+                ));
+            }
             match scalar_to_text_string(value_arg, dict) {
                 None => Ok(Value::Text(session_setting_value(&normalised))),
                 Some(value) => {
-                    SET_CONFIG_VALUES.with(|m| {
-                        m.borrow_mut().insert(normalised, value.clone());
-                    });
+                    // The per-statement memory budget is an
+                    // operator-set safety ceiling: a registered
+                    // non-superuser session may not raise or disable
+                    // it through set_config either (PostgreSQL SUSET
+                    // behaviour, 42501). Compare against the OPERATOR
+                    // ceiling entered for this statement (#171), not
+                    // the current (possibly session-lowered) statement
+                    // guard; absent an entered ceiling, fall back to
+                    // the guard limit (0 = no operator limit).
+                    if normalised == "esuyo_query_memory_limit" {
+                        let ident = super::roles::current_identity();
+                        if ident.registered && !ident.superuser {
+                            let ceiling = super::session_guc::operator_ceiling()
+                                .unwrap_or_else(|| super::mem_budget::current_limit().unwrap_or(0));
+                            let raises = ceiling > 0
+                                && match super::mem_budget::parse_limit(&value) {
+                                    Some(0) => true,
+                                    Some(v) => v > ceiling,
+                                    None => false,
+                                };
+                            if raises {
+                                return Err(Error::PermissionDenied(format!(
+                                    "permission denied to set parameter \"{normalised}\""
+                                )));
+                            }
+                        }
+                    }
+                    // `is_local` (third argument): transaction-local
+                    // in PostgreSQL; honoured by the per-session
+                    // store (#176). Text spellings PG accepts for a
+                    // bool argument are recognised too.
+                    let is_local = match args.get(2).copied().unwrap_or(ScalarRef::Null) {
+                        a if a.is_null() => false,
+                        a => scalar_as_bool(a).unwrap_or_else(|| {
+                            scalar_to_text_string(a, dict).is_some_and(|t| {
+                                matches!(
+                                    t.trim().to_ascii_lowercase().as_str(),
+                                    "true" | "t" | "on" | "yes" | "1"
+                                )
+                            })
+                        }),
+                    };
+                    super::session_guc::current_set(&normalised, &value, is_local);
                     Ok(Value::Text(value))
                 }
+            }
+        }
+        "__bitwise_and" | "__bitwise_or" => {
+            // Internal lowering of `a & b` / `a | b` (plan.rs):
+            // strict (NULL propagates), integer operands; text
+            // forms parse, as catalog int2vector elements can
+            // arrive either way.
+            let int_arg = |a: ScalarRef<'_>| -> Option<i64> {
+                scalar_as_i64(a).or_else(|| {
+                    scalar_to_text_string(a, dict).and_then(|t| t.trim().parse::<i64>().ok())
+                })
+            };
+            let a = args.first().copied().unwrap_or(ScalarRef::Null);
+            let b = args.get(1).copied().unwrap_or(ScalarRef::Null);
+            if a.is_null() || b.is_null() {
+                return Ok(Value::Null);
+            }
+            match (int_arg(a), int_arg(b)) {
+                (Some(x), Some(y)) => Ok(Value::Long(if name == "__bitwise_and" {
+                    x & y
+                } else {
+                    x | y
+                })),
+                _ => Ok(Value::Null),
             }
         }
         "__array_subscript" => {
@@ -4157,8 +4303,34 @@ pub fn apply_function_scalar(
             let Some(idx) = scalar_as_i64(idx_arg) else {
                 return Ok(Value::Null);
             };
-            if idx < 1 {
+            // int2vector values (pg_index.indkey/indoption) are
+            // space-separated integers without braces, and
+            // PostgreSQL subscripts them 0-based (pgjdbc reads
+            // `indoption[ordinal_position - 1]`). Real arrays reach
+            // here in brace form and stay 1-based comma-split.
+            let trimmed0 = text.trim();
+            // A one-column int2vector ("3") has no separator space,
+            // so integer-token text without braces/commas is a
+            // vector too (pgjdbc subscripts indoption[0] on
+            // single-column indexes).
+            let is_vector = !trimmed0.starts_with('{')
+                && !trimmed0.contains(',')
+                && !trimmed0.is_empty()
+                && trimmed0
+                    .split_whitespace()
+                    .all(|t| t.parse::<i64>().is_ok());
+            if idx < 1 && !is_vector {
                 return Ok(Value::Null);
+            }
+            if is_vector {
+                let elems: Vec<&str> = trimmed0.split_whitespace().collect();
+                return Ok(match elems.get(idx as usize) {
+                    None => Value::Null,
+                    Some(e) => e
+                        .parse::<i64>()
+                        .map(Value::Long)
+                        .unwrap_or_else(|_| Value::Text((*e).to_string())),
+                });
             }
             let inner = text.trim();
             let inner = inner
@@ -4367,6 +4539,7 @@ pub fn apply_function_scalar(
                     current_user: user.clone(),
                     effective,
                     superuser,
+                    guc_superuser: superuser,
                     catalog: ident.catalog.clone(),
                     bootstrap_user: ident.bootstrap_user.clone(),
                     registered: ident.registered,
@@ -4388,8 +4561,60 @@ pub fn apply_function_scalar(
             };
             Ok(Value::Bool(ok))
         }
+        "has_schema_privilege" => {
+            use super::roles::{SCHEMA_PRIV_ALL, SCHEMA_PRIV_CREATE, SCHEMA_PRIV_USAGE};
+            let text_of = |i: usize| -> Option<String> {
+                args.get(i).and_then(|a| scalar_to_text_string(*a, dict))
+            };
+            let ident = super::roles::current_identity();
+            let cur = ident.current_user.clone();
+            let unpacked: Option<(String, String, String)> = match args.len() {
+                2 => text_of(0).zip(text_of(1)).map(|(s, p)| (cur.clone(), s, p)),
+                3 => text_of(1)
+                    .zip(text_of(2))
+                    .map(|(s, p)| (text_of(0).unwrap_or_else(|| cur.clone()), s, p)),
+                _ => None,
+            };
+            let Some((user, schema, priv_text)) = unpacked else {
+                return Ok(Value::Null);
+            };
+            let bit = match priv_text.trim().to_ascii_uppercase().as_str() {
+                "CREATE" => SCHEMA_PRIV_CREATE,
+                "USAGE" => SCHEMA_PRIV_USAGE,
+                "ALL" | "ALL PRIVILEGES" => SCHEMA_PRIV_ALL,
+                _ => return Ok(Value::Null),
+            };
+            let schema = schema
+                .trim_matches('"')
+                .rsplit('.')
+                .next()
+                .unwrap_or(&schema)
+                .to_ascii_lowercase();
+            let snap = if user == ident.current_user {
+                (*ident).clone()
+            } else {
+                let (effective, superuser) = ident.catalog.effective_set(&user);
+                super::roles::IdentitySnapshot {
+                    login_user: user.clone(),
+                    session_user: user.clone(),
+                    current_user: user.clone(),
+                    effective,
+                    superuser,
+                    guc_superuser: superuser,
+                    catalog: ident.catalog.clone(),
+                    bootstrap_user: ident.bootstrap_user.clone(),
+                    registered: ident.registered,
+                }
+            };
+            let ok = if bit == SCHEMA_PRIV_ALL {
+                crate::Engine::snapshot_has_schema_priv(&snap, &schema, SCHEMA_PRIV_CREATE)
+                    && crate::Engine::snapshot_has_schema_priv(&snap, &schema, SCHEMA_PRIV_USAGE)
+            } else {
+                crate::Engine::snapshot_has_schema_priv(&snap, &schema, bit)
+            };
+            Ok(Value::Bool(ok))
+        }
         "has_database_privilege"
-        | "has_schema_privilege"
         | "has_type_privilege"
         | "has_sequence_privilege"
         | "pg_type_is_visible"
@@ -4412,18 +4637,12 @@ pub fn apply_function_scalar(
                 (None, _) => Ok(Value::Null),
                 (Some(def), 0) => Ok(Value::Text(def)),
                 (Some(def), n) if n > 0 => {
-                    // R8: 3-arg form returns just the n-th key column. The
-                    // registry stores `... USING btree (a, b)`; pull the
-                    // parenthesised key list and select the n-th item.
-                    let inner = def
-                        .rfind('(')
-                        .and_then(|open| def[open + 1..].split(')').next())
-                        .map(str::to_string);
-                    let picked = inner.and_then(|list| {
-                        list.split(',')
-                            .nth((n - 1) as usize)
-                            .map(|s| s.trim().to_string())
-                    });
+                    // 3-arg form returns just the n-th key column:
+                    // PostgreSQL deparsed bare (direction modifiers
+                    // and simple quoting dropped), as pgjdbc reads
+                    // COLUMN_NAME from it.
+                    let picked =
+                        index_column_at(&def, n as usize).map(|c| pg_index_column_text(&c));
                     Ok(picked.map_or(Value::Null, Value::Text))
                 }
                 (Some(_), _) => Ok(Value::Null),

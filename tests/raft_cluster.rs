@@ -33,8 +33,8 @@ use esuyo_tsdb::{
     ALTER_FAULT_MID_SCHEMA, ALTER_FAULT_PRE_FLIP,
 };
 use esuyo_tsdb::{
-    Engine, EngineOptions, Error, QueryResult, ReplConfig, ReplMode, ReplState, Role, Value,
-    WalSync,
+    CancelToken, Engine, EngineOptions, Error, QueryResult, ReplConfig, ReplMode, ReplState, Role,
+    Value, WalSync,
 };
 
 const ELECTION_MIN_MS: u64 = 300;
@@ -1680,6 +1680,213 @@ async fn apply_pause_commit_before_apply_not_visible() {
     cluster.stop_all().await;
 }
 
+/// The applied-through-log wait must observe the statement's cancel
+/// token: while the leader state machine is held behind its log
+/// (apply paused behind a committed, unapplied entry), a DDL and an
+/// INSERT into a fresh partition carrying a 2 s statement deadline
+/// fail with `Cancelled("statement timeout")` at that deadline (not
+/// after the internal `write_timeout + 30 s` bound with 40001), a
+/// cancel request fails with `Cancelled("user request")` promptly,
+/// and nothing is proposed by the cancelled statements. With no
+/// token the wait keeps its old behaviour: still waiting after
+/// 2.5 s, then completing once apply catches up.
+#[tokio::test(flavor = "multi_thread")]
+async fn statement_deadline_and_cancel_bound_applied_wait() {
+    let mut cluster = Cluster::start(3, RaftReadMode::ReadIndex, default_secret()).await;
+    let leader = cluster.create_trades_on_leader().await;
+    let leader_engine = cluster.nodes[leader].eng();
+    insert_batch(&leader_engine, 0, 10).expect("seed");
+    let applied_before = cluster.nodes[leader].applied();
+    for node in &cluster.nodes {
+        wait_applied(node, applied_before, Duration::from_secs(20)).await;
+    }
+    let leader_faults = Arc::clone(&cluster.nodes[leader].faults);
+    let leader_state = cluster.nodes[leader].st();
+    let wal_last = |st: &ReplState| st.wal().map(|w| w.last_seq()).unwrap_or(0);
+    // Hold the leader's state machine behind one committed entry: a
+    // writer thread proposes it and blocks awaiting apply.
+    leader_faults.set_apply_paused(true);
+    let (tx, rx) = std::sync::mpsc::channel::<std::result::Result<(), String>>();
+    let writer_engine = Arc::clone(&leader_engine);
+    std::thread::spawn(move || {
+        let _ = tx.send(insert_batch(&writer_engine, 10, 5).map_err(|e| e.to_string()));
+    });
+    let lag_deadline = std::time::Instant::now() + Duration::from_secs(15);
+    while wal_last(&leader_state) <= leader_state.applied_seq() {
+        assert!(
+            std::time::Instant::now() < lag_deadline,
+            "leader log never got ahead of applied while paused"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    type SpawnedResult = std::result::Result<QueryResult, Error>;
+    // Case 1: statement deadline bounds a DDL's applied-through-log
+    // (pipeline barrier) wait.
+    let (ctx, crx) = std::sync::mpsc::channel::<(Duration, SpawnedResult)>();
+    let ddl_engine = Arc::clone(&leader_engine);
+    let ddl_token = Arc::new(CancelToken::with_timeout(Duration::from_secs(2)));
+    let t_spawn = std::time::Instant::now();
+    std::thread::spawn(move || {
+        let res = ddl_engine
+            .execute_with_cancel("CREATE TABLE t_deadline (ts TIMESTAMP, n LONG)", ddl_token);
+        let _ = ctx.send((t_spawn.elapsed(), res));
+    });
+    let (elapsed, res) = crx
+        .recv_timeout(Duration::from_secs(6))
+        .expect("deadline-bounded DDL did not return within 6 s (statement timeout ignored by the applied wait)");
+    assert!(
+        elapsed >= Duration::from_millis(1500) && elapsed <= Duration::from_millis(2500),
+        "DDL deadline fired after {elapsed:?}, want ~2 s"
+    );
+    assert!(
+        matches!(res, Err(Error::Cancelled("statement timeout"))),
+        "DDL deadline: expected Cancelled(statement timeout), got {res:?}"
+    );
+
+    // Case 2: an explicit cancel request ends the same wait promptly.
+    let (ctx, crx) = std::sync::mpsc::channel::<(Duration, SpawnedResult)>();
+    let ddl_engine = Arc::clone(&leader_engine);
+    let cancel_token = Arc::new(CancelToken::new());
+    let cancel_clone = Arc::clone(&cancel_token);
+    std::thread::spawn(move || {
+        let res = ddl_engine
+            .execute_with_cancel("CREATE TABLE t_cancel (ts TIMESTAMP, n LONG)", cancel_clone);
+        let _ = ctx.send((Duration::ZERO, res));
+    });
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    let t_cancel = std::time::Instant::now();
+    cancel_token.cancel();
+    let (_, res) = crx
+        .recv_timeout(Duration::from_secs(6))
+        .expect("cancel-request DDL did not return within 6 s");
+    assert!(
+        t_cancel.elapsed() <= Duration::from_secs(1),
+        "cancel took {:?} to end the wait",
+        t_cancel.elapsed()
+    );
+    assert!(
+        matches!(res, Err(Error::Cancelled("user request"))),
+        "cancel request: expected Cancelled(user request), got {res:?}"
+    );
+
+    // Case 3: statement deadline bounds an INSERT's reserve-time
+    // applied-through-log wait (fresh partition => counters must be
+    // seeded from a fully applied log). Nothing may be proposed.
+    let (ctx, crx) = std::sync::mpsc::channel::<(Duration, SpawnedResult)>();
+    let ins_engine = Arc::clone(&leader_engine);
+    let ins_token = Arc::new(CancelToken::with_timeout(Duration::from_secs(2)));
+    let t_spawn = std::time::Instant::now();
+    std::thread::spawn(move || {
+        let res = ins_engine.execute_with_cancel(
+            "INSERT INTO trades VALUES ('2027-01-05 10:00:00', 999)",
+            ins_token,
+        );
+        let _ = ctx.send((t_spawn.elapsed(), res));
+    });
+    let (elapsed, res) = crx
+        .recv_timeout(Duration::from_secs(6))
+        .expect("deadline-bounded INSERT did not return within 6 s (statement timeout ignored by the applied wait)");
+    assert!(
+        elapsed >= Duration::from_millis(1500) && elapsed <= Duration::from_millis(2500),
+        "INSERT deadline fired after {elapsed:?}, want ~2 s"
+    );
+    assert!(
+        matches!(res, Err(Error::Cancelled("statement timeout"))),
+        "INSERT deadline: expected Cancelled(statement timeout), got {res:?}"
+    );
+
+    // Release apply: the held writer lands exactly its 5 rows, the
+    // cancelled statements left nothing behind on any node.
+    leader_faults.set_apply_paused(false);
+    rx.recv_timeout(Duration::from_secs(15))
+        .expect("held writer thread result")
+        .expect("held write eventually acks");
+    for node in &cluster.nodes {
+        wait_count(node, 15, Duration::from_secs(20)).await;
+    }
+    assert!(
+        leader_engine
+            .execute("SELECT COUNT(*) FROM t_deadline")
+            .is_err(),
+        "cancelled CREATE TABLE t_deadline was proposed anyway"
+    );
+    assert!(
+        leader_engine
+            .execute("SELECT COUNT(*) FROM t_cancel")
+            .is_err(),
+        "cancelled CREATE TABLE t_cancel was proposed anyway"
+    );
+    assert_eq!(
+        leader_engine
+            .execute("SELECT COUNT(*) FROM trades WHERE ts >= '2027-01-01'")
+            .map(|r| match r {
+                QueryResult::Rows(rs) => match rs.rows().first().and_then(|r| r.first()) {
+                    Some(Value::Long(n)) => *n,
+                    _ => -1,
+                },
+                _ => -1,
+            })
+            .unwrap_or(-1),
+        0,
+        "cancelled INSERT into the fresh partition landed a row"
+    );
+
+    // Case 4: no token => old behaviour. A direct applied-through-log
+    // wait is still blocked after 2.5 s while apply is paused, and
+    // completes once apply catches up.
+    leader_faults.set_apply_paused(true);
+    let applied_before = leader_state.applied_seq();
+    let (tx, rx) = std::sync::mpsc::channel::<std::result::Result<(), String>>();
+    let writer_engine = Arc::clone(&leader_engine);
+    std::thread::spawn(move || {
+        let _ = tx.send(insert_batch(&writer_engine, 15, 5).map_err(|e| e.to_string()));
+    });
+    let lag_deadline = std::time::Instant::now() + Duration::from_secs(15);
+    while wal_last(&leader_state) <= applied_before {
+        assert!(
+            std::time::Instant::now() < lag_deadline,
+            "leader log never got ahead of applied (case 4)"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let runtime = Arc::clone(
+        cluster.nodes[leader]
+            .runtime
+            .as_ref()
+            .expect("leader runtime present"),
+    );
+    let (wtx, wrx) = std::sync::mpsc::channel::<std::result::Result<(), String>>();
+    let wait_state = Arc::clone(&leader_state);
+    std::thread::spawn(move || {
+        let _ = wtx.send(
+            runtime
+                .wait_applied_through_log(&wait_state)
+                .map_err(|e| e.to_string()),
+        );
+    });
+    assert!(
+        wrx.recv_timeout(Duration::from_millis(2500)).is_err(),
+        "token-less applied wait returned early while apply was paused (old bound changed)"
+    );
+    leader_faults.set_apply_paused(false);
+    wrx.recv_timeout(Duration::from_secs(15))
+        .expect("token-less wait thread result")
+        .expect("token-less applied wait completes after catch-up");
+    rx.recv_timeout(Duration::from_secs(15))
+        .expect("case-4 writer thread result")
+        .expect("case-4 held write eventually acks");
+    for node in &cluster.nodes {
+        wait_count(node, 20, Duration::from_secs(20)).await;
+    }
+    // The connection/engine is unpoisoned: a fresh write still lands.
+    insert_batch(&leader_engine, 20, 5).expect("post-cancel write");
+    for node in &cluster.nodes {
+        wait_count(node, 25, Duration::from_secs(20)).await;
+    }
+    cluster.stop_all().await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn lagging_leader_plans_after_apply_catchup() {
     // Regression: a newly elected leader whose state machine has not
@@ -2104,6 +2311,115 @@ async fn gateway_write_across_leader_kill_no_client_retry() {
     for node in &cluster.nodes {
         assert_prefix(&values(&node.eng()), 12);
     }
+    cluster.stop_all().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn gateway_poll_publishes_leader_without_waiting_for_silent_node() {
+    // A gateway poll round must publish each node's status as it
+    // arrives. With one node's repl endpoint silently accepting TCP
+    // and never replying (a frozen or partitioned node), the answers
+    // from the healthy nodes must become visible immediately, not
+    // only after the silent node's 3 s poll timeout: the old
+    // join_all-then-apply round delayed publishing a newly elected
+    // leader by up to two timeouts across round boundaries.
+    let mut cluster = Cluster::start(3, RaftReadMode::ReadIndex, default_secret()).await;
+    let leader = cluster.wait_leader(Duration::from_secs(20)).await;
+    cluster.create_trades_on_leader().await;
+    for idx in 0..3 {
+        cluster.start_pg(idx).await;
+    }
+
+    // Silent repl endpoint for the (soon to be killed) leader node:
+    // accepts connections and never replies; sockets are held open.
+    let silent = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("silent bind");
+    let silent_addr = silent.local_addr().expect("silent addr");
+    let silent_task = tokio::spawn(async move {
+        let mut held = Vec::new();
+        while let Ok((sock, _)) = silent.accept().await {
+            held.push(sock);
+        }
+    });
+
+    let specs: Vec<NodeSpec> = cluster
+        .nodes
+        .iter()
+        .enumerate()
+        .map(|(idx, n)| NodeSpec {
+            pg_addr: n.pg_addr.expect("pg addr"),
+            repl_addr: if idx == leader {
+                silent_addr
+            } else {
+                n.raft_addr.parse().expect("repl addr")
+            },
+        })
+        .collect();
+    // Long poll interval: only the initial round and the explicit
+    // round below run during the test.
+    let gw = gw_start(GatewayConfig {
+        listen: "127.0.0.1:0".parse().expect("gw listen"),
+        user: "esuyo".to_string(),
+        password: None,
+        auth: AuthMode::Trust,
+        nodes: specs,
+        cluster_secret: Some(SECRET.to_vec()),
+        backend_user: "esuyo".to_string(),
+        backend_password: None,
+        backend_auth: AuthMode::Trust,
+        max_lag_records: 0,
+        max_lag_ms: 0,
+        poll_interval_ms: 60_000,
+        wait_for_seq_timeout_ms: 600,
+        max_connections: 50,
+        idle_timeout_secs: 0,
+        log_routing: false,
+        max_frame_bytes: esuyo_tsdb::gateway::proto::MAX_FRAME_BYTES,
+    })
+    .await
+    .expect("gateway start");
+    let infos = gw.cluster.snapshot().await;
+    assert!(
+        infos.iter().any(|i| i.healthy && i.role.is_some()),
+        "healthy nodes' status not published by initial poll: {infos:?}"
+    );
+
+    // Kill the leader; the survivors (both with healthy repl views)
+    // elect a new leader.
+    cluster.kill(leader).await;
+    let new_leader = cluster
+        .wait_leader_excluding(leader, Duration::from_secs(20))
+        .await;
+
+    // One explicit poll round while the silent node is still
+    // pending: the new leader must be published long before the
+    // round's silent-node timeout (3 s) elapses.
+    let cluster_state = Arc::clone(&gw.cluster);
+    let round = tokio::spawn(async move {
+        cluster_state.poll_once().await;
+    });
+    let started = std::time::Instant::now();
+    let deadline = started + Duration::from_millis(2500);
+    loop {
+        let infos = gw.cluster.snapshot().await;
+        if infos
+            .iter()
+            .any(|i| i.idx == new_leader && i.role == Some(Role::Leader))
+        {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "new leader {new_leader} not published within 2.5s of poll \
+             start (silent node blocked publication): {infos:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    eprintln!("[poll] new leader published after {:?}", started.elapsed());
+    round.abort();
+    gw.shutdown().await;
+    silent_task.abort();
     cluster.stop_all().await;
 }
 

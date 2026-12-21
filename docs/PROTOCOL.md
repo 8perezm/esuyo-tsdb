@@ -34,8 +34,8 @@ ESUYO_PASSWORD=my-secret ./target/release/esuyo-server \
 | `--statement-timeout-ms <n>` | `0` (off) | best effort (see deviations) |
 | `--max-message-bytes <n>` | `16777216` (16 MiB) | handler-level query/parse size cap (`54000` on excess) |
 | `--copy-chunk-rows <n>` | `100000` | rows per COPY chunk (see COPY commit semantics below) |
-| `--result-memory-limit-bytes <n>` | `0` (off) | rejects a materialised result over the limit with `53200` *after* building it (does not bound memory); `SET esuyo_result_memory_limit` overrides per session |
-| `--query-memory-limit-bytes <n>` | min(1/8 of physical memory, 4 GiB) | per-statement materialisation budget: oversized sorts / GROUP BY / windows / joins fail with `53200` *while* being built; env `ESUYO_QUERY_MEMORY_LIMIT_BYTES`, session `SET esuyo_query_memory_limit` (`0` disables) |
+| `--result-memory-limit-bytes <n>` | `0` (off) | rejects a materialised result over the limit with `53200` *after* building it (does not bound memory); `SET esuyo_result_memory_limit` overrides per session (non-superusers may only lower an operator-set positive limit; raising it or `0` needs a superuser session, else `42501`) |
+| `--query-memory-limit-bytes <n>` | min(1/8 of physical memory, 4 GiB) | per-statement materialisation budget: oversized sorts / GROUP BY / windows / joins fail with `53200` *while* being built; env `ESUYO_QUERY_MEMORY_LIMIT_BYTES`, session `SET esuyo_query_memory_limit` (`0` disables for superuser sessions; non-superusers may only lower an operator-set positive limit, else `42501`) |
 | `--total-memory-limit-bytes <n>` | min(1/4 of physical memory, 4 GiB) | process-wide budget across active statements; env `ESUYO_TOTAL_MEMORY_LIMIT_BYTES`. See `docs/MEMORY.md` |
 | `--log-queries` | off | one stderr line per statement (for capturing real-client SQL, e.g. what `psql -E` sends for a meta-command) |
 | `--metrics-listen <addr\|off>` | `off` | HTTP `/health`/`/ready`/`/metrics` listen address (see `docs/OPERATIONS.md`) |
@@ -81,8 +81,9 @@ answered `N` (no TLS — see deviations).
   `current_schema()`, `current_user`/`session_user`, `pg_backend_pid()`,
   `SELECT 1`, `LISTEN`/`UNLISTEN`/`NOTIFY` (async `NotificationResponse`
   delivery at protocol sync points and while idle; commit-time
-  semantics in `docs/USER-GUIDE.md`). psycopg server-side cursors
-  (`DECLARE`) are rejected with `0A000`.
+  semantics in `docs/USER-GUIDE.md`). `DECLARE`/`FETCH`/`CLOSE` work
+  inside a transaction block (outside one: `25P01`, as in PostgreSQL),
+  so psycopg server-side cursors work.
 - `COPY t [(cols)] FROM STDIN|TO STDOUT`: text, CSV and
   binary formats, both `WITH (FORMAT …, DELIMITER, NULL, QUOTE,
   ESCAPE, HEADER …, ENCODING …)` and old-style `WITH CSV HEADER`
@@ -386,8 +387,8 @@ the fixture set.
 - A zero-row `COPY … TO STDOUT` with header/binary framing can
   report a tag count off by one (pgwire counts the CopyData
   framing messages).
-- **No DECLARE/cursors**: `0A000` (`LISTEN`/`NOTIFY` are supported —
-  see above). Sequence calls
+- **Cursors**: `DECLARE`/`FETCH`/`CLOSE` inside a transaction block
+  (`LISTEN`/`NOTIFY` are supported too — see above). Sequence calls
   (`nextval`/`setval`) in a `FROM`-producing query are also `0A000`;
   `INSERT ... RETURNING` and `DELETE ... RETURNING` are both supported
   (column lists, `*`, expressions and aliases) over the simple and
@@ -430,7 +431,9 @@ the fixture set.
   per-statement token (atomic flag + deadline) that the engine
   checks per partition/chunk (never per row on hot paths) across
   scans, aggregation, SAMPLE BY, ASOF JOIN, window functions,
-  LATEST ON, sorting, joins, and COPY; the blocking thread is
+  LATEST ON, sorting, joins, and COPY, and in Raft mode the leader's
+  wait for its state machine to apply the log before planning a
+  write; the blocking thread is
   awaited until it observes the cancellation, then the client gets
   SQLSTATE `57014` ("canceling statement due to user request" /
   "…statement timeout") and the connection remains usable. The

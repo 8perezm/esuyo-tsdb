@@ -139,6 +139,20 @@ pub(crate) struct DiskUpdateStage {
     pub(crate) typed: Vec<(String, Vec<u32>, ColumnData)>,
 }
 
+/// Bounded dirty-position snapshot of one table's disk overlay,
+/// extracted for the in-block upsert gate (see
+/// [`Engine::explicit_tx_disk_overlay_dirty_current`]).
+pub(crate) struct DiskOverlayDirty {
+    /// Schema version the overlay successors were staged against
+    /// (0 = untracked).
+    pub(crate) schema_version: u64,
+    /// The dirty set could not be bounded exactly; the caller must
+    /// fall back to scan classification.
+    pub(crate) overflow: bool,
+    /// Per-partition dirty physical row positions, sorted/deduped.
+    pub(crate) positions: Vec<(Date, Vec<u32>)>,
+}
+
 type DiskOverlayMap = Arc<std::sync::Mutex<BTreeMap<String, DiskTableOverlay>>>;
 
 thread_local! {
@@ -252,6 +266,12 @@ pub(crate) struct ShadowStmtSnapshot {
     table: String,
     parts: BTreeMap<Date, Vec<MemColumn>>,
     old_bytes: u64,
+    /// Owning session, re-entered before the PK-index rebuild scan in
+    /// [`Engine::restore_shadow_stmt_snapshot`] so the scan resolves
+    /// this session's shadow (the scan's own view install keys off
+    /// the thread-local current session, which is the default id
+    /// when the restore runs outside an entered statement).
+    session_id: u64,
 }
 
 /// One savepoint's snapshot of the staging buffer: per-(table,
@@ -727,9 +747,12 @@ fn tx_dml_validate_unique(
             .iter()
             .map(|row| crate::sql::keyed::encode_key(row, &pk_indexes))
             .collect();
-        handle
-            .pk_index()
-            .check_batch(&keys, handle.name(), &pk_names)?;
+        handle.pk_index().check_batch(
+            &keys,
+            handle.name(),
+            &pk_names,
+            &handle.pk_constraint_name(),
+        )?;
     }
     let disk_rows_needed = full_pk_needed || !unique_defs.is_empty();
     if !disk_rows_needed {
@@ -742,16 +765,16 @@ fn tx_dml_validate_unique(
             HashSet::with_capacity(disk_rows.len() + staged_rows.len());
         for row in &disk_rows {
             if !seen.insert(crate::sql::keyed::encode_key(row, &pk_indexes)) {
-                return Err(crate::sql::keyed::unique_violation(
-                    handle.name(),
+                return Err(crate::sql::keyed::unique_violation_named(
+                    &handle.pk_constraint_name(),
                     &pk_names,
                 ));
             }
         }
         for row in staged_rows {
             if !seen.insert(crate::sql::keyed::encode_key(row, &pk_indexes)) {
-                return Err(crate::sql::keyed::unique_violation(
-                    handle.name(),
+                return Err(crate::sql::keyed::unique_violation_named(
+                    &handle.pk_constraint_name(),
                     &pk_names,
                 ));
             }
@@ -1065,7 +1088,11 @@ impl crate::Engine {
             st.bytes = st.bytes.saturating_add(bytes);
         }
         // Keyed shadow: build the PK index from the shadow's own rows.
+        // Enter the owning session so the rebuild scan's shadow view
+        // resolves this session's shadow (see
+        // `explicit_tx_rollback_to_savepoint`).
         if shadow.is_keyed() {
+            let _session = crate::sql::sequences::enter_session(session_id);
             let _view = install_shadow_map(Some(Arc::clone(&shadows)));
             super::keyed::rebuild_pk_index(self, &shadow);
         }
@@ -1095,6 +1122,7 @@ impl crate::Engine {
             table: key,
             parts,
             old_bytes,
+            session_id,
         })
     }
 
@@ -1103,6 +1131,13 @@ impl crate::Engine {
         if let Some(h) = handle {
             h.replace_mem_partitions(snap.parts.clone());
             if h.is_keyed() {
+                // The rebuild scan installs its own shadow view keyed
+                // by the thread-local current session; without
+                // re-entering the owning session it would scan the
+                // LIVE table and rebuild the shadow's PK index from
+                // committed rows (staged inserts lost, staged deletes
+                // resurrected in the index).
+                let _session = crate::sql::sequences::enter_session(snap.session_id);
                 let _view = install_shadow_map(Some(Arc::clone(&snap.shadows)));
                 super::keyed::rebuild_pk_index(self, &h);
             }
@@ -1230,17 +1265,47 @@ impl crate::Engine {
         };
         // Snapshot logical live counts so a later ROLLBACK can restore the
         // estimate even though non-tx UPDATE/DELETE were applied in place.
-        let mut live_at_begin = BTreeMap::new();
-        {
+        // Collect the handles under the catalog lock, then count WITHOUT
+        // holding it: `row_count_total` takes the per-table publish gate
+        // (read), while an ALTER publish holds that gate (write) across
+        // `swap_table_handle`, which takes the catalog write lock last.
+        // Holding the catalog read across the count inverted that order
+        // (catalog -> publish vs publish -> catalog) and wedged the
+        // engine when a BEGIN raced an ALTER publish.
+        let handles: Vec<(String, std::sync::Arc<crate::sql::catalog::TableHandle>)> = {
             let catalog = self
                 .catalog()
                 .read()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            for (name, handle) in catalog.iter() {
-                if !crate::sql::pg_compat::is_virtual_name(name) {
-                    live_at_begin.insert(name.clone(), handle.row_count_total());
+            catalog
+                .iter()
+                .filter(|(name, _)| !crate::sql::pg_compat::is_virtual_name(name))
+                .map(|(name, handle)| (name.clone(), std::sync::Arc::clone(handle)))
+                .collect()
+        };
+        let mut live_at_begin = BTreeMap::new();
+        for (name, handle) in handles {
+            // A swap racing the count retires the cloned handle, whose
+            // publish-gate reads then fail (count 0). Re-resolve the
+            // live handle by name and recount on it so the recorded
+            // estimate stays the live count; a table dropped in the
+            // race keeps the 0. Bounded: three attempts cover a
+            // retried swap without pinning BEGIN behind repeated DDL.
+            let mut handle = handle;
+            let mut count = 0usize;
+            for _ in 0..3 {
+                if handle.is_retired() {
+                    match self.lookup_table(&name) {
+                        Ok(fresh) => handle = fresh,
+                        Err(_) => break,
+                    }
+                }
+                count = handle.row_count_total();
+                if !handle.is_retired() {
+                    break;
                 }
             }
+            live_at_begin.insert(name, count);
         }
         let mut map = self.explicit_txs_lock();
         let st = map.entry(session_id).or_default();
@@ -1254,6 +1319,7 @@ impl crate::Engine {
             st.live_at_begin = live_at_begin;
         }
         drop(map);
+        self.role_tx_begin(session_id);
         self.notify_hub.tx_begin(session_id);
         self.explicit_tx_any_active.store(true, Ordering::Relaxed);
     }
@@ -1796,6 +1862,7 @@ impl crate::Engine {
                 .collect()
         };
         let disk_snaps = crate::lock(&st.disk).clone();
+        let role_snapshot_name = name.clone();
         st.savepoints.push(SavepointSnapshot {
             name,
             staged_tables,
@@ -1807,6 +1874,8 @@ impl crate::Engine {
             listen_len,
             locks,
         });
+        drop(map);
+        self.role_savepoint_push(session_id, &role_snapshot_name);
         Ok(())
     }
 
@@ -1821,15 +1890,20 @@ impl crate::Engine {
             Some(st) => st,
             None => return Err(Error::InvalidSavepoint(name)),
         };
-        match st.savepoints.iter().rposition(|sp| sp.name == name) {
+        let result = match st.savepoints.iter().rposition(|sp| sp.name == name) {
             // RELEASE destroys the named savepoint and every one
             // established after it (PostgreSQL semantics).
             Some(pos) => {
                 st.savepoints.truncate(pos);
                 Ok(())
             }
-            None => Err(Error::InvalidSavepoint(name)),
+            None => Err(Error::InvalidSavepoint(name.clone())),
+        };
+        drop(map);
+        if result.is_ok() {
+            self.role_savepoint_release(session_id, &name);
         }
+        result
     }
 
     pub(crate) fn explicit_tx_rollback_to_savepoint(
@@ -1904,6 +1978,14 @@ impl crate::Engine {
         let shadows_map = Arc::clone(&st.shadows);
         drop(map);
         if !restored_shadows.is_empty() {
+            // Re-enter the owning session: the rebuild scan installs
+            // its shadow view from the thread-local current session,
+            // which is the default id on the wire session-command
+            // path, so without this the scan reads the LIVE table
+            // and the shadow's PK index is rebuilt from committed
+            // rows — staged inserts invisible to later PK checks,
+            // staged deletes still enforced.
+            let _session = crate::sql::sequences::enter_session(session_id);
             let _view = install_shadow_map(Some(shadows_map));
             for h in &restored_shadows {
                 if h.is_keyed() {
@@ -1920,6 +2002,7 @@ impl crate::Engine {
         self.notify_hub
             .tx_truncate(session_id, notify_len, listen_len);
         self.row_locks.restore_snapshot(session_id, &keep);
+        self.role_savepoint_rollback_to(session_id, &name);
         Ok(())
     }
 
@@ -1931,6 +2014,7 @@ impl crate::Engine {
     /// descriptions are returned so the wire layer can warn exactly
     /// what a ROLLBACK did not undo.
     pub(crate) fn explicit_tx_rollback(&self, session_id: u64) -> Vec<String> {
+        self.role_tx_rollback(session_id);
         let removed = {
             let mut map = self.explicit_txs_lock();
             let removed = map.remove(&session_id);
@@ -2427,7 +2511,9 @@ impl crate::Engine {
                         _delete_guards.push(h.delete_guard(cancel)?);
                     }
                     let _gate = rt.lock_write_gate();
-                    let _barrier = rt.pipeline_barrier_begin(&state)?;
+                    let _barrier = rt.pipeline_barrier_begin_cancellable(&state, &|| {
+                        crate::sql::cancel::check_token(cancel)
+                    })?;
                     // Targeted settle before commit guards (txdml3
                     // deadlock fix, same as the Manual arm): no bg
                     // publish for a touched partition may be in
@@ -2862,9 +2948,15 @@ impl crate::Engine {
                 };
                 self.notify_hub.apply_listen_ops(session_id, &listen_ops);
                 self.publish_notifications(pid, &notifications);
+                self.role_tx_commit(session_id);
                 Ok(rows)
             }
-            Err(e) => Err(e),
+            Err(e) => {
+                // A failed COMMIT ends the block with rollback
+                // semantics for identity too.
+                self.role_tx_rollback(session_id);
+                Err(e)
+            }
         }
     }
 
@@ -3067,22 +3159,103 @@ impl crate::Engine {
             .map_or_else(BTreeMap::new, |t| t.partitions.clone())
     }
 
-    /// Whether the calling session's disk overlay holds any staged
-    /// UPDATE/DELETE for `table`. In-block upsert classification
-    /// consults it: a non-empty overlay can change which live row a
-    /// proposed key matches, so classification must scan the
-    /// overlaid live rows instead of probing the committed index.
-    pub(crate) fn explicit_tx_disk_overlay_nonempty_current(&self, table: &str) -> bool {
+    /// The calling session's staged disk-overlay dirty positions for
+    /// `table`: per-partition physical row positions named by the
+    /// overlay's ABSOLUTE tombstone bitmaps and UPDATE patch
+    /// successors. A superset of the rows this block touched (the
+    /// successors merge any committed predecessor overlay), which is
+    /// the safe direction for the in-block upsert gate that consumes
+    /// it: only a proposed arbiter key whose stored row sits at one
+    /// of these positions can see a different answer through the
+    /// overlay than through the committed pk index (PRIMARY KEY
+    /// columns are immutable, so the key at a position never
+    /// changes). Savepoint snapshots clone the whole overlay map, so
+    /// ROLLBACK TO a savepoint restores exactly the dirty set that
+    /// matches the restored overlay; a publish-first statement
+    /// (DDL/RENAME/…) commits and clears the overlay, so no stale
+    /// dirty set survives it either.
+    ///
+    /// Returns `None` when the session staged nothing for the table.
+    /// `overflow` is set — and the caller must fall back to scan
+    /// classification — when the position count exceeds `limit`
+    /// (counted with multiplicity across patch columns), when a
+    /// tombstone successor is in whole-partition mode (every row
+    /// dirty), or when an UPDATE patch targets a PRIMARY KEY column
+    /// (`pk_columns`): the dirty set is then unbounded or not
+    /// derivable from stored keys, never silently partial.
+    pub(crate) fn explicit_tx_disk_overlay_dirty_current(
+        &self,
+        table: &str,
+        pk_columns: &[String],
+        limit: usize,
+    ) -> Option<DiskOverlayDirty> {
         if !self.explicit_tx_any_active.load(Ordering::Relaxed) {
-            return false;
+            return None;
         }
         let sid = crate::sql::sequences::current_session_id();
         let key = table.to_ascii_lowercase();
         let map = self.explicit_txs_lock();
-        map.get(&sid).is_some_and(|st| {
-            let disk = crate::lock(&st.disk);
-            disk.get(&key)
-                .is_some_and(|e| !e.deleted.is_empty() || !e.updated.is_empty())
+        let st = map.get(&sid)?;
+        let disk = crate::lock(&st.disk);
+        let entry = disk.get(&key)?;
+        if entry.deleted.is_empty() && entry.updated.is_empty() {
+            return None;
+        }
+        let overflow = DiskOverlayDirty {
+            schema_version: entry.schema_version,
+            overflow: true,
+            positions: Vec::new(),
+        };
+        let mut total: usize = 0;
+        let mut by_date: BTreeMap<Date, Vec<u32>> = BTreeMap::new();
+        for (date, d) in &entry.deleted {
+            let state = &d.state;
+            if state.is_whole_mode() {
+                return Some(overflow);
+            }
+            // Absolute successor bitmap: bits at/beyond snapshot_end
+            // are always clear, so a raw popcount is the dirty count.
+            let count: usize = state.bitmap.iter().map(|b| b.count_ones() as usize).sum();
+            total += count;
+            if total > limit {
+                return Some(overflow);
+            }
+            let positions = by_date.entry(*date).or_default();
+            for (byte_idx, byte) in state.bitmap.iter().enumerate() {
+                let mut bits = *byte;
+                while bits != 0 {
+                    let bit = bits.trailing_zeros();
+                    let pos = (byte_idx * 8 + bit as usize) as u32;
+                    if (pos as usize) < state.snapshot_end {
+                        positions.push(pos);
+                    }
+                    bits &= bits - 1;
+                }
+            }
+        }
+        for (date, u) in &entry.updated {
+            for patch in &u.state.patches {
+                if pk_columns.iter().any(|c| c == &patch.name) {
+                    return Some(overflow);
+                }
+                total += patch.positions.len();
+                if total > limit {
+                    return Some(overflow);
+                }
+                by_date
+                    .entry(*date)
+                    .or_default()
+                    .extend(patch.positions.iter().copied());
+            }
+        }
+        for positions in by_date.values_mut() {
+            positions.sort_unstable();
+            positions.dedup();
+        }
+        Some(DiskOverlayDirty {
+            schema_version: entry.schema_version,
+            overflow: false,
+            positions: by_date.into_iter().filter(|(_, p)| !p.is_empty()).collect(),
         })
     }
 
@@ -3642,26 +3815,45 @@ mod tests {
 
         fn sync(
             lstate: &crate::repl::ReplState,
+            rstate: &crate::repl::ReplState,
             replica: &crate::Engine,
             cursor: &mut u64,
             ctx: &str,
         ) {
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
             loop {
-                let target = lstate.last_write_seq();
+                // The real condition is "the replica has applied
+                // every record the leader has written". The leader's
+                // write seq and the WAL tail can briefly disagree
+                // (a write is numbered before its record lands in
+                // the WAL), so take the max of both and retry empty
+                // reads until the deadline instead of failing on a
+                // transiently empty read under load.
+                let wal_last = lstate.wal().map(|w| w.last_seq()).unwrap_or(0);
+                let target = lstate.last_write_seq().max(wal_last);
                 if *cursor >= target {
+                    assert!(
+                        rstate.applied_seq() >= *cursor,
+                        "replica applied_seq {} behind sync cursor {cursor} at {ctx} \
+                         (target={target}, wal_last={wal_last})",
+                        rstate.applied_seq()
+                    );
                     return;
                 }
                 assert!(
                     std::time::Instant::now() < deadline,
-                    "sync deadline exceeded at {ctx} (cursor={cursor}, target={target})"
+                    "sync deadline exceeded at {ctx} (cursor={cursor}, target={target}, \
+                     wal_last={wal_last}, replica_applied={})",
+                    rstate.applied_seq()
                 );
                 let wal = lstate.wal().expect("leader wal");
                 let records = wal.read_from(*cursor, 10_000).expect("read leader wal");
-                assert!(
-                    !records.is_empty() || *cursor >= target,
-                    "no records at cursor {cursor} but target {target} at {ctx}"
-                );
+                if records.is_empty() {
+                    // Record not yet visible in the WAL: bounded
+                    // retry on the same condition, never a bare sleep.
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                    continue;
+                }
                 for rec in &records {
                     replica
                         .apply_log_record(rec)
@@ -3700,7 +3892,7 @@ mod tests {
             let ldir = tempfile::tempdir().expect("leader dir");
             let rdir = tempfile::tempdir().expect("replica dir");
             let (leader, lstate) = repl_engine(ldir.path(), Role::Leader, "leader-txcompress");
-            let (replica, _rstate) = repl_engine(rdir.path(), Role::Replica, "replica-txcompress");
+            let (replica, rstate) = repl_engine(rdir.path(), Role::Replica, "replica-txcompress");
             let mut cursor: u64 = 0;
             let ctx = format!("case {case}");
 
@@ -3712,7 +3904,7 @@ mod tests {
             leader
                 .execute("INSERT INTO maint VALUES ('2026-12-11 10:00:00', 'MSFT', 400.0)")
                 .expect("seed MSFT");
-            sync(&lstate, &replica, &mut cursor, &ctx);
+            sync(&lstate, &rstate, &replica, &mut cursor, &ctx);
 
             // Phase 1: staged-INSERT preintern site.
             let staged_sym = format!("AAPL{case}");
@@ -3738,7 +3930,7 @@ mod tests {
                 )
                 .expect("B racing insert");
             leader.explicit_tx_commit(A, None).expect("commit A");
-            sync(&lstate, &replica, &mut cursor, &ctx);
+            sync(&lstate, &rstate, &replica, &mut cursor, &ctx);
 
             // Phase 2: explicit-tx UPDATE staging site.
             let upd_sym = format!("TXUPD{case}");
@@ -3759,7 +3951,7 @@ mod tests {
                 )
                 .expect("B racing insert 2");
             leader.explicit_tx_commit(A, None).expect("commit A2");
-            sync(&lstate, &replica, &mut cursor, &ctx);
+            sync(&lstate, &rstate, &replica, &mut cursor, &ctx);
 
             // Phase 3: SEAL + VACUUM + COMPRESS over every raced
             // symbol; a diverged dictionary fences the replica here.
@@ -3780,12 +3972,33 @@ mod tests {
             leader
                 .execute("COMPRESS TABLE maint FOR DATE '2026-12-11'")
                 .expect("compress");
-            sync(&lstate, &replica, &mut cursor, &ctx);
+            sync(&lstate, &rstate, &replica, &mut cursor, &ctx);
 
+            // Bounded wait on the real condition (replica contents
+            // equal leader contents): applied rows become visible
+            // through the replica's publish path, which can lag the
+            // apply under suite load. The final assert_eq below is
+            // unchanged in strength — still exact equality — and its
+            // message dumps both sides plus seq state so a genuine
+            // divergence is diagnosable from the failure alone.
+            let converge_deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+            loop {
+                if sym_counts(&leader, "maint") == sym_counts(&replica, "maint") {
+                    break;
+                }
+                if std::time::Instant::now() >= converge_deadline {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(250));
+            }
             assert_eq!(
                 sym_counts(&leader, "maint"),
                 sym_counts(&replica, "maint"),
-                "leader/replica contents must converge in case {case}"
+                "leader/replica contents must converge in case {case} \
+                 (cursor={cursor}, target={}, wal_last={}, replica_applied={})",
+                lstate.last_write_seq(),
+                lstate.wal().map(|w| w.last_seq()).unwrap_or(0),
+                rstate.applied_seq()
             );
             assert_eq!(
                 count(&leader, "maint"),
@@ -3795,6 +4008,235 @@ mod tests {
         }
         eprintln!(
             "compress_after_explicit_tx_new_symbols: {cases} cases examined, all applied cleanly"
+        );
+    }
+
+    /// Regression: a background-seal publish landing inside the
+    /// stable-count window of `reconcile_auto_sealed_visible` must
+    /// not reset the older partition's visible watermark. The
+    /// publish flips `CURRENT` and deletes the superseded
+    /// generation's files without holding the table lock; a count
+    /// that resolved the old generation and stats it after the
+    /// delete reads 0 for a healthy partition, and reconciling to
+    /// that 0 hides its rows permanently while `applied_seq`
+    /// matches the leader. The seal job parks before publish
+    /// (bg-seal pause 3, replica root) and the counting thread
+    /// parks inside the count window (catalog live-count pause),
+    /// so the interleaving is exact, not load-dependent.
+    #[test]
+    fn reconcile_visible_survives_seal_publish_inside_count_window() {
+        use crate::repl::state::Role;
+        use std::sync::Arc as StdArc;
+        use std::time::{Duration, Instant};
+
+        struct PauseGuard;
+        impl Drop for PauseGuard {
+            fn drop(&mut self) {
+                crate::bg_seal::release_pause();
+                crate::sql::catalog::release_live_count_pause();
+            }
+        }
+
+        fn repl_engine(
+            root: &std::path::Path,
+            role: Role,
+            node: &str,
+        ) -> (StdArc<crate::Engine>, StdArc<crate::repl::ReplState>) {
+            let rcfg = crate::repl::ReplConfig {
+                node_id: node.to_string(),
+                initial_role: Some(role),
+                ..Default::default()
+            };
+            let state = crate::repl::ReplState::new(root.to_path_buf(), rcfg).expect("repl state");
+            if role == Role::Leader {
+                let _ = state.set_role(Role::Leader);
+            }
+            let opts = crate::EngineOptions {
+                replication: Some(StdArc::clone(&state)),
+                ..Default::default()
+            };
+            let engine = crate::Engine::open_with_options(root, opts).expect("open repl engine");
+            (StdArc::new(engine), state)
+        }
+
+        fn sync_to(
+            lstate: &crate::repl::ReplState,
+            replica: &crate::Engine,
+            cursor: &mut u64,
+            target: u64,
+        ) {
+            let deadline = Instant::now() + Duration::from_secs(60);
+            while *cursor < target {
+                assert!(
+                    Instant::now() < deadline,
+                    "sync deadline exceeded (cursor={cursor}, target={target})"
+                );
+                let wal = lstate.wal().expect("leader wal");
+                let records = wal.read_from(*cursor, 10_000).expect("read leader wal");
+                if records.is_empty() {
+                    std::thread::sleep(Duration::from_millis(2));
+                    continue;
+                }
+                for rec in &records {
+                    replica
+                        .apply_log_record(rec)
+                        .unwrap_or_else(|e| panic!("replica apply seq {}: {e}", rec.seq));
+                    *cursor = rec.seq;
+                }
+            }
+        }
+
+        fn sym_counts(engine: &crate::Engine, table: &str) -> Vec<(String, i64)> {
+            let rs = match engine
+                .execute(&format!(
+                    "SELECT sym, COUNT(*) FROM {table} GROUP BY sym ORDER BY sym"
+                ))
+                .expect("sym counts")
+            {
+                crate::QueryResult::Rows(rs) => rs,
+                other => panic!("unexpected result {other:?}"),
+            };
+            rs.rows()
+                .iter()
+                .map(|r| match (&r[0], &r[1]) {
+                    (crate::Value::Text(s), crate::Value::Long(n)) => (s.clone(), *n),
+                    other => panic!("unexpected count row {other:?}"),
+                })
+                .collect()
+        }
+
+        let ldir = tempfile::tempdir().expect("leader dir");
+        let rdir = tempfile::tempdir().expect("replica dir");
+        let (leader, lstate) = repl_engine(ldir.path(), Role::Leader, "leader-countwindow");
+        let (replica, _rstate) = repl_engine(rdir.path(), Role::Replica, "replica-countwindow");
+        let mut cursor: u64 = 0;
+
+        leader
+            .execute("CREATE TABLE maint (ts TIMESTAMP, sym SYMBOL, px DOUBLE) CLUSTER BY (sym)")
+            .expect("create maint");
+        // Five rows on 2026-12-11; the visible watermark there is 5.
+        for (minute, sym) in [
+            ("10:00:00", "MSFT"),
+            ("10:01:00", "MSFT"),
+            ("10:02:00", "ZZNEW1"),
+            ("10:03:00", "ZZNEW2"),
+            ("10:04:00", "MSFT"),
+        ] {
+            leader
+                .execute(&format!(
+                    "INSERT INTO maint VALUES ('2026-12-11 {minute}', '{sym}', 100.0)"
+                ))
+                .expect("seed row");
+        }
+        sync_to(&lstate, &replica, &mut cursor, lstate.last_write_seq());
+
+        // The newer-dated insert logs an auto-seal of 2026-12-11
+        // ahead of its own Append; applying that Seal schedules the
+        // replica's background seal, and applying the Append runs
+        // the reconcile sweep over 2026-12-11.
+        leader
+            .execute("INSERT INTO maint VALUES ('2026-12-12 10:00:00', 'MSFT', 101.0)")
+            .expect("newer-date insert");
+        let target = lstate.last_write_seq();
+
+        let part_root = rdir.path().join("2026.12.11").join("maint");
+        let _guard = PauseGuard;
+        crate::bg_seal::set_pause_for_root(3, Some(&part_root));
+        crate::sql::catalog::arm_live_count_pause(&part_root);
+
+        let replica_applier = StdArc::clone(&replica);
+        let lstate_applier = StdArc::clone(&lstate);
+        let seed_cursor = cursor;
+        let applier = std::thread::spawn(move || {
+            let mut cur = seed_cursor;
+            let deadline = Instant::now() + Duration::from_secs(60);
+            while cur < target {
+                assert!(
+                    Instant::now() < deadline,
+                    "applier deadline exceeded (cursor={cur}, target={target})"
+                );
+                let wal = lstate_applier.wal().expect("leader wal");
+                let records = wal.read_from(cur, 10_000).expect("read leader wal");
+                if records.is_empty() {
+                    std::thread::sleep(Duration::from_millis(2));
+                    continue;
+                }
+                for rec in &records {
+                    if rec.seq > target {
+                        break;
+                    }
+                    replica_applier
+                        .apply_log_record(rec)
+                        .unwrap_or_else(|e| panic!("replica apply seq {}: {e}", rec.seq));
+                    cur = rec.seq;
+                }
+            }
+            cur
+        });
+
+        assert!(
+            crate::sql::catalog::wait_live_count_pause(Duration::from_secs(20)),
+            "reconcile never parked inside the stable-count window"
+        );
+        assert!(
+            crate::bg_seal::wait_pause(3, Duration::from_secs(20)),
+            "replica seal job never parked before publish"
+        );
+
+        // Publish while the counter holds its pre-flip resolution:
+        // CURRENT flips and the old generation's files are deleted.
+        crate::bg_seal::release_pause();
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let mut flipped = false;
+        while Instant::now() < deadline {
+            let resolved = crate::partition::resolve_storage_dir(&part_root);
+            let old_gone = !part_root.join("sym").exists();
+            if resolved != part_root && old_gone {
+                flipped = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert!(
+            flipped,
+            "seal publish never flipped the generation and removed the old files"
+        );
+
+        crate::sql::catalog::release_live_count_pause();
+        let applied = applier.join().expect("applier thread panicked");
+        assert_eq!(applied, target, "applier must land every record");
+        cursor = applied;
+
+        // The watermark the publish raced must not reset to 0.
+        let handle = replica.lookup_table("maint").expect("replica maint");
+        let vis = handle.visible_map_snapshot();
+        let d11 = crate::types::Date::parse("2026.12.11").expect("date");
+        assert_eq!(
+            vis.get(&d11),
+            Some(&5),
+            "visible watermark for 2026-12-11 must survive a seal publish inside the count window"
+        );
+
+        // Convergence under the follow-on maintenance records.
+        leader
+            .execute("SEAL TABLE maint FOR DATE '2026-12-11'")
+            .expect("seal");
+        leader
+            .execute("VACUUM TABLE maint FOR DATE '2026-12-11'")
+            .expect("vacuum");
+        leader
+            .execute("COMPRESS TABLE maint FOR DATE '2026-12-11'")
+            .expect("compress");
+        sync_to(&lstate, &replica, &mut cursor, lstate.last_write_seq());
+        assert_eq!(
+            sym_counts(&leader, "maint"),
+            sym_counts(&replica, "maint"),
+            "leader/replica contents must converge"
+        );
+        assert_eq!(
+            count(&leader, "maint"),
+            count(&replica, "maint"),
+            "row counts must converge"
         );
     }
 
@@ -4743,6 +5185,79 @@ mod tests {
         );
     }
 
+    /// Live-count semantics under a racing ALTER swap: BEGIN clones
+    /// the handles, drops the catalog guard, then counts. If the
+    /// ALTER publish (paused at its gate via the schema_alter hook)
+    /// swaps and retires the cloned handle while the count waits on
+    /// the publish gate, the recorded count must come from the live
+    /// handle — not 0 read off the retired clone (`live_at_begin`
+    /// feeds ROLLBACK's `n_live_tup` correction). N/A deadlock-wise:
+    /// catalog stays free throughout (asserted by the schema_alter
+    /// BEGIN race test); this test pins the count value.
+    #[test]
+    fn begin_live_count_survives_concurrent_alter_swap() {
+        use std::sync::Arc;
+
+        let _serialize = crate::lock(&crate::schema_alter::ALTER_PUBLISH_PAUSE_TEST_LOCK);
+        let dir = tempfile::tempdir().expect("tx dir");
+        let engine = Arc::new(crate::Engine::open(dir.path()).expect("open"));
+        engine
+            .execute("CREATE TABLE tb (ts TIMESTAMP, n LONG)")
+            .expect("create");
+        engine
+            .execute("INSERT INTO tb VALUES ('2026-12-11 10:00:00', 1), ('2026-12-11 11:00:00', 2)")
+            .expect("insert");
+
+        crate::schema_alter::arm_alter_publish_pause_for("tb");
+        let alter_engine = Arc::clone(&engine);
+        let (alter_tx, alter_rx) = std::sync::mpsc::channel();
+        let alter_thread = std::thread::spawn(move || {
+            let r = alter_engine.execute("ALTER TABLE tb ADD COLUMN c LONG");
+            let _ = alter_tx.send(r.map(|_| ()));
+        });
+        let waited = std::time::Instant::now();
+        while !crate::schema_alter::alter_publish_pause_reached() {
+            assert!(
+                waited.elapsed() < std::time::Duration::from_secs(20),
+                "ALTER publish pause never reached"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+
+        const S: u64 = 424_243;
+        let begin_engine = Arc::clone(&engine);
+        let (begin_tx, begin_rx) = std::sync::mpsc::channel();
+        let begin_thread = std::thread::spawn(move || {
+            begin_engine.explicit_tx_begin(S);
+            let _ = begin_tx.send(());
+        });
+        // Let BEGIN clone + reach the publish-gate wait in its count.
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        crate::schema_alter::release_alter_publish_pause();
+        alter_rx
+            .recv_timeout(std::time::Duration::from_secs(20))
+            .expect("ALTER deadlocked against BEGIN")
+            .expect("alter ok");
+        begin_rx
+            .recv_timeout(std::time::Duration::from_secs(20))
+            .expect("BEGIN deadlocked against ALTER");
+        let _ = alter_thread.join();
+        let _ = begin_thread.join();
+
+        let recorded = {
+            let map = engine.explicit_txs_lock();
+            map.get(&S)
+                .and_then(|st| st.live_at_begin.get("tb").copied())
+        };
+        eprintln!("begin_live_count: live_at_begin[tb]={recorded:?} (expect Some(2))");
+        assert_eq!(
+            recorded,
+            Some(2),
+            "BEGIN live count must come from the live handle after the swap, not 0 off the retired clone"
+        );
+        engine.explicit_tx_rollback(S);
+    }
+
     /// Batched ON CONFLICT DO UPDATE (more conflicts than the
     /// batch threshold) inside an explicit-tx block on a standalone
     /// engine: the staged patches are visible in-block and vanish
@@ -4959,6 +5474,244 @@ mod tests {
             other => panic!("unexpected {other:?}"),
         };
         assert_eq!(rows, vec![vec![Some("NEWMEM".to_string())]]);
+    }
+
+    // --- In-memory shadow PK index vs savepoint rollback ---
+    //
+    // Rolling back to a savepoint restores the shadow partitions and
+    // rebuilds the shadow's PK index. The rebuild scan must read the
+    // restored SHADOW rows; rebuilding from the live table instead
+    // resurrects staged deletes in the index and drops staged
+    // inserts from it, so a later plain INSERT / ON CONFLICT in the
+    // same block wrongly refuses a freed key, or accepts/wrongly
+    // inserts a duplicate of a staged key (N>=4 interleavings).
+
+    fn mem_pk_engine() -> crate::Engine {
+        let e = crate::Engine::in_memory();
+        e.execute("CREATE TABLE t (id LONG PRIMARY KEY, v LONG)")
+            .expect("create t");
+        e.execute("INSERT INTO t VALUES (1, 10), (2, 20), (3, 30)")
+            .expect("seed t");
+        e
+    }
+
+    fn mem_rows(e: &crate::Engine, sql: &str) -> Vec<Vec<Option<String>>> {
+        select_text(e, sql)
+    }
+
+    /// DELETE, savepoint, rolled-back insert, then plain INSERT of
+    /// the deleted key must succeed (the rollback-to rebuild must
+    /// not resurrect the staged delete in the PK index).
+    #[test]
+    fn mem_pk_delete_reinsert_after_savepoint_rollback() {
+        let e = mem_pk_engine();
+        const A: u64 = 9401;
+        e.explicit_tx_begin(A);
+        e.explicit_tx_savepoint(A, "sp0").expect("sp0");
+        e.execute_in_session("DELETE FROM t WHERE id = 1", A)
+            .expect("delete 1");
+        e.explicit_tx_savepoint(A, "sp1").expect("sp1");
+        e.execute_in_session("INSERT INTO t VALUES (50, 500)", A)
+            .expect("insert 50");
+        e.explicit_tx_rollback_to_savepoint(A, "sp1")
+            .expect("rollback to sp1");
+        e.execute_in_session("INSERT INTO t VALUES (1, 999)", A)
+            .expect("re-insert of staged-deleted key after rollback-to");
+        e.explicit_tx_commit(A, None).expect("commit");
+        assert_eq!(
+            mem_rows(&e, "SELECT id, v FROM t ORDER BY id"),
+            vec![
+                vec![Some("1".into()), Some("999".into())],
+                vec![Some("2".into()), Some("20".into())],
+                vec![Some("3".into()), Some("30".into())],
+            ],
+            "committed contents (N=1 interleaving)"
+        );
+        assert_eq!(
+            mem_rows(&e, "SELECT id FROM t GROUP BY id HAVING count(*) > 1"),
+            Vec::<Vec<Option<String>>>::new(),
+            "no duplicate PK after commit"
+        );
+    }
+
+    /// INSERT, savepoint, DELETE, rollback-to: the restored staged
+    /// insert must be enforced again by a later plain INSERT and
+    /// skipped by DO NOTHING (the rollback-to rebuild must not drop
+    /// the staged insert from the PK index).
+    #[test]
+    fn mem_pk_staged_insert_enforced_after_savepoint_rollback() {
+        let e = mem_pk_engine();
+        const A: u64 = 9402;
+        e.explicit_tx_begin(A);
+        e.execute_in_session("INSERT INTO t VALUES (9, 90)", A)
+            .expect("insert 9");
+        e.explicit_tx_savepoint(A, "sp1").expect("sp1");
+        e.execute_in_session("DELETE FROM t WHERE id = 9", A)
+            .expect("delete 9");
+        e.explicit_tx_rollback_to_savepoint(A, "sp1")
+            .expect("rollback to sp1");
+        let err = e
+            .execute_in_session("INSERT INTO t VALUES (9, 91)", A)
+            .expect_err("duplicate of restored staged insert must fail");
+        assert!(
+            matches!(err, Error::UniqueViolation(_)),
+            "expected UniqueViolation (23505) at statement, got {err:?}"
+        );
+        e.explicit_tx_rollback_to_savepoint(A, "sp1")
+            .expect("rollback to sp1 clears the aborted statement");
+        let r = e
+            .execute_in_session(
+                "INSERT INTO t VALUES (9, 92) ON CONFLICT (id) DO NOTHING",
+                A,
+            )
+            .expect("DO NOTHING on restored staged insert");
+        match r {
+            crate::QueryResult::Command { rows_affected, .. } => {
+                assert_eq!(rows_affected, 0, "DO NOTHING must skip the staged key")
+            }
+            other => panic!("unexpected result {other:?}"),
+        }
+        e.explicit_tx_commit(A, None).expect("commit");
+        assert_eq!(
+            mem_rows(&e, "SELECT id, v FROM t ORDER BY id"),
+            vec![
+                vec![Some("1".into()), Some("10".into())],
+                vec![Some("2".into()), Some("20".into())],
+                vec![Some("3".into()), Some("30".into())],
+                vec![Some("9".into()), Some("90".into())],
+            ],
+            "one staged row survives, no duplicate (N=1 interleaving)"
+        );
+    }
+
+    /// Composite PK: a key inserted by an earlier upsert in the block
+    /// must be seen by a later DO NOTHING after a savepoint rollback.
+    #[test]
+    fn mem_composite_pk_upsert_seen_after_savepoint_rollback() {
+        let e = crate::Engine::in_memory();
+        e.execute("CREATE TABLE t (a LONG, b LONG, v LONG, PRIMARY KEY (a, b))")
+            .expect("create t");
+        e.execute("INSERT INTO t VALUES (1, 1, 10), (2, 2, 20)")
+            .expect("seed t");
+        const A: u64 = 9403;
+        e.explicit_tx_begin(A);
+        e.execute_in_session(
+            "INSERT INTO t VALUES (9, 9, 90) ON CONFLICT (a, b) DO UPDATE SET v = EXCLUDED.v",
+            A,
+        )
+        .expect("upsert inserts (9,9)");
+        e.explicit_tx_savepoint(A, "sp1").expect("sp1");
+        e.execute_in_session("INSERT INTO t VALUES (10, 10, 100)", A)
+            .expect("insert (10,10)");
+        e.explicit_tx_rollback_to_savepoint(A, "sp1")
+            .expect("rollback to sp1");
+        let r = e
+            .execute_in_session(
+                "INSERT INTO t VALUES (9, 9, 91) ON CONFLICT (a, b) DO NOTHING",
+                A,
+            )
+            .expect("DO NOTHING on staged upsert key");
+        match r {
+            crate::QueryResult::Command { rows_affected, .. } => {
+                assert_eq!(rows_affected, 0, "DO NOTHING must skip (9,9)")
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+        let r = e
+            .execute_in_session(
+                "INSERT INTO t VALUES (9, 9, 92) ON CONFLICT (a, b) DO UPDATE SET v = EXCLUDED.v",
+                A,
+            )
+            .expect("DO UPDATE on staged upsert key");
+        match r {
+            crate::QueryResult::Command { rows_affected, .. } => {
+                assert_eq!(rows_affected, 1, "DO UPDATE must update (9,9)")
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+        e.explicit_tx_commit(A, None).expect("commit");
+        assert_eq!(
+            mem_rows(&e, "SELECT a, b, v FROM t ORDER BY a, b"),
+            vec![
+                vec![Some("1".into()), Some("1".into()), Some("10".into())],
+                vec![Some("2".into()), Some("2".into()), Some("20".into())],
+                vec![Some("9".into()), Some("9".into()), Some("92".into())],
+            ],
+            "no duplicate composite PK, (10,10) rolled back (N=1 interleaving)"
+        );
+    }
+
+    /// A failed statement restores the shadow snapshot (statement
+    /// abort) and rebuilds its PK index; the restored staged insert
+    /// must stay enforced after a following rollback-to.
+    #[test]
+    fn mem_pk_abort_restore_keeps_staged_insert_enforced() {
+        let e = mem_pk_engine();
+        const A: u64 = 9404;
+        e.explicit_tx_begin(A);
+        e.execute_in_session("INSERT INTO t VALUES (9, 90)", A)
+            .expect("insert 9");
+        e.explicit_tx_savepoint(A, "sp0").expect("sp0");
+        let err = e
+            .execute_in_session("INSERT INTO t VALUES (9, 91)", A)
+            .expect_err("duplicate staged insert must fail");
+        assert!(
+            matches!(err, Error::UniqueViolation(_)),
+            "expected UniqueViolation (23505), got {err:?}"
+        );
+        e.explicit_tx_rollback_to_savepoint(A, "sp0")
+            .expect("rollback to sp0");
+        let r = e
+            .execute_in_session(
+                "INSERT INTO t VALUES (9, 92) ON CONFLICT (id) DO NOTHING",
+                A,
+            )
+            .expect("DO NOTHING after abort-restore + rollback-to");
+        match r {
+            crate::QueryResult::Command { rows_affected, .. } => {
+                assert_eq!(rows_affected, 0, "staged key 9 must still be taken")
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+        e.explicit_tx_commit(A, None).expect("commit");
+        assert_eq!(
+            mem_rows(&e, "SELECT id FROM t GROUP BY id HAVING count(*) > 1"),
+            Vec::<Vec<Option<String>>>::new(),
+            "no duplicate PK after commit (N=1 interleaving)"
+        );
+    }
+
+    /// Secondary UNIQUE on a shadow table: delete-then-reinsert of
+    /// the unique code inside a block, across a savepoint rollback.
+    #[test]
+    fn mem_secondary_unique_after_savepoint_rollback() {
+        let e = crate::Engine::in_memory();
+        e.execute("CREATE TABLE t (id LONG PRIMARY KEY, code LONG, v LONG)")
+            .expect("create t");
+        e.execute("CREATE UNIQUE INDEX t_code_uq ON t (code)")
+            .expect("unique index");
+        e.execute("INSERT INTO t VALUES (1, 10, 100), (2, 20, 200)")
+            .expect("seed t");
+        const A: u64 = 9405;
+        e.explicit_tx_begin(A);
+        e.execute_in_session("DELETE FROM t WHERE code = 10", A)
+            .expect("delete code 10");
+        e.explicit_tx_savepoint(A, "sp1").expect("sp1");
+        e.execute_in_session("INSERT INTO t VALUES (9, 99, 900)", A)
+            .expect("insert code 99");
+        e.explicit_tx_rollback_to_savepoint(A, "sp1")
+            .expect("rollback to sp1");
+        e.execute_in_session("INSERT INTO t VALUES (9, 10, 999)", A)
+            .expect("re-insert of staged-deleted code after rollback-to");
+        e.explicit_tx_commit(A, None).expect("commit");
+        assert_eq!(
+            mem_rows(&e, "SELECT id, code, v FROM t ORDER BY id"),
+            vec![
+                vec![Some("2".into()), Some("20".into()), Some("200".into())],
+                vec![Some("9".into()), Some("10".into()), Some("999".into())],
+            ],
+            "committed contents (N=1 interleaving)"
+        );
     }
 
     // --- Issue #125: the INSERT half of an in-block keyed upsert
@@ -5222,6 +5975,457 @@ mod tests {
             "in-block single-key upsert on a {N}-row keyed table took {best:?} \
              (best of {reps}); a full-table scan classification costs far more \
              (autocommit best {auto_best:?})"
+        );
+    }
+
+    #[test]
+    fn keyed_upsert_after_delete_update_other_and_same_key_disk() {
+        fn exp(rows: &[(i64, i64)]) -> Vec<Vec<Option<String>>> {
+            rows.iter()
+                .map(|(a, b)| vec![Some(a.to_string()), Some(b.to_string())])
+                .collect()
+        }
+        let (_d, e) = disk_keyed_engine();
+        let mut cases = 0usize;
+        let seed = |e: &crate::Engine| {
+            e.execute("DROP TABLE IF EXISTS t").expect("drop");
+            e.execute("CREATE TABLE t(id LONG PRIMARY KEY, v LONG)")
+                .expect("create");
+            e.execute("INSERT INTO t VALUES (1, 10), (2, 20), (3, 30), (4, 40)")
+                .expect("seed");
+        };
+        // DELETE of another key, then DO UPDATE upsert of a live key.
+        seed(&e);
+        e.explicit_tx_begin(9790);
+        e.execute_in_session("DELETE FROM t WHERE id = 2", 9790)
+            .expect("delete other");
+        e.execute_in_session(
+            "INSERT INTO t VALUES (1, 111) ON CONFLICT (id) DO UPDATE SET v = EXCLUDED.v",
+            9790,
+        )
+        .expect("upsert after delete-other");
+        e.explicit_tx_commit(9790, None).expect("commit");
+        assert_eq!(
+            select_text(&e, "SELECT id, v FROM t ORDER BY id"),
+            exp(&[(1, 111), (3, 30), (4, 40)]),
+            "delete-other then upsert (N=1 case)"
+        );
+        cases += 1;
+        // DELETE of the SAME key, then DO UPDATE: the row is a fresh
+        // insert, not an update of the tombstoned row.
+        seed(&e);
+        e.explicit_tx_begin(9791);
+        e.execute_in_session("DELETE FROM t WHERE id = 3", 9791)
+            .expect("delete same");
+        e.execute_in_session(
+            "INSERT INTO t VALUES (3, 333) ON CONFLICT (id) DO UPDATE SET v = EXCLUDED.v",
+            9791,
+        )
+        .expect("upsert after delete-same");
+        assert_eq!(
+            rows_text_in(&e, 9791, "SELECT id, v FROM t ORDER BY id"),
+            exp(&[(1, 10), (2, 20), (3, 333), (4, 40)]),
+            "delete-same then upsert inside view (N=1 case)"
+        );
+        e.explicit_tx_rollback(9791);
+        assert_eq!(
+            select_text(&e, "SELECT id, v FROM t ORDER BY id"),
+            exp(&[(1, 10), (2, 20), (3, 30), (4, 40)]),
+            "delete-same then upsert rolled back (N=1 case)"
+        );
+        cases += 1;
+        // DELETE of the same key, then DO NOTHING: must INSERT, not skip.
+        seed(&e);
+        e.explicit_tx_begin(9792);
+        e.execute_in_session("DELETE FROM t WHERE id = 3", 9792)
+            .expect("delete same");
+        e.execute_in_session(
+            "INSERT INTO t VALUES (3, 333) ON CONFLICT (id) DO NOTHING",
+            9792,
+        )
+        .expect("do-nothing upsert after delete-same");
+        e.explicit_tx_commit(9792, None).expect("commit");
+        assert_eq!(
+            select_text(&e, "SELECT id, v FROM t ORDER BY id"),
+            exp(&[(1, 10), (2, 20), (3, 333), (4, 40)]),
+            "delete-same then DO NOTHING must insert (N=1 case)"
+        );
+        cases += 1;
+        // UPDATE of another key, then upsert: the other row's patched
+        // value stays visible, the upserted row updates normally.
+        seed(&e);
+        e.explicit_tx_begin(9793);
+        e.execute_in_session("UPDATE t SET v = 2000 WHERE id = 2", 9793)
+            .expect("update other");
+        e.execute_in_session(
+            "INSERT INTO t VALUES (1, 111) ON CONFLICT (id) DO UPDATE SET v = EXCLUDED.v",
+            9793,
+        )
+        .expect("upsert after update-other");
+        e.explicit_tx_commit(9793, None).expect("commit");
+        assert_eq!(
+            select_text(&e, "SELECT id, v FROM t ORDER BY id"),
+            exp(&[(1, 111), (2, 2000), (3, 30), (4, 40)]),
+            "update-other then upsert (N=1 case)"
+        );
+        cases += 1;
+        // UPDATE of the SAME key, then DO UPDATE upsert.
+        seed(&e);
+        e.explicit_tx_begin(9794);
+        e.execute_in_session("UPDATE t SET v = 555 WHERE id = 1", 9794)
+            .expect("update same");
+        e.execute_in_session(
+            "INSERT INTO t VALUES (1, 999) ON CONFLICT (id) DO UPDATE SET v = EXCLUDED.v",
+            9794,
+        )
+        .expect("upsert after update-same");
+        e.explicit_tx_commit(9794, None).expect("commit");
+        assert_eq!(
+            select_text(&e, "SELECT id, v FROM t ORDER BY id"),
+            exp(&[(1, 999), (2, 20), (3, 30), (4, 40)]),
+            "update-same then upsert (N=1 case)"
+        );
+        cases += 1;
+        // UPDATE of the same key, then DO NOTHING: row exists, skip.
+        seed(&e);
+        e.explicit_tx_begin(9795);
+        e.execute_in_session("UPDATE t SET v = 555 WHERE id = 1", 9795)
+            .expect("update same");
+        e.execute_in_session(
+            "INSERT INTO t VALUES (1, 999) ON CONFLICT (id) DO NOTHING",
+            9795,
+        )
+        .expect("do-nothing after update-same");
+        e.explicit_tx_commit(9795, None).expect("commit");
+        assert_eq!(
+            select_text(&e, "SELECT id, v FROM t ORDER BY id"),
+            exp(&[(1, 555), (2, 20), (3, 30), (4, 40)]),
+            "update-same then DO NOTHING must skip (N=1 case)"
+        );
+        cases += 1;
+        // ROLLBACK TO SAVEPOINT of the DELETE, then DO NOTHING upsert
+        // of that key: the row is back, so the upsert must skip.
+        seed(&e);
+        e.explicit_tx_begin(9796);
+        e.explicit_tx_savepoint(9796, "s1").expect("savepoint");
+        e.execute_in_session("DELETE FROM t WHERE id = 1", 9796)
+            .expect("delete");
+        e.explicit_tx_rollback_to_savepoint(9796, "s1")
+            .expect("rollback to savepoint");
+        e.execute_in_session(
+            "INSERT INTO t VALUES (1, 999) ON CONFLICT (id) DO NOTHING",
+            9796,
+        )
+        .expect("upsert after rollback-to");
+        e.explicit_tx_commit(9796, None).expect("commit");
+        assert_eq!(
+            select_text(&e, "SELECT id, v FROM t ORDER BY id"),
+            exp(&[(1, 10), (2, 20), (3, 30), (4, 40)]),
+            "rollback-to-savepoint of delete then DO NOTHING (N=1 case)"
+        );
+        cases += 1;
+        // Nested savepoints: inner rollback restores id=3 only; id=2
+        // stays deleted.
+        seed(&e);
+        e.explicit_tx_begin(9797);
+        e.explicit_tx_savepoint(9797, "a").expect("sp a");
+        e.execute_in_session("DELETE FROM t WHERE id = 2", 9797)
+            .expect("delete 2");
+        e.explicit_tx_savepoint(9797, "b").expect("sp b");
+        e.execute_in_session("DELETE FROM t WHERE id = 3", 9797)
+            .expect("delete 3");
+        e.explicit_tx_rollback_to_savepoint(9797, "b")
+            .expect("rollback to b");
+        e.execute_in_session(
+            "INSERT INTO t VALUES (3, 999) ON CONFLICT (id) DO NOTHING",
+            9797,
+        )
+        .expect("do-nothing on restored key");
+        e.execute_in_session(
+            "INSERT INTO t VALUES (2, 222) ON CONFLICT (id) DO UPDATE SET v = EXCLUDED.v",
+            9797,
+        )
+        .expect("upsert on still-deleted key");
+        e.explicit_tx_commit(9797, None).expect("commit");
+        assert_eq!(
+            select_text(&e, "SELECT id, v FROM t ORDER BY id"),
+            exp(&[(1, 10), (2, 222), (3, 30), (4, 40)]),
+            "nested savepoints then upserts (N=1 case)"
+        );
+        cases += 1;
+        // Batched upsert above the conflict threshold, with an
+        // earlier DELETE of another key in the same block.
+        e.execute("DROP TABLE IF EXISTS t").expect("drop");
+        e.execute("CREATE TABLE t(id LONG PRIMARY KEY, v LONG)")
+            .expect("create");
+        let mut vals = String::new();
+        for i in 1..=40 {
+            if i > 1 {
+                vals.push_str(", ");
+            }
+            vals.push_str(&format!("({i}, {})", i * 10));
+        }
+        e.execute(&format!("INSERT INTO t VALUES {vals}"))
+            .expect("seed 40");
+        e.explicit_tx_begin(9798);
+        e.execute_in_session("DELETE FROM t WHERE id = 40", 9798)
+            .expect("delete other");
+        let mut up = String::new();
+        for i in 1..=17 {
+            if i > 1 {
+                up.push_str(", ");
+            }
+            up.push_str(&format!("({i}, {})", 100 + i));
+        }
+        up.push_str(", (41, 410)");
+        e.execute_in_session(
+            &format!("INSERT INTO t VALUES {up} ON CONFLICT (id) DO UPDATE SET v = EXCLUDED.v"),
+            9798,
+        )
+        .expect("batched upsert after delete-other");
+        e.explicit_tx_commit(9798, None).expect("commit");
+        let mut want: Vec<(i64, i64)> = (1..=17).map(|i| (i, 100 + i)).collect();
+        want.extend((18..=39).map(|i| (i, i * 10)));
+        want.push((41, 410));
+        assert_eq!(
+            select_text(&e, "SELECT id, v FROM t ORDER BY id"),
+            exp(&want),
+            "batched (>16 conflicts) upsert after delete-other (N=1 case, 40 rows)"
+        );
+        cases += 1;
+        // Composite PK: DELETE of another composite key, then upsert.
+        e.execute("CREATE TABLE ct(a LONG, b LONG, v LONG, PRIMARY KEY (a, b))")
+            .expect("create ct");
+        e.execute("INSERT INTO ct VALUES (1, 1, 10), (2, 2, 20), (3, 3, 30)")
+            .expect("seed ct");
+        e.explicit_tx_begin(9799);
+        e.execute_in_session("DELETE FROM ct WHERE a = 2 AND b = 2", 9799)
+            .expect("delete other composite");
+        e.execute_in_session(
+            "INSERT INTO ct VALUES (1, 1, 111), (4, 4, 444) \
+             ON CONFLICT (a, b) DO UPDATE SET v = EXCLUDED.v",
+            9799,
+        )
+        .expect("composite upsert after delete-other");
+        e.explicit_tx_commit(9799, None).expect("commit");
+        assert_eq!(
+            select_text(&e, "SELECT a, b, v FROM ct ORDER BY a, b"),
+            vec![
+                vec![Some("1".into()), Some("1".into()), Some("111".into())],
+                vec![Some("3".into()), Some("3".into()), Some("30".into())],
+                vec![Some("4".into()), Some("4".into()), Some("444".into())],
+            ],
+            "composite delete-other then upsert (N=1 case)"
+        );
+        cases += 1;
+        // SYMBOL primary key: dirty-key derivation must resolve the
+        // stored symbol at the deleted position.
+        e.execute("CREATE TABLE symt(k SYMBOL PRIMARY KEY, v LONG)")
+            .expect("create symt");
+        e.execute("INSERT INTO symt VALUES ('a', 10), ('b', 20), ('c', 30)")
+            .expect("seed symt");
+        e.explicit_tx_begin(9800);
+        e.execute_in_session("DELETE FROM symt WHERE k = 'b'", 9800)
+            .expect("delete other symbol");
+        e.execute_in_session(
+            "INSERT INTO symt VALUES ('a', 111), ('d', 444) \
+             ON CONFLICT (k) DO UPDATE SET v = EXCLUDED.v",
+            9800,
+        )
+        .expect("symbol upsert after delete-other");
+        e.explicit_tx_commit(9800, None).expect("commit");
+        assert_eq!(
+            select_text(&e, "SELECT k, v FROM symt ORDER BY k"),
+            vec![
+                vec![Some("a".into()), Some("111".into())],
+                vec![Some("c".into()), Some("30".into())],
+                vec![Some("d".into()), Some("444".into())],
+            ],
+            "symbol-pk delete-other then upsert (N=1 case)"
+        );
+        cases += 1;
+        // TIMESTAMPTZ primary key: the stored dirty key is re-tagged
+        // by slice decoding, the proposed key is a plain timestamp;
+        // the gate must still recognise a same-key DELETE (else the
+        // fast path tries to update the tombstoned row).
+        e.execute("CREATE TABLE tzt(ts TIMESTAMPTZ PRIMARY KEY, v LONG)")
+            .expect("create tzt");
+        e.execute(
+            "INSERT INTO tzt VALUES (TIMESTAMPTZ '2024-01-01 00:00:00+00', 10), \
+             (TIMESTAMPTZ '2024-02-02 01:02:03+00', 20)",
+        )
+        .expect("seed tzt");
+        e.explicit_tx_begin(9805);
+        e.execute_in_session("DELETE FROM tzt WHERE v = 10", 9805)
+            .expect("delete same-key tz row");
+        e.execute_in_session(
+            "INSERT INTO tzt VALUES (TIMESTAMPTZ '2024-01-01 00:00:00+00', 777) \
+             ON CONFLICT (ts) DO UPDATE SET v = EXCLUDED.v RETURNING v",
+            9805,
+        )
+        .expect("tzpk upsert after delete-same");
+        e.explicit_tx_commit(9805, None).expect("commit");
+        assert_eq!(
+            select_text(&e, "SELECT v FROM tzt ORDER BY v"),
+            vec![vec![Some("20".into())], vec![Some("777".into())],],
+            "timestamptz-pk delete-same then upsert must insert (N=1 case)"
+        );
+        cases += 1;
+        // DATE primary key: same re-tagging hazard.
+        e.execute("CREATE TABLE dt(d DATE PRIMARY KEY, v LONG)")
+            .expect("create dt");
+        e.execute("INSERT INTO dt VALUES (DATE '2024-01-01', 10), (DATE '2024-02-02', 20)")
+            .expect("seed dt");
+        e.explicit_tx_begin(9806);
+        e.execute_in_session("DELETE FROM dt WHERE v = 10", 9806)
+            .expect("delete same-key date row");
+        e.execute_in_session(
+            "INSERT INTO dt VALUES (DATE '2024-01-01', 777) \
+             ON CONFLICT (d) DO UPDATE SET v = EXCLUDED.v",
+            9806,
+        )
+        .expect("date-pk upsert after delete-same");
+        e.explicit_tx_commit(9806, None).expect("commit");
+        assert_eq!(
+            select_text(&e, "SELECT v FROM dt ORDER BY v"),
+            vec![vec![Some("20".into())], vec![Some("777".into())],],
+            "date-pk delete-same then upsert must insert (N=1 case)"
+        );
+        cases += 1;
+        // Secondary UNIQUE arbiter: scan shape regardless of the
+        // overlay, result must stay correct after a DELETE.
+        e.execute("CREATE TABLE st(id LONG PRIMARY KEY, code LONG, v LONG)")
+            .expect("create st");
+        e.execute("CREATE UNIQUE INDEX st_code_uq ON st (code)")
+            .expect("unique index");
+        e.execute("INSERT INTO st VALUES (1, 10, 100), (2, 20, 200), (3, 30, 300)")
+            .expect("seed st");
+        e.explicit_tx_begin(9801);
+        e.execute_in_session("DELETE FROM st WHERE code = 20", 9801)
+            .expect("delete other secondary");
+        e.execute_in_session(
+            "INSERT INTO st VALUES (9, 10, 999) \
+             ON CONFLICT (code) DO UPDATE SET v = EXCLUDED.v",
+            9801,
+        )
+        .expect("secondary upsert after delete");
+        e.explicit_tx_commit(9801, None).expect("commit");
+        assert_eq!(
+            select_text(&e, "SELECT id, code, v FROM st ORDER BY id"),
+            vec![
+                vec![Some("1".into()), Some("10".into()), Some("999".into())],
+                vec![Some("3".into()), Some("30".into()), Some("300".into())],
+            ],
+            "secondary-arbiter delete then upsert (N=1 case)"
+        );
+        cases += 1;
+        // Dirty-set overflow: more deleted positions than the bound
+        // must fall back to scan classification and stay correct;
+        // a small delete under the bound stays on the fast path.
+        e.execute("CREATE TABLE big(id LONG PRIMARY KEY, v LONG)")
+            .expect("create big");
+        let mut start = 1i64;
+        while start <= 9000 {
+            let end = (start + 999).min(9000);
+            let mut v = String::new();
+            for i in start..=end {
+                if i > start {
+                    v.push_str(", ");
+                }
+                v.push_str(&format!("({i}, {i})"));
+            }
+            e.execute(&format!("INSERT INTO big VALUES {v}"))
+                .expect("seed big");
+            start = end + 1;
+        }
+        e.explicit_tx_begin(9802);
+        e.execute_in_session("DELETE FROM big WHERE id < 9000", 9802)
+            .expect("mass delete overflows the dirty bound");
+        e.execute_in_session(
+            "INSERT INTO big VALUES (9000, 9999) \
+             ON CONFLICT (id) DO UPDATE SET v = EXCLUDED.v",
+            9802,
+        )
+        .expect("upsert after overflowing delete");
+        e.explicit_tx_commit(9802, None).expect("commit");
+        assert_eq!(
+            select_text(&e, "SELECT id, v FROM big"),
+            vec![vec![Some("9000".into()), Some("9999".into())]],
+            "dirty-overflow fallback then upsert (N=1 case, 8999 deleted)"
+        );
+        cases += 1;
+        assert_eq!(cases, 15, "N=15 dirty-overlay upsert cases examined");
+        eprintln!("keyed_upsert_after_delete_update_other_and_same_key_disk N={cases}");
+    }
+
+    #[test]
+    fn keyed_upsert_after_other_key_delete_avoids_full_scan_disk() {
+        let (_d, e) = disk_keyed_engine();
+        e.execute("CREATE TABLE t(id LONG PRIMARY KEY, v LONG)")
+            .expect("create");
+        const N: u64 = 200_000;
+        let mut start = 1u64;
+        while start <= N {
+            let end = (start + 9_999).min(N);
+            let mut vals = String::new();
+            for i in start..=end {
+                if i > start {
+                    vals.push_str(", ");
+                }
+                vals.push_str(&format!("({i}, {i})"));
+            }
+            e.execute(&format!("INSERT INTO t VALUES {vals}"))
+                .expect("seed batch");
+            start = end + 1;
+        }
+        // Warm-up in-block upsert commits, proving the shape.
+        const W: u64 = 9810;
+        e.explicit_tx_begin(W);
+        e.execute_in_session(
+            "INSERT INTO t VALUES (100000, 999) ON CONFLICT (id) \
+             DO UPDATE SET v = EXCLUDED.v",
+            W,
+        )
+        .expect("warm upsert");
+        e.explicit_tx_commit(W, None).expect("warm commit");
+        assert_eq!(
+            select_text(&e, "SELECT v FROM t WHERE id = 100000"),
+            vec![vec![Some("999".into())]],
+            "warm-up upsert landed (N=1 case)"
+        );
+        // Best of 5 rolled-back blocks, each with an earlier DELETE
+        // of another key before the single-key upsert. The whole
+        // block (DELETE + upsert) must stay far below the
+        // full-scan classification cost this gate used to pay for
+        // ANY overlay activity.
+        let mut best = std::time::Duration::MAX;
+        let mut reps = 0usize;
+        for rep in 0..5u64 {
+            let s = 9811 + rep;
+            let t0 = std::time::Instant::now();
+            e.explicit_tx_begin(s);
+            e.execute_in_session("DELETE FROM t WHERE id = 7", s)
+                .expect("timed delete-other");
+            e.execute_in_session(
+                "INSERT INTO t VALUES (100000, 1000) ON CONFLICT (id) \
+                 DO UPDATE SET v = EXCLUDED.v",
+                s,
+            )
+            .expect("timed upsert after delete-other");
+            e.explicit_tx_rollback(s);
+            best = best.min(t0.elapsed());
+            reps += 1;
+        }
+        assert_eq!(reps, 5, "N=5 timed reps examined");
+        eprintln!(
+            "keyed_upsert_after_other_key_delete_avoids_full_scan_disk N={N} reps={reps} \
+             block_best={best:?}"
+        );
+        assert!(
+            best < std::time::Duration::from_millis(100),
+            "in-block DELETE(other) + single-key upsert on a {N}-row keyed \
+             table took {best:?} (best of {reps}); the dirty-key gate must \
+             keep the pk-index path when the deleted key differs"
         );
     }
 

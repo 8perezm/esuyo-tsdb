@@ -20,9 +20,9 @@
 // reads partition descriptors under that same serialization.
 // ----------------------------------------------------------------------
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ops::Range;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 
 use super::record::{
@@ -762,6 +762,763 @@ impl Drop for PipelineTicketGuard {
     }
 }
 
+/// Records scanned per batched WAL read in [`overlay_commit_after_seq`].
+const OVERLAY_SCAN_CHUNK: u64 = 512;
+
+/// True when `kind` is a commit (Batch-unwrapped) of one of `txids`
+/// on `table`.
+fn overlay_commits_txid(kind: &RecordKind, table: &str, txids: &[u64]) -> bool {
+    match kind {
+        RecordKind::TxDmlCommit(c) => {
+            txids.contains(&c.txid) && c.tables.iter().any(|t| t.table == table)
+        }
+        RecordKind::DeleteCommit { txid, table: t, .. }
+        | RecordKind::UpdateCommit { txid, table: t, .. }
+        | RecordKind::TxCommit { txid, table: t, .. }
+        | RecordKind::DeleteCommitMarker { txid, table: t, .. } => {
+            t == table && txids.contains(txid)
+        }
+        RecordKind::Batch { entries } => entries
+            .iter()
+            .any(|e| overlay_commits_txid(e, table, txids)),
+        _ => false,
+    }
+}
+
+/// True when any record in `(record_seq, wal.last_seq()]` commits one
+/// of `txids` on `table`. Batched successor to the per-record
+/// `read_at` loop: each chunk is one span read
+/// ([`crate::repl::log::Wal::read_range_raw`]) instead of an
+/// open+seek+read per record, so the no-match worst case grows with
+/// the bytes scanned, not with a syscall per record. Semantics are
+/// the old loop's: a record that is missing, purged, or fails to
+/// decode counts as no-match and the scan continues past it — a
+/// chunk whose batched read fails (torn/bit-rotted frame, index
+/// hole) falls back to per-record reads for that chunk only, and
+/// purged seqs below the WAL floor are skipped exactly as `read_at`
+/// reported them absent.
+fn overlay_commit_after_seq(
+    wal: &crate::repl::log::Wal,
+    table: &str,
+    txids: &[u64],
+    record_seq: u64,
+) -> bool {
+    let last = wal.last_seq();
+    if txids.is_empty() || last <= record_seq {
+        return false;
+    }
+    let mut lo = (record_seq + 1).max(wal.first_seq());
+    while lo <= last {
+        let hi = (lo + OVERLAY_SCAN_CHUNK - 1).min(last);
+        match wal.read_range_raw(lo, hi) {
+            Ok(frames) => {
+                let covered = lo + frames.len() as u64;
+                for frame in &frames {
+                    if let Ok(Some(rec)) = crate::repl::log::decode_frame_bytes(frame) {
+                        if overlay_commits_txid(&rec.kind, table, txids) {
+                            return true;
+                        }
+                    }
+                }
+                // Short read (should not happen inside the retained
+                // range): cover the tail per-record, as the old loop
+                // would have.
+                if covered <= hi {
+                    for seq in covered..=hi {
+                        if wal
+                            .read_at(seq)
+                            .ok()
+                            .flatten()
+                            .is_some_and(|r| overlay_commits_txid(&r.kind, table, txids))
+                        {
+                            return true;
+                        }
+                    }
+                }
+            }
+            Err(_) => {
+                for seq in lo..=hi {
+                    if wal
+                        .read_at(seq)
+                        .ok()
+                        .flatten()
+                        .is_some_and(|r| overlay_commits_txid(&r.kind, table, txids))
+                    {
+                        return true;
+                    }
+                }
+            }
+        }
+        lo = hi + 1;
+    }
+    false
+}
+
+/// Do any Batch-unwrapped entries of `kind` explain the layout
+/// descriptor `live` for (`table`, `date`) in the WAL-after position?
+/// Returns `(compress_explained, seal_explained)`:
+///
+/// - `compress_explained`: a later `CompressPartition` for the same
+///   partition whose `expected_desc` is *exactly* `live` (epoch,
+///   body_rows, parted_crc, body_crc and codec_crc all pinned by
+///   that record, with its `plan_id` agreeing). This is the record
+///   that published the live descriptor, so every field of `live`
+///   is log-explained.
+/// - `seal_explained`: a later `SealPartition` for the same
+///   partition whose fenced `expected_epoch` is exactly
+///   `live.epoch`. A seal record carries no descriptor, so the
+///   caller must additionally pin the remaining fields against the
+///   live generation itself (derived body/parted/rows, codec).
+fn kind_explains_layout(
+    kind: &RecordKind,
+    table: &str,
+    date: Date,
+    live: &crate::partition::LayoutDesc,
+    seq: u64,
+    out: &mut (bool, bool, Option<u64>),
+) {
+    match kind {
+        RecordKind::CompressPartition {
+            table: t,
+            date: d,
+            expected_desc,
+            plan_id,
+            ..
+        } if t == table
+            && *d == date
+            && expected_desc == live
+            && *plan_id == expected_desc.codec_crc =>
+        {
+            out.0 = true;
+            if out.2.is_none() {
+                out.2 = Some(seq);
+            }
+        }
+        RecordKind::SealPartition {
+            table: t,
+            date: d,
+            expected_epoch: Some(epoch),
+            ..
+        } if t == table && *d == date && *epoch == live.epoch => {
+            out.1 = true;
+        }
+        RecordKind::Batch { entries } => {
+            for entry in entries {
+                kind_explains_layout(entry, table, date, live, seq, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Scan WAL records in `(record_seq, wal.last_seq()]` for records
+/// explaining `live` (see [`kind_explains_layout`]). Same batched /
+/// per-record fallback semantics as [`overlay_commit_after_seq`]:
+/// missing, purged or undecodable records count as no-explanation
+/// and the scan continues past them. With no WAL (standalone /
+/// apply-driven engines) nothing is explained — fail closed.
+fn wal_layout_explains(
+    wal: &crate::repl::log::Wal,
+    table: &str,
+    date: Date,
+    live: &crate::partition::LayoutDesc,
+    record_seq: u64,
+) -> (bool, bool, Option<u64>) {
+    let mut out = (false, false, None);
+    let last = wal.last_seq();
+    if last <= record_seq {
+        return out;
+    }
+    let mut lo = (record_seq + 1).max(wal.first_seq());
+    while lo <= last {
+        let hi = (lo + OVERLAY_SCAN_CHUNK - 1).min(last);
+        match wal.read_range_raw(lo, hi) {
+            Ok(frames) => {
+                let covered = lo + frames.len() as u64;
+                for (idx, frame) in frames.iter().enumerate() {
+                    if let Ok(Some(rec)) = crate::repl::log::decode_frame_bytes(frame) {
+                        kind_explains_layout(
+                            &rec.kind,
+                            table,
+                            date,
+                            live,
+                            lo + idx as u64,
+                            &mut out,
+                        );
+                    }
+                }
+                if covered <= hi {
+                    for seq in covered..=hi {
+                        if let Ok(Some(rec)) = wal.read_at(seq) {
+                            kind_explains_layout(&rec.kind, table, date, live, seq, &mut out);
+                        }
+                    }
+                }
+            }
+            Err(_) => {
+                for seq in lo..=hi {
+                    if let Ok(Some(rec)) = wal.read_at(seq) {
+                        kind_explains_layout(&rec.kind, table, date, live, seq, &mut out);
+                    }
+                }
+            }
+        }
+        if out.0 && out.1 {
+            break;
+        }
+        lo = hi + 1;
+    }
+    out
+}
+
+/// Serialise one appended value to its on-disk fixed-width bytes
+/// (the same bytes the column file holds). `None` for the variable
+/// numeric tier and for a symbol string missing from the dictionary.
+fn serialize_append_value(
+    col: &ColumnData,
+    row: usize,
+    dict_index: &HashMap<String, u32>,
+) -> Option<Vec<u8>> {
+    match col {
+        ColumnData::Bool(v) => Some(vec![*v.get(row)?]),
+        ColumnData::Short(v) => Some(v.get(row)?.to_le_bytes().to_vec()),
+        ColumnData::Int(v) => Some(v.get(row)?.to_le_bytes().to_vec()),
+        ColumnData::Long(v) => Some(v.get(row)?.to_le_bytes().to_vec()),
+        ColumnData::Real(v) => Some(v.get(row)?.to_bits().to_le_bytes().to_vec()),
+        ColumnData::Float(v) => Some(v.get(row)?.to_bits().to_le_bytes().to_vec()),
+        ColumnData::Symbol(v) => Some(v.get(row)?.to_le_bytes().to_vec()),
+        ColumnData::SymbolStr(v) => {
+            let id = match v.get(row)? {
+                Some(s) => *dict_index.get(s)?,
+                None => SYMBOL_NULL,
+            };
+            Some(id.to_le_bytes().to_vec())
+        }
+        ColumnData::Timestamp(v) => Some(v.get(row)?.to_le_bytes().to_vec()),
+        ColumnData::Numeric8(v) => Some(v.get(row)?.to_le_bytes().to_vec()),
+        ColumnData::Numeric16(v) => Some(v.get(row)?.to_le_bytes().to_vec()),
+        ColumnData::Uuid(v) => Some(v.get(row)?.as_bytes().to_vec()),
+        ColumnData::NumericVar(_) => None,
+    }
+}
+
+/// One partition body row's log identity: its timestamp and symbol
+/// values, converted to comparable form (symbol dictionary id in
+/// the live generation vs string in an append record).
+type BodyRowKey = (i64, Option<String>);
+
+/// One append record's serialised columns (schema at append time),
+/// retained only when at least one of its rows matches a body key.
+struct AppendSegRecord {
+    schema: Vec<crate::types::ColumnDef>,
+    cols: Vec<Vec<u8>>,
+}
+
+/// State for the whole-WAL scan behind [`wal_seal_body_pin`].
+struct SealBodyScan {
+    table: String,
+    date: Date,
+    cur_schema: Vec<crate::types::ColumnDef>,
+    history: Vec<(u64, Vec<crate::types::ColumnDef>)>,
+    seals: Vec<(u64, u64)>,
+    tx_tables: HashMap<u64, String>,
+    dict: Vec<String>,
+    dict_index: HashMap<String, u32>,
+    ts_id: u32,
+    sym_id: u32,
+    keys: HashSet<BodyRowKey>,
+    /// Per body key, append rows `(record, row)` in WAL order.
+    /// Body positions with the same key consume this queue in
+    /// order: the seal permutation is `(sym, ts, old_pos)`, so
+    /// same-key rows keep their append (physical) order in the
+    /// sealed body. A deleted row ahead of a survivor with the
+    /// same key misassigns and the CRC mismatches — fail closed.
+    queues: HashMap<BodyRowKey, Vec<(usize, usize)>>,
+    records: Vec<AppendSegRecord>,
+    bad: bool,
+}
+
+impl SealBodyScan {
+    fn rows(&mut self, columns: &[ColumnData], schema_at: &[crate::types::ColumnDef]) {
+        if schema_at.is_empty() || columns.len() != schema_at.len() {
+            self.bad = true;
+            return;
+        }
+        let nrows = columns.first().map_or(0, ColumnData::len);
+        if columns.iter().any(|c| c.len() != nrows) {
+            self.bad = true;
+            return;
+        }
+        let Some(pos_ts) = schema_at.iter().position(|d| d.id == self.ts_id) else {
+            return;
+        };
+        let Some(pos_sym) = schema_at.iter().position(|d| d.id == self.sym_id) else {
+            return;
+        };
+        let mut matched: Vec<(usize, BodyRowKey)> = Vec::new();
+        for row in 0..nrows {
+            let ts = match &columns[pos_ts] {
+                ColumnData::Timestamp(v) => match v.get(row) {
+                    Some(v) => *v,
+                    None => continue,
+                },
+                _ => continue,
+            };
+            let sym: Option<String> = match &columns[pos_sym] {
+                ColumnData::SymbolStr(v) => match v.get(row) {
+                    Some(s) => s.clone(),
+                    None => continue,
+                },
+                ColumnData::Symbol(v) => match v.get(row) {
+                    Some(&id) if id == SYMBOL_NULL => None,
+                    Some(&id) => match self.dict.get(id as usize) {
+                        Some(s) => Some(s.clone()),
+                        None => {
+                            self.bad = true;
+                            continue;
+                        }
+                    },
+                    None => continue,
+                },
+                _ => continue,
+            };
+            let key = (ts, sym);
+            if self.keys.contains(&key) {
+                matched.push((row, key));
+            }
+        }
+        if matched.is_empty() {
+            return;
+        }
+        let mut cols: Vec<Vec<u8>> = Vec::with_capacity(columns.len());
+        for col in columns {
+            let mut buf = Vec::with_capacity(col.len().saturating_mul(col.width()));
+            for row in 0..col.len() {
+                match serialize_append_value(col, row, &self.dict_index) {
+                    Some(bytes) => buf.extend_from_slice(&bytes),
+                    None => {
+                        self.bad = true;
+                        return;
+                    }
+                }
+            }
+            cols.push(buf);
+        }
+        let rec_idx = self.records.len();
+        self.records.push(AppendSegRecord {
+            schema: schema_at.to_vec(),
+            cols,
+        });
+        for (row, key) in matched {
+            self.queues.entry(key).or_default().push((rec_idx, row));
+        }
+    }
+
+    fn process(&mut self, kind: &RecordKind, seq: u64) {
+        match kind {
+            RecordKind::CreateTable { name, schema, .. } if name == &self.table => {
+                self.cur_schema = schema.clone();
+                self.history.push((seq, schema.clone()));
+            }
+            RecordKind::AlterTable {
+                table,
+                final_schema,
+                ..
+            } if table == &self.table => {
+                self.cur_schema = final_schema.clone();
+                self.history.push((seq, final_schema.clone()));
+            }
+            RecordKind::SealPartition {
+                table,
+                date,
+                expected_epoch: Some(epoch),
+                ..
+            } if table == &self.table && *date == self.date => {
+                self.seals.push((seq, *epoch));
+            }
+            RecordKind::VacuumPartition {
+                table,
+                date,
+                expected_desc,
+                ..
+            } if table == &self.table && *date == self.date => {
+                self.seals.push((seq, expected_desc.epoch));
+            }
+            RecordKind::Append {
+                table,
+                date,
+                columns,
+                ..
+            } if table == &self.table && *date == self.date => {
+                let schema_at = self.cur_schema.clone();
+                self.rows(columns, &schema_at);
+            }
+            RecordKind::TxBegin { txid, table, .. } => {
+                self.tx_tables.insert(*txid, table.clone());
+            }
+            RecordKind::TxChunk {
+                txid, partitions, ..
+            } => match self.tx_tables.get(txid) {
+                Some(t) if t == &self.table => {
+                    for part in partitions {
+                        if part.date == self.date {
+                            let schema_at = self.cur_schema.clone();
+                            self.rows(&part.columns, &schema_at);
+                        }
+                    }
+                }
+                Some(_) => {}
+                None => {
+                    self.bad = true;
+                }
+            },
+            RecordKind::TxDmlCommit(commit) => {
+                for tc in &commit.tables {
+                    if tc.table != self.table {
+                        continue;
+                    }
+                    for ins in &tc.inserts {
+                        if ins.date == self.date {
+                            let schema_at = self.cur_schema.clone();
+                            self.rows(&ins.columns, &schema_at);
+                        }
+                    }
+                }
+            }
+            RecordKind::Batch { entries } => {
+                for entry in entries {
+                    self.process(entry, seq);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Unique scratch directory for the seal-body pin's decode/hybrid
+/// assembly (removed before return; never inside a data dir).
+fn contentpin_tmpdir() -> std::path::PathBuf {
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    std::env::temp_dir().join(format!(
+        "esuyo-cpin-{}-{}",
+        std::process::id(),
+        COUNTER.fetch_add(1, Ordering::Relaxed)
+    ))
+}
+
+/// Byte-identity pin for a CompressPartition supersession accepted
+/// only because a later CompressPartition record names the live
+/// descriptor (`compress_explained`). Returns `Some(true)` only
+/// when the recorded seal `body_crc` of the live descriptor is
+/// recomputed exactly from the bytes on disk plus the WAL:
+///
+/// - columns that survive to the current schema with the same type
+///   come from the live generation itself (decoded when encoded),
+///   so a foreign generation's bytes change the CRC;
+/// - columns dropped or retyped since that seal come from the WAL
+///   append records, matched to body positions by the (timestamp,
+///   symbol) values the live generation itself carries, so the
+///   seal CRC is recomputed over the exact sealed body the log
+///   describes (an ambiguous or missing match proves nothing);
+/// - the seal whose CRC this is is the latest Seal/Vacuum record
+///   published before the explaining CompressPartition record.
+///
+/// Any uncertainty (purged WAL prefix, variable-tier dropped
+/// column, transactional shape we do not reconstruct, duplicate
+/// body keys with disagreeing appends) returns `None`: the caller
+/// refuses. Cost, only on this supersession path: one whole-WAL
+/// scan, one decode of the live generation, and one assembly of
+/// the sealed body — all linear in the WAL / partition size, with
+/// no per-partition re-scan of other partitions' appends beyond
+/// rows whose key matches this partition's body.
+#[allow(clippy::too_many_arguments)]
+fn wal_seal_body_pin(
+    wal: &crate::repl::log::Wal,
+    table: &str,
+    date: Date,
+    part_root: &std::path::Path,
+    storage: &std::path::Path,
+    schema: &[crate::types::ColumnDef],
+    live: &crate::partition::LayoutDesc,
+    explaining_seq: u64,
+    compressed: bool,
+) -> Option<bool> {
+    if live.body_rows == 0 {
+        return Some(true);
+    }
+    let cluster_col = crate::attributes::read_cluster(part_root)?;
+    let sym_id = schema.iter().find(|d| d.name == cluster_col)?.id;
+    let ts_id = schema.iter().find(|d| d.ty == ColumnType::Timestamp)?.id;
+    let ts_name = schema
+        .iter()
+        .find(|d| d.id == ts_id)
+        .map(|d| d.name.clone())?;
+    let sym_name = schema
+        .iter()
+        .find(|d| d.id == sym_id)
+        .map(|d| d.name.clone())?;
+    let dict = crate::partition::dictionary_strings(part_root);
+    let dict_index: HashMap<String, u32> = dict
+        .iter()
+        .enumerate()
+        .map(|(i, s)| (s.clone(), i as u32))
+        .collect();
+
+    // Decoded live body (owned mirror for encoded generations).
+    let mirror = contentpin_tmpdir();
+    let decoded: std::path::PathBuf = if compressed {
+        crate::compression::materialize_decoded_generation(storage, part_root, schema, &mirror)
+            .ok()?;
+        mirror.clone()
+    } else {
+        storage.to_path_buf()
+    };
+    let pin = wal_seal_body_pin_inner(
+        wal,
+        table,
+        date,
+        part_root,
+        schema,
+        live,
+        explaining_seq,
+        &decoded,
+        &ts_name,
+        &sym_name,
+        ts_id,
+        sym_id,
+        dict,
+        dict_index,
+    );
+    if compressed {
+        let _ = std::fs::remove_dir_all(&mirror);
+    }
+    pin
+}
+
+#[allow(clippy::too_many_arguments)]
+fn wal_seal_body_pin_inner(
+    wal: &crate::repl::log::Wal,
+    table: &str,
+    date: Date,
+    part_root: &std::path::Path,
+    schema: &[crate::types::ColumnDef],
+    live: &crate::partition::LayoutDesc,
+    explaining_seq: u64,
+    decoded: &std::path::Path,
+    ts_name: &str,
+    sym_name: &str,
+    ts_id: u32,
+    sym_id: u32,
+    dict: Vec<String>,
+    dict_index: HashMap<String, u32>,
+) -> Option<bool> {
+    let body_rows = live.body_rows as usize;
+    let read_fixed = |name: &str, width: usize| -> Option<Vec<u8>> {
+        let bytes = std::fs::read(decoded.join(name)).ok()?;
+        if bytes.len() < body_rows.saturating_mul(width) {
+            return None;
+        }
+        Some(bytes[..body_rows.saturating_mul(width)].to_vec())
+    };
+    let ts_bytes = read_fixed(ts_name, 8)?;
+    let sym_bytes = read_fixed(sym_name, 4)?;
+    let mut positions: Vec<BodyRowKey> = Vec::with_capacity(body_rows);
+    let mut keys: HashSet<BodyRowKey> = HashSet::with_capacity(body_rows);
+    for row in 0..body_rows {
+        let mut raw = [0u8; 8];
+        raw.copy_from_slice(&ts_bytes[row * 8..row * 8 + 8]);
+        let ts = i64::from_le_bytes(raw);
+        let mut raw4 = [0u8; 4];
+        raw4.copy_from_slice(&sym_bytes[row * 4..row * 4 + 4]);
+        let id = u32::from_le_bytes(raw4);
+        let sym = if id == SYMBOL_NULL {
+            None
+        } else {
+            Some(dict.get(id as usize)?.clone())
+        };
+        positions.push((ts, sym.clone()));
+        keys.insert((ts, sym));
+    }
+
+    let mut scan = SealBodyScan {
+        table: table.to_string(),
+        date,
+        cur_schema: Vec::new(),
+        history: Vec::new(),
+        seals: Vec::new(),
+        tx_tables: HashMap::new(),
+        dict,
+        dict_index,
+        ts_id,
+        sym_id,
+        keys,
+        queues: HashMap::new(),
+        records: Vec::new(),
+        bad: false,
+    };
+    let last = wal.last_seq();
+    if last == 0 {
+        return None;
+    }
+    let mut lo = wal.first_seq().max(1);
+    while lo <= last {
+        let hi = (lo + OVERLAY_SCAN_CHUNK - 1).min(last);
+        match wal.read_range_raw(lo, hi) {
+            Ok(frames) => {
+                let covered = lo + frames.len() as u64;
+                for (idx, frame) in frames.iter().enumerate() {
+                    if let Ok(Some(rec)) = crate::repl::log::decode_frame_bytes(frame) {
+                        scan.process(&rec.kind, lo + idx as u64);
+                    }
+                }
+                if covered <= hi {
+                    for seq in covered..=hi {
+                        if let Ok(Some(rec)) = wal.read_at(seq) {
+                            scan.process(&rec.kind, seq);
+                        }
+                    }
+                }
+            }
+            Err(_) => {
+                for seq in lo..=hi {
+                    if let Ok(Some(rec)) = wal.read_at(seq) {
+                        scan.process(&rec.kind, seq);
+                    }
+                }
+            }
+        }
+        lo = hi + 1;
+    }
+    if scan.bad || scan.history.is_empty() {
+        return None;
+    }
+    // Candidate seal schemas, latest first: the schema in force at
+    // the latest Seal/Vacuum record published before the explaining
+    // compress (the normal path). If the WAL carries no such record
+    // (a close-seal shape), fall back to every schema in force
+    // before the explaining compress: only the schema the recorded
+    // seal CRC was actually computed over can reproduce it, so a
+    // wrong candidate mismatches rather than falsely proving.
+    // Candidates are (history index, schema) pairs, latest first.
+    // The index matters for the continuity check below: column ids
+    // are REUSED after a DROP (ADD takes the just-freed id), so an
+    // id found in the final schema is the same column only if it
+    // was present in every schema version since the seal.
+    let mut candidates: Vec<(usize, Vec<crate::types::ColumnDef>)> = Vec::new();
+    if let Some((seal_seq, _)) = scan
+        .seals
+        .iter()
+        .filter(|(s, e)| *s < explaining_seq && *e < live.epoch)
+        .max_by_key(|(s, _)| *s)
+    {
+        if let Some(pos) = scan.history.iter().rposition(|(s, _)| *s <= *seal_seq) {
+            candidates.push((pos, scan.history[pos].1.clone()));
+        }
+    }
+    if candidates.is_empty() {
+        for (pos, (s, sch)) in scan.history.iter().enumerate().rev() {
+            if *s < explaining_seq {
+                candidates.push((pos, sch.clone()));
+            }
+        }
+    }
+    if candidates.is_empty() {
+        return None;
+    }
+
+    // Assemble the sealed body over one candidate schema and CRC
+    // it: surviving columns from the live decoded generation,
+    // dropped/retyped columns from the agreed WAL append values.
+    let assemble_crc = |hist_idx: usize, seal_schema: &[crate::types::ColumnDef]| -> Option<u32> {
+        let hybrid = contentpin_tmpdir();
+        let assembled = (|| -> Option<u32> {
+            std::fs::create_dir_all(&hybrid).ok()?;
+            // Append-row assignment per body position, computed on
+            // first use: positions consume their key's append queue
+            // in WAL/physical order (seal order is (sym, ts, old_pos)).
+            let mut assignment: Option<Vec<(usize, usize)>> = None;
+            for def in seal_schema {
+                let fin = schema.iter().find(|d| d.id == def.id);
+                // Continuity: the id must be present in every schema
+                // version from the candidate seal schema onward (a
+                // DROP+ADD cycle reuses the id for a new column, whose
+                // bytes are NOT the sealed column's bytes).
+                let continuous = scan.history[hist_idx..]
+                    .iter()
+                    .all(|(_, sch)| sch.iter().any(|d| d.id == def.id));
+                let surviving = continuous
+                    && fin.is_some_and(|f| {
+                        f.ty == def.ty
+                            && f.is_variable_numeric() == def.is_variable_numeric()
+                            && (def.is_variable_numeric() || f.width() == def.width())
+                    });
+                if surviving {
+                    let fin = fin.expect("surviving column");
+                    if def.is_variable_numeric() {
+                        std::fs::copy(decoded.join(&fin.name), hybrid.join(&def.name)).ok()?;
+                        let blob = crate::types::var_blob_file_name(&fin.name);
+                        let blob_dst = crate::types::var_blob_file_name(&def.name);
+                        let src_blob = decoded.join(&blob);
+                        if src_blob.exists() {
+                            std::fs::copy(&src_blob, hybrid.join(&blob_dst)).ok()?;
+                        }
+                    } else {
+                        std::fs::copy(decoded.join(&fin.name), hybrid.join(&def.name)).ok()?;
+                    }
+                } else {
+                    if def.is_variable_numeric() {
+                        return None;
+                    }
+                    if assignment.is_none() {
+                        let mut cursors: HashMap<&BodyRowKey, usize> = HashMap::new();
+                        let mut a = Vec::with_capacity(body_rows);
+                        for key in &positions {
+                            let q = scan.queues.get(key)?;
+                            let cur = cursors.entry(key).or_insert(0);
+                            let entry = *q.get(*cur)?;
+                            *cur += 1;
+                            a.push(entry);
+                        }
+                        assignment = Some(a);
+                    }
+                    let assignment = assignment.as_ref().expect("assignment computed");
+                    let mut buf = Vec::with_capacity(body_rows.saturating_mul(def.width()));
+                    for &(rec_idx, row) in assignment.iter() {
+                        let seg = &scan.records[rec_idx];
+                        let colpos = seg.schema.iter().position(|d| d.id == def.id)?;
+                        if seg.schema[colpos].width() != def.width() {
+                            return None;
+                        }
+                        let segbytes = &seg.cols[colpos];
+                        let lo = row.saturating_mul(def.width());
+                        let hi = lo.saturating_add(def.width());
+                        buf.extend_from_slice(segbytes.get(lo..hi)?);
+                    }
+                    std::fs::write(hybrid.join(&def.name), buf).ok()?;
+                }
+            }
+            crate::partition::body_content_crc(&hybrid, seal_schema, live.body_rows).ok()
+        })();
+        let _ = std::fs::remove_dir_all(&hybrid);
+        assembled
+    };
+    let _ = part_root;
+    let mut computed_any = false;
+    for (hist_idx, cand) in &candidates {
+        if let Some(crc) = assemble_crc(*hist_idx, cand) {
+            if crc == live.body_crc {
+                return Some(true);
+            }
+            computed_any = true;
+        }
+    }
+    if computed_any {
+        Some(false)
+    } else {
+        None
+    }
+}
+
 impl crate::Engine {
     /// Partitions a record could VACUUM (seal away tombstoned rows).
     /// Replaying appends that precede such a seal into the already-
@@ -1212,6 +1969,24 @@ impl crate::Engine {
         // Batch carrying one, no other trigger here fires either
         // (vacuum_watch only watches top-level seal/close kinds).
         let is_vacuum_record = matches!(&record.kind, RecordKind::VacuumPartition { .. });
+        // A TxDmlCommit checkpoints synchronously here ONLY when it
+        // carries deletes/updates: those are positional (tombstone /
+        // patch overlays a later seal may bake in), so the DELETE
+        // rationale above applies. A pure-insert TxDmlCommit lands
+        // through the same idempotent `apply_append` as a plain
+        // Append record, which never checkpoints at apply time — the
+        // WAL owns its durability (ack still waits for the WAL
+        // fsync under `wal-sync=always`), the leader caller runs the
+        // throttled detached checkpoint after apply, and startup
+        // replay checkpoints once at the end. Checkpointing every
+        // pure-insert commit instead paid an O(tree bytes) sidecar
+        // CRC sweep + whole-tree sync per COMMIT (#209), which also
+        // invalidated the checksum-verdict memo so the next BEGIN
+        // re-read every column file.
+        let txdml_positional = matches!(&record.kind, RecordKind::TxDmlCommit(c)
+            if c.tables
+                .iter()
+                .any(|t| !t.deletes.is_empty() || !t.updates.is_empty()));
         if !is_vacuum_record
             && (removes_a_table_name(&record.kind)
                 || matches!(
@@ -1219,8 +1994,8 @@ impl crate::Engine {
                     RecordKind::DeleteCommit { .. }
                         | RecordKind::DeleteCommitMarker { .. }
                         | RecordKind::UpdateCommit { .. }
-                        | RecordKind::TxDmlCommit(_)
                 )
+                || txdml_positional
                 || !delete_markers.is_empty()
                 || vacuumed)
         {
@@ -1604,6 +2379,50 @@ impl crate::Engine {
         Ok(())
     }
 
+    /// True when the live tombstone/update overlay on this partition
+    /// was committed by a log record AFTER `record_seq`. A lagging
+    /// checkpoint can persist an `applied_seq` behind commits whose
+    /// files already landed (crash inside the commit's checkpoint
+    /// persist), so a restart replays intervening records against a
+    /// tree that already contains their successors' effects. A
+    /// seal-performing replay at such a position (the inline seal in
+    /// `close_partition_date`, vacuum-on-seal included) would consume
+    /// the later overlay and publish a generation the first apply at
+    /// this log position never produced — breaking the positional
+    /// idempotence every later replayed record (compress fences,
+    /// tombstone positions) depends on. Unpackaged or purged history
+    /// proves nothing and reports false (the pre-existing path).
+    fn overlay_commits_after(
+        &self,
+        handle: &crate::sql::catalog::TableHandle,
+        table: &str,
+        date: Date,
+        record_seq: u64,
+    ) -> bool {
+        let Ok(snap) = handle.disk_snapshot(date) else {
+            return false;
+        };
+        let mut txids: Vec<u64> = Vec::new();
+        if let Some(d) = &snap.deleted {
+            if d.deleted_count > 0 {
+                txids.push(d.txid);
+            }
+        }
+        if let Some(u) = &snap.updated {
+            txids.push(u.txid);
+        }
+        if txids.is_empty() {
+            return false;
+        }
+        let Some(state) = self.replication() else {
+            return false;
+        };
+        let Some(wal) = state.wal() else {
+            return false;
+        };
+        overlay_commit_after_seq(&wal, table, &txids, record_seq)
+    }
+
     /// Apply one record kind; returns publish targets
     /// `(handle, date, visible_rows)` for the caller to publish once
     /// the WHOLE record succeeded (see `apply_log_record_inner`).
@@ -1927,6 +2746,30 @@ impl crate::Engine {
                     },
                     last_refresh_ms: *last_refresh_ms,
                 };
+                // Restart window (see
+                // `reconstruct_matview_staging_for_publish`): a
+                // follower killed after the staging APPENDs applied
+                // but before this PUBLISH restarts with the staging
+                // build swept by discovery, so the physical table is
+                // absent here although its CREATE and APPENDs are in
+                // the local WAL. Rebuild it (and replay its appends)
+                // so this publish ends exactly as a from-scratch
+                // replay of the same records ends. When no eligible
+                // handle exists and reconstruction is impossible,
+                // `apply_matview_publish` fails loudly before storing
+                // the definition — never a silent stale/empty view.
+                if def.current_physical != def.name
+                    && self.lookup_table(&def.current_physical).is_err()
+                    && !self
+                        .lookup_table(&def.name)
+                        .map(|h| h.name() == def.current_physical)
+                        .unwrap_or(false)
+                {
+                    self.reconstruct_matview_staging_for_publish(
+                        &def.current_physical,
+                        record_seq,
+                    )?;
+                }
                 self.apply_matview_publish(&def)?;
             }
             RecordKind::DropMatView { name } => {
@@ -2013,6 +2856,15 @@ impl crate::Engine {
                         eprintln!(
                             "[repl] skipping ClosePartition for {table:?} at {date}: invalid cluster column"
                         );
+                    } else if self.overlay_commits_after(&handle, table, *date, record_seq) {
+                        // Replay behind disk state (see
+                        // `overlay_commits_after`): the first apply
+                        // of this close sealed with no overlay live,
+                        // so the seal part must not vacuum-filter the
+                        // later commits' tombstones now. Flush and
+                        // mark closed only; the later records replay
+                        // positionally against the untouched body.
+                        handle.close_partition_date_no_seal(*date)?;
                     } else {
                         handle.close_partition_date(*date)?;
                     }
@@ -2132,13 +2984,301 @@ impl crate::Engine {
                             ),
                         ));
                     } else {
+                        // Justified supersession: a lagged-checkpoint
+                        // restart replays this record against a disk
+                        // state a LATER log event already published.
+                        // The fence accepts the live descriptor only
+                        // when every field is explained — by this
+                        // record's expected post-state identity
+                        // (`body_rows`/`parted_crc` never move under a
+                        // compress), by a later WAL record
+                        // (`wal_layout_explains`: a later
+                        // CompressPartition naming this exact
+                        // descriptor, or a SealPartition fencing this
+                        // exact epoch), by the live generation itself
+                        // (derived body/parted/rows, computed codec
+                        // over the live manifest/containers,
+                        // `.checksums` sidecar), or by the legacy
+                        // pins below. Anything else fences with the
+                        // pre-existing messages: fail closed. (#197
+                        // round 1 accepted any epoch-ahead descriptor
+                        // with matching rows/parted and a
+                        // genuine-looking codec; #204 showed that
+                        // ignores `body_crc`, accepts an arbitrary
+                        // raw `body_crc` at epoch+2, and serves a
+                        // foreign compressed generation wholesale.
+                        // The WAL lookahead pins the descriptor to
+                        // the record that published it.)
+                        //
+                        // * Compressed live generation: `codec_crc`
+                        //   must equal the codec computed from the
+                        //   live manifest/containers (which CRC-checks
+                        //   every encoded payload, so a flipped or
+                        //   truncated container fences — and a codec
+                        //   open-time heal merely rewrote to the
+                        //   computed value is NOT accepted on that
+                        //   ground alone). Accept iff a later
+                        //   CompressPartition expected_desc is exactly
+                        //   the live descriptor (the #197 shape:
+                        //   COMPRESS -> ALTER -> [SEAL] -> COMPRESS;
+                        //   that record explains epoch, body_crc and
+                        //   codec_crc/`plan_id`), or the legacy
+                        //   seal-heal pin: same codec as this record's
+                        //   expected post-state (== `plan_id`) with
+                        //   `body_crc` either the expected content CRC
+                        //   or exactly the run-based derivation from
+                        //   the live generation (all fields). The heal
+                        //   shape is reachable only from
+                        //   directories/logs written by the pre-fix
+                        //   binary; it is pinned exactly, not loosened.
+                        // * Raw live generation: no encoded `<col>.cz`
+                        //   containers may sit in it (a compressed
+                        //   generation whose `.compression` manifest
+                        //   was deleted is not a raw generation).
+                        //   Accept iff a later CompressPartition
+                        //   expected_desc is exactly the live
+                        //   descriptor (root `.layout` left naming
+                        //   that post-state over the raw rebuild a
+                        //   further ALTER flipped in), or a later
+                        //   SealPartition fences exactly `live.epoch`
+                        //   AND the descriptor is the seal-published
+                        //   raw shape (codec 0; body/parted/rows
+                        //   exactly the derivation from the live
+                        //   generation over the current schema), or
+                        //   the legacy raw-preserved pin:
+                        //   rows/parted/body/codec exactly the
+                        //   recorded source identity AND `body_crc`
+                        //   exactly the content CRC derived from the
+                        //   live raw generation (the bytes on disk
+                        //   are the recorded body, not merely a
+                        //   copied descriptor field).
+                        //
+                        // Byte identity (#207): descriptor pins alone
+                        // do not tie the live generation's bytes to
+                        // the log — a wholesale foreign generation
+                        // (another table's files with its own
+                        // consistent `.checksums`, and for small
+                        // partitions an identical all-Raw manifest
+                        // whose codec_crc covers no column bytes)
+                        // satisfies every field pin. So a
+                        // compress-explained supersession additionally
+                        // requires (a) the derived-from-live
+                        // `parted_crc`/`body_rows` to equal the live
+                        // descriptor, and (b) the seal body CRC
+                        // recorded in that descriptor to recompute
+                        // from the live decoded bytes (surviving
+                        // columns) plus WAL append values matched by
+                        // body position (dropped/retyped columns) —
+                        // see `wal_seal_body_pin`. Residuals, stated
+                        // plainly: a column ADDed after the seal is
+                        // not part of the seal CRC, so its final bytes
+                        // are pinned only by the parted/codec pins;
+                        // a retyped column's final bytes are not
+                        // compared against a cast of its append
+                        // values (the CRC pins the pre-retype
+                        // segment). Both can only carry values the
+                        // corresponding ALTER published, and a foreign
+                        // generation still has to match the seal CRC
+                        // over every surviving column.
+                        let wal_explains = |live: &crate::partition::LayoutDesc| {
+                            let Some(state) = self.replication() else {
+                                return (false, false, None);
+                            };
+                            let Some(wal) = state.wal() else {
+                                return (false, false, None);
+                            };
+                            wal_layout_explains(&wal, table, *date, live, record_seq)
+                        };
+                        // Byte-identity pin for a compress-explained
+                        // supersession (#207): the later record naming
+                        // the descriptor is necessary but not sufficient
+                        // — a wholesale foreign generation (its own
+                        // consistent `.checksums`, an identical all-Raw
+                        // manifest) satisfies every descriptor pin while
+                        // serving another table's bytes. The seal body
+                        // CRC recorded in the live descriptor must
+                        // recompute from the live bytes + the WAL (see
+                        // `wal_seal_body_pin`). Fail closed on `None`.
+                        let wal_content_pin = |live: &crate::partition::LayoutDesc,
+                                               expl_seq: Option<u64>,
+                                               part_root: &std::path::Path,
+                                               storage: &std::path::Path,
+                                               schema: &[crate::types::ColumnDef],
+                                               compressed: bool|
+                         -> Option<bool> {
+                            let expl_seq = expl_seq?;
+                            let state = self.replication()?;
+                            let wal = state.wal()?;
+                            wal_seal_body_pin(
+                                &wal, table, *date, part_root, storage, schema, live, expl_seq,
+                                compressed,
+                            )
+                        };
+                        let seal_heal_superseded = |live: &crate::partition::LayoutDesc| {
+                            if live.epoch <= expected_desc.epoch {
+                                return false;
+                            }
+                            if live.body_rows != expected_desc.body_rows
+                                || live.parted_crc != expected_desc.parted_crc
+                            {
+                                return false;
+                            }
+                            let Some((part_root, schema)) = handle.vacuum_root_schema(*date) else {
+                                return false;
+                            };
+                            let storage = crate::partition::resolve_storage_dir(&part_root);
+                            // Hard `.checksums` corruption (malformed
+                            // sidecar / checkpointed bytes no longer
+                            // matching it) is never a justified
+                            // supersession. Absent/short/prefix-only
+                            // sidecars report Ok (unverified), exactly
+                            // as the recovery gate treats them.
+                            if crate::partition::verify_partition_checksums(&storage, &schema)
+                                .is_err()
+                            {
+                                return false;
+                            }
+                            let derived = crate::partition::derive_layout_desc(&part_root).ok();
+                            let derived_body_matches = derived.as_ref().is_some_and(|d| {
+                                d.body_crc == live.body_crc
+                                    && d.parted_crc == live.parted_crc
+                                    && d.body_rows == live.body_rows
+                            });
+                            let derived_full_matches = derived.as_ref().is_some_and(|d| {
+                                derived_body_matches && d.codec_crc == live.codec_crc
+                            });
+                            // The `.parted` offsets file is pinned by
+                            // the descriptor in every supersession
+                            // shape: a foreign generation's offsets
+                            // differ from the victim descriptor's
+                            // `parted_crc` even when its sidecar and
+                            // manifest travel with it (#207 probe).
+                            let parted_pin = derived.as_ref().is_some_and(|d| {
+                                d.parted_crc == live.parted_crc && d.body_rows == live.body_rows
+                            });
+                            match crate::partition::CompressionPlan::load(&storage, &schema) {
+                                Ok(Some(plan)) => {
+                                    if !plan
+                                        .computed_codec_crc(&storage, &schema)
+                                        .map(|c| c == live.codec_crc)
+                                        .unwrap_or(false)
+                                    {
+                                        return false;
+                                    }
+                                    let (compress_explained, _seal_explained, expl_seq) =
+                                        wal_explains(live);
+                                    if compress_explained {
+                                        return parted_pin
+                                            && wal_content_pin(
+                                                live, expl_seq, &part_root, &storage, &schema, true,
+                                            ) == Some(true);
+                                    }
+                                    // Legacy seal-heal pin (see the
+                                    // shape comment above). Byte identity
+                                    // for this pre-#197 shape rests on
+                                    // the computed-codec pin plus the
+                                    // parted pin; the content pin is not
+                                    // required here because the healed
+                                    // descriptor's `body_crc` is the
+                                    // run-based derivation, not a seal
+                                    // content CRC.
+                                    parted_pin
+                                        && live.codec_crc == *plan_id
+                                        && live.codec_crc == expected_desc.codec_crc
+                                        && (live.body_crc == expected_desc.body_crc
+                                            || derived_full_matches)
+                                }
+                                Ok(None) => {
+                                    // Encoded containers in a supposedly
+                                    // raw generation: a compressed
+                                    // generation missing its manifest,
+                                    // never a legitimate raw rebuild.
+                                    if schema.iter().any(|def| {
+                                        storage
+                                            .join(crate::compress::cz_file_name(&def.name))
+                                            .exists()
+                                    }) {
+                                        return false;
+                                    }
+                                    let (compress_explained, seal_explained, expl_seq) =
+                                        wal_explains(live);
+                                    if compress_explained {
+                                        return parted_pin
+                                            && wal_content_pin(
+                                                live, expl_seq, &part_root, &storage, &schema,
+                                                false,
+                                            ) == Some(true);
+                                    }
+                                    if seal_explained && live.codec_crc == 0 && derived_body_matches
+                                    {
+                                        return true;
+                                    }
+                                    // Legacy raw-preserved pin (see
+                                    // the shape comment above).
+                                    live.body_rows == source_desc.body_rows
+                                        && live.parted_crc == source_desc.parted_crc
+                                        && live.body_crc == source_desc.body_crc
+                                        && live.codec_crc == source_desc.codec_crc
+                                        && derived_body_matches
+                                }
+                                Err(_) => false,
+                            }
+                        };
+                        // Cheap `.parted` pin for the exact-post
+                        // arms below: the live offsets file must
+                        // hash to the descriptor's `parted_crc`
+                        // (a foreign generation's offsets differ
+                        // even when its manifest/sidecar travel).
+                        let desc_parted_pin = |desc: &crate::partition::LayoutDesc| -> bool {
+                            if desc.body_rows == 0 && desc.parted_crc == 0 {
+                                return true;
+                            }
+                            let Some((proot, _)) = handle.vacuum_root_schema(*date) else {
+                                return false;
+                            };
+                            let storage = crate::partition::resolve_storage_dir(&proot);
+                            let Some(cluster) = crate::attributes::read_cluster(&proot) else {
+                                return false;
+                            };
+                            match PartedIndex::load(&storage, &cluster) {
+                                Ok(Some(pi)) => {
+                                    if pi.body_rows() as u64 != desc.body_rows {
+                                        return false;
+                                    }
+                                    let mut buf = Vec::with_capacity(pi.offsets().len() * 8);
+                                    for &o in pi.offsets() {
+                                        buf.extend_from_slice(&o.to_le_bytes());
+                                    }
+                                    crate::partition::crc32c_fast(&buf) == desc.parted_crc
+                                }
+                                _ => false,
+                            }
+                        };
                         match handle.validate_compressible(*date) {
                             Ok(None) => {
                                 // Already compressed: idempotent replay
                                 // iff the live descriptor is exactly the
-                                // expected post-event descriptor.
+                                // expected post-event descriptor, or it
+                                // is the seal-heal supersession above.
+                                // At the expected epoch itself the
+                                // payload must match exactly — same
+                                // epoch with a different codec/body is
+                                // a genuinely different layout and
+                                // fences loudly.
                                 let cur = handle.current_layout_desc_for_date(*date)?;
-                                if cur != *expected_desc || cur.codec_crc != *plan_id {
+                                let exact_post = cur == *expected_desc
+                                    && cur.codec_crc == *plan_id
+                                    && desc_parted_pin(&cur);
+                                let superseded = seal_heal_superseded(&cur);
+                                if exact_post || superseded {
+                                    if superseded {
+                                        eprintln!(
+                                            "[repl] CompressPartition replay for {table:?} at {date} \
+                                             already superseded by later layout epoch {} (expected {})",
+                                            cur.epoch, expected_desc.epoch
+                                        );
+                                    }
+                                } else {
                                     return Err(self.layout_mismatch(
                                         record_seq,
                                         &format!(
@@ -2148,59 +3288,113 @@ impl crate::Engine {
                                 }
                             }
                             Ok(Some(src)) => {
-                                if src != *source_desc {
+                                // Already-applied replay over a raw live
+                                // generation: the persisted descriptor is
+                                // exactly this event's post-state (a later
+                                // ALTER flipped a rebuilt raw generation
+                                // over the compressed one without
+                                // rewriting `.layout`), or it is the
+                                // seal-heal supersession (see the
+                                // `Ok(None)` arm). Same-epoch mismatches
+                                // and unjustified epoch-ahead layouts
+                                // still fence below.
+                                let already_post = src == *expected_desc
+                                    && src.codec_crc == *plan_id
+                                    && desc_parted_pin(&src);
+                                let superseded = seal_heal_superseded(&src);
+                                if already_post || superseded {
+                                    eprintln!(
+                                        "[repl] CompressPartition replay for {table:?} at {date} \
+                                         already applied over raw generation (live epoch {}, expected {})",
+                                        src.epoch, expected_desc.epoch
+                                    );
+                                } else if src != *source_desc {
                                     return Err(self.layout_mismatch(
                                         record_seq,
                                         &format!(
                                             "CompressPartition for {table:?} at {date}: source layout {src:?} != recorded {source_desc:?}"
                                         ),
                                     ));
-                                }
-                                let opts = crate::compression::CompressOptions {
-                                    suite: crate::compress::SuiteConfig {
-                                        suite: *suite,
-                                        ..crate::compress::DEFAULT_SUITE
-                                    },
-                                    require_closed: true,
-                                    publish_lock: Some(handle.commit_lock_arc()),
-                                };
-                                let outcome =
-                                    handle.compress_partition_date(*date, &opts).map_err(|e| {
-                                        self.layout_mismatch(
+                                } else {
+                                    let opts = crate::compression::CompressOptions {
+                                        suite: crate::compress::SuiteConfig {
+                                            suite: *suite,
+                                            ..crate::compress::DEFAULT_SUITE
+                                        },
+                                        require_closed: true,
+                                        publish_lock: Some(handle.commit_lock_arc()),
+                                    };
+                                    let outcome =
+                                        handle.compress_partition_date(*date, &opts).map_err(|e| {
+                                            self.layout_mismatch(
+                                                record_seq,
+                                                &format!(
+                                                    "CompressPartition for {table:?} at {date} failed locally: {e}"
+                                                ),
+                                            )
+                                        })?;
+                                    if outcome.codec_crc != expected_desc.codec_crc
+                                        || outcome.codec_crc != *plan_id
+                                    {
+                                        return Err(self.layout_mismatch(
                                             record_seq,
                                             &format!(
-                                                "CompressPartition for {table:?} at {date} failed locally: {e}"
+                                                "CompressPartition for {table:?} at {date}: codec_crc {:08x} != expected {:08x}",
+                                                outcome.codec_crc, expected_desc.codec_crc
                                             ),
-                                        )
-                                    })?;
-                                if outcome.codec_crc != expected_desc.codec_crc
-                                    || outcome.codec_crc != *plan_id
-                                {
-                                    return Err(self.layout_mismatch(
-                                        record_seq,
-                                        &format!(
-                                            "CompressPartition for {table:?} at {date}: codec_crc {:08x} != expected {:08x}",
-                                            outcome.codec_crc, expected_desc.codec_crc
-                                        ),
-                                    ));
-                                }
-                                let cur = handle.current_layout_desc_for_date(*date)?;
-                                if cur != *expected_desc {
-                                    return Err(self.layout_mismatch(
-                                        record_seq,
-                                        &format!(
-                                            "CompressPartition for {table:?} at {date}: published layout {cur:?} != expected {expected_desc:?}"
-                                        ),
-                                    ));
+                                        ));
+                                    }
+                                    let cur = handle.current_layout_desc_for_date(*date)?;
+                                    if cur != *expected_desc {
+                                        return Err(self.layout_mismatch(
+                                            record_seq,
+                                            &format!(
+                                                "CompressPartition for {table:?} at {date}: published layout {cur:?} != expected {expected_desc:?}"
+                                            ),
+                                        ));
+                                    }
                                 }
                             }
                             Err(e) => {
-                                return Err(self.layout_mismatch(
-                                    record_seq,
-                                    &format!(
-                                        "CompressPartition for {table:?} at {date} not compressible locally: {e}"
-                                    ),
-                                ));
+                                // Already-applied replay behind disk
+                                // state: the live descriptor is exactly
+                                // this record's post-state (or its
+                                // justified seal-heal supersession),
+                                // but `validate_compressible` refuses
+                                // locally for a reason that postdates
+                                // the record in the log — a DELETE's
+                                // tombstone already on disk, or a
+                                // later ALTER growing the schema past
+                                // the compression manifest. The first
+                                // apply succeeded from the same
+                                // descriptor pin the arms above use,
+                                // so accept it here too instead of
+                                // fail-stopping a replay that is
+                                // positionally idempotent. Any other
+                                // live layout still fences with the
+                                // local refusal.
+                                let already_post = handle
+                                    .current_layout_desc_for_date(*date)
+                                    .map(|cur| {
+                                        (cur == *expected_desc
+                                            && cur.codec_crc == *plan_id
+                                            && desc_parted_pin(&cur))
+                                            || seal_heal_superseded(&cur)
+                                    })
+                                    .unwrap_or(false);
+                                if !already_post {
+                                    return Err(self.layout_mismatch(
+                                        record_seq,
+                                        &format!(
+                                            "CompressPartition for {table:?} at {date} not compressible locally: {e}"
+                                        ),
+                                    ));
+                                }
+                                eprintln!(
+                                    "[repl] CompressPartition replay for {table:?} at {date} \
+                                     already applied (live layout is the expected post-state) \
+                                     despite local refusal: {e}"
+                                );
                             }
                         }
                     }
@@ -3777,6 +4971,316 @@ impl crate::Engine {
         }
     }
 
+    /// Re-establish a materialized-view staging table that this
+    /// node's catalog no longer holds although its CREATE record
+    /// sits in the local WAL below `before_seq`.
+    ///
+    /// How the gap opens (raft restart mid-refresh): a follower
+    /// applies `CREATE_TABLE __mvstage_src_…`, is killed before the
+    /// staging `APPEND`/`MatViewPublish`, and restarts. Raft-mode
+    /// open never replays the WAL: discovery sweeps every staging
+    /// directory the persisted matview records do not name as
+    /// `current_physical` (an unsubmitted refresh build looks like
+    /// a crash orphan), so the table is neither on disk nor in the
+    /// catalog, while the persisted applied watermark already
+    /// covers its CREATE — openraft therefore never re-delivers
+    /// the CREATE, only the APPEND, which then finds no table.
+    /// With the schema epoch persisted the append was silently
+    /// dropped (the view then publishes stale contents); without
+    /// it (epoch persist lost in the set-applied/commit window)
+    /// the append fail-stopped the node as a LogGap claiming no
+    /// CREATE in the log. The WAL is the authority that proves the
+    /// lifecycle: scan it backwards from the append for the
+    /// nearest lifecycle record naming this staging table. A
+    /// CREATE (with no intervening DROP/publish/rename) rebuilds
+    /// the handle exactly as the CREATE apply does; anything else
+    /// (or no CREATE retained) falls through to the existing
+    /// unknown-table handling. Failure-path only: the hot path
+    /// never scans.
+    fn reconstruct_matview_staging_table(
+        &self,
+        table: &str,
+        before_seq: u64,
+    ) -> Option<(Arc<TableHandle>, u64)> {
+        if !crate::sql::matview::is_matview_staging(table) || before_seq == 0 {
+            return None;
+        }
+        let state = self.replication()?;
+        let wal = state.wal()?;
+        let first = wal.first_seq().max(1);
+        // (seq, schema, cluster_by, primary_key) of the CREATE found.
+        type FoundCreate = (u64, Vec<crate::types::ColumnDef>, Option<String>, Vec<u32>);
+        let mut found: Option<FoundCreate> = None;
+        let mut hi = before_seq - 1;
+        'scan: while hi >= first {
+            let lo = hi.saturating_sub(511).max(first);
+            let frames = wal.read_range_raw(lo, hi).ok()?;
+            if frames.is_empty() {
+                return None;
+            }
+            for frame in frames.iter().rev() {
+                let rec = match crate::repl::log::decode_frame_bytes(frame) {
+                    Ok(Some(r)) => r,
+                    _ => return None,
+                };
+                let entries: Vec<&RecordKind> = match &rec.kind {
+                    RecordKind::Batch { entries } => entries.iter().rev().collect(),
+                    other => vec![other],
+                };
+                for entry in entries {
+                    match entry {
+                        RecordKind::CreateTable {
+                            name,
+                            schema,
+                            cluster_by,
+                            primary_key,
+                        } if name == table => {
+                            found = Some((
+                                rec.seq,
+                                schema.clone(),
+                                cluster_by.clone(),
+                                primary_key.clone(),
+                            ));
+                            break 'scan;
+                        }
+                        RecordKind::DropTable { name } if name == table => return None,
+                        RecordKind::MatViewPublish { physical, .. } if physical == table => {
+                            return None
+                        }
+                        RecordKind::RenameTable {
+                            old_name, new_name, ..
+                        } if old_name == table || new_name == table => return None,
+                        _ => {}
+                    }
+                }
+            }
+            if lo == first {
+                break;
+            }
+            hi = lo - 1;
+        }
+        let (create_seq, schema, cluster_by, primary_key) = found?;
+        let mut schema_owned = schema.clone();
+        crate::types::normalize_column_ids(&mut schema_owned);
+        let pk_names = crate::sql::keyed::primary_key_names(&schema_owned, &primary_key);
+        let handle = self
+            .make_table_handle_cluster_pk(
+                table.to_string(),
+                schema_owned.clone(),
+                cluster_by.clone(),
+                pk_names,
+            )
+            .ok()?;
+        if !self.register_table(Arc::clone(&handle)) {
+            let existing = self.lookup_table(table).ok()?;
+            return (existing.schema() == schema_owned.as_slice())
+                .then_some((existing, create_seq));
+        }
+        let _ = handle.ensure_epoch_partition();
+        if !primary_key.is_empty() {
+            if let Some(root) = self.root() {
+                let _ = crate::sql::keyed::write_primary_key_file(root, table, &primary_key);
+            }
+        }
+        // Re-commit the epoch the restart lost/swept so later
+        // dropped-table replays keep skipping correctly.
+        let _ = self.commit_schema_epochs(
+            &state,
+            &RecordKind::CreateTable {
+                name: table.to_string(),
+                schema,
+                cluster_by,
+                primary_key,
+            },
+            create_seq,
+        );
+        eprintln!(
+            "[repl] reconstructed matview staging table {table:?} from its \
+             CREATE_TABLE record at seq {create_seq} (restart orphan sweep \
+             had removed it before seq {before_seq} applied)"
+        );
+        self.lookup_table(table)
+            .ok()
+            .or(Some(handle))
+            .map(|h| (h, create_seq))
+    }
+
+    /// Rebuild a matview staging table swept away by the restart
+    /// orphan sweep, for a `MatViewPublish` that names it, replaying
+    /// the staging APPENDs the WAL holds between its CREATE and the
+    /// publish record at `publish_seq`.
+    ///
+    /// The window: a follower applies `CREATE_TABLE __mvstage_…` and
+    /// its staging `APPEND` batch, is killed before `MatViewPublish`
+    /// applies, and restarts in raft mode. Discovery deletes every
+    /// staging directory the persisted matview records do not name
+    /// (the persisted record still names the previous generation),
+    /// while the persisted applied watermark already covers the
+    /// CREATE and APPENDs, so openraft re-delivers only the PUBLISH.
+    /// Without this rebuild the publish stored the new definition
+    /// over a missing physical table (reads serve the stale previous
+    /// generation, or nothing after the next restart sweeps that
+    /// too) — silently divergent from every node that applied the
+    /// staging writes. A from-scratch replay of the same records
+    /// ends with the staging rows published, so the rebuild replays
+    /// exactly those appends, in WAL order and under their original
+    /// record seqs, ending identical on every node.
+    ///
+    /// Returns `Ok(None)` when no WAL CREATE proves the table (the
+    /// caller then lets `apply_matview_publish` fail loudly before
+    /// storing anything). A CREATE whose intervening records cannot
+    /// be replayed faithfully (a lifecycle record naming the table,
+    /// an unsupported record touching it, an undecodable frame, a
+    /// divergent append) is an `Err`: loud, never a partial publish.
+    /// The leader's refresh path emits only the CREATE, one APPEND
+    /// batch, and the PUBLISH for a staging table, so anything else
+    /// naming it between CREATE and PUBLISH is outside the proven
+    /// shape and must not be guessed at. Failure-path only: the
+    /// publish hot path never scans.
+    fn reconstruct_matview_staging_for_publish(
+        &self,
+        table: &str,
+        publish_seq: u64,
+    ) -> Result<Option<Arc<TableHandle>>> {
+        let Some((handle, create_seq)) = self.reconstruct_matview_staging_table(table, publish_seq)
+        else {
+            return Ok(None);
+        };
+        // The CREATE handle is registered (empty). Replay the WAL
+        // forward from that CREATE to just before the publish,
+        // applying this table's APPENDs under their original seqs
+        // and publishing each record's visible watermarks as the
+        // ordinary apply path did. Streaming (no collection): an
+        // error unregisters the partial build so no half-replayed
+        // staging table stays registered.
+        let replay = (|| -> Result<usize> {
+            let state = self
+                .replication()
+                .ok_or_else(|| Error::LogGap("staging reconstruction without repl state".into()))?;
+            let wal = state
+                .wal()
+                .ok_or_else(|| Error::LogGap("staging reconstruction without WAL".into()))?;
+            let mut seen_create = false;
+            let mut replayed_rows: usize = 0;
+            let mut seq = create_seq;
+            while seq < publish_seq {
+                let hi = (seq + 511).min(publish_seq - 1);
+                let frames = wal.read_range_raw(seq, hi).map_err(|e| {
+                    Error::LogGap(format!("staging replay read {table:?} at {seq}: {e}"))
+                })?;
+                if frames.is_empty() {
+                    return Err(Error::LogGap(format!(
+                        "staging replay for {table:?}: WAL range {seq}..={hi} is empty \
+                         before publish at {publish_seq}"
+                    )));
+                }
+                let mut last_seq = seq;
+                for frame in &frames {
+                    let rec = crate::repl::log::decode_frame_bytes(frame)
+                        .map_err(|e| {
+                            Error::LogGap(format!(
+                                "staging replay for {table:?}: undecodable WAL frame \
+                                 in {seq}..={hi}: {e}"
+                            ))
+                        })?
+                        .ok_or_else(|| {
+                            Error::LogGap(format!(
+                                "staging replay for {table:?}: empty WAL frame in {seq}..={hi}"
+                            ))
+                        })?;
+                    last_seq = rec.seq;
+                    let entries: Vec<&RecordKind> = match &rec.kind {
+                        RecordKind::Batch { entries } => entries.iter().collect(),
+                        other => vec![other],
+                    };
+                    let mut targets: Vec<(Date, usize)> = Vec::new();
+                    for entry in entries {
+                        match entry {
+                            RecordKind::CreateTable { name, .. } if name == table => {
+                                if seen_create {
+                                    return Err(Error::LogGap(format!(
+                                        "staging replay for {table:?}: second CREATE_TABLE \
+                                         at seq {} before publish at {publish_seq}",
+                                        rec.seq
+                                    )));
+                                }
+                                seen_create = true;
+                            }
+                            RecordKind::Append {
+                                table: t,
+                                date,
+                                start_row,
+                                columns,
+                            } if t == table => {
+                                if !seen_create {
+                                    continue;
+                                }
+                                if let Some((_, d, rows)) =
+                                    self.apply_append(t, *date, *start_row, columns, rec.seq)?
+                                {
+                                    replayed_rows += rows.saturating_sub(
+                                        match targets.iter().find(|(td, _)| *td == d) {
+                                            Some((_, prev)) => *prev,
+                                            None => 0,
+                                        },
+                                    );
+                                    match targets.iter_mut().find(|(td, _)| *td == d) {
+                                        Some((_, prev)) => *prev = (*prev).max(rows),
+                                        None => targets.push((d, rows)),
+                                    }
+                                }
+                            }
+                            _ => {
+                                let mut names: Vec<&str> = Vec::new();
+                                record_table_names(entry, &mut names);
+                                if seen_create && names.contains(&table) {
+                                    return Err(Error::LogGap(format!(
+                                        "staging replay for {table:?}: unsupported record \
+                                         at seq {} naming the staging table between its \
+                                         CREATE and publish at {publish_seq}; refusing a \
+                                         partial reconstruction",
+                                        rec.seq
+                                    )));
+                                }
+                            }
+                        }
+                    }
+                    if !targets.is_empty() {
+                        handle.publish_visible_batch_at(&targets, rec.seq);
+                    }
+                }
+                if last_seq < hi {
+                    return Err(Error::LogGap(format!(
+                        "staging replay for {table:?}: WAL range {seq}..={hi} yielded \
+                         frames only through {last_seq} before publish at {publish_seq}"
+                    )));
+                }
+                seq = hi + 1;
+            }
+            if !seen_create {
+                return Err(Error::LogGap(format!(
+                    "staging replay for {table:?}: CREATE_TABLE not found in WAL \
+                     before publish at {publish_seq}"
+                )));
+            }
+            Ok(replayed_rows)
+        })();
+        match replay {
+            Ok(rows) => {
+                eprintln!(
+                    "[repl] reconstructed matview staging table {table:?} for publish \
+                     at seq {publish_seq} (restart orphan sweep had removed it after \
+                     its APPENDs applied; replayed {rows} WAL rows)"
+                );
+                Ok(self.lookup_table(table).ok().or(Some(handle)))
+            }
+            Err(e) => {
+                let _ = self.remove_table(table);
+                Err(e)
+            }
+        }
+    }
+
     /// Positionally apply one Append. Returns the publish target
     /// `(handle, date, visible_rows)` for the caller to publish
     /// after the whole record applied (see
@@ -3794,27 +5298,30 @@ impl crate::Engine {
     ) -> Result<Option<PublishTarget>> {
         let handle = match self.lookup_table(table) {
             Ok(handle) => handle,
-            Err(_) => {
-                // A replay that reaches an Append for a table which has
-                // since been dropped is a no-op: the DROP later in the
-                // same suffix removes it again. A node that never saw
-                // the CREATE, however, must fail loudly. Only a WAL can
-                // prove the lifecycle was seen; on a stream-less engine
-                // an unknown Append is always a genuine gap (the
-                // original Append behaviour). Schema-record helpers
-                // intentionally treat no-WAL as replay, so gate here.
-                let has_wal = self
-                    .replication()
-                    .as_ref()
-                    .is_some_and(|s| s.wal().is_some());
-                if has_wal && table_lifecycle_known(self, table, 0, record_seq) {
-                    return Ok(None);
-                }
-                return Err(Error::LogGap(format!(
-                    "Append to unknown table {table:?} at {date} start_row={start_row}: \
+            Err(_) => match self.reconstruct_matview_staging_table(table, record_seq) {
+                Some((handle, _)) => handle,
+                None => {
+                    // A replay that reaches an Append for a table which has
+                    // since been dropped is a no-op: the DROP later in the
+                    // same suffix removes it again. A node that never saw
+                    // the CREATE, however, must fail loudly. Only a WAL can
+                    // prove the lifecycle was seen; on a stream-less engine
+                    // an unknown Append is always a genuine gap (the
+                    // original Append behaviour). Schema-record helpers
+                    // intentionally treat no-WAL as replay, so gate here.
+                    let has_wal = self
+                        .replication()
+                        .as_ref()
+                        .is_some_and(|s| s.wal().is_some());
+                    if has_wal && table_lifecycle_known(self, table, 0, record_seq) {
+                        return Ok(None);
+                    }
+                    return Err(Error::LogGap(format!(
+                        "Append to unknown table {table:?} at {date} start_row={start_row}: \
                      no CREATE in this node's log"
-                )));
-            }
+                    )));
+                }
+            },
         };
         // A record at or below the applied watermark is a re-apply. A
         // stale generation (name reset later) is already skipped whole
@@ -7863,6 +9370,174 @@ mod tests {
         );
     }
 
+    /// Regression (#209): a pure-insert `TxDmlCommit` must NOT run
+    /// the synchronous apply-time checkpoint (O(tree bytes) sidecar
+    /// CRC sweep + whole-tree sync on every COMMIT, and the sidecar
+    /// rewrite invalidated the checksum-verdict memo so the next
+    /// BEGIN re-read every column file). It lands through the same
+    /// idempotent `apply_append` as a plain Append, which never
+    /// checkpoints at apply time; the WAL owns durability and
+    /// startup replay checkpoints once at the end. Deterministic
+    /// counter assertion, not timing: the persisted `synced_seq`
+    /// watermark must not advance and no `.checksums` sidecar may
+    /// appear across pure-insert commits, while an explicit
+    /// checkpoint (the replay-end form) still certifies them.
+    /// Pre-fix this fails: the first TxDmlCommit checkpoints
+    /// synchronously, advancing `synced_seq` and writing the sidecar.
+    #[test]
+    fn pure_insert_txdml_commit_skips_sync_checkpoint() {
+        let _serial = crate::lock(&CHECKPOINT_TEST_SERIAL);
+        use crate::repl::record::{TxDmlInsertPartition, TxDmlTableCommit};
+        use crate::{ColumnData, ColumnDef, ColumnType};
+        use std::path::Path;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().to_path_buf();
+        let date = Date::new(2026, 12, 11).expect("date");
+        let schema = vec![
+            ColumnDef::new("ts", ColumnType::Timestamp).expect("c"),
+            ColumnDef::new("sym", ColumnType::Symbol).expect("c"),
+            ColumnDef::new("px", ColumnType::Float).expect("c"),
+        ];
+        let state = ReplState::new(
+            root.clone(),
+            ReplConfig {
+                mode: ReplMode::Manual,
+                node_id: "txdml-ckpt".to_string(),
+                initial_role: Some(Role::Leader),
+                ..Default::default()
+            },
+        )
+        .expect("repl state");
+        let _ = state.set_role(Role::Leader);
+        let engine = Arc::new(
+            Engine::open_with_options(
+                &root,
+                EngineOptions {
+                    replication: Some(Arc::clone(&state)),
+                    ..Default::default()
+                },
+            )
+            .expect("engine"),
+        );
+        let wal = state.wal().expect("wal open");
+        let state_path = root.join(".repl_state");
+        let synced = |root: &Path| -> u64 {
+            let text = std::fs::read_to_string(root.join(".repl_state")).expect("state file");
+            text.lines()
+                .find_map(|l| l.strip_prefix("synced_seq="))
+                .and_then(|v| v.trim().parse().ok())
+                .expect("synced_seq field")
+        };
+        let sidecar: &Path = &root.join("2026.12.11").join("trades").join(".checksums");
+
+        let create = wal
+            .append_no_wait(
+                RecordKind::CreateTable {
+                    name: "trades".to_string(),
+                    schema: schema.clone(),
+                    cluster_by: None,
+                    primary_key: Vec::new(),
+                },
+                1,
+            )
+            .expect("append create");
+        engine.apply_log_record(&create).expect("apply create");
+        let append = wal
+            .append_no_wait(
+                RecordKind::Append {
+                    table: "trades".to_string(),
+                    date,
+                    start_row: 0,
+                    columns: vec![
+                        ColumnData::Timestamp(vec![
+                            1_765_440_000_000_000_000,
+                            1_765_440_000_100_000_000,
+                        ]),
+                        ColumnData::SymbolStr(vec![
+                            Some("AAPL".to_string()),
+                            Some("MSFT".to_string()),
+                        ]),
+                        ColumnData::Float(vec![1.5, 2.5]),
+                    ],
+                },
+                1,
+            )
+            .expect("append rows");
+        engine.apply_log_record(&append).expect("apply append");
+        // The plain Append must not have checkpointed either: the
+        // watermark still lags the applied Append.
+        let synced_after_append = synced(&root);
+        assert!(
+            synced_after_append < append.seq,
+            "plain Append must not checkpoint at apply time (synced={synced_after_append}, append seq={})",
+            append.seq
+        );
+        let _ = create.seq;
+
+        let insert_commit = |txid: u64, start_row: u64| {
+            RecordKind::TxDmlCommit(TxDmlCommit {
+                txid,
+                now_ns: 1,
+                tables: vec![TxDmlTableCommit {
+                    table: "trades".to_string(),
+                    schema_version: 1,
+                    deletes: Vec::new(),
+                    updates: Vec::new(),
+                    inserts: vec![TxDmlInsertPartition {
+                        date,
+                        start_row,
+                        columns: vec![
+                            ColumnData::Timestamp(vec![1_765_440_000_200_000_000]),
+                            ColumnData::SymbolStr(vec![Some("NVDA".to_string())]),
+                            ColumnData::Float(vec![3.5]),
+                        ],
+                    }],
+                }],
+            })
+        };
+        let count = |engine: &Engine| -> i64 {
+            match engine.execute("SELECT COUNT(*) FROM trades") {
+                Ok(crate::QueryResult::Rows(rs)) => match rs.rows().first().and_then(|r| r.first())
+                {
+                    Some(crate::Value::Long(n)) => *n,
+                    other => panic!("unexpected count value {other:?}"),
+                },
+                other => panic!("unexpected count result {other:?}"),
+            }
+        };
+
+        // Two pure-insert commits in a row: rows land and are
+        // visible, but neither may checkpoint synchronously.
+        let mut last_seq = append.seq;
+        for (txid, start_row) in [(77u64, 2u64), (78u64, 3u64)] {
+            let rec = wal
+                .append_no_wait(insert_commit(txid, start_row), 1)
+                .expect("append txdml");
+            engine.apply_log_record(&rec).expect("apply txdml");
+            last_seq = rec.seq;
+            assert_eq!(
+                synced(&root),
+                synced_after_append,
+                "pure-insert TxDmlCommit must not advance synced_seq \
+                 (synchronous O(tree) checkpoint per COMMIT, #209)"
+            );
+            assert!(
+                !sidecar.exists(),
+                "pure-insert TxDmlCommit must not rewrite .checksums sidecars"
+            );
+        }
+        assert_eq!(count(&engine), 4, "both TxDmlCommit inserts landed");
+
+        // The replay-end certification still works on demand:
+        // checkpoint_applied writes the sidecar and certifies the
+        // applied prefix (startup replay calls it once at the end).
+        engine.checkpoint_applied().expect("checkpoint");
+        assert_eq!(synced(&root), last_seq);
+        assert!(sidecar.exists(), "checkpoint must write the sidecar");
+        let _ = &state_path;
+    }
+
     /// Bounded checkpoint sync (perf fix): `sync_filesystem` syncs
     /// exactly the data tree (nested files + directories) instead
     /// of `syncfs`-ing the whole filesystem, errors on a missing
@@ -8238,6 +9913,469 @@ mod tests {
         );
     }
 
+    /// Regression: a raft-mode restart between a matview staging
+    /// CREATE and its APPEND leaves the staging table swept away
+    /// by discovery while the persisted applied watermark already
+    /// covers the CREATE, so openraft re-delivers only the APPEND.
+    /// The append must reconstruct the staging table from its
+    /// CREATE record in the local WAL and land its rows — with the
+    /// schema epoch persisted it previously dropped the rows
+    /// silently; with the epoch persist lost (fault-armed CREATE)
+    /// it previously fail-stopped as `LogGap … no CREATE in this
+    /// node's log`. N=4 cases: both restart variants, a genuine
+    /// no-CREATE gap (must still LogGap), and an ordinary
+    /// dropped-table append (must still skip silently).
+    #[test]
+    fn raft_restart_mid_refresh_staging_append_reconstructs_from_wal() {
+        use std::path::Path;
+
+        use crate::{ColumnData, ColumnDef, ColumnType, Error, QueryResult};
+
+        let schema = vec![
+            ColumnDef::new("ts", ColumnType::Timestamp).expect("c"),
+            ColumnDef::new("qty", ColumnType::Long).expect("c"),
+        ];
+        let date = Date::new(1970, 1, 1).expect("date");
+        let staging = "__mvstage_src_999_0";
+        let make_state = |root: &Path, node: &str| -> Arc<ReplState> {
+            ReplState::new(
+                root.to_path_buf(),
+                ReplConfig {
+                    mode: ReplMode::Raft,
+                    node_id: node.to_string(),
+                    initial_role: Some(Role::Leader),
+                    ..Default::default()
+                },
+            )
+            .expect("repl state")
+        };
+        let open_engine = |root: &Path, state: &Arc<ReplState>| -> Arc<Engine> {
+            Arc::new(
+                Engine::open_with_options(
+                    root,
+                    EngineOptions {
+                        replication: Some(Arc::clone(state)),
+                        ..Default::default()
+                    },
+                )
+                .expect("open"),
+            )
+        };
+        let create_kind = || RecordKind::CreateTable {
+            name: staging.to_string(),
+            schema: schema.clone(),
+            cluster_by: None,
+            primary_key: Vec::new(),
+        };
+        let append_kind = || RecordKind::Append {
+            table: staging.to_string(),
+            date,
+            start_row: 0,
+            columns: vec![ColumnData::Timestamp(vec![10]), ColumnData::Long(vec![7])],
+        };
+        // One restart scenario: apply CREATE (epoch commit faulted
+        // away when `fault_epoch`), checkpoint the watermark past
+        // the CREATE (as a concurrent checkpoint persisting
+        // `applied_seq` does), drop the engine (the kill), reopen
+        // in raft mode (discovery sweep, no WAL replay), then
+        // deliver only the APPEND — openraft's view, since its
+        // applied watermark already covers the CREATE. The row
+        // must land exactly once.
+        let scenario = |label: &str, fault_epoch: bool| {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let root = dir.path().to_path_buf();
+            let state = make_state(&root, "probe");
+            let engine = open_engine(&root, &state);
+            let wal = state.wal().expect("wal phase1");
+            let create = wal.append_no_wait(create_kind(), 1).expect("append create");
+            if fault_epoch {
+                set_epoch_marker_fault(true);
+            }
+            let r1 = engine.apply_log_record(&create);
+            if fault_epoch {
+                set_epoch_marker_fault(false);
+            }
+            r1.expect("phase1 create apply");
+            state.mark_synced().expect("mark synced");
+            drop(engine);
+            drop(state);
+            drop(wal);
+            let state2 = make_state(&root, "probe");
+            let engine2 = open_engine(&root, &state2);
+            assert!(
+                !engine2.table_exists(staging),
+                "{label}: discovery sweep must have removed the staging table"
+            );
+            let wal2 = state2.wal().expect("wal phase2");
+            let append = wal2
+                .append_no_wait(append_kind(), 1)
+                .expect("append append");
+            engine2
+                .apply_log_record(&append)
+                .unwrap_or_else(|e| panic!("{label}: staging append after restart failed: {e:?}"));
+            let rows = match engine2
+                .execute(&format!("SELECT qty FROM {staging}"))
+                .expect("query reconstructed staging")
+            {
+                QueryResult::Rows(rs) => rs
+                    .to_text_rows()
+                    .into_iter()
+                    .map(|r| r.into_iter().next().flatten().unwrap_or_default())
+                    .collect::<Vec<_>>(),
+                other => panic!("{label}: expected rows, got {other:?}"),
+            };
+            assert_eq!(rows, vec!["7"], "{label}: append rows must land once");
+            eprintln!("PROBE {label}: reconstructed, rows={rows:?}");
+            drop(engine2);
+            drop(state2);
+        };
+        let mut n = 0;
+        scenario("epoch-persisted", false);
+        n += 1;
+        scenario("epoch-lost", true);
+        n += 1;
+
+        // Edge 1: a staging append with no CREATE anywhere in the
+        // WAL is a genuine gap and must still fail loudly.
+        {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let root = dir.path().to_path_buf();
+            let state = make_state(&root, "probe-gap");
+            let engine = open_engine(&root, &state);
+            let wal = state.wal().expect("wal");
+            let append = wal.append_no_wait(append_kind(), 1).expect("append append");
+            let err = engine.apply_log_record(&append).expect_err("gap must fail");
+            assert!(
+                matches!(&err, Error::LogGap(m) if m.contains("no CREATE in this node's log")),
+                "expected LogGap no-CREATE, got {err:?}"
+            );
+            n += 1;
+        }
+
+        // Edge 2: an ordinary table created and dropped earlier in
+        // the log keeps the silent-skip replay behaviour (the
+        // reconstruction is staging-only).
+        {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let root = dir.path().to_path_buf();
+            let state = make_state(&root, "probe-drop");
+            let engine = open_engine(&root, &state);
+            let wal = state.wal().expect("wal");
+            let mk_append = |table: &str| RecordKind::Append {
+                table: table.to_string(),
+                date,
+                start_row: 0,
+                columns: vec![ColumnData::Timestamp(vec![10]), ColumnData::Long(vec![7])],
+            };
+            let create = wal
+                .append_no_wait(
+                    RecordKind::CreateTable {
+                        name: "ordinary_t".to_string(),
+                        schema: schema.clone(),
+                        cluster_by: None,
+                        primary_key: Vec::new(),
+                    },
+                    1,
+                )
+                .expect("append create");
+            engine.apply_log_record(&create).expect("apply create");
+            let drop = wal
+                .append_no_wait(
+                    RecordKind::DropTable {
+                        name: "ordinary_t".to_string(),
+                    },
+                    1,
+                )
+                .expect("append drop");
+            engine.apply_log_record(&drop).expect("apply drop");
+            let append = wal
+                .append_no_wait(mk_append("ordinary_t"), 1)
+                .expect("append append");
+            engine
+                .apply_log_record(&append)
+                .expect("dropped-table append must skip silently");
+            n += 1;
+        }
+        eprintln!("raft_restart_mid_refresh_staging_append_reconstructs_from_wal N={n}");
+        assert_eq!(n, 4, "every case must have run");
+    }
+
+    /// Regression: a raft restart after the staging APPENDs applied
+    /// but before `MatViewPublish` applies leaves the publish
+    /// naming a physical table the restart orphan sweep deleted.
+    /// The publish must rebuild that staging table from the WAL
+    /// (CREATE + its APPENDs, replayed in order) and swap it in —
+    /// exactly the state a from-scratch replay ends in — never
+    /// store the new definition over a missing table while reads
+    /// silently serve the stale generation (or nothing). N=5 cases:
+    /// create-window rebuild over two appends (+ idempotent
+    /// re-apply and a second restart), refresh-window rebuild over
+    /// a live old generation, a genuine no-CREATE gap (must fail
+    /// loudly and store nothing), and an empty staging publish.
+    #[test]
+    fn raft_restart_after_staging_append_publish_reconstructs_from_wal() {
+        use std::path::Path;
+
+        use crate::{ColumnData, ColumnDef, ColumnType, Error, QueryResult};
+
+        let schema = vec![
+            ColumnDef::new("ts", ColumnType::Timestamp).expect("c"),
+            ColumnDef::new("qty", ColumnType::Long).expect("c"),
+        ];
+        let day1 = Date::new(1970, 1, 1).expect("date");
+        let day2 = Date::new(1970, 1, 2).expect("date");
+        let make_state = |root: &Path, node: &str| -> Arc<ReplState> {
+            ReplState::new(
+                root.to_path_buf(),
+                ReplConfig {
+                    mode: ReplMode::Raft,
+                    node_id: node.to_string(),
+                    initial_role: Some(Role::Leader),
+                    ..Default::default()
+                },
+            )
+            .expect("repl state")
+        };
+        let open_engine = |root: &Path, state: &Arc<ReplState>| -> Arc<Engine> {
+            Arc::new(
+                Engine::open_with_options(
+                    root,
+                    EngineOptions {
+                        replication: Some(Arc::clone(state)),
+                        ..Default::default()
+                    },
+                )
+                .expect("open"),
+            )
+        };
+        let create_kind = |name: &str| RecordKind::CreateTable {
+            name: name.to_string(),
+            schema: schema.clone(),
+            cluster_by: None,
+            primary_key: Vec::new(),
+        };
+        let append_kind = |name: &str, date: Date, ts: i64, qty: i64| RecordKind::Append {
+            table: name.to_string(),
+            date,
+            start_row: 0,
+            columns: vec![ColumnData::Timestamp(vec![ts]), ColumnData::Long(vec![qty])],
+        };
+        let publish_kind = |name: &str, physical: &str| RecordKind::MatViewPublish {
+            name: name.to_string(),
+            physical: physical.to_string(),
+            populated: true,
+            auto_refresh_secs: 0,
+            last_refresh_ms: 1,
+            invalid: String::new(),
+            query: "SELECT qty FROM src".to_string(),
+            sources: vec!["src".to_string()],
+            key_columns: Vec::new(),
+            watermarks: Vec::new(),
+        };
+        let qty_rows = |engine: &Engine, table: &str| -> Vec<String> {
+            match engine
+                .execute(&format!("SELECT qty FROM {table} ORDER BY qty"))
+                .unwrap_or_else(|e| panic!("query {table} failed: {e:?}"))
+            {
+                QueryResult::Rows(rs) => rs
+                    .to_text_rows()
+                    .into_iter()
+                    .map(|r| r.into_iter().next().flatten().unwrap_or_default())
+                    .collect(),
+                other => panic!("expected rows from {table}, got {other:?}"),
+            }
+        };
+        let mut n = 0;
+
+        // Case 1: CREATE window — CREATE + two APPENDs applied, kill,
+        // restart (sweep), then only the PUBLISH is delivered.
+        {
+            let staging = "__mvstage_src_555_0";
+            let dir = tempfile::tempdir().expect("tempdir");
+            let root = dir.path().to_path_buf();
+            let state = make_state(&root, "pub-create");
+            let engine = open_engine(&root, &state);
+            let wal = state.wal().expect("wal phase1");
+            for kind in [
+                create_kind(staging),
+                append_kind(staging, day1, 10, 7),
+                append_kind(staging, day2, 86_400_000_000_000, 8),
+            ] {
+                let rec = wal.append_no_wait(kind, 1).expect("append phase1");
+                engine.apply_log_record(&rec).expect("phase1 apply");
+            }
+            state.mark_synced().expect("mark synced");
+            drop(engine);
+            drop(state);
+            drop(wal);
+            let state2 = make_state(&root, "pub-create");
+            let engine2 = open_engine(&root, &state2);
+            assert!(
+                !engine2.table_exists(staging),
+                "discovery sweep must have removed the staging table"
+            );
+            let wal2 = state2.wal().expect("wal phase2");
+            let publish = wal2
+                .append_no_wait(publish_kind("mv_pub", staging), 1)
+                .expect("append publish");
+            engine2
+                .apply_log_record(&publish)
+                .unwrap_or_else(|e| panic!("publish after restart must reconstruct, got: {e:?}"));
+            assert_eq!(
+                qty_rows(&engine2, "mv_pub"),
+                vec!["7", "8"],
+                "rebuilt publish must serve both replayed appends"
+            );
+            assert_eq!(
+                engine2
+                    .matview_def("mv_pub")
+                    .expect("def stored")
+                    .current_physical,
+                staging,
+                "stored def must name the rebuilt physical table"
+            );
+            n += 1;
+            // Idempotent re-apply of the same PUBLISH record: the
+            // generation is already swapped in, rows must not change.
+            engine2
+                .apply_log_record(&publish)
+                .expect("re-applied publish must be a no-op");
+            assert_eq!(qty_rows(&engine2, "mv_pub"), vec!["7", "8"]);
+            n += 1;
+            drop(engine2);
+            drop(state2);
+            drop(wal2);
+            // Second restart: discovery maps the rebuilt generation
+            // onto the logical name from the persisted record.
+            let state3 = make_state(&root, "pub-create");
+            let engine3 = open_engine(&root, &state3);
+            assert_eq!(qty_rows(&engine3, "mv_pub"), vec!["7", "8"]);
+        }
+
+        // Case 2: REFRESH window — old generation live, new staging
+        // appended, kill, restart, publish must swap to the new
+        // rows, not silently keep serving the old ones.
+        {
+            let old_staging = "__mvstage_src_111_0";
+            let new_staging = "__mvstage_src_222_0";
+            let dir = tempfile::tempdir().expect("tempdir");
+            let root = dir.path().to_path_buf();
+            let state = make_state(&root, "pub-refresh");
+            let engine = open_engine(&root, &state);
+            let wal = state.wal().expect("wal phase1");
+            for kind in [
+                create_kind(old_staging),
+                append_kind(old_staging, day1, 10, 1),
+                publish_kind("mv_ref", old_staging),
+                create_kind(new_staging),
+                append_kind(new_staging, day1, 10, 2),
+            ] {
+                let rec = wal.append_no_wait(kind, 1).expect("append phase1");
+                engine.apply_log_record(&rec).expect("phase1 apply");
+            }
+            assert_eq!(qty_rows(&engine, "mv_ref"), vec!["1"]);
+            state.mark_synced().expect("mark synced");
+            drop(engine);
+            drop(state);
+            drop(wal);
+            let state2 = make_state(&root, "pub-refresh");
+            let engine2 = open_engine(&root, &state2);
+            assert!(
+                !engine2.table_exists(new_staging),
+                "sweep must have removed the unsubmitted staging build"
+            );
+            assert_eq!(
+                qty_rows(&engine2, "mv_ref"),
+                vec!["1"],
+                "old generation serves until the publish applies"
+            );
+            let wal2 = state2.wal().expect("wal phase2");
+            let publish = wal2
+                .append_no_wait(publish_kind("mv_ref", new_staging), 1)
+                .expect("append publish");
+            engine2.apply_log_record(&publish).unwrap_or_else(|e| {
+                panic!("refresh publish after restart must reconstruct, got: {e:?}")
+            });
+            assert_eq!(
+                qty_rows(&engine2, "mv_ref"),
+                vec!["2"],
+                "publish must serve the rebuilt generation, not stale rows"
+            );
+            drop(engine2);
+            drop(state2);
+            drop(wal2);
+            let state3 = make_state(&root, "pub-refresh");
+            let engine3 = open_engine(&root, &state3);
+            assert_eq!(qty_rows(&engine3, "mv_ref"), vec!["2"]);
+            n += 1;
+        }
+
+        // Case 3: genuine gap — PUBLISH naming a staging table with
+        // no CREATE anywhere in the WAL must fail loudly and store
+        // no definition.
+        {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let root = dir.path().to_path_buf();
+            let state = make_state(&root, "pub-gap");
+            let engine = open_engine(&root, &state);
+            let wal = state.wal().expect("wal");
+            let publish = wal
+                .append_no_wait(publish_kind("mv_gap", "__mvstage_src_999_9"), 1)
+                .expect("append publish");
+            let err = engine
+                .apply_log_record(&publish)
+                .expect_err("publish with no backing table and no CREATE must fail");
+            assert!(
+                matches!(&err, Error::LogGap(m) if m.contains("physical table")
+                    && m.contains("missing")),
+                "expected loud LogGap for missing physical table, got {err:?}"
+            );
+            assert!(
+                engine.matview_def("mv_gap").is_none(),
+                "no definition may be stored for a publish with no backing table"
+            );
+            n += 1;
+        }
+
+        // Case 4: empty staging generation (CREATE only, no APPENDs)
+        // swept at restart rebuilds to an empty published view.
+        {
+            let staging = "__mvstage_src_777_0";
+            let dir = tempfile::tempdir().expect("tempdir");
+            let root = dir.path().to_path_buf();
+            let state = make_state(&root, "pub-empty");
+            let engine = open_engine(&root, &state);
+            let wal = state.wal().expect("wal phase1");
+            let rec = wal
+                .append_no_wait(create_kind(staging), 1)
+                .expect("append create");
+            engine.apply_log_record(&rec).expect("phase1 create");
+            state.mark_synced().expect("mark synced");
+            drop(engine);
+            drop(state);
+            drop(wal);
+            let state2 = make_state(&root, "pub-empty");
+            let engine2 = open_engine(&root, &state2);
+            assert!(!engine2.table_exists(staging));
+            let wal2 = state2.wal().expect("wal phase2");
+            let publish = wal2
+                .append_no_wait(publish_kind("mv_empty", staging), 1)
+                .expect("append publish");
+            engine2
+                .apply_log_record(&publish)
+                .expect("empty publish must reconstruct");
+            assert_eq!(
+                qty_rows(&engine2, "mv_empty"),
+                Vec::<String>::new(),
+                "empty generation must publish as an empty view"
+            );
+            n += 1;
+        }
+
+        eprintln!("raft_restart_after_staging_append_publish_reconstructs_from_wal N={n}");
+        assert_eq!(n, 5, "every case must have run");
+    }
+
     /// F-R1 kill -9 regression: a chunked DELETE's staging anchor must
     /// stay pinned through the marker's checkpoint (so a concurrent
     /// persist cannot record `applied_seq` past the marker while the
@@ -8561,5 +10699,1415 @@ mod tests {
             .execute("INSERT INTO cap VALUES ('2026-01-05 11:00:00', 'CCC', 3.0)")
             .expect("insert after rollback");
         assert_eq!(handle.physical_row_count_for_date(date).expect("rows"), 3);
+    }
+
+    /// CompressPartition replay after a lagged checkpoint: the record
+    /// must accept (a) the exact post-event layout, (b) the post-event
+    /// layout persisted over a raw generation flipped by a later
+    /// ALTER, and (c) an epoch already superseded by a later logged
+    /// layout event (a SEAL after the COMPRESS bumps epoch+1 over the
+    /// compressed generation, rewriting body_crc). A same-epoch
+    /// codec mismatch and an epoch ahead of the live layout are
+    /// genuinely different layouts and must still fence.
+    #[test]
+    fn compress_replay_accepts_applied_and_superseded_but_fences_mismatch() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().to_path_buf();
+        let state = ReplState::new(
+            root.clone(),
+            ReplConfig {
+                mode: ReplMode::Manual,
+                node_id: "compress-replay-test".to_string(),
+                initial_role: Some(Role::Leader),
+                ..Default::default()
+            },
+        )
+        .expect("repl state");
+        let _ = state.set_role(Role::Leader);
+        let engine = Arc::new(
+            Engine::open_with_options(
+                &root,
+                EngineOptions {
+                    replication: Some(Arc::clone(&state)),
+                    ..Default::default()
+                },
+            )
+            .expect("engine"),
+        );
+        engine
+            .execute("CREATE TABLE cap (ts TIMESTAMP, sym SYMBOL, px DOUBLE) CLUSTER BY (sym)")
+            .expect("create");
+        engine
+            .execute(
+                "INSERT INTO cap VALUES \
+                 ('2026-01-05 09:00:00', 'AAA', 1.0), \
+                 ('2026-01-05 10:00:00', 'BBB', 2.0), \
+                 ('2026-01-06 09:00:00', 'AAA', 3.0)",
+            )
+            .expect("insert");
+        crate::bg_seal::wait_all_settled(&root);
+        crate::bg_vacuum::wait_all_settled(&root);
+
+        let date = Date::new(2026, 1, 5).expect("date");
+        let handle = engine.lookup_table("cap").expect("handle");
+        let source_desc = handle
+            .current_layout_desc_for_date(date)
+            .expect("source layout");
+        engine
+            .execute("COMPRESS TABLE cap FOR DATE '2026-01-05'")
+            .expect("compress");
+        crate::bg_seal::wait_all_settled(&root);
+        crate::bg_vacuum::wait_all_settled(&root);
+        let post = engine
+            .lookup_table("cap")
+            .expect("handle")
+            .current_layout_desc_for_date(date)
+            .expect("post layout");
+        assert_eq!(post.epoch, source_desc.epoch + 1, "compress bumps epoch");
+        assert_ne!(post.codec_crc, 0, "compress sets codec_crc");
+
+        let record = |expected_desc: crate::partition::LayoutDesc| {
+            crate::repl::RecordKind::CompressPartition {
+                table: "cap".to_string(),
+                date,
+                source_desc,
+                expected_desc,
+                suite: crate::compress::SUITE_VERSION,
+                plan_id: expected_desc.codec_crc,
+            }
+        };
+
+        // (a) Exact post-event replay over the compressed generation.
+        engine
+            .log_and_apply_locked(record(post))
+            .expect("exact post-event replay must be idempotent");
+
+        // (c) A later SEAL-after-COMPRESS bumped the epoch past the
+        // record's expected epoch and rewrote body_crc with the
+        // run-based derivation from the live generation (the healed
+        // on-disk state a lagged-checkpoint restart replays
+        // against): accept, do not fail-stop. This runs while the
+        // live generation is still the compressed one, which is the
+        // generation the seal heal derives from.
+        let part_root = root.join("2026.01.05").join("cap");
+        let storage = crate::partition::resolve_storage_dir(&part_root);
+        let parted = crate::attributes::PartedIndex::load(&storage, "sym")
+            .expect("parted load")
+            .expect("parted present");
+        let mut bumped = post;
+        bumped.epoch += 1;
+        bumped.body_crc = crate::partition::body_crc(
+            parted.offsets(),
+            &crate::partition::dictionary_strings(&part_root),
+        );
+        bumped
+            .write_atomic(&part_root)
+            .expect("write bumped layout");
+        engine
+            .log_and_apply_locked(record(post))
+            .expect("superseded-epoch replay must be idempotent");
+        // Restore the post-event descriptor for case (b).
+        post.write_atomic(&part_root).expect("restore post layout");
+
+        // (b) A later ALTER flips a rebuilt raw generation over the
+        // compressed one (`.layout` still names the post-event
+        // descriptor): replaying the compress record accepts it.
+        engine
+            .execute("ALTER TABLE cap ADD COLUMN zz SYMBOL DEFAULT 'ZZ1' NOT NULL")
+            .expect("alter");
+        crate::bg_seal::wait_all_settled(&root);
+        crate::bg_vacuum::wait_all_settled(&root);
+        engine
+            .log_and_apply_locked(record(post))
+            .expect("post-event layout over raw generation must replay");
+
+        // Negative: same epoch as live, different codec_crc — a
+        // genuinely different layout. Must fence loudly.
+        let mut bad_codec = bumped;
+        bad_codec.codec_crc ^= 1;
+        let err = engine
+            .log_and_apply_locked(record(bad_codec))
+            .expect_err("same-epoch codec mismatch must fence");
+        assert!(
+            err.to_string().contains("CompressPartition"),
+            "unexpected error: {err}"
+        );
+
+        // Negative: expected epoch ahead of the live layout — this
+        // compress never applied here. Must fence loudly.
+        let mut future = bumped;
+        future.epoch += 1;
+        let err = engine
+            .log_and_apply_locked(record(future))
+            .expect_err("epoch ahead of live layout must fence");
+        assert!(
+            err.to_string().contains("CompressPartition"),
+            "unexpected error: {err}"
+        );
+    }
+
+    /// Compressed-table fixture for the replay-fence tests below:
+    /// returns the tempdir, root, engine, partition date, and the
+    /// raw source / compressed post layout descriptors.
+    fn compress_replay_setup() -> (
+        tempfile::TempDir,
+        std::path::PathBuf,
+        Arc<Engine>,
+        Date,
+        crate::partition::LayoutDesc,
+        crate::partition::LayoutDesc,
+    ) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().to_path_buf();
+        let state = ReplState::new(
+            root.clone(),
+            ReplConfig {
+                mode: ReplMode::Manual,
+                node_id: "compress-replay-fence-test".to_string(),
+                initial_role: Some(Role::Leader),
+                ..Default::default()
+            },
+        )
+        .expect("repl state");
+        let _ = state.set_role(Role::Leader);
+        let engine = Arc::new(
+            Engine::open_with_options(
+                &root,
+                EngineOptions {
+                    replication: Some(Arc::clone(&state)),
+                    ..Default::default()
+                },
+            )
+            .expect("engine"),
+        );
+        engine
+            .execute("CREATE TABLE cap (ts TIMESTAMP, sym SYMBOL, px DOUBLE) CLUSTER BY (sym)")
+            .expect("create");
+        engine
+            .execute(
+                "INSERT INTO cap VALUES \
+                 ('2026-01-05 09:00:00', 'AAA', 1.0), \
+                 ('2026-01-05 10:00:00', 'BBB', 2.0), \
+                 ('2026-01-06 09:00:00', 'AAA', 3.0)",
+            )
+            .expect("insert");
+        crate::bg_seal::wait_all_settled(&root);
+        crate::bg_vacuum::wait_all_settled(&root);
+        let date = Date::new(2026, 1, 5).expect("date");
+        let source = engine
+            .lookup_table("cap")
+            .expect("handle")
+            .current_layout_desc_for_date(date)
+            .expect("source layout");
+        engine
+            .execute("COMPRESS TABLE cap FOR DATE '2026-01-05'")
+            .expect("compress");
+        crate::bg_seal::wait_all_settled(&root);
+        crate::bg_vacuum::wait_all_settled(&root);
+        let post = engine
+            .lookup_table("cap")
+            .expect("handle")
+            .current_layout_desc_for_date(date)
+            .expect("post layout");
+        (dir, root, engine, date, source, post)
+    }
+
+    fn compress_replay_record(
+        date: Date,
+        source: crate::partition::LayoutDesc,
+        expected: crate::partition::LayoutDesc,
+    ) -> crate::repl::RecordKind {
+        crate::repl::RecordKind::CompressPartition {
+            table: "cap".to_string(),
+            date,
+            source_desc: source,
+            expected_desc: expected,
+            suite: crate::compress::SUITE_VERSION,
+            plan_id: expected.codec_crc,
+        }
+    }
+
+    fn compress_replay_write(root: &std::path::Path, desc: crate::partition::LayoutDesc) {
+        desc.write_atomic(&root.join("2026.01.05").join("cap"))
+            .expect("write layout");
+    }
+
+    /// Replay the FIRST CompressPartition record for `date` whose
+    /// expected_desc is `expected`, read back from the WAL at its
+    /// original seq (the crash-restart position: later records are
+    /// already in the WAL after it, which is exactly what the
+    /// supersession lookahead scans). Resets the persisted floor to
+    /// just before the record first, as a lagged checkpoint would
+    /// leave it.
+    fn replay_first_compress(
+        engine: &Engine,
+        date: Date,
+        expected: crate::partition::LayoutDesc,
+    ) -> Result<()> {
+        let state = engine.replication().expect("repl state");
+        let wal = state.wal().expect("wal");
+        let last = wal.last_seq();
+        fn matches(kind: &RecordKind, date: Date, expected: &crate::partition::LayoutDesc) -> bool {
+            match kind {
+                RecordKind::CompressPartition {
+                    date: d,
+                    expected_desc,
+                    ..
+                } => *d == date && expected_desc == expected,
+                RecordKind::Batch { entries } => entries.iter().any(|e| matches(e, date, expected)),
+                _ => false,
+            }
+        }
+        let mut found = None;
+        for seq in 1..=last {
+            let rec = wal.read_at(seq).expect("read").expect("record");
+            if matches(&rec.kind, date, &expected) {
+                found = Some(rec);
+                break;
+            }
+        }
+        let rec = found.expect("first compress record must be in the WAL");
+        state
+            .force_set_applied_persisted(rec.seq - 1)
+            .expect("crash floor");
+        engine.apply_log_record(&rec)
+    }
+
+    fn assert_compress_fences(
+        engine: &Engine,
+        date: Date,
+        source: crate::partition::LayoutDesc,
+        expected: crate::partition::LayoutDesc,
+        what: &str,
+    ) {
+        let err = engine
+            .log_and_apply_locked(compress_replay_record(date, source, expected))
+            .expect_err(what);
+        assert!(
+            err.to_string().contains("CompressPartition"),
+            "unexpected error for {what}: {err}"
+        );
+    }
+
+    /// An epoch-ahead layout from a different codec/plan is not the
+    /// seal-heal supersession: replay must fence, not silently accept.
+    #[test]
+    fn compress_replay_fences_epoch_ahead_different_codec() {
+        let (_dir, root, engine, date, source, post) = compress_replay_setup();
+        let mut live = post;
+        live.epoch += 1;
+        live.codec_crc ^= 0x1234_5678;
+        live.body_crc ^= 0xdead_beef;
+        compress_replay_write(&root, live);
+        assert_compress_fences(
+            &engine,
+            date,
+            source,
+            post,
+            "different codec at epoch ahead must fence",
+        );
+    }
+
+    /// A seal/vacuum rebuild that removed tombstones produces a
+    /// genuinely different body at a later epoch: replaying the
+    /// earlier compress record against it must fence.
+    #[test]
+    fn compress_replay_fences_seal_vacuum_tombstone_supersession() {
+        let (_dir, root, engine, date, source, post) = compress_replay_setup();
+        for sql in [
+            "DELETE FROM cap WHERE px = 2.0",
+            "VACUUM TABLE cap FOR DATE '2026-01-05'",
+            "SEAL TABLE cap",
+        ] {
+            engine.execute(sql).expect("statement");
+        }
+        crate::bg_seal::wait_all_settled(&root);
+        crate::bg_vacuum::wait_all_settled(&root);
+        let mut live = engine
+            .lookup_table("cap")
+            .expect("handle")
+            .current_layout_desc_for_date(date)
+            .expect("live layout");
+        if live.epoch <= post.epoch {
+            live.epoch = post.epoch + 1;
+        }
+        compress_replay_write(&root, live);
+        assert_compress_fences(
+            &engine,
+            date,
+            source,
+            post,
+            "seal/vacuum tombstone supersession must fence",
+        );
+    }
+
+    /// #197: COMPRESS, then ALTER (DROP/ADD rebuilds the generation
+    /// raw while root `.layout` still names the compress post-state),
+    /// then COMPRESS again publishes a new epoch with the new
+    /// schema's codec_crc. A lagged-checkpoint restart replays the
+    /// first CompressPartition against that final state: the sealed
+    /// body positions (`body_rows`/`parted_crc`) are unchanged and
+    /// the live codec_crc genuinely describes the live containers,
+    /// so the replay must accept it as superseded — and likewise
+    /// against the raw generation a further ALTER leaves behind.
+    #[test]
+    fn compress_replay_accepts_alter_recompress_supersession() {
+        let (_dir, _root, engine, date, _source, post) = compress_replay_setup();
+        engine
+            .execute("ALTER TABLE cap DROP COLUMN px")
+            .expect("drop");
+        crate::bg_seal::wait_all_settled(&_root);
+        crate::bg_vacuum::wait_all_settled(&_root);
+        engine
+            .execute("COMPRESS TABLE cap FOR DATE '2026-01-05'")
+            .expect("recompress after DROP");
+        crate::bg_seal::wait_all_settled(&_root);
+        crate::bg_vacuum::wait_all_settled(&_root);
+        replay_first_compress(&engine, date, post)
+            .expect("alter+recompress supersession must replay");
+        // Raw live generation after a further ALTER (root `.layout`
+        // still names the second compress post-state).
+        engine
+            .execute("ALTER TABLE cap ADD COLUMN zz DOUBLE DEFAULT 1.5")
+            .expect("add after recompress");
+        crate::bg_seal::wait_all_settled(&_root);
+        crate::bg_vacuum::wait_all_settled(&_root);
+        replay_first_compress(&engine, date, post)
+            .expect("alter-after-recompress raw supersession must replay");
+    }
+
+    /// #197 variant: a SEAL between the ALTER and the second COMPRESS
+    /// recomputes `body_crc` over the new schema, so the final
+    /// descriptor differs from the first compress post-state in
+    /// body_crc as well as codec_crc/epoch; rows/parted_crc still
+    /// pin the same sealed body and the codec is genuine.
+    #[test]
+    fn compress_replay_accepts_alter_seal_recompress_supersession() {
+        let (_dir, _root, engine, date, _source, post) = compress_replay_setup();
+        engine
+            .execute("ALTER TABLE cap DROP COLUMN px")
+            .expect("drop");
+        engine
+            .execute("SEAL TABLE cap FOR DATE '2026-01-05'")
+            .expect("seal after drop");
+        engine
+            .execute("COMPRESS TABLE cap FOR DATE '2026-01-05'")
+            .expect("recompress after seal");
+        crate::bg_seal::wait_all_settled(&_root);
+        crate::bg_vacuum::wait_all_settled(&_root);
+        replay_first_compress(&engine, date, post)
+            .expect("alter+seal+recompress supersession must replay");
+    }
+
+    /// Negative control for the ALTER-rebuild supersession pin: an
+    /// epoch-ahead descriptor whose codec_crc alone was flipped
+    /// (rows/parted/body unchanged) does not describe the live
+    /// containers and must still fence.
+    #[test]
+    fn compress_replay_fences_epoch_ahead_flipped_codec_only() {
+        let (_dir, root, engine, date, source, post) = compress_replay_setup();
+        let mut live = post;
+        live.epoch += 1;
+        live.codec_crc ^= 0x1234_5678;
+        compress_replay_write(&root, live);
+        assert_compress_fences(
+            &engine,
+            date,
+            source,
+            post,
+            "flipped codec at epoch ahead must fence",
+        );
+    }
+
+    /// #204 hole (a): on a compressed live generation the round-1
+    /// predicate ignored `body_crc` entirely (only the computed
+    /// codec was pinned), so flipping `body_crc` at epoch+1 over an
+    /// ALTER+recompress tree replayed cleanly. No later WAL record
+    /// explains the flipped descriptor: it must fence with the
+    /// original live-layout message.
+    #[test]
+    fn compress_replay_fences_flipped_body_crc_after_alter_recompress() {
+        let (_dir, root, engine, date, _source, post) = compress_replay_setup();
+        engine
+            .execute("ALTER TABLE cap DROP COLUMN px")
+            .expect("drop");
+        engine
+            .execute("COMPRESS TABLE cap FOR DATE '2026-01-05'")
+            .expect("recompress after DROP");
+        crate::bg_seal::wait_all_settled(&root);
+        crate::bg_vacuum::wait_all_settled(&root);
+        let mut live = engine
+            .lookup_table("cap")
+            .expect("handle")
+            .current_layout_desc_for_date(date)
+            .expect("live layout");
+        live.epoch += 1;
+        live.body_crc ^= 0x0100_0000;
+        compress_replay_write(&root, live);
+        let err = replay_first_compress(&engine, date, post)
+            .expect_err("flipped body_crc over recompress must fence");
+        assert!(
+            err.to_string().contains("live layout"),
+            "expected the original live-layout fence, got: {err}"
+        );
+    }
+
+    /// #204 hole (c): a bogus codec that open-time heal rewrites to
+    /// the genuine computed codec (bumping the epoch again) must not
+    /// become an accepted replay merely because the healed codec is
+    /// genuine. The healed descriptor (epoch past every later
+    /// CompressPartition record) is explained by no record: fence.
+    #[test]
+    fn compress_replay_fences_healed_bogus_codec_after_alter_recompress() {
+        let (_dir, root, engine, date, _source, post) = compress_replay_setup();
+        engine
+            .execute("ALTER TABLE cap DROP COLUMN px")
+            .expect("drop");
+        engine
+            .execute("COMPRESS TABLE cap FOR DATE '2026-01-05'")
+            .expect("recompress after DROP");
+        crate::bg_seal::wait_all_settled(&root);
+        crate::bg_vacuum::wait_all_settled(&root);
+        let genuine = engine
+            .lookup_table("cap")
+            .expect("handle")
+            .current_layout_desc_for_date(date)
+            .expect("live layout");
+        // Simulate the reviewer's tree + open heal: bogus codec at
+        // epoch+1 is healed to (epoch+2, genuine codec, genuine body).
+        let mut live = genuine;
+        live.epoch += 2;
+        compress_replay_write(&root, live);
+        let err =
+            replay_first_compress(&engine, date, post).expect_err("healed bogus codec must fence");
+        assert!(
+            err.to_string().contains("live layout"),
+            "expected the original live-layout fence, got: {err}"
+        );
+    }
+
+    /// #204 hole (b): on a raw live generation the round-1 predicate
+    /// accepted ANY `body_crc` at `epoch >= expected+2`. A v1-style
+    /// descriptor with an arbitrary body at epoch+3 over the raw
+    /// rebuild a further ALTER flipped in must fence.
+    #[test]
+    fn compress_replay_fences_arbitrary_body_raw_epoch_ahead() {
+        let (_dir, root, engine, date, _source, post) = compress_replay_setup();
+        engine
+            .execute("ALTER TABLE cap DROP COLUMN px")
+            .expect("drop");
+        engine
+            .execute("COMPRESS TABLE cap FOR DATE '2026-01-05'")
+            .expect("recompress after DROP");
+        engine
+            .execute("ALTER TABLE cap ADD COLUMN zz DOUBLE DEFAULT 1.5")
+            .expect("add after recompress");
+        crate::bg_seal::wait_all_settled(&root);
+        crate::bg_vacuum::wait_all_settled(&root);
+        let mut live = engine
+            .lookup_table("cap")
+            .expect("handle")
+            .current_layout_desc_for_date(date)
+            .expect("live layout");
+        live.epoch = post.epoch + 3;
+        live.body_crc = 0xfeed_face;
+        live.codec_crc = 0;
+        compress_replay_write(&root, live);
+        let err = replay_first_compress(&engine, date, post)
+            .expect_err("arbitrary raw body at epoch+3 must fence");
+        assert!(
+            err.to_string().contains("source layout"),
+            "expected the original source-layout fence, got: {err}"
+        );
+    }
+
+    /// #204 hole (a), isolated: epoch+1 with the genuine codec but a
+    /// flipped `body_crc` over the record's own compressed generation
+    /// (no later record exists). The legacy heal pin requires the
+    /// flipped body to be the run-based derivation; an arbitrary flip
+    /// is neither the expected content CRC nor the derivation: fence.
+    #[test]
+    fn compress_replay_fences_epoch_ahead_flipped_body_only() {
+        let (_dir, root, engine, date, _source, post) = compress_replay_setup();
+        let mut live = post;
+        live.epoch += 1;
+        live.body_crc ^= 0x0100_0000;
+        compress_replay_write(&root, live);
+        let err = replay_first_compress(&engine, date, post)
+            .expect_err("flipped body_crc at epoch ahead must fence");
+        assert!(
+            err.to_string().contains("CompressPartition"),
+            "unexpected error: {err}"
+        );
+    }
+
+    /// Regression: a crash after a delete/update commit's
+    /// tombstone files land but before its checkpoint persists `applied_seq`
+    /// leaves the persisted floor behind the COMPRESS-time
+    /// `ClosePartition`. Restart replay re-applies that close
+    /// against a tree already carrying the commit's tombstones: the
+    /// close's inline seal vacuum-filtered them into a new
+    /// generation, and the following `CompressPartition` replay
+    /// fail-stopped on the survivor shape. The close replay must
+    /// reproduce its first apply (no overlay was live then): flush
+    /// and mark closed only, leaving the compressed body for the
+    /// compress record's idempotent skip and the commit's positional
+    /// re-apply. Fails on the pre-fix tree at the compress record.
+    #[test]
+    fn close_replay_skips_seal_over_future_tombstones() {
+        let (_dir, root, engine, date, _source, post) = compress_replay_setup();
+        // Plain DELETE/UPDATE commits stand in for the explicit-tx
+        // TxDmlCommit of the field sequence: both are overlay commits
+        // whose checkpoint is the only thing certifying the COMPRESS
+        // seq, and both sides of the replay see the same records.
+        engine
+            .execute("DELETE FROM cap WHERE px = 2.0")
+            .expect("delete");
+        engine
+            .execute("UPDATE cap SET px = px + 10.0 WHERE px = 1.0")
+            .expect("update");
+        crate::bg_seal::wait_all_settled(&root);
+        crate::bg_vacuum::wait_all_settled(&root);
+
+        let state = engine.replication().expect("repl state");
+        let wal = state.wal().expect("wal");
+        let last = wal.last_seq();
+        fn find_close(kind: &RecordKind, date: Date) -> bool {
+            match kind {
+                RecordKind::ClosePartition { table, date: d } => table == "cap" && *d == date,
+                RecordKind::Batch { entries } => entries.iter().any(|e| find_close(e, date)),
+                _ => false,
+            }
+        }
+        let mut close_seq = None;
+        for seq in 1..=last {
+            let rec = wal.read_at(seq).expect("read").expect("record");
+            if find_close(&rec.kind, date) {
+                close_seq = Some(seq);
+                break;
+            }
+        }
+        let close_seq = close_seq.expect("COMPRESS must log a ClosePartition");
+
+        // Crash floor: the TxDmlCommit checkpoint never persisted.
+        state
+            .force_set_applied_persisted(close_seq - 1)
+            .expect("crash floor");
+        for seq in close_seq..=last {
+            let rec = wal.read_at(seq).expect("read").expect("record");
+            engine
+                .apply_log_record(&rec)
+                .unwrap_or_else(|e| panic!("replay of seq {seq} must succeed: {e}"));
+        }
+        crate::bg_seal::wait_all_settled(&root);
+        crate::bg_vacuum::wait_all_settled(&root);
+
+        let handle = engine.lookup_table("cap").expect("handle");
+        assert_eq!(
+            handle.current_layout_desc_for_date(date).expect("layout"),
+            post,
+            "replay must not publish a survivor generation"
+        );
+        assert!(
+            handle.is_closed(date),
+            "close replay must still mark closed"
+        );
+        match engine
+            .execute("SELECT px FROM cap ORDER BY ts")
+            .expect("query")
+        {
+            crate::QueryResult::Rows(rs) => {
+                let got: Vec<Option<String>> = rs
+                    .to_text_rows()
+                    .into_iter()
+                    .map(|r| r.into_iter().next().flatten())
+                    .collect();
+                assert_eq!(
+                    got,
+                    vec![Some("11".to_string()), Some("3".to_string())],
+                    "tombstone consumed once, update applied exactly once"
+                );
+            }
+            other => panic!("expected rows, got {other:?}"),
+        }
+    }
+
+    /// A second compress with different parameters (different codec
+    /// and parted table at epoch+1) does not justify replaying the
+    /// first compress record: it must fence.
+    #[test]
+    fn compress_replay_fences_epoch_ahead_other_params() {
+        let (_dir, root, engine, date, source, post) = compress_replay_setup();
+        let mut live = post;
+        live.epoch += 1;
+        live.codec_crc = post.codec_crc.wrapping_add(7);
+        live.body_crc ^= 0x0f0f_0f0f;
+        live.parted_crc ^= 0x0000_00ff;
+        compress_replay_write(&root, live);
+        assert_compress_fences(
+            &engine,
+            date,
+            source,
+            post,
+            "other-params epoch-ahead layout must fence",
+        );
+    }
+
+    /// An ALTER between propose and replay rebuilds a raw generation
+    /// with a different body: replaying the compress record against
+    /// that layout must fence.
+    #[test]
+    fn compress_replay_fences_alter_superseded_layout() {
+        let (_dir, root, engine, date, source, post) = compress_replay_setup();
+        engine
+            .execute("ALTER TABLE cap ADD COLUMN zz SYMBOL DEFAULT 'ZZ1' NOT NULL")
+            .expect("alter");
+        crate::bg_seal::wait_all_settled(&root);
+        crate::bg_vacuum::wait_all_settled(&root);
+        let mut live = engine
+            .lookup_table("cap")
+            .expect("handle")
+            .current_layout_desc_for_date(date)
+            .expect("live layout");
+        if live.epoch <= post.epoch {
+            live.epoch = post.epoch + 1;
+        }
+        live.body_crc ^= 0x5a5a_5a5a;
+        compress_replay_write(&root, live);
+        assert_compress_fences(
+            &engine,
+            date,
+            source,
+            post,
+            "ALTER-superseded layout must fence",
+        );
+    }
+
+    /// Two-table fixture for the #207 foreign-generation tests:
+    /// both tables run SEAL(by COMPRESS close) -> COMPRESS -> ALTER
+    /// DROP px -> COMPRESS on 2026-01-05. Table `u`'s symbols (or,
+    /// with `same_syms`, its `i` values) differ from `t`'s. Returns
+    /// the tempdir guard, root, engine, date, and `t`'s first
+    /// compress post-state descriptor.
+    fn compress_replay_setup_two_tables(
+        same_syms: bool,
+    ) -> (
+        tempfile::TempDir,
+        std::path::PathBuf,
+        Arc<Engine>,
+        Date,
+        crate::partition::LayoutDesc,
+    ) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().to_path_buf();
+        let state = ReplState::new(
+            root.clone(),
+            ReplConfig {
+                mode: ReplMode::Manual,
+                node_id: "compress-replay-207-test".to_string(),
+                initial_role: Some(Role::Leader),
+                ..Default::default()
+            },
+        )
+        .expect("repl state");
+        let _ = state.set_role(Role::Leader);
+        let engine = Arc::new(
+            Engine::open_with_options(
+                &root,
+                EngineOptions {
+                    replication: Some(Arc::clone(&state)),
+                    ..Default::default()
+                },
+            )
+            .expect("engine"),
+        );
+        let date = Date::new(2026, 1, 5).expect("date");
+        let mut t_post = crate::partition::LayoutDesc::default();
+        for (tbl, sym_a, sym_b, ival) in [
+            ("t", "AAA", "BBB", 10),
+            (
+                "u",
+                if same_syms { "AAA" } else { "CCC" },
+                if same_syms { "BBB" } else { "DDD" },
+                if same_syms { 99 } else { 10 },
+            ),
+        ] {
+            engine
+                .execute(&format!(
+                    "CREATE TABLE {tbl} (ts TIMESTAMP, sym SYMBOL, px DOUBLE, i INT) CLUSTER BY (sym)"
+                ))
+                .expect("create");
+            engine
+                .execute(&format!(
+                    "INSERT INTO {tbl} VALUES \
+                     ('2026-01-05 09:00:00', '{sym_a}', 1.0, {ival}), \
+                     ('2026-01-05 10:00:00', '{sym_b}', 2.0, {}), \
+                     ('2026-01-06 09:00:00', '{sym_a}', 3.0, {ival})",
+                    ival + 10
+                ))
+                .expect("insert");
+            crate::bg_seal::wait_all_settled(&root);
+            crate::bg_vacuum::wait_all_settled(&root);
+            engine
+                .execute(&format!("COMPRESS TABLE {tbl} FOR DATE '2026-01-05'"))
+                .expect("compress");
+            crate::bg_seal::wait_all_settled(&root);
+            crate::bg_vacuum::wait_all_settled(&root);
+            if tbl == "t" {
+                t_post = engine
+                    .lookup_table("t")
+                    .expect("handle t")
+                    .current_layout_desc_for_date(date)
+                    .expect("t post layout");
+            }
+            engine
+                .execute(&format!("ALTER TABLE {tbl} DROP COLUMN px"))
+                .expect("drop px");
+            engine
+                .execute(&format!("COMPRESS TABLE {tbl} FOR DATE '2026-01-05'"))
+                .expect("recompress");
+            crate::bg_seal::wait_all_settled(&root);
+            crate::bg_vacuum::wait_all_settled(&root);
+        }
+        (dir, root, engine, date, t_post)
+    }
+
+    /// Replay table `t`'s first CompressPartition record (expected
+    /// descriptor `expected`) at its original WAL seq.
+    fn replay_first_compress_t(
+        engine: &Engine,
+        date: Date,
+        expected: crate::partition::LayoutDesc,
+    ) -> Result<()> {
+        let state = engine.replication().expect("repl state");
+        let wal = state.wal().expect("wal");
+        let last = wal.last_seq();
+        let mut found = None;
+        for seq in 1..=last {
+            let rec = wal.read_at(seq).expect("read").expect("record");
+            let m = matches!(
+                &rec.kind,
+                RecordKind::CompressPartition { table, date: d, expected_desc, .. }
+                if table == "t" && *d == date && expected_desc == &expected
+            );
+            if m {
+                found = Some(rec);
+                break;
+            }
+        }
+        let rec = found.expect("t first compress record must be in the WAL");
+        state
+            .force_set_applied_persisted(rec.seq - 1)
+            .expect("crash floor");
+        engine.apply_log_record(&rec)
+    }
+
+    /// Copy every file of `u`'s live generation over `t`'s live
+    /// generation in the two-table fixture (the #207 partial-restore
+    /// shape: column files + genuine `.checksums` + manifest, no
+    /// forgery, `t`'s root `.layout` untouched).
+    fn swap_u_generation_into_t(root: &std::path::Path) {
+        for tbl in ["t", "u"] {
+            let _ = tbl;
+        }
+        let pt = root.join("2026.01.05").join("t");
+        let pu = root.join("2026.01.05").join("u");
+        let gt = pt.join(
+            std::fs::read_to_string(pt.join("CURRENT"))
+                .expect("t CURRENT")
+                .trim(),
+        );
+        let gu = pu.join(
+            std::fs::read_to_string(pu.join("CURRENT"))
+                .expect("u CURRENT")
+                .trim(),
+        );
+        for entry in std::fs::read_dir(&gu).expect("u gen") {
+            let entry = entry.expect("u entry");
+            if entry.file_type().expect("file type").is_file() {
+                std::fs::copy(entry.path(), gt.join(entry.file_name())).expect("copy file");
+            }
+        }
+    }
+
+    /// #207 (deterministic): the genuine two-table tree replays
+    /// (positive control), but after `u`'s whole live generation is
+    /// copied over `t`'s — same schemas, different symbols, no
+    /// forged checksum — replaying `t`'s first CompressPartition
+    /// must fence with the original live-layout message instead of
+    /// serving `u`'s rows under `t`.
+    #[test]
+    fn compress_replay_fences_foreign_generation_swap_207() {
+        let (_dir, root, engine, date, t_post) = compress_replay_setup_two_tables(false);
+        replay_first_compress_t(&engine, date, t_post)
+            .expect("genuine supersession must replay (positive control)");
+        swap_u_generation_into_t(&root);
+        let err = replay_first_compress_t(&engine, date, t_post)
+            .expect_err("foreign generation swap must fence");
+        assert!(
+            err.to_string().contains("live layout"),
+            "expected the original live-layout fence, got: {err}"
+        );
+    }
+
+    /// #207 stronger variant: `u` shares `t`'s symbols and row
+    /// structure (identical `.parted` offsets and manifest) and
+    /// differs only in `i` values, so the parted pin alone cannot
+    /// refuse it — the seal-body content pin must.
+    #[test]
+    fn compress_replay_fences_foreign_same_parted_swap_207() {
+        let (_dir, root, engine, date, t_post) = compress_replay_setup_two_tables(true);
+        replay_first_compress_t(&engine, date, t_post)
+            .expect("genuine supersession must replay (positive control)");
+        swap_u_generation_into_t(&root);
+        let err = replay_first_compress_t(&engine, date, t_post)
+            .expect_err("same-parted foreign generation must fence");
+        assert!(
+            err.to_string().contains("live layout"),
+            "expected the original live-layout fence, got: {err}"
+        );
+    }
+
+    /// Residual (b) decision (#207): deleting the all-Raw
+    /// `.compression` manifest from the recompress generation is
+    /// accepted only when the content pin proves the remaining
+    /// bytes are exactly the sealed body the log describes; flip
+    /// one surviving column byte and the same shape fences.
+    #[test]
+    fn compress_replay_missing_manifest_accepted_only_when_content_proven_207b() {
+        let (_dir, root, engine, date, t_post) = compress_replay_setup_two_tables(false);
+        let pt = root.join("2026.01.05").join("t");
+        let gt = pt.join(
+            std::fs::read_to_string(pt.join("CURRENT"))
+                .expect("CURRENT")
+                .trim(),
+        );
+        std::fs::remove_file(gt.join(".compression")).expect("delete manifest");
+        replay_first_compress_t(&engine, date, t_post)
+            .expect("content-proven missing-manifest shape must replay");
+        // Flip one byte of a surviving column: bytes no longer
+        // proven, same shape must now fence.
+        let i_path = gt.join("i");
+        let mut bytes = std::fs::read(&i_path).expect("read i");
+        bytes[0] ^= 0xff;
+        std::fs::write(&i_path, &bytes).expect("flip i");
+        let err = replay_first_compress_t(&engine, date, t_post)
+            .expect_err("byte-flipped missing-manifest shape must fence");
+        assert!(
+            err.to_string().contains("CompressPartition"),
+            "expected a CompressPartition fence, got: {err}"
+        );
+    }
+
+    /// Positive control: the genuine seal-heal supersession — the
+    /// descriptor a seal over the compressed generation derives from
+    /// the live generation (epoch+1, same codec/parted/rows, body_crc
+    /// replaced by the run-based derivation) — still replays.
+    #[test]
+    fn compress_replay_accepts_seal_heal_superseded_layout() {
+        let (_dir, root, engine, date, source, post) = compress_replay_setup();
+        let part_root = root.join("2026.01.05").join("cap");
+        let storage = crate::partition::resolve_storage_dir(&part_root);
+        let parted = crate::attributes::PartedIndex::load(&storage, "sym")
+            .expect("parted load")
+            .expect("parted present");
+        let run_body_crc = crate::partition::body_crc(
+            parted.offsets(),
+            &crate::partition::dictionary_strings(&part_root),
+        );
+        let mut healed = post;
+        healed.epoch += 1;
+        healed.body_crc = run_body_crc;
+        compress_replay_write(&root, healed);
+        engine
+            .log_and_apply_locked(compress_replay_record(date, source, post))
+            .expect("seal-heal superseded replay must be idempotent");
+        // A second seal heals the same generation again at epoch+2
+        // with the same derived body: still the heal's output.
+        let mut healed2 = healed;
+        healed2.epoch += 1;
+        compress_replay_write(&root, healed2);
+        engine
+            .log_and_apply_locked(compress_replay_record(date, source, post))
+            .expect("twice-healed superseded replay must be idempotent");
+        // Later compress cycles over the same body re-publish the
+        // identical codec/parted/content body at a much higher
+        // epoch: still the same layout identity, still replayable.
+        let mut republished = post;
+        republished.epoch += 5;
+        compress_replay_write(&root, republished);
+        engine
+            .log_and_apply_locked(compress_replay_record(date, source, post))
+            .expect("multi-epoch republished-body replay must be idempotent");
+    }
+
+    /// Later raw publishes (seals over a raw generation) advance the
+    /// epoch while preserving the recorded source body identity —
+    /// same rows, parted/body CRCs and codec(0), only the epoch
+    /// moved. Replaying the compress record against that layout is
+    /// justified supersession, not a different body: accept.
+    #[test]
+    fn compress_replay_accepts_raw_supersession_preserving_source_body() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().to_path_buf();
+        let state = ReplState::new(
+            root.clone(),
+            ReplConfig {
+                mode: ReplMode::Manual,
+                node_id: "compress-replay-raw-test".to_string(),
+                initial_role: Some(Role::Leader),
+                ..Default::default()
+            },
+        )
+        .expect("repl state");
+        let _ = state.set_role(Role::Leader);
+        let engine = Arc::new(
+            Engine::open_with_options(
+                &root,
+                EngineOptions {
+                    replication: Some(Arc::clone(&state)),
+                    ..Default::default()
+                },
+            )
+            .expect("engine"),
+        );
+        engine
+            .execute("CREATE TABLE cap (ts TIMESTAMP, sym SYMBOL, px DOUBLE) CLUSTER BY (sym)")
+            .expect("create");
+        engine
+            .execute(
+                "INSERT INTO cap VALUES \
+                 ('2026-01-05 09:00:00', 'AAA', 1.0), \
+                 ('2026-01-05 10:00:00', 'BBB', 2.0), \
+                 ('2026-01-06 09:00:00', 'AAA', 3.0)",
+            )
+            .expect("insert");
+        crate::bg_seal::wait_all_settled(&root);
+        crate::bg_vacuum::wait_all_settled(&root);
+        let date = Date::new(2026, 1, 5).expect("date");
+        engine
+            .close_partition("cap", date)
+            .expect("close partition");
+        crate::bg_seal::wait_all_settled(&root);
+        crate::bg_vacuum::wait_all_settled(&root);
+        let source = engine
+            .lookup_table("cap")
+            .expect("handle")
+            .current_layout_desc_for_date(date)
+            .expect("source layout");
+        let mut post = source;
+        post.epoch += 1;
+        post.codec_crc = 0x0bad_5eed;
+        // The persisted descriptor is the recorded source body at a
+        // later epoch (raw seal publishes advanced only the epoch
+        // counter), over the still-raw live generation.
+        let mut live = source;
+        live.epoch = post.epoch + 2;
+        compress_replay_write(&root, live);
+        engine
+            .log_and_apply_locked(compress_replay_record(date, source, post))
+            .expect("raw supersession preserving the source body must replay");
+    }
+
+    /// Differential test for the batched overlay scan: the chunked
+    /// `overlay_commit_after_seq` must decide exactly as the old
+    /// per-record `read_at` loop on every random WAL shape, including
+    /// empty ranges, boundary `record_seq` values, nested batches,
+    /// torn tails (garbage appended past the last indexed frame,
+    /// ignored by both) and a CRC-damaged early frame (both skip it
+    /// and still find a later match; the batched read refuses the
+    /// chunk and the scan falls back per-record there).
+    #[test]
+    fn overlay_scan_matches_per_record_loop_on_random_wals() {
+        use crate::repl::log::{Wal, WalConfig, WalSync};
+        use std::io::{Seek, SeekFrom, Write};
+
+        fn old_overlay(wal: &Wal, table: &str, txids: &[u64], record_seq: u64) -> bool {
+            (record_seq + 1..=wal.last_seq()).any(|seq| {
+                wal.read_at(seq)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|r| overlay_commits_txid(&r.kind, table, txids))
+            })
+        }
+        // xorshift64*: deterministic shapes, no external crates.
+        let mut rng: u64 = 0x9e37_79b9_7f4a_7c15;
+        let mut next = move || {
+            rng ^= rng >> 12;
+            rng ^= rng << 25;
+            rng ^= rng >> 27;
+            rng.wrapping_mul(0x2545_F491_4F6C_DD1D)
+        };
+        let tables = ["cap", "other"];
+        let kind_for = |r: u64, txids: &[u64]| {
+            let txid = txids[(r >> 8) as usize % txids.len()];
+            let table = tables[(r >> 16) as usize % tables.len()].to_string();
+            let other = txids[(r >> 24) as usize % txids.len()];
+            match r % 8 {
+                0 => RecordKind::Noop,
+                1 => RecordKind::TxAbort { txid },
+                2 => RecordKind::SeqAlloc {
+                    seq_id: 1,
+                    high_water: r as i64,
+                },
+                3 => RecordKind::TxCommit {
+                    txid,
+                    table,
+                    schema_version: 1,
+                    partitions: Vec::new(),
+                },
+                4 => RecordKind::DeleteCommit {
+                    txid,
+                    table: table.clone(),
+                    schema_version: 1,
+                    now_ns: 0,
+                    partitions: vec![DeletePartitionCommit {
+                        date: Date::new(2026, 1, 5).expect("date"),
+                        layout: crate::partition::LayoutDesc {
+                            epoch: 1,
+                            body_rows: 8,
+                            parted_crc: 0,
+                            body_crc: 0,
+                            codec_crc: 0,
+                        },
+                        snapshot_end: 8,
+                        deleted_count: 1,
+                        bitmap: vec![0b0000_0010],
+                    }],
+                },
+                5 => RecordKind::Batch {
+                    entries: vec![
+                        RecordKind::Noop,
+                        RecordKind::DeleteCommitMarker {
+                            txid: other,
+                            table: table.clone(),
+                            schema_version: 1,
+                            now_ns: 0,
+                            partitions: vec![crate::repl::record::DeletePartitionMeta {
+                                date: Date::new(2026, 1, 5).expect("date"),
+                                layout: crate::partition::LayoutDesc {
+                                    epoch: 1,
+                                    body_rows: 8,
+                                    parted_crc: 0,
+                                    body_crc: 0,
+                                    codec_crc: 0,
+                                },
+                                snapshot_end: 8,
+                                deleted_count: 1,
+                                bitmap_len: 1,
+                            }],
+                        },
+                    ],
+                },
+                6 => RecordKind::UpdateCommit {
+                    txid,
+                    table,
+                    schema_version: 1,
+                    now_ns: 0,
+                    partitions: vec![UpdatePartitionCommit {
+                        date: Date::new(2026, 1, 5).expect("date"),
+                        layout: crate::partition::LayoutDesc {
+                            epoch: 1,
+                            body_rows: 8,
+                            parted_crc: 0,
+                            body_crc: 0,
+                            codec_crc: 0,
+                        },
+                        snapshot_end: 8,
+                        patches: vec![crate::repl::record::UpdateColumnPatch {
+                            column: "px".to_string(),
+                            positions: vec![0],
+                            values: ColumnData::Long(vec![1]),
+                        }],
+                    }],
+                },
+                _ => RecordKind::TxCommit {
+                    txid: other,
+                    table: tables[(r >> 32) as usize % tables.len()].to_string(),
+                    schema_version: 1,
+                    partitions: Vec::new(),
+                },
+            }
+        };
+        let pool = [11_u64, 22, 33];
+        let mut cases = 0_usize;
+        for _case in 0..2000 {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let wal = Wal::open(
+                dir.path(),
+                WalConfig {
+                    segment_bytes: 2048,
+                    sync: WalSync::None,
+                },
+            )
+            .expect("open wal");
+            let len = (next() % 24) as usize;
+            for _ in 0..len {
+                wal.append(kind_for(next(), &pool), 1).expect("append");
+            }
+            let table = tables[(next() % 2) as usize];
+            let txids: Vec<u64> = pool.iter().copied().filter(|_| next() % 2 == 0).collect();
+            let record_seq = next() % (len as u64 + 3);
+            let want = old_overlay(&wal, table, &txids, record_seq);
+            let got = overlay_commit_after_seq(&wal, table, &txids, record_seq);
+            assert_eq!(
+                got, want,
+                "case {cases}: len={len} table={table} txids={txids:?} record_seq={record_seq}"
+            );
+            cases += 1;
+            wal.close().expect("close");
+        }
+        // Torn tail: garbage past the last indexed frame is ignored
+        // by both scans; a match before it is still found.
+        {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let wal = Wal::open(
+                dir.path(),
+                WalConfig {
+                    segment_bytes: 1 << 20,
+                    sync: WalSync::None,
+                },
+            )
+            .expect("open wal");
+            for i in 0..5 {
+                let kind = if i == 4 {
+                    RecordKind::TxCommit {
+                        txid: 77,
+                        table: "cap".to_string(),
+                        schema_version: 1,
+                        partitions: Vec::new(),
+                    }
+                } else {
+                    RecordKind::Noop
+                };
+                wal.append(kind, 1).expect("append");
+            }
+            let seg = std::fs::read_dir(dir.path())
+                .expect("list")
+                .flatten()
+                .map(|e| e.path())
+                .find(|p| p.extension().is_some_and(|x| x == "seg"))
+                .expect("segment");
+            let mut f = std::fs::OpenOptions::new()
+                .append(true)
+                .open(&seg)
+                .expect("open seg");
+            f.write_all(b"\xff\x00garbage-torn-tail-not-a-frame")
+                .expect("write garbage");
+            drop(f);
+            for record_seq in [0_u64, 3, 4, 5, 99] {
+                let want = old_overlay(&wal, "cap", &[77], record_seq);
+                let got = overlay_commit_after_seq(&wal, "cap", &[77], record_seq);
+                assert_eq!(got, want, "torn tail record_seq={record_seq}");
+                cases += 1;
+            }
+            wal.close().expect("close");
+        }
+        // CRC-damaged early frame: both scans skip the damaged
+        // record and still find the later match.
+        {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let wal = Wal::open(
+                dir.path(),
+                WalConfig {
+                    segment_bytes: 1 << 20,
+                    sync: WalSync::None,
+                },
+            )
+            .expect("open wal");
+            wal.append(RecordKind::Noop, 1).expect("append");
+            wal.append(
+                RecordKind::TxCommit {
+                    txid: 88,
+                    table: "cap".to_string(),
+                    schema_version: 1,
+                    partitions: Vec::new(),
+                },
+                1,
+            )
+            .expect("append");
+            wal.append(RecordKind::Noop, 1).expect("append");
+            let seg = std::fs::read_dir(dir.path())
+                .expect("list")
+                .flatten()
+                .map(|e| e.path())
+                .find(|p| p.extension().is_some_and(|x| x == "seg"))
+                .expect("segment");
+            let mut f = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&seg)
+                .expect("open seg");
+            f.seek(SeekFrom::Start(10)).expect("seek");
+            let mut byte = [0_u8; 1];
+            std::io::Read::read_exact(&mut f, &mut byte).expect("read byte");
+            byte[0] ^= 0xff;
+            f.seek(SeekFrom::Start(10)).expect("seek back");
+            f.write_all(&byte).expect("flip byte");
+            drop(f);
+            let want = old_overlay(&wal, "cap", &[88], 0);
+            let got = overlay_commit_after_seq(&wal, "cap", &[88], 0);
+            assert_eq!(got, want, "crc-damaged early frame");
+            assert!(got, "later match must be found past the damage");
+            cases += 1;
+            wal.close().expect("close");
+        }
+        assert!(cases >= 2000, "differential cases examined: {cases}");
+        eprintln!("overlay differential cases examined: {cases}");
+    }
+
+    /// Regression for the rewound-watermark DELETE+DDL shape: after
+    /// COMPRESS, a DELETE tombstone and an ALTER land on disk; a
+    /// restart replay rewound behind the COMPRESS-time close then
+    /// re-applies `ClosePartition` (no-seal: future overlay) and
+    /// `CompressPartition` against a tree whose local compress
+    /// preflight now refuses (live tombstone / schema past the
+    /// manifest). The live descriptor is still exactly the record's
+    /// post-state, so the compress replay must accept it idempotently
+    /// instead of fail-stopping the node.
+    #[test]
+    fn close_replay_with_future_delete_and_alter_replays_compress() {
+        let (_dir, root, engine, date, _source, post) = compress_replay_setup();
+        engine
+            .execute("DELETE FROM cap WHERE px = 2.0")
+            .expect("delete");
+        engine
+            .execute("ALTER TABLE cap ADD COLUMN extra LONG")
+            .expect("alter");
+        crate::bg_seal::wait_all_settled(&root);
+        crate::bg_vacuum::wait_all_settled(&root);
+        let handle = engine.lookup_table("cap").expect("handle");
+        // The ALTER flip can still be landing when the settle waits
+        // return under suite load: wait until the live descriptor is
+        // stable at the compressed post-state (three equal reads)
+        // before fixing the replay fixture, so the replay below
+        // starts from a quiesced tree.
+        let deadline = std::time::Instant::now() + Duration::from_secs(15);
+        let mut stable_reads = 0_u32;
+        let live_before = loop {
+            let desc = handle
+                .current_layout_desc_for_date(date)
+                .expect("live layout before replay");
+            if desc == post {
+                stable_reads += 1;
+                if stable_reads >= 3 {
+                    break desc;
+                }
+            } else {
+                stable_reads = 0;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "live layout never settled at the compressed post-state: {desc:?} vs {post:?}"
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        };
+        assert_eq!(
+            live_before, post,
+            "fixture: ALTER must leave the compressed descriptor intact"
+        );
+
+        let state = engine.replication().expect("repl state");
+        let wal = state.wal().expect("wal");
+        let last = wal.last_seq();
+        fn find_kind(kind: &RecordKind, date: Date, want_compress: bool) -> bool {
+            match kind {
+                RecordKind::ClosePartition { table, date: d } => {
+                    !want_compress && table == "cap" && *d == date
+                }
+                RecordKind::CompressPartition { table, date: d, .. } => {
+                    want_compress && table == "cap" && *d == date
+                }
+                RecordKind::Batch { entries } => {
+                    entries.iter().any(|e| find_kind(e, date, want_compress))
+                }
+                _ => false,
+            }
+        }
+        let (mut close_seq, mut compress_seq) = (None, None);
+        for seq in 1..=last {
+            let rec = wal.read_at(seq).expect("read").expect("record");
+            if close_seq.is_none() && find_kind(&rec.kind, date, false) {
+                close_seq = Some(seq);
+            }
+            if compress_seq.is_none() && find_kind(&rec.kind, date, true) {
+                compress_seq = Some(seq);
+            }
+        }
+        let close_seq = close_seq.expect("COMPRESS must log a ClosePartition");
+        let compress_seq = compress_seq.expect("COMPRESS must log CompressPartition");
+
+        state
+            .force_set_applied_persisted(close_seq - 1)
+            .expect("rewound floor");
+        for seq in close_seq..=compress_seq {
+            let rec = wal.read_at(seq).expect("read").expect("record");
+            engine.apply_log_record(&rec).unwrap_or_else(|e| {
+                panic!(
+                    "replay of seq {seq} must succeed: {e}; live layout then: {:?}",
+                    engine
+                        .lookup_table("cap")
+                        .expect("handle")
+                        .current_layout_desc_for_date(date)
+                )
+            });
+        }
+        crate::bg_seal::wait_all_settled(&root);
+        crate::bg_vacuum::wait_all_settled(&root);
+
+        let handle = engine.lookup_table("cap").expect("handle");
+        assert_eq!(
+            handle.current_layout_desc_for_date(date).expect("layout"),
+            post,
+            "replay must leave the compressed post-state untouched"
+        );
+        match engine
+            .execute("SELECT px FROM cap ORDER BY ts")
+            .expect("query")
+        {
+            crate::QueryResult::Rows(rs) => {
+                let got: Vec<Option<String>> = rs
+                    .to_text_rows()
+                    .into_iter()
+                    .map(|r| r.into_iter().next().flatten())
+                    .collect();
+                assert_eq!(
+                    got,
+                    vec![Some("1".to_string()), Some("3".to_string())],
+                    "tombstone consumed once by the positional replay"
+                );
+            }
+            other => panic!("expected rows, got {other:?}"),
+        }
+    }
+
+    /// Negative companion: the same future DELETE+ALTER shape but
+    /// with a live descriptor that is NOT the compress record's
+    /// post-state must still fence, not silently accept.
+    #[test]
+    fn compress_replay_fences_future_alter_with_mismatched_layout() {
+        let (_dir, root, engine, date, source, post) = compress_replay_setup();
+        engine
+            .execute("DELETE FROM cap WHERE px = 2.0")
+            .expect("delete");
+        engine
+            .execute("ALTER TABLE cap ADD COLUMN extra LONG")
+            .expect("alter");
+        crate::bg_seal::wait_all_settled(&root);
+        crate::bg_vacuum::wait_all_settled(&root);
+        let mut live = engine
+            .lookup_table("cap")
+            .expect("handle")
+            .current_layout_desc_for_date(date)
+            .expect("live layout");
+        live.body_crc ^= 0x0bad_f00d;
+        compress_replay_write(&root, live);
+        assert_compress_fences(
+            &engine,
+            date,
+            source,
+            post,
+            "mismatched layout over future DELETE+ALTER must fence",
+        );
     }
 }

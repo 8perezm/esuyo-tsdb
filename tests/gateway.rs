@@ -1766,9 +1766,19 @@ async fn session_authorization_spellings_cannot_escalate() {
         });
         // Alternate simple and extended protocol payloads.
         if i % 2 == 0 {
-            let _ = client.simple_query(sql).await;
+            let r = client.simple_query(sql).await;
+            if sql == "DISCARD ALL" {
+                // Allowed through the gateway: the backend session
+                // resets to the floored gateway login (this client),
+                // never to the backend user — proven by the identity
+                // and privilege assertions below.
+                assert!(r.is_ok(), "DISCARD ALL via gateway must succeed");
+            }
         } else {
-            let _ = client.query(sql, &[]).await;
+            let r = client.query(sql, &[]).await;
+            if sql == "DISCARD ALL" {
+                assert!(r.is_ok(), "DISCARD ALL via gateway must succeed");
+            }
         }
         let rows = client
             .query("SELECT session_user", &[])
@@ -2267,6 +2277,132 @@ async fn close_deallocate_discard_reprepare_no_e26000() {
     raw_parse_ok(&mut raw, "s1", "SELECT COUNT(*) FROM trades").await;
     raw_set_consistency(&mut raw, "leader").await;
     raw_bind_count(&mut raw, "s1", "1").await;
+
+    // #167: DISCARD ALL through the gateway also clears the
+    // backend session's currval/lastval state (the gateway forwards
+    // the reset to the pinned backend connection).
+    let msgs = raw
+        .roundtrip(&[query_frame(
+            "CREATE TABLE ev167 (ts TIMESTAMP, id SERIAL, note TEXT)",
+        )])
+        .await;
+    assert!(error_code(&msgs).is_none(), "create ev167: {msgs:?}");
+    let msgs = raw
+        .roundtrip(&[query_frame("SELECT nextval('ev167_id_seq')")])
+        .await;
+    assert!(error_code(&msgs).is_none(), "nextval: {msgs:?}");
+    let msgs = raw
+        .roundtrip(&[query_frame("SELECT currval('ev167_id_seq'), lastval()")])
+        .await;
+    assert!(error_code(&msgs).is_none(), "currval/lastval: {msgs:?}");
+    let msgs = raw.roundtrip(&[query_frame("DISCARD ALL")]).await;
+    assert!(
+        error_code(&msgs).is_none(),
+        "discard all (currval): {msgs:?}"
+    );
+    let msgs = raw
+        .roundtrip(&[query_frame("SELECT currval('ev167_id_seq')")])
+        .await;
+    assert_eq!(error_code(&msgs).as_deref(), Some("55000"), "{msgs:?}");
+    let msgs = raw.roundtrip(&[query_frame("SELECT lastval()")]).await;
+    assert_eq!(error_code(&msgs).as_deref(), Some("55000"), "{msgs:?}");
+
+    gw.shutdown().await;
+    cluster.proxy.shutdown().await;
+}
+
+/// #176 through the gateway: a literal
+/// `SELECT set_config('name', 'value', false)` is session state —
+/// visible to the same gateway client afterwards, invisible to a
+/// second client, and forgotten after `DISCARD ALL` through the
+/// gateway (the backend session is reset, never shared).
+#[tokio::test(flavor = "multi_thread")]
+async fn set_config_through_gateway_is_client_private_and_discarded() {
+    let cluster = Cluster3::start().await;
+    let gw = start(gw_config(&cluster, AuthMode::Trust, None, 1000))
+        .await
+        .expect("gateway");
+    let addr = gw.local_addr();
+
+    async fn simple_value(raw: &mut RawClient, sql: &str) -> Option<String> {
+        let msgs = raw.roundtrip(&[query_frame(sql)]).await;
+        assert!(error_code(&msgs).is_none(), "{sql}: {msgs:?}");
+        let rows = data_rows(&msgs);
+        rows.first().and_then(|r| r.first().cloned()).flatten()
+    }
+
+    let mut raw = RawClient::connect(addr).await;
+    raw_set_consistency(&mut raw, "leader").await;
+    assert_eq!(
+        simple_value(&mut raw, "SELECT set_config('sess176.gw', 'GWVAL', false)")
+            .await
+            .as_deref(),
+        Some("GWVAL")
+    );
+    assert_eq!(
+        simple_value(&mut raw, "SELECT current_setting('sess176.gw', true)")
+            .await
+            .as_deref(),
+        Some("GWVAL"),
+        "same client reads its set_config value back"
+    );
+
+    // A second gateway client must not see the first client's value.
+    let mut raw2 = RawClient::connect(addr).await;
+    raw_set_consistency(&mut raw2, "leader").await;
+    assert_eq!(
+        simple_value(&mut raw2, "SELECT current_setting('sess176.gw', true)").await,
+        None,
+        "second client must not see the first client's set_config"
+    );
+
+    // DISCARD ALL through the gateway forgets it for that client,
+    // and the client can set a fresh value afterwards.
+    let msgs = raw.roundtrip(&[query_frame("DISCARD ALL")]).await;
+    assert!(error_code(&msgs).is_none(), "discard: {msgs:?}");
+    assert_eq!(
+        simple_value(&mut raw, "SELECT current_setting('sess176.gw', true)")
+            .await
+            .as_deref(),
+        Some(""),
+        "DISCARD ALL through the gateway forgets set_config values (custom GUC back to boot '')"
+    );
+    assert_eq!(
+        simple_value(&mut raw, "SELECT set_config('sess176.gw', 'BACK', false)")
+            .await
+            .as_deref(),
+        Some("BACK")
+    );
+    assert_eq!(
+        simple_value(&mut raw, "SELECT current_setting('sess176.gw', true)")
+            .await
+            .as_deref(),
+        Some("BACK")
+    );
+
+    // #181: a multi-byte character spanning byte 5 of the third
+    // argument used to panic the gateway worker (`s[..5]` byte
+    // slice) and drop this connection. It must now be an ordinary
+    // protocol error and the connection stays usable.
+    for sql in [
+        "SELECT set_config('a.b','1',aaéé)",
+        "SELECT set_config('a.b','1',éééé)",
+        "SELECT set_config('a.b','1',aaa€a)",
+        "SELECT set_config('a.b','1',aa🦀a)",
+    ] {
+        let msgs = raw.roundtrip(&[query_frame(sql)]).await;
+        assert!(
+            error_code(&msgs).is_some(),
+            "#181 {sql}: expected protocol error, got {msgs:?}"
+        );
+    }
+    assert_eq!(
+        simple_value(&mut raw, "SELECT current_setting('sess176.gw', true)")
+            .await
+            .as_deref(),
+        Some("BACK"),
+        "#181: gateway connection survives multi-byte set_config arguments"
+    );
 
     gw.shutdown().await;
     cluster.proxy.shutdown().await;
@@ -2811,6 +2947,88 @@ async fn insert_returning_replicated_leader_and_gateway() {
     assert!(
         gw_count(&gclient, "SELECT COUNT(*) FROM rtr").await >= 2,
         "returned rows must be visible after replication"
+    );
+
+    gw.shutdown().await;
+    cluster.proxy.shutdown().await;
+}
+
+/// The gateway greeting reports ParameterStatus `is_superuser` for
+/// the presented user (PostgreSQL startup semantics), not a fixed
+/// value: on for the superuser bootstrap login, off for a
+/// NOSUPERUSER catalog role.
+#[tokio::test(flavor = "multi_thread")]
+async fn gateway_greeting_is_superuser_param() {
+    async fn startup_params(addr: SocketAddr, user: &str) -> Vec<(String, String)> {
+        use tokio::io::AsyncWriteExt as _;
+        let mut stream = TcpStream::connect(addr).await.expect("raw connect");
+        let mut body = Vec::new();
+        body.extend_from_slice(&196608i32.to_be_bytes());
+        body.extend_from_slice(&cstr("user"));
+        body.extend_from_slice(&cstr(user));
+        body.extend_from_slice(&cstr("database"));
+        body.extend_from_slice(&cstr("esuyo"));
+        body.push(0);
+        let mut packet = ((body.len() + 4) as i32).to_be_bytes().to_vec();
+        packet.extend_from_slice(&body);
+        stream.write_all(&packet).await.expect("startup write");
+        let mut out = Vec::new();
+        loop {
+            let (tag, payload) =
+                tokio::time::timeout(Duration::from_secs(20), read_one(&mut stream))
+                    .await
+                    .expect("startup read timeout")
+                    .expect("gateway closed during startup");
+            match tag {
+                b'S' => {
+                    let mut parts = payload.split(|b| *b == 0);
+                    let k = String::from_utf8_lossy(parts.next().unwrap_or(&[])).into_owned();
+                    let v = String::from_utf8_lossy(parts.next().unwrap_or(&[])).into_owned();
+                    out.push((k, v));
+                }
+                b'Z' => break,
+                b'E' => panic!("gateway startup refused {user}: {payload:?}"),
+                _ => {}
+            }
+        }
+        out
+    }
+
+    let cluster = Cluster3::start().await;
+    cluster
+        .leader
+        .engine
+        .execute("CREATE ROLE gwno LOGIN NOSUPERUSER PASSWORD 'Str0ng!Passw0rd'")
+        .expect("create nosuperuser role");
+    cluster
+        .leader
+        .engine
+        .execute("CREATE ROLE gwsu LOGIN SUPERUSER PASSWORD 'Str0ng!Passw0rd'")
+        .expect("create superuser role");
+    let gw = start(gw_config(&cluster, AuthMode::Trust, None, 1000))
+        .await
+        .expect("gateway");
+    let addr = gw.local_addr();
+    let get = |params: &[(String, String)]| {
+        params
+            .iter()
+            .find(|(k, _)| k == "is_superuser")
+            .map(|(_, v)| v.clone())
+    };
+    assert_eq!(
+        get(&startup_params(addr, "esuyo").await).as_deref(),
+        Some("on"),
+        "bootstrap login is_superuser"
+    );
+    assert_eq!(
+        get(&startup_params(addr, "gwsu").await).as_deref(),
+        Some("on"),
+        "SUPERUSER role is_superuser"
+    );
+    assert_eq!(
+        get(&startup_params(addr, "gwno").await).as_deref(),
+        Some("off"),
+        "NOSUPERUSER role is_superuser"
     );
 
     gw.shutdown().await;

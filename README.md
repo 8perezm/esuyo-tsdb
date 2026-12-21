@@ -80,11 +80,19 @@ query message. Supported:
   bare `DEFAULT` cells and `DEFAULT VALUES`), `INSERT ... SELECT`, and
   `INSERT ... RETURNING`; `DELETE ... RETURNING` is supported too
   (column lists, `*`, expressions, aliases; see below)
-- `SELECT` with `WHERE`, `GROUP BY`, `HAVING`, `ORDER BY`,
-  `LIMIT`/`OFFSET`, `DISTINCT`; joins (`INNER`/`JOIN`, `LEFT [OUTER]
-  JOIN`, `CROSS JOIN`, comma joins, `ON`, `USING`); scalar subqueries,
-  `IN`/`NOT IN (SELECT ...)`, `EXISTS`/`NOT EXISTS`, derived tables,
-  non-recursive `WITH` CTEs; `UNION` / `UNION ALL`
+- `SELECT` with `WHERE`, `GROUP BY` (including `ROLLUP`, `CUBE` and
+  `GROUPING SETS`), `HAVING`, `ORDER BY`,
+  `LIMIT`/`OFFSET`, `FETCH FIRST n ROWS ONLY`, `DISTINCT [ON]`;
+  joins (`INNER`/`JOIN`, `LEFT [OUTER] JOIN`, `RIGHT [OUTER] JOIN`,
+  `FULL OUTER JOIN`, `NATURAL` joins, `CROSS JOIN`, comma joins,
+  `ON`, `USING`); scalar subqueries, `IN`/`NOT IN (SELECT ...)`,
+  `EXISTS`/`NOT EXISTS`, derived tables including decorrelated
+  `LATERAL` derived tables and correlated scalar/`EXISTS`/`IN`/
+  `ANY`/`ALL` subqueries of the shapes listed in the user guide,
+  non-recursive `WITH` CTEs; `UNION` / `UNION ALL`,
+  `INTERSECT` / `EXCEPT` (each optionally `ALL`); `QUALIFY` filters
+  rows after window functions; `PIVOT` / `UNPIVOT` reshape rows and
+  columns (explicit value lists only); aggregate `FILTER (WHERE ...)`
 - Expressions: arithmetic (`+ - * / %`, `||`, `^`), comparisons,
   `AND`/`OR`/`NOT` with three-valued NULL logic, `IS [NOT] NULL`,
   `IS DISTINCT FROM`, `IN`, `[NOT] BETWEEN`, `LIKE`/`ILIKE`, `CASE`,
@@ -96,7 +104,11 @@ query message. Supported:
   `trim`, `strpos`/`position`, `left`, `right`
 - Aggregates: `count`, `sum`, `min`, `max`, `avg`, `first`, `last`,
   `count(DISTINCT x)`, `stddev_samp`/`stddev`, `stddev_pop`,
-  `var_samp`/`variance`, `var_pop`, `median`, `array_agg`, `string_agg`.
+  `var_samp`/`variance`, `var_pop`, `median`, `array_agg`, `string_agg`,
+  plus `corr`, `covar_pop`/`covar_samp` and the `regr_*` family — all of
+  these also work as window functions (`OVER`), as do `first`/`last`;
+  `WITH RECURSIVE` and base-table `TABLESAMPLE BERNOULLI`/`SYSTEM`
+  (with optional `REPEATABLE`) are supported.
   Result types follow PostgreSQL: `sum` of `smallint`/`integer` is
   `bigint`, of `bigint` is `numeric`, and of `numeric(p,s)` keeps
   `(p,s)`; `avg` of any integer or numeric input is `numeric` (exact
@@ -112,7 +124,8 @@ query message. Supported:
   `deltas`, `ratios`, `fills` over named windows
 - Window functions (`row_number()`, `rank()`, `dense_rank()`, `lag(...)`,
   `lead(...)`, `first_value`, `last_value`, and `sum`/`avg`/`min`/`max`/`count`
-  over `ROWS` frames). `last(x) OVER (...)` is not a supported window
+  over `ROWS` and `RANGE` frames (offset, `UNBOUNDED` and `CURRENT ROW`
+  bounds)). `last(x) OVER (...)` is not a supported window
   aggregate; use `LATEST ON` or `LAST(right.x)` inside a `WINDOW JOIN`.
 - Keyed tables: `PRIMARY KEY (...)` with `INSERT ... ON CONFLICT (<key>) DO
   UPDATE SET ... = excluded.<col>` (the conflict target is mandatory). Do not
@@ -279,8 +292,10 @@ the engine; over the wire they are truncated to microseconds.
    statement with SQLSTATE `53200` and a message naming the limit; the
    connection stays usable, other queries and `INSERT`s keep running.
    A wire session can override its per-query budget with
-   `SET esuyo_query_memory_limit = '256mb'` (`0` disables it; suffixes
-   `kb`/`mb`/`gb` accepted). `SET esuyo_result_memory_limit` remains a
+   `SET esuyo_query_memory_limit = '256mb'` (suffixes
+   `kb`/`mb`/`gb` accepted; `0` disables it for superuser sessions —
+   non-superuser sessions may only lower an operator-set limit, else
+   SQLSTATE `42501`). `SET esuyo_result_memory_limit` remains a
    separate *post*-build guard. The budgets apply only to shapes that
    materialise; fast INSERTs and streamed SELECT/COPY TO never charge,
    so their latency is unchanged. See

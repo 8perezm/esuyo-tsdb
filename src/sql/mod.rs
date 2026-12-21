@@ -55,6 +55,7 @@ pub mod roles;
 pub(crate) mod scalar_extra;
 pub(crate) mod seq_functions;
 pub(crate) mod sequences;
+pub(crate) mod session_guc;
 pub mod sessions;
 #[cfg(feature = "server")]
 pub(crate) mod subscription;
@@ -154,6 +155,31 @@ pub fn set_stale_handle_once() {
     STALE_HANDLE_ONCE.store(true, std::sync::atomic::Ordering::SeqCst);
 }
 
+// Test-only: make the next statement on this thread panic at entry,
+// so a one-shot session pin can be exercised on the unwind path
+// (#201). Thread-local (not global) so parallel tests cannot consume
+// each other's injection; consumed before any statement-entry TLS is
+// installed, so the injection itself leaks no TLS state.
+#[cfg(any(test, feature = "fault-inject"))]
+thread_local! {
+    static STATEMENT_PANIC_ONCE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Arm one injected panic for the next statement on this thread.
+#[cfg(any(test, feature = "fault-inject"))]
+pub fn set_statement_panic_once() {
+    STATEMENT_PANIC_ONCE.with(|c| c.set(true));
+}
+
+#[cfg(any(test, feature = "fault-inject"))]
+fn consume_statement_panic_once() -> bool {
+    STATEMENT_PANIC_ONCE.with(|c| {
+        let armed = c.get();
+        c.set(false);
+        armed
+    })
+}
+
 /// Options for an [`Engine`].
 #[derive(Debug, Clone)]
 pub struct EngineOptions {
@@ -182,6 +208,18 @@ pub struct EngineOptions {
     /// torn-append recovery; writes are logged before apply (leader) or
     /// rejected (replica). `None` keeps the pre-Phase-5 behaviour.
     pub replication: Option<std::sync::Arc<crate::repl::ReplState>>,
+    /// Power-loss durability for a disk engine WITHOUT replication
+    /// (embedded/library use): when `true` (the default), every
+    /// successful autocommit write statement (and explicit
+    /// `COMMIT`) fsyncs the symbol dictionary and column files
+    /// before it returns, so an acknowledged write survives a
+    /// power loss. Set `false` only when the caller syncs in
+    /// batches itself via [`Engine::sync`] (or accepts loss on
+    /// power failure). Ignored for in-memory engines and for
+    /// replicated engines, where the WAL sync policy
+    /// (`--wal-sync` / `WalSync`) already governs durability and
+    /// no per-statement column fsync is added.
+    pub sync_on_commit: bool,
     /// Auto-vacuum waste-ratio threshold (DELETE design D2): a
     /// partition is swept when tombstoned rows exceed this fraction
     /// of its physical rows. Auto-vacuum is OFF by default: the
@@ -242,6 +280,7 @@ impl Default for EngineOptions {
             partition_cache_capacity: 1024,
             decoded_cache_bytes: 512 * 1024 * 1024,
             replication: None,
+            sync_on_commit: true,
             vacuum_min_waste_ratio: ratio,
             vacuum_min_waste_bytes: bytes,
             query_memory_limit_bytes: mem_budget::env_limit(mem_budget::QUERY_LIMIT_ENV)
@@ -356,6 +395,9 @@ pub struct Engine {
     pub(crate) roles_file_lock: parking_lot::Mutex<()>,
     /// Registered wire-session identities keyed by pgwire session id.
     pub(crate) role_sessions: std::sync::Mutex<std::collections::HashMap<u64, roles::SessionRole>>,
+    /// Per-session GUC values (`set_config` store, #176) keyed by the
+    /// same session id; entered thread-locally per statement.
+    pub(crate) session_gucs: std::sync::Arc<session_guc::SessionGucStore>,
     /// In-flight login reservations per user (R5-4 follow-up): a
     /// startup that passed the CONNECTION LIMIT check but whose
     /// session is not registered yet still counts against the limit,
@@ -396,6 +438,22 @@ pub struct Engine {
     /// Table-granularity row locks (`sql::locks`) behind
     /// `SELECT ... FOR UPDATE/SHARE/...` locking clauses.
     pub(crate) row_locks: Arc<locks::LockManager>,
+}
+
+/// Whether `sql` is an `INSERT ... SELECT` shape (including the
+/// `WITH ... INSERT ... SELECT` form): the stale-handle retry in
+/// `execute_with_stats_token` must not re-resolve such a statement
+/// against a replacement table after racing DDL — the retry would
+/// silently retarget rows computed from the old generation's
+/// source snapshot (or fail with a type error against the new
+/// schema). The caller receives the retryable `SchemaChanged`
+/// error instead and decides consciously. A false positive (the
+/// word SELECT inside a string literal of a VALUES insert) only
+/// forfeits the transparent retry, never correctness.
+fn is_insert_select_statement(sql: &str, kind: crate::ops::StatementKind) -> bool {
+    use crate::ops::StatementKind;
+    matches!(kind, StatementKind::Insert | StatementKind::With)
+        && sql.to_ascii_uppercase().contains("SELECT")
 }
 
 impl Engine {
@@ -439,6 +497,7 @@ impl Engine {
             roles_ticket: std::sync::atomic::AtomicU64::new(0),
             roles_file_lock: parking_lot::Mutex::new(()),
             role_sessions: std::sync::Mutex::new(std::collections::HashMap::new()),
+            session_gucs: std::sync::Arc::new(session_guc::SessionGucStore::default()),
             role_conn_reservations: std::sync::Mutex::new(std::collections::HashMap::new()),
             terminated_role_sessions: std::sync::Mutex::new(std::collections::HashSet::new()),
             bootstrap_user: std::sync::RwLock::new(None),
@@ -507,6 +566,7 @@ impl Engine {
             roles_ticket: std::sync::atomic::AtomicU64::new(0),
             roles_file_lock: parking_lot::Mutex::new(()),
             role_sessions: std::sync::Mutex::new(std::collections::HashMap::new()),
+            session_gucs: std::sync::Arc::new(session_guc::SessionGucStore::default()),
             role_conn_reservations: std::sync::Mutex::new(std::collections::HashMap::new()),
             terminated_role_sessions: std::sync::Mutex::new(std::collections::HashSet::new()),
             bootstrap_user: std::sync::RwLock::new(None),
@@ -1339,6 +1399,15 @@ impl Engine {
             state.attach_wal(wal);
         }
         self.load_replay_scope()?;
+        // #205: a kill mid-ALTER/RENAME publish leaves partitions at
+        // mixed schema versions (or flipped generations under old
+        // `.schema` files) while discovery already derived the new
+        // catalog from the first published partition. Roll the
+        // pending WAL schema record forward BEFORE replay (manual
+        // WAL below, Raft SM catch-up after the early return), or
+        // the replay's pre-ALTER records brick on the lagging
+        // partitions before reaching the ALTER record.
+        crate::schema_alter::heal_interrupted_alter_from_wal(self)?;
         if state.is_raft_mode() {
             // Raft mode: never replay the WAL wholesale at startup —
             // an uncommitted tail must not be applied. Openraft's
@@ -1452,6 +1521,28 @@ impl Engine {
         self.options.use_attributes
     }
 
+    /// Fsync the symbol dictionary and every column file of every
+    /// disk table, making all writes applied so far power-loss
+    /// durable. This is the explicit durability point for embedded
+    /// (library-mode) disk engines opened without replication when
+    /// `sync_on_commit` is `false`: batch writes, then call `sync`
+    /// once per durability point instead of paying an fsync per
+    /// statement. With the default `sync_on_commit: true` every
+    /// autocommit write already syncs before returning, so an
+    /// explicit call is only needed after direct `Table` appends.
+    /// No-op for in-memory engines; replicated engines normally
+    /// rely on the WAL sync instead.
+    pub fn sync(&self) -> Result<()> {
+        let handles: Vec<Arc<TableHandle>> = match self.catalog.read() {
+            Ok(g) => g.values().cloned().collect(),
+            Err(p) => p.into_inner().values().cloned().collect(),
+        };
+        for handle in &handles {
+            handle.flush_disk()?;
+        }
+        Ok(())
+    }
+
     /// Whether this engine's tables live on disk.
     pub fn is_on_disk(&self) -> bool {
         self.backend.is_disk()
@@ -1537,7 +1628,19 @@ impl Engine {
     /// use [`sequences::DEFAULT_SESSION_ID`] via `execute` (all such calls
     /// then share one currval namespace, which is documented in the user
     /// guide). The guard is restored even when the statement fails.
+    ///
+    /// Session GUC lifetime (#195): `session_id` is pinned live for
+    /// the duration of this call; between calls its `set_config`
+    /// state is retained but evictable once more than the store cap
+    /// (4096) other unpinned sessions intervene. Callers that hold a
+    /// session open across many interleaved sessions pin it with
+    /// [`Engine::register_guc_session`] and release it with
+    /// [`Engine::unregister_guc_session`]; wire connections are pinned
+    /// automatically at login until disconnect.
     pub fn execute_in_session(&self, sql: &str, session_id: u64) -> Result<QueryResult> {
+        // RAII pin (#201): the guard unpins on every exit, including
+        // unwind from a panic inside `execute`.
+        let _pin = self.session_guc_pin_guard(session_id);
         let _session = sequences::enter_session(session_id);
         self.execute(sql)
     }
@@ -1549,6 +1652,12 @@ impl Engine {
     /// Re-registering with the *same* user preserves a prior
     /// `SET ROLE` on this session (as a real connection would);
     /// a different `user` starts a fresh session identity.
+    ///
+    /// Pin lifetime (#201 audit): the pin taken by
+    /// `register_role_session` on first registration is for the
+    /// registration's lifetime (released by `clear_role_session`),
+    /// not per call, so a panicking statement leaves exactly that
+    /// one registration pin — no extra per-call pin exists to leak.
     pub fn execute_as_user(&self, sql: &str, session_id: u64, user: &str) -> Result<QueryResult> {
         if self.role_session_user(session_id).as_deref() != Some(user) {
             self.register_role_session(session_id, user);
@@ -1564,6 +1673,9 @@ impl Engine {
         token: Arc<CancelToken>,
         session_id: u64,
     ) -> Result<QueryResult> {
+        // Same #195 pinning/lifetime as `execute_in_session`, and the
+        // same RAII pin (#201) so a panic also unpins here.
+        let _pin = self.session_guc_pin_guard(session_id);
         let _session = sequences::enter_session(session_id);
         self.execute_with_cancel(sql, token)
     }
@@ -1593,6 +1705,13 @@ impl Engine {
         sql: &str,
         token: Option<Arc<CancelToken>>,
     ) -> Result<(QueryResult, ExecStats)> {
+        // Test/fault-inject only (#201): panic at entry, before any
+        // statement-entry TLS is installed, to prove outer RAII guards
+        // (the one-shot session pin) run on unwind.
+        #[cfg(any(test, feature = "fault-inject"))]
+        if consume_statement_panic_once() {
+            panic!("injected statement panic (#201 test hook)");
+        }
         let started = std::time::Instant::now();
         let kind = crate::ops::StatementKind::from_sql(sql);
         // A concurrent ALTER/RENAME (notably a Raft follower applying a
@@ -1621,6 +1740,7 @@ impl Engine {
                 Err(Error::SchemaChanged(ref msg))
                     if msg.contains("(stale handle)")
                         && attempt <= SCHEMA_CHANGED_RESOLVE_RETRIES
+                        && !is_insert_select_statement(sql, kind)
                         && !self.explicit_tx_is_active_current() =>
                 {
                     std::thread::yield_now();
@@ -1631,6 +1751,33 @@ impl Engine {
         };
         match outcome {
             Ok(v) => {
+                // Library-mode durability (see `EngineOptions::
+                // sync_on_commit`): a disk engine with no WAL
+                // attached fsyncs before acking a write, so the
+                // ack means the rows survive power loss.
+                // Replicated engines skip this entirely — their
+                // acks ride the WAL sync. Inside an explicit
+                // block the staged rows are not on disk yet; the
+                // sync happens at its COMMIT (kind == Commit,
+                // evaluated after the block has ended).
+                if self.options.sync_on_commit
+                    && self.options.replication.is_none()
+                    && self.is_on_disk()
+                    && !self.is_read_only()
+                    && (kind.is_write()
+                        || matches!(
+                            kind,
+                            crate::ops::StatementKind::Commit | crate::ops::StatementKind::Other
+                        ))
+                    && (kind == crate::ops::StatementKind::Commit
+                        || !self.explicit_tx_is_active_current())
+                {
+                    if let Err(e) = self.sync() {
+                        self.metrics
+                            .record_statement(kind, true, started.elapsed(), 0);
+                        return Err(e);
+                    }
+                }
                 let rows = match &v.0 {
                     QueryResult::Command { tag, rows_affected } if tag == "INSERT" => {
                         *rows_affected
@@ -1739,7 +1886,9 @@ impl Engine {
         token: Option<Arc<CancelToken>>,
     ) -> Result<(QueryResult, ExecStats)> {
         let prev_identity = self.begin_statement_identity()?;
+        let (prev_guc, op_ceiling) = self.enter_statement_guc();
         let outcome = self.execute_with_stats_inner_impl(sql, token);
+        Self::leave_statement_guc(prev_guc, op_ceiling);
         roles::clear_identity_snapshot(prev_identity);
         outcome
     }
@@ -1771,7 +1920,7 @@ impl Engine {
         if let Some(r) = self.try_tier_statement(sql)? {
             return Ok((r, ExecStats::default()));
         }
-        if let Some(r) = self.try_lock_table(sql) {
+        if let Some(r) = self.try_lock_table(sql)? {
             return Ok((r, ExecStats::default()));
         }
         if let Some(r) = self.try_verify_table(sql)? {
@@ -1827,20 +1976,71 @@ impl Engine {
     /// `LOCK TABLE ... [IN <mode> MODE] [NOWAIT]`: accepted as a
     /// no-op (this engine has no lock-conflict semantics to honor;
     /// pg_dump issues ACCESS SHARE locks before reading table data,
-    /// and refusing the statement would abort the dump). The lock
-    /// mode and table list are not validated beyond a non-empty
-    /// remainder.
-    fn try_lock_table(&self, sql: &str) -> Option<QueryResult> {
+    /// and refusing the statement would abort the dump). For a
+    /// registered wire identity the PostgreSQL prerequisites apply:
+    /// inside a transaction block or `25P01`, plus the per-mode
+    /// table privilege and schema USAGE. The unregistered embedded
+    /// path keeps the historical no-op acknowledgement.
+    fn try_lock_table(&self, sql: &str) -> Result<Option<QueryResult>> {
         let trimmed = sql.trim().trim_end_matches(';').trim();
         let lower = trimmed.to_ascii_lowercase();
-        let rest = lower.strip_prefix("lock table")?;
-        if !rest.starts_with(|c: char| c.is_whitespace()) || rest.trim().is_empty() {
-            return None;
+        let Some(rest) = lower.strip_prefix("lock") else {
+            return Ok(None);
+        };
+        if !rest.starts_with(|c: char| c.is_whitespace()) {
+            return Ok(None);
         }
-        Some(QueryResult::Command {
+        let rest = rest.trim();
+        let rest = rest.strip_prefix("table").unwrap_or(rest).trim_start();
+        if rest.is_empty() {
+            return Ok(None);
+        }
+        let (tables_part, mode) = match rest.find(" in ") {
+            Some(i) => {
+                let mut m = rest[i + 4..].trim().trim_end_matches("nowait").trim();
+                if let Some(stripped) = m.strip_suffix(" mode") {
+                    m = stripped.trim();
+                }
+                (
+                    &rest[..i],
+                    if m.is_empty() {
+                        "ACCESS EXCLUSIVE".to_string()
+                    } else {
+                        m.split_whitespace().collect::<Vec<_>>().join(" ")
+                    },
+                )
+            }
+            None => (rest, "ACCESS EXCLUSIVE".to_string()),
+        };
+        let tables: Vec<String> = tables_part
+            .split(',')
+            .map(|t| {
+                let t = t.trim().trim_matches('"').trim_end_matches(';').trim();
+                t.rsplit('.')
+                    .next()
+                    .unwrap_or(t)
+                    .trim_matches('"')
+                    .to_string()
+            })
+            .filter(|t| !t.is_empty())
+            .collect();
+        if let Some(ident) = roles::identity_snapshot() {
+            if ident.registered {
+                if !self.explicit_tx_is_active_current() {
+                    return Err(Error::NoActiveTransaction(
+                        "LOCK TABLE can only be used in transaction blocks".to_string(),
+                    ));
+                }
+                if self.enforcement_active(&ident) {
+                    let sid = sequences::current_session_id();
+                    self.check_lock_table_privileges(sid, &tables, &mode)?;
+                }
+            }
+        }
+        Ok(Some(QueryResult::Command {
             tag: "LOCK TABLE".to_string(),
             rows_affected: 0,
-        })
+        }))
     }
 
     /// `SHOW esuyo_applied_seq|esuyo_last_write_seq|esuyo_status|...`
@@ -1874,11 +2074,33 @@ impl Engine {
                 "esuyo_term" => s.term().to_string(),
                 _ => s.status_text(),
             },
-            None => match name {
-                "esuyo_applied_seq" | "esuyo_last_write_seq" | "esuyo_term" => "0".to_string(),
-                "esuyo_role" => "standalone".to_string(),
-                _ => "role=standalone".to_string(),
-            },
+            None => {
+                // Standalone (no replication state attached) on a
+                // disk tree: report the position recorded in the
+                // tree's `.repl_state` (a restored online/incremental
+                // backup seeds applied/synced/last-write there)
+                // instead of a hard-coded 0, so a restored tree does
+                // not misreport itself as being at seq 0. Absent or
+                // unparsable file keeps the historical 0.
+                let seeded = self
+                    .root()
+                    .and_then(|r| std::fs::read_to_string(r.join(".repl_state")).ok());
+                let get_num = |key: &str| -> String {
+                    seeded
+                        .as_deref()
+                        .and_then(|t| t.lines().find_map(|l| l.strip_prefix(&format!("{key}="))))
+                        .map(|v| v.trim().to_string())
+                        .filter(|v| v.parse::<u64>().is_ok())
+                        .unwrap_or_else(|| "0".to_string())
+                };
+                match name {
+                    "esuyo_applied_seq" => get_num("applied_seq"),
+                    "esuyo_last_write_seq" => get_num("last_write_seq"),
+                    "esuyo_term" => get_num("term"),
+                    "esuyo_role" => "standalone".to_string(),
+                    _ => "role=standalone".to_string(),
+                }
+            }
         };
         let rs = ResultSet::from_rows(
             vec![name.to_string()],
@@ -2399,7 +2621,12 @@ impl Engine {
                 rest = after;
             }
             let (w1, after1) = first(rest);
-            // SET intervalstyle / datestyle (review tz3/T4): validate
+            if w1.eq_ignore_ascii_case("is_superuser") {
+                return Err(crate::error::Error::ParameterCannotBeChanged(
+                    "parameter \"is_superuser\" cannot be changed".into(),
+                ));
+            }
+            // SET intervalstyle / datestyle: validate
             // eagerly (22023-style error) instead of accepting bogus
             // values silently.
             if w1.eq_ignore_ascii_case("intervalstyle") || w1.eq_ignore_ascii_case("datestyle") {
@@ -2468,21 +2695,49 @@ impl Engine {
                 rest = after;
             }
             let (w1, after1) = first(rest);
+            if w1.eq_ignore_ascii_case("is_superuser") {
+                return Err(crate::error::Error::ParameterCannotBeChanged(
+                    "parameter \"is_superuser\" cannot be changed".into(),
+                ));
+            }
             let is_tz = w1.eq_ignore_ascii_case("timezone")
                 || (w1.eq_ignore_ascii_case("time")
                     && first(after1).0.eq_ignore_ascii_case("zone"));
             if w1.eq_ignore_ascii_case("intervalstyle") {
                 tz::set_current_interval_style(tz::IntervalStyle::Postgres);
+                session_guc::current_reset(Some("intervalstyle"));
                 return tag("RESET");
             }
             if w1.eq_ignore_ascii_case("datestyle") {
                 tz::set_current_datestyle("ISO, MDY");
+                session_guc::current_reset(Some("datestyle"));
+                return tag("RESET");
+            }
+            if w1.eq_ignore_ascii_case("all") && after1.trim().is_empty() {
+                // Embedded `RESET ALL`: forget this session's
+                // set_config values too (#176 store).
+                session_guc::current_reset(None);
                 return tag("RESET");
             }
             if !is_tz {
+                // `RESET ROLE` / `RESET SESSION AUTHORIZATION` are
+                // engine-owned identity statements: fall through to
+                // `try_role_statement` instead of resetting a GUC
+                // named "role"/"authorization".
+                if w1.eq_ignore_ascii_case("role") || w1.eq_ignore_ascii_case("authorization") {
+                    return Ok(None);
+                }
+                // Embedded generic `RESET <name>` for values installed
+                // by set_config in this session (#176 store).
+                let name = w1.trim().trim_matches('"').to_ascii_lowercase();
+                if !name.is_empty() && after1.trim().is_empty() {
+                    session_guc::current_reset(Some(&name));
+                    return tag("RESET");
+                }
                 return Ok(None);
             }
             tz::set_current_zone("UTC")?;
+            session_guc::current_reset(Some("timezone"));
             return tag("RESET");
         }
         if word.eq_ignore_ascii_case("show") {
@@ -2507,6 +2762,19 @@ impl Engine {
                 return Ok(Some(QueryResult::Rows(rs)));
             }
             if !is_tz {
+                // Embedded `SHOW <name>` for a value installed by
+                // set_config in this session (#176 store).
+                let name = w1.trim().trim_matches('"').to_ascii_lowercase();
+                if !name.is_empty() {
+                    if let Some(value) = session_guc::current_value(&name) {
+                        let rs = ResultSet::from_rows(
+                            vec![name],
+                            &[SqlType::Text],
+                            vec![vec![Value::Text(value)]],
+                        )?;
+                        return Ok(Some(QueryResult::Rows(rs)));
+                    }
+                }
                 return Ok(None);
             }
             let rs = ResultSet::from_rows(
@@ -2853,11 +3121,15 @@ impl Engine {
     ) -> Result<(QueryResult, ExecStats)> {
         let _budget = mem_budget::QueryGuard::enter(self.options.query_memory_limit_bytes);
         let prev_identity = self.begin_statement_identity()?;
+        // Per-session GUC state for this statement (#176); nested
+        // entry from `execute_with_stats_inner` reuses the outer one.
+        let (prev_guc, op_ceiling) = self.enter_statement_guc();
         // Scalar evaluation (`pg_notify(...)`) has no engine
         // handle; install this engine's notify hub for the
         // statement (see `notify::enter_hub`).
         let _hub = notify::enter_hub(&self.notify_hub);
         let outcome = self.execute_parsed_inner(stmt, extras, token, dict_override);
+        Self::leave_statement_guc(prev_guc, op_ceiling);
         roles::clear_identity_snapshot(prev_identity);
         outcome
     }
@@ -3323,5 +3595,280 @@ mod stale_handle_tests {
             other => panic!("expected rows, got {other:?}"),
         };
         assert_eq!(rows[0][0], Value::Long(2));
+    }
+
+    #[test]
+    fn insert_select_is_not_retried_after_stale_handle() {
+        let engine = Engine::in_memory();
+        engine.execute("CREATE TABLE src (id LONG)").expect("src");
+        engine.execute("CREATE TABLE dst (id LONG)").expect("dst");
+        engine
+            .execute("INSERT INTO src VALUES (1), (2)")
+            .expect("seed");
+        // A stale-handle failure mid-statement must surface for
+        // INSERT ... SELECT: re-resolving would silently retarget
+        // the rows (computed from the old generation) at a
+        // replacement table. The caller gets the retryable error
+        // and decides consciously.
+        set_stale_handle_once();
+        let err = engine
+            .execute("INSERT INTO dst SELECT id FROM src")
+            .expect_err("insert-select must not transparently retry");
+        assert!(
+            matches!(err, Error::SchemaChanged(_)),
+            "expected SchemaChanged, got {err:?}"
+        );
+        // Plain VALUES inserts keep the transparent retry.
+        set_stale_handle_once();
+        engine
+            .execute("INSERT INTO dst VALUES (7)")
+            .expect("values retry");
+        let rows = match engine.execute("SELECT COUNT(*) FROM dst").expect("count") {
+            QueryResult::Rows(rs) => rs.rows(),
+            other => panic!("expected rows, got {other:?}"),
+        };
+        assert_eq!(rows[0][0], Value::Long(1));
+    }
+
+    #[test]
+    fn disk_engine_syncs_insert_before_ack_by_default() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let engine = Engine::open(dir.path()).expect("open");
+        engine
+            .execute("CREATE TABLE t (id LONG, px DOUBLE)")
+            .expect("create");
+        crate::table::set_sync_recording(true);
+        let _ = crate::table::take_synced_files();
+        engine
+            .execute("INSERT INTO t VALUES (1, 2.5)")
+            .expect("insert");
+        let synced = crate::table::take_synced_files();
+        crate::table::set_sync_recording(false);
+        assert!(
+            synced
+                .iter()
+                .any(|p| p.file_name().is_some_and(|n| n == "px")),
+            "default disk engine must fsync column files before ack; synced={synced:?}"
+        );
+    }
+
+    #[test]
+    fn sync_on_commit_false_defers_until_engine_sync() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let engine = Engine::open_with_options(
+            dir.path(),
+            EngineOptions {
+                sync_on_commit: false,
+                ..EngineOptions::default()
+            },
+        )
+        .expect("open");
+        engine
+            .execute("CREATE TABLE t (id LONG, px DOUBLE)")
+            .expect("create");
+        crate::table::set_sync_recording(true);
+        let _ = crate::table::take_synced_files();
+        engine
+            .execute("INSERT INTO t VALUES (1, 2.5)")
+            .expect("insert");
+        let synced = crate::table::take_synced_files();
+        assert!(
+            !synced
+                .iter()
+                .any(|p| p.file_name().is_some_and(|n| n == "px")),
+            "sync_on_commit=false must not fsync columns per insert; synced={synced:?}"
+        );
+        engine.sync().expect("explicit sync");
+        let synced_after = crate::table::take_synced_files();
+        crate::table::set_sync_recording(false);
+        assert!(
+            synced_after
+                .iter()
+                .any(|p| p.file_name().is_some_and(|n| n == "px")),
+            "Engine::sync must fsync column files; synced={synced_after:?}"
+        );
+    }
+
+    #[test]
+    fn insert_select_ddl_race_serializes_on_target() {
+        let engine = Arc::new(Engine::in_memory());
+        engine
+            .execute("CREATE TABLE src (id LONG, px DOUBLE)")
+            .expect("src");
+        engine
+            .execute("CREATE TABLE dst (id LONG, px DOUBLE)")
+            .expect("dst");
+        let mut i = 0i64;
+        while i < 300_000 {
+            let end = (i + 1000).min(300_000);
+            let vals: Vec<String> = (i..end).map(|j| format!("({j}, {j}.5)")).collect();
+            engine
+                .execute(&format!("INSERT INTO src VALUES {}", vals.join(",")))
+                .expect("seed");
+            i = end;
+        }
+        let insert_done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let e2 = Arc::clone(&engine);
+        let done2 = Arc::clone(&insert_done);
+        let inserter = std::thread::spawn(move || {
+            let r = e2.execute("INSERT INTO dst SELECT id, px FROM src");
+            done2.store(true, std::sync::atomic::Ordering::SeqCst);
+            r
+        });
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        let saw_insert_done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let e3 = Arc::clone(&engine);
+        let done3 = Arc::clone(&insert_done);
+        let saw3 = Arc::clone(&saw_insert_done);
+        let dropper = std::thread::spawn(move || {
+            let r = e3.execute("DROP TABLE dst");
+            saw3.store(
+                done3.load(std::sync::atomic::Ordering::SeqCst),
+                std::sync::atomic::Ordering::SeqCst,
+            );
+            r
+        });
+        let ins = inserter.join().expect("insert thread");
+        let ddl = dropper.join().expect("drop thread");
+        assert!(
+            matches!(
+                ins,
+                Ok(QueryResult::Command {
+                    rows_affected: 300_000,
+                    ..
+                })
+            ),
+            "insert must complete against the pre-DDL table, got {ins:?}"
+        );
+        assert!(ddl.is_ok(), "drop must then apply cleanly, got {ddl:?}");
+        assert!(
+            saw_insert_done.load(std::sync::atomic::Ordering::SeqCst),
+            "DROP must wait behind the in-flight INSERT (DDL returned while insert still running)"
+        );
+        assert!(
+            matches!(
+                engine.execute("SELECT COUNT(*) FROM dst"),
+                Err(Error::TableNotFound(_))
+            ),
+            "dst stays dropped"
+        );
+    }
+}
+
+/// #201: a panic inside a one-shot embedded call must release that
+/// call's session pin (the RAII `SessionGucPinGuard`), and must not
+/// disturb another session that is pinned for its whole lifetime.
+#[cfg(test)]
+mod session_pin_unwind_tests {
+    use super::*;
+    use std::panic::{catch_unwind, AssertUnwindSafe};
+
+    fn live_count(engine: &Engine, sid: u64) -> usize {
+        engine.session_gucs.live_count_for_test(sid)
+    }
+
+    #[test]
+    fn panic_releases_one_shot_pin_both_entry_points() {
+        let engine = Engine::in_memory();
+        let mut examined = 0usize;
+        // N=2: `execute_in_session` and `execute_with_cancel_in_session`.
+        for sid in [201_001u64, 201_002u64] {
+            // Normal-path control: seeding through the one-shot call
+            // leaves no pin behind once it returns.
+            let seeded = if sid == 201_001 {
+                engine.execute_in_session("SELECT set_config('panic201.x', 'V1', false)", sid)
+            } else {
+                engine.execute_with_cancel_in_session(
+                    "SELECT set_config('panic201.x', 'V2', false)",
+                    Arc::new(CancelToken::new()),
+                    sid,
+                )
+            };
+            seeded.expect("seed set_config");
+            assert_eq!(live_count(&engine, sid), 0, "normal path leaked a pin");
+
+            set_statement_panic_once();
+            let panicked = if sid == 201_001 {
+                catch_unwind(AssertUnwindSafe(|| {
+                    engine.execute_in_session("SELECT 1", sid)
+                }))
+                .is_err()
+            } else {
+                catch_unwind(AssertUnwindSafe(|| {
+                    engine.execute_with_cancel_in_session(
+                        "SELECT 1",
+                        Arc::new(CancelToken::new()),
+                        sid,
+                    )
+                }))
+                .is_err()
+            };
+            examined += 1;
+            assert!(panicked, "injected panic did not fire for sid {sid}");
+            // The leaked-pin bug (#201) leaves live=1 here forever.
+            assert_eq!(
+                live_count(&engine, sid),
+                0,
+                "panic leaked the one-shot pin for sid {sid}"
+            );
+            // State is retained-but-evictable (one entry), not pinned:
+            // the value still reads back and the live map holds no sid.
+            assert!(engine.session_gucs.existing(sid).is_some());
+            assert_eq!(
+                engine.session_guc_get(sid, "panic201.x").as_deref(),
+                Some(if sid == 201_001 { "V1" } else { "V2" })
+            );
+        }
+        let (live, sessions, order) = engine.session_gucs.inner_counts_for_test();
+        assert_eq!(live, 0, "live pins remain after both panics");
+        eprintln!("PANIC201_PIN N={examined} live={live} sessions={sessions} order={order}");
+    }
+
+    #[test]
+    fn panic_in_one_session_leaves_other_pinned_session_intact() {
+        let engine = Engine::in_memory();
+        let (other, victim) = (201_011u64, 201_012u64);
+        // `other` is pinned for its whole lifetime (registration pin);
+        // `victim` only gets a one-shot pin per call.
+        engine.register_guc_session(other);
+        engine
+            .execute_in_session("SELECT set_config('panic201.other', 'KEEP', false)", other)
+            .expect("seed other");
+        engine
+            .execute_in_session("SELECT set_config('panic201.victim', 'X', false)", victim)
+            .expect("seed victim");
+        assert_eq!(live_count(&engine, other), 1, "registration pin missing");
+        assert_eq!(live_count(&engine, victim), 0);
+
+        set_statement_panic_once();
+        let panicked = catch_unwind(AssertUnwindSafe(|| {
+            engine.execute_in_session("SELECT 1", victim)
+        }))
+        .is_err();
+        assert!(panicked, "injected panic did not fire");
+
+        // Victim's one-shot pin is gone; other's registration pin and
+        // value are exactly as before (N=1 panic, 1 other session).
+        assert_eq!(live_count(&engine, victim), 0, "panic leaked victim pin");
+        assert_eq!(
+            live_count(&engine, other),
+            1,
+            "panic disturbed other's registration pin"
+        );
+        assert_eq!(
+            engine.session_guc_get(other, "panic201.other").as_deref(),
+            Some("KEEP")
+        );
+        // And `other` still reads its value through a fresh call.
+        let r = engine
+            .execute_in_session("SELECT current_setting('panic201.other', true)", other)
+            .expect("read other");
+        let rows = match &r {
+            QueryResult::Rows(rs) => rs.rows(),
+            other_result => panic!("expected rows, got {other_result:?}"),
+        };
+        assert_eq!(rows[0][0], Value::Text("KEEP".to_string()));
+        eprintln!("PANIC201_OTHER N=1 other_live=1 victim_live=0");
+        engine.unregister_guc_session(other);
     }
 }

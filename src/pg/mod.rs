@@ -180,13 +180,16 @@ pub struct PgConfig {
     /// with SQLSTATE `53200` after it has been built — it does not
     /// bound the memory used to build it. `0` (the default) disables
     /// the guard entirely. Overridable per session with
-    /// `SET esuyo_result_memory_limit`.
+    /// `SET esuyo_result_memory_limit`; a positive operator value is
+    /// a ceiling non-superusers may only lower (else `42501`).
     pub result_memory_limit_bytes: u64,
     /// Per-statement materialisation budget in bytes (default 1 GiB).
     /// Unlike `result_memory_limit_bytes`, this guard runs *while* a
     /// query is built, so the offending statement is rejected before
     /// it can exhaust memory; SQLSTATE `53200`. Overridable per session
-    /// with `SET esuyo_query_memory_limit` (`0` disables).
+    /// with `SET esuyo_query_memory_limit` (`0` disables for superuser
+    /// sessions); a positive operator value is a ceiling
+    /// non-superusers may only lower (else `42501`).
     pub query_memory_limit_bytes: u64,
     /// Process-wide budget in bytes across all active statements
     /// (default 4 GiB; `0` disables).
@@ -476,7 +479,8 @@ impl ServerInner {
             "esuyo_timestamp_precision" => Some("6".to_string()),
             "esuyo_result_memory_limit" => Some(self.config.result_memory_limit_bytes.to_string()),
             "esuyo_query_memory_limit" => Some(self.config.query_memory_limit_bytes.to_string()),
-            "is_superuser" => Some("on".to_string()),
+            // `is_superuser` has no server-wide default: SHOW and
+            // SHOW ALL answer it from the session identity.
             "default_transaction_read_only" => Some(
                 if self
                     .replication_state()
@@ -706,7 +710,7 @@ impl ServerParameterProvider for EsuyoParamProvider {
         C: ClientInfo,
     {
         install_cancel_routing(client);
-        // Effective startup timezone/styles (review tz3/T8), so the
+        // Effective startup timezone/styles, so the
         // reported ParameterStatus matches the seeded session.
         let mut seeded: HashMap<String, String> = HashMap::new();
         seed_params_from_startup(client.metadata(), &mut seeded);
@@ -729,7 +733,15 @@ impl ServerParameterProvider for EsuyoParamProvider {
         provider.scram_iterations = SCRAM_ITERATIONS;
         if let Some(engine) = &self.engine {
             if let Some(user) = client.metadata().get(pgwire::api::METADATA_USER) {
-                provider.is_superuser = engine.role_def(user).map(|d| d.superuser).unwrap_or(false);
+                // Report the login user's own SUPERUSER attribute;
+                // the bootstrap user with no catalog row is a
+                // superuser, an unknown (trust-mode) user is not —
+                // matching the session identity registered for the
+                // connection.
+                provider.is_superuser = engine
+                    .role_def(user)
+                    .map(|d| d.superuser)
+                    .unwrap_or_else(|| user == &engine.bootstrap_user());
             }
         }
         let mut params = provider.server_parameters(client)?;
@@ -1440,6 +1452,13 @@ struct SessionState {
     /// Named cursors declared in this session. Non-HOLD cursors are dropped
     /// at COMMIT/ROLLBACK; all are dropped when the session ends (Drop).
     cursors: HashMap<String, CursorState>,
+    /// Names of every statement successfully `Parse`d on this
+    /// connection (the unnamed/default name included). The pgwire
+    /// portal store exposes no "clear all statements" operation, so
+    /// `DISCARD ALL` / `DEALLOCATE ALL` remove statements by name
+    /// from this set (#167). Entries for statements since replaced,
+    /// Closed or Deallocated are harmless stale names.
+    prepared_names: std::collections::HashSet<String>,
     /// Unique per-connection sequence session (0 is reserved for embedded
     /// callers that have no pgwire session). Also keys the engine's
     /// explicit-transaction staging buffer for this connection.
@@ -1465,7 +1484,7 @@ struct SessionState {
     tx_local_params: Vec<String>,
     /// Value each SET LOCAL name reverts to at COMMIT: the value in
     /// effect just before the first SET LOCAL, retargeted by any
-    /// later plain SET in the same block (review tz3/T11). Kept
+    /// later plain SET in the same block. Kept
     /// separate from the BEGIN snapshot so ROLLBACK still restores
     /// the untouched BEGIN values wholesale.
     tx_local_saved: Vec<(String, Option<String>)>,
@@ -1630,7 +1649,7 @@ where
             .unwrap_or_else(|| engine.bootstrap_user());
         state.auth_user = user.clone();
         engine.register_role_session(state.seq_session_id, &user);
-        // Startup timezone/styles (review tz3/T8): seed from the
+        // Startup timezone/styles: seed from the
         // startup packet metadata saved at connect time.
         let metadata = client.metadata().clone();
         seed_params_from_startup(&metadata, &mut state.params);
@@ -1661,8 +1680,13 @@ enum SessionCmd {
     ShowAll,
     Begin,
     /// `LOCK TABLE ...` (pg_dump acquires ACCESS SHARE before dumping a
-    /// table). We have single-writer DML, so this is a safe no-op.
-    LockTable,
+    /// table): table names and mode, for the transaction-block and
+    /// per-mode privilege checks. The lock itself is a no-op (we have
+    /// single-writer DML).
+    LockTable {
+        tables: Vec<String>,
+        mode: String,
+    },
     Commit,
     Rollback,
     /// `SAVEPOINT <name>`: snapshots the session's staged buffer in
@@ -1671,6 +1695,10 @@ enum SessionCmd {
     ReleaseSavepoint(String),
     RollbackToSavepoint(String),
     DiscardAll,
+    /// `DISCARD TEMP|PLANS|SEQUENCES` (upper-case keyword): identity
+    /// unchanged. SEQUENCES clears the session's currval/lastval
+    /// state; TEMP/PLANS have no modelled state to drop.
+    DiscardOther(&'static str),
     Deallocate(Option<String>),
     /// `DECLARE <name> [WITH HOLD] CURSOR [WITH HOLD] FOR <select>`.
     Declare {
@@ -2054,6 +2082,47 @@ fn parse_fetch_move(rest: &str) -> (String, FetchAmount, FetchDir) {
     (cursor_name_token(t), amount, dir)
 }
 
+/// Parse `LOCK [TABLE] <t>[, <t>...] [IN <mode> MODE] [NOWAIT]` (the
+/// text after the LOCK keyword) into normalised table names (schema
+/// prefix stripped, lowercased, unquoted) and the uppercased lock
+/// mode (PostgreSQL's default is ACCESS EXCLUSIVE).
+fn parse_lock_table(rest: &str) -> (Vec<String>, String) {
+    let mut s = rest.trim().trim_end_matches(';').trim();
+    if s.len() > 5 && s[..5].eq_ignore_ascii_case("TABLE") {
+        s = s[5..].trim_start();
+    }
+    let upper = s.to_ascii_uppercase();
+    let (tables_part, mode_part) = match upper.find(" IN ") {
+        Some(i) => (&s[..i], &s[i + 4..]),
+        None => (s, ""),
+    };
+    let mut mode = mode_part
+        .trim()
+        .trim_end_matches(';')
+        .trim()
+        .to_ascii_uppercase();
+    if let Some(i) = mode.find("NOWAIT") {
+        mode = mode[..i].trim().to_string();
+    }
+    if mode.ends_with(" MODE") {
+        mode = mode[..mode.len() - 5].trim().to_string();
+    }
+    if mode.is_empty() {
+        mode = "ACCESS EXCLUSIVE".to_string();
+    }
+    let mode: String = mode.split_whitespace().collect::<Vec<_>>().join(" ");
+    let tables = tables_part
+        .split(',')
+        .map(|t| {
+            let t = t.trim().trim_matches('"').trim_end_matches(';').trim();
+            let t = t.rsplit('.').next().unwrap_or(t);
+            t.trim_matches('"').to_ascii_lowercase()
+        })
+        .filter(|t| !t.is_empty())
+        .collect();
+    (tables, mode)
+}
+
 fn classify(sql: &str) -> SessionCmd {
     let s = strip_leading_comments(sql);
     let (word, rest) = first_word(s);
@@ -2206,7 +2275,10 @@ fn classify(sql: &str) -> SessionCmd {
             }
         }
         "BEGIN" => SessionCmd::Begin,
-        "LOCK" => SessionCmd::LockTable,
+        "LOCK" => {
+            let (tables, mode) = parse_lock_table(rest);
+            SessionCmd::LockTable { tables, mode }
+        }
         "START" => {
             let (w2, _) = first_word(rest.trim_start());
             if w2 == "TRANSACTION" {
@@ -2244,6 +2316,12 @@ fn classify(sql: &str) -> SessionCmd {
             let (w2, _) = first_word(rest.trim_start());
             if w2 == "ALL" {
                 SessionCmd::DiscardAll
+            } else if matches!(w2.as_str(), "TEMP" | "PLANS" | "SEQUENCES") {
+                SessionCmd::DiscardOther(match w2.as_str() {
+                    "TEMP" => "TEMP",
+                    "PLANS" => "PLANS",
+                    _ => "SEQUENCES",
+                })
             } else {
                 SessionCmd::Unsupported("DISCARD".to_string())
             }
@@ -2549,6 +2627,12 @@ fn map_engine_error(e: &EngineError) -> ErrorInfo {
         // Tier layout statements refused inside an explicit
         // transaction (25001 active_sql_transaction).
         EngineError::TypeError(msg) if msg.starts_with("tier layout statement") => "25001",
+        // ON CONFLICT DO UPDATE affecting one row twice (21000).
+        EngineError::TypeError(msg)
+            if msg == "ON CONFLICT DO UPDATE command cannot affect row a second time" =>
+        {
+            "21000"
+        }
         EngineError::TypeError(msg)
             if msg.starts_with("invalid input syntax for type json")
                 || (msg.starts_with("invalid ") && msg.contains(" literal:")) =>
@@ -2641,6 +2725,7 @@ fn map_engine_error(e: &EngineError) -> ErrorInfo {
         EngineError::LockNotAvailable(_) => "55P03",
         EngineError::DeadlockDetected(_) => "40P01",
         EngineError::InExplicitTransaction(_) => "25001",
+        EngineError::NoActiveTransaction(_) => "25P01",
         // Schema-change / atomic-COPY mappings (design §6).
         EngineError::DuplicateColumn(_) => "42701",
         EngineError::DependentColumn(_) => "2BP01",
@@ -2657,14 +2742,17 @@ fn map_engine_error(e: &EngineError) -> ErrorInfo {
         EngineError::DuplicateObject(_) => "42710",
         EngineError::InvalidObjectDefinition(_) => "42P17",
         EngineError::GroupingError(_) => "42803",
+        EngineError::InvalidRecursion(_) => "42P19",
+        EngineError::InvalidTablesampleArgument(_) => "2202H",
         EngineError::InvalidColumnReference(_) => "42P10",
         EngineError::ConflictTargetMismatch(_) => "42P10",
         EngineError::PkIndexLimit(_) => "53400",
         EngineError::InvalidGrantOperation(_) => "0LP01",
         EngineError::InvalidParameterValue(_) => "22023",
+        EngineError::ParameterCannotBeChanged(_) => "55P02",
         EngineError::PermissionDenied(_) => "42501",
         EngineError::UndefinedRole(_) => "42704",
-        EngineError::SeqUndefined(_) => "55000",
+        EngineError::SeqUndefined(_) | EngineError::LastvalUndefined => "55000",
         EngineError::PartitionClosed(_) => "55000",
         EngineError::SchemaMismatch(_) => "55000",
         EngineError::TierUnavailable(_) => "58030",
@@ -4597,13 +4685,14 @@ impl QueryParser for PgQueryParser {
             | SessionCmd::RoleSet(_)
             | SessionCmd::Reset(_)
             | SessionCmd::Begin
-            | SessionCmd::LockTable
+            | SessionCmd::LockTable { .. }
             | SessionCmd::Commit
             | SessionCmd::Rollback
             | SessionCmd::Savepoint(_)
             | SessionCmd::ReleaseSavepoint(_)
             | SessionCmd::RollbackToSavepoint(_)
             | SessionCmd::DiscardAll
+            | SessionCmd::DiscardOther(_)
             | SessionCmd::Listen(_)
             | SessionCmd::Unlisten(_)
             | SessionCmd::Notify { .. }
@@ -4763,10 +4852,19 @@ fn resolve_statement_timeout(
     inner: &ServerInner,
     session: &Arc<std::sync::Mutex<SessionState>>,
 ) -> u64 {
-    let raw = lock_session(session)
-        .params
-        .get("statement_timeout")
-        .cloned();
+    let (raw, sid) = {
+        let guard = lock_session(session);
+        (
+            guard.params.get("statement_timeout").cloned(),
+            guard.seq_session_id,
+        )
+    };
+    // A `set_config('statement_timeout', ...)` lands in the session
+    // GUC store (#176), not `params`; the store wins when present.
+    let raw = inner
+        .engine
+        .session_guc_get(sid, "statement_timeout")
+        .or(raw);
     match raw.as_deref().and_then(parse_statement_timeout_value) {
         Some(ms) => ms,
         None => inner.config.statement_timeout_ms,
@@ -4815,7 +4913,7 @@ fn resolve_session_interval_style(
 }
 
 /// Session `intervalstyle` entered around blocking engine calls
-/// alongside the zone (review tz3/T4).
+/// alongside the zone.
 fn enter_session_interval_style(
     session: &Arc<std::sync::Mutex<SessionState>>,
 ) -> crate::sql::tz::IntervalStyleGuard {
@@ -4823,7 +4921,7 @@ fn enter_session_interval_style(
 }
 
 /// Parse a libpq-style startup `options` string (`-c name=value`
-/// repeated; review tz3/T8).
+/// repeated).
 fn parse_options_param(s: &str) -> Vec<(String, String)> {
     // Tokenise on whitespace outside single quotes.
     let mut toks: Vec<String> = Vec::new();
@@ -4874,7 +4972,7 @@ fn parse_options_param(s: &str) -> Vec<(String, String)> {
 }
 
 /// Apply one startup parameter (validated/canonicalised where the
-/// engine has opinions) into a params map (review tz3/T8).
+/// engine has opinions) into a params map.
 fn apply_startup_param(params: &mut HashMap<String, String>, name: &str, value: &str) {
     let lower = name.trim().to_ascii_lowercase();
     match lower.as_str() {
@@ -4905,7 +5003,7 @@ fn apply_startup_param(params: &mut HashMap<String, String>, name: &str, value: 
 
 /// Seed session params from startup-packet parameters: direct
 /// `timezone`/`TimeZone`/`intervalstyle`/`datestyle` entries and
-/// `-c name=value` pairs inside `options` (review tz3/T8).
+/// `-c name=value` pairs inside `options`.
 fn seed_params_from_startup(
     metadata: &std::collections::HashMap<String, String>,
     params: &mut HashMap<String, String>,
@@ -4923,7 +5021,7 @@ fn seed_params_from_startup(
 }
 
 /// Report timezone/style SETs to the client via ParameterStatus
-/// (PostgreSQL reports these GUCs; review tz3/T8).
+/// (PostgreSQL reports these GUCs).
 async fn feed_reported_params<C>(client: &mut C, pairs: &[(String, String)])
 where
     C: ClientInfo + Sink<PgWireBackendMessage> + Unpin + Send + Sync,
@@ -5220,7 +5318,6 @@ fn accepted_set_name(name: &str) -> bool {
             | "esuyo_timestamp_precision"
             | "in_hot_standby"
             | "integer_datetimes"
-            | "is_superuser"
             | "max_index_keys"
             | "names"
             | "port"
@@ -5240,6 +5337,14 @@ fn accepted_set_name(name: &str) -> bool {
 #[allow(clippy::result_large_err)]
 fn validate_set_names(pairs: &[(String, String)]) -> std::result::Result<(), ErrorInfo> {
     for (name, _) in pairs {
+        if name == "is_superuser" {
+            // Read-only GUC (PostgreSQL 55P02), maintained by the
+            // server from the session role identity.
+            return Err(err_info(
+                "55P02",
+                "parameter \"is_superuser\" cannot be changed".to_string(),
+            ));
+        }
         if !accepted_set_name(name) {
             return Err(err_info(
                 "42704",
@@ -5251,7 +5356,7 @@ fn validate_set_names(pairs: &[(String, String)]) -> std::result::Result<(), Err
 }
 
 /// Validate `intervalstyle`/`datestyle` SET values (22023 on bogus
-/// values, review tz3/T4); canonicalises in place.
+/// values); canonicalises in place.
 #[allow(clippy::result_large_err)]
 fn validate_style_params(pairs: &mut [(String, String)]) -> std::result::Result<(), ErrorInfo> {
     for (name, value) in pairs.iter_mut() {
@@ -5307,35 +5412,172 @@ fn resolve_timestamp_precision(session: &Arc<std::sync::Mutex<SessionState>>) ->
     }
 }
 
+/// Operator-set safety limits (per-statement materialisation budget
+/// and result-memory guard): an operator-set positive value is a
+/// safety ceiling. A non-superuser session may lower it (a smaller
+/// positive value) or reset it to the operator value, but may not
+/// raise it or disable it with `0`; superusers are unrestricted.
+/// When the operator value is `0` (no limit set) there is no ceiling
+/// and any session value is allowed. The superuser test uses the
+/// session's effective current user (live identity), so
+/// `SET ROLE plain` from a superuser login is gated exactly like a
+/// plain login, matching PostgreSQL's SUSET handling.
+fn safety_limit_operator(inner: &ServerInner, name: &str) -> Option<u64> {
+    match name {
+        "esuyo_query_memory_limit" => Some(inner.config.query_memory_limit_bytes),
+        "esuyo_result_memory_limit" => Some(inner.config.result_memory_limit_bytes),
+        _ => None,
+    }
+}
+
+fn safety_limit_raises(operator: u64, value: &str) -> bool {
+    if operator == 0 || value.eq_ignore_ascii_case("DEFAULT") {
+        return false;
+    }
+    match crate::sql::mem_budget::parse_limit(value) {
+        Some(0) => true,
+        Some(v) => v > operator,
+        None => false,
+    }
+}
+
+fn session_is_superuser_live(
+    inner: &ServerInner,
+    session: &Arc<std::sync::Mutex<SessionState>>,
+) -> bool {
+    let sid = lock_session(session).seq_session_id;
+    inner.engine.session_is_superuser(sid)
+}
+
+/// Reject a session `SET`/`SET LOCAL` that would raise or disable an
+/// operator-set safety limit from a non-superuser session, with
+/// PostgreSQL's SUSET error (42501, `permission denied to set
+/// parameter "..."`).
+#[allow(clippy::result_large_err)]
+fn validate_safety_limit_sets(
+    inner: &ServerInner,
+    session: &Arc<std::sync::Mutex<SessionState>>,
+    pairs: &[(String, String)],
+) -> std::result::Result<(), ErrorInfo> {
+    if !pairs
+        .iter()
+        .any(|(name, _)| safety_limit_operator(inner, name).is_some())
+    {
+        return Ok(());
+    }
+    if session_is_superuser_live(inner, session) {
+        return Ok(());
+    }
+    for (name, value) in pairs {
+        if let Some(operator) = safety_limit_operator(inner, name) {
+            if safety_limit_raises(operator, value) {
+                return Err(err_info(
+                    "42501",
+                    format!("permission denied to set parameter \"{name}\""),
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Drop stored session overrides that would raise/disable a safety
+/// limit for a non-superuser session. Covers values seeded from the
+/// startup packet (`options=-c ...`) and values stored while the
+/// session identity was still a superuser (e.g. a gateway backend
+/// connection later re-authenticated to a plain role). The resolve
+/// functions below clamp as a backstop.
+fn scrub_safety_limit_params(inner: &ServerInner, session: &Arc<std::sync::Mutex<SessionState>>) {
+    let sid = {
+        let guard = lock_session(session);
+        if !guard.params.contains_key("esuyo_query_memory_limit")
+            && !guard.params.contains_key("esuyo_result_memory_limit")
+        {
+            return;
+        }
+        guard.seq_session_id
+    };
+    if inner.engine.session_is_superuser(sid) {
+        return;
+    }
+    let mut guard = lock_session(session);
+    for name in ["esuyo_query_memory_limit", "esuyo_result_memory_limit"] {
+        let Some(operator) = safety_limit_operator(inner, name) else {
+            continue;
+        };
+        let raises = guard
+            .params
+            .get(name)
+            .is_some_and(|v| safety_limit_raises(operator, v));
+        if raises {
+            guard.params.remove(name);
+        }
+    }
+}
+
 /// Effective per-statement materialisation budget: a session
-/// `SET esuyo_query_memory_limit` overrides the server default.
+/// `SET esuyo_query_memory_limit` overrides the server default,
+/// clamped to the operator ceiling for non-superuser sessions.
 fn resolve_query_memory_limit(
     inner: &ServerInner,
     session: &Arc<std::sync::Mutex<SessionState>>,
 ) -> u64 {
-    let raw = lock_session(session)
-        .params
-        .get("esuyo_query_memory_limit")
-        .cloned();
+    let (raw, sid) = {
+        let guard = lock_session(session);
+        (
+            guard.params.get("esuyo_query_memory_limit").cloned(),
+            guard.seq_session_id,
+        )
+    };
+    // `set_config(...)` writes land in the session GUC store (#176).
+    let raw = inner
+        .engine
+        .session_guc_get(sid, "esuyo_query_memory_limit")
+        .or(raw);
+    let operator = inner.config.query_memory_limit_bytes;
     match raw.as_deref().and_then(crate::sql::mem_budget::parse_limit) {
+        Some(v)
+            if operator > 0
+                && (v == 0 || v > operator)
+                && !inner.engine.session_is_superuser(sid) =>
+        {
+            operator
+        }
         Some(v) => v,
-        None => inner.config.query_memory_limit_bytes,
+        None => operator,
     }
 }
 
 /// Effective per-query result memory budget: a session
-/// `SET esuyo_result_memory_limit` overrides the server default.
+/// `SET esuyo_result_memory_limit` overrides the server default,
+/// clamped to the operator ceiling for non-superuser sessions.
 fn resolve_result_memory_limit(
     inner: &ServerInner,
     session: &Arc<std::sync::Mutex<SessionState>>,
 ) -> u64 {
-    let raw = lock_session(session)
-        .params
-        .get("esuyo_result_memory_limit")
-        .cloned();
+    let (raw, sid) = {
+        let guard = lock_session(session);
+        (
+            guard.params.get("esuyo_result_memory_limit").cloned(),
+            guard.seq_session_id,
+        )
+    };
+    // `set_config(...)` writes land in the session GUC store (#176).
+    let raw = inner
+        .engine
+        .session_guc_get(sid, "esuyo_result_memory_limit")
+        .or(raw);
+    let operator = inner.config.result_memory_limit_bytes;
     match raw.as_deref().and_then(parse_result_memory_limit_value) {
+        Some(v)
+            if operator > 0
+                && (v == 0 || v > operator)
+                && !inner.engine.session_is_superuser(sid) =>
+        {
+            operator
+        }
         Some(v) => v,
-        None => inner.config.result_memory_limit_bytes,
+        None => operator,
     }
 }
 
@@ -6202,7 +6444,7 @@ where
         }
         SessionCmd::Reset(_) => Some(crate::ops::StatementKind::Reset),
         SessionCmd::Show(_) | SessionCmd::ShowAll => Some(crate::ops::StatementKind::Show),
-        SessionCmd::Begin | SessionCmd::LockTable | SessionCmd::Savepoint(_) => {
+        SessionCmd::Begin | SessionCmd::LockTable { .. } | SessionCmd::Savepoint(_) => {
             Some(crate::ops::StatementKind::Begin)
         }
         SessionCmd::Commit | SessionCmd::ReleaseSavepoint(_) => {
@@ -6212,6 +6454,7 @@ where
             Some(crate::ops::StatementKind::Rollback)
         }
         SessionCmd::DiscardAll
+        | SessionCmd::DiscardOther(_)
         | SessionCmd::Deallocate(_)
         | SessionCmd::Declare { .. }
         | SessionCmd::Fetch { .. }
@@ -6481,6 +6724,9 @@ where
     let is_cursor_move = matches!(&cmd, SessionCmd::Move { .. });
     let tx_status = client.transaction_status();
     let session = session_state(client, &inner.engine);
+    // Startup-seeded or pre-identity-switch safety overrides a
+    // non-superuser session may not keep (see scrub helper).
+    scrub_safety_limit_params(inner, &session);
 
     if tx_status == TransactionStatus::Error
         && !matches!(
@@ -6513,6 +6759,33 @@ where
             }
             if let Err(e) = inner.engine.parse_one(&query) {
                 return Response::Error(Box::new(map_engine_error(&e)));
+            }
+            // PostgreSQL authorizes the cursor query at DECLARE
+            // time; plan it and run the same privilege gate the
+            // FETCH path applies. A query that cannot be planned
+            // standalone (bound parameters) falls through and is
+            // checked again at FETCH.
+            {
+                let sid = lock_session(&session).seq_session_id;
+                if let Ok((stmt, extras)) = inner.engine.parse_one(&query) {
+                    let ts_cursor = Arc::new(std::sync::Mutex::new(
+                        crate::sql::ts_syntax::TsCursor::new(extras),
+                    ));
+                    if let Ok(plan) =
+                        crate::sql::plan::plan_statement(&inner.engine, &stmt, ts_cursor.clone())
+                    {
+                        if crate::sql::ts_syntax::lock_cursor(&ts_cursor)
+                            .finish()
+                            .is_ok()
+                        {
+                            if let Err(e) =
+                                inner.engine.check_plan_privileges_for_session(sid, &plan)
+                            {
+                                return Response::Error(Box::new(map_engine_error(&e)));
+                            }
+                        }
+                    }
+                }
             }
             lock_session(&session).cursors.insert(
                 name,
@@ -6607,6 +6880,9 @@ where
             if let Err(e) = validate_set_names(&pairs) {
                 return Response::Error(Box::new(e));
             }
+            if let Err(e) = validate_safety_limit_sets(inner, &session, &pairs) {
+                return Response::Error(Box::new(e));
+            }
             // Validate the time zone eagerly (PostgreSQL rejects an
             // unknown zone at SET time with 22023). Accept the
             // `INTERVAL '5 hours'` form as a fixed offset, and store
@@ -6645,7 +6921,7 @@ where
                     }
                     // A plain SET inside the transaction becomes the
                     // session value at COMMIT even if SET LOCAL also ran
-                    // (review tz3/T11): retarget the saved restore value.
+                    // Retarget the saved restore value.
                     for entry in guard.tx_local_saved.iter_mut() {
                         if entry.0 == name {
                             entry.1 = if is_default {
@@ -6657,6 +6933,18 @@ where
                     }
                 }
             }
+            // Mirror into the session GUC store (#176) so SHOW /
+            // current_setting / resolvers see one latest value.
+            {
+                let sid = lock_session(&session).seq_session_id;
+                for (name, value) in &report_pairs {
+                    if value.eq_ignore_ascii_case("DEFAULT") {
+                        inner.engine.session_guc_reset(sid, Some(name));
+                    } else {
+                        inner.engine.session_guc_set(sid, name, value, false);
+                    }
+                }
+            }
             feed_reported_params(client, &report_pairs).await;
             return Response::Execution(Tag::new("SET"));
         }
@@ -6664,6 +6952,11 @@ where
             // Unknown names are rejected (42704) even outside a
             // transaction block, as PostgreSQL does (limits-batch).
             if let Err(e) = validate_set_names(&pairs) {
+                return Response::Error(Box::new(e));
+            }
+            // PostgreSQL checks the SUSET permission before the
+            // outside-transaction warning below.
+            if let Err(e) = validate_safety_limit_sets(inner, &session, &pairs) {
                 return Response::Error(Box::new(e));
             }
             // PostgreSQL SET LOCAL outside a transaction block is a
@@ -6708,7 +7001,7 @@ where
                     // First SET LOCAL on this name: the restore target
                     // is the value in effect right now (which includes
                     // any earlier plain SET in this transaction), not
-                    // necessarily the BEGIN value (review tz3/T11).
+                    // necessarily the BEGIN value.
                     if !guard.tx_local_params.contains(&name) {
                         let cur = guard.params.get(&name).cloned();
                         guard.tx_local_saved.push((name.clone(), cur));
@@ -6723,23 +7016,63 @@ where
                     }
                 }
             }
+            // Mirror into the session GUC store as transaction-local
+            // values (#176; the store's tx hooks revert them).
+            {
+                let sid = lock_session(&session).seq_session_id;
+                for (name, value) in &report_pairs {
+                    if value.eq_ignore_ascii_case("DEFAULT") {
+                        inner.engine.session_guc_reset(sid, Some(name));
+                    } else {
+                        inner.engine.session_guc_set(sid, name, value, true);
+                    }
+                }
+            }
             feed_reported_params(client, &report_pairs).await;
             return Response::Execution(Tag::new("SET"));
         }
         SessionCmd::Reset(name) => {
+            if matches!(name.as_deref(), Some("is_superuser")) {
+                // PostgreSQL: `parameter "is_superuser" cannot be
+                // changed` (55P02), as for SET on it.
+                return Response::Error(Box::new(err_info(
+                    "55P02",
+                    "parameter \"is_superuser\" cannot be changed".to_string(),
+                )));
+            }
             let mut guard = lock_session(&session);
-            match name {
+            let sid = guard.seq_session_id;
+            match &name {
                 None => guard.params.clear(),
                 Some(n) => {
-                    guard.params.remove(&n);
+                    guard.params.remove(n);
                 }
             }
+            // Mirror into the session GUC store (#176).
+            inner.engine.session_guc_reset(sid, name.as_deref());
             return Response::Execution(Tag::new("RESET"));
         }
         SessionCmd::Show(name) => {
+            if name == "is_superuser" {
+                // Read-only GUC maintained from the session role
+                // identity (frozen at identity switches, as in
+                // PostgreSQL); never a stored SET/startup value.
+                let sid = lock_session(&session).seq_session_id;
+                let v = if inner.engine.session_is_superuser_guc(sid) {
+                    "on"
+                } else {
+                    "off"
+                };
+                return text_query_response(vec![name], vec![vec![v.to_string()]], result_format);
+            }
             let session_value = {
-                let guard = lock_session(&session);
-                guard.params.get(&name).cloned()
+                let (sid, param) = {
+                    let guard = lock_session(&session);
+                    (guard.seq_session_id, guard.params.get(&name).cloned())
+                };
+                // `set_config(...)` values live in the session GUC
+                // store (#176) and win over the params mirror.
+                inner.engine.session_guc_get(sid, &name).or(param)
             };
             let value = session_value
                 .or_else(|| {
@@ -6762,18 +7095,47 @@ where
             };
         }
         SessionCmd::ShowAll => {
-            let overrides = {
+            let mut overrides = {
                 let guard = lock_session(&session);
                 guard.params.clone()
             };
+            // Overlay the session GUC store (#176; set_config wins).
+            {
+                let sid = lock_session(&session).seq_session_id;
+                for (k, v) in inner.engine.session_guc_all(sid) {
+                    overrides.insert(k, v);
+                }
+            }
             let mut rows: Vec<Vec<String>> = Vec::new();
+            let guc_sid = lock_session(&session).seq_session_id;
             for name in inner.all_setting_names() {
-                let value = overrides
-                    .get(name)
-                    .cloned()
-                    .or_else(|| inner.default_setting(name))
-                    .unwrap_or_default();
+                let value = if name == "is_superuser" {
+                    if inner.engine.session_is_superuser_guc(guc_sid) {
+                        "on".to_string()
+                    } else {
+                        "off".to_string()
+                    }
+                } else {
+                    overrides
+                        .get(name)
+                        .cloned()
+                        .or_else(|| inner.default_setting(name))
+                        .unwrap_or_default()
+                };
                 rows.push(vec![name.to_string(), value, String::new()]);
+            }
+            // Custom (dotted) session values also appear, as in
+            // PostgreSQL's SHOW ALL (#176 store + params mirror).
+            {
+                let known = inner.all_setting_names();
+                let mut extras: Vec<(&String, &String)> = overrides
+                    .iter()
+                    .filter(|(k, _)| !known.contains(&k.as_str()))
+                    .collect();
+                extras.sort();
+                for (name, value) in extras {
+                    rows.push(vec![name.clone(), value.clone(), String::new()]);
+                }
             }
             return text_query_response(
                 vec![
@@ -7006,19 +7368,35 @@ where
                 Err(e) => Response::Error(Box::new(map_engine_error(&e))),
             };
         }
-        SessionCmd::LockTable => {
-            // pg_dump issues `LOCK TABLE <t> IN ACCESS SHARE MODE` to get a
-            // consistent snapshot. DML is serialised by the engine, so the
-            // lock has no effect; acknowledge it like PostgreSQL does.
+        SessionCmd::LockTable { tables, mode } => {
+            // PostgreSQL: LOCK TABLE only inside a transaction block
+            // (25P01), and the mode needs its table privilege. The
+            // lock itself is a no-op: pg_dump issues it (inside
+            // BEGIN) to get a consistent snapshot, and DML here is
+            // serialised by the engine.
+            let sid = lock_session(&session).seq_session_id;
+            let in_block = tx_status == TransactionStatus::Transaction
+                || inner.engine.explicit_tx_is_active(sid);
+            if !in_block {
+                return Response::Error(Box::new(err_info(
+                    "25P01",
+                    "LOCK TABLE can only be used in transaction blocks".to_string(),
+                )));
+            }
+            if let Err(e) = inner
+                .engine
+                .check_lock_table_privileges(sid, &tables, &mode)
+            {
+                return Response::Error(Box::new(map_engine_error(&e)));
+            }
             return Response::Execution(Tag::new("LOCK TABLE"));
         }
         SessionCmd::DiscardAll => {
-            drop_all_cursors(&session);
             // DISCARD ALL cannot run inside a transaction block:
             // silently dropping the staged buffer under a live
             // 'Transaction' wire status would turn later writes
             // back into autocommit appends. Refuse, as PostgreSQL
-            // does, instead.
+            // does, instead — before touching any session state.
             let sid = lock_session(&session).seq_session_id;
             if tx_status == TransactionStatus::Transaction
                 || inner.engine.explicit_tx_is_active(sid)
@@ -7030,7 +7408,8 @@ where
                         .to_string(),
                 )));
             }
-            {
+            drop_all_cursors(&session);
+            let prepared_names = {
                 let mut guard = lock_session(&session);
                 guard.params.clear();
                 guard.tx_params_snapshot = None;
@@ -7038,18 +7417,50 @@ where
                 guard.tx_local_params.clear();
                 guard.tx_local_saved.clear();
                 guard.wrote_in_tx = false;
-            }
+                std::mem::take(&mut guard.prepared_names)
+            };
+            // Identity component of DISCARD ALL (PostgreSQL's
+            // `SET SESSION AUTHORIZATION DEFAULT`): restore the
+            // login user so a pooled backend cannot carry the
+            // previous client's SET ROLE / session authorization
+            // — current_user, session_user and, via the invalidated
+            // cache, effective privileges and the superuser flag.
+            inner.engine.reset_session_identity_to_login(sid);
+            // Sequence component (#167): currval/lastval of this
+            // session become undefined again, as in PostgreSQL.
+            inner.engine.sequences().clear_session_state(sid);
             // DISCARD ALL also drops LISTEN subscriptions (and
             // pending notifications), as in PostgreSQL.
             inner.engine.notify_unlisten(sid, None);
+            // Prepared-statement component (#167): deallocate every
+            // named (and the unnamed) statement parsed on this
+            // connection and drop all portals, so a pooled backend
+            // cannot hand the previous client's statements to the
+            // next client. A later Bind of an old name fails 26000.
             if let Some(mem) = client
                 .portal_store()
                 .as_any()
                 .downcast_ref::<MemPortalStore<PgStatement>>()
             {
+                for name in &prepared_names {
+                    mem.rm_statement(name);
+                }
+                mem.rm_statement(pgwire::api::DEFAULT_NAME);
                 mem.clear_portals();
             }
             return Response::Execution(Tag::new("DISCARD ALL"));
+        }
+        SessionCmd::DiscardOther(keyword) => {
+            // DISCARD TEMP|PLANS: no temp objects or cached plans are
+            // modelled; identity and prepared statements unchanged,
+            // as in PostgreSQL. DISCARD SEQUENCES clears only the
+            // session's currval/lastval state (the sequences' values
+            // themselves are not reset, measured against PG 18.7).
+            if keyword == "SEQUENCES" {
+                let sid = lock_session(&session).seq_session_id;
+                inner.engine.sequences().clear_session_state(sid);
+            }
+            return Response::Execution(Tag::new(&format!("DISCARD {keyword}")));
         }
         SessionCmd::Listen(channel) => {
             let sid = lock_session(&session).seq_session_id;
@@ -7083,22 +7494,52 @@ where
             return Response::Error(Box::new(err_info("42601", msg)));
         }
         SessionCmd::Deallocate(name) => {
-            if let Some(mem) = client
+            let mem = client
                 .portal_store()
                 .as_any()
-                .downcast_ref::<MemPortalStore<PgStatement>>()
-            {
-                match name {
-                    None => {
+                .downcast_ref::<MemPortalStore<PgStatement>>();
+            let deallocate_all = name.is_none();
+            match name {
+                None => {
+                    // DEALLOCATE ALL: every named statement parsed on
+                    // this connection (and the unnamed one) plus all
+                    // portals (#167; previously only the unnamed
+                    // statement was removed).
+                    let prepared_names = {
+                        let mut guard = lock_session(&session);
+                        std::mem::take(&mut guard.prepared_names)
+                    };
+                    if let Some(mem) = mem {
+                        for stmt_name in &prepared_names {
+                            mem.rm_statement(stmt_name);
+                        }
                         mem.rm_statement(pgwire::api::DEFAULT_NAME);
                         mem.clear_portals();
                     }
-                    Some(n) => {
+                }
+                Some(n) => {
+                    // PostgreSQL: DEALLOCATE of a name that does not
+                    // exist is error 26000, not a silent no-op.
+                    let known = mem.is_some_and(|m| m.get_statement(&n).is_some())
+                        || lock_session(&session).prepared_names.contains(&n);
+                    if !known {
+                        return Response::Error(Box::new(err_info(
+                            "26000",
+                            format!("prepared statement \"{n}\" does not exist"),
+                        )));
+                    }
+                    if let Some(mem) = mem {
                         mem.rm_statement(&n);
                     }
+                    lock_session(&session).prepared_names.remove(&n);
                 }
             }
-            return Response::Execution(Tag::new("DEALLOCATE"));
+            let tag = if deallocate_all {
+                "DEALLOCATE ALL"
+            } else {
+                "DEALLOCATE"
+            };
+            return Response::Execution(Tag::new(tag));
         }
         SessionCmd::CopyBad(code, msg) => {
             return Response::Error(Box::new(err_info(code, msg)));
@@ -7207,6 +7648,8 @@ where
     // engine call runs on a spawn_blocking thread, so the override is
     // installed inside the closure (thread-local) and dropped with it.
     let query_limit = resolve_query_memory_limit(inner, &session);
+    // Operator ceiling for set_config's SUSET check (#171).
+    let operator_limit = inner.config.query_memory_limit_bytes;
     // N4b: one currval namespace per pgwire connection (design §10.6).
     let seq_session_id = lock_session(&session).seq_session_id;
     let arming = arm_query_cancel(client, timeout_ms).await;
@@ -7237,6 +7680,8 @@ where
                     let _zone_guard = crate::sql::tz::enter_zone(&zone_name);
                     let _style_guard = crate::sql::tz::enter_interval_style(iv_style);
                     let _limit = crate::sql::mem_budget::LimitOverride::new(query_limit);
+                    let _operator_ceiling =
+                        crate::sql::session_guc::enter_operator_ceiling(operator_limit);
                     e.execute_params_typed_cancel_in_session(
                         &sql_owned,
                         &values,
@@ -7255,6 +7700,8 @@ where
                     let _zone_guard = crate::sql::tz::enter_zone(&zone_name);
                     let _style_guard = crate::sql::tz::enter_interval_style(iv_style);
                     let _limit = crate::sql::mem_budget::LimitOverride::new(query_limit);
+                    let _operator_ceiling =
+                        crate::sql::session_guc::enter_operator_ceiling(operator_limit);
                     e.execute_with_cancel_in_session(&sql_owned, tok, seq_session_id)
                 })
                 .await
@@ -8996,6 +9443,8 @@ where
     // engine default, so a session `SET esuyo_query_memory_limit`
     // (incl. bound-parameter payload charges) was invisible there.
     let query_limit = resolve_query_memory_limit(inner, &session);
+    // Operator ceiling for set_config's SUSET check (#171).
+    let operator_limit = inner.config.query_memory_limit_bytes;
     // The statement deadline starts when the execute entered the
     // pipeline, not at flush: arm with the remaining budget
     // (ZERO once exhausted, which fails the batch before it
@@ -9053,6 +9502,8 @@ where
                 match run_engine_blocking_typed(engine, token.clone(), move |e| {
                     let _zone_guard = crate::sql::tz::enter_zone(&zone_name);
                     let _limit = crate::sql::mem_budget::LimitOverride::new(query_limit);
+                    let _operator_ceiling =
+                        crate::sql::session_guc::enter_operator_ceiling(operator_limit);
                     e.execute_params_typed_cancel_in_session(
                         &sql_owned,
                         &set_owned,
@@ -9106,6 +9557,8 @@ where
             let handle = tokio::task::spawn_blocking(move || {
                 let _zone_guard = crate::sql::tz::enter_zone(&zone_name);
                 let _limit = crate::sql::mem_budget::LimitOverride::new(query_limit);
+                let _operator_ceiling =
+                    crate::sql::session_guc::enter_operator_ceiling(operator_limit);
                 crate::sql::exec::try_execute_insert_many(
                     &engine,
                     &sql_owned,
@@ -9403,6 +9856,14 @@ impl ExtendedQueryHandler for Backend {
                 mark_extended_error(client, &self.inner);
                 return Err(e);
             }
+            // Remember the name so DISCARD ALL / DEALLOCATE ALL can
+            // remove it from the portal store (#167).
+            lock_session(&session).prepared_names.insert(
+                message
+                    .name
+                    .clone()
+                    .unwrap_or_else(|| pgwire::api::DEFAULT_NAME.to_owned()),
+            );
             client
                 .send(PgWireBackendMessage::ParseComplete(ParseComplete::new()))
                 .await?;
@@ -9426,6 +9887,14 @@ impl ExtendedQueryHandler for Backend {
                 Ok(_) => e,
             });
         }
+        // Remember the name so DISCARD ALL / DEALLOCATE ALL can
+        // remove it from the portal store (#167).
+        lock_session(&session).prepared_names.insert(
+            message
+                .name
+                .clone()
+                .unwrap_or_else(|| pgwire::api::DEFAULT_NAME.to_owned()),
+        );
         // Queue this ParseComplete after the last deferred execute
         // so far (`deferred_execute_seq` is the next execute's seq).
         let seq = lock_session(&session).deferred_execute_seq;
@@ -9572,7 +10041,19 @@ impl ExtendedQueryHandler for Backend {
                 if !skip {
                     mark_extended_error(client, &self.inner);
                 }
-                return Err(PgWireError::StatementNotFound(statement_name.to_owned()));
+                // PostgreSQL's invalid_sql_statement_name (26000)
+                // text, not pgwire's "Statement not found for name".
+                let message =
+                    if statement_name.is_empty() || statement_name == pgwire::api::DEFAULT_NAME {
+                        "unnamed prepared statement does not exist".to_string()
+                    } else {
+                        format!("prepared statement \"{statement_name}\" does not exist")
+                    };
+                return Err(PgWireError::UserError(Box::new(ErrorInfo::new(
+                    SEVERITY_ERROR.to_owned(),
+                    "26000".to_owned(),
+                    message,
+                ))));
             }
         }
 

@@ -92,19 +92,65 @@ def files_digest(base):
     return out
 
 
+def _error_text(e):
+    """Full client-visible error incl. SQLSTATE when psycopg exposes it
+    (the pre-#28 harness discarded the exception entirely, so a resume
+    failure could not be classified from the log)."""
+    code = getattr(e, "sqlstate", None)
+    if not code:
+        code = getattr(getattr(e, "diag", None), "sqlstate", None)
+    return f"sqlstate={code} {e!r}" if code else repr(e)
+
+
 class Ingest(threading.Thread):
     """Inserts batches [next, ...) through the gateway until stop_at
-    or the first error (outcome of that batch is then unknown)."""
+    or the first error (outcome of that batch is then unknown).
 
-    def __init__(self, start_row, stop_at, gw_port):
+    With retry_transient (the resume ingests after a leader kill /
+    partition heal / cold restart), a failed batch is NOT retried
+    blindly and does NOT halt the run: its outcome is unknown (the
+    batch may have landed on the new leader despite a client-visible
+    40001/08006/57P03-class error), so the leader row count is
+    reconciled first via leader_count() (cu.reconcile_retry, the same
+    discipline chaos_cluster.Ingest got in #156): count == next ->
+    batch never landed, safe to retry; count == hi -> batch landed,
+    advance without re-executing; anything else -> explicit failure.
+    Every error is recorded in last_error with its SQLSTATE.
+    """
+
+    def __init__(self, start_row, stop_at, gw_port, retry_transient=False,
+                 leader_count=None, conn_factory=None):
         super().__init__(daemon=True)
         self.gw_port = gw_port
         self.next = start_row
         self.acked = start_row
         self.stop_at = stop_at
         self.errors = 0
+        self.retries = 0
+        self.reconciled = 0
+        self.last_error = None
+        self.retry_transient = retry_transient
+        self.leader_count = leader_count
+        self.conn_factory = conn_factory
         self.halt = False
         self.first_ack_after = None  # set by watcher loop in main
+
+    def _connect(self):
+        if self.conn_factory is not None:
+            return self.conn_factory()
+        return psycopg.connect(
+            f"host=127.0.0.1 port={self.gw_port} user=esuyo "
+            f"dbname=esuyo connect_timeout=5",
+            autocommit=True,
+        )
+
+    def _reconcile_count(self):
+        if self.leader_count is None:
+            return None
+        try:
+            return self.leader_count()
+        except Exception:
+            return None
 
     def run(self):
         c = None
@@ -112,17 +158,50 @@ class Ingest(threading.Thread):
             hi = min(self.next + BATCH, self.stop_at)
             try:
                 if c is None or c.closed:
-                    c = psycopg.connect(
-                        f"host=127.0.0.1 port={self.gw_port} user=esuyo "
-                        f"dbname=esuyo connect_timeout=5",
-                        autocommit=True,
-                    )
+                    c = self._connect()
                 c.execute(batch_sql(self.next, hi))
                 self.next = hi
                 self.acked = hi
                 if self.first_ack_after is None:
                     self.first_ack_after = time.time()
-            except Exception:
+            except Exception as e:
+                self.last_error = _error_text(e)
+                print(f"  ingest error at {self.next} "
+                      f"[{time.strftime('%H:%M:%S', time.gmtime())}]: {self.last_error}")
+                if self.retry_transient and self.leader_count is not None \
+                        and self.retries < 30:
+                    try:
+                        if c is not None:
+                            c.close()
+                    except Exception:
+                        pass
+                    c = None
+                    count = self._reconcile_count()
+                    action = None if count is None else cu.reconcile_retry(count, self.next, hi)
+                    if action == "advance":
+                        self.reconciled += 1
+                        print(f"  ingest reconciled at {self.next}: leader count={count} "
+                              f"already includes batch to {hi}; advancing without retry")
+                        self.next = hi
+                        self.acked = hi
+                        if self.first_ack_after is None:
+                            self.first_ack_after = time.time()
+                        time.sleep(0.5)
+                        continue
+                    if action == "retry":
+                        self.retries += 1
+                        print(f"  ingest retry at {self.next}: leader count={count} "
+                              f"shows batch did not land")
+                        time.sleep(0.5)
+                        continue
+                    self.errors += 1
+                    self.last_error = (
+                        f"ingest reconcile failed at {self.next}: "
+                        f"leader count={count} for batch [{self.next},{hi}) "
+                        f"after error {self.last_error}")
+                    print(f"  {self.last_error}")
+                    self.halt = True
+                    continue
                 self.errors += 1
                 c = None
                 self.halt = True  # unknown outcome: caller settles
@@ -141,7 +220,15 @@ class Chaos:
         self.sec = self.root / "secret.txt"
         self.dirs = {i: self.root / f"node{i}" for i in NODE_IDS}
         self.procs = {}  # node id -> Popen, plus "gateway"
-        # Free ports per run: several harnesses share this node.
+        self._in_startup = False
+        self._alloc_ports()
+        self.unavailability = []
+
+    def _alloc_ports(self):
+        # Free ports per run: several harnesses share this node.  The
+        # batch can still be stolen in the gap before a child binds it;
+        # startup respawns with a fresh batch (see _reset_startup), which
+        # must also rebuild the nemesis edges onto the new raft ports.
         p = cu.free_ports(7)
         self.pg = {nid: p[i] for i, nid in enumerate(NODE_IDS)}
         self.raft = {nid: p[3 + i] for i, nid in enumerate(NODE_IDS)}
@@ -153,7 +240,48 @@ class Chaos:
                     self.nem.add_edge(
                         f"{src}->{dst}", "127.0.0.1", 0, "127.0.0.1", self.raft[dst]
                     )
-        self.unavailability = []
+
+    def _proc_logs(self):
+        pairs = [(self.procs.get(nid), self.root / f"node{nid}.log")
+                 for nid in NODE_IDS]
+        pairs.append((self.procs.get("gateway"), self.root / "gateway.log"))
+        return pairs
+
+    def _reset_startup(self):
+        """Between startup respawn attempts: kill only our own procs,
+        stop the nemesis, wipe the startup node dirs and node logs
+        (logs are append-mode, so the absorbed EADDRINUSE must not
+        survive to be counted) and the root-level raft meta files
+        (persisted next to the data dirs; left behind, a restored vote
+        keeps the respawned cluster a passive learner forever), then
+        allocate a fresh port batch."""
+        self.kill_all()
+        self.procs.clear()
+        self.nem.stop()
+        for d in self.dirs.values():
+            if d.exists():
+                shutil.rmtree(d)
+        cu.wipe_raft_meta_files(self.root)
+        for _proc, logpath in self._proc_logs():
+            try:
+                logpath.unlink()
+            except OSError:
+                pass
+        self._alloc_ports()
+
+    def _start_all(self):
+        """Initial startup only (nemesis + nodes + gateway).  Later
+        mid-chaos ``start_node`` calls do not go through here and stay
+        fail-fast: every node is spawned with all peers' ports, so one
+        node's ports cannot change mid-startup."""
+        self._in_startup = True
+        try:
+            self.nem.start()
+            for nid in NODE_IDS:
+                self.start_node(nid)
+            self.start_gateway()
+        finally:
+            self._in_startup = False
 
     # -- process management -------------------------------------------
 
@@ -202,34 +330,35 @@ class Chaos:
         self.wait_pg(self.gw_port, "gateway", proc=p)
         print(f"  started gateway pid={p.pid}")
 
+    def log_paths(self):
+        return [self.root / f"{n}.log"
+                for n in ("node1", "node2", "node3", "gateway")]
+
     def wait_pg(self, port, name, proc=None):
-        for _ in range(150):
-            if proc is not None and proc.poll() is not None:
-                tail = ""
-                try:
-                    tail = (self.root / f"{name}.log").read_text(errors="replace")[-500:]
-                except Exception:
-                    pass
-                raise SystemExit(
-                    f"{name} exited code={proc.returncode} before listening "
-                    f"on {port}\n{tail}"
-                )
-            try:
-                psycopg.connect(
-                    f"host=127.0.0.1 port={port} user=esuyo dbname=esuyo "
-                    f"connect_timeout=2",
-                    autocommit=True,
-                ).close()
-                return
-            except Exception:
-                time.sleep(0.2)
-        raise SystemExit(f"{name} did not come up on port {port}")
+        # Readiness is a real trivial query, not a bare connect: under
+        # load a node can be listening while its startup heal is still
+        # running, and the previous short poll then reported a spurious
+        # "did not come up".  cu.wait_ready fails fast (with log tails)
+        # if the process died, and otherwise waits a load-scaled
+        # bounded timeout (120s idle, up to 180s at high load).
+        def probe():
+            with psycopg.connect(
+                f"host=127.0.0.1 port={port} user=esuyo dbname=esuyo "
+                f"connect_timeout=5",
+                autocommit=True,
+            ) as c:
+                c.execute("SELECT 1").fetchone()
+
+        cu.wait_ready(name, port, proc, probe, workdir=self.root,
+                      log_paths=self.log_paths(),
+                      print_context=not self._in_startup)
 
     def hard_kill(self, nid):
         p = self.procs[nid]
         # Only the Popen we started (and its own process group on POSIX).
         cu.terminate(p)
-        print(f"  killed node {nid} (pid {p.pid})")
+        print(f"  killed node {nid} (pid {p.pid}) "
+              f"at {time.strftime('%H:%M:%S', time.gmtime())} UTC")
 
     def kill_all(self):
         for name, p in list(self.procs.items()):
@@ -354,8 +483,12 @@ class Chaos:
         )
 
     def gw_create(self):
-        deadline = time.time() + 30
-        while time.time() < deadline:
+        # The first statement through the gateway cannot succeed until
+        # the cluster has a leader; retry with backoff for a bounded,
+        # load-scaled budget (120s, up to 180s at high load), printing
+        # why each attempt is being retried.  A lost client-side race
+        # that was actually applied shows as "already exists": success.
+        def create_once():
             try:
                 with psycopg.connect(
                     f"host=127.0.0.1 port={self.gw_port} user=esuyo dbname=esuyo "
@@ -363,15 +496,35 @@ class Chaos:
                     autocommit=True,
                 ) as c:
                     c.execute("CREATE TABLE trades (ts TIMESTAMP, sym SYMBOL, px DOUBLE, qty LONG)")
-                    return
             except Exception as e:
                 if "already exists" in str(e):
                     return
-            time.sleep(0.3)
-        raise SystemExit("CREATE TABLE via gateway never succeeded")
+                raise
 
-    def run_ingest(self, start, stop):
-        ing = Ingest(start, stop, self.gw_port)
+        cu.retry_until("CREATE TABLE via gateway", create_once,
+                       workdir=self.root, log_paths=self.log_paths(),
+                       procs=[self.procs.get("gateway")])
+
+    def leader_count_reconcile(self, tries=15):
+        """Exact row count on the current Raft leader (direct node
+        read, never via the gateway), or None after `tries` attempts.
+        Used to reconcile a resume-ingest batch whose client-visible
+        outcome is unknown."""
+        for _ in range(tries):
+            lid = self.leader_of()
+            if lid is not None:
+                try:
+                    return self.pg_count(lid)
+                except Exception:
+                    pass
+            time.sleep(0.4)
+        return None
+
+    def run_ingest(self, start, stop, retry_transient=False):
+        ing = Ingest(start, stop, self.gw_port,
+                     retry_transient=retry_transient,
+                     leader_count=self.leader_count_reconcile
+                     if retry_transient else None)
         ing.start()
         ing.join(timeout=180)
         assert not ing.is_alive(), "ingest thread stuck"
@@ -408,7 +561,8 @@ class Chaos:
               f"(client acked {ing.acked})")
         # Resume; measure kill -> first acked batch on the new leader.
         target = settled + 1000
-        ing2 = Ingest(settled, target, self.gw_port)
+        ing2 = Ingest(settled, target, self.gw_port, retry_transient=True,
+                      leader_count=self.leader_count_reconcile)
         t_resume = time.time()
         ing2.start()
         while ing2.is_alive():
@@ -421,7 +575,9 @@ class Chaos:
             window = time.time() - t_kill
         self.unavailability.append(window)
         ing2.join(timeout=180)
-        assert ing2.acked == target and ing2.errors == 0, (ing2.errors, ing2.acked)
+        assert ing2.acked == target and ing2.errors == 0, (
+            ing2.errors, ing2.acked, ing2.last_error,
+            f"retries={ing2.retries} reconciled={ing2.reconciled}")
         print(f"    resumed to {target}; unavailability window {window:.2f}s "
               f"(kill->first ack; settle itself took {t_resume - t_kill:.2f}s incl. "
               f"guards)")
@@ -446,8 +602,10 @@ class Chaos:
         print(f"    healed; settled={settled} (partitioned ingest acked={ing.acked} "
               f"errors={ing.errors})")
         target = settled + 500
-        ing2 = self.run_ingest(settled, target)
-        assert ing2.errors == 0 and ing2.acked == target
+        ing2 = self.run_ingest(settled, target, retry_transient=True)
+        assert ing2.errors == 0 and ing2.acked == target, (
+            ing2.errors, ing2.acked, ing2.last_error,
+            f"retries={ing2.retries} reconciled={ing2.reconciled}")
         self.wait_counts(target)
         self.assert_prefix(target)
         return target
@@ -493,8 +651,10 @@ class Chaos:
         settled = self.settle_count(leader, min_wait=3.0)
         assert settled == acked, f"cold restart count {settled} != acked {acked}"
         target = settled + 500
-        ing = self.run_ingest(settled, target)
-        assert ing.errors == 0 and ing.acked == target
+        ing = self.run_ingest(settled, target, retry_transient=True)
+        assert ing.errors == 0 and ing.acked == target, (
+            ing.errors, ing.acked, ing.last_error,
+            f"retries={ing.retries} reconciled={ing.reconciled}")
         self.wait_counts(target)
         print(f"    cold restart intact at {acked}, resumed to {target}")
         return target
@@ -525,10 +685,12 @@ class Chaos:
         self.root.mkdir(parents=True)
         self.sec.write_text("raft-chaos-secret")
         try:
-            self.nem.start()
-            for nid in NODE_IDS:
-                self.start_node(nid)
-            self.start_gateway()
+            # Startup-only respawn on a bind conflict (#155): a fresh
+            # port batch + wiped startup state (nemesis rebuilt onto the
+            # new raft ports), before any ingest.  Any other startup
+            # failure stays fail-fast with log tails (handler below).
+            cu.start_cluster_with_respawn(
+                self._start_all, self._proc_logs, self._reset_startup)
             acked = self.phase_baseline()
             acked = self.phase_leader_kill(acked)
             acked = self.phase_partition(acked)
@@ -539,6 +701,13 @@ class Chaos:
             wins = ", ".join(f"{w:.2f}s" for w in self.unavailability)
             print(f"RAFT CHAOS SEED {self.seed} PASSED "
                   f"(final={acked}, unavailability=[{wins}])")
+        except BaseException as e:
+            # Any failure must be diagnosable from the log alone: work
+            # dir plus the tail of every node/gateway log.
+            if not getattr(e, "_chaos_context_printed", False):
+                print(cu.failure_context(self.root, self.log_paths()),
+                      flush=True)
+            raise
         finally:
             self.kill_all()
             self.nem.stop()

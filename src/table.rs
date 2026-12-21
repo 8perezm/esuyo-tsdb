@@ -2402,6 +2402,21 @@ impl Table {
     /// marker. Later appends to `date` fail with
     /// [`crate::Error::PartitionClosed`], including after reopen.
     pub fn close_partition(&self, date: Date) -> Result<()> {
+        self.close_partition_inner(date, true)
+    }
+
+    /// Close without the clustered seal: flush writers and write the
+    /// `.closed` marker only. Replication replay of a `ClosePartition`
+    /// record whose log position precedes tombstone/update commits
+    /// already on disk (crash after those files landed but before
+    /// their checkpoint persisted `applied_seq`) must reproduce the
+    /// first apply — which sealed with no overlay live — instead of
+    /// vacuum-filtering later records' rows into a new generation.
+    pub(crate) fn close_partition_no_seal(&self, date: Date) -> Result<()> {
+        self.close_partition_inner(date, false)
+    }
+
+    fn close_partition_inner(&self, date: Date, seal: bool) -> Result<()> {
         self.ensure_writable()?;
         let mut writer_state: Option<(String, bool)> = None;
         let was_dirty: bool;
@@ -2439,13 +2454,16 @@ impl Table {
         // clustered first (the seal writes `.attrs` itself, with the
         // post-rewrite sorted flag, so the persist below is skipped).
         let mut sealed_now = false;
-        if let Some(col) = self.seal_column_for(&path) {
-            let rows = Partition::new(path.clone(), date, self.name.clone(), self.schema.clone())
-                .row_count()
-                .unwrap_or(0);
-            if rows > 0 {
-                seal_partition_dir(&path, &self.schema, &col)?;
-                sealed_now = true;
+        if seal {
+            if let Some(col) = self.seal_column_for(&path) {
+                let rows =
+                    Partition::new(path.clone(), date, self.name.clone(), self.schema.clone())
+                        .row_count()
+                        .unwrap_or(0);
+                if rows > 0 {
+                    seal_partition_dir(&path, &self.schema, &col)?;
+                    sealed_now = true;
+                }
             }
         }
         // Persist the sorted attribute: from the writer state when we
