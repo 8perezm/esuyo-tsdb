@@ -1369,6 +1369,15 @@ impl Engine {
             state.attach_wal(wal);
         }
         self.load_replay_scope()?;
+        // #205: a kill mid-ALTER/RENAME publish leaves partitions at
+        // mixed schema versions (or flipped generations under old
+        // `.schema` files) while discovery already derived the new
+        // catalog from the first published partition. Roll the
+        // pending WAL schema record forward BEFORE replay (manual
+        // WAL below, Raft SM catch-up after the early return), or
+        // the replay's pre-ALTER records brick on the lagging
+        // partitions before reaching the ALTER record.
+        crate::schema_alter::heal_interrupted_alter_from_wal(self)?;
         if state.is_raft_mode() {
             // Raft mode: never replay the WAL wholesale at startup —
             // an uncommitted tail must not be applied. Openraft's

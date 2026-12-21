@@ -5765,6 +5765,319 @@ pub(crate) fn recover_alter_and_rename_journals(root: &Path, db: &Database) -> R
 }
 
 // ---------------------------------------------------------------------------
+// #205: WAL-mode roll-forward of an ALTER interrupted mid-publish
+// ---------------------------------------------------------------------------
+
+/// One partition's on-disk schema state for the startup heal scan.
+struct HealPartState {
+    parsed: Option<ParsedSchema>,
+    marker_txid: Option<u64>,
+}
+
+fn heal_partition_states(root: &Path, table: &str) -> Vec<HealPartState> {
+    scan_partitions(root, table)
+        .into_iter()
+        .map(|(_, part_root)| {
+            let parsed = read_schema_file_full(&part_root.join(".schema")).ok();
+            let marker_txid =
+                fs::read_to_string(resolve_storage_dir(&part_root).join(".alter-complete"))
+                    .ok()
+                    .and_then(|text| {
+                        text.lines().find_map(|l| {
+                            l.strip_prefix("txid=")
+                                .and_then(|v| v.trim().parse::<u64>().ok())
+                        })
+                    });
+            HealPartState {
+                parsed,
+                marker_txid,
+            }
+        })
+        .collect()
+}
+
+fn heal_versions(states: &[HealPartState]) -> std::collections::BTreeSet<u64> {
+    states
+        .iter()
+        .filter_map(|s| s.parsed.as_ref().map(|p| p.version))
+        .collect()
+}
+
+/// Startup roll-forward for a replicated ALTER (or table RENAME) that
+/// a kill interrupted mid-publish (#205).
+///
+/// The standalone twin is the `.tx` journal roll-forward above, which
+/// runs inside `Database::recover_all` before discovery. Replicated
+/// modes have no `.tx` journal: the WAL/Raft record is the marker,
+/// but discovery runs BEFORE replay and derives the catalog schema
+/// from the first partition `.schema` it finds — a partition prefix
+/// already published to the new schema therefore makes the catalog
+/// "new" while lagging partitions still carry the old `.schema`, and
+/// WAL replay then dies on the pre-ALTER Append records (their
+/// poison-skip row-count probe opens the lagging partition through
+/// the new handle) before it ever reaches the ALTER record whose
+/// idempotent-complete branch would have healed them. The same
+/// prefix state bricks a flipped-but-schema-pending tree (new
+/// generations live, every `.schema` still old, catalog from any
+/// already-published partition).
+///
+/// Fix: before any replay (manual WAL or Raft SM catch-up), if the
+/// on-disk partitions of a table disagree on schema version, carry a
+/// live `.alter-complete` marker, or sit under both names of a
+/// rename, find the pending ALTER/RENAME record in the local WAL and
+/// apply it first. `apply_alter_table_record` is idempotent per
+/// partition (already-final / flipped-pending / expected-version),
+/// so this converges every lagging partition to the recorded final
+/// schema; the in-order replay that follows re-applies the same
+/// record as a no-op and lands the pre-ALTER records as verified
+/// superseded ancestors. A table rename heal finishes the directory
+/// renames (`rename_table_fs` is existence-checked per directory)
+/// instead of letting the replay-time both-names branch delete the
+/// not-yet-renamed partitions and their rows.
+///
+/// The scan is gated on the cheap on-disk signals above: a clean
+/// tree (one version per table, no live marker, no split rename)
+/// pays only the per-partition `.schema`/marker reads every open
+/// already does elsewhere, and no WAL is read at all. The
+/// marker-only gate scans just the unapplied WAL tail (a pending
+/// flipped partition's ALTER record cannot be checkpointed applied
+/// — its apply never returned); the mixed-version and split-rename
+/// gates scan the retained WAL, which is the rare bricked case.
+pub(crate) fn heal_interrupted_alter_from_wal(engine: &crate::Engine) -> Result<()> {
+    let Backend::Disk { db } = engine.backend() else {
+        return Ok(());
+    };
+    let Some(state) = engine.replication() else {
+        return Ok(());
+    };
+    let Some(wal) = state.wal() else {
+        return Ok(());
+    };
+    let root = db.root().to_path_buf();
+    let tables = db.tables().unwrap_or_default();
+
+    // Cheap on-disk gates.
+    let mut any_mixed = false;
+    let mut any_marker = false;
+    let mut split_rename = false;
+    {
+        let mut by_table_id: HashMap<u64, String> = HashMap::new();
+        for table in &tables {
+            let states = heal_partition_states(&root, table);
+            if heal_versions(&states).len() > 1 {
+                any_mixed = true;
+            }
+            if states.iter().any(|s| s.marker_txid.is_some()) {
+                any_marker = true;
+            }
+            for s in &states {
+                if let Some(id) = s.parsed.as_ref().and_then(|p| p.table_id) {
+                    if id != 0 {
+                        match by_table_id.get(&id) {
+                            Some(other) if other != table => split_rename = true,
+                            _ => {
+                                by_table_id.entry(id).or_insert_with(|| table.clone());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if !any_mixed && !any_marker && !split_rename {
+        return Ok(());
+    }
+    let first = wal.first_seq();
+    let last = wal.last_seq();
+    if last == 0 || last < first {
+        return Ok(());
+    }
+    let start = if any_mixed || split_rename {
+        first
+    } else {
+        state.applied_seq().saturating_add(1).max(first)
+    };
+    if start > last {
+        return Ok(());
+    }
+    // Collect the schema-change records in the scan range (descending
+    // into statement Batches), in log order.
+    let mut pending: Vec<(u64, RecordKind)> = Vec::new();
+    let mut seq = start;
+    while seq <= last {
+        let to = seq.saturating_add(511).min(last);
+        let frames = wal.read_range_raw(seq, to)?;
+        if frames.is_empty() {
+            break;
+        }
+        for frame in &frames {
+            let Some(record) = crate::repl::log::decode_frame_bytes(frame)? else {
+                continue;
+            };
+            fn collect(kind: &RecordKind, seq: u64, out: &mut Vec<(u64, RecordKind)>) {
+                match kind {
+                    RecordKind::Batch { entries } => {
+                        for e in entries {
+                            collect(e, seq, out);
+                        }
+                    }
+                    RecordKind::AlterTable { .. }
+                    | RecordKind::RenameTable { .. }
+                    | RecordKind::CreateTable { .. } => {
+                        out.push((seq, kind.clone()));
+                    }
+                    _ => {}
+                }
+            }
+            collect(&record.kind, record.seq, &mut pending);
+        }
+        seq = to.saturating_add(1);
+    }
+    for (record_seq, kind) in &pending {
+        match kind {
+            RecordKind::AlterTable {
+                txid,
+                table,
+                expected_version,
+                final_schema,
+                final_cluster_by,
+                ops,
+            } => {
+                let mut final_owned = final_schema.clone();
+                crate::types::normalize_column_ids(&mut final_owned);
+                let final_version = expected_version + 1;
+                let states = heal_partition_states(&root, table);
+                if states.is_empty()
+                    || states.iter().all(|s| {
+                        s.parsed
+                            .as_ref()
+                            .is_some_and(|p| p.version == final_version && p.columns == final_owned)
+                    })
+                {
+                    continue; // already fully published
+                }
+                let pending_evidence = states.iter().any(|s| {
+                    s.parsed.as_ref().is_some_and(|p| {
+                        (p.version == final_version && p.columns == final_owned)
+                            || (p.version == *expected_version && s.marker_txid == Some(*txid))
+                    })
+                });
+                if !pending_evidence {
+                    continue;
+                }
+                eprintln!(
+                    "[repl] startup heal: rolling forward interrupted ALTER_TABLE \
+                     for {table:?} (record seq {record_seq}) before replay"
+                );
+                apply_alter_table_record(
+                    engine,
+                    *txid,
+                    table,
+                    *expected_version,
+                    final_schema,
+                    final_cluster_by.as_deref(),
+                    ops,
+                    *record_seq,
+                )?;
+                // Discovery seeded the visible watermarks against the
+                // pre-heal tree: lagging partitions were skipped
+                // (schema mismatch) and flipped partitions were
+                // seeded 0 (the old schema names a column file the
+                // new generation no longer carries, so the min-count
+                // is 0), and the publish swap carried those entries
+                // over verbatim. Re-seed absolute physical counts
+                // under the healed schema — the same contract
+                // discovery seeding uses (open runs after torn-append
+                // recovery, so physical == published here).
+                // A keyed table's index likewise may miss lagging
+                // partitions' rows: rebuild it from disk.
+                if let Ok(handle) = engine.lookup_table(table) {
+                    let mut entries: Vec<(Date, usize)> = Vec::new();
+                    for (date, part_root) in scan_partitions(&root, table) {
+                        let part = crate::partition::Partition::new(
+                            part_root,
+                            date,
+                            table.clone(),
+                            final_owned.clone(),
+                        );
+                        entries.push((date, part.physical_min_row_count()));
+                    }
+                    handle.seed_visible_entries(&entries);
+                    if handle.is_keyed() {
+                        crate::sql::keyed::rebuild_pk_index(engine, &handle);
+                    }
+                }
+            }
+            RecordKind::RenameTable {
+                txid: _,
+                table_id: _,
+                old_name,
+                new_name,
+            } => {
+                // Name reuse: a CreateTable for old_name AFTER this
+                // rename means the rename completed long ago and the
+                // old name now belongs to a fresh table (which shares
+                // the name-derived #table id, so on-disk states alone
+                // cannot tell reuse from a split rename). In-order
+                // replay owns that history; never roll it forward.
+                let reused = pending.iter().any(|(s, k)| {
+                    *s > *record_seq
+                        && matches!(k, RecordKind::CreateTable { name, .. } if name == old_name)
+                });
+                if reused {
+                    continue;
+                }
+                let old_states = heal_partition_states(&root, old_name);
+                let new_states = heal_partition_states(&root, new_name);
+                let id_of = |states: &[HealPartState]| {
+                    states
+                        .iter()
+                        .filter_map(|s| s.parsed.as_ref().and_then(|p| p.table_id))
+                        .find(|id| *id != 0)
+                };
+                let (Some(old_id), Some(new_id)) = (id_of(&old_states), id_of(&new_states)) else {
+                    continue;
+                };
+                if old_id != new_id || old_states.is_empty() || new_states.is_empty() {
+                    continue;
+                }
+                // Both handles must exist for the catalog swap below;
+                // with one missing, discovery/replay owns the rename.
+                let (Ok(old_handle), Ok(_new_handle)) =
+                    (engine.lookup_table(old_name), engine.lookup_table(new_name))
+                else {
+                    continue;
+                };
+                eprintln!(
+                    "[repl] startup heal: finishing interrupted RENAME_TABLE \
+                     {old_name:?} -> {new_name:?} (record seq {record_seq}) before replay"
+                );
+                old_handle.drop_disk_writers();
+                rename_table_fs(&root, old_name, new_name)?;
+                if let Some(retired) = engine.remove_table(old_name) {
+                    retired.mark_retired();
+                }
+            }
+            _ => {}
+        }
+    }
+    // Anything still mixed/split after the roll-forward has no
+    // surviving log record to heal from (compacted away): fail loudly
+    // at open rather than lose rows silently during replay.
+    for table in &tables {
+        let states = heal_partition_states(&root, table);
+        if heal_versions(&states).len() > 1 {
+            return Err(Error::CorruptLog(format!(
+                "table {table:?} has partitions at mixed schema versions {:?} \
+                 with no WAL ALTER_TABLE record left to roll forward (#205)",
+                heal_versions(&states)
+            )));
+        }
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
 // Tombstone carry-forward unit tests (design §22.2). The integration
 // suite exercises live ALTER through every mode; these pin the
 // fs-level recovery publish directly, including the crash-after-flip
