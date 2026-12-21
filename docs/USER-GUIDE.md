@@ -249,7 +249,7 @@ On disk (standalone layout in [`README.md`](../README.md#on-disk-layout)):
 
 ```text
 db/
-  sym                              shared symbol dictionary, one symbol per line
+  sym                              shared symbol dictionary (length-prefixed entries)
   2026.12.11/trades/.schema        one `name:type` line per column
   2026.12.11/trades/ts             flat fixed-width little-endian columns
   2026.12.11/trades/sym            …
@@ -871,11 +871,17 @@ value on any write path is rejected with `22003` rather than silently
 turned into NULL. See [KDB-PARITY.md](KDB-PARITY.md) for the
 full rationale, the replication protocol v5 bump, and the executor notes.
 
-`SYMBOL`/`VARCHAR`/`TEXT` values share one line-per-symbol on-disk
-dictionary, so a value containing a newline or carriage return is refused
-with `22023` ("invalid symbol") — including a quoted newline inside a CSV
-field. The CSV parser still handles quoted embedded newlines correctly; it
-is the symbol storage format that rejects the value.
+`SYMBOL`/`VARCHAR`/`TEXT` values share one on-disk dictionary of
+length-prefixed entries (disk format v5), so a value may contain a
+newline or carriage return — including a quoted newline inside a CSV
+field — and round-trips byte-identically. Only a NUL byte is refused
+with `22023` ("invalid symbol"), as in PostgreSQL. Because the
+dictionary is shared and append-only, every distinct text value (in any
+string column of any table) permanently adds one entry held in memory;
+a column of unique multi-line log lines therefore grows memory and the
+`sym` file per distinct value. Operators upgrading a pre-v5 data
+directory: the first writer open migrates `sym` in place (indexes
+unchanged); see [UPGRADING.md](UPGRADING.md).
 
 ## Altering a table
 

@@ -398,7 +398,7 @@ and [CLUSTERING.md](CLUSTERING.md). Optional HTTP health/metrics:
 | `last(px) OVER (...)` | Unsupported window aggregate | `LATEST ON` or `WINDOW JOIN ... LAST(q.px)`. |
 | Backup is offline | Live data dir is locked | Stop the server first. |
 | Minimum BIGINT / TIMESTAMP | Reserved as NULL sentinels | Avoid the exact minimum value. |
-| Newline in SYMBOL/VARCHAR/TEXT | Rejected `22023` | Sanitise text fields before load. |
+| NUL byte in SYMBOL/VARCHAR/TEXT | Rejected `22023` | Strip NUL bytes before load (newlines/CRs are fine). |
 
 ## 9. Troubleshooting
 
