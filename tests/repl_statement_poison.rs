@@ -357,9 +357,10 @@ fn failed_drop_statements_neither_log_nor_brick() {
 }
 
 /// INSERT error paths: type errors (VALUES and SELECT sources),
-/// unknown table, newline-bearing symbol, and appends to a closed
+/// unknown table, NUL-bearing symbol, and appends to a closed
 /// partition — none may be logged, and the directory must reopen
-/// with the pre-error rows intact.
+/// with the pre-error rows intact. (Newline-bearing symbols are
+/// storable since disk format v5, issue #214.)
 #[test]
 fn failed_insert_statements_neither_log_nor_brick() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -386,9 +387,10 @@ fn failed_insert_statements_neither_log_nor_brick() {
         assert!(engine
             .execute("INSERT INTO plain (ts, nope, px) VALUES ('2026-12-11 10:00:00', 'X', 1.0)")
             .is_err());
-        // Symbol containing a newline (rejected pre-log).
+        // Symbol containing a NUL byte (rejected pre-log; newlines are
+        // storable since disk format v5).
         assert!(engine
-            .execute("INSERT INTO plain VALUES ('2026-12-11 10:00:00', 'A\nB', 1.0)")
+            .execute("INSERT INTO plain VALUES ('2026-12-11 10:00:00', 'A\0B', 1.0)")
             .is_err());
         assert_eq!(count(&engine, "plain"), 1);
         // Close the partition (a legitimately logged record), then

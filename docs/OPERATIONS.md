@@ -1448,9 +1448,11 @@ Enforcement, in order:
    (`.attrs`), its sealed-layout descriptor (`.layout`) and symbol
    partition index (`<symbol>.parted`), the table's cluster setting
    (`<table>.cluster`), the replication state file (`.repl_state`),
-   the symbol dictionary (`sym`): it must have no duplicate entries
-   and no torn or unterminated final line, must be readable text,
-   and must contain every symbol id the columns actually use — and
+   the symbol dictionary (`sym`, length-prefixed entries since disk
+   format v5; the legacy one-symbol-per-line format is also audited):
+   it must have no duplicate entries and no torn final entry, must
+   decode as UTF-8, and must contain every symbol id the columns
+   actually use — and
    the `.schema` table header of each partition. Metadata that
    disagrees with the column data, cannot be parsed, or was cut
    short is reported as a `META <partition> <details>` line and

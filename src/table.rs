@@ -953,7 +953,7 @@ impl Table {
 
     /// Validate a raw batch against the schema without side effects: column
     /// count, per-column type, equal lengths, bool values in {0,1,2} (2=NULL), raw symbol
-    /// indexes known, symbol strings free of newlines.
+    /// indexes known, symbol strings free of NUL bytes.
     fn validate_batch(&self, columns: &[ColumnData]) -> Result<()> {
         if columns.len() != self.schema.len() {
             return Err(Error::BatchColumnCountMismatch {
@@ -991,7 +991,7 @@ impl Table {
                 }
                 ColumnData::SymbolStr(values) => {
                     for value in values.iter().flatten() {
-                        if value.contains('\n') || value.contains('\r') {
+                        if value.contains('\0') {
                             return Err(Error::InvalidSymbol(value.clone()));
                         }
                     }

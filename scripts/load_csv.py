@@ -206,11 +206,12 @@ def canonical_cell(value: str, coltype: str, name: str, spellings: tuple[str, ..
             raise BadValue(f"invalid decimal {value!r}") from None
     if coltype == "TIMESTAMP":
         return canonical_timestamp(value, epoch_unit, tz_policy)
-    # SYMBOL/VARCHAR/TEXT are dictionary-encoded; the server refuses \n and \r.
-    if "\n" in value or "\r" in value:
+    # SYMBOL/VARCHAR/TEXT are dictionary-encoded (disk format v5); the
+    # server stores \n and \r verbatim and refuses only NUL, like PostgreSQL.
+    if "\x00" in value:
         raise BadValue(
-            "text contains newline/CR; the server's dictionary-encoded text "
-            "columns reject it (no value is rewritten)"
+            "text contains a NUL byte; character columns reject it "
+            "(no value is rewritten)"
         )
     return value  # SYMBOL / TEXT: byte-for-byte as parsed by the CSV reader
 

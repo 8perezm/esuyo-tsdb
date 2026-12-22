@@ -103,31 +103,40 @@ fn symbol_dictionary_persists_and_dedups_across_reopen() -> Result<()> {
         assert_eq!(db.intern_symbol("MSFT")?, 1);
         assert_eq!(db.intern_symbol("AAPL")?, 0, "dedup within one session");
         assert_eq!(db.symbol_count(), 2);
-        let newline = db.intern_symbol("BAD\nSYM");
-        assert!(
-            matches!(newline, Err(Error::InvalidSymbol(_))),
-            "{newline:?}"
-        );
-        assert!(db.intern_symbol("BAD\rSYM").is_err());
+        // Since disk format v5 (issue #214), newline/CR symbols are
+        // ordinary values; only NUL is rejected.
+        assert_eq!(db.intern_symbol("BAD\nSYM")?, 2);
+        assert_eq!(db.intern_symbol("BAD\rSYM")?, 3);
+        let nul = db.intern_symbol("BAD\0SYM");
+        assert!(matches!(nul, Err(Error::InvalidSymbol(_))), "{nul:?}");
         db.flush()?;
         drop(db);
     }
-    assert_eq!(fs::read_to_string(root.join("sym"))?, "AAPL\nMSFT\n");
+    // On disk the dictionary is the v2 length-prefixed format; read it
+    // back semantically through the public read-only opener.
+    assert!(fs::read(root.join("sym"))?.starts_with(b"\xffESUYO-SYM\x02\x00"));
+    {
+        let dict = esuyo_tsdb::SymbolDictionary::open_read_only(&root)?;
+        assert_eq!(dict.symbols(), ["AAPL", "MSFT", "BAD\nSYM", "BAD\rSYM"]);
+    }
     {
         let db = Database::open(&root)?;
-        assert_eq!(db.symbols(), ["AAPL", "MSFT"]);
+        assert_eq!(db.symbols(), ["AAPL", "MSFT", "BAD\nSYM", "BAD\rSYM"]);
         assert_eq!(db.resolve_symbol("AAPL"), Some(0));
         assert_eq!(db.intern_symbol("AAPL")?, 0, "dedup across reopen");
         assert_eq!(
             db.intern_symbol("GOOG")?,
-            2,
+            4,
             "new symbol appends after reopen"
         );
-        assert_eq!(db.symbol_count(), 3);
+        assert_eq!(db.symbol_count(), 5);
         db.flush()?;
     }
     let db = Database::open(&root)?;
-    assert_eq!(db.symbols(), ["AAPL", "MSFT", "GOOG"]);
+    assert_eq!(
+        db.symbols(),
+        ["AAPL", "MSFT", "BAD\nSYM", "BAD\rSYM", "GOOG"]
+    );
     Ok(())
 }
 

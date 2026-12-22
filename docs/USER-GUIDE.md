@@ -249,7 +249,7 @@ On disk (standalone layout in [`README.md`](../README.md#on-disk-layout)):
 
 ```text
 db/
-  sym                              shared symbol dictionary, one symbol per line
+  sym                              shared symbol dictionary (length-prefixed entries)
   2026.12.11/trades/.schema        one `name:type` line per column
   2026.12.11/trades/ts             flat fixed-width little-endian columns
   2026.12.11/trades/sym            …
@@ -293,6 +293,15 @@ SELECT log(100), log(2, 8), cbrt(27), signum(-3),
 `log(0)`, negative logarithms, `asin`/`acos` outside `[-1, 1]`,
 division by zero, non-positive `xbar` widths and invalid
 `width_bucket` boundaries are errors, never NaN/NULL answers.
+
+A WHERE clause that guards a division, such as
+`WHERE b <> 0 AND a / b > 1`, may still raise division by zero
+(`22012`) on rows where `b` is 0, or may return the guarded rows:
+which one you get depends on the order the conditions are evaluated
+in. PostgreSQL behaves the same way and does not guarantee the order.
+To make the guard certain, put it inside the expression:
+`a / NULLIF(b, 0) > 1` (division by NULL gives NULL, so the row is
+skipped) or `CASE WHEN b <> 0 THEN a / b > 1 ELSE false END`.
 
 **NULL / conditional.** `ifnull(a, b)` is `coalesce(a, b)`;
 `iif(cond, a, b)` returns `a` when `cond` is true and `b` otherwise,
@@ -871,11 +880,17 @@ value on any write path is rejected with `22003` rather than silently
 turned into NULL. See [KDB-PARITY.md](KDB-PARITY.md) for the
 full rationale, the replication protocol v5 bump, and the executor notes.
 
-`SYMBOL`/`VARCHAR`/`TEXT` values share one line-per-symbol on-disk
-dictionary, so a value containing a newline or carriage return is refused
-with `22023` ("invalid symbol") — including a quoted newline inside a CSV
-field. The CSV parser still handles quoted embedded newlines correctly; it
-is the symbol storage format that rejects the value.
+`SYMBOL`/`VARCHAR`/`TEXT` values share one on-disk dictionary of
+length-prefixed entries (disk format v5), so a value may contain a
+newline or carriage return — including a quoted newline inside a CSV
+field — and round-trips byte-identically. Only a NUL byte is refused
+with `22023` ("invalid symbol"), as in PostgreSQL. Because the
+dictionary is shared and append-only, every distinct text value (in any
+string column of any table) permanently adds one entry held in memory;
+a column of unique multi-line log lines therefore grows memory and the
+`sym` file per distinct value. Operators upgrading a pre-v5 data
+directory: the first writer open migrates `sym` in place (indexes
+unchanged); see [UPGRADING.md](UPGRADING.md).
 
 ## Altering a table
 
