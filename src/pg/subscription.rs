@@ -24,7 +24,7 @@ use pgwire::messages::copy::CopyData;
 use tokio::sync::{mpsc, OwnedSemaphorePermit, Semaphore};
 use tokio::time::interval;
 
-use super::copy::{copy_out_initial_prefix, encode_copy_out_stream_chunk, CopySpec};
+use super::copy::{copy_out_initial_prefix, encode_copy_out_stream_chunk_precision, CopySpec};
 use super::{map_engine_error, QueryCancel};
 use crate::repl::{LogRecord, RecordKind, Wal};
 use crate::sql::expr::{BinaryOp, Expr};
@@ -1278,7 +1278,19 @@ fn encode_emitted(
         types,
         wire_rows,
     )?;
-    encode_copy_out_stream_chunk(spec, defs, &rs, prefix, Some(token))
+    // Replication streams have no session intervalstyle (the
+    // walsender-style producer thread holds no session context):
+    // pass the PostgreSQL default explicitly instead of reading
+    // whatever TLS this tokio worker happens to carry (#267 audit).
+    encode_copy_out_stream_chunk_precision(
+        spec,
+        defs,
+        &rs,
+        prefix,
+        Some(token),
+        6,
+        crate::sql::tz::IntervalStyle::Postgres,
+    )
 }
 
 // ---------------------------------------------------------------------------

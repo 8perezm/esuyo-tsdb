@@ -7,10 +7,10 @@ stream must run the same build. There is no rolling upgrade and no downgrade.
 ## Version guards
 
 Older builds used earlier replication protocols, fewer WAL record
-kinds and no `.schema` format marker. This build uses protocol **7**,
+kinds and no `.schema` format marker. This build uses protocol **9**,
 WAL record kinds up to 38 (including 20 compress, 21 vacuum and
 22 update) and writes
-`ESUYO-FORMAT-5-REQUIRES-V5-OR-NEWER` (disk format v5).
+`ESUYO-FORMAT-7-REQUIRES-V7-OR-NEWER` (disk format v7).
 
 On-disk format version history (the number lives in the single named constant
 `DISK_FORMAT_VERSION` in `src/types.rs`; every future format bump changes that
@@ -20,7 +20,18 @@ v2 binary would misread as `true`); v4 adds materialized views (WAL kinds
 34/35/36 plus the on-disk matview registry); v5 length-prefixes the shared
 symbol dictionary (`<data-dir>/sym`) so `SYMBOL`/`VARCHAR`/`TEXT` values may
 contain `\n`/`\r` (any character except NUL), and bumps the replication
-protocol to v7. Disk format v4 is the standalone
+protocol to v7. Disk format v6 (protocol v8, issue #226) moves declared
+`TEXT`/`VARCHAR`/`CHAR`/`JSON`/`JSONB`/`NAME` columns out of the global
+dictionary into per-partition offsets+blob storage (`SYMBOL` stays
+interned). Disk format v7 (protocol v9, issue #226 round 2) adds
+dictionary-reference records inside that per-partition blob: while a
+partition column holds at most 16,384 distinct values, repeats are
+stored as 9-byte references to the first-occurrence literal (the local
+dictionary lives in the blob itself); past the threshold writers store
+literals only. No global dictionary is ever used for these columns. There is no backwards compatibility and no conversion: this
+build refuses any other marked format version with a clear error, so a
+v5 (or older) data directory must be recreated — stop every node,
+upgrade all binaries, and reload the data. Disk format v4 is the standalone
 downgrade fence for materialized views: a v3 binary cannot decode the matview
 publish/drop/rename records. An old binary opening a matview-bearing data
 directory still starts, but it skips every table and partition stored in
@@ -28,8 +39,8 @@ format 4 with a warning (`unsupported on-disk format: version 4 ... stop every
 node, upgrade all binaries, then restart`), leaves those files untouched, and
 answers `table not found` for the views; the other tables keep working.
 Upgrade every binary before creating the first materialized view. The
-protocol handshake provides the stop-all contract for streaming peers. A v5 binary opens v1, v2, v3 and v4 directories
-normally and keeps writing to them: on the first writer open it migrates
+protocol handshake provides the stop-all contract for streaming peers. A v7 binary refuses every older marked directory (v1–v6) outright: recreate the directory with this build and reload (there is no migration code). (Earlier builds behaved differently: a v5 binary opened v1–v4 directories
+normally and kept writing to them: on the first writer open it migrated
 the `sym` dictionary in place to the length-prefixed format (write
 `sym.tmp`, fsync, atomic rename, fsync the directory; indexes preserved,
 column data untouched; a crash before the rename leaves the old file
@@ -44,8 +55,10 @@ Two guards make a mixed-version deployment fail closed:
 
 1. **On-disk format marker.** Every `.schema` file this build writes starts
    with a `ESUYO-FORMAT-<n>` line. This build reads a directory without a
-   marker as format 1 and refuses any marker greater than 5 with
-   `unsupported on-disk format: version <n> ... upgrade all binaries`.
+   marker as format 1 and refuses any marker other than 6 with
+   `unsupported on-disk format: version <n> ... requires format version
+   6 exactly; older data directories are not converted — recreate the
+   directory with this build`.
    The marker deliberately has no `:` or `#`: an older binary, which has no
    marker parser, rejects the `.schema` line outright and skips/refuses the
    table instead of reading a generation whose UPDATE overlay, compression

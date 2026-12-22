@@ -460,7 +460,25 @@ pub(crate) fn write_permuted_var_column(
                     blob.len()
                 ))
             })?;
-            out_blob.extend_from_slice(chunk);
+            // Round 2 (#226): a text dictionary-reference record
+            // cannot survive permutation (absolute blob targets), so
+            // seal/cluster expands it to its literal target span.
+            if def.is_text_var_column() {
+                if let Some((target, len)) = crate::types::text_var_ref_parts(chunk) {
+                    let t = target as usize;
+                    let lit = blob.get(t..t + 1 + len as usize).ok_or_else(|| {
+                        Error::CorruptColumnFile(format!(
+                            "{}: text-var reference target {t} out of blob",
+                            offsets_path.display()
+                        ))
+                    })?;
+                    out_blob.extend_from_slice(lit);
+                } else {
+                    out_blob.extend_from_slice(chunk);
+                }
+            } else {
+                out_blob.extend_from_slice(chunk);
+            }
         }
         out_offsets.extend_from_slice(&(out_blob.len() as u64).to_le_bytes());
     }
@@ -896,7 +914,7 @@ pub fn seal_partition_dir(
         let patch = updated
             .as_deref()
             .and_then(|s| s.patches.iter().find(|p| p.name == def.name));
-        if def.is_variable_numeric() {
+        if def.is_var_blob_storage() {
             write_permuted_var_column(
                 &source_storage,
                 def,
@@ -1198,7 +1216,7 @@ pub(crate) fn build_sealed_generation(
         let patch = updated
             .as_deref()
             .and_then(|s| s.patches.iter().find(|p| p.name == def.name));
-        if def.is_variable_numeric() {
+        if def.is_var_blob_storage() {
             write_permuted_var_column(
                 &read_dir,
                 def,
@@ -1293,7 +1311,7 @@ pub(crate) fn merge_tail_into(
 ) -> Result<()> {
     use std::io::{Read, Seek, SeekFrom, Write};
     for def in schema {
-        if def.is_variable_numeric() {
+        if def.is_var_blob_storage() {
             merge_tail_var_into(source_storage, tmp_dir, def, from_row, to_row)?;
             continue;
         }
@@ -1463,7 +1481,7 @@ fn validate_sealed_generation(
                 path.display()
             ))
         })?;
-        let rows = if def.is_variable_numeric() {
+        let rows = if def.is_var_blob_storage() {
             let blob_path =
                 PathBuf::from(crate::types::var_blob_file_name(&path.to_string_lossy()));
             if !blob_path.is_file() {

@@ -116,7 +116,7 @@ below.
 Column types are `BOOLEAN`, `SMALLINT`, `INTEGER`, `BIGINT`/`LONG`,
 `REAL`, `DOUBLE`, `NUMERIC(p,s)`, `TIMESTAMP`, `TIMESTAMPTZ`
 (alias `TIMESTAMP WITH TIME ZONE`), `DATE`, `TIME`, and
-`SYMBOL`/`VARCHAR`/`TEXT` (the last three are dictionary-encoded text);
+`SYMBOL` (dictionary-encoded), `VARCHAR`/`TEXT` (per-partition offsets + blob; see [TEXT vs SYMBOL](#text-vs-symbol-which-string-type-when));
 `SMALLSERIAL`/`SERIAL`/`BIGSERIAL` add a generated sequence. Widths,
 aliases, aggregate result types, and the Raft-mode refusal of serial
 are in [Integer, numeric and serial types](#integer-numeric-and-serial-types).
@@ -705,7 +705,8 @@ spellings stay as aliases for the 8-byte types:
 | `DATE` | 8 B ns (UTC midnight) | least `i64` |
 | `TIME` | 8 B ns since midnight | least `i64` |
 | `UUID` (`GUID`) | 16 B | all-zero GUID |
-| `SYMBOL` / `VARCHAR` / `TEXT` | 4 B dictionary index | `u32::MAX` |
+| `SYMBOL` | 4 B dictionary index | `u32::MAX` |
+| `VARCHAR` / `TEXT` (and `CHAR`/`JSON`/`JSONB`/`NAME`) | variable: 8 B offset per row + the value's bytes in the partition blob | zero-length span |
 
 Writing a type's minimum value into a column is a `22003` overflow
 error, never a silent NULL. `NUMERIC` accepts every legal PostgreSQL
@@ -882,17 +883,44 @@ value on any write path is rejected with `22003` rather than silently
 turned into NULL. See [KDB-PARITY.md](KDB-PARITY.md) for the
 full rationale, the replication protocol v5 bump, and the executor notes.
 
-`SYMBOL`/`VARCHAR`/`TEXT` values share one on-disk dictionary of
-length-prefixed entries (disk format v5), so a value may contain a
-newline or carriage return — including a quoted newline inside a CSV
-field — and round-trips byte-identically. Only a NUL byte is refused
-with `22023` ("invalid symbol"), as in PostgreSQL. Because the
-dictionary is shared and append-only, every distinct text value (in any
-string column of any table) permanently adds one entry held in memory;
-a column of unique multi-line log lines therefore grows memory and the
-`sym` file per distinct value. Operators upgrading a pre-v5 data
-directory: the first writer open migrates `sym` in place (indexes
-unchanged); see [UPGRADING.md](UPGRADING.md).
+`SYMBOL`/`VARCHAR`/`TEXT` values may contain a newline or carriage
+return — including a quoted newline inside a CSV field — and round-trip
+byte-identically. Only a NUL byte is refused with `22023` ("invalid
+symbol"), as in PostgreSQL.
+
+### TEXT vs SYMBOL: which string type when
+
+The two string families are stored differently (disk format v7), like
+kdb+'s `string` versus `symbol`:
+
+- **`SYMBOL`** is an interned enumeration: each distinct value is stored
+  once in the shared, append-only dictionary (`<data-dir>/sym`) and rows
+  hold a 4-byte index. Use it for low-cardinality tokens — tickers,
+  venue codes, status words, country codes — where equality, grouping
+  and joins compare small integers and repeated values cost 4 bytes per
+  row. The price: every distinct value ever inserted stays in memory for
+  the life of the data directory (DELETE/TTL do not reclaim dictionary
+  entries), so high-cardinality `SYMBOL` columns grow RAM and open time
+  without bound.
+- **`TEXT` / `VARCHAR(n)`** (and `CHAR`/`JSON`/`JSONB`/`NAME`) are stored
+  per partition as an 8-byte offset per row plus a companion blob file —
+  exactly like kdb+ character vectors. Nothing enters the shared
+  dictionary, memory stays proportional to the partitions you scan, and
+  empty string, `NULL`, multi-line text, multi-byte UTF-8 and very long
+  values all round-trip. While a partition holds at most 16,384 distinct
+  values, repeated values are stored as short references to their first
+  occurrence in the same blob (a per-partition local dictionary), so
+  equality and grouping work on those references just like `SYMBOL`
+  indexes; past the threshold the partition stores plain literals per
+  row. Either way, a `TEXT` column's memory and open time never grow
+  with the number of distinct values ever inserted.
+
+Rule of thumb: `SYMBOL` for tokens, `TEXT` for everything else — log
+lines, notes, JSON payloads, URLs, free-form text. Declaring a column
+`TEXT` never interns its values into the shared dictionary; declaring
+it `SYMBOL` always does.
+See [UPGRADING.md](UPGRADING.md) for the v7 format note (older data
+directories are refused, not converted).
 
 ## Altering a table
 

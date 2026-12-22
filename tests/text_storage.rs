@@ -1,0 +1,1066 @@
+//! Issue #226: declared TEXT/VARCHAR columns are stored per
+//! partition as offsets+blob (never in the global `sym` dictionary),
+//! while declared SYMBOL columns stay interned. Covers the edge
+//! values (empty vs NULL, multi-byte UTF-8, 64 KB, multi-line) and
+//! the query surface (=, <>, IN, LIKE, ORDER BY, GROUP BY, JOIN on
+//! TEXT, length, substring, UPDATE, reopen).
+
+use esuyo_tsdb::{Engine, EngineOptions, QueryResult};
+
+fn text_rows(engine: &Engine, sql: &str) -> Vec<Vec<Option<String>>> {
+    match engine.execute(sql) {
+        Ok(QueryResult::Rows(rs)) => rs.to_text_rows(),
+        other => panic!("query {sql:?} returned {other:?}"),
+    }
+}
+
+fn one(engine: &Engine, sql: &str) -> Option<String> {
+    let rows = text_rows(engine, sql);
+    assert_eq!(rows.len(), 1, "query {sql:?} -> {rows:?}");
+    rows[0][0].clone()
+}
+
+fn find_file(root: &std::path::Path, name: &str) -> Option<std::path::PathBuf> {
+    fn walk(dir: &std::path::Path, name: &str) -> Option<std::path::PathBuf> {
+        for entry in std::fs::read_dir(dir).ok()?.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                if let Some(found) = walk(&path, name) {
+                    return Some(found);
+                }
+            } else if path.file_name().is_some_and(|n| n == name) {
+                return Some(path);
+            }
+        }
+        None
+    }
+    walk(root, name)
+}
+
+#[test]
+fn text_columns_skip_the_dictionary_and_round_trip_edge_values() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path().join("db");
+    let engine = Engine::open(&root).expect("open engine");
+    engine
+        .execute("CREATE TABLE notes (ts TIMESTAMP, txt TEXT, vc VARCHAR(200), sym SYMBOL, n LONG)")
+        .expect("create");
+
+    let big = "ab".repeat(32 * 1024); // exactly 64 KiB
+    let rows_sql = [
+        // (n, txt literal, vc literal, sym literal)
+        (
+            "1",
+            "'distinct-text-value-xyz'",
+            "'varchar-distinct-1'",
+            "'SYMBOLUNIQUE1'",
+        ),
+        ("2", "''", "'varchar-distinct-2'", "'SYMBOLUNIQUE2'"),
+        ("3", "NULL", "NULL", "'SYMBOLUNIQUE3'"),
+        ("4", "'日本語テキスト🎉'", "'café'", "'SYMBOLUNIQUE4'"),
+        ("5", "'line1\nline2\r\nline3'", "'plain'", "'dup-sym'"),
+        ("6", "'line1\nline2\r\nline3'", "'plain'", "'dup-sym'"),
+    ];
+    for (n, txt, vc, sym) in rows_sql {
+        engine
+            .execute(&format!(
+                "INSERT INTO notes VALUES ('2026-12-11 10:00:0{n}', {txt}, {vc}, {sym}, {n})"
+            ))
+            .expect("insert row");
+    }
+    engine
+        .execute(&format!(
+            "INSERT INTO notes VALUES ('2026-12-11 10:00:07', '{big}', 'bigvc', 'bigsym', 7)"
+        ))
+        .expect("insert 64KiB value");
+
+    // Edge round trips: empty is not NULL, NULL is NULL, UTF-8 and
+    // the 64 KiB value come back byte-identical.
+    assert_eq!(
+        one(&engine, "SELECT txt FROM notes WHERE n = 2"),
+        Some(String::new())
+    );
+    assert_eq!(one(&engine, "SELECT txt FROM notes WHERE n = 3"), None);
+    assert_eq!(
+        one(&engine, "SELECT txt FROM notes WHERE n = 4").as_deref(),
+        Some("日本語テキスト🎉")
+    );
+    assert_eq!(
+        one(&engine, "SELECT txt FROM notes WHERE n = 7").as_deref(),
+        Some(big.as_str())
+    );
+    assert_eq!(
+        one(&engine, "SELECT vc FROM notes WHERE n = 4").as_deref(),
+        Some("café")
+    );
+    assert_eq!(
+        one(&engine, "SELECT length(txt) FROM notes WHERE n = 1").as_deref(),
+        Some("23")
+    );
+    assert_eq!(
+        one(&engine, "SELECT substr(txt, 10, 4) FROM notes WHERE n = 1").as_deref(),
+        Some("text")
+    );
+
+    // Equality / inequality / IN / LIKE on TEXT.
+    let eq = text_rows(
+        &engine,
+        "SELECT n FROM notes WHERE txt = 'distinct-text-value-xyz'",
+    );
+    assert_eq!(eq, vec![vec![Some("1".to_string())]]);
+    let ne = text_rows(
+        &engine,
+        "SELECT COUNT(*) FROM notes WHERE txt <> 'distinct-text-value-xyz' AND txt IS NOT NULL",
+    );
+    assert_eq!(
+        one(
+            &engine,
+            "SELECT COUNT(*) FROM notes WHERE txt <> 'distinct-text-value-xyz' AND txt IS NOT NULL"
+        )
+        .as_deref(),
+        Some("5")
+    );
+    let _ = ne;
+    let inrows = text_rows(
+        &engine,
+        "SELECT n FROM notes WHERE txt IN ('', 'café-pas', '日本語テキスト🎉') ORDER BY n",
+    );
+    assert_eq!(
+        inrows,
+        vec![vec![Some("2".to_string())], vec![Some("4".to_string())]]
+    );
+    let likerows = text_rows(
+        &engine,
+        "SELECT n FROM notes WHERE txt LIKE 'distinct-%' ORDER BY n",
+    );
+    assert_eq!(likerows, vec![vec![Some("1".to_string())]]);
+
+    // ORDER BY and GROUP BY on TEXT (string order, NULL last per
+    // engine default — assert the head of the order only).
+    let ordered = text_rows(&engine, "SELECT txt FROM notes ORDER BY txt LIMIT 2");
+    assert_eq!(
+        ordered[0][0],
+        Some(String::new()),
+        "empty string sorts first: {ordered:?}"
+    );
+    let grouped = text_rows(
+        &engine,
+        "SELECT txt, COUNT(*) FROM notes WHERE n IN (5, 6) GROUP BY txt",
+    );
+    assert_eq!(
+        grouped,
+        vec![vec![
+            Some("line1\nline2\r\nline3".to_string()),
+            Some("2".to_string())
+        ]]
+    );
+
+    // JOIN on TEXT equality.
+    engine
+        .execute("CREATE TABLE keys (k TEXT, label LONG)")
+        .expect("create keys");
+    engine
+        .execute("INSERT INTO keys VALUES ('distinct-text-value-xyz', 100), ('no-match', 200)")
+        .expect("insert keys");
+    let joined = text_rows(
+        &engine,
+        "SELECT label FROM notes JOIN keys ON notes.txt = keys.k WHERE notes.n = 1",
+    );
+    assert_eq!(joined, vec![vec![Some("100".to_string())]]);
+
+    // UPDATE a TEXT value (overlay patch path), including to NULL
+    // and back to a string.
+    engine
+        .execute("UPDATE notes SET txt = 'updated\nvalue' WHERE n = 1")
+        .expect("update text");
+    assert_eq!(
+        one(&engine, "SELECT txt FROM notes WHERE n = 1").as_deref(),
+        Some("updated\nvalue")
+    );
+    engine
+        .execute("UPDATE notes SET txt = NULL WHERE n = 1")
+        .expect("update to null");
+    assert_eq!(one(&engine, "SELECT txt FROM notes WHERE n = 1"), None);
+    engine
+        .execute("UPDATE notes SET txt = 'distinct-text-value-xyz' WHERE n = 1")
+        .expect("update back");
+    drop(engine);
+
+    // On disk: the blob file exists for txt/vc, and the global
+    // dictionary holds the SYMBOL values but none of the TEXT ones.
+    let sym_bytes = std::fs::read(root.join("sym")).expect("sym file");
+    let sym_text = String::from_utf8_lossy(&sym_bytes);
+    assert!(
+        sym_text.contains("SYMBOLUNIQUE1"),
+        "symbol values stay interned"
+    );
+    assert!(
+        !sym_text.contains("distinct-text-value-xyz"),
+        "TEXT values must not enter the dictionary"
+    );
+    assert!(
+        !sym_text.contains("varchar-distinct-1"),
+        "VARCHAR values must not enter the dictionary"
+    );
+    assert!(
+        find_file(&root, "txt~var").is_some(),
+        "txt blob file exists beside its offsets"
+    );
+    assert!(
+        find_file(&root, "vc~var").is_some(),
+        "vc blob file exists beside its offsets"
+    );
+
+    // Reopen: values survive, including the 64 KiB one and NULLs.
+    let engine = Engine::open(&root).expect("reopen engine");
+    assert_eq!(
+        one(&engine, "SELECT txt FROM notes WHERE n = 7").as_deref(),
+        Some(big.as_str())
+    );
+    assert_eq!(one(&engine, "SELECT txt FROM notes WHERE n = 3"), None);
+    assert_eq!(
+        one(&engine, "SELECT txt FROM notes WHERE n = 2"),
+        Some(String::new())
+    );
+    assert_eq!(
+        one(&engine, "SELECT sym FROM notes WHERE n = 1").as_deref(),
+        Some("SYMBOLUNIQUE1")
+    );
+}
+
+#[test]
+fn corrupt_text_record_is_an_error_not_a_null() {
+    // Negative control for the decode path: a blob whose record tag
+    // byte is wrong must surface as corruption on the mmap
+    // validation path, never silently decode as NULL/garbage.
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path().join("db");
+    {
+        let engine = Engine::open(&root).expect("open engine");
+        engine
+            .execute("CREATE TABLE t (ts TIMESTAMP, txt TEXT, n LONG)")
+            .expect("create");
+        engine
+            .execute("INSERT INTO t VALUES ('2026-12-11 10:00:00', 'hello', 1)")
+            .expect("insert");
+    }
+    let blob = find_file(&root, "txt~var").expect("blob file");
+    let mut bytes = std::fs::read(&blob).expect("read blob");
+    assert!(!bytes.is_empty());
+    bytes[0] = 0x7f; // bad tag byte
+    std::fs::write(&blob, &bytes).expect("corrupt blob");
+
+    let engine = Engine::open(&root).expect("reopen engine");
+    let err = engine
+        .execute("SELECT txt FROM t WHERE n = 1")
+        .expect_err("corrupt text record must error");
+    assert!(
+        format!("{err:?}").contains("Corrupt") || format!("{err}").contains("torn or malformed"),
+        "expected corruption error, got {err:?}"
+    );
+}
+
+#[test]
+fn alter_on_a_table_with_text_columns_keeps_values() {
+    // ADD COLUMN rewrites: the untouched TEXT column links its
+    // offsets+blob pair; the new column fills correctly.
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path().join("db");
+    let engine = Engine::open(&root).expect("open engine");
+    engine
+        .execute("CREATE TABLE t (ts TIMESTAMP, txt TEXT, n LONG)")
+        .expect("create");
+    engine
+        .execute("INSERT INTO t VALUES ('2026-12-11 10:00:00', 'keep-me', 1), ('2026-12-11 10:00:01', NULL, 2)")
+        .expect("insert");
+    engine
+        .execute("ALTER TABLE t ADD COLUMN extra TEXT DEFAULT 'filled'")
+        .expect("add text column with default");
+    assert_eq!(
+        one(&engine, "SELECT txt FROM t WHERE n = 1").as_deref(),
+        Some("keep-me")
+    );
+    assert_eq!(one(&engine, "SELECT txt FROM t WHERE n = 2"), None);
+    let extras = text_rows(&engine, "SELECT extra FROM t ORDER BY n");
+    assert_eq!(
+        extras,
+        vec![
+            vec![Some("filled".to_string())],
+            vec![Some("filled".to_string())]
+        ]
+    );
+    drop(engine);
+    let engine = Engine::open(&root).expect("reopen engine");
+    assert_eq!(
+        one(&engine, "SELECT txt FROM t WHERE n = 1").as_deref(),
+        Some("keep-me")
+    );
+}
+
+#[test]
+fn low_cardinality_text_uses_local_dictionary_refs() {
+    // Round 2 (#226): repeats of a few values inside one partition
+    // must be stored as dictionary-reference records (9-byte spans
+    // pointing at the first-occurrence literal), not literal copies.
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path().join("db");
+    let engine = Engine::open(&root).expect("open engine");
+    engine
+        .execute("CREATE TABLE t (ts TIMESTAMP, txt TEXT, n LONG)")
+        .expect("create");
+
+    let mut literal_bytes: u64 = 0;
+    let mut tuples = String::new();
+    let mut expected: std::collections::HashMap<String, i64> = Default::default();
+    for i in 0..7000i64 {
+        let v: Option<String> = if i % 1000 == 500 {
+            None
+        } else if i % 1000 == 250 {
+            Some(String::new())
+        } else {
+            Some(format!("val-{}", i % 7))
+        };
+        if let Some(s) = &v {
+            literal_bytes += s.len() as u64 + 1;
+            *expected.entry(s.clone()).or_default() += 1;
+        }
+        let lit = match &v {
+            Some(s) => format!("'{s}'"),
+            None => "NULL".to_string(),
+        };
+        if i > 0 {
+            tuples.push(',');
+        }
+        tuples.push_str(&format!("('2026-12-11 10:00:00', {lit}, {i})"));
+    }
+    engine
+        .execute(&format!("INSERT INTO t VALUES {tuples}"))
+        .expect("bulk insert");
+
+    // Blob proof: at least one 9-byte 0x02 reference span exists.
+    // (Refs are 9 bytes vs 6-byte literals here, so the blob grows
+    // slightly for very short values — the win is the id-hash exec
+    // paths, not bytes; `literal_bytes` is kept for the record.)
+    let blob_path = find_file(&root, "txt~var").expect("blob file");
+    let blob = std::fs::read(&blob_path).expect("read blob");
+    let _ = literal_bytes;
+    let offsets_path = blob_path.with_file_name("txt");
+    let raw = std::fs::read(&offsets_path).expect("read offsets");
+    let offsets: Vec<u64> = raw
+        .as_chunks::<8>()
+        .0
+        .iter()
+        .map(|c| u64::from_le_bytes(*c))
+        .collect();
+    let refs = offsets
+        .windows(2)
+        .filter(|w| w[1] - w[0] == 9 && blob.get(w[0] as usize) == Some(&0x02u8))
+        .count();
+    assert!(refs > 1000, "expected >1000 ref records, got {refs}");
+
+    // Queries resolve references transparently, including after reopen.
+    for (v, count) in &expected {
+        let got = one(
+            &engine,
+            &format!("SELECT COUNT(*) FROM t WHERE txt = '{v}'"),
+        );
+        assert_eq!(
+            got.as_deref(),
+            Some(count.to_string().as_str()),
+            "value {v:?}"
+        );
+    }
+    assert_eq!(
+        one(&engine, "SELECT COUNT(*) FROM t WHERE txt IS NULL").as_deref(),
+        Some("7")
+    );
+    drop(engine);
+    let engine = Engine::open(&root).expect("reopen engine");
+    assert_eq!(
+        one(&engine, "SELECT COUNT(*) FROM t WHERE txt LIKE 'val-%'").as_deref(),
+        Some("6986")
+    );
+    let grouped = text_rows(
+        &engine,
+        "SELECT txt, COUNT(*) FROM t WHERE txt IS NOT NULL GROUP BY txt ORDER BY txt",
+    );
+    assert_eq!(grouped.len(), 8, "7 values + empty: {grouped:?}");
+    // UPDATE over a reference-encoded row (overlay patch path).
+    let val0_before = one(&engine, "SELECT COUNT(*) FROM t WHERE txt = 'val-0'")
+        .expect("count val-0")
+        .parse::<i64>()
+        .expect("numeric count");
+    engine
+        .execute("UPDATE t SET txt = 'patched' WHERE n = 0")
+        .expect("update ref row");
+    assert_eq!(
+        one(&engine, "SELECT txt FROM t WHERE n = 0").as_deref(),
+        Some("patched")
+    );
+    assert_eq!(
+        one(&engine, "SELECT COUNT(*) FROM t WHERE txt = 'val-0'").as_deref(),
+        Some((val0_before - 1).to_string().as_str())
+    );
+}
+
+#[test]
+fn text_switches_to_literals_past_the_threshold() {
+    // Round 2 (#226): a partition column that grows past
+    // TEXT_DICT_THRESHOLD distinct values switches to literal records;
+    // values before and after the switch (and repeats of each) must
+    // all read back identically.
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path().join("db");
+    let engine = Engine::open(&root).expect("open engine");
+    engine
+        .execute("CREATE TABLE t (ts TIMESTAMP, txt TEXT, n LONG)")
+        .expect("create");
+    let distinct = esuyo_tsdb::TEXT_DICT_THRESHOLD + 2000;
+    for chunk_start in (0..distinct).step_by(5000) {
+        let chunk_end = (chunk_start + 5000).min(distinct);
+        let mut tuples = String::new();
+        for i in chunk_start..chunk_end {
+            if i > chunk_start {
+                tuples.push(',');
+            }
+            tuples.push_str(&format!("('2026-12-11 10:00:00', 'switch-{i}', {i})"));
+        }
+        engine
+            .execute(&format!("INSERT INTO t VALUES {tuples}"))
+            .expect("insert chunk");
+    }
+    // Repeats from both sides of the switch, plus NULL and empty.
+    let last_val = format!("switch-{}", distinct - 1);
+    engine
+        .execute(&format!("INSERT INTO t VALUES ('2026-12-11 10:00:01', 'switch-0', 900001), ('2026-12-11 10:00:01', '{last_val}', 900002), ('2026-12-11 10:00:01', NULL, 900003), ('2026-12-11 10:00:01', '', 900004)"))
+        .expect("tail inserts");
+    assert_eq!(
+        one(&engine, "SELECT COUNT(DISTINCT txt) FROM t").as_deref(),
+        Some((distinct + 1).to_string().as_str())
+    );
+    assert_eq!(
+        one(&engine, "SELECT COUNT(*) FROM t WHERE txt = 'switch-0'").as_deref(),
+        Some("2")
+    );
+    assert_eq!(
+        one(
+            &engine,
+            &format!("SELECT COUNT(*) FROM t WHERE txt = '{last_val}'")
+        )
+        .as_deref(),
+        Some("2")
+    );
+    let last = format!("switch-{}", distinct - 1);
+    assert_eq!(
+        one(
+            &engine,
+            &format!("SELECT txt FROM t WHERE n = {}", distinct - 1)
+        )
+        .as_deref(),
+        Some(last.as_str())
+    );
+    drop(engine);
+    let engine = Engine::open(&root).expect("reopen engine");
+    assert_eq!(
+        one(&engine, "SELECT COUNT(*) FROM t").as_deref(),
+        Some((distinct + 4).to_string().as_str())
+    );
+    assert_eq!(
+        one(
+            &engine,
+            "SELECT COUNT(*) FROM t WHERE txt IN ('switch-3', 'nope', '')"
+        )
+        .as_deref(),
+        Some("2")
+    );
+}
+
+#[test]
+fn corrupt_text_ref_record_is_an_error_not_a_null() {
+    // Negative control for round-2 references: a ref whose target
+    // points outside the blob must surface as corruption.
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path().join("db");
+    {
+        let engine = Engine::open(&root).expect("open engine");
+        engine
+            .execute("CREATE TABLE t (ts TIMESTAMP, txt TEXT, n LONG)")
+            .expect("create");
+        let mut tuples = String::new();
+        for i in 0..50i64 {
+            if i > 0 {
+                tuples.push(',');
+            }
+            tuples.push_str(&format!("('2026-12-11 10:00:00', 'refval-{}', {i})", i % 5));
+        }
+        engine
+            .execute(&format!("INSERT INTO t VALUES {tuples}"))
+            .expect("insert");
+    }
+    let blob_path = find_file(&root, "txt~var").expect("blob file");
+    let offsets_path = blob_path.with_file_name("txt");
+    let raw = std::fs::read(&offsets_path).expect("read offsets");
+    let offsets: Vec<u64> = raw
+        .as_chunks::<8>()
+        .0
+        .iter()
+        .map(|c| u64::from_le_bytes(*c))
+        .collect();
+    let mut blob = std::fs::read(&blob_path).expect("read blob");
+    let ref_at = offsets
+        .windows(2)
+        .find(|w| w[1] - w[0] == 9 && blob.get(w[0] as usize) == Some(&0x02u8))
+        .map(|w| w[0] as usize)
+        .expect("a reference record exists");
+    blob[ref_at + 1..ref_at + 5].copy_from_slice(&0x00FF_FFF0u32.to_le_bytes());
+    std::fs::write(&blob_path, &blob).expect("corrupt ref target");
+
+    let engine = Engine::open(&root).expect("reopen engine");
+    let err = engine
+        .execute("SELECT txt FROM t")
+        .expect_err("corrupt ref must error");
+    assert!(
+        format!("{err:?}").contains("Corrupt") || format!("{err}").contains("torn or malformed"),
+        "expected corruption error, got {err:?}"
+    );
+}
+
+#[test]
+fn dense_cache_refreshes_on_append_growth() {
+    // Round 3 (#226) fault test: queries after appends must reflect
+    // the new rows exactly — a stale dense cache built from the
+    // first query would under-count the appended block (or serve
+    // pre-growth ids for old rows whose encodings the writers
+    // rewrote).
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path().join("db");
+    let engine = Engine::open(&root).expect("open engine");
+    engine
+        .execute("CREATE TABLE t (ts TIMESTAMP, txt TEXT, n LONG)")
+        .expect("create");
+    let block = |engine: &Engine, start: i64, distinct_base: i64, count: i64| {
+        let mut tuples = String::new();
+        for i in start..start + count {
+            if i > start {
+                tuples.push(',');
+            }
+            let v = format!("val-{}", distinct_base + (i % 7));
+            tuples.push_str(&format!("('2026-12-11 10:00:00', '{v}', {i})"));
+        }
+        engine
+            .execute(&format!("INSERT INTO t VALUES {tuples}"))
+            .expect("insert block");
+    };
+    block(&engine, 0, 0, 7000);
+    // Force the dense build on the first block.
+    assert_eq!(
+        one(&engine, "SELECT COUNT(*) FROM t WHERE txt = 'val-0'").as_deref(),
+        Some("1000")
+    );
+    block(&engine, 7000, 7, 7000);
+    assert_eq!(
+        one(&engine, "SELECT COUNT(*) FROM t").as_deref(),
+        Some("14000")
+    );
+    assert_eq!(
+        one(&engine, "SELECT COUNT(*) FROM t WHERE txt = 'val-0'").as_deref(),
+        Some("1000"),
+        "old distinct still exact after growth"
+    );
+    assert_eq!(
+        one(&engine, "SELECT COUNT(*) FROM t WHERE txt = 'val-7'").as_deref(),
+        Some("1000"),
+        "new distinct visible after growth"
+    );
+    assert_eq!(
+        one(
+            &engine,
+            "SELECT COUNT(*) FROM t WHERE txt IN ('val-0', 'val-13')"
+        )
+        .as_deref(),
+        Some("2000")
+    );
+    let grouped = text_rows(
+        &engine,
+        "SELECT txt, COUNT(*) FROM t GROUP BY txt ORDER BY txt",
+    );
+    assert_eq!(grouped.len(), 14, "7 old + 7 new distinct: {grouped:?}");
+    drop(engine);
+    let engine = Engine::open(&root).expect("reopen engine");
+    assert_eq!(
+        one(&engine, "SELECT COUNT(*) FROM t WHERE txt LIKE 'val-1%'").as_deref(),
+        Some("5000"),
+        "val-1 + val-10..13 after reopen"
+    );
+}
+
+#[test]
+fn recovery_trim_never_serves_stale_dense() {
+    // Round 3 (#226) fault test: simulate a torn append by cutting
+    // the live offsets+blob back to a whole-row prefix before
+    // reopen. Recovery trims the other columns to the same row
+    // count; queries must then see exactly the surviving prefix —
+    // never the pre-trim counts a stale dense cache would serve.
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path().join("db");
+    {
+        let engine = Engine::open(&root).expect("open engine");
+        engine
+            .execute("CREATE TABLE t (ts TIMESTAMP, txt TEXT, n LONG)")
+            .expect("create");
+        let mut tuples = String::new();
+        for i in 0..7000i64 {
+            if i > 0 {
+                tuples.push(',');
+            }
+            tuples.push_str(&format!("('2026-12-11 10:00:00', 'val-{}', {i})", i % 7));
+        }
+        engine
+            .execute(&format!("INSERT INTO t VALUES {tuples}"))
+            .expect("insert");
+        // Build the dense cache in this engine instance.
+        assert_eq!(
+            one(&engine, "SELECT COUNT(*) FROM t WHERE txt = 'val-0'").as_deref(),
+            Some("1000")
+        );
+    }
+    let blob_path = find_file(&root, "txt~var").expect("blob file");
+    let offsets_path = blob_path.with_file_name("txt");
+    let raw = std::fs::read(&offsets_path).expect("read offsets");
+    let offsets: Vec<u64> = raw
+        .as_chunks::<8>()
+        .0
+        .iter()
+        .map(|c| u64::from_le_bytes(*c))
+        .collect();
+    assert_eq!(offsets.len(), 7001);
+    let keep_rows = 6000usize;
+    let keep_blob = offsets[keep_rows];
+    // Cut offsets to keep_rows+1 entries and blob to the same prefix.
+    std::fs::write(
+        &offsets_path,
+        offsets[..=keep_rows]
+            .iter()
+            .flat_map(|o| o.to_le_bytes())
+            .collect::<Vec<u8>>(),
+    )
+    .expect("truncate offsets");
+    let blob_file = std::fs::OpenOptions::new()
+        .write(true)
+        .open(&blob_path)
+        .expect("open blob");
+    blob_file.set_len(keep_blob).expect("truncate blob");
+    drop(blob_file);
+
+    let engine = Engine::open(&root).expect("reopen after trim");
+    assert_eq!(
+        one(&engine, "SELECT COUNT(*) FROM t").as_deref(),
+        Some("6000"),
+        "trimmed rows are gone, not served from a stale cache"
+    );
+    // First 6000 rows (i = 0..5999, value i%7): residues 0..5 occur
+    // 858 times, residue 6 occurs 857 times.
+    assert_eq!(
+        one(&engine, "SELECT COUNT(*) FROM t WHERE txt = 'val-0'").as_deref(),
+        Some("858")
+    );
+    assert_eq!(
+        one(&engine, "SELECT COUNT(*) FROM t WHERE txt = 'val-6'").as_deref(),
+        Some("857")
+    );
+    let grouped = text_rows(
+        &engine,
+        "SELECT txt, COUNT(*) FROM t GROUP BY txt ORDER BY txt",
+    );
+    assert_eq!(grouped.len(), 7, "all 7 distinct survive the trim");
+    assert_eq!(grouped[0][1].as_deref(), Some("858"));
+}
+
+#[test]
+fn update_overlay_never_serves_base_dense() {
+    // Round 3 (#226) fault test: after an UPDATE overlay is
+    // published, filtered/grouped queries must reflect the patched
+    // values — the base pair's dense ids describe pre-patch rows
+    // and must not be served over the overlay image.
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path().join("db");
+    let engine = Engine::open(&root).expect("open engine");
+    engine
+        .execute("CREATE TABLE t (ts TIMESTAMP, txt TEXT, n LONG)")
+        .expect("create");
+    let mut tuples = String::new();
+    for i in 0..7000i64 {
+        if i > 0 {
+            tuples.push(',');
+        }
+        tuples.push_str(&format!("('2026-12-11 10:00:00', 'val-{}', {i})", i % 7));
+    }
+    engine
+        .execute(&format!("INSERT INTO t VALUES {tuples}"))
+        .expect("insert");
+    // Dense build on the base pair.
+    assert_eq!(
+        one(&engine, "SELECT COUNT(*) FROM t WHERE txt = 'val-0'").as_deref(),
+        Some("1000")
+    );
+    engine
+        .execute("UPDATE t SET txt = 'patched' WHERE n = 0")
+        .expect("patch one row");
+    engine
+        .execute("UPDATE t SET txt = NULL WHERE n = 1")
+        .expect("patch one row to null");
+    assert_eq!(
+        one(&engine, "SELECT COUNT(*) FROM t WHERE txt = 'val-0'").as_deref(),
+        Some("999"),
+        "patched row leaves the old group"
+    );
+    assert_eq!(
+        one(&engine, "SELECT COUNT(*) FROM t WHERE txt = 'patched'").as_deref(),
+        Some("1")
+    );
+    assert_eq!(
+        one(&engine, "SELECT COUNT(*) FROM t WHERE txt IS NULL").as_deref(),
+        Some("1")
+    );
+    let grouped = text_rows(
+        &engine,
+        "SELECT txt, COUNT(*) FROM t WHERE txt = 'patched' GROUP BY txt",
+    );
+    assert_eq!(
+        grouped,
+        vec![vec![Some("patched".to_string()), Some("1".to_string())]]
+    );
+    drop(engine);
+    let engine = Engine::open(&root).expect("reopen engine");
+    assert_eq!(
+        one(&engine, "SELECT COUNT(*) FROM t WHERE txt = 'patched'").as_deref(),
+        Some("1"),
+        "overlay survives reopen with the same answers"
+    );
+}
+
+/// Insert `count` rows starting at `n = start` on one date, values
+/// `val-{i % distinct}` (distinct < 7000 keeps the local dictionary
+/// encoding), returning the expected per-value counts.
+fn seed_dense_block(
+    engine: &Engine,
+    date: &str,
+    start: i64,
+    count: i64,
+    distinct: i64,
+) -> std::collections::HashMap<String, i64> {
+    let mut expected: std::collections::HashMap<String, i64> = Default::default();
+    let mut tuples = String::new();
+    for i in start..start + count {
+        if i > start {
+            tuples.push(',');
+        }
+        let v = format!("val-{}", i % distinct);
+        *expected.entry(v.clone()).or_default() += 1;
+        tuples.push_str(&format!("('{date} 10:00:00', '{v}', {i})"));
+    }
+    engine
+        .execute(&format!("INSERT INTO t VALUES {tuples}"))
+        .expect("seed block");
+    expected
+}
+
+#[test]
+fn vacuum_generation_switch_never_serves_stale_dense() {
+    // Round 4 (#226) fault test: VACUUM publishes a new generation
+    // (tombstoned rows physically removed, rows shift position).
+    // The dense cache of the pre-vacuum generation must never be
+    // served over the new files: eq counts, per-row values at
+    // shifted positions, and GROUP BY must all be exact after.
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path().join("db");
+    let engine = Engine::open(&root).expect("open engine");
+    engine
+        .execute("CREATE TABLE t (ts TIMESTAMP, txt TEXT, n LONG)")
+        .expect("create");
+    let _ = seed_dense_block(&engine, "2026-12-11", 0, 7000, 7);
+    // Force the dense build on the pre-vacuum generation.
+    assert_eq!(
+        one(&engine, "SELECT COUNT(*) FROM t WHERE txt = 'val-0'").as_deref(),
+        Some("1000")
+    );
+    engine
+        .execute("DELETE FROM t WHERE n < 1000")
+        .expect("delete prefix");
+    let mut expected: std::collections::HashMap<String, i64> = Default::default();
+    for i in 1000..7000i64 {
+        *expected.entry(format!("val-{}", i % 7)).or_default() += 1;
+    }
+    engine
+        .execute("VACUUM TABLE t FOR DATE '2026-12-11'")
+        .expect("vacuum");
+    assert_eq!(
+        one(&engine, "SELECT COUNT(*) FROM t").as_deref(),
+        Some("6000"),
+        "post-vacuum row count"
+    );
+    for (v, count) in &expected {
+        assert_eq!(
+            one(
+                &engine,
+                &format!("SELECT COUNT(*) FROM t WHERE txt = '{v}'")
+            )
+            .as_deref(),
+            Some(count.to_string().as_str()),
+            "post-vacuum eq count for {v}"
+        );
+    }
+    // Row positions shifted by 1000 after the vacuum rewrite: a
+    // stale dense id at the old position would mislabel this row.
+    assert_eq!(
+        one(&engine, "SELECT txt FROM t WHERE n = 6999").as_deref(),
+        Some(format!("val-{}", 6999 % 7).as_str())
+    );
+    assert_eq!(
+        one(&engine, "SELECT txt FROM t WHERE n = 1000").as_deref(),
+        Some(format!("val-{}", 1000 % 7).as_str())
+    );
+    let grouped = text_rows(
+        &engine,
+        "SELECT txt, COUNT(*) FROM t GROUP BY txt ORDER BY txt",
+    );
+    assert_eq!(grouped.len(), 7, "post-vacuum groups: {grouped:?}");
+    for row in &grouped {
+        let v = row[0].as_deref().expect("key");
+        assert_eq!(row[1].as_deref(), Some(expected[v].to_string().as_str()));
+    }
+    drop(engine);
+    let engine = Engine::open(&root).expect("reopen engine");
+    assert_eq!(
+        one(&engine, "SELECT COUNT(*) FROM t WHERE txt = 'val-3'").as_deref(),
+        Some(expected["val-3"].to_string().as_str()),
+        "vacuum generation answers survive reopen"
+    );
+}
+
+#[test]
+fn compress_publish_never_serves_stale_dense() {
+    // Round 4 (#226) fault test: COMPRESS publishes a compressed
+    // generation and switches the partition to it. Queries after
+    // the switch must reflect the switch exactly — the raw pair's
+    // dense ids describe the pre-compress files, never the `.cz`
+    // image.
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path().join("db");
+    let engine = Engine::open(&root).expect("open engine");
+    engine
+        .execute("CREATE TABLE t (ts TIMESTAMP, txt TEXT, n LONG)")
+        .expect("create");
+    let expected = seed_dense_block(&engine, "2026-12-11", 0, 7000, 7);
+    assert_eq!(
+        one(&engine, "SELECT COUNT(*) FROM t WHERE txt = 'val-0'").as_deref(),
+        Some("1000"),
+        "dense built on the raw generation"
+    );
+    // COMPRESS refuses the newest open partition: seed a newer
+    // partition so 2026-12-11 is compressable. Its row (n=900001)
+    // is excluded from every assertion below by `n < 100000`.
+    engine
+        .execute("INSERT INTO t VALUES ('2026-12-12 10:00:00', 'val-0', 900001)")
+        .expect("seed newer partition");
+    engine
+        .execute("COMPRESS TABLE t FOR DATE '2026-12-11'")
+        .expect("compress");
+    assert_eq!(
+        one(&engine, "SELECT COUNT(*) FROM t WHERE n < 100000").as_deref(),
+        Some("7000"),
+        "post-compress row count"
+    );
+    for (v, count) in &expected {
+        assert_eq!(
+            one(
+                &engine,
+                &format!("SELECT COUNT(*) FROM t WHERE txt = '{v}' AND n < 100000")
+            )
+            .as_deref(),
+            Some(count.to_string().as_str()),
+            "post-compress eq count for {v}"
+        );
+    }
+    assert_eq!(
+        one(&engine, "SELECT txt FROM t WHERE n = 6999").as_deref(),
+        Some(format!("val-{}", 6999 % 7).as_str())
+    );
+    let grouped = text_rows(
+        &engine,
+        "SELECT txt, COUNT(*) FROM t WHERE n < 100000 GROUP BY txt ORDER BY txt",
+    );
+    assert_eq!(grouped.len(), 7, "post-compress groups: {grouped:?}");
+    for row in &grouped {
+        let v = row[0].as_deref().expect("key");
+        assert_eq!(row[1].as_deref(), Some(expected[v].to_string().as_str()));
+    }
+    drop(engine);
+    let engine = Engine::open(&root).expect("reopen engine");
+    assert_eq!(
+        one(
+            &engine,
+            "SELECT COUNT(*) FROM t WHERE txt IN ('val-1', 'val-5') AND n < 100000"
+        )
+        .as_deref(),
+        Some((expected["val-1"] + expected["val-5"]).to_string().as_str()),
+        "compressed generation answers survive reopen"
+    );
+}
+
+#[test]
+fn tier_move_never_serves_stale_dense() {
+    // Round 4 (#226) fault test: a tier MOVE relocates the
+    // partition directory; the handle must re-resolve under the
+    // new tier (new storage_dir) and never serve dense ids built
+    // under the old path. Move there and back, exact answers
+    // throughout.
+    let dir = tempfile::tempdir().expect("tempdir");
+    let hot = dir.path().join("hot");
+    let warm = dir.path().join("warm");
+    let engine = Engine::open_with_options(
+        &hot,
+        EngineOptions {
+            tiers: vec![("warm".to_string(), warm.clone())],
+            ..Default::default()
+        },
+    )
+    .expect("open tiered engine");
+    engine
+        .execute("CREATE TABLE t (ts TIMESTAMP, txt TEXT, n LONG)")
+        .expect("create");
+    let expected = seed_dense_block(&engine, "2026-12-11", 0, 7000, 7);
+    assert_eq!(
+        one(&engine, "SELECT COUNT(*) FROM t WHERE txt = 'val-0'").as_deref(),
+        Some("1000"),
+        "dense built under the hot tier"
+    );
+    let check_all =
+        |engine: &Engine, expected: &std::collections::HashMap<String, i64>, where_: &str| {
+            assert_eq!(
+                one(engine, "SELECT COUNT(*) FROM t").as_deref(),
+                Some("7000"),
+                "{where_} row count"
+            );
+            for (v, count) in expected {
+                assert_eq!(
+                    one(engine, &format!("SELECT COUNT(*) FROM t WHERE txt = '{v}'")).as_deref(),
+                    Some(count.to_string().as_str()),
+                    "{where_} eq count for {v}"
+                );
+            }
+            assert_eq!(
+                one(engine, "SELECT txt FROM t WHERE n = 4242").as_deref(),
+                Some(format!("val-{}", 4242 % 7).as_str()),
+                "{where_} row value"
+            );
+            let grouped = text_rows(
+                engine,
+                "SELECT txt, COUNT(*) FROM t GROUP BY txt ORDER BY txt",
+            );
+            assert_eq!(grouped.len(), 7, "{where_} groups: {grouped:?}");
+        };
+    engine
+        .execute("MOVE PARTITION '2026-12-11' TO TIER warm")
+        .expect("move to warm");
+    check_all(&engine, &expected, "in warm tier");
+    engine
+        .execute("MOVE PARTITION '2026-12-11' TO TIER hot")
+        .expect("move back to hot");
+    check_all(&engine, &expected, "back in hot tier");
+}
+
+#[test]
+fn order_by_and_group_by_merge_across_partitions_by_string() {
+    // Round 4 (#226): two partitions (two dates) holding the same
+    // distinct strings must merge by string — ORDER BY over the
+    // union is exactly the string-sorted order (NULL last), and
+    // GROUP BY folds both partitions' groups into one per string.
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path().join("db");
+    let engine = Engine::open(&root).expect("open engine");
+    engine
+        .execute("CREATE TABLE t (ts TIMESTAMP, txt TEXT, n LONG)")
+        .expect("create");
+    // (txt, n) rows across both partitions; n is globally unique
+    // so the expected order is fully determined.
+    let mut all: Vec<(Option<String>, i64)> = Vec::new();
+    for (date, base) in [("2026-12-11", 0i64), ("2026-12-12", 100_000i64)] {
+        let mut tuples = String::new();
+        for i in 0..3000i64 {
+            let n = base + i;
+            let v: Option<String> = if i % 997 == 0 {
+                None
+            } else if i % 991 == 0 {
+                Some(String::new())
+            } else {
+                Some(format!("val-{:03}", i % 50))
+            };
+            if i > 0 {
+                tuples.push(',');
+            }
+            let lit = v.as_ref().map_or("NULL".to_string(), |s| format!("'{s}'"));
+            tuples.push_str(&format!("('{date} 10:00:00', {lit}, {n})"));
+            all.push((v, n));
+        }
+        engine
+            .execute(&format!("INSERT INTO t VALUES {tuples}"))
+            .expect("seed partition");
+    }
+    // GROUP BY: one group per distinct string across partitions.
+    let mut counts: std::collections::HashMap<Option<String>, i64> = Default::default();
+    for (v, _) in &all {
+        *counts.entry(v.clone()).or_default() += 1;
+    }
+    let grouped = text_rows(
+        &engine,
+        "SELECT txt, COUNT(*) FROM t GROUP BY txt ORDER BY txt",
+    );
+    assert_eq!(
+        grouped.len(),
+        counts.len(),
+        "one group per distinct across partitions: {grouped:?}"
+    );
+    for row in &grouped {
+        let key = row[0].clone();
+        assert_eq!(
+            row[1].as_deref(),
+            Some(counts[&key].to_string().as_str()),
+            "group count for {key:?}"
+        );
+    }
+    // ORDER BY txt, n: full expected order (NULL last, then txt, n).
+    let mut expected = all.clone();
+    expected.sort_by(|a, b| match (&a.0, &b.0) {
+        (None, None) => a.1.cmp(&b.1),
+        (None, Some(_)) => std::cmp::Ordering::Greater,
+        (Some(_), None) => std::cmp::Ordering::Less,
+        (Some(x), Some(y)) => x.cmp(y).then(a.1.cmp(&b.1)),
+    });
+    let got = text_rows(&engine, "SELECT txt, n FROM t ORDER BY txt, n");
+    assert_eq!(got.len(), expected.len(), "order by row count");
+    for (row, (txt, n)) in got.iter().zip(&expected) {
+        assert_eq!(&row[0], txt, "order by txt at n={n}");
+        assert_eq!(
+            row[1].as_deref(),
+            Some(n.to_string().as_str()),
+            "order by n"
+        );
+    }
+    // DESC + LIMIT (top-k path): engine default puts NULLs first
+    // in DESC; n ascending within equal txt.
+    let desc = text_rows(&engine, "SELECT txt, n FROM t ORDER BY txt DESC, n LIMIT 3");
+    let mut tail: Vec<_> = all.iter().collect();
+    tail.sort_by(|a, b| match (&a.0, &b.0) {
+        (None, None) => a.1.cmp(&b.1),
+        (None, Some(_)) => std::cmp::Ordering::Less,
+        (Some(_), None) => std::cmp::Ordering::Greater,
+        (Some(x), Some(y)) => y.cmp(x).then(a.1.cmp(&b.1)),
+    });
+    let tail: Vec<_> = tail.into_iter().take(3).collect();
+    assert_eq!(desc.len(), 3);
+    for (row, (txt, n)) in desc.iter().zip(&tail) {
+        assert_eq!(&row[0], txt);
+        assert_eq!(row[1].as_deref(), Some(n.to_string().as_str()));
+    }
+}
