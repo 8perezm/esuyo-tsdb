@@ -551,6 +551,15 @@ pub(crate) fn parse_copy_spec(sql: &str) -> Result<CopySpec, CopySpecError> {
         if !escape_set {
             spec.escape = Some(spec.quote);
         }
+        // PostgreSQL rejects a CSV quote character equal to the
+        // delimiter (22023, "COPY delimiter and quote must be
+        // different") in both directions; oracle-probed on PG 18.7.
+        if spec.delimiter.as_bytes() == [spec.quote] {
+            return Err(spec_err(
+                "22023",
+                "COPY delimiter and quote must be different",
+            ));
+        }
     }
     if spec.format == CopyFormat::Binary && spec.header {
         return Err(spec_err("42601", "HEADER is not supported for binary COPY"));
@@ -3104,14 +3113,7 @@ pub(crate) fn encode_copy_out(
         }
         CopyFormat::Text | CopyFormat::Csv => {
             if spec.header {
-                let names: Vec<String> = defs.iter().map(|d| d.name.clone()).collect();
-                let mut line = String::new();
-                encode_text_row(
-                    spec,
-                    &names.iter().map(|n| Some(n.clone())).collect::<Vec<_>>(),
-                    &mut line,
-                );
-                prefix.extend_from_slice(line.as_bytes());
+                prefix.extend_from_slice(encode_header_line(spec, defs).as_bytes());
             }
         }
     }
@@ -3291,6 +3293,48 @@ fn encode_csv_row_rs(spec: &CopySpec, rs: &crate::ResultSet, row_idx: usize, out
     encode_csv_row_rs_precision(spec, rs, row_idx, out, 6);
 }
 
+/// Write one CSV field exactly as PostgreSQL 18.7 does (oracle-probed):
+/// quoting is needed for an empty value only when the NULL string is
+/// empty, for a value equal to a non-empty NULL string, and for values
+/// containing the delimiter, the quote character, LF or CR. Inside a
+/// quoted field every quote character AND every escape character is
+/// prefixed with the escape character — so with a distinct ESCAPE the
+/// quote is escaped (`\'`), never doubled, an escape char before an
+/// ordinary char is doubled (`\\`), and when ESCAPE == QUOTE (the
+/// default) this degenerates to the familiar quote doubling.
+#[inline]
+fn encode_csv_field(spec: &CopySpec, text: &str, delim: char, out: &mut String) {
+    let quote = spec.quote as char;
+    let escape = spec.escape.unwrap_or(spec.quote) as char;
+    let needs_quote = (text.is_empty() && spec.null_str.is_empty())
+        || (!spec.null_str.is_empty() && text == spec.null_str)
+        || text.contains(delim)
+        || text.contains(quote)
+        || text.contains('\n')
+        || text.contains('\r');
+    if !needs_quote {
+        out.push_str(text);
+        return;
+    }
+    out.push(quote);
+    if escape == quote {
+        for c in text.chars() {
+            if c == quote {
+                out.push(quote);
+            }
+            out.push(c);
+        }
+    } else {
+        for c in text.chars() {
+            if c == quote || c == escape {
+                out.push(escape);
+            }
+            out.push(c);
+        }
+    }
+    out.push(quote);
+}
+
 fn encode_csv_row_rs_precision(
     spec: &CopySpec,
     rs: &crate::ResultSet,
@@ -3299,34 +3343,13 @@ fn encode_csv_row_rs_precision(
     digits: usize,
 ) {
     let delim = spec.delimiter.chars().next().unwrap_or(',');
-    let quote = spec.quote as char;
     for (i, col) in rs.columns.iter().enumerate() {
         if i > 0 {
             out.push(delim);
         }
         match cell_text_rs_precision(col, row_idx, digits) {
             None => out.push_str(&spec.null_str),
-            Some(text) => {
-                let text: &str = &text;
-                let needs_quote = text.is_empty()
-                    || text.contains(delim)
-                    || text.contains(quote)
-                    || text.contains('\n')
-                    || text.contains('\r')
-                    || (!spec.null_str.is_empty() && text == spec.null_str);
-                if needs_quote {
-                    out.push(quote);
-                    for c in text.chars() {
-                        if c == quote {
-                            out.push(quote);
-                        }
-                        out.push(c);
-                    }
-                    out.push(quote);
-                } else {
-                    out.push_str(text);
-                }
-            }
+            Some(text) => encode_csv_field(spec, &text, delim, out),
         }
     }
     out.push('\n');
@@ -3562,14 +3585,7 @@ pub(crate) fn encode_copy_out_rs_precision(
         }
         CopyFormat::Text | CopyFormat::Csv => {
             if spec.header {
-                let names: Vec<String> = defs.iter().map(|d| d.name.clone()).collect();
-                let mut line = String::new();
-                encode_text_row(
-                    spec,
-                    &names.iter().map(|n| Some(n.clone())).collect::<Vec<_>>(),
-                    &mut line,
-                );
-                prefix.extend_from_slice(line.as_bytes());
+                prefix.extend_from_slice(encode_header_line(spec, defs).as_bytes());
             }
         }
     }
@@ -3644,14 +3660,7 @@ pub(crate) fn copy_out_initial_prefix(spec: &CopySpec, defs: &[ColumnDef]) -> Ve
         }
         CopyFormat::Text | CopyFormat::Csv => {
             if spec.header {
-                let names: Vec<String> = defs.iter().map(|d| d.name.clone()).collect();
-                let mut line = String::new();
-                encode_text_row(
-                    spec,
-                    &names.iter().map(|n| Some(n.clone())).collect::<Vec<_>>(),
-                    &mut line,
-                );
-                prefix.extend_from_slice(line.as_bytes());
+                prefix.extend_from_slice(encode_header_line(spec, defs).as_bytes());
             }
         }
     }
@@ -3730,6 +3739,32 @@ pub(crate) fn encode_copy_out_stream_chunk_precision(
     Ok(chunks)
 }
 
+/// The COPY header line. PostgreSQL encodes header names with the
+/// same format as data rows (CSV names are CSV-quoted/escaped,
+/// oracle-probed: a column named `a,b` dumps as `"a,b"` under CSV),
+/// so the CSV header never goes through the text escaper.
+fn encode_header_line(spec: &CopySpec, defs: &[ColumnDef]) -> String {
+    let mut line = String::new();
+    if spec.format == CopyFormat::Csv {
+        let delim = spec.delimiter.chars().next().unwrap_or(',');
+        for (i, def) in defs.iter().enumerate() {
+            if i > 0 {
+                line.push(delim);
+            }
+            encode_csv_field(spec, &def.name, delim, &mut line);
+        }
+        line.push('\n');
+    } else {
+        let names: Vec<String> = defs.iter().map(|d| d.name.clone()).collect();
+        encode_text_row(
+            spec,
+            &names.iter().map(|n| Some(n.clone())).collect::<Vec<_>>(),
+            &mut line,
+        );
+    }
+    line
+}
+
 fn encode_text_row(spec: &CopySpec, fields: &[Option<String>], out: &mut String) {
     let delim = spec.delimiter.chars().next().unwrap_or('\t');
     for (i, field) in fields.iter().enumerate() {
@@ -3747,33 +3782,13 @@ fn encode_text_row(spec: &CopySpec, fields: &[Option<String>], out: &mut String)
 #[allow(dead_code)] // only called by `encode_copy_out` (reference/tests)
 fn encode_csv_row(spec: &CopySpec, row: &[Value], out: &mut String) {
     let delim = spec.delimiter.chars().next().unwrap_or(',');
-    let quote = spec.quote as char;
     for (i, value) in row.iter().enumerate() {
         if i > 0 {
             out.push(delim);
         }
         match value.to_text() {
             None => out.push_str(&spec.null_str),
-            Some(text) => {
-                let needs_quote = text.is_empty()
-                    || text.contains(delim)
-                    || text.contains(quote)
-                    || text.contains('\n')
-                    || text.contains('\r')
-                    || (!spec.null_str.is_empty() && text == spec.null_str);
-                if needs_quote {
-                    out.push(quote);
-                    for c in text.chars() {
-                        if c == quote {
-                            out.push(quote);
-                        }
-                        out.push(c);
-                    }
-                    out.push(quote);
-                } else {
-                    out.push_str(&text);
-                }
-            }
+            Some(text) => encode_csv_field(spec, &text, delim, out),
         }
     }
     out.push('\n');
@@ -4504,6 +4519,191 @@ mod tests {
                 Some("a\\qb".to_string()),
             ]
         );
+    }
+
+    /// CSV COPY TO encoder, byte-exact against PostgreSQL 18.7
+    /// (oracle-probed): with ESCAPE != QUOTE, both the quote char and
+    /// the escape char are prefixed with ESCAPE inside a quoted field
+    /// (`a'b,c` -> `'a\'b,c'`, `a\b,c` -> `'a\\b,c'`); with the default
+    /// ESCAPE == QUOTE this is quote doubling. An empty value is
+    /// quoted only when the NULL string is empty (with `NULL '<N>'`
+    /// it dumps as a bare empty field), and a value equal to the
+    /// NULL string is quoted. Spaces never trigger quoting, and a
+    /// lone escape char never triggers quoting either.
+    #[test]
+    fn csv_encoder_escape_rules_match_postgres() {
+        let cases: &[(&str, Option<&str>, &str)] = &[
+            // QUOTE ''', ESCAPE '\', NULL '<N>'
+            (
+                "COPY t TO STDOUT WITH (FORMAT csv, QUOTE '''', ESCAPE '\\', NULL '<N>')",
+                Some("a'b,c"),
+                "'a\\'b,c'\n",
+            ),
+            (
+                "COPY t TO STDOUT WITH (FORMAT csv, QUOTE '''', ESCAPE '\\', NULL '<N>')",
+                Some("a\\b,c"),
+                "'a\\\\b,c'\n",
+            ),
+            (
+                "COPY t TO STDOUT WITH (FORMAT csv, QUOTE '''', ESCAPE '\\', NULL '<N>')",
+                Some("a\\'b"),
+                "'a\\\\\\'b'\n",
+            ),
+            (
+                "COPY t TO STDOUT WITH (FORMAT csv, QUOTE '''', ESCAPE '\\', NULL '<N>')",
+                Some(""),
+                "\n",
+            ),
+            (
+                "COPY t TO STDOUT WITH (FORMAT csv, QUOTE '''', ESCAPE '\\', NULL '<N>')",
+                Some("<N>"),
+                "'<N>'\n",
+            ),
+            (
+                "COPY t TO STDOUT WITH (FORMAT csv, QUOTE '''', ESCAPE '\\', NULL '<N>')",
+                None,
+                "<N>\n",
+            ),
+            (
+                "COPY t TO STDOUT WITH (FORMAT csv, QUOTE '''', ESCAPE '\\', NULL '<N>')",
+                Some("a\\qb"),
+                "a\\qb\n",
+            ),
+            (
+                "COPY t TO STDOUT WITH (FORMAT csv, QUOTE '''', ESCAPE '\\', NULL '<N>')",
+                Some("a\nb"),
+                "'a\nb'\n",
+            ),
+            (
+                "COPY t TO STDOUT WITH (FORMAT csv, QUOTE '''', ESCAPE '\\', NULL '<N>')",
+                Some("  pad  "),
+                "  pad  \n",
+            ),
+            // ESCAPE '!' with QUOTE '''': the bang escapes both.
+            (
+                "COPY t TO STDOUT WITH (FORMAT csv, QUOTE '''', ESCAPE '!')",
+                Some("a!'b"),
+                "'a!!!'b'\n",
+            ),
+            (
+                "COPY t TO STDOUT WITH (FORMAT csv, QUOTE '''', ESCAPE '!')",
+                Some("a'b"),
+                "'a!'b'\n",
+            ),
+            (
+                "COPY t TO STDOUT WITH (FORMAT csv, QUOTE '''', ESCAPE '!')",
+                Some("a!b"),
+                "a!b\n",
+            ),
+            // QUOTE '%', ESCAPE '\'.
+            (
+                "COPY t TO STDOUT WITH (FORMAT csv, QUOTE '%', ESCAPE '\\')",
+                Some("a%b"),
+                "%a\\%b%\n",
+            ),
+            (
+                "COPY t TO STDOUT WITH (FORMAT csv, QUOTE '%', ESCAPE '\\')",
+                Some("a\\b,c"),
+                "%a\\\\b,c%\n",
+            ),
+            // Defaults: ESCAPE == QUOTE == '"', NULL ''.
+            (
+                "COPY t TO STDOUT WITH (FORMAT csv)",
+                Some("a\"b"),
+                "\"a\"\"b\"\n",
+            ),
+            ("COPY t TO STDOUT WITH (FORMAT csv)", Some(""), "\"\"\n"),
+            ("COPY t TO STDOUT WITH (FORMAT csv)", Some("\\\\"), "\\\\\n"),
+            ("COPY t TO STDOUT WITH (FORMAT csv)", None, "\n"),
+            // QUOTE '''' only: escape defaults to \'', so it doubles.
+            (
+                "COPY t TO STDOUT WITH (FORMAT csv, QUOTE '''')",
+                Some("a'b"),
+                "'a''b'\n",
+            ),
+            (
+                "COPY t TO STDOUT WITH (FORMAT csv, QUOTE '''')",
+                Some("a\\'b"),
+                "'a\\''b'\n",
+            ),
+        ];
+        for (sql, value, expected) in cases {
+            let spec = parse_copy_spec(sql).unwrap_or_else(|e| panic!("{sql}: {}", e.message));
+            let row = [match value {
+                Some(v) => Value::Text((*v).to_string()),
+                None => Value::Null,
+            }];
+            let mut out = String::new();
+            encode_csv_row(&spec, &row, &mut out);
+            assert_eq!(out, *expected, "sql={sql} value={value:?}");
+        }
+        // CSV delimiter equal to the quote char is rejected (22023).
+        for sql in [
+            "COPY t TO STDOUT WITH (FORMAT csv, DELIMITER '\"')",
+            "COPY t TO STDOUT WITH (FORMAT csv, QUOTE ',', ESCAPE '\\')",
+            "COPY t FROM STDIN WITH (FORMAT csv, DELIMITER ';', QUOTE ';')",
+        ] {
+            let err = parse_copy_spec(sql).expect_err("quote == delimiter must be rejected");
+            assert_eq!(err.code, "22023", "{sql}: {err:?}");
+        }
+    }
+
+    /// The encoder's distinct-escape output above must read back
+    /// through our own decoder to the original values (the decoder
+    /// was already PG-correct; this pins both directions together),
+    /// including an escape char immediately before the quote char.
+    #[test]
+    fn csv_escape_encoder_output_round_trips_through_decoder() {
+        let engine = fuzz_engine();
+        let mut state = make_state(
+            engine.clone(),
+            "COPY fuzz_t FROM STDIN WITH (FORMAT csv, QUOTE '''', ESCAPE '\\', NULL '<N>')",
+            100,
+        );
+        state.feed(
+            &engine,
+            b"2026-12-11 10:00:00,'a\\\\\\'b',1.5,3\n2026-12-11 10:00:01,'a\\\\b,c',1.5,3\n2026-12-11 10:00:02,,1.5,3\n2026-12-11 10:00:03,'<N>',1.5,3\n2026-12-11 10:00:04,<N>,1.5,3\n",
+        );
+        assert_eq!(state.finish(&engine), 5);
+        assert!(state.error.is_none(), "{:?}", state.error);
+        let rows = text_rows(&engine, "SELECT sym FROM fuzz_t ORDER BY ts");
+        let syms: Vec<Option<String>> = rows.iter().map(|r| r[0].clone()).collect();
+        assert_eq!(
+            syms,
+            vec![
+                Some("a\\'b".to_string()),
+                Some("a\\b,c".to_string()),
+                Some(String::new()),
+                Some("<N>".to_string()),
+                None,
+            ]
+        );
+    }
+
+    /// PostgreSQL encodes the COPY header line with the row format:
+    /// under CSV a column named `a,b` dumps as `"a,b"` and a name
+    /// containing the quote char is escaped, never text-escaped.
+    #[test]
+    fn csv_header_line_uses_csv_encoding() {
+        let mk = |name: &str| ColumnDef {
+            name: name.to_string(),
+            ty: ColumnType::Symbol,
+            id: 0,
+            default: None,
+            typmod: -1,
+        };
+        let defs = vec![mk("a,b"), mk("c'd"), mk("plain")];
+        let spec = parse_copy_spec(
+            "COPY t TO STDOUT WITH (FORMAT csv, HEADER true, QUOTE '''', ESCAPE '\\')",
+        )
+        .expect("spec");
+        assert_eq!(encode_header_line(&spec, &defs), "'a,b','c\\'d',plain\n");
+        let spec =
+            parse_copy_spec("COPY t TO STDOUT WITH (FORMAT csv, HEADER true)").expect("spec");
+        assert_eq!(encode_header_line(&spec, &defs), "\"a,b\",c'd,plain\n");
+        let spec =
+            parse_copy_spec("COPY t TO STDOUT WITH (FORMAT text, HEADER true)").expect("spec");
+        assert_eq!(encode_header_line(&spec, &defs), "a,b\tc'd\tplain\n");
     }
 
     /// Structural COPY errors are 22P04 in PostgreSQL (missing data,
