@@ -80,6 +80,7 @@ backup behaviour see [SAFE-USE.md](SAFE-USE.md) and
 ## What works cleanly
 
 Unsorted timestamps load correctly into daily partitions; BOM
-(`utf-8-sig`), CRLF, quoted commas, doubled quotes and `HEADER true` all
-work; the explicit-column-list COPY form is reliable; and COPY is genuinely
-atomic — a bad row leaves zero rows loaded.
+(`utf-8-sig`), CRLF, quoted commas, quotes escaped with `ESCAPE`
+(doubled only when `ESCAPE` equals `QUOTE`, the default) and
+`HEADER true` all work; the explicit-column-list COPY form is
+reliable; and COPY is genuinely atomic — a bad row leaves zero rows loaded.

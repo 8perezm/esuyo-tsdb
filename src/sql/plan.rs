@@ -3928,6 +3928,7 @@ pub(crate) const BUILTIN_FUNCTION_NAMES: &[&str] = &[
     "tableoid",
     "tan",
     "time_bucket",
+    "timestamp_floor",
     "timeofday",
     "timezone",
     "to_char",
@@ -4177,6 +4178,7 @@ fn is_builtin_function_name(name: &str) -> bool {
             | "tableoid"
             | "tan"
             | "time_bucket"
+            | "timestamp_floor"
             | "timeofday"
             | "to_char"
             | "to_date"
@@ -18537,7 +18539,7 @@ impl<'a> ExprPlanner<'a> {
                 }
                 SqlType::Date
             }
-            "time_bucket" => {
+            "time_bucket" | "timestamp_floor" => {
                 arity((2, 2))?;
                 if !is_textish(arg_tys[0]) {
                     return type_error("time_bucket interval must be text");
