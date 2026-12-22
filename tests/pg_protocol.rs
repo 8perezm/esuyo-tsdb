@@ -2282,17 +2282,22 @@ async fn connection_limit_returns_53300() {
         "{fields:?}"
     );
 
-    // After one held connection goes away, new connections succeed again.
+    // After one held connection goes away, new connections succeed
+    // again. Poll on the state with a 30s anti-hang deadline
+    // (#244b; was a fixed 40-try budget that a loaded host could
+    // exhaust before the server noticed the drop).
     drop(held1);
-    let mut ok = false;
-    for _ in 0..40 {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
         if connect(addr, "esuyo", None).await.is_ok() {
-            ok = true;
             break;
         }
+        assert!(
+            Instant::now() < deadline,
+            "server should accept again after a slot frees"
+        );
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
-    assert!(ok, "server should accept again after a slot frees");
     drop(held2);
     handle.shutdown().await;
 }
@@ -2306,26 +2311,35 @@ async fn idle_timeout_closes_connection() {
     let addr = handle.local_addr();
 
     let (mut stream, _msgs) = raw_connect(addr, "esuyo").await;
-    tokio::time::sleep(Duration::from_millis(1600)).await;
-    // The server should have closed the idle connection: a query gets no
-    // ReadyForQuery back (EOF / reset instead).
-    let _ = stream.write_all(&frame(b'Q', &cstr("SELECT 1"))).await;
-    let mut got_ready = false;
-    for _ in 0..10 {
+    // Poll for the effect (#244b) instead of sleeping a fixed
+    // 1600ms past the 1s idle timeout: read with short timeouts
+    // until the server closes the idle connection (EOF), with a
+    // 30s anti-hang deadline. Any backend message before EOF means
+    // the connection is still being served — a failure.
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let mut closed = false;
+    while Instant::now() < deadline {
         match tokio::time::timeout(Duration::from_millis(300), read_backend_msg(&mut stream)).await
         {
-            Ok(Some((kind, _))) => {
-                if kind == b'Z' {
-                    got_ready = true;
-                    break;
-                }
+            Ok(None) => {
+                closed = true;
+                break;
             }
-            _ => break,
+            Ok(Some((kind, _))) => {
+                panic!(
+                    "idle connection still served (backend message kind {}) \
+                     instead of being closed by the server",
+                    kind as char
+                );
+            }
+            Err(_) => {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
         }
     }
     assert!(
-        !got_ready,
-        "idle connection should have been closed by the server"
+        closed,
+        "idle connection should have been closed by the server within 30s"
     );
     handle.shutdown().await;
 }

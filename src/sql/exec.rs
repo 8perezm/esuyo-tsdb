@@ -3387,12 +3387,19 @@ static QUERY_PAUSE_REACHED: std::sync::atomic::AtomicBool =
 #[cfg(any(test, feature = "fault-inject"))]
 static QUERY_PAUSE_RELEASE: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
+/// Engine-identity filter for the unkeyed arm (0 = any engine):
+/// `arm_query_pause_next_for_engine` parks only statements running
+/// on that engine, so parallel tests driving other engines in the
+/// same process can never consume the arm.
+#[cfg(any(test, feature = "fault-inject"))]
+static QUERY_PAUSE_ENGINE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 #[cfg(any(test, feature = "fault-inject"))]
 #[allow(dead_code)] // test/fault-inject API: used by the pause tests
 pub fn arm_query_pause_for_token(token: &CancelToken) {
     QUERY_PAUSE_RELEASE.store(false, std::sync::atomic::Ordering::SeqCst);
     QUERY_PAUSE_REACHED.store(false, std::sync::atomic::Ordering::SeqCst);
+    QUERY_PAUSE_ENGINE.store(0, std::sync::atomic::Ordering::SeqCst);
     QUERY_PAUSE_TOKEN.store(
         token as *const CancelToken as usize,
         std::sync::atomic::Ordering::SeqCst,
@@ -3411,12 +3418,58 @@ pub fn release_query_pause() {
     QUERY_PAUSE_RELEASE.store(true, std::sync::atomic::Ordering::SeqCst);
 }
 
+/// Sentinel arm value for [`arm_query_pause_next`]: park the next
+/// statement that reaches `execute_query`, whatever token it carries
+/// (wire tests cannot know the server-side token in advance).
 #[cfg(any(test, feature = "fault-inject"))]
-fn query_pause_at_select_start(cancel: Option<&CancelToken>) {
-    let Some(tok) = cancel else { return };
+const QUERY_PAUSE_NEXT: usize = usize::MAX;
+
+/// Arm the query pause for the *next* statement reaching
+/// `execute_query`, regardless of its cancel token. Used by wire
+/// tests (in-process server) to observe "statement in flight" as
+/// state instead of sleeping a fixed delay before sending a
+/// CancelRequest. One-shot, like the token-keyed arm.
+#[cfg(any(test, feature = "fault-inject"))]
+#[allow(dead_code)] // test/fault-inject API: used by the pause tests
+pub fn arm_query_pause_next() {
+    QUERY_PAUSE_RELEASE.store(false, std::sync::atomic::Ordering::SeqCst);
+    QUERY_PAUSE_REACHED.store(false, std::sync::atomic::Ordering::SeqCst);
+    QUERY_PAUSE_ENGINE.store(0, std::sync::atomic::Ordering::SeqCst);
+    QUERY_PAUSE_TOKEN.store(QUERY_PAUSE_NEXT, std::sync::atomic::Ordering::SeqCst);
+}
+
+/// Like [`arm_query_pause_next`], but only statements executing on
+/// `engine` consume the arm. For tests running several engines in
+/// one process (gateway clusters), where must-not-park statements
+/// on sibling engines are the common case.
+#[cfg(any(test, feature = "fault-inject"))]
+#[allow(dead_code)] // test/fault-inject API: used by the pause tests
+pub fn arm_query_pause_next_for_engine(engine: &crate::Engine) {
+    QUERY_PAUSE_RELEASE.store(false, std::sync::atomic::Ordering::SeqCst);
+    QUERY_PAUSE_REACHED.store(false, std::sync::atomic::Ordering::SeqCst);
+    QUERY_PAUSE_ENGINE.store(
+        engine as *const crate::Engine as usize,
+        std::sync::atomic::Ordering::SeqCst,
+    );
+    QUERY_PAUSE_TOKEN.store(QUERY_PAUSE_NEXT, std::sync::atomic::Ordering::SeqCst);
+}
+
+#[cfg(any(test, feature = "fault-inject"))]
+pub(crate) fn query_pause_at_select_start(cancel: Option<&CancelToken>, engine_ptr: usize) {
     let armed_for = QUERY_PAUSE_TOKEN.load(std::sync::atomic::Ordering::SeqCst);
-    if armed_for == 0 || armed_for != tok as *const CancelToken as usize {
-        return; // armed for another statement (or nobody); leave the arm
+    if armed_for == 0 {
+        return;
+    }
+    if armed_for == QUERY_PAUSE_NEXT {
+        let armed_engine = QUERY_PAUSE_ENGINE.load(std::sync::atomic::Ordering::SeqCst);
+        if armed_engine != 0 && armed_engine != engine_ptr {
+            return; // armed for another engine; leave the arm
+        }
+    } else {
+        let Some(tok) = cancel else { return };
+        if armed_for != tok as *const CancelToken as usize {
+            return; // armed for another statement; leave the arm
+        }
     }
     if QUERY_PAUSE_TOKEN.swap(0, std::sync::atomic::Ordering::SeqCst) != armed_for {
         return;
@@ -3424,7 +3477,7 @@ fn query_pause_at_select_start(cancel: Option<&CancelToken>) {
     QUERY_PAUSE_REACHED.store(true, std::sync::atomic::Ordering::SeqCst);
     let started = std::time::Instant::now();
     while !QUERY_PAUSE_RELEASE.load(std::sync::atomic::Ordering::SeqCst) {
-        if check_token(cancel).is_err() {
+        if cancel.is_some_and(|_| check_token(cancel).is_err()) {
             break;
         }
         if started.elapsed() > std::time::Duration::from_secs(60) {
@@ -3436,7 +3489,7 @@ fn query_pause_at_select_start(cancel: Option<&CancelToken>) {
 }
 
 #[cfg(not(any(test, feature = "fault-inject")))]
-fn query_pause_at_select_start(_cancel: Option<&CancelToken>) {}
+pub(crate) fn query_pause_at_select_start(_cancel: Option<&CancelToken>, _engine_ptr: usize) {}
 
 /// Test/fault-inject pause hook (design §11): when armed, the
 /// DELETE scan pauses deterministically right after its statement
@@ -33249,7 +33302,10 @@ pub fn execute_query(
     // for cancel tests, common to every SELECT family (window and
     // ASOF dispatch around `execute_select`, so the pause cannot
     // live there); a no-op in normal builds.
-    query_pause_at_select_start(stats.cancel_token());
+    query_pause_at_select_start(
+        stats.cancel_token(),
+        engine as *const crate::Engine as usize,
+    );
     match plan {
         QueryPlan::Select(sel) => {
             // Safety backstop: DISTINCT ON and ROLLUP/CUBE/GROUPING

@@ -5968,6 +5968,59 @@ where
 /// A cancel against a *registered* token (including an active
 /// COPY IN, whose cycle bookkeeping ends early) always cancels
 /// that token regardless of `in_flight`.
+/// Fault-inject sync counters for wire cancel tests (#244b): let a
+/// test poll for "the watcher has processed this CancelRequest"
+/// (ignored while idle / latched inside a cycle) and "the watcher
+/// idle-exited" as state, instead of sleeping a fixed delay and
+/// hoping the watcher task was scheduled in between.
+#[cfg(any(test, feature = "fault-inject"))]
+static CANCEL_IDLE_IGNORED: AtomicU64 = AtomicU64::new(0);
+#[cfg(any(test, feature = "fault-inject"))]
+static CANCEL_CYCLE_LATCHED: AtomicU64 = AtomicU64::new(0);
+#[cfg(any(test, feature = "fault-inject"))]
+static CANCEL_WATCHER_IDLE_EXITS: AtomicU64 = AtomicU64::new(0);
+
+#[cfg(any(test, feature = "fault-inject"))]
+#[allow(dead_code)] // test/fault-inject API: used by wire cancel tests
+fn note_cancel_idle_ignored() {
+    CANCEL_IDLE_IGNORED.fetch_add(1, Ordering::SeqCst);
+}
+#[cfg(not(any(test, feature = "fault-inject")))]
+fn note_cancel_idle_ignored() {}
+#[cfg(any(test, feature = "fault-inject"))]
+#[allow(dead_code)]
+fn note_cancel_cycle_latched() {
+    CANCEL_CYCLE_LATCHED.fetch_add(1, Ordering::SeqCst);
+}
+#[cfg(not(any(test, feature = "fault-inject")))]
+fn note_cancel_cycle_latched() {}
+#[cfg(any(test, feature = "fault-inject"))]
+#[allow(dead_code)]
+fn note_cancel_watcher_idle_exit() {
+    CANCEL_WATCHER_IDLE_EXITS.fetch_add(1, Ordering::SeqCst);
+}
+#[cfg(not(any(test, feature = "fault-inject")))]
+fn note_cancel_watcher_idle_exit() {}
+
+/// Number of CancelRequests the watcher ignored because no cycle
+/// was in flight (fault-inject builds only).
+#[cfg(any(test, feature = "fault-inject"))]
+pub fn cancel_idle_ignored_count() -> u64 {
+    CANCEL_IDLE_IGNORED.load(Ordering::SeqCst)
+}
+/// Number of CancelRequests latched inside a protocol cycle but
+/// before a statement armed a token (fault-inject builds only).
+#[cfg(any(test, feature = "fault-inject"))]
+pub fn cancel_cycle_latched_count() -> u64 {
+    CANCEL_CYCLE_LATCHED.load(Ordering::SeqCst)
+}
+/// Number of cancel watchers that exited on the idle window
+/// (fault-inject builds only).
+#[cfg(any(test, feature = "fault-inject"))]
+pub fn cancel_watcher_idle_exit_count() -> u64 {
+    CANCEL_WATCHER_IDLE_EXITS.load(Ordering::SeqCst)
+}
+
 struct CancelShared {
     /// Weak on purpose: the watcher task owns `Arc<CancelShared>`,
     /// so a strong handle here would be a self-sustaining cycle
@@ -6104,8 +6157,11 @@ impl CancelShared {
                                     // the next statement.
                                     None if self.in_flight.load(Ordering::SeqCst) => {
                                         self.pending.store(true, Ordering::SeqCst);
+                                        note_cancel_cycle_latched();
                                     }
-                                    None => {}
+                                    None => {
+                                        note_cancel_idle_ignored();
+                                    }
                                 }
                                 break 'wait;
                             }
@@ -6133,6 +6189,7 @@ impl CancelShared {
                             && !self.pending.load(Ordering::SeqCst)
                             && Self::lock(&self.last_active).elapsed() > cancel_watcher_idle();
                         if idle {
+                            note_cancel_watcher_idle_exit();
                             return;
                         }
                     }
@@ -9318,6 +9375,15 @@ impl SimpleQueryHandler for Backend {
                 // ReadyForQuery, as in PostgreSQL. COPY IN
                 // (above) never reaches here.
                 pump_notifications_for_client(client, &self.inner).await?;
+                // End the cancel cycle BEFORE ReadyForQuery goes on
+                // the wire (#244b): once the client sees Z the
+                // connection is idle from its point of view, so a
+                // CancelRequest arriving after Z must be ignored,
+                // not latched against a not-yet-ended cycle. (The
+                // post-block `cancel_cycle_end` below still covers
+                // early-error exits; ending twice is idempotent.
+                // Extended Sync already ends its cycle before Z.)
+                cancel_cycle_end(client);
                 client.set_state(pgwire::api::PgWireConnectionState::ReadyForQuery);
                 client.set_transaction_status(transaction_status);
                 pgwire::api::query::send_ready_for_query(client, transaction_status).await?;
