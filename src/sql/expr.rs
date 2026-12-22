@@ -5555,6 +5555,31 @@ pub fn like_match(value: &str, pattern: &str, case_insensitive: bool) -> bool {
 
 /// Decode every row of a variable numeric offset-pair slice into an
 /// owned decimal. Equal consecutive offsets mark NULL (design §5.4).
+/// Resolved `&str` for row `i` of a text-var offset-pair (round 2,
+/// #226): literal bytes inline, dictionary references resolved
+/// against `blob`. `None` for NULL/out-of-range/corrupt. Records are
+/// validated at mmap load, so the UTF-8 check here is a cheap guard
+/// for in-memory slices only.
+pub(crate) fn text_var_scalar_at<'b>(offsets: &[u64], blob: &'b [u8], i: usize) -> Option<&'b str> {
+    let lo = *offsets.get(i)? as usize;
+    let hi = *offsets.get(i + 1)? as usize;
+    let span = blob.get(lo..hi)?;
+    crate::types::text_var_decode_ref_at(span, blob)
+        .ok()
+        .flatten()
+}
+
+/// Resolved string bytes for row `i` (no UTF-8 validation; used by
+/// the byte-compare fast paths on already-validated mmaps).
+pub(crate) fn text_var_bytes_at<'b>(offsets: &[u64], blob: &'b [u8], i: usize) -> Option<&'b [u8]> {
+    let lo = *offsets.get(i)? as usize;
+    let hi = *offsets.get(i + 1)? as usize;
+    let span = blob.get(lo..hi)?;
+    crate::types::text_var_resolved_bytes(span, blob)
+        .ok()
+        .flatten()
+}
+
 fn decode_numeric_var(offsets: &[u64], blob: &[u8]) -> Vec<Option<Decimal>> {
     offsets
         .windows(2)
@@ -5627,6 +5652,11 @@ pub enum Vector<'a> {
         blob: &'a [u8],
         decoded: std::sync::OnceLock<Vec<Option<Decimal>>>,
     },
+    /// Declared TEXT/VARCHAR storage borrowed from the partition
+    /// offset-pair (round 2, #226): literals inline, dictionary
+    /// references resolved against `blob` on access — no per-row
+    /// `String` materialisation (records were validated at mmap load).
+    TextVarSlice { offsets: &'a [u64], blob: &'a [u8] },
     /// UUID column borrowed from storage (16 bytes each; the all-zero
     /// GUID is NULL).
     UuidSlice(&'a [crate::uuid::Uuid]),
@@ -5753,6 +5783,10 @@ impl<'a> Vector<'a> {
                     _ => ScalarRef::Null,
                 }
             }
+            Vector::TextVarSlice { offsets, blob } => match text_var_scalar_at(offsets, blob, i) {
+                Some(s) => ScalarRef::Text(s),
+                None => ScalarRef::Null,
+            },
             Vector::UuidSlice(v) => match v.get(i) {
                 Some(u) if !u.is_null() => ScalarRef::Uuid(*u),
                 _ => ScalarRef::Null,
@@ -5902,19 +5936,11 @@ impl<'a> ChunkView<'a> {
                 decoded: std::sync::OnceLock::new(),
             },
             ChunkCol::Storage(ColumnSlice::TextVar { offsets, blob }) => {
-                // Materialise the chunk's strings (issue #226): the
-                // generic text paths (LIKE, functions, comparisons)
-                // consume owned strings, never dictionary ids.
-                Vector::TextVec(
-                    offsets
-                        .windows(2)
-                        .map(|w| {
-                            blob.get(w[0] as usize..w[1] as usize)
-                                .and_then(|span| crate::types::text_var_decode(span).ok())
-                                .flatten()
-                        })
-                        .collect(),
-                )
+                // Round 2 (#226): borrow the offset-pair instead of
+                // materialising owned strings per chunk; generic
+                // paths resolve spans via `get_scalar`, fast paths
+                // compare/hash resolved bytes directly.
+                Vector::TextVarSlice { offsets, blob }
             }
             ChunkCol::Storage(ColumnSlice::Uuid(v)) => Vector::UuidSlice(v),
             ChunkCol::BoolOpt(v) => Vector::BoolOptSlice(v),
@@ -6652,6 +6678,65 @@ fn cmp_f64_slice_const(s: &[f64], c: f64, op: BinaryOp) -> Vec<i8> {
 /// Integer/timestamp slice vs constant comparison kernel (operator
 /// matched once). The NULL sentinel is NULL.
 #[inline]
+/// Text-var slice vs constant bytes (round 2, #226): resolve each
+/// row's span (literal inline, dictionary reference via target) and
+/// compare bytes — no `String` allocation per row, NULL rows tri -1.
+fn cmp_text_var_const(offsets: &[u64], blob: &[u8], c: &[u8], op: BinaryOp, len: usize) -> Vec<i8> {
+    use std::cmp::Ordering;
+    let tri_of = |b: &[u8]| -> i8 {
+        let ord = b.cmp(c);
+        let hit = match op {
+            BinaryOp::Eq => ord == Ordering::Equal,
+            BinaryOp::NotEq => ord != Ordering::Equal,
+            BinaryOp::Lt => ord == Ordering::Less,
+            BinaryOp::LtEq => ord != Ordering::Greater,
+            BinaryOp::Gt => ord == Ordering::Greater,
+            BinaryOp::GtEq => ord != Ordering::Less,
+            _ => false,
+        };
+        tri_hit(hit)
+    };
+    // Round 2 (#226): dictionary references memo by target offset in
+    // a direct-mapped cache (tri-state per distinct value), so a
+    // low-cardinality scan degrades to the u32-id compare shape.
+    const CCACHE: usize = 8192;
+    let mut cache: Vec<(u32, i8)> = vec![(u32::MAX, 0); CCACHE];
+    let mut out = Vec::with_capacity(len);
+    for i in 0..len {
+        let (Some(&lo), Some(&hi)) = (offsets.get(i), offsets.get(i + 1)) else {
+            out.push(-1);
+            continue;
+        };
+        if lo == hi {
+            out.push(-1);
+            continue;
+        }
+        let Some(span) = blob.get(lo as usize..hi as usize) else {
+            out.push(-1);
+            continue;
+        };
+        if let Some((target, _)) = crate::types::text_var_ref_parts(span) {
+            let slot = (target.wrapping_mul(2654435761) >> 19) as usize & (CCACHE - 1);
+            if cache[slot].0 == target {
+                out.push(cache[slot].1);
+                continue;
+            }
+            let t = match text_var_bytes_at(offsets, blob, i) {
+                Some(b) => tri_of(b),
+                None => -1,
+            };
+            cache[slot] = (target, t);
+            out.push(t);
+        } else {
+            match text_var_bytes_at(offsets, blob, i) {
+                Some(b) => out.push(tri_of(b)),
+                None => out.push(-1),
+            }
+        }
+    }
+    out
+}
+
 fn cmp_i64_slice_const(s: &[i64], c: i64, op: BinaryOp) -> Vec<i8> {
     match op {
         BinaryOp::Eq => s
@@ -6865,6 +6950,33 @@ pub(crate) fn cmp_tri(
                 }));
             }
         }
+        (Vector::TextVarSlice { offsets, blob }, Vector::Const(cv)) => match cv {
+            Value::Null => return Ok(Some(vec![-1; len])),
+            Value::Text(t) => {
+                return Ok(Some(cmp_text_var_const(
+                    offsets,
+                    blob,
+                    t.as_bytes(),
+                    op,
+                    len,
+                )));
+            }
+            _ => {}
+        },
+        (Vector::Const(cv), Vector::TextVarSlice { offsets, blob }) => match cv {
+            Value::Null => return Ok(Some(vec![-1; len])),
+            Value::Text(t) => {
+                let rop = rev_cmp(op);
+                return Ok(Some(cmp_text_var_const(
+                    offsets,
+                    blob,
+                    t.as_bytes(),
+                    rop,
+                    len,
+                )));
+            }
+            _ => {}
+        },
         (Vector::SymbolSlice(s), Vector::Const(cv))
         | (Vector::Const(cv), Vector::SymbolSlice(s)) => {
             if matches!(op, BinaryOp::Eq | BinaryOp::NotEq) {
@@ -7569,6 +7681,9 @@ fn is_null_tri(v: &Vector<'_>, negated: bool, len: usize) -> Vec<i8> {
             .iter()
             .map(|o| hit(o.is_none()))
             .collect(),
+        Vector::TextVarSlice { offsets, .. } => {
+            offsets.windows(2).map(|w| hit(w[0] == w[1])).collect()
+        }
         Vector::UuidSlice(s) => s.iter().map(|u| hit(u.is_null())).collect(),
         Vector::UuidVec(s) => s.iter().map(|o| hit(o.is_none())).collect(),
         Vector::UuidOptSlice(s) => s.iter().map(|o| hit(o.is_none())).collect(),
@@ -7701,6 +7816,57 @@ fn typed_in_tri(
                 })
                 .collect(),
         );
+    }
+    // Text-var left operand (round 2, #226): constant text/NULL
+    // elements resolved once; per-row resolved-span membership, no
+    // allocation.
+    if let Vector::TextVarSlice { offsets, blob } = lv {
+        let mut set: Vec<&[u8]> = Vec::with_capacity(elems.len());
+        let mut saw_null_elem = false;
+        for e in elems {
+            match e {
+                Vector::Const(Value::Null) => saw_null_elem = true,
+                Vector::Const(Value::Text(t)) => set.push(t.as_bytes()),
+                _ => return None,
+            }
+        }
+        // Direct-mapped memo by reference target (round 2, #226).
+        const ICACHE: usize = 8192;
+        let mut cache: Vec<(u32, bool)> = vec![(u32::MAX, false); ICACHE];
+        let mut out = Vec::with_capacity(len);
+        for i in 0..len {
+            let (Some(&lo), Some(&hi)) = (offsets.get(i), offsets.get(i + 1)) else {
+                out.push(finish(false, saw_null_elem, true));
+                continue;
+            };
+            if lo == hi {
+                out.push(finish(false, saw_null_elem, true));
+                continue;
+            }
+            let Some(span) = blob.get(lo as usize..hi as usize) else {
+                out.push(finish(false, saw_null_elem, true));
+                continue;
+            };
+            if let Some((target, _)) = crate::types::text_var_ref_parts(span) {
+                let slot = (target.wrapping_mul(2654435761) >> 19) as usize & (ICACHE - 1);
+                if cache[slot].0 == target {
+                    out.push(finish(cache[slot].1, saw_null_elem, false));
+                    continue;
+                }
+                let found = match text_var_bytes_at(offsets, blob, i) {
+                    Some(b) => set.contains(&b),
+                    None => false,
+                };
+                cache[slot] = (target, found);
+                out.push(finish(found, saw_null_elem, false));
+            } else {
+                out.push(match text_var_bytes_at(offsets, blob, i) {
+                    None => finish(false, saw_null_elem, true),
+                    Some(b) => finish(set.contains(&b), saw_null_elem, false),
+                });
+            }
+        }
+        return Some(out);
     }
     // Integer left operand with constant integer/NULL elements.
     if let Some(col) = i64_col(lv) {
@@ -8084,6 +8250,86 @@ pub fn eval_tri(expr: &Expr, chunk: &ChunkView<'_>) -> Result<Vec<i8>> {
                         })
                         .collect::<Vec<i8>>(),
                 ),
+                (Vector::TextVarSlice { offsets, blob }, Vector::Const(Value::Text(pat))) => {
+                    // Round 2 (#226): evaluate the pattern once per
+                    // distinct value in the chunk — dictionary
+                    // references memo by target offset in a direct-
+                    // mapped cache, literals by resolved bytes — then
+                    // map rows through the memo (mirrors the
+                    // SymbolSlice arm). Prefix/suffix/contains shapes
+                    // evaluate on raw bytes (like_match allocates two
+                    // Vec<char> per call).
+                    let eval_bytes = |bytes: &[u8]| -> i8 {
+                        if !*case_insensitive {
+                            let plain = |s: &str| !s.contains(['%', '_', '\\']);
+                            if let Some(pre) = pat.strip_suffix('%') {
+                                if plain(pre) {
+                                    return tri_hit(bytes.starts_with(pre.as_bytes()) != *negated);
+                                }
+                            }
+                            if let Some(suf) = pat.strip_prefix('%') {
+                                if plain(suf) {
+                                    return tri_hit(bytes.ends_with(suf.as_bytes()) != *negated);
+                                }
+                            }
+                            if pat.len() >= 2 && pat.starts_with('%') && pat.ends_with('%') {
+                                let inner = &pat[1..pat.len() - 1];
+                                if plain(inner) {
+                                    let hit = bytes
+                                        .windows(inner.len().max(1))
+                                        .any(|w| w == inner.as_bytes())
+                                        || inner.is_empty();
+                                    return tri_hit(hit != *negated);
+                                }
+                            }
+                        }
+                        match std::str::from_utf8(bytes) {
+                            Ok(s) => tri_hit(like_match(s, pat, *case_insensitive) != *negated),
+                            Err(_) => -1,
+                        }
+                    };
+                    const LCACHE: usize = 16384;
+                    let mut cache: Vec<(u32, i8)> = vec![(u32::MAX, 0); LCACHE];
+                    let mut by_bytes = crate::sql::exec::fx_map_with_capacity::<&[u8], i8>(256);
+                    let mut out = Vec::with_capacity(chunk.len);
+                    for i in 0..chunk.len {
+                        let (Some(&lo), Some(&hi)) = (offsets.get(i), offsets.get(i + 1)) else {
+                            out.push(-1);
+                            continue;
+                        };
+                        if lo == hi {
+                            out.push(-1);
+                            continue;
+                        }
+                        let span = match blob.get(lo as usize..hi as usize) {
+                            Some(s) => s,
+                            None => {
+                                out.push(-1);
+                                continue;
+                            }
+                        };
+                        let key = match crate::types::text_var_ref_parts(span) {
+                            Some((target, _)) => target,
+                            None => lo as u32,
+                        };
+                        let slot = (key.wrapping_mul(2654435761) >> 16) as usize & (LCACHE - 1);
+                        if cache[slot].0 == key {
+                            out.push(cache[slot].1);
+                            continue;
+                        }
+                        let bytes = match text_var_bytes_at(offsets, blob, i) {
+                            Some(b) => b,
+                            None => {
+                                out.push(-1);
+                                continue;
+                            }
+                        };
+                        let t = *by_bytes.entry(bytes).or_insert_with(|| eval_bytes(bytes));
+                        cache[slot] = (key, t);
+                        out.push(t);
+                    }
+                    Some(out)
+                }
                 (Vector::TextSlice(s), Vector::Const(Value::Text(pat))) => Some(
                     s.iter()
                         .map(|o| match o {

@@ -23525,7 +23525,7 @@ fn internal_err(what: &str) -> Error {
 /// within a single query's chunk-local tables, where keys come from the
 /// table data itself.
 #[derive(Default)]
-struct FxHasher {
+pub(crate) struct FxHasher {
     hash: u64,
 }
 
@@ -23586,9 +23586,9 @@ impl Hasher for FxHasher {
 }
 
 type FxBuild = BuildHasherDefault<FxHasher>;
-type FxHashMap<K, V> = HashMap<K, V, FxBuild>;
+pub(crate) type FxHashMap<K, V> = HashMap<K, V, FxBuild>;
 
-fn fx_map_with_capacity<K, V>(capacity: usize) -> FxHashMap<K, V> {
+pub(crate) fn fx_map_with_capacity<K, V>(capacity: usize) -> FxHashMap<K, V> {
     HashMap::with_capacity_and_hasher(capacity, FxBuild::default())
 }
 
@@ -27571,6 +27571,12 @@ enum KeyCol<'a> {
     F(F64Col<'a>),
     B(BoolCol<'a>),
     Text(&'a [Option<String>]),
+    /// Declared TEXT/VARCHAR storage slice (round 2, #226): group
+    /// identity by dictionary-reference target / resolved bytes.
+    TextVar {
+        offsets: &'a [u64],
+        blob: &'a [u8],
+    },
     /// Fixed-tier numeric coefficients at the column scale
     /// (`NUMERIC8_NULL` / `NUMERIC16_NULL` are NULL). The scale is
     /// constant per vector, so the coefficient alone is an exact
@@ -27589,6 +27595,7 @@ fn key_col<'a>(v: &'a Vector<'a>) -> KeyCol<'a> {
         Vector::SymbolSlice(s) => KeyCol::Sym(s),
         Vector::TextVec(s) => KeyCol::Text(s),
         Vector::TextSlice(s) => KeyCol::Text(s),
+        Vector::TextVarSlice { offsets, blob } => KeyCol::TextVar { offsets, blob },
         Vector::Numeric8Slice { coeff, scale } => KeyCol::Num8(coeff, *scale),
         Vector::Numeric16Slice { coeff, scale } => KeyCol::Num16(coeff, *scale),
         Vector::NumericVec(s) => KeyCol::NumDec(s),
@@ -27639,7 +27646,7 @@ impl KeyCol<'_> {
                 _ => Some((0, true)),
             },
             KeyCol::Num16(..) | KeyCol::NumDec(_) => None,
-            KeyCol::Text(_) => None,
+            KeyCol::Text(_) | KeyCol::TextVar { .. } => None,
             KeyCol::Any(v) => match v.get_scalar(i, dict) {
                 ScalarRef::Null => Some((0, true)),
                 ScalarRef::Long(x) | ScalarRef::Timestamp(x) => Some((x as u64, false)),
@@ -27703,6 +27710,12 @@ impl KeyCol<'_> {
                 .get(i)
                 .and_then(|o| o.as_ref())
                 .map_or_else(|| "n".to_string(), |s| format!("t:{s}")),
+            KeyCol::TextVar { offsets, blob } => {
+                match crate::sql::expr::text_var_scalar_at(offsets, blob, i) {
+                    Some(s) => format!("t:{s}"),
+                    None => "n".to_string(),
+                }
+            }
             // Exact numerics key by value, not representation: the
             // `Debug` form would split `1.0` from `1.00` into two
             // groups. Everything else keeps the Debug rendering.
@@ -27879,6 +27892,120 @@ fn compute_gids(
                                     gids[i] = gid;
                                 }
                             },
+                        }
+                    }
+                    return Ok(GidResult { gids, reps });
+                }
+                KeyCol::TextVar { offsets, blob } => {
+                    // Round 2 (#226) per-batch hash-cons over the
+                    // offset-pair: reference rows probe by target
+                    // offset (u32), literal rows by resolved bytes;
+                    // both maps register into each other so a value
+                    // occurring both ways lands in one group. Owned
+                    // strings are allocated once per distinct value.
+                    let mut by_bytes: FxHashMap<String, u32> =
+                        fx_map_with_capacity(len.clamp(16, 8192));
+                    let mut by_target: FxHashMap<u32, u32> = fx_map_with_capacity(256);
+                    // Dense target->gid table when the blob is small
+                    // enough to index directly (round 2, #226): the
+                    // common dictionary-mode chunk then probes by
+                    // plain array access instead of hashing per row.
+                    let mut dense: Option<Vec<u32>> = (!blob.is_empty() && blob.len() <= 4_194_304)
+                        .then(|| vec![u32::MAX; blob.len()]);
+                    let mut null_gid: Option<u32> = None;
+                    for i in 0..len {
+                        if !kept(mask, i) {
+                            continue;
+                        }
+                        let span_info = offsets.get(i).and_then(|&lo| {
+                            let hi = *offsets.get(i + 1)?;
+                            if lo == hi {
+                                None
+                            } else {
+                                blob.get(lo as usize..hi as usize).map(|s| (lo, s))
+                            }
+                        });
+                        let Some((lo, span)) = span_info else {
+                            match null_gid {
+                                Some(gid) => gids[i] = gid,
+                                None => {
+                                    let gid = next_gid(reps.len())?;
+                                    null_gid = Some(gid);
+                                    reps.push(i);
+                                    gids[i] = gid;
+                                }
+                            }
+                            continue;
+                        };
+                        if let Some((target, _)) = crate::types::text_var_ref_parts(span) {
+                            let hit = match &dense {
+                                Some(t) => {
+                                    t.get(target as usize).copied().filter(|&g| g != u32::MAX)
+                                }
+                                None => by_target.get(&target).copied(),
+                            };
+                            if let Some(gid) = hit {
+                                gids[i] = gid;
+                                continue;
+                            }
+                        }
+                        let bytes = match crate::types::text_var_resolved_bytes(span, blob) {
+                            Ok(Some(b)) => b,
+                            Ok(None) => {
+                                match null_gid {
+                                    Some(gid) => gids[i] = gid,
+                                    None => {
+                                        let gid = next_gid(reps.len())?;
+                                        null_gid = Some(gid);
+                                        reps.push(i);
+                                        gids[i] = gid;
+                                    }
+                                }
+                                continue;
+                            }
+                            Err(e) => return Err(e),
+                        };
+                        let s = std::str::from_utf8(bytes).map_err(|_| {
+                            Error::CorruptColumnFile("text-var group key is not UTF-8".into())
+                        })?;
+                        match by_bytes.get(s) {
+                            Some(&gid) => {
+                                gids[i] = gid;
+                                let reg_key = match crate::types::text_var_ref_parts(span) {
+                                    Some((target, _)) => target,
+                                    None => lo as u32,
+                                };
+                                match &mut dense {
+                                    Some(t) => {
+                                        if (reg_key as usize) < t.len() {
+                                            t[reg_key as usize] = gid;
+                                        }
+                                    }
+                                    None => {
+                                        by_target.insert(reg_key, gid);
+                                    }
+                                }
+                            }
+                            None => {
+                                let gid = next_gid(reps.len())?;
+                                by_bytes.insert(s.to_string(), gid);
+                                let reg_key = match crate::types::text_var_ref_parts(span) {
+                                    Some((target, _)) => target,
+                                    None => lo as u32,
+                                };
+                                match &mut dense {
+                                    Some(t) => {
+                                        if (reg_key as usize) < t.len() {
+                                            t[reg_key as usize] = gid;
+                                        }
+                                    }
+                                    None => {
+                                        by_target.insert(reg_key, gid);
+                                    }
+                                }
+                                reps.push(i);
+                                gids[i] = gid;
+                            }
                         }
                     }
                     return Ok(GidResult { gids, reps });
@@ -30080,6 +30207,13 @@ fn vector_to_result_column(
         Vector::SymbolSlice(s) => symbol_slice_to_column(s, dict),
         Vector::TextVec(s) => ResultColumn::Text(s.clone()),
         Vector::TextSlice(s) => ResultColumn::Text(s.to_vec()),
+        Vector::TextVarSlice { offsets, blob } => ResultColumn::Text(
+            (0..offsets.len().saturating_sub(1))
+                .map(|i| {
+                    crate::sql::expr::text_var_scalar_at(offsets, blob, i).map(|s| s.to_string())
+                })
+                .collect(),
+        ),
         Vector::UuidSlice(s) => {
             ResultColumn::Uuid(s.iter().map(|&u| (!u.is_null()).then_some(u)).collect())
         }
@@ -45032,7 +45166,7 @@ pub(crate) fn text_var_at(offsets: &[u64], blob: &[u8], i: usize) -> Option<Stri
     let lo = *offsets.get(i)?;
     let hi = *offsets.get(i + 1)?;
     let span = blob.get(lo as usize..hi as usize)?;
-    crate::types::text_var_decode(span).ok().flatten()
+    crate::types::text_var_decode_at(span, blob).ok().flatten()
 }
 
 /// Decode one row of a variable numeric offset-pair slice (design §5.4).

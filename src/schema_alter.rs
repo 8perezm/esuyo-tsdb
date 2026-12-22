@@ -1512,9 +1512,24 @@ fn read_text_var_range(path: &Path, start: usize, count: usize) -> Result<TypedC
                 }
                 let lo = lo as usize;
                 let hi = hi as usize;
-                values.push(crate::types::text_var_decode(&blob[lo..hi])?);
+                values.push(crate::types::text_var_decode_at(&blob[lo..hi], &blob)?);
                 if lo != hi {
-                    rel_blob.extend_from_slice(&blob[lo..hi]);
+                    // Expand a dictionary reference (round 2, #226) to
+                    // its literal target span: the rebased blob has
+                    // different absolute offsets than the source blob.
+                    match crate::types::text_var_ref_parts(&blob[lo..hi]) {
+                        Some((target, len)) => {
+                            let t = target as usize;
+                            let lit = blob.get(t..t + 1 + len as usize).ok_or_else(|| {
+                                Error::CorruptColumnFile(format!(
+                                    "{}: text-var reference for row {row} out of blob",
+                                    path.display()
+                                ))
+                            })?;
+                            rel_blob.extend_from_slice(lit);
+                        }
+                        None => rel_blob.extend_from_slice(&blob[lo..hi]),
+                    }
                 }
                 rel[i + 1] = rel_blob.len() as u64;
             }

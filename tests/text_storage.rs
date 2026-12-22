@@ -296,3 +296,231 @@ fn alter_on_a_table_with_text_columns_keeps_values() {
         Some("keep-me")
     );
 }
+
+#[test]
+fn low_cardinality_text_uses_local_dictionary_refs() {
+    // Round 2 (#226): repeats of a few values inside one partition
+    // must be stored as dictionary-reference records (9-byte spans
+    // pointing at the first-occurrence literal), not literal copies.
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path().join("db");
+    let engine = Engine::open(&root).expect("open engine");
+    engine
+        .execute("CREATE TABLE t (ts TIMESTAMP, txt TEXT, n LONG)")
+        .expect("create");
+
+    let mut literal_bytes: u64 = 0;
+    let mut tuples = String::new();
+    let mut expected: std::collections::HashMap<String, i64> = Default::default();
+    for i in 0..7000i64 {
+        let v: Option<String> = if i % 1000 == 500 {
+            None
+        } else if i % 1000 == 250 {
+            Some(String::new())
+        } else {
+            Some(format!("val-{}", i % 7))
+        };
+        if let Some(s) = &v {
+            literal_bytes += s.len() as u64 + 1;
+            *expected.entry(s.clone()).or_default() += 1;
+        }
+        let lit = match &v {
+            Some(s) => format!("'{s}'"),
+            None => "NULL".to_string(),
+        };
+        if i > 0 {
+            tuples.push(',');
+        }
+        tuples.push_str(&format!("('2026-12-11 10:00:00', {lit}, {i})"));
+    }
+    engine
+        .execute(&format!("INSERT INTO t VALUES {tuples}"))
+        .expect("bulk insert");
+
+    // Blob proof: at least one 9-byte 0x02 reference span exists.
+    // (Refs are 9 bytes vs 6-byte literals here, so the blob grows
+    // slightly for very short values — the win is the id-hash exec
+    // paths, not bytes; `literal_bytes` is kept for the record.)
+    let blob_path = find_file(&root, "txt~var").expect("blob file");
+    let blob = std::fs::read(&blob_path).expect("read blob");
+    let _ = literal_bytes;
+    let offsets_path = blob_path.with_file_name("txt");
+    let raw = std::fs::read(&offsets_path).expect("read offsets");
+    let offsets: Vec<u64> = raw
+        .as_chunks::<8>()
+        .0
+        .iter()
+        .map(|c| u64::from_le_bytes(*c))
+        .collect();
+    let refs = offsets
+        .windows(2)
+        .filter(|w| w[1] - w[0] == 9 && blob.get(w[0] as usize) == Some(&0x02u8))
+        .count();
+    assert!(refs > 1000, "expected >1000 ref records, got {refs}");
+
+    // Queries resolve references transparently, including after reopen.
+    for (v, count) in &expected {
+        let got = one(
+            &engine,
+            &format!("SELECT COUNT(*) FROM t WHERE txt = '{v}'"),
+        );
+        assert_eq!(
+            got.as_deref(),
+            Some(count.to_string().as_str()),
+            "value {v:?}"
+        );
+    }
+    assert_eq!(
+        one(&engine, "SELECT COUNT(*) FROM t WHERE txt IS NULL").as_deref(),
+        Some("7")
+    );
+    drop(engine);
+    let engine = Engine::open(&root).expect("reopen engine");
+    assert_eq!(
+        one(&engine, "SELECT COUNT(*) FROM t WHERE txt LIKE 'val-%'").as_deref(),
+        Some("6986")
+    );
+    let grouped = text_rows(
+        &engine,
+        "SELECT txt, COUNT(*) FROM t WHERE txt IS NOT NULL GROUP BY txt ORDER BY txt",
+    );
+    assert_eq!(grouped.len(), 8, "7 values + empty: {grouped:?}");
+    // UPDATE over a reference-encoded row (overlay patch path).
+    let val0_before = one(&engine, "SELECT COUNT(*) FROM t WHERE txt = 'val-0'")
+        .expect("count val-0")
+        .parse::<i64>()
+        .expect("numeric count");
+    engine
+        .execute("UPDATE t SET txt = 'patched' WHERE n = 0")
+        .expect("update ref row");
+    assert_eq!(
+        one(&engine, "SELECT txt FROM t WHERE n = 0").as_deref(),
+        Some("patched")
+    );
+    assert_eq!(
+        one(&engine, "SELECT COUNT(*) FROM t WHERE txt = 'val-0'").as_deref(),
+        Some((val0_before - 1).to_string().as_str())
+    );
+}
+
+#[test]
+fn text_switches_to_literals_past_the_threshold() {
+    // Round 2 (#226): a partition column that grows past
+    // TEXT_DICT_THRESHOLD distinct values switches to literal records;
+    // values before and after the switch (and repeats of each) must
+    // all read back identically.
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path().join("db");
+    let engine = Engine::open(&root).expect("open engine");
+    engine
+        .execute("CREATE TABLE t (ts TIMESTAMP, txt TEXT, n LONG)")
+        .expect("create");
+    let distinct = esuyo_tsdb::TEXT_DICT_THRESHOLD + 2000;
+    for chunk_start in (0..distinct).step_by(5000) {
+        let chunk_end = (chunk_start + 5000).min(distinct);
+        let mut tuples = String::new();
+        for i in chunk_start..chunk_end {
+            if i > chunk_start {
+                tuples.push(',');
+            }
+            tuples.push_str(&format!("('2026-12-11 10:00:00', 'switch-{i}', {i})"));
+        }
+        engine
+            .execute(&format!("INSERT INTO t VALUES {tuples}"))
+            .expect("insert chunk");
+    }
+    // Repeats from both sides of the switch, plus NULL and empty.
+    let last_val = format!("switch-{}", distinct - 1);
+    engine
+        .execute(&format!("INSERT INTO t VALUES ('2026-12-11 10:00:01', 'switch-0', 900001), ('2026-12-11 10:00:01', '{last_val}', 900002), ('2026-12-11 10:00:01', NULL, 900003), ('2026-12-11 10:00:01', '', 900004)"))
+        .expect("tail inserts");
+    assert_eq!(
+        one(&engine, "SELECT COUNT(DISTINCT txt) FROM t").as_deref(),
+        Some((distinct + 1).to_string().as_str())
+    );
+    assert_eq!(
+        one(&engine, "SELECT COUNT(*) FROM t WHERE txt = 'switch-0'").as_deref(),
+        Some("2")
+    );
+    assert_eq!(
+        one(
+            &engine,
+            &format!("SELECT COUNT(*) FROM t WHERE txt = '{last_val}'")
+        )
+        .as_deref(),
+        Some("2")
+    );
+    let last = format!("switch-{}", distinct - 1);
+    assert_eq!(
+        one(
+            &engine,
+            &format!("SELECT txt FROM t WHERE n = {}", distinct - 1)
+        )
+        .as_deref(),
+        Some(last.as_str())
+    );
+    drop(engine);
+    let engine = Engine::open(&root).expect("reopen engine");
+    assert_eq!(
+        one(&engine, "SELECT COUNT(*) FROM t").as_deref(),
+        Some((distinct + 4).to_string().as_str())
+    );
+    assert_eq!(
+        one(
+            &engine,
+            "SELECT COUNT(*) FROM t WHERE txt IN ('switch-3', 'nope', '')"
+        )
+        .as_deref(),
+        Some("2")
+    );
+}
+
+#[test]
+fn corrupt_text_ref_record_is_an_error_not_a_null() {
+    // Negative control for round-2 references: a ref whose target
+    // points outside the blob must surface as corruption.
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path().join("db");
+    {
+        let engine = Engine::open(&root).expect("open engine");
+        engine
+            .execute("CREATE TABLE t (ts TIMESTAMP, txt TEXT, n LONG)")
+            .expect("create");
+        let mut tuples = String::new();
+        for i in 0..50i64 {
+            if i > 0 {
+                tuples.push(',');
+            }
+            tuples.push_str(&format!("('2026-12-11 10:00:00', 'refval-{}', {i})", i % 5));
+        }
+        engine
+            .execute(&format!("INSERT INTO t VALUES {tuples}"))
+            .expect("insert");
+    }
+    let blob_path = find_file(&root, "txt~var").expect("blob file");
+    let offsets_path = blob_path.with_file_name("txt");
+    let raw = std::fs::read(&offsets_path).expect("read offsets");
+    let offsets: Vec<u64> = raw
+        .as_chunks::<8>()
+        .0
+        .iter()
+        .map(|c| u64::from_le_bytes(*c))
+        .collect();
+    let mut blob = std::fs::read(&blob_path).expect("read blob");
+    let ref_at = offsets
+        .windows(2)
+        .find(|w| w[1] - w[0] == 9 && blob.get(w[0] as usize) == Some(&0x02u8))
+        .map(|w| w[0] as usize)
+        .expect("a reference record exists");
+    blob[ref_at + 1..ref_at + 5].copy_from_slice(&0x00FF_FFF0u32.to_le_bytes());
+    std::fs::write(&blob_path, &blob).expect("corrupt ref target");
+
+    let engine = Engine::open(&root).expect("reopen engine");
+    let err = engine
+        .execute("SELECT txt FROM t")
+        .expect_err("corrupt ref must error");
+    assert!(
+        format!("{err:?}").contains("Corrupt") || format!("{err}").contains("torn or malformed"),
+        "expected corruption error, got {err:?}"
+    );
+}

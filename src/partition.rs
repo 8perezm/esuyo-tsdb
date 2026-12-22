@@ -3064,6 +3064,64 @@ fn read_var_offsets(path: &Path) -> Result<Vec<u64>> {
         .collect())
 }
 
+/// Transform one staged text segment (literals) into dictionary
+/// encoding (round 2, #226): a record whose bytes are already
+/// registered in `dict` becomes a reference to the registered
+/// first-occurrence literal (targets are absolute blob offsets,
+/// rebased by `base` for literals written here); new values write
+/// literals and register, until the dict threshold. Reference
+/// records already in the segment (a redo after a crash mid-publish)
+/// resolve against the segment blob first, so the transform is
+/// deterministic and idempotent. Returns `(blob, offsets)` with
+/// `offsets.len() == seg_offsets.len()`.
+fn transform_text_segment(
+    seg_offsets: &[u64],
+    seg_blob_bytes: &[u8],
+    dict: &mut crate::types::TextLocalDict,
+    base: u64,
+) -> (Vec<u8>, Vec<u64>) {
+    let mut out: Vec<u8> = Vec::with_capacity(seg_blob_bytes.len());
+    let mut out_offsets: Vec<u64> = vec![0];
+    for w in seg_offsets.windows(2) {
+        let span = &seg_blob_bytes[w[0] as usize..w[1] as usize];
+        if span.is_empty() {
+            out_offsets.push(out.len() as u64);
+            continue;
+        }
+        let bytes: &[u8] = match span.first() {
+            Some(&crate::types::TEXT_VAR_TAG) => &span[1..],
+            Some(&crate::types::TEXT_VAR_REF_TAG) => {
+                match crate::types::text_var_resolved_bytes(span, seg_blob_bytes) {
+                    Ok(Some(b)) => b,
+                    _ => {
+                        out.extend_from_slice(span);
+                        out_offsets.push(out.len() as u64);
+                        continue;
+                    }
+                }
+            }
+            _ => {
+                out.extend_from_slice(span);
+                out_offsets.push(out.len() as u64);
+                continue;
+            }
+        };
+        if !dict.is_full() {
+            if let Some((target, len)) = dict.get(bytes) {
+                crate::types::text_var_encode_ref(target, len, &mut out);
+                out_offsets.push(out.len() as u64);
+                continue;
+            }
+        }
+        let target = (base as usize).saturating_add(out.len()) as u32;
+        out.push(crate::types::TEXT_VAR_TAG);
+        out.extend_from_slice(bytes);
+        dict.insert(bytes, target);
+        out_offsets.push(out.len() as u64);
+    }
+    (out, out_offsets)
+}
+
 /// Overwrite-in-place merge of a variable numeric segment (offsets +
 /// blob pair) into a live column holding `start_row` rows. The new
 /// blob is spliced between the head and tail record bytes and all
@@ -3122,13 +3180,6 @@ fn merge_var_segment_in_place(
     }
     let base = live_offsets.get(start_row as usize).copied().unwrap_or(0);
     let end = start_row.saturating_add(row_count);
-    // Redo: the segment is already present at `[start_row, end)`.
-    if old_rows >= end
-        && live_offsets.get(end as usize).copied() == Some(base.saturating_add(seg_blob_len))
-    {
-        return Ok(());
-    }
-
     let live_blob_bytes = fs::read(&live_blob).unwrap_or_default();
     if base > live_blob_bytes.len() as u64 {
         return Err(Error::CorruptColumnFile(format!(
@@ -3137,22 +3188,93 @@ fn merge_var_segment_in_place(
             live_blob_bytes.len()
         )));
     }
+    // Round 2 (#226): a text segment (staged as literals) is
+    // transformed into the live blob's dictionary encoding — repeats
+    // of values already literal in the live head (or earlier in this
+    // segment) become reference records to their first-occurrence
+    // literal, until the per-partition threshold. The transform is
+    // deterministic from (live head, segment), so the redo check below
+    // compares against the *transformed* segment length and a redo
+    // recomputes identical bytes.
+    let seg_transformed: Option<(Vec<u8>, Vec<u64>)> = if def.is_text_var_column() {
+        let mut dict = crate::types::TextLocalDict::new();
+        if start_row > 0 {
+            dict.seed_from(
+                &live_offsets[..(start_row as usize).saturating_add(1)],
+                &live_blob_bytes[..base as usize],
+            );
+        }
+        Some(transform_text_segment(
+            &seg_offsets,
+            &seg_blob_bytes,
+            &mut dict,
+            base,
+        ))
+    } else {
+        None
+    };
+    let seg_effective_len = seg_transformed
+        .as_ref()
+        .map_or(seg_blob_len, |(v, _)| v.len() as u64);
+    // Redo: the segment is already present at `[start_row, end)`.
+    if old_rows >= end
+        && live_offsets.get(end as usize).copied() == Some(base.saturating_add(seg_effective_len))
+    {
+        return Ok(());
+    }
+
     let base = base as usize;
-    let mut new_blob =
-        Vec::with_capacity(live_blob_bytes.len().saturating_add(seg_blob_bytes.len()));
+    let seg_bytes: &[u8] = seg_transformed
+        .as_ref()
+        .map_or(&seg_blob_bytes[..], |(v, _)| &v[..]);
+    let mut new_blob = Vec::with_capacity(
+        live_blob_bytes
+            .len()
+            .saturating_add(seg_effective_len as usize),
+    );
     new_blob.extend_from_slice(&live_blob_bytes[..base]);
-    new_blob.extend_from_slice(&seg_blob_bytes);
-    new_blob.extend_from_slice(&live_blob_bytes[base..]);
+    new_blob.extend_from_slice(seg_bytes);
+    if def.is_text_var_column() {
+        // Live tail records shift by the transformed segment length:
+        // reference records whose target literal sits in the tail
+        // (>= base) are remapped by the same delta; references into
+        // the head are unchanged. Literal/NULL spans copy verbatim.
+        let delta = seg_effective_len as u32;
+        for w in live_offsets[(start_row as usize)..].windows(2) {
+            let span = &live_blob_bytes[w[0] as usize..w[1] as usize];
+            match crate::types::text_var_ref_parts(span) {
+                Some((target, len)) if target as u64 >= base as u64 => {
+                    crate::types::text_var_encode_ref(
+                        target.saturating_add(delta),
+                        len,
+                        &mut new_blob,
+                    );
+                }
+                _ => new_blob.extend_from_slice(span),
+            }
+        }
+    } else {
+        new_blob.extend_from_slice(&live_blob_bytes[base..]);
+    }
 
     let mut new_offsets = Vec::with_capacity(live_offsets.len().saturating_add(seg_offsets.len()));
     for &off in live_offsets.iter().take(start_row as usize + 1) {
         new_offsets.push(off);
     }
-    for &off in seg_offsets.iter().skip(1) {
-        new_offsets.push(base as u64 + off);
+    match &seg_transformed {
+        Some((_, seg_out_offsets)) => {
+            for &off in seg_out_offsets.iter().skip(1) {
+                new_offsets.push(base as u64 + off);
+            }
+        }
+        None => {
+            for &off in seg_offsets.iter().skip(1) {
+                new_offsets.push(base as u64 + off);
+            }
+        }
     }
     for &off in live_offsets.iter().skip((end as usize).saturating_add(1)) {
-        new_offsets.push(off.saturating_add(seg_blob_len));
+        new_offsets.push(off.saturating_add(seg_effective_len));
     }
 
     // Write a fresh pair beside the partition, then flip blob first
@@ -6163,6 +6285,35 @@ pub(crate) fn merge_segment_into_live(
                         let live_blob = PathBuf::from(crate::types::var_blob_file_name(
                             &storage.join(&def.name).to_string_lossy(),
                         ));
+                        // Round 2 (#226): the zero-copy rename must
+                        // not publish the staged literals verbatim —
+                        // transform the segment pair in place first
+                        // (fresh local dictionary, base 0) so a fresh
+                        // partition COPY lands dictionary-encoded
+                        // exactly like an in-place merge. The
+                        // transform is idempotent, so a redo after a
+                        // crash mid-publish recomputes identical
+                        // bytes; blob is rewritten+synced before the
+                        // offsets, mirroring the rename order below.
+                        if def.is_text_var_column() && seg_blob.exists() {
+                            let seg_offsets = read_var_offsets(&seg)?;
+                            let seg_blob_bytes = fs::read(&seg_blob)?;
+                            let (out_blob, out_offsets) = transform_text_segment(
+                                &seg_offsets,
+                                &seg_blob_bytes,
+                                &mut crate::types::TextLocalDict::new(),
+                                0,
+                            );
+                            fs::write(&seg_blob, &out_blob)?;
+                            fs::File::open(&seg_blob)?.sync_all()?;
+                            let mut off_bytes =
+                                Vec::with_capacity(out_offsets.len().saturating_mul(8));
+                            for off in &out_offsets {
+                                off_bytes.extend_from_slice(&off.to_le_bytes());
+                            }
+                            fs::write(&seg, &off_bytes)?;
+                            fs::File::open(&seg)?.sync_all()?;
+                        }
                         // Blob first: the offsets become readable only
                         // once their records are durable in place.
                         if seg_blob.exists() {
@@ -9996,9 +10147,18 @@ impl Partition {
                 return Ok(());
             }
             if is_text {
-                crate::types::text_var_decode_ref(span)
-                    .map(|_| ())
-                    .map_err(|e| Error::CorruptColumnFile(format!("{what}: {e}")))
+                // Base records may be dictionary references (round 2):
+                // validate against the whole blob. Patch records are
+                // literals, which also pass this check.
+                if crate::types::text_var_record_ok_at(span, blob)
+                    && crate::types::text_var_decode_ref_at(span, blob).is_ok()
+                {
+                    Ok(())
+                } else {
+                    Err(Error::CorruptColumnFile(format!(
+                        "{what}: malformed text-var record"
+                    )))
+                }
             } else {
                 crate::decimal::Decimal::from_var_blob(span)
                     .map(|_| ())
@@ -10014,6 +10174,22 @@ impl Partition {
                 Error::CorruptColumnFile(format!("{column_name}: var span {lo}..{hi} exceeds blob"))
             })?;
             validate(span, column_name)?;
+            // Round 2 (#226): expand a dictionary reference to its
+            // literal target span (tag included) so the rebuilt pair
+            // is literal-encoded and patch-length changes cannot
+            // invalidate absolute targets.
+            if is_text {
+                if let Some((target, len)) = crate::types::text_var_ref_parts(span) {
+                    let t = target as usize;
+                    let lit = blob.get(t..t + 1 + len as usize).ok_or_else(|| {
+                        Error::CorruptColumnFile(format!(
+                            "{column_name}: text-var reference target out of blob"
+                        ))
+                    })?;
+                    records.push(lit);
+                    continue;
+                }
+            }
             records.push(span);
         }
         for (row, rec) in state.patches[ord].var_records() {
@@ -10177,7 +10353,7 @@ impl Partition {
                                 ))
                             })?;
                             let record_ok = if column.is_text_var_column() {
-                                crate::types::text_var_record_ok(span)
+                                crate::types::text_var_record_ok_at(span, bytes)
                             } else {
                                 crate::decimal::Decimal::var_blob_record_len(span)
                                     == Some(span.len())

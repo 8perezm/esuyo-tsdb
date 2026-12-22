@@ -948,19 +948,25 @@ impl crate::Engine {
                 // Append blob records first, then offsets (crash-safety
                 // write order, §5.4). A NULL appends only the current
                 // blob length, producing a zero-length span.
-                let mut blob = OpenOptions::new().append(true).open(&blob_path)?;
+                let mut blob = std::io::BufWriter::with_capacity(
+                    256 * 1024,
+                    OpenOptions::new().append(true).open(&blob_path)?,
+                );
                 let mut off = OpenOptions::new().append(true).open(path)?;
                 let mut cur = prior_blob_len;
+                let mut off_buf: Vec<u8> = Vec::with_capacity(values.len().saturating_mul(8));
                 for value in values {
                     if let Some(d) = value {
                         let record = d.to_var_blob();
                         blob.write_all(&record)?;
                         cur += record.len() as u64;
                     }
-                    off.write_all(&cur.to_le_bytes())?;
+                    off_buf.extend_from_slice(&cur.to_le_bytes());
                 }
+                blob.flush()?;
+                off.write_all(&off_buf)?;
                 if sync {
-                    blob.sync_all()?;
+                    blob.get_mut().sync_all()?;
                     off.sync_all()?;
                 }
                 return Ok(());
@@ -972,19 +978,22 @@ impl crate::Engine {
                 // the numeric-var arm above.
                 let blob_path =
                     PathBuf::from(crate::types::var_blob_file_name(&path.to_string_lossy()));
-                let prior_blob_len = match std::fs::read(path) {
-                    Ok(offsets) => {
-                        let at = (prior_rows as usize).saturating_mul(8);
-                        let Some(slice) = offsets.get(at..at + 8) else {
-                            return Err(Error::LogGap(format!(
-                                "text-var staging offsets {} short for {prior_rows} prior rows",
-                                path.display()
-                            )));
-                        };
-                        u64::from_le_bytes(slice.try_into().expect("8-byte offset"))
-                    }
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound && prior_rows == 0 => 0,
-                    Err(e) => return Err(Error::Io(e)),
+                let prior_blob_len = if prior_rows == 0 {
+                    0
+                } else {
+                    // Seek-read the single prior offset (round 2: the
+                    // whole-file read cost O(segment) per chunk).
+                    use std::io::{Read as _, Seek as _, SeekFrom};
+                    let mut f = OpenOptions::new().read(true).open(path)?;
+                    f.seek(SeekFrom::Start(prior_rows.saturating_mul(8)))?;
+                    let mut buf = [0u8; 8];
+                    f.read_exact(&mut buf).map_err(|_| {
+                        Error::LogGap(format!(
+                            "text-var staging offsets {} short for {prior_rows} prior rows",
+                            path.display()
+                        ))
+                    })?;
+                    u64::from_le_bytes(buf)
                 };
                 let of = OpenOptions::new()
                     .create(true)
@@ -1002,10 +1011,19 @@ impl crate::Engine {
                 }
                 drop(of);
                 drop(bf);
-                let mut blob = OpenOptions::new().append(true).open(&blob_path)?;
+                // Buffered staging writes (round 2, #226): round 1
+                // issued one `write_all` syscall per record and per
+                // offset (2M syscalls per 1M-row COPY, +72% measured).
+                // Blob records stream through a BufWriter; offsets
+                // accumulate in one byte buffer written once.
+                let mut blob = std::io::BufWriter::with_capacity(
+                    256 * 1024,
+                    OpenOptions::new().append(true).open(&blob_path)?,
+                );
                 let mut off = OpenOptions::new().append(true).open(path)?;
                 let mut cur = prior_blob_len;
                 let mut record: Vec<u8> = Vec::new();
+                let mut off_buf: Vec<u8> = Vec::with_capacity(values.len().saturating_mul(8));
                 for value in values {
                     if value.is_some() {
                         record.clear();
@@ -1013,10 +1031,12 @@ impl crate::Engine {
                         blob.write_all(&record)?;
                         cur += record.len() as u64;
                     }
-                    off.write_all(&cur.to_le_bytes())?;
+                    off_buf.extend_from_slice(&cur.to_le_bytes());
                 }
+                blob.flush()?;
+                off.write_all(&off_buf)?;
                 if sync {
-                    blob.sync_all()?;
+                    blob.get_mut().sync_all()?;
                     off.sync_all()?;
                 }
                 return Ok(());

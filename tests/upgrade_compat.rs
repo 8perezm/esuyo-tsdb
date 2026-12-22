@@ -204,7 +204,7 @@ fn current_disk_format_marker_roundtrips() {
     // into per-partition offsets+blob storage (issue #226). An
     // older binary refuses a directory written by this build (see the
     // fence test below), and this build refuses older marked dirs.
-    assert_eq!(DISK_FORMAT_VERSION, 6);
+    assert_eq!(DISK_FORMAT_VERSION, 7);
 }
 
 #[test]
@@ -433,10 +433,12 @@ fn replication_protocol_covers_layout_record_kinds() {
     // dictionary: a v6 peer cannot decode WAL records carrying
     // multi-line symbols into its line-format dictionary. v8 (disk
     // format v6, issue #226) fences per-partition TEXT storage: a v7
-    // peer would misread the new partition files.
+    // peer would misread the new partition files. v9 (disk format v7,
+    // issue #226 round 2) fences in-blob dictionary-reference text
+    // records: a v8 peer would reject/misread such partition files.
     assert_eq!(
         esuyo_tsdb::repl::net::PROTO_VERSION,
-        8,
+        9,
         "bump PROTO_VERSION whenever a new WAL kind/tag is added or the wire transport changes incompatibly"
     );
 }

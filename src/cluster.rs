@@ -460,7 +460,25 @@ pub(crate) fn write_permuted_var_column(
                     blob.len()
                 ))
             })?;
-            out_blob.extend_from_slice(chunk);
+            // Round 2 (#226): a text dictionary-reference record
+            // cannot survive permutation (absolute blob targets), so
+            // seal/cluster expands it to its literal target span.
+            if def.is_text_var_column() {
+                if let Some((target, len)) = crate::types::text_var_ref_parts(chunk) {
+                    let t = target as usize;
+                    let lit = blob.get(t..t + 1 + len as usize).ok_or_else(|| {
+                        Error::CorruptColumnFile(format!(
+                            "{}: text-var reference target {t} out of blob",
+                            offsets_path.display()
+                        ))
+                    })?;
+                    out_blob.extend_from_slice(lit);
+                } else {
+                    out_blob.extend_from_slice(chunk);
+                }
+            } else {
+                out_blob.extend_from_slice(chunk);
+            }
         }
         out_offsets.extend_from_slice(&(out_blob.len() as u64).to_le_bytes());
     }

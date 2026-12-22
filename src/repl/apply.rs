@@ -8324,7 +8324,7 @@ fn slice_cell_key(slice: &ColumnSlice<'_>, row: usize) -> Result<CellKey> {
             let span = blob
                 .get(lo as usize..hi as usize)
                 .ok_or_else(|| missing_cell(0, row))?;
-            Some(CellKey::Text(crate::types::text_var_decode(span)?))
+            Some(CellKey::Text(crate::types::text_var_decode_at(span, blob)?))
         }
         ColumnSlice::Uuid(v) => v
             .get(row)

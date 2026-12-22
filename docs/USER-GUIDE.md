@@ -890,7 +890,7 @@ symbol"), as in PostgreSQL.
 
 ### TEXT vs SYMBOL: which string type when
 
-The two string families are stored differently (disk format v6), like
+The two string families are stored differently (disk format v7), like
 kdb+'s `string` versus `symbol`:
 
 - **`SYMBOL`** is an interned enumeration: each distinct value is stored
@@ -903,18 +903,23 @@ kdb+'s `string` versus `symbol`:
   entries), so high-cardinality `SYMBOL` columns grow RAM and open time
   without bound.
 - **`TEXT` / `VARCHAR(n)`** (and `CHAR`/`JSON`/`JSONB`/`NAME`) are stored
-  per partition as an 8-byte offset per row plus the value's own bytes in
-  a companion blob file — exactly like kdb+ character vectors. Nothing
-  enters the dictionary, memory stays proportional to the partitions you
-  scan, and empty string, `NULL`, multi-line text, multi-byte UTF-8 and
-  very long values all round-trip. The price: repeated values are stored
-  once per row (no sharing), and equality/group-by/join compare or hash
-  the strings themselves instead of small integers.
+  per partition as an 8-byte offset per row plus a companion blob file —
+  exactly like kdb+ character vectors. Nothing enters the shared
+  dictionary, memory stays proportional to the partitions you scan, and
+  empty string, `NULL`, multi-line text, multi-byte UTF-8 and very long
+  values all round-trip. While a partition holds at most 16,384 distinct
+  values, repeated values are stored as short references to their first
+  occurrence in the same blob (a per-partition local dictionary), so
+  equality and grouping work on those references just like `SYMBOL`
+  indexes; past the threshold the partition stores plain literals per
+  row. Either way, a `TEXT` column's memory and open time never grow
+  with the number of distinct values ever inserted.
 
 Rule of thumb: `SYMBOL` for tokens, `TEXT` for everything else — log
 lines, notes, JSON payloads, URLs, free-form text. Declaring a column
-`TEXT` never interns its values; declaring it `SYMBOL` always does.
-See [UPGRADING.md](UPGRADING.md) for the v6 format note (older data
+`TEXT` never interns its values into the shared dictionary; declaring
+it `SYMBOL` always does.
+See [UPGRADING.md](UPGRADING.md) for the v7 format note (older data
 directories are refused, not converted).
 
 ## Altering a table

@@ -44,6 +44,12 @@ pub(crate) struct PartitionWriter {
     /// (issue #226) whose `SymbolStr` batch writes as tagged blob
     /// records instead of being interned to dictionary indexes.
     text_var: Vec<bool>,
+    /// Per-column local dictionary (round 2, issue #226): string bytes
+    /// -> blob offset of the first-occurrence literal, for text-var
+    /// columns (`Some` only there). Seeded at writer open from the
+    /// existing blob; repeats write reference records while under
+    /// `TEXT_DICT_THRESHOLD`, literals only past it.
+    text_dicts: Vec<Option<crate::types::TextLocalDict>>,
     /// On-disk path per column (schema order), for the sync-recording
     /// test hook.
     paths: Vec<PathBuf>,
@@ -126,13 +132,32 @@ impl PartitionWriter {
                     .ok_or_else(|| {
                         Error::CorruptColumnFile("missing text-var blob writer".into())
                     })?;
+                let mut dict = self.text_dicts.get_mut(idx).and_then(|d| d.as_mut());
                 let mut cur = self.var_blob_lens[idx];
                 let mut off_buf = Vec::with_capacity(values.len().saturating_mul(8));
                 let mut record: Vec<u8> = Vec::new();
                 for value in values {
-                    if value.is_some() {
+                    if let Some(s) = value {
                         record.clear();
-                        crate::types::text_var_encode(value.as_deref(), &mut record);
+                        // Round 2 local dictionary (#226): a repeat of
+                        // a registered value writes a 9-byte reference
+                        // to its first-occurrence literal; a new value
+                        // writes the literal and registers it, until
+                        // the threshold — past it, literals only and
+                        // no probing (round-1 high-cardinality speed).
+                        let located = match &dict {
+                            Some(d) if !d.is_full() => d.get(s.as_bytes()),
+                            _ => None,
+                        };
+                        if let Some((target, len)) = located {
+                            crate::types::text_var_encode_ref(target, len, &mut record);
+                        } else {
+                            let target = cur as u32;
+                            crate::types::text_var_encode(Some(s), &mut record);
+                            if let Some(d) = dict.as_deref_mut() {
+                                d.insert(s.as_bytes(), target);
+                            }
+                        }
                         #[cfg(any(test, feature = "fault-inject"))]
                         column_write_fault_check()?;
                         blob.write_all(&record)?;
@@ -1619,6 +1644,38 @@ impl Table {
                 .unwrap_or(0),
             None => 0,
         };
+        // Seed per-column local dictionaries (round 2, #226) from the
+        // existing blob pair, in record order. Seeding stops at the
+        // threshold inside `seed_from`, so a high-cardinality partition
+        // registers only its first THRESHOLD distinct literals; the
+        // files are read whole because literal bytes for those first
+        // occurrences may sit anywhere when the partition is in
+        // dictionary mode (writer opens are cached per partition).
+        let mut text_dicts: Vec<Option<crate::types::TextLocalDict>> =
+            Vec::with_capacity(self.schema.len());
+        for definition in &self.schema {
+            if definition.is_text_var_column() {
+                let mut dict = crate::types::TextLocalDict::new();
+                let col_path = storage.join(&definition.name);
+                let blob_path = PathBuf::from(crate::types::var_blob_file_name(
+                    &col_path.to_string_lossy(),
+                ));
+                if let (Ok(raw_off), Ok(blob)) = (fs::read(&col_path), fs::read(&blob_path)) {
+                    if raw_off.len().is_multiple_of(8) && raw_off.len() > 8 {
+                        let offsets: Vec<u64> = raw_off
+                            .as_chunks::<8>()
+                            .0
+                            .iter()
+                            .map(|c| u64::from_le_bytes(*c))
+                            .collect();
+                        dict.seed_from(&offsets, &blob);
+                    }
+                }
+                text_dicts.push(Some(dict));
+            } else {
+                text_dicts.push(None);
+            }
+        }
         Ok(PartitionWriter {
             tier_epoch,
             columns,
@@ -1626,6 +1683,7 @@ impl Table {
             var_blob_paths,
             var_blob_lens,
             text_var,
+            text_dicts,
             paths,
             ts_col,
             ts_idx,

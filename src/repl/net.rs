@@ -68,7 +68,11 @@ use crate::LogRecord;
 /// out of the global dictionary into per-partition offsets+blob storage;
 /// a v7 peer would misread the new partition files, so the handshake
 /// refuses mixed pairs fail-closed.
-pub const PROTO_VERSION: u32 = 8;
+/// v9 (disk format v7, issue #226 round 2): text blobs gain in-blob
+/// dictionary-reference records; a v8 peer would reject/misread such
+/// partition files (snapshot install copies them), so mixed pairs are
+/// refused fail-closed.
+pub const PROTO_VERSION: u32 = 9;
 
 /// Domain-separation labels for handshake proofs and session-key
 /// derivation. Every derived value binds the full transcript

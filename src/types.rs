@@ -1485,7 +1485,12 @@ pub fn format_schema(schema: &[ColumnDef]) -> String {
 /// a v6 build refuses any other marked version outright (no
 /// conversion/migration code), and an older binary refuses a v6
 /// directory via this marker / the protocol bump.
-pub const DISK_FORMAT_VERSION: u32 = 6;
+///
+/// v7 (issue #226 round 2) adds tag `0x02` dictionary-reference records
+/// inside the same per-partition text blob (first-occurrence literals
+/// are the local dictionary; past 16,384 distinct values writers emit
+/// literals only). Exact-version refusal as above; no migration.
+pub const DISK_FORMAT_VERSION: u32 = 7;
 
 /// First token of the on-disk format marker line.
 pub const DISK_FORMAT_MARKER_PREFIX: &str = "ESUYO-FORMAT-";
@@ -1893,7 +1898,7 @@ pub enum ColumnSlice<'a> {
     /// `blob`; a zero-length span is SQL NULL and a non-null record
     /// is one tag byte (`0x01`) followed by the UTF-8 bytes (the
     /// empty string is the single tag byte). `offsets` has `rows + 1`
-    /// entries. Decode with [`text_var_decode`].
+    /// entries. Decode with [`text_var_decode_at`].
     TextVar { offsets: &'a [u64], blob: &'a [u8] },
     /// 16-byte UUID/GUID values ([`UUID_NULL`] is null).
     Uuid(&'a [crate::uuid::Uuid]),
@@ -1902,6 +1907,180 @@ pub enum ColumnSlice<'a> {
 /// Tag byte prefixing every non-NULL text-var record (see
 /// [`ColumnSlice::TextVar`]).
 pub const TEXT_VAR_TAG: u8 = 0x01;
+
+/// Tag byte prefixing a dictionary-reference text-var record (round 2,
+/// issue #226): `[0x02][target u32 LE][len u32 LE]` — the value is the
+/// string bytes of the literal record at blob offset `target`
+/// (`blob[target+1 .. target+1+len]`). The per-partition local
+/// dictionary is the set of first-occurrence literal records in the
+/// same blob; no separate dictionary file and never the global `sym`.
+pub const TEXT_VAR_REF_TAG: u8 = 0x02;
+
+/// Byte length of one dictionary-reference text-var record.
+pub const TEXT_VAR_REF_LEN: usize = 9;
+
+/// Per-partition local-dictionary threshold (distinct values): while a
+/// partition column's distinct count stays at or below this, writers
+/// hash-cons repeats into [`TEXT_VAR_REF_TAG`] records; past it they
+/// write literals only (Parquet dictionary-page style switch).
+pub const TEXT_DICT_THRESHOLD: usize = 16_384;
+
+/// Append one dictionary-reference record to `blob`.
+pub fn text_var_encode_ref(target: u32, len: u32, blob: &mut Vec<u8>) {
+    blob.push(TEXT_VAR_REF_TAG);
+    blob.extend_from_slice(&target.to_le_bytes());
+    blob.extend_from_slice(&len.to_le_bytes());
+}
+
+/// If `span` is a dictionary-reference record, its `(target, len)`.
+pub fn text_var_ref_parts(span: &[u8]) -> Option<(u32, u32)> {
+    if span.len() == TEXT_VAR_REF_LEN && span.first() == Some(&TEXT_VAR_REF_TAG) {
+        let target = u32::from_le_bytes(span[1..5].try_into().ok()?);
+        let len = u32::from_le_bytes(span[5..9].try_into().ok()?);
+        Some((target, len))
+    } else {
+        None
+    }
+}
+
+/// Resolve one record span against its whole `blob`: empty span =
+/// NULL, literal = bytes after the tag, reference = the target
+/// literal's string bytes. Any other shape is corruption.
+pub fn text_var_resolved_bytes<'b>(span: &'b [u8], blob: &'b [u8]) -> Result<Option<&'b [u8]>> {
+    match span.split_first() {
+        None => Ok(None),
+        Some((&TEXT_VAR_TAG, rest)) => Ok(Some(rest)),
+        Some((&TEXT_VAR_REF_TAG, _)) => {
+            let (target, len) = text_var_ref_parts(span).ok_or_else(|| {
+                Error::CorruptColumnFile("text-var reference record has bad length".into())
+            })?;
+            let t = target as usize;
+            let from = blob.get(t + 1..t + 1 + len as usize).ok_or_else(|| {
+                Error::CorruptColumnFile("text-var reference points outside the blob".into())
+            })?;
+            if blob.get(t) != Some(&TEXT_VAR_TAG) {
+                Err(Error::CorruptColumnFile(
+                    "text-var reference does not point at a literal record".into(),
+                ))
+            } else {
+                Ok(Some(from))
+            }
+        }
+        Some(_) => Err(Error::CorruptColumnFile(
+            "text-var record has a bad tag byte".into(),
+        )),
+    }
+}
+
+/// Blob-aware decode (see [`text_var_resolved_bytes`]).
+pub fn text_var_decode_at(span: &[u8], blob: &[u8]) -> Result<Option<String>> {
+    match text_var_resolved_bytes(span, blob)? {
+        None => Ok(None),
+        Some(bytes) => std::str::from_utf8(bytes)
+            .map(|s| Some(s.to_string()))
+            .map_err(|_| Error::CorruptColumnFile("text-var record is not valid UTF-8".into())),
+    }
+}
+
+/// Blob-aware borrowed decode (see [`text_var_resolved_bytes`]).
+pub fn text_var_decode_ref_at<'b>(span: &'b [u8], blob: &'b [u8]) -> Result<Option<&'b str>> {
+    match text_var_resolved_bytes(span, blob)? {
+        None => Ok(None),
+        Some(bytes) => std::str::from_utf8(bytes)
+            .map(Some)
+            .map_err(|_| Error::CorruptColumnFile("text-var record is not valid UTF-8".into())),
+    }
+}
+
+/// Whether one text-var record span is well-formed against its whole
+/// `blob` (literal: tag present; reference: 9-byte span pointing at an
+/// in-blob literal whose bytes fit). UTF-8 of literals is checked on
+/// decode (mmap validation also walks literal targets).
+pub fn text_var_record_ok_at(span: &[u8], blob: &[u8]) -> bool {
+    match span.first() {
+        None => true,
+        Some(&TEXT_VAR_TAG) => true,
+        Some(&TEXT_VAR_REF_TAG) => match text_var_ref_parts(span) {
+            Some((target, len)) => {
+                let t = target as usize;
+                blob.get(t) == Some(&TEXT_VAR_TAG) && t + 1 + len as usize <= blob.len()
+            }
+            None => false,
+        },
+        Some(_) => false,
+    }
+}
+
+/// Per-partition-column local dictionary for text-var writers (round
+/// 2): maps string bytes to the blob offset of their first-occurrence
+/// literal record. Capped at [`TEXT_DICT_THRESHOLD`] entries; seeding
+/// scans existing records in blob order and stops once full, so
+/// seeding a high-cardinality partition is O(first THRESHOLD distinct
+/// literals), not O(partition).
+#[derive(Debug)]
+pub struct TextLocalDict {
+    map: std::collections::HashMap<Vec<u8>, (u32, u32)>,
+}
+
+impl TextLocalDict {
+    pub fn new() -> Self {
+        TextLocalDict {
+            map: std::collections::HashMap::new(),
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.map.len()
+    }
+
+    pub fn is_full(&self) -> bool {
+        self.len() >= TEXT_DICT_THRESHOLD
+    }
+
+    /// `(target_offset, len)` for `bytes`, if registered.
+    pub fn get(&self, bytes: &[u8]) -> Option<(u32, u32)> {
+        self.map.get(bytes).copied()
+    }
+
+    /// Register `bytes` at literal blob offset `target` (no-op when
+    /// already present or full).
+    pub fn insert(&mut self, bytes: &[u8], target: u32) {
+        if !self.is_full() && !self.map.contains_key(bytes) {
+            self.map
+                .insert(bytes.to_vec(), (target, bytes.len() as u32));
+        }
+    }
+
+    /// Seed from existing `(offsets, blob)` records `[0, rows)`: insert
+    /// each literal record's bytes in order until full. Reference
+    /// records are skipped (their targets are earlier literals, which
+    /// the in-order scan registers first; targets are always among the
+    /// first THRESHOLD distinct literals because refs are only emitted
+    /// while the registering writer was under the threshold).
+    pub fn seed_from(&mut self, offsets: &[u64], blob: &[u8]) {
+        if self.is_full() {
+            return;
+        }
+        for w in offsets.windows(2) {
+            if self.is_full() {
+                return;
+            }
+            let (lo, hi) = (w[0] as usize, w[1] as usize);
+            let Some(span) = blob.get(lo..hi) else {
+                return;
+            };
+            if span.first() == Some(&TEXT_VAR_TAG) {
+                self.insert(&span[1..], lo as u32);
+            }
+        }
+    }
+}
+
+impl Default for TextLocalDict {
+    fn default() -> Self {
+        Self::new()
+    }
+}
 
 /// Append one text-var record for `value` to `blob` (`None` appends
 /// nothing: NULL is the zero-length span). The caller pushes the new
@@ -1929,27 +2108,6 @@ pub fn text_var_decode(span: &[u8]) -> Result<Option<String>> {
             "text-var record has a bad tag byte".into(),
         )),
     }
-}
-
-/// Borrowed decode of one text-var record span (see
-/// [`text_var_decode`]).
-pub fn text_var_decode_ref(span: &[u8]) -> Result<Option<&str>> {
-    match span.split_first() {
-        None => Ok(None),
-        Some((&TEXT_VAR_TAG, rest)) => std::str::from_utf8(rest)
-            .map(Some)
-            .map_err(|_| Error::CorruptColumnFile("text-var record is not valid UTF-8".into())),
-        Some(_) => Err(Error::CorruptColumnFile(
-            "text-var record has a bad tag byte".into(),
-        )),
-    }
-}
-
-/// Whether one text-var record span is well-formed (tag byte, when
-/// present). Cheap structural check for mmap validation; full UTF-8
-/// validation happens on decode / in verify-data.
-pub fn text_var_record_ok(span: &[u8]) -> bool {
-    span.is_empty() || span[0] == TEXT_VAR_TAG
 }
 
 impl<'a> ColumnSlice<'a> {
@@ -2026,8 +2184,60 @@ mod tests {
         }
         // The marker bump is what makes an older binary refuse a directory
         // that can hold the new sentinel (old builds understand at most v2).
-        assert_eq!(DISK_FORMAT_VERSION, 6);
-        assert!(disk_format_marker_line().contains("FORMAT-6"));
+        assert_eq!(DISK_FORMAT_VERSION, 7);
+        assert!(disk_format_marker_line().contains("FORMAT-7"));
+    }
+
+    #[test]
+    fn text_var_ref_records_round_trip_and_seed() {
+        // Literal, then a reference to it, then the empty string and
+        // NULL: blob-aware decode resolves all four shapes.
+        let mut blob: Vec<u8> = Vec::new();
+        text_var_encode(Some("hello"), &mut blob);
+        let first = blob.len();
+        text_var_encode_ref(0, 5, &mut blob);
+        text_var_encode(Some(""), &mut blob);
+        let spans: Vec<&[u8]> = vec![
+            &blob[0..first],
+            &blob[first..first + TEXT_VAR_REF_LEN],
+            &blob[first + TEXT_VAR_REF_LEN..],
+            &[],
+        ];
+        assert_eq!(
+            text_var_decode_at(spans[0], &blob).unwrap(),
+            Some("hello".into())
+        );
+        assert_eq!(
+            text_var_decode_at(spans[1], &blob).unwrap(),
+            Some("hello".into())
+        );
+        assert_eq!(
+            text_var_decode_at(spans[2], &blob).unwrap(),
+            Some(String::new())
+        );
+        assert_eq!(text_var_decode_at(spans[3], &blob).unwrap(), None);
+        // record_ok_at: ref to the literal is fine; ref past the blob
+        // and a bad tag are not.
+        assert!(text_var_record_ok_at(spans[1], &blob));
+        let bad_ref = [TEXT_VAR_REF_TAG, 0xff, 0xff, 0xff, 0xff, 1, 0, 0, 0];
+        assert!(!text_var_record_ok_at(&bad_ref, &blob));
+        assert!(!text_var_record_ok_at(&[0x7f], &blob));
+        assert!(text_var_decode_at(&bad_ref, &blob).is_err());
+        // Span-only decode (patch-cell context) rejects references.
+        assert!(text_var_decode(spans[1]).is_err());
+        // Seeding registers literal targets in order and caps at the
+        // threshold: build offsets over the three records above.
+        let offsets = vec![
+            0u64,
+            first as u64,
+            (first + TEXT_VAR_REF_LEN) as u64,
+            blob.len() as u64,
+        ];
+        let mut dict = TextLocalDict::new();
+        dict.seed_from(&offsets, &blob);
+        assert_eq!(dict.get(b"hello"), Some((0, 5)));
+        assert_eq!(dict.get(b""), Some(((first + TEXT_VAR_REF_LEN) as u32, 0)));
+        assert_eq!(dict.get(b"absent"), None);
     }
 
     #[test]
