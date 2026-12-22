@@ -115,8 +115,8 @@ query message. Supported:
   decimal division), of `real`/`double` it is `double`
 - Time-series extensions: `SAMPLE BY <n><unit>` with units
   `us|ms|s|m|h|d|w` (plus `FILL(...)` and `ALIGN TO ...`),
-  `LATEST ON <ts> PARTITION BY ...`, `ASOF JOIN` / `LT JOIN` (with
-  optional `TOLERANCE`), `WINDOW JOIN ... RANGE BETWEEN ... [WJ1]`
+  `LATEST ON <ts> PARTITION BY ...`, `ASOF JOIN` / `LT JOIN` /
+  `SPLICE JOIN` (with optional `TOLERANCE`), `WINDOW JOIN ... RANGE BETWEEN ... [WJ1]`
   (with `FIRST`/`LAST`/weighted aggregates over the right-hand table),
   financial aggregates `vwap(px, size)` / `wavg(weight, value)` /
   `weighted_sum`, `percentile_cont|disc(p) WITHIN GROUP (ORDER BY x)`,

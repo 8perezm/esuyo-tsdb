@@ -88,6 +88,7 @@ fn source_lines(source: &SourcePlan, out: &mut Vec<String>, indent: usize) {
                 super::plan::JoinType::Full => "Full Join",
                 super::plan::JoinType::Cross => "Cross Join",
                 super::plan::JoinType::Asof => "Asof Join",
+                super::plan::JoinType::Splice => "Splice Join",
                 super::plan::JoinType::Window => "Window Join",
             };
             let mut line = format!("{pad}{kind}");
