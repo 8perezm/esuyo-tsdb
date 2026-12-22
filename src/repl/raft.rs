@@ -1679,15 +1679,33 @@ impl RaftLogStorage<TypeConfig> for RaftLogStore {
                 )
             })?;
             // Purge raft indexes <= log_id.index == wal seqs <= index+1:
-            // compact_before deletes wal seqs < index+2.
-            wal.compact_before(log_id.index.saturating_add(2))
-                .map_err(|e| {
-                    map_storage_err(
-                        e,
-                        openraft::ErrorSubject::Log(log_id),
-                        openraft::ErrorVerb::Delete,
-                    )
-                })
+            // compact_before deletes wal seqs < index+2. #234: the
+            // snapshot gate alone does not prove the local column
+            // files are power-loss durable (the snapshot copy reads
+            // page-cache bytes; a power loss can still lose the
+            // column tail while the WAL is already purged). Sync
+            // the data tree and certify up to the purge target
+            // first, then clamp the deletion to
+            // `retention_floor_cap` like every other path; a failed
+            // sync leaves the old persisted floor in force and the
+            // purge makes partial progress.
+            // No sidecar refresh here (see
+            // `sync_tree_and_mark_synced_to`): creating
+            // `.checksums` files only on this node would break
+            // the byte-identical-tree invariant snapshot-installed
+            // followers are compared against.
+            let _ = state.sync_tree_and_mark_synced_to(log_id.index.saturating_add(1));
+            let before = log_id
+                .index
+                .saturating_add(2)
+                .min(state.retention_floor_cap());
+            wal.compact_before(before).map_err(|e| {
+                map_storage_err(
+                    e,
+                    openraft::ErrorSubject::Log(log_id),
+                    openraft::ErrorVerb::Delete,
+                )
+            })
         })
         .await;
         match joined {
