@@ -105,6 +105,8 @@ pub use vacuum::set_vacuum_fault;
 pub use attributes::{binary_search_range, check_sorted, is_sorted, GroupIndex};
 pub use database::{Database, RootLockGuard};
 pub use decimal::Decimal;
+#[cfg(any(test, feature = "fault-inject"))]
+pub use delete_sched::advance_delete_sched_clock_ms;
 pub use error::{Error, Result};
 #[cfg(any(test, feature = "fault-inject"))]
 pub use ops::set_backup_sync_fault;
@@ -132,12 +134,14 @@ pub use schema_alter::{
 };
 #[cfg(any(test, feature = "fault-inject"))]
 pub use sql::{
-    arm_delete_pause_for, arm_query_pause_for_token, arm_snapshot_pause_for, arm_update_pause_for,
+    arm_delete_pause_for, arm_query_pause_for_token, arm_query_pause_next,
+    arm_query_pause_next_for_engine, arm_snapshot_pause_for, arm_update_pause_for,
     bars_fastpath_hits, batch_fault_checkpoint_disarm, delete_fault_checkpoint_disarm,
-    delete_pause_reached, query_pause_reached, release_delete_pause, release_query_pause,
-    release_snapshot_pause, release_update_pause, reset_bars_fastpath_hits,
-    set_bars_fastpath_enabled, set_batch_fault, set_delete_fault, set_tx_fault, set_update_fault,
-    snapshot_pause_reached, update_fault_checkpoint_disarm, update_pause_reached,
+    delete_pause_reached, matview_auto_refresh_failure_count, query_pause_reached,
+    release_delete_pause, release_query_pause, release_snapshot_pause, release_update_pause,
+    reset_bars_fastpath_hits, set_bars_fastpath_enabled, set_batch_fault, set_delete_fault,
+    set_tx_fault, set_update_fault, snapshot_pause_reached, update_fault_checkpoint_disarm,
+    update_pause_reached,
 };
 pub use sql::{
     CancelToken, Engine, EngineOptions, ExecStats, QueryResult, ResultColumn, ResultSet, SqlType,

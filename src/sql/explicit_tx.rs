@@ -82,6 +82,81 @@ fn write_txdml_journal(
     Ok(path)
 }
 
+// ---------------------------------------------------------------------------
+// Fault injection (#249): deferred standalone-journal unlink.
+//
+// Arm with `arm_txdml_unlink_deferral` to make the NEXT standalone
+// commit skip its journal `remove_file` and record the path as a
+// pending unlink instead. A pending unlink becomes durable only when
+// `finish_txdml_unlink` runs the directory sync that follows the
+// unlink in `commit_disk_tx_dml` (it then really removes the pending
+// files). If the process "crashes" first (the test clears the pending
+// list without finishing), the journal file is still on disk — exactly
+// the resurrected directory entry a power loss can leave behind when
+// the post-unlink directory sync is missing (#249). Later journal
+// creations sync `.tx` for their own entry but, in this model, do not
+// retroactively make an earlier deferred unlink durable: the
+// regression being pinned is precisely the post-unlink sync point.
+// ---------------------------------------------------------------------------
+
+#[cfg(any(test, feature = "fault-inject"))]
+thread_local! {
+    static TXDML_UNLINK_DEFER_NEXT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static TXDML_DEFERRED_UNLINKS: RefCell<Vec<std::path::PathBuf>> =
+        const { RefCell::new(Vec::new()) };
+}
+
+/// Arm the deferred-unlink fault for the next standalone explicit
+/// commit on this thread (fault-inject / tests only).
+#[cfg(any(test, feature = "fault-inject"))]
+#[allow(dead_code)] // fault-inject API: used by tests only
+pub(crate) fn arm_txdml_unlink_deferral() {
+    TXDML_UNLINK_DEFER_NEXT.with(|c| c.set(true));
+}
+
+/// Simulate a crash: forget every pending-unlink marker. Files whose
+/// unlink was deferred (and never finished by the post-unlink dir
+/// sync) stay on disk and will be replayed by recovery.
+#[cfg(any(test, feature = "fault-inject"))]
+#[allow(dead_code)] // fault-inject API: used by tests only
+pub(crate) fn clear_txdml_deferred_unlinks() {
+    TXDML_UNLINK_DEFER_NEXT.with(|c| c.set(false));
+    TXDML_DEFERRED_UNLINKS.with(|v| v.borrow_mut().clear());
+}
+
+#[cfg(any(test, feature = "fault-inject"))]
+fn txdml_unlink_should_defer(path: &std::path::Path) -> bool {
+    let defer = TXDML_UNLINK_DEFER_NEXT.with(|c| {
+        let d = c.get();
+        c.set(false);
+        d
+    });
+    if defer {
+        TXDML_DEFERRED_UNLINKS.with(|v| v.borrow_mut().push(path.to_path_buf()));
+    }
+    defer
+}
+
+/// Finish a standalone journal unlink: make the removal durable with
+/// a directory sync. Under the fault injector, deferred unlinks in
+/// `dir` are really removed here (the sync is what makes them stick).
+fn finish_txdml_unlink(dir: &std::path::Path) {
+    #[cfg(any(test, feature = "fault-inject"))]
+    TXDML_DEFERRED_UNLINKS.with(|v| {
+        let mut pending = v.borrow_mut();
+        let mut keep = Vec::new();
+        for p in pending.drain(..) {
+            if p.parent() == Some(dir) {
+                let _ = std::fs::remove_file(&p);
+            } else {
+                keep.push(p);
+            }
+        }
+        *pending = keep;
+    });
+    crate::partition::sync_dir_best_effort(dir);
+}
+
 /// One partition's staged tombstone successor inside an explicit
 /// transaction. `state` is ABSOLUTE (committed predecessor + this
 /// transaction's staged deletions), while `base_*` records the
@@ -1266,12 +1341,17 @@ impl crate::Engine {
         // Snapshot logical live counts so a later ROLLBACK can restore the
         // estimate even though non-tx UPDATE/DELETE were applied in place.
         // Collect the handles under the catalog lock, then count WITHOUT
-        // holding it: `row_count_total` takes the per-table publish gate
-        // (read), while an ALTER publish holds that gate (write) across
-        // `swap_table_handle`, which takes the catalog write lock last.
-        // Holding the catalog read across the count inverted that order
-        // (catalog -> publish vs publish -> catalog) and wedged the
-        // engine when a BEGIN raced an ALTER publish.
+        // holding it (an ALTER publish holds the publish gate across
+        // `swap_table_handle`, which takes the catalog write lock last;
+        // holding the catalog read across a count that takes the publish
+        // gate inverted that order and wedged BEGIN against ALTER).
+        // The counts come from `live_row_count_fast` (in-memory published
+        // watermarks + seeded tombstones): the exact snapshot count
+        // (`row_count_total`) opens a snapshot per partition — file
+        // stats, CURRENT reads and, after a checkpoint sidecar rewrite,
+        // fresh partition construction — which charged every BEGIN at
+        // 10M-row scale ~1 ms before any row was staged (#230). This
+        // feeds only the ROLLBACK `n_live_tup` estimate correction.
         let handles: Vec<(String, std::sync::Arc<crate::sql::catalog::TableHandle>)> = {
             let catalog = self
                 .catalog()
@@ -1300,7 +1380,7 @@ impl crate::Engine {
                         Err(_) => break,
                     }
                 }
-                count = handle.row_count_total();
+                count = handle.live_row_count_fast();
                 if !handle.is_retired() {
                     break;
                 }
@@ -2280,7 +2360,10 @@ impl crate::Engine {
                 .indexes_for_table(handle.name())
                 .iter()
                 .any(|i| i.def.unique);
-            if staged.is_some() || has_unique_indexes {
+            // `tx_dml_validate_unique` early-returns for unkeyed tables
+            // without unique indexes; skip its dictionary snapshot too
+            // (#230: this runs on every COMMIT).
+            if handle.is_keyed() || has_unique_indexes {
                 // Staged UPDATE patch cells carry detached-dictionary
                 // ids on replicated blocks; validate through the
                 // block's merged snapshot so they resolve to the
@@ -2411,8 +2494,30 @@ impl crate::Engine {
                 match self.apply_tx_dml_commit(&commit, 0) {
                     Ok(()) => {
                         self.rebuild_tx_dml_pk_indexes(&commit);
-                        let _ = std::fs::remove_file(&path);
-                        crate::partition::sync_dir_best_effort(&root.join(".tx"));
+                        // Remove the journal AND sync `.tx` (#249): the
+                        // dir sync after the unlink is what makes the
+                        // removal durable. Without it a power loss can
+                        // resurrect the fsynced journal entry, and
+                        // recovery replaying it after later commits
+                        // have touched the same rows re-applies stale
+                        // DELETE/UPDATE pointers and stale inserts over
+                        // newer acked data (the txid-equality / prefix
+                        // guards in `apply_tx_dml_commit` do not protect
+                        // that case). One dir sync per standalone
+                        // explicit commit is the price of a durable
+                        // unlink — the same cost autocommit's WAL dir
+                        // sync already pays on this path shape.
+                        #[cfg(any(test, feature = "fault-inject"))]
+                        {
+                            if !txdml_unlink_should_defer(&path) {
+                                let _ = std::fs::remove_file(&path);
+                            }
+                        }
+                        #[cfg(not(any(test, feature = "fault-inject")))]
+                        {
+                            let _ = std::fs::remove_file(&path);
+                        }
+                        finish_txdml_unlink(&root.join(".tx"));
                         Ok(rows)
                     }
                     Err(e) => Err(Error::OutcomeUnknown(format!(
@@ -3765,6 +3870,198 @@ mod tests {
         let engine = crate::Engine::open(&root).expect("reopen with torn journal");
         assert_eq!(txdml_rows(&engine), expected, "torn journal must not apply");
         assert!(!torn.exists(), "torn journal must be removed");
+    }
+
+    /// #249 regression: a resurrected standalone journal must never
+    /// clobber later acked commits. The fault injector defers the
+    /// journal unlink of commits A1..A4 (as a lost directory entry
+    /// would); commits B1..B5 then touch the same rows; a simulated
+    /// crash + reopen replays whatever journal files survived. With
+    /// the post-unlink dir sync restored, every deferred unlink is
+    /// finished durably at its commit, no journal survives, and the
+    /// reopened rows equal the acked model exactly. On the round-1
+    /// tree (sync removed) the A1..A4 files survive and their replay
+    /// overwrites B3's value and resurrects A4's deleted insert —
+    /// this test fails there. 50 seeded trials (seeds 230..280), the
+    /// review's A/B interleaving per trial.
+    #[cfg(any(test, feature = "fault-inject"))]
+    #[test]
+    fn standalone_journal_unlink_resurrection_never_clobbers_later_commits() {
+        fn explicit_one(engine: &crate::Engine, sid: u64, sql: &str, defer_unlink: bool) {
+            if defer_unlink {
+                arm_txdml_unlink_deferral();
+            }
+            engine.explicit_tx_begin(sid);
+            engine
+                .execute_in_session(sql, sid)
+                .unwrap_or_else(|e| panic!("stage {sql}: {e:?}"));
+            engine
+                .explicit_tx_commit(sid, None)
+                .unwrap_or_else(|e| panic!("commit {sql}: {e:?}"));
+        }
+
+        for seed in 230..280u64 {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let root = dir.path().join("db");
+            let sid = 249;
+            let b = seed * 1000;
+            let (x, y, z, w) = (b + 10, b + 2, b + 3, b + 20);
+            let engine = crate::Engine::open(&root).expect("open disk engine");
+            engine
+                .execute("CREATE TABLE t (id LONG PRIMARY KEY, v LONG)")
+                .expect("create t");
+            // Y and Z pre-exist; two filler rows make duplicates visible.
+            engine
+                .execute(&format!(
+                    "INSERT INTO t VALUES ({y}, 20), ({z}, 0), ({}, 100), ({}, 101)",
+                    b + 100,
+                    b + 101
+                ))
+                .expect("seed");
+            // A1..A4 keep their journals under the fault; B* touch the
+            // same rows afterwards.
+            explicit_one(
+                &engine,
+                sid,
+                &format!("INSERT INTO t VALUES ({x}, 10)"),
+                true,
+            );
+            explicit_one(
+                &engine,
+                sid,
+                &format!("UPDATE t SET v = 11 WHERE id = {x}"),
+                false,
+            );
+            explicit_one(&engine, sid, &format!("DELETE FROM t WHERE id = {y}"), true);
+            explicit_one(
+                &engine,
+                sid,
+                &format!("INSERT INTO t VALUES ({y}, 22)"),
+                false,
+            );
+            explicit_one(
+                &engine,
+                sid,
+                &format!("UPDATE t SET v = 30 WHERE id = {z}"),
+                true,
+            );
+            explicit_one(
+                &engine,
+                sid,
+                &format!("UPDATE t SET v = 31 WHERE id = {z}"),
+                false,
+            );
+            explicit_one(
+                &engine,
+                sid,
+                &format!("INSERT INTO t VALUES ({w}, 40)"),
+                true,
+            );
+            explicit_one(
+                &engine,
+                sid,
+                &format!("DELETE FROM t WHERE id = {w}"),
+                false,
+            );
+            explicit_one(
+                &engine,
+                sid,
+                &format!("INSERT INTO t VALUES ({w}, 42)"),
+                false,
+            );
+
+            let expected = vec![
+                vec![Some(y.to_string()), Some("22".into())],
+                vec![Some(z.to_string()), Some("31".into())],
+                vec![Some(x.to_string()), Some("11".into())],
+                vec![Some(w.to_string()), Some("42".into())],
+                vec![Some((b + 100).to_string()), Some("100".into())],
+                vec![Some((b + 101).to_string()), Some("101".into())],
+            ];
+            assert_eq!(
+                txdml_rows(&engine),
+                expected,
+                "seed {seed}: acked rows before crash"
+            );
+
+            // Crash: pending unlink markers are lost; deferred files
+            // (if any survived their commit) stay on disk.
+            clear_txdml_deferred_unlinks();
+            drop(engine);
+
+            // Reopen twice: recovery replays any surviving journal,
+            // then a second open proves idempotence.
+            for reopen in 1..=2 {
+                let engine = crate::Engine::open(&root).expect("reopen");
+                assert_eq!(
+                    txdml_rows(&engine),
+                    expected,
+                    "seed {seed} reopen {reopen}: rows must equal the acked model \
+                     (no stale replay overwriting newer commits, no duplicates)"
+                );
+                let tx_dir = root.join(".tx");
+                let mut leftovers = 0usize;
+                if let Ok(entries) = std::fs::read_dir(&tx_dir) {
+                    leftovers = entries
+                        .flatten()
+                        .filter(|e| {
+                            e.file_name()
+                                .to_str()
+                                .is_some_and(|n| n.starts_with("txdml-"))
+                        })
+                        .count();
+                }
+                assert_eq!(
+                    leftovers, 0,
+                    "seed {seed} reopen {reopen}: no txdml journal may survive recovery"
+                );
+                drop(engine);
+            }
+        }
+    }
+
+    /// #249 follow-up: `live_row_count_fast` must stay exact across
+    /// ALTER handle swaps. Before the fix the replacement handle was
+    /// seeded with visible watermarks only, so a deleted row was
+    /// counted live (fast=3 vs exact=2). Fast is asserted FIRST,
+    /// before any exact-count snapshot can lazy-seed the new handle.
+    #[test]
+    fn fast_live_count_exact_after_alter_swap_and_rename() {
+        let dir = tempfile::tempdir().expect("tx dir");
+        let engine = crate::Engine::open(dir.path()).expect("open");
+        engine
+            .execute("CREATE TABLE tb (ts TIMESTAMP, n LONG)")
+            .expect("create");
+        engine
+            .execute("INSERT INTO tb VALUES ('2026-12-11 10:00:00', 1), ('2026-12-11 11:00:00', 2), ('2026-12-11 12:00:00', 3)")
+            .expect("insert");
+        engine
+            .execute("DELETE FROM tb WHERE n = 2")
+            .expect("delete");
+        let handle = engine.lookup_table("tb").expect("lookup");
+        assert_eq!(handle.live_row_count_fast(), 2, "fast count after delete");
+
+        engine
+            .execute("ALTER TABLE tb ADD COLUMN c LONG")
+            .expect("alter add column");
+        let handle = engine.lookup_table("tb").expect("lookup after alter");
+        assert_eq!(
+            handle.live_row_count_fast(),
+            2,
+            "fast count must stay exact after ALTER swap (tombstones carried over)"
+        );
+        assert_eq!(handle.row_count_total(), 2, "exact count after alter");
+
+        engine
+            .execute("ALTER TABLE tb RENAME TO tb2")
+            .expect("rename");
+        let handle = engine.lookup_table("tb2").expect("lookup after rename");
+        assert_eq!(
+            handle.live_row_count_fast(),
+            2,
+            "fast count must stay exact after RENAME swap"
+        );
+        assert_eq!(handle.row_count_total(), 2, "exact count after rename");
     }
 
     /// COMPRESS layout-CRC fail-stop regression: a
@@ -5186,14 +5483,17 @@ mod tests {
     }
 
     /// Live-count semantics under a racing ALTER swap: BEGIN clones
-    /// the handles, drops the catalog guard, then counts. If the
+    /// the handles, drops the catalog guard, then counts from the
+    /// in-memory watermarks (`live_row_count_fast`, #230). If the
     /// ALTER publish (paused at its gate via the schema_alter hook)
-    /// swaps and retires the cloned handle while the count waits on
-    /// the publish gate, the recorded count must come from the live
-    /// handle — not 0 read off the retired clone (`live_at_begin`
-    /// feeds ROLLBACK's `n_live_tup` correction). N/A deadlock-wise:
-    /// catalog stays free throughout (asserted by the schema_alter
-    /// BEGIN race test); this test pins the count value.
+    /// swaps and retires the cloned handle while BEGIN counts, the
+    /// recorded count must still be the table's live count — the
+    /// retired clone's seeded watermarks carry it, and the
+    /// re-resolve path covers a handle retired before counting
+    /// (`live_at_begin` feeds ROLLBACK's `n_live_tup` correction).
+    /// N/A deadlock-wise: catalog stays free throughout (asserted
+    /// by the schema_alter BEGIN race test); this test pins the
+    /// count value.
     #[test]
     fn begin_live_count_survives_concurrent_alter_swap() {
         use std::sync::Arc;
@@ -5255,6 +5555,42 @@ mod tests {
             Some(2),
             "BEGIN live count must come from the live handle after the swap, not 0 off the retired clone"
         );
+        engine.explicit_tx_rollback(S);
+    }
+
+    /// #230: BEGIN counts from the in-memory watermarks
+    /// (`live_row_count_fast`) instead of snapshotting every
+    /// partition. The fast count must agree with the exact count
+    /// after inserts AND after a delete (seeded tombstone applied),
+    /// and BEGIN must record it for the ROLLBACK correction.
+    #[test]
+    fn begin_fast_live_count_matches_exact_after_delete() {
+        let dir = tempfile::tempdir().expect("tx dir");
+        let engine = crate::Engine::open(dir.path()).expect("open");
+        engine
+            .execute("CREATE TABLE tb (ts TIMESTAMP, n LONG)")
+            .expect("create");
+        engine
+            .execute("INSERT INTO tb VALUES ('2026-12-11 10:00:00', 1), ('2026-12-11 11:00:00', 2), ('2026-12-11 12:00:00', 3)")
+            .expect("insert");
+        engine
+            .execute("DELETE FROM tb WHERE n = 2")
+            .expect("delete");
+        let handle = engine.lookup_table("tb").expect("lookup");
+        assert_eq!(handle.row_count_total(), 2, "exact count after delete");
+        assert_eq!(
+            handle.live_row_count_fast(),
+            2,
+            "fast count must apply the seeded tombstone"
+        );
+        const S: u64 = 424_244;
+        engine.explicit_tx_begin(S);
+        let recorded = {
+            let map = engine.explicit_txs_lock();
+            map.get(&S)
+                .and_then(|st| st.live_at_begin.get("tb").copied())
+        };
+        assert_eq!(recorded, Some(2), "BEGIN must record the fast count");
         engine.explicit_tx_rollback(S);
     }
 

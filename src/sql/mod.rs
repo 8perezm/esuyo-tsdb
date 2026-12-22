@@ -57,6 +57,7 @@ pub(crate) mod seq_functions;
 pub(crate) mod sequences;
 pub(crate) mod session_guc;
 pub mod sessions;
+pub(crate) mod stmt_context;
 #[cfg(feature = "server")]
 pub(crate) mod subscription;
 pub(crate) mod to_char_temporal;
@@ -107,7 +108,8 @@ pub use catalog::{arm_snapshot_pause_for, release_snapshot_pause, snapshot_pause
 pub use catalog::{SymSnapshot, TableHandle};
 #[cfg(any(test, feature = "fault-inject"))]
 pub use exec::{
-    arm_delete_pause_for, arm_query_pause_for_token, arm_update_pause_for, bars_fastpath_hits,
+    arm_delete_pause_for, arm_query_pause_for_token, arm_query_pause_next,
+    arm_query_pause_next_for_engine, arm_update_pause_for, bars_fastpath_hits,
     batch_fault_checkpoint_disarm, delete_fault_checkpoint_disarm, delete_pause_reached,
     query_pause_reached, release_delete_pause, release_query_pause, release_update_pause,
     reset_bars_fastpath_hits, set_bars_fastpath_enabled, set_batch_fault, set_delete_fault,
@@ -439,6 +441,21 @@ pub struct Engine {
     /// Table-granularity row locks (`sql::locks`) behind
     /// `SELECT ... FOR UPDATE/SHARE/...` locking clauses.
     pub(crate) row_locks: Arc<locks::LockManager>,
+}
+
+/// Fault-inject sync counter (#244b): failed opportunistic
+/// AUTO_REFRESH attempts. Wire/integration tests poll this to know
+/// a failed attempt (and its backoff) actually happened, instead
+/// of sleeping out the refresh interval.
+#[cfg(any(test, feature = "fault-inject"))]
+static MATVIEW_AUTO_REFRESH_FAILURES: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+/// Number of failed AUTO_REFRESH attempts so far (fault-inject
+/// builds only).
+#[cfg(any(test, feature = "fault-inject"))]
+pub fn matview_auto_refresh_failure_count() -> u64 {
+    MATVIEW_AUTO_REFRESH_FAILURES.load(std::sync::atomic::Ordering::SeqCst)
 }
 
 /// Whether `sql` is an `INSERT ... SELECT` shape (including the
@@ -1928,6 +1945,8 @@ impl Engine {
                     self.clear_matview_auto_backoff(name);
                 }
                 Err(e) => {
+                    #[cfg(any(test, feature = "fault-inject"))]
+                    MATVIEW_AUTO_REFRESH_FAILURES.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                     eprintln!("warning: AUTO_REFRESH of materialized view {name:?} failed: {e}");
                     let retry_at =
                         matview::now_ms().saturating_add(matview::AUTO_REFRESH_FAILURE_BACKOFF_MS);
@@ -3072,6 +3091,12 @@ impl Engine {
             },
             None => 0,
         };
+        // Fault-inject pause (#244b): `esuyo_wait_for_seq` is
+        // intercepted before `execute_query`, so the gateway
+        // cancel-forwarding test parks here instead — the wait is
+        // provably in flight (and cannot time out) before the
+        // forwarded CancelRequest lands. No-op without the feature.
+        exec::query_pause_at_select_start(token, self as *const Self as usize);
         let reached = match self.replication() {
             Some(s) => {
                 let deadline =

@@ -561,6 +561,70 @@ fn append_pause_checkpoint(table: &str) {
 #[cfg(not(any(test, feature = "fault-inject")))]
 fn append_pause_checkpoint(_table: &str) {}
 
+#[cfg(any(test, feature = "fault-inject"))]
+static LAYOUT_PAUSE_ARMED: AtomicBool = AtomicBool::new(false);
+#[cfg(any(test, feature = "fault-inject"))]
+static LAYOUT_PAUSE_REACHED: AtomicBool = AtomicBool::new(false);
+#[cfg(any(test, feature = "fault-inject"))]
+static LAYOUT_PAUSE_RELEASE: AtomicBool = AtomicBool::new(false);
+#[cfg(any(test, feature = "fault-inject"))]
+static LAYOUT_PAUSE_TARGET: Mutex<Option<(String, String)>> = Mutex::new(None);
+
+/// Arm the one-shot layout pause for (`table`, `op`): the next
+/// layout-touching by-path operation (`close` / `seal` / `compress`
+/// prepare / `vacuum` prepare) for that table pauses right after it
+/// resolves the partition path (with its tier write guard already
+/// held), so a test can run a real MOVE exactly in the
+/// resolve->use window (#250).
+#[cfg(any(test, feature = "fault-inject"))]
+#[allow(dead_code)] // test/fault-inject API
+pub fn arm_layout_pause_for(table: &str, op: &str) {
+    LAYOUT_PAUSE_RELEASE.store(false, Ordering::SeqCst);
+    LAYOUT_PAUSE_REACHED.store(false, Ordering::SeqCst);
+    *crate::lock(&LAYOUT_PAUSE_TARGET) = Some((table.to_string(), op.to_string()));
+    LAYOUT_PAUSE_ARMED.store(true, Ordering::SeqCst);
+}
+
+#[cfg(any(test, feature = "fault-inject"))]
+#[allow(dead_code)] // test/fault-inject API
+pub fn layout_pause_reached() -> bool {
+    LAYOUT_PAUSE_REACHED.load(Ordering::SeqCst)
+}
+
+#[cfg(any(test, feature = "fault-inject"))]
+#[allow(dead_code)] // test/fault-inject API
+pub fn release_layout_pause() {
+    LAYOUT_PAUSE_RELEASE.store(true, Ordering::SeqCst);
+}
+
+#[cfg(any(test, feature = "fault-inject"))]
+fn layout_pause_checkpoint(table: &str, op: &str) {
+    if !LAYOUT_PAUSE_ARMED.load(Ordering::SeqCst) {
+        return;
+    }
+    {
+        let armed_for = crate::lock(&LAYOUT_PAUSE_TARGET);
+        if armed_for.as_ref().map(|(t, o)| (t.as_str(), o.as_str())) != Some((table, op)) {
+            return;
+        }
+    }
+    if !LAYOUT_PAUSE_ARMED.swap(false, Ordering::SeqCst) {
+        return;
+    }
+    LAYOUT_PAUSE_REACHED.store(true, Ordering::SeqCst);
+    let started = std::time::Instant::now();
+    while !LAYOUT_PAUSE_RELEASE.load(Ordering::SeqCst) {
+        if started.elapsed() > std::time::Duration::from_secs(60) {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    LAYOUT_PAUSE_REACHED.store(false, Ordering::SeqCst);
+}
+
+#[cfg(not(any(test, feature = "fault-inject")))]
+fn layout_pause_checkpoint(_table: &str, _op: &str) {}
+
 // Test-only counters proving reopen cost: full-ts-column scans vs
 // O(1) tail reads in `init_sorted_state`.
 #[cfg(test)]
@@ -1721,6 +1785,22 @@ impl Table {
     /// Callers must NOT hold the writers-cache lock: the mover's
     /// in-fence buffer hook takes that lock, so waiting on the fence
     /// while holding it would wedge both sides.
+    ///
+    /// #250 rule: every layout-touching by-path operation on `Table`
+    /// (close / seal / compress prepare+descriptors / vacuum
+    /// prepare+descriptors+whole vacuum / recover / tombstone+layout
+    /// probes) holds this guard for its WHOLE by-path operation,
+    /// acquired before any writers-lock/resolve. Lock order is
+    /// layout guard (outer callers) -> tier write guard -> writers
+    /// lock -> commit guard at publish; the guard is reentrant on
+    /// the same thread, so nested helpers (dirty sync inside
+    /// close/seal/prepare) compose. A concurrent MOVE's copy phase
+    /// proceeds in parallel and its finalization catch-up mirrors
+    /// the finished operation (marker, sealed/compressed/vacuumed
+    /// generation) into the target tier; the guard only ever waits
+    /// out the short `moving`/`move_wanted` fence, never the whole
+    /// move, and the mover's 30 s finalize drain bound turns a
+    /// pathological overlap into a retryable move error, not a hang.
     fn tier_write_guard(&self, date: Date) -> Result<Option<crate::tiering::TierWriteGuard>> {
         match &self.tiers {
             Some(registry) if !registry.is_hot_only() => Ok(Some(registry.begin_write(date)?)),
@@ -2293,7 +2373,14 @@ impl Table {
     /// column configured or persisted. Idempotent.
     pub fn seal_partition(&self, date: Date) -> Result<SealOutcome> {
         self.ensure_writable()?;
+        // Fence the whole by-path seal (#250): the guard is held
+        // across resolve + writer drop + generation rewrite, so a
+        // MOVE finalization waits for the seal to publish and its
+        // catch-up then mirrors the sealed tree into the target
+        // tier. Acquired before the writers lock (lock order).
+        let _tier_guard = self.tier_write_guard(date)?;
         let root = self.partition_path(date);
+        layout_pause_checkpoint(&self.name, "seal");
         let Some(col) = self.seal_column_for(&root) else {
             return Err(Error::Unsupported(format!(
                 "table {:?} has no CLUSTER BY column configured",
@@ -2335,7 +2422,14 @@ impl Table {
     /// INSERTs keep flowing during encoding.
     pub(crate) fn prepare_compress(&self, date: Date) -> Result<(PathBuf, Vec<ColumnDef>)> {
         self.ensure_writable()?;
+        // Fence resolve + flush (#250). Callers that build on the
+        // returned root must hold their own tier guard across the
+        // build+publish (catalog `compress_partition_date`, the
+        // leader prediction in `compress_entries`); standalone SQL
+        // COMPRESS additionally holds layout guards.
+        let _tier_guard = self.tier_write_guard(date)?;
         let root = self.partition_path(date);
+        layout_pause_checkpoint(&self.name, "compress");
         if !root.is_dir() {
             return Err(Error::Unsupported(format!(
                 "partition {} for table {:?} does not exist",
@@ -2364,6 +2458,9 @@ impl Table {
         &self,
         date: Date,
     ) -> Result<Option<crate::partition::LayoutDesc>> {
+        // Fence the by-path descriptor read (#250): a MOVE must not
+        // switch/delete the source tree between resolve and read.
+        let _tier_guard = self.tier_write_guard(date)?;
         let root = self.partition_path(date);
         if !root.is_dir() {
             return Err(Error::Unsupported(format!(
@@ -2379,7 +2476,10 @@ impl Table {
     /// schema)` for a lock-free vacuum build/prediction.
     pub(crate) fn prepare_vacuum(&self, date: Date) -> Result<(PathBuf, Vec<ColumnDef>)> {
         self.ensure_writable()?;
+        // Fence resolve + flush (#250), as in `prepare_compress`.
+        let _tier_guard = self.tier_write_guard(date)?;
         let root = self.partition_path(date);
+        layout_pause_checkpoint(&self.name, "vacuum");
         if !root.is_dir() {
             return Err(Error::Unsupported(format!(
                 "partition {} for table {:?} does not exist",
@@ -2411,6 +2511,8 @@ impl Table {
         crate::partition::LayoutDesc,
         usize,
     )> {
+        // Fence the by-path descriptor read (#250).
+        let _tier_guard = self.tier_write_guard(date)?;
         let root = self.partition_path(date);
         if !root.is_dir() {
             return Err(Error::Unsupported(format!(
@@ -2426,6 +2528,12 @@ impl Table {
     /// the writers guard. No-op when nothing is reclaimable.
     pub fn vacuum_partition(&self, date: Date) -> Result<crate::vacuum::VacuumOutcome> {
         self.ensure_writable()?;
+        // Fence the WHOLE synchronous vacuum (#250): prepare, fence
+        // read, lock-free build and publish all run on the root
+        // resolved here, so a MOVE finalization must wait for the
+        // publish (its catch-up then mirrors the vacuumed tree).
+        // `prepare_vacuum`'s own guard nests reentrantly.
+        let _tier_guard = self.tier_write_guard(date)?;
         let (root, schema) = self.prepare_vacuum(date)?;
         for _ in 0..3 {
             let fence = crate::vacuum::vacuum_fence_of(&root, &schema, self.schema_version())?;
@@ -2490,6 +2598,8 @@ impl Table {
         &self,
         date: Date,
     ) -> Result<Option<crate::partition::LayoutDesc>> {
+        // Fence the by-path descriptor read (#250).
+        let _tier_guard = self.tier_write_guard(date)?;
         let root = self.partition_path(date);
         if !root.is_dir() {
             return Err(Error::Unsupported(format!(
@@ -2504,11 +2614,15 @@ impl Table {
     /// Whether `date` carries a live tombstone pointer (see
     /// [`crate::compression::partition_has_live_tombstone`]).
     pub(crate) fn has_live_tombstone(&self, date: Date) -> Result<bool> {
+        // Fence the by-path probe (#250): the descriptor must name
+        // the live tree, not a tree a MOVE just deleted.
+        let _tier_guard = self.tier_write_guard(date)?;
         crate::compression::partition_has_live_tombstone(&self.partition_path(date), &self.schema)
     }
 
     /// Current layout descriptor of `date`'s partition.
     pub(crate) fn layout_desc_for(&self, date: Date) -> Result<crate::partition::LayoutDesc> {
+        let _tier_guard = self.tier_write_guard(date)?;
         crate::partition::current_layout_desc(&self.partition_path(date))
     }
 
@@ -2649,6 +2763,10 @@ impl Table {
     pub fn recover_partition(&self, date: Date) -> Result<RecoveryReport> {
         // Recovery truncates files; a read-only handle must never run it.
         self.ensure_writable()?;
+        // Fence the whole by-path recovery (#250): a MOVE must not
+        // relocate/delete the tree between resolve and truncate.
+        // Acquired before the writers lock (lock order).
+        let _tier_guard = self.tier_write_guard(date)?;
         {
             let mut writers = crate::lock(&self.writers);
             if let Some(mut writer) = writers.remove(date) {
@@ -2685,6 +2803,15 @@ impl Table {
 
     fn close_partition_inner(&self, date: Date, seal: bool) -> Result<()> {
         self.ensure_writable()?;
+        // Fence the WHOLE close (#250): writer drop, dirty sync,
+        // optional seal, `.attrs` persist and the `.closed` marker
+        // all land by the resolved path. A MOVE finalization waits
+        // for active guards, then its catch-up mirrors the closed
+        // tree into the target tier — the marker can never be
+        // written into a superseded tier. Acquired before the
+        // writers lock (lock order: the mover's in-fence hook takes
+        // that lock while finalization waits on this guard).
+        let _tier_guard = self.tier_write_guard(date)?;
         let mut writer_state: Option<(String, bool)> = None;
         let was_dirty: bool;
         {
@@ -2707,6 +2834,7 @@ impl Table {
             self.sync_partition_files(date)?;
         }
         let path = self.partition_path(date);
+        layout_pause_checkpoint(&self.name, "close");
         fs::create_dir_all(&path)?;
         let schema_file = path.join(".schema");
         if !schema_file.exists() || schema_file_is_empty(&schema_file) {
@@ -3553,5 +3681,226 @@ mod tests {
             .expect("append after disarm");
         assert_eq!(table.row_count(date).expect("rc"), 1);
         let _ = fs::remove_dir_all(&root);
+    }
+
+    /// Serializes the #250 layout-race tests: they share the
+    /// process-global layout-pause statics.
+    static LAYOUT_RACE_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    /// Two-tier table `t` (hot + warm) with 40 rows on 2026-12-11,
+    /// flushed and wrapped in an `Arc` (the shape of the #243-review
+    /// fault probes, now permanent).
+    fn layout_race_setup(
+        cluster: bool,
+    ) -> (
+        PathBuf,
+        PathBuf,
+        Arc<crate::tiering::TierRegistry>,
+        Arc<Table>,
+        Date,
+    ) {
+        let n = TEST_SEQ.fetch_add(1, AtomicOrdering::SeqCst);
+        let base =
+            std::env::temp_dir().join(format!("esuyo-layoutrace-{}-{n}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let hot = base.join("hot");
+        let warm = base.join("warm");
+        fs::create_dir_all(&hot).expect("hot root");
+        fs::create_dir_all(&warm).expect("warm root");
+        let schema = vec![
+            ColumnDef::new("ts", ColumnType::Timestamp).expect("ts"),
+            ColumnDef::new("sym", ColumnType::Symbol).expect("sym"),
+            ColumnDef::new("px", ColumnType::Float).expect("px"),
+            ColumnDef::new("qty", ColumnType::Long).expect("qty"),
+        ];
+        let symbols = Arc::new(Mutex::new(SymbolDictionary::open(&hot).expect("dict")));
+        let mut table = Table::new(
+            hot.clone(),
+            "t".to_string(),
+            schema,
+            symbols,
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicBool::new(true)),
+        );
+        if cluster {
+            table
+                .set_cluster_by(Some("sym".to_string()))
+                .expect("cluster col");
+        }
+        let registry =
+            crate::tiering::TierRegistry::load(&hot, &[("warm".to_string(), warm.clone())], true)
+                .expect("load registry");
+        table.set_tiers(Arc::clone(&registry));
+        let date = Date::new(2026, 12, 11).expect("date");
+        let sym = table.intern_symbol("S").expect("intern");
+        let cols = vec![
+            ColumnData::Timestamp(
+                (0..40i64)
+                    .map(|i| 1_767_225_600_000_000_000 + i * 1_000_000)
+                    .collect(),
+            ),
+            ColumnData::Symbol(vec![sym; 40]),
+            ColumnData::Float(vec![1.5; 40]),
+            ColumnData::Long((0..40).collect()),
+        ];
+        table.append_columns(date, cols).expect("append 40");
+        table.flush().expect("flush");
+        (base, warm, registry, Arc::new(table), date)
+    }
+
+    /// Run `op` on its own thread, pause it immediately after it
+    /// resolves the partition path, run a real MOVE to warm while it
+    /// is paused, then release it. Returns (op result rendered by
+    /// the caller via the thread handle, move result) — implemented
+    /// as a closure driver used by the four race tests below.
+    fn run_paused_op_racing_move<R>(
+        reg: &Arc<crate::tiering::TierRegistry>,
+        date: Date,
+        op_name: &str,
+        op: impl FnOnce() -> R + Send + 'static,
+    ) -> (R, crate::error::Result<crate::tiering::MoveOutcome>)
+    where
+        R: Send + 'static,
+    {
+        arm_layout_pause_for("t", op_name);
+        let epoch_before = reg.epoch(date);
+        let op_thread = std::thread::spawn(op);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while !layout_pause_reached() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "{op_name} never reached its layout pause"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        let reg2 = Arc::clone(reg);
+        let mover = std::thread::spawn(move || {
+            reg2.move_date(date, "warm", crate::tiering::MoveOptions::default())
+        });
+        // Deterministic rendezvous: on the fixed tree the mover
+        // reaches its finalization fence and queues on the layout
+        // op's tier write guard (`move_wanted`); on the unfixed
+        // tree it completes the move and flips the placement epoch.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        while !reg.move_wanted_for_test(date) && reg.epoch(date) == epoch_before {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "MOVE never reached finalization nor switched placement"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        release_layout_pause();
+        let op_result = op_thread.join().expect("op thread panicked");
+        let move_result = mover.join().expect("mover thread panicked");
+        (op_result, move_result)
+    }
+
+    /// #250: CLOSE paused after resolving the hot path, raced by a
+    /// real MOVE to warm. Fixed: the close holds the tier write
+    /// guard, the MOVE finalizes after it, and the `.closed` marker
+    /// lands in warm (exactly one tier). Pre-fix (review probe):
+    /// `Ok(())` with the marker + ghost dir in superseded hot.
+    #[test]
+    fn close_raced_by_real_move_lands_marker_in_landing_tier() {
+        let _serial = crate::lock(&LAYOUT_RACE_TEST_LOCK);
+        let (base, _warm_root, reg, table, date) = layout_race_setup(false);
+        let t2 = Arc::clone(&table);
+        let (close_res, move_res) =
+            run_paused_op_racing_move(&reg, date, "close", move || t2.close_partition(date));
+        let move_res = move_res.expect("MOVE must succeed after the guarded close");
+        assert!(!move_res.already_there, "MOVE must really relocate");
+        close_res.expect("close must succeed on the pre-move placement");
+        let hot_dir = base.join("hot").join(date.to_string()).join("t");
+        let warm_dir = base.join("warm").join(date.to_string()).join("t");
+        assert!(
+            warm_dir.join(".closed").exists(),
+            "marker must land in warm"
+        );
+        assert!(
+            !hot_dir.exists(),
+            "no ghost partition in the superseded tier"
+        );
+        assert_eq!(table.row_count(date).expect("rows"), 40);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    /// #250: COMPRESS prepare paused after resolving the hot path,
+    /// raced by a real MOVE. Fixed: prepare holds the guard, so it
+    /// succeeds against the still-live source and the MOVE then
+    /// relocates it whole. Pre-fix (review probe): `Unsupported(
+    /// "partition .../hot/... does not exist")` after the MOVE.
+    #[test]
+    fn prepare_compress_raced_by_real_move_succeeds_on_live_source() {
+        let _serial = crate::lock(&LAYOUT_RACE_TEST_LOCK);
+        let (base, _warm_root, reg, table, date) = layout_race_setup(false);
+        table.close_partition(date).expect("close for compress");
+        let t2 = Arc::clone(&table);
+        let (prep_res, move_res) =
+            run_paused_op_racing_move(&reg, date, "compress", move || t2.prepare_compress(date));
+        move_res.expect("MOVE must succeed");
+        let (root, _schema) =
+            prep_res.expect("prepare_compress must succeed on the guarded source");
+        assert_eq!(
+            root,
+            base.join("hot").join(date.to_string()).join("t"),
+            "prepare resolved the pre-move source while fenced"
+        );
+        let hot_dir = base.join("hot").join(date.to_string()).join("t");
+        let warm_dir = base.join("warm").join(date.to_string()).join("t");
+        assert!(warm_dir.is_dir(), "partition must land in warm");
+        assert!(
+            !hot_dir.exists(),
+            "no ghost partition in the superseded tier"
+        );
+        assert_eq!(table.row_count(date).expect("rows"), 40);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    /// #250: SEAL paused after resolving the hot path, raced by a
+    /// real MOVE. Fixed: the seal publishes under the guard and the
+    /// MOVE catch-up mirrors the sealed generation into warm.
+    #[test]
+    fn seal_raced_by_real_move_lands_sealed_in_landing_tier() {
+        let _serial = crate::lock(&LAYOUT_RACE_TEST_LOCK);
+        let (base, _warm_root, reg, table, date) = layout_race_setup(true);
+        let t2 = Arc::clone(&table);
+        let (seal_res, move_res) =
+            run_paused_op_racing_move(&reg, date, "seal", move || t2.seal_partition(date));
+        move_res.expect("MOVE must succeed after the guarded seal");
+        let outcome = seal_res.expect("seal must succeed on the guarded source");
+        assert_eq!(outcome.rows, 40, "seal must rewrite the real 40 rows");
+        let hot_dir = base.join("hot").join(date.to_string()).join("t");
+        let warm_dir = base.join("warm").join(date.to_string()).join("t");
+        assert!(warm_dir.is_dir(), "sealed partition must land in warm");
+        assert!(
+            !hot_dir.exists(),
+            "no ghost partition in the superseded tier"
+        );
+        assert_eq!(table.row_count(date).expect("rows"), 40);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    /// #250: VACUUM (whole synchronous op, whose prepare pauses
+    /// after resolving the hot path) raced by a real MOVE. Fixed:
+    /// the op holds the guard across prepare+build+publish and
+    /// succeeds; pre-fix it fails with the hot path gone.
+    #[test]
+    fn vacuum_raced_by_real_move_succeeds_on_live_source() {
+        let _serial = crate::lock(&LAYOUT_RACE_TEST_LOCK);
+        let (base, _warm_root, reg, table, date) = layout_race_setup(false);
+        let t2 = Arc::clone(&table);
+        let (vac_res, move_res) =
+            run_paused_op_racing_move(&reg, date, "vacuum", move || t2.vacuum_partition(date));
+        move_res.expect("MOVE must succeed");
+        vac_res.expect("vacuum must succeed on the guarded source");
+        let hot_dir = base.join("hot").join(date.to_string()).join("t");
+        let warm_dir = base.join("warm").join(date.to_string()).join("t");
+        assert!(warm_dir.is_dir(), "partition must land in warm");
+        assert!(
+            !hot_dir.exists(),
+            "no ghost partition in the superseded tier"
+        );
+        assert_eq!(table.row_count(date).expect("rows"), 40);
+        let _ = fs::remove_dir_all(&base);
     }
 }
