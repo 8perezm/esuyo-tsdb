@@ -2188,6 +2188,15 @@ fn r2_rate_limiter_honours_low_byte_cap() {
         esuyo_tsdb::tiering::dir_bytes(&hot.join("2026.12.11"))
     };
     assert!(bytes > 0, "partition bytes must be non-zero");
+    // Dropping the first engine does not synchronously release the
+    // data-dir writer lock: background holders keep the guard alive,
+    // and the thread dropping the last guard removes the registry
+    // entry before its lock fd closes, so an immediate reopen can
+    // still lose the OS flock and come up read-only (the recorded
+    // #268 failure under load — a descheduled drop thread widens
+    // that window). Poll the lock state instead of assuming drop
+    // means unlocked, like every other reopen in this file.
+    wait_data_dir_unlocked(&hot);
     // Pick a cap that needs ~2 seconds to copy the partition: above the
     // old 200 ms-per-chunk floor, a slow cap used to finish far early.
     let rate = (bytes / 2).max(1);
@@ -2200,17 +2209,24 @@ fn r2_rate_limiter_honours_low_byte_cap() {
         },
     )
     .expect("reopen tiered engine");
+    assert!(
+        !engine.is_read_only(),
+        "reopened engine must hold the writer lock (see wait_data_dir_unlocked above)"
+    );
     let t0 = Instant::now();
     ok(&engine, "MOVE PARTITION '2026-12-11' TO TIER warm");
     let elapsed = t0.elapsed();
     let expected = Duration::from_secs_f64(bytes as f64 / rate as f64);
+    // Lower bound only, deliberately load-safe: machine load can
+    // delay sleeps and I/O but can never shorten the limiter's own
+    // byte schedule, so finishing early is the only way to break
+    // the cap. The old upper bound (`expected + 4s`) was the
+    // load-fragile direction (a descheduled copy thread overshoots
+    // it); exact pacing is pinned deterministically by the
+    // `rate_limit_delay` unit tests in src/tiering.rs.
     assert!(
         elapsed >= expected.mul_f64(0.85),
         "rate cap {rate} B/s over {bytes} bytes must take ~{expected:?}, took {elapsed:?}"
-    );
-    assert!(
-        elapsed < expected + Duration::from_secs(4),
-        "rate cap over-slept: expected ~{expected:?}, took {elapsed:?}"
     );
     assert_eq!(tier_of_date(&engine, "2026.12.11"), "warm");
     assert_eq!(count_of(&engine), 1500);
