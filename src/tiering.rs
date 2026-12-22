@@ -2819,6 +2819,19 @@ fn is_transient_move_entry(name: &str) -> bool {
         || name.starts_with(".repair-")
 }
 
+/// Remaining delay before `total` copied bytes are on schedule at
+/// `rate` bytes/sec, given `elapsed` since the copy started. Pure
+/// state (bytes admitted vs the byte schedule), so the pacing
+/// contract — including low caps, where one chunk is worth seconds —
+/// is testable without wall-clock timing (issue #268). Zero when
+/// already on or ahead of schedule, and when `rate` is 0 (no cap).
+fn rate_limit_delay(total: u64, rate: u64, elapsed: Duration) -> Duration {
+    if rate == 0 {
+        return Duration::ZERO;
+    }
+    Duration::from_secs_f64(total as f64 / rate as f64).saturating_sub(elapsed)
+}
+
 /// Copy a directory tree file-by-file (never rename across devices),
 /// fsyncing every file and the directories bottom-up. Rate limiting:
 /// with `rate > 0`, sleeps so the average throughput stays near the
@@ -2913,12 +2926,10 @@ fn copy_tree_rate_limited(src: &Path, dst: &Path, rate: u64) -> Result<u64> {
                         // in short slices until the byte schedule catches
                         // up (still yielding to INSERT streams).
                         loop {
-                            let expected = Duration::from_secs_f64(total as f64 / rate as f64);
-                            let elapsed = started.elapsed();
-                            if expected <= elapsed {
+                            let remaining = rate_limit_delay(total, rate, started.elapsed());
+                            if remaining.is_zero() {
                                 break;
                             }
-                            let remaining = expected - elapsed;
                             std::thread::sleep(remaining.min(Duration::from_millis(50)));
                             if crate::delete_sched::inserts_active() {
                                 std::thread::yield_now();
@@ -3584,6 +3595,51 @@ mod tests {
         assert!(err.to_string().contains("injected"), "{err}");
         assert_eq!(registry.tier_of(date2), HOT_TIER);
         assert!(!load_persisted_locations(&hot).contains_key(&date2));
+    }
+
+    #[test]
+    fn rate_limit_delay_matches_byte_schedule() {
+        // (total admitted bytes, rate B/s, elapsed, expected delay)
+        let cases: &[(u64, u64, Duration, Duration)] = &[
+            (0, 1000, Duration::ZERO, Duration::ZERO),
+            (1000, 1000, Duration::ZERO, Duration::from_secs(1)),
+            (
+                1000,
+                1000,
+                Duration::from_millis(400),
+                Duration::from_millis(600),
+            ),
+            (1000, 1000, Duration::from_secs(1), Duration::ZERO),
+            // Ahead of schedule: never a negative (panic) delay.
+            (1000, 1000, Duration::from_secs(2), Duration::ZERO),
+            // Low caps: sub-second schedules stay exact.
+            (512, 1024, Duration::ZERO, Duration::from_millis(500)),
+            (1, 2, Duration::ZERO, Duration::from_millis(500)),
+            (3, 2, Duration::from_secs(1), Duration::from_millis(500)),
+            // One 256 KiB chunk at 1 KiB/s is 256 s of schedule.
+            (256 * 1024, 1024, Duration::ZERO, Duration::from_secs(256)),
+            // No cap configured: never delay.
+            (u64::MAX, 0, Duration::ZERO, Duration::ZERO),
+        ];
+        for &(total, rate, elapsed, want) in cases {
+            let got = rate_limit_delay(total, rate, elapsed);
+            assert_eq!(got, want, "total={total} rate={rate} elapsed={elapsed:?}");
+            if rate > 0 {
+                // State invariant: after waiting the delay, the
+                // admitted bytes are on schedule (never ahead).
+                let admitted_by = rate as f64 * (elapsed + got).as_secs_f64();
+                assert!(
+                    total as f64 <= admitted_by + 1.0,
+                    "total={total} admitted ahead of schedule after delay {got:?}"
+                );
+            }
+        }
+        // Fractional low-cap schedule: 1 byte at 3 B/s is 1/3 s.
+        let d = rate_limit_delay(1, 3, Duration::ZERO);
+        assert!(
+            d > Duration::from_millis(333) && d < Duration::from_millis(334),
+            "1 byte at 3 B/s must schedule ~1/3 s, got {d:?}"
+        );
     }
 
     #[test]
