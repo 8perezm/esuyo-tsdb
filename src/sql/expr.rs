@@ -8946,7 +8946,11 @@ fn tri_eval_row(expr: &Expr, row: &ChunkView<'_>) -> Result<i8> {
             op: UnaryOp::Not,
             expr,
             ..
-        } => Ok(-tri_eval_row(expr, row)?),
+        } => Ok(match tri_eval_row(expr, row)? {
+            1 => 0,
+            0 => 1,
+            _ => -1,
+        }),
         Expr::Binary {
             op, left, right, ..
         } if matches!(

@@ -1284,6 +1284,22 @@ limit is ignored for non-superuser logins. An operator value of `0`
 process-wide `--total-memory-limit-bytes` budget has no session
 setting and applies to every session regardless.
 
+### Writer priority under mixed load
+
+While clients are writing (INSERT, UPDATE, DELETE, MERGE, COPY, TRUNCATE, COMMIT), write statements run on a dedicated writer lane, and SELECT scans run on a separate scan pool with one thread fewer than the machine has cores, at a lower scheduling priority. Writes therefore do not queue behind long scans. When no client is writing, scans use every core as before.
+
+The price is about one core's share of reader throughput while writers are active (roughly 15-18% on a 6-core machine in our measurements); single-reader latency without writers is unchanged.
+
+Environment variables, read by the server process:
+
+| Variable | Default | Effect |
+|---|---|---|
+| `ESUYO_WRITER_LANE` | on | `0` turns the writer lane and the scan reservation off (all statements share one pool, as in earlier builds). |
+| `ESUYO_WRITER_SCAN_THREADS` | cores - 1 (at least 1) | Scan threads used while writers are active. Lower favours writers more; set it to the core count to give readers every core. |
+| `ESUYO_WRITER_SCAN_NICE` | `10` | Unix nice value of those scan threads (0-19; higher favours writers more). |
+
+The scan reservation is not used on machines with 2 cores or fewer.
+
 ## 6. Durability guarantees
 
 This section is the contract for what a client acknowledgement

@@ -301,6 +301,13 @@ impl QueryGuard {
         let prev = CURRENT.with(|c| c.replace(Some(memory)));
         QueryGuard { prev }
     }
+
+    /// Install an existing budget handle (parallel chunk workers
+    /// re-entering the calling statement's budget, #45).
+    pub(crate) fn enter_existing(memory: Arc<QueryMemory>) -> Self {
+        let prev = CURRENT.with(|c| c.replace(Some(memory)));
+        QueryGuard { prev }
+    }
 }
 
 impl Drop for QueryGuard {
@@ -357,6 +364,12 @@ pub(crate) fn charge(bytes: u64) -> Result<()> {
 /// The current statement's budget handle, if any, for parallel charge.
 pub(crate) fn current() -> Option<Arc<QueryMemory>> {
     CURRENT.with(|c| c.borrow().clone())
+}
+
+/// The session limit override installed on this thread, if any
+/// (for re-entry on parallel chunk workers, #45).
+pub(crate) fn limit_override() -> Option<u64> {
+    LIMIT_OVERRIDE.with(|c| c.get())
 }
 
 #[cfg(test)]
