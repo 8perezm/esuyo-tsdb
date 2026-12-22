@@ -2063,6 +2063,20 @@ impl PgInterval {
     pub fn is_zero(&self) -> bool {
         self.months == 0 && self.days == 0 && self.ns == 0
     }
+
+    /// Canonical binary key bytes for internal index/grouping keys:
+    /// `(months, days, ns)` as big-endian i64s. Style-independent by
+    /// construction (never styled text) and injective over the
+    /// triple, so equal keys iff equal triples. The wire format
+    /// carries the time field in microseconds; internally `ns` is
+    /// kept exact so sub-microsecond values stay distinct.
+    pub fn canonical_key_bytes(self) -> [u8; 24] {
+        let mut out = [0u8; 24];
+        out[0..8].copy_from_slice(&self.months.to_be_bytes());
+        out[8..16].copy_from_slice(&self.days.to_be_bytes());
+        out[16..24].copy_from_slice(&self.ns.to_be_bytes());
+        out
+    }
 }
 
 /// Fractional-spill accumulator for interval parsing: calendar
