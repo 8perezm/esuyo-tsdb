@@ -14305,18 +14305,15 @@ pub(crate) fn append_partitioned(
             return Err(Error::PartitionClosed(*date));
         }
     }
-    // Reject newline-bearing symbols before anything is logged:
-    // WAL/Raft encoding refuses them, and the on-disk dictionary is
-    // line-based, so this is the one statement-level validation the
-    // builders do not already perform.
+    // Reject NUL-bearing symbols before anything is logged: the WAL
+    // codec and the on-disk dictionary refuse NUL (the PostgreSQL
+    // character-type rule), so this is the one statement-level
+    // validation the builders do not already perform. Newlines/CRs are
+    // ordinary characters since disk format v5 (issue #214).
     for (_, columns) in &partitions {
         for col in columns {
             if let ColumnData::SymbolStr(values) = col {
-                if let Some(bad) = values
-                    .iter()
-                    .flatten()
-                    .find(|s| s.contains('\n') || s.contains('\r'))
-                {
+                if let Some(bad) = values.iter().flatten().find(|s| s.contains('\0')) {
                     return Err(Error::InvalidSymbol(bad.clone()));
                 }
             }
@@ -15559,11 +15556,7 @@ impl CopyTxState {
         for (_, columns) in &partitions {
             for col in columns {
                 if let ColumnData::SymbolStr(values) = col {
-                    if let Some(bad) = values
-                        .iter()
-                        .flatten()
-                        .find(|s| s.contains('\n') || s.contains('\r'))
-                    {
+                    if let Some(bad) = values.iter().flatten().find(|s| s.contains('\0')) {
                         return Err(Error::InvalidSymbol(bad.clone()));
                     }
                 }

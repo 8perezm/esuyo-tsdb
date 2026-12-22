@@ -599,10 +599,12 @@ async fn tx_dml_update_new_symbol_flushed_before_patch_publish() {
     );
     // The regression oracle: dictionary FILE must already carry the
     // new entry while the follower engine is alive (no drop/flush yet).
-    let sym_file = std::fs::read_to_string(rdir.path().join("sym")).expect("follower sym file");
+    let sym_file =
+        esuyo_tsdb::SymbolDictionary::open_read_only(rdir.path()).expect("follower sym file");
     assert!(
-        sym_file.lines().any(|l| l == "ZZNEW"),
-        "TxDmlCommit apply published a patch referencing unflushed symbol ZZNEW: {sym_file:?}"
+        sym_file.symbols().iter().any(|l| l == "ZZNEW"),
+        "TxDmlCommit apply published a patch referencing unflushed symbol ZZNEW: {:?}",
+        sym_file.symbols()
     );
 
     pg.shutdown().await;

@@ -43,9 +43,12 @@ backup behaviour see [SAFE-USE.md](SAFE-USE.md) and
 - **Constrained `NUMERIC(p,s)` rounds silently.** `1.005` into
   `NUMERIC(10,2)` becomes `1.01`. Prefer unconstrained `NUMERIC` (the
   loader infers it) when exact digits matter.
-- **Text rejects `\n` and `\r`.** `SYMBOL`/`VARCHAR`/`TEXT` cannot hold an
-  embedded newline; the insert fails with `22023`. There is currently no
-  text column type that can hold it.
+- **Text holds `\n` and `\r`.** `SYMBOL`/`VARCHAR`/`TEXT` store embedded
+  newlines and carriage returns verbatim (including quoted CSV fields);
+  only a NUL byte is rejected (`22023`), as in PostgreSQL. Note that every
+  distinct text value joins the shared dictionary, so a column of unique
+  multi-line log entries grows that dictionary by one entry per distinct
+  value.
 - **The minimum BIGINT/TIMESTAMP value is reserved.** The minimum `i64`
   (and minimum `TIMESTAMP`) value is the NULL sentinel, so that exact value
   fails with `22003 integer overflow: bigint out of range`.

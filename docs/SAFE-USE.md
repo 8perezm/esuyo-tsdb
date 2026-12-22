@@ -181,7 +181,7 @@ see [UPGRADING.md](UPGRADING.md) and for backup/restore and monitoring see
 * **CSV loading traps.** When loading your own CSV, watch for: CSV `NULL`
   silently changing the delimiter, context-free bad-COPY-row errors,
   microsecond wire truncation of timestamps, silent `NUMERIC` rounding,
-  `SYMBOL` rejecting newlines, the minimum-BIGINT NULL sentinel, type
+  `SYMBOL` rejecting NUL bytes, the minimum-BIGINT NULL sentinel, type
   inference swallowing a bad row, float drift in `DOUBLE` aggregates,
   and `FILL` bucket ranges interacting with `WHERE`. Server-side
   `COPY` file paths work only behind `--copy-dir`; otherwise stream

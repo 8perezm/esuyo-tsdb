@@ -757,16 +757,36 @@ def audit_data_dir(root, strict, tag, fail=None, warn=None):
     torn_sym = False
     if sym_path.exists():
         data = sym_path.read_bytes()
-        if data and not data.endswith(b"\n"):
-            torn_sym = True
-            if strict:
-                problems.append(f"{tag}: sym file has torn final line")
-        text = data.decode("utf-8", errors="replace")
-        sym_lines = [ln for ln in text.split("\n")]
-        if sym_lines and sym_lines[-1] == "":
-            sym_lines.pop()
-        if torn_sym and sym_lines:
-            sym_lines = sym_lines[:-1]
+        magic = b"\xffESUYO-SYM\x02\x00"
+        if data.startswith(magic):
+            # Disk format v5: length-prefixed entries; a torn tail is an
+            # incomplete length/payload past the last complete entry.
+            off = len(magic)
+            while off < len(data):
+                if len(data) - off < 4:
+                    torn_sym = True
+                    break
+                ln = int.from_bytes(data[off:off + 4], "little")
+                off += 4
+                if ln > len(data) - off:
+                    torn_sym = True
+                    break
+                sym_lines.append(data[off:off + ln].decode("utf-8", errors="replace"))
+                off += ln
+            if torn_sym and strict:
+                problems.append(f"{tag}: sym file has torn final entry")
+        else:
+            # Legacy line format (pre-v5 data directories).
+            if data and not data.endswith(b"\n"):
+                torn_sym = True
+                if strict:
+                    problems.append(f"{tag}: sym file has torn final line")
+            text = data.decode("utf-8", errors="replace")
+            sym_lines = [ln for ln in text.split("\n")]
+            if sym_lines and sym_lines[-1] == "":
+                sym_lines.pop()
+            if torn_sym and sym_lines:
+                sym_lines = sym_lines[:-1]
     n_syms = len(sym_lines)
     schemas = {}
     for date_dir in sorted(p for p in root.iterdir() if p.is_dir()):

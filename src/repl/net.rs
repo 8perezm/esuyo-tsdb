@@ -60,7 +60,11 @@ use crate::LogRecord;
 /// v5 peer cannot receive or send a snapshot the new way, so the
 /// handshake refuses it in both directions instead of erroring
 /// mid-transfer. Peers on any other version are refused outright.
-pub const PROTO_VERSION: u32 = 6;
+/// v7 (disk format v5, issue #214) fences the length-prefixed symbol
+/// dictionary format: a v6 peer cannot decode WAL records carrying
+/// multi-line symbols into its line-format dictionary, so the handshake
+/// refuses mixed pairs in both directions before any frame is exchanged.
+pub const PROTO_VERSION: u32 = 7;
 
 /// Domain-separation labels for handshake proofs and session-key
 /// derivation. Every derived value binds the full transcript
@@ -1559,7 +1563,14 @@ async fn execute_admin(engine: &crate::Engine, state: &ReplState, op: &str, arg:
         },
         "compact" => match state.wal() {
             Some(wal) => {
-                let before = state.durable_applied_seq();
+                // #213: never compact past the persisted applied
+                // floor the startup tx scan resumes from. Refresh
+                // the persisted value first (same rule as
+                // `apply_retention`).
+                let _ = state.persist_state();
+                let before = state
+                    .durable_applied_seq()
+                    .min(state.persisted_applied_seq().saturating_add(1));
                 match wal.compact_before(before) {
                     Ok(()) => format!("compacted before seq {before}"),
                     Err(e) => format!("error: {e}"),

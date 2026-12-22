@@ -268,9 +268,10 @@ fn monitoring_views_have_stable_wire_types_on_empty_input() {
 #[test]
 fn multiline_session_query_is_safe_to_intern() {
     // psql's meta-command SQL is multi-line. `pg_stat_activity.query` is a
-    // dictionary symbol, whose arena rejects newlines; a catalog refresh
-    // used to fail with 22023 when a session held such a query. Use a pid
-    // no server test uses so this engine-level check is deterministic.
+    // dictionary symbol; catalog display flattens newlines to spaces (a
+    // display choice — stored text columns accept newlines since disk
+    // format v5). Use a pid no server test uses so this engine-level
+    // check is deterministic.
     use esuyo_tsdb::sql::sessions::registry;
     const PID: i32 = 424_242;
     let e = Engine::in_memory();
