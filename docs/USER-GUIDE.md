@@ -1504,6 +1504,19 @@ options (`FORMAT`, `DELIMITER`, `NULL`, `QUOTE`, `ESCAPE`, `HEADER`,
 `ENCODING` — `UTF8`/`SQLASCII` only — and `HEADER match`, which is for
 `COPY FROM` only) and the old-style `WITH CSV HEADER` spelling.
 
+Text-format `COPY` uses PostgreSQL's escaping, so dumps move between
+the engines byte-for-byte: values escape backspace, form feed,
+newline, carriage return, tab and vertical tab as `\b`, `\f`, `\n`,
+`\r`, `\t` and `\v`, a backslash as `\\`, and the delimiter character
+as `\` followed by the delimiter. On input the same escapes are
+accepted, together with `\xHH` hex and `\NNN` octal escapes; a
+backslash before any other character yields that character (so `\|`
+under `DELIMITER '|'`, and `\q`, are just `|` and `q`). `\N` is the
+default NULL marker and a line containing only `\.` ends the input.
+Other control characters are passed through raw, exactly as
+PostgreSQL emits them. In CSV format, fields containing the
+delimiter, a quote or a newline are quoted, with quotes doubled.
+
 A load is all-or-nothing, as in PostgreSQL: rows stream in chunks of
 `--copy-chunk-rows` (default 100000) and stay invisible until the whole
 `COPY` commits. If a row fails, nothing from that `COPY` is kept, and

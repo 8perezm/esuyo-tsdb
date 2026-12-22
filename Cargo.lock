@@ -482,6 +482,7 @@ dependencies = [
  "libc",
  "lz4_flex",
  "md-5",
+ "memchr",
  "memmap2",
  "openraft",
  "parking_lot",

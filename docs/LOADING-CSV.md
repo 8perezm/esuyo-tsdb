@@ -45,7 +45,13 @@ backup behaviour see [SAFE-USE.md](SAFE-USE.md) and
   loader infers it) when exact digits matter.
 - **Text holds `\n` and `\r`.** `SYMBOL`/`VARCHAR`/`TEXT` store embedded
   newlines and carriage returns verbatim (including quoted CSV fields);
-  only a NUL byte is rejected (`22023`), as in PostgreSQL. Note that every
+  only a NUL byte is rejected (`22023`), as in PostgreSQL. Text-format
+  `COPY` escapes tabs, newlines, carriage returns and the other
+  PostgreSQL letter escapes (`\b \f \n \r \t \v \\`), plus the delimiter
+  itself, so a `COPY TO` dump re-imports byte-identically here and in
+  PostgreSQL; on input, `\xHH` and octal escapes are also accepted, and
+  a backslash before any other character (including the delimiter)
+  yields that character. Note that every
   distinct text value joins the shared dictionary, so a column of unique
   multi-line log entries grows that dictionary by one entry per distinct
   value.
