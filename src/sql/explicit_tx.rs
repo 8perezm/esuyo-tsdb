@@ -5989,45 +5989,79 @@ mod tests {
             vec![vec![Some("999".into())]],
             "warm-up upsert landed (N=1 case)"
         );
-        // Best of 5 rolled-back in-block single-key upserts.
-        let mut best = std::time::Duration::MAX;
+        // Deterministic path proof (same pattern as #242): count
+        // scan classifications on this thread instead of asserting
+        // a wall-clock bound, which a loaded host breaks (observed
+        // in-block bests of 100-636 ms under 6-way parallel load
+        // while the classification path was still the fast one).
         let mut reps = 0usize;
         for rep in 0..5u64 {
             let s = 9781 + rep;
-            let t0 = std::time::Instant::now();
             e.explicit_tx_begin(s);
+            let scans_before = crate::sql::exec::upsert_scan_path_count_for_test();
             e.execute_in_session(
                 "INSERT INTO t VALUES (100000, 1000) ON CONFLICT (id) \
                  DO UPDATE SET v = EXCLUDED.v",
                 s,
             )
-            .expect("timed upsert");
+            .expect("in-block upsert");
+            let scans_after = crate::sql::exec::upsert_scan_path_count_for_test();
             e.explicit_tx_rollback(s);
-            best = best.min(t0.elapsed());
+            assert_eq!(
+                scans_after,
+                scans_before,
+                "in-block single-key upsert rep {rep} on a {N}-row keyed table \
+                 took the scan-classification path; it must keep the pk-index \
+                 path (delta={})",
+                scans_after - scans_before
+            );
             reps += 1;
         }
-        assert_eq!(reps, 5, "N=5 timed reps examined");
-        // Autocommit single-key upsert floor on the same table.
-        let mut auto_best = std::time::Duration::MAX;
+        assert_eq!(reps, 5, "N=5 in-block reps examined");
+        // Control proving the counter discriminates: deleting the
+        // proposed key itself in-block forces exactly one scan.
+        let c = 9786u64;
+        e.explicit_tx_begin(c);
+        e.execute_in_session("DELETE FROM t WHERE id = 100000", c)
+            .expect("control delete-same");
+        let scans_before = crate::sql::exec::upsert_scan_path_count_for_test();
+        e.execute_in_session(
+            "INSERT INTO t VALUES (100000, 3000) ON CONFLICT (id) \
+             DO UPDATE SET v = EXCLUDED.v",
+            c,
+        )
+        .expect("control upsert after delete-same");
+        let scans_after = crate::sql::exec::upsert_scan_path_count_for_test();
+        e.explicit_tx_rollback(c);
+        assert_eq!(
+            scans_after,
+            scans_before + 1,
+            "same-key control must scan exactly once (delta={})",
+            scans_after - scans_before
+        );
+        // Autocommit single-key upserts on the same table: also
+        // zero scans, and they land.
+        let scans_before = crate::sql::exec::upsert_scan_path_count_for_test();
         for _ in 0..3 {
-            let t0 = std::time::Instant::now();
             e.execute(
                 "INSERT INTO t VALUES (100000, 1001) ON CONFLICT (id) \
                  DO UPDATE SET v = EXCLUDED.v",
             )
             .expect("autocommit upsert");
-            auto_best = auto_best.min(t0.elapsed());
         }
-        eprintln!(
-            "keyed_upsert_in_tx_single_key_avoids_full_scan_disk N={N} reps={reps} \
-             in_tx_best={best:?} autocommit_best={auto_best:?}"
+        let scans_after = crate::sql::exec::upsert_scan_path_count_for_test();
+        assert_eq!(
+            scans_after,
+            scans_before,
+            "autocommit single-key upserts took the scan path (delta={})",
+            scans_after - scans_before
         );
-        assert!(
-            best < std::time::Duration::from_millis(100),
-            "in-block single-key upsert on a {N}-row keyed table took {best:?} \
-             (best of {reps}); a full-table scan classification costs far more \
-             (autocommit best {auto_best:?})"
+        assert_eq!(
+            select_text(&e, "SELECT v FROM t WHERE id = 100000"),
+            vec![vec![Some("1001".into())]],
+            "autocommit upserts landed; rolled-back reps left no trace (N=1 case)"
         );
+        eprintln!("keyed_upsert_in_tx_single_key_avoids_full_scan_disk N={N} reps={reps} cases=2");
     }
 
     #[test]
@@ -6445,40 +6479,82 @@ mod tests {
             vec![vec![Some("999".into())]],
             "warm-up upsert landed (N=1 case)"
         );
-        // Best of 5 rolled-back blocks, each with an earlier DELETE
-        // of another key before the single-key upsert. The whole
-        // block (DELETE + upsert) must stay far below the
-        // full-scan classification cost this gate used to pay for
-        // ANY overlay activity.
-        let mut best = std::time::Duration::MAX;
-        let mut reps = 0usize;
-        for rep in 0..5u64 {
-            let s = 9811 + rep;
-            let t0 = std::time::Instant::now();
-            e.explicit_tx_begin(s);
-            e.execute_in_session("DELETE FROM t WHERE id = 7", s)
-                .expect("timed delete-other");
-            e.execute_in_session(
-                "INSERT INTO t VALUES (100000, 1000) ON CONFLICT (id) \
-                 DO UPDATE SET v = EXCLUDED.v",
-                s,
-            )
-            .expect("timed upsert after delete-other");
-            e.explicit_tx_rollback(s);
-            best = best.min(t0.elapsed());
-            reps += 1;
-        }
-        assert_eq!(reps, 5, "N=5 timed reps examined");
-        eprintln!(
-            "keyed_upsert_after_other_key_delete_avoids_full_scan_disk N={N} reps={reps} \
-             block_best={best:?}"
+        // Deterministic path proof (#242): the old version asserted
+        // a wall-clock bound (best of 5 blocks < 100 ms), which a
+        // loaded host breaks regardless of the path taken. Instead,
+        // count scan classifications on this thread
+        // (`upsert_scan_path_count_for_test`): DELETE of another key
+        // must add ZERO scans (pk-index path kept), and the same-key
+        // DELETE control must add exactly one (scan path) — the
+        // control proves the counter discriminates and the gate
+        // still scans when the dirty key is the proposed key.
+        let mut cases = 0usize;
+        // Case A: deleted key differs from the proposed key.
+        let a = 9811u64;
+        e.explicit_tx_begin(a);
+        e.execute_in_session("DELETE FROM t WHERE id = 7", a)
+            .expect("delete-other");
+        let scans_before = crate::sql::exec::upsert_scan_path_count_for_test();
+        e.execute_in_session(
+            "INSERT INTO t VALUES (100000, 1000) ON CONFLICT (id) \
+             DO UPDATE SET v = EXCLUDED.v",
+            a,
+        )
+        .expect("upsert after delete-other");
+        let scans_after = crate::sql::exec::upsert_scan_path_count_for_test();
+        assert_eq!(
+            select_text(&e, "SELECT v FROM t WHERE id = 100000"),
+            vec![vec![Some("999".into())]],
+            "other session must not see the staged upsert (N=1 case)"
         );
-        assert!(
-            best < std::time::Duration::from_millis(100),
-            "in-block DELETE(other) + single-key upsert on a {N}-row keyed \
-             table took {best:?} (best of {reps}); the dirty-key gate must \
-             keep the pk-index path when the deleted key differs"
+        assert_eq!(
+            scans_after,
+            scans_before,
+            "DELETE(other key) + single-key upsert on a {N}-row keyed table \
+             took the scan-classification path ({} scan(s)); the dirty-key \
+             gate must keep the pk-index path when the deleted key differs",
+            scans_after - scans_before
         );
+        cases += 1;
+        e.explicit_tx_rollback(a);
+        assert_eq!(
+            select_text(&e, "SELECT v FROM t WHERE id = 100000"),
+            vec![vec![Some("999".into())]],
+            "rollback restored the pre-block value (N=1 case)"
+        );
+        assert_eq!(
+            select_text(&e, "SELECT v FROM t WHERE id = 7"),
+            vec![vec![Some("7".into())]],
+            "rollback restored the deleted other key (N=1 case)"
+        );
+        // Case B (control): deleted key IS the proposed key.
+        let b = 9812u64;
+        e.explicit_tx_begin(b);
+        e.execute_in_session("DELETE FROM t WHERE id = 100000", b)
+            .expect("delete-same");
+        let scans_before = crate::sql::exec::upsert_scan_path_count_for_test();
+        e.execute_in_session(
+            "INSERT INTO t VALUES (100000, 2000) ON CONFLICT (id) \
+             DO UPDATE SET v = EXCLUDED.v",
+            b,
+        )
+        .expect("upsert after delete-same");
+        e.explicit_tx_rollback(b);
+        let scans_after = crate::sql::exec::upsert_scan_path_count_for_test();
+        assert_eq!(
+            scans_after,
+            scans_before + 1,
+            "DELETE(same key) + upsert must take the scan path exactly once \
+             (control proving the counter discriminates); delta={}",
+            scans_after - scans_before
+        );
+        cases += 1;
+        assert_eq!(
+            select_text(&e, "SELECT v FROM t WHERE id = 100000"),
+            vec![vec![Some("999".into())]],
+            "same-key control rolled back (N=1 case)"
+        );
+        eprintln!("keyed_upsert_after_other_key_delete_avoids_full_scan_disk N={N} cases={cases}");
     }
 
     #[test]
