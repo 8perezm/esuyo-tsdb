@@ -226,6 +226,12 @@ pub(crate) fn flip_current(partition_root: &Path, generation: &str) -> Result<()
     // (power loss reverting the rename would resurrect the old
     // generation under appends acked into the new one).
     sync_dir(partition_root)?;
+    #[cfg(feature = "fault-inject")]
+    eprintln!(
+        "[eno120-flip] flip_current partition {} -> {}",
+        partition_root.display(),
+        generation
+    );
     Ok(())
 }
 

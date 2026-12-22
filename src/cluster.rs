@@ -641,6 +641,12 @@ fn atomic_write_current(root: &Path, generation: &str) -> Result<()> {
     crate::partition::write_generation_checksums_best_effort(root, generation);
     std::fs::rename(&tmp, root.join(CURRENT_FILE))?;
     fsync_dir(root)?;
+    #[cfg(feature = "fault-inject")]
+    eprintln!(
+        "[eno120-flip] atomic_write_current partition {} -> {}",
+        root.display(),
+        generation
+    );
     Ok(())
 }
 

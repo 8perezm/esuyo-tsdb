@@ -497,6 +497,71 @@ fn append_pause_checkpoint(table: &str) {
 #[cfg(not(any(test, feature = "fault-inject")))]
 fn append_pause_checkpoint(_table: &str) {}
 
+// Test-only one-shot pause INSIDE `open_writer`, after the storage
+// directory resolution and torn-append recovery but before the
+// column-file opens, so a test can flip `CURRENT` to a successor
+// generation (and delete the superseded one) exactly in the
+// resolve->open window of a writer open. Table-scoped, one-shot,
+// 60 s safety timeout, mirroring the append pause above.
+#[cfg(any(test, feature = "fault-inject"))]
+static OPEN_WRITER_PAUSE_ARMED: AtomicBool = AtomicBool::new(false);
+#[cfg(any(test, feature = "fault-inject"))]
+static OPEN_WRITER_PAUSE_REACHED: AtomicBool = AtomicBool::new(false);
+#[cfg(any(test, feature = "fault-inject"))]
+static OPEN_WRITER_PAUSE_RELEASE: AtomicBool = AtomicBool::new(false);
+#[cfg(any(test, feature = "fault-inject"))]
+static OPEN_WRITER_PAUSE_TABLE: Mutex<Option<String>> = Mutex::new(None);
+
+/// Arm the one-shot open-writer pause for `table`.
+#[cfg(any(test, feature = "fault-inject"))]
+#[allow(dead_code)]
+pub fn arm_open_writer_pause_for(table: &str) {
+    OPEN_WRITER_PAUSE_RELEASE.store(false, Ordering::SeqCst);
+    OPEN_WRITER_PAUSE_REACHED.store(false, Ordering::SeqCst);
+    *crate::lock(&OPEN_WRITER_PAUSE_TABLE) = Some(table.to_string());
+    OPEN_WRITER_PAUSE_ARMED.store(true, Ordering::SeqCst);
+}
+
+#[cfg(any(test, feature = "fault-inject"))]
+#[allow(dead_code)]
+pub fn open_writer_pause_reached() -> bool {
+    OPEN_WRITER_PAUSE_REACHED.load(Ordering::SeqCst)
+}
+
+#[cfg(any(test, feature = "fault-inject"))]
+#[allow(dead_code)]
+pub fn release_open_writer_pause() {
+    OPEN_WRITER_PAUSE_RELEASE.store(true, Ordering::SeqCst);
+}
+
+#[cfg(any(test, feature = "fault-inject"))]
+fn open_writer_pause_checkpoint(table: &str) {
+    if !OPEN_WRITER_PAUSE_ARMED.load(Ordering::SeqCst) {
+        return;
+    }
+    {
+        let armed_for = crate::lock(&OPEN_WRITER_PAUSE_TABLE);
+        if armed_for.as_deref() != Some(table) {
+            return;
+        }
+    }
+    if !OPEN_WRITER_PAUSE_ARMED.swap(false, Ordering::SeqCst) {
+        return;
+    }
+    OPEN_WRITER_PAUSE_REACHED.store(true, Ordering::SeqCst);
+    let started = std::time::Instant::now();
+    while !OPEN_WRITER_PAUSE_RELEASE.load(Ordering::SeqCst) {
+        if started.elapsed() > std::time::Duration::from_secs(60) {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    OPEN_WRITER_PAUSE_REACHED.store(false, Ordering::SeqCst);
+}
+
+#[cfg(not(any(test, feature = "fault-inject")))]
+fn open_writer_pause_checkpoint(_table: &str) {}
+
 // Test-only counters proving reopen cost: full-ts-column scans vs
 // O(1) tail reads in `init_sorted_state`.
 #[cfg(test)]
@@ -810,6 +875,40 @@ impl crate::tiering::FlushHook for WriterFlushHook {
 
     fn alive(&self) -> bool {
         self.writers.strong_count() > 0
+    }
+}
+
+/// `sync_dir` with the directory named on failure (a bare
+/// "No such file or directory" from a vanished generation directory
+/// must name the exact path; preserves the io kind).
+fn sync_dir_named(dir: &Path) -> Result<()> {
+    match crate::partition::sync_dir(dir) {
+        Err(Error::Io(io)) => Err(crate::error::io_path(io, dir)),
+        other => other,
+    }
+}
+
+/// Name the partition, the generation a writer open resolved, the
+/// generation `CURRENT` names now, and the live storage path on a
+/// vanished-file failure from [`Table::open_writer`], so the error
+/// identifies the exact file/generation instead of a bare ENOENT.
+/// Non-NotFound errors pass through unchanged.
+fn open_writer_context(e: Error, path: &Path, gen_before: &str, gen_now: &str) -> Error {
+    match e {
+        Error::Io(io) if io.kind() == std::io::ErrorKind::NotFound => Error::Io(
+            std::io::Error::new(
+                io.kind(),
+                format!(
+                    "open writer for partition {} (resolved generation {}, CURRENT now {}, live storage {}): {}",
+                    path.display(),
+                    gen_before,
+                    gen_now,
+                    resolve_storage_dir(path).display(),
+                    io
+                ),
+            ),
+        ),
+        other => other,
     }
 }
 
@@ -1402,7 +1501,83 @@ impl Table {
     /// Open (creating if needed) the buffered writers for one partition.
     /// Writes `.schema` on first creation; errors if an existing `.schema`
     /// disagrees with this table's schema.
+    ///
+    /// Generation-switch re-resolution: the attempt resolves the
+    /// storage directory from `CURRENT` once. A publish (SEAL /
+    /// VACUUM / COMPRESS / ALTER) that flips `CURRENT` and deletes
+    /// the superseded generation between that resolution and the
+    /// column-file opens would otherwise surface as a bare ENOENT —
+    /// or worse, hand back a writer appending into a deleted
+    /// generation. Seal/vacuum background publishes take this
+    /// writers lock, but the compression publish and the ALTER
+    /// superseded-generation cleanup do not, so the open itself
+    /// re-resolves: a NotFound after the generation moved, or a
+    /// completed open whose generation moved under it, drops any
+    /// partial writer and reopens on the live generation (bounded;
+    /// a generation that keeps moving is a loud error naming the
+    /// path and both generations, never a swallowed ENOENT).
     fn open_writer(&self, path: &PathBuf) -> Result<PartitionWriter> {
+        let mut last: Option<Error> = None;
+        let mut last_gen_before = String::new();
+        for attempt in 0..3 {
+            let _ = attempt;
+            let gen_before = crate::partition::live_generation_name(path);
+            last_gen_before.clone_from(&gen_before);
+            match self.open_writer_once(path) {
+                Ok(writer) => {
+                    let gen_now = crate::partition::live_generation_name(path);
+                    if gen_now == gen_before {
+                        return Ok(writer);
+                    }
+                    #[cfg(feature = "fault-inject")]
+                    eprintln!(
+                        "[eno120-open] generation switched during writer open for {:?} partition {}: resolved {} at open, CURRENT now {}; reopening (attempt {})",
+                        self.name,
+                        path.display(),
+                        gen_before,
+                        gen_now,
+                        attempt
+                    );
+                    drop(writer);
+                    last = Some(Error::Io(std::io::Error::other(format!(
+                        "partition {} generation switched during writer open (resolved {}, CURRENT now {})",
+                        path.display(),
+                        gen_before,
+                        gen_now
+                    ))));
+                }
+                Err(e) => {
+                    let gen_now = crate::partition::live_generation_name(path);
+                    let not_found =
+                        matches!(&e, Error::Io(io) if io.kind() == std::io::ErrorKind::NotFound);
+                    if gen_now != gen_before && not_found {
+                        #[cfg(feature = "fault-inject")]
+                        eprintln!(
+                            "[eno120-open] writer open hit NotFound after generation switch for {:?} partition {}: resolved {} at open, CURRENT now {}; reopening (attempt {}): {}",
+                            self.name,
+                            path.display(),
+                            gen_before,
+                            gen_now,
+                            attempt,
+                            e
+                        );
+                        last = Some(e);
+                        continue;
+                    }
+                    return Err(open_writer_context(e, path, &gen_before, &gen_now));
+                }
+            }
+        }
+        let gen_now = crate::partition::live_generation_name(path);
+        Err(open_writer_context(
+            last.expect("retry loop runs at least once"),
+            path,
+            &last_gen_before,
+            &gen_now,
+        ))
+    }
+
+    fn open_writer_once(&self, path: &PathBuf) -> Result<PartitionWriter> {
         // Column files live in the live generation directory
         // (`CURRENT` target after a seal; the root itself before).
         let storage = resolve_storage_dir(path);
@@ -1423,13 +1598,13 @@ impl Table {
         let date_dir_existed = date_dir.as_deref().is_some_and(|p| p.exists());
         let partition_existed = path.exists();
         let storage_existed = storage.exists();
-        fs::create_dir_all(path)?;
-        fs::create_dir_all(&storage)?;
+        fs::create_dir_all(path).map_err(|e| crate::error::io_path(e, path))?;
+        fs::create_dir_all(&storage).map_err(|e| crate::error::io_path(e, &storage))?;
         if !date_dir_existed {
             if let Some(dd) = &date_dir {
                 if let Some(root) = dd.parent() {
                     if !root.as_os_str().is_empty() {
-                        crate::partition::sync_dir(root)?;
+                        sync_dir_named(root)?;
                     }
                 }
             }
@@ -1437,12 +1612,12 @@ impl Table {
         if !partition_existed {
             if let Some(dd) = &date_dir {
                 if !dd.as_os_str().is_empty() {
-                    crate::partition::sync_dir(dd)?;
+                    sync_dir_named(dd)?;
                 }
             }
         }
         if !storage_existed && storage != *path {
-            crate::partition::sync_dir(path)?;
+            sync_dir_named(path)?;
         }
         let schema_path = path.join(".schema");
         // An empty `.schema` is a torn create (kill landed between file
@@ -1488,6 +1663,10 @@ impl Table {
         if !self.is_read_only() {
             let _ = recover_partition_dir_deferred_cleanup(path, &self.schema)?;
         }
+        // Fault-inject pause between recovery and the column-file
+        // opens: the exact resolve->open window a generation switch
+        // races (see `open_writer`).
+        open_writer_pause_checkpoint(&self.name);
         let (ts_col, ts_sorted, last_ts) = self.init_sorted_state(path, &storage);
         let mut columns = Vec::with_capacity(self.schema.len());
         let mut var_blobs: Vec<Option<BufWriter<File>>> = Vec::with_capacity(self.schema.len());
@@ -1517,7 +1696,8 @@ impl Table {
                 let blob_file = OpenOptions::new()
                     .create(true)
                     .append(true)
-                    .open(&blob_path)?;
+                    .open(&blob_path)
+                    .map_err(|e| crate::error::io_path(e, &blob_path))?;
                 var_blob_lens.push(blob_file.metadata().map(|m| m.len()).unwrap_or(0));
                 var_blobs.push(Some(BufWriter::with_capacity(64 * 1024, blob_file)));
                 var_blob_paths.push(Some(blob_path));
@@ -1537,7 +1717,7 @@ impl Table {
             columns.push(BufWriter::with_capacity(64 * 1024, file));
         }
         if created_any_column {
-            crate::partition::sync_dir(&storage)?;
+            sync_dir_named(&storage)?;
         }
         // Seed the writer's physical row count from the file
         // lengths just opened (post-recovery, so columns agree):
@@ -1953,6 +2133,36 @@ impl Table {
         // identical, it does not add one per row).
         crate::lock(&self.symbols).flush()?;
         let mut writers = crate::lock(&self.writers);
+        // Generation-switch guard for a cached writer: a publish that
+        // flipped `CURRENT` without taking this writers lock
+        // (compression publish, ALTER superseded-generation cleanup)
+        // can leave a cached writer aimed at a superseded or deleted
+        // generation; writing through it would lose rows into an
+        // unlinked tree instead of failing loudly. Re-resolve and
+        // reopen on the live generation. (Seal/vacuum publishes drop
+        // the writer under this same lock, so they never leave a
+        // stale writer behind; see `open_writer` for the open-path
+        // half of the guard.)
+        if writers.contains(date) {
+            let live_storage = resolve_storage_dir(&path);
+            let stale = writers
+                .map
+                .get(&date)
+                .and_then(|w| w.paths.first())
+                .is_some_and(|p| p.parent() != Some(live_storage.as_path()));
+            if stale {
+                #[cfg(feature = "fault-inject")]
+                eprintln!(
+                    "[eno120-open] cached writer for {:?} partition {} is on a superseded generation (live storage {}); reopening",
+                    self.name,
+                    path.display(),
+                    live_storage.display()
+                );
+                if let Some(mut stale_writer) = writers.remove(date) {
+                    let _ = stale_writer.sync_all();
+                }
+            }
+        }
         if !writers.contains(date) {
             // Bound open files: evict LRU writers (flushed first) so
             // opening this partition cannot exhaust the process FD
@@ -2699,6 +2909,93 @@ impl Table {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Generation-switch regression: a publish that flips `CURRENT`
+    /// to a successor generation and deletes the superseded
+    /// generation between writer-open resolution and the column-file
+    /// opens must reopen on the live generation — never ENOENT, and
+    /// never rows written into the deleted generation. Deterministic
+    /// via the open-writer pause hook (the table-level counterpart
+    /// of a compression/ALTER publish racing a replicated append).
+    #[test]
+    fn open_writer_reopens_when_generation_switches_mid_open() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().to_path_buf();
+        let schema = vec![
+            ColumnDef::new("ts", ColumnType::Timestamp).expect("ts"),
+            ColumnDef::new("px", ColumnType::Float).expect("px"),
+        ];
+        let db = crate::Database::open(&root).expect("db");
+        let mut table = db.create_table("eno120t", schema).expect("table");
+        let date = Date::new(2026, 1, 5).expect("date");
+        let batch = |vals: &[i64]| {
+            crate::types::Batch::new(vec![
+                ColumnData::Timestamp(vals.to_vec()),
+                ColumnData::Float(vals.iter().map(|v| *v as f64).collect()),
+            ])
+        };
+        table.append(date, batch(&[1, 2])).expect("append1");
+        table.flush_buffers().expect("flush1");
+        let part_root = root.join("2026.01.05").join("eno120t");
+        // Complete a first publish by hand: move the live legacy
+        // files into gen-000001 and flip CURRENT to it.
+        let gen1 = part_root.join("gen-000001");
+        fs::create_dir_all(&gen1).expect("gen1");
+        for col in ["ts", "px"] {
+            fs::rename(part_root.join(col), gen1.join(col)).expect("move col");
+        }
+        crate::partition::flip_current(&part_root, "gen-000001").expect("flip1");
+        // Each round: park a writer open in the pause hook, then
+        // publish the next generation (copy live files, flip
+        // CURRENT, delete the superseded generation) exactly in
+        // the resolve->open window.
+        let mut expected_rows: usize = 2;
+        for (from_gen, to_gen) in [("gen-000001", "gen-000002"), ("gen-000002", "gen-000003")] {
+            table.drop_writer_for_date(date).expect("drop writer");
+            arm_open_writer_pause_for("eno120t");
+            let mut t2 = table.clone();
+            let appender = std::thread::spawn(move || {
+                t2.append(
+                    date,
+                    crate::types::Batch::new(vec![
+                        ColumnData::Timestamp(vec![3]),
+                        ColumnData::Float(vec![3.0]),
+                    ]),
+                )
+            });
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+            while !open_writer_pause_reached() {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "open-writer pause never reached"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            let src = part_root.join(from_gen);
+            let dst = part_root.join(to_gen);
+            fs::create_dir_all(&dst).expect("dst gen");
+            for col in ["ts", "px"] {
+                fs::copy(src.join(col), dst.join(col)).expect("copy col");
+            }
+            crate::partition::flip_current(&part_root, to_gen).expect("flip");
+            fs::remove_dir_all(&src).expect("remove superseded");
+            release_open_writer_pause();
+            let appended = appender
+                .join()
+                .expect("append thread panicked")
+                .expect("append must reopen on the live generation, not ENOENT");
+            assert_eq!(appended, 1);
+            expected_rows += 1;
+            assert_eq!(
+                table.row_count(date).expect("row_count"),
+                expected_rows,
+                "rows must land in the live generation"
+            );
+            // Happy-path edge: the superseded generation is gone and
+            // the live one holds every row.
+            assert!(!src.exists(), "superseded generation removed");
+        }
+    }
 
     /// Suspected-item regression: `.attrs` present but lacking the ts
     /// key must not default to `sorted = true` when the stored
