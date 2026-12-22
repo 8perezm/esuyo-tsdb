@@ -1949,6 +1949,23 @@ impl DiskTable {
         *crate::lock(&self.visible) = map;
     }
 
+    /// Snapshot of the seeded tombstone-state map (ALTER handle swap
+    /// carries it over verbatim, exactly like the visible watermarks:
+    /// row positions and tombstone bits do not change under ALTER,
+    /// and `deleted_state_for` revalidates gen/layout on use).
+    pub(crate) fn deleted_map_snapshot(&self) -> HashMap<Date, Option<Arc<DeletedState>>> {
+        crate::lock(&self.deleted).clone()
+    }
+
+    /// Replace the seeded tombstone-state map (ALTER swap seeding).
+    /// Without this the replacement handle starts with no tombstones
+    /// seeded, so `live_row_count_fast` counts deleted rows as live
+    /// until the first snapshot lazy-loads them (#230 review, #249
+    /// follow-up: 5/600 ALTER-swap overcounts).
+    pub(crate) fn seed_deleted_map(&self, map: HashMap<Date, Option<Arc<DeletedState>>>) {
+        *crate::lock(&self.deleted) = map;
+    }
+
     /// Set individual visible-watermark entries absolutely
     /// (snapshot-install seeding from the manifest's `visible`
     /// section, design §5.4): entries for dates not listed keep
@@ -4187,12 +4204,16 @@ impl TableHandle {
     /// #230). Partitions with no seeded watermark count 0: they
     /// were empty or absent when this handle was seeded, and any
     /// later append publishes a watermark here. Tombstones come
-    /// from the seeded deleted states (loaded at handle creation
-    /// and maintained by every delete publish); a partition whose
-    /// deletions somehow never seeded overstates by its deleted
-    /// count. That is acceptable here: the count feeds only the
-    /// `n_live_tup` estimate correction at ROLLBACK, whose
-    /// after-count stays the exact [`Self::row_count_total`].
+    /// from the seeded deleted states (loaded at handle creation,
+    /// maintained by every delete publish, and carried across
+    /// ALTER/RENAME handle swaps by `seed_deleted_map`). If a
+    /// visible partition has NO seeded tombstone entry at all
+    /// (not yet loaded), the fast sum cannot know its deletions,
+    /// so this falls back to the exact [`Self::row_count_total`]
+    /// for the whole table rather than overstating — exactness
+    /// first, speed on every seeded handle (the common case).
+    /// The count feeds only the `n_live_tup` estimate correction
+    /// at ROLLBACK, whose after-count is also exact.
     pub(crate) fn live_row_count_fast(&self) -> usize {
         match &self.kind {
             TableKind::Mem(mem) => {
@@ -4207,6 +4228,14 @@ impl TableHandle {
                 // lock hold against a concurrent publish.
                 let visible = crate::lock(&disk.visible).clone();
                 let deleted = crate::lock(&disk.deleted).clone();
+                // A visible partition with no seeded tombstone entry
+                // may carry deletions we cannot see in memory (e.g. a
+                // freshly swapped handle before its first snapshot, or
+                // after a cache clear). Fall back to the exact count
+                // (no map locks held here) instead of overstating.
+                if visible.keys().any(|d| !deleted.contains_key(d)) {
+                    return self.row_count_total();
+                }
                 let mut total = 0usize;
                 for (date, &rows) in &visible {
                     let live = match deleted.get(date) {
@@ -4684,6 +4713,23 @@ impl TableHandle {
     pub(crate) fn seed_visible_map(&self, map: HashMap<Date, usize>) {
         if let TableKind::Disk(disk) = &self.kind {
             disk.seed_visible_map(map);
+        }
+    }
+
+    /// Seeded tombstone-state map of a disk handle (empty for mem).
+    pub(crate) fn deleted_map_snapshot(&self) -> HashMap<Date, Option<Arc<DeletedState>>> {
+        match &self.kind {
+            TableKind::Mem(_) => HashMap::new(),
+            TableKind::Disk(disk) => disk.deleted_map_snapshot(),
+        }
+    }
+
+    /// Overwrite a disk handle's seeded tombstone-state map with the
+    /// carried-over map from the superseded handle (ALTER swap), so
+    /// `live_row_count_fast` stays exact across the swap.
+    pub(crate) fn seed_deleted_map(&self, map: HashMap<Date, Option<Arc<DeletedState>>>) {
+        if let TableKind::Disk(disk) = &self.kind {
+            disk.seed_deleted_map(map);
         }
     }
 
