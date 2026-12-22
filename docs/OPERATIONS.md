@@ -1485,6 +1485,34 @@ Enforcement, in order:
    after suspected media errors and before trusting a restored
    directory.
 
+   One limit of the `.schema` `#table` identity check is worth
+   stating plainly. The `#table` number is a table *identity*
+   assigned at CREATE and carried across `RENAME TO` unchanged, so
+   a renamed table verifies clean under its new name: the accepted
+   numbers are the current name's derived id and the id recorded
+   for that name in `.repl_state` (`name_epoch` lines). When the
+   tree carries any such line, a missing or zero line for a name
+   that still has partitions, together with a foreign `#table` id,
+   is reported as corruption. When the tree carries **no**
+   `name_epoch` lines at all (`.repl_state` deleted or never kept
+   with the copied data, or a pre-epoch tree), there is nothing to
+   compare against: the check accepts any single identity number
+   the table's partitions agree on, because that is exactly what a
+   completed rename leaves behind. Hand-copying, swapping or
+   hand-restoring another table's directories under a different
+   name in such a tree is therefore **not** detected, and neither
+   is a uniform rewrite of every partition's `#table` id. Name
+   reuse after a rename (a fresh table under the old name beside
+   the renamed one) likewise shares the original identity number
+   by design and cannot be separated by this offline check;
+   restoring a pre-rename copy over the renamed name also matches
+   the recorded identity. Keep `.repl_state` with the data you
+   back up or archive, and treat `verify-data` rc=0 in an
+   epoch-less tree as "internally consistent", not as proof that
+   the directories were never copied by hand. If the server was
+   killed mid-rename, restart it once so the rename finishes or
+   rolls back and its epoch record lands, then verify.
+
 Torn-tail healing (startup replay only): when WAL overlap
 verification finds a divergently torn append tail above the
 replay floor, replay truncates the partition to the record start

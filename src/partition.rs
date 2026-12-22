@@ -4433,16 +4433,29 @@ fn read_name_epoch_table_ids(root: &Path) -> HashMap<String, u64> {
 ///   renamed back), and
 /// - the identity proven by the tree itself: the `name_epoch` id
 ///   recorded for the current name in `.repl_state` when present
-///   (the authoritative offline evidence on a replicated/manual
-///   tree), or — when no epoch line proves otherwise — the single
-///   id every partition of the table agrees on (a standalone tree
-///   carries no epoch proof, so internal consistency is the
-///   evidence; a table-wide consistent id is exactly what a
-///   completed rename leaves behind).
+///   and nonzero (the authoritative offline evidence on a
+///   replicated/manual tree: CREATE, RENAME (both the direct path
+///   and WAL replay), DROP and snapshot install all persist a
+///   nonzero epoch id for every live name, so a table that has
+///   partitions but whose epoch line is missing or `0` while the
+///   tree carries epoch evidence contradicts its own state and
+///   is flagged, never silently accepted).
+///
+/// The single-consistent-id fallback applies **only** to a tree
+/// with no epoch evidence at all (no parseable `name_epoch` line
+/// anywhere): an in-memory/embedded tree or one written before
+/// epoch records existed. There, internal consistency is the only
+/// evidence — a table-wide consistent id is exactly what a
+/// completed rename leaves behind — so that one id is accepted
+/// too. The fallback is deliberately tree-wide, not per table:
+/// with any epoch line present, a foreign id on a table whose own
+/// line was removed or zeroed is damage, not a rename (a real
+/// rename into that name always wrote its nonzero line).
 ///
 /// A flipped digit is still caught whenever the tree carries
-/// redundancy against it: with an epoch line present any other id
-/// is flagged, and in an epoch-less tree a partition disagreeing
+/// redundancy against it: with epoch evidence present any id
+/// that is neither the name-derived nor the recorded epoch id is
+/// flagged, and in an epoch-less tree a partition disagreeing
 /// with its siblings (and with the name-derived id) is flagged.
 /// What no offline audit can distinguish is a *uniformly* rewritten
 /// id in an epoch-less tree from a completed rename — the bytes are
@@ -4483,12 +4496,18 @@ pub(crate) fn accepted_table_ids_by_table(root: &Path) -> HashMap<String, Vec<u6
             }
         }
     }
+    // The consistent-id fallback is gated on the WHOLE tree having
+    // no epoch evidence (no parseable `name_epoch` line at all), not
+    // on this table's line alone (#227): when any line exists, a
+    // missing/`0` line for a table that still has partitions whose
+    // id is neither name-derived nor epoch-recorded is flagged.
+    let has_epoch_evidence = !epochs.is_empty();
     let mut out: HashMap<String, Vec<u64>> = HashMap::new();
     for (table, ids) in distinct {
         let mut accepted = vec![crate::types::stable_table_id(&table)];
         if let Some(epoch_id) = epochs.get(&table).copied().filter(|id| *id != 0) {
             accepted.push(epoch_id);
-        } else if ids.len() == 1 {
+        } else if !has_epoch_evidence && ids.len() == 1 {
             accepted.push(ids[0]);
         }
         accepted.sort_unstable();
@@ -4501,8 +4520,9 @@ pub(crate) fn accepted_table_ids_by_table(root: &Path) -> HashMap<String, Vec<u6
 /// `.schema` `#table` header audit: when present, the id must be one
 /// of the table's accepted identity ids (see
 /// [`accepted_table_ids_by_table`]) — the current name's derived id,
-/// the `name_epoch`-proven identity, or the table-wide consistent
-/// identity a rename carries. `#version` has no offline redundancy
+/// the `name_epoch`-proven identity, or (only in a tree with no
+/// epoch evidence at all) the table-wide consistent identity a
+/// rename carries. `#version` has no offline redundancy
 /// and is not checked here.
 fn schema_header_issues(part_root: &Path, accepted_table_ids: &[u64], issues: &mut Vec<String>) {
     // Writers terminate every line (and the file) with `\n`; a
@@ -13971,8 +13991,124 @@ needs_snapshot_reason=\nname_epoch=75\t9\t{}\n",
             "epoch-proven id must audit clean: {issues:?}"
         );
         n += 1;
+        // #227: epoch evidence exists somewhere in the tree (a line
+        // for `b`), but `a`'s own line is missing and `a`'s only
+        // partition carries a foreign id. The consistent-id fallback
+        // must NOT apply per table — a real rename into `a` always
+        // writes a nonzero line for `a` — so the flip is flagged,
+        // while the same shape carrying `a`'s name-derived id (the
+        // no-line-but-clean sanity shape) still audits clean.
+        let dir3 = tempfile::tempdir().expect("tempdir");
+        let root3 = dir3.path().to_path_buf();
+        let part3 = root3.join("2026.01.01").join("a");
+        fs::create_dir_all(&part3).expect("mkdir3");
+        fs::write(
+            part3.join(".schema"),
+            crate::types::format_schema_with_header(&schema, stable("a") + 99991, 1),
+        )
+        .expect("schema3");
+        // `62` = hex for "b": evidence for other tables only.
+        fs::write(
+            root3.join(".repl_state"),
+            format!(
+                "mode=manual\nrole=standalone\nterm=1\nnode_id=n1\napplied_seq=9\nsynced_seq=9\n\
+ seal_synced_seq=9\nlast_write_seq=9\nacked_floor=0\nleader=\nneeds_snapshot_seq=0\n\
+ needs_snapshot_reason=\nname_epoch=62\t9\t{}\n",
+                stable("b")
+            ),
+        )
+        .expect("repl state3");
+        let accepted3 = accepted_table_ids_by_table(&root3);
+        let ids3 = accepted3.get("a").map(|v| v.as_slice()).unwrap_or(&[]);
+        let (issues, _warns) = metadata_issues(&part3, &part3, &schema, None, None, ids3);
+        assert!(
+            issues.iter().any(|i| i.contains("#table id")),
+            "missing epoch line + foreign id (other evidence present) must be flagged: {issues:?}"
+        );
+        n += 1;
+        fs::write(
+            part3.join(".schema"),
+            crate::types::format_schema_with_header(&schema, stable("a"), 1),
+        )
+        .expect("schema3 clean");
+        let accepted3 = accepted_table_ids_by_table(&root3);
+        let ids3 = accepted3.get("a").map(|v| v.as_slice()).unwrap_or(&[]);
+        let (issues, _warns) = metadata_issues(&part3, &part3, &schema, None, None, ids3);
+        assert!(
+            issues.is_empty(),
+            "missing epoch line + name-derived id must audit clean: {issues:?}"
+        );
+        n += 1;
+        // #227 case 12: `a`'s epoch line exists but says 0 (absent)
+        // while `a` has a partition with a foreign id — flagged;
+        // with the name-derived id it audits clean.
+        fs::write(
+            root3.join(".repl_state"),
+            format!(
+                "mode=manual\nrole=standalone\nterm=1\nnode_id=n1\napplied_seq=9\nsynced_seq=9\n\
+ seal_synced_seq=9\nlast_write_seq=9\nacked_floor=0\nleader=\nneeds_snapshot_seq=0\n\
+ needs_snapshot_reason=\nname_epoch=61\t9\t0\nname_epoch=62\t9\t{}\n",
+                stable("b")
+            ),
+        )
+        .expect("repl state3 zero");
+        fs::write(
+            part3.join(".schema"),
+            crate::types::format_schema_with_header(&schema, stable("a") + 99991, 1),
+        )
+        .expect("schema3 zero flip");
+        let accepted3 = accepted_table_ids_by_table(&root3);
+        let ids3 = accepted3.get("a").map(|v| v.as_slice()).unwrap_or(&[]);
+        let (issues, _warns) = metadata_issues(&part3, &part3, &schema, None, None, ids3);
+        assert!(
+            issues.iter().any(|i| i.contains("#table id")),
+            "zero epoch line + foreign id must be flagged: {issues:?}"
+        );
+        n += 1;
+        fs::write(
+            part3.join(".schema"),
+            crate::types::format_schema_with_header(&schema, stable("a"), 1),
+        )
+        .expect("schema3 zero clean");
+        let accepted3 = accepted_table_ids_by_table(&root3);
+        let ids3 = accepted3.get("a").map(|v| v.as_slice()).unwrap_or(&[]);
+        let (issues, _warns) = metadata_issues(&part3, &part3, &schema, None, None, ids3);
+        assert!(
+            issues.is_empty(),
+            "zero epoch line + name-derived id must audit clean: {issues:?}"
+        );
+        n += 1;
+        // Legacy/epoch-less substance: `.repl_state` exists but
+        // carries NO `name_epoch` line at all (a tree written before
+        // epoch records existed). The tree-wide fallback applies:
+        // a renamed table's consistent id (`u` carrying `t`'s
+        // genesis id) audits clean.
+        let dir4 = tempfile::tempdir().expect("tempdir");
+        let root4 = dir4.path().to_path_buf();
+        let part4 = root4.join("2026.01.01").join("u");
+        fs::create_dir_all(&part4).expect("mkdir4");
+        fs::write(
+            part4.join(".schema"),
+            crate::types::format_schema_with_header(&schema, stable("t"), 1),
+        )
+        .expect("schema4");
+        fs::write(
+            root4.join(".repl_state"),
+            "mode=manual\nrole=standalone\nterm=1\nnode_id=n1\napplied_seq=9\nsynced_seq=9\n\
+ seal_synced_seq=9\nlast_write_seq=9\nacked_floor=0\nleader=\nneeds_snapshot_seq=0\n\
+ needs_snapshot_reason=\n",
+        )
+        .expect("repl state4");
+        let accepted4 = accepted_table_ids_by_table(&root4);
+        let ids4 = accepted4.get("u").map(|v| v.as_slice()).unwrap_or(&[]);
+        let (issues, _warns) = metadata_issues(&part4, &part4, &schema, None, None, ids4);
+        assert!(
+            issues.is_empty(),
+            "no epoch lines anywhere: renamed consistent id must audit clean: {issues:?}"
+        );
+        n += 1;
         eprintln!("verify #table renamed-identity cases examined: N={n}");
-        assert!(n >= 7, "expected at least 7 cases, got {n}");
+        assert!(n >= 12, "expected at least 12 cases, got {n}");
     }
 
     /// Regression (issue #187): `ALTER TABLE ... DROP COLUMN`

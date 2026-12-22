@@ -3381,6 +3381,66 @@ target and prints `applied_seq=<wal_seq>` for an online/incremental
 backup (the restored tree reports that seq, not 0; offline restores
 print `applied_seq=-` and replay their copied WAL/state on open);
 destinations/targets must not exist, or must be empty directories.
+
+### Checking a stopped tree with `verify-data`
+
+With the server stopped, `admin verify-data <data-dir>` checks every
+partition in a data directory without opening it for writes: column
+lengths and checksums, and the metadata files the server relies on
+when it opens the tree (including each partition's `.schema` table
+header). Exit code 0 means no mismatch was found; 1 means at least
+one problem was reported. The offline `backup` pre-check applies the
+same rules, so a tree `verify-data` rejects is also refused as a
+backup (unless you pass `--allow-corrupt`).
+
+One header deserves a plain explanation. Inside each partition,
+`.schema` records a **table identity number** that is chosen when the
+table is first created. Renaming a table (`ALTER TABLE t RENAME TO
+t2`) deliberately keeps that number: the identity follows the
+*table*, not its current name. So after a rename, `verify-data`
+accepts a partition whose identity number is either the one derived
+from the table's current name or the one recorded for that name in
+the `.repl_state` file — a correctly renamed table therefore
+verifies clean under its new name.
+
+What this check can and cannot tell apart, honestly:
+
+- **With `.repl_state` present** (the normal case for a tree a
+  release server has written to), the recorded identity for each
+  name is checked too. A partition whose identity number is neither
+  the current name's nor the recorded one is flagged — including
+  when that name's recorded line is missing or says "absent" while
+  partitions still exist under the name.
+- **Without any `.repl_state` identity records at all** — for
+  example if you deleted `.repl_state`, copied only the partition
+  directories by hand, or are checking a very old tree from before
+  those records existed — there is nothing to compare against, so
+  the check can only confirm that all partitions of a table agree
+  on one identity number. In such a tree, copying, swapping or
+  hand-restoring another table's partition directories under a
+  different name looks exactly like a completed rename, and is
+  **not** flagged; the same goes for rewriting the identity number
+  in every partition of a table. Keep `.repl_state` together with
+  the data if you want `verify-data` to catch this.
+- **Name reuse after a rename cannot be told apart offline.** If
+  `t` is renamed to `t2` and a new table is then created as `t`,
+  both tables legitimately carry the same original identity number
+  (the new `t` derives it from its name; `t2` kept it from before
+  the rename). `verify-data` therefore cannot detect a partition
+  copied by hand between the two — and likewise cannot tell an old
+  pre-rename copy restored by hand over the renamed table from the
+  rename itself. (While the server is running, replication
+  distinguishes these generations by log position; the offline
+  header check cannot.)
+- **If the server was killed in the middle of a rename**, start it
+  once and let it finish or roll back the rename, stop it cleanly,
+  and then run `verify-data`. Checking the half-renamed tree before
+  that restart can report the new name's partitions as inconsistent.
+
+In short: `verify-data` rc=0 means the tree is internally
+consistent with the identity records it carries — it is a
+consistency check, not proof that nobody copied directories around
+in a tree that has no identity records.
 `verify` is read-only and safe to run any time. A backup killed
 mid-run publishes nothing (it is built in a hidden staging
 directory, the manifest written last and fsynced there, and the
