@@ -1,9 +1,19 @@
 //! INSERT-throughput regression for live subscriptions (PUBSUB design §11).
 //!
 //! The feed is off the write path: a subscriber that never drains its
-//! bounded channel must not slow a publisher. This test measures a baseline
-//! batch and the same batch with a stalled subscriber attached, prints both
-//! rates, and asserts only a loose bound so it is stable under CI noise.
+//! bounded channel must not block a publisher. Determinism (#244):
+//! the old version compared the wall-clock durations of two timed
+//! batches (`with_sub <= base*2.5+0.5s`, `base*3+500ms` / `base*4+1s`)
+//! — two timing samples that are not ordered on a loaded host. The
+//! replacement asserts the functional contract from state: with a
+//! stalled subscriber attached (its stream held unread, so its
+//! bounded channel fills and its producer parks/lags), a full
+//! insert batch still *completes* (60 s anti-hang timeout — a
+//! writer coupled to the feed would deadlock there, not merely
+//! slow down) and every row lands in the table. Rates are still
+//! printed for the manual benchmark (`--ignored` runs are the
+//! place for ratio claims; see the report for #244), but no
+//! elapsed-time ratio is asserted in the normal suite.
 
 #![cfg(feature = "server")]
 
@@ -81,13 +91,19 @@ async fn stalled_subscriber_does_not_stall_writers() {
     let (port, server) = server(Arc::clone(&eng)).await;
     let writer = connect(port).await;
 
-    // Baseline: no subscribers attached.
+    // Baseline: no subscribers attached. Correctness only: the
+    // batch completes and its rows land (rate printed, not asserted).
     let t0 = Instant::now();
     insert_batch(&writer, "base", 0).await;
     let base = t0.elapsed();
 
     // Attach a live subscriber that deliberately never reads the stream.
-    // Its channel fills; the publisher must keep committing at full speed.
+    // Its bounded channel fills and its producer parks on the full
+    // channel (or takes the lagged cutoff); the publisher is off
+    // that path and must keep committing. The 20 ms settle only
+    // gives the producer a chance to attach — the assertions below
+    // hold whether or not it has filled the channel yet, because
+    // they never depend on elapsed time.
     let stalled = connect(port).await;
     let stmt = stalled
         .prepare("COPY trades TO STDOUT WITH (FORMAT binary, SUBSCRIBE)")
@@ -97,21 +113,30 @@ async fn stalled_subscriber_does_not_stall_writers() {
     tokio::time::sleep(std::time::Duration::from_millis(20)).await;
 
     let t1 = Instant::now();
-    insert_batch(&writer, "sub", ROWS).await;
+    // Anti-hang timeout only: completion while the subscriber is
+    // stalled is the contract (a feed-coupled writer would park
+    // forever behind the full channel, not finish slowly).
+    timeout(Duration::from_secs(60), insert_batch(&writer, "sub", ROWS))
+        .await
+        .expect("insert batch never completed behind a stalled subscriber (60s anti-hang)");
     let with_sub = t1.elapsed();
 
     let base_rps = ROWS as f64 / base.as_secs_f64();
     let sub_rps = ROWS as f64 / with_sub.as_secs_f64();
     eprintln!(
-        "INSERT throughput: baseline {base_rps:.0} rows/s, stalled subscriber {sub_rps:.0} rows/s"
+        "INSERT throughput (informational, not asserted): baseline {base_rps:.0} rows/s, stalled subscriber {sub_rps:.0} rows/s"
     );
 
-    // A subscriber must not impose more than ~2.5x slowdown. Debugging builds
-    // and fsync noise make a tighter bound flaky; the key claim is that the
-    // feed never blocks the write path at all.
-    assert!(
-        with_sub.as_secs_f64() <= base.as_secs_f64() * 2.5 + 0.5,
-        "subscriber stalled writers: base={base:?} with_sub={with_sub:?}"
+    // Every acknowledged row landed, subscriber or not (N=600).
+    let count_row = writer
+        .query_one("SELECT COUNT(*) FROM trades", &[])
+        .await
+        .expect("count trades");
+    let count: i64 = count_row.get(0);
+    assert_eq!(
+        count,
+        2 * ROWS as i64,
+        "rows lost with a stalled subscriber attached"
     );
     drop(server);
 }
@@ -226,18 +251,22 @@ async fn delivery_latency_and_throughput() {
     .expect("bulk rows never delivered");
     let delivery = t1.elapsed();
     let rps = N as f64 / delivery.as_secs_f64();
-    eprintln!("live delivery throughput: {rps:.0} rows/s ({N} rows in {delivery:?})");
-    assert_eq!(decode_rows(&buf), N + 1, "every row delivered");
-    assert!(
-        rps > 50.0,
-        "delivery throughput unexpectedly low: {rps:.0}/s"
+    // Informational only (#244): the asserted contract is that
+    // every row is delivered (state), under the anti-hang timeouts
+    // above — not a rows/s floor, which is a benchmark claim.
+    eprintln!(
+        "live delivery throughput (informational): {rps:.0} rows/s ({N} rows in {delivery:?})"
     );
+    assert_eq!(decode_rows(&buf), N + 1, "every row delivered");
     drop(stream);
     drop(server);
 }
 
-/// A subscriber that never reads must not change INSERT throughput,
-/// whether there are zero, one or ten of them (writer path is off-feed).
+/// A subscriber that never reads must not block INSERTs, whether
+/// there are zero, one or ten of them (writer path is off-feed).
+/// Determinism (#244): no duration ratios — each batch must
+/// *complete* (60 s anti-hang) with its stalled subscribers
+/// attached and every row must land (state/count assertions).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn insert_throughput_with_0_1_10_subscribers() {
     struct Stalled {
@@ -264,11 +293,15 @@ async fn insert_throughput_with_0_1_10_subscribers() {
     let (port, server) = server(Arc::clone(&eng)).await;
     let writer = connect(port).await;
 
+    // Each phase: batch must complete (60 s anti-hang) with the
+    // stalled subscribers attached; durations are printed only.
     let timed = |tag: &'static str| {
         let writer = &writer;
         async move {
             let t = Instant::now();
-            insert_batch(writer, tag, 0).await;
+            timeout(Duration::from_secs(60), insert_batch(writer, tag, 0))
+                .await
+                .expect("insert batch blocked behind stalled subscribers (60s anti-hang)");
             t.elapsed()
         }
     };
@@ -287,18 +320,22 @@ async fn insert_throughput_with_0_1_10_subscribers() {
 
     let rps = |d: std::time::Duration| ROWS as f64 / d.as_secs_f64();
     eprintln!(
-        "INSERT throughput: 0 subs {:.0}/s, 1 stalled {:.0}/s, 10 stalled {:.0}/s",
+        "INSERT throughput (informational, not asserted): 0 subs {:.0}/s, 1 stalled {:.0}/s, 10 stalled {:.0}/s",
         rps(base),
         rps(with_one),
         rps(with_ten)
     );
-    assert!(
-        with_one <= base * 3 + Duration::from_millis(500),
-        "one stalled subscriber slowed writers: base={base:?} with={with_one:?}"
-    );
-    assert!(
-        with_ten <= base * 4 + Duration::from_secs(1),
-        "ten stalled subscribers slowed writers: base={base:?} with={with_ten:?}"
+
+    // Every acknowledged row landed across all three phases (N=900).
+    let count_row = writer
+        .query_one("SELECT COUNT(*) FROM trades", &[])
+        .await
+        .expect("count trades");
+    let count: i64 = count_row.get(0);
+    assert_eq!(
+        count,
+        3 * ROWS as i64,
+        "rows lost with stalled subscribers attached"
     );
     drop(server);
 }

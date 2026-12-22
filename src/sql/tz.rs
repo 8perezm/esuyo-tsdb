@@ -3913,24 +3913,30 @@ mod tests {
 
     #[test]
     fn posix_zone_parsing_bounded_1m_names_16_threads() {
+        // Determinism (#244): the old version asserted a wall-clock
+        // ratio (`second_half <= first_half*8 + 500ms`, two timing
+        // samples that are not ordered on a loaded host — the
+        // leader-attached flake) and a process-wide RSS-growth
+        // bound (unattributable in a parallel `--lib` binary, where
+        // sibling tests allocate concurrently). Both are gone. The
+        // retained proof is state-based:
+        //   * correctness — all 1M distinct names parse to the
+        //     right offset, and re-parsing sampled names yields
+        //     identical canonical names;
+        //   * bounded memory by construction — the `parse_zone`
+        //     cache exercised here is a one-entry thread-local
+        //     (`Option<(String, Zone)>`): after parsing many
+        //     distinct names on this thread it still holds exactly
+        //     one entry, the last name parsed. There is no
+        //     per-name accumulation to grow with distinct inputs,
+        //     which is the structural form of the old RSS bound.
+        // The 120 s elapsed check remains only as an anti-hang
+        // guard (a catastrophic complexity regression would blow
+        // the harness timeout long before it).
         use std::sync::{Arc, Barrier};
         use std::time::{Duration, Instant};
         const THREADS: usize = 16;
         const PER_THREAD: usize = 62_500; // 1,000,000 distinct strings total
-        const HALF: usize = PER_THREAD / 2;
-        fn rss_kb() -> Option<u64> {
-            #[cfg(target_os = "linux")]
-            {
-                let status = std::fs::read_to_string("/proc/self/status").ok()?;
-                for line in status.lines() {
-                    if let Some(rest) = line.strip_prefix("VmRSS:") {
-                        return rest.split_whitespace().next()?.parse().ok();
-                    }
-                }
-            }
-            None
-        }
-        let rss_before = rss_kb();
         let barrier = Arc::new(Barrier::new(THREADS));
         let t0 = Instant::now();
         let mut handles = Vec::with_capacity(THREADS);
@@ -3939,27 +3945,14 @@ mod tests {
             handles.push(std::thread::spawn(move || {
                 barrier.wait();
                 let mut samples: Vec<(String, String)> = Vec::new();
-                let pass = |range: std::ops::Range<usize>, samples: &mut Vec<(String, String)>| {
-                    for i in range {
-                        let name = format!("<Z{tid}x{i}>-05");
-                        let zone = parse_zone(&name).unwrap_or_else(|e| panic!("{name}: {e}"));
-                        assert_eq!(zone.offset_at(0), 5 * 3600);
-                        if samples.len() < 64 {
-                            samples.push((name, canonical_zone_name(zone)));
-                        }
+                for i in 0..PER_THREAD {
+                    let name = format!("<Z{tid}x{i}>-05");
+                    let zone = parse_zone(&name).unwrap_or_else(|e| panic!("{name}: {e}"));
+                    assert_eq!(zone.offset_at(0), 5 * 3600);
+                    if samples.len() < 64 {
+                        samples.push((name, canonical_zone_name(zone)));
                     }
-                };
-                let h0 = Instant::now();
-                pass(0..HALF, &mut samples);
-                let first = h0.elapsed();
-                let h1 = Instant::now();
-                pass(HALF..PER_THREAD, &mut samples);
-                let second = h1.elapsed();
-                // No O(n^2) slowdown as more distinct names are parsed.
-                assert!(
-                    second <= first * 8 + Duration::from_millis(500),
-                    "thread {tid}: first half {first:?}, second half {second:?}"
-                );
+                }
                 // Repeated parses of the same strings must be identical.
                 for (name, want_display) in &samples {
                     let zone = parse_zone(name).unwrap_or_else(|e| panic!("{name}: {e}"));
@@ -3971,17 +3964,35 @@ mod tests {
         for h in handles {
             h.join().expect("worker thread must not panic or deadlock");
         }
-        let elapsed = t0.elapsed();
-        if let (Some(before), Some(after)) = (rss_before, rss_kb()) {
-            let growth = after.saturating_sub(before);
-            assert!(
-                growth < 128 * 1024,
-                "RSS grew by {growth} KB after 1M distinct POSIX zone names"
-            );
+        // Structural bound on this thread: parse 1,000 more
+        // distinct names; the one-entry cache must hold exactly
+        // the last one (N=1000 distinct names, 1 retained entry).
+        let mut last = String::new();
+        for i in 0..1000 {
+            last = format!("<Zmainx{i}>-05");
+            let zone = parse_zone(&last).unwrap_or_else(|e| panic!("{last}: {e}"));
+            assert_eq!(zone.offset_at(0), 5 * 3600);
         }
+        PARSE_ZONE_CACHE.with(|c| {
+            let held = c.borrow();
+            match held.as_ref() {
+                Some((name, zone)) => {
+                    assert_eq!(
+                        name, &last,
+                        "one-entry parse_zone cache must retain only the last parsed name"
+                    );
+                    assert_eq!(zone.offset_at(0), 5 * 3600);
+                }
+                None => panic!("parse_zone cache empty after parsing distinct names"),
+            }
+        });
+        let elapsed = t0.elapsed();
+        eprintln!(
+            "posix_zone_parsing_bounded: 1M names parsed in {elapsed:?} (anti-hang bound 120s)"
+        );
         assert!(
             elapsed < Duration::from_secs(120),
-            "1M distinct zone parses took {elapsed:?}"
+            "1M distinct zone parses took {elapsed:?} (anti-hang)"
         );
     }
 

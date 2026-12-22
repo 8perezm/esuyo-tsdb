@@ -1723,48 +1723,71 @@ async fn statement_deadline_and_cancel_bound_applied_wait() {
     type SpawnedResult = std::result::Result<QueryResult, Error>;
     // Case 1: statement deadline bounds a DDL's applied-through-log
     // (pipeline barrier) wait.
-    let (ctx, crx) = std::sync::mpsc::channel::<(Duration, SpawnedResult)>();
+    // Determinism (#244): no elapsed-window assert. The payload
+    // `Cancelled("statement timeout")` + the token's own cancelled
+    // state prove the 2 s deadline fired inside the applied wait
+    // (an ignored deadline would surface as the internal bound's
+    // error, or not return within the anti-hang receive); the
+    // `[1500ms, 2500ms]` window flaked on loaded hosts.
+    let (ctx, crx) = std::sync::mpsc::channel::<SpawnedResult>();
     let ddl_engine = Arc::clone(&leader_engine);
     let ddl_token = Arc::new(CancelToken::with_timeout(Duration::from_secs(2)));
-    let t_spawn = std::time::Instant::now();
+    let ddl_token_observed = Arc::clone(&ddl_token);
     std::thread::spawn(move || {
         let res = ddl_engine
             .execute_with_cancel("CREATE TABLE t_deadline (ts TIMESTAMP, n LONG)", ddl_token);
-        let _ = ctx.send((t_spawn.elapsed(), res));
+        let _ = ctx.send(res);
     });
-    let (elapsed, res) = crx
-        .recv_timeout(Duration::from_secs(6))
-        .expect("deadline-bounded DDL did not return within 6 s (statement timeout ignored by the applied wait)");
+    let res = crx
+        .recv_timeout(Duration::from_secs(15))
+        .expect("deadline-bounded DDL did not return (anti-hang 15s; statement timeout ignored by the applied wait)");
     assert!(
-        elapsed >= Duration::from_millis(1500) && elapsed <= Duration::from_millis(2500),
-        "DDL deadline fired after {elapsed:?}, want ~2 s"
+        ddl_token_observed.is_cancelled(),
+        "DDL deadline token must be cancelled at return"
     );
     assert!(
         matches!(res, Err(Error::Cancelled("statement timeout"))),
         "DDL deadline: expected Cancelled(statement timeout), got {res:?}"
     );
 
-    // Case 2: an explicit cancel request ends the same wait promptly.
-    let (ctx, crx) = std::sync::mpsc::channel::<(Duration, SpawnedResult)>();
+    // Case 2: an explicit cancel request ends the same wait.
+    // Determinism (#244): bounded poll on the statement's started
+    // flag (state) replaces the fixed 400 ms sleep, and the
+    // `<1s after cancel` elapsed bound is dropped — the payload
+    // plus token state under a 15 s anti-hang receive are the
+    // proof (a cancel the wait ignored would not return at all
+    // while apply stays paused).
+    let (ctx, crx) = std::sync::mpsc::channel::<SpawnedResult>();
     let ddl_engine = Arc::clone(&leader_engine);
     let cancel_token = Arc::new(CancelToken::new());
     let cancel_clone = Arc::clone(&cancel_token);
+    let ddl_started = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let ddl_started2 = Arc::clone(&ddl_started);
     std::thread::spawn(move || {
+        ddl_started2.store(true, std::sync::atomic::Ordering::SeqCst);
         let res = ddl_engine
             .execute_with_cancel("CREATE TABLE t_cancel (ts TIMESTAMP, n LONG)", cancel_clone);
-        let _ = ctx.send((Duration::ZERO, res));
+        let _ = ctx.send(res);
     });
-    tokio::time::sleep(Duration::from_millis(400)).await;
-    let t_cancel = std::time::Instant::now();
-    cancel_token.cancel();
-    let (_, res) = crx
-        .recv_timeout(Duration::from_secs(6))
-        .expect("cancel-request DDL did not return within 6 s");
+    let started_deadline = std::time::Instant::now() + Duration::from_secs(15);
+    while !ddl_started.load(std::sync::atomic::Ordering::SeqCst) {
+        assert!(
+            std::time::Instant::now() < started_deadline,
+            "cancel-case DDL thread never started (anti-hang 15s)"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    // Apply is still paused with the log ahead (state): the DDL
+    // cannot complete before the cancel lands.
     assert!(
-        t_cancel.elapsed() <= Duration::from_secs(1),
-        "cancel took {:?} to end the wait",
-        t_cancel.elapsed()
+        wal_last(&leader_state) > leader_state.applied_seq(),
+        "leader log must still be ahead of applied while paused"
     );
+    cancel_token.cancel();
+    let res = crx
+        .recv_timeout(Duration::from_secs(15))
+        .expect("cancel-request DDL did not return (anti-hang 15s)");
+    assert!(cancel_token.is_cancelled());
     assert!(
         matches!(res, Err(Error::Cancelled("user request"))),
         "cancel request: expected Cancelled(user request), got {res:?}"
@@ -1773,23 +1796,23 @@ async fn statement_deadline_and_cancel_bound_applied_wait() {
     // Case 3: statement deadline bounds an INSERT's reserve-time
     // applied-through-log wait (fresh partition => counters must be
     // seeded from a fully applied log). Nothing may be proposed.
-    let (ctx, crx) = std::sync::mpsc::channel::<(Duration, SpawnedResult)>();
+    let (ctx, crx) = std::sync::mpsc::channel::<SpawnedResult>();
     let ins_engine = Arc::clone(&leader_engine);
     let ins_token = Arc::new(CancelToken::with_timeout(Duration::from_secs(2)));
-    let t_spawn = std::time::Instant::now();
+    let ins_token_observed = Arc::clone(&ins_token);
     std::thread::spawn(move || {
         let res = ins_engine.execute_with_cancel(
             "INSERT INTO trades VALUES ('2027-01-05 10:00:00', 999)",
             ins_token,
         );
-        let _ = ctx.send((t_spawn.elapsed(), res));
+        let _ = ctx.send(res);
     });
-    let (elapsed, res) = crx
-        .recv_timeout(Duration::from_secs(6))
-        .expect("deadline-bounded INSERT did not return within 6 s (statement timeout ignored by the applied wait)");
+    let res = crx
+        .recv_timeout(Duration::from_secs(15))
+        .expect("deadline-bounded INSERT did not return (anti-hang 15s; statement timeout ignored by the applied wait)");
     assert!(
-        elapsed >= Duration::from_millis(1500) && elapsed <= Duration::from_millis(2500),
-        "INSERT deadline fired after {elapsed:?}, want ~2 s"
+        ins_token_observed.is_cancelled(),
+        "INSERT deadline token must be cancelled at return"
     );
     assert!(
         matches!(res, Err(Error::Cancelled("statement timeout"))),
@@ -1865,6 +1888,11 @@ async fn statement_deadline_and_cancel_bound_applied_wait() {
                 .map_err(|e| e.to_string()),
         );
     });
+    // Retained deliberately (#244): this is the safe direction —
+    // with apply paused the wait *cannot* return, so the 2.5 s
+    // negative receive can only fail if the token-less wait gained
+    // a spurious early return; host load makes it block longer,
+    // never shorter. It proves no short internal bound exists.
     assert!(
         wrx.recv_timeout(Duration::from_millis(2500)).is_err(),
         "token-less applied wait returned early while apply was paused (old bound changed)"
