@@ -3116,6 +3116,19 @@ impl TableHandle {
                 "COMPRESS TABLE requires a disk-backed table".into(),
             )),
             TableKind::Disk(disk) => {
+                // Fence the WHOLE compress (#250): prepare (flush),
+                // the lock-free encode on the returned root and the
+                // publish all run under this guard, so a MOVE can
+                // only switch after the compressed generation has
+                // published (its catch-up mirrors it). Standalone
+                // SQL COMPRESS additionally holds layout guards
+                // (guard order layout -> write -> commit at
+                // publish); the guard is reentrant with
+                // `prepare_compress`'s own.
+                let _tier_guard = match self.tier_registry() {
+                    Some(reg) if !reg.is_hot_only() => Some(reg.begin_write(date)?),
+                    _ => None,
+                };
                 let (root, schema) = self.prepare_compress_date(date)?;
                 let outcome = crate::compression::compress_partition_dir(&root, &schema, opts)?;
                 disk.invalidate_date(date);

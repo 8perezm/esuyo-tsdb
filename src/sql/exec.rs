@@ -2786,6 +2786,10 @@ fn compress_entries(
     let handle = engine.lookup_table(table)?;
     let mut entries = Vec::new();
     for d in dates {
+        // Fence validate + prepare + prediction encode (#250): the
+        // predictor reads the root `prepare_compress_date` resolved,
+        // so a MOVE must not switch/delete that tree mid-encode.
+        let _tier_guard = engine.tier_write_guards(std::iter::once(*d))?;
         let source_desc = match handle.validate_compressible(*d)? {
             Some(desc) => desc,
             None => continue, // already compressed: nothing to log

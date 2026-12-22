@@ -1339,6 +1339,9 @@ impl Database {
     ) -> Result<RecoveryReport> {
         // Recovery truncates files; a read-only open must never run it.
         self.ensure_writable()?;
+        // Fence resolve + truncate (#250): a concurrent MOVE must
+        // not switch/delete the source tree mid-recovery.
+        let _tier_guard = self.tiers.begin_write(date)?;
         let path = self.tiers.date_root(date).join(table);
         if !path.is_dir() {
             return Ok(RecoveryReport {
