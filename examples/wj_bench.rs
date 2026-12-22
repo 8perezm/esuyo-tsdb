@@ -78,7 +78,6 @@ fn schema() -> Vec<ColumnDef> {
 /// Append `rows` generated rows (round-robin symbols, increasing
 /// timestamps) to one disk table in `db`, flushing at the end and
 /// sealing the partition when `cluster` is set.
-#[allow(clippy::too_many_arguments)]
 fn build_disk_table(
     db: &Database,
     name: &str,

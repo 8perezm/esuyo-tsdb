@@ -35,7 +35,9 @@ v1 supports **Linux only**. Windows and macOS are not supported for v1.
 
 ## Install on Linux from source
 
-You need a checkout of this repository, a stable Rust toolchain, and —
+You need a checkout of this repository and a Rust toolchain (the
+version used inside this repository is pinned in
+`rust-toolchain.toml`), and —
 for the `ring` cryptography used by the server — a C compiler and Perl
 (the container build in [`packaging/Dockerfile`](../packaging/Dockerfile)
 installs `gcc` and `perl` for the same reason). On Debian/Ubuntu:
@@ -48,7 +50,7 @@ If Rust is not installed, the same rustup invocation CI uses
 ([`azure-pipelines.yml`](../azure-pipelines.yml)) works:
 
 ```sh
-curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable
+curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain 1.100.1
 export PATH="$HOME/.cargo/bin:$PATH"
 ```
 
@@ -1503,6 +1505,19 @@ data lines, then `\.`). The COPY options are documented in this guide: they are 
 options (`FORMAT`, `DELIMITER`, `NULL`, `QUOTE`, `ESCAPE`, `HEADER`,
 `ENCODING` — `UTF8`/`SQLASCII` only — and `HEADER match`, which is for
 `COPY FROM` only) and the old-style `WITH CSV HEADER` spelling.
+
+Text-format `COPY` uses PostgreSQL's escaping, so dumps move between
+the engines byte-for-byte: values escape backspace, form feed,
+newline, carriage return, tab and vertical tab as `\b`, `\f`, `\n`,
+`\r`, `\t` and `\v`, a backslash as `\\`, and the delimiter character
+as `\` followed by the delimiter. On input the same escapes are
+accepted, together with `\xHH` hex and `\NNN` octal escapes; a
+backslash before any other character yields that character (so `\|`
+under `DELIMITER '|'`, and `\q`, are just `|` and `q`). `\N` is the
+default NULL marker and a line containing only `\.` ends the input.
+Other control characters are passed through raw, exactly as
+PostgreSQL emits them. In CSV format, fields containing the
+delimiter, a quote or a newline are quoted, with quotes doubled.
 
 A load is all-or-nothing, as in PostgreSQL: rows stream in chunks of
 `--copy-chunk-rows` (default 100000) and stay invisible until the whole

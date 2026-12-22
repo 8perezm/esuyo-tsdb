@@ -1013,7 +1013,6 @@ fn log_version_refusal(message: &str) {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn do_handshake_server(
     read: &mut tokio::net::tcp::OwnedReadHalf,
     write: &mut tokio::net::tcp::OwnedWriteHalf,

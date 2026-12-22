@@ -1121,7 +1121,6 @@ impl SecondaryIndex {
     /// Try to populate the cache for `date` from a valid sidecar
     /// (disk sources without overlays only). Returns whether an
     /// entry is now present. No cache lock is held during file IO.
-    #[allow(clippy::too_many_arguments)]
     fn try_load_sidecar(
         &self,
         handle: &TableHandle,
@@ -1176,7 +1175,6 @@ impl SecondaryIndex {
     /// Returns `None` when no
     /// faithful entries are available (not built yet — the caller
     /// schedules a background build and falls back to a scan).
-    #[allow(clippy::too_many_arguments)]
     fn with_entries<R>(
         &self,
         handle: &TableHandle,
@@ -1284,7 +1282,6 @@ impl SecondaryIndex {
     /// a build). Searches the sorted main run and the sorted tail
     /// prefix with galloping/merge probes and the bounded unsorted
     /// tail suffix by scan or one hash-set per call.
-    #[allow(clippy::too_many_arguments)]
     pub(crate) fn contains_keys<K: AsRef<[u8]>>(
         &self,
         handle: &TableHandle,
@@ -1903,7 +1900,6 @@ pub(crate) struct SeekDecision {
 /// any missing builds; EXPLAIN calls this read-only to name the access
 /// path. Single-column SYMBOL indexes are skipped: the grouped-symbol
 /// branch (`.gidx`) serves those with positions in storage order.
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn secondary_seek_decision(
     engine: &crate::Engine,
     handle: &TableHandle,
@@ -1984,7 +1980,6 @@ pub(crate) fn secondary_seek_decision(
 /// `pg_stat_user_indexes`, and hand the candidate positions back. The
 /// query decision itself lives in [`secondary_seek_decision`] so EXPLAIN
 /// and execution can never disagree.
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn secondary_positions(
     engine: &crate::Engine,
     handle: &TableHandle,

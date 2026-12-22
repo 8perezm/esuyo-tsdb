@@ -526,7 +526,6 @@ pub(crate) fn write_permuted_column(
 /// burst that stalls concurrent appends (INSERT p99 gate). Output
 /// bytes are identical to [`write_permuted_column`] — only the
 /// pacing differs. Small permutations pay no pause at all.
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn write_permuted_column_throttled(
     storage: &Path,
     def: &ColumnDef,
@@ -543,7 +542,6 @@ pub(crate) fn write_permuted_column_throttled(
     )
 }
 
-#[allow(clippy::too_many_arguments)]
 fn write_permuted_column_inner(
     storage: &Path,
     def: &ColumnDef,

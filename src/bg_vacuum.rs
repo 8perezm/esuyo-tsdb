@@ -243,7 +243,6 @@ fn new_done() -> DoneSignal {
     ))
 }
 
-#[allow(clippy::too_many_arguments)]
 fn schedule(
     handle: Arc<crate::sql::catalog::TableHandle>,
     table: Table,
