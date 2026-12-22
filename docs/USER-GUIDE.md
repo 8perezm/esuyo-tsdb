@@ -2541,6 +2541,114 @@ files plus per-symbol `.parted` indexes inside `gen-NNNNNN/` — see
 [`docs/CLUSTERING.md`](CLUSTERING.md#on-disk-layout) if you need to
 inspect a data directory by hand.
 
+## Storage tiers: moving old partitions to cheaper storage
+
+A database can spread its daily partitions across several directories
+(“tiers”) — typically a fast local SSD volume (the **hot** tier, which
+is always the `--data-dir` itself) plus slower or roomier volumes for
+older data (**warm**, **cold**, …). The placement unit is one calendar
+day: *all* tables’ data for a date lives together in exactly one tier.
+
+Configure tiers at server start (repeatable; names are lowercase
+`[a-z0-9_-]`, and `hot` is reserved for `--data-dir`). Tier roots must
+be **absolute paths**; relative roots are rejected, and symlinked or
+nested roots (including a symlinked ancestor that resolves into the hot
+root) are rejected before anything is created:
+
+```
+esuyo-server --data-dir /data/esuyo \
+             --tier warm=/data/warm-esuyo \
+             --tier cold=/data/cold-esuyo \
+             --tier-move-rate-bytes-per-sec 16777216   # optional mover cap
+```
+
+Tier configuration is persisted (absolute roots) in
+`<data-dir>/.tiers`, so a restart does not need the flags again. If a
+*recorded* tier root is missing at startup (unmounted volume, wrong
+path), the server **refuses to boot** instead of silently hiding every
+partition placed there — mount the volume (or fix the path) and
+restart. A tier root appears (configured via `--tier`) is created only
+at boot and only for an explicitly configured root; a root that
+disappears while the server is running is **never** recreated or written
+to by MOVE — moves and reads fail closed with a clear `tier root ...
+missing or unavailable` error (SQLSTATE `58030`), and statvfs failures
+are reported as errors rather than treated as unlimited space. Queries
+against a partition whose directory vanished likewise report the
+missing directory/tier root instead of claiming column-file corruption.
+
+Move partitions with SQL:
+
+```sql
+MOVE PARTITION '2026-12-11' TO TIER warm;                    -- one day
+MOVE PARTITIONS OLDER THAN INTERVAL '30 days' TO TIER warm;  -- by age
+MOVE PARTITIONS OLDER THAN INTERVAL '30 days' TO TIER warm TABLE trades;
+SET TIER POLICY warm AFTER '30 days', cold AFTER '365 days'; -- automatic
+SHOW TIERS;
+SELECT partition, tier, bytes, rows FROM pg_tier_partitions;
+```
+
+Dates accept both `YYYY-MM-DD` and `YYYY.MM.DD` spellings. The
+`TABLE <name>` form selects dates that actually hold rows for that
+table (placement still moves the whole date). The internal schema-stamp
+sentinel `1970.01.01` is not a real partition and is excluded from
+`SHOW TIERS`/`pg_tier_partitions`, policy sweeps, and explicit MOVE.
+`MOVE PARTITIONS` validates its target tier before selecting dates (a
+typo is an error even when no date matches). `SET TIER POLICY`
+persists an age policy (`<tier> AFTER '<n> days'`, ascending age =
+ascending coldness) and starts a background mover thread that sweeps
+periodically (default every 30 s, `--tier-policy-scan-secs`); a sweep
+moves each partition to the coldest tier whose threshold its age
+exceeds (age cutoffs from SQL use the session time zone). The mover’s
+copy is rate-limited (`--tier-move-rate-bytes-per_sec`, 0 = unlimited)
+and yields to active INSERT streams even when a rate cap is set, so
+ingest keeps priority while old data drains away. `SET TIER POLICY`
+and `SHOW TIERS` work over pgwire as well as the embedded API.
+
+Moves are crash-safe and online. Each move is serialized per date and
+uses a unique journal/staging identity, copies the date tree to a
+staging directory in the target tier (file-by-file with fsyncs and
+source permission bits preserved — never a cross-device rename), fsyncs
+a COMMIT record in its journal, atomically switches the durable
+placement record (`<data-dir>/.tier-locations`), and only then deletes
+the source copy (after readers pinned to the old location drain). A
+crash at any point is settled at the next open: before the COMMIT point
+the move rolls back (source untouched); at/after it, the move rolls
+forward. A real copy/publish failure before COMMIT synchronously
+removes its partial staging, target copy and journal so an immediate
+retry starts clean. The partition stays readable throughout — a query
+resolves and pins its tier location atomically and finishes against the
+copy it pinned. Each append holds a per-date write guard across path
+resolution and column writes; a MOVE waits for in-flight appends to
+finish, flushes cached writers, copies/switches/deletes, and only then
+lets later appends land in the new location — no append can straddle a
+move, so every acknowledged row remains queryable. Starting a new move
+while a prior committed source copy is still reader-pinned returns a
+clear retryable error; pending-source cleanup only deletes a copy
+backed by a matching COMMIT journal (an operator-placed copy in another
+tier is left alone). Before copying, the mover checks the target
+filesystem actually has room for the whole partition (plus a margin)
+and refuses loudly — leaving no journal behind — when it does not.
+
+Placement is **node-local**: moves never enter the WAL/Raft log, and
+each replica keeps its own tier layout. Replication apply of
+DELETE/UPDATE and recovery resolve each partition through the live tier
+placement, so tiered partitions replicate correctly. Replication
+snapshots fence concurrent tier moves for their whole walk and never
+capture `.tier-staging` or other tier state; install and offline backup
+restore *collapse* tiers onto the hot layout: a snapshot install or a
+restored backup lands every partition in the receiving node’s data
+directory, and that node’s own tier configuration/policy still apply (it
+may re-tier afterwards). `SHOW TIERS` and `pg_tier_partitions` report
+per-partition tier, bytes and rows; `\d`-style catalog output is
+unchanged.
+
+Current limitations: cold-tier partitions keep their existing
+(zstd) compressed generations — there is no additional cold-tier
+recompression pass yet; the offline clustering converter is not
+tier-aware (run it on a collapsed/backup tree); a snapshot install
+may leave the follower’s previous tier date directories orphaned on
+disk (unreferenced, safe to delete once the node is healthy).
+
 ## Connecting with Python (psycopg 3)
 
 Verified against a live server by
@@ -3396,6 +3504,74 @@ target and prints `applied_seq=<wal_seq>` for an online/incremental
 backup (the restored tree reports that seq, not 0; offline restores
 print `applied_seq=-` and replay their copied WAL/state on open);
 destinations/targets must not exist, or must be empty directories.
+
+### Checking a stopped tree with `verify-data`
+
+With the server stopped, `admin verify-data <data-dir>` checks every
+partition in a data directory without opening it for writes: column
+lengths and checksums, and the metadata files the server relies on
+when it opens the tree (including each partition's `.schema` table
+header). Exit code 0 means no mismatch was found; 1 means at least
+one problem was reported. The offline `backup` pre-check applies the
+same rules, so a tree `verify-data` rejects is also refused as a
+backup (unless you pass `--allow-corrupt`).
+
+One header deserves a plain explanation. Inside each partition,
+`.schema` records a **table identity number** that is chosen when the
+table is first created. Renaming a table (`ALTER TABLE t RENAME TO
+t2`) deliberately keeps that number: the identity follows the
+*table*, not its current name. So after a rename, `verify-data`
+accepts a partition whose identity number is either the one derived
+from the table's current name or the one recorded for that name in
+the `.repl_state` file — a correctly renamed table therefore
+verifies clean under its new name.
+
+What this check can and cannot tell apart, honestly:
+
+- **With `.repl_state` present** (the normal case for a tree a
+  release server has written to), the recorded identity for each
+  name is checked too. A partition whose identity number is neither
+  the current name's nor the recorded one is flagged — including
+  when that name's recorded line is missing or says "absent" while
+  partitions still exist under the name.
+- **Without any `.repl_state` identity records at all** — for
+  example if you deleted `.repl_state`, copied only the partition
+  directories by hand, or are checking a very old tree from before
+  those records existed — there is nothing to compare against, so
+  the check can only confirm that all partitions of a table agree
+  on one identity number. In such a tree, copying, swapping or
+  hand-restoring another table's partition directories under a
+  different name looks exactly like a completed rename, and is
+  **not** flagged; the same goes for rewriting the identity number
+  in every partition of a table. Keep `.repl_state` together with
+  the data if you want `verify-data` to catch this.
+- **Name reuse after a rename cannot be told apart offline.** If
+  `t` is renamed to `t2` and a new table is then created as `t`,
+  both tables legitimately carry the same original identity number
+  (the new `t` derives it from its name; `t2` kept it from before
+  the rename). `verify-data` therefore cannot detect a partition
+  copied by hand between the two — and likewise cannot tell an old
+  pre-rename copy restored by hand over the renamed table from the
+  rename itself. (While the server is running, replication
+  distinguishes these generations by log position; the offline
+  header check cannot.)
+- **If the server was killed in the middle of a rename**, start it
+  once and let it finish or roll back the rename, stop it cleanly,
+  and then run `verify-data`. Checking the half-renamed tree before
+  that restart can report the new name's partitions as inconsistent.
+- **After upgrading a tree from an older build**, start the server
+  once before relying on offline `verify-data` or an offline backup:
+  tables created or renamed before the identity records existed get
+  their missing records completed on that first start (each node of
+  a cluster does this for its own copy). A never-opened older tree
+  still verifies by internal consistency alone; it is only once
+  some tables have records and others do not that the older renamed
+  tables need that first start to complete theirs.
+
+In short: `verify-data` rc=0 means the tree is internally
+consistent with the identity records it carries — it is a
+consistency check, not proof that nobody copied directories around
+in a tree that has no identity records.
 `verify` is read-only and safe to run any time. A backup killed
 mid-run publishes nothing (it is built in a hidden staging
 directory, the manifest written last and fsynced there, and the
