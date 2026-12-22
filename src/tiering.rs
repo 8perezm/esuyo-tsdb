@@ -1933,7 +1933,6 @@ impl TierRegistry {
         self.move_date_inner(date, &src_tier, target, &src_root, &dst_root, opts, fence)
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn move_date_inner(
         self: &Arc<Self>,
         date: Date,

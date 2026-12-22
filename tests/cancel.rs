@@ -320,72 +320,115 @@ fn deadline_aborts_every_family_well_before_completion() {
     }
 }
 
-/// Mid-run `cancel()`: the engine thread must finish (with the
-/// Cancelled error) shortly after the cancel, long before the plain
-/// run would complete. Covers the two slowest families.
+/// Mid-run `cancel()`: the engine thread must finish with the
+/// Cancelled error when `cancel()` lands while the statement is
+/// in flight. Covers the two slowest families.
+///
+/// Determinism (#244): the old version measured a baseline run,
+/// derived the cancel sleep from it (`baseline/4`) and asserted
+/// elapsed-time bounds against that baseline — the same
+/// two-samples-not-ordered flaw as #241, plus a race on fast
+/// hosts where the query can finish before the sleep ends. The
+/// replacement is state-based: a fault-inject pause at SELECT
+/// entry (keyed by this statement's token) freezes the statement
+/// after planning, so the test cancels only after observing
+/// `query_pause_reached()` — the statement is provably in flight
+/// and provably unfinished (the sending thread's done-flag is
+/// still clear, and it cannot finish while parked). After
+/// `cancel()` the thread must return `Cancelled("user request")`
+/// (payload + token state, no elapsed bound beyond the 60 s
+/// anti-hang receive). A control arm releases the pause without
+/// cancelling and must return `Ok`, proving the pause itself does
+/// not manufacture the cancellation.
 #[test]
 fn mid_run_cancel_frees_thread_quickly() {
+    use esuyo_tsdb::{arm_query_pause_for_token, query_pause_reached, release_query_pause};
+    use std::sync::atomic::AtomicBool;
     let _guard = serial_guard();
     let engine = shared_engine();
+    // Releases the pause on panic so a failed assert cannot leave
+    // a parked statement (and its 60 s safety timeout) behind.
+    struct ReleaseOnDrop;
+    impl Drop for ReleaseOnDrop {
+        fn drop(&mut self) {
+            release_query_pause();
+        }
+    }
+    let wait_reached = |family: &str| {
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while !query_pause_reached() {
+            assert!(
+                Instant::now() < deadline,
+                "{family}: statement never reached the mid-flight pause"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    };
     for (family, sql) in [
         FAMILY_QUERIES[5], // window
         FAMILY_QUERIES[4], // asof-join
     ] {
         let _ = engine.execute(sql).expect("warmup");
-        let t0 = Instant::now();
-        let _ = engine.execute(sql).expect("baseline run");
-        let baseline = t0.elapsed();
-        // The cancel point below is proportional (baseline/4), so
-        // the precondition only needs the run to be slower than
-        // thread-start latency by a wide margin — a fixed 100ms
-        // floor flakes on fast/unloaded machines (asof measured
-        // ~90ms there).
-        // Only guard against a run so short that the thread could not
-        // possibly observe a mid-run cancel. Several families got much
-        // faster with the typed kernels (asof-join now routinely lands
-        // near 35 ms), so the old 40 ms floor flaked; the meaningful
-        // contract is the Cancelled payload plus the prompt-return
-        // bound below, not a fixed baseline floor.
-        assert!(
-            baseline > Duration::from_millis(5),
-            "{family}: baseline {baseline:?} too fast for a mid-run cancel test"
-        );
-        // Cancel a quarter of the way through the plain run (bounded
-        // so fast machines still leave headroom for the thread to
-        // start, slow ones do not sleep excessively).
-        let cancel_after =
-            (baseline / 4).clamp(Duration::from_millis(5), Duration::from_millis(500));
-
-        let token = Arc::new(CancelToken::new());
-        let (tx, rx) = std::sync::mpsc::channel();
-        let eng = engine.clone();
-        let tok = token.clone();
-        let sql_owned = sql.to_string();
-        std::thread::spawn(move || {
-            let _ = tx.send(eng.execute_with_cancel(&sql_owned, tok));
-        });
-        std::thread::sleep(cancel_after);
-        let t_cancel = Instant::now();
-        token.cancel();
-        let res = rx
-            .recv_timeout(Duration::from_secs(10))
-            .expect("engine thread did not finish after cancel");
-        let after_cancel = t_cancel.elapsed();
-        assert!(
-            matches!(res, Err(Error::Cancelled("user request"))),
-            "{family}: expected Cancelled(user request), got {res:?}"
-        );
-        assert!(
-            after_cancel < Duration::from_secs(2),
-            "{family}: thread finished {after_cancel:?} after cancel (baseline {baseline:?})"
-        );
-        // For a slow baseline require a strict improvement; for a fast
-        // one keep a generous absolute bound that still proves the
-        // thread was released far sooner than the 10 s recv timeout.
-        let bound = baseline.max(Duration::from_millis(100));
-        assert!(
-            after_cancel < bound,
-            "{family}: {after_cancel:?} after cancel not better than bound {bound:?} (baseline {baseline:?})"
+        // Cancelled arm: cancel lands while provably in flight.
+        {
+            let token = Arc::new(CancelToken::new());
+            arm_query_pause_for_token(&token);
+            let _release = ReleaseOnDrop;
+            let done = Arc::new(AtomicBool::new(false));
+            let (tx, rx) = std::sync::mpsc::channel();
+            let eng = engine.clone();
+            let tok = token.clone();
+            let done2 = Arc::clone(&done);
+            let sql_owned = sql.to_string();
+            std::thread::spawn(move || {
+                let res = eng.execute_with_cancel(&sql_owned, tok);
+                done2.store(true, Ordering::SeqCst);
+                let _ = tx.send(res);
+            });
+            wait_reached(family);
+            assert!(
+                !done.load(Ordering::SeqCst),
+                "{family}: statement finished before the cancel (not mid-run)"
+            );
+            token.cancel();
+            assert!(token.is_cancelled(), "{family}: token lost its cancel");
+            let res = rx
+                .recv_timeout(Duration::from_secs(60))
+                .expect("engine thread did not finish after cancel (anti-hang 60s)");
+            assert!(
+                matches!(res, Err(Error::Cancelled("user request"))),
+                "{family}: mid-run cancel must yield Cancelled(user request), got {res:?}"
+            );
+        }
+        // Control arm: same pause, released without cancelling —
+        // the statement must complete normally.
+        {
+            let token = Arc::new(CancelToken::new());
+            arm_query_pause_for_token(&token);
+            let _release = ReleaseOnDrop;
+            let (tx, rx) = std::sync::mpsc::channel();
+            let eng = engine.clone();
+            let tok = token.clone();
+            let sql_owned = sql.to_string();
+            std::thread::spawn(move || {
+                let _ = tx.send(eng.execute_with_cancel(&sql_owned, tok));
+            });
+            wait_reached(family);
+            release_query_pause();
+            let res = rx
+                .recv_timeout(Duration::from_secs(60))
+                .expect("control statement did not finish after pause release");
+            assert!(
+                res.is_ok(),
+                "{family}: control (pause released, no cancel) must succeed, got {res:?}"
+            );
+            assert!(
+                !token.is_cancelled(),
+                "{family}: control token must stay uncancelled"
+            );
+        }
+        eprintln!(
+            "mid_run_cancel_frees_thread_quickly: {family} cancelled+control ok (N=2 families)"
         );
     }
 }

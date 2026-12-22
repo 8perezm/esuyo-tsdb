@@ -1423,7 +1423,6 @@ pub async fn handle_connection(
 /// When the per-IP queue of delayed failures is full, the failure
 /// is refused immediately with the standard too-many-attempts error
 /// (`53300`) and no task is held sleeping.
-#[allow(clippy::too_many_arguments)]
 async fn write_auth_failure<W>(
     stream: &mut W,
     throttle: &crate::auth_throttle::AuthThrottle,
@@ -2371,7 +2370,6 @@ impl Session {
     /// client-gone attempts are not recorded. Rows ingested are not
     /// knowable at the gateway (backend `CommandComplete` tags are
     /// relayed undecoded) and stay 0 here.
-    #[allow(clippy::too_many_arguments)]
     async fn attempt_on_node<R, W>(
         &mut self,
         node: usize,
