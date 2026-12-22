@@ -415,3 +415,85 @@ fn timestamp_minus_timestamp_is_interval() {
         "1 day 01:00:00"
     );
 }
+
+/// #271: grouping / distinct / join identity of an INTERVAL value
+/// must not depend on the session `intervalstyle` in effect when
+/// the key is built vs compared. The same three interval rows are
+/// grouped, distincted and joined under each of the four styles on
+/// one engine (a session SET between operations); counts must be
+/// identical every time. INTERVAL storage (table columns, matview
+/// columns) is refused under every style, so no stored-column
+/// index/PK key can carry a styled interval today — pinned here so
+/// a future storage type inherits the binary-key rule.
+#[test]
+fn interval_key_paths_style_independent() {
+    let e = Engine::in_memory();
+    let rows = |sql: &str| match ok(&e, sql) {
+        QueryResult::Rows(rs) => rs.to_text_rows(),
+        other => panic!("expected rows for {sql:?}, got {other:?}"),
+    };
+    let src = "SELECT INTERVAL '1 year 2 mons' AS iv \
+               UNION ALL SELECT INTERVAL '1 year 2 mons' \
+               UNION ALL SELECT INTERVAL '3 days 04:05:06'";
+    // DISTINCT over a computed interval expression of stored rows
+    // (365d, 365d, 368d -> 2 distinct values). A DISTINCT over a
+    // materialised interval subquery is refused by the result
+    // column storing step under every style (pre-existing carrier
+    // limitation, not a style difference — see report).
+    ok(&e, "CREATE TABLE ivs271 (ts TIMESTAMP, v LONG)");
+    ok(
+        &e,
+        "INSERT INTO ivs271 VALUES ('2024-01-01 00:00:00', 1), \
+         ('2024-01-01 00:00:00', 2), ('2024-01-04 00:00:00', 3)",
+    );
+    let mut examined = 0u64;
+    for style in ["postgres", "sql_standard", "iso_8601", "postgres_verbose"] {
+        ok(&e, &format!("SET intervalstyle = '{style}'"));
+        // GROUP BY: two groups with counts 2 and 1, every style.
+        let grouped = rows(&format!(
+            "SELECT COUNT(*) FROM ({src}) s GROUP BY iv ORDER BY COUNT(*) DESC"
+        ));
+        examined += grouped.len() as u64;
+        assert_eq!(
+            grouped,
+            vec![vec![Some("2".to_string())], vec![Some("1".to_string())]],
+            "GROUP BY on interval changed under style {style}"
+        );
+        // DISTINCT: same two distinct interval values.
+        assert_eq!(
+            one(
+                &e,
+                "SELECT COUNT(*) FROM (SELECT DISTINCT ts - TIMESTAMP '2023-01-01 00:00:00' AS iv FROM ivs271)"
+            ),
+            "2",
+            "DISTINCT on interval changed under style {style}"
+        );
+        examined += 1;
+        // JOIN on interval equality across derived relations:
+        // '1 year 2 mons' (14 months) matches '14 mons'.
+        assert_eq!(
+            one(
+                &e,
+                "SELECT COUNT(*) FROM (SELECT INTERVAL '1 year 2 mons' AS iv) a \
+                 JOIN (SELECT INTERVAL '14 mons' AS iv) b ON a.iv = b.iv"
+            ),
+            "1",
+            "JOIN on interval changed under style {style}"
+        );
+        examined += 1;
+        // INTERVAL as a stored column (hence any index/PK/unique or
+        // matview key over one) is refused identically per style.
+        assert!(
+            e.execute("CREATE TABLE bad271 (iv INTERVAL)").is_err(),
+            "interval column must stay refused under style {style}"
+        );
+        assert!(
+            e.execute("CREATE MATERIALIZED VIEW mv271 AS SELECT INTERVAL '1 day' AS iv")
+                .is_err(),
+            "interval matview column must stay refused under style {style}"
+        );
+        examined += 2;
+    }
+    ok(&e, "SET intervalstyle = 'postgres'");
+    assert!(examined >= 16, "examined only {examined} cases");
+}

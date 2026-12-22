@@ -3200,8 +3200,21 @@ fn transform_text_segment(
         let bytes: &[u8] = match span.first() {
             Some(&crate::types::TEXT_VAR_TAG) => &span[1..],
             Some(&crate::types::TEXT_VAR_REF_TAG) => {
+                // Issue #280: only expand a reference that names
+                // exactly one whole literal record of this segment;
+                // anything else keeps its verbatim span (the redo
+                // comparison stays byte-identical and pair
+                // validation refuses the file at open).
+                let exact = crate::types::text_var_ref_parts(span).is_some_and(|(target, len)| {
+                    crate::types::text_var_ref_exact_literal_at(
+                        seg_offsets,
+                        seg_blob_bytes,
+                        target,
+                        len,
+                    )
+                });
                 match crate::types::text_var_resolved_bytes(span, seg_blob_bytes) {
-                    Ok(Some(b)) => b,
+                    Ok(Some(b)) if exact => b,
                     _ => {
                         out.extend_from_slice(span);
                         out_offsets.push(out.len() as u64);
@@ -4075,7 +4088,72 @@ fn var_offsets_issue(def: &ColumnDef, offsets_path: &Path, storage: &Path) -> Op
             index.saturating_sub(1)
         ));
     }
+    // Issue #280: with the offsets/blob shapes sane, a text-var
+    // dictionary reference must name exactly one whole literal
+    // record. This is the offline (verify-data) counterpart of the
+    // mmap-pair pair-level walk, so an unprotected column file
+    // whose reference lands on an interior 0x01 byte of a literal
+    // reports corrupt here too, not only when checksummed.
+    if def.is_text_var_column() {
+        if let Some(issue) = text_var_ref_issue(def, offsets_path, storage) {
+            return Some(issue);
+        }
+    }
     None
+}
+
+/// Offline exact-literal audit for one text-var pair (issue #280,
+/// see [`var_offsets_issue`]): the first row whose dictionary
+/// reference does not name exactly one whole literal record, as an
+/// issue string, or `None` when the pair is exact (or unauditable
+/// because the blob file is absent — the length audit already
+/// flags a missing blob beside non-zero offsets). Offline-only:
+/// reads the pair once, never on a query path.
+fn text_var_ref_issue(def: &ColumnDef, offsets_path: &Path, storage: &Path) -> Option<String> {
+    let blob_name = crate::types::var_blob_file_name(&def.name);
+    let blob_path = storage.join(&blob_name);
+    if !blob_path.is_file() {
+        return None;
+    }
+    let offsets = match read_var_offsets(offsets_path) {
+        Ok(v) => v,
+        Err(e) => {
+            return Some(format!(
+                "column {:?} text-var offsets unreadable: {e}",
+                def.name
+            ))
+        }
+    };
+    let blob_file = match File::open(&blob_path) {
+        Ok(f) => f,
+        Err(e) => {
+            return Some(format!(
+                "column {:?} text-var blob unreadable: {e}",
+                def.name
+            ))
+        }
+    };
+    let blob = if blob_file.metadata().map_or(0, |m| m.len()) == 0 {
+        None
+    } else {
+        match unsafe { Mmap::map(&blob_file) } {
+            Ok(m) => Some(m),
+            Err(e) => {
+                return Some(format!(
+                    "column {:?} text-var blob unreadable: {e}",
+                    def.name
+                ))
+            }
+        }
+    };
+    let bytes: &[u8] = blob.as_ref().map_or(&[], |b| &b[..]);
+    crate::types::text_var_pair_first_bad_row(&offsets, bytes).map(|row| {
+        format!(
+            "column {:?} text-var record for row {row} is torn or malformed \
+             (dictionary reference does not point at an exact literal record)",
+            def.name
+        )
+    })
 }
 
 /// Compressed-generation length audit (see [`column_length_issues`]).
@@ -4167,7 +4245,19 @@ fn compressed_length_issues(storage: &Path, schema: &[ColumnDef]) -> Vec<String>
                         }
                     ));
                 }
-                Ok(_) => {}
+                Ok(_) => {
+                    // Issue #280: a raw-sibling text-var pair gets
+                    // the same exact-literal audit as a raw
+                    // generation (helper no-ops when no blob file
+                    // sits beside the offsets).
+                    if def.is_text_var_column() {
+                        if let Some(issue) =
+                            text_var_ref_issue(def, &storage.join(&def.name), storage)
+                        {
+                            issues.push(issue);
+                        }
+                    }
+                }
             }
         }
     }
@@ -10268,6 +10358,19 @@ impl Partition {
         // rebuilt by concatenating the surviving record bytes.
         // Text-var and numeric-var records rebuild identically.
         let is_text = self.schema.get(idx).is_some_and(|c| c.is_text_var_column());
+        // Issue #280: literal boundaries of the base pair, collected
+        // once per rebuilt pair (one offsets walk) so a reference
+        // record — base or patch — must name exactly one whole
+        // literal, never an interior 0x01 byte of one.
+        let text_boundaries = if is_text {
+            crate::types::text_var_literal_boundaries_capped(
+                offsets,
+                blob,
+                crate::types::TEXT_VAR_BOUNDARY_PREFIX_CAP,
+            )
+        } else {
+            None
+        };
         let validate = |span: &[u8], what: &str| -> Result<()> {
             if span.is_empty() {
                 return Ok(());
@@ -10276,7 +10379,17 @@ impl Partition {
                 // Base records may be dictionary references (round 2):
                 // validate against the whole blob. Patch records are
                 // literals, which also pass this check.
-                if crate::types::text_var_record_ok_at(span, blob)
+                let ref_ok = match crate::types::text_var_ref_parts(span) {
+                    Some((target, len)) => text_boundaries.as_ref().is_some_and(|b| {
+                        crate::types::text_var_ref_is_exact_literal(b, target, len)
+                            || crate::types::text_var_ref_exact_literal_at(
+                                offsets, blob, target, len,
+                            )
+                    }),
+                    None => span.first() == Some(&crate::types::TEXT_VAR_TAG),
+                };
+                if ref_ok
+                    && crate::types::text_var_record_ok_at(span, blob)
                     && crate::types::text_var_decode_ref_at(span, blob).is_ok()
                 {
                     Ok(())
@@ -10482,6 +10595,31 @@ impl Partition {
                     // otherwise corruption silently destroys values.
                     if let Some(blob) = &blob_mmap {
                         let bytes: &[u8] = blob;
+                        // Issue #280: text-var pairs get the
+                        // pair-level exact-literal-boundary walk
+                        // (one sequential pass collecting literal
+                        // boundaries in this same validation walk):
+                        // a dictionary reference that does not name
+                        // exactly one whole literal record — e.g.
+                        // an interior 0x01 byte of a literal — is
+                        // corruption on an unprotected file too, not
+                        // a silently truncated value. The dense
+                        // build below re-checks refs it resolves;
+                        // this gate is what refuses the file.
+                        if column.is_text_var_column() {
+                            if let Some(row) =
+                                crate::types::text_var_pair_first_bad_row(offsets, bytes)
+                            {
+                                let lo = offsets.get(row).copied().unwrap_or(0);
+                                let hi = offsets.get(row + 1).copied().unwrap_or(lo);
+                                return Err(Error::CorruptColumnFile(format!(
+                                    "{}: var record for row {row} at {lo}..{hi} \
+                                     is torn or malformed (text-var reference does not \
+                                     point at an exact literal record)",
+                                    offsets_path.display()
+                                )));
+                            }
+                        }
                         for (i, w) in offsets.windows(2).enumerate() {
                             let (lo, hi) = (w[0], w[1]);
                             if lo == hi {
