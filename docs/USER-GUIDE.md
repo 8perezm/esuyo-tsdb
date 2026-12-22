@@ -1850,7 +1850,11 @@ created above (the same rows are pinned by
 ### Interval-literal filter — `ts IN '<date>[;<interval>]'`
 
 The reference-dialect interval filter selects a half-open range
-`[start, end)` on any expression:
+`[start, end)` on a timestamp/timestamptz expression. On any other
+type the same spelling is ordinary equality — `sym IN '2026-12-11'`
+matches the exact symbol `2026-12-11`, never a range — and a
+trailing cast belongs to the operand (`ts IN '2026-12-11'::timestamp`
+is equality to midnight):
 
 ```sql
 SELECT count(*) FROM trades WHERE ts IN '2026-12-11';
@@ -1876,9 +1880,10 @@ complement. The literal expands to the equivalent
 partitions exactly like a hand-written range and composes with
 `SAMPLE BY`/`LATEST ON` as a plain `WHERE`. Invalid dates and
 unsupported units (`500ms`, `1min`, `1D`, `;1d;3` repeat counts)
-are refused with a parse error naming the problem; the
-parenthesised standard form `ts IN ('2026-12-11', ...)` keeps its
-ordinary list meaning.
+are refused with a parse error naming the problem; a
+multi-element list `expr IN ('2026-12-11', ...)` keeps its ordinary
+list meaning on any type, while a single string operand — bare or
+parenthesised — follows the type rule above.
 
 ### SAMPLE BY — bucketed aggregates
 
@@ -2055,6 +2060,43 @@ instead of `101.6`, and the MSFT `09:30` trade matches nothing (NULL).
 With `TOLERANCE 1m` added to the ASOF query, the MSFT `09:45` trade,
 both `10:05` trades and the next-day trade match nothing (their latest
 quotes are more than a minute old) and their `px` comes back NULL.
+
+### SPLICE JOIN — the full as-of join (both timelines spliced)
+
+`SPLICE JOIN` keeps every row of *both* sides. Each left row is
+paired with the latest right row at or before it (exactly as
+`ASOF JOIN`), and each right row is paired with the latest left row
+at or before it; a pair produced from both directions is emitted
+once. Rows before the first counterpart on the other side (or with
+a NULL key or timestamp) keep NULLs on the other side, so the
+result is the interleaved trade+quote timeline rather than only
+the trade-anchored view. Join keys are the `ON` equalities as for
+`ASOF JOIN` (a lone bare column existing on both sides, `ON (sym)`,
+also works); without `ON` the designated timestamps pair the two
+streams. `TOLERANCE` applies to both directions: a counterpart
+older than the tolerance pairs as NULL, but the row itself is
+still emitted. Timestamp ties follow `ASOF JOIN`: among rows at
+the winning timestamp the last-stored row on that side wins, and
+rows sharing a timestamp that exists on both sides pair across
+the tie. `USING`/`NATURAL`, residual `ON` conditions beyond the
+equality keys, and strict/following time comparisons are refused
+(use `ASOF JOIN`/`LT JOIN` for those); `WHERE`, projections,
+`GROUP BY` and aggregates then operate on the spliced rows as
+usual. Without `ORDER BY`, rows come out left-anchored first (in
+left input order), then right-anchored rows not already emitted
+(in right input order); add `ORDER BY` for a chronological
+timeline (for example `ORDER BY coalesce(t.ts, q.ts)`).
+
+```sql
+SELECT t.sym, t.ts, t.px AS tpx, q.px AS qpx FROM trades t
+SPLICE JOIN quotes q ON (t.sym = q.sym)
+ORDER BY coalesce(t.ts, q.ts), t.sym;
+```
+
+On the ASOF example data this yields the eight trade rows above
+plus the quote rows that are not any trade's latest quote — or
+that precede the first trade of their symbol — each carrying the
+latest preceding trade (NULL before the first one).
 
 ### WINDOW JOIN — aggregates over a time window around each trade
 

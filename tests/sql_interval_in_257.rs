@@ -64,6 +64,25 @@ fn engine() -> Engine {
          ('2026-12-11 09:50:00','MSFT','X',215.0)",
     )
     .expect("insert quotes");
+    e.execute("CREATE TABLE txt (ts TIMESTAMP, sym SYMBOL, note TEXT, in_col TEXT)")
+        .expect("create txt");
+    e.execute(
+        "INSERT INTO txt VALUES \
+         ('2026-12-11 00:00:00','2026-12-11','ts IN ''2026-12-11''','2026-12-11'),\
+         ('2026-12-11 12:00:00','2026-12-11 00:00:00','IN ''2026-12-11''','2026-12-11 00:00:00'),\
+         ('2026-12-12 00:00:00','AAPL','plain','AAPL'),\
+         ('2026-12-13 00:00:00','2026-12-12','2026-12-11','2026-12-12')",
+    )
+    .expect("insert txt");
+    e.execute("CREATE TABLE tztt (ts TIMESTAMP, at TIMESTAMPTZ, v LONG)")
+        .expect("create tztt");
+    e.execute(
+        "INSERT INTO tztt VALUES \
+         ('2026-12-11 00:00:00', TIMESTAMPTZ '2026-12-11 00:00:00+00', 1),\
+         ('2026-12-11 01:00:00', TIMESTAMPTZ '2026-12-11 09:00:00+00', 2),\
+         ('2026-12-12 00:00:00', TIMESTAMPTZ '2026-12-12 00:00:00+00', 3)",
+    )
+    .expect("insert tztt");
     e
 }
 
@@ -409,4 +428,323 @@ fn asof_bare_two_columns_and_errors() {
             "SELECT count(*) AS n FROM trades t ASOF JOIN quotes q ON (sym)"
         )
     );
+}
+
+#[test]
+fn nontimestamp_in_is_equality_never_range() {
+    // Review attack probes (issue #276): a date-like string on a
+    // SYMBOL/TEXT column is plain equality, as reference engine B,
+    // never a lexicographic range compare.
+    let e = engine();
+    assert_eq!(
+        count(
+            &e,
+            "SELECT count(*) AS n FROM txt WHERE sym IN '2026-12-11'"
+        ),
+        1
+    );
+    assert_eq!(
+        count(
+            &e,
+            "SELECT count(*) AS n FROM txt WHERE note IN '2026-12-11'"
+        ),
+        1
+    );
+    assert_eq!(
+        count(
+            &e,
+            "SELECT count(*) AS n FROM txt WHERE in_col IN '2026-12-11'"
+        ),
+        1
+    );
+    assert_eq!(
+        count(&e, "SELECT count(*) AS n FROM txt WHERE sym IN 'AAPL'"),
+        1
+    );
+    assert_eq!(
+        count(&e, "SELECT count(*) AS n FROM txt WHERE note IN 'plain'"),
+        1
+    );
+    assert_eq!(
+        count(
+            &e,
+            "SELECT count(*) AS n FROM txt WHERE sym NOT IN '2026-12-11'"
+        ),
+        3
+    );
+    let rs = rows(
+        &e,
+        "SELECT sym FROM txt WHERE sym IN '2026-12-11' ORDER BY ts",
+    );
+    assert_eq!(rs.len(), 1, "{rs:?}");
+    assert_eq!(rs[0][0].as_deref(), Some("2026-12-11"));
+    // A numeric column still refuses a date string (coercion error),
+    // it is never range-compared.
+    assert!(e
+        .execute("SELECT count(*) AS n FROM trades WHERE qty IN '2026-12-11'")
+        .is_err());
+}
+
+#[test]
+fn cast_and_parenthesised_after_in_are_exact_instants() {
+    // Review attack (issue #276): `::timestamp` after the literal is
+    // part of the operand, so this is equality to midnight (1 row),
+    // not the whole-day interval (6 rows).
+    let e = engine();
+    assert_eq!(
+        count(
+            &e,
+            "SELECT count(*) AS n FROM trades WHERE ts IN '2026-12-11'::timestamp"
+        ),
+        1
+    );
+    // A parenthesised single string operand is the same interval
+    // operand on a timestamp LHS (reference engine B, probed
+    // differentially in round 2); a cast operand stays equality.
+    assert_eq!(
+        count(
+            &e,
+            "SELECT count(*) AS n FROM trades WHERE ts IN ('2026-12-11')"
+        ),
+        6
+    );
+    assert_eq!(
+        count(
+            &e,
+            "SELECT count(*) AS n FROM trades WHERE ts IN ('2026-12-11;1d')"
+        ),
+        6
+    );
+    // ...but on a SYMBOL LHS even the parenthesised single string
+    // is plain equality (the lowering is type-aware, never textual).
+    assert_eq!(
+        count(
+            &e,
+            "SELECT count(*) AS n FROM txt WHERE sym IN ('2026-12-11')"
+        ),
+        1
+    );
+    assert_eq!(
+        count(
+            &e,
+            "SELECT count(*) AS n FROM trades WHERE ts IN ('2026-12-11'::timestamp)"
+        ),
+        1
+    );
+    // A pure-literal concatenation folds to the bare string (the
+    // reference engine counts the whole day here).
+    assert_eq!(
+        count(
+            &e,
+            "SELECT count(*) AS n FROM trades WHERE ts IN '2026-12-11' || ''"
+        ),
+        6
+    );
+}
+
+#[test]
+fn dollar_quoted_strings_and_position_untouched() {
+    // Review attack probes (issue #275): dollar-quoted bodies are
+    // opaque, and POSITION's IN separator (plain or parenthesised
+    // LHS) keeps working exactly as on pristine main.
+    let e = engine();
+    let rs = rows(
+        &e,
+        "SELECT $$ WHERE ts IN '2026-12-11' $$ AS s FROM trades LIMIT 1",
+    );
+    assert_eq!(rs[0][0].as_deref(), Some(" WHERE ts IN '2026-12-11' "));
+    let rs = rows(
+        &e,
+        "SELECT $tag$ts IN '2026-12-11'$tag$ AS s FROM trades LIMIT 1",
+    );
+    assert_eq!(rs[0][0].as_deref(), Some("ts IN '2026-12-11'"));
+    let rs = rows(
+        &e,
+        "SELECT POSITION(('ll') IN 'hello') AS p FROM trades LIMIT 1",
+    );
+    assert_eq!(rs[0][0].as_deref(), Some("3"));
+    let rs = rows(
+        &e,
+        "SELECT POSITION('2026-12-11' IN '2026-12-11 00:00:00') AS p FROM trades LIMIT 1",
+    );
+    assert_eq!(rs[0][0].as_deref(), Some("1"));
+}
+
+#[test]
+fn interval_in_precedence_and_contexts() {
+    // Review attack probes that held up in round 1 must keep their
+    // results under the planner lowering: AND/OR precedence, CASE,
+    // HAVING, JOIN ON, subqueries, IS TRUE / = false grouping.
+    let e = engine();
+    assert_eq!(
+        count(
+            &e,
+            "SELECT count(*) AS n FROM trades WHERE sym = 'AAPL' OR ts NOT IN '2026-12-11' AND px > 5"
+        ),
+        17
+    );
+    assert_eq!(
+        count(
+            &e,
+            "SELECT count(*) AS n FROM trades WHERE sym = 'AAPL' OR ts IN '2026-12-11' AND px > 5"
+        ),
+        10
+    );
+    let rs = rows(
+        &e,
+        "SELECT CASE WHEN ts IN '2026-12-11' THEN 1 ELSE 0 END AS hit, count(*) AS n FROM trades GROUP BY 1 ORDER BY 1",
+    );
+    assert_eq!(rs.len(), 2, "{rs:?}");
+    assert_eq!(rs[0][1].as_deref(), Some("13"));
+    assert_eq!(rs[1][1].as_deref(), Some("6"));
+    // HAVING over an aggregate timestamp: only MSFT's earliest
+    // trade (09:45 on the 11th) is inside the day... its min is
+    // 2026-12-11 09:45, inside; AAPL's min is 2026-11-30, outside.
+    let rs = rows(
+        &e,
+        "SELECT sym, count(*) AS n FROM trades GROUP BY sym HAVING min(ts) IN '2026-12-11' ORDER BY sym",
+    );
+    assert_eq!(rs.len(), 1, "{rs:?}");
+    assert_eq!(rs[0][0].as_deref(), Some("MSFT"));
+    assert_eq!(
+        count(
+            &e,
+            "SELECT count(*) AS n FROM trades t JOIN quotes q ON (t.sym = q.sym AND t.ts IN '2026-12-11')"
+        ),
+        16
+    );
+    assert_eq!(
+        count(
+            &e,
+            "SELECT count(*) AS n FROM trades WHERE ts IN '2026-12-11' IS TRUE"
+        ),
+        6
+    );
+    assert_eq!(
+        count(
+            &e,
+            "SELECT count(*) AS n FROM trades WHERE ts IN '2026-12-11' = false"
+        ),
+        13
+    );
+    // Interval IN inside subqueries (ours accepts these shapes).
+    assert_eq!(
+        count(
+            &e,
+            "SELECT count(*) AS n FROM trades t WHERE EXISTS (SELECT 1 FROM quotes q WHERE q.ts IN '2026-12-11' AND q.sym = t.sym)"
+        ),
+        11
+    );
+    let rs = rows(
+        &e,
+        "SELECT (SELECT count(*) FROM trades WHERE ts IN '2026-12-11') AS c FROM trades LIMIT 1",
+    );
+    assert_eq!(rs[0][0].as_deref(), Some("6"));
+    // BETWEEN applied to the boolean result is a type error on both
+    // engines (reference engine B refuses it too).
+    assert!(e
+        .execute("SELECT count(*) AS n FROM trades WHERE ts IN '2026-12-11' BETWEEN '2026-01-01' AND '2027-01-01'")
+        .is_err());
+}
+
+#[test]
+fn interval_in_with_parameters() {
+    use esuyo_tsdb::Value;
+    let e = engine();
+    // A parameter alongside the interval literal binds normally.
+    match e.execute_params(
+        "SELECT count(*) AS n FROM trades WHERE ts IN '2026-12-11' AND sym = $1",
+        &[Value::Text("AAPL".to_string())],
+    ) {
+        Ok(QueryResult::Rows(rs)) => {
+            let text = rs.to_text_rows();
+            assert_eq!(text[0][0].as_deref(), Some("4"));
+        }
+        other => panic!("expected rows, got {other:?}"),
+    }
+    // A bare parameter as the IN operand is a pre-existing parser
+    // gap (reference engine B reads it as a whole-day range); it
+    // must refuse cleanly, never silently range-compare.
+    assert!(e
+        .execute_params(
+            "SELECT count(*) AS n FROM trades WHERE ts IN $1",
+            &[Value::Text("2026-12-11".to_string())],
+        )
+        .is_err());
+}
+
+#[test]
+fn interval_in_timestamptz_lowering() {
+    // TIMESTAMPTZ (designated or not) lowers like TIMESTAMP.
+    let e = engine();
+    assert_eq!(
+        count(
+            &e,
+            "SELECT count(*) AS n FROM tztt WHERE at IN '2026-12-11'"
+        ),
+        2
+    );
+    assert_eq!(
+        rows(
+            &e,
+            "SELECT count(*) AS n FROM tztt WHERE at IN '2026-12-11'"
+        ),
+        rows(
+            &e,
+            "SELECT count(*) AS n FROM tztt WHERE at >= TIMESTAMPTZ '2026-12-11 00:00:00+00' AND at < TIMESTAMPTZ '2026-12-12 00:00:00+00'"
+        )
+    );
+}
+
+#[test]
+fn interval_in_explain_analyze_scans_one_partition() {
+    // EXPLAIN ANALYZE proof: the interval spelling scans exactly
+    // one partition with the same row count as the explicit range.
+    let e = engine();
+    let analyze = |sql: &str| -> String {
+        rows(&e, &format!("EXPLAIN ANALYZE {sql}"))
+            .iter()
+            .filter_map(|r| r[0].clone())
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    let interval = analyze("SELECT ts, sym FROM trades WHERE ts IN '2026-12-11'");
+    let range = analyze(
+        "SELECT ts, sym FROM trades WHERE ts >= '2026-12-11 00:00:00' AND ts < '2026-12-12 00:00:00'",
+    );
+    for (label, text) in [("interval", &interval), ("range", &range)] {
+        assert!(
+            text.contains("Partitions scanned: 1"),
+            "{label} must scan 1 partition:\n{text}"
+        );
+        assert!(
+            text.contains("Rows scanned: 6"),
+            "{label} must scan the 6 day rows:\n{text}"
+        );
+    }
+}
+
+#[test]
+fn splice_bare_on_matches_qualified() {
+    // The merged #255 SPLICE JOIN shares the multi-column
+    // bare-column expansion with ASOF/LT (one code path).
+    let e = engine();
+    let bare = rows(
+        &e,
+        "SELECT t.sym, t.ts, q.px AS qpx FROM trades t SPLICE JOIN quotes q ON (sym) ORDER BY t.ts, t.sym, t.px",
+    );
+    let qualified = rows(
+        &e,
+        "SELECT t.sym, t.ts, q.px AS qpx FROM trades t SPLICE JOIN quotes q ON (t.sym = q.sym) ORDER BY t.ts, t.sym, t.px",
+    );
+    assert_eq!(bare, qualified);
+    let bare2 = rows(
+        &e,
+        "SELECT t.sym, t.s2, t.ts, q.px AS qpx FROM trades t SPLICE JOIN quotes q ON (sym, s2) ORDER BY t.ts, t.sym, t.s2, t.px",
+    );
+    let qualified2 = rows(
+        &e,
+        "SELECT t.sym, t.s2, t.ts, q.px AS qpx FROM trades t SPLICE JOIN quotes q ON (t.sym = q.sym AND t.s2 = q.s2) ORDER BY t.ts, t.sym, t.s2, t.px",
+    );
+    assert_eq!(bare2, qualified2);
 }

@@ -3,7 +3,8 @@
 //!
 //! * `SAMPLE BY <interval> [FILL(...)] [ALIGN TO CALENDAR|FIRST OBSERVATION]`
 //! * `LATEST ON <ts> [PARTITION BY <col>[, ...]]`
-//! * `ASOF JOIN` / `LT JOIN ... [ON (...)] [TOLERANCE <interval>]`
+//! * `ASOF JOIN` / `LT JOIN` / `SPLICE JOIN ... [ON (...)]
+//!   [TOLERANCE <interval>]`
 //! * `WINDOW JOIN ... [ON (...)] [TIME (l, r)] RANGE BETWEEN <bound>
 //!   AND <bound> [WJ | WJ1]` (see the WINDOW-JOIN design notes)
 //!
@@ -29,10 +30,7 @@ use std::sync::{Arc, Mutex};
 
 use crate::error::{Error, Result};
 
-use super::value::{
-    days_from_civil, format_timestamp_ns_precision, parse_timestamp_ns, split_ns_pub, Value,
-    NS_PER_DAY,
-};
+use super::value::{days_from_civil, parse_timestamp_ns, split_ns_pub, Value, NS_PER_DAY};
 
 // ---------------------------------------------------------------------------
 // Extracted clause data
@@ -79,7 +77,7 @@ pub struct LatestSpec {
     pub partition_cols: Vec<String>,
 }
 
-/// One extracted `ASOF JOIN` / `LT JOIN` occurrence.
+/// One extracted `ASOF JOIN` / `LT JOIN` / `SPLICE JOIN` occurrence.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AsofSpec {
     /// Tolerance in nanoseconds, when a `TOLERANCE` clause was given.
@@ -90,8 +88,13 @@ pub struct AsofSpec {
     /// Bare-column `ON (col[, col ...])` key list (issue #259): each
     /// name means the same-named left/right equality. Empty for the
     /// qualified-expression form. The planner expands these against
-    /// the combined left/right schemas it resolves.
+    /// the combined left/right schemas it resolves (one code path
+    /// for ASOF, LT and SPLICE joins).
     pub bare_cols: Vec<String>,
+    /// `true` for `SPLICE JOIN` (the full as-of join: rows from both
+    /// sides, each paired with the latest preceding row of the other
+    /// side).
+    pub splice: bool,
 }
 
 /// One extracted `WINDOW JOIN` occurrence (design the window-join design notes).
@@ -532,6 +535,41 @@ fn lex(input: &str) -> Vec<Tok> {
             });
             continue;
         }
+        // Dollar-quoted string ($tag$...$tag$): one opaque Str token,
+        // so its body is never mistaken for SQL keywords/operators
+        // (issue #275). A tag is empty or starts with a letter/`_`
+        // (so `$1` parameters are not mistaken for dollar quotes).
+        if b == b'$' {
+            let mut j = i + 1;
+            let tag_ok_start = bytes
+                .get(j)
+                .is_some_and(|c| c.is_ascii_alphabetic() || *c == b'_');
+            if bytes.get(j) != Some(&b'$') && tag_ok_start {
+                while j < bytes.len() && (bytes[j].is_ascii_alphanumeric() || bytes[j] == b'_') {
+                    j += 1;
+                }
+            }
+            if bytes.get(j) == Some(&b'$') {
+                let tag = &input[i..=j];
+                let body_start = j + 1;
+                let mut end = bytes.len();
+                let mut k = body_start;
+                while k + tag.len() <= bytes.len() {
+                    if &bytes[k..k + tag.len()] == tag.as_bytes() {
+                        end = k + tag.len();
+                        break;
+                    }
+                    k += 1;
+                }
+                toks.push(Tok {
+                    kind: TokKind::Str,
+                    start: i,
+                    end,
+                });
+                i = end;
+                continue;
+            }
+        }
         // Quoted identifiers ("..." / `...` with doubled-quote escape).
         if b == b'"' || b == b'`' {
             let quote = b;
@@ -818,6 +856,7 @@ fn is_relation_stop_word(word_upper: &str) -> bool {
             | "CROSS"
             | "NATURAL"
             | "ASOF"
+            | "SPLICE"
             | "RANGE"
             | "TIME"
             | "WJ"
@@ -988,6 +1027,13 @@ fn scan_asof(
                         native = true;
                         break;
                     }
+                    "USING" | "NATURAL" => {
+                        return Err(Error::Unsupported(
+                            "ASOF JOIN / LT JOIN / SPLICE JOIN do not support \
+                             USING/NATURAL (use ON (<left key> = <right key>, ...))"
+                                .to_string(),
+                        ));
+                    }
                     "ON" => {
                         if on_span.is_none() {
                             let on_start = j;
@@ -1015,7 +1061,7 @@ fn scan_asof(
                                     cond = Some(if inner.is_empty() {
                                         "TRUE".to_string()
                                     } else {
-                                        inner
+                                        bare_in_wrapped(&inner)
                                     });
                                 }
                                 on_span = Some((on_start, group_end));
@@ -1059,6 +1105,9 @@ fn scan_asof(
                                                         | "RIGHT"
                                                         | "FULL"
                                                         | "CROSS"
+                                                        | "ASOF"
+                                                        | "LT"
+                                                        | "SPLICE"
                                                 ) {
                                                     break;
                                                 }
@@ -1086,7 +1135,7 @@ fn scan_asof(
                                     cond = Some(if text.is_empty() {
                                         "TRUE".to_string()
                                     } else {
-                                        text
+                                        bare_in_wrapped(&text)
                                     });
                                 }
                                 on_span = Some((on_start, k));
@@ -1105,7 +1154,7 @@ fn scan_asof(
                     }
                     "WHERE" | "GROUP" | "ORDER" | "LIMIT" | "HAVING" | "WINDOW" | "UNION"
                     | "EXCEPT" | "INTERSECT" | "JOIN" | "INNER" | "LEFT" | "RIGHT" | "FULL"
-                    | "CROSS" => break,
+                    | "CROSS" | "ASOF" | "LT" | "SPLICE" => break,
                     _ => {}
                 }
             }
@@ -1276,7 +1325,7 @@ fn scan_window_join(
                         cond = Some(if inner.is_empty() {
                             "TRUE".to_string()
                         } else {
-                            inner
+                            bare_in_wrapped(&inner)
                         });
                         native = true;
                         on_span = Some((j, group_end));
@@ -1300,7 +1349,7 @@ fn scan_window_join(
                             cond = Some(if inner.is_empty() {
                                 "TRUE".to_string()
                             } else {
-                                inner
+                                bare_in_wrapped(&inner)
                             });
                             on_span = Some((on_start, group_end));
                             j = group_end;
@@ -1367,7 +1416,7 @@ fn scan_window_join(
                         cond = Some(if text.is_empty() {
                             "TRUE".to_string()
                         } else {
-                            text
+                            bare_in_wrapped(&text)
                         });
                         on_span = Some((on_start, k));
                         j = k;
@@ -1478,7 +1527,7 @@ fn scan_window_join(
                     }
                     "WHERE" | "GROUP" | "ORDER" | "LIMIT" | "HAVING" | "WINDOW" | "UNION"
                     | "EXCEPT" | "INTERSECT" | "JOIN" | "INNER" | "LEFT" | "RIGHT" | "FULL"
-                    | "CROSS" | "ASOF" => break,
+                    | "CROSS" | "ASOF" | "SPLICE" => break,
                     _ => {}
                 }
             }
@@ -2084,12 +2133,24 @@ fn parse_interval_duration(s: &str, whole: &str) -> std::result::Result<Interval
     Ok(dur)
 }
 
+/// Marker type name for the bare (unparenthesised) IN-string form
+/// `<expr> [NOT] IN '<string>'` (issues #257, #275, #276): the
+/// pre-parser rewrites the bare form to
+/// `<expr> IN (__interval_in_257 '<string>')` so sqlparser yields a
+/// distinct typed/prefixed literal node, and the planner recognises the
+/// marker, deciding from the resolved left-hand type whether to
+/// lower to the interval range (TIMESTAMP/TIMESTAMPTZ only) or to
+/// ordinary single-string equality (every other type, as reference
+/// engine B does). A user-written parenthesised list stays an
+/// ordinary `IN` list.
+pub(crate) const INTERVAL_IN_MARKER: &str = "__interval_in_257";
+
 /// Parse an interval-IN literal `'<date>[;<interval>]'` into the
 /// half-open range `[lo, hi)` of UTC nanoseconds it denotes.
 /// Without `;<interval>` the range is one unit of the start
 /// literal's precision; a trailing bare `;` is a zero-width range;
 /// a negative duration yields an empty range.
-fn parse_interval_literal(lit: &str) -> Result<(i64, i64)> {
+pub(crate) fn parse_interval_literal(lit: &str) -> Result<(i64, i64)> {
     let s = lit.trim();
     if s.is_empty() {
         return Err(Error::Parse(
@@ -2151,198 +2212,266 @@ fn parse_interval_literal(lit: &str) -> Result<(i64, i64)> {
     Ok((start_ns, hi))
 }
 
-/// Keywords that cannot be part of the left-hand expression of an
-/// interval-IN predicate (the backward scan stops before them).
-const INTERVAL_IN_STOP_WORDS: &[&str] = &[
-    "AND",
-    "OR",
-    "NOT",
-    "WHEN",
-    "THEN",
-    "ELSE",
-    "END",
-    "WHERE",
-    "ON",
-    "HAVING",
-    "SELECT",
-    "FROM",
-    "GROUP",
-    "ORDER",
-    "LIMIT",
-    "OFFSET",
-    "FETCH",
-    "UNION",
-    "EXCEPT",
-    "INTERSECT",
-    "JOIN",
-    "INNER",
-    "LEFT",
-    "RIGHT",
-    "FULL",
-    "CROSS",
-    "AS",
-    "BY",
-    "CASE",
-    "IS",
-    "LIKE",
-    "BETWEEN",
-    "IN",
-    "DISTINCT",
-    "ALL",
-    "ANY",
-    "SOME",
-    "EXISTS",
-    "RETURNING",
-    "INTO",
-    "VALUES",
-    "SET",
-    "WINDOW",
-    "QUALIFY",
-    "FOR",
-    "USING",
-    "COLLATE",
-    "ESCAPE",
-    "SIMILAR",
-    "OVER",
-    "PARTITION",
-    "FILTER",
-    "WITHIN",
-];
-
-/// Token index where the left-hand expression ending just before
-/// token `in_idx` starts. Walks backwards over a simple expression
-/// (column references, casts, function calls, parenthesised
-/// groups); returns `None` when there is no expression to claim.
-fn interval_in_lhs_start(sql: &str, toks: &[Tok], in_idx: usize) -> Option<usize> {
-    let is_stop = |t: &Tok| {
-        t.kind == TokKind::Word
-            && INTERVAL_IN_STOP_WORDS.contains(&tok_text(sql, t).to_ascii_uppercase().as_str())
-    };
-    let mut k = in_idx;
-    let mut depth = 0i32;
-    while k > 0 {
-        let t = toks[k - 1];
-        match t.kind {
-            TokKind::Sym(b')') => {
-                depth += 1;
-                k -= 1;
+/// End token index (exclusive) of a `::type[::type ...]` cast chain
+/// starting at token `i` (the first `:`). Consumes dotted type names,
+/// an optional `(...)` typmod/precision group, `[]` array markers and
+/// multi-word type continuations (`WITHOUT TIME ZONE`, ...).
+fn cast_chain_end(sql: &str, toks: &[Tok], mut i: usize) -> usize {
+    while is_sym(toks.get(i), b':') && is_sym(toks.get(i + 1), b':') {
+        i += 2;
+        if matches!(
+            toks.get(i).map(|t| t.kind),
+            Some(TokKind::Word) | Some(TokKind::QIdent)
+        ) {
+            i += 1;
+            while is_sym(toks.get(i), b'.')
+                && matches!(
+                    toks.get(i + 1).map(|t| t.kind),
+                    Some(TokKind::Word) | Some(TokKind::QIdent)
+                )
+            {
+                i += 2;
             }
-            TokKind::Sym(b'(') => {
-                if depth == 0 {
-                    break;
-                }
-                depth -= 1;
-                k -= 1;
-                if depth == 0 && k > 0 {
-                    // Function name immediately before the group.
-                    let p = toks[k - 1];
-                    if matches!(p.kind, TokKind::Word | TokKind::QIdent) && !is_stop(&p) {
-                        k -= 1;
+        } else {
+            break;
+        }
+        if is_sym(toks.get(i), b'(') {
+            i = skip_balanced(toks, i);
+        }
+        while is_sym(toks.get(i), b'[') {
+            i += 1;
+            while i < toks.len() && !is_sym(toks.get(i), b']') {
+                i += 1;
+            }
+            if is_sym(toks.get(i), b']') {
+                i += 1;
+            }
+        }
+        loop {
+            match toks.get(i) {
+                Some(t) if t.kind == TokKind::Word => {
+                    let upper = tok_text(sql, t).to_ascii_uppercase();
+                    if matches!(
+                        upper.as_str(),
+                        "WITHOUT" | "WITH" | "TIME" | "ZONE" | "PRECISION"
+                    ) {
+                        i += 1;
+                        continue;
                     }
-                }
-            }
-            TokKind::Sym(b'.') | TokKind::Sym(b':') => {
-                k -= 1;
-            }
-            TokKind::Word => {
-                if depth == 0 && is_stop(&t) {
                     break;
                 }
-                k -= 1;
-            }
-            TokKind::QIdent | TokKind::Number | TokKind::Str | TokKind::Interval => {
-                k -= 1;
-            }
-            _ => {
-                if depth > 0 {
-                    k -= 1;
-                } else {
-                    break;
-                }
+                _ => break,
             }
         }
     }
-    if k < in_idx {
-        Some(k)
-    } else {
-        None
-    }
+    i
 }
 
-/// Rewrite the reference-dialect interval filter
-/// `<expr> [NOT] IN '<date>[;<interval>]'` (issue #257) into the
-/// explicit half-open range it denotes:
-/// `<expr> >= '<lo>' AND <expr> < '<hi>'` (`NOT IN` is the
-/// complementary, parenthesised OR). The rewritten comparisons are ordinary
-/// constant bounds, so partition pruning sees exactly the same
-/// conjuncts as a hand-written range. Only the unparenthesised
-/// single-string form is claimed; `IN (...)` lists and subqueries
-/// keep their standard meaning untouched.
-fn rewrite_interval_in(sql: &str, toks: &[Tok], edits: &mut Vec<Edit>) -> Result<()> {
+/// End token index (exclusive) of one primary operand starting at
+/// token `i`: a literal, a (possibly qualified / called) name, a
+/// parenthesised group or a signed primary, plus any trailing cast
+/// chain. Used only to find the end of a `||` concatenation operand.
+fn primary_end(sql: &str, toks: &[Tok], mut i: usize) -> usize {
+    if is_sym(toks.get(i), b'-') || is_sym(toks.get(i), b'+') {
+        i += 1;
+    }
+    match toks.get(i).map(|t| t.kind) {
+        Some(TokKind::Sym(b'(')) => {
+            i = skip_balanced(toks, i);
+        }
+        Some(TokKind::Str) | Some(TokKind::Number) | Some(TokKind::Interval) => {
+            i += 1;
+        }
+        Some(TokKind::Word) | Some(TokKind::QIdent) => {
+            i += 1;
+            while is_sym(toks.get(i), b'.')
+                && matches!(
+                    toks.get(i + 1).map(|t| t.kind),
+                    Some(TokKind::Word) | Some(TokKind::QIdent)
+                )
+            {
+                i += 2;
+            }
+            if is_sym(toks.get(i), b'(') {
+                i = skip_balanced(toks, i);
+            }
+        }
+        _ => return i,
+    }
+    while is_sym(toks.get(i), b':') && is_sym(toks.get(i + 1), b':') {
+        i = cast_chain_end(sql, toks, i);
+    }
+    i
+}
+
+/// Parenthesise the bare interval-IN form `<expr> [NOT] IN '<string>'`
+/// (issue #257) for sqlparser, WITHOUT deciding its meaning here
+/// (issues #275/#276: the old textual range rewrite claimed every
+/// IN-string regardless of column type or trailing operators).
+///
+/// * A bare trailing string (`IN '<string>'` followed by a syntactic
+///   boundary) is wrapped as `IN (__interval_in_257 '<string>')`:
+///   a distinct marker node the planner recognises and lowers only
+///   when the left-hand side resolves to TIMESTAMP/TIMESTAMPTZ;
+///   every other type compares by equality, as reference engine B.
+/// * A trailing cast (`IN '<string>'::timestamp`), `||` operand or
+///   `COLLATE` belongs to the operand, so the whole operand is
+///   wrapped unmarked (`IN ('<string>'::timestamp)`): ordinary IN
+///   semantics, the cast/concatenation applied to the value first.
+///   A pure string-literal `||` chain keeps the marker on its first
+///   literal so the planner can fold it back to the bare string.
+/// * `IN` as the `POSITION(substr IN string)` separator is left
+///   untouched: string/comment/dollar-quoted bodies never reach
+///   this scan as Word tokens, and the enclosing-paren stack skips
+///   an `IN` whose innermost function call is `POSITION`.
+/// * Parenthesised lists/subqueries are untouched (the token after
+///   `IN` is not a bare string token).
+fn parenthesize_bare_in(sql: &str, toks: &[Tok], edits: &mut Vec<Edit>) {
+    // Function name for each open paren (uppercased, unquoted), so a
+    // POSITION(...) separator IN can be recognised at its own level.
+    let mut paren_stack: Vec<Option<String>> = Vec::new();
     let mut i = 0usize;
     while i < toks.len() {
-        let (lhs_before, str_idx, negated) = if is_word(sql, toks.get(i), "IN")
-            && toks.get(i + 1).map(|t| t.kind) == Some(TokKind::Str)
-        {
-            (i, i + 1, false)
-        } else if is_word(sql, toks.get(i), "NOT")
-            && is_word(sql, toks.get(i + 1), "IN")
-            && toks.get(i + 2).map(|t| t.kind) == Some(TokKind::Str)
-        {
-            (i, i + 2, true)
-        } else {
-            i += 1;
-            continue;
-        };
-        // `POSITION('<substr>' IN '<string>')` uses IN as a separator,
-        // not a predicate: a left-hand side ending in a bare string
-        // literal (a casted literal ends in its type word instead)
-        // is never an interval filter — leave it to sqlparser.
-        if lhs_before > 0 && toks[lhs_before - 1].kind == TokKind::Str {
+        let t = toks[i];
+        match t.kind {
+            TokKind::Sym(b'(') => {
+                let name = if i > 0 {
+                    match toks[i - 1].kind {
+                        TokKind::Word => Some(tok_text(sql, &toks[i - 1]).to_ascii_uppercase()),
+                        TokKind::QIdent => {
+                            ident_name(sql, &toks[i - 1]).map(|n| n.to_ascii_uppercase())
+                        }
+                        _ => None,
+                    }
+                } else {
+                    None
+                };
+                paren_stack.push(name);
+                i += 1;
+                continue;
+            }
+            TokKind::Sym(b')') => {
+                paren_stack.pop();
+                i += 1;
+                continue;
+            }
+            TokKind::Sym(b';') => {
+                paren_stack.clear();
+                i += 1;
+                continue;
+            }
+            _ => {}
+        }
+        if is_word(sql, Some(&t), "IN") && toks.get(i + 1).map(|x| x.kind) == Some(TokKind::Str) {
+            if matches!(paren_stack.last(), Some(Some(name)) if name == "POSITION") {
+                i += 1;
+                continue;
+            }
+            let str_idx = i + 1;
+            let str_tok = toks[str_idx];
+            let next = toks.get(str_idx + 1).copied();
+            // Trailing cast: the operand is `'<string>'::type...`, an
+            // ordinary (unmarked) IN list element.
+            if is_sym(next.as_ref(), b':') && is_sym(toks.get(str_idx + 2), b':') {
+                let end = cast_chain_end(sql, toks, str_idx + 1);
+                edits.push(Edit {
+                    start: str_tok.start,
+                    end: str_tok.start,
+                    replacement: "(".to_string(),
+                });
+                edits.push(Edit {
+                    start: toks[end - 1].end,
+                    end: toks[end - 1].end,
+                    replacement: ")".to_string(),
+                });
+                i = end;
+                continue;
+            }
+            // Trailing concatenation: wrap the whole `||` chain; the
+            // marker stays on the first literal for planner folding.
+            if is_sym(next.as_ref(), b'|') && is_sym(toks.get(str_idx + 2), b'|') {
+                let mut end = str_idx + 1;
+                while is_sym(toks.get(end), b'|') && is_sym(toks.get(end + 1), b'|') {
+                    let p_end = primary_end(sql, toks, end + 2);
+                    if p_end == end + 2 {
+                        break;
+                    }
+                    end = p_end;
+                }
+                if end > str_idx + 1 {
+                    let op_end = toks[end - 1].end;
+                    let operand = sql.get(str_tok.start..op_end).unwrap_or("");
+                    edits.push(Edit {
+                        start: str_tok.start,
+                        end: op_end,
+                        replacement: format!("({INTERVAL_IN_MARKER} {operand})"),
+                    });
+                    i = end;
+                    continue;
+                }
+            }
+            // Trailing COLLATE belongs to the operand (ordinary IN).
+            if is_word(sql, next.as_ref(), "COLLATE") {
+                let mut end = str_idx + 2;
+                if matches!(
+                    toks.get(end).map(|x| x.kind),
+                    Some(TokKind::Word) | Some(TokKind::QIdent)
+                ) {
+                    end += 1;
+                }
+                edits.push(Edit {
+                    start: str_tok.start,
+                    end: str_tok.start,
+                    replacement: "(".to_string(),
+                });
+                edits.push(Edit {
+                    start: toks[end - 1].end,
+                    end: toks[end - 1].end,
+                    replacement: ")".to_string(),
+                });
+                i = end;
+                continue;
+            }
+            // Bare form at a syntactic boundary: mark it distinctly
+            // for the planner; no range decision is made here.
+            edits.push(Edit {
+                start: str_tok.start,
+                end: str_tok.end,
+                replacement: format!("({INTERVAL_IN_MARKER} {})", tok_text(sql, &str_tok)),
+            });
             i = str_idx + 1;
             continue;
         }
-        let lit = unquote_string_token(tok_text(sql, &toks[str_idx]));
-        let (lo, hi) = parse_interval_literal(&lit)?;
-        let Some(lhs_start) = interval_in_lhs_start(sql, toks, lhs_before) else {
-            return Err(Error::Unsupported(
-                "interval IN literal requires a left-hand expression (e.g. `ts IN '2026-12-11'`)"
-                    .to_string(),
-            ));
-        };
-        let lhs = sql[toks[lhs_start].start..toks[lhs_before - 1].end].trim();
-        if lhs.is_empty() {
-            return Err(Error::Unsupported(
-                "interval IN literal requires a left-hand expression (e.g. `ts IN '2026-12-11'`)"
-                    .to_string(),
-            ));
-        }
-        let lo_s = format_timestamp_ns_precision(lo, 9);
-        let hi_s = format_timestamp_ns_precision(hi, 9);
-        // The positive form needs no parentheses of its own: `IN` is
-        // comparison-level and `AND` binds tighter than `OR`, so the
-        // bare conjunction associates exactly like the predicate it
-        // replaces (and plans byte-identically to a hand-written
-        // range). The exception is an immediately following `=`/`IS`
-        // (`ts IN '...' = false`), where the conjunction must stay
-        // grouped as one operand.
-        let grouped =
-            is_sym(toks.get(str_idx + 1), b'=') || is_word(sql, toks.get(str_idx + 1), "IS");
-        let replacement = if negated {
-            format!("({lhs} < '{lo_s}' OR {lhs} >= '{hi_s}')")
-        } else if grouped {
-            format!("(({lhs} >= '{lo_s}') AND ({lhs} < '{hi_s}'))")
-        } else {
-            format!("{lhs} >= '{lo_s}' AND {lhs} < '{hi_s}'")
-        };
-        edits.push(Edit {
-            start: toks[lhs_start].start,
-            end: toks[str_idx].end,
-            replacement,
-        });
-        i = str_idx + 1;
+        i += 1;
     }
-    Ok(())
+}
+
+/// Apply [`parenthesize_bare_in`] to an SQL fragment (used for
+/// condition texts copied verbatim into MATCH_CONDITION rewrites,
+/// whose source span is deleted by another edit).
+fn bare_in_wrapped(text: &str) -> String {
+    if !text.contains('\'') {
+        return text.to_string();
+    }
+    let toks = lex(text);
+    let mut edits: Vec<Edit> = Vec::new();
+    parenthesize_bare_in(text, &toks, &mut edits);
+    if edits.is_empty() {
+        return text.to_string();
+    }
+    edits.sort_by_key(|e| (e.start, e.end));
+    let mut out = String::with_capacity(text.len());
+    let mut cursor = 0usize;
+    for e in &edits {
+        if e.start < cursor {
+            continue;
+        }
+        out.push_str(text.get(cursor..e.start).unwrap_or(""));
+        out.push_str(&e.replacement);
+        cursor = e.end;
+    }
+    out.push_str(text.get(cursor..).unwrap_or(""));
+    out
 }
 
 fn rewrite_between_symmetric(sql: &str, toks: &[Tok], edits: &mut Vec<Edit>) -> Result<()> {
@@ -2865,7 +2994,7 @@ pub fn preparse(sql: &str) -> Result<Preparsed> {
     let mut edits: Vec<Edit> = Vec::new();
     rewrite_between_symmetric(sql, &toks, &mut edits)?;
     rewrite_order_by_using(sql, &toks, &mut edits)?;
-    rewrite_interval_in(sql, &toks, &mut edits)?;
+    parenthesize_bare_in(sql, &toks, &mut edits);
     extract_insert_alias(sql, &toks, &mut extras, &mut edits);
     move_trailing_truncate_if_exists(sql, &toks, &mut edits);
     let mut depth: i32 = 0;
@@ -3605,13 +3734,15 @@ pub fn preparse(sql: &str) -> Result<Preparsed> {
                     i += 1;
                     continue;
                 }
-                // ---- ASOF JOIN / LT JOIN ----
+                // ---- ASOF JOIN / LT JOIN / SPLICE JOIN ----
                 let is_asof = upper == "ASOF" && is_word(sql, toks.get(i + 1), "JOIN");
                 let is_lt = upper == "LT" && is_word(sql, toks.get(i + 1), "JOIN");
-                if is_asof || is_lt {
+                let is_splice = upper == "SPLICE" && is_word(sql, toks.get(i + 1), "JOIN");
+                if is_asof || is_lt || is_splice {
                     let Some(scope_id) = cur_scope else {
                         return Err(Error::Unsupported(
-                            "ASOF JOIN / LT JOIN is only allowed in a FROM clause inside a SELECT"
+                            "ASOF JOIN / LT JOIN / SPLICE JOIN is only allowed in a FROM \
+                             clause inside a SELECT"
                                 .to_string(),
                         ));
                     };
@@ -3625,9 +3756,10 @@ pub fn preparse(sql: &str) -> Result<Preparsed> {
                             tolerance_ns: scan.tolerance_ns,
                             strict: is_lt,
                             bare_cols: scan.bare_cols.clone(),
+                            splice: is_splice,
                         },
                     );
-                    if is_lt {
+                    if is_lt || is_splice {
                         edits.push(Edit {
                             start: tok.start,
                             end: tok.end,
@@ -3763,6 +3895,33 @@ mod tests {
     }
 
     #[test]
+    fn splice_join_rewritten_to_asof_match_condition() {
+        let p = preparse(
+            "SELECT * FROM trades t SPLICE JOIN quotes q ON (t.sym = q.sym) WHERE t.px > 1",
+        )
+        .expect("preparse splice");
+        let a = p.extras.asofs.values().next().expect("one splice spec");
+        assert!(a.splice, "spec must mark SPLICE JOIN");
+        assert!(!a.strict);
+        assert!(
+            p.sql.contains("MATCH_CONDITION (t.sym = q.sym)"),
+            "{}",
+            p.sql
+        );
+        assert!(!p.sql.to_ascii_uppercase().contains("SPLICE"), "{}", p.sql);
+        // Unkeyed form and bare-expression ON both rewrite.
+        let p = preparse("SELECT * FROM t SPLICE JOIN q").expect("preparse unkeyed");
+        assert!(p.extras.asofs.values().next().expect("spec").splice);
+        assert!(p.sql.contains("MATCH_CONDITION (TRUE)"), "{}", p.sql);
+        // String literals mentioning SPLICE JOIN are untouched.
+        let p = preparse("SELECT 'SPLICE JOIN q ON (x)' FROM t").expect("preparse literal");
+        assert!(p.extras.asofs.is_empty());
+        assert!(p.sql.contains("'SPLICE JOIN q ON (x)'"), "{}", p.sql);
+        // Outside a FROM the clause is refused clearly.
+        assert!(preparse("SPLICE JOIN q").is_err());
+    }
+
+    #[test]
     fn window_join_rewritten_to_asof_match_condition() {
         let p = preparse(
             "SELECT t.ts, COUNT(*) FROM trades t WINDOW JOIN quotes q ON (t.sym = q.sym) \
@@ -3883,78 +4042,74 @@ mod tests {
     }
 
     #[test]
-    fn interval_in_day_and_partial_rewritten_to_range() {
+    fn interval_in_bare_form_marked_not_rewritten() {
+        // The pre-parser only marks the bare form; the planner decides
+        // from the LHS type (issues #275/#276). No range text appears.
         let p = preparse("SELECT * FROM trades WHERE ts IN '2026-12-11'").expect("preparse");
         assert!(
-            p.sql
-                .contains("ts >= '2026-12-11 00:00:00' AND ts < '2026-12-12 00:00:00'"),
+            p.sql.contains("ts IN (__interval_in_257 '2026-12-11')"),
             "{}",
             p.sql
         );
-        // Partial month / year expand to the whole unit.
-        let p = preparse("SELECT * FROM trades WHERE ts IN '2026-12'").expect("preparse");
-        assert!(p.sql.contains("ts < '2027-01-01 00:00:00'"), "{}", p.sql);
-        let p = preparse("SELECT * FROM trades WHERE ts IN '2026'").expect("preparse");
-        assert!(p.sql.contains("ts < '2027-01-01 00:00:00'"), "{}", p.sql);
-        // Explicit duration, leap-day month clamp, qualified LHS.
-        let p = preparse("SELECT * FROM trades t WHERE t.ts IN '2024-01-31;1M'").expect("preparse");
-        assert!(
-            p.sql
-                .contains("t.ts >= '2024-01-31 00:00:00' AND t.ts < '2024-02-29 00:00:00'"),
-            "{}",
-            p.sql
-        );
-        // Partial start + duration (reference-engine-B probed rule):
-        // the end widens by the precision unit minus one day.
-        let p = preparse("SELECT * FROM trades WHERE ts IN '2026-12;1M'").expect("preparse");
-        assert!(p.sql.contains("ts < '2027-01-31 00:00:00'"), "{}", p.sql);
-        let p = preparse("SELECT * FROM trades WHERE ts IN '2026-12;1d'").expect("preparse");
-        assert!(p.sql.contains("ts < '2027-01-01 00:00:00'"), "{}", p.sql);
-        let p = preparse("SELECT * FROM trades WHERE ts IN '2026;1d'").expect("preparse");
-        assert!(p.sql.contains("ts < '2027-01-01 00:00:00'"), "{}", p.sql);
-        // Compound duration and T separator.
-        let p = preparse("SELECT * FROM trades WHERE ts IN '2026-12-11T09:00:00;1h30m'")
-            .expect("preparse");
-        assert!(p.sql.contains("ts < '2026-12-11 10:30:00'"), "{}", p.sql);
-        // Minute precision without a duration is one minute wide.
-        let p = preparse("SELECT * FROM trades WHERE ts IN '2026-12-11T09:00'").expect("preparse");
-        assert!(p.sql.contains("ts < '2026-12-11 09:01:00'"), "{}", p.sql);
-        // NOT IN is the complementary OR.
+        assert!(!p.sql.contains(">="), "{}", p.sql);
+        // NOT IN keeps its negation outside the marked operand.
         let p = preparse("SELECT * FROM trades WHERE ts NOT IN '2026-12-11'").expect("preparse");
         assert!(
-            p.sql
-                .contains("(ts < '2026-12-11 00:00:00' OR ts >= '2026-12-12 00:00:00')"),
+            p.sql.contains("ts NOT IN (__interval_in_257 '2026-12-11')"),
             "{}",
             p.sql
         );
-        // Negative duration: an empty range, not an error.
-        let p = preparse("SELECT * FROM trades WHERE ts IN '2026-12-11;-1d'").expect("preparse");
-        assert!(p.sql.contains("ts < '2026-12-10 00:00:00'"), "{}", p.sql);
-        // Trailing bare ';' is a zero-width range.
-        let p = preparse("SELECT * FROM trades WHERE ts IN '2026-12-11;'").expect("preparse");
-        assert!(p.sql.contains("ts < '2026-12-11 00:00:00'"), "{}", p.sql);
-        // Composes after other conjuncts without swallowing them.
+        // A trailing cast belongs to the operand: unmarked wrap.
+        let p =
+            preparse("SELECT * FROM trades WHERE ts IN '2026-12-11'::timestamp").expect("preparse");
+        assert!(
+            p.sql.contains("ts IN ('2026-12-11'::timestamp)"),
+            "{}",
+            p.sql
+        );
+        assert!(!p.sql.contains(INTERVAL_IN_MARKER), "{}", p.sql);
+        // A trailing concatenation chain is wrapped with the marker
+        // folded on its first literal (planner folds pure literals).
+        let p = preparse("SELECT * FROM trades WHERE ts IN '2026-12-11' || ''").expect("preparse");
+        assert!(
+            p.sql
+                .contains("ts IN (__interval_in_257 '2026-12-11' || '')"),
+            "{}",
+            p.sql
+        );
+        // Composes after other conjuncts without swallowing them,
+        // and before a following comparison.
         let p = preparse(
             "SELECT * FROM trades WHERE sym = 'AAPL' AND ts IN '2026-12-11;1d' ORDER BY ts",
         )
         .expect("preparse");
-        assert!(p.sql.contains("sym = 'AAPL' AND ts >="), "{}", p.sql);
-        assert!(p.sql.contains("ORDER BY ts"), "{}", p.sql);
-        // An immediately following comparison keeps the conjunction grouped.
-        let p =
-            preparse("SELECT * FROM trades WHERE ts IN '2026-12-11' = false").expect("preparse");
         assert!(
-            p.sql.contains(
-                "((ts >= '2026-12-11 00:00:00') AND (ts < '2026-12-12 00:00:00')) = false"
-            ),
+            p.sql
+                .contains("sym = 'AAPL' AND ts IN (__interval_in_257 '2026-12-11;1d')"),
             "{}",
             p.sql
         );
+        assert!(p.sql.contains("ORDER BY ts"), "{}", p.sql);
+        let p =
+            preparse("SELECT * FROM trades WHERE ts IN '2026-12-11' = false").expect("preparse");
+        assert!(
+            p.sql
+                .contains("ts IN (__interval_in_257 '2026-12-11') = false"),
+            "{}",
+            p.sql
+        );
+        // The interval range itself is a planner-time parse.
+        let (lo, hi) = parse_interval_literal("2026-12").expect("month range");
+        assert_eq!(hi - lo, 31 * NS_PER_DAY);
+        let (lo, hi) = parse_interval_literal("2026-12-11").expect("day range");
+        assert_eq!(hi - lo, NS_PER_DAY);
     }
 
     #[test]
     fn interval_in_refusals_and_untouched_lists() {
-        // Invalid calendar dates are refused, never silently shifted.
+        // Invalid calendar dates / duration shapes are refused by the
+        // planner-time interval parse (only reached for a timestamp
+        // LHS; a text LHS compares by equality instead).
         for lit in [
             "2026-13-01",
             "2026-02-30",
@@ -3962,12 +4117,6 @@ mod tests {
             "2026-12-32",
             "junk",
             "",
-        ] {
-            let sql = format!("SELECT * FROM trades WHERE ts IN '{lit}'");
-            assert!(preparse(&sql).is_err(), "{sql} must be refused");
-        }
-        // Unsupported duration units / shapes are refused clearly.
-        for lit in [
             "2026-12-11;500ms",
             "2026-12-11;1us",
             "2026-12-11;1min",
@@ -3976,12 +4125,10 @@ mod tests {
             "2026-12-11;1d;3",
             "2026-12-11;1mo",
         ] {
-            let sql = format!("SELECT * FROM trades WHERE ts IN '{lit}'");
-            let err = match preparse(&sql) {
-                Ok(p) => panic!("{sql} must be refused, got {}", p.sql),
-                Err(e) => e,
-            };
-            assert!(err.to_string().contains("interval"), "{sql}: {err}");
+            assert!(
+                parse_interval_literal(lit).is_err(),
+                "{lit} must be refused"
+            );
         }
         // Standard IN lists keep their meaning untouched.
         let p = preparse("SELECT * FROM trades WHERE sym IN ('AAPL', 'MSFT')").expect("preparse");
@@ -3993,13 +4140,24 @@ mod tests {
             "{}",
             p.sql
         );
-        // POSITION('<substr>' IN '<string>') keeps its IN separator.
+        // POSITION('<substr>' IN '<string>') keeps its IN separator,
+        // plain and with a parenthesised LHS (issues #275).
         let p = preparse("SELECT POSITION('ll' IN 'hello')").expect("preparse");
         assert!(p.sql.contains("POSITION('ll' IN 'hello')"), "{}", p.sql);
-        // IN-literal text inside a string literal is not rewritten.
+        let p = preparse("SELECT POSITION(('ll') IN 'hello')").expect("preparse");
+        assert!(p.sql.contains("POSITION(('ll') IN 'hello')"), "{}", p.sql);
+        assert!(!p.sql.contains(INTERVAL_IN_MARKER), "{}", p.sql);
+        // IN-literal text inside a string literal is not rewritten,
+        // and dollar-quoted bodies are opaque string tokens.
         let p =
             preparse("SELECT * FROM trades WHERE note = 'ts IN ''2026-12-11'''").expect("preparse");
         assert!(p.sql.contains("note = 'ts IN ''2026-12-11'''"), "{}", p.sql);
+        let sql = "SELECT $$ WHERE ts IN '2026-12-11' $$ AS s";
+        let p = preparse(sql).expect("preparse");
+        assert_eq!(p.sql, sql);
+        let sql = "SELECT $tag$ts IN '2026-12-11'$tag$ AS s";
+        let p = preparse(sql).expect("preparse");
+        assert_eq!(p.sql, sql);
     }
 
     #[test]

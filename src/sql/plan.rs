@@ -29,7 +29,8 @@ use super::expr::{AggFunc, BinaryOp, Expr, UnaryOp};
 use super::ext_agg::ExtAggFunc;
 use super::ts_syntax::{AlterSpec, AlterSpecAction, FillSpec, SharedTsCursor, TsCursor};
 use super::value::{
-    parse_date_ns, parse_time_ns, parse_timestamp_ns, parse_timestamptz_ns, SqlType, Value,
+    format_timestamp_ns_precision, parse_date_ns, parse_time_ns, parse_timestamp_ns,
+    parse_timestamptz_ns, SqlType, Value,
 };
 
 // ---------------------------------------------------------------------------
@@ -735,6 +736,12 @@ pub enum JoinType {
     /// timestamp among rows with equal join keys; NULL-extended when
     /// there is none.
     Asof,
+    /// `SPLICE JOIN` (full as-of join): every row of both sides,
+    /// each paired with the latest preceding row (greatest timestamp
+    /// `<=` its own, among equal join keys) of the other side;
+    /// NULL-extended when there is none. A pair generated from both
+    /// directions is emitted once.
+    Splice,
     /// `WINDOW JOIN`: per left row, aggregates over the right rows in
     /// a time window around the left row (plus optionally the single
     /// prevailing row before the window). Executed by a dedicated
@@ -11228,6 +11235,9 @@ fn plan_table_with_joins(
                     tolerance_ns = spec.tolerance_ns;
                     strict = spec.strict;
                     bare_cols = spec.bare_cols;
+                    if spec.splice {
+                        join_type = JoinType::Splice;
+                    }
                 }
                 Some(super::ts_syntax::AsOfOrWindowSpec::Window(spec)) => {
                     join_type = JoinType::Window;
@@ -11266,6 +11276,54 @@ fn plan_table_with_joins(
                 if join_type == JoinType::Cross {
                     return unsupported("CROSS JOIN ... ON");
                 }
+                // Bare-column key form `ON (sym)`: the reference
+                // dialect reads a lone bare column that exists on
+                // both sides as the equality of the two same-named
+                // columns. Only for ASOF/SPLICE joins; anything else
+                // keeps the normal resolution (ambiguous gives the
+                // usual error).
+                let bare_key: Option<Expr> =
+                    if matches!(join_type, JoinType::Asof | JoinType::Splice) {
+                        if let AstExpr::Identifier(id) = expr_ast {
+                            let col_name = norm_ident(id);
+                            let lpos = cols
+                                .iter()
+                                .position(|c| combined_name_matches(c, &col_name));
+                            let rpos = right_cols
+                                .iter()
+                                .position(|c| combined_name_matches(c, &col_name));
+                            match (lpos, rpos) {
+                                (Some(li), Some(ri)) => {
+                                    if !comparable(cols[li].ty, right_cols[ri].ty) {
+                                        return type_error(format!(
+                                            "ASOF/SPLICE JOIN bare key column {col_name:?} \
+                                             has incompatible types ({} vs {})",
+                                            cols[li].ty, right_cols[ri].ty
+                                        ));
+                                    }
+                                    Some(Expr::Binary {
+                                        op: BinaryOp::Eq,
+                                        left: Box::new(Expr::Column {
+                                            idx: li,
+                                            name: cols[li].name.clone(),
+                                            ty: cols[li].ty,
+                                        }),
+                                        right: Box::new(Expr::Column {
+                                            idx: cols.len() + ri,
+                                            name: right_cols[ri].name.clone(),
+                                            ty: right_cols[ri].ty,
+                                        }),
+                                        ty: SqlType::Bool,
+                                    })
+                                }
+                                _ => None,
+                            }
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    };
                 let mut temp: Vec<CombinedColumn> = cols.clone();
                 temp.extend(right_cols.iter().cloned());
                 let mut dummy_aggs: Vec<AggregateDef> = Vec::new();
@@ -11283,7 +11341,10 @@ fn plan_table_with_joins(
                     in_agg_arg: false,
                     named_windows: &[],
                 };
-                let planned = planner.plan(expr_ast, false)?;
+                let planned = match bare_key {
+                    Some(p) => p,
+                    None => planner.plan(expr_ast, false)?,
+                };
                 match planned.ty() {
                     SqlType::Bool | SqlType::Null => {}
                     other => {
@@ -11347,15 +11408,18 @@ fn plan_table_with_joins(
             // Bare-column `ON (col[, col ...])` (#259): expand each
             // name to the same-named left/right equality, exactly as
             // if the user had written the qualified conjunction.
-            if join_type != JoinType::Asof {
+            if !matches!(join_type, JoinType::Asof | JoinType::Splice) {
                 return unsupported(
-                    "bare-column ON (col[, ...]) is only supported for ASOF JOIN / LT JOIN",
+                    "bare-column ON (col[, ...]) is only supported for ASOF JOIN / LT JOIN / SPLICE JOIN",
                 );
             }
             on = Some(build_bare_asof_on(&cols, &right_cols, &bare_cols)?);
         }
         if join_type == JoinType::Asof && !using.is_empty() {
             return unsupported("ASOF JOIN ... USING");
+        }
+        if join_type == JoinType::Splice && !using.is_empty() {
+            return unsupported("SPLICE JOIN ... USING (use ON (<left key> = <right key>, ...))");
         }
         let mut window_plan: Option<WindowJoinPlan> = None;
         if join_type == JoinType::Window {
@@ -13393,6 +13457,114 @@ fn coerce_text_literal(expr: Expr, target: SqlType) -> Result<Expr> {
     Ok(Expr::Literal(v))
 }
 
+/// If `ast` is the marked bare interval-IN operand inserted by the
+/// pre-parser (`__interval_in_257 '<string>'`, issues #257/#275/#276
+/// — optionally as the first literal of a pure string-literal `||`
+/// chain it wrapped), return the folded string. With
+/// `require_marker=false` an unmarked pure string literal/concat
+/// also folds: reference engine B treats a parenthesised single
+/// string operand (`ts IN ('2026-12-11')`) exactly like the bare
+/// form on a timestamp left side (probed differentially), while a
+/// multi-element list keeps ordinary IN meaning.
+fn bare_interval_in_literal(ast: &AstExpr, require_marker: bool) -> Option<String> {
+    fn fold(ast: &AstExpr, has_marker: &mut bool) -> Option<String> {
+        match ast {
+            AstExpr::Nested(inner) => fold(inner, has_marker),
+            AstExpr::Value(v) => v.clone().into_string(),
+            AstExpr::TypedString(ts)
+                if ts
+                    .data_type
+                    .to_string()
+                    .eq_ignore_ascii_case(super::ts_syntax::INTERVAL_IN_MARKER) =>
+            {
+                *has_marker = true;
+                ts.value.clone().into_string()
+            }
+            // sqlparser parses a single custom type prefix as a
+            // `Prefixed` literal rather than a `TypedString`.
+            AstExpr::Prefixed { prefix, value }
+                if prefix
+                    .value
+                    .eq_ignore_ascii_case(super::ts_syntax::INTERVAL_IN_MARKER) =>
+            {
+                *has_marker = true;
+                fold(value, has_marker)
+            }
+            AstExpr::BinaryOp { left, op, right } if *op == sast::BinaryOperator::StringConcat => {
+                let l = fold(left, has_marker)?;
+                let r = fold(right, has_marker)?;
+                Some(format!("{l}{r}"))
+            }
+            _ => None,
+        }
+    }
+    let mut has_marker = false;
+    let lit = fold(ast, &mut has_marker)?;
+    if has_marker || !require_marker {
+        Some(lit)
+    } else {
+        None
+    }
+}
+
+/// Lower the marked bare interval-IN form once the left-hand type is
+/// known (issues #257/#275/#276): a TIMESTAMP/TIMESTAMPTZ left side
+/// becomes exactly the hand-written half-open range (so partition
+/// pruning sees the same conjuncts); every other type keeps ordinary
+/// single-string IN equality, as reference engine B does — never a
+/// range compare.
+fn lower_bare_interval_in(left: Expr, lit: &str, negated: bool) -> Result<Expr> {
+    let ty = left.ty();
+    if matches!(ty, SqlType::Timestamp | SqlType::TimestampTz) {
+        let (lo, hi) = super::ts_syntax::parse_interval_literal(lit)?;
+        // TIMESTAMP bounds stay text literals exactly as a
+        // hand-written range plans them (partition pruning and
+        // EXPLAIN see the identical conjuncts); TIMESTAMPTZ bounds
+        // are the UTC instants directly.
+        let bound = |ns: i64| {
+            Expr::Literal(if ty == SqlType::Timestamp {
+                Value::Text(format_timestamp_ns_precision(ns, 9))
+            } else {
+                Value::TimestampTz(ns)
+            })
+        };
+        let cmp = |op: BinaryOp, ns: i64, lhs: Expr| Expr::Binary {
+            op,
+            left: Box::new(lhs),
+            right: Box::new(bound(ns)),
+            ty: SqlType::Bool,
+        };
+        return Ok(if negated {
+            Expr::Binary {
+                op: BinaryOp::Or,
+                left: Box::new(cmp(BinaryOp::Lt, lo, left.clone())),
+                right: Box::new(cmp(BinaryOp::GtEq, hi, left)),
+                ty: SqlType::Bool,
+            }
+        } else {
+            Expr::Binary {
+                op: BinaryOp::And,
+                left: Box::new(cmp(BinaryOp::GtEq, lo, left.clone())),
+                right: Box::new(cmp(BinaryOp::Lt, hi, left)),
+                ty: SqlType::Bool,
+            }
+        });
+    }
+    let planned = coerce_text_literal(Expr::Literal(Value::Text(lit.to_string())), ty)?;
+    if !comparable(ty, planned.ty()) {
+        return type_error(format!(
+            "IN list element of type {} is not comparable with {}",
+            planned.ty(),
+            ty
+        ));
+    }
+    Ok(Expr::InList {
+        expr: Box::new(left),
+        list: vec![planned],
+        negated,
+    })
+}
+
 /// Coerce whichever side of a comparison is a text literal to the
 /// other side's numeric/bool type (see [`coerce_text_literal`]).
 fn coerce_comparison_pair(left: Expr, right: Expr) -> Result<(Expr, Expr)> {
@@ -14377,6 +14549,22 @@ impl<'a> ExprPlanner<'a> {
                 match target {
                     sast::InTarget::List(elems) => {
                         let left = self.plan(expr, allow_agg)?;
+                        // Single-string interval-IN forms (see
+                        // `bare_interval_in_literal`): the marked bare
+                        // form for any left type, and an unmarked
+                        // parenthesised single string operand only
+                        // when the resolved left type is temporal.
+                        // The decision uses the planned type, never text.
+                        if elems.len() == 1 {
+                            if let Some(lit) = bare_interval_in_literal(&elems[0], true) {
+                                return lower_bare_interval_in(left, &lit, *negated);
+                            }
+                            if matches!(left.ty(), SqlType::Timestamp | SqlType::TimestampTz) {
+                                if let Some(lit) = bare_interval_in_literal(&elems[0], false) {
+                                    return lower_bare_interval_in(left, &lit, *negated);
+                                }
+                            }
+                        }
                         let mut list = Vec::with_capacity(elems.len());
                         for e in elems {
                             let planned = self.plan(e, allow_agg)?;

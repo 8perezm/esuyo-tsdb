@@ -299,9 +299,13 @@ pub struct VacuumOutcome {
 }
 
 /// Delete superseded paths collected at publish time (dirs and
-/// files; best-effort, recovery is the backstop).
-pub(crate) fn run_superseded_cleanup(paths: &[PathBuf]) {
+/// files; best-effort, recovery is the backstop). Each unlink runs
+/// under the partition writer guard (#264), acquired per path so a
+/// long sweep does not stall appends for its whole duration.
+pub(crate) fn run_superseded_cleanup(partition_root: &Path, paths: &[PathBuf]) {
+    let entry = crate::partition::writer_guard_entry(partition_root);
     for p in paths {
+        let _writer_guard = entry.mutex.lock();
         if p.is_dir() {
             let _ = fs::remove_dir_all(p);
         } else {
@@ -495,6 +499,12 @@ pub(crate) fn publish_built_vacuum(
     honor_fault: bool,
 ) -> Result<VacuumOutcome> {
     let started = Instant::now();
+    // Writer guard (#264) before fence revalidation + tail merge:
+    // appends on any handle either landed before the merge (and
+    // are merged below) or wait until after the flip. The deferred
+    // superseded-unlink sweep re-acquires it per path.
+    let _writer_entry = crate::partition::writer_guard_entry(root);
+    let _writer_guard = _writer_entry.mutex.lock();
     // Fence revalidation (under the caller's guards).
     let live_rows = live_partition_rows(root, schema);
     let live_layout = current_layout_desc(root)?;
@@ -670,7 +680,7 @@ pub fn vacuum_partition_dir(
         match publish_built_vacuum(root, schema, built, true) {
             Ok(mut o) => {
                 o.elapsed_ms = started.elapsed().as_millis() as u64;
-                run_superseded_cleanup(&o.superseded_cleanup);
+                run_superseded_cleanup(root, &o.superseded_cleanup);
                 o.superseded_cleanup.clear();
                 return Ok(o);
             }
