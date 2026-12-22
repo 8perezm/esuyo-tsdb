@@ -375,6 +375,15 @@ pub struct SnapshotCopyOptions {
     /// snapshots (replication, plain online backup) leave this
     /// false and fail loud.
     pub allow_missing_columns: bool,
+    /// Bound for the phase-1 settle waits when `Some` (#101): the
+    /// pre-drain proceeds best-effort after the bound (the locked
+    /// settle below stays authoritative), the pipeline-barrier
+    /// drain errors, and the locked settle fails the snapshot
+    /// instead of waiting forever. The Raft snapshot builder sets
+    /// this because the Raft core awaits the build: an unbounded
+    /// settle there wedges the whole core. `None` (the default,
+    /// used by online backup) keeps the historical unbounded waits.
+    pub settle_bound: Option<Duration>,
 }
 
 pub fn create_snapshot(
@@ -408,15 +417,66 @@ pub fn create_snapshot_opts(
     // the locked settle then only covers jobs scheduled in the small
     // window between this drain and lock acquisition.  Correctness
     // is unchanged: the locked drain below is still authoritative.
+    // One shared settle budget for the whole build (#101 round 2,
+    // review F3): the pre-settle, the barrier drain and the locked
+    // settle draw from the same deadline, so one failed attempt
+    // holds the pipeline barrier + `repl_write_lock` only for the
+    // *residual* after the lock-free pre-settle — a permanently
+    // unsettled seal then burns its bound lock-free and fails the
+    // locked settle instantly, instead of reacquiring the write
+    // locks for a fresh full bound on every retry and starving
+    // client writes. `wait_all_settled_bounded(0)` still succeeds
+    // instantly when everything already settled, so the fast path
+    // is unchanged. No phase ever proceeds unsettled: expiry at
+    // the locked settle still fails the build.
+    let settle_deadline = copy_opts
+        .settle_bound
+        .map(|b| std::time::Instant::now() + b);
+    let settle_remaining = |deadline: Option<std::time::Instant>| -> Duration {
+        deadline
+            .map(|d| d.saturating_duration_since(std::time::Instant::now()))
+            .unwrap_or_default()
+    };
     let pre_settle_t0 = std::time::Instant::now();
-    crate::bg_seal::wait_all_settled(&root);
-    crate::bg_vacuum::wait_all_settled(&root);
+    match copy_opts.settle_bound {
+        Some(bound) => {
+            // Best-effort only: proceeding unsettled here is safe
+            // (the locked settle below is authoritative), while
+            // waiting forever is not (#101).
+            if !crate::bg_seal::wait_all_settled_bounded(&root, settle_remaining(settle_deadline))
+                || !crate::bg_vacuum::wait_all_settled_bounded(
+                    &root,
+                    settle_remaining(settle_deadline),
+                )
+            {
+                eprintln!(
+                    "esuyo-server: snapshot pre-settle exceeded bound {bound:?}; \
+                     proceeding to the authoritative locked settle"
+                );
+            }
+        }
+        None => {
+            crate::bg_seal::wait_all_settled(&root);
+            crate::bg_vacuum::wait_all_settled(&root);
+        }
+    }
     let pre_settle_ms = pre_settle_t0.elapsed().as_millis();
     // Drain pipelined INSERTs first: the snapshot copies at
     // `applied_seq`, and an appended-but-unapplied record must not
     // sit ahead of that point (its rows would be neither in the
     // files at their visible counts nor skipped by replay).
-    let _barrier = state.pipeline_barrier_begin()?;
+    let _barrier = match copy_opts.settle_bound {
+        Some(bound) => state.pipeline_barrier_begin_cancellable(&move || {
+            if settle_deadline.is_some_and(|d| std::time::Instant::now() >= d) {
+                Err(Error::Repl(format!(
+                    "snapshot pipeline-barrier drain exceeded bound {bound:?} (#101)"
+                )))
+            } else {
+                Ok(())
+            }
+        })?,
+        None => state.pipeline_barrier_begin()?,
+    };
     let _wlock = engine.repl_write_lock().lock();
     // Settle background seals before capturing the manifest seq:
     // `applied_seq` advances when a `SealPartition` record is
@@ -432,13 +492,28 @@ pub fn create_snapshot_opts(
     // either lock (nor `seal_publish`, taken below only AFTER the
     // drain, so the worker cannot be blocked on it while we wait).
     let locked_settle_t0 = std::time::Instant::now();
-    crate::bg_seal::wait_all_settled(&root);
-    // Same drain for background VACUUM publishes: a `VacuumPartition`
-    // record advances `applied_seq` at schedule time, so capturing seq
-    // with its flip still pending would copy pre-vacuum files under a
-    // seq that already includes the record (the follower would then
-    // skip the record on replay and miss the publish entirely).
-    crate::bg_vacuum::wait_all_settled(&root);
+    if let Some(bound) = copy_opts.settle_bound {
+        if !crate::bg_seal::wait_all_settled_bounded(&root, settle_remaining(settle_deadline))
+            || !crate::bg_vacuum::wait_all_settled_bounded(&root, settle_remaining(settle_deadline))
+        {
+            // Fail the build (the Raft core retries it later) rather
+            // than wedge the core forever holding the barrier and
+            // the repl write lock (#101). Proceeding unsettled here
+            // would copy pre-publish files under a seq that already
+            // includes the record — divergence, never an option.
+            return Err(Error::Repl(format!(
+                "snapshot locked settle exceeded bound {bound:?}; build aborted for retry (#101)"
+            )));
+        }
+    } else {
+        crate::bg_seal::wait_all_settled(&root);
+        // Same drain for background VACUUM publishes: a `VacuumPartition`
+        // record advances `applied_seq` at schedule time, so capturing seq
+        // with its flip still pending would copy pre-vacuum files under a
+        // seq that already includes the record (the follower would then
+        // skip the record on replay and miss the publish entirely).
+        crate::bg_vacuum::wait_all_settled(&root);
+    }
     let locked_settle_ms = locked_settle_t0.elapsed().as_millis();
     // Phase-1 timing (wedge3): the locked settle is the only phase-1
     // step whose duration scales with bg-worker queue depth while

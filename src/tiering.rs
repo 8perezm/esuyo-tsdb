@@ -3117,6 +3117,13 @@ fn tok_word(tok: &Tok) -> Option<&str> {
 
 /// Parse an age spec: `'30 days'`, `'1 day'`, `30`, `30 days`,
 /// `INTERVAL '30 days'`. Returns whole days.
+///
+/// A week age is a *duration* (`'2 weeks'` = 14 days before the
+/// cutoff), not a calendar week bucket: tier moves and policies
+/// compare partition ages against `now - age`, exactly like the
+/// month (30d) and year (365d) approximations in this parser. The
+/// ISO-Monday week grid therefore deliberately does not apply here
+/// (issue #272 audit, 2026-12-22).
 fn parse_age(toks: &[Tok], pos: &mut usize) -> Option<u64> {
     if *pos < toks.len() && tok_is(&toks[*pos], "interval") {
         *pos += 1;
@@ -3453,6 +3460,27 @@ mod tests {
         assert!(parse_tier_statement("SELECT 1").is_none());
         assert!(parse_tier_statement("SHOW esuyo_status").is_none());
         assert!(parse_tier_statement("SET statement_timeout = 5").is_none());
+    }
+
+    #[test]
+    fn parse_age_weeks_is_a_duration() {
+        // '2 weeks' as a tier age is a 14-day duration back from the
+        // cutoff instant, never a Monday-bucket label (#272 audit).
+        let s = parse_tier_statement("MOVE PARTITIONS OLDER THAN INTERVAL '2 weeks' TO TIER cold")
+            .expect("some")
+            .expect("ok");
+        assert_eq!(
+            s,
+            TierStatement::MoveOlderThan {
+                days: 14,
+                tier: "cold".to_string(),
+                table: None,
+            }
+        );
+        let s = parse_tier_statement("set tier policy cold after '1 week';")
+            .expect("some")
+            .expect("ok");
+        assert_eq!(s, TierStatement::SetPolicy(vec![("cold".to_string(), 7)]));
     }
 
     #[test]

@@ -2823,6 +2823,30 @@ pub(crate) fn pg_days_to_date_ns(days: i32) -> Result<i64> {
         .ok_or_else(|| Error::TypeError("date out of range".into()))
 }
 
+/// ISO-week bucket start (wall reading `v`, nanoseconds) on the
+/// epoch-anchored Monday grid: `weeks` consecutive ISO weeks per
+/// bucket, stepping from Monday 1969-12-29 (epoch day -3) for
+/// `weeks > 1`. This is the one shared week-bucket helper: `SAMPLE
+/// BY 1w`/`2w`/..., `date_trunc('week', ...)` (the `weeks = 1` case)
+/// and the week-spelled bucket functions (`timestamp_floor('1w')`,
+/// `xbar('1 week')`, `time_bucket('1 week')`) all floor through it,
+/// so every week bucket agrees by construction. Origin-anchored
+/// grids (`date_bin`) and anchor-relative grids (`FROM`-anchored or
+/// `ALIGN TO FIRST OBSERVATION` SAMPLE BY) deliberately do not use
+/// it. `weeks <= 0` degenerates to the day floor.
+pub(crate) fn iso_week_bucket_start_i128(v: i128, weeks: i128) -> i128 {
+    let day_ns = i128::from(NS_PER_DAY);
+    let days = v.div_euclid(day_ns);
+    if weeks <= 0 {
+        return days * day_ns;
+    }
+    // Epoch day 0 (1970-01-01) was a Thursday: Monday = 3 with Mon=0.
+    let monday = days - (days + 3).rem_euclid(7);
+    let step_days = weeks.saturating_mul(7);
+    let bucket_monday = -3 + (monday + 3).div_euclid(step_days) * step_days;
+    bucket_monday * day_ns
+}
+
 /// `date_trunc(unit, ts)` (UTC) with PostgreSQL semantics for
 /// `second`/`minute`/`hour`/`day`/`week`/`month`/`quarter`/`year`
 /// (plurals accepted, as in PG).  `week` truncates to Monday of the
@@ -2862,13 +2886,7 @@ pub(crate) fn date_trunc_i128(unit: &str, v: i128) -> Result<i128> {
         "minute" | "minutes" => v - v.rem_euclid(60 * i128::from(NS_PER_SECOND)),
         "hour" | "hours" => v - v.rem_euclid(3600 * i128::from(NS_PER_SECOND)),
         "day" | "days" => v.div_euclid(i128::from(NS_PER_DAY)) * i128::from(NS_PER_DAY),
-        "week" | "weeks" => {
-            // ISO weeks start on Monday; epoch day 0 (1970-01-01) was
-            // a Thursday, i.e. 3 with Monday = 0.
-            let days = v.div_euclid(i128::from(NS_PER_DAY));
-            let dow = (days + 3).rem_euclid(7);
-            (days - dow) * i128::from(NS_PER_DAY)
-        }
+        "week" | "weeks" => iso_week_bucket_start_i128(v, 1),
         "month" | "months" | "quarter" | "quarters" | "year" | "years" => {
             let (year, month, _) = civil_from_days(days_i64);
             let (ty, tm) = match unit.as_str() {

@@ -9094,6 +9094,58 @@ pub fn eval_expr<'a>(expr: &Expr, chunk: &ChunkView<'a>) -> Result<Vector<'a>> {
                     }
                 }
             }
+            // Bucket functions with a constant interval argument
+            // (#283): parse the interval ONCE per chunk into a
+            // `BucketSpec` and bucket every row with pure integer
+            // arithmetic — no per-row string parsing or allocation.
+            // A parse error is only raised by a row whose arguments
+            // are both non-NULL, matching the scalar path's strict
+            // NULL short-circuit. Non-constant intervals fall
+            // through to the generic per-row path, where
+            // `apply_extra` parses from one borrowed text view and
+            // only consults the week spelling for whole-week strides.
+            if chunk.len > 0 && arg_vecs.len() == 2 {
+                if let Some(const_arg0) = arg_vecs[0].const_scalar() {
+                    if !const_arg0.is_null() {
+                        let arg_tys: Vec<SqlType> = args.iter().map(|a| a.ty()).collect();
+                        if let Some(spec_result) = super::scalar_extra::const_bucket_spec(
+                            name, *ty, const_arg0, chunk.dict,
+                        ) {
+                            let is_tstz = matches!(arg_tys.get(1), Some(SqlType::TimestampTz));
+                            match spec_result {
+                                Ok(spec) => {
+                                    let mut values = Vec::with_capacity(chunk.len);
+                                    for i in 0..chunk.len {
+                                        let ts = arg_vecs[1].get_scalar(i, chunk.dict);
+                                        if ts.is_null() {
+                                            values.push(Value::Null);
+                                        } else {
+                                            values.push(super::scalar_extra::bucket_from_scalar(
+                                                name, spec, ts, is_tstz,
+                                            )?);
+                                        }
+                                    }
+                                    return build_typed_vector(values, *ty);
+                                }
+                                Err(e) => {
+                                    // Only a row with a non-NULL
+                                    // timestamp reaches the parse in
+                                    // the scalar path; preserve that.
+                                    let any_live = (0..chunk.len)
+                                        .any(|i| !arg_vecs[1].get_scalar(i, chunk.dict).is_null());
+                                    if any_live {
+                                        return Err(e);
+                                    }
+                                    // All timestamps NULL: fall
+                                    // through to the generic loop,
+                                    // which yields NULLs without
+                                    // touching the interval.
+                                }
+                            }
+                        }
+                    }
+                }
+            }
             let mut values = Vec::with_capacity(chunk.len);
             for i in 0..chunk.len {
                 let mut scalars: Vec<ScalarRef<'_>> = Vec::with_capacity(arg_vecs.len());
