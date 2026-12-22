@@ -148,7 +148,7 @@ pub(crate) fn vacuum_waste(root: &Path, schema: &[ColumnDef]) -> Result<(usize, 
         if let Ok(m) = fs::metadata(storage.join(&def.name)) {
             total += m.len();
         }
-        if def.is_variable_numeric() {
+        if def.is_var_blob_storage() {
             let blob = PathBuf::from(crate::types::var_blob_file_name(
                 &storage.join(&def.name).to_string_lossy(),
             ));
@@ -299,9 +299,13 @@ pub struct VacuumOutcome {
 }
 
 /// Delete superseded paths collected at publish time (dirs and
-/// files; best-effort, recovery is the backstop).
-pub(crate) fn run_superseded_cleanup(paths: &[PathBuf]) {
+/// files; best-effort, recovery is the backstop). Each unlink runs
+/// under the partition writer guard (#264), acquired per path so a
+/// long sweep does not stall appends for its whole duration.
+pub(crate) fn run_superseded_cleanup(partition_root: &Path, paths: &[PathBuf]) {
+    let entry = crate::partition::writer_guard_entry(partition_root);
     for p in paths {
+        let _writer_guard = entry.mutex.lock();
         if p.is_dir() {
             let _ = fs::remove_dir_all(p);
         } else {
@@ -383,7 +387,7 @@ fn build_vacuum_generation_inner(
         // overlay is GC'd at publish; without this the flip would
         // silently undo every committed update it carried.
         let patch = patch_for(fence.updated.as_deref(), def);
-        if def.is_variable_numeric() {
+        if def.is_var_blob_storage() {
             crate::cluster::write_permuted_var_column(
                 &read_dir,
                 def,
@@ -495,6 +499,12 @@ pub(crate) fn publish_built_vacuum(
     honor_fault: bool,
 ) -> Result<VacuumOutcome> {
     let started = Instant::now();
+    // Writer guard (#264) before fence revalidation + tail merge:
+    // appends on any handle either landed before the merge (and
+    // are merged below) or wait until after the flip. The deferred
+    // superseded-unlink sweep re-acquires it per path.
+    let _writer_entry = crate::partition::writer_guard_entry(root);
+    let _writer_guard = _writer_entry.mutex.lock();
     // Fence revalidation (under the caller's guards).
     let live_rows = live_partition_rows(root, schema);
     let live_layout = current_layout_desc(root)?;
@@ -670,7 +680,7 @@ pub fn vacuum_partition_dir(
         match publish_built_vacuum(root, schema, built, true) {
             Ok(mut o) => {
                 o.elapsed_ms = started.elapsed().as_millis() as u64;
-                run_superseded_cleanup(&o.superseded_cleanup);
+                run_superseded_cleanup(root, &o.superseded_cleanup);
                 o.superseded_cleanup.clear();
                 return Ok(o);
             }
@@ -774,7 +784,7 @@ pub(crate) fn predict_vacuum_desc(
                 // `build_vacuum_generation_inner`) or the predicted
                 // codec_crc fences every follower out.
                 let patch = patch_for(updated.as_deref(), def);
-                if def.is_variable_numeric() {
+                if def.is_var_blob_storage() {
                     crate::cluster::write_permuted_var_column(
                         &decoded_dir,
                         def,
@@ -821,7 +831,7 @@ pub(crate) fn predict_vacuum_desc(
             let mut stream = crate::partition::Crc32cStream::new();
             for def in schema {
                 let patch = patch_for(updated.as_deref(), def);
-                if def.is_variable_numeric() {
+                if def.is_var_blob_storage() {
                     crate::cluster::write_permuted_var_column(
                         &storage,
                         def,

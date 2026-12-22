@@ -1136,6 +1136,14 @@ enum TypedChunk {
         offsets: Vec<u64>,
         blob: Vec<u8>,
     },
+    /// Text-var source (declared TEXT/VARCHAR/... columns, issue
+    /// #226): owned strings for the range plus the tagged
+    /// `(offsets, blob)` pair backing `as_slice()`.
+    TextVar {
+        values: Vec<Option<String>>,
+        offsets: Vec<u64>,
+        blob: Vec<u8>,
+    },
     /// UUID values (`UUID_NULL` marks NULL).
     Uuid(Vec<crate::uuid::Uuid>),
 }
@@ -1167,6 +1175,7 @@ impl TypedChunk {
             TypedChunk::Numeric8 { coeff, .. } => coeff.len(),
             TypedChunk::Numeric16 { coeff, .. } => coeff.len(),
             TypedChunk::NumericVar { values, .. } => values.len(),
+            TypedChunk::TextVar { values, .. } => values.len(),
             TypedChunk::Uuid(v) => v.len(),
         }
     }
@@ -1192,12 +1201,24 @@ impl TypedChunk {
             TypedChunk::NumericVar { offsets, blob, .. } => {
                 ColumnSlice::NumericVar { offsets, blob }
             }
+            TypedChunk::TextVar { offsets, blob, .. } => ColumnSlice::TextVar {
+                offsets,
+                blob,
+                dense: None,
+            },
             TypedChunk::Uuid(v) => ColumnSlice::Uuid(v),
         }
     }
 
     /// `n` NULL sentinels (missing-file fill).
     fn filled(def: &ColumnDef, n: usize) -> Result<TypedChunk> {
+        if def.is_text_var_column() {
+            return Ok(TypedChunk::TextVar {
+                values: vec![None; n],
+                offsets: vec![0u64; n + 1],
+                blob: Vec::new(),
+            });
+        }
         if def.is_variable_numeric() {
             return Ok(TypedChunk::NumericVar {
                 values: vec![None; n],
@@ -1246,6 +1267,9 @@ fn read_typed_range(
     // Variable-tier numeric is an (offsets, blob) file pair (task N7):
     // decode the requested row range into owned decimals so it can be
     // a retype source (or a USING input) like any other column.
+    if def.is_text_var_column() {
+        return read_text_var_range(path, start, count);
+    }
     if def.is_variable_numeric() {
         return read_var_range(path, start, count);
     }
@@ -1372,7 +1396,9 @@ fn read_typed_range(
                 coeff.extend(std::iter::repeat_n(NUMERIC16_NULL, pad))
             }
             // Variable source ranges are padded inside `read_var_range`.
-            TypedChunk::NumericVar { .. } => unreachable!("variable range read"),
+            TypedChunk::NumericVar { .. } | TypedChunk::TextVar { .. } => {
+                unreachable!("variable range read")
+            }
             TypedChunk::Uuid(v) => v.extend(std::iter::repeat_n(crate::types::UUID_NULL, pad)),
         }
     }
@@ -1444,6 +1470,136 @@ fn read_var_range(path: &Path, start: usize, count: usize) -> Result<TypedChunk>
         offsets: rel,
         blob: rel_blob,
     })
+}
+
+/// Read `[start, start+count)` rows of a text-var (offsets, blob)
+/// pair into a [`TypedChunk::TextVar`] (issue #226). Mirrors
+/// `read_var_range`: short/torn pairs pad with NULLs; a malformed
+/// record (bad tag / invalid UTF-8) is a hard error.
+fn read_text_var_range(path: &Path, start: usize, count: usize) -> Result<TypedChunk> {
+    let blob_path = PathBuf::from(crate::types::var_blob_file_name(&path.to_string_lossy()));
+    let offsets = match fs::read(path) {
+        Ok(v) => v,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+        Err(e) => return Err(Error::Io(e)),
+    };
+    let blob = match fs::read(&blob_path) {
+        Ok(v) => v,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+        Err(e) => return Err(Error::Io(e)),
+    };
+    if offsets.len() % 8 != 0 {
+        return Err(Error::CorruptColumnFile(format!(
+            "{}: text-var offsets length {} is not a multiple of 8",
+            path.display(),
+            offsets.len()
+        )));
+    }
+    let at = |row: usize| -> Option<u64> {
+        let lo = row.checked_mul(8)?;
+        let slice = offsets.get(lo..lo + 8)?;
+        Some(u64::from_le_bytes(slice.try_into().expect("8-byte offset")))
+    };
+    let mut values = Vec::with_capacity(count);
+    let mut rel = vec![0u64; count + 1];
+    let mut rel_blob = Vec::new();
+    for i in 0..count {
+        let row = start + i;
+        match (at(row), at(row + 1)) {
+            (Some(lo), Some(hi)) => {
+                if hi < lo || hi as usize > blob.len() || lo as usize > blob.len() {
+                    return Err(Error::CorruptColumnFile(format!(
+                        "{}: text-var span {lo}..{hi} for row {row} exceeds blob length {}",
+                        path.display(),
+                        blob.len()
+                    )));
+                }
+                let lo = lo as usize;
+                let hi = hi as usize;
+                values.push(crate::types::text_var_decode_at(&blob[lo..hi], &blob)?);
+                if lo != hi {
+                    // Expand a dictionary reference (round 2, #226) to
+                    // its literal target span: the rebased blob has
+                    // different absolute offsets than the source blob.
+                    match crate::types::text_var_ref_parts(&blob[lo..hi]) {
+                        Some((target, len)) => {
+                            let t = target as usize;
+                            let lit = blob.get(t..t + 1 + len as usize).ok_or_else(|| {
+                                Error::CorruptColumnFile(format!(
+                                    "{}: text-var reference for row {row} out of blob",
+                                    path.display()
+                                ))
+                            })?;
+                            rel_blob.extend_from_slice(lit);
+                        }
+                        None => rel_blob.extend_from_slice(&blob[lo..hi]),
+                    }
+                }
+                rel[i + 1] = rel_blob.len() as u64;
+            }
+            _ => {
+                values.push(None);
+                rel[i + 1] = rel_blob.len() as u64;
+            }
+        }
+    }
+    Ok(TypedChunk::TextVar {
+        values,
+        offsets: rel,
+        blob: rel_blob,
+    })
+}
+
+/// Append text-var records for `values` to the pair at `path`
+/// starting at row `start` (issue #226; mirror of `append_var_pair`).
+fn append_text_var_pair(path: &Path, start: usize, values: &[Option<String>]) -> Result<()> {
+    let blob_path = PathBuf::from(crate::types::var_blob_file_name(&path.to_string_lossy()));
+    let offsets = fs::read(path)?;
+    let at = start
+        .checked_mul(8)
+        .and_then(|lo| offsets.get(lo..lo + 8))
+        .ok_or_else(|| {
+            Error::CorruptColumnFile(format!(
+                "{}: text-var offsets has no entry for row {start}",
+                path.display()
+            ))
+        })?;
+    let mut len = u64::from_le_bytes(at.try_into().expect("8-byte offset"));
+    let mut blob = OpenOptions::new().append(true).open(&blob_path)?;
+    let mut off = OpenOptions::new().append(true).open(path)?;
+    let mut record: Vec<u8> = Vec::new();
+    for value in values {
+        if value.is_some() {
+            record.clear();
+            crate::types::text_var_encode(value.as_deref(), &mut record);
+            blob.write_all(&record)?;
+            len += record.len() as u64;
+        }
+        off.write_all(&len.to_le_bytes())?;
+    }
+    blob.sync_all()?;
+    off.sync_all()?;
+    Ok(())
+}
+
+/// Write a text-var pair of `rows` rows all holding `value`
+/// (`None` = all NULL) at `path` (issue #226).
+fn write_filled_text_var_pair(path: &Path, rows: usize, value: Option<&str>) -> Result<()> {
+    let blob_path = PathBuf::from(crate::types::var_blob_file_name(&path.to_string_lossy()));
+    let mut offsets: Vec<u8> = Vec::with_capacity((rows + 1) * 8);
+    let mut blob_bytes: Vec<u8> = Vec::new();
+    offsets.extend_from_slice(&0u64.to_le_bytes());
+    for _ in 0..rows {
+        crate::types::text_var_encode(value, &mut blob_bytes);
+        offsets.extend_from_slice(&(blob_bytes.len() as u64).to_le_bytes());
+    }
+    let mut f = File::create(path)?;
+    f.write_all(&offsets)?;
+    f.sync_all()?;
+    let mut bf = File::create(&blob_path)?;
+    bf.write_all(&blob_bytes)?;
+    bf.sync_all()?;
+    Ok(())
 }
 
 /// Apply a variable-tier numeric target's typmod: constrained
@@ -1531,6 +1687,11 @@ enum Scalar {
     /// conversions never consume symbol values.
     #[allow(dead_code)]
     Symbol(u32),
+    /// Text-var string value (issue #226; `None` = SQL NULL).
+    /// Implicit conversions treat it like a symbol value (USING
+    /// required), exactly as dictionary-stored text did.
+    #[allow(dead_code)]
+    Text(Option<String>),
     Timestamp(i64),
     /// Exact-decimal value (`None` = NULL sentinel coefficient).
     Numeric(Option<Decimal>),
@@ -1559,6 +1720,9 @@ fn scalar_at(tc: &TypedChunk, i: usize) -> Scalar {
                 .and_then(|&x| (x != NUMERIC16_NULL).then(|| Decimal::from_coeff16(x, *scale))),
         ),
         TypedChunk::NumericVar { values, .. } => Scalar::Numeric(values.get(i).cloned().flatten()),
+        TypedChunk::TextVar { values, .. } => {
+            Scalar::Text(values.get(i).cloned().unwrap_or_default())
+        }
         TypedChunk::Uuid(v) => Scalar::Uuid(v.get(i).copied().unwrap_or(crate::types::UUID_NULL)),
     }
 }
@@ -1644,7 +1808,11 @@ fn round_checked_long(f: f64) -> Result<i64> {
 /// sources require USING (the §4.4 implicit matrix).
 fn scalar_to_decimal_opt(s: &Scalar) -> Result<Option<Decimal>> {
     Ok(match s {
-        Scalar::Bool(_) | Scalar::Symbol(_) | Scalar::Timestamp(_) | Scalar::Uuid(_) => {
+        Scalar::Bool(_)
+        | Scalar::Symbol(_)
+        | Scalar::Text(_)
+        | Scalar::Timestamp(_)
+        | Scalar::Uuid(_) => {
             return Err(type_err(format!(
                 "implicit conversion to NUMERIC from {} requires USING",
                 scalar_kind(s)
@@ -1670,7 +1838,11 @@ fn scalar_to_bool(s: &Scalar) -> Result<u8> {
         Scalar::Long(n) => u8::from(*n != LONG_NULL && *n != 0),
         Scalar::Real(f) => u8::from(!f.is_nan() && *f != 0.0),
         Scalar::Float(f) => u8::from(!f.is_nan() && *f != 0.0),
-        Scalar::Symbol(_) | Scalar::Timestamp(_) | Scalar::Numeric(_) | Scalar::Uuid(_) => {
+        Scalar::Symbol(_)
+        | Scalar::Text(_)
+        | Scalar::Timestamp(_)
+        | Scalar::Numeric(_)
+        | Scalar::Uuid(_) => {
             return Err(type_err(format!(
                 "implicit conversion to BOOLEAN from {} requires USING",
                 scalar_kind(s)
@@ -1703,7 +1875,7 @@ fn scalar_to_short(s: &Scalar) -> Result<i16> {
         Scalar::Float(f) => round_checked_short(*f)?,
         Scalar::Numeric(None) => SHORT_NULL,
         Scalar::Numeric(Some(d)) => checked_short(decimal_to_i64_round(d)?)?,
-        Scalar::Symbol(_) | Scalar::Timestamp(_) | Scalar::Uuid(_) => {
+        Scalar::Symbol(_) | Scalar::Text(_) | Scalar::Timestamp(_) | Scalar::Uuid(_) => {
             return Err(type_err(format!(
                 "implicit conversion to SMALLINT from {} requires USING",
                 scalar_kind(s)
@@ -1735,7 +1907,7 @@ fn scalar_to_int(s: &Scalar) -> Result<i32> {
         Scalar::Float(f) => round_checked_int(*f)?,
         Scalar::Numeric(None) => INT_NULL,
         Scalar::Numeric(Some(d)) => checked_int(decimal_to_i64_round(d)?)?,
-        Scalar::Symbol(_) | Scalar::Timestamp(_) | Scalar::Uuid(_) => {
+        Scalar::Symbol(_) | Scalar::Text(_) | Scalar::Timestamp(_) | Scalar::Uuid(_) => {
             return Err(type_err(format!(
                 "implicit conversion to INTEGER from {} requires USING",
                 scalar_kind(s)
@@ -1771,7 +1943,7 @@ fn scalar_to_long(s: &Scalar) -> Result<i64> {
         Scalar::Numeric(None) => LONG_NULL,
         Scalar::Numeric(Some(d)) => checked_long(decimal_to_i64_round(d)?)?,
         Scalar::Timestamp(n) => *n,
-        Scalar::Symbol(_) | Scalar::Uuid(_) => {
+        Scalar::Symbol(_) | Scalar::Text(_) | Scalar::Uuid(_) => {
             return Err(type_err(format!(
                 "implicit conversion to LONG from {} requires USING",
                 scalar_kind(s)
@@ -1823,7 +1995,7 @@ fn scalar_to_real(s: &Scalar) -> Result<f32> {
                 f
             }
         }
-        Scalar::Symbol(_) | Scalar::Timestamp(_) | Scalar::Uuid(_) => {
+        Scalar::Symbol(_) | Scalar::Text(_) | Scalar::Timestamp(_) | Scalar::Uuid(_) => {
             return Err(type_err(format!(
                 "implicit conversion to REAL from {} requires USING",
                 scalar_kind(s)
@@ -1868,7 +2040,7 @@ fn scalar_to_float(s: &Scalar) -> Result<f64> {
         Scalar::Float(f) => *f,
         Scalar::Numeric(None) => FLOAT_NULL,
         Scalar::Numeric(Some(d)) => d.to_f64(),
-        Scalar::Symbol(_) | Scalar::Timestamp(_) | Scalar::Uuid(_) => {
+        Scalar::Symbol(_) | Scalar::Text(_) | Scalar::Timestamp(_) | Scalar::Uuid(_) => {
             return Err(type_err(format!(
                 "implicit conversion to DOUBLE from {} requires USING",
                 scalar_kind(s)
@@ -1889,6 +2061,7 @@ fn scalar_to_timestamp(s: &Scalar) -> Result<i64> {
         | Scalar::Float(_)
         | Scalar::Numeric(_)
         | Scalar::Symbol(_)
+        | Scalar::Text(_)
         | Scalar::Uuid(_) => {
             return Err(type_err(format!(
                 "implicit conversion to TIMESTAMP from {} requires USING",
@@ -1919,6 +2092,7 @@ fn scalar_kind(s: &Scalar) -> &'static str {
         Scalar::Real(_) => "REAL",
         Scalar::Float(_) => "DOUBLE",
         Scalar::Symbol(_) => "SYMBOL",
+        Scalar::Text(_) => "TEXT",
         Scalar::Timestamp(_) => "TIMESTAMP",
         Scalar::Numeric(_) => "NUMERIC",
         Scalar::Uuid(_) => "UUID",
@@ -2307,7 +2481,7 @@ fn rows_in_storage(dir: &Path, schema: &[ColumnDef]) -> Result<usize> {
                 min = 0;
                 continue;
             }
-            if def.is_variable_numeric() {
+            if def.is_var_blob_storage() {
                 // Offsets hold `rows + 1` u64 entries, not `rows ×
                 // width`. Dividing by a fixed width here made ALTER of
                 // an unrelated column fail on any table with a
@@ -2383,6 +2557,7 @@ fn read_symbol_values(path: &Path, rows: usize) -> Result<Vec<u32>> {
         | TypedChunk::Numeric8 { .. }
         | TypedChunk::Numeric16 { .. }
         | TypedChunk::NumericVar { .. }
+        | TypedChunk::TextVar { .. }
         | TypedChunk::Uuid(_) => Err(Error::TypeError("expected symbol-typed read".to_string())),
     }
 }
@@ -3049,11 +3224,58 @@ fn build_partition(
     let mut linked = vec![false; final_schema.len()];
     for (i, (fdef, action)) in final_schema.iter().zip(actions).enumerate() {
         let dst = tmp.join(&fdef.name);
-        if fdef.is_variable_numeric() {
+        if fdef.is_var_blob_storage() {
             // A variable column is a file pair. A `Link` hardlinks both
             // files (and stays delta-shared via the inode); every other
             // action materialises the §8.4 cast result into a fresh
-            // (offsets, blob) pair (task N7).
+            // (offsets, blob) pair (task N7). Text-var columns
+            // (issue #226) support Link and constant Fill here;
+            // rewrites INTO text storage are gated Unsupported.
+            if fdef.is_text_var_column() {
+                match action {
+                    ColAction::Link { old_idx } => {
+                        let src = live_dir.join(&basis_schema[*old_idx].name);
+                        if src.exists() {
+                            link_or_copy(&src, &dst)?;
+                            let src_blob = PathBuf::from(crate::types::var_blob_file_name(
+                                &src.to_string_lossy(),
+                            ));
+                            let dst_blob = PathBuf::from(crate::types::var_blob_file_name(
+                                &dst.to_string_lossy(),
+                            ));
+                            if src_blob.exists() {
+                                link_or_copy(&src_blob, &dst_blob)?;
+                            }
+                            linked[i] = true;
+                        } else {
+                            write_empty_var_pair(&dst, rows0)?;
+                        }
+                    }
+                    ColAction::Fill { default } => {
+                        let value: Option<String> = match default {
+                            None => None,
+                            Some(ColumnDefault::Symbol(s)) => Some(s.clone()),
+                            Some(other) => {
+                                return Err(type_err(format!(
+                                    "default for column {:?} has type {}, expected TEXT",
+                                    fdef.name,
+                                    other.ty().as_str()
+                                )));
+                            }
+                        };
+                        write_filled_text_var_pair(&dst, rows0, value.as_deref())?;
+                    }
+                    _ => {
+                        return Err(Error::Unsupported(format!(
+                            "ALTER rewrite into TEXT/VARCHAR storage for column {:?} \
+                             is not supported yet (only unchanged columns and \
+                             constant-default ADD COLUMN are)",
+                            fdef.name
+                        )));
+                    }
+                }
+                continue;
+            }
             match action {
                 ColAction::Link { old_idx } => {
                     let src = live_dir.join(&basis_schema[*old_idx].name);
@@ -3276,6 +3498,15 @@ fn publish_partition(
     date: Date,
     handle: Option<&TableHandle>,
 ) -> Result<()> {
+    // Writer guard (#264) for the whole per-partition publish:
+    // the build reads the live files, so an append on any handle
+    // either completes before the build reads them or waits until
+    // after the flip + schema writes. (The engine path already
+    // holds commit + publish gate; this guard is what a stale or
+    // replication handle — neither of which takes those — shares
+    // with appends.)
+    let _writer_entry = crate::partition::writer_guard_entry(part_root);
+    let _writer_guard = _writer_entry.mutex.lock();
     let parsed: ParsedSchema = read_schema_file_full(&part_root.join(".schema"))?;
     let table_id = parsed.table_id.unwrap_or(table_id);
     let final_version = spec.final_version();
@@ -3488,6 +3719,34 @@ fn publish_partition(
             if built.linked[i] {
                 continue; // shared inode already carries the delta
             }
+            if fdef.is_text_var_column() {
+                // Delta rows for a constant-fill text column (issue
+                // #226); Link columns were skipped above via the
+                // shared inode, and other rewrites into text were
+                // gated Unsupported at build time.
+                let value: Option<String> = match action {
+                    ColAction::Fill { default } => match default {
+                        None => None,
+                        Some(ColumnDefault::Symbol(s)) => Some(s.clone()),
+                        Some(other) => {
+                            return Err(type_err(format!(
+                                "default for column {:?} has type {}, expected TEXT",
+                                fdef.name,
+                                other.ty().as_str()
+                            )));
+                        }
+                    },
+                    _ => {
+                        return Err(Error::Unsupported(format!(
+                            "ALTER rewrite into TEXT/VARCHAR storage for column {:?} \
+                             is not supported yet",
+                            fdef.name
+                        )));
+                    }
+                };
+                append_text_var_pair(&built.tmp.join(&fdef.name), start, &vec![value; count])?;
+                continue;
+            }
             if fdef.is_variable_numeric() {
                 // Convert the rows appended since the snapshot with
                 // the same cast matrix as the prefix (task N7); a
@@ -3589,7 +3848,7 @@ fn publish_partition(
                 let path = built.tmp.join(&fdef.name);
                 if path.exists() {
                     entries.push(path.clone());
-                    if fdef.is_variable_numeric() {
+                    if fdef.is_var_blob_storage() {
                         let blob = PathBuf::from(crate::types::var_blob_file_name(
                             &path.to_string_lossy(),
                         ));
@@ -3830,6 +4089,11 @@ fn remove_new_generations(snap: &PartitionRollback) -> Result<()> {
 /// Best-effort per step: the first error is returned after all
 /// steps ran.
 fn rollback_partition(snap: &PartitionRollback) -> Result<()> {
+    // Writer guard (#264) across flip-back/removal + new-generation
+    // deletion: no append can be mid-write into the generation
+    // being discarded (or the one being restored) across the flip.
+    let _writer_entry = crate::partition::writer_guard_entry(&snap.part_root);
+    let _writer_guard = _writer_entry.mutex.lock();
     let mut first_err: Option<Error> = None;
     let mut note = |r: Result<()>| {
         if let Err(e) = r {
@@ -3840,11 +4104,7 @@ fn rollback_partition(snap: &PartitionRollback) -> Result<()> {
     };
     note(match &snap.current {
         Some(gen) => flip_current(&snap.part_root, gen),
-        None => {
-            let _ = fs::remove_file(snap.part_root.join(crate::partition::CURRENT_FILE));
-            sync_dir_best_effort(&snap.part_root);
-            Ok(())
-        }
+        None => crate::partition::remove_current(&snap.part_root),
     });
     note(restore_file_bytes(
         &snap.part_root.join(".schema"),
@@ -4265,6 +4525,12 @@ fn publish_and_swap(
     // next recovery cleanup. Captured-at-publish generations
     // only: nothing created during publish is touched.
     for snap in &snaps {
+        // Superseded-generation deletion under the writer guard
+        // (#264): the new handle is already installed, so an append
+        // through it must not be mid-open into a superseded tree
+        // while it is unlinked.
+        let _writer_entry = crate::partition::writer_guard_entry(&snap.part_root);
+        let _writer_guard = _writer_entry.mutex.lock();
         let live = resolve_storage_dir(&snap.part_root);
         for gen in &snap.gens {
             if *gen != live {
@@ -4541,7 +4807,7 @@ fn validate_sorted(engine: &crate::Engine, handle: &TableHandle, col: &ColumnDef
             continue;
         }
         let path = storage.join(&col.name);
-        if !path.exists() || col.is_variable_numeric() {
+        if !path.exists() || col.is_var_blob_storage() {
             continue;
         }
         let width = col.require_fixed_width()? as u64;
@@ -4562,6 +4828,7 @@ fn validate_sorted(engine: &crate::Engine, handle: &TableHandle, col: &ColumnDef
                 | TypedChunk::Numeric8 { .. }
                 | TypedChunk::Numeric16 { .. }
                 | TypedChunk::NumericVar { .. }
+                | TypedChunk::TextVar { .. }
                 | TypedChunk::Uuid(_) => {
                     return Err(Error::Unsupported(format!(
                         "SET SORTED validation is only supported on the designated timestamp column, not {:?}",
@@ -4616,8 +4883,12 @@ fn mem_fill(
         });
     }
     // Fixed-tier numeric fills materialise at the column scale;
-    // the variable tier was handled above.
-    require_materialisable_width(def)?;
+    // the variable tier was handled above. Text-var columns on
+    // in-memory tables fill through the interned mem representation
+    // (issue #226), so they need no fixed width either.
+    if !def.is_text_var_column() {
+        require_materialisable_width(def)?;
+    }
     Ok(match default {
         None => MemColumn::filled(def, n, None),
         Some(d) => {
@@ -7466,6 +7737,227 @@ mod staged_symbol_tests {
             }
             other => panic!("unexpected result: {other:?}"),
         }
+    }
+}
+
+#[cfg(test)]
+mod writer_guard_alter_tests {
+    use super::*;
+    use crate::table::{
+        arm_mid_append_pause_for, mid_append_pause_reached, release_mid_append_pause,
+    };
+    use std::sync::atomic::AtomicBool;
+    use std::time::{Duration, Instant};
+
+    struct ReleaseOnDrop;
+    impl Drop for ReleaseOnDrop {
+        fn drop(&mut self) {
+            release_mid_append_pause();
+        }
+    }
+
+    fn wait_mid_append_parked() {
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while !mid_append_pause_reached() {
+            assert!(Instant::now() < deadline, "mid-append pause never reached");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    fn assert_open<T>(rx: &std::sync::mpsc::Receiver<T>, what: &str) {
+        let deadline = Instant::now() + Duration::from_millis(600);
+        while Instant::now() < deadline {
+            match rx.try_recv() {
+                Ok(_) => {
+                    panic!("{what} completed while append parked mid-append (#264 guard missing)")
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {
+                    std::thread::sleep(Duration::from_millis(5))
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => panic!("{what} thread died"),
+            }
+        }
+    }
+
+    fn direct_table(root: &Path, name: &str) -> crate::Table {
+        let schema = vec![
+            ColumnDef::new("ts", ColumnType::Timestamp).expect("ts"),
+            ColumnDef::new("n", ColumnType::Long).expect("n"),
+        ];
+        crate::table::Table::new(
+            root.to_path_buf(),
+            name.to_string(),
+            schema,
+            Arc::new(std::sync::Mutex::new(
+                crate::SymbolDictionary::open(root).expect("dict"),
+            )),
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicBool::new(true)),
+        )
+    }
+
+    /// Switch #5 (ALTER publish): a direct-handle append (the
+    /// replication/stale-handle shape — it takes neither the commit
+    /// lock nor the publish gate, and its writers cache is NOT the
+    /// one `drop_disk_writers` flushes) is parked mid-append.
+    /// The engine ALTER must block on the writer guard in
+    /// `publish_partition`; after release the ALTER build includes
+    /// the parked row. Pre-fix the ALTER flipped + deleted the old
+    /// generation mid-append and the row was lost.
+    #[test]
+    fn writer_guard_alter_mid_append_no_row_loss() {
+        let _serial = crate::table::writer_guard_test_serial();
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().to_path_buf();
+        let engine = Arc::new(crate::Engine::open(&root).expect("open"));
+        engine
+            .execute("CREATE TABLE wgalt (ts TIMESTAMP, n LONG)")
+            .expect("create");
+        engine
+            .execute(
+                "INSERT INTO wgalt VALUES ('2026-12-11 10:00:00', 1), \
+                 ('2026-12-11 11:00:00', 2)",
+            )
+            .expect("seed");
+        let date = Date::new(2026, 12, 11).expect("date");
+        let mut direct = direct_table(&root, "wgalt");
+        arm_mid_append_pause_for("wgalt");
+        let _release = ReleaseOnDrop;
+        let (tx_append, rx_append) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let r = direct.append(
+                date,
+                crate::types::Batch::new(vec![
+                    ColumnData::Timestamp(vec![3]),
+                    ColumnData::Long(vec![3]),
+                ]),
+            );
+            // Flush before signalling: the ALTER build reads files.
+            let r = r.and_then(|n| direct.flush_buffers().map(|()| n));
+            let _ = tx_append.send(r);
+        });
+        wait_mid_append_parked();
+        let (tx_alter, rx_alter) = std::sync::mpsc::channel();
+        let engine2 = Arc::clone(&engine);
+        std::thread::spawn(move || {
+            let _ = tx_alter.send(engine2.execute("ALTER TABLE wgalt ADD COLUMN m LONG DEFAULT 7"));
+        });
+        assert_open(&rx_alter, "ALTER publisher");
+        release_mid_append_pause();
+        let appended = rx_append
+            .recv_timeout(Duration::from_secs(20))
+            .expect("append wedged (deadlock watchdog)")
+            .expect("parked append");
+        assert_eq!(appended, 1);
+        let altered = rx_alter
+            .recv_timeout(Duration::from_secs(20))
+            .expect("ALTER wedged (deadlock watchdog)")
+            .expect("ALTER must succeed");
+        let _ = altered;
+        // The direct handle bypasses the catalog visible-row
+        // watermark (by design — it simulates a replication append),
+        // so assert on the physical live generation: the parked row
+        // must be in the ALTER-published files.
+        let part_root = root.join("2026.12.11").join("wgalt");
+        let storage = crate::partition::resolve_storage_dir(&part_root);
+        let n_bytes = fs::read(storage.join("n")).expect("live n file");
+        let ns: Vec<i64> = n_bytes
+            .as_chunks::<8>()
+            .0
+            .iter()
+            .map(|c| i64::from_le_bytes(*c))
+            .collect();
+        assert_eq!(ns, vec![1, 2, 3], "parked row must survive ALTER");
+    }
+
+    /// Switch #6 (ALTER rollback): `rollback_partition` flips
+    /// `CURRENT` back and deletes generations the failed publish
+    /// created. Parked mid-append on the restored generation, the
+    /// rollback must block on the writer guard (pre-fix it flipped
+    /// and deleted mid-append). After release the rollback completes,
+    /// the new generation is gone and the parked row is in the
+    /// restored generation.
+    #[test]
+    fn writer_guard_alter_rollback_mid_append() {
+        let _serial = crate::table::writer_guard_test_serial();
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().to_path_buf();
+        let date = Date::new(2026, 12, 11).expect("date");
+        let mut direct = direct_table(&root, "wgroll");
+        direct
+            .append(
+                date,
+                crate::types::Batch::new(vec![
+                    ColumnData::Timestamp(vec![1, 2]),
+                    ColumnData::Long(vec![1, 2]),
+                ]),
+            )
+            .expect("seed");
+        direct.flush_buffers().expect("flush seed");
+        let part_root = root.join("2026.12.11").join("wgroll");
+        let gen1 = part_root.join("gen-000001");
+        fs::create_dir_all(&gen1).expect("gen1");
+        for col in ["ts", "n"] {
+            fs::rename(part_root.join(col), gen1.join(col)).expect("move col");
+        }
+        crate::partition::flip_current(&part_root, "gen-000001").expect("flip1");
+        // Failed-publish generation gen-000002 (copy of gen-000001).
+        let gen2 = part_root.join("gen-000002");
+        fs::create_dir_all(&gen2).expect("gen2");
+        for col in ["ts", "n"] {
+            fs::copy(gen1.join(col), gen2.join(col)).expect("copy col");
+        }
+        let snap = PartitionRollback {
+            part_root: part_root.clone(),
+            live_dir: gen1.clone(),
+            schema: fs::read(part_root.join(".schema")).ok(),
+            attrs: None,
+            deleted_pointer: None,
+            updated_pointer: None,
+            layout: None,
+            current: Some("gen-000001".to_string()),
+            gens: vec![gen1.clone()],
+            gidx: Vec::new(),
+        };
+        arm_mid_append_pause_for("wgroll");
+        let _release = ReleaseOnDrop;
+        let (tx_append, rx_append) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let r = direct.append(
+                date,
+                crate::types::Batch::new(vec![
+                    ColumnData::Timestamp(vec![3]),
+                    ColumnData::Long(vec![3]),
+                ]),
+            );
+            let r = r.and_then(|n| direct.flush_buffers().map(|()| n));
+            let _ = tx_append.send(r);
+        });
+        wait_mid_append_parked();
+        let (tx_rb, rx_rb) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx_rb.send(rollback_partition(&snap));
+        });
+        assert_open(&rx_rb, "ALTER rollback");
+        release_mid_append_pause();
+        let appended = rx_append
+            .recv_timeout(Duration::from_secs(15))
+            .expect("append wedged (deadlock watchdog)")
+            .expect("parked append");
+        assert_eq!(appended, 1);
+        rx_rb
+            .recv_timeout(Duration::from_secs(15))
+            .expect("rollback wedged (deadlock watchdog)")
+            .expect("rollback");
+        assert!(!gen2.exists(), "failed-publish generation deleted");
+        let ts_bytes = fs::read(gen1.join("ts")).expect("restored ts");
+        let vals: Vec<i64> = ts_bytes
+            .as_chunks::<8>()
+            .0
+            .iter()
+            .map(|c| i64::from_le_bytes(*c))
+            .collect();
+        assert_eq!(vals, vec![1, 2, 3]);
     }
 }
 

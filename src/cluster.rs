@@ -35,7 +35,7 @@ use rayon::prelude::*;
 
 use crate::attributes::{self, PartedIndex};
 use crate::error::{Error, Result};
-use crate::partition::{generation_name, is_generation_name, resolve_storage_dir, CURRENT_FILE};
+use crate::partition::{generation_name, is_generation_name, resolve_storage_dir};
 use crate::types::{ColumnDef, ColumnType, Date, SYMBOL_NULL};
 
 /// Serializes generation-flipping seal publishes with snapshot file
@@ -460,7 +460,25 @@ pub(crate) fn write_permuted_var_column(
                     blob.len()
                 ))
             })?;
-            out_blob.extend_from_slice(chunk);
+            // Round 2 (#226): a text dictionary-reference record
+            // cannot survive permutation (absolute blob targets), so
+            // seal/cluster expands it to its literal target span.
+            if def.is_text_var_column() {
+                if let Some((target, len)) = crate::types::text_var_ref_parts(chunk) {
+                    let t = target as usize;
+                    let lit = blob.get(t..t + 1 + len as usize).ok_or_else(|| {
+                        Error::CorruptColumnFile(format!(
+                            "{}: text-var reference target {t} out of blob",
+                            offsets_path.display()
+                        ))
+                    })?;
+                    out_blob.extend_from_slice(lit);
+                } else {
+                    out_blob.extend_from_slice(chunk);
+                }
+            } else {
+                out_blob.extend_from_slice(chunk);
+            }
         }
         out_offsets.extend_from_slice(&(out_blob.len() as u64).to_le_bytes());
     }
@@ -628,20 +646,11 @@ fn fsync_dir(dir: &Path) -> Result<()> {
 }
 
 fn atomic_write_current(root: &Path, generation: &str) -> Result<()> {
-    let tmp = root.join("CURRENT.tmp");
-    {
-        let mut f = std::fs::File::create(&tmp)?;
-        f.write_all(generation.as_bytes())?;
-        f.write_all(b"\n")?;
-        f.sync_all()?;
-    }
-    // F3: certify the generation's bytes in its checksum sidecar
-    // before the flip publishes it (best-effort; checkpoints
-    // rewrite every sidecar).
-    crate::partition::write_generation_checksums_best_effort(root, generation);
-    std::fs::rename(&tmp, root.join(CURRENT_FILE))?;
-    fsync_dir(root)?;
-    Ok(())
+    // Single `CURRENT` mutation helper (#264): delegates to
+    // `partition::flip_current`, which takes the per-partition
+    // writer guard, certifies checksums (F3), renames, fsyncs and
+    // bumps the guard epoch — identical on-disk discipline.
+    crate::partition::flip_current(root, generation)
 }
 
 /// Next generation number for a partition root (1 for a first seal).
@@ -736,6 +745,15 @@ pub fn seal_partition_dir(
     // lock across the whole operation, so this adds no new contention
     // for the INSERT path.
     let _seal_pub = seal_publish_guard();
+    // Writer guard (#264) BEFORE reading the live files: an append
+    // to this partition (any handle, replication included) either
+    // completes before the seal reads its input or waits until the
+    // flip + superseded deletion below are done — no acked row can
+    // land in the generation this seal supersedes. Held across the
+    // whole build (the seal_publish guard already serializes this
+    // path against standalone INSERTs).
+    let _writer_entry = crate::partition::writer_guard_entry(root);
+    let _writer_guard = _writer_entry.mutex.lock();
     let cluster_def = schema
         .iter()
         .find(|c| c.name == cluster_col)
@@ -896,7 +914,7 @@ pub fn seal_partition_dir(
         let patch = updated
             .as_deref()
             .and_then(|s| s.patches.iter().find(|p| p.name == def.name));
-        if def.is_variable_numeric() {
+        if def.is_var_blob_storage() {
             write_permuted_var_column(
                 &source_storage,
                 def,
@@ -1198,7 +1216,7 @@ pub(crate) fn build_sealed_generation(
         let patch = updated
             .as_deref()
             .and_then(|s| s.patches.iter().find(|p| p.name == def.name));
-        if def.is_variable_numeric() {
+        if def.is_var_blob_storage() {
             write_permuted_var_column(
                 &read_dir,
                 def,
@@ -1293,7 +1311,7 @@ pub(crate) fn merge_tail_into(
 ) -> Result<()> {
     use std::io::{Read, Seek, SeekFrom, Write};
     for def in schema {
-        if def.is_variable_numeric() {
+        if def.is_var_blob_storage() {
             merge_tail_var_into(source_storage, tmp_dir, def, from_row, to_row)?;
             continue;
         }
@@ -1463,7 +1481,7 @@ fn validate_sealed_generation(
                 path.display()
             ))
         })?;
-        let rows = if def.is_variable_numeric() {
+        let rows = if def.is_var_blob_storage() {
             let blob_path =
                 PathBuf::from(crate::types::var_blob_file_name(&path.to_string_lossy()));
             if !blob_path.is_file() {
@@ -1553,6 +1571,11 @@ pub(crate) fn publish_built_generation(
     tail: Option<(usize, usize)>,
     honor_fault: bool,
 ) -> Result<SealOutcome> {
+    // Writer guard (#264) before the tail merge + flip + superseded
+    // deletion: appends on any handle either landed before the
+    // merge (and are merged) or wait for the publish to finish.
+    let _writer_entry = crate::partition::writer_guard_entry(root);
+    let _writer_guard = _writer_entry.mutex.lock();
     let ts_def = schema.iter().find(|c| c.is_timestamp_column());
     // Invalidate `.attrs` before the flip (see seal_partition_dir).
     {

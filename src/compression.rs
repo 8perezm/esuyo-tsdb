@@ -200,7 +200,7 @@ fn encode_source_columns(
     suite.validate()?;
     let mut out = Vec::with_capacity(schema.len());
     for def in schema {
-        if def.is_variable_numeric() {
+        if def.is_var_blob_storage() {
             out.push(EncodedColumn::Raw);
             std::thread::yield_now();
             continue;
@@ -287,7 +287,7 @@ fn materialize_patched_dir(
         .collect();
     for def in schema {
         let patch = state.patches.iter().find(|p| p.name == def.name);
-        if def.is_variable_numeric() {
+        if def.is_var_blob_storage() {
             crate::cluster::write_permuted_var_column(
                 storage,
                 def,
@@ -358,7 +358,7 @@ pub(crate) fn compress_raw_directory(
     let manifest = build_manifest(rows, schema, &encoded, suite)?;
     let crc = codec_crc_of(&manifest, &encoded);
     for (idx, def) in schema.iter().enumerate() {
-        if def.is_variable_numeric() {
+        if def.is_var_blob_storage() {
             continue;
         }
         match &encoded[idx] {
@@ -505,6 +505,17 @@ fn revalidate_before_publish(
     if crate::partition::current_layout_desc(root)? != *prev_layout {
         return Err(changed("layout descriptor changed"));
     }
+    // Row-count fence (#264): an append that landed during the
+    // lock-free encode (possible on the replication path, which
+    // does not take the publish/commit lock) is in the live files
+    // but not in this build — publishing would silently drop it
+    // when the superseded generation is deleted. The caller holds
+    // the writer guard here, so the count is stable; discard and
+    // let the caller retry against the new row count.
+    let live_rows = crate::partition::live_partition_rows(root, schema) as u64;
+    if live_rows != rows {
+        return Err(changed("rows changed during compression"));
+    }
     if crate::partition::load_deleted_state(root, rows)?.is_some() {
         return Err(changed("live tombstone published"));
     }
@@ -618,7 +629,7 @@ pub fn compress_partition_dir(
         fault_checkpoint(1)?;
 
         for (idx, def) in schema.iter().enumerate() {
-            if def.is_variable_numeric() {
+            if def.is_var_blob_storage() {
                 write_raw_copy(&source_dir.join(&def.name), &staging.join(&def.name))?;
                 let blob_src = PathBuf::from(crate::types::var_blob_file_name(
                     &source_dir.join(&def.name).to_string_lossy(),
@@ -651,6 +662,15 @@ pub fn compress_partition_dir(
         // so snapshot pinning cannot interleave with the flip. Encoding
         // above ran lock-free.
         let _publish_guard = opts.publish_lock.as_ref().map(|lock| lock.lock());
+        // Writer guard (#264) BEFORE revalidation, held through
+        // rename+flip+superseded deletion: a replication append that
+        // does not take the publish (commit) lock either landed
+        // before this point (revalidation sees its rows and discards
+        // this build) or waits until the publish is complete and
+        // reopens on the new generation. Encoding above stays
+        // lock-free.
+        let _writer_entry = crate::partition::writer_guard_entry(root);
+        let _writer_guard = _writer_entry.mutex.lock();
         // Revalidate under the publish lock: a SEAL/DELETE/ALTER that
         // landed while encoding ran lock-free must discard this build,
         // never be overwritten by the flip below.
@@ -746,7 +766,7 @@ pub(crate) fn materialize_decoded_generation(
     fs::create_dir_all(dst)?;
     let plan = CompressionPlan::load(src_storage, schema)?;
     for (idx, def) in schema.iter().enumerate() {
-        if def.is_variable_numeric() {
+        if def.is_var_blob_storage() {
             write_raw_copy(&src_storage.join(&def.name), &dst.join(&def.name))?;
             let blob_src = PathBuf::from(crate::types::var_blob_file_name(
                 &src_storage.join(&def.name).to_string_lossy(),

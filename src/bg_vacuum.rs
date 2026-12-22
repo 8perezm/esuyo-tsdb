@@ -919,7 +919,7 @@ fn publish(
     // Publish guards released above: the deferred superseded
     // unlink sweep (old generation + decoded mirror) runs here,
     // never under the writers guard INSERTs queue behind.
-    crate::vacuum::run_superseded_cleanup(&outcome.superseded_cleanup);
+    crate::vacuum::run_superseded_cleanup(&job.root, &outcome.superseded_cleanup);
     outcome.superseded_cleanup.clear();
     Ok(outcome)
 }

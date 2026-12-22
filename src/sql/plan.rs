@@ -735,6 +735,12 @@ pub enum JoinType {
     /// timestamp among rows with equal join keys; NULL-extended when
     /// there is none.
     Asof,
+    /// `SPLICE JOIN` (full as-of join): every row of both sides,
+    /// each paired with the latest preceding row (greatest timestamp
+    /// `<=` its own, among equal join keys) of the other side;
+    /// NULL-extended when there is none. A pair generated from both
+    /// directions is emitted once.
+    Splice,
     /// `WINDOW JOIN`: per left row, aggregates over the right rows in
     /// a time window around the left row (plus optionally the single
     /// prevailing row before the window). Executed by a dedicated
@@ -3109,6 +3115,12 @@ fn plan_create(
     let cluster_by = super::ts_syntax::lock_cursor(ts).pop_cluster_by();
     if let Some(col) = &cluster_by {
         match schema.iter().find(|c| &c.name == col) {
+            Some(def) if def.is_text_var_column() => {
+                return Err(Error::Unsupported(format!(
+                    "CLUSTER BY column {col:?} is declared TEXT/VARCHAR: clustering \
+                     requires an interned SYMBOL column (issue #226)"
+                )))
+            }
             Some(def) if def.ty == ColumnType::Symbol => {}
             Some(def) => {
                 return Err(Error::ColumnTypeMismatch {
@@ -5728,6 +5740,23 @@ fn plan_alter_actions(
                         "cannot retype clustered column {col_name:?} away from SYMBOL"
                     )));
                 }
+                if cluster_id == Some(id)
+                    && new_ty == ColumnType::Symbol
+                    && matches!(
+                        crate::types::decode_symbol_typmod(new_typmod),
+                        crate::types::DeclaredSymbolType::Text
+                            | crate::types::DeclaredSymbolType::Varchar(_)
+                            | crate::types::DeclaredSymbolType::Bpchar(_)
+                            | crate::types::DeclaredSymbolType::Json
+                            | crate::types::DeclaredSymbolType::Jsonb
+                            | crate::types::DeclaredSymbolType::Name
+                    )
+                {
+                    return Err(Error::DependentColumn(format!(
+                        "cannot retype clustered column {col_name:?} to TEXT/VARCHAR \
+                         (issue #226): drop the clustering first"
+                    )));
+                }
                 let using_sql = match &using {
                     Some(expr) => {
                         let planned = validate_alter_using(engine, &working, expr)?;
@@ -5897,6 +5926,12 @@ fn plan_alter_actions(
                 let (id, ty, col_name) =
                     (working[idx].id, working[idx].ty, working[idx].name.clone());
                 if on {
+                    if working[idx].is_text_var_column() {
+                        return Err(Error::Unsupported(format!(
+                            "SET CLUSTERED requires an interned SYMBOL column, \
+                             {col_name:?} is TEXT/VARCHAR (issue #226)"
+                        )));
+                    }
                     if ty != ColumnType::Symbol {
                         return Err(Error::InvalidName(format!(
                             "SET CLUSTERED requires a symbol column, {col_name:?} is {ty:?}"
@@ -5952,6 +5987,13 @@ fn plan_alter_actions(
                 let idx = resolve_working(&working, &name)?;
                 let (id, ty, col_name) =
                     (working[idx].id, working[idx].ty, working[idx].name.clone());
+                if working[idx].is_text_var_column() {
+                    return Err(Error::Unsupported(format!(
+                        "{} GROUPED requires an interned SYMBOL column, \
+                         {col_name:?} is TEXT/VARCHAR (issue #226)",
+                        if on { "SET" } else { "DROP" }
+                    )));
+                }
                 if ty != ColumnType::Symbol {
                     return Err(Error::InvalidName(format!(
                         "{} GROUPED requires a symbol column, {col_name:?} is {ty:?}",
@@ -11160,6 +11202,9 @@ fn plan_table_with_joins(
                 Some(super::ts_syntax::AsOfOrWindowSpec::Asof(spec)) => {
                     tolerance_ns = spec.tolerance_ns;
                     strict = spec.strict;
+                    if spec.splice {
+                        join_type = JoinType::Splice;
+                    }
                 }
                 Some(super::ts_syntax::AsOfOrWindowSpec::Window(spec)) => {
                     join_type = JoinType::Window;
@@ -11198,6 +11243,54 @@ fn plan_table_with_joins(
                 if join_type == JoinType::Cross {
                     return unsupported("CROSS JOIN ... ON");
                 }
+                // Bare-column key form `ON (sym)`: the reference
+                // dialect reads a lone bare column that exists on
+                // both sides as the equality of the two same-named
+                // columns. Only for ASOF/SPLICE joins; anything else
+                // keeps the normal resolution (ambiguous gives the
+                // usual error).
+                let bare_key: Option<Expr> =
+                    if matches!(join_type, JoinType::Asof | JoinType::Splice) {
+                        if let AstExpr::Identifier(id) = expr_ast {
+                            let col_name = norm_ident(id);
+                            let lpos = cols
+                                .iter()
+                                .position(|c| combined_name_matches(c, &col_name));
+                            let rpos = right_cols
+                                .iter()
+                                .position(|c| combined_name_matches(c, &col_name));
+                            match (lpos, rpos) {
+                                (Some(li), Some(ri)) => {
+                                    if !comparable(cols[li].ty, right_cols[ri].ty) {
+                                        return type_error(format!(
+                                            "ASOF/SPLICE JOIN bare key column {col_name:?} \
+                                             has incompatible types ({} vs {})",
+                                            cols[li].ty, right_cols[ri].ty
+                                        ));
+                                    }
+                                    Some(Expr::Binary {
+                                        op: BinaryOp::Eq,
+                                        left: Box::new(Expr::Column {
+                                            idx: li,
+                                            name: cols[li].name.clone(),
+                                            ty: cols[li].ty,
+                                        }),
+                                        right: Box::new(Expr::Column {
+                                            idx: cols.len() + ri,
+                                            name: right_cols[ri].name.clone(),
+                                            ty: right_cols[ri].ty,
+                                        }),
+                                        ty: SqlType::Bool,
+                                    })
+                                }
+                                _ => None,
+                            }
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    };
                 let mut temp: Vec<CombinedColumn> = cols.clone();
                 temp.extend(right_cols.iter().cloned());
                 let mut dummy_aggs: Vec<AggregateDef> = Vec::new();
@@ -11215,7 +11308,10 @@ fn plan_table_with_joins(
                     in_agg_arg: false,
                     named_windows: &[],
                 };
-                let planned = planner.plan(expr_ast, false)?;
+                let planned = match bare_key {
+                    Some(p) => p,
+                    None => planner.plan(expr_ast, false)?,
+                };
                 match planned.ty() {
                     SqlType::Bool | SqlType::Null => {}
                     other => {
@@ -11277,6 +11373,9 @@ fn plan_table_with_joins(
         }
         if join_type == JoinType::Asof && !using.is_empty() {
             return unsupported("ASOF JOIN ... USING");
+        }
+        if join_type == JoinType::Splice && !using.is_empty() {
+            return unsupported("SPLICE JOIN ... USING (use ON (<left key> = <right key>, ...))");
         }
         let mut window_plan: Option<WindowJoinPlan> = None;
         if join_type == JoinType::Window {

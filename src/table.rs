@@ -40,6 +40,16 @@ pub(crate) struct PartitionWriter {
     var_blob_paths: Vec<Option<PathBuf>>,
     /// Current blob byte length per column (= last committed offset).
     var_blob_lens: Vec<u64>,
+    /// Per-column flag: declared TEXT/VARCHAR/... var-storage column
+    /// (issue #226) whose `SymbolStr` batch writes as tagged blob
+    /// records instead of being interned to dictionary indexes.
+    text_var: Vec<bool>,
+    /// Per-column local dictionary (round 2, issue #226): string bytes
+    /// -> blob offset of the first-occurrence literal, for text-var
+    /// columns (`Some` only there). Seeded at writer open from the
+    /// existing blob; repeats write reference records while under
+    /// `TEXT_DICT_THRESHOLD`, literals only past it.
+    text_dicts: Vec<Option<crate::types::TextLocalDict>>,
     /// On-disk path per column (schema order), for the sync-recording
     /// test hook.
     paths: Vec<PathBuf>,
@@ -75,6 +85,16 @@ pub(crate) struct PartitionWriter {
     /// path drops a stale-epoch writer instead of appending into the
     /// mover's source copy.
     tier_epoch: u64,
+    /// Shared per-partition writer guard entry (#264): appends lock
+    /// `writer_guard.mutex` (innermost, after `writers`) across
+    /// open+write, so no generation switch can land mid-append on
+    /// any handle.
+    writer_guard: Arc<crate::partition::WriterGuardEntry>,
+    /// `writer_guard.epoch` recorded when this writer started
+    /// opening: a flip/removal bumps it, and the append path drops
+    /// a cached writer whose recorded epoch no longer matches
+    /// instead of writing into the superseded generation.
+    gen_epoch: u64,
 }
 
 impl PartitionWriter {
@@ -106,7 +126,61 @@ impl PartitionWriter {
                 }
                 None => &columns[idx],
             };
-            if let ColumnData::NumericVar(values) = data {
+            if self.text_var.get(idx).copied().unwrap_or(false) {
+                // Declared TEXT/VARCHAR/... (issue #226): tagged
+                // offsets+blob records, never interned. NULL is the
+                // zero-length span; the empty string is the tag byte.
+                let ColumnData::SymbolStr(values) = data else {
+                    return Err(Error::CorruptColumnFile(
+                        "text-var column reached the writer without string values".into(),
+                    ));
+                };
+                let blob = self
+                    .var_blobs
+                    .get_mut(idx)
+                    .and_then(|b| b.as_mut())
+                    .ok_or_else(|| {
+                        Error::CorruptColumnFile("missing text-var blob writer".into())
+                    })?;
+                let mut dict = self.text_dicts.get_mut(idx).and_then(|d| d.as_mut());
+                let mut cur = self.var_blob_lens[idx];
+                let mut off_buf = Vec::with_capacity(values.len().saturating_mul(8));
+                let mut record: Vec<u8> = Vec::new();
+                for value in values {
+                    if let Some(s) = value {
+                        record.clear();
+                        // Round 2 local dictionary (#226): a repeat of
+                        // a registered value writes a 9-byte reference
+                        // to its first-occurrence literal; a new value
+                        // writes the literal and registers it, until
+                        // the threshold — past it, literals only and
+                        // no probing (round-1 high-cardinality speed).
+                        let located = match &dict {
+                            Some(d) if !d.is_full() => d.get(s.as_bytes()),
+                            _ => None,
+                        };
+                        if let Some((target, len)) = located {
+                            crate::types::text_var_encode_ref(target, len, &mut record);
+                        } else {
+                            let target = cur as u32;
+                            crate::types::text_var_encode(Some(s), &mut record);
+                            if let Some(d) = dict.as_deref_mut() {
+                                d.insert(s.as_bytes(), target);
+                            }
+                        }
+                        #[cfg(any(test, feature = "fault-inject"))]
+                        column_write_fault_check()?;
+                        blob.write_all(&record)?;
+                        cur += record.len() as u64;
+                    }
+                    off_buf.extend_from_slice(&cur.to_le_bytes());
+                }
+                #[cfg(any(test, feature = "fault-inject"))]
+                column_write_fault_check()?;
+                self.columns[idx].write_all(&off_buf)?;
+                offsets_growth[idx] = values.len() as u64 * 8;
+                new_blob_lens[idx] = Some(cur);
+            } else if let ColumnData::NumericVar(values) = data {
                 let blob = self
                     .var_blobs
                     .get_mut(idx)
@@ -497,6 +571,149 @@ fn append_pause_checkpoint(table: &str) {
 #[cfg(not(any(test, feature = "fault-inject")))]
 fn append_pause_checkpoint(_table: &str) {}
 
+// Test-only one-shot pause INSIDE `append_inner` AFTER the writer
+// is acquired (cached or freshly opened) and BEFORE `write_batch`,
+// with the writers lock and the per-partition writer guard (#264)
+// held — the exact window of the reviewer's
+// `review_flip_mid_append_loses_rows` (#264): a generation switch
+// publisher must block on the guard until this append completes.
+#[cfg(any(test, feature = "fault-inject"))]
+static MID_APPEND_PAUSE_ARMED: AtomicBool = AtomicBool::new(false);
+#[cfg(any(test, feature = "fault-inject"))]
+static MID_APPEND_PAUSE_REACHED: AtomicBool = AtomicBool::new(false);
+#[cfg(any(test, feature = "fault-inject"))]
+static MID_APPEND_PAUSE_RELEASE: AtomicBool = AtomicBool::new(false);
+#[cfg(any(test, feature = "fault-inject"))]
+static MID_APPEND_PAUSE_TABLE: Mutex<Option<String>> = Mutex::new(None);
+
+/// Arm the one-shot mid-append pause for `table`.
+#[cfg(any(test, feature = "fault-inject"))]
+#[allow(dead_code)]
+pub fn arm_mid_append_pause_for(table: &str) {
+    MID_APPEND_PAUSE_RELEASE.store(false, Ordering::SeqCst);
+    MID_APPEND_PAUSE_REACHED.store(false, Ordering::SeqCst);
+    *crate::lock(&MID_APPEND_PAUSE_TABLE) = Some(table.to_string());
+    MID_APPEND_PAUSE_ARMED.store(true, Ordering::SeqCst);
+}
+
+#[cfg(any(test, feature = "fault-inject"))]
+#[allow(dead_code)]
+pub fn mid_append_pause_reached() -> bool {
+    MID_APPEND_PAUSE_REACHED.load(Ordering::SeqCst)
+}
+
+#[cfg(any(test, feature = "fault-inject"))]
+#[allow(dead_code)]
+pub fn release_mid_append_pause() {
+    MID_APPEND_PAUSE_RELEASE.store(true, Ordering::SeqCst);
+}
+
+#[cfg(any(test, feature = "fault-inject"))]
+fn mid_append_pause_checkpoint(table: &str) {
+    if !MID_APPEND_PAUSE_ARMED.load(Ordering::SeqCst) {
+        return;
+    }
+    {
+        let armed_for = crate::lock(&MID_APPEND_PAUSE_TABLE);
+        if armed_for.as_deref() != Some(table) {
+            return;
+        }
+    }
+    if !MID_APPEND_PAUSE_ARMED.swap(false, Ordering::SeqCst) {
+        return;
+    }
+    MID_APPEND_PAUSE_REACHED.store(true, Ordering::SeqCst);
+    let started = std::time::Instant::now();
+    while !MID_APPEND_PAUSE_RELEASE.load(Ordering::SeqCst) {
+        if started.elapsed() > std::time::Duration::from_secs(60) {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    MID_APPEND_PAUSE_REACHED.store(false, Ordering::SeqCst);
+}
+
+#[cfg(not(any(test, feature = "fault-inject")))]
+fn mid_append_pause_checkpoint(_table: &str) {}
+
+/// Serializes every test that arms the process-global mid-append
+/// pause (one table slot): parallel tests would overwrite each
+/// other's armed table name and un-park the wrong append.
+#[cfg(test)]
+pub(crate) static WRITER_GUARD_TEST_SERIAL: Mutex<()> = Mutex::new(());
+
+/// Lock [`WRITER_GUARD_TEST_SERIAL`] (poison-tolerant via
+/// [`crate::lock`]).
+#[cfg(test)]
+pub(crate) fn writer_guard_test_serial() -> std::sync::MutexGuard<'static, ()> {
+    crate::lock(&WRITER_GUARD_TEST_SERIAL)
+}
+
+// Test-only one-shot pause INSIDE `open_writer`, after the storage
+// directory resolution and torn-append recovery but before the
+// column-file opens, so a test can flip `CURRENT` to a successor
+// generation (and delete the superseded one) exactly in the
+// resolve->open window of a writer open. Table-scoped, one-shot,
+// 60 s safety timeout, mirroring the append pause above.
+#[cfg(any(test, feature = "fault-inject"))]
+static OPEN_WRITER_PAUSE_ARMED: AtomicBool = AtomicBool::new(false);
+#[cfg(any(test, feature = "fault-inject"))]
+static OPEN_WRITER_PAUSE_REACHED: AtomicBool = AtomicBool::new(false);
+#[cfg(any(test, feature = "fault-inject"))]
+static OPEN_WRITER_PAUSE_RELEASE: AtomicBool = AtomicBool::new(false);
+#[cfg(any(test, feature = "fault-inject"))]
+static OPEN_WRITER_PAUSE_TABLE: Mutex<Option<String>> = Mutex::new(None);
+
+/// Arm the one-shot open-writer pause for `table`.
+#[cfg(any(test, feature = "fault-inject"))]
+#[allow(dead_code)]
+pub fn arm_open_writer_pause_for(table: &str) {
+    OPEN_WRITER_PAUSE_RELEASE.store(false, Ordering::SeqCst);
+    OPEN_WRITER_PAUSE_REACHED.store(false, Ordering::SeqCst);
+    *crate::lock(&OPEN_WRITER_PAUSE_TABLE) = Some(table.to_string());
+    OPEN_WRITER_PAUSE_ARMED.store(true, Ordering::SeqCst);
+}
+
+#[cfg(any(test, feature = "fault-inject"))]
+#[allow(dead_code)]
+pub fn open_writer_pause_reached() -> bool {
+    OPEN_WRITER_PAUSE_REACHED.load(Ordering::SeqCst)
+}
+
+#[cfg(any(test, feature = "fault-inject"))]
+#[allow(dead_code)]
+pub fn release_open_writer_pause() {
+    OPEN_WRITER_PAUSE_RELEASE.store(true, Ordering::SeqCst);
+}
+
+#[cfg(any(test, feature = "fault-inject"))]
+fn open_writer_pause_checkpoint(table: &str) {
+    if !OPEN_WRITER_PAUSE_ARMED.load(Ordering::SeqCst) {
+        return;
+    }
+    {
+        let armed_for = crate::lock(&OPEN_WRITER_PAUSE_TABLE);
+        if armed_for.as_deref() != Some(table) {
+            return;
+        }
+    }
+    if !OPEN_WRITER_PAUSE_ARMED.swap(false, Ordering::SeqCst) {
+        return;
+    }
+    OPEN_WRITER_PAUSE_REACHED.store(true, Ordering::SeqCst);
+    let started = std::time::Instant::now();
+    while !OPEN_WRITER_PAUSE_RELEASE.load(Ordering::SeqCst) {
+        if started.elapsed() > std::time::Duration::from_secs(60) {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    OPEN_WRITER_PAUSE_REACHED.store(false, Ordering::SeqCst);
+}
+
+#[cfg(not(any(test, feature = "fault-inject")))]
+fn open_writer_pause_checkpoint(_table: &str) {}
+
 #[cfg(any(test, feature = "fault-inject"))]
 static LAYOUT_PAUSE_ARMED: AtomicBool = AtomicBool::new(false);
 #[cfg(any(test, feature = "fault-inject"))]
@@ -874,6 +1091,40 @@ impl crate::tiering::FlushHook for WriterFlushHook {
 
     fn alive(&self) -> bool {
         self.writers.strong_count() > 0
+    }
+}
+
+/// `sync_dir` with the directory named on failure (a bare
+/// "No such file or directory" from a vanished generation directory
+/// must name the exact path; preserves the io kind).
+fn sync_dir_named(dir: &Path) -> Result<()> {
+    match crate::partition::sync_dir(dir) {
+        Err(Error::Io(io)) => Err(crate::error::io_path(io, dir)),
+        other => other,
+    }
+}
+
+/// Name the partition, the generation a writer open resolved, the
+/// generation `CURRENT` names now, and the live storage path on a
+/// vanished-file failure from [`Table::open_writer`], so the error
+/// identifies the exact file/generation instead of a bare ENOENT.
+/// Non-NotFound errors pass through unchanged.
+fn open_writer_context(e: Error, path: &Path, gen_before: &str, gen_now: &str) -> Error {
+    match e {
+        Error::Io(io) if io.kind() == std::io::ErrorKind::NotFound => Error::Io(
+            std::io::Error::new(
+                io.kind(),
+                format!(
+                    "open writer for partition {} (resolved generation {}, CURRENT now {}, live storage {}): {}",
+                    path.display(),
+                    gen_before,
+                    gen_now,
+                    resolve_storage_dir(path).display(),
+                    io
+                ),
+            ),
+        ),
+        other => other,
     }
 }
 
@@ -1336,8 +1587,16 @@ impl Table {
     /// already ran, so interning cannot fail on invalid symbol text.
     fn materialize(&self, columns: Vec<ColumnData>) -> Result<Vec<ColumnData>> {
         let mut out = Vec::with_capacity(columns.len());
-        for column in columns {
+        for (idx, column) in columns.into_iter().enumerate() {
             match column {
+                ColumnData::SymbolStr(values)
+                    if self.schema.get(idx).is_some_and(|d| d.is_text_var_column()) =>
+                {
+                    // Declared TEXT/VARCHAR/... (issue #226): written
+                    // as per-partition offsets+blob by the writer;
+                    // the global dictionary is never touched.
+                    out.push(ColumnData::SymbolStr(values));
+                }
                 ColumnData::SymbolStr(values) => {
                     let indexes = self.intern_symbol_column(&values)?;
                     out.push(ColumnData::Symbol(indexes));
@@ -1359,8 +1618,15 @@ impl Table {
     /// [`Table::validate_batch`] already ran.
     fn materialize_borrowed(&self, columns: &[ColumnData]) -> Result<Vec<Option<Vec<u32>>>> {
         let mut out = Vec::with_capacity(columns.len());
-        for column in columns {
+        for (idx, column) in columns.iter().enumerate() {
             match column {
+                ColumnData::SymbolStr(values)
+                    if self.schema.get(idx).is_some_and(|d| d.is_text_var_column()) =>
+                {
+                    // Text-var: no override; the writer encodes the
+                    // borrowed strings directly (issue #226).
+                    out.push(None);
+                }
                 ColumnData::SymbolStr(values) => {
                     out.push(Some(self.intern_symbol_column(values)?));
                 }
@@ -1466,7 +1732,92 @@ impl Table {
     /// Open (creating if needed) the buffered writers for one partition.
     /// Writes `.schema` on first creation; errors if an existing `.schema`
     /// disagrees with this table's schema.
+    ///
+    /// Generation-switch re-resolution: the attempt resolves the
+    /// storage directory from `CURRENT` once. A publish (SEAL /
+    /// VACUUM / COMPRESS / ALTER) that flips `CURRENT` and deletes
+    /// the superseded generation between that resolution and the
+    /// column-file opens would otherwise surface as a bare ENOENT —
+    /// or worse, hand back a writer appending into a deleted
+    /// generation. Since #264 every production caller holds the
+    /// per-partition writer guard across the open (`append_inner`,
+    /// `ensure_partition_writer`), and every flip takes the same
+    /// guard, so the generation cannot move mid-open there; this
+    /// bounded re-resolve is retained only for direct unguarded
+    /// callers (tests, offline tools): a NotFound after the
+    /// generation moved, or a completed open whose generation
+    /// moved under it, drops any partial writer and reopens on the
+    /// live generation (bounded; a generation that keeps moving is
+    /// a loud error naming the path and both generations, never a
+    /// swallowed ENOENT).
     fn open_writer(&self, path: &PathBuf) -> Result<PartitionWriter> {
+        let mut last: Option<Error> = None;
+        let mut last_gen_before = String::new();
+        for attempt in 0..3 {
+            let _ = attempt;
+            let gen_before = crate::partition::live_generation_name(path);
+            last_gen_before.clone_from(&gen_before);
+            match self.open_writer_once(path) {
+                Ok(writer) => {
+                    let gen_now = crate::partition::live_generation_name(path);
+                    if gen_now == gen_before {
+                        return Ok(writer);
+                    }
+                    #[cfg(feature = "fault-inject")]
+                    eprintln!(
+                        "[eno120-open] generation switched during writer open for {:?} partition {}: resolved {} at open, CURRENT now {}; reopening (attempt {})",
+                        self.name,
+                        path.display(),
+                        gen_before,
+                        gen_now,
+                        attempt
+                    );
+                    drop(writer);
+                    last = Some(Error::Io(std::io::Error::other(format!(
+                        "partition {} generation switched during writer open (resolved {}, CURRENT now {})",
+                        path.display(),
+                        gen_before,
+                        gen_now
+                    ))));
+                }
+                Err(e) => {
+                    let gen_now = crate::partition::live_generation_name(path);
+                    let not_found =
+                        matches!(&e, Error::Io(io) if io.kind() == std::io::ErrorKind::NotFound);
+                    if gen_now != gen_before && not_found {
+                        #[cfg(feature = "fault-inject")]
+                        eprintln!(
+                            "[eno120-open] writer open hit NotFound after generation switch for {:?} partition {}: resolved {} at open, CURRENT now {}; reopening (attempt {}): {}",
+                            self.name,
+                            path.display(),
+                            gen_before,
+                            gen_now,
+                            attempt,
+                            e
+                        );
+                        last = Some(e);
+                        continue;
+                    }
+                    return Err(open_writer_context(e, path, &gen_before, &gen_now));
+                }
+            }
+        }
+        let gen_now = crate::partition::live_generation_name(path);
+        Err(open_writer_context(
+            last.expect("retry loop runs at least once"),
+            path,
+            &last_gen_before,
+            &gen_now,
+        ))
+    }
+
+    fn open_writer_once(&self, path: &PathBuf) -> Result<PartitionWriter> {
+        // Record the writer-guard entry + epoch BEFORE resolving
+        // (#264): if a flip lands during an unguarded open (direct
+        // test callers), the epoch mismatch makes the next append
+        // reopen instead of trusting this writer.
+        let writer_guard = crate::partition::writer_guard_entry(path);
+        let gen_epoch = writer_guard.epoch.load(Ordering::SeqCst);
         // Column files live in the live generation directory
         // (`CURRENT` target after a seal; the root itself before).
         let storage = resolve_storage_dir(path);
@@ -1487,13 +1838,13 @@ impl Table {
         let date_dir_existed = date_dir.as_deref().is_some_and(|p| p.exists());
         let partition_existed = path.exists();
         let storage_existed = storage.exists();
-        fs::create_dir_all(path)?;
-        fs::create_dir_all(&storage)?;
+        fs::create_dir_all(path).map_err(|e| crate::error::io_path(e, path))?;
+        fs::create_dir_all(&storage).map_err(|e| crate::error::io_path(e, &storage))?;
         if !date_dir_existed {
             if let Some(dd) = &date_dir {
                 if let Some(root) = dd.parent() {
                     if !root.as_os_str().is_empty() {
-                        crate::partition::sync_dir(root)?;
+                        sync_dir_named(root)?;
                     }
                 }
             }
@@ -1501,12 +1852,12 @@ impl Table {
         if !partition_existed {
             if let Some(dd) = &date_dir {
                 if !dd.as_os_str().is_empty() {
-                    crate::partition::sync_dir(dd)?;
+                    sync_dir_named(dd)?;
                 }
             }
         }
         if !storage_existed && storage != *path {
-            crate::partition::sync_dir(path)?;
+            sync_dir_named(path)?;
         }
         let schema_path = path.join(".schema");
         // An empty `.schema` is a torn create (kill landed between file
@@ -1552,11 +1903,16 @@ impl Table {
         if !self.is_read_only() {
             let _ = recover_partition_dir_deferred_cleanup(path, &self.schema)?;
         }
+        // Fault-inject pause between recovery and the column-file
+        // opens: the exact resolve->open window a generation switch
+        // races (see `open_writer`).
+        open_writer_pause_checkpoint(&self.name);
         let (ts_col, ts_sorted, last_ts) = self.init_sorted_state(path, &storage);
         let mut columns = Vec::with_capacity(self.schema.len());
         let mut var_blobs: Vec<Option<BufWriter<File>>> = Vec::with_capacity(self.schema.len());
         let mut var_blob_paths: Vec<Option<PathBuf>> = Vec::with_capacity(self.schema.len());
         let mut var_blob_lens: Vec<u64> = Vec::with_capacity(self.schema.len());
+        let mut text_var: Vec<bool> = Vec::with_capacity(self.schema.len());
         let mut paths = Vec::with_capacity(self.schema.len());
         let mut byte_lens = Vec::with_capacity(self.schema.len());
         let mut created_any_column = false;
@@ -1571,7 +1927,7 @@ impl Table {
                 .open(&col_path)
                 .map_err(|e| crate::error::io_path(e, &col_path))?;
             let mut offsets_len = file.metadata().map(|m| m.len()).unwrap_or(0);
-            if definition.is_variable_numeric() {
+            if definition.is_var_blob_storage() {
                 let blob_path = PathBuf::from(crate::types::var_blob_file_name(
                     &col_path.to_string_lossy(),
                 ));
@@ -1581,7 +1937,8 @@ impl Table {
                 let blob_file = OpenOptions::new()
                     .create(true)
                     .append(true)
-                    .open(&blob_path)?;
+                    .open(&blob_path)
+                    .map_err(|e| crate::error::io_path(e, &blob_path))?;
                 var_blob_lens.push(blob_file.metadata().map(|m| m.len()).unwrap_or(0));
                 var_blobs.push(Some(BufWriter::with_capacity(64 * 1024, blob_file)));
                 var_blob_paths.push(Some(blob_path));
@@ -1596,12 +1953,13 @@ impl Table {
                 var_blob_paths.push(None);
                 var_blob_lens.push(0);
             }
+            text_var.push(definition.is_text_var_column());
             byte_lens.push(offsets_len);
             paths.push(col_path);
             columns.push(BufWriter::with_capacity(64 * 1024, file));
         }
         if created_any_column {
-            crate::partition::sync_dir(&storage)?;
+            sync_dir_named(&storage)?;
         }
         // Seed the writer's physical row count from the file
         // lengths just opened (post-recovery, so columns agree):
@@ -1609,7 +1967,7 @@ impl Table {
         // offsets file holding `rows + 1` entries.
         let mut rows: u64 = u64::MAX;
         for (definition, len) in self.schema.iter().zip(byte_lens.iter()) {
-            let r = if definition.is_variable_numeric() {
+            let r = if definition.is_var_blob_storage() {
                 (*len / 8).saturating_sub(1)
             } else {
                 len / definition.width().max(1) as u64
@@ -1627,12 +1985,48 @@ impl Table {
                 .unwrap_or(0),
             None => 0,
         };
+        // Seed per-column local dictionaries (round 2, #226) from the
+        // existing blob pair, in record order. Seeding stops at the
+        // threshold inside `seed_from`, so a high-cardinality partition
+        // registers only its first THRESHOLD distinct literals; the
+        // files are read whole because literal bytes for those first
+        // occurrences may sit anywhere when the partition is in
+        // dictionary mode (writer opens are cached per partition).
+        let mut text_dicts: Vec<Option<crate::types::TextLocalDict>> =
+            Vec::with_capacity(self.schema.len());
+        for definition in &self.schema {
+            if definition.is_text_var_column() {
+                let mut dict = crate::types::TextLocalDict::new();
+                let col_path = storage.join(&definition.name);
+                let blob_path = PathBuf::from(crate::types::var_blob_file_name(
+                    &col_path.to_string_lossy(),
+                ));
+                if let (Ok(raw_off), Ok(blob)) = (fs::read(&col_path), fs::read(&blob_path)) {
+                    if raw_off.len().is_multiple_of(8) && raw_off.len() > 8 {
+                        let offsets: Vec<u64> = raw_off
+                            .as_chunks::<8>()
+                            .0
+                            .iter()
+                            .map(|c| u64::from_le_bytes(*c))
+                            .collect();
+                        dict.seed_from(&offsets, &blob);
+                    }
+                }
+                text_dicts.push(Some(dict));
+            } else {
+                text_dicts.push(None);
+            }
+        }
         Ok(PartitionWriter {
             tier_epoch,
+            writer_guard,
+            gen_epoch,
             columns,
             var_blobs,
             var_blob_paths,
             var_blob_lens,
+            text_var,
+            text_dicts,
             paths,
             ts_col,
             ts_idx,
@@ -1746,7 +2140,7 @@ impl Table {
         sync_pause_checkpoint(&self.name);
         for definition in &self.schema {
             let file_path = storage.join(&definition.name);
-            if definition.is_variable_numeric() {
+            if definition.is_var_blob_storage() {
                 // Blob first, then offsets (design §5.4): a dirty
                 // eviction must not leave committed offsets pointing
                 // at blob bytes that were never made durable.
@@ -1833,9 +2227,26 @@ impl Table {
         }
         self.refuse_if_compressed_since_checked(date)?;
         let mut writers = crate::lock(&self.writers);
+        // Writer guard (#264), innermost after `writers`, held
+        // across the epoch check + open below.
+        let writer_guard = writers
+            .map
+            .get(&date)
+            .map(|w| Arc::clone(&w.writer_guard))
+            .unwrap_or_else(|| crate::partition::writer_guard_entry(&path));
+        let _writer_guard_lock = writer_guard.mutex.lock();
         if writers.contains(date) {
-            writers.touch(date);
-            return Ok(());
+            let stale = writers
+                .map
+                .get(&date)
+                .is_some_and(|w| w.gen_epoch != writer_guard.epoch.load(Ordering::SeqCst));
+            if !stale {
+                writers.touch(date);
+                return Ok(());
+            }
+            if let Some(mut stale_writer) = writers.remove(date) {
+                let _ = stale_writer.sync_all();
+            }
         }
         self.evict_writers_locked(&mut writers, self.schema.len())?;
         let writer = self.open_writer(&path)?;
@@ -1896,7 +2307,7 @@ impl Table {
             let Ok(meta) = fs::metadata(&file_path) else {
                 continue;
             };
-            if definition.is_variable_numeric() {
+            if definition.is_var_blob_storage() {
                 // Offset pairs: keep `keep_rows + 1` offset entries and
                 // truncate the blob to `offsets[keep_rows]` (design §5.4).
                 let blob_path = PathBuf::from(crate::types::var_blob_file_name(
@@ -2033,6 +2444,49 @@ impl Table {
         // identical, it does not add one per row).
         crate::lock(&self.symbols).flush()?;
         let mut writers = crate::lock(&self.writers);
+        // Writer guard (#264), innermost after `writers`: held
+        // across writer open + `write_batch` + rollback below, so
+        // no generation switch (flip/removal + superseded deletion,
+        // all of which take this same per-partition guard) can land
+        // between open and write on ANY handle of this partition —
+        // including a stale handle an ALTER swap left behind. The
+        // entry comes from the cached writer when there is one (no
+        // registry lookup on the hot path) or from the shared
+        // registry for a fresh open.
+        let writer_guard = writers
+            .map
+            .get(&date)
+            .map(|w| Arc::clone(&w.writer_guard))
+            .unwrap_or_else(|| crate::partition::writer_guard_entry(&path));
+        let _writer_guard_lock = writer_guard.mutex.lock();
+        // Stale-cache invalidation without a per-append `CURRENT`
+        // read: a switch completed before this append bumped the
+        // guard epoch, so a cached writer recorded under an older
+        // epoch is aimed at a superseded generation — drop and
+        // reopen on the live one.
+        if writers.contains(date) {
+            let stale = writers
+                .map
+                .get(&date)
+                .is_some_and(|w| w.gen_epoch != writer_guard.epoch.load(Ordering::SeqCst));
+            if stale {
+                #[cfg(feature = "fault-inject")]
+                eprintln!(
+                    "[eno120-open] cached writer for {:?} partition {} is on a superseded generation (guard epoch {} != writer epoch {}); reopening",
+                    self.name,
+                    path.display(),
+                    writer_guard.epoch.load(Ordering::SeqCst),
+                    writers
+                        .map
+                        .get(&date)
+                        .map(|w| w.gen_epoch)
+                        .unwrap_or(u64::MAX)
+                );
+                if let Some(mut stale_writer) = writers.remove(date) {
+                    let _ = stale_writer.sync_all();
+                }
+            }
+        }
         if !writers.contains(date) {
             // Bound open files: evict LRU writers (flushed first) so
             // opening this partition cannot exhaust the process FD
@@ -2041,6 +2495,10 @@ impl Table {
             let fresh = self.open_writer(&path)?;
             writers.insert(date, fresh);
         }
+        // Fault-inject pause with writers + writer guard held,
+        // after writer acquisition and before `write_batch` (#264
+        // deterministic mid-append window).
+        mid_append_pause_checkpoint(&self.name);
         // Maintain the sorted attribute in O(batch): batch internally
         // non-decreasing and its first value >= the stored last value.
         // Once false it stays false (no re-sorting).
@@ -2085,14 +2543,27 @@ impl Table {
                 // sorted flag flipped (the `.attrs` rewrite below);
                 // cloning it per batch was a wasted allocation on
                 // every append.
-                Ok(()) => Ok((
-                    writer.ts_sorted,
-                    if writer.ts_sorted != prev_sorted {
-                        writer.ts_col.clone()
-                    } else {
-                        None
-                    },
-                )),
+                //
+                // Flush userspace buffers to the OS while still
+                // holding the writer guard (#264): a publisher that
+                // acquires the guard after this append must see the
+                // acked rows in the files its revalidation/tail-merge
+                // reads; bytes left only in `BufWriter` would be
+                // invisible to it and then written into the
+                // superseded generation on drop. This is a `write()`
+                // per column, not an fsync — statement-level sync
+                // counts are unchanged.
+                Ok(()) => match writer.flush_buffers() {
+                    Ok(()) => Ok((
+                        writer.ts_sorted,
+                        if writer.ts_sorted != prev_sorted {
+                            writer.ts_col.clone()
+                        } else {
+                            None
+                        },
+                    )),
+                    Err(e) => Err(e),
+                },
                 Err(e) => Err(e),
             }
         };
@@ -2446,7 +2917,7 @@ impl Table {
                 Ok(mut o) => {
                     // Writers guard released: deferred superseded
                     // cleanup runs here, never under the guard.
-                    crate::vacuum::run_superseded_cleanup(&o.superseded_cleanup);
+                    crate::vacuum::run_superseded_cleanup(&root, &o.superseded_cleanup);
                     o.superseded_cleanup.clear();
                     return Ok(o);
                 }
@@ -2827,6 +3298,490 @@ impl Table {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Generation-switch regression: a publish that flips `CURRENT`
+    /// to a successor generation and deletes the superseded
+    /// generation between writer-open resolution and the column-file
+    /// opens must reopen on the live generation — never ENOENT, and
+    /// never rows written into the deleted generation. Deterministic
+    /// via the open-writer pause hook (the table-level counterpart
+    /// of a compression/ALTER publish racing a replicated append).
+    #[test]
+    fn open_writer_reopens_when_generation_switches_mid_open() {
+        // #120+#264: a generation switch attempted while a writer
+        // open is parked (append holds the per-partition writer
+        // guard) must BLOCK until the append completes; the
+        // publisher then copies the post-append body, flips and
+        // deletes the superseded generation, and the next append
+        // reopens on the live generation via the guard epoch.
+        // Pre-fix the flip+delete landed mid-open and the append
+        // either ENOENTed or wrote into the deleted generation.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().to_path_buf();
+        let schema = vec![
+            ColumnDef::new("ts", ColumnType::Timestamp).expect("ts"),
+            ColumnDef::new("px", ColumnType::Float).expect("px"),
+        ];
+        let db = crate::Database::open(&root).expect("db");
+        let mut table = db.create_table("eno120t", schema).expect("table");
+        let date = Date::new(2026, 1, 5).expect("date");
+        let batch = |vals: &[i64]| {
+            crate::types::Batch::new(vec![
+                ColumnData::Timestamp(vals.to_vec()),
+                ColumnData::Float(vals.iter().map(|v| *v as f64).collect()),
+            ])
+        };
+        table.append(date, batch(&[1, 2])).expect("append1");
+        table.flush_buffers().expect("flush1");
+        let part_root = root.join("2026.01.05").join("eno120t");
+        let gen1 = part_root.join("gen-000001");
+        fs::create_dir_all(&gen1).expect("gen1");
+        for col in ["ts", "px"] {
+            fs::rename(part_root.join(col), gen1.join(col)).expect("move col");
+        }
+        crate::partition::flip_current(&part_root, "gen-000001").expect("flip1");
+        struct ReleaseOpenOnDrop;
+        impl Drop for ReleaseOpenOnDrop {
+            fn drop(&mut self) {
+                release_open_writer_pause();
+            }
+        }
+        let mut expected_rows: usize = 2;
+        for (from_gen, to_gen) in [("gen-000001", "gen-000002"), ("gen-000002", "gen-000003")] {
+            table.drop_writer_for_date(date).expect("drop writer");
+            arm_open_writer_pause_for("eno120t");
+            let _release = ReleaseOpenOnDrop;
+            let mut t2 = table.clone();
+            let (tx_append, rx_append) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let _ = tx_append.send(t2.append(
+                    date,
+                    crate::types::Batch::new(vec![
+                        ColumnData::Timestamp(vec![3]),
+                        ColumnData::Float(vec![3.0]),
+                    ]),
+                ));
+            });
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+            while !open_writer_pause_reached() {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "open-writer pause never reached"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            // Publisher: takes the writer guard (blocks while the
+            // append is parked), only then copies the live body,
+            // flips and deletes the superseded generation.
+            let (tx_pub, rx_pub) = std::sync::mpsc::channel();
+            let pub_root = part_root.clone();
+            let (from_s, to_s) = (from_gen.to_string(), to_gen.to_string());
+            std::thread::spawn(move || {
+                let entry = crate::partition::writer_guard_entry(&pub_root);
+                let _guard = entry.mutex.lock();
+                let src = pub_root.join(&from_s);
+                let dst = pub_root.join(&to_s);
+                let r = (|| {
+                    fs::create_dir_all(&dst)?;
+                    for col in ["ts", "px"] {
+                        fs::copy(src.join(col), dst.join(col))?;
+                    }
+                    crate::partition::flip_current(&pub_root, &to_s)?;
+                    fs::remove_dir_all(&src)?;
+                    Ok::<(), crate::error::Error>(())
+                })();
+                let _ = tx_pub.send(r);
+            });
+            // The publisher must not complete while the append is
+            // parked inside the open (guard held): bounded poll.
+            let poll_deadline = std::time::Instant::now() + std::time::Duration::from_millis(500);
+            while std::time::Instant::now() < poll_deadline {
+                match rx_pub.try_recv() {
+                    Ok(_) => panic!(
+                        "generation switch completed while a writer open was parked mid-append (#264 guard missing)"
+                    ),
+                    Err(std::sync::mpsc::TryRecvError::Empty) => {
+                        std::thread::sleep(std::time::Duration::from_millis(5))
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                        panic!("publisher thread died")
+                    }
+                }
+            }
+            release_open_writer_pause();
+            let appended = rx_append
+                .recv_timeout(std::time::Duration::from_secs(15))
+                .expect("append thread wedged (deadlock watchdog)")
+                .expect("append must succeed on the generation it opened");
+            assert_eq!(appended, 1);
+            rx_pub
+                .recv_timeout(std::time::Duration::from_secs(15))
+                .expect("publisher thread wedged (deadlock watchdog)")
+                .expect("publish");
+            expected_rows += 1;
+            assert_eq!(
+                table.row_count(date).expect("row_count"),
+                expected_rows,
+                "rows must land in the live generation"
+            );
+            assert!(
+                !part_root.join(from_gen).exists(),
+                "superseded generation removed"
+            );
+        }
+    }
+
+    // ---- #264 writer-guard fault-point tests ---------------------
+    // APPEND_PAUSE / MID_APPEND pauses are process-global and
+    // table-scoped; every test below uses a unique table name and
+    // releases its pause on drop so a panic cannot wedge the suite.
+
+    struct MidAppendReleaseOnDrop;
+    impl Drop for MidAppendReleaseOnDrop {
+        fn drop(&mut self) {
+            release_mid_append_pause();
+        }
+    }
+
+    fn live_ts_values(part_root: &Path) -> Vec<i64> {
+        let storage = resolve_storage_dir(part_root);
+        let bytes = fs::read(storage.join("ts")).expect("live ts file");
+        bytes
+            .as_chunks::<8>()
+            .0
+            .iter()
+            .map(|c| i64::from_le_bytes(*c))
+            .collect()
+    }
+
+    fn assert_channel_open<T>(rx: &std::sync::mpsc::Receiver<T>, what: &str) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(500);
+        while std::time::Instant::now() < deadline {
+            match rx.try_recv() {
+                Ok(_) => panic!(
+                    "{what} completed while the append was parked mid-append (#264 guard missing)"
+                ),
+                Err(std::sync::mpsc::TryRecvError::Empty) => {
+                    std::thread::sleep(std::time::Duration::from_millis(5))
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => panic!("{what} thread died"),
+            }
+        }
+    }
+
+    fn make_gen_table(name: &str) -> (tempfile::TempDir, Table, Date, PathBuf) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().to_path_buf();
+        let schema = vec![
+            ColumnDef::new("ts", ColumnType::Timestamp).expect("ts"),
+            ColumnDef::new("px", ColumnType::Float).expect("px"),
+        ];
+        let db = crate::Database::open(&root).expect("db");
+        let mut table = db.create_table(name, schema).expect("table");
+        let date = Date::new(2026, 1, 5).expect("date");
+        table
+            .append(
+                date,
+                crate::types::Batch::new(vec![
+                    ColumnData::Timestamp(vec![1, 2]),
+                    ColumnData::Float(vec![1.0, 2.0]),
+                ]),
+            )
+            .expect("seed append");
+        table.flush_buffers().expect("flush seed");
+        let part_root = root.join("2026.01.05").join(name);
+        let gen1 = part_root.join("gen-000001");
+        fs::create_dir_all(&gen1).expect("gen1");
+        for col in ["ts", "px"] {
+            fs::rename(part_root.join(col), gen1.join(col)).expect("move col");
+        }
+        crate::partition::flip_current(&part_root, "gen-000001").expect("flip1");
+        (dir, table, date, part_root)
+    }
+
+    /// Reviewer's deterministic residual test (#264): the append is
+    /// parked AFTER `open_writer` returned (writer cached on
+    /// gen-000001), before `write_batch`. A publisher that copies
+    /// the live body, flips `CURRENT` and deletes gen-000001 must
+    /// block on the writer guard until the append completes; then
+    /// a further append lands in gen-000002. Final live ts values
+    /// must be exactly [1, 2, 3, 4] (pre-fix: [1, 2, 4], row 3
+    /// silently written into the deleted generation).
+    #[test]
+    fn review_flip_mid_append_loses_rows() {
+        let _serial = writer_guard_test_serial();
+        let (_dir, mut table, date, part_root) = make_gen_table("wgflip");
+        arm_mid_append_pause_for("wgflip");
+        let _release = MidAppendReleaseOnDrop;
+        let mut t2 = table.clone();
+        let (tx_append, rx_append) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx_append.send(t2.append(
+                date,
+                crate::types::Batch::new(vec![
+                    ColumnData::Timestamp(vec![3]),
+                    ColumnData::Float(vec![3.0]),
+                ]),
+            ));
+        });
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        while !mid_append_pause_reached() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "mid-append pause never reached"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        let (tx_pub, rx_pub) = std::sync::mpsc::channel();
+        let pub_root = part_root.clone();
+        std::thread::spawn(move || {
+            let entry = crate::partition::writer_guard_entry(&pub_root);
+            let _guard = entry.mutex.lock();
+            let r = (|| {
+                let src = pub_root.join("gen-000001");
+                let dst = pub_root.join("gen-000002");
+                fs::create_dir_all(&dst)?;
+                for col in ["ts", "px"] {
+                    fs::copy(src.join(col), dst.join(col))?;
+                }
+                crate::partition::flip_current(&pub_root, "gen-000002")?;
+                fs::remove_dir_all(&src)?;
+                Ok::<(), crate::error::Error>(())
+            })();
+            let _ = tx_pub.send(r);
+        });
+        assert_channel_open(&rx_pub, "flip+delete publisher");
+        release_mid_append_pause();
+        let appended = rx_append
+            .recv_timeout(std::time::Duration::from_secs(15))
+            .expect("append wedged (deadlock watchdog)")
+            .expect("parked append must succeed");
+        assert_eq!(appended, 1);
+        rx_pub
+            .recv_timeout(std::time::Duration::from_secs(15))
+            .expect("publisher wedged (deadlock watchdog)")
+            .expect("publish");
+        table
+            .append(
+                date,
+                crate::types::Batch::new(vec![
+                    ColumnData::Timestamp(vec![4]),
+                    ColumnData::Float(vec![4.0]),
+                ]),
+            )
+            .expect("append after flip");
+        table.flush_buffers().expect("flush");
+        assert_eq!(live_ts_values(&part_root), vec![1, 2, 3, 4]);
+        assert!(!part_root.join("gen-000001").exists());
+    }
+
+    /// Deadlock schedule 2 (#264): the publisher holds the writer
+    /// guard FIRST (copy+flip+delete), while an append arrives and
+    /// blocks acquiring the guard (holding only `writers`). The
+    /// publisher must complete without ever taking `writers`
+    /// (no lock-order inversion), then the append reopens on the
+    /// new generation via the epoch bump. Watchdog: both sides
+    /// must finish within 15 s or the test fails instead of
+    /// hanging the suite.
+    #[test]
+    fn writer_guard_schedule_publish_first_then_append() {
+        let (_dir, table, date, part_root) = make_gen_table("wgsched2");
+        let entry = crate::partition::writer_guard_entry(&part_root);
+        let guard = entry.mutex.lock();
+        let mut t2 = table.clone();
+        let (tx_append, rx_append) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx_append.send(t2.append(
+                date,
+                crate::types::Batch::new(vec![
+                    ColumnData::Timestamp(vec![3]),
+                    ColumnData::Float(vec![3.0]),
+                ]),
+            ));
+        });
+        // Append must be blocked on the guard while we hold it.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(400);
+        while std::time::Instant::now() < deadline {
+            match rx_append.try_recv() {
+                Ok(_) => panic!("append completed while the publisher held the writer guard"),
+                Err(std::sync::mpsc::TryRecvError::Empty) => {
+                    std::thread::sleep(std::time::Duration::from_millis(5))
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => panic!("append thread died"),
+            }
+        }
+        let src = part_root.join("gen-000001");
+        let dst = part_root.join("gen-000002");
+        fs::create_dir_all(&dst).expect("dst");
+        for col in ["ts", "px"] {
+            fs::copy(src.join(col), dst.join(col)).expect("copy");
+        }
+        crate::partition::flip_current(&part_root, "gen-000002").expect("flip under held guard");
+        fs::remove_dir_all(&src).expect("delete superseded");
+        drop(guard);
+        let appended = rx_append
+            .recv_timeout(std::time::Duration::from_secs(15))
+            .expect("append wedged after guard release (deadlock watchdog)")
+            .expect("append must reopen on gen-000002");
+        assert_eq!(appended, 1);
+        table.flush_buffers().expect("flush");
+        assert_eq!(live_ts_values(&part_root), vec![1, 2, 3]);
+        assert!(!part_root.join("gen-000001").exists());
+    }
+
+    /// Switch #3 (standalone SEAL, `seal_partition_dir`): the seal
+    /// takes the writer guard before reading live files, so a
+    /// mid-append-parked append blocks the seal; after release the
+    /// seal builds including the parked row. Pre-fix the seal
+    /// flipped + deleted the old generation while the append was
+    /// parked and row 3 was lost.
+    #[test]
+    fn writer_guard_seal_mid_append_no_row_loss() {
+        let _serial = writer_guard_test_serial();
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().to_path_buf();
+        let schema = vec![
+            ColumnDef::new("ts", ColumnType::Timestamp).expect("ts"),
+            ColumnDef::new("sym", ColumnType::Symbol).expect("sym"),
+            ColumnDef::new("px", ColumnType::Float).expect("px"),
+        ];
+        let db = crate::Database::open(&root).expect("db");
+        let mut table = db.create_table("wgseal", schema.clone()).expect("table");
+        table
+            .set_cluster_by(Some("sym".to_string()))
+            .expect("cluster by");
+        let date = Date::new(2026, 1, 5).expect("date");
+        let row = |ts: i64| {
+            crate::types::Batch::new(vec![
+                ColumnData::Timestamp(vec![ts]),
+                ColumnData::SymbolStr(vec![Some("A".to_string())]),
+                ColumnData::Float(vec![ts as f64]),
+            ])
+        };
+        table.append(date, row(1)).expect("seed1");
+        table.append(date, row(2)).expect("seed2");
+        table.flush_buffers().expect("flush");
+        let part_root = root.join("2026.01.05").join("wgseal");
+        arm_mid_append_pause_for("wgseal");
+        let _release = MidAppendReleaseOnDrop;
+        let mut t2 = table.clone();
+        let (tx_append, rx_append) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx_append.send(t2.append(date, row(3)));
+        });
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        while !mid_append_pause_reached() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "mid-append pause never reached"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        let (tx_pub, rx_pub) = std::sync::mpsc::channel();
+        let pub_root = part_root.clone();
+        let pub_schema = schema.clone();
+        std::thread::spawn(move || {
+            let _ = tx_pub.send(crate::cluster::seal_partition_dir(
+                &pub_root,
+                &pub_schema,
+                "sym",
+            ));
+        });
+        assert_channel_open(&rx_pub, "standalone SEAL publisher");
+        release_mid_append_pause();
+        let appended = rx_append
+            .recv_timeout(std::time::Duration::from_secs(15))
+            .expect("append wedged (deadlock watchdog)")
+            .expect("parked append");
+        assert_eq!(appended, 1);
+        let outcome = rx_pub
+            .recv_timeout(std::time::Duration::from_secs(15))
+            .expect("seal wedged (deadlock watchdog)")
+            .expect("seal");
+        assert_eq!(outcome.rows, 3, "seal body must include the parked row");
+        assert_eq!(live_ts_values(&part_root).len(), 3);
+    }
+
+    /// Switch #4 (compression publish): the guard is taken before
+    /// publish revalidation, so a parked append blocks the publish;
+    /// after release revalidation sees the new row and discards
+    /// the stale build (loud error, no flip). A retry then
+    /// compresses all 3 rows. Pre-fix the publish flipped +
+    /// deleted the old generation mid-append and row 3 was lost.
+    #[test]
+    fn writer_guard_compress_mid_append_no_row_loss() {
+        let _serial = writer_guard_test_serial();
+        let (_dir, table, date, part_root) = make_gen_table("wgcomp");
+        let schema = table.schema().to_vec();
+        arm_mid_append_pause_for("wgcomp");
+        let _release = MidAppendReleaseOnDrop;
+        let mut t2 = table.clone();
+        let (tx_append, rx_append) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx_append.send(t2.append(
+                date,
+                crate::types::Batch::new(vec![
+                    ColumnData::Timestamp(vec![3]),
+                    ColumnData::Float(vec![3.0]),
+                ]),
+            ));
+        });
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        while !mid_append_pause_reached() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "mid-append pause never reached"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        let (tx_pub, rx_pub) = std::sync::mpsc::channel();
+        let pub_root = part_root.clone();
+        let pub_schema = schema.clone();
+        std::thread::spawn(move || {
+            let opts = crate::compression::CompressOptions {
+                suite: crate::compress::DEFAULT_SUITE,
+                require_closed: false,
+                publish_lock: None,
+            };
+            let _ = tx_pub.send(crate::compression::compress_partition_dir(
+                &pub_root,
+                &pub_schema,
+                &opts,
+            ));
+        });
+        assert_channel_open(&rx_pub, "compression publisher");
+        release_mid_append_pause();
+        let appended = rx_append
+            .recv_timeout(std::time::Duration::from_secs(15))
+            .expect("append wedged (deadlock watchdog)")
+            .expect("parked append");
+        assert_eq!(appended, 1);
+        table.flush_buffers().expect("flush parked row");
+        let first = rx_pub
+            .recv_timeout(std::time::Duration::from_secs(15))
+            .expect("compress wedged (deadlock watchdog)");
+        assert!(
+            first.is_err(),
+            "stale compression build must be discarded by revalidation, got {first:?}"
+        );
+        let opts = crate::compression::CompressOptions {
+            suite: crate::compress::DEFAULT_SUITE,
+            require_closed: false,
+            publish_lock: None,
+        };
+        let retry = crate::compression::compress_partition_dir(&part_root, &schema, &opts)
+            .expect("compression retry");
+        assert_eq!(retry.rows, 3);
+        let rows = crate::partition::Partition::new(
+            part_root.clone(),
+            date,
+            "wgcomp".to_string(),
+            schema.clone(),
+        )
+        .row_count()
+        .expect("compressed row count");
+        assert_eq!(rows, 3);
+    }
 
     /// Suspected-item regression: `.attrs` present but lacking the ts
     /// key must not default to `sorted = true` when the stored

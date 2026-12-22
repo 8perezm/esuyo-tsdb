@@ -667,7 +667,7 @@ pub fn create_snapshot_opts(
                 }
                 for def in handle.schema() {
                     let offsets_rel = format!("{storage_rel_s}/{}", def.name);
-                    if def.is_variable_numeric() {
+                    if def.is_var_blob_storage() {
                         // A variable tier file pair: offsets hold
                         // `rows + 1` entries (not `rows × width`), and
                         // the committed blob prefix ends at

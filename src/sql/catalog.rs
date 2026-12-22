@@ -5582,6 +5582,20 @@ fn truncate_slice(slice: ColumnSlice<'_>, n: usize) -> ColumnSlice<'_> {
             offsets: &offsets[..(n + 1).min(offsets.len())],
             blob,
         },
+        ColumnSlice::TextVar {
+            offsets,
+            blob,
+            dense,
+        } => ColumnSlice::TextVar {
+            offsets: &offsets[..(n + 1).min(offsets.len())],
+            blob,
+            dense: dense.map(|d| crate::types::TextVarDense {
+                ids: &d.ids[..n.min(d.ids.len())],
+                dict: d.dict,
+                index: d.index,
+                dict_bytes: d.dict_bytes,
+            }),
+        },
         ColumnSlice::Uuid(v) => ColumnSlice::Uuid(&v[..n.min(v.len())]),
     }
 }
