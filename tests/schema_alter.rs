@@ -1702,6 +1702,323 @@ fn rename_table_partial_dirs_reopen_replicated() {
 }
 
 // ---------------------------------------------------------------------------
+// #211: mixed schema versions with no usable WAL record must fail open
+// loudly (CorruptLog), never open half-broken
+// ---------------------------------------------------------------------------
+
+/// Like `replicated_engine`, but returns the open error instead of
+/// panicking, so a refusal can be asserted.
+fn try_replicated_engine(root: &Path) -> Result<(Engine, Arc<ReplState>), Error> {
+    let cfg = ReplConfig {
+        node_id: "leader".to_string(),
+        initial_role: Some(Role::Leader),
+        ..Default::default()
+    };
+    let state = ReplState::new(root.to_path_buf(), cfg).expect("repl state");
+    let _ = state.set_role(Role::Leader);
+    let opts = EngineOptions {
+        replication: Some(Arc::clone(&state)),
+        ..EngineOptions::default()
+    };
+    match Engine::open_with_options(root, opts) {
+        Ok(engine) => Ok((engine, state)),
+        Err(e) => Err(e),
+    }
+}
+
+fn clear_wal_files(root: &Path) {
+    let wal = root.join("wal");
+    if let Ok(rd) = fs::read_dir(&wal) {
+        for entry in rd.flatten() {
+            let p = entry.path();
+            if p.is_dir() {
+                let _ = fs::remove_dir_all(&p);
+            } else {
+                let _ = fs::remove_file(&p);
+            }
+        }
+    }
+}
+
+/// Seed 3 dates, ALTER to completion, then put the newest partition
+/// back to its exact pre-ALTER directory (the #205 kill state).
+fn craft_mixed_tree(dir: &Path, alter: &str, compress_oldest: bool) -> PathBuf {
+    let root = dir.join("db");
+    let saved = dir.join("saved-partition");
+    {
+        let (engine, _state) = replicated_engine(&root);
+        seed_drop_shape(&engine, compress_oldest);
+        copy_dir_recursive(&root.join("2026.12.13").join("t"), &saved);
+        ok(&engine, alter);
+    }
+    let victim = root.join("2026.12.13").join("t");
+    fs::remove_dir_all(&victim).expect("remove published partition");
+    copy_dir_recursive(&saved, &victim);
+    root
+}
+
+fn assert_mixed_refused(err: &Error, case: &str) {
+    let Error::CorruptLog(msg) = err else {
+        panic!("{case}: expected CorruptLog refusal, got {err}");
+    };
+    for needle in [
+        "\"t\"",
+        "mixed schema versions",
+        "[1, 2]",
+        "2026.12.13",
+        "WAL",
+        "restore",
+        "offline backup",
+    ] {
+        assert!(
+            msg.contains(needle),
+            "{case}: refusal message lacks {needle:?}: {msg}"
+        );
+    }
+}
+
+#[test]
+fn mixed_versions_empty_wal_refuses_loudly_replicated() {
+    let _g = alter_test_lock();
+    for (case, alter, compress) in [
+        ("drop_open", "ALTER TABLE t DROP COLUMN px", false),
+        ("drop_compressed", "ALTER TABLE t DROP COLUMN px", true),
+        (
+            "add",
+            "ALTER TABLE t ADD COLUMN extra DOUBLE DEFAULT 1.5",
+            false,
+        ),
+    ] {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = craft_mixed_tree(dir.path(), alter, compress);
+        clear_wal_files(&root);
+        match try_replicated_engine(&root) {
+            Ok((engine, _state)) => panic!(
+                "{case}: mixed tree with empty WAL opened half-broken \
+                 (count={:?}); startup must refuse with CorruptLog (#211)",
+                engine.execute("SELECT COUNT(*) FROM t")
+            ),
+            Err(e) => assert_mixed_refused(&e, case),
+        }
+    }
+}
+
+#[test]
+fn mixed_versions_empty_wal_refuses_loudly_standalone() {
+    let _g = alter_test_lock();
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = craft_mixed_tree(dir.path(), "ALTER TABLE t DROP COLUMN px", false);
+    clear_wal_files(&root);
+    match Engine::open(&root) {
+        Ok(engine) => panic!(
+            "standalone: mixed tree with empty WAL opened half-broken \
+             (count={:?}); startup must refuse with CorruptLog (#211)",
+            engine.execute("SELECT COUNT(*) FROM t")
+        ),
+        Err(e) => assert_mixed_refused(&e, "standalone"),
+    }
+}
+
+/// A replicated engine with one WAL record per segment, so
+/// `compact_before` can drop the ALTER record's segment exactly.
+fn replicated_engine_one_record_segments(root: &Path) -> (Engine, Arc<ReplState>) {
+    let cfg = ReplConfig {
+        node_id: "leader".to_string(),
+        initial_role: Some(Role::Leader),
+        wal_segment_bytes: 1,
+        ..Default::default()
+    };
+    let state = ReplState::new(root.to_path_buf(), cfg).expect("repl state");
+    let _ = state.set_role(Role::Leader);
+    let opts = EngineOptions {
+        replication: Some(Arc::clone(&state)),
+        ..EngineOptions::default()
+    };
+    let engine = Engine::open_with_options(root, opts).expect("replicated engine");
+    (engine, state)
+}
+
+#[test]
+fn mixed_versions_wal_truncated_before_alter_refuses_loudly() {
+    let _g = alter_test_lock();
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path().join("db");
+    let saved = dir.path().join("saved-partition");
+    {
+        let (engine, state) = replicated_engine_one_record_segments(&root);
+        seed_drop_shape(&engine, false);
+        copy_dir_recursive(&root.join("2026.12.13").join("t"), &saved);
+        ok(&engine, "ALTER TABLE t DROP COLUMN px");
+        ok(
+            &engine,
+            "INSERT INTO t (ts, sym, n) VALUES ('2026-12-14 10:00:00', 'POST', 99)",
+        );
+        // Checkpoint-compact everything before the post-ALTER insert:
+        // the retained WAL no longer carries the ALTER record.
+        let last = state.wal().expect("wal").last_seq();
+        assert!(last > 1, "setup: wal too short to truncate");
+        state
+            .wal()
+            .expect("wal")
+            .compact_before(last)
+            .expect("compact wal before alter record");
+        assert_eq!(
+            state.wal().expect("wal").first_seq(),
+            last,
+            "setup: ALTER record must be compacted away"
+        );
+    }
+    // Recreate the kill state: lagging partition exactly pre-ALTER.
+    let victim = root.join("2026.12.13").join("t");
+    fs::remove_dir_all(&victim).expect("remove published partition");
+    copy_dir_recursive(&saved, &victim);
+    match try_replicated_engine(&root) {
+        Ok((engine, _state)) => panic!(
+            "truncated-wal: mixed tree opened half-broken (count={:?}); \
+             startup must refuse with CorruptLog (#211)",
+            engine.execute("SELECT COUNT(*) FROM t")
+        ),
+        Err(e) => assert_mixed_refused(&e, "truncated-wal"),
+    }
+}
+
+#[test]
+fn mixed_versions_other_data_dir_wal_refuses_loudly() {
+    let _g = alter_test_lock();
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = craft_mixed_tree(dir.path(), "ALTER TABLE t DROP COLUMN px", false);
+    // A different data directory's WAL (different table, own seqs).
+    let other_dir = tempfile::tempdir().expect("tempdir");
+    let other_root = other_dir.path().join("db");
+    {
+        let (engine, _state) = replicated_engine(&other_root);
+        ok(&engine, "CREATE TABLE other (ts TIMESTAMP, v LONG)");
+        ok(
+            &engine,
+            "INSERT INTO other VALUES ('2026-12-11 10:00:00', 1)",
+        );
+    }
+    clear_wal_files(&root);
+    copy_dir_recursive(&other_root.join("wal"), &root.join("wal"));
+    match try_replicated_engine(&root) {
+        Ok((engine, _state)) => panic!(
+            "other-wal: mixed tree opened half-broken (count={:?}); \
+             startup must refuse with CorruptLog (#211)",
+            engine.execute("SELECT COUNT(*) FROM t")
+        ),
+        Err(e) => assert_mixed_refused(&e, "other-wal"),
+    }
+}
+
+/// Legitimate shapes must never trip the #211 refusal: a completed
+/// ALTER (all partitions at the final version), checkpointed so its
+/// WAL record is compacted away or the WAL is gone entirely, reopens
+/// and serves every row. Seeded matrix, N=50.
+#[test]
+fn completed_alter_checkpointed_wal_reopens_seeded() {
+    let _g = alter_test_lock();
+    const ALTERS: &[&str] = &[
+        "ALTER TABLE t DROP COLUMN px",
+        "ALTER TABLE t ADD COLUMN extra DOUBLE DEFAULT 1.5",
+        "ALTER TABLE t RENAME COLUMN n TO qty",
+        "ALTER TABLE t ALTER COLUMN n SET DEFAULT 7",
+        "ALTER TABLE t ALTER COLUMN n SET DATA TYPE DOUBLE USING n * 10",
+    ];
+    let mut rng: u64 = 0x211_205;
+    let mut next = move || {
+        rng ^= rng << 13;
+        rng ^= rng >> 7;
+        rng ^= rng << 17;
+        rng
+    };
+    let mut examined = 0usize;
+    for i in 0..50u64 {
+        examined += 1;
+        let compress = next() % 2 == 0;
+        let disposition = i % 3; // 0 keep WAL, 1 delete WAL, 2 compact to head
+        let do_alter = i % 10 != 9; // every 10th: fresh tree, no ALTER ever
+        let second_alter = do_alter && i % 4 == 0;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().join("db");
+        let mut expected_rows: i64 = 6;
+        let (engine, state) = replicated_engine_one_record_segments(&root);
+        seed_drop_shape(&engine, compress);
+        if do_alter {
+            ok(&engine, ALTERS[(i as usize) % ALTERS.len()]);
+        }
+        if second_alter {
+            // ALTER finished long ago, then more writes.
+            ok(
+                &engine,
+                "INSERT INTO t (ts, sym) VALUES ('2026-12-15 10:00:00', 'LATE1'), \
+                 ('2026-12-15 11:00:00', 'LATE2')",
+            );
+            expected_rows += 2;
+            if i % 8 == 0 {
+                ok(&engine, "ALTER TABLE t ADD COLUMN extra2 LONG DEFAULT 3");
+            }
+        }
+        let wal = state.wal().expect("wal");
+        let head = wal.last_seq();
+        drop(engine);
+        drop(state);
+        if disposition == 2 {
+            // Checkpoint: reopen once so replay persists applied=head,
+            // then compact the WAL to the head (ALTER records gone)
+            // through a fresh state's WAL handle.
+            let (engine2, state2) = replicated_engine_one_record_segments(&root);
+            assert_eq!(count_rows(&engine2, "t"), expected_rows, "case {i} phase2");
+            let wal2 = state2.wal().expect("wal");
+            wal2.compact_before(wal2.last_seq())
+                .expect("compact to head");
+            drop(engine2);
+            drop(state2);
+        } else if disposition == 1 {
+            // Simulate a fully checkpointed restart first (directly
+            // above), then lose the WAL entirely.
+            let (engine2, state2) = replicated_engine_one_record_segments(&root);
+            assert_eq!(count_rows(&engine2, "t"), expected_rows, "case {i} phase2");
+            drop(engine2);
+            drop(state2);
+            clear_wal_files(&root);
+        }
+        let _ = head;
+        let (engine, _state) = replicated_engine_one_record_segments(&root);
+        assert_eq!(
+            count_rows(&engine, "t"),
+            expected_rows,
+            "case {i}: completed-ALTER tree must reopen after WAL disposition {disposition}"
+        );
+        assert_eq!(
+            seed_syms(&engine, "t").len() as i64,
+            expected_rows,
+            "case {i}: column scan after reopen"
+        );
+        if do_alter && !second_alter {
+            match ALTERS[(i as usize) % ALTERS.len()] {
+                s if s.contains("DROP COLUMN") => {
+                    assert!(engine.execute("SELECT px FROM t").is_err(), "case {i}");
+                }
+                s if s.contains("RENAME COLUMN") => {
+                    assert_eq!(
+                        value_rows(&engine, "SELECT qty FROM t ORDER BY qty").len(),
+                        expected_rows as usize,
+                        "case {i}"
+                    );
+                }
+                _ => {}
+            }
+        }
+        ok(
+            &engine,
+            "INSERT INTO t (ts, sym) VALUES ('2026-12-16 10:00:00', 'AFTER')",
+        );
+        assert_eq!(count_rows(&engine, "t"), expected_rows + 1, "case {i}");
+    }
+    assert_eq!(examined, 50, "seeded legit matrix must examine N=50 cases");
+}
+
+// ---------------------------------------------------------------------------
 // Review fix 3: poison-skip replay safety
 // ---------------------------------------------------------------------------
 
