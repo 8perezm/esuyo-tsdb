@@ -479,6 +479,57 @@ async fn copy_to_stdout_formats_over_raw_socket() {
     server.shutdown().await;
 }
 
+/// Issue #214: a quoted CSV field carrying an embedded CRLF / CR / LF
+/// loads byte-identically, SELECTs back identical, and COPYs TO back
+/// out with text-format escaping (`\r`/`\n` two-char escapes) and CSV
+/// quoting. On the pre-v5 dictionary every row here failed `22023`.
+#[tokio::test]
+async fn copy_csv_quoted_multiline_round_trips() {
+    let (addr, server, _engine) = start_server(100_000).await;
+    let client = connect(addr).await;
+    let payload: &[u8] = b"2026-12-11 10:00:00,\"line1\r\nline2\",1.5,3\n\
+        2026-12-11 10:00:01,\"a\rb\",2.5,4\n\
+        2026-12-11 10:00:02,\"x\ny\",3.5,5\n";
+    let n = copy_in_payload(
+        &client,
+        "COPY trades FROM STDIN WITH (FORMAT csv)",
+        payload,
+        7,
+    )
+    .await
+    .expect("CSV COPY with quoted embedded newlines must load");
+    assert_eq!(n, 3);
+
+    let rows = simple_rows(&client, "SELECT sym FROM trades ORDER BY ts").await;
+    let got: Vec<Option<&str>> = rows.iter().map(|r| r[0].as_deref()).collect();
+    assert_eq!(
+        got,
+        vec![Some("line1\r\nline2"), Some("a\rb"), Some("x\ny")],
+        "multi-line values must round-trip byte-identically"
+    );
+
+    let mut raw = RawConn::connect(addr).await;
+    let (data, tags) = raw.simple_query("COPY trades TO STDOUT").await;
+    let text = String::from_utf8(data).expect("utf8");
+    assert!(
+        text.contains("line1\\r\\nline2") && text.contains("a\\rb") && text.contains("x\\ny"),
+        "text COPY TO must escape CR/LF: {text:?}"
+    );
+    assert_eq!(tags, vec!["COPY 3".to_string()]);
+
+    let (data, tags) = raw
+        .simple_query("COPY trades TO STDOUT WITH (FORMAT csv)")
+        .await;
+    let csv = String::from_utf8(data).expect("utf8");
+    assert!(
+        csv.contains("\"line1\r\nline2\"") && csv.contains("\"a\rb\"") && csv.contains("\"x\ny\""),
+        "CSV COPY TO must quote embedded CR/LF verbatim: {csv:?}"
+    );
+    assert_eq!(tags, vec!["COPY 3".to_string()]);
+
+    server.shutdown().await;
+}
+
 // ---------------------------------------------------------------------------
 // Regression tests for the adversarial-review COPY findings (5, 7, 9-12).
 // ---------------------------------------------------------------------------

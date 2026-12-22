@@ -679,8 +679,11 @@ fn repl_dict_tail_loss_healed_by_replay() {
     }
     // Power-loss window: dictionary tail (NVDA) never persisted.
     let sym_path = root.join("sym");
-    let content = std::fs::read_to_string(&sym_path).expect("read sym");
-    let keep = content.find("NVDA").expect("NVDA line");
+    let content = std::fs::read(&sym_path).expect("read sym");
+    let keep = content
+        .windows(b"NVDA".len())
+        .position(|w| w == b"NVDA")
+        .expect("NVDA entry");
     std::fs::write(&sym_path, &content[..keep]).expect("truncate sym");
 
     let (engine2, _s2) = repl_engine(&root, Role::Leader, "leader-dict");
@@ -692,10 +695,10 @@ fn repl_dict_tail_loss_healed_by_replay() {
         "WAL replay must re-intern symbols whose dictionary tail was lost: {rows:?}"
     );
     // The healed dictionary is durable on disk again.
-    let healed = std::fs::read_to_string(&sym_path).expect("read healed sym");
+    let healed = std::fs::read(&sym_path).expect("read healed sym");
     assert!(
-        healed.contains("NVDA"),
-        "healed sym file must contain NVDA: {healed:?}"
+        healed.windows(4).any(|w| w == b"NVDA"),
+        "healed sym file must contain NVDA"
     );
 }
 
@@ -724,8 +727,11 @@ fn repl_dict_multi_symbol_tail_loss_healed_in_order() {
     }
     // Keep only the first dictionary entry (AAPL); MSFT/NVDA/GOOG lost.
     let sym_path = root.join("sym");
-    let content = std::fs::read_to_string(&sym_path).expect("read sym");
-    let keep = content.find("MSFT").expect("MSFT line");
+    let content = std::fs::read(&sym_path).expect("read sym");
+    let keep = content
+        .windows(b"MSFT".len())
+        .position(|w| w == b"MSFT")
+        .expect("MSFT entry");
     std::fs::write(&sym_path, &content[..keep]).expect("truncate sym");
 
     let (engine2, _s2) = repl_engine(&root, Role::Leader, "leader-dict-multi");
@@ -736,11 +742,11 @@ fn repl_dict_multi_symbol_tail_loss_healed_in_order() {
         syms.iter().map(|&s| Some(s)).collect::<Vec<_>>(),
         "all lost symbols must be healed at their original positions"
     );
-    let healed = std::fs::read_to_string(&sym_path).expect("read healed sym");
+    let healed = std::fs::read(&sym_path).expect("read healed sym");
     for s in syms {
         assert!(
-            healed.contains(s),
-            "healed sym file must contain {s}: {healed:?}"
+            healed.windows(s.len()).any(|w| w == s.as_bytes()),
+            "healed sym file must contain {s}"
         );
     }
 }

@@ -7,17 +7,20 @@ stream must run the same build. There is no rolling upgrade and no downgrade.
 ## Version guards
 
 Older builds used earlier replication protocols, fewer WAL record
-kinds and no `.schema` format marker. This build uses protocol **6**,
+kinds and no `.schema` format marker. This build uses protocol **7**,
 WAL record kinds up to 38 (including 20 compress, 21 vacuum and
 22 update) and writes
-`ESUYO-FORMAT-4-REQUIRES-V4-OR-NEWER` (disk format v4).
+`ESUYO-FORMAT-5-REQUIRES-V5-OR-NEWER` (disk format v5).
 
 On-disk format version history (the number lives in the single named constant
 `DISK_FORMAT_VERSION` in `src/types.rs`; every future format bump changes that
 one constant): v1 had no marker; v2 added WAL kinds 20/21/22 (compress, vacuum,
 update); v3 added the NULL boolean storage sentinel (`BOOL_NULL` = 2, which a
 v2 binary would misread as `true`); v4 adds materialized views (WAL kinds
-34/35/36 plus the on-disk matview registry). Disk format v4 is the standalone
+34/35/36 plus the on-disk matview registry); v5 length-prefixes the shared
+symbol dictionary (`<data-dir>/sym`) so `SYMBOL`/`VARCHAR`/`TEXT` values may
+contain `\n`/`\r` (any character except NUL), and bumps the replication
+protocol to v7. Disk format v4 is the standalone
 downgrade fence for materialized views: a v3 binary cannot decode the matview
 publish/drop/rename records. An old binary opening a matview-bearing data
 directory still starts, but it skips every table and partition stored in
@@ -25,14 +28,23 @@ format 4 with a warning (`unsupported on-disk format: version 4 ... stop every
 node, upgrade all binaries, then restart`), leaves those files untouched, and
 answers `table not found` for the views; the other tables keep working.
 Upgrade every binary before creating the first materialized view. The
-protocol handshake provides the stop-all contract for streaming peers. A v4 binary opens v1, v2 and v3 directories
-normally and keeps writing to them.
+protocol handshake provides the stop-all contract for streaming peers. A v5 binary opens v1, v2, v3 and v4 directories
+normally and keeps writing to them: on the first writer open it migrates
+the `sym` dictionary in place to the length-prefixed format (write
+`sym.tmp`, fsync, atomic rename, fsync the directory; indexes preserved,
+column data untouched; a crash before the rename leaves the old file
+intact). Read-only opens dual-read the legacy line format and never
+migrate. An older binary refuses a migrated directory twice over: the
+v5 `.schema` marker once a schema is rewritten, and the dictionary's
+non-UTF-8 magic header (`0xFF…`) immediately, so it fails loudly instead
+of misreading symbols. There is no in-place downgrade: roll back by
+restoring the pre-upgrade copy.
 
 Two guards make a mixed-version deployment fail closed:
 
 1. **On-disk format marker.** Every `.schema` file this build writes starts
    with a `ESUYO-FORMAT-<n>` line. This build reads a directory without a
-   marker as format 1 and refuses any marker greater than 4 with
+   marker as format 1 and refuses any marker greater than 5 with
    `unsupported on-disk format: version <n> ... upgrade all binaries`.
    The marker deliberately has no `:` or `#`: an older binary, which has no
    marker parser, rejects the `.schema` line outright and skips/refuses the
@@ -77,13 +89,14 @@ their container CRCs and carry no sidecar verdict.)
 3. Replace the binary with this build. Do not run the old binary against
    this directory again.
 4. Start the new server with the same `--data-dir`, `--listen`, WAL and auth
-   options. The first open reads the v1 WAL and data files normally; the
-   v4 format marker is written when the next schema/generation write
+   options. The first open reads the v1 WAL and data files normally,
+   migrates the `sym` dictionary in place (see above), and the
+   v5 format marker is written when the next schema/generation write
    happens.
 5. Before accepting writes, compare query answers on the new build with a
    snapshot of the answers recorded on the old build (row counts and a
    representative `SELECT ... ORDER BY ...`). They must be identical.
-6. Once the v4 marker exists, the old binary will refuse the directory. To
+6. Once the v5 marker exists (or `sym` has been migrated), the old binary will refuse the directory. To
    roll back, restore the complete backup and keep using the old binary;
    never point the old binary at a directory written by this build.
 
@@ -95,14 +108,14 @@ their container CRCs and carry no sidecar verdict.)
 3. Install this build on every node.
 4. Start the leader first, then each follower with `--follow` pointing at
    the new leader's `--repl-listen` address. All nodes must advertise
-   protocol v6; a peer on any other protocol version is refused at the
+   protocol v7; a peer on any other protocol version is refused at the
    handshake in either direction.
 5. Confirm each follower is subscribed and has caught up (`admin status`
    on the leader, follower row counts) before resuming client writes.
 6. If a follower was previously poisoned by an undecodable record, it keeps
    refusing until restarted on the new build; recreate it from a clean
    directory and let it re-bootstrap from a leader snapshot if necessary.
-7. Do not add an old-binary follower to a v6 leader "just to read". It will
+7. Do not add an old-binary follower to a v7 leader "just to read". It will
    not receive data and will log the version refusal; it can never be used
    as a failover candidate.
 
@@ -134,12 +147,12 @@ protocol cannot decode them; the handshake refusal keeps such a peer
 out entirely, and the undecodable-record guard refuses a session
 that somehow receives one.
 Deleting or vacuuming data does not lower the protocol version: once any
-node has run this build, treat the whole deployment as protocol v6.
+node has run this build, treat the whole deployment as protocol v7.
 
 ## Mixed builds inside one protocol version
 
-The stop-all rule above also covers builds that share protocol **6**
-and disk format **4**: a build-to-build change that alters seal or
+The stop-all rule above also covers builds that share protocol **7**
+and disk format **5**: a build-to-build change that alters seal or
 replay descriptors need not move either version number, so the
 handshake cannot refuse a mixed pair. One measured case:
 the seal-over-compressed-generation fix in this build leaves the

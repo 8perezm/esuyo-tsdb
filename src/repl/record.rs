@@ -1028,8 +1028,8 @@ fn encode_columns(out: &mut Vec<u8>, columns: &[ColumnData]) -> Result<usize> {
                     match item {
                         None => w_u8(out, 0),
                         Some(s) => {
-                            if s.contains('\n') || s.contains('\r') {
-                                return Err(corrupt("symbol contains newline"));
+                            if s.contains('\0') {
+                                return Err(corrupt("symbol contains NUL"));
                             }
                             w_u8(out, 1);
                             w_str(out, s);
@@ -2319,8 +2319,8 @@ fn decode_columns(r: &mut Reader) -> Result<Vec<ColumnData>> {
                         v.push(None);
                     } else if present == 1 {
                         let s = r.string()?;
-                        if s.contains('\n') || s.contains('\r') {
-                            return Err(corrupt("symbol contains newline in log"));
+                        if s.contains('\0') {
+                            return Err(corrupt("symbol contains NUL in log"));
                         }
                         v.push(Some(s));
                     } else {
