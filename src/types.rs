@@ -1956,9 +1956,173 @@ pub fn text_var_ref_parts(span: &[u8]) -> Option<(u32, u32)> {
     }
 }
 
+/// Whether `(target, len)` is exactly one whole literal in a sorted
+/// literal-boundary list (see [`text_var_literal_boundaries`]): the
+/// boundary at `target` exists and its string length equals `len`.
+/// A reference to an interior `0x01` byte of a literal, or to a
+/// literal start with a truncated/extended length, is not exact.
+pub fn text_var_ref_is_exact_literal(boundaries: &[(u32, u32)], target: u32, len: u32) -> bool {
+    boundaries
+        .binary_search_by_key(&target, |&(t, _)| t)
+        .is_ok_and(|i| boundaries[i].1 == len)
+}
+
+/// Cap on literal boundaries recorded during pair validation
+/// (issue #280 speed): writers only emit references to the first
+/// [`TEXT_DICT_THRESHOLD`] distinct literals, so a bounded prefix
+/// covers every writer-produced reference; references past the
+/// prefix (forward/corrupt/high-cardinality) defer to a binary
+/// search over the complete `offsets`
+/// ([`text_var_ref_exact_literal_at`]). The cap bounds the
+/// validation walk's extra allocation at 512 KiB regardless of
+/// partition size (measured: uncapped recording of 1M literal
+/// boundaries cost ~9 ms on cold open).
+pub const TEXT_VAR_BOUNDARY_PREFIX_CAP: usize = 65_536;
+
+/// Sorted `(offset, string_len)` of every literal record in one
+/// `(offsets, blob)` pair, collected by the single sequential walk
+/// over `offsets` (the walk pair validation already performs).
+/// `None` when the offsets themselves are structurally invalid
+/// (non-monotonic/overlapping, past the blob, or unconvertible).
+/// Offsets must be non-decreasing; callers that cannot guarantee
+/// that get `None` rather than a silently wrong list.
+#[allow(dead_code)] // uncapped collector; hot paths use the capped variant
+pub fn text_var_literal_boundaries(offsets: &[u64], blob: &[u8]) -> Option<Vec<(u32, u32)>> {
+    text_var_literal_boundaries_capped(offsets, blob, usize::MAX)
+}
+
+/// [`text_var_literal_boundaries`] stopping after `cap` entries
+/// (the walk still validates offset structure to the end, it only
+/// stops recording boundaries).
+pub fn text_var_literal_boundaries_capped(
+    offsets: &[u64],
+    blob: &[u8],
+    cap: usize,
+) -> Option<Vec<(u32, u32)>> {
+    let mut out: Vec<(u32, u32)> = Vec::new();
+    let mut prev_hi: u64 = 0;
+    for w in offsets.windows(2) {
+        let (lo, hi) = (w[0], w[1]);
+        if lo < prev_hi || hi < lo {
+            return None;
+        }
+        prev_hi = hi;
+        let span = blob.get(usize::try_from(lo).ok()?..usize::try_from(hi).ok()?)?;
+        if span.first() == Some(&TEXT_VAR_TAG) && out.len() < cap {
+            // A literal past the u32 range can never be a reference
+            // target (targets are u32) but is still a valid record:
+            // it simply contributes no boundary.
+            if let (Ok(lo32), Ok(len32)) = (u32::try_from(lo), u32::try_from(hi - lo - 1)) {
+                out.push((lo32, len32));
+            }
+        }
+    }
+    Some(out)
+}
+
+/// Whether `(target, len)` is exactly one whole literal record in
+/// the pair (`offsets`, `blob`), resolved by binary-searching the
+/// sorted `offsets` for a record starting at `target`. Handles
+/// forward references and duplicate offsets (NULL rows share an
+/// offset with the following record) by scanning every row that
+/// starts at `target`. Precondition: `offsets` is non-decreasing
+/// (pair validation enforces this before calling).
+pub fn text_var_ref_exact_literal_at(offsets: &[u64], blob: &[u8], target: u32, len: u32) -> bool {
+    let t = u64::from(target);
+    let start = offsets.partition_point(|&o| o < t);
+    for i in start..offsets.len() {
+        if offsets[i] != t {
+            break;
+        }
+        let Some(&hi) = offsets.get(i + 1) else {
+            continue;
+        };
+        let Some(span) = blob.get(
+            usize::try_from(t).unwrap_or(usize::MAX)..usize::try_from(hi).unwrap_or(usize::MAX),
+        ) else {
+            continue;
+        };
+        if span.first() == Some(&TEXT_VAR_TAG) && span.len().saturating_sub(1) == len as usize {
+            return true;
+        }
+    }
+    false
+}
+
+/// First row whose text-var record is malformed in one
+/// `(offsets, blob)` pair, or `None` when the pair is well-formed.
+/// One sequential walk over `offsets` collects the literal
+/// boundaries (see [`text_var_literal_boundaries`]); a dictionary
+/// reference is accepted only when `(target, len)` matches a
+/// boundary exactly — pointing at an interior `0x01` byte of a
+/// literal (legal U+0001 payload), at a non-literal byte, outside
+/// the blob, or at a literal with the wrong length is corruption.
+/// References to literals seen so far in the walk resolve against
+/// the collected prefix; the rest (forward references, which no
+/// writer emits but the format does not forbid) are deferred and
+/// resolved against the complete `offsets` after the walk, so the
+/// check costs one walk plus a binary search per deferred ref —
+/// never a second pass over the blob bytes. This pair-level gate
+/// is the authoritative boundary check at mmap-pair validation
+/// (and, via [`text_var_build_dense`], the dense build): the
+/// per-span hot-path decoders only see `(span, blob)` without
+/// `offsets`, so record alignment is undecidable there in O(1),
+/// and demanding a full walk per row would be a new full pass on
+/// the hot read path.
+pub fn text_var_pair_first_bad_row(offsets: &[u64], blob: &[u8]) -> Option<usize> {
+    let mut boundaries: Vec<(u32, u32)> = Vec::new();
+    let mut pending: Vec<(usize, u32, u32)> = Vec::new();
+    let mut prev_hi: u64 = 0;
+    for (row, w) in offsets.windows(2).enumerate() {
+        let (lo, hi) = (w[0], w[1]);
+        if lo < prev_hi || hi < lo {
+            return Some(row);
+        }
+        prev_hi = hi;
+        let (Ok(lo_us), Ok(hi_us)) = (usize::try_from(lo), usize::try_from(hi)) else {
+            return Some(row);
+        };
+        let Some(span) = blob.get(lo_us..hi_us) else {
+            return Some(row);
+        };
+        match span.first() {
+            None => {}
+            Some(&TEXT_VAR_TAG) => {
+                // Bounded prefix (see TEXT_VAR_BOUNDARY_PREFIX_CAP):
+                // past the cap, references defer to the complete-
+                // offsets binary search after the walk.
+                if boundaries.len() < TEXT_VAR_BOUNDARY_PREFIX_CAP {
+                    if let (Ok(lo32), Ok(len32)) = (u32::try_from(lo), u32::try_from(hi - lo - 1)) {
+                        boundaries.push((lo32, len32));
+                    }
+                }
+            }
+            Some(&TEXT_VAR_REF_TAG) => match text_var_ref_parts(span) {
+                Some((target, len)) => {
+                    if !text_var_ref_is_exact_literal(&boundaries, target, len) {
+                        pending.push((row, target, len));
+                    }
+                }
+                None => return Some(row),
+            },
+            Some(_) => return Some(row),
+        }
+    }
+    for (row, target, len) in pending {
+        if !text_var_ref_exact_literal_at(offsets, blob, target, len) {
+            return Some(row);
+        }
+    }
+    None
+}
+
 /// Resolve one record span against its whole `blob`: empty span =
 /// NULL, literal = bytes after the tag, reference = the target
-/// literal's string bytes. Any other shape is corruption.
+/// literal's string bytes. Any other shape is corruption. This is
+/// the O(1) hot-path check (tag + in-blob bounds); exact literal
+/// boundary alignment is enforced pair-wise at validation time by
+/// [`text_var_pair_first_bad_row`] / [`text_var_build_dense`],
+/// since alignment is undecidable from `(span, blob)` alone.
 pub fn text_var_resolved_bytes<'b>(span: &'b [u8], blob: &'b [u8]) -> Result<Option<&'b [u8]>> {
     match span.split_first() {
         None => Ok(None),
@@ -2007,8 +2171,12 @@ pub fn text_var_decode_ref_at<'b>(span: &'b [u8], blob: &'b [u8]) -> Result<Opti
 
 /// Whether one text-var record span is well-formed against its whole
 /// `blob` (literal: tag present; reference: 9-byte span pointing at an
-/// in-blob literal whose bytes fit). UTF-8 of literals is checked on
-/// decode (mmap validation also walks literal targets).
+/// in-blob literal whose bytes fit). This per-span check is O(1) and
+/// cannot decide exact literal alignment (it has no `offsets`); the
+/// pair-level exact-boundary gate is
+/// [`text_var_pair_first_bad_row`], applied at mmap-pair validation.
+/// UTF-8 of literals is checked on decode (mmap validation also walks
+/// literal targets).
 pub fn text_var_record_ok_at(span: &[u8], blob: &[u8]) -> bool {
     match span.first() {
         None => true,
@@ -2285,6 +2453,11 @@ pub fn text_var_build_dense(offsets: &[u64], blob: &[u8]) -> Option<TextVarDense
     let mut dict: Vec<(u32, u32)> = Vec::new();
     let mut by_bytes: DenseMap<&[u8], u32> = DenseMap::default();
     let mut by_target = DenseTargetMap::new(blob.len());
+    // Dictionary references whose target literal has not been seen
+    // yet in this walk (forward references, which no writer emits,
+    // or corrupt ones): `(row, target, len)`, resolved exactly
+    // against the complete `offsets` after the walk (#280).
+    let mut pending_refs: Vec<(usize, u32, u32)> = Vec::new();
     for w in offsets.windows(2) {
         let (lo, hi) = (usize::try_from(w[0]).ok()?, usize::try_from(w[1]).ok()?);
         if lo == hi {
@@ -2294,9 +2467,16 @@ pub fn text_var_build_dense(offsets: &[u64], blob: &[u8]) -> Option<TextVarDense
         let span = blob.get(lo..hi)?;
         if let Some((target, len)) = text_var_ref_parts(span) {
             if let Some(id) = by_target.get(target) {
+                // Exact-boundary check (#280): a reference to a
+                // known literal start must claim that literal's
+                // whole length, not a truncation/extension of it.
+                if dict.get(id as usize).is_none_or(|&(_, dlen)| dlen != len) {
+                    return None;
+                }
                 ids.push(id);
                 continue;
             }
+            pending_refs.push((ids.len(), target, len));
             let t = target as usize;
             if blob.get(t) != Some(&TEXT_VAR_TAG) {
                 return None;
@@ -2336,6 +2516,21 @@ pub fn text_var_build_dense(offsets: &[u64], blob: &[u8]) -> Option<TextVarDense
             by_target.insert(lo as u32, id);
             ids.push(id);
         }
+    }
+    // Resolve deferred references (#280): each must name exactly
+    // one whole literal record in the complete pair — an interior
+    // `0x01` byte of a literal, a non-literal byte, an out-of-blob
+    // target, or a truncated/extended length aborts the build
+    // (pair validation refuses such a file outright; this keeps
+    // direct callers honest too). Exact forward references remap
+    // to the canonical id of their literal's bytes.
+    for (row, target, len) in pending_refs {
+        if !text_var_ref_exact_literal_at(offsets, blob, target, len) {
+            return None;
+        }
+        let t = target as usize;
+        let bytes = blob.get(t + 1..t + 1 + len as usize)?;
+        ids[row] = *by_bytes.get(bytes)?;
     }
     // Hash index for O(1) constant resolution, bounded so a
     // partition of few-but-huge distinct values cannot blow memory.
@@ -2588,6 +2783,104 @@ mod tests {
         assert!(text_var_build_dense(&off2, &blob2).is_none());
         // Malformed span (bad tag) aborts rather than misassigning.
         assert!(text_var_build_dense(&[0, 1], &[0x7f]).is_none());
+    }
+
+    #[test]
+    fn text_var_pair_validation_rejects_interior_literal_refs() {
+        // Issue #280: a literal payload may legally contain an
+        // interior 0x01 byte (U+0001). A dictionary reference whose
+        // (target, len) lands on that interior byte — or on any
+        // non-boundary / wrong-length target — must be refused by
+        // the pair-level walk, while exact whole-literal references
+        // (backward and forward) pass. N = cases examined below.
+        let lit = |s: &str| -> Vec<u8> {
+            let mut v = vec![TEXT_VAR_TAG];
+            v.extend_from_slice(s.as_bytes());
+            v
+        };
+        let refr = |target: u32, len: u32| -> Vec<u8> {
+            let mut v = vec![TEXT_VAR_REF_TAG];
+            v.extend_from_slice(&target.to_le_bytes());
+            v.extend_from_slice(&len.to_le_bytes());
+            v
+        };
+        let build = |rows: &[Vec<u8>]| -> (Vec<u64>, Vec<u8>) {
+            let mut blob: Vec<u8> = Vec::new();
+            let mut offsets: Vec<u64> = vec![0];
+            for r in rows {
+                blob.extend_from_slice(r);
+                offsets.push(blob.len() as u64);
+            }
+            (offsets, blob)
+        };
+        // Layout A: literal "a\x01b" at 0 (4 bytes, interior 0x01 at
+        // offset 2), literal "b" at 4 (2 bytes, record 1), then the
+        // reference under test as record 2.
+        let base = |last: Vec<u8>| build(&[lit("a\u{1}b"), lit("b"), last]);
+        let mut cases = 0usize;
+        let mut expect_ok = |rows: (Vec<u64>, Vec<u8>), want: Option<usize>| {
+            cases += 1;
+            assert_eq!(
+                text_var_pair_first_bad_row(&rows.0, &rows.1),
+                want,
+                "case {cases}: offsets={:?} blob={:02x?}",
+                rows.0,
+                rows.1
+            );
+        };
+        // Controls that must PASS (the check can say yes):
+        expect_ok(base(refr(0, 3)), None); // exact whole "a\x01b"
+        expect_ok(base(refr(4, 1)), None); // exact whole "b"
+        expect_ok(build(&[lit("hello"), refr(0, 5)]), None);
+        expect_ok(build(&[lit(""), refr(0, 0)]), None); // empty literal
+        expect_ok(build(&[lit("x"), vec![]]), None); // NULL row
+                                                     // Forward reference: ref record first, its literal later.
+        expect_ok(build(&[refr(9, 2), lit("hi")]), None);
+        // Attacks that must FAIL at the ref row (row 2 in layout A):
+        expect_ok(base(refr(2, 1)), Some(2)); // interior 0x01 of "a\x01b" (#280)
+        expect_ok(base(refr(2, 2)), Some(2)); // interior, longer claim
+        expect_ok(base(refr(1, 1)), Some(2)); // non-0x01 byte ('a')
+        expect_ok(base(refr(3, 1)), Some(2)); // non-0x01 byte ('b')
+        expect_ok(base(refr(0, 1)), Some(2)); // exact start, truncated len
+        expect_ok(base(refr(0, 4)), Some(2)); // exact start, extended len
+        expect_ok(base(refr(4, 2)), Some(2)); // exact start, extended len
+        expect_ok(base(refr(6, 3)), Some(2)); // target is the ref record itself
+        expect_ok(base(refr(0x00FF_FFF0, 1)), Some(2)); // outside the blob
+        expect_ok(base(refr(5, 9)), Some(2)); // literal start, len past blob end
+                                              // Malformed shapes in the walk itself:
+        expect_ok(build(&[vec![0x7f]]), Some(0)); // bad tag
+        expect_ok(build(&[lit("x"), vec![TEXT_VAR_REF_TAG, 1, 2]]), Some(1)); // short ref
+        eprintln!("text_var_pair_validation cases examined: N={cases}");
+        assert_eq!(cases, 18);
+
+        // The dense build refuses the same attacks and accepts the
+        // exact/forward controls (negative + positive pair).
+        let (off, blob) = base(refr(2, 1));
+        assert!(text_var_build_dense(&off, &blob).is_none(), "interior ref");
+        let (off, blob) = base(refr(0, 1));
+        assert!(text_var_build_dense(&off, &blob).is_none(), "truncated len");
+        let (off, blob) = base(refr(1, 1));
+        assert!(
+            text_var_build_dense(&off, &blob).is_none(),
+            "non-literal byte"
+        );
+        let (off, blob) = base(refr(0x00FF_FFF0, 1));
+        assert!(text_var_build_dense(&off, &blob).is_none(), "outside blob");
+        let (off, blob) = base(refr(0, 3));
+        let owned = text_var_build_dense(&off, &blob).expect("exact ref dense");
+        assert_eq!(owned.ids, vec![0, 1, 0], "exact ref shares the literal id");
+        // Forward exact ref: ids still merge with the later literal.
+        let (off, blob) = build(&[refr(9, 2), lit("hi")]);
+        let owned = text_var_build_dense(&off, &blob).expect("forward ref dense");
+        assert_eq!(owned.ids, vec![0, 0]);
+        // Boundaries helper agrees on layout A.
+        let (off, blob) = base(refr(0, 3));
+        let boundaries = text_var_literal_boundaries(&off, &blob).expect("boundaries");
+        assert_eq!(boundaries, vec![(0, 3), (4, 1)]);
+        assert!(text_var_ref_is_exact_literal(&boundaries, 0, 3));
+        assert!(!text_var_ref_is_exact_literal(&boundaries, 2, 1));
+        assert!(!text_var_ref_is_exact_literal(&boundaries, 0, 1));
+        assert!(text_var_literal_boundaries(&[0, 3, 2], &blob).is_none());
     }
 
     #[test]

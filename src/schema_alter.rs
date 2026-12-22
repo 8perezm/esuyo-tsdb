@@ -1495,6 +1495,15 @@ fn read_text_var_range(path: &Path, start: usize, count: usize) -> Result<TypedC
             offsets.len()
         )));
     }
+    // Parsed offsets for exact-literal reference checks (#280):
+    // a reference in range must name exactly one whole literal
+    // record of the source pair, never an interior 0x01 byte.
+    let parsed_offsets: Vec<u64> = offsets
+        .as_chunks::<8>()
+        .0
+        .iter()
+        .map(|c| u64::from_le_bytes(*c))
+        .collect();
     let at = |row: usize| -> Option<u64> {
         let lo = row.checked_mul(8)?;
         let slice = offsets.get(lo..lo + 8)?;
@@ -1523,6 +1532,18 @@ fn read_text_var_range(path: &Path, start: usize, count: usize) -> Result<TypedC
                     // different absolute offsets than the source blob.
                     match crate::types::text_var_ref_parts(&blob[lo..hi]) {
                         Some((target, len)) => {
+                            if !crate::types::text_var_ref_exact_literal_at(
+                                &parsed_offsets,
+                                &blob,
+                                target,
+                                len,
+                            ) {
+                                return Err(Error::CorruptColumnFile(format!(
+                                    "{}: text-var reference for row {row} does not \
+                                     point at an exact literal record",
+                                    path.display()
+                                )));
+                            }
                             let t = target as usize;
                             let lit = blob.get(t..t + 1 + len as usize).ok_or_else(|| {
                                 Error::CorruptColumnFile(format!(
