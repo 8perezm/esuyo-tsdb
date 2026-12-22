@@ -5,9 +5,6 @@
 //! slowing the scan when no INSERTs are active (the §19 scan gate).  Bulk
 //! seeding uses `Table::append` directly and must not look like a stream.
 
-use std::thread;
-use std::time::Duration;
-
 use esuyo_tsdb::delete_sched::inserts_active;
 use esuyo_tsdb::{Batch, ColumnData, Database, Date, Engine};
 
@@ -78,7 +75,10 @@ fn insert_stream_selects_gentle_scan_and_idle_restores_fast_scan() {
 
     // Once INSERTs stop, the signal must expire so a later standalone
     // scan (e.g. the §19 scan benchmark) keeps full parallelism.
-    thread::sleep(Duration::from_millis(1700));
+    // Drive expiry through the scheduler's virtual clock (#244b)
+    // instead of a fixed 1700ms sleep: advancing past the 1500ms
+    // staleness window must expire the signal deterministically.
+    esuyo_tsdb::advance_delete_sched_clock_ms(2000);
     assert!(
         !inserts_active(),
         "an idle engine must restore the fast scan pool"

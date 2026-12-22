@@ -3836,22 +3836,49 @@ mod tests {
 
         wait_for_move_wanted(&registry, date);
         b_tx.send(()).expect("start writer B");
-        let first = ev_rx
-            .recv_timeout(Duration::from_secs(10))
-            .expect("bounded wait must fail, not wedge");
-        match first {
-            Ev::FinalizeErr(msg) => {
-                assert!(msg.contains("timed out"), "err must say timed out: {msg}");
-                assert!(msg.contains("retry"), "err must be retryable: {msg}");
+        // Collect BOTH events, in either order. The bounded-failure
+        // path removes `move_wanted` and notifies writers *before*
+        // the mover thread reports the error on this channel, so
+        // writer B may legitimately win the send race and its
+        // `BAcquired` can arrive first (asserting FinalizeErr-first
+        // order was a test race, flaky 1/10 under load — #244).
+        // The order between the two events is not the contract; the
+        // contract is: while `held` is still held, B can only
+        // acquire once the timeout path has removed `move_wanted`,
+        // and the error is the bounded, retryable timeout. Both
+        // events arriving before `drop(held)` below proves exactly
+        // that. The 60s budget is an anti-hang deadline, not a
+        // timing assertion.
+        let deadline = Instant::now() + Duration::from_secs(60);
+        let mut saw_err: Option<String> = None;
+        let mut saw_b = false;
+        while saw_err.is_none() || !saw_b {
+            let remaining = deadline
+                .checked_duration_since(Instant::now())
+                .unwrap_or_default();
+            assert!(
+                !remaining.is_zero(),
+                "bounded wait must fail and release writer B, not wedge \
+                 (FinalizeErr seen: {saw_err:?}, BAcquired seen: {saw_b})"
+            );
+            match ev_rx.recv_timeout(remaining) {
+                Ok(Ev::FinalizeErr(msg)) => {
+                    assert!(saw_err.is_none(), "duplicate FinalizeErr event");
+                    saw_err = Some(msg);
+                }
+                Ok(Ev::BAcquired) => {
+                    assert!(!saw_b, "duplicate BAcquired event");
+                    saw_b = true;
+                }
+                Err(e) => panic!(
+                    "bounded failure/release events never arrived: {e} \
+                     (FinalizeErr seen: {saw_err:?}, BAcquired seen: {saw_b})"
+                ),
             }
-            Ev::BAcquired => panic!("writer B acquired before the bounded failure"),
         }
-        assert_eq!(
-            ev_rx
-                .recv_timeout(Duration::from_secs(10))
-                .expect("queued writer must be released after the failure"),
-            Ev::BAcquired
-        );
+        let msg = saw_err.expect("FinalizeErr collected above");
+        assert!(msg.contains("timed out"), "err must say timed out: {msg}");
+        assert!(msg.contains("retry"), "err must be retryable: {msg}");
         drop(held);
         mover.join().expect("mover thread");
         waiter.join().expect("writer B thread");

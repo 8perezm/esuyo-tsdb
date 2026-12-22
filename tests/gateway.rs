@@ -913,7 +913,8 @@ async fn ryw_paused_replica_eventual_staleness_and_hints() {
         "r1 catch-up"
     );
     // Wait until the gateway's own snapshot sees r2 lagging.
-    let deadline = std::time::Instant::now() + Duration::from_secs(8);
+    // (30s anti-hang deadline for the state poll, #244b.)
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
     loop {
         let infos = gw.cluster.snapshot().await;
         let r2 = infos.iter().find(|i| i.idx == 2).expect("r2 info");
@@ -1023,7 +1024,8 @@ async fn lag_exclusion() {
     assert!(cluster.r1.state.wait_for_seq(seq, Duration::from_secs(15)));
 
     // Wait until the gateway's snapshot observes r2 beyond the lag bound.
-    let deadline = std::time::Instant::now() + Duration::from_secs(8);
+    // (30s anti-hang deadline for the state poll, #244b.)
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
     loop {
         let infos = gw.cluster.snapshot().await;
         let r2 = infos.iter().find(|i| i.idx == 2).expect("r2 info");
@@ -1435,8 +1437,21 @@ async fn failover_promote_and_fenced_old_leader() {
     cluster.leader.repl_addr = old_node.repl_addr().expect("old repl addr");
     cluster.leader.node = Some(old_node);
 
-    // Let the gateway poll the fenced node once.
-    tokio::time::sleep(Duration::from_millis(600)).await;
+    // Poll until the gateway's snapshot provably sees the fenced
+    // role (state, not a fixed 600ms sleep — #244b).
+    let fence_deadline = std::time::Instant::now() + Duration::from_secs(30);
+    loop {
+        let infos = gw.cluster.snapshot().await;
+        let old = infos.iter().find(|i| i.idx == 0).expect("old leader info");
+        if old.role == Some(Role::Fenced) {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < fence_deadline,
+            "gateway snapshot never saw the fenced role: {infos:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
     client
         .execute(
             "INSERT INTO trades VALUES ('2026-12-11 14:01:00', 'S1', 701.0)",
@@ -1513,6 +1528,19 @@ async fn cancel_forwarding() {
         execute_frame("p2", 0),
         sync_frame(),
     ];
+    // Arm the fault-inject query pause for the next backend
+    // statement (the wait_for_seq execute below); released on
+    // drop/scope exit so a failed assert cannot park it forever.
+    struct QueryPauseReleaseOnDrop;
+    impl Drop for QueryPauseReleaseOnDrop {
+        fn drop(&mut self) {
+            esuyo_tsdb::release_query_pause();
+        }
+    }
+    // Engine-keyed arm: sibling clusters' statements in this
+    // process (parallel gateway tests) must not consume it.
+    esuyo_tsdb::arm_query_pause_next_for_engine(&cluster.leader.engine);
+    let _pause_release = QueryPauseReleaseOnDrop;
     let client_task = tokio::spawn(async move {
         let mut blob: Vec<u8> = Vec::new();
         for f in &pipeline {
@@ -1533,7 +1561,19 @@ async fn cancel_forwarding() {
         (out, a)
     });
 
-    tokio::time::sleep(Duration::from_millis(400)).await;
+    // State-based sync (#244b): park the backend execute at the
+    // fault-inject query pause and cancel only once the pause is
+    // reached — the execute is provably running on the backend
+    // (and cannot finish its 1500ms wait first), instead of
+    // sleeping a fixed 400ms after writing the pipeline.
+    let pause_deadline = std::time::Instant::now() + Duration::from_secs(60);
+    while !esuyo_tsdb::query_pause_reached() {
+        assert!(
+            std::time::Instant::now() < pause_deadline,
+            "backend execute never reached the query pause"
+        );
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
     // Client B: bare CancelRequest for A's gateway session.
     let mut b = TcpStream::connect(addr).await.expect("cancel connect");
     let mut pkt = Vec::new();
