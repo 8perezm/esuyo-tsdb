@@ -3790,43 +3790,87 @@ mod stale_handle_tests {
 
     #[test]
     fn insert_select_ddl_race_serializes_on_target() {
+        // Deterministic synchronisation (#237): the old version slept
+        // a fixed 10 ms and hoped the INSERT thread had taken the
+        // target lock before DROP started; under FULL parallel load
+        // it had not. Now the insert-target pause fault point freezes
+        // the inserter with the target lock held, and the test polls
+        // lock state until DROP is provably queued behind it. The
+        // deadlines below are anti-hang bounds only; every wait ends
+        // on an observed state, never on elapsed time.
         let engine = Arc::new(Engine::in_memory());
         engine
-            .execute("CREATE TABLE src (id LONG, px DOUBLE)")
+            .execute("CREATE TABLE race237_src (id LONG, px DOUBLE)")
             .expect("src");
         engine
-            .execute("CREATE TABLE dst (id LONG, px DOUBLE)")
+            .execute("CREATE TABLE race237_dst (id LONG, px DOUBLE)")
             .expect("dst");
         let mut i = 0i64;
         while i < 300_000 {
             let end = (i + 1000).min(300_000);
             let vals: Vec<String> = (i..end).map(|j| format!("({j}, {j}.5)")).collect();
             engine
-                .execute(&format!("INSERT INTO src VALUES {}", vals.join(",")))
+                .execute(&format!(
+                    "INSERT INTO race237_src VALUES {}",
+                    vals.join(",")
+                ))
                 .expect("seed");
             i = end;
         }
+        use std::sync::atomic::Ordering;
+        use std::time::{Duration, Instant};
+        // Release the paused inserter even if an assertion fires
+        // while it is frozen.
+        struct PauseGuard;
+        impl Drop for PauseGuard {
+            fn drop(&mut self) {
+                locks::release_insert_pause();
+            }
+        }
+        let _pause_guard = PauseGuard;
+        locks::arm_insert_pause_for("race237_dst");
         let insert_done = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let e2 = Arc::clone(&engine);
         let done2 = Arc::clone(&insert_done);
         let inserter = std::thread::spawn(move || {
-            let r = e2.execute("INSERT INTO dst SELECT id, px FROM src");
-            done2.store(true, std::sync::atomic::Ordering::SeqCst);
+            let r = e2.execute("INSERT INTO race237_dst SELECT id, px FROM race237_src");
+            done2.store(true, Ordering::SeqCst);
             r
         });
-        std::thread::sleep(std::time::Duration::from_millis(10));
-        let saw_insert_done = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let e3 = Arc::clone(&engine);
-        let done3 = Arc::clone(&insert_done);
-        let saw3 = Arc::clone(&saw_insert_done);
-        let dropper = std::thread::spawn(move || {
-            let r = e3.execute("DROP TABLE dst");
-            saw3.store(
-                done3.load(std::sync::atomic::Ordering::SeqCst),
-                std::sync::atomic::Ordering::SeqCst,
+        // State 1: inserter frozen, target lock held.
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while !locks::insert_pause_reached() {
+            assert!(
+                Instant::now() < deadline,
+                "insert pause not reached (inserter never took the target lock)"
             );
-            r
-        });
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let e3 = Arc::clone(&engine);
+        let dropper = std::thread::spawn(move || e3.execute("DROP TABLE race237_dst"));
+        // State 2: DROP queued as a waiter behind the inserter.
+        let deadline = Instant::now() + Duration::from_secs(60);
+        loop {
+            let queued = engine.lock_rows().iter().any(|row| {
+                !row.granted
+                    && row.mode == locks::LockMode::AccessExclusive
+                    && row.table.eq_ignore_ascii_case("race237_dst")
+            });
+            if queued {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "DROP never queued behind the in-flight INSERT; rows={:?}",
+                engine.lock_rows()
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(
+            !insert_done.load(Ordering::SeqCst),
+            "insert finished while paused with DROP queued"
+        );
+        locks::release_insert_pause();
         let ins = inserter.join().expect("insert thread");
         let ddl = dropper.join().expect("drop thread");
         assert!(
@@ -3840,13 +3884,18 @@ mod stale_handle_tests {
             "insert must complete against the pre-DDL table, got {ins:?}"
         );
         assert!(ddl.is_ok(), "drop must then apply cleanly, got {ddl:?}");
-        assert!(
-            saw_insert_done.load(std::sync::atomic::Ordering::SeqCst),
-            "DROP must wait behind the in-flight INSERT (DDL returned while insert still running)"
-        );
+        // No "saw insert done" flag: DROP acquires ACCESS EXCLUSIVE
+        // the instant the inserter releases ROW EXCLUSIVE at
+        // statement end, which can precede the inserter thread's
+        // post-`execute` flag store — that observation races even
+        // when serialization is perfect (seen under load). The
+        // proof is the state observed above: DROP was queued as an
+        // AccessExclusive waiter while the inserter was frozen
+        // mid-statement holding the target lock, and the insert
+        // then completed all rows against the pre-DROP table.
         assert!(
             matches!(
-                engine.execute("SELECT COUNT(*) FROM dst"),
+                engine.execute("SELECT COUNT(*) FROM race237_dst"),
                 Err(Error::TableNotFound(_))
             ),
             "dst stays dropped"

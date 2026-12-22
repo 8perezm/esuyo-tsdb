@@ -426,6 +426,73 @@ impl LockManager {
     }
 }
 
+/// Test/fault-inject pause (#237): freezes an autocommit INSERT right
+/// after it has taken its target `RowExclusive` lock in
+/// `execute_plan`, so a test can race DDL against a provably
+/// in-flight insert (lock held, statement not finished) instead of
+/// sleeping a fixed interval and hoping the insert thread started.
+/// Mirrors the snapshot pause in `catalog.rs`.
+#[cfg(any(test, feature = "fault-inject"))]
+static INSERT_PAUSE_ARMED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+#[cfg(any(test, feature = "fault-inject"))]
+static INSERT_PAUSE_REACHED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+#[cfg(any(test, feature = "fault-inject"))]
+static INSERT_PAUSE_RELEASE: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+#[cfg(any(test, feature = "fault-inject"))]
+static INSERT_PAUSE_TABLE: Mutex<Option<String>> = Mutex::new(None);
+
+#[cfg(any(test, feature = "fault-inject"))]
+#[allow(dead_code)] // test/fault-inject API
+pub(crate) fn arm_insert_pause_for(table: &str) {
+    INSERT_PAUSE_RELEASE.store(false, std::sync::atomic::Ordering::SeqCst);
+    INSERT_PAUSE_REACHED.store(false, std::sync::atomic::Ordering::SeqCst);
+    *crate::lock(&INSERT_PAUSE_TABLE) = Some(table.to_string());
+    INSERT_PAUSE_ARMED.store(true, std::sync::atomic::Ordering::SeqCst);
+}
+
+#[cfg(any(test, feature = "fault-inject"))]
+#[allow(dead_code)] // test/fault-inject API
+pub(crate) fn insert_pause_reached() -> bool {
+    INSERT_PAUSE_REACHED.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+#[cfg(any(test, feature = "fault-inject"))]
+#[allow(dead_code)] // test/fault-inject API
+pub(crate) fn release_insert_pause() {
+    INSERT_PAUSE_RELEASE.store(true, std::sync::atomic::Ordering::SeqCst);
+}
+
+#[cfg(any(test, feature = "fault-inject"))]
+pub(crate) fn insert_target_pause_after_acquire(table: &str) {
+    if !INSERT_PAUSE_ARMED.load(std::sync::atomic::Ordering::SeqCst) {
+        return;
+    }
+    {
+        let armed_for = crate::lock(&INSERT_PAUSE_TABLE);
+        if armed_for.as_deref() != Some(table) {
+            return; // armed for another statement; leave the arm in place
+        }
+    }
+    if !INSERT_PAUSE_ARMED.swap(false, std::sync::atomic::Ordering::SeqCst) {
+        return;
+    }
+    INSERT_PAUSE_REACHED.store(true, std::sync::atomic::Ordering::SeqCst);
+    let started = std::time::Instant::now();
+    while !INSERT_PAUSE_RELEASE.load(std::sync::atomic::Ordering::SeqCst) {
+        if started.elapsed() > Duration::from_secs(60) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    INSERT_PAUSE_REACHED.store(false, std::sync::atomic::Ordering::SeqCst);
+}
+
+#[cfg(not(any(test, feature = "fault-inject")))]
+pub(crate) fn insert_target_pause_after_acquire(_table: &str) {}
+
 /// The lock-manager key for the calling thread's session: the
 /// wire/embedded session id when one is entered, else a stable
 /// per-thread key so concurrent embedded `execute` callers do not
