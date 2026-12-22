@@ -1847,6 +1847,39 @@ Outputs below show the result rows psql prints for the dataset
 created above (the same rows are pinned by
 [`tests/sql/timeseries.test`](../tests/sql/timeseries.test)).
 
+### Interval-literal filter — `ts IN '<date>[;<interval>]'`
+
+The reference-dialect interval filter selects a half-open range
+`[start, end)` on any expression:
+
+```sql
+SELECT count(*) FROM trades WHERE ts IN '2026-12-11';
+SELECT count(*) FROM trades WHERE ts IN '2026-12-11;1d';
+SELECT count(*) FROM trades WHERE ts IN '2026-12;1M';
+```
+
+Without `;<interval>` the range is one unit of the literal's own
+precision: `'2026'` is the whole year, `'2026-12'` the whole month,
+`'2026-12-11'` the whole day, `'2026-12-11T09:00'` one minute, and a
+full datetime to the second an exact instant. The duration after
+`;` is one or more `<n><unit>` groups with unit `s`, `m`, `h`, `d`,
+`w`, `M` (calendar month) or `y` (calendar year), compound forms
+such as `1h30m` included; a leading `-` negates it (an empty range),
+and a trailing bare `;` is a zero-width range. With a *partial*
+start (`'2026-12'`, `'2026'`) and a duration, the end widens by
+the start's precision unit minus a day — `'2026-12;1M'` ends
+2027-01-31, `'2026-12;1d'` ends 2027-01-01 — matching the reference
+engine. Datetime starts may use `T` or a space separator and may
+carry a numeric offset or trailing `Z`. `NOT IN` selects the
+complement. The literal expands to the equivalent
+`expr >= '<lo>' AND expr < '<hi>'` comparisons, so it prunes
+partitions exactly like a hand-written range and composes with
+`SAMPLE BY`/`LATEST ON` as a plain `WHERE`. Invalid dates and
+unsupported units (`500ms`, `1min`, `1D`, `;1d;3` repeat counts)
+are refused with a parse error naming the problem; the
+parenthesised standard form `ts IN ('2026-12-11', ...)` keeps its
+ordinary list meaning.
+
 ### SAMPLE BY — bucketed aggregates
 
 `SAMPLE BY <n><unit>` groups rows into time buckets and aggregates each
@@ -1985,7 +2018,11 @@ greatest timestamp `<=` the left row's timestamp among rows matching
 the join keys — left-join semantics, with NULLs when nothing matches
 yet. The canonical shape keys on equality columns through `ON` (the
 time comparison itself is implicit); a time-only form
-(`ON (q.ts <= t.ts)`, no key) also works. `LT JOIN` is the strict
+(`ON (q.ts <= t.ts)`, no key) also works. The bare-column shorthand
+`ON (sym)` — also `ON (sym, exch)` or paren-less `ON sym` — means
+equality on each same-named left/right column and is identical to
+writing the qualified equalities out; each bare name must exist on
+both sides. `LT JOIN` is the strict
 variant: greatest timestamp `<` the left timestamp. `TOLERANCE <n><unit>`
 drops matches older than the tolerance (a match exactly at the
 tolerance boundary still counts).

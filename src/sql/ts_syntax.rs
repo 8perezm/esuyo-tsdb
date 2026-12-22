@@ -29,7 +29,10 @@ use std::sync::{Arc, Mutex};
 
 use crate::error::{Error, Result};
 
-use super::value::Value;
+use super::value::{
+    days_from_civil, format_timestamp_ns_precision, parse_timestamp_ns, split_ns_pub, Value,
+    NS_PER_DAY,
+};
 
 // ---------------------------------------------------------------------------
 // Extracted clause data
@@ -77,13 +80,18 @@ pub struct LatestSpec {
 }
 
 /// One extracted `ASOF JOIN` / `LT JOIN` occurrence.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AsofSpec {
     /// Tolerance in nanoseconds, when a `TOLERANCE` clause was given.
     pub tolerance_ns: Option<i64>,
     /// `true` for `LT JOIN` (strictly earlier match; `q.ts < t.ts`),
     /// `false` for `ASOF JOIN` (`q.ts <= t.ts`).
     pub strict: bool,
+    /// Bare-column `ON (col[, col ...])` key list (issue #259): each
+    /// name means the same-named left/right equality. Empty for the
+    /// qualified-expression form. The planner expands these against
+    /// the combined left/right schemas it resolves.
+    pub bare_cols: Vec<String>,
 }
 
 /// One extracted `WINDOW JOIN` occurrence (design the window-join design notes).
@@ -891,6 +899,46 @@ struct AsofScan {
     tol_span: Option<(usize, usize)>,
     tolerance_ns: Option<i64>,
     native: bool,
+    /// Bare-column key list from `ON (col[, col ...])` (issue #259),
+    /// when the ON group was exactly that shape.
+    bare_cols: Vec<String>,
+}
+
+/// If tokens `[from, to)` are exactly a bare column list
+/// `col[, col ...]` (single identifiers only — no qualifiers,
+/// operators or literals), return the normalized column names.
+/// `TRUE`/`FALSE` are excluded so a boolean-constant ON keeps its
+/// ordinary meaning.
+fn bare_col_list(input: &str, toks: &[Tok], from: usize, to: usize) -> Option<Vec<String>> {
+    if from >= to || to > toks.len() {
+        return None;
+    }
+    let mut cols = Vec::new();
+    let mut expect_ident = true;
+    for t in &toks[from..to] {
+        if expect_ident {
+            match t.kind {
+                TokKind::Word => {
+                    let raw = tok_text(input, t);
+                    if raw.eq_ignore_ascii_case("TRUE") || raw.eq_ignore_ascii_case("FALSE") {
+                        return None;
+                    }
+                    cols.push(raw.to_ascii_lowercase());
+                }
+                TokKind::QIdent => cols.push(ident_name(input, t)?),
+                _ => return None,
+            }
+            expect_ident = false;
+        } else if t.kind == TokKind::Sym(b',') {
+            expect_ident = true;
+        } else {
+            return None;
+        }
+    }
+    if expect_ident {
+        return None;
+    }
+    Some(cols)
 }
 
 /// Analyze the tokens after an `ASOF JOIN`/`LT JOIN` (starting just
@@ -912,6 +960,7 @@ fn scan_asof(
     let mut cond: Option<String> = None;
     let mut tolerance_ns: Option<i64> = None;
     let mut native = false;
+    let mut bare_cols: Vec<String> = Vec::new();
     while j < toks.len() {
         let t = toks[j];
         match t.kind {
@@ -954,11 +1003,21 @@ fn scan_asof(
                                     .unwrap_or("")
                                     .trim()
                                     .to_string();
-                                cond = Some(if inner.is_empty() {
-                                    "TRUE".to_string()
+                                // Bare-column form `ON (col[, col ...])`
+                                // (issue #259): carried to the planner,
+                                // which expands each name to the
+                                // same-named left/right equality. The
+                                // MATCH_CONDITION placeholder is TRUE.
+                                if let Some(cols) = bare_col_list(input, toks, j + 1, close_idx) {
+                                    bare_cols = cols;
+                                    cond = Some("TRUE".to_string());
                                 } else {
-                                    inner
-                                });
+                                    cond = Some(if inner.is_empty() {
+                                        "TRUE".to_string()
+                                    } else {
+                                        inner
+                                    });
+                                }
                                 on_span = Some((on_start, group_end));
                                 j = group_end;
                                 continue;
@@ -1018,11 +1077,18 @@ fn scan_asof(
                                     .unwrap_or("")
                                     .trim()
                                     .to_string();
-                                cond = Some(if text.is_empty() {
-                                    "TRUE".to_string()
+                                // Paren-less bare form `ON col` carries
+                                // the same meaning as `ON (col)` (#259).
+                                if let Some(cols) = bare_col_list(input, toks, j, k) {
+                                    bare_cols = cols;
+                                    cond = Some("TRUE".to_string());
                                 } else {
-                                    text
-                                });
+                                    cond = Some(if text.is_empty() {
+                                        "TRUE".to_string()
+                                    } else {
+                                        text
+                                    });
+                                }
                                 on_span = Some((on_start, k));
                                 j = k;
                                 continue;
@@ -1054,6 +1120,7 @@ fn scan_asof(
         tol_span,
         tolerance_ns,
         native,
+        bare_cols,
     })
 }
 
@@ -1804,6 +1871,480 @@ fn move_trailing_truncate_if_exists(sql: &str, toks: &[Tok], edits: &mut Vec<Edi
 /// (the OR form would give NULL). Only a simple left-hand expression
 /// (column, literal or parenthesised expression) is accepted; anything
 /// wider is refused clearly.
+/// Precision of an interval-IN literal start that carries no
+/// `;duration` part: the half-open range is one unit of the
+/// literal's own precision (a bare date is a whole day, `YYYY-MM`
+/// a whole month, `YYYY` a whole year, a minute timestamp one
+/// minute, and so on).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum IntervalPrecision {
+    Year,
+    Month,
+    Day,
+    Minute,
+    Second,
+    /// Fractional-second digits given (width = 10^(9-k) ns).
+    Frac(usize),
+}
+
+fn interval_in_days_in_month(year: i64, month: i64) -> i64 {
+    match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => {
+            if (year % 4 == 0 && year % 100 != 0) || year % 400 == 0 {
+                29
+            } else {
+                28
+            }
+        }
+        _ => 30,
+    }
+}
+
+/// Add calendar years/months to a UTC timestamp, clamping the
+/// day-of-month to the target month's length (31 Jan + 1M lands on
+/// 28/29 Feb, 29 Feb + 1y on 28 Feb). Returns i128 so out-of-range
+/// results clamp at the call site instead of wrapping.
+fn add_calendar_ns(ns: i64, years: i64, months: i64) -> i128 {
+    let (y, mo, d, h, mi, s, sub) = split_ns_pub(ns);
+    let total: i128 =
+        i128::from(y) * 12 + i128::from(mo) - 1 + i128::from(years) * 12 + i128::from(months);
+    let ny = total.div_euclid(12);
+    let nmo = total.rem_euclid(12) + 1;
+    let nd = i64::from(d).min(interval_in_days_in_month(ny as i64, nmo as i64));
+    let days = days_from_civil(ny as i64, nmo as i64, nd);
+    i128::from(days) * i128::from(NS_PER_DAY)
+        + i128::from(h * 3600 + mi * 60 + s) * 1_000_000_000
+        + i128::from(sub)
+}
+
+/// Precision of a full timestamp literal (already accepted by
+/// [`parse_timestamp_ns`]), from its written shape.
+fn interval_precision_of(s: &str) -> IntervalPrecision {
+    let Some(sep) = s.find(['T', 't', ' ']) else {
+        return IntervalPrecision::Day;
+    };
+    let time = s[sep + 1..].trim();
+    if time.is_empty() {
+        return IntervalPrecision::Day;
+    }
+    // Offset-only time (`+05`): midnight in that offset — day precision.
+    if time.starts_with(['+', '-']) {
+        return IntervalPrecision::Day;
+    }
+    let mut core = time;
+    if core.ends_with(['Z', 'z']) {
+        core = &core[..core.len() - 1];
+    } else if let Some(pos) = core.find(['+', '-']) {
+        core = &core[..pos];
+    }
+    if let Some(sp) = core.find(' ') {
+        core = core[..sp].trim();
+    }
+    if let Some((_, frac)) = core.split_once('.') {
+        let k = frac.bytes().take_while(|b| b.is_ascii_digit()).count();
+        return IntervalPrecision::Frac(k.max(1));
+    }
+    match core.matches(':').count() {
+        0 => IntervalPrecision::Day,
+        1 => IntervalPrecision::Minute,
+        _ => IntervalPrecision::Second,
+    }
+}
+
+/// Parse the start part of an interval-IN literal: a year, a
+/// year-month, or anything the shared timestamp parser accepts
+/// (date, date-time with `T`/space separator, fractional seconds,
+/// numeric offsets, trailing `Z`). Returns the start instant (UTC
+/// ns) and the literal's precision.
+fn parse_interval_start(s: &str) -> std::result::Result<(i64, IntervalPrecision), Error> {
+    let bad_date = || {
+        Error::Parse(format!(
+            "Invalid date: {s:?} in interval literal (expected '<date>[;<interval>]')"
+        ))
+    };
+    let all_digits = |a: &str| !a.is_empty() && a.bytes().all(|b| b.is_ascii_digit());
+    let from_days128 = |days: i128| -> std::result::Result<i64, Error> {
+        let ns = days * i128::from(NS_PER_DAY);
+        if ns < i128::from(i64::MIN) || ns > i128::from(i64::MAX) {
+            return Err(Error::Parse(format!(
+                "timestamp out of range: {s:?} in interval literal"
+            )));
+        }
+        Ok(ns as i64)
+    };
+    if s.len() == 4 && all_digits(s) {
+        let y: i64 = s.parse().map_err(|_| bad_date())?;
+        if !(1..=9999).contains(&y) {
+            return Err(bad_date());
+        }
+        return Ok((
+            from_days128(i128::from(days_from_civil(y, 1, 1)))?,
+            IntervalPrecision::Year,
+        ));
+    }
+    if s.len() == 7 && s.as_bytes()[4] == b'-' && all_digits(&s[..4]) && all_digits(&s[5..]) {
+        let y: i64 = s[..4].parse().map_err(|_| bad_date())?;
+        let m: i64 = s[5..].parse().map_err(|_| bad_date())?;
+        crate::types::Date::new(y as u16, m as u8, 1).map_err(|_| bad_date())?;
+        return Ok((
+            from_days128(i128::from(days_from_civil(y, m, 1)))?,
+            IntervalPrecision::Month,
+        ));
+    }
+    let ns = parse_timestamp_ns(s).map_err(|_| bad_date())?;
+    Ok((ns, interval_precision_of(s)))
+}
+
+struct IntervalDuration {
+    neg: bool,
+    years: i64,
+    months: i64,
+    fixed_ns: i128,
+}
+
+/// Parse a `;duration` body: one or more `<n><unit>` groups with
+/// unit in `s m h d w M y` (case-sensitive; `M` is a calendar
+/// month, `y` a calendar year), no spaces. Compound forms such as
+/// `1h30m` are accepted. An optional leading sign negates the
+/// whole duration.
+fn parse_interval_duration(s: &str, whole: &str) -> std::result::Result<IntervalDuration, Error> {
+    let mut rest = s;
+    let mut neg = false;
+    if let Some(r) = rest.strip_prefix('-') {
+        neg = true;
+        rest = r;
+    } else if let Some(r) = rest.strip_prefix('+') {
+        rest = r;
+    }
+    let bad_format = || {
+        Error::Parse(format!(
+            "Invalid interval format: {whole:?} (expected '<date>[;<interval>]')"
+        ))
+    };
+    if rest.is_empty() {
+        return Err(bad_format());
+    }
+    let mut dur = IntervalDuration {
+        neg,
+        years: 0,
+        months: 0,
+        fixed_ns: 0,
+    };
+    let bytes = rest.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let num_start = i;
+        while i < bytes.len() && bytes[i].is_ascii_digit() {
+            i += 1;
+        }
+        if num_start == i {
+            let ch = rest[i..].chars().next().unwrap_or('?');
+            return Err(Error::Parse(format!(
+                "Expected number before unit '{ch}' in interval literal {whole:?}"
+            )));
+        }
+        let n: i64 = rest[num_start..i]
+            .parse()
+            .map_err(|_| Error::Parse(format!("interval literal {whole:?} is too large")))?;
+        if i >= bytes.len() {
+            return Err(bad_format());
+        }
+        let unit = rest[i..].chars().next().unwrap_or('?');
+        i += unit.len_utf8();
+        let mult: i128 = match unit {
+            's' => 1_000_000_000,
+            'm' => 60 * 1_000_000_000,
+            'h' => 3_600 * 1_000_000_000i128,
+            'd' => 86_400 * 1_000_000_000i128,
+            'w' => 604_800 * 1_000_000_000i128,
+            'M' => {
+                dur.months = dur
+                    .months
+                    .checked_add(n)
+                    .ok_or_else(|| Error::Parse(format!("interval literal {whole:?} is too large")))?;
+                continue;
+            }
+            'y' => {
+                dur.years = dur
+                    .years
+                    .checked_add(n)
+                    .ok_or_else(|| Error::Parse(format!("interval literal {whole:?} is too large")))?;
+                continue;
+            }
+            other => {
+                return Err(Error::Parse(format!(
+                    "Invalid duration unit: {other} in interval literal {whole:?} (supported units: s, m, h, d, w, M, y)"
+                )))
+            }
+        };
+        dur.fixed_ns += i128::from(n) * mult;
+    }
+    Ok(dur)
+}
+
+/// Parse an interval-IN literal `'<date>[;<interval>]'` into the
+/// half-open range `[lo, hi)` of UTC nanoseconds it denotes.
+/// Without `;<interval>` the range is one unit of the start
+/// literal's precision; a trailing bare `;` is a zero-width range;
+/// a negative duration yields an empty range.
+fn parse_interval_literal(lit: &str) -> Result<(i64, i64)> {
+    let s = lit.trim();
+    if s.is_empty() {
+        return Err(Error::Parse(
+            "empty interval literal (expected '<date>[;<interval>]')".to_string(),
+        ));
+    }
+    let mut parts = s.split(';');
+    let start_part = parts.next().unwrap_or("");
+    let dur_part = parts.next();
+    if parts.next().is_some() {
+        return Err(Error::Parse(format!(
+            "Invalid interval format: {lit:?} (expected '<date>[;<interval>]')"
+        )));
+    }
+    let (start_ns, prec) = parse_interval_start(start_part.trim())?;
+    let end128: i128 = match dur_part {
+        None => match prec {
+            IntervalPrecision::Year => add_calendar_ns(start_ns, 1, 0),
+            IntervalPrecision::Month => add_calendar_ns(start_ns, 0, 1),
+            IntervalPrecision::Day => i128::from(start_ns) + i128::from(NS_PER_DAY),
+            IntervalPrecision::Minute => i128::from(start_ns) + 60_000_000_000i128,
+            IntervalPrecision::Second => i128::from(start_ns) + 1_000_000_000i128,
+            IntervalPrecision::Frac(k) => {
+                let shift = 9u32.saturating_sub(k as u32);
+                i128::from(start_ns) + 10i128.pow(shift)
+            }
+        },
+        Some(d) => {
+            let d = d.trim();
+            if d.is_empty() {
+                i128::from(start_ns)
+            } else {
+                let dur = parse_interval_duration(d, lit)?;
+                let sign: i64 = if dur.neg { -1 } else { 1 };
+                // Partial starts (`2026-12`, `2026`) with a duration:
+                // reference engine B widens the end by the start's own
+                // precision unit minus one day (probed: '2026-12;1M'
+                // ends 2027-01-31, '2026-12;1d' ends 2027-01-01,
+                // '2026;1d' ends 2027-01-01). Full-date and datetimes
+                // keep the plain start+duration end.
+                let base: i128 = match prec {
+                    IntervalPrecision::Year => {
+                        add_calendar_ns(start_ns, 1, 0) - i128::from(NS_PER_DAY)
+                    }
+                    IntervalPrecision::Month => {
+                        add_calendar_ns(start_ns, 0, 1) - i128::from(NS_PER_DAY)
+                    }
+                    _ => i128::from(start_ns),
+                };
+                // `base` is midnight-aligned in the partial cases, so
+                // the calendar part can be re-added on its i64 form.
+                let base_i64 = base.clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64;
+                let cal = add_calendar_ns(base_i64, sign * dur.years, sign * dur.months);
+                cal + if dur.neg { -dur.fixed_ns } else { dur.fixed_ns }
+            }
+        }
+    };
+    let hi = end128.clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64;
+    Ok((start_ns, hi))
+}
+
+/// Keywords that cannot be part of the left-hand expression of an
+/// interval-IN predicate (the backward scan stops before them).
+const INTERVAL_IN_STOP_WORDS: &[&str] = &[
+    "AND",
+    "OR",
+    "NOT",
+    "WHEN",
+    "THEN",
+    "ELSE",
+    "END",
+    "WHERE",
+    "ON",
+    "HAVING",
+    "SELECT",
+    "FROM",
+    "GROUP",
+    "ORDER",
+    "LIMIT",
+    "OFFSET",
+    "FETCH",
+    "UNION",
+    "EXCEPT",
+    "INTERSECT",
+    "JOIN",
+    "INNER",
+    "LEFT",
+    "RIGHT",
+    "FULL",
+    "CROSS",
+    "AS",
+    "BY",
+    "CASE",
+    "IS",
+    "LIKE",
+    "BETWEEN",
+    "IN",
+    "DISTINCT",
+    "ALL",
+    "ANY",
+    "SOME",
+    "EXISTS",
+    "RETURNING",
+    "INTO",
+    "VALUES",
+    "SET",
+    "WINDOW",
+    "QUALIFY",
+    "FOR",
+    "USING",
+    "COLLATE",
+    "ESCAPE",
+    "SIMILAR",
+    "OVER",
+    "PARTITION",
+    "FILTER",
+    "WITHIN",
+];
+
+/// Token index where the left-hand expression ending just before
+/// token `in_idx` starts. Walks backwards over a simple expression
+/// (column references, casts, function calls, parenthesised
+/// groups); returns `None` when there is no expression to claim.
+fn interval_in_lhs_start(sql: &str, toks: &[Tok], in_idx: usize) -> Option<usize> {
+    let is_stop = |t: &Tok| {
+        t.kind == TokKind::Word
+            && INTERVAL_IN_STOP_WORDS.contains(&tok_text(sql, t).to_ascii_uppercase().as_str())
+    };
+    let mut k = in_idx;
+    let mut depth = 0i32;
+    while k > 0 {
+        let t = toks[k - 1];
+        match t.kind {
+            TokKind::Sym(b')') => {
+                depth += 1;
+                k -= 1;
+            }
+            TokKind::Sym(b'(') => {
+                if depth == 0 {
+                    break;
+                }
+                depth -= 1;
+                k -= 1;
+                if depth == 0 && k > 0 {
+                    // Function name immediately before the group.
+                    let p = toks[k - 1];
+                    if matches!(p.kind, TokKind::Word | TokKind::QIdent) && !is_stop(&p) {
+                        k -= 1;
+                    }
+                }
+            }
+            TokKind::Sym(b'.') | TokKind::Sym(b':') => {
+                k -= 1;
+            }
+            TokKind::Word => {
+                if depth == 0 && is_stop(&t) {
+                    break;
+                }
+                k -= 1;
+            }
+            TokKind::QIdent | TokKind::Number | TokKind::Str | TokKind::Interval => {
+                k -= 1;
+            }
+            _ => {
+                if depth > 0 {
+                    k -= 1;
+                } else {
+                    break;
+                }
+            }
+        }
+    }
+    if k < in_idx {
+        Some(k)
+    } else {
+        None
+    }
+}
+
+/// Rewrite the reference-dialect interval filter
+/// `<expr> [NOT] IN '<date>[;<interval>]'` (issue #257) into the
+/// explicit half-open range it denotes:
+/// `<expr> >= '<lo>' AND <expr> < '<hi>'` (`NOT IN` is the
+/// complementary, parenthesised OR). The rewritten comparisons are ordinary
+/// constant bounds, so partition pruning sees exactly the same
+/// conjuncts as a hand-written range. Only the unparenthesised
+/// single-string form is claimed; `IN (...)` lists and subqueries
+/// keep their standard meaning untouched.
+fn rewrite_interval_in(sql: &str, toks: &[Tok], edits: &mut Vec<Edit>) -> Result<()> {
+    let mut i = 0usize;
+    while i < toks.len() {
+        let (lhs_before, str_idx, negated) = if is_word(sql, toks.get(i), "IN")
+            && toks.get(i + 1).map(|t| t.kind) == Some(TokKind::Str)
+        {
+            (i, i + 1, false)
+        } else if is_word(sql, toks.get(i), "NOT")
+            && is_word(sql, toks.get(i + 1), "IN")
+            && toks.get(i + 2).map(|t| t.kind) == Some(TokKind::Str)
+        {
+            (i, i + 2, true)
+        } else {
+            i += 1;
+            continue;
+        };
+        // `POSITION('<substr>' IN '<string>')` uses IN as a separator,
+        // not a predicate: a left-hand side ending in a bare string
+        // literal (a casted literal ends in its type word instead)
+        // is never an interval filter — leave it to sqlparser.
+        if lhs_before > 0 && toks[lhs_before - 1].kind == TokKind::Str {
+            i = str_idx + 1;
+            continue;
+        }
+        let lit = unquote_string_token(tok_text(sql, &toks[str_idx]));
+        let (lo, hi) = parse_interval_literal(&lit)?;
+        let Some(lhs_start) = interval_in_lhs_start(sql, toks, lhs_before) else {
+            return Err(Error::Unsupported(
+                "interval IN literal requires a left-hand expression (e.g. `ts IN '2026-12-11'`)"
+                    .to_string(),
+            ));
+        };
+        let lhs = sql[toks[lhs_start].start..toks[lhs_before - 1].end].trim();
+        if lhs.is_empty() {
+            return Err(Error::Unsupported(
+                "interval IN literal requires a left-hand expression (e.g. `ts IN '2026-12-11'`)"
+                    .to_string(),
+            ));
+        }
+        let lo_s = format_timestamp_ns_precision(lo, 9);
+        let hi_s = format_timestamp_ns_precision(hi, 9);
+        // The positive form needs no parentheses of its own: `IN` is
+        // comparison-level and `AND` binds tighter than `OR`, so the
+        // bare conjunction associates exactly like the predicate it
+        // replaces (and plans byte-identically to a hand-written
+        // range). The exception is an immediately following `=`/`IS`
+        // (`ts IN '...' = false`), where the conjunction must stay
+        // grouped as one operand.
+        let grouped =
+            is_sym(toks.get(str_idx + 1), b'=') || is_word(sql, toks.get(str_idx + 1), "IS");
+        let replacement = if negated {
+            format!("({lhs} < '{lo_s}' OR {lhs} >= '{hi_s}')")
+        } else if grouped {
+            format!("(({lhs} >= '{lo_s}') AND ({lhs} < '{hi_s}'))")
+        } else {
+            format!("{lhs} >= '{lo_s}' AND {lhs} < '{hi_s}'")
+        };
+        edits.push(Edit {
+            start: toks[lhs_start].start,
+            end: toks[str_idx].end,
+            replacement,
+        });
+        i = str_idx + 1;
+    }
+    Ok(())
+}
+
 fn rewrite_between_symmetric(sql: &str, toks: &[Tok], edits: &mut Vec<Edit>) -> Result<()> {
     let mut depth = 0i32;
     let mut i = 0usize;
@@ -2324,6 +2865,7 @@ pub fn preparse(sql: &str) -> Result<Preparsed> {
     let mut edits: Vec<Edit> = Vec::new();
     rewrite_between_symmetric(sql, &toks, &mut edits)?;
     rewrite_order_by_using(sql, &toks, &mut edits)?;
+    rewrite_interval_in(sql, &toks, &mut edits)?;
     extract_insert_alias(sql, &toks, &mut extras, &mut edits);
     move_trailing_truncate_if_exists(sql, &toks, &mut edits);
     let mut depth: i32 = 0;
@@ -3082,6 +3624,7 @@ pub fn preparse(sql: &str) -> Result<Preparsed> {
                         AsofSpec {
                             tolerance_ns: scan.tolerance_ns,
                             strict: is_lt,
+                            bare_cols: scan.bare_cols.clone(),
                         },
                     );
                     if is_lt {
@@ -3340,12 +3883,179 @@ mod tests {
     }
 
     #[test]
+    fn interval_in_day_and_partial_rewritten_to_range() {
+        let p = preparse("SELECT * FROM trades WHERE ts IN '2026-12-11'").expect("preparse");
+        assert!(
+            p.sql
+                .contains("ts >= '2026-12-11 00:00:00' AND ts < '2026-12-12 00:00:00'"),
+            "{}",
+            p.sql
+        );
+        // Partial month / year expand to the whole unit.
+        let p = preparse("SELECT * FROM trades WHERE ts IN '2026-12'").expect("preparse");
+        assert!(p.sql.contains("ts < '2027-01-01 00:00:00'"), "{}", p.sql);
+        let p = preparse("SELECT * FROM trades WHERE ts IN '2026'").expect("preparse");
+        assert!(p.sql.contains("ts < '2027-01-01 00:00:00'"), "{}", p.sql);
+        // Explicit duration, leap-day month clamp, qualified LHS.
+        let p = preparse("SELECT * FROM trades t WHERE t.ts IN '2024-01-31;1M'").expect("preparse");
+        assert!(
+            p.sql
+                .contains("t.ts >= '2024-01-31 00:00:00' AND t.ts < '2024-02-29 00:00:00'"),
+            "{}",
+            p.sql
+        );
+        // Partial start + duration (reference-engine-B probed rule):
+        // the end widens by the precision unit minus one day.
+        let p = preparse("SELECT * FROM trades WHERE ts IN '2026-12;1M'").expect("preparse");
+        assert!(p.sql.contains("ts < '2027-01-31 00:00:00'"), "{}", p.sql);
+        let p = preparse("SELECT * FROM trades WHERE ts IN '2026-12;1d'").expect("preparse");
+        assert!(p.sql.contains("ts < '2027-01-01 00:00:00'"), "{}", p.sql);
+        let p = preparse("SELECT * FROM trades WHERE ts IN '2026;1d'").expect("preparse");
+        assert!(p.sql.contains("ts < '2027-01-01 00:00:00'"), "{}", p.sql);
+        // Compound duration and T separator.
+        let p = preparse("SELECT * FROM trades WHERE ts IN '2026-12-11T09:00:00;1h30m'")
+            .expect("preparse");
+        assert!(p.sql.contains("ts < '2026-12-11 10:30:00'"), "{}", p.sql);
+        // Minute precision without a duration is one minute wide.
+        let p = preparse("SELECT * FROM trades WHERE ts IN '2026-12-11T09:00'").expect("preparse");
+        assert!(p.sql.contains("ts < '2026-12-11 09:01:00'"), "{}", p.sql);
+        // NOT IN is the complementary OR.
+        let p = preparse("SELECT * FROM trades WHERE ts NOT IN '2026-12-11'").expect("preparse");
+        assert!(
+            p.sql
+                .contains("(ts < '2026-12-11 00:00:00' OR ts >= '2026-12-12 00:00:00')"),
+            "{}",
+            p.sql
+        );
+        // Negative duration: an empty range, not an error.
+        let p = preparse("SELECT * FROM trades WHERE ts IN '2026-12-11;-1d'").expect("preparse");
+        assert!(p.sql.contains("ts < '2026-12-10 00:00:00'"), "{}", p.sql);
+        // Trailing bare ';' is a zero-width range.
+        let p = preparse("SELECT * FROM trades WHERE ts IN '2026-12-11;'").expect("preparse");
+        assert!(p.sql.contains("ts < '2026-12-11 00:00:00'"), "{}", p.sql);
+        // Composes after other conjuncts without swallowing them.
+        let p = preparse(
+            "SELECT * FROM trades WHERE sym = 'AAPL' AND ts IN '2026-12-11;1d' ORDER BY ts",
+        )
+        .expect("preparse");
+        assert!(p.sql.contains("sym = 'AAPL' AND ts >="), "{}", p.sql);
+        assert!(p.sql.contains("ORDER BY ts"), "{}", p.sql);
+        // An immediately following comparison keeps the conjunction grouped.
+        let p =
+            preparse("SELECT * FROM trades WHERE ts IN '2026-12-11' = false").expect("preparse");
+        assert!(
+            p.sql.contains(
+                "((ts >= '2026-12-11 00:00:00') AND (ts < '2026-12-12 00:00:00')) = false"
+            ),
+            "{}",
+            p.sql
+        );
+    }
+
+    #[test]
+    fn interval_in_refusals_and_untouched_lists() {
+        // Invalid calendar dates are refused, never silently shifted.
+        for lit in [
+            "2026-13-01",
+            "2026-02-30",
+            "2023-02-29",
+            "2026-12-32",
+            "junk",
+            "",
+        ] {
+            let sql = format!("SELECT * FROM trades WHERE ts IN '{lit}'");
+            assert!(preparse(&sql).is_err(), "{sql} must be refused");
+        }
+        // Unsupported duration units / shapes are refused clearly.
+        for lit in [
+            "2026-12-11;500ms",
+            "2026-12-11;1us",
+            "2026-12-11;1min",
+            "2026-12-11;1D",
+            "2026-12-11;1 day",
+            "2026-12-11;1d;3",
+            "2026-12-11;1mo",
+        ] {
+            let sql = format!("SELECT * FROM trades WHERE ts IN '{lit}'");
+            let err = match preparse(&sql) {
+                Ok(p) => panic!("{sql} must be refused, got {}", p.sql),
+                Err(e) => e,
+            };
+            assert!(err.to_string().contains("interval"), "{sql}: {err}");
+        }
+        // Standard IN lists keep their meaning untouched.
+        let p = preparse("SELECT * FROM trades WHERE sym IN ('AAPL', 'MSFT')").expect("preparse");
+        assert!(p.sql.contains("sym IN ('AAPL', 'MSFT')"), "{}", p.sql);
+        let p = preparse("SELECT * FROM trades WHERE ts IN ('2026-12-11', '2026-12-12')")
+            .expect("preparse");
+        assert!(
+            p.sql.contains("IN ('2026-12-11', '2026-12-12')"),
+            "{}",
+            p.sql
+        );
+        // POSITION('<substr>' IN '<string>') keeps its IN separator.
+        let p = preparse("SELECT POSITION('ll' IN 'hello')").expect("preparse");
+        assert!(p.sql.contains("POSITION('ll' IN 'hello')"), "{}", p.sql);
+        // IN-literal text inside a string literal is not rewritten.
+        let p =
+            preparse("SELECT * FROM trades WHERE note = 'ts IN ''2026-12-11'''").expect("preparse");
+        assert!(p.sql.contains("note = 'ts IN ''2026-12-11'''"), "{}", p.sql);
+    }
+
+    #[test]
+    fn asof_bare_column_on_captured() {
+        let p = preparse("SELECT * FROM trades t ASOF JOIN quotes q ON (sym)").expect("preparse");
+        assert_eq!(
+            p.extras.asofs.get(&(0, 0)).map(|a| a.bare_cols.clone()),
+            Some(vec!["sym".to_string()])
+        );
+        assert!(p.sql.contains("MATCH_CONDITION (TRUE)"), "{}", p.sql);
+        // Two-column and paren-less bare forms, LT included.
+        let p =
+            preparse("SELECT * FROM trades t ASOF JOIN quotes q ON (sym, s2)").expect("preparse");
+        assert_eq!(
+            p.extras.asofs.get(&(0, 0)).map(|a| a.bare_cols.clone()),
+            Some(vec!["sym".to_string(), "s2".to_string()])
+        );
+        let p = preparse("SELECT * FROM trades t LT JOIN quotes q ON sym").expect("preparse");
+        let spec = p.extras.asofs.get(&(0, 0)).expect("spec");
+        assert_eq!(spec.bare_cols, vec!["sym".to_string()]);
+        assert!(spec.strict);
+        // Qualified form stays a plain condition (no bare list).
+        let p = preparse("SELECT * FROM trades t ASOF JOIN quotes q ON (t.sym = q.sym)")
+            .expect("preparse");
+        assert!(p
+            .extras
+            .asofs
+            .get(&(0, 0))
+            .expect("spec")
+            .bare_cols
+            .is_empty());
+        assert!(
+            p.sql.contains("MATCH_CONDITION (t.sym = q.sym)"),
+            "{}",
+            p.sql
+        );
+        // A boolean-constant ON is not a bare column.
+        let p = preparse("SELECT * FROM trades t ASOF JOIN quotes q ON (TRUE)").expect("preparse");
+        assert!(p
+            .extras
+            .asofs
+            .get(&(0, 0))
+            .expect("spec")
+            .bare_cols
+            .is_empty());
+    }
+
+    #[test]
     fn truncations_never_panic() {
         let samples = [
             "SELECT sym, avg(px) FROM trades SAMPLE BY 1m FILL(NULL) ALIGN TO FIRST OBSERVATION",
             "SELECT * FROM trades LATEST ON ts PARTITION BY sym",
             "SELECT * FROM t ASOF JOIN q ON (t.sym = q.sym AND t.qty > 1) TOLERANCE 500ms WHERE x = 'a''b'",
             "SELECT * FROM (SELECT * FROM t SAMPLE BY 1h) s ASOF JOIN q ON (s.sym = q.sym)",
+            "SELECT * FROM trades WHERE ts IN '2026-12-11;1M' AND ts NOT IN '2026-12-25;2d'",
+            "SELECT * FROM trades t ASOF JOIN quotes q ON (sym, s2) TOLERANCE 1h",
         ];
         for sql in samples {
             for cut in 0..sql.len() {

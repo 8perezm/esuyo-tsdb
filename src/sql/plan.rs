@@ -10755,6 +10755,72 @@ fn expr_col_set(expr: &Expr) -> BTreeSet<usize> {
     out
 }
 
+/// Expand a bare-column ASOF/LT key list (`ON (sym[, px])`, #259)
+/// into the conjunction of same-named left/right equalities —
+/// identical to planning the qualified form by hand. Each name
+/// must resolve uniquely on both sides; a name missing from a side
+/// or ambiguous within a side is a type error.
+fn build_bare_asof_on(
+    left: &[CombinedColumn],
+    right: &[CombinedColumn],
+    bare_cols: &[String],
+) -> Result<Expr> {
+    fn find_unique(side: &[CombinedColumn], name: &str, which: &str) -> Result<usize> {
+        let hits: Vec<usize> = side
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| c.name == name || c.name.eq_ignore_ascii_case(name))
+            .map(|(i, _)| i)
+            .collect();
+        match hits.len() {
+            1 => Ok(hits[0]),
+            0 => type_error(format!(
+                "ASOF JOIN bare ON column {name:?} is not in the {which} source"
+            )),
+            _ => type_error(format!(
+                "ambiguous column reference {name:?} in ASOF JOIN bare ON (qualify it with explicit equalities)"
+            )),
+        }
+    }
+    let mut acc: Option<Expr> = None;
+    for name in bare_cols {
+        let li = find_unique(left, name, "left")?;
+        let ri = find_unique(right, name, "right")?;
+        let lc = left[li].clone();
+        let rc = right[ri].clone();
+        if !comparable(lc.ty, rc.ty) {
+            return type_error(format!(
+                "ASOF JOIN bare ON column {name:?} has incompatible types ({} vs {})",
+                lc.ty, rc.ty
+            ));
+        }
+        let eq = Expr::Binary {
+            op: BinaryOp::Eq,
+            left: Box::new(Expr::Column {
+                idx: li,
+                name: lc.name,
+                ty: lc.ty,
+            }),
+            right: Box::new(Expr::Column {
+                idx: left.len() + ri,
+                name: rc.name,
+                ty: rc.ty,
+            }),
+            ty: SqlType::Bool,
+        };
+        acc = Some(match acc {
+            None => eq,
+            Some(a) => Expr::Binary {
+                op: BinaryOp::And,
+                left: Box::new(a),
+                right: Box::new(eq),
+                ty: SqlType::Bool,
+            },
+        });
+    }
+    Ok(acc.unwrap_or(Expr::Literal(Value::Bool(true))))
+}
+
 /// `WINDOW JOIN ON (...)` holds equality keys between the two sides
 /// (or `TRUE` for a global group); anything else is rejected.
 fn validate_window_on_keys(on: Option<&Expr>, lwidth: usize) -> Result<()> {
@@ -11133,6 +11199,7 @@ fn plan_table_with_joins(
         let mut tolerance_ns: Option<i64> = None;
         let mut strict = false;
         let mut allow_following_asof = false;
+        let mut bare_cols: Vec<String> = Vec::new();
         let mut window_spec: Option<super::ts_syntax::WindowJoinSpec> = None;
         let (join_type, constraint, match_ast) = match &join.join_operator {
             sast::JoinOperator::Join(c) | sast::JoinOperator::Inner(c) => {
@@ -11160,6 +11227,7 @@ fn plan_table_with_joins(
                 Some(super::ts_syntax::AsOfOrWindowSpec::Asof(spec)) => {
                     tolerance_ns = spec.tolerance_ns;
                     strict = spec.strict;
+                    bare_cols = spec.bare_cols;
                 }
                 Some(super::ts_syntax::AsOfOrWindowSpec::Window(spec)) => {
                     join_type = JoinType::Window;
@@ -11274,6 +11342,17 @@ fn plan_table_with_joins(
                 }
                 sast::JoinConstraint::None | sast::JoinConstraint::On(_) => {}
             },
+        }
+        if !bare_cols.is_empty() {
+            // Bare-column `ON (col[, col ...])` (#259): expand each
+            // name to the same-named left/right equality, exactly as
+            // if the user had written the qualified conjunction.
+            if join_type != JoinType::Asof {
+                return unsupported(
+                    "bare-column ON (col[, ...]) is only supported for ASOF JOIN / LT JOIN",
+                );
+            }
+            on = Some(build_bare_asof_on(&cols, &right_cols, &bare_cols)?);
         }
         if join_type == JoinType::Asof && !using.is_empty() {
             return unsupported("ASOF JOIN ... USING");
