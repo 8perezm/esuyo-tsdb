@@ -588,6 +588,14 @@ impl Engine {
             // must refuse loudly instead of opening half-broken.
             crate::schema_alter::heal_interrupted_alter_from_wal(&engine)?;
         }
+        // Upgrade backfill (#232): a tree written before `name_epoch`
+        // records existed (or copied without those lines) has live
+        // tables with no epoch line. The first ordinary DDL writes a
+        // line for the touched name only, which used to turn the
+        // touched tree "mixed" and make the offline audit falsely
+        // refuse the pre-epoch renamed tables. Complete the map now,
+        // from the catalog identity, before any audit can run.
+        engine.backfill_missing_name_epochs()?;
         // Auto-vacuum sweep (DELETE design §9.6): reclaim partitions
         // whose tombstone waste clears the configured thresholds.
         // Best-effort; leader-only on replicated nodes (inside).
@@ -595,6 +603,63 @@ impl Engine {
         // unless the operator opted in.
         exec::run_auto_vacuum_sweep(&engine);
         Ok(engine)
+    }
+
+    /// Backfill a missing `name_epoch` line for every live disk table
+    /// that lacks one, from the catalog identity (the handle's carried
+    /// `#table` id under its current name), persisted through the same
+    /// atomic `set_name_epoch` + `persist_state` path as DDL (#232).
+    ///
+    /// Writer opens only: a read-only open (another process holds the
+    /// data-dir lock) never writes, and keeps today's behaviour. No
+    /// replication state attached (embedded/library engines) also
+    /// skips — those trees carry no `.repl_state` at all and the
+    /// offline audit's no-evidence fallback covers them.
+    ///
+    /// Only *missing* lines are filled; an existing line (including a
+    /// `0` "absent" line) is never rewritten here, so a genuinely
+    /// contradictory tree stays contradictory. The backfilled seq is
+    /// `0`: `set_name_epoch`'s max semantics let any later real epoch
+    /// (seq > 0) supersede it, a `0` marker can never make
+    /// `record_is_stale` skip a record, and every node derives the
+    /// identical line from its converged catalog, so followers cannot
+    /// diverge from each other by backfilling locally. One
+    /// `persist_state` call writes the whole file atomically (tmp +
+    /// fsync + rename + dir sync): a kill mid-backfill leaves either
+    /// the old state file or the completed one, and the next writer
+    /// open simply retries. Idempotent: with no missing lines nothing
+    /// is written.
+    fn backfill_missing_name_epochs(&self) -> Result<()> {
+        if self.is_read_only() || !self.is_on_disk() {
+            return Ok(());
+        }
+        let Some(state) = self.replication() else {
+            return Ok(());
+        };
+        let handles: Vec<Arc<TableHandle>> = match self.catalog.read() {
+            Ok(g) => g.values().cloned().collect(),
+            Err(p) => p.into_inner().values().cloned().collect(),
+        };
+        let mut changed = false;
+        for handle in &handles {
+            if handle.is_in_memory() {
+                continue;
+            }
+            let id = handle.table_id();
+            if id == 0 {
+                continue;
+            }
+            let name = handle.name().to_string();
+            if state.name_epoch(&name).is_some() {
+                continue;
+            }
+            state.set_name_epoch(&name, 0, id);
+            changed = true;
+        }
+        if changed {
+            state.persist_state()?;
+        }
+        Ok(())
     }
 
     /// (Re)discover disk tables into an empty catalog.

@@ -1513,7 +1513,19 @@ Enforcement, in order:
    epoch-less tree as "internally consistent", not as proof that
    the directories were never copied by hand. If the server was
    killed mid-rename, restart it once so the rename finishes or
-   rolls back and its epoch record lands, then verify.
+   rolls back and its epoch record lands, then verify. The same
+   first start heals an upgraded pre-epoch tree: on writer open the
+   server backfills a `name_epoch` line (seq 0, the table's carried
+   identity, persisted atomically) for every live table that lacks
+   one, so a tree left "mixed" by an older build (records for some
+   tables, none for a renamed older table) becomes complete before
+   any audit runs; read-only opens never write, and a tree never
+   opened by this build keeps the no-evidence fallback above. Each
+   cluster node backfills from its own catalog — the identity
+   written is the converged `#table` id, identical on every node,
+   and seq 0 cannot stale-skip any record, so local backfill cannot
+   diverge. After upgrading such a tree, start the server once
+   before offline verify/backup.
 
 Torn-tail healing (startup replay only): when WAL overlap
 verification finds a divergently torn append tail above the

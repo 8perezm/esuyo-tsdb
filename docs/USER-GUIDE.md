@@ -3451,6 +3451,14 @@ What this check can and cannot tell apart, honestly:
   once and let it finish or roll back the rename, stop it cleanly,
   and then run `verify-data`. Checking the half-renamed tree before
   that restart can report the new name's partitions as inconsistent.
+- **After upgrading a tree from an older build**, start the server
+  once before relying on offline `verify-data` or an offline backup:
+  tables created or renamed before the identity records existed get
+  their missing records completed on that first start (each node of
+  a cluster does this for its own copy). A never-opened older tree
+  still verifies by internal consistency alone; it is only once
+  some tables have records and others do not that the older renamed
+  tables need that first start to complete theirs.
 
 In short: `verify-data` rc=0 means the tree is internally
 consistent with the identity records it carries — it is a
