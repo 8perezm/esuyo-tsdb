@@ -2854,7 +2854,14 @@ pub fn canonical_intervalstyle(s: &str) -> Option<String> {
 
 /// Render an interval in the session intervalstyle.
 pub fn format_interval_pg(iv: PgInterval) -> String {
-    match current_interval_style() {
+    format_interval_pg_with(iv, current_interval_style())
+}
+
+/// Render an interval in an explicitly carried intervalstyle (#262).
+/// Wire encoders pass the style captured once per statement instead
+/// of reading this thread's TLS on rayon/tokio pool threads.
+pub fn format_interval_pg_with(iv: PgInterval, style: IntervalStyle) -> String {
+    match style {
         IntervalStyle::Postgres => format_interval_postgres(iv),
         IntervalStyle::PostgresVerbose => format_interval_verbose(iv),
         IntervalStyle::SqlStandard => format_interval_sql_standard(iv),
