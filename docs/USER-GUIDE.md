@@ -294,6 +294,15 @@ SELECT log(100), log(2, 8), cbrt(27), signum(-3),
 division by zero, non-positive `xbar` widths and invalid
 `width_bucket` boundaries are errors, never NaN/NULL answers.
 
+A WHERE clause that guards a division, such as
+`WHERE b <> 0 AND a / b > 1`, may still raise division by zero
+(`22012`) on rows where `b` is 0, or may return the guarded rows:
+which one you get depends on the order the conditions are evaluated
+in. PostgreSQL behaves the same way and does not guarantee the order.
+To make the guard certain, put it inside the expression:
+`a / NULLIF(b, 0) > 1` (division by NULL gives NULL, so the row is
+skipped) or `CASE WHEN b <> 0 THEN a / b > 1 ELSE false END`.
+
 **NULL / conditional.** `ifnull(a, b)` is `coalesce(a, b)`;
 `iif(cond, a, b)` returns `a` when `cond` is true and `b` otherwise,
 including when `cond` is NULL.
