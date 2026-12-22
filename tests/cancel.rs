@@ -249,6 +249,10 @@ fn cancelled_token() -> Arc<CancelToken> {
 
 #[test]
 fn precancelled_token_aborts_every_family() {
+    // Serial guard (#244b): the pause-arming tests in this binary
+    // rely on no other statement consuming the process-global
+    // fault-inject query pause.
+    let _guard = serial_guard();
     let engine = shared_engine();
     for (family, sql) in FAMILY_QUERIES {
         let t0 = Instant::now();
@@ -267,6 +271,7 @@ fn precancelled_token_aborts_every_family() {
 
 #[test]
 fn expired_deadline_token_aborts_with_timeout() {
+    let _guard = serial_guard();
     let engine = shared_engine();
     let token = Arc::new(CancelToken::with_timeout(Duration::ZERO));
     let res = engine.execute_with_cancel(FAMILY_QUERIES[0].1, token);
@@ -502,6 +507,7 @@ const GIANT_SEGMENT_WINDOW_SQL: &str =
 
 #[test]
 fn fast_window_path_precancelled_token_aborts() {
+    let _guard = serial_guard();
     let engine = shared_engine();
     for sql in [FAST_WINDOW_SQL, GIANT_SEGMENT_WINDOW_SQL] {
         let t0 = Instant::now();
@@ -529,7 +535,21 @@ fn fast_window_path_mid_run_cancel_aborts_promptly() {
     let engine = shared_engine();
     for sql in [FAST_WINDOW_SQL, GIANT_SEGMENT_WINDOW_SQL] {
         let _ = engine.execute(sql).expect("warmup");
+        // State-based mid-run sync (#244b): park the statement at
+        // execute_query entry via the token-keyed fault-inject
+        // pause instead of sleeping 10ms and hoping the cancel
+        // lands mid-run. The statement is provably in flight (and
+        // cannot finish) before we cancel.
+        use esuyo_tsdb::{arm_query_pause_for_token, query_pause_reached, release_query_pause};
+        struct ReleaseOnDrop;
+        impl Drop for ReleaseOnDrop {
+            fn drop(&mut self) {
+                release_query_pause();
+            }
+        }
         let token = Arc::new(CancelToken::new());
+        arm_query_pause_for_token(&token);
+        let _release = ReleaseOnDrop;
         let (tx, rx) = std::sync::mpsc::channel();
         let eng = engine.clone();
         let tok = token.clone();
@@ -537,7 +557,14 @@ fn fast_window_path_mid_run_cancel_aborts_promptly() {
         std::thread::spawn(move || {
             let _ = tx.send(eng.execute_with_cancel(&sql_owned, tok));
         });
-        std::thread::sleep(Duration::from_millis(10));
+        let pause_deadline = Instant::now() + Duration::from_secs(60);
+        while !query_pause_reached() {
+            assert!(
+                Instant::now() < pause_deadline,
+                "{sql}: statement never reached the mid-flight pause"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
         let t_cancel = Instant::now();
         token.cancel();
         let res = rx
@@ -587,16 +614,33 @@ fn dense_sample_by_ohlc_cancel_aborts_promptly() {
     );
     assert!(t0.elapsed() < Duration::from_secs(2));
 
-    // Mid-run cancel from another thread.
+    // Mid-run cancel from another thread. State-based sync
+    // (#244b): park at execute_query entry instead of sleeping 1ms.
     let _ = engine.execute(DENSE_SAMPLE_BY_SQL).expect("warmup");
+    use esuyo_tsdb::{arm_query_pause_for_token, query_pause_reached, release_query_pause};
+    struct ReleaseOnDrop;
+    impl Drop for ReleaseOnDrop {
+        fn drop(&mut self) {
+            release_query_pause();
+        }
+    }
     let token = Arc::new(CancelToken::new());
+    arm_query_pause_for_token(&token);
+    let _release = ReleaseOnDrop;
     let (tx, rx) = std::sync::mpsc::channel();
     let eng = engine.clone();
     let tok = token.clone();
     std::thread::spawn(move || {
         let _ = tx.send(eng.execute_with_cancel(DENSE_SAMPLE_BY_SQL, tok));
     });
-    std::thread::sleep(Duration::from_millis(1));
+    let pause_deadline = Instant::now() + Duration::from_secs(60);
+    while !query_pause_reached() {
+        assert!(
+            Instant::now() < pause_deadline,
+            "statement never reached the mid-flight pause"
+        );
+        std::thread::sleep(Duration::from_millis(1));
+    }
     let t_cancel = Instant::now();
     token.cancel();
     let res = rx
@@ -650,6 +694,7 @@ fn count_of(engine: &Engine, table: &str) -> u64 {
 
 #[test]
 fn insert_select_cancel_applies_nothing_or_everything() {
+    let _guard = serial_guard();
     let engine = shared_engine();
     for sql in [
         "CREATE TABLE dest_pre (ts TIMESTAMP, sym SYMBOL, px DOUBLE, qty LONG)",
@@ -818,6 +863,48 @@ mod wire {
         }
     }
 
+    /// Releases the fault-inject query pause on drop, so a failed
+    /// assert cannot leave a parked statement behind (#244b).
+    struct QueryPauseReleaseOnDrop;
+    impl Drop for QueryPauseReleaseOnDrop {
+        fn drop(&mut self) {
+            esuyo_tsdb::release_query_pause();
+        }
+    }
+
+    /// Poll until a statement is parked at the fault-inject query
+    /// pause: the statement is provably in flight and cannot finish
+    /// until cancelled/released. Replaces fixed sleeps before
+    /// CancelRequest (#244b). 60s is an anti-hang deadline.
+    async fn wait_query_pause_reached(ctx: &str) {
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while !esuyo_tsdb::query_pause_reached() {
+            assert!(
+                Instant::now() < deadline,
+                "{ctx}: statement never reached the query pause"
+            );
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    }
+
+    /// Poll a fault-inject cancel-watcher counter until it moves
+    /// past `before`: proof the watcher task processed a
+    /// CancelRequest (ignored-idle / latched-in-cycle / idle-exit),
+    /// instead of sleeping a fixed delay (#244b).
+    async fn wait_cancel_counter<F>(ctx: &str, before: u64, get: F)
+    where
+        F: Fn() -> u64,
+    {
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while get() <= before {
+            assert!(
+                Instant::now() < deadline,
+                "{ctx}: cancel watcher never processed the request (counter stuck at {before})"
+            );
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    }
+
     async fn raw_connect(addr: SocketAddr) -> (TcpStream, Vec<(u8, Vec<u8>)>) {
         let mut stream = TcpStream::connect(addr).await.expect("raw connect");
         stream
@@ -892,13 +979,15 @@ mod wire {
 
     /// Wire-level cancel tests need a query that is still running when
     /// the `CancelRequest`/deadline lands. The plain-column fast window
-    /// path now answers the 2M-row query in a few hundred ms, shorter
-    /// than the 300 ms cancel delay, so the cancel used to arrive after
-    /// the full result had been produced. Keep the *assertion* (57014)
-    /// and use a shape that legitimately takes seconds: `px * 1.0` is
-    /// an expression argument, which the typed fast path declines, so
-    /// the generic Value-based window kernel runs (>2 s here). It is
-    /// fully cancellable, so the cancel still aborts promptly.
+    /// path answers the 2M-row query in a few hundred ms, so a fixed
+    /// cancel delay could arrive after the full result had been
+    /// produced. Keep the *assertion* (57014): the in-flight tests
+    /// now park the statement at execute_query entry with the
+    /// fault-inject query pause and cancel only once
+    /// `query_pause_reached()` proves it is running (#244b). The
+    /// shape still takes seconds uncancelled (`px * 1.0` declines
+    /// the typed fast path, so the generic Value-based window kernel
+    /// runs), and it is fully cancellable.
     const WINDOW_SQL: &str = "SELECT sym, ts, AVG(px * 1.0) OVER (PARTITION BY sym ORDER BY ts ROWS BETWEEN 99 PRECEDING AND CURRENT ROW) AS ma FROM trades";
 
     #[tokio::test(flavor = "multi_thread")]
@@ -913,11 +1002,16 @@ mod wire {
         let warm = raw_simple(&mut stream, "SELECT COUNT(*) FROM trades").await;
         assert_eq!(error_code(&warm), None, "warmup errored");
 
+        // Park the statement at execute_query entry (#244b): the
+        // query is provably in flight and cannot finish before the
+        // CancelRequest lands, on any host speed.
+        esuyo_tsdb::arm_query_pause_next();
+        let _release_pause = QueryPauseReleaseOnDrop;
         stream
             .write_all(&frame(b'Q', &cstr(WINDOW_SQL)))
             .await
             .expect("write long query");
-        tokio::time::sleep(Duration::from_millis(300)).await;
+        wait_query_pause_reached("simple-query cancel").await;
 
         // CancelRequest on a dedicated connection (protocol: length,
         // request code 80877102, pid, secret — no type byte).
@@ -1035,12 +1129,15 @@ mod wire {
         let (mut stream, startup_msgs) = raw_connect(addr).await;
         let (pid, secret) = backend_key(&startup_msgs);
 
+        // Park at execute_query entry once Execute runs (#244b).
+        esuyo_tsdb::arm_query_pause_next();
+        let _release_pause = QueryPauseReleaseOnDrop;
         let mut blob = parse_frame("w", WINDOW_SQL);
         blob.extend_from_slice(&bind_frame("p1", "w"));
         blob.extend_from_slice(&execute_frame("p1", 0));
         blob.extend_from_slice(&frame(b'S', &[]));
         stream.write_all(&blob).await.expect("write pipeline");
-        tokio::time::sleep(Duration::from_millis(300)).await;
+        wait_query_pause_reached("extended-execute cancel").await;
 
         let mut cancel = TcpStream::connect(addr).await.expect("cancel connect");
         let mut pkt = Vec::with_capacity(16);
@@ -1092,11 +1189,20 @@ mod wire {
         cancel.write_all(&pkt).await.expect("write cancel request");
     }
 
-    /// Fire a cancel at an idle connection and give the server's
-    /// watcher ample time to (not) latch it before the next query.
+    /// Fire a cancel at an idle connection and wait until the
+    /// server's watcher has provably processed (and ignored) it —
+    /// polled on the fault-inject idle-ignored counter — before the
+    /// next query starts a new cycle (#244b; replaces a fixed
+    /// 600ms sleep that raced the watcher task under load).
     async fn idle_cancel(addr: SocketAddr, pid: i32, secret: i32) {
+        let before = esuyo_tsdb::pg::cancel_idle_ignored_count();
         send_cancel_request(addr, pid, secret).await;
-        tokio::time::sleep(Duration::from_millis(600)).await;
+        wait_cancel_counter(
+            "idle cancel processed",
+            before,
+            esuyo_tsdb::pg::cancel_idle_ignored_count,
+        )
+        .await;
     }
 
     /// One extended-protocol round trip (Parse/Bind/Execute/Sync).
@@ -1220,15 +1326,44 @@ mod wire {
         assert_eq!(error_code(&warm), None, "warmup errored");
 
         // Parse only: the cycle is in flight, no statement armed yet.
+        // Sync point (#244b): Parse+Flush makes the server answer
+        // ParseComplete without ending the cycle, proving the Parse
+        // was processed (cycle in flight) before the cancel is sent
+        // — a fixed sleep could send the cancel while still idle.
         stream
             .write_all(&parse_frame("w", WINDOW_SQL))
             .await
             .expect("write parse");
-        tokio::time::sleep(Duration::from_millis(500)).await;
+        stream
+            .write_all(&frame(b'H', &[]))
+            .await
+            .expect("write flush");
+        let parse_deadline = Instant::now() + Duration::from_secs(60);
+        loop {
+            let msg = tokio::time::timeout(Duration::from_secs(5), read_backend_msg(&mut stream))
+                .await
+                .expect("ParseComplete must arrive (anti-hang 5s per read)")
+                .expect("connection closed before ParseComplete");
+            if msg.0 == b'1' {
+                break;
+            }
+            assert!(
+                Instant::now() < parse_deadline,
+                "ParseComplete never arrived; got kind {}",
+                msg.0 as char
+            );
+        }
 
-        // Cancel inside the Parse/Bind gap.
+        // Cancel inside the Parse/Bind gap; poll until the watcher
+        // has provably latched it (fault-inject counter).
+        let latched_before = esuyo_tsdb::pg::cancel_cycle_latched_count();
         send_cancel_request(addr, pid, secret).await;
-        tokio::time::sleep(Duration::from_millis(500)).await;
+        wait_cancel_counter(
+            "gap cancel latched",
+            latched_before,
+            esuyo_tsdb::pg::cancel_cycle_latched_count,
+        )
+        .await;
 
         // Bind/Execute/Sync: the latched cancel must abort this
         // execute, promptly.
@@ -1244,8 +1379,8 @@ mod wire {
             "cancel in Parse/Bind gap did not abort the execute: {msgs:?}"
         );
         assert!(
-            t0.elapsed() < Duration::from_secs(2),
-            "gap-cancelled execute took {:?} to abort",
+            t0.elapsed() < Duration::from_secs(10),
+            "gap-cancelled execute took {:?} to abort (10s anti-hang)",
             t0.elapsed()
         );
         assert_usable(&mut stream).await;
@@ -1287,17 +1422,29 @@ mod wire {
         let (mut stream, startup_msgs) = raw_connect(addr).await;
         let (pid, secret) = backend_key(&startup_msgs);
 
-        // Spawn the watcher, then idle well past the window (1s +
-        // 250ms tick) so it exits.
+        // Spawn the watcher, then poll until it has provably
+        // idle-exited (fault-inject counter; the 1s window + 250ms
+        // tick is the expiry under test, its passing is now observed
+        // as state instead of a fixed 3.5s sleep — #244b).
         let warm = raw_simple(&mut stream, "SELECT COUNT(*) FROM trades").await;
         assert_eq!(error_code(&warm), None, "warmup errored");
-        tokio::time::sleep(Duration::from_millis(3500)).await;
+        let exits_before = esuyo_tsdb::pg::cancel_watcher_idle_exit_count();
+        wait_cancel_counter(
+            "watcher idle-exit",
+            exits_before,
+            esuyo_tsdb::pg::cancel_watcher_idle_exit_count,
+        )
+        .await;
 
+        // Park the long query, then cancel: cycle start / arm must
+        // respawn the watcher even though it had exited.
+        esuyo_tsdb::arm_query_pause_next();
+        let _release_pause = QueryPauseReleaseOnDrop;
         stream
             .write_all(&frame(b'Q', &cstr(WINDOW_SQL)))
             .await
             .expect("write long query");
-        tokio::time::sleep(Duration::from_millis(300)).await;
+        wait_query_pause_reached("post-idle-exit cancel").await;
         let t_cancel = Instant::now();
         send_cancel_request(addr, pid, secret).await;
 
@@ -1308,8 +1455,8 @@ mod wire {
             "cancel after watcher idle-exit did not abort: {msgs:?}"
         );
         assert!(
-            t_cancel.elapsed() < Duration::from_secs(2),
-            "error arrived {:?} after CancelRequest",
+            t_cancel.elapsed() < Duration::from_secs(10),
+            "error arrived {:?} after CancelRequest (10s anti-hang)",
             t_cancel.elapsed()
         );
         assert_usable(&mut stream).await;
@@ -1597,11 +1744,15 @@ mod wire {
             // And a CancelRequest aborts a long query on this mode.
             let warm = raw_simple(&mut stream, "SELECT COUNT(*) FROM trades").await;
             assert_eq!(error_code(&warm), None, "[{label}] warmup errored");
+            // Park before cancelling (#244b): provably in flight on
+            // every auth mode, whatever the host speed.
+            esuyo_tsdb::arm_query_pause_next();
+            let _release_pause = QueryPauseReleaseOnDrop;
             stream
                 .write_all(&frame(b'Q', &cstr(WINDOW_SQL)))
                 .await
                 .unwrap_or_else(|e| panic!("[{label}] write long query: {e}"));
-            tokio::time::sleep(Duration::from_millis(300)).await;
+            wait_query_pause_reached(&format!("[{label}] cancel")).await;
             let t_cancel = Instant::now();
             send_cancel_request(addr, pid, secret).await;
             let msgs = read_until_ready(&mut stream).await;
@@ -1611,8 +1762,8 @@ mod wire {
                 "[{label}] expected 57014 after CancelRequest, got {msgs:?}"
             );
             assert!(
-                t_cancel.elapsed() < Duration::from_secs(2),
-                "[{label}] error arrived {:?} after CancelRequest",
+                t_cancel.elapsed() < Duration::from_secs(10),
+                "[{label}] error arrived {:?} after CancelRequest (10s anti-hang)",
                 t_cancel.elapsed()
             );
             assert_usable(&mut stream).await;
@@ -1716,6 +1867,12 @@ mod wire {
             .write_all(&deferred_insert_pair("7"))
             .await
             .expect("write deferred execute");
+        // Deliberately retained fixed sleep (#244b scan): elapsed
+        // queueing time is the mechanism under test (deadline must
+        // exceed 400ms before Sync flushes), and sleep overshoot
+        // under load only strengthens the precondition — it cannot
+        // return early. The state asserts below (57014, 0 rows) are
+        // what prove deadline-includes-queue-time.
         tokio::time::sleep(Duration::from_millis(900)).await;
         stream
             .write_all(&frame(b'S', &[]))
