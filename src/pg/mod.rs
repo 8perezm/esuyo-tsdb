@@ -3373,13 +3373,14 @@ fn encode_row_bytes(
     fields: &[FieldInfo],
     digits: usize,
     zone: crate::sql::tz::Zone,
+    interval_style: crate::sql::tz::IntervalStyle,
 ) -> DataRowOwned {
     // NOTE: pgwire's DataRow encoder writes the field count itself;
     // `data` here holds only the per-column (length, bytes) pairs.
     let mut buf = BytesMut::with_capacity(row_capacity_hint(fields));
     for (idx, field) in fields.iter().enumerate() {
         let value = values.get(idx).unwrap_or(&Value::Null);
-        encode_field(&mut buf, value, field, digits, zone.clone());
+        encode_field(&mut buf, value, field, digits, zone.clone(), interval_style);
     }
     DataRowOwned { data: buf }
 }
@@ -3512,6 +3513,7 @@ fn encode_field(
     field: &FieldInfo,
     digits: usize,
     zone: crate::sql::tz::Zone,
+    interval_style: crate::sql::tz::IntervalStyle,
 ) {
     let pos = buf.len();
     buf.put_i32(-1);
@@ -3587,9 +3589,8 @@ fn encode_field(
             Value::Time(ns) => {
                 buf.put_slice(crate::sql::value::format_time_ns_precision(*ns, digits).as_bytes())
             }
-            Value::Interval(iv) => {
-                buf.put_slice(crate::sql::tz::format_interval_pg(*iv).as_bytes())
-            }
+            Value::Interval(iv) => buf
+                .put_slice(crate::sql::tz::format_interval_pg_with(*iv, interval_style).as_bytes()),
             Value::Date(ns) => buf.put_slice(crate::sql::value::format_date_ns(*ns).as_bytes()),
             Value::Numeric(d) => buf.put_slice(d.to_display_string().as_bytes()),
             Value::Uuid(u) if u.is_null() => is_null = true,
@@ -3609,8 +3610,9 @@ fn row_stream(
     fields: Vec<FieldInfo>,
     digits: usize,
     zone: crate::sql::tz::Zone,
+    interval_style: crate::sql::tz::IntervalStyle,
 ) -> impl futures::Stream<Item = PgWireResult<pgwire::messages::data::DataRow>> + Send + 'static {
-    RowBatchStream::new(rs, fields, digits, zone)
+    RowBatchStream::new(rs, fields, digits, zone, interval_style)
 }
 
 /// Batch row stream for [`QueryResponse`]: rows are encoded
@@ -3640,6 +3642,10 @@ struct RowBatchStream {
     digits: usize,
     /// Session zone for TIMESTAMPTZ text rendering.
     zone: crate::sql::tz::Zone,
+    /// Session intervalstyle captured once per statement (#262):
+    /// carried by value (Copy) so parallel encoding never reads the
+    /// pool thread's `SESSION_INTERVAL_STYLE` TLS.
+    interval_style: crate::sql::tz::IntervalStyle,
 }
 
 impl RowBatchStream {
@@ -3648,6 +3654,7 @@ impl RowBatchStream {
         fields: Vec<FieldInfo>,
         digits: usize,
         zone: crate::sql::tz::Zone,
+        interval_style: crate::sql::tz::IntervalStyle,
     ) -> Self {
         let hint = row_capacity_hint(&fields);
         let field_count = i16::try_from(fields.len()).unwrap_or(i16::MAX);
@@ -3661,6 +3668,7 @@ impl RowBatchStream {
             batch_pos: 0,
             digits,
             zone,
+            interval_style,
         }
     }
 
@@ -3677,14 +3685,21 @@ impl RowBatchStream {
         let hint = self.hint;
         let digits = self.digits;
         let zone = self.zone.clone();
+        let interval_style = self.interval_style;
         let batch: Vec<BytesMut> = if end - self.idx >= ROW_BATCH_PARALLEL_MIN {
             (self.idx..end)
                 .into_par_iter()
-                .map(|i| encode_row_with_hint(&rs, i, fields, hint, digits, zone.clone()).data)
+                .map(|i| {
+                    encode_row_with_hint(&rs, i, fields, hint, digits, zone.clone(), interval_style)
+                        .data
+                })
                 .collect()
         } else {
             (self.idx..end)
-                .map(|i| encode_row_with_hint(&rs, i, fields, hint, digits, zone.clone()).data)
+                .map(|i| {
+                    encode_row_with_hint(&rs, i, fields, hint, digits, zone.clone(), interval_style)
+                        .data
+                })
                 .collect()
         };
         self.batch = batch;
@@ -3745,6 +3760,7 @@ fn encode_field_from_column(
     field: &FieldInfo,
     digits: usize,
     zone: crate::sql::tz::Zone,
+    interval_style: crate::sql::tz::IntervalStyle,
 ) {
     let pos = buf.len();
     buf.put_i32(-1);
@@ -3894,7 +3910,9 @@ fn encode_field_from_column(
                 None => is_null = true,
             },
             crate::ResultColumn::Interval(v) => match v.get(row_idx) {
-                Some(Some(iv)) => buf.put_slice(crate::sql::tz::format_interval_pg(*iv).as_bytes()),
+                Some(Some(iv)) => buf.put_slice(
+                    crate::sql::tz::format_interval_pg_with(*iv, interval_style).as_bytes(),
+                ),
                 _ => is_null = true,
             },
             crate::ResultColumn::Date(v) => match v.get(row_idx).copied().flatten() {
@@ -3925,6 +3943,7 @@ fn encode_row_stream_item(
     row_idx: usize,
     fields: &[FieldInfo],
     digits: usize,
+    interval_style: crate::sql::tz::IntervalStyle,
 ) -> DataRowOwned {
     encode_row_with_hint(
         rs,
@@ -3933,6 +3952,7 @@ fn encode_row_stream_item(
         row_capacity_hint(fields),
         digits,
         crate::sql::tz::Zone::utc(),
+        interval_style,
     )
 }
 
@@ -3943,16 +3963,30 @@ fn encode_row_with_hint(
     hint: usize,
     digits: usize,
     zone: crate::sql::tz::Zone,
+    interval_style: crate::sql::tz::IntervalStyle,
 ) -> DataRowOwned {
     // NOTE: pgwire's DataRow encoder writes the field count itself;
     // `data` here holds only the per-column (length, bytes) pairs.
     let mut buf = BytesMut::with_capacity(hint);
     for (idx, field) in fields.iter().enumerate() {
         match rs.columns.get(idx) {
-            Some(col) => {
-                encode_field_from_column(&mut buf, col, row_idx, field, digits, zone.clone())
-            }
-            None => encode_field(&mut buf, &Value::Null, field, digits, zone.clone()),
+            Some(col) => encode_field_from_column(
+                &mut buf,
+                col,
+                row_idx,
+                field,
+                digits,
+                zone.clone(),
+                interval_style,
+            ),
+            None => encode_field(
+                &mut buf,
+                &Value::Null,
+                field,
+                digits,
+                zone.clone(),
+                interval_style,
+            ),
         }
     }
     DataRowOwned { data: buf }
@@ -3963,10 +3997,11 @@ fn query_response(
     format: Option<&Format>,
     digits: usize,
     zone: crate::sql::tz::Zone,
+    interval_style: crate::sql::tz::IntervalStyle,
 ) -> Response {
     let fields = fields_from_result_set(&rs, format);
     let schema = Arc::new(fields.clone());
-    let mut resp = QueryResponse::new(schema, row_stream(rs, fields, digits, zone));
+    let mut resp = QueryResponse::new(schema, row_stream(rs, fields, digits, zone, interval_style));
     resp.set_command_tag("SELECT");
     Response::Query(resp)
 }
@@ -3995,7 +4030,15 @@ fn text_query_response(
         rows.into_iter()
             .map(move |row| {
                 let values: Vec<Value> = row.into_iter().map(Value::Text).collect();
-                let owned = encode_row_bytes(&values, &fields_arc, 6, crate::sql::tz::Zone::utc());
+                // Eager sequential encode on this thread; values are
+                // already text, so the carried style is inert here.
+                let owned = encode_row_bytes(
+                    &values,
+                    &fields_arc,
+                    6,
+                    crate::sql::tz::Zone::utc(),
+                    crate::sql::tz::IntervalStyle::Postgres,
+                );
                 Ok(pgwire::messages::data::DataRow::new(
                     owned.data,
                     i16::try_from(fields_arc.len()).unwrap_or(i16::MAX),
@@ -5934,7 +5977,9 @@ where
         started,
     );
     let digits = resolve_timestamp_precision(session);
-    let stream = select_out::start_select_stream(scanner, fields, arming, permit, metrics, digits);
+    let stream = select_out::start_select_stream(
+        scanner, fields, arming, permit, metrics, digits, scanner_iv,
+    );
     let mut resp = QueryResponse::new(schema, stream);
     resp.set_command_tag("SELECT");
     Some(Response::Query(resp))
@@ -7742,6 +7787,8 @@ where
     // byte-identical and small-query latency keeps its existing route.
     // The streaming encoder renders TIMESTAMPTZ in UTC, so a non-UTC
     // session zone falls through to the materialising path.
+    // (Intervalstyle no longer gates streaming: `encode_chunk`
+    // carries it by value, #262.)
     // While this session holds staged rows, never stream: the
     // streaming scanner reads committed state only and would
     // silently omit the pending rows. Falling through to the engine
@@ -7749,7 +7796,6 @@ where
     // overlay and INSERT stage, both correctly (the transactions design notes).
     let tx_sid = lock_session(&session).seq_session_id;
     if session_zone == crate::sql::tz::Zone::utc()
-        && session_iv_style == crate::sql::tz::IntervalStyle::Postgres
         && !inner.engine.explicit_tx_buffer_nonempty(tx_sid)
     {
         if let Some(resp) = try_stream_select_response(
@@ -7882,12 +7928,13 @@ where
             let digits = resolve_timestamp_precision(&session);
             let _style_guard = enter_session_interval_style(&session);
             let Some(tag) = returning_command_tag(sql) else {
-                return query_response(rs, result_format, digits, session_zone);
+                return query_response(rs, result_format, digits, session_zone, session_iv_style);
             };
             if tag.starts_with("INSERT") && tx_status == TransactionStatus::Transaction {
                 lock_session(&session).wrote_in_tx = true;
             }
-            let mut resp = query_response(rs, result_format, digits, session_zone);
+            let mut resp =
+                query_response(rs, result_format, digits, session_zone, session_iv_style);
             if let Response::Query(q) = &mut resp {
                 // pgwire appends the DataRow count when it renders the
                 // CommandComplete, so `tag` is the bare prefix only.
@@ -12872,7 +12919,13 @@ mod tests {
             let fields = fields_from_result_set(&rs, fmt.as_ref());
             let t0 = std::time::Instant::now();
             for i in 0..n {
-                let row = encode_row_stream_item(&rs, i, &fields, 6);
+                let row = encode_row_stream_item(
+                    &rs,
+                    i,
+                    &fields,
+                    6,
+                    crate::sql::tz::IntervalStyle::Postgres,
+                );
                 sink += row.data.len();
             }
             eprintln!(
@@ -13246,6 +13299,7 @@ mod tests {
                         &fields[0],
                         6,
                         crate::sql::tz::Zone::utc(),
+                        crate::sql::tz::IntervalStyle::Postgres,
                     );
                     let mut old_buf = BytesMut::new();
                     ref_encode_field_from_column_old(&mut old_buf, col, i, &fields[0]);
@@ -13298,7 +13352,14 @@ mod tests {
             let field = FieldInfo::new("c".to_string(), None, None, Type::TEXT, format);
             for (i, v) in values.iter().enumerate() {
                 let mut new_buf = BytesMut::new();
-                encode_field(&mut new_buf, v, &field, 6, crate::sql::tz::Zone::utc());
+                encode_field(
+                    &mut new_buf,
+                    v,
+                    &field,
+                    6,
+                    crate::sql::tz::Zone::utc(),
+                    crate::sql::tz::IntervalStyle::Postgres,
+                );
                 let mut old_buf = BytesMut::new();
                 ref_encode_field_value_old(&mut old_buf, v, &field);
                 assert_eq!(
@@ -13324,6 +13385,7 @@ mod tests {
                 &field,
                 6,
                 crate::sql::tz::Zone::utc(),
+                crate::sql::tz::IntervalStyle::Postgres,
             );
             let len = i32::from_be_bytes(buf[0..4].try_into().unwrap());
             let payload = &buf[4..];
@@ -13463,6 +13525,7 @@ mod tests {
                 &fields[0],
                 6,
                 crate::sql::tz::Zone::utc(),
+                crate::sql::tz::IntervalStyle::Postgres,
             );
             // Strip the per-field length prefix.
             let _ = buf.split_to(4);
@@ -13561,9 +13624,24 @@ mod tests {
             let rs = mk_rs();
             let fields = fields_from_result_set(&rs, fmt.as_ref());
             let expected: Vec<BytesMut> = (0..n)
-                .map(|i| encode_row_stream_item(&rs, i, &fields, 6).data)
+                .map(|i| {
+                    encode_row_stream_item(
+                        &rs,
+                        i,
+                        &fields,
+                        6,
+                        crate::sql::tz::IntervalStyle::Postgres,
+                    )
+                    .data
+                })
                 .collect();
-            let mut stream = Box::pin(row_stream(rs, fields, 6, crate::sql::tz::Zone::utc()));
+            let mut stream = Box::pin(row_stream(
+                rs,
+                fields,
+                6,
+                crate::sql::tz::Zone::utc(),
+                crate::sql::tz::IntervalStyle::Postgres,
+            ));
             let mut expected_iter = expected.iter().enumerate();
             // Partial fetch (portal suspension): first 7 rows, then resume.
             for _ in 0..7 {
@@ -13585,7 +13663,13 @@ mod tests {
             column_oids: Vec::new(),
         };
         let fields = fields_from_result_set(&rs, None);
-        let mut stream = Box::pin(row_stream(rs, fields, 6, crate::sql::tz::Zone::utc()));
+        let mut stream = Box::pin(row_stream(
+            rs,
+            fields,
+            6,
+            crate::sql::tz::Zone::utc(),
+            crate::sql::tz::IntervalStyle::Postgres,
+        ));
         assert!(stream.next().await.is_none());
     }
 }

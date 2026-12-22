@@ -355,10 +355,18 @@ mod tests {
         // par_chunks_mut (no eval), par_sort x2 (no eval).
         const EXPECTED_EXEC: usize = 36;
         const EXPECTED_COPY: usize = 1;
+        // #262: the two wire row encoders carry `IntervalStyle` by
+        // value into their parallel encode tasks (no TLS read), so
+        // they need no StmtContext entry — but they must stay in
+        // the census so a new parallel site is audited.
+        const EXPECTED_PG_MOD: usize = 1;
+        const EXPECTED_SELECT_OUT: usize = 1;
         let root = env!("CARGO_MANIFEST_DIR");
         for (rel, want) in [
             ("src/sql/exec.rs", EXPECTED_EXEC),
             ("src/pg/copy.rs", EXPECTED_COPY),
+            ("src/pg/mod.rs", EXPECTED_PG_MOD),
+            ("src/pg/select_out.rs", EXPECTED_SELECT_OUT),
         ] {
             let text = std::fs::read_to_string(format!("{root}/{rel}"))
                 .unwrap_or_else(|e| panic!("read {rel}: {e}"));
