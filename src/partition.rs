@@ -204,11 +204,95 @@ pub(crate) fn next_generation_name(partition_root: &Path) -> String {
     generation_name(max.saturating_add(1))
 }
 
+/// Per-partition writer-serialization guard entry (#264): one
+/// reentrant mutex + generation epoch per partition root, shared
+/// process-wide across every `Table` handle of that partition (the
+/// registry is keyed by the canonical partition path, NOT stored on
+/// any `Table`, so an ALTER handle swap cannot bypass it).
+///
+/// Lock order (innermost last, never inverted):
+/// `delete -> commit -> seal_publish -> publish_gate -> writers ->
+/// writer_guard`. Every append holds `writers -> writer_guard`
+/// across writer open + `write_batch`; every `CURRENT` mutation
+/// (`flip_current` / `remove_current` here, to which
+/// `cluster::atomic_write_current` now delegates) takes the guard,
+/// and publish tails that delete superseded generations hold it
+/// across flip + deletion. Publishers whose input snapshot matters
+/// (seal, ALTER publish, vacuum publish) take it before reading the
+/// live files / merging tails; compression takes it before its
+/// publish revalidation. The epoch is bumped under the guard after
+/// each successful flip/removal, so a cached writer opened before a
+/// switch is detected stale by an atomic load (no per-append
+/// `CURRENT` file read) and reopened on the live generation.
+pub(crate) struct WriterGuardEntry {
+    pub mutex: Arc<parking_lot::ReentrantMutex<()>>,
+    pub epoch: std::sync::atomic::AtomicU64,
+}
+
+impl std::fmt::Debug for WriterGuardEntry {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WriterGuardEntry")
+            .field("epoch", &self.epoch.load(Ordering::SeqCst))
+            .finish_non_exhaustive()
+    }
+}
+
+fn writer_guard_registry() -> &'static std::sync::Mutex<HashMap<PathBuf, Arc<WriterGuardEntry>>> {
+    static REGISTRY: OnceLock<std::sync::Mutex<HashMap<PathBuf, Arc<WriterGuardEntry>>>> =
+        OnceLock::new();
+    REGISTRY.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
+}
+
+/// Registry key for a partition root: canonicalize the longest
+/// existing ancestor (so relative/absolute/symlinked spellings of
+/// the same partition collide) and append the remaining components
+/// lexically.
+fn writer_guard_key(root: &Path) -> PathBuf {
+    let mut existing = root.to_path_buf();
+    let mut tail: Vec<PathBuf> = Vec::new();
+    while !existing.as_os_str().is_empty() && fs::canonicalize(&existing).is_err() {
+        match existing.file_name().map(|n| n.to_os_string()) {
+            Some(name) => tail.push(PathBuf::from(name)),
+            None => break,
+        }
+        if !existing.pop() {
+            break;
+        }
+    }
+    let mut out = fs::canonicalize(&existing).unwrap_or(existing);
+    for seg in tail.iter().rev() {
+        out.push(seg);
+    }
+    out
+}
+
+/// The shared guard entry for one partition root (created on first
+/// use; entries live for the process lifetime, one per partition
+/// ever appended to or flipped).
+pub(crate) fn writer_guard_entry(partition_root: &Path) -> Arc<WriterGuardEntry> {
+    let key = writer_guard_key(partition_root);
+    let registry = writer_guard_registry();
+    let mut map = crate::lock(registry);
+    map.entry(key)
+        .or_insert_with(|| {
+            Arc::new(WriterGuardEntry {
+                mutex: Arc::new(parking_lot::ReentrantMutex::new(())),
+                epoch: std::sync::atomic::AtomicU64::new(0),
+            })
+        })
+        .clone()
+}
+
 /// Atomically point `CURRENT` at `generation` (temp file + fsync +
 /// rename + dir fsync), mirroring `cluster::atomic_write_current`.
-/// Callers serialize flips (commit lock / single-threaded recovery).
+/// Takes the partition writer guard (#264) and bumps its epoch
+/// after the rename+fsync succeeds, so no append can be mid-write
+/// into the superseded generation across the flip. Reentrant:
+/// callers may already hold the guard across flip+delete.
 pub(crate) fn flip_current(partition_root: &Path, generation: &str) -> Result<()> {
     use std::io::Write;
+    let entry = writer_guard_entry(partition_root);
+    let _writer_guard = entry.mutex.lock();
     let tmp = partition_root.join("CURRENT.tmp");
     {
         let mut f = File::create(&tmp)?;
@@ -226,6 +310,31 @@ pub(crate) fn flip_current(partition_root: &Path, generation: &str) -> Result<()
     // (power loss reverting the rename would resurrect the old
     // generation under appends acked into the new one).
     sync_dir(partition_root)?;
+    entry.epoch.fetch_add(1, Ordering::SeqCst);
+    #[cfg(feature = "fault-inject")]
+    eprintln!(
+        "[eno120-flip] flip_current partition {} -> {}",
+        partition_root.display(),
+        generation
+    );
+    Ok(())
+}
+
+/// Remove `CURRENT` (rollback to the legacy generation-0 layout)
+/// under the partition writer guard, bumping its epoch after the
+/// removal + dir sync (#264: every `CURRENT` mutation goes through
+/// this helper or [`flip_current`], so none is invisible to a
+/// concurrent append).
+pub(crate) fn remove_current(partition_root: &Path) -> Result<()> {
+    let entry = writer_guard_entry(partition_root);
+    let _writer_guard = entry.mutex.lock();
+    match fs::remove_file(partition_root.join(CURRENT_FILE)) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(Error::from(e)),
+    }
+    sync_dir(partition_root)?;
+    entry.epoch.fetch_add(1, Ordering::SeqCst);
     Ok(())
 }
 
@@ -3386,6 +3495,11 @@ pub(crate) fn rollback_new_partition_publish(
     txid: u64,
     prev_current: Option<&str>,
 ) -> Result<()> {
+    // Held across the generation rename-back + `CURRENT` restore
+    // (#264); `flip_current`/`remove_current` below re-lock
+    // reentrantly on this thread.
+    let _entry = writer_guard_entry(partition_root);
+    let _writer_guard = _entry.mutex.lock();
     let staging = partition_root.join(copy_tmp_dir_name(txid));
     if staging.is_dir() {
         return Ok(());
@@ -3405,10 +3519,9 @@ pub(crate) fn rollback_new_partition_publish(
             flip_current(partition_root, prev)?;
         }
         _ => {
-            let _ = fs::remove_file(partition_root.join(CURRENT_FILE));
             // F5: strict — a lost CURRENT removal would resurrect
             // the rolled-back generation after restart.
-            sync_dir(partition_root)?;
+            remove_current(partition_root)?;
         }
     }
     Ok(())
