@@ -1563,7 +1563,14 @@ async fn execute_admin(engine: &crate::Engine, state: &ReplState, op: &str, arg:
         },
         "compact" => match state.wal() {
             Some(wal) => {
-                let before = state.durable_applied_seq();
+                // #213: never compact past the persisted applied
+                // floor the startup tx scan resumes from. Refresh
+                // the persisted value first (same rule as
+                // `apply_retention`).
+                let _ = state.persist_state();
+                let before = state
+                    .durable_applied_seq()
+                    .min(state.persisted_applied_seq().saturating_add(1));
                 match wal.compact_before(before) {
                     Ok(()) => format!("compacted before seq {before}"),
                     Err(e) => format!("error: {e}"),
