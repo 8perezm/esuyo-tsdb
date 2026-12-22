@@ -400,6 +400,20 @@ pub struct FaultControl {
     snapshot_chunks_sent: AtomicU64,
     snapshot_chunk_crc_refusals: AtomicU64,
     snapshot_stream_attempt_failures: AtomicU64,
+    /// Test-observable count of actual snapshot builds started
+    /// (#281): incremented once per single-flight build execution
+    /// (not per waiter), so tests can prove a persisted package was
+    /// served with zero builds and concurrent demand built once.
+    snapshot_builds_started: AtomicU64,
+    /// Test-only (#281): the next N snapshot-build executions fail
+    /// immediately with an injected storage error. The on-demand
+    /// path must retry them (1 s doubling to 30 s) instead of
+    /// surfacing the error to Openraft (which would fail-stop).
+    snapshot_build_failures_remaining: AtomicU64,
+    /// Test-only (#281): artificial delay at the start of every
+    /// snapshot-build execution, so concurrent single-flight
+    /// callers genuinely overlap.
+    snapshot_build_delay_ms: AtomicU64,
     /// Per-target snapshot progress (#101 round 2 watchdog): chunks /
     /// bytes sent to each follower and when the last one went out, so
     /// the leader watchdog can treat an *advancing* snapshot transfer
@@ -430,6 +444,16 @@ impl FaultControl {
         }
         if std::env::var_os("ESUYO_SNAPSHOT_CORRUPT_CHUNK_ONCE").is_some() {
             fc.corrupt_next_snapshot_chunk();
+        }
+        if let Ok(n) = std::env::var("ESUYO_SNAPSHOT_BUILD_FAIL_TIMES") {
+            if let Ok(n) = n.trim().parse::<u64>() {
+                fc.set_snapshot_build_failures_remaining(n);
+            }
+        }
+        if let Ok(ms) = std::env::var("ESUYO_SNAPSHOT_BUILD_DELAY_MS") {
+            if let Ok(ms) = ms.trim().parse::<u64>() {
+                fc.set_snapshot_build_delay_ms(ms);
+            }
         }
         fc
     }
@@ -558,6 +582,46 @@ impl FaultControl {
     }
     pub fn snapshot_stream_attempt_failures(&self) -> u64 {
         self.snapshot_stream_attempt_failures.load(Ordering::SeqCst)
+    }
+
+    /// Test-only (#281): record one started snapshot-build execution.
+    pub fn note_snapshot_build_started(&self) {
+        self.snapshot_builds_started.fetch_add(1, Ordering::SeqCst);
+    }
+    pub fn snapshot_builds_started(&self) -> u64 {
+        self.snapshot_builds_started.load(Ordering::SeqCst)
+    }
+
+    /// Test-only (#281): make the next `n` snapshot-build executions
+    /// fail immediately with an injected storage error.
+    pub fn set_snapshot_build_failures_remaining(&self, n: u64) {
+        self.snapshot_build_failures_remaining
+            .store(n, Ordering::SeqCst);
+    }
+    fn take_snapshot_build_failure(&self) -> bool {
+        loop {
+            let cur = self
+                .snapshot_build_failures_remaining
+                .load(Ordering::SeqCst);
+            if cur == 0 {
+                return false;
+            }
+            if self
+                .snapshot_build_failures_remaining
+                .compare_exchange(cur, cur - 1, Ordering::SeqCst, Ordering::SeqCst)
+                .is_ok()
+            {
+                return true;
+            }
+        }
+    }
+
+    /// Test-only (#281): delay every snapshot-build execution by `ms`.
+    pub fn set_snapshot_build_delay_ms(&self, ms: u64) {
+        self.snapshot_build_delay_ms.store(ms, Ordering::SeqCst);
+    }
+    fn snapshot_build_delay(&self) -> Duration {
+        Duration::from_millis(self.snapshot_build_delay_ms.load(Ordering::SeqCst))
     }
 }
 
@@ -1773,11 +1837,21 @@ pub struct FileSnapshotData {
 struct FileSnapshotFile {
     path: PathBuf,
     len: u64,
+    /// RAII cleanup (#281): transient packages (leader-built in this
+    /// process, follower-received) are unlinked when the last handle
+    /// drops. A persisted package loaded from disk after a restart
+    /// must survive handle drops (it is the on-disk snapshot the
+    /// startup sweep deliberately kept), so its handle opts out;
+    /// superseded persisted packages are removed by the next
+    /// startup sweep instead.
+    delete_on_drop: bool,
 }
 
 impl Drop for FileSnapshotFile {
     fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.path);
+        if self.delete_on_drop {
+            let _ = std::fs::remove_file(&self.path);
+        }
     }
 }
 
@@ -1785,7 +1859,23 @@ impl FileSnapshotData {
     /// Take ownership of an existing package file (leader-built).
     fn from_file(path: PathBuf, len: u64) -> Self {
         FileSnapshotData {
-            inner: Arc::new(FileSnapshotFile { path, len }),
+            inner: Arc::new(FileSnapshotFile {
+                path,
+                len,
+                delete_on_drop: true,
+            }),
+        }
+    }
+
+    /// Handle for a persisted on-disk package (#281): dropping it
+    /// never unlinks the file (see `delete_on_drop`).
+    fn from_persisted_file(path: PathBuf, len: u64) -> Self {
+        FileSnapshotData {
+            inner: Arc::new(FileSnapshotFile {
+                path,
+                len,
+                delete_on_drop: false,
+            }),
         }
     }
 
@@ -1832,7 +1922,15 @@ impl FileSnapshotData {
             inner.len = len;
         } else {
             let path = self.inner.path.clone();
-            let old = std::mem::replace(&mut self.inner, Arc::new(FileSnapshotFile { path, len }));
+            let delete_on_drop = self.inner.delete_on_drop;
+            let old = std::mem::replace(
+                &mut self.inner,
+                Arc::new(FileSnapshotFile {
+                    path,
+                    len,
+                    delete_on_drop,
+                }),
+            );
             std::mem::forget(old);
         }
     }
@@ -1922,6 +2020,89 @@ fn raft_snapshot_settle_bound() -> Duration {
 
 type SnapshotCache = Arc<RwLock<Option<Snapshot<TypeConfig>>>>;
 
+/// Single-flight snapshot build (#281): one in-flight build cell
+/// shared by every caller (policy/admin builds through
+/// `SnapshotBuilderImpl::build_snapshot` and on-demand builds from
+/// `get_current_snapshot`). The leader caller spawns the build as a
+/// detached task that fills the cell; every waiter (including later
+/// followers demanding a snapshot) awaits the same cell and gets the
+/// same `Snapshot`. The slot is cleared when the build finishes, so
+/// the next demand after a failure starts a fresh build instead of
+/// re-reading a stale failure.
+type SnapshotBuildResult = std::result::Result<Snapshot<TypeConfig>, String>;
+
+/// Shared single-flight result cell (#281): the detached leader
+/// task fills it exactly once; every waiter awaits the same value.
+struct SnapshotBuildCell {
+    result: Mutex<Option<SnapshotBuildResult>>,
+    ready: tokio::sync::Notify,
+}
+
+impl SnapshotBuildCell {
+    fn new() -> Self {
+        SnapshotBuildCell {
+            result: Mutex::new(None),
+            ready: tokio::sync::Notify::new(),
+        }
+    }
+
+    fn set(&self, value: SnapshotBuildResult) {
+        let mut slot = match self.result.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        if slot.is_none() {
+            *slot = Some(value);
+        }
+        drop(slot);
+        self.ready.notify_waiters();
+    }
+
+    async fn wait(&self) -> SnapshotBuildResult {
+        loop {
+            {
+                let slot = match self.result.lock() {
+                    Ok(g) => g,
+                    Err(p) => p.into_inner(),
+                };
+                if let Some(value) = slot.as_ref() {
+                    return value.clone();
+                }
+            }
+            let notified = self.ready.notified();
+            tokio::pin!(notified);
+            if notified.as_mut().enable() {
+                continue;
+            }
+            {
+                let slot = match self.result.lock() {
+                    Ok(g) => g,
+                    Err(p) => p.into_inner(),
+                };
+                if let Some(value) = slot.as_ref() {
+                    return value.clone();
+                }
+            }
+            notified.await;
+        }
+    }
+}
+
+type SnapshotBuildFlightCell = Arc<SnapshotBuildCell>;
+type SnapshotBuildFlight = Arc<Mutex<Option<SnapshotBuildFlightCell>>>;
+
+fn new_snapshot_build_flight() -> SnapshotBuildFlight {
+    Arc::new(Mutex::new(None))
+}
+
+/// Backoff after a failed on-demand snapshot build (#281): 1 s
+/// doubling per consecutive failure, capped at 30 s. `attempt` is
+/// the 1-based count of failures so far in this demand episode.
+fn snapshot_build_retry_backoff(attempt: u32) -> Duration {
+    let shift = attempt.saturating_sub(1).min(5);
+    Duration::from_secs(1u64 << shift).min(Duration::from_secs(30))
+}
+
 pub struct RaftSM {
     engine: Arc<crate::Engine>,
     state: Arc<ReplState>,
@@ -1944,6 +2125,9 @@ pub struct RaftSM {
     /// Policy-triggered builds (no peer waiting) keep the long
     /// backoff. Written only by the watcher; read by builders.
     snapshot_demand: Arc<AtomicBool>,
+    /// Single-flight build slot (#281), shared with every
+    /// `SnapshotBuilderImpl` this SM hands out.
+    build_flight: SnapshotBuildFlight,
 }
 
 #[derive(Debug, Default)]
@@ -2006,6 +2190,7 @@ impl RaftSM {
             cache: Arc::new(RwLock::new(None)),
             snapshot_settle_cooldown: Arc::new(Mutex::new(SnapshotSettleCooldown::default())),
             snapshot_demand: Arc::new(AtomicBool::new(false)),
+            build_flight: new_snapshot_build_flight(),
         }
     }
 
@@ -2211,6 +2396,8 @@ impl RaftStateMachine<TypeConfig> for RaftSM {
             cache: Arc::clone(&self.cache),
             snapshot_settle_cooldown: Arc::clone(&self.snapshot_settle_cooldown),
             snapshot_demand: Arc::clone(&self.snapshot_demand),
+            faults: Arc::clone(&self.faults),
+            build_flight: Arc::clone(&self.build_flight),
         }
     }
 
@@ -2308,11 +2495,99 @@ impl RaftStateMachine<TypeConfig> for RaftSM {
     async fn get_current_snapshot(
         &mut self,
     ) -> std::result::Result<Option<Snapshot<TypeConfig>>, StorageError<u64>> {
-        let g = match self.cache.read() {
-            Ok(g) => g,
-            Err(p) => p.into_inner(),
+        // (a) In-memory cache.
+        {
+            let g = match self.cache.read() {
+                Ok(g) => g,
+                Err(p) => p.into_inner(),
+            };
+            if let Some(snap) = g.clone() {
+                return Ok(Some(snap));
+            }
+        }
+        // (b) Newest persisted package kept by the startup sweep,
+        // verified (full package CRC walk, last_log_id <= applied,
+        // recorded-snapshot identity, membership at its seq) and
+        // then cached. This is the restarted-leader fast path: no
+        // build is needed when the package survived.
+        if let Some(root) = self.engine.root().map(|r| r.to_path_buf()) {
+            let state = Arc::clone(&self.state);
+            let meta = self.meta.snapshot();
+            let loaded =
+                tokio::task::spawn_blocking(move || load_persisted_snapshot(&state, &meta, &root))
+                    .await
+                    .ok()
+                    .flatten();
+            if let Some(snap) = loaded {
+                eprintln!(
+                    "esuyo-server: raft snapshot serving persisted package {} \
+                     last_log_id={:?} (#281)",
+                    snap.snapshot.path().display(),
+                    snap.meta.last_log_id
+                );
+                self.cache_write(snap.clone());
+                return Ok(Some(snap));
+            }
+        }
+        // Return `None` only when nothing was ever purged: then a
+        // follower can always be healed by log replay, and Openraft
+        // never needs to plan a snapshot install.
+        let purged = purged_log_id_of(&self.state, &self.meta.snapshot())
+            .ok()
+            .flatten();
+        if purged.is_none() {
+            return Ok(None);
+        }
+        // (c) Build on demand (#281): the log is purged, the cache
+        // is empty and no valid package persists, so a lagging
+        // follower can only be healed by a fresh snapshot. Building
+        // here (single-flight, off the replication task's locks:
+        // the flight mutex and the cache lock are never held across
+        // the build) replaces the old `Ok(None)` that Openraft
+        // turned into a fatal fail-stop. A build failure must never
+        // reach Openraft as an error either (also fatal), so retry
+        // with 1 s doubling-to-30 s backoff, logging every retry;
+        // heartbeats keep flowing throughout because the build runs
+        // as a detached task while this loop merely awaits its cell.
+        let builder = SnapshotBuilderImpl {
+            engine: Arc::clone(&self.engine),
+            state: Arc::clone(&self.state),
+            meta: Arc::clone(&self.meta),
+            cache: Arc::clone(&self.cache),
+            snapshot_settle_cooldown: Arc::clone(&self.snapshot_settle_cooldown),
+            snapshot_demand: Arc::clone(&self.snapshot_demand),
+            faults: Arc::clone(&self.faults),
+            build_flight: Arc::clone(&self.build_flight),
         };
-        Ok(g.clone())
+        let mut attempt = 0u32;
+        loop {
+            attempt += 1;
+            match builder.build_snapshot_single_flight().await {
+                Ok(snap) => return Ok(Some(snap)),
+                Err(e) => {
+                    // A concurrent install/build may have populated
+                    // the cache meanwhile; serve it instead of
+                    // building again. (Scoped so the read guard is
+                    // never held across an await.)
+                    let cached = {
+                        let g = match self.cache.read() {
+                            Ok(g) => g,
+                            Err(p) => p.into_inner(),
+                        };
+                        g.clone()
+                    };
+                    if let Some(snap) = cached {
+                        return Ok(Some(snap));
+                    }
+                    let backoff = snapshot_build_retry_backoff(attempt);
+                    eprintln!(
+                        "esuyo-server: raft snapshot build on demand failed \
+                         (attempt {attempt}): {e}; retrying in {backoff:?} (#281)"
+                    );
+                    tokio::time::sleep(backoff).await;
+                }
+            }
+        }
     }
 }
 
@@ -2326,6 +2601,11 @@ pub struct SnapshotBuilderImpl {
     /// peer waits behind the snapshot coverage, settle retries run
     /// on the short step instead of the full exponential cooldown.
     snapshot_demand: Arc<AtomicBool>,
+    faults: Arc<FaultControl>,
+    /// Single-flight build slot (#281), shared with the SM and with
+    /// every other builder instance: concurrent builds collapse to
+    /// one execution and one shared result.
+    build_flight: SnapshotBuildFlight,
 }
 
 impl SnapshotBuilderImpl {
@@ -2355,6 +2635,71 @@ impl SnapshotBuilderImpl {
                 return;
             }
             tokio::time::sleep(remaining.min(SETTLE_COOLDOWN_RETRY_STEP)).await;
+        }
+    }
+
+    /// Run the snapshot build single-flight (#281): the first
+    /// caller spawns one detached build task filling a shared cell;
+    /// concurrent callers (policy build racing an on-demand demand,
+    /// or several followers demanding at once) await the same cell
+    /// and receive the same `Snapshot`. The flight mutex is held
+    /// only to claim/join the flight, never across the build, so
+    /// heartbeats and client writes are unaffected. The slot is
+    /// cleared after the cell is filled; a later caller then starts
+    /// a fresh flight (this is what lets the on-demand retry loop
+    /// re-attempt after an injected/transient failure).
+    async fn build_snapshot_single_flight(
+        &self,
+    ) -> std::result::Result<Snapshot<TypeConfig>, StorageError<u64>> {
+        let (cell, leader) = {
+            let mut slot = match self.build_flight.lock() {
+                Ok(g) => g,
+                Err(p) => p.into_inner(),
+            };
+            match slot.as_ref() {
+                Some(existing) => (Arc::clone(existing), false),
+                None => {
+                    let cell: SnapshotBuildFlightCell = Arc::new(SnapshotBuildCell::new());
+                    *slot = Some(Arc::clone(&cell));
+                    (cell, true)
+                }
+            }
+        };
+        if leader {
+            let task_builder = SnapshotBuilderImpl {
+                engine: Arc::clone(&self.engine),
+                state: Arc::clone(&self.state),
+                meta: Arc::clone(&self.meta),
+                cache: Arc::clone(&self.cache),
+                snapshot_settle_cooldown: Arc::clone(&self.snapshot_settle_cooldown),
+                snapshot_demand: Arc::clone(&self.snapshot_demand),
+                faults: Arc::clone(&self.faults),
+                build_flight: Arc::clone(&self.build_flight),
+            };
+            let flight = Arc::clone(&self.build_flight);
+            let task_cell = Arc::clone(&cell);
+            tokio::spawn(async move {
+                let stored = match task_builder.build_snapshot_inner().await {
+                    Ok(snap) => Ok(snap),
+                    Err(e) => Err(e.to_string()),
+                };
+                task_cell.set(stored);
+                let mut slot = match flight.lock() {
+                    Ok(g) => g,
+                    Err(p) => p.into_inner(),
+                };
+                if slot.as_ref().is_some_and(|c| Arc::ptr_eq(c, &task_cell)) {
+                    *slot = None;
+                }
+            });
+        }
+        match cell.wait().await {
+            Ok(snap) => Ok(snap.clone()),
+            Err(msg) => Err(io_subject(
+                openraft::ErrorSubject::Snapshot(None),
+                openraft::ErrorVerb::Write,
+                msg.clone(),
+            )),
         }
     }
 }
@@ -2403,10 +2748,29 @@ fn snapshot_last_log_id_for(
     ))
 }
 
-impl RaftSnapshotBuilder<TypeConfig> for SnapshotBuilderImpl {
-    async fn build_snapshot(
-        &mut self,
+impl SnapshotBuilderImpl {
+    /// The one real build (#281): policy/admin builds and on-demand
+    /// builds both reach it through `build_snapshot_single_flight`.
+    /// Settle-bound failures are waited out and retried inside
+    /// (existing #101/#265 behaviour); other failures return an
+    /// error, which the on-demand caller converts into a logged
+    /// backoff retry instead of surfacing to Openraft.
+    async fn build_snapshot_inner(
+        &self,
     ) -> std::result::Result<Snapshot<TypeConfig>, StorageError<u64>> {
+        self.faults.note_snapshot_build_started();
+        eprintln!("esuyo-server: raft snapshot build starting (#281)");
+        let delay = self.faults.snapshot_build_delay();
+        if !delay.is_zero() {
+            tokio::time::sleep(delay).await;
+        }
+        if self.faults.take_snapshot_build_failure() {
+            return Err(io_subject(
+                openraft::ErrorSubject::Snapshot(None),
+                openraft::ErrorVerb::Write,
+                "injected snapshot build failure (test fault)".to_string(),
+            ));
+        }
         let engine = Arc::clone(&self.engine);
         let state = Arc::clone(&self.state);
         let root = self
@@ -2625,6 +2989,33 @@ impl RaftSnapshotBuilder<TypeConfig> for SnapshotBuilderImpl {
             let _ = self.state.set_applied_persisted(manifest.seq);
             let _ = self.meta.update(|m| m.snapshot = Some(l));
         }
+        // Persist the package under its snapshot id (#281):
+        // `<root>/.snapshots/<snapshot_id>.pkg` is the file the
+        // startup sweep keeps and `get_current_snapshot`'s package
+        // path reloads after a restart. A failed rename keeps the
+        // transient name (the in-memory handle still works; the
+        // next build simply rebuilds on demand).
+        let pkg_data = {
+            let named = root
+                .join(".snapshots")
+                .join(format!("{}.pkg", meta.snapshot_id));
+            let current = pkg_data.path().to_path_buf();
+            if named == current {
+                pkg_data
+            } else {
+                match std::fs::rename(&current, &named) {
+                    Ok(()) => FileSnapshotData::from_file(named, pkg_data.len()),
+                    Err(e) => {
+                        eprintln!(
+                            "esuyo-server: raft snapshot package rename to \
+                             {} failed ({e}); keeping transient name (#281)",
+                            named.display()
+                        );
+                        pkg_data
+                    }
+                }
+            }
+        };
         let snap = Snapshot {
             meta,
             snapshot: Box::new(pkg_data),
@@ -2634,6 +3025,14 @@ impl RaftSnapshotBuilder<TypeConfig> for SnapshotBuilderImpl {
             Err(p) => *p.into_inner() = Some(snap.clone()),
         }
         Ok(snap)
+    }
+}
+
+impl RaftSnapshotBuilder<TypeConfig> for SnapshotBuilderImpl {
+    async fn build_snapshot(
+        &mut self,
+    ) -> std::result::Result<Snapshot<TypeConfig>, StorageError<u64>> {
+        self.build_snapshot_single_flight().await
     }
 }
 
@@ -2865,6 +3264,189 @@ fn validate_package_file(path: &Path) -> Result<()> {
         return Err(corrupt("snapshot package has trailing bytes"));
     }
     Ok(())
+}
+
+/// Manifest seq of a package file (0 when unreadable/invalid):
+/// used only to rank candidate packages newest-first.
+fn snapshot_package_seq(path: &Path) -> u64 {
+    let Ok(mut f) = std::fs::File::open(path) else {
+        return 0;
+    };
+    match read_package_header(&mut f) {
+        Ok(h) => h.manifest.seq,
+        Err(_) => 0,
+    }
+}
+
+/// All `*.pkg` files under `dir`, newest first: by manifest seq,
+/// then mtime, then path (deterministic tie-break).
+fn ranked_snapshot_packages(dir: &Path) -> Vec<PathBuf> {
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut ranked: Vec<(u64, std::time::SystemTime, PathBuf)> = Vec::new();
+    for entry in rd.flatten() {
+        let path = entry.path();
+        if path.extension().is_some_and(|x| x == "pkg") {
+            let mtime = std::fs::metadata(&path)
+                .and_then(|m| m.modified())
+                .unwrap_or(std::time::UNIX_EPOCH);
+            ranked.push((snapshot_package_seq(&path), mtime, path));
+        }
+    }
+    ranked.sort_by(|a, b| b.0.cmp(&a.0).then(b.1.cmp(&a.1)).then(b.2.cmp(&a.2)));
+    ranked.into_iter().map(|(_, _, p)| p).collect()
+}
+
+/// Startup package sweep (#281): keep exactly the newest valid
+/// package under `<root>/.snapshots/` and delete every other
+/// `*.pkg` (superseded or corrupt/partial) plus all `*.tmp`
+/// partials. Previously every package was deleted, which left a
+/// restarted leader with an empty snapshot cache (the #281
+/// fail-stop); keeping the newest valid package lets
+/// `get_current_snapshot` serve it without a rebuild.
+fn sweep_snapshot_packages(root: &Path) {
+    let dir = root.join(".snapshots");
+    let Ok(rd) = std::fs::read_dir(&dir) else {
+        return;
+    };
+    for entry in rd.flatten() {
+        let path = entry.path();
+        if entry.file_name().to_string_lossy().ends_with(".tmp") {
+            let _ = std::fs::remove_file(&path);
+        }
+    }
+    let mut kept: Option<PathBuf> = None;
+    for path in ranked_snapshot_packages(&dir) {
+        if kept.is_none() && validate_package_file(&path).is_ok() {
+            eprintln!(
+                "esuyo-server: raft snapshot package sweep kept {} (#281)",
+                path.display()
+            );
+            kept = Some(path);
+            continue;
+        }
+        let _ = std::fs::remove_file(&path);
+    }
+}
+
+/// Try to serve one persisted package as a `Snapshot` (#281):
+/// full CRC validation, manifest seq at or below the applied
+/// watermark, coverage/identity agreement with the persisted raft
+/// meta, and membership-at-seq agreement when the persisted
+/// membership sits exactly at the package's last log id.
+fn try_load_persisted_snapshot(
+    path: &Path,
+    state: &ReplState,
+    meta: &RaftMeta,
+) -> Option<Snapshot<TypeConfig>> {
+    if let Err(e) = validate_package_file(path) {
+        eprintln!(
+            "esuyo-server: raft snapshot persisted package {} rejected: \
+             validation failed: {e} (#281)",
+            path.display()
+        );
+        return None;
+    }
+    let mut f = std::fs::File::open(path).ok()?;
+    let header = read_package_header(&mut f).ok()?;
+    drop(f);
+    let manifest = &header.manifest;
+    let seq = manifest.seq;
+    if seq == 0 {
+        eprintln!(
+            "esuyo-server: raft snapshot persisted package {} rejected: \
+             manifest seq 0 (#281)",
+            path.display()
+        );
+        return None;
+    }
+    let coverage = purged_log_id_of(state, meta).ok().flatten();
+    let applied_wal = state
+        .applied_seq()
+        .max(coverage.map(|l| l.index.saturating_add(1)).unwrap_or(0));
+    if seq > applied_wal {
+        eprintln!(
+            "esuyo-server: raft snapshot persisted package {} rejected: \
+             seq {seq} beyond applied {applied_wal} (#281)",
+            path.display()
+        );
+        return None;
+    }
+    let wal_term = state.wal().and_then(|w| w.term_at(seq));
+    let last_log_id = snapshot_last_log_id_for(seq, wal_term, meta, manifest.term)?;
+    if let Some(cov) = coverage {
+        if last_log_id.index < cov.index {
+            eprintln!(
+                "esuyo-server: raft snapshot persisted package {} rejected: \
+                 last_log_id {last_log_id:?} behind purge coverage {cov:?} (#281)",
+                path.display()
+            );
+            return None;
+        }
+    }
+    if let Some(recorded) = meta.snapshot {
+        if recorded.index != last_log_id.index {
+            eprintln!(
+                "esuyo-server: raft snapshot persisted package {} rejected: \
+                 recorded snapshot {recorded:?} != package {last_log_id:?} (#281)",
+                path.display()
+            );
+            return None;
+        }
+    }
+    let membership = scan_membership(state, meta, seq);
+    if let Some(persisted) = &meta.membership {
+        if persisted.log_id().map(|l| l.index) == Some(last_log_id.index)
+            && *persisted != membership
+        {
+            eprintln!(
+                "esuyo-server: raft snapshot persisted package {} rejected: \
+                 membership mismatch at {last_log_id:?} (#281)",
+                path.display()
+            );
+            return None;
+        }
+    }
+    let snapshot_id = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .filter(|s| s.starts_with("raft-"))
+        .map(|s| s.to_string())
+        .unwrap_or_else(|| {
+            format!(
+                "raft-{seq}-{}-persisted-{}",
+                manifest.term,
+                std::process::id()
+            )
+        });
+    let len = std::fs::metadata(path).ok()?.len();
+    Some(Snapshot {
+        meta: SnapshotMeta {
+            last_log_id: Some(last_log_id),
+            last_membership: membership,
+            snapshot_id,
+        },
+        snapshot: Box::new(FileSnapshotData::from_persisted_file(
+            path.to_path_buf(),
+            len,
+        )),
+    })
+}
+
+/// Load the newest valid persisted snapshot package under
+/// `<root>/.snapshots/` (#281), or `None` when there is none.
+fn load_persisted_snapshot(
+    state: &ReplState,
+    meta: &RaftMeta,
+    root: &Path,
+) -> Option<Snapshot<TypeConfig>> {
+    for path in ranked_snapshot_packages(&root.join(".snapshots")) {
+        if let Some(snap) = try_load_persisted_snapshot(&path, state, meta) {
+            return Some(snap);
+        }
+    }
+    None
 }
 
 /// Stream-install a validated package file: parse, feed each file
@@ -6061,20 +6643,15 @@ pub async fn start_raft_node(
     if let Some(wal) = state.wal() {
         wal.sync()?;
     }
-    // Snap1: sweep orphaned snapshot package files from a crashed
-    // previous process (`<root>/.snapshots/*.pkg`). No transfer can
-    // be in flight yet (this process owns the root, Raft not started),
-    // and live packages are held by this process's RAII handles only.
+    // #281: sweep snapshot package files from a crashed previous
+    // process (`<root>/.snapshots/*.pkg`): keep exactly the newest
+    // valid package (so a restarted leader can serve it from
+    // `get_current_snapshot` without rebuilding) and delete all
+    // superseded/corrupt packages and `*.tmp` partials. No transfer
+    // can be in flight yet (this process owns the root, Raft not
+    // started).
     if let Some(root) = engine.root() {
-        let snap_dir = root.join(".snapshots");
-        if let Ok(rd) = std::fs::read_dir(&snap_dir) {
-            for entry in rd.flatten() {
-                let path = entry.path();
-                if path.extension().is_some_and(|x| x == "pkg") {
-                    let _ = std::fs::remove_file(&path);
-                }
-            }
-        }
+        sweep_snapshot_packages(root);
     }
     // Design §2.4 step 4 (Raft form): truncate still-open tx tails
     // above the persisted blocked `applied_seq` before visible
@@ -6516,6 +7093,237 @@ mod tests {
         assert!(!snapshot_demand_needed(false, &[(2, 0)], 5000));
         assert!(!snapshot_demand_needed(true, &[(2, 0)], 0));
         assert!(!snapshot_demand_needed(true, &[], 5000));
+    }
+
+    /// #281: on-demand retry backoff is 1 s doubling to a 30 s cap.
+    #[test]
+    fn snapshot_build_retry_backoff_cases() {
+        assert_eq!(snapshot_build_retry_backoff(1), Duration::from_secs(1));
+        assert_eq!(snapshot_build_retry_backoff(2), Duration::from_secs(2));
+        assert_eq!(snapshot_build_retry_backoff(3), Duration::from_secs(4));
+        assert_eq!(snapshot_build_retry_backoff(4), Duration::from_secs(8));
+        assert_eq!(snapshot_build_retry_backoff(5), Duration::from_secs(16));
+        assert_eq!(snapshot_build_retry_backoff(6), Duration::from_secs(30));
+        assert_eq!(snapshot_build_retry_backoff(99), Duration::from_secs(30));
+    }
+
+    fn on_demand_test_builder(
+        engine: &Arc<crate::Engine>,
+        state: &Arc<ReplState>,
+        meta: &Arc<RaftMetaFile>,
+        faults: &Arc<FaultControl>,
+    ) -> SnapshotBuilderImpl {
+        SnapshotBuilderImpl {
+            engine: Arc::clone(engine),
+            state: Arc::clone(state),
+            meta: Arc::clone(meta),
+            cache: Arc::new(RwLock::new(None)),
+            snapshot_settle_cooldown: Arc::new(Mutex::new(SnapshotSettleCooldown::default())),
+            snapshot_demand: Arc::new(AtomicBool::new(false)),
+            faults: Arc::clone(faults),
+            build_flight: new_snapshot_build_flight(),
+        }
+    }
+
+    async fn on_demand_setup(
+        root: &Path,
+        blanks: u64,
+    ) -> (
+        Arc<crate::Engine>,
+        Arc<ReplState>,
+        Arc<RaftMetaFile>,
+        Arc<FaultControl>,
+    ) {
+        let (engine, state) = make_engine_and_state(root, 1);
+        engine.init_replication().expect("init replication");
+        let meta = RaftMetaFile::open(&state).expect("meta open");
+        let faults = Arc::new(FaultControl::new());
+        let wal = state.wal().expect("wal attached");
+        append_blanks(&wal, &meta, 0, blanks);
+        let mut sm = RaftSM::new(
+            Arc::clone(&engine),
+            Arc::clone(&state),
+            Arc::clone(&meta),
+            Arc::clone(&faults),
+        );
+        let entries: Vec<RaftEntry> = (0..blanks).map(|i| blank_entry(1, 1, i)).collect();
+        sm.apply(entries).await.expect("apply blanks");
+        (engine, state, meta, faults)
+    }
+
+    /// #281: a restarted leader (empty cache) serves the persisted
+    /// package kept by the startup sweep with zero builds.
+    #[tokio::test]
+    async fn snapshot_on_demand_serves_persisted_package_without_build() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().join("data");
+        std::fs::create_dir_all(&root).expect("root");
+        let (engine, state, meta, faults) = on_demand_setup(&root, 10).await;
+        let builder = on_demand_test_builder(&engine, &state, &meta, &faults);
+        let built = builder
+            .build_snapshot_single_flight()
+            .await
+            .expect("initial build");
+        assert_eq!(faults.snapshot_builds_started(), 1);
+        let pkg = root
+            .join(".snapshots")
+            .join(format!("{}.pkg", built.meta.snapshot_id));
+        assert!(
+            pkg.exists(),
+            "persisted package at {} missing",
+            pkg.display()
+        );
+        // Fresh SM (restarted leader): empty cache, same faults
+        // counter, purge coverage recorded.
+        meta.update(|m| m.purged = built.meta.last_log_id)
+            .expect("record purged");
+        let mut sm = RaftSM::new(
+            Arc::clone(&engine),
+            Arc::clone(&state),
+            Arc::clone(&meta),
+            Arc::clone(&faults),
+        );
+        let got = sm
+            .get_current_snapshot()
+            .await
+            .expect("get_current_snapshot")
+            .expect("persisted package must be served");
+        assert_eq!(got.meta.last_log_id, built.meta.last_log_id);
+        assert_eq!(
+            faults.snapshot_builds_started(),
+            1,
+            "persisted package served with no build"
+        );
+    }
+
+    /// #281: empty cache + no package + purged log builds on
+    /// demand; injected build failures are retried with backoff
+    /// (1 s + 2 s) instead of surfacing an error.
+    #[tokio::test]
+    async fn snapshot_on_demand_builds_after_injected_failures() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().join("data");
+        std::fs::create_dir_all(&root).expect("root");
+        let (engine, state, meta, faults) = on_demand_setup(&root, 10).await;
+        meta.update(|m| m.purged = Some(make_log_id(1, 1, 9)))
+            .expect("record purged");
+        faults.set_snapshot_build_failures_remaining(2);
+        let mut sm = RaftSM::new(
+            Arc::clone(&engine),
+            Arc::clone(&state),
+            Arc::clone(&meta),
+            Arc::clone(&faults),
+        );
+        let t0 = Instant::now();
+        let got = sm
+            .get_current_snapshot()
+            .await
+            .expect("get_current_snapshot must not error")
+            .expect("on-demand build must produce a snapshot");
+        assert!(got.meta.last_log_id.is_some());
+        assert_eq!(
+            faults.snapshot_builds_started(),
+            3,
+            "2 injected failures + 1 successful build"
+        );
+        assert!(
+            t0.elapsed() >= Duration::from_secs(3),
+            "backoff 1s+2s must elapse, got {:?}",
+            t0.elapsed()
+        );
+    }
+
+    /// #281: nothing purged + no package + empty cache returns
+    /// `None` (the only legal `None`) and builds nothing.
+    #[tokio::test]
+    async fn snapshot_on_demand_none_when_nothing_purged() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().join("data");
+        std::fs::create_dir_all(&root).expect("root");
+        let (engine, state, meta, faults) = on_demand_setup(&root, 10).await;
+        let mut sm = RaftSM::new(
+            Arc::clone(&engine),
+            Arc::clone(&state),
+            Arc::clone(&meta),
+            Arc::clone(&faults),
+        );
+        let got = sm
+            .get_current_snapshot()
+            .await
+            .expect("get_current_snapshot");
+        assert!(got.is_none(), "nothing purged: None expected, got {got:?}");
+        assert_eq!(faults.snapshot_builds_started(), 0);
+    }
+
+    /// #281: 3 concurrent demanders share exactly one build.
+    #[tokio::test]
+    async fn snapshot_single_flight_one_build_for_concurrent_callers() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().join("data");
+        std::fs::create_dir_all(&root).expect("root");
+        let (engine, state, meta, faults) = on_demand_setup(&root, 10).await;
+        faults.set_snapshot_build_delay_ms(400);
+        let builder = Arc::new(on_demand_test_builder(&engine, &state, &meta, &faults));
+        let mut handles = Vec::new();
+        for _ in 0..3 {
+            let b = Arc::clone(&builder);
+            handles.push(tokio::spawn(async move {
+                b.build_snapshot_single_flight()
+                    .await
+                    .expect("shared build")
+            }));
+        }
+        let mut ids = Vec::new();
+        for h in handles {
+            ids.push(h.await.expect("task").meta.snapshot_id);
+        }
+        assert!(ids.windows(2).all(|w| w[0] == w[1]), "ids={ids:?}");
+        assert_eq!(
+            faults.snapshot_builds_started(),
+            1,
+            "3 concurrent callers must share exactly 1 build"
+        );
+    }
+
+    /// #281: the startup sweep keeps exactly the newest valid
+    /// package and deletes superseded, corrupt and `.tmp` files.
+    #[test]
+    fn snapshot_package_sweep_keeps_newest_valid_only() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().join("data");
+        let snap_dir = root.join(".snapshots");
+        std::fs::create_dir_all(&snap_dir).expect("snap dir");
+        let staged = dir.path().join("staged");
+        std::fs::create_dir_all(&staged).expect("staged dir");
+        std::fs::write(staged.join("f.bin"), b"payload").expect("staged file");
+        let write_pkg = |name: &str, seq: u64| {
+            let mut manifest = snap1_test_manifest(vec![crate::repl::snapshot::SnapshotEntry {
+                path: "f.bin".into(),
+                len: 7,
+                crc: crate::partition::crc32c_fast(b"payload"),
+            }]);
+            manifest.seq = seq;
+            let pkg = snap_dir.join(name);
+            package_snapshot_file(&staged, &manifest, &pkg).expect("write pkg");
+            pkg
+        };
+        let older = write_pkg("raft-2-1-old.pkg", 2);
+        let newest_valid = write_pkg("raft-5-1-new.pkg", 5);
+        let corrupt = write_pkg("raft-9-1-bad.pkg", 9);
+        let mut bytes = std::fs::read(&corrupt).expect("read corrupt pkg");
+        let last = bytes.len() - 1;
+        bytes[last] ^= 0xFF;
+        std::fs::write(&corrupt, &bytes).expect("corrupt pkg");
+        let partial = snap_dir.join("raft-1-x.pkg.tmp");
+        std::fs::write(&partial, b"partial").expect("write tmp");
+        let keep = snap_dir.join("keep.txt");
+        std::fs::write(&keep, b"keep").expect("write keep");
+        sweep_snapshot_packages(&root);
+        assert!(newest_valid.exists(), "newest valid package kept");
+        assert!(!older.exists(), "superseded package deleted");
+        assert!(!corrupt.exists(), "corrupt package deleted");
+        assert!(!partial.exists(), ".tmp partial deleted");
+        assert!(keep.exists(), "non-package files untouched");
     }
 
     fn set_persisted_applied_seq(root: &Path, wal_seq: u64) {
