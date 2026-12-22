@@ -1266,12 +1266,17 @@ impl crate::Engine {
         // Snapshot logical live counts so a later ROLLBACK can restore the
         // estimate even though non-tx UPDATE/DELETE were applied in place.
         // Collect the handles under the catalog lock, then count WITHOUT
-        // holding it: `row_count_total` takes the per-table publish gate
-        // (read), while an ALTER publish holds that gate (write) across
-        // `swap_table_handle`, which takes the catalog write lock last.
-        // Holding the catalog read across the count inverted that order
-        // (catalog -> publish vs publish -> catalog) and wedged the
-        // engine when a BEGIN raced an ALTER publish.
+        // holding it (an ALTER publish holds the publish gate across
+        // `swap_table_handle`, which takes the catalog write lock last;
+        // holding the catalog read across a count that takes the publish
+        // gate inverted that order and wedged BEGIN against ALTER).
+        // The counts come from `live_row_count_fast` (in-memory published
+        // watermarks + seeded tombstones): the exact snapshot count
+        // (`row_count_total`) opens a snapshot per partition — file
+        // stats, CURRENT reads and, after a checkpoint sidecar rewrite,
+        // fresh partition construction — which charged every BEGIN at
+        // 10M-row scale ~1 ms before any row was staged (#230). This
+        // feeds only the ROLLBACK `n_live_tup` estimate correction.
         let handles: Vec<(String, std::sync::Arc<crate::sql::catalog::TableHandle>)> = {
             let catalog = self
                 .catalog()
@@ -1300,7 +1305,7 @@ impl crate::Engine {
                         Err(_) => break,
                     }
                 }
-                count = handle.row_count_total();
+                count = handle.live_row_count_fast();
                 if !handle.is_retired() {
                     break;
                 }
@@ -2280,7 +2285,10 @@ impl crate::Engine {
                 .indexes_for_table(handle.name())
                 .iter()
                 .any(|i| i.def.unique);
-            if staged.is_some() || has_unique_indexes {
+            // `tx_dml_validate_unique` early-returns for unkeyed tables
+            // without unique indexes; skip its dictionary snapshot too
+            // (#230: this runs on every COMMIT).
+            if handle.is_keyed() || has_unique_indexes {
                 // Staged UPDATE patch cells carry detached-dictionary
                 // ids on replicated blocks; validate through the
                 // block's merged snapshot so they resolve to the
@@ -2411,8 +2419,13 @@ impl crate::Engine {
                 match self.apply_tx_dml_commit(&commit, 0) {
                     Ok(()) => {
                         self.rebuild_tx_dml_pk_indexes(&commit);
+                        // No dir sync after the unlink (#230): if a crash
+                        // resurrects the journal entry, recovery replays
+                        // it through the idempotent `apply_tx_dml_commit`
+                        // (overlap verify / pointer-txid dedup) and removes
+                        // it again. The durable point of no return is the
+                        // journal fsync + dir sync in `write_txdml_journal`.
                         let _ = std::fs::remove_file(&path);
-                        crate::partition::sync_dir_best_effort(&root.join(".tx"));
                         Ok(rows)
                     }
                     Err(e) => Err(Error::OutcomeUnknown(format!(
@@ -5186,14 +5199,17 @@ mod tests {
     }
 
     /// Live-count semantics under a racing ALTER swap: BEGIN clones
-    /// the handles, drops the catalog guard, then counts. If the
+    /// the handles, drops the catalog guard, then counts from the
+    /// in-memory watermarks (`live_row_count_fast`, #230). If the
     /// ALTER publish (paused at its gate via the schema_alter hook)
-    /// swaps and retires the cloned handle while the count waits on
-    /// the publish gate, the recorded count must come from the live
-    /// handle — not 0 read off the retired clone (`live_at_begin`
-    /// feeds ROLLBACK's `n_live_tup` correction). N/A deadlock-wise:
-    /// catalog stays free throughout (asserted by the schema_alter
-    /// BEGIN race test); this test pins the count value.
+    /// swaps and retires the cloned handle while BEGIN counts, the
+    /// recorded count must still be the table's live count — the
+    /// retired clone's seeded watermarks carry it, and the
+    /// re-resolve path covers a handle retired before counting
+    /// (`live_at_begin` feeds ROLLBACK's `n_live_tup` correction).
+    /// N/A deadlock-wise: catalog stays free throughout (asserted
+    /// by the schema_alter BEGIN race test); this test pins the
+    /// count value.
     #[test]
     fn begin_live_count_survives_concurrent_alter_swap() {
         use std::sync::Arc;
@@ -5255,6 +5271,42 @@ mod tests {
             Some(2),
             "BEGIN live count must come from the live handle after the swap, not 0 off the retired clone"
         );
+        engine.explicit_tx_rollback(S);
+    }
+
+    /// #230: BEGIN counts from the in-memory watermarks
+    /// (`live_row_count_fast`) instead of snapshotting every
+    /// partition. The fast count must agree with the exact count
+    /// after inserts AND after a delete (seeded tombstone applied),
+    /// and BEGIN must record it for the ROLLBACK correction.
+    #[test]
+    fn begin_fast_live_count_matches_exact_after_delete() {
+        let dir = tempfile::tempdir().expect("tx dir");
+        let engine = crate::Engine::open(dir.path()).expect("open");
+        engine
+            .execute("CREATE TABLE tb (ts TIMESTAMP, n LONG)")
+            .expect("create");
+        engine
+            .execute("INSERT INTO tb VALUES ('2026-12-11 10:00:00', 1), ('2026-12-11 11:00:00', 2), ('2026-12-11 12:00:00', 3)")
+            .expect("insert");
+        engine
+            .execute("DELETE FROM tb WHERE n = 2")
+            .expect("delete");
+        let handle = engine.lookup_table("tb").expect("lookup");
+        assert_eq!(handle.row_count_total(), 2, "exact count after delete");
+        assert_eq!(
+            handle.live_row_count_fast(),
+            2,
+            "fast count must apply the seeded tombstone"
+        );
+        const S: u64 = 424_244;
+        engine.explicit_tx_begin(S);
+        let recorded = {
+            let map = engine.explicit_txs_lock();
+            map.get(&S)
+                .and_then(|st| st.live_at_begin.get("tb").copied())
+        };
+        assert_eq!(recorded, Some(2), "BEGIN must record the fast count");
         engine.explicit_tx_rollback(S);
     }
 

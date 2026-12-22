@@ -4177,6 +4177,49 @@ impl TableHandle {
         }))
     }
 
+    /// Live row count from this handle's in-memory published
+    /// watermarks and seeded tombstone states only — no snapshot
+    /// construction and no column-file stats. Explicit-tx BEGIN
+    /// needs a per-table count for every table on every BEGIN, and
+    /// snapshotting each partition there made a one-row transaction
+    /// pay milliseconds of file I/O at its BEGIN statement before
+    /// any row was staged (measured ~0.9 ms median at 10M rows,
+    /// #230). Partitions with no seeded watermark count 0: they
+    /// were empty or absent when this handle was seeded, and any
+    /// later append publishes a watermark here. Tombstones come
+    /// from the seeded deleted states (loaded at handle creation
+    /// and maintained by every delete publish); a partition whose
+    /// deletions somehow never seeded overstates by its deleted
+    /// count. That is acceptable here: the count feeds only the
+    /// `n_live_tup` estimate correction at ROLLBACK, whose
+    /// after-count stays the exact [`Self::row_count_total`].
+    pub(crate) fn live_row_count_fast(&self) -> usize {
+        match &self.kind {
+            TableKind::Mem(mem) => {
+                let guard = mem.read();
+                guard
+                    .values()
+                    .map(|cols| cols.first().map_or(0, MemColumn::len))
+                    .sum()
+            }
+            TableKind::Disk(disk) => {
+                // Clone both maps, then sum lock-free: no nested
+                // lock hold against a concurrent publish.
+                let visible = crate::lock(&disk.visible).clone();
+                let deleted = crate::lock(&disk.deleted).clone();
+                let mut total = 0usize;
+                for (date, &rows) in &visible {
+                    let live = match deleted.get(date) {
+                        Some(Some(state)) => state.live_below(rows),
+                        _ => rows,
+                    };
+                    total = total.saturating_add(live);
+                }
+                total
+            }
+        }
+    }
+
     /// Best-effort total row count across partitions (0 on error).
     pub fn row_count_total(&self) -> usize {
         match &self.kind {
