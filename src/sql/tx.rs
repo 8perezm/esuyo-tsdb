@@ -1970,6 +1970,21 @@ impl crate::Engine {
                             // ORIGINAL start — re-allocating from the current
                             // visible count would merge the rows twice.
                             let start = known_start.unwrap_or(part.start_row);
+                            // Persist the allocated-start meta before
+                            // any merge (#287 round 3): the rollback
+                            // path legitimizes a missing live column
+                            // only when `.seg-<txid>--start` exists
+                            // beside this txid's complete segments.
+                            // The standalone frontend already wrote
+                            // it at allocation (`tx_allocate_segment_start`),
+                            // so this is a read-compare no-op there;
+                            // the replicated apply path never wrote
+                            // it, and its mid-merge rollback shapes
+                            // (`tx_fault5_mid_segment_rename_redo`)
+                            // need the meta to exist.
+                            if self.seg_start_read(&part_root, txid) != Some(start) {
+                                self.seg_start_write(&part_root, txid, start)?;
+                            }
                             let end = start.saturating_add(part.row_count);
                             touched.push(TxTouchedPart {
                                 date: part.date,
@@ -2277,7 +2292,12 @@ impl crate::Engine {
                         txid,
                         t.row_count,
                     )?;
-                    handle.truncate_partition_date(t.date, t.start_row)?;
+                    // Thread the rolling-back txid down (#287 round
+                    // 3): at start_row == 0 a missing live column is
+                    // legitimized only by THIS txid's complete
+                    // segments + `.seg-<txid>--start` meta, never by
+                    // stale/mixed segments of any other txid.
+                    handle.truncate_partition_date_for_txid(t.date, t.start_row, Some(txid))?;
                 }
                 TxPlacement::InPlace => {
                     // No-op on disk: landed in-place bytes sit

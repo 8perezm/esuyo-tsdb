@@ -2334,11 +2334,31 @@ impl Table {
     /// `Engine::log_and_apply_locked`). A missing partition is a
     /// no-op; a column file missing from the resolved generation is
     /// a loud error unless the shape is the all-missing or the
-    /// `keep_rows == 0` COPY segment-rollback shape (#274/#287),
-    /// never a silent skip. The next append
+    /// `keep_rows == 0` COPY segment-rollback shape for the
+    /// rolling-back txid passed to `truncate_partition_to_for_txid`
+    /// (#274/#287), never a silent skip. The next append
     /// reopens the writer and re-derives sorted/last-ts state from
     /// the truncated files.
     pub(crate) fn truncate_partition_to(&self, date: Date, keep_rows: u64) -> Result<()> {
+        self.truncate_partition_to_for_txid(date, keep_rows, None)
+    }
+
+    /// `truncate_partition_to` for a caller rolling back one specific
+    /// transaction (`rollback_txid = Some(txid)`, the COPY Segment
+    /// rollback in `src/sql/tx.rs`, threaded through
+    /// `TableHandle::truncate_partition_date_for_txid`): at
+    /// `keep_rows == 0` a missing live column is legitimized only by
+    /// that txid's complete segment file per missing column plus its
+    /// `.seg-<txid>--start` meta (`#287` round 3). Every other caller
+    /// goes through `truncate_partition_to` (`None`) and gets the
+    /// strict rule: any missing column beside a present file is
+    /// `CorruptColumnFile`. Lock order unchanged.
+    pub(crate) fn truncate_partition_to_for_txid(
+        &self,
+        date: Date,
+        keep_rows: u64,
+        rollback_txid: Option<u64>,
+    ) -> Result<()> {
         truncate_fault_check()?;
         // Fence the by-path truncate (#243): the partition path is
         // resolved once below and files are opened by path, so a
@@ -2414,15 +2434,18 @@ impl Table {
         //   * every column missing with the storage dir present
         //     (interrupted creation: nothing to cut, the physical
         //     count derives as 0), or
-        //   * `keep_rows == 0` and each missing live column has its
-        //     complete segment file in the partition root (the
+        //   * `keep_rows == 0`, the caller is rolling back a specific
+        //     txid (`rollback_txid`), that txid's `.seg-<txid>--start`
+        //     meta exists, and each missing live column has its
+        //     complete `.seg-<txid>--<column>` segment file (the
         //     COPY-commit rollback shape: renamed columns restored
         //     as empty live placeholders by
         //     `rollback_segment_rename`, not-yet-renamed columns
-        //     still only in `.seg-<txid>--<column>` files; cut the
-        //     present files to 0).
+        //     still only in segment files; cut the present files
+        //     to 0).
         // Any other missing column beside a present file — kept
-        // rows or not, present files empty or not — is
+        // rows or not, present files empty or not, complete segments
+        // of another/mixed txid or without the start meta aside — is
         // `CorruptColumnFile`: on a torn live generation
         // (`recover_partition_dir` refuses the same directory)
         // `keep_rows == 0` must not silently cut the survivors.
@@ -2455,6 +2478,7 @@ impl Table {
                     &path,
                     &self.schema,
                     &missing_flags,
+                    rollback_txid,
                 );
             let missing_allowed = storage_exists && (!any_present || copy_rollback_shape);
             if !missing_allowed {
@@ -4401,8 +4425,9 @@ mod tests {
     /// also let `keep_rows == 0` silently cut a torn generation
     /// that `recover_partition_dir` refuses (#287). The only
     /// `keep_rows == 0` partial-missing shape that stays `Ok` is
-    /// the real COPY-commit rollback shape: each missing live
-    /// column has its complete segment file in the partition root.
+    /// the real COPY-commit rollback shape, called with that
+    /// rolling-back txid: each missing live column has its complete
+    /// segment file for that txid and `.seg-<txid>--start` exists.
     /// `truncate_partition_tail` mirrors both halves.
     #[test]
     fn truncate_missing_column_file_is_loud_error() {
@@ -4449,15 +4474,29 @@ mod tests {
         );
         assert_eq!(live_ts_values(&part_root2), vec![1, 2]);
 
-        // Legitimate shape (FULL-suite regression guard): rolling
-        // back to ZERO rows over a partially segment-renamed
-        // partition — the missing column's complete segment file
-        // (2 rows of px) sits in the partition root — stays `Ok`
-        // and cuts the present files to zero.
+        // A complete segment alone no longer legitimizes the cut
+        // (#287 round 3): without the rolling-back txid — or with
+        // it but without its `.seg-<txid>--start` meta — the torn
+        // shape stays loud and `ts` is untouched. Only the txid
+        // variant WITH the start meta may cut (the real COPY
+        // rollback shape, via `tx_rollback_touched`).
         fs::write(&seg, [0u8; 16]).expect("write complete segment");
+        let res = table2.truncate_partition_to(date2, 0);
+        assert!(
+            matches!(res, Err(Error::CorruptColumnFile(_))),
+            "complete segment without a rolling-back txid must not legitimize, got {res:?}"
+        );
+        assert_eq!(live_ts_values(&part_root2), vec![1, 2]);
+        let res = table2.truncate_partition_to_for_txid(date2, 0, Some(424242));
+        assert!(
+            matches!(res, Err(Error::CorruptColumnFile(_))),
+            "segments without the --start meta must not legitimize, got {res:?}"
+        );
+        assert_eq!(live_ts_values(&part_root2), vec![1, 2]);
+        fs::write(part_root2.join(".seg-424242--start"), b"0").expect("write seg start meta");
         table2
-            .truncate_partition_to(date2, 0)
-            .expect("keep_rows=0 COPY segment-rollback shape must succeed");
+            .truncate_partition_to_for_txid(date2, 0, Some(424242))
+            .expect("keep_rows=0 COPY segment-rollback shape (txid + start meta) must succeed");
         assert_eq!(live_ts_values(&part_root2), Vec::<i64>::new());
 
         // `truncate_partition_tail` mirrors the rule (#287).
@@ -4472,10 +4511,170 @@ mod tests {
         );
         assert_eq!(live_ts_values(&part_root3), vec![1, 2]);
         fs::write(part_root3.join(".seg-424243--px"), [0u8; 16]).expect("write complete segment");
-        let cut = crate::partition::truncate_partition_tail(&part_root3, &table3.schema, 0)
-            .expect("tail keep_rows=0 COPY segment-rollback shape must succeed");
+        let res = crate::partition::truncate_partition_tail(&part_root3, &table3.schema, 0);
+        assert!(
+            matches!(res, Err(Error::CorruptColumnFile(_))),
+            "tail: complete segment without a txid must not legitimize, got {res:?}"
+        );
+        assert_eq!(live_ts_values(&part_root3), vec![1, 2]);
+        let cut = crate::partition::truncate_partition_tail_for_txid(
+            &part_root3,
+            &table3.schema,
+            0,
+            Some(424243),
+        );
+        assert!(
+            matches!(cut, Err(Error::CorruptColumnFile(_))),
+            "tail: segments without the --start meta must not legitimize, got {cut:?}"
+        );
+        assert_eq!(live_ts_values(&part_root3), vec![1, 2]);
+        fs::write(part_root3.join(".seg-424243--start"), b"0").expect("write seg start meta");
+        let cut = crate::partition::truncate_partition_tail_for_txid(
+            &part_root3,
+            &table3.schema,
+            0,
+            Some(424243),
+        )
+        .expect("tail keep_rows=0 COPY segment-rollback shape (txid + start meta) must succeed");
         assert_eq!(cut, 0);
         assert_eq!(live_ts_values(&part_root3), Vec::<i64>::new());
+    }
+
+    /// #287 round 3 (reviewer matrix N=4/N=5): complete segment
+    /// files of a STALE other txid, or of MIXED txids, beside a torn
+    /// live generation must be loud at BOTH truncate sites with the
+    /// live `ts` rows intact — round 2 accepted any txid per column
+    /// and silently cut `ts` to zero. Only the txid variant naming
+    /// the single owning txid, with its `--start` meta present and
+    /// a complete segment for every missing column, may cut.
+    #[test]
+    fn truncate_missing_column_other_and_mixed_txid_segments_is_loud() {
+        let _serial = writer_guard_test_serial();
+        // Three-column table (ts/px/qty), live gen holds only `ts`.
+        let setup3 = |name: &str| {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let root = dir.path().to_path_buf();
+            let schema = vec![
+                ColumnDef::new("ts", ColumnType::Timestamp).expect("ts"),
+                ColumnDef::new("px", ColumnType::Float).expect("px"),
+                ColumnDef::new("qty", ColumnType::Long).expect("qty"),
+            ];
+            let db = crate::Database::open(&root).expect("db");
+            let mut table = db.create_table(name, schema).expect("table");
+            let date = Date::new(2026, 1, 5).expect("date");
+            table
+                .append(
+                    date,
+                    crate::types::Batch::new(vec![
+                        ColumnData::Timestamp(vec![1, 2]),
+                        ColumnData::Float(vec![1.0, 2.0]),
+                        ColumnData::Long(vec![7, 8]),
+                    ]),
+                )
+                .expect("seed append");
+            table.flush_buffers().expect("flush seed");
+            let part_root = root.join("2026.01.05").join(name);
+            let gen1 = part_root.join("gen-000001");
+            fs::create_dir_all(&gen1).expect("gen1");
+            for col in ["ts", "px", "qty"] {
+                fs::rename(part_root.join(col), gen1.join(col)).expect("move col");
+            }
+            crate::partition::flip_current(&part_root, "gen-000001").expect("flip1");
+            fs::remove_file(gen1.join("px")).expect("remove px");
+            fs::remove_file(gen1.join("qty")).expect("remove qty");
+            table.drop_writer_for_date(date).expect("drop writer");
+            (dir, table, date, part_root)
+        };
+        let assert_loud_both = |table: &Table,
+                                date: Date,
+                                part_root: &Path,
+                                schema: &[ColumnDef],
+                                txid: Option<u64>,
+                                what: &str| {
+            let res = table.truncate_partition_to_for_txid(date, 0, txid);
+            assert!(
+                matches!(res, Err(Error::CorruptColumnFile(_))),
+                "{what}: truncate_partition_to must be loud, got {res:?}"
+            );
+            let res =
+                crate::partition::truncate_partition_tail_for_txid(part_root, schema, 0, txid);
+            assert!(
+                matches!(res, Err(Error::CorruptColumnFile(_))),
+                "{what}: truncate_partition_tail must be loud, got {res:?}"
+            );
+            assert_eq!(
+                live_ts_values(part_root),
+                vec![1, 2],
+                "{what}: live ts must be intact after a loud refusal"
+            );
+        };
+
+        // N=4 stale_segment_other_txid: complete `.seg-700--px/qty`
+        // from an unrelated earlier COPY beside torn live `ts`.
+        {
+            let (_dir, table, date, part_root) = setup3("truncstale700");
+            fs::write(part_root.join(".seg-700--px"), [0u8; 16]).expect("seg px 700");
+            fs::write(part_root.join(".seg-700--qty"), [0u8; 16]).expect("seg qty 700");
+            // No txid, and txid 700 without its --start meta: loud.
+            assert_loud_both(
+                &table,
+                date,
+                &part_root,
+                &table.schema,
+                None,
+                "stale700 no-txid",
+            );
+            assert_loud_both(
+                &table,
+                date,
+                &part_root,
+                &table.schema,
+                Some(700),
+                "stale700 no-start",
+            );
+            // Positive control: txid 700 WITH its start meta is the
+            // real rollback shape and may cut.
+            fs::write(part_root.join(".seg-700--start"), b"0").expect("seg start 700");
+            table
+                .truncate_partition_to_for_txid(date, 0, Some(700))
+                .expect("stale700 with start meta + owning txid must succeed");
+            assert_eq!(live_ts_values(&part_root), Vec::<i64>::new());
+        }
+
+        // N=5 mixed_txid_segments: px from 700, qty from 701. Neither
+        // txid owns both columns, so even with both start metas
+        // present every variant stays loud and `ts` survives.
+        {
+            let (_dir, table, date, part_root) = setup3("truncmixed700");
+            fs::write(part_root.join(".seg-700--px"), [0u8; 16]).expect("seg px 700");
+            fs::write(part_root.join(".seg-701--qty"), [0u8; 16]).expect("seg qty 701");
+            fs::write(part_root.join(".seg-700--start"), b"0").expect("seg start 700");
+            fs::write(part_root.join(".seg-701--start"), b"0").expect("seg start 701");
+            assert_loud_both(
+                &table,
+                date,
+                &part_root,
+                &table.schema,
+                None,
+                "mixed no-txid",
+            );
+            assert_loud_both(
+                &table,
+                date,
+                &part_root,
+                &table.schema,
+                Some(700),
+                "mixed txid700 (no qty seg)",
+            );
+            assert_loud_both(
+                &table,
+                date,
+                &part_root,
+                &table.schema,
+                Some(701),
+                "mixed txid701 (no px seg)",
+            );
+        }
     }
 
     /// The cached-writer physical count tracks every successful

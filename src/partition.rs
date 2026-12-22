@@ -2807,41 +2807,40 @@ fn segment_file_is_complete(path: &Path, def: &ColumnDef) -> bool {
     }
 }
 
-/// #287: the COPY-commit rollback shape — every live column flagged
-/// in `missing` (parallel to `schema`) still has a complete segment
-/// file `.seg-<txid>--<column>` in the partition root (the columns
-/// not yet renamed into the live generation, or renamed back by
-/// `rollback_segment_rename`). Any txid qualifies per column; a
-/// torn generation with no such segment files does not.
+/// #287 (round 3): the COPY-commit rollback shape — every live
+/// column flagged in `missing` (parallel to `schema`) has its
+/// complete segment file `.seg-<txid>--<column>` in the partition
+/// root (the columns not yet renamed into the live generation, or
+/// renamed back by `rollback_segment_rename`) AND that same txid's
+/// allocated-start meta `.seg-<txid>--start` exists. Only the
+/// rolling-back transaction's own txid legitimizes the shape:
+/// stale segments of another txid, segments of mixed txids, and
+/// segments without the start meta never do (round 2 accepted any
+/// txid per column, which let leftover COPY staging silently cut a
+/// torn live generation). Callers without a rolling-back txid
+/// (`None`) get no legitimization at all: any flagged missing
+/// column makes this `false`.
 pub(crate) fn missing_columns_have_complete_segments(
     partition_root: &Path,
     schema: &[ColumnDef],
     missing: &[bool],
+    rollback_txid: Option<u64>,
 ) -> bool {
-    let Ok(entries) = fs::read_dir(partition_root) else {
+    if !missing.iter().any(|m| *m) {
+        return true;
+    }
+    let Some(txid) = rollback_txid else {
         return false;
     };
-    let names: Vec<String> = entries
-        .flatten()
-        .filter_map(|e| e.file_name().into_string().ok())
-        .collect();
+    if !partition_root.join(seg_start_file_name(txid)).is_file() {
+        return false;
+    }
     for (def, is_missing) in schema.iter().zip(missing.iter()) {
         if !is_missing {
             continue;
         }
-        let complete = names.iter().filter_map(|name| {
-            let txid = tx_staging_txid(name)?;
-            let rest = name.strip_prefix(&format!(".seg-{txid}--"))?;
-            (rest == def.name).then(|| partition_root.join(name))
-        });
-        let mut found = false;
-        for seg in complete {
-            if segment_file_is_complete(&seg, def) {
-                found = true;
-                break;
-            }
-        }
-        if !found {
+        let seg = partition_root.join(seg_file_name(txid, &def.name));
+        if !segment_file_is_complete(&seg, def) {
             return false;
         }
     }
@@ -2861,6 +2860,23 @@ pub fn truncate_partition_tail(
     partition_root: &Path,
     schema: &[ColumnDef],
     keep_rows: u64,
+) -> Result<usize> {
+    truncate_partition_tail_for_txid(partition_root, schema, keep_rows, None)
+}
+
+/// `truncate_partition_tail` for a caller that is rolling back one
+/// specific transaction (`rollback_txid = Some(txid)`, the COPY
+/// Segment rollback in `src/sql/tx.rs`): a missing live column at
+/// `keep_rows == 0` is legitimized only by that txid's complete
+/// segments plus its `--start` meta (see
+/// `missing_columns_have_complete_segments`). Every other caller
+/// passes `None` via `truncate_partition_tail` and gets the strict
+/// rule.
+pub(crate) fn truncate_partition_tail_for_txid(
+    partition_root: &Path,
+    schema: &[ColumnDef],
+    keep_rows: u64,
+    rollback_txid: Option<u64>,
 ) -> Result<usize> {
     if !partition_root.is_dir() {
         return Ok(0);
@@ -2915,14 +2931,15 @@ pub fn truncate_partition_tail(
     // is provably not torn. Allowed: every column missing with the
     // storage dir present (interrupted creation, nothing to cut),
     // and `keep_rows == 0` where each missing live column has its
-    // complete segment file in the partition root (the COPY-commit
-    // partially-segment-renamed rollback shape: cut the present
-    // files to 0). Any other missing column beside a present file
-    // is `CorruptColumnFile`, same as `recover_partition_dir`
-    // refuses a torn generation beside nonempty columns.
+    // complete segment file for the rolling-back txid (plus that
+    // txid's `--start` meta; the COPY-commit partially-renamed
+    // rollback shape: cut the present files to 0). Any other
+    // missing column beside a present file is `CorruptColumnFile`,
+    // same as `recover_partition_dir` refuses a torn generation
+    // beside nonempty columns.
     let copy_rollback_shape = keep_rows == 0
         && any_missing
-        && missing_columns_have_complete_segments(partition_root, schema, &missing);
+        && missing_columns_have_complete_segments(partition_root, schema, &missing, rollback_txid);
     let missing_allowed = storage.is_dir() && (!any_present || copy_rollback_shape);
     if any_missing && !missing_allowed {
         return Err(Error::CorruptColumnFile(format!(

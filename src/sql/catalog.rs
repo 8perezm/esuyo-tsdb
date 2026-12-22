@@ -4573,6 +4573,21 @@ impl TableHandle {
     /// truncate their column files; in-memory partitions truncate
     /// their vectors. Returns the row count now present.
     pub fn truncate_partition_date(&self, date: Date, keep_rows: u64) -> Result<usize> {
+        self.truncate_partition_date_for_txid(date, keep_rows, None)
+    }
+
+    /// `truncate_partition_date` for the COPY Segment rollback
+    /// (`src/sql/tx.rs`): `rollback_txid` is the transaction being
+    /// rolled back, passed down so a missing live column at
+    /// `keep_rows == 0` is legitimized only by that txid's complete
+    /// segments plus its `--start` meta (#287 round 3). All other
+    /// callers use `truncate_partition_date` (strict, no txid).
+    pub(crate) fn truncate_partition_date_for_txid(
+        &self,
+        date: Date,
+        keep_rows: u64,
+        rollback_txid: Option<u64>,
+    ) -> Result<usize> {
         match &self.kind {
             TableKind::Mem(mem) => {
                 mem.truncate_to(&self.schema, date, keep_rows as usize);
@@ -4589,7 +4604,12 @@ impl TableHandle {
                 let _gate = self.publish_gate.write();
                 {
                     let table = disk.lock();
-                    table.truncate_partition_to(date, keep_rows)?;
+                    match rollback_txid {
+                        None => table.truncate_partition_to(date, keep_rows)?,
+                        Some(txid) => {
+                            table.truncate_partition_to_for_txid(date, keep_rows, Some(txid))?
+                        }
+                    }
                 }
                 // Watermark follows the ACTUAL post-truncate physical
                 // count (a missing partition truncates to a no-op 0,
