@@ -39322,18 +39322,14 @@ fn calendar_aligned_label_wall(wall_ts: i64, offset_ns: i64, n_months: i64) -> i
 }
 
 /// Monday-of-ISO-week label wall for `wall_ts` on the epoch-anchored
-/// (1969-12-29 Monday) `n_weeks` grid.
+/// (1969-12-29 Monday) `n_weeks` grid. Delegates to the shared
+/// [`crate::sql::value::iso_week_bucket_start_i128`] helper so SAMPLE
+/// BY week labels cannot drift from `date_trunc('week')` and the
+/// week-spelled bucket functions.
 fn monday_week_label_wall(wall_ts: i64, n_weeks: i64) -> i64 {
-    let day_ns = crate::sql::value::NS_PER_DAY;
-    let days = wall_ts.div_euclid(day_ns);
-    if n_weeks <= 0 {
-        return days.saturating_mul(day_ns);
-    }
-    // Epoch day 0 (1970-01-01) was a Thursday: Monday = 3 with Mon=0.
-    let monday = days - (days + 3).rem_euclid(7);
-    let step_days = n_weeks.saturating_mul(7);
-    let bucket_monday = -3 + (monday + 3).div_euclid(step_days).saturating_mul(step_days);
-    bucket_monday.saturating_mul(day_ns)
+    let out =
+        crate::sql::value::iso_week_bucket_start_i128(i128::from(wall_ts), i128::from(n_weeks));
+    i64::try_from(out).unwrap_or(if out < 0 { i64::MIN } else { i64::MAX })
 }
 
 fn anchored_fixed_label_wall(anchor_wall: i64, wall_ts: i64, step: i64) -> i64 {

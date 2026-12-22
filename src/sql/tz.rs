@@ -1801,6 +1801,92 @@ pub fn date_trunc_in_zone(unit: &str, instant_ns: i64, zone: &Zone) -> Result<i6
     Ok(out)
 }
 
+/// Multi-week ISO bucket start of `instant_ns` in `zone`: the
+/// zoned counterpart of [`date_trunc_in_zone`] for `weeks > 1`
+/// (`weeks == 1` delegates to it, hot path included). The wall
+/// reading is floored by the shared
+/// [`crate::sql::value::iso_week_bucket_start_i128`] helper and the
+/// truncated wall reading is resolved back occurrence-aware, with
+/// the same i128 edge handling as `date_trunc_in_zone`.
+pub fn week_bucket_in_zone(weeks: i128, instant_ns: i64, zone: &Zone) -> Result<i64> {
+    if weeks <= 1 {
+        return date_trunc_in_zone("week", instant_ns, zone);
+    }
+    let wall = zone.utc_to_wall(instant_ns);
+    let wall128 = zone.utc_to_wall128(instant_ns);
+    let trunc_pre = crate::sql::value::iso_week_bucket_start_i128(wall128, weeks);
+    if wall128 == i128::from(wall)
+        && trunc_pre > i128::from(i64::MIN)
+        && trunc_pre <= i128::from(i64::MAX)
+    {
+        let trunc = trunc_pre as i64;
+        let mut best: Option<i64> = None;
+        for cand in zone.wall_candidates(trunc) {
+            if cand <= instant_ns {
+                best = Some(match best {
+                    Some(b) => b.max(cand),
+                    None => cand,
+                });
+            }
+        }
+        let out = match best {
+            Some(b) => b,
+            None => zone.wall_to_utc(trunc),
+        };
+        if out == i64::MIN {
+            return Err(Error::TypeError(format!(
+                "timestamp out of range: week bucket ({weeks} weeks, {})",
+                crate::sql::value::format_timestamp_ns(instant_ns)
+            )));
+        }
+        return Ok(out);
+    }
+    // Edge window (see date_trunc_in_zone): resolve the exact i128
+    // truncated wall reading by sampling offsets around it.
+    let trunc128 = trunc_pre;
+    let clamp_instant =
+        |v: i128| -> i64 { v.clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64 };
+    let mut offs: Vec<i32> = vec![zone.offset_at(instant_ns)];
+    for p in WALL_PROBES {
+        let o = zone.offset_at(clamp_instant(trunc128 + i128::from(p)));
+        if !offs.contains(&o) {
+            offs.push(o);
+        }
+    }
+    let mut best: Option<i128> = None;
+    for o in &offs {
+        let cand128 = trunc128 - i128::from(*o) * 1_000_000_000;
+        if cand128 <= i128::from(i64::MIN)
+            || cand128 > i128::from(i64::MAX)
+            || cand128 > i128::from(instant_ns)
+        {
+            continue;
+        }
+        let cand = cand128 as i64;
+        if zone.utc_to_wall128(cand) == trunc128 {
+            best = Some(match best {
+                Some(b) => b.max(cand128),
+                None => cand128,
+            });
+        }
+    }
+    if let Some(b) = best {
+        return Ok(b as i64);
+    }
+    let max_off = *offs.iter().max().unwrap_or(&0);
+    let pre = zone.offset_at(clamp_instant(
+        trunc128 - i128::from(max_off) * 1_000_000_000 - 1_000_000_000,
+    ));
+    let cand128 = trunc128 - i128::from(pre) * 1_000_000_000;
+    if cand128 <= i128::from(i64::MIN) || cand128 > i128::from(i64::MAX) {
+        return Err(Error::TypeError(format!(
+            "timestamp out of range: week bucket ({weeks} weeks, {})",
+            crate::sql::value::format_timestamp_ns(instant_ns)
+        )));
+    }
+    Ok(cand128 as i64)
+}
+
 /// Cheap `date_trunc` kernel: `Some(result)` when the obvious
 /// candidate (the truncated wall read with the instant's own offset)
 /// round-trips and is not after the instant — the overwhelmingly

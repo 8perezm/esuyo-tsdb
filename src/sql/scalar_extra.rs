@@ -149,7 +149,11 @@ fn interval_unit_ns(unit: &str) -> Option<i128> {
 }
 
 /// Session-zone day/week bucket for timestamptz inputs:
-/// `date_trunc` boundaries in the session zone.
+/// `date_trunc` boundaries in the session zone. Retained for the
+/// day-stride timestamptz shapes (`'1 day'`, and a 7-day stride
+/// spelled with days, which keeps its existing session-zone week
+/// truncation); week-spelled intervals are handled before this by
+/// [`bucket_value`] via the shared ISO-week helper.
 fn bucket_day_week(ns: i64, stride: i128, is_tstz: bool) -> Option<i64> {
     if !is_tstz {
         return None;
@@ -164,12 +168,83 @@ fn bucket_day_week(ns: i64, stride: i128, is_tstz: bool) -> Option<i64> {
     crate::sql::tz::date_trunc_in_zone(unit, ns, &crate::sql::tz::current_zone()).ok()
 }
 
+/// Whole-week count when interval text denotes weeks (`'1w'`, `'2w'`,
+/// bare `'w'`, `'1 week'`, `'2 weeks'`), else `None`. Week-spelled
+/// intervals are calendar weeks (ISO Monday grid, the
+/// `SAMPLE BY 1w`/`2w` semantics); day-spelled intervals of the same
+/// nanosecond width (`'7d'`, `'7 days'`) are fixed epoch-stride
+/// durations. The reference dialect draws exactly this distinction
+/// in `timestamp_floor` (probed 2026-12-22: `'1w'` -> Monday,
+/// `'7d'` -> epoch Thursday), and `SAMPLE BY` does too, so the
+/// bucket functions key on the spelling, not just the stride.
+/// Fractional week counts (`'1.5 weeks'`) have no Monday grid and
+/// fall back to the fixed stride.
+fn bucket_week_weeks(raw: &str) -> Option<i128> {
+    let t = raw.trim().to_ascii_lowercase();
+    if t == "w" {
+        return Some(1);
+    }
+    let split = t.find(|c: char| !c.is_ascii_digit())?;
+    let (digits, unit) = t.split_at(split);
+    if !digits.is_empty() && unit == "w" {
+        return digits.parse::<i128>().ok().filter(|&w| w >= 1);
+    }
+    let mut parts = t.split_whitespace();
+    let count_text = parts.next()?;
+    let unit = parts.next()?;
+    if parts.next().is_some() || (unit != "week" && unit != "weeks") {
+        return None;
+    }
+    let count: f64 = count_text.parse().ok()?;
+    if count >= 1.0 && count.fract() == 0.0 && count <= i64::MAX as f64 {
+        Some(count as i128)
+    } else {
+        None
+    }
+}
+
+/// Floor `ts_ns` to a bucket of width `stride` for `xbar` /
+/// `time_bucket` / `timestamp_floor`, applying the week rule: a
+/// week-spelled interval floors to the shared ISO-Monday week grid
+/// (in the session zone for `timestamptz` inputs, plain wall clock
+/// otherwise); other intervals keep the existing behaviour
+/// (session-zone day/week truncation for timestamptz, epoch stride
+/// otherwise).
+fn bucket_value(
+    name: &str,
+    stride: i128,
+    week_weeks: Option<i128>,
+    ts_ns: i64,
+    is_tstz: bool,
+) -> Result<Value> {
+    let week_ns = 7 * NS_PER_DAY as i128;
+    if let Some(weeks) = week_weeks.filter(|&w| w >= 1 && stride == w * week_ns) {
+        let b = if is_tstz {
+            crate::sql::tz::week_bucket_in_zone(weeks, ts_ns, &crate::sql::tz::current_zone())?
+        } else {
+            let v = crate::sql::value::iso_week_bucket_start_i128(i128::from(ts_ns), weeks);
+            return checked_timestamp(v, name);
+        };
+        return checked_timestamp(i128::from(b), name);
+    }
+    if let Some(b) = bucket_day_week(ts_ns, stride, is_tstz) {
+        return checked_timestamp(i128::from(b), name);
+    }
+    let ts = i128::from(ts_ns);
+    checked_timestamp(ts.div_euclid(stride) * stride, name)
+}
+
 /// Parse a compact interval spelling (`'1h'`, `'30m'`, `'500ms'`) for
 /// `timestamp_floor`, whose reference-dialect idiom is the compact form.
 /// Calendar units (`M` month, `y` year) have no fixed width and are
 /// refused, never guessed. Returns None when the text is not compact.
 fn parse_compact_interval(raw: &str) -> Option<i128> {
     let t = raw.trim();
+    // Bare `'w'` is a one-week interval in the reference dialect
+    // (probed: `timestamp_floor('w', ts)` -> Monday bucket).
+    if t == "w" {
+        return Some(7 * 86_400 * NS_PER_SECOND as i128);
+    }
     let split = t.find(|c: char| !c.is_ascii_digit())?;
     let (digits, unit) = t.split_at(split);
     if digits.is_empty() || unit.is_empty() || unit.eq_ignore_ascii_case("m") && unit == "M" {
@@ -1696,14 +1771,10 @@ pub(crate) fn apply_extra(
                 Value::Null
             } else if ty == SqlType::Timestamp {
                 let stride = parse_interval(arg(args, 0), dict)?;
+                let week_weeks = bucket_week_weeks(&text_arg(arg(args, 0), dict)?);
                 let ts_ns = ts_arg(arg(args, 1))?;
                 let is_tstz = matches!(arg_tys.get(1), Some(SqlType::TimestampTz));
-                if let Some(b) = bucket_day_week(ts_ns, stride, is_tstz) {
-                    checked_timestamp(b as i128, name)?
-                } else {
-                    let ts = ts_ns as i128;
-                    checked_timestamp(ts.div_euclid(stride) * stride, name)?
-                }
+                bucket_value(name, stride, week_weeks, ts_ns, is_tstz)?
             } else if ty == SqlType::Long {
                 let width = int_arg(arg(args, 0), name)?;
                 let x = int_arg(arg(args, 1), name)?;
@@ -1906,16 +1977,10 @@ pub(crate) fn apply_extra(
                 Value::Null
             } else {
                 let stride = parse_interval(arg(args, 0), dict)?;
+                let week_weeks = bucket_week_weeks(&text_arg(arg(args, 0), dict)?);
                 let ts_ns = ts_arg(arg(args, 1))?;
                 let is_tstz = matches!(arg_tys.get(1), Some(SqlType::TimestampTz));
-                // Day/week buckets on timestamptz anchor to the
-                // session zone, like date_trunc.
-                if let Some(b) = bucket_day_week(ts_ns, stride, is_tstz) {
-                    checked_timestamp(b as i128, name)?
-                } else {
-                    let ts = ts_ns as i128;
-                    checked_timestamp(ts.div_euclid(stride) * stride, name)?
-                }
+                bucket_value(name, stride, week_weeks, ts_ns, is_tstz)?
             }
         }
         "timestamp_floor" => {
@@ -1923,19 +1988,21 @@ pub(crate) fn apply_extra(
                 Value::Null
             } else {
                 let stride = parse_interval_with_compact(arg(args, 0), dict)?;
+                let week_weeks = bucket_week_weeks(&text_arg(arg(args, 0), dict)?);
                 let ts_ns = ts_arg(arg(args, 1))?;
                 let is_tstz = matches!(arg_tys.get(1), Some(SqlType::TimestampTz));
-                // Day/week buckets on timestamptz anchor to the
-                // session zone, like date_trunc.
-                if let Some(b) = bucket_day_week(ts_ns, stride, is_tstz) {
-                    checked_timestamp(b as i128, name)?
-                } else {
-                    let ts = ts_ns as i128;
-                    checked_timestamp(ts.div_euclid(stride) * stride, name)?
-                }
+                bucket_value(name, stride, week_weeks, ts_ns, is_tstz)?
             }
         }
         "date_bin" => {
+            // PostgreSQL semantics, deliberately NOT the ISO-Monday
+            // week grid: `date_bin` bins from the explicit origin
+            // (`origin + floor((ts-origin)/stride)*stride`, instant
+            // stride even for timestamptz — PG-oracle verified
+            // 2026-12-22), so a Thursday origin yields Thursday
+            // week labels and a Monday origin yields Monday ones.
+            // The reference dialect has no `date_bin`; PG's
+            // origin-anchored definition governs.
             if args.iter().any(|a| a.is_null()) {
                 Value::Null
             } else {
@@ -2204,6 +2271,28 @@ mod tests {
         let ns = days_from_civil(2026, 12, 11) * NS_PER_DAY;
         assert_eq!(extract_int_field("week", ns).unwrap(), 50);
         assert_eq!(extract_int_field("isoyear", ns).unwrap(), 2026);
+    }
+
+    #[test]
+    fn bucket_week_spelling_detection() {
+        // Week spellings denote calendar weeks; day spellings of the
+        // same width and everything else do not (#272).
+        assert_eq!(bucket_week_weeks("1w"), Some(1));
+        assert_eq!(bucket_week_weeks("2w"), Some(2));
+        assert_eq!(bucket_week_weeks("w"), Some(1));
+        assert_eq!(bucket_week_weeks("1 week"), Some(1));
+        assert_eq!(bucket_week_weeks("2 Weeks"), Some(2));
+        assert_eq!(bucket_week_weeks("12 weeks"), Some(12));
+        assert_eq!(bucket_week_weeks("7d"), None);
+        assert_eq!(bucket_week_weeks("7 days"), None);
+        assert_eq!(bucket_week_weeks("14 days"), None);
+        assert_eq!(bucket_week_weeks("1.5 weeks"), None);
+        assert_eq!(bucket_week_weeks("1 hour"), None);
+        assert_eq!(bucket_week_weeks(""), None);
+        assert_eq!(bucket_week_weeks("0w"), None);
+        // The bare-'w' compact parse agrees with the detector.
+        assert_eq!(parse_compact_interval("w"), Some(7 * NS_PER_DAY as i128));
+        assert_eq!(parse_compact_interval("2w"), Some(14 * NS_PER_DAY as i128));
     }
 
     #[test]

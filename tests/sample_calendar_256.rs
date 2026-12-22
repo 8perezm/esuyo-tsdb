@@ -457,3 +457,402 @@ fn calendar_form_errors_are_loud() {
         assert!(e.execute(sql).is_err(), "must be refused: {sql}");
     }
 }
+
+// ---------------------------------------------------------------------
+// Issue #272: every week-spelled bucket function must agree with
+// SAMPLE BY 1w (ISO Monday), over the review's 12,038-row shape
+// (38 edge rows + 12,000 pseudo-random rows incl. pre-1970), plus
+// DST-zone timestamptz rows. `date_bin` is the documented exception:
+// it is PostgreSQL's origin-anchored binning (the reference dialect
+// has no `date_bin`), so it agrees with SAMPLE BY 1w only from a
+// Monday origin. Day-spelled 7-day widths ('7d', '7 days') are fixed
+// epoch-stride durations in both SAMPLE BY and the reference
+// dialect's `timestamp_floor`, and stay Thursday-anchored here.
+// Expected Mondays are computed in this test from civil-date
+// arithmetic, independent of product code.
+
+fn t_civil_from_days(z_in: i64) -> (i64, u32, u32) {
+    let z = z_in + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
+    (if m <= 2 { y + 1 } else { y }, m, d)
+}
+
+fn t_days_from_civil(y_in: i64, m: u32, d: u32) -> i64 {
+    let y = if m <= 2 { y_in - 1 } else { y_in };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = (y - era * 400) as u64;
+    let mp = if m > 2 { m - 3 } else { m + 9 } as u64;
+    let doy = (153 * mp + 2) / 5 + d as u64 - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe as i64 - 719_468
+}
+
+fn t_fmt_ts(secs: i64) -> String {
+    let days = secs.div_euclid(86_400);
+    let tod = secs.rem_euclid(86_400);
+    let (y, m, d) = t_civil_from_days(days);
+    format!(
+        "{y:04}-{m:02}-{d:02} {:02}:{:02}:{:02}",
+        tod / 3_600,
+        (tod % 3_600) / 60,
+        tod % 60
+    )
+}
+
+fn t_parse_days(date: &str) -> i64 {
+    let y: i64 = date[0..4].parse().unwrap();
+    let m: u32 = date[5..7].parse().unwrap();
+    let d: u32 = date[8..10].parse().unwrap();
+    t_days_from_civil(y, m, d)
+}
+
+fn t_monday_str(ts_text: &str) -> String {
+    let days = t_parse_days(&ts_text[0..10]);
+    let monday = days - (days + 3).rem_euclid(7);
+    t_fmt_ts(monday * 86_400)
+}
+
+fn t_thursday_str(ts_text: &str) -> String {
+    let days = t_parse_days(&ts_text[0..10]);
+    let thu = days.div_euclid(7) * 7;
+    t_fmt_ts(thu * 86_400)
+}
+
+#[test]
+fn week_functions_agree_with_sample_by_1w_272() {
+    let e = Engine::in_memory();
+    e.execute("CREATE TABLE wk272 (ts TIMESTAMP, sym SYMBOL, px DOUBLE)")
+        .expect("create wk272");
+    // The review oracle's 38 edge rows.
+    let edge = [
+        "2024-03-30 23:30:00",
+        "2024-03-31 00:30:00",
+        "2024-03-31 01:30:00",
+        "2024-03-31 02:30:00",
+        "2024-10-27 00:30:00",
+        "2024-10-27 01:30:00",
+        "2024-10-27 02:30:00",
+        "2024-03-09 23:30:00",
+        "2024-03-10 06:30:00",
+        "2024-03-10 07:30:00",
+        "2024-11-03 05:30:00",
+        "2024-11-03 06:30:00",
+        "2024-11-03 07:30:00",
+        "2023-01-31 12:00:00",
+        "2023-02-28 12:00:00",
+        "2023-03-31 12:00:00",
+        "2024-01-31 12:00:00",
+        "2024-02-29 12:00:00",
+        "2024-03-31 12:00:00",
+        "1899-12-31 12:00:00",
+        "1900-02-28 12:00:00",
+        "1900-03-01 12:00:00",
+        "1999-12-31 12:00:00",
+        "2000-02-29 12:00:00",
+        "2000-03-01 12:00:00",
+        "2099-12-31 12:00:00",
+        "2100-02-28 12:00:00",
+        "2100-03-01 12:00:00",
+        "1969-12-28 23:59:59",
+        "1969-12-29 00:00:00",
+        "1969-12-31 23:59:59",
+        "1970-01-01 00:00:00",
+        "1960-02-29 12:00:00",
+        "2026-12-10 12:00:00",
+        "2026-12-11 09:30:00",
+        "2026-12-11 10:00:00",
+        "2026-12-13 09:30:00",
+        "2026-12-15 09:30:00",
+    ];
+    assert_eq!(edge.len(), 38);
+    // 12,000 deterministic pseudo-random rows in the review's shape:
+    // 70% in 2024-2026, 30% spread 1900-2100 (incl. pre-1970).
+    let mut state: u64 = 0x9E37_79B9_7F4A_7C15;
+    let mut next = move || {
+        state ^= state >> 12;
+        state ^= state << 25;
+        state ^= state >> 27;
+        state.wrapping_mul(0x2545_F491_4F6C_DD1D)
+    };
+    let mut texts: Vec<String> = edge.iter().map(|s| s.to_string()).collect();
+    for i in 0..12_000u64 {
+        let (base, span) = if i % 10 < 7 {
+            (1_704_067_200i64, 3 * 365 * 86_400u64) // 2024-01-01Z
+        } else {
+            (-2_208_988_800i64, 200 * 365 * 86_400u64) // 1900-01-01Z
+        };
+        let sec = base + ((next() >> 11) % span) as i64;
+        texts.push(t_fmt_ts(sec));
+    }
+    assert_eq!(texts.len(), 12_038);
+    for (chunk_start, chunk) in texts.chunks(1000).enumerate() {
+        let vals: Vec<String> = chunk
+            .iter()
+            .enumerate()
+            .map(|(j, t)| {
+                let sym = if (chunk_start * 1000 + j) % 2 == 0 {
+                    "AAPL"
+                } else {
+                    "MSFT"
+                };
+                format!("('{t}','{sym}',1.0)")
+            })
+            .collect();
+        e.execute(&format!("INSERT INTO wk272 VALUES {}", vals.join(",")))
+            .expect("insert wk272 chunk");
+    }
+
+    // (a) Per-row: every week-spelled function equals the
+    // independently computed ISO Monday, for all 12,038 rows.
+    let rs = rows(
+        &e,
+        "SELECT ts, date_trunc('week', ts), timestamp_floor('1w', ts), \
+         timestamp_floor('1 week', ts), timestamp_floor('w', ts), \
+         xbar('1 week', ts), bar('1 week', ts), time_bucket('1 week', ts) \
+         FROM wk272 ORDER BY ts",
+    );
+    assert_eq!(rs.len(), 12_038, "row agreement N");
+    for r in &rs {
+        let expect = t_monday_str(r[0].as_deref().expect("ts"));
+        for (col, v) in r[1..].iter().enumerate() {
+            assert_eq!(
+                v.as_deref(),
+                Some(expect.as_str()),
+                "col {col} ts={} expect Monday {expect}",
+                r[0].as_deref().unwrap_or("")
+            );
+        }
+    }
+
+    // (b) Label-set agreement with SAMPLE BY, 1w and 2w, keyless and
+    // keyed (the keyed GROUP BY forms exercise the kernel rewrites,
+    // which must decline week widths to the generic path).
+    let labels = |sql: &str| -> Vec<Vec<Option<String>>> { rows(&e, sql) };
+    let sample_1w = labels("SELECT ts, count(*) AS n FROM wk272 SAMPLE BY 1w ORDER BY ts");
+    for expr in [
+        "date_trunc('week', ts)",
+        "timestamp_floor('1w', ts)",
+        "xbar('1 week', ts)",
+        "bar('1 week', ts)",
+        "time_bucket('1 week', ts)",
+    ] {
+        let got = labels(&format!(
+            "SELECT {expr} AS b, count(*) AS n FROM wk272 GROUP BY b ORDER BY b"
+        ));
+        assert_eq!(got, sample_1w, "1w label/count agreement: {expr}");
+    }
+    let sample_2w = labels("SELECT ts, count(*) AS n FROM wk272 SAMPLE BY 2w ORDER BY ts");
+    for expr in [
+        "timestamp_floor('2w', ts)",
+        "xbar('2 weeks', ts)",
+        "time_bucket('2 weeks', ts)",
+    ] {
+        let got = labels(&format!(
+            "SELECT {expr} AS b, count(*) AS n FROM wk272 GROUP BY b ORDER BY b"
+        ));
+        assert_eq!(got, sample_2w, "2w label/count agreement: {expr}");
+    }
+    let sample_keyed =
+        labels("SELECT ts, sym, count(*) AS n FROM wk272 SAMPLE BY 1w ORDER BY ts, sym");
+    let keyed = labels(
+        "SELECT xbar('1 week', ts) AS b, sym, count(*) AS n FROM wk272 \
+         GROUP BY sym, xbar('1 week', ts) ORDER BY b, sym",
+    );
+    // Same (label, sym, count) triples, possibly in different order.
+    let norm = |v: &[Vec<Option<String>>]| {
+        let mut out: Vec<String> = v
+            .iter()
+            .map(|r| {
+                r.iter()
+                    .map(|c| c.clone().unwrap_or_default())
+                    .collect::<Vec<_>>()
+                    .join("|")
+            })
+            .collect();
+        out.sort();
+        out
+    };
+    assert_eq!(norm(&keyed), norm(&sample_keyed), "keyed 1w agreement");
+
+    // (c) Day-spelled 7-day widths stay epoch (Thursday) buckets.
+    let rs = rows(
+        &e,
+        "SELECT ts, timestamp_floor('7d', ts), timestamp_floor('7 days', ts), \
+         xbar('7 days', ts), time_bucket('7 days', ts) FROM wk272 ORDER BY ts",
+    );
+    assert_eq!(rs.len(), 12_038);
+    for r in &rs {
+        let expect = t_thursday_str(r[0].as_deref().expect("ts"));
+        for v in &r[1..] {
+            assert_eq!(v.as_deref(), Some(expect.as_str()), "7d epoch: {r:?}");
+        }
+    }
+
+    // (d) date_bin keeps PostgreSQL's origin-anchored rule: a Monday
+    // origin agrees with SAMPLE BY 1w; the epoch (Thursday) origin
+    // gives Thursday labels (PG oracle, 2026-12-22).
+    let rs = rows(
+        &e,
+        "SELECT date_bin('1 week', ts, timestamp '1969-12-29 00:00:00') AS b, \
+         count(*) AS n FROM wk272 GROUP BY b ORDER BY b",
+    );
+    assert_eq!(rs, sample_1w, "date_bin Monday-origin agreement");
+    for (ts, expect) in [
+        ("2026-12-11 09:30:00", "2026-12-10 00:00:00"),
+        ("1969-12-31 23:59:59", "1969-12-25 00:00:00"),
+        ("1970-01-01 00:00:00", "1970-01-01 00:00:00"),
+    ] {
+        let rs = rows(
+            &e,
+            &format!(
+                "SELECT date_bin('1 week', ts, timestamp '1970-01-01 00:00:00') \
+                 FROM wk272 WHERE ts = '{ts}'"
+            ),
+        );
+        assert_eq!(rs.len(), 1, "{ts}: {rs:?}");
+        assert_eq!(
+            rs[0][0].as_deref(),
+            Some(expect),
+            "date_bin epoch origin {ts}"
+        );
+    }
+}
+
+#[test]
+fn week_functions_dst_zones_272() {
+    let e = Engine::in_memory();
+    e.execute("CREATE TABLE wk272tz (ts TIMESTAMPTZ, px DOUBLE)")
+        .expect("create wk272tz");
+    // Chronological (instant UTC, NY zoned rendering, NY plain-UTC
+    // instant, London zoned rendering, London plain-UTC instant) —
+    // Mondays hand-checked against the 2024 DST transitions (NY
+    // spring 2024-03-10, fall 2024-11-03; London spring 2024-03-31,
+    // fall 2024-10-27).
+    let cases: &[(&str, &str, &str, &str, &str)] = &[
+        (
+            "2024-03-10 06:30:00+00",
+            "2024-03-04 00:00:00-05",
+            "2024-03-04 05:00:00",
+            "2024-03-04 00:00:00+00",
+            "2024-03-04 00:00:00",
+        ),
+        (
+            "2024-03-10 07:30:00+00",
+            "2024-03-04 00:00:00-05",
+            "2024-03-04 05:00:00",
+            "2024-03-04 00:00:00+00",
+            "2024-03-04 00:00:00",
+        ),
+        (
+            "2024-03-11 03:30:00+00",
+            "2024-03-04 00:00:00-05",
+            "2024-03-04 05:00:00",
+            "2024-03-11 00:00:00+00",
+            "2024-03-11 00:00:00",
+        ),
+        (
+            "2024-03-11 04:30:00+00",
+            "2024-03-11 00:00:00-04",
+            "2024-03-11 04:00:00",
+            "2024-03-11 00:00:00+00",
+            "2024-03-11 00:00:00",
+        ),
+        (
+            "2024-03-31 01:30:00+00",
+            "2024-03-25 00:00:00-04",
+            "2024-03-25 04:00:00",
+            "2024-03-25 00:00:00+00",
+            "2024-03-25 00:00:00",
+        ),
+        (
+            "2024-10-27 01:30:00+00",
+            "2024-10-21 00:00:00-04",
+            "2024-10-21 04:00:00",
+            "2024-10-21 00:00:00+01",
+            "2024-10-20 23:00:00",
+        ),
+        (
+            "2024-11-03 05:30:00+00",
+            "2024-10-28 00:00:00-04",
+            "2024-10-28 04:00:00",
+            "2024-10-28 00:00:00+00",
+            "2024-10-28 00:00:00",
+        ),
+        (
+            "2024-11-04 05:30:00+00",
+            "2024-11-04 00:00:00-05",
+            "2024-11-04 05:00:00",
+            "2024-11-04 00:00:00+00",
+            "2024-11-04 00:00:00",
+        ),
+    ];
+    let vals: Vec<String> = cases.iter().map(|c| format!("('{}',1.0)", c.0)).collect();
+    e.execute(&format!("INSERT INTO wk272tz VALUES {}", vals.join(",")))
+        .expect("insert wk272tz");
+
+    // Collect everything first, reset the zone, then assert (a
+    // failed assert must not leak the session zone into other tests
+    // sharing this thread).
+    type Collected = Vec<(String, Vec<Vec<Option<String>>>, Vec<Vec<Option<String>>>)>;
+    let mut collected: Collected = Vec::new();
+    for zone in ["America/New_York", "Europe/London"] {
+        e.execute(&format!("SET TIME ZONE '{zone}'"))
+            .expect("set zone");
+        let fns = rows(
+            &e,
+            "SELECT date_trunc('week', ts), timestamp_floor('1w', ts), \
+             time_bucket('1 week', ts), xbar('1 week', ts) \
+             FROM wk272tz ORDER BY ts",
+        );
+        let sample = rows(
+            &e,
+            &format!(
+                "SELECT ts FROM wk272tz SAMPLE BY 1w ALIGN TO CALENDAR \
+                 TIME ZONE '{zone}' ORDER BY ts"
+            ),
+        );
+        collected.push((zone.to_string(), fns, sample));
+    }
+    e.execute("RESET TIME ZONE").expect("reset zone");
+
+    for (zone, fns, sample) in &collected {
+        let is_ny = zone == "America/New_York";
+        assert_eq!(fns.len(), cases.len(), "{zone}");
+        for (r, c) in fns.iter().zip(cases.iter()) {
+            let (zoned, plain) = if is_ny { (c.1, c.2) } else { (c.3, c.4) };
+            // date_trunc / timestamp_floor / time_bucket render in
+            // the session zone; xbar renders its plain timestamp,
+            // i.e. the bucket instant in UTC.
+            assert_eq!(r[0].as_deref(), Some(zoned), "{zone} date_trunc {}", c.0);
+            assert_eq!(
+                r[1].as_deref(),
+                Some(zoned),
+                "{zone} timestamp_floor {}",
+                c.0
+            );
+            assert_eq!(r[2].as_deref(), Some(zoned), "{zone} time_bucket {}", c.0);
+            assert_eq!(r[3].as_deref(), Some(plain), "{zone} xbar {}", c.0);
+        }
+        // SAMPLE BY collapses equal buckets: compare distinct sets
+        // of zoned label renderings (the zoned SAMPLE BY label
+        // column is timestamptz-typed and renders in the zone).
+        let mut expect_set: Vec<&str> = cases
+            .iter()
+            .map(|c| if is_ny { c.1 } else { c.3 })
+            .collect();
+        expect_set.sort();
+        expect_set.dedup();
+        let got_set: Vec<&str> = sample
+            .iter()
+            .map(|r| r[0].as_deref().unwrap_or(""))
+            .collect();
+        assert_eq!(got_set, expect_set, "{zone} SAMPLE BY 1w labels");
+    }
+}
