@@ -212,6 +212,8 @@ pub(crate) enum ModeKey {
     Timestamp(i64),
     Numeric(String),
     Uuid(crate::uuid::Uuid),
+    /// Canonical binary interval triple (months, days, ns) (#271).
+    Interval(i64, i64, i64),
 }
 
 impl ModeKey {
@@ -229,7 +231,7 @@ impl ModeKey {
             Value::Timestamp(ns) | Value::Date(ns) | Value::Time(ns) | Value::TimestampTz(ns) => {
                 ModeKey::Timestamp(*ns)
             }
-            Value::Interval(iv) => ModeKey::Text(crate::sql::tz::format_interval_postgres(*iv)),
+            Value::Interval(iv) => ModeKey::Interval(iv.months, iv.days, iv.ns),
             Value::Numeric(d) => ModeKey::Numeric(d.canonical_key()),
             Value::Uuid(u) => ModeKey::Uuid(*u),
         })
