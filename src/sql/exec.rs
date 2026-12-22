@@ -4519,6 +4519,78 @@ fn delete_scan_pool_for_statement() -> (Option<&'static rayon::ThreadPool>, bool
     }
 }
 
+/// Writer-lane scan pool (#45): while a writer stream is live
+/// ([`crate::delete_sched::writer_active`]), SELECT scans run on this
+/// pool instead of the rayon global pool, so INSERT/COPY/COMMIT
+/// never queue behind scan work for CPU.  Sized one core below the
+/// host and niced down on Unix (mirroring the DELETE fast pool
+/// above): an uncontended scan still gets nearly full CPU, while a
+/// runnable writer thread (nice 0, on the pg writer lane) wins the
+/// scheduling tie-break against these workers.  When no writer is
+/// active the pool is not selected and SELECT keeps the global pool
+/// unchanged, so single-reader latency without a writer is
+/// untouched.  A/B knobs: `ESUYO_WRITER_LANE=0` disables the whole
+/// step; `ESUYO_WRITER_SCAN_THREADS` / `ESUYO_WRITER_SCAN_NICE`
+/// tune this pool without a rebuild.
+#[cfg(unix)]
+const WRITER_SCAN_NICE: i32 = 10;
+
+#[cfg(unix)]
+fn writer_scan_nice() -> i32 {
+    std::env::var("ESUYO_WRITER_SCAN_NICE")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(WRITER_SCAN_NICE)
+}
+
+fn writer_scan_threads(cores: usize) -> usize {
+    std::env::var("ESUYO_WRITER_SCAN_THREADS")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .filter(|&n| n > 0)
+        .unwrap_or_else(|| cores.saturating_sub(1).max(1))
+}
+
+fn writer_scan_pool() -> Option<&'static rayon::ThreadPool> {
+    static POOL: std::sync::OnceLock<Option<rayon::ThreadPool>> = std::sync::OnceLock::new();
+    POOL.get_or_init(|| {
+        let cores = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1);
+        if cores <= 2 {
+            return None;
+        }
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(writer_scan_threads(cores))
+            .start_handler(|_| {
+                #[cfg(unix)]
+                // SAFETY: as for the DELETE scan pools above; a
+                // positive nice never needs elevated privileges.
+                unsafe {
+                    let nice = writer_scan_nice();
+                    if nice != 0 {
+                        libc::setpriority(libc::PRIO_PROCESS, 0, nice);
+                    }
+                }
+            })
+            .build()
+            .ok()
+    })
+    .as_ref()
+}
+
+/// Pick the scan pool for one SELECT statement (decided once per
+/// statement, at [`run_select`] entry): the capped writer-lane pool
+/// while a writer stream is live, else `None` (rayon global pool,
+/// the historical path).
+fn select_scan_pool_for_statement() -> Option<&'static rayon::ThreadPool> {
+    if crate::delete_sched::writer_lane_enabled() && crate::delete_sched::writer_active() {
+        writer_scan_pool()
+    } else {
+        None
+    }
+}
+
 // ---------------------------------------------------------------------------
 // DELETE... RETURNING support
 // ---------------------------------------------------------------------------
@@ -32263,22 +32335,74 @@ fn run_select<'a>(
     };
 
     let zone = super::tz::current_zone();
-    let collected: Vec<Result<TaskOutput>> = tasks
-        .par_iter()
-        .map(|task| {
-            let _zone_guard = super::tz::enter_zone_value(&zone);
-            run_task(task)
-        })
-        .map(|out| {
-            let out = out?;
-            if !charge_upfront {
-                if let Some(q) = &mem {
-                    q.charge(out.estimated_bytes())?;
+    // Statement thread-locals the calling thread carries (session id,
+    // GUC state, ceilings, budgets, identity, pid): chunk tasks may
+    // run on pool workers that never saw the statement entry — on
+    // the rayon global pool the calling thread usually executes
+    // inline, but stolen chunks already ran context-free, and the
+    // #45 writer-lane pool (`pool.install` below) never runs on the
+    // calling thread at all.  Capture once, re-enter per chunk
+    // (like the tz zone above), so sessionful evaluation
+    // (`set_config`, `current_setting`, sequence owners,
+    // `pg_backend_pid()`) lands in the calling session either way.
+    let stmt_sid = super::sequences::current_session_id();
+    let stmt_guc = super::session_guc::active_snapshot();
+    let stmt_ceiling = super::session_guc::operator_ceiling();
+    let stmt_pid = super::sessions::current_pid();
+    let stmt_mem = crate::sql::mem_budget::current();
+    let stmt_limit_override = crate::sql::mem_budget::limit_override();
+    let stmt_iv_style = super::tz::current_interval_style();
+    let stmt_identity = super::roles::identity_snapshot();
+    let collect_tasks = || -> Vec<Result<TaskOutput>> {
+        tasks
+            .par_iter()
+            .map(|task| {
+                let _zone_guard = super::tz::enter_zone_value(&zone);
+                let _iv_guard = super::tz::enter_interval_style(stmt_iv_style);
+                let _sid_guard = super::sequences::enter_session(stmt_sid);
+                let _ceiling_guard = stmt_ceiling.map(super::session_guc::enter_operator_ceiling);
+                let _mem_guard = stmt_mem
+                    .clone()
+                    .map(crate::sql::mem_budget::QueryGuard::enter_existing);
+                let _limit_guard =
+                    stmt_limit_override.map(crate::sql::mem_budget::LimitOverride::new);
+                let prev_guc = stmt_guc
+                    .as_ref()
+                    .map(|s| super::session_guc::enter(std::sync::Arc::clone(s)));
+                let prev_identity = stmt_identity
+                    .as_ref()
+                    .map(|s| super::roles::enter_identity_arc(std::sync::Arc::clone(s)));
+                let prev_pid = super::sessions::current_pid();
+                super::sessions::set_current_pid(stmt_pid);
+                let out = run_task(task);
+                if let Some(prev) = prev_guc {
+                    super::session_guc::clear(prev);
                 }
-            }
-            Ok(out)
-        })
-        .collect();
+                if let Some(prev) = prev_identity {
+                    super::roles::clear_identity_snapshot(prev);
+                }
+                super::sessions::set_current_pid(prev_pid);
+                out
+            })
+            .map(|out| {
+                let out = out?;
+                if !charge_upfront {
+                    if let Some(q) = &mem {
+                        q.charge(out.estimated_bytes())?;
+                    }
+                }
+                Ok(out)
+            })
+            .collect()
+    };
+    // #45 writer lane: while a writer stream is live this statement's
+    // chunks run on the capped, niced scan pool (see
+    // `select_scan_pool_for_statement`); otherwise the rayon global
+    // pool runs them exactly as before.
+    let collected = match select_scan_pool_for_statement() {
+        Some(pool) => pool.install(collect_tasks),
+        None => collect_tasks(),
+    };
     let outputs: Vec<TaskOutput> = collect_first_error(collected)?;
 
     // Disk column-pruning evidence (first-open order across partitions).
@@ -54803,6 +54927,28 @@ mod tests {
     use super::*;
     use std::sync::Arc;
     use std::time::Duration;
+
+    /// #45 writer lane: the capped scan pool exists on multi-core
+    /// hosts, is sized by `writer_scan_threads` (one core below the
+    /// host unless overridden), and executes work correctly through
+    /// `install`.  The writer-active selection itself is covered by
+    /// the `delete_sched` signal tests plus the sql test suites,
+    /// which run SELECTs while parallel tests insert.
+    #[test]
+    fn writer_scan_pool_sized_and_runs_work() {
+        let cores = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1);
+        if cores <= 2 {
+            assert!(writer_scan_pool().is_none());
+            return;
+        }
+        let pool = writer_scan_pool().expect("writer scan pool on multi-core host");
+        assert_eq!(pool.current_num_threads(), writer_scan_threads(cores));
+        assert_eq!(pool.install(|| 40 + 2), 42);
+        let sum: usize = pool.install(|| (0..1000usize).sum());
+        assert_eq!(sum, 499_500);
+    }
 
     /// Regression (differential harness): a UUID result column must survive
     /// the column-wise chunk append/merge paths.  Both helpers previously
