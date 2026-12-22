@@ -36,7 +36,7 @@ use openraft::{
     StorageError, StoredMembership, Vote,
 };
 
-use super::snapshot::{create_snapshot, SnapshotReceiver};
+use super::snapshot::SnapshotReceiver;
 use futures::FutureExt as _;
 
 // ---------------------------------------------------------------------
@@ -1832,6 +1832,21 @@ fn install_snapshot_timeout_ms() -> u64 {
     raw.clamp(1_000, 600_000)
 }
 
+/// Bound for one Raft snapshot build's settle/barrier waits (#101):
+/// the Raft core awaits `build_snapshot`, so an unbounded settle
+/// wedges the core (no dial, no campaign, no heartbeat) behind one
+/// stalled background seal/vacuum job. On expiry the build fails and
+/// Openraft retries it; the locked settle still never proceeds
+/// unsettled. Default 120 s (`ESUYO_RAFT_SNAPSHOT_SETTLE_MS`,
+/// clamped 1 s..600 s) — wide headroom over a multi-GiB seal build.
+fn raft_snapshot_settle_bound() -> Duration {
+    let raw = std::env::var("ESUYO_RAFT_SNAPSHOT_SETTLE_MS")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .unwrap_or(120_000);
+    Duration::from_millis(raw.clamp(1_000, 600_000))
+}
+
 type SnapshotCache = Arc<RwLock<Option<Snapshot<TypeConfig>>>>;
 
 pub struct RaftSM {
@@ -2261,9 +2276,18 @@ impl RaftSnapshotBuilder<TypeConfig> for SnapshotBuilderImpl {
             let pkg_clone = pkg_path.clone();
             let engine_retry = Arc::clone(&engine);
             let state_retry = Arc::clone(&state);
+            let copy_opts = crate::repl::snapshot::SnapshotCopyOptions {
+                settle_bound: Some(raft_snapshot_settle_bound()),
+                ..Default::default()
+            };
             let built: Result<(crate::repl::snapshot::SnapshotManifest, FileSnapshotData)> =
                 tokio::task::spawn_blocking(move || {
-                    let manifest = create_snapshot(&engine_retry, &state_retry, &dir_clone)?;
+                    let manifest = crate::repl::snapshot::create_snapshot_opts(
+                        &engine_retry,
+                        &state_retry,
+                        &dir_clone,
+                        &copy_opts,
+                    )?;
                     let len = package_snapshot_file(&dir_clone, &manifest, &pkg_clone)?;
                     Ok((manifest, FileSnapshotData::from_file(pkg_clone, len)))
                 })
@@ -2762,8 +2786,23 @@ impl RaftNetworkImpl {
             Some(s) => s,
             None => self.connect(ttl).await?,
         };
-        if let Err(e) = session.send_frame(req_ty, payload).await {
-            return Err(self.unreachable(e.to_string()));
+        // Bound the send by the same TTL as the receive (#101): an
+        // unbounded send to a peer that accepted the TCP connection
+        // but stopped reading pinned this replication task forever —
+        // the session was never dropped and never redialed. On
+        // expiry the session local drops with the error, so the
+        // next call redials.
+        match tokio::time::timeout(ttl, session.send_frame(req_ty, payload)).await {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => return Err(self.unreachable(e.to_string())),
+            Err(_) => {
+                return Err(RPCError::Timeout(RaftTimeout {
+                    action,
+                    id: self.self_id,
+                    target: self.target,
+                    timeout: ttl,
+                }));
+            }
         }
         let frame = tokio::time::timeout(ttl, session.recv_frame()).await;
         match frame {
@@ -4715,6 +4754,30 @@ fn abort_open_txs_on_leader(engine: &Arc<crate::Engine>, rt: &RaftRuntime, state
     }
 }
 
+/// Watchdog progress key: (commit_seq, last_log_seq, per-peer matched).
+type ReplicationProgressKey = (u64, u64, Vec<(u64, u64)>);
+
+/// Whether a leader that has made no replication progress for
+/// `stalled_for` should be flagged (#101): it is leader, at least
+/// one peer is in its replication set, and something is owed to a
+/// peer — uncommitted entries exist beyond the commit index, or a
+/// peer's matched index lags the commit index (all in WAL-seq space,
+/// like `RaftStatusInfo`). An up-to-date leader with every peer
+/// caught up is idle, not stalled.
+fn leader_replication_stalled(
+    is_leader: bool,
+    commit_index: u64,
+    last_log_index: u64,
+    peers: &[(u64, u64)],
+    stalled_for: Duration,
+) -> bool {
+    is_leader
+        && stalled_for >= Duration::from_secs(30)
+        && !peers.is_empty()
+        && (commit_index < last_log_index
+            || peers.iter().any(|(_, matched)| *matched < commit_index))
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn watcher_loop(
     raft: RaftHandle,
@@ -4735,6 +4798,16 @@ async fn watcher_loop(
     let mut last_role: Option<Role> = None;
     let mut last_leader_addr: Option<String> = None;
     let mut tick: u64 = 0;
+    // Leader-replication watchdog (#101): progress key + when it last
+    // changed, and when the watchdog last logged, so a leader that
+    // stops dialling/progressing toward a live peer is named in the
+    // node log with its full replication state instead of freezing
+    // silently. Detection only: Openraft owns the replication
+    // streams (the re-dial itself happens via bounded RPC sends and
+    // snapshot-build bounds that drop/retry wedged work).
+    let mut last_progress_key: Option<ReplicationProgressKey> = None;
+    let mut last_progress_at = std::time::Instant::now();
+    let mut last_watchdog_log: Option<std::time::Instant> = None;
     loop {
         iters.fetch_add(1, Ordering::Relaxed);
         let changed = tokio::time::timeout(Duration::from_millis(100), rx.changed()).await;
@@ -4829,6 +4902,35 @@ async fn watcher_loop(
                     .collect()
             })
             .unwrap_or_default();
+        let last_log_index = m.last_log_index.map(|i| i.saturating_add(1)).unwrap_or(0);
+        let progress_key = (commit_index, last_log_index, peers_status.clone());
+        if last_progress_key.as_ref() != Some(&progress_key) {
+            last_progress_key = Some(progress_key);
+            last_progress_at = std::time::Instant::now();
+        } else if leader_replication_stalled(
+            matches!(m.state, openraft::ServerState::Leader),
+            commit_index,
+            last_log_index,
+            &peers_status,
+            last_progress_at.elapsed(),
+        ) && last_watchdog_log.is_none_or(|t| t.elapsed() >= Duration::from_secs(60))
+        {
+            last_watchdog_log = Some(std::time::Instant::now());
+            eprintln!(
+                "esuyo-server: raft leader {self_id} replication stalled: no commit/match \
+                 progress for {:?} at term {}; commit_seq={commit_index} last_log_seq={} \
+                 peers={peers_status:?} snapshot={:?} purged={:?} committed={:?}; \
+                 bounded snapshot/settle and RPC-send paths should retry the peer — \
+                 if this repeats, capture /proc threads + rename this line's first \
+                 occurrence time (#101)",
+                last_progress_at.elapsed(),
+                m.current_term,
+                last_log_index,
+                meta.snapshot().snapshot,
+                meta.snapshot().purged,
+                meta.snapshot().committed,
+            );
+        }
         let raft_state = match m.state {
             openraft::ServerState::Leader => "leader",
             openraft::ServerState::Follower => "follower",
@@ -5662,6 +5764,65 @@ mod tests {
             }
         }
         panic!(".repl_state has no applied_seq line: {text:?}");
+    }
+
+    /// #101 watchdog predicate: a leader owed replication to a peer
+    /// and making no progress for >=30 s is stalled; idle-but-caught-up,
+    /// follower, peerless and recently-progressing leaders are not.
+    #[test]
+    fn leader_replication_stalled_cases() {
+        let long = Duration::from_secs(31);
+        let short = Duration::from_secs(3);
+        // Lagging peer (matched behind commit), no progress: stalled.
+        assert!(leader_replication_stalled(
+            true,
+            6200,
+            6200,
+            &[(2, 0)],
+            long
+        ));
+        // Uncommitted tail beyond commit with peer caught up to commit.
+        assert!(leader_replication_stalled(
+            true,
+            6199,
+            6200,
+            &[(2, 6199)],
+            long
+        ));
+        // Just progressed: not yet.
+        assert!(!leader_replication_stalled(
+            true,
+            6200,
+            6200,
+            &[(2, 0)],
+            short
+        ));
+        // Every peer caught up and nothing owed: idle, not stalled.
+        assert!(!leader_replication_stalled(
+            true,
+            6200,
+            6200,
+            &[(2, 6200)],
+            long
+        ));
+        // Not leader.
+        assert!(!leader_replication_stalled(
+            false,
+            6200,
+            6200,
+            &[(2, 0)],
+            long
+        ));
+        // No peers in replication set.
+        assert!(!leader_replication_stalled(true, 6200, 6201, &[], long));
+        // One of several peers caught up, one lagging: stalled.
+        assert!(leader_replication_stalled(
+            true,
+            6200,
+            6200,
+            &[(2, 6200), (3, 12)],
+            long
+        ));
     }
 
     fn set_persisted_applied_seq(root: &Path, wal_seq: u64) {

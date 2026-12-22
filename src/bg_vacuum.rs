@@ -430,6 +430,51 @@ fn settle_signal(
     }
 }
 
+/// Bounded form of [`wait_all_settled`]: returns `true` when every
+/// in-flight vacuum under `root` settled within `bound`, `false` when
+/// the bound elapsed first (see `bg_seal::wait_all_settled_bounded`).
+pub fn wait_all_settled_bounded(root: &Path, bound: Duration) -> bool {
+    let deadline = std::time::Instant::now() + bound;
+    loop {
+        let signals: Vec<DoneSignal> = {
+            let state = coord().state.lock().expect("bg-vacuum state");
+            state
+                .slots
+                .iter()
+                .filter(|((r, _), s)| r.starts_with(root) || s.engine_root == root)
+                .map(|(_, s)| Arc::clone(&s.done))
+                .filter(|sig| !signal_done(sig))
+                .collect()
+        };
+        if signals.is_empty() {
+            return true;
+        }
+        if std::time::Instant::now() >= deadline {
+            return false;
+        }
+        for signal in &signals {
+            // Wait on this signal in short slices, rechecking the
+            // deadline between slices (settle_signal loops until
+            // done regardless of slice length, so it cannot bound).
+            let (lock, cv) = &**signal;
+            let mut done = lock.lock().expect("bg-vacuum done");
+            loop {
+                if done.done {
+                    break;
+                }
+                let remain = deadline.saturating_duration_since(std::time::Instant::now());
+                if remain.is_zero() {
+                    return false;
+                }
+                let (guard, _) = cv
+                    .wait_timeout(done, remain.min(Duration::from_millis(100)))
+                    .expect("bg-vacuum cv");
+                done = guard;
+            }
+        }
+    }
+}
+
 /// Wait until every in-flight vacuum under `root` settles.
 pub fn wait_all_settled(root: &Path) {
     loop {

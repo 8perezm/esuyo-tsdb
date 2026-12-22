@@ -5270,6 +5270,10 @@ pub fn backup_online(
             // ALLOW CORRUPT records them instead and the marks
             // below turn them into manifest `source_corrupt` lines.
             allow_missing_columns: opts.allow_corrupt,
+            // Backups keep the historical unbounded settle (#101
+            // bounds only the Raft builder, whose caller is the
+            // Raft core).
+            settle_bound: None,
         };
         let snap =
             crate::repl::snapshot::create_snapshot_opts(engine, &state, &staging, &snap_opts)
