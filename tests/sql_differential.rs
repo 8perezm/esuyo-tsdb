@@ -1145,6 +1145,10 @@ fn sample_groups(
                 .find(|(k, _)| keys_eq(k, &key))
                 .map(|(_, a)| *a)
                 .unwrap_or(r.ts)
+        } else if interval % (7 * NS_DAY) == 0 {
+            // Calendar weeks are ISO Monday weeks anchored at
+            // 1969-12-29 (epoch day -3), not epoch-Thursday grids.
+            -3 * NS_DAY
         } else {
             0
         };
@@ -3530,7 +3534,10 @@ fn sql_differential_randomised() {
 /// used to emit one row per day partition per symbol — all carrying
 /// the same weekly bucket — instead of merging the bucket's partial
 /// aggregates.  The parted kernel now declines intervals that do
-/// not divide a day, leaving the merge to the generic path.
+/// not divide a day, leaving the merge to the generic path. Weeks
+/// are ISO Monday weeks: the Saturday/Sunday rows (day offsets 0/1
+/// from 2026-01-10) merge into the week starting Monday 2026-01-05,
+/// and the Tuesday row starts the next week.
 #[test]
 fn sample_by_week_merges_across_sealed_partitions() {
     let mk = |day: i64, hour: i64, px: f64, id: i64| Row {
@@ -3563,18 +3570,28 @@ fn sample_by_week_merges_across_sealed_partitions() {
         let lname = layout.name();
         assert_eq!(
             rows.len(),
-            1,
-            "{lname}: weekly bucket must produce exactly one merged row, got {rows:?}"
+            2,
+            "{lname}: Sat/Sun merge into one Monday-week row, Tue starts the next, got {rows:?}"
         );
         assert!(
-            values_eq(&rows[0][2], &Value::Long(4)),
-            "{lname}: merged count(*) must be 4, got {:?}",
+            values_eq(&rows[0][2], &Value::Long(3)),
+            "{lname}: merged count(*) must be 3, got {:?}",
             rows[0][2]
         );
         assert!(
-            values_eq(&rows[0][3], &Value::Float(150.0)),
-            "{lname}: merged sum(px) must be 150, got {:?}",
+            values_eq(&rows[0][3], &Value::Float(70.0)),
+            "{lname}: merged sum(px) must be 70, got {:?}",
             rows[0][3]
+        );
+        assert!(
+            values_eq(&rows[1][2], &Value::Long(1)),
+            "{lname}: second-week count(*) must be 1, got {:?}",
+            rows[1][2]
+        );
+        assert!(
+            values_eq(&rows[1][3], &Value::Float(80.0)),
+            "{lname}: second-week sum(px) must be 80, got {:?}",
+            rows[1][3]
         );
     }
 }

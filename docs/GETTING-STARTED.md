@@ -315,10 +315,13 @@ Verified output (8 trades / 6 quotes, prices inferred as NUMERIC):
 
 ### Rules that save time
 
-- `SAMPLE BY <n><unit>` (`us|ms|s|m|h|d|w`) needs a designated `TIMESTAMP`
-  column and has **no separate `GROUP BY`**. Add `FILL(NULL|PREV|LINEAR|<n>)`
-  for gaps and `ALIGN TO FIRST OBSERVATION` to anchor buckets to the first
-  row instead of the epoch. `FILL(NULL)` gives counts `0` and other aggregates
+- `SAMPLE BY <n><unit>` (`us|ms|s|m|h|d|M|y`, bare units like `h`/`M`
+  allowed; `w` is a Monday-aligned calendar week) needs a designated
+  `TIMESTAMP` column and has **no separate `GROUP BY`**. Add `FILL(NULL|PREV|LINEAR|<n>)`
+  for gaps, `ALIGN TO FIRST OBSERVATION` to anchor buckets to the first
+  row instead of the epoch, `ALIGN TO CALENDAR WITH OFFSET 'hh:mm'` to
+  shift bucket starts, and `FROM '…' TO '…'` to anchor/fill an explicit
+  range. `FILL(NULL)` gives counts `0` and other aggregates
   `NULL` in empty buckets.
 - `LATEST ON <ts> PARTITION BY sym` puts `WHERE` **after** the clause.
 - `ASOF JOIN` matches the last right row at or before each left row; `LT JOIN`

@@ -1853,8 +1853,13 @@ created above (the same rows are pinned by
 bucket; plain (non-aggregate) columns in the select list become group
 keys, the timestamp column appears bare as the bucket start, and there
 is no separate `GROUP BY`. Units: `us`, `ms`, `s`, `m`, `h`, `d`, `w`
-(compound intervals such as `1m30s` also parse). `WHERE` goes before
-the clause, as usual.
+(compound intervals such as `1m30s` also parse), plus the calendar
+units `M` (months), `y` (years) and `w` (ISO weeks, Monday-aligned)
+whose buckets have real calendar widths — February 2024 is a 29-day
+bucket, and `2M`/`3y` buckets align to the epoch month/year grid. A
+bare one-letter unit (`SAMPLE BY h`, `SAMPLE BY M`, `SAMPLE BY y`) is
+the same as with an explicit `1`. `WHERE` goes before the clause, as
+usual.
 
 ```sql
 SELECT ts, sym, AVG(px), COUNT(*), SUM(qty)
@@ -1894,6 +1899,32 @@ buckets are spaced in absolute time from the anchor instant. Zoned
 `SAMPLE BY` always uses the generic path, so it is slower than the UTC
 fast paths; an unknown zone is refused with `22023`.
 
+**Calendar units, offsets and ranges.** Calendar-month/year/week
+buckets (`1M`, `2M`, `1y`, `1w`) follow the local calendar in the
+`TIME ZONE` when one is given (a New York month bucket starts at
+05:00Z in winter and 04:00Z in summer), and `FILL` steps over the
+real calendar boundaries. With `ALIGN TO FIRST OBSERVATION` the
+first observed instant anchors the grid: month buckets then start
+on the anchor's day-of-month (clamped to shorter months, e.g. a
+31st anchor gives Feb 29, then Mar 31 again). `ALIGN TO CALENDAR
+WITH OFFSET 'hh:mm'` (after an optional `TIME ZONE '…'`) shifts
+every bucket start by that offset — `SAMPLE BY 1d ALIGN TO CALENDAR
+WITH OFFSET '02:00'` makes trading days that start at 02:00; the
+offset is applied in the zone's wall clock, so offset buckets stay
+correct across DST changes. Finally, `FROM '…' TO '…'` directly
+after the interval anchors the bucket grid at FROM (FROM itself is
+the first bucket label, even mid-bucket) and ends it at the first
+label at or after TO (half-open); combined with `FILL`, buckets
+before the first and after the last observation are synthesised
+too — per key for keyed queries, and for a keyless query with no
+matching rows the whole range is emitted empty. `FILL(PREV)` before
+the first observed bucket is NULL (there is no previous bucket),
+and `FILL(LINEAR)` never synthesises outside the observed span.
+`FROM-TO` cannot be combined with `ALIGN TO FIRST OBSERVATION` (it
+is itself the anchor) and clause order is fixed: interval,
+`FROM … TO …`, `FILL(…)`, then `ALIGN …`/`TIME ZONE …`/`WITH
+OFFSET …`.
+
 Rules the planner enforces: the table needs a designated timestamp
 column; an explicit `GROUP BY` with `SAMPLE BY` is unsupported; the
 timestamp may only appear bare or inside aggregates; the usual
@@ -1917,8 +1948,9 @@ instead of relying on `first`/`last` here.
 ### FILL — emitting empty buckets
 
 `SAMPLE BY ... FILL(...)` also emits the empty buckets *between* a
-key's first and last observed bucket (never before the first or after
-the last). Modes: `FILL(NONE)` (the default — omit empties),
+key's first and last observed bucket (before the first or after the
+last only when `FROM ... TO ...` gives an explicit range, see
+above). Modes: `FILL(NONE)` (the default — omit empties),
 `FILL(NULL)` (aggregate columns NULL, counts 0), `FILL(PREV)` (carry
 the previous bucket's aggregate values, counts included),
 `FILL(LINEAR)` (interpolate numeric aggregates between the neighbouring
