@@ -1844,12 +1844,52 @@ impl FileSnapshotData {
 /// the env var / default applies. Clamped to [64 KiB, 32 MiB] so one
 /// chunk is always a small, bounded allocation and always fits a
 /// secure frame with room to spare.
+///
+/// Default 512 KiB (#266): a 4 MiB chunk needs ≥2 s on a 2 MB/s link
+/// (≥20 s at 200 KB/s), during which no control traffic can pass on
+/// that session and the follower's election timer expires. 512 KiB
+/// bounds one chunk to ~0.25 s at 2 MB/s while heartbeats run on
+/// their own connection (see `send_snapshot_stream`); the chunk RPC
+/// deadline stays the 120 s install TTL, progress-based per slice.
 fn snapshot_chunk_bytes() -> usize {
     let raw = std::env::var("ESUYO_SNAPSHOT_CHUNK_BYTES")
         .ok()
         .and_then(|v| v.trim().parse::<usize>().ok())
-        .unwrap_or(4 * 1024 * 1024);
+        .unwrap_or(512 * 1024);
     raw.clamp(64 * 1024, 32 * 1024 * 1024)
+}
+
+/// Byte bound for one AppendEntries RPC payload (#266): Openraft
+/// wraps the whole RPC in `heartbeat_interval` (150 ms default) as a
+/// hard TTL, so a batch larger than the link can carry in 150 ms is
+/// dropped by the caller mid-send and retried at the same size
+/// forever — a slow-but-progressing link can never deliver it.
+/// Payloads over this bound (with >1 entry) are refused locally with
+/// `PayloadTooLarge::new_entries_hint`, and Openraft retries at once
+/// with the hinted entry count. Default 128 KiB (≈64 ms at 2 MB/s,
+/// leaving the rest of the 150 ms TTL for the follower's apply);
+/// `ESUYO_RAFT_APPEND_PAYLOAD_BYTES`, clamped [16 KiB, 4 MiB].
+fn append_entries_payload_bound() -> usize {
+    let raw = std::env::var("ESUYO_RAFT_APPEND_PAYLOAD_BYTES")
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .unwrap_or(128 * 1024);
+    raw.clamp(16 * 1024, 4 * 1024 * 1024)
+}
+
+/// Entry-count hint for an oversized AppendEntries payload: the
+/// number of entries that fits the byte bound at this payload's
+/// mean entry size, at least 1 and strictly less than `entries`
+/// (a hint of `entries` would retry the same oversized payload).
+/// `None` when the payload fits the bound or carries a single entry
+/// (one entry cannot be split; it must be sent as-is and relies on
+/// the progress-based send deadline).
+fn append_entries_too_large_hint(entries: usize, payload_len: usize, bound: usize) -> Option<u64> {
+    if payload_len <= bound || entries <= 1 {
+        return None;
+    }
+    let hint = (entries as u64).saturating_mul(bound as u64) / payload_len.max(1) as u64;
+    Some(hint.clamp(1, entries as u64 - 1))
 }
 
 /// `install_snapshot_timeout` in ms (snap1): covers one chunk RPC and,
@@ -1894,6 +1934,16 @@ pub struct RaftSM {
     /// until the cooldown expires, so repeated retries cannot starve
     /// client writes behind a permanently unsettled seal.
     snapshot_settle_cooldown: Arc<Mutex<SnapshotSettleCooldown>>,
+    /// Follower-demand flag (#265): set by the watcher while this
+    /// node is leader and some peer's matched index is behind the
+    /// snapshot/purged coverage (that peer can only be healed by a
+    /// snapshot install). While set, the snapshot builder retries a
+    /// failed settle on a ≤5 s-stepped schedule instead of sleeping
+    /// out the full exponential cooldown inside the build, so a
+    /// follower is installed within seconds of the seal settling.
+    /// Policy-triggered builds (no peer waiting) keep the long
+    /// backoff. Written only by the watcher; read by builders.
+    snapshot_demand: Arc<AtomicBool>,
 }
 
 #[derive(Debug, Default)]
@@ -1916,6 +1966,31 @@ fn snapshot_settle_cooldown_duration(bound: Duration, consecutive_failures: u32)
         .max(bound.min(Duration::from_secs(600)))
 }
 
+/// Retry step while a follower waits for a snapshot (#265): the
+/// builder re-checks the settle at most this long after a failure
+/// when a peer is behind the snapshot coverage, instead of sleeping
+/// out the full (up to 600 s) exponential cooldown. The authoritative
+/// locked settle still gates every attempt — a short step only
+/// re-attempts sooner, it never captures unsettled state.
+const SETTLE_COOLDOWN_RETRY_STEP: Duration = Duration::from_secs(5);
+
+/// True when the remaining settle cooldown exceeds one retry step
+/// and a follower is waiting: the builder should stop sleeping and
+/// retry the build now (the attempt itself re-checks the settle
+/// authoritatively; if the seal is still unsettled it fails again
+/// lock-free and re-arms).
+fn settle_cooldown_retry_now(remaining: Duration, follower_waiting: bool) -> bool {
+    follower_waiting && remaining > SETTLE_COOLDOWN_RETRY_STEP
+}
+
+/// Follower-demand predicate for the watcher (#265): this node is
+/// leader and some peer's matched index (WAL-seq space) is behind
+/// `coverage_seq` — the snapshot/purged watermark — so that peer's
+/// WAL is gone and only a snapshot install can heal it.
+fn snapshot_demand_needed(is_leader: bool, peers: &[(u64, u64)], coverage_seq: u64) -> bool {
+    is_leader && coverage_seq > 0 && peers.iter().any(|(_, matched)| *matched < coverage_seq)
+}
+
 impl RaftSM {
     pub(crate) fn new(
         engine: Arc<crate::Engine>,
@@ -1930,7 +2005,14 @@ impl RaftSM {
             faults,
             cache: Arc::new(RwLock::new(None)),
             snapshot_settle_cooldown: Arc::new(Mutex::new(SnapshotSettleCooldown::default())),
+            snapshot_demand: Arc::new(AtomicBool::new(false)),
         }
+    }
+
+    /// The shared follower-demand flag (see the field): the runtime
+    /// clones this Arc so the watcher can set it for builders.
+    fn snapshot_demand_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.snapshot_demand)
     }
 
     fn cache_write(&self, snap: Snapshot<TypeConfig>) {
@@ -2128,6 +2210,7 @@ impl RaftStateMachine<TypeConfig> for RaftSM {
             meta: Arc::clone(&self.meta),
             cache: Arc::clone(&self.cache),
             snapshot_settle_cooldown: Arc::clone(&self.snapshot_settle_cooldown),
+            snapshot_demand: Arc::clone(&self.snapshot_demand),
         }
     }
 
@@ -2239,6 +2322,41 @@ pub struct SnapshotBuilderImpl {
     meta: Arc<RaftMetaFile>,
     cache: SnapshotCache,
     snapshot_settle_cooldown: Arc<Mutex<SnapshotSettleCooldown>>,
+    /// Follower-demand flag (#265), shared with the watcher: while a
+    /// peer waits behind the snapshot coverage, settle retries run
+    /// on the short step instead of the full exponential cooldown.
+    snapshot_demand: Arc<AtomicBool>,
+}
+
+impl SnapshotBuilderImpl {
+    /// Sleep out a settle cooldown in ≤5 s steps, bailing early to
+    /// retry the build as soon as a follower is waiting (#265). The
+    /// step loop also notices demand flipping mid-sleep (a peer
+    /// falling behind while a policy build backs off). Bail-out only
+    /// re-attempts sooner; the locked settle inside the attempt
+    /// stays authoritative, so unsettled state is never captured.
+    /// No locks are held here.
+    async fn sleep_settle_cooldown(&self, total: Duration) {
+        if total.is_zero() {
+            return;
+        }
+        let deadline = Instant::now() + total;
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return;
+            }
+            if settle_cooldown_retry_now(remaining, self.snapshot_demand.load(Ordering::Relaxed)) {
+                eprintln!(
+                    "esuyo-server: raft snapshot build retrying settle after \
+                     {remaining:?} of cooldown without waiting it out: a \
+                     follower is waiting behind the snapshot coverage (#265)"
+                );
+                return;
+            }
+            tokio::time::sleep(remaining.min(SETTLE_COOLDOWN_RETRY_STEP)).await;
+        }
+    }
 }
 
 /// The `last_log_id` a locally built snapshot at WAL `seq` must claim.
@@ -2329,7 +2447,11 @@ impl RaftSnapshotBuilder<TypeConfig> for SnapshotBuilderImpl {
                     "esuyo-server: raft snapshot build waiting out settle-bound \
                      cooldown ({remaining:?} remaining); writes are not blocked (#101)"
                 );
-                tokio::time::sleep(remaining).await;
+                // #265: with a follower waiting behind the snapshot
+                // coverage this bails after at most one 5 s step and
+                // re-attempts (the attempt re-checks the settle
+                // authoritatively); policy builds wait it out fully.
+                self.sleep_settle_cooldown(remaining).await;
             }
         }
         // Retry transient vanish races (io NotFound) instead of
@@ -2450,7 +2572,9 @@ impl RaftSnapshotBuilder<TypeConfig> for SnapshotBuilderImpl {
                              cooldown {cooldown:?} (attempt {attempt}); \
                              retrying build inside the builder (#101)"
                         );
-                        tokio::time::sleep(cooldown).await;
+                        // #265: a waiting follower shortens this to
+                        // ≤5 s steps (see `sleep_settle_cooldown`).
+                        self.sleep_settle_cooldown(cooldown).await;
                         continue;
                     }
                     return Err(map_storage_err(
@@ -2848,9 +2972,70 @@ pub struct RaftNetworkImpl {
 
 type RpcErr = RPCError<u64, BasicNode, RaftError<u64>>;
 
+/// Owns the background heartbeat task keeping a follower's election
+/// timer reset while a snapshot streams to it (#266). Dropped (all
+/// stream exit paths) -> task stopped and aborted.
+struct SnapshotHeartbeatGuard {
+    stop: Arc<AtomicBool>,
+    handle: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for SnapshotHeartbeatGuard {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        self.handle.abort();
+    }
+}
+
 impl RaftNetworkImpl {
     fn unreachable(&self, msg: String) -> RpcErr {
         RPCError::Unreachable(Unreachable::new(&Error::Repl(msg)))
+    }
+
+    /// Spawn empty-AppendEntries heartbeats to the snapshot target
+    /// on their OWN connection (separate session from the bulk
+    /// snapshot stream) for the duration of one stream attempt
+    /// (#266). Openraft's replication core sends no heartbeats
+    /// while its snapshot task runs, so on a slow link the
+    /// follower's election timer expires mid-transfer, it
+    /// campaigns past the leader's term, and chunks are refused by
+    /// vote forever. A valid leader AE touches the follower's vote
+    /// timer even when prev-log conflicts, so these reset it. The
+    /// response is ignored (conflict is expected until install);
+    /// a paused link fails each heartbeat at its 150 ms TTL and
+    /// the loop simply redials on the next tick, exactly like
+    /// ordinary control traffic. Dropping the guard stops the task.
+    fn spawn_snapshot_heartbeat(
+        &self,
+        vote: Vote<u64>,
+        meta: SnapshotMeta<u64, BasicNode>,
+    ) -> SnapshotHeartbeatGuard {
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_task = Arc::clone(&stop);
+        let mut net = RaftNetworkImpl {
+            secret: self.secret.clone(),
+            self_id: self.self_id,
+            target: self.target,
+            addr: self.addr.clone(),
+            faults: Arc::clone(&self.faults),
+            meta: Arc::clone(&self.meta),
+            session: None,
+        };
+        let handle = tokio::spawn(async move {
+            while !stop_task.load(Ordering::Relaxed) {
+                let rpc = openraft::raft::AppendEntriesRequest {
+                    vote,
+                    prev_log_id: meta.last_log_id,
+                    leader_commit: meta.last_log_id,
+                    entries: Vec::new(),
+                };
+                let _ = net
+                    .append_entries(rpc, RPCOption::new(Duration::from_millis(150)))
+                    .await;
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        });
+        SnapshotHeartbeatGuard { stop, handle }
     }
 
     async fn connect(&self, ttl: Duration) -> std::result::Result<net::ClientSession, RpcErr> {
@@ -3006,6 +3191,11 @@ impl RaftNetworkImpl {
         StreamingError<TypeConfig, Fatal<u64>>,
     > {
         type SnapRes = std::result::Result<openraft::raft::SnapshotResponse<u64>, Fatal<u64>>;
+        // #266: keep the follower's election timer reset from a
+        // separate control connection for the whole stream (also
+        // across this method's internal retries — the guard drops
+        // only when the stream attempt returns).
+        let _heartbeat = self.spawn_snapshot_heartbeat(vote, meta.clone());
         let vote_json = serde_json::to_vec(&vote).unwrap_or_default();
         let meta_json = serde_json::to_vec(meta).unwrap_or_default();
         let total = data.len();
@@ -3141,6 +3331,21 @@ impl RaftNetwork<TypeConfig> for RaftNetworkImpl {
         let payload = serde_json::to_vec(&rpc)
             .map_err(|e| self.unreachable(format!("serialize append-entries: {e}")))?;
         prof_ser.record(RAFT_PROFILE_RPC_SERIALIZE);
+        // #266: bound one AppendEntries payload to what the link can
+        // carry inside Openraft's heartbeat-interval whole-RPC TTL.
+        // Oversized multi-entry batches are refused with an entries
+        // hint (Openraft retries at once with fewer entries) instead
+        // of being dropped by the caller's TTL mid-send forever —
+        // serialize above already paid, nothing was sent.
+        if let Some(hint) = append_entries_too_large_hint(
+            rpc.entries.len(),
+            payload.len(),
+            append_entries_payload_bound(),
+        ) {
+            return Err(RPCError::PayloadTooLarge(
+                openraft::error::PayloadTooLarge::new_entries_hint(hint),
+            ));
+        }
         let prof_rt = RaftProfileTimer::new();
         let res: std::result::Result<openraft::raft::AppendEntriesResponse<u64>, RaftError<u64>> =
             self.roundtrip(
@@ -3366,6 +3571,11 @@ pub struct RaftRuntime {
     /// receive file is a sibling package file, never the live root,
     /// so an aborted/killed transfer leaves no half-installed state.
     snapshot_recv: Mutex<Option<SnapshotRecvState>>,
+    /// Follower-demand flag (#265), shared with the state machine's
+    /// snapshot builder: the watcher sets it while this leader has a
+    /// peer behind the snapshot coverage, so builder settle retries
+    /// run on the short step instead of the full cooldown.
+    snapshot_demand: Arc<AtomicBool>,
 }
 
 /// Receiver state for one chunked snapshot transfer (snap1).
@@ -3375,6 +3585,10 @@ struct SnapshotRecvState {
     offset: u64,
     data: FileSnapshotData,
     writer: std::fs::File,
+    /// Last accepted chunk instant (#266): the watcher abandons a
+    /// receive whose chunks stopped advancing (leader died
+    /// mid-transfer) and re-enables elections on this node.
+    last_chunk_at: Instant,
 }
 
 impl RaftRuntime {
@@ -3386,6 +3600,30 @@ impl RaftRuntime {
     /// Exposed only for the idle-busy-loop regression test.
     pub fn watcher_iterations(&self) -> u64 {
         self.watcher_iters.load(Ordering::Relaxed)
+    }
+
+    /// Begin receiving a snapshot transfer (#266): suppress
+    /// campaigning on this node while chunks are in flight.
+    /// Openraft's replication core sends no AppendEntries heartbeats
+    /// during a snapshot stream, so without this the follower's
+    /// election timer expires mid-transfer on any link slow enough
+    /// that the transfer outlasts it; the follower then campaigns,
+    /// raises its term past the leader's, and every subsequent chunk
+    /// is refused by vote — the transfer restarts forever. The
+    /// leader additionally heartbeats on its own connection during
+    /// the stream (see `send_snapshot_stream`); this suppression is
+    /// the belt to that braces, independent of heartbeat arrival.
+    fn snapshot_receive_begin(&self) {
+        self.raft.runtime_config().elect(false);
+    }
+
+    /// End a snapshot receive (installed, aborted, or abandoned):
+    /// re-enable campaigns unless this node is fenced (the fence
+    /// lift on AppendEntries owns re-enabling until then).
+    fn snapshot_receive_end(&self) {
+        if !self.meta.snapshot().fenced {
+            self.raft.runtime_config().elect(true);
+        }
     }
 
     pub fn self_id(&self) -> u64 {
@@ -3994,6 +4232,7 @@ impl RaftRuntime {
             if let Ok(mut g) = self.snapshot_recv.lock() {
                 *g = None;
             }
+            self.snapshot_receive_end();
             return Err(format!(
                 "snapshot chunk crc mismatch at offset {offset} \
                  (computed {:08x} != header {chunk_crc:08x}); transfer aborted",
@@ -4048,7 +4287,14 @@ impl RaftRuntime {
                 offset: 0,
                 data: data_file,
                 writer,
+                last_chunk_at: Instant::now(),
             });
+            drop(g);
+            // #266: do not campaign while this transfer is in flight
+            // (see `snapshot_receive_begin`). Restored on install,
+            // on every abort path below, and by the watcher's
+            // inactivity abandonment.
+            self.snapshot_receive_begin();
         }
         // Append this chunk under the lock (bounded sync write).
         let mut finished: Option<(FileSnapshotData, u64)> = None;
@@ -4060,10 +4306,12 @@ impl RaftRuntime {
             let st = match g.as_mut() {
                 Some(st) => st,
                 None => {
+                    drop(g);
+                    self.snapshot_receive_end();
                     return Err(
                         "snapshot chunk without a preceding first chunk; transfer aborted"
                             .to_string(),
-                    )
+                    );
                 }
             };
             if st.snapshot_id != meta.snapshot_id
@@ -4075,12 +4323,15 @@ impl RaftRuntime {
                     st.snapshot_id, st.offset, st.total_len, meta.snapshot_id
                 );
                 *g = None;
+                drop(g);
+                self.snapshot_receive_end();
                 return Err(msg);
             }
             st.writer
                 .write_all(&data)
                 .map_err(|e| format!("write snapshot chunk: {e}"))?;
             st.offset += data.len() as u64;
+            st.last_chunk_at = Instant::now();
             if done {
                 let st = g.take().expect("receive state present");
                 finished = Some((st.data, st.offset));
@@ -4094,6 +4345,7 @@ impl RaftRuntime {
         }
         let (mut data_file, received) = finished.expect("done chunk finishes receive");
         if received != total_len {
+            self.snapshot_receive_end();
             return Err(format!(
                 "snapshot transfer truncated: received {received} of {total_len} bytes"
             ));
@@ -4101,14 +4353,21 @@ impl RaftRuntime {
         data_file.set_len(received);
         // Full streaming validation before install (snap1): a bad
         // package is refused retryably, never installed, never Fatal.
-        validate_package_file(data_file.path())
-            .map_err(|e| format!("snapshot package validation failed: {e}; refusing install"))?;
+        if let Err(e) = validate_package_file(data_file.path()) {
+            self.snapshot_receive_end();
+            return Err(format!(
+                "snapshot package validation failed: {e}; refusing install"
+            ));
+        }
         let snap_id = meta.snapshot_id.clone();
         let snapshot = Snapshot {
             meta,
             snapshot: Box::new(data_file),
         };
         let res = self.raft.install_full_snapshot(vote, snapshot).await;
+        // Transfer over (installed or refused): campaigns allowed
+        // again unless fenced (#266, see `snapshot_receive_end`).
+        self.snapshot_receive_end();
         if res.is_ok() {
             eprintln!(
                 "snap1: snapshot transfer complete and installed ({received} bytes, \
@@ -5086,6 +5345,53 @@ async fn watcher_loop(
             })
             .unwrap_or_default();
         let last_log_index = m.last_log_index.map(|i| i.saturating_add(1)).unwrap_or(0);
+        // Follower-demand flag for the snapshot builder (#265): a
+        // peer behind the snapshot/purged coverage can only be
+        // healed by a snapshot install, so settle retries on this
+        // leader run on the short step while it waits. Cleared when
+        // every peer reaches coverage or this node stops leading.
+        {
+            let meta_snap = meta.snapshot();
+            let coverage_seq = [meta_snap.purged, meta_snap.snapshot]
+                .into_iter()
+                .flatten()
+                .map(|l| l.index.saturating_add(1))
+                .max()
+                .unwrap_or(0);
+            let demand = snapshot_demand_needed(
+                matches!(m.state, openraft::ServerState::Leader),
+                &peers_status,
+                coverage_seq,
+            );
+            runtime.snapshot_demand.store(demand, Ordering::Relaxed);
+        }
+        // Abandon a stalled snapshot receive (#266): chunks stopped
+        // advancing (leader died or link paused mid-transfer) —
+        // drop the partial receive and re-enable campaigns so this
+        // node is not silenced forever by a dead transfer.
+        {
+            let stale = {
+                let g = match runtime.snapshot_recv.lock() {
+                    Ok(g) => g,
+                    Err(p) => p.into_inner(),
+                };
+                g.as_ref()
+                    .is_some_and(|st| st.last_chunk_at.elapsed() > Duration::from_secs(10))
+            };
+            if stale {
+                let mut g = match runtime.snapshot_recv.lock() {
+                    Ok(g) => g,
+                    Err(p) => p.into_inner(),
+                };
+                *g = None;
+                drop(g);
+                eprintln!(
+                    "esuyo-server: snapshot receive abandoned after 10 s \
+                     without a chunk; elections re-enabled (#266)"
+                );
+                runtime.snapshot_receive_end();
+            }
+        }
         // Per-peer progress tracking (#251): refresh each peer's
         // last-advance instant when its matched index moves or when
         // a snapshot chunk for it was accepted (transfer advancing
@@ -5871,6 +6177,9 @@ pub async fn start_raft_node(
         Arc::clone(&meta),
         Arc::clone(&cfg.faults),
     );
+    // #265: the watcher (via the runtime below) sets this flag; the
+    // snapshot builder (inside the SM) reads it.
+    let snapshot_demand = sm.snapshot_demand_flag();
     let raft = RaftHandle::new(cfg.raft_id, Arc::new(config), factory, log_store, sm)
         .await
         .map_err(|e| Error::Repl(format!("raft node failed to start: {e}")))?;
@@ -5898,6 +6207,7 @@ pub async fn start_raft_node(
         meta: Arc::clone(&meta),
         watcher_iters: Arc::clone(&watcher_iters),
         snapshot_recv: Mutex::new(None),
+        snapshot_demand,
     });
     engine.set_raft_runtime(Arc::clone(&runtime));
     bridge_loop(
@@ -6156,6 +6466,56 @@ mod tests {
             snapshot_settle_cooldown_duration(Duration::from_secs(600), 1),
             Duration::from_secs(600)
         );
+    }
+
+    /// #265: a waiting follower shortens the settle cooldown sleep
+    /// to the 5 s retry step; without demand the full exponential
+    /// cooldown stands (policy builds), and a remainder within one
+    /// step is slept out either way.
+    #[test]
+    fn settle_cooldown_retry_now_cases() {
+        assert!(settle_cooldown_retry_now(Duration::from_secs(600), true));
+        assert!(settle_cooldown_retry_now(
+            Duration::from_secs(5) + Duration::from_millis(1),
+            true
+        ));
+        assert!(!settle_cooldown_retry_now(Duration::from_secs(5), true));
+        assert!(!settle_cooldown_retry_now(Duration::from_secs(600), false));
+        assert!(!settle_cooldown_retry_now(Duration::ZERO, true));
+        assert_eq!(SETTLE_COOLDOWN_RETRY_STEP, Duration::from_secs(5));
+    }
+
+    /// #266: oversized multi-entry AppendEntries payloads get a
+    /// strictly smaller entry hint that fits the byte bound; fitting
+    /// payloads and single entries are never refused.
+    #[test]
+    fn append_entries_too_large_hint_cases() {
+        let bound = 128 * 1024;
+        // 300 entries in ~2.7 MB -> hint ≈ 300*128KiB/2.7MB ≈ 14.
+        let hint = append_entries_too_large_hint(300, 2_700_000, bound).expect("hint");
+        assert!((1..300).contains(&hint), "hint={hint}");
+        assert!(hint <= 15, "hint={hint} must fit the bound");
+        // Exactly at the bound: fits, no refusal.
+        assert_eq!(append_entries_too_large_hint(300, bound, bound), None);
+        // One byte over with 2 entries: hint clamps to 1.
+        assert_eq!(append_entries_too_large_hint(2, bound + 1, bound), Some(1));
+        // Single entry is never split/refused, however large.
+        assert_eq!(append_entries_too_large_hint(1, bound * 10, bound), None);
+        // Zero entries (heartbeat) never refused.
+        assert_eq!(append_entries_too_large_hint(0, bound * 10, bound), None);
+    }
+
+    /// #265: demand = leader + some peer behind the snapshot
+    /// coverage; caught-up peers, followers, and no-coverage never
+    /// demand.
+    #[test]
+    fn snapshot_demand_needed_cases() {
+        assert!(snapshot_demand_needed(true, &[(2, 0), (3, 5000)], 5000));
+        assert!(snapshot_demand_needed(true, &[(2, 4999)], 5000));
+        assert!(!snapshot_demand_needed(true, &[(2, 5000), (3, 6000)], 5000));
+        assert!(!snapshot_demand_needed(false, &[(2, 0)], 5000));
+        assert!(!snapshot_demand_needed(true, &[(2, 0)], 0));
+        assert!(!snapshot_demand_needed(true, &[], 5000));
     }
 
     fn set_persisted_applied_seq(root: &Path, wal_seq: u64) {

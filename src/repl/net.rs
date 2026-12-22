@@ -421,7 +421,7 @@ where
 }
 
 /// Write one frame with a per-chunk *idle* deadline (#101 round 2):
-/// each 64 KiB slice must make progress within `idle`, but the whole
+/// each slice must make progress within `idle`, but the whole
 /// frame may take arbitrarily longer than `idle` while the peer keeps
 /// reading (e.g. a 2 MB/s throttled link carrying a large
 /// AppendEntries batch). A peer that stops reading stalls a slice
@@ -429,6 +429,13 @@ where
 /// caller drops the session, so the partially written frame's
 /// sequence state never matters. `idle == 0` is the plain
 /// [`write_secure_frame`].
+///
+/// Slice size (#266): with a short idle deadline (the 150 ms
+/// heartbeat TTL) slices shrink to 16 KiB, so a peer draining at
+/// ~200 KB/s still finishes a slice inside the deadline
+/// (16 KiB / 200 KB/s ≈ 82 ms < 150 ms) instead of being killed for
+/// a whole 64 KiB slice that a progressing link legitimately needs
+/// ~327 ms for. Long deadlines (snapshot chunks) keep 64 KiB slices.
 pub(crate) async fn write_secure_frame_with_idle_timeout<W>(
     w: &mut W,
     tx: &mut TxState,
@@ -444,7 +451,12 @@ where
     }
     let (seq, buf) = secure_frame_buf(tx, ty, payload)?;
     let total = buf.len();
-    for slice in buf.chunks(64 * 1024) {
+    let slice_len = if idle < Duration::from_secs(1) {
+        16 * 1024
+    } else {
+        64 * 1024
+    };
+    for slice in buf.chunks(slice_len) {
         tokio::time::timeout(idle, w.write_all(slice))
             .await
             .map_err(|_| {
