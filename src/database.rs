@@ -57,13 +57,32 @@ fn lock_file_id(path: &Path) -> Option<file_id::FileId> {
 /// guard for a root closes it and releases the lock.
 #[derive(Debug)]
 struct RootLockState {
-    /// Held open for the lock's lifetime; closing it (last Arc drop)
-    /// releases the OS advisory lock. Never read.
-    #[allow(dead_code)]
-    file: File,
+    /// Held open for the lock's lifetime; closing it releases the OS
+    /// advisory lock. Never read. Behind a mutex so the last guard's
+    /// `Drop` can close it *while still holding the registry mutex*,
+    /// before the registry entry disappears (issue #269): closing is
+    /// then atomic with entry removal, and a concurrent reopen either
+    /// finds the live entry (and shares it) or blocks on the registry
+    /// mutex until the fd is already closed — it can never miss the
+    /// entry while the old fd still holds the OS lock.
+    file: Mutex<Option<File>>,
     /// Identity of the locked file at acquisition time (see
     /// [`lock_file_id`]); validated on registry hits.
     id: Option<file_id::FileId>,
+}
+
+impl RootLockState {
+    /// Close the lock fd now (releasing the OS advisory lock),
+    /// dropping the `File` if it is still open. Idempotent.
+    fn close_file(&self) {
+        let file = crate::lock(&self.file).take();
+        drop(file);
+    }
+
+    /// Whether the lock fd is still open.
+    fn file_is_open(&self) -> bool {
+        crate::lock(&self.file).is_some()
+    }
 }
 
 /// In-process registry of held root locks, keyed by canonical root
@@ -84,6 +103,51 @@ fn root_lock_registry() -> &'static Mutex<RootLockRegistry> {
     static REGISTRY: OnceLock<Mutex<RootLockRegistry>> = OnceLock::new();
     REGISTRY.get_or_init(|| Mutex::new(HashMap::new()))
 }
+
+/// Test/fault-inject pause hook fired per last-guard release, at
+/// the exact point between closing the lock fd and removing the
+/// registry entry (both under the registry mutex). It lets a test
+/// land a reopen inside that window deterministically (issue #269);
+/// production builds never arm it. The hook runs with the registry
+/// mutex held, so a reopen it spawns must come from another thread.
+/// Root-scoped (like the drop-trash fault hooks): unit tests run in
+/// parallel threads of one binary, and one test's armed hook must
+/// never fire for another test's root.
+#[cfg(any(test, feature = "fault-inject"))]
+type RootLockReleaseHook = Arc<dyn Fn() + Send + Sync>;
+
+#[cfg(any(test, feature = "fault-inject"))]
+static ROOTLOCK_RELEASE_HOOKS: Mutex<Vec<(PathBuf, RootLockReleaseHook)>> = Mutex::new(Vec::new());
+
+#[cfg(any(test, feature = "fault-inject"))]
+#[allow(dead_code)]
+pub(crate) fn arm_rootlock_release_hook(root: &Path, hook: RootLockReleaseHook) {
+    crate::lock(&ROOTLOCK_RELEASE_HOOKS).push((root_lock_key(root), hook));
+}
+
+#[cfg(any(test, feature = "fault-inject"))]
+#[allow(dead_code)]
+pub(crate) fn clear_rootlock_release_hook(root: &Path) {
+    let key = root_lock_key(root);
+    crate::lock(&ROOTLOCK_RELEASE_HOOKS).retain(|(k, _)| k != &key);
+}
+
+#[cfg(any(test, feature = "fault-inject"))]
+fn run_rootlock_release_hook(key: &Path) {
+    let hook = crate::lock(&ROOTLOCK_RELEASE_HOOKS)
+        .iter()
+        .find(|(k, _)| k == key)
+        .map(|(_, hook)| Arc::clone(hook));
+    if let Some(hook) = hook {
+        // A panicking hook must not abort the release (or, during an
+        // unwind, abort the process): the close/remove sequence
+        // below completes regardless.
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| hook()));
+    }
+}
+
+#[cfg(not(any(test, feature = "fault-inject")))]
+fn run_rootlock_release_hook(_key: &Path) {}
 
 /// Canonical registry key for a data root (the root must exist).
 fn root_lock_key(root: &Path) -> PathBuf {
@@ -125,27 +189,58 @@ impl RootLockGuard {
 
 impl Drop for RootLockGuard {
     fn drop(&mut self) {
-        if self.state.is_none() {
+        let Some(state) = self.state.take() else {
             return;
-        }
-        let mut registry = crate::lock(root_lock_registry());
-        // Only decrement when the registry entry is still *this*
-        // guard's generation: after a root swap the entry may have
-        // been replaced by a fresh lock on the new root's `.lock`
-        // while stale guards of the old generation are still alive.
-        let last = match registry.get_mut(&self.key) {
-            Some((state, count)) if Arc::ptr_eq(state, self.state.as_ref().expect("state")) => {
-                *count = count.saturating_sub(1);
-                *count == 0
-            }
-            _ => false,
         };
-        if last {
-            registry.remove(&self.key);
+        {
+            let mut registry = crate::lock(root_lock_registry());
+            // Only decrement when the registry entry is still *this*
+            // guard's generation: after a root swap the entry may have
+            // been replaced by a fresh lock on the new root's `.lock`
+            // while stale guards of the old generation are still alive.
+            let last = match registry.get_mut(&self.key) {
+                Some((entry_state, count)) if Arc::ptr_eq(entry_state, &state) => {
+                    *count = count.saturating_sub(1);
+                    *count == 0
+                }
+                _ => false,
+            };
+            if last {
+                // One atomic release step (issue #269): close the fd
+                // FIRST, then remove the registry entry, both under
+                // the registry mutex. A reopen contends on this same
+                // mutex inside `acquire_root_lock`, so it either
+                // blocks until the entry is gone *and* the fd closed
+                // (then takes a fresh lock), or — when other guards
+                // remain (count > 0) — shares the still-open file.
+                // It can no longer miss the entry while the old fd
+                // still holds the OS lock and come up read-only.
+                state.close_file();
+                run_rootlock_release_hook(&self.key);
+                // Remove only if the entry is still this generation
+                // (a hook that drops the mutex is impossible — it
+                // runs under it — but a stale entry must never be
+                // removed by a guard that does not own it).
+                let ours = matches!(
+                    registry.get(&self.key),
+                    Some((entry_state, _)) if Arc::ptr_eq(entry_state, &state)
+                );
+                if ours {
+                    registry.remove(&self.key);
+                }
+            }
+            // Shared-writer path (count > 0): the file stays open and
+            // the entry stays; only the refcount dropped. Stale
+            // generation (entry replaced/absent): nothing to do —
+            // `state` drops below, closing its (old) fd, which
+            // cannot affect the live entry's file.
         }
-        // `self.state` (the last Arc after registry removal, when this
-        // was the last guard) drops after this impl, closing the file
-        // and releasing the OS lock.
+        // `state` (this guard's Arc) drops here. When this was the
+        // last guard the file is already closed and the entry
+        // removed; when stale, this may be the final Arc and closing
+        // happens now, outside the registry — safe because no
+        // registry entry points at this state any more.
+        drop(state);
     }
 }
 
@@ -160,6 +255,7 @@ fn acquire_root_lock(root: &Path, must_exclusive: bool) -> Result<(RootLockGuard
     let key = root_lock_key(root);
     let lock_path = root.join(".lock");
     let mut registry = crate::lock(root_lock_registry());
+    let mut dead_entry = false;
     if let Some((state, count)) = registry.get_mut(&key) {
         // Share only if the registered lock still identifies the
         // file currently at `<root>/.lock`. After a snapshot-install
@@ -169,8 +265,13 @@ fn acquire_root_lock(root: &Path, must_exclusive: bool) -> Result<(RootLockGuard
         // through to a fresh acquisition on the new file; the stale
         // entry is replaced on success (its surviving guards no-op
         // in `Drop` via the identity check there).
+        // A zero-refcount or already-closed entry is dead (only
+        // reachable if a release was interrupted by a panic between
+        // the refcount reaching zero and the entry removal): never
+        // share it — drop it and acquire fresh below.
+        let dead = *count == 0 || !state.file_is_open();
         let aliased = state.id.is_some() && state.id != lock_file_id(&lock_path);
-        if !aliased {
+        if !dead && !aliased {
             *count += 1;
             return Ok((
                 RootLockGuard {
@@ -180,6 +281,10 @@ fn acquire_root_lock(root: &Path, must_exclusive: bool) -> Result<(RootLockGuard
                 false,
             ));
         }
+        dead_entry = dead;
+    }
+    if dead_entry {
+        registry.remove(&key);
     }
     let file = OpenOptions::new()
         .create(true)
@@ -190,7 +295,10 @@ fn acquire_root_lock(root: &Path, must_exclusive: bool) -> Result<(RootLockGuard
     match file.try_lock() {
         Ok(()) => {
             let id = lock_file_id(&lock_path);
-            let state = Arc::new(RootLockState { file, id });
+            let state = Arc::new(RootLockState {
+                file: Mutex::new(Some(file)),
+                id,
+            });
             registry.insert(key.clone(), (Arc::clone(&state), 1));
             Ok((
                 RootLockGuard {
@@ -1911,5 +2019,190 @@ mod tests {
             !consume_drop_trash_delete_fault(&trash_c),
             "unarmed root never fires"
         );
+    }
+
+    /// Issue #269: a reopen landing *inside* the release window
+    /// (lock fd closed, registry entry not yet removed — the hook
+    /// fires exactly there, under the registry mutex) must come up
+    /// a writer, never read-only. The hook spawns the reopen on
+    /// another thread and pauses the release until that reopen has
+    /// attempted (N=1 deterministic case; the loop test below covers
+    /// N>=1000 unpaused races). On the pre-fix order (entry removed,
+    /// fd still open) the spawned reopen completes read-only inside
+    /// the hook and this test fails.
+    #[test]
+    fn rootlock_reopen_inside_release_window_is_writer() {
+        use std::time::{Duration, Instant};
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().join("db");
+        fs::create_dir_all(&root).expect("root dir");
+        let (guard, read_only) = acquire_root_lock(&root, false).expect("acquire");
+        assert!(
+            guard.is_exclusive() && !read_only,
+            "first acquire is writer"
+        );
+
+        let attempting = Arc::new(AtomicBool::new(false));
+        let done = Arc::new(AtomicBool::new(false));
+        let release = Arc::new(AtomicBool::new(false));
+        let result: Arc<Mutex<Option<bool>>> = Arc::new(Mutex::new(None));
+        let handle_slot: Arc<Mutex<Option<std::thread::JoinHandle<()>>>> =
+            Arc::new(Mutex::new(None));
+
+        let hook: RootLockReleaseHook = {
+            let attempting = Arc::clone(&attempting);
+            let done = Arc::clone(&done);
+            let release = Arc::clone(&release);
+            let result = Arc::clone(&result);
+            let handle_slot = Arc::clone(&handle_slot);
+            let hook_root = root.clone();
+            Arc::new(move || {
+                let reopen_root = hook_root.clone();
+                let reopen = {
+                    let attempting = Arc::clone(&attempting);
+                    let done = Arc::clone(&done);
+                    let release = Arc::clone(&release);
+                    let result = Arc::clone(&result);
+                    move || {
+                        attempting.store(true, Ordering::SeqCst);
+                        let outcome = match acquire_root_lock(&reopen_root, false) {
+                            Ok((guard, read_only)) => {
+                                let writer = guard.is_exclusive() && !read_only;
+                                done.store(true, Ordering::SeqCst);
+                                // Hold the reopened guard until the
+                                // hook is disarmed, so its drop does
+                                // not re-enter the hook.
+                                while !release.load(Ordering::SeqCst) {
+                                    std::thread::sleep(Duration::from_millis(1));
+                                }
+                                writer
+                            }
+                            Err(_) => {
+                                done.store(true, Ordering::SeqCst);
+                                false
+                            }
+                        };
+                        *crate::lock(&result) = Some(outcome);
+                    }
+                };
+                *crate::lock(&handle_slot) = Some(std::thread::spawn(reopen));
+                let deadline = Instant::now() + Duration::from_secs(5);
+                while !attempting.load(Ordering::SeqCst) && Instant::now() < deadline {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                // On the fixed order the reopen blocks on the
+                // registry mutex (held by this release) until the
+                // hook returns, so `done` stays false and the poll
+                // times out; on the pre-fix order it completes
+                // read-only right here. Either way the release then
+                // completes and the reopen's outcome is judged below.
+                let deadline = Instant::now() + Duration::from_secs(1);
+                while !done.load(Ordering::SeqCst) && Instant::now() < deadline {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+            })
+        };
+        arm_rootlock_release_hook(&root, hook);
+        drop(guard);
+        clear_rootlock_release_hook(&root);
+        release.store(true, Ordering::SeqCst);
+        if let Some(handle) = crate::lock(&handle_slot).take() {
+            handle.join().expect("reopen thread");
+        }
+        assert_eq!(
+            *crate::lock(&result),
+            Some(true),
+            "reopen landing in the release window must be a writer (N=1)"
+        );
+    }
+
+    /// Issue #269 loop form: two threads racing close+reopen of the
+    /// same root, N=1000 iterations each. Every acquire must be an
+    /// exclusive writer — none may degrade to read-only because it
+    /// landed between another thread's registry removal and fd
+    /// close.
+    #[test]
+    fn rootlock_close_reopen_loop_two_threads_never_read_only() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().join("db");
+        fs::create_dir_all(&root).expect("root dir");
+        const N: usize = 1000;
+        let barrier = Arc::new(std::sync::Barrier::new(2));
+        let worker = {
+            let barrier = Arc::clone(&barrier);
+            let root = root.clone();
+            std::thread::spawn(move || {
+                barrier.wait();
+                for i in 0..N {
+                    let (guard, read_only) = acquire_root_lock(&root, false).expect("acquire");
+                    assert!(
+                        guard.is_exclusive() && !read_only,
+                        "iteration {i} came up read-only"
+                    );
+                    drop(guard);
+                }
+            })
+        };
+        barrier.wait();
+        for i in 0..N {
+            let (guard, read_only) = acquire_root_lock(&root, false).expect("acquire");
+            assert!(
+                guard.is_exclusive() && !read_only,
+                "iteration {i} came up read-only"
+            );
+            drop(guard);
+        }
+        worker.join().expect("worker thread");
+    }
+
+    /// Issue #269 shared-writer and panic paths: with count > 1 the
+    /// fd must stay open and later acquires keep sharing the same
+    /// state; only the last drop closes it. A panicking release
+    /// hook (the only user code running inside the release window)
+    /// must not strand the entry: close+remove still complete and
+    /// the next acquire is a fresh writer.
+    #[test]
+    fn rootlock_shared_writer_survives_one_drop_and_panicking_hook() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().join("db");
+        fs::create_dir_all(&root).expect("root dir");
+        let (g1, _) = acquire_root_lock(&root, false).expect("acquire 1");
+        let (g2, _) = acquire_root_lock(&root, false).expect("acquire 2 shares");
+        let shared = g1.state.clone().expect("writer state");
+        assert!(
+            Arc::ptr_eq(&shared, g2.state.as_ref().expect("writer state")),
+            "second acquire shares the same lock state"
+        );
+        drop(g1);
+        assert!(shared.file_is_open(), "fd stays open while a guard remains");
+        let (g3, read_only) = acquire_root_lock(&root, false).expect("acquire 3 shares");
+        assert!(!read_only && g3.is_exclusive(), "third acquire is writer");
+        assert!(
+            Arc::ptr_eq(&shared, g3.state.as_ref().expect("writer state")),
+            "third acquire still shares after one drop"
+        );
+        drop(g2);
+        assert!(shared.file_is_open(), "fd open until the LAST guard drops");
+
+        arm_rootlock_release_hook(&root, Arc::new(|| panic!("injected release-hook panic")));
+        drop(g3);
+        clear_rootlock_release_hook(&root);
+        assert!(
+            !shared.file_is_open(),
+            "last drop closed the fd despite the panicking hook"
+        );
+        assert!(
+            crate::lock(root_lock_registry())
+                .get(&root_lock_key(&root))
+                .is_none(),
+            "last drop removed the registry entry despite the panicking hook"
+        );
+        let (g4, read_only) = acquire_root_lock(&root, false).expect("reacquire");
+        assert!(
+            g4.is_exclusive() && !read_only,
+            "reacquire is a fresh writer"
+        );
+        drop(g4);
     }
 }
