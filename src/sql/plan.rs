@@ -967,8 +967,11 @@ pub struct OrderItem {
 /// One `SAMPLE BY` clause, resolved against the query's columns.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SamplePlan {
-    /// Bucket width in nanoseconds.
+    /// Bucket width in nanoseconds for fixed-width units; `0` when
+    /// `calendar` is set.
     pub interval_ns: i64,
+    /// Calendar unit (`1M`/`1y`/`1w`), if any.
+    pub calendar: Option<super::ts_syntax::SampleCalendar>,
     /// Fill mode for missing buckets.
     pub fill: FillSpec,
     /// `true` for `ALIGN TO FIRST OBSERVATION`.
@@ -976,6 +979,14 @@ pub struct SamplePlan {
     /// IANA zone name from `TIME ZONE '…'` (validated at plan time):
     /// buckets align to that zone's local calendar.
     pub zone: Option<String>,
+    /// `ALIGN TO CALENDAR WITH OFFSET 'hh:mm'` shift in ns.
+    pub offset_ns: i64,
+    /// `FROM '…'` wall timestamp in ns (naive reading). The bucket
+    /// grid is anchored at this wall time (+ offset, in the sample
+    /// zone when one is set).
+    pub from_wall_ns: Option<i64>,
+    /// `TO '…'` wall timestamp in ns (exclusive grid end).
+    pub to_wall_ns: Option<i64>,
     /// Index (into `SelectPlan::columns`) of the designated timestamp.
     pub ts_idx: usize,
     /// Extra group-key column indexes (plain non-aggregate,
@@ -12022,9 +12033,13 @@ fn plan_select_inner(
             }
             Some(SamplePlan {
                 interval_ns: spec.interval_ns,
+                calendar: spec.calendar,
                 fill: spec.fill,
                 align_first: spec.align_first,
                 zone: spec.zone,
+                offset_ns: spec.offset_ns,
+                from_wall_ns: spec.from_wall_ns,
+                to_wall_ns: spec.to_wall_ns,
                 ts_idx,
                 key_cols,
             })

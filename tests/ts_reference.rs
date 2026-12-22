@@ -294,7 +294,15 @@ fn ref_sample(
         }
     };
     let bucket = |t: &Tick| -> i64 {
-        let a = anchor(&t.sym);
+        // Calendar weeks are ISO Monday weeks anchored at
+        // 1969-12-29 (epoch day -3), not epoch-Thursday grids.
+        let a = if align_first {
+            anchor(&t.sym)
+        } else if interval % (7 * NS_PER_DAY) == 0 {
+            -3 * NS_PER_DAY
+        } else {
+            0
+        };
         a + (t.ts - a).div_euclid(interval) * interval
     };
     let mut groups: HashMap<(i64, Option<String>), Vec<&Tick>> = HashMap::new();
