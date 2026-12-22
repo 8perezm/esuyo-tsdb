@@ -343,14 +343,18 @@ async fn pg_auth_failures_are_throttled_after_threshold() {
         let res = tokio_postgres::connect(&dsn, tokio_postgres::NoTls).await;
         (t0.elapsed(), res.is_err())
     };
-    // Five fast failures reach the threshold (default 5)...
+    // Five failures reach the threshold (default 5). Their
+    // *failure* is the asserted state; the old `<500ms` upper
+    // bounds are gone (#244): elapsed time on a loaded host grows
+    // without bound and proves nothing about the throttle, while
+    // the decision delays themselves are pinned deterministically
+    // (virtual-clock) in `auth_throttle` unit tests. Only the
+    // load-safe direction is asserted on the wire: the 6th
+    // attempt cannot return *before* its scheduled backoff
+    // (1 s base), so `>=500ms` holds on any host speed.
     for i in 0..5 {
-        let (elapsed, failed) = attempt(addr).await;
+        let (_elapsed, failed) = attempt(addr).await;
         assert!(failed, "attempt {i} must fail auth");
-        assert!(
-            elapsed < Duration::from_millis(500),
-            "attempt {i} should be fast pre-throttle, took {elapsed:?}"
-        );
     }
     // ...and the next attempt is delayed by the backoff.
     let (elapsed, failed) = attempt(addr).await;
@@ -364,11 +368,20 @@ async fn pg_auth_failures_are_throttled_after_threshold() {
 #[tokio::test]
 async fn pg_correct_password_not_delayed_after_failures() {
     // (B3 regression): only failing attempts pay the
-    // throttle delay. After enough wrong attempts to be deep in
-    // backoff territory (the 6th wrong attempt itself waits ~1 s),
-    // a correct-password login from the same IP succeeds
-    // immediately - under the old reserve-before-auth queue it
-    // waited behind every reserved attacker slot.
+    // throttle delay. Determinism (#244): the old version asserted
+    // the correct login took `<900ms` — an upper wall-clock bound
+    // that flakes on a loaded host. The replacement is an ordering
+    // proof from state: drive the per-IP backoff deep with
+    // sequential failures (delays 1s, 2s, 4s), park one more wrong
+    // attempt in flight (its ~8s backoff has not elapsed), and
+    // require the correct login to *succeed while that parked
+    // attempt is still pending* (`wrong_done == false` at the
+    // moment the correct login returns). Under the old
+    // reserve-before-auth queue the correct login waited behind
+    // the parked slot, so `wrong_done` would be set first. The
+    // 8 s parked margin (vs the old 900 ms bound) is what makes
+    // the ordering load-proof; the backoff schedule itself is
+    // pinned deterministically in `auth_throttle` unit tests.
     let (_server, addr) = start_pg(AuthMode::Cleartext, Some("pw123")).await;
     let wrong = |addr: std::net::SocketAddr| async move {
         let dsn = format!(
@@ -379,22 +392,38 @@ async fn pg_correct_password_not_delayed_after_failures() {
             .await
             .is_err()
     };
-    for i in 0..6 {
+    // 5 fast failures (threshold) + delays 1s/2s/4s (fails 6/7/8):
+    // the next failure (9th) is parked for ~8s.
+    for i in 0..8 {
         assert!(wrong(addr).await, "attempt {i} must fail auth");
     }
+    let wrong_done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let parked = {
+        let wrong_done = std::sync::Arc::clone(&wrong_done);
+        tokio::spawn(async move {
+            let failed = wrong(addr).await;
+            wrong_done.store(true, std::sync::atomic::Ordering::SeqCst);
+            failed
+        })
+    };
     let dsn = format!(
         "host=127.0.0.1 port={} user=esuyo password=pw123 dbname=esuyo",
         addr.port()
     );
-    let t0 = Instant::now();
     let (_client, _conn) = tokio_postgres::connect(&dsn, tokio_postgres::NoTls)
         .await
-        .expect("correct password must succeed right after failures");
-    let elapsed = t0.elapsed();
+        .expect("correct password must succeed while a failure is parked");
     assert!(
-        elapsed < Duration::from_millis(900),
-        "correct login must take the fast path, took {elapsed:?}"
+        !wrong_done.load(std::sync::atomic::Ordering::SeqCst),
+        "correct login returned only after the parked wrong attempt completed \
+         (reserve-before-auth regression)"
     );
+    // The parked attempt still completes as a failure (anti-hang).
+    let still_failed = tokio::time::timeout(Duration::from_secs(30), parked)
+        .await
+        .expect("parked wrong attempt never completed (anti-hang 30s)")
+        .expect("parked wrong attempt task panicked");
+    assert!(still_failed, "parked wrong attempt must fail auth");
 }
 
 #[tokio::test]

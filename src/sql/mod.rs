@@ -107,10 +107,11 @@ pub use catalog::{arm_snapshot_pause_for, release_snapshot_pause, snapshot_pause
 pub use catalog::{SymSnapshot, TableHandle};
 #[cfg(any(test, feature = "fault-inject"))]
 pub use exec::{
-    arm_delete_pause_for, arm_update_pause_for, bars_fastpath_hits, batch_fault_checkpoint_disarm,
-    delete_fault_checkpoint_disarm, delete_pause_reached, release_delete_pause,
-    release_update_pause, reset_bars_fastpath_hits, set_bars_fastpath_enabled, set_batch_fault,
-    set_delete_fault, set_update_fault, update_fault_checkpoint_disarm, update_pause_reached,
+    arm_delete_pause_for, arm_query_pause_for_token, arm_update_pause_for, bars_fastpath_hits,
+    batch_fault_checkpoint_disarm, delete_fault_checkpoint_disarm, delete_pause_reached,
+    query_pause_reached, release_delete_pause, release_query_pause, release_update_pause,
+    reset_bars_fastpath_hits, set_bars_fastpath_enabled, set_batch_fault, set_delete_fault,
+    set_update_fault, update_fault_checkpoint_disarm, update_pause_reached,
 };
 pub use exec::{
     BATCH_FAULT_AFTER_LOG, BATCH_FAULT_BEFORE_LOG, DELETE_FAULT_AFTER_FLIPS,
