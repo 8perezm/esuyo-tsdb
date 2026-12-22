@@ -2756,9 +2756,10 @@ fn map_engine_error(e: &EngineError) -> ErrorInfo {
         EngineError::PartitionClosed(_) => "55000",
         EngineError::SchemaMismatch(_) => "55000",
         EngineError::TierUnavailable(_) => "58030",
-        // A newline/CR in a SYMBOL/VARCHAR/TEXT value is rejected by the
-        // line-based symbol dictionary: that is bad input data, not an
-        // engine fault. Only the dictionary-capacity case is internal.
+        // A NUL byte in a SYMBOL/VARCHAR/TEXT value is rejected by the
+        // symbol dictionary (the PostgreSQL character-type rule): that
+        // is bad input data, not an engine fault. Only the
+        // dictionary-capacity case is internal.
         EngineError::InvalidSymbol(msg) if msg.contains("dictionary exceeds") => "XX000",
         EngineError::InvalidSymbol(_) => "22023",
         // PostgreSQL's errcode_for_file_access() maps both ENOSPC
@@ -12045,10 +12046,11 @@ mod tests {
             ))),
             "XX000"
         );
-        // A newline in a text/symbol value is a data error (22023), not an
+        // A NUL byte in a text/symbol value is a data error (22023), not an
         // internal fault; dictionary exhaustion stays internal (XX000).
+        // (Newlines/CRs are storable since disk format v5, issue #214.)
         assert_eq!(
-            code_of(&EngineError::InvalidSymbol("line1\nline2".to_string())),
+            code_of(&EngineError::InvalidSymbol("bad\0value".to_string())),
             "22023"
         );
         assert_eq!(

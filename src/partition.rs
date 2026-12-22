@@ -1757,8 +1757,9 @@ pub(crate) fn dictionary_strings(partition_root: &Path) -> Vec<String> {
     partition_root
         .parent()
         .and_then(|date_dir| date_dir.parent())
-        .and_then(|data_root| fs::read_to_string(data_root.join("sym")).ok())
-        .map(|text| text.lines().map(|l| l.to_string()).collect())
+        .and_then(|data_root| fs::read(data_root.join("sym")).ok())
+        .and_then(|bytes| crate::symbol::parse_sym_bytes(&bytes).ok())
+        .map(|parsed| parsed.symbols)
         .unwrap_or_default()
 }
 
@@ -4498,6 +4499,49 @@ fn parted_and_coverage_issues(
     }
 }
 
+/// Audit a v2 (length-prefixed) dictionary file: a torn final entry
+/// (incomplete length or payload) is an issue the writer open truncates;
+/// duplicate entries can never be produced by interning.
+fn sym_dictionary_audit_v2(bytes: &[u8]) -> (Option<usize>, Vec<String>) {
+    let parsed = match crate::symbol::parse_sym_bytes(bytes) {
+        Ok(p) => p,
+        Err(e) => {
+            return (
+                None,
+                vec![format!(
+                    "symbol dictionary `sym` is corrupt in the v2 format: {e}"
+                )],
+            )
+        }
+    };
+    let mut issues = Vec::new();
+    if parsed.complete_len < bytes.len() {
+        issues.push(
+            "symbol dictionary `sym` has a torn final entry \
+             (incomplete length or payload; the server truncates it on open)"
+                .to_string(),
+        );
+    }
+    let mut seen = std::collections::HashSet::new();
+    let mut dups = 0usize;
+    let mut first_dup: Option<&str> = None;
+    for symbol in &parsed.symbols {
+        if !seen.insert(symbol.as_str()) {
+            dups += 1;
+            if first_dup.is_none() {
+                first_dup = Some(symbol.as_str());
+            }
+        }
+    }
+    if dups > 0 {
+        issues.push(format!(
+            "symbol dictionary `sym` contains {dups} duplicate entries (first: {first_dup:?}); \
+             interning can never produce duplicates"
+        ));
+    }
+    (Some(parsed.symbols.len()), issues)
+}
+
 /// Read `<root>/sym` once: returns (dictionary length, issues). A
 /// missing file yields `(None, [])` — per-partition coverage flags it
 /// only when a column actually uses ids (an absent dictionary beside
@@ -4509,6 +4553,9 @@ pub(crate) fn sym_dictionary_audit(root: &Path) -> (Option<usize>, Vec<String>) 
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return (None, Vec::new()),
         Err(e) => return (None, vec![format!("symbol dictionary unreadable: {e}")]),
     };
+    if crate::symbol::sym_is_new_format(&bytes) {
+        return sym_dictionary_audit_v2(&bytes);
+    }
     let text = match std::str::from_utf8(&bytes) {
         Ok(t) => t,
         Err(_) => {
@@ -4561,6 +4608,11 @@ pub(crate) fn sym_dictionary_audit(root: &Path) -> (Option<usize>, Vec<String>) 
 /// for the issue-producing variant).
 pub(crate) fn sym_dictionary_len(root: &Path) -> Option<usize> {
     let bytes = fs::read(root.join("sym")).ok()?;
+    if crate::symbol::sym_is_new_format(&bytes) {
+        return crate::symbol::parse_sym_bytes(&bytes)
+            .ok()
+            .map(|p| p.symbols.len());
+    }
     let text = std::str::from_utf8(&bytes).ok()?;
     Some(text.lines().count())
 }

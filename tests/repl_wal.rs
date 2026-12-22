@@ -488,6 +488,181 @@ fn wal_retention_bounds_growth_with_dead_follower() {
     );
 }
 
+/// Issue #213 regression (retention clamp): with small segments and a
+/// byte-retention cap, retention must never delete WAL at or above
+/// *persisted* `applied_seq + 1` — the startup tx scan resumes there,
+/// and the persisted value lags the in-memory applied seq by a whole
+/// checkpoint window on a pure-insert workload. Deterministic form:
+/// advance the in-memory applied seq without persisting, pin an open
+/// transaction in the middle, sweep retention, then check that a
+/// reopened state (persisted floor read back from `.repl_state`)
+/// still finds the head of the retained WAL at or below its scan
+/// start, that the blocked (open-tx begin) record survives, and that
+/// retention still actually deleted old segments (bounded WAL).
+#[test]
+fn wal_retention_never_deletes_past_persisted_applied_213() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path().to_path_buf();
+    let rcfg = ReplConfig {
+        wal_segment_bytes: 1024,
+        wal_retain_bytes: 2048,
+        wal_retain_segments: 0,
+        initial_role: Some(Role::Leader),
+        ..Default::default()
+    };
+    let state = ReplState::new(root.clone(), rcfg.clone()).expect("repl state");
+    state.set_role(Role::Leader).expect("leader");
+    let wal = Arc::new(Wal::open(root.join("wal"), cfg(1024, WalSync::Batch)).expect("wal"));
+    state.attach_wal(Arc::clone(&wal));
+    let mut last = 0u64;
+    for i in 0..400u64 {
+        last = wal.append(append_kind(i), 1).expect("append").seq;
+    }
+    // In-memory applied races ahead; persisted stays at the
+    // set_role checkpoint (0) until retention refreshes it.
+    state.set_applied(last).expect("set applied");
+    assert_eq!(
+        state.persisted_applied_seq(),
+        0,
+        "precondition: persisted applied must lag in-memory applied"
+    );
+    // An open transaction whose begin sits mid-log: its segment must
+    // survive retention too (blocked-before clamp).
+    let blocked = last / 2;
+    state.set_blocked_before(blocked);
+    let pre_bytes = esuyo_tsdb::ops::wal_bytes_in(&root.join("wal"));
+    state.apply_retention().expect("retention");
+    assert!(
+        wal.read_at(blocked).expect("read blocked").is_some(),
+        "open-tx begin record at seq {blocked} was compacted away"
+    );
+    let persisted = state.persisted_applied_seq();
+    assert!(
+        wal.first_seq() <= persisted + 1,
+        "retention deleted past the persisted floor: first={} persisted={persisted}",
+        wal.first_seq()
+    );
+    // Bounded: retention still deleted everything below the blocked
+    // begin (roughly the older half of the log in this fixture).
+    let bytes = esuyo_tsdb::ops::wal_bytes_in(&root.join("wal"));
+    assert!(
+        bytes * 5 <= pre_bytes * 3,
+        "WAL not bounded after retention: {bytes} bytes of {pre_bytes} (first={})",
+        wal.first_seq()
+    );
+    wal.close().expect("close wal");
+    drop(state);
+    // Restart view: the persisted floor on disk must still cover
+    // the retained head (this is the exact reopen failure in #213).
+    let reopened = ReplState::new(root.clone(), rcfg).expect("reopen state");
+    let wal2 = Wal::open(root.join("wal"), cfg(1024, WalSync::Batch)).expect("reopen wal");
+    assert!(
+        wal2.first_seq() <= reopened.applied_seq() + 1,
+        "243: startup scan would miss seq {} (first={})",
+        reopened.applied_seq() + 1,
+        wal2.first_seq()
+    );
+    wal2.close().expect("close wal2");
+}
+
+/// Issue #213 regression (startup tolerance): a data dir whose WAL
+/// head was already compacted above the persisted applied seq (the
+/// shape the bug produced in the field) must reopen instead of
+/// failing with "raft startup tx scan missing seq ...". Replay
+/// already adopts the retained head positionally; the tx scan now
+/// does the same. Deterministic: rewind the persisted watermarks in
+/// `.repl_state` and delete the early segments by hand, then reopen
+/// the engine and verify every landed row.
+#[test]
+fn truncated_wal_head_reopens_213() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path().to_path_buf();
+    let rcfg = ReplConfig {
+        wal_segment_bytes: 1024,
+        wal_retain_bytes: 0,
+        wal_retain_segments: 0,
+        initial_role: Some(Role::Leader),
+        ..Default::default()
+    };
+    let state = ReplState::new(root.clone(), rcfg.clone()).expect("repl state");
+    let engine = Arc::new(
+        Engine::open_with_options(
+            &root,
+            EngineOptions {
+                replication: Some(Arc::clone(&state)),
+                ..EngineOptions::default()
+            },
+        )
+        .expect("open engine"),
+    );
+    engine
+        .execute("CREATE TABLE w213 (ts TIMESTAMP, sym SYMBOL, px DOUBLE)")
+        .expect("create");
+    for i in 0..120u64 {
+        engine
+            .execute(&format!(
+                "INSERT INTO w213 VALUES ('2026-12-11 00:{:02}:00','AAPL',{})",
+                i % 60,
+                i
+            ))
+            .expect("insert");
+    }
+    drop(engine);
+    drop(state);
+    // Rewind persisted watermarks to the floor, as a lazily
+    // checkpointed dir looks after a hard stop mid-workload.
+    let state_path = root.join(".repl_state");
+    let text = std::fs::read_to_string(&state_path).expect("read repl_state");
+    let mut out = String::new();
+    for line in text.lines() {
+        if let Some((k, _)) = line.split_once('=') {
+            if matches!(k.trim(), "applied_seq" | "synced_seq" | "seal_synced_seq") {
+                out.push_str(&format!("{}=1\n", k.trim()));
+                continue;
+            }
+        }
+        out.push_str(line);
+        out.push('\n');
+    }
+    std::fs::write(&state_path, out).expect("rewrite repl_state");
+    // Delete all but the last two WAL segments (the #213 head shape).
+    let wal_dir = root.join("wal");
+    let mut segs: Vec<_> = std::fs::read_dir(&wal_dir)
+        .expect("read wal dir")
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.extension().is_some_and(|x| x == "seg"))
+        .collect();
+    segs.sort();
+    assert!(
+        segs.len() > 4,
+        "precondition: many segments, got {}",
+        segs.len()
+    );
+    for p in &segs[..segs.len() - 2] {
+        std::fs::remove_file(p).expect("delete segment");
+    }
+    // Reopen must succeed (pre-fix: LogGap from the startup tx scan).
+    let state2 = ReplState::new(root.clone(), rcfg).expect("reopen state");
+    let engine2 = Engine::open_with_options(
+        &root,
+        EngineOptions {
+            replication: Some(Arc::clone(&state2)),
+            ..EngineOptions::default()
+        },
+    )
+    .expect("reopen engine over truncated WAL head");
+    match engine2.execute("SELECT COUNT(*) FROM w213") {
+        Ok(esuyo_tsdb::QueryResult::Rows(rs)) => match rs.rows().first().and_then(|r| r.first()) {
+            Some(esuyo_tsdb::Value::Long(n)) => {
+                assert_eq!(*n, 120, "all landed rows must survive head adoption")
+            }
+            other => panic!("unexpected count value {other:?}"),
+        },
+        other => panic!("unexpected count result {other:?}"),
+    }
+}
+
 /// Review N3: a background standby prefill must be joined and its temp
 /// file removed on close. Repeated open/append/close cycles must not
 /// accumulate detached threads or `.wal-new-standby-*.tmp` orphans.

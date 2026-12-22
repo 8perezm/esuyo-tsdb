@@ -81,7 +81,7 @@ pub enum Error {
     )]
     PartitionClosed(Date),
 
-    /// A symbol contained a newline (or the dictionary grew past `u32` indexes).
+    /// A symbol contained a NUL byte (or the dictionary grew past `u32` indexes).
     #[error("invalid symbol: {0:?}")]
     InvalidSymbol(String),
 

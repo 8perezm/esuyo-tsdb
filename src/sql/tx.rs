@@ -2509,11 +2509,29 @@ impl crate::Engine {
         if from > last {
             return Ok(());
         }
-        if from < wal.first_seq() {
-            return Err(Error::LogGap(format!(
-                "raft startup tx scan missing seq {from} (first={}, last={last})",
+        // #213: the retained WAL may start above `from` when an
+        // older binary (or a Raft purge / snapshot base) compacted
+        // past the lazily-persisted `applied_seq`. `replay_wal`
+        // already adopts the retained head in exactly this shape
+        // (`first > applied + 1` -> `applied = first - 1`, because
+        // replay is positional/idempotent against the column
+        // files); refusing to open here stranded such a data dir
+        // forever even though every record below `first` had
+        // already landed on disk. Adopt the same head: scan from
+        // the first retained seq. Records still needed for
+        // open-tx cleanup cannot be below `first` under correct
+        // retention — the blocked-before clamp (earliest open tx
+        // seq) keeps the segment carrying every open tx's begin —
+        // and a torn mid-range hole still fails below on the
+        // visited-count check.
+        let scan_from = from.max(wal.first_seq());
+        if scan_from > from {
+            eprintln!(
+                "[repl] startup tx scan: WAL head truncated above persisted applied_seq {} \
+                 (first={}, last={last}); adopting retained head at seq {scan_from}",
+                from.saturating_sub(1),
                 wal.first_seq()
-            )));
+            );
         }
         // txid → scan state (table, touched dates, in-place first-touch starts)
         let mut open: HashMap<u64, WalScanOpenTx> = HashMap::new();
@@ -2528,7 +2546,7 @@ impl crate::Engine {
         // same cost `scan_membership` was batched for). The visitor
         // only folds scan state, so holding the WAL lock for the
         // visit is safe; all file surgery below runs after the scan.
-        wal.for_each_in_range(from, last, |record| {
+        wal.for_each_in_range(scan_from, last, |record| {
             visited += 1;
             let mut kinds: Vec<&crate::repl::record::RecordKind> = Vec::new();
             match &record.kind {
@@ -2601,10 +2619,10 @@ impl crate::Engine {
                 }
             }
         })?;
-        if visited != last - from + 1 {
+        if visited != last - scan_from + 1 {
             return Err(Error::LogGap(format!(
                 "raft startup tx scan missing seq {} (first={}, last={last})",
-                from + visited,
+                scan_from + visited,
                 wal.first_seq()
             )));
         }

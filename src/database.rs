@@ -4,7 +4,7 @@
 //! On-disk layout:
 //!
 //! ```text
-//! <root>/sym                          shared symbol dictionary (one symbol per line)
+//! <root>/sym                          shared symbol dictionary (length-prefixed entries, disk format v5)
 //! <root>/<YYYY.MM.DD>/<table>/.schema schema: one `name:type` per line
 //! <root>/<YYYY.MM.DD>/<table>/<col>   flat fixed-width little-endian column file
 //! <root>/<YYYY.MM.DD>/<table>/.closed present iff the partition is sealed

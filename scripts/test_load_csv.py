@@ -73,7 +73,8 @@ def write_fixtures() -> None:
         "2026-12-11 10:03:00,AAPL,4.5\n"
         "2026-12-11 10:04:00,AAPL,5.5\n"
         "2026-12-11 10:05:00,AAPL,not-a-number\n", encoding="utf-8")
-    (FIXTURES / "bad_newline.csv").write_text(
+    # Good file (issue #214): a quoted embedded newline is stored verbatim.
+    (FIXTURES / "multiline.csv").write_text(
         'ts,sym,note\n2026-12-11 10:00:00,AAPL,"a\nb"\n', encoding="utf-8")
     (FIXTURES / "bad_precision.csv").write_text(
         "ts,sym,px\n2026-12-11 10:00:00.1234567,AAPL,1.5\n", encoding="utf-8")
@@ -172,7 +173,7 @@ class ServerTests(unittest.TestCase):
         import psycopg
         with psycopg.connect(cls.dsn, autocommit=True) as conn, conn.cursor() as cur:
             for t in ("t_messy", "t_quotes", "t_epoch", "t_doc_trades",
-                      "t_doc_quotes", *(f"t_bad_{i}" for i in range(10))):
+                      "t_doc_quotes", "t_multiline", *(f"t_bad_{i}" for i in range(10))):
                 cur.execute(f'DROP TABLE IF EXISTS "{t}"')
 
     def run_loader(self, *args):
@@ -228,6 +229,13 @@ class ServerTests(unittest.TestCase):
                 "ts": "TIMESTAMP", "sym": "SYMBOL", "qty": "BIGINT"},
                 extra=("--epoch-unit", "ns"))
 
+    def test_multiline_text_loads(self):
+        # Issue #214: embedded newlines in text columns load byte-identically.
+        import psycopg
+        with psycopg.connect(self.dsn, autocommit=True) as conn, conn.cursor() as cur:
+            self.check_fixture(cur, "multiline.csv", "t_multiline", {
+                "ts": "TIMESTAMP", "sym": "SYMBOL", "note": "TEXT"})
+
     def test_bad_rows_load_nothing(self):
         import psycopg
         cases = [
@@ -236,7 +244,6 @@ class ServerTests(unittest.TestCase):
             ("bad_tz.csv", ("ts", "TIMESTAMP"), None),
             ("bad_ragged.csv", ("ts", "TIMESTAMP"), None),
             ("bad_sentinel.csv", ("ts", "TIMESTAMP"), None),
-            ("bad_newline.csv", ("ts", "TIMESTAMP"), None),
         ]
         with psycopg.connect(self.dsn, autocommit=True) as conn, conn.cursor() as cur:
             for i, (fixture, _, _) in enumerate(cases):

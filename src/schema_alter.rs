@@ -337,7 +337,7 @@ impl<'a> Interner<'a> {
             Interner::Db(db) => db.intern_symbol(symbol),
             Interner::Mem(mem) => mem.intern(symbol),
             Interner::StagedDb { db, state } => {
-                if symbol.contains('\n') || symbol.contains('\r') {
+                if symbol.contains('\0') {
                     return Err(Error::InvalidSymbol(symbol.to_string()));
                 }
                 if let Some(existing) = db.resolve_symbol(symbol) {
@@ -473,26 +473,77 @@ impl<'a> Interner<'a> {
     }
 }
 
-/// Parse an `.alter-symbols` marker (`base=<n>` line, then one
-/// symbol per line). A missing file parses as `None`.
+/// Parse an `.alter-symbols` marker. Current form: a `base=<n> v2`
+/// header line followed by length-prefixed entries (`u32` LE byte
+/// length + raw bytes, the same encoding as the v2 dictionary file),
+/// so staged symbols may contain newlines (issue #214). The legacy
+/// form (`base=<n>` line, then one symbol per line) is still read.
+/// A missing file parses as `None`.
 fn read_alter_symbols_marker(path: &Path) -> Result<Option<(usize, Vec<String>)>> {
-    let text = match fs::read_to_string(path) {
-        Ok(text) => text,
+    let bytes = match fs::read(path) {
+        Ok(bytes) => bytes,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(Error::Io(e)),
     };
-    let mut lines = text.lines();
-    let first = lines.next().unwrap_or_default();
-    let base: usize = first
-        .strip_prefix("base=")
-        .and_then(|v| v.trim().parse().ok())
-        .ok_or_else(|| {
+    let split = bytes
+        .iter()
+        .position(|&b| b == b'\n')
+        .unwrap_or(bytes.len());
+    let first = String::from_utf8_lossy(&bytes[..split]).into_owned();
+    let (base_text, v2) = match first.strip_prefix("base=") {
+        Some(rest) => {
+            let rest = rest.trim();
+            match rest.strip_suffix(" v2") {
+                Some(digits) => (digits.trim(), true),
+                None => (rest, false),
+            }
+        }
+        None => ("", false),
+    };
+    let base: usize = base_text.parse().map_err(|_| {
+        Error::CorruptLog(format!(
+            "bad staged ALTER symbols marker {}: first line {first:?}",
+            path.display()
+        ))
+    })?;
+    let body = &bytes[split.min(bytes.len())..];
+    let body = body.strip_prefix(b"\n").unwrap_or(body);
+    if !v2 {
+        let text = String::from_utf8(body.to_vec()).map_err(|e| {
             Error::CorruptLog(format!(
-                "bad staged ALTER symbols marker {}: first line {first:?}",
+                "bad staged ALTER symbols marker {}: {e}",
                 path.display()
             ))
         })?;
-    Ok(Some((base, lines.map(str::to_string).collect())))
+        return Ok(Some((base, text.lines().map(str::to_string).collect())));
+    }
+    let mut symbols = Vec::new();
+    let mut offset = 0usize;
+    while offset < body.len() {
+        if body.len() - offset < 4 {
+            return Err(Error::CorruptLog(format!(
+                "bad staged ALTER symbols marker {}: torn entry length",
+                path.display()
+            )));
+        }
+        let len = u32::from_le_bytes(body[offset..offset + 4].try_into().unwrap()) as usize;
+        offset += 4;
+        if len > body.len() - offset {
+            return Err(Error::CorruptLog(format!(
+                "bad staged ALTER symbols marker {}: torn entry payload",
+                path.display()
+            )));
+        }
+        let symbol = std::str::from_utf8(&body[offset..offset + len]).map_err(|e| {
+            Error::CorruptLog(format!(
+                "bad staged ALTER symbols marker {}: {e}",
+                path.display()
+            ))
+        })?;
+        symbols.push(symbol.to_string());
+        offset += len;
+    }
+    Ok(Some((base, symbols)))
 }
 
 /// Write the ctx's staged pending list as `<dir>/.alter-symbols`
@@ -501,13 +552,16 @@ fn write_alter_symbols_marker(dir: &Path, interner: &Interner) -> Result<()> {
     let Some((base, pending)) = interner.staged_snapshot() else {
         return Ok(());
     };
-    let mut text = format!("base={base}\n");
+    let mut bytes = format!("base={base} v2\n").into_bytes();
     for symbol in &pending {
-        text.push_str(symbol);
-        text.push('\n');
+        let len = u32::try_from(symbol.len()).map_err(|_| {
+            Error::InvalidSymbol("symbol dictionary exceeds u32 indexes".to_string())
+        })?;
+        bytes.extend_from_slice(&len.to_le_bytes());
+        bytes.extend_from_slice(symbol.as_bytes());
     }
     let mut f = File::create(dir.join(ALTER_SYMBOLS_FILE))?;
-    f.write_all(text.as_bytes())?;
+    f.write_all(&bytes)?;
     f.sync_all()?;
     Ok(())
 }
@@ -6947,13 +7001,15 @@ mod staged_symbol_tests {
         assert_eq!(staged.intern("NEW2").expect("staged"), 2);
         assert_eq!(staged.intern("NEW1").expect("dedup"), 1);
         assert_eq!(staged.intern("AAPL").expect("live resolve"), 0);
-        assert!(staged.intern("BAD\nSYM").is_err(), "newline rejected");
+        assert!(staged.intern("BAD\0SYM").is_err(), "NUL rejected");
         // Nothing reached the live dictionary or its file.
         assert_eq!(db.symbols(), ["AAPL"], "live dict untouched by staging");
         db.flush().expect("flush");
         assert_eq!(
-            fs::read_to_string(dir.path().join("sym")).expect("read sym"),
-            "AAPL\n",
+            crate::symbol::parse_sym_bytes(&fs::read(dir.path().join("sym")).expect("read sym"))
+                .expect("parse sym")
+                .symbols,
+            vec!["AAPL".to_string()],
             "sym file untouched by staging"
         );
 
@@ -7135,8 +7191,13 @@ mod staged_symbol_tests {
             }
             other => panic!("unexpected result: {other:?}"),
         }
-        let sym = fs::read_to_string(root.join("sym")).expect("read sym");
-        assert!(sym.contains("SADEF\n"), "standalone interns live: {sym:?}");
+        let sym = crate::symbol::parse_sym_bytes(&fs::read(root.join("sym")).expect("read sym"))
+            .expect("parse sym")
+            .symbols;
+        assert!(
+            sym.iter().any(|s| s == "SADEF"),
+            "standalone interns live: {sym:?}"
+        );
     }
 
     /// The staged flush must be durable in the `sym` FILE, not only
@@ -7156,8 +7217,10 @@ mod staged_symbol_tests {
         // No db.flush() here: flush_staged itself must have pushed
         // the buffered append to the OS (and fsynced it).
         assert_eq!(
-            fs::read_to_string(dir.path().join("sym")).expect("read sym"),
-            "A\nNEW1\n",
+            crate::symbol::parse_sym_bytes(&fs::read(dir.path().join("sym")).expect("read sym"))
+                .expect("parse sym")
+                .symbols,
+            vec!["A".to_string(), "NEW1".to_string()],
             "staged flush must leave the sym file durable"
         );
     }
@@ -7202,8 +7265,13 @@ mod staged_symbol_tests {
             db.resolve_symbol("HEALED"),
             Some(u32::try_from(base).unwrap())
         );
-        let sym = fs::read_to_string(root.join("sym")).expect("read sym");
-        assert!(sym.contains("HEALED\n"), "healed symbol durable: {sym:?}");
+        let sym = crate::symbol::parse_sym_bytes(&fs::read(root.join("sym")).expect("read sym"))
+            .expect("parse sym")
+            .symbols;
+        assert!(
+            sym.iter().any(|s| s == "HEALED"),
+            "healed symbol durable: {sym:?}"
+        );
         // Idempotent: a second heal resolves to the same id.
         flush_live_generation_alter_symbols(&engine, "t").expect("heal again");
         assert_eq!(
@@ -7267,9 +7335,11 @@ mod staged_symbol_tests {
             db.resolve_symbol("MARKER_B"),
             Some(u32::try_from(base + 1).unwrap())
         );
-        let sym = fs::read_to_string(root.join("sym")).expect("read sym");
+        let sym = crate::symbol::parse_sym_bytes(&fs::read(root.join("sym")).expect("read sym"))
+            .expect("parse sym")
+            .symbols;
         assert!(
-            sym.contains("MARKER_A\nMARKER_B\n"),
+            sym.windows(2).any(|w| w == ["MARKER_A", "MARKER_B"]),
             "both durable: {sym:?}"
         );
         // 100 further successive marker pairs (bases base+2+2k and
