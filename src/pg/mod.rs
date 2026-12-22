@@ -3605,6 +3605,7 @@ fn encode_field(
     }
 }
 
+#[allow(dead_code)] // reference form used by the in-file encoder tests
 fn row_stream(
     rs: ResultSet,
     fields: Vec<FieldInfo>,
@@ -3646,6 +3647,18 @@ struct RowBatchStream {
     /// carried by value (Copy) so parallel encoding never reads the
     /// pool thread's `SESSION_INTERVAL_STYLE` TLS.
     interval_style: crate::sql::tz::IntervalStyle,
+    /// Live session for suspended portals (#267): PostgreSQL
+    /// re-reads `intervalstyle` at each Execute/fetch of a portal,
+    /// so rows not yet delivered when the style changes render in
+    /// the style current at the later fetch. `None` (tests,
+    /// embedded callers) freezes the captured style as before.
+    live_session: Option<Arc<std::sync::Mutex<SessionState>>>,
+    /// Row index of the first row in the buffered `batch`, and the
+    /// style that batch was encoded with. Both let `poll_next`
+    /// discard an undelivered batch tail encoded under a superseded
+    /// style and re-encode it from `batch_start + batch_pos`.
+    batch_start: usize,
+    batch_style: crate::sql::tz::IntervalStyle,
 }
 
 impl RowBatchStream {
@@ -3669,7 +3682,17 @@ impl RowBatchStream {
             digits,
             zone,
             interval_style,
+            live_session: None,
+            batch_start: 0,
+            batch_style: interval_style,
         }
+    }
+
+    /// Attach the live session so a suspended portal re-reads
+    /// `intervalstyle` per fetch (#267, matching PostgreSQL).
+    fn with_live_session(mut self, session: Arc<std::sync::Mutex<SessionState>>) -> Self {
+        self.live_session = Some(session);
+        self
     }
 
     /// Encode the next batch (`idx..idx+n`) and buffer it.
@@ -3681,6 +3704,14 @@ impl RowBatchStream {
         let total = rs.row_count();
         debug_assert!(self.idx < total);
         let end = (self.idx + ROW_BATCH_ROWS).min(total);
+        // Suspended portal (#267): re-read the style for every new
+        // batch so a fetch after an intervening SET renders in the
+        // style current at that Execute, as PostgreSQL does.
+        if let Some(sess) = &self.live_session {
+            self.interval_style = resolve_session_interval_style(sess);
+        }
+        self.batch_start = self.idx;
+        self.batch_style = self.interval_style;
         let fields = &self.fields;
         let hint = self.hint;
         let digits = self.digits;
@@ -3717,6 +3748,22 @@ impl futures::Stream for RowBatchStream {
     ) -> std::task::Poll<Option<Self::Item>> {
         loop {
             if self.batch_pos < self.batch.len() {
+                // Suspended portal (#267): if the session style
+                // changed since this batch was encoded (an
+                // intervening SET between Executes), discard the
+                // undelivered tail and re-encode it in the current
+                // style. Rows already delivered keep the old style,
+                // exactly as PostgreSQL renders a portal fetch.
+                if let Some(sess) = &self.live_session {
+                    let current = resolve_session_interval_style(sess);
+                    if current != self.batch_style {
+                        self.idx = self.batch_start + self.batch_pos;
+                        self.batch.clear();
+                        self.batch_pos = 0;
+                        self.interval_style = current;
+                        continue;
+                    }
+                }
                 let pos = self.batch_pos;
                 let data = std::mem::take(&mut self.batch[pos]);
                 self.batch_pos += 1;
@@ -3998,10 +4045,18 @@ fn query_response(
     digits: usize,
     zone: crate::sql::tz::Zone,
     interval_style: crate::sql::tz::IntervalStyle,
+    live_session: Option<Arc<std::sync::Mutex<SessionState>>>,
 ) -> Response {
     let fields = fields_from_result_set(&rs, format);
     let schema = Arc::new(fields.clone());
-    let mut resp = QueryResponse::new(schema, row_stream(rs, fields, digits, zone, interval_style));
+    let stream = match live_session {
+        // Suspended portals re-read intervalstyle per fetch (#267).
+        Some(sess) => {
+            RowBatchStream::new(rs, fields, digits, zone, interval_style).with_live_session(sess)
+        }
+        None => RowBatchStream::new(rs, fields, digits, zone, interval_style),
+    };
+    let mut resp = QueryResponse::new(schema, stream);
     resp.set_command_tag("SELECT");
     Response::Query(resp)
 }
@@ -4946,9 +5001,13 @@ fn resolve_session_zone_name(session: &Arc<std::sync::Mutex<SessionState>>) -> S
 fn resolve_session_interval_style(
     session: &Arc<std::sync::Mutex<SessionState>>,
 ) -> crate::sql::tz::IntervalStyle {
-    let raw = lock_session(session).params.get("intervalstyle").cloned();
-    raw.as_deref()
-        .and_then(crate::sql::tz::IntervalStyle::parse)
+    // Borrowed (no clone): suspended-portal streams re-resolve this
+    // per poll (#267), so it must stay allocation-free.
+    let guard = lock_session(session);
+    guard
+        .params
+        .get("intervalstyle")
+        .and_then(|s| crate::sql::tz::IntervalStyle::parse(s))
         .unwrap_or(crate::sql::tz::IntervalStyle::Postgres)
 }
 
@@ -5978,7 +6037,14 @@ where
     );
     let digits = resolve_timestamp_precision(session);
     let stream = select_out::start_select_stream(
-        scanner, fields, arming, permit, metrics, digits, scanner_iv,
+        scanner,
+        fields,
+        arming,
+        permit,
+        metrics,
+        digits,
+        scanner_iv,
+        Some(session.clone()),
     );
     let mut resp = QueryResponse::new(schema, stream);
     resp.set_command_tag("SELECT");
@@ -7928,13 +7994,26 @@ where
             let digits = resolve_timestamp_precision(&session);
             let _style_guard = enter_session_interval_style(&session);
             let Some(tag) = returning_command_tag(sql) else {
-                return query_response(rs, result_format, digits, session_zone, session_iv_style);
+                return query_response(
+                    rs,
+                    result_format,
+                    digits,
+                    session_zone,
+                    session_iv_style,
+                    Some(session.clone()),
+                );
             };
             if tag.starts_with("INSERT") && tx_status == TransactionStatus::Transaction {
                 lock_session(&session).wrote_in_tx = true;
             }
-            let mut resp =
-                query_response(rs, result_format, digits, session_zone, session_iv_style);
+            let mut resp = query_response(
+                rs,
+                result_format,
+                digits,
+                session_zone,
+                session_iv_style,
+                Some(session.clone()),
+            );
             if let Response::Query(q) = &mut resp {
                 // pgwire appends the DataRow count when it renders the
                 // CommandComplete, so `tag` is the bare prefix only.
@@ -8502,6 +8581,7 @@ where
             sink_metrics,
             digits,
             resolve_session_zone_name(session),
+            scanner_iv,
         );
         while let Some(item) = stream.next().await {
             match item {
@@ -8552,7 +8632,14 @@ where
                 let encoded = {
                     let _zone_guard = crate::sql::tz::enter_zone(&zone_name);
                     let _style_guard = enter_session_interval_style(session);
-                    copy::encode_copy_out_rs_precision(&spec, &defs, &rs, Some(&token), digits)
+                    copy::encode_copy_out_rs_precision(
+                        &spec,
+                        &defs,
+                        &rs,
+                        Some(&token),
+                        digits,
+                        resolve_session_interval_style(session),
+                    )
                 };
                 match encoded {
                     Ok(chunks) => {
@@ -8981,6 +9068,7 @@ where
             metrics,
             resolve_timestamp_precision(&session),
             resolve_session_zone_name(&session),
+            scanner_iv,
         );
         let first = stream.next().await;
         let empty_header = first.as_ref().and_then(|item| match item {
@@ -9039,6 +9127,7 @@ where
                     &rs,
                     Some(&arming.token),
                     resolve_timestamp_precision(&session),
+                    resolve_session_interval_style(&session),
                 )
             };
             match encoded {

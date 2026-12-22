@@ -3170,17 +3170,26 @@ pub(crate) fn encode_copy_out(
 /// (numbers, timestamps, bools). `None` is a NULL cell.
 #[allow(dead_code)] // reference form used by the byte-equality tests
 fn cell_text_rs<'a>(col: &'a crate::ResultColumn, i: usize) -> Option<std::borrow::Cow<'a, str>> {
-    cell_text_rs_precision(col, i, 6)
+    cell_text_rs_precision(col, i, 6, crate::sql::tz::current_interval_style())
 }
 
 /// `cell_text_rs` with an explicit TIMESTAMP precision. 9 digits is
 /// opt-in (`SET esuyo_timestamp_precision = 9`) so tick data can be
 /// exported without loss; the default 6 matches PostgreSQL drivers.
+/// `interval_style` is carried by value (#267): the streaming COPY
+/// producer thread does not hold the session context, so INTERVAL
+/// cells must never read the TLS style via `Value::to_text`.
 fn cell_text_rs_precision<'a>(
     col: &'a crate::ResultColumn,
     i: usize,
     digits: usize,
+    interval_style: crate::sql::tz::IntervalStyle,
 ) -> Option<std::borrow::Cow<'a, str>> {
+    if let crate::ResultColumn::Interval(v) = col {
+        return v.get(i).copied().flatten().map(|iv| {
+            std::borrow::Cow::Owned(crate::sql::tz::format_interval_pg_with(iv, interval_style))
+        });
+    }
     // Real cells render from the `f32` (shortest round-trip), not the
     // widened f64 expansion the Value route would produce.
     if let crate::ResultColumn::Real(v) = col {
@@ -3198,7 +3207,15 @@ fn cell_text_rs_precision<'a>(
     match col.as_text_at(i) {
         Some(Some(s)) => Some(std::borrow::Cow::Borrowed(s)),
         Some(None) => None,
-        None => column_value(col, i).to_text().map(std::borrow::Cow::Owned),
+        None => match column_value(col, i) {
+            // Defensive: the dedicated Interval column arm above is the
+            // only producer today, but a Value::Interval reaching this
+            // fallback must still render in the carried style (#267).
+            Value::Interval(iv) => Some(std::borrow::Cow::Owned(
+                crate::sql::tz::format_interval_pg_with(iv, interval_style),
+            )),
+            v => v.to_text().map(std::borrow::Cow::Owned),
+        },
     }
 }
 
@@ -3290,7 +3307,14 @@ fn encode_field_binary_rs(out: &mut Vec<u8>, def: &ColumnDef, col: &crate::Resul
 
 #[allow(dead_code)] // reference form used by the byte-equality tests
 fn encode_csv_row_rs(spec: &CopySpec, rs: &crate::ResultSet, row_idx: usize, out: &mut String) {
-    encode_csv_row_rs_precision(spec, rs, row_idx, out, 6);
+    encode_csv_row_rs_precision(
+        spec,
+        rs,
+        row_idx,
+        out,
+        6,
+        crate::sql::tz::current_interval_style(),
+    );
 }
 
 /// Write one CSV field exactly as PostgreSQL 18.7 does (oracle-probed):
@@ -3341,13 +3365,14 @@ fn encode_csv_row_rs_precision(
     row_idx: usize,
     out: &mut String,
     digits: usize,
+    interval_style: crate::sql::tz::IntervalStyle,
 ) {
     let delim = spec.delimiter.chars().next().unwrap_or(',');
     for (i, col) in rs.columns.iter().enumerate() {
         if i > 0 {
             out.push(delim);
         }
-        match cell_text_rs_precision(col, row_idx, digits) {
+        match cell_text_rs_precision(col, row_idx, digits, interval_style) {
             None => out.push_str(&spec.null_str),
             Some(text) => encode_csv_field(spec, &text, delim, out),
         }
@@ -3365,7 +3390,14 @@ pub(crate) fn encode_copy_out_rs(
     rs: &crate::ResultSet,
     cancel: Option<&crate::CancelToken>,
 ) -> Result<Vec<Vec<u8>>, crate::Error> {
-    encode_copy_out_rs_precision(spec, defs, rs, cancel, 6)
+    encode_copy_out_rs_precision(
+        spec,
+        defs,
+        rs,
+        cancel,
+        6,
+        crate::sql::tz::current_interval_style(),
+    )
 }
 
 /// `fmt::Write` sink that appends straight into a byte buffer. Lets the
@@ -3425,6 +3457,7 @@ fn write_text_cell_bytes(
     col: &crate::ResultColumn,
     i: usize,
     digits: usize,
+    interval_style: crate::sql::tz::IntervalStyle,
 ) {
     use crate::ResultColumn as RC;
     use std::fmt::Write as _;
@@ -3479,7 +3512,7 @@ fn write_text_cell_bytes(
         // Rare kinds (NUMERIC/UUID) keep the original allocating route;
         // they are formatted identically and never appear in the hot
         // bulk-export shapes.
-        _ => match cell_text_rs_precision(col, i, digits) {
+        _ => match cell_text_rs_precision(col, i, digits, interval_style) {
             Some(text) => {
                 let text: &str = &text;
                 escape_text_bytes(out, text, delim);
@@ -3499,6 +3532,7 @@ fn encode_copy_out_rs_bulk(
     rs: &crate::ResultSet,
     cancel: Option<&crate::CancelToken>,
     digits: usize,
+    interval_style: crate::sql::tz::IntervalStyle,
     prefix: Vec<u8>,
 ) -> Result<Vec<Vec<u8>>, crate::Error> {
     use rayon::prelude::*;
@@ -3539,13 +3573,27 @@ fn encode_copy_out_rs_bulk(
                             if ci > 0 {
                                 push_char_bytes(&mut chunk, delim);
                             }
-                            write_text_cell_bytes(&mut chunk, spec, col, ri, digits);
+                            write_text_cell_bytes(
+                                &mut chunk,
+                                spec,
+                                col,
+                                ri,
+                                digits,
+                                interval_style,
+                            );
                         }
                         chunk.push(b'\n');
                     }
                     CopyFormat::Csv => {
                         let mut line = String::with_capacity(96);
-                        encode_csv_row_rs_precision(spec, rs, ri, &mut line, digits);
+                        encode_csv_row_rs_precision(
+                            spec,
+                            rs,
+                            ri,
+                            &mut line,
+                            digits,
+                            interval_style,
+                        );
                         chunk.extend_from_slice(line.as_bytes());
                     }
                 }
@@ -3570,13 +3618,17 @@ fn encode_copy_out_rs_bulk(
     Ok(chunks)
 }
 
-/// [`encode_copy_out_rs`] with an explicit TIMESTAMP text precision.
+/// [`encode_copy_out_rs`] with an explicit TIMESTAMP text precision
+/// and intervalstyle (#267: style is explicit so no encoder thread —
+/// serial, rayon bulk, or streaming producer — reads TLS session
+/// state for INTERVAL cells; BINARY is style-free 16-byte fields).
 pub(crate) fn encode_copy_out_rs_precision(
     spec: &CopySpec,
     defs: &[ColumnDef],
     rs: &crate::ResultSet,
     cancel: Option<&crate::CancelToken>,
     digits: usize,
+    interval_style: crate::sql::tz::IntervalStyle,
 ) -> Result<Vec<Vec<u8>>, crate::Error> {
     crate::sql::cancel::check_token(cancel)?;
     let nrows = rs.row_count();
@@ -3597,7 +3649,7 @@ pub(crate) fn encode_copy_out_rs_precision(
     // Large finite COPY (e.g. 10M rows) goes through the parallel
     // columnar encoder; small results keep the original serial loop.
     if nrows >= 8192 {
-        return encode_copy_out_rs_bulk(spec, defs, rs, cancel, digits, prefix);
+        return encode_copy_out_rs_bulk(spec, defs, rs, cancel, digits, interval_style, prefix);
     }
     for ri in 0..nrows {
         if ri & 4095 == 0 {
@@ -3625,7 +3677,7 @@ pub(crate) fn encode_copy_out_rs_precision(
                     if i > 0 {
                         line.push(delim);
                     }
-                    match cell_text_rs_precision(col, ri, digits) {
+                    match cell_text_rs_precision(col, ri, digits, interval_style) {
                         None => line.push_str(&spec.null_str),
                         Some(text) => escape_text_value(&mut line, &text, delim),
                     }
@@ -3635,7 +3687,7 @@ pub(crate) fn encode_copy_out_rs_precision(
             }
             CopyFormat::Csv => {
                 let mut line = String::new();
-                encode_csv_row_rs_precision(spec, rs, ri, &mut line, digits);
+                encode_csv_row_rs_precision(spec, rs, ri, &mut line, digits, interval_style);
                 chunk.extend_from_slice(line.as_bytes());
             }
         }
@@ -3678,6 +3730,7 @@ pub(crate) fn copy_out_initial_prefix(spec: &CopySpec, defs: &[ColumnDef]) -> Ve
 /// The per-row match arms are deliberately identical to the
 /// materialised encoder; tests assert byte equality for every format
 /// and column type.
+#[allow(dead_code)] // reference form used by the byte-equality tests
 pub(crate) fn encode_copy_out_stream_chunk(
     spec: &CopySpec,
     defs: &[ColumnDef],
@@ -3685,10 +3738,19 @@ pub(crate) fn encode_copy_out_stream_chunk(
     prefix: &mut Vec<u8>,
     cancel: Option<&crate::CancelToken>,
 ) -> Result<Vec<Vec<u8>>, crate::Error> {
-    encode_copy_out_stream_chunk_precision(spec, defs, rs, prefix, cancel, 6)
+    encode_copy_out_stream_chunk_precision(
+        spec,
+        defs,
+        rs,
+        prefix,
+        cancel,
+        6,
+        crate::sql::tz::current_interval_style(),
+    )
 }
 
-/// [`encode_copy_out_stream_chunk`] with an explicit TIMESTAMP precision.
+/// [`encode_copy_out_stream_chunk`] with an explicit TIMESTAMP
+/// precision and intervalstyle (#267).
 pub(crate) fn encode_copy_out_stream_chunk_precision(
     spec: &CopySpec,
     defs: &[ColumnDef],
@@ -3696,6 +3758,7 @@ pub(crate) fn encode_copy_out_stream_chunk_precision(
     prefix: &mut Vec<u8>,
     cancel: Option<&crate::CancelToken>,
     digits: usize,
+    interval_style: crate::sql::tz::IntervalStyle,
 ) -> Result<Vec<Vec<u8>>, crate::Error> {
     crate::sql::cancel::check_token(cancel)?;
     let nrows = rs.row_count();
@@ -3725,7 +3788,7 @@ pub(crate) fn encode_copy_out_stream_chunk_precision(
                     if i > 0 {
                         line.push(delim);
                     }
-                    match cell_text_rs_precision(col, ri, digits) {
+                    match cell_text_rs_precision(col, ri, digits, interval_style) {
                         None => line.push_str(&spec.null_str),
                         Some(text) => escape_text_value(&mut line, &text, delim),
                     }
@@ -3735,7 +3798,7 @@ pub(crate) fn encode_copy_out_stream_chunk_precision(
             }
             CopyFormat::Csv => {
                 let mut line = String::new();
-                encode_csv_row_rs_precision(spec, rs, ri, &mut line, digits);
+                encode_csv_row_rs_precision(spec, rs, ri, &mut line, digits, interval_style);
                 chunk.extend_from_slice(line.as_bytes());
             }
         }
@@ -5584,7 +5647,15 @@ mod tests {
         };
         let spec = parse_copy_spec("COPY fuzz_t TO STDOUT WITH (FORMAT csv)").unwrap();
         let default = encode_copy_out_rs(&spec, &defs, &rs, None).expect("default encode");
-        let full = encode_copy_out_rs_precision(&spec, &defs, &rs, None, 9).expect("full encode");
+        let full = encode_copy_out_rs_precision(
+            &spec,
+            &defs,
+            &rs,
+            None,
+            9,
+            crate::sql::tz::IntervalStyle::Postgres,
+        )
+        .expect("full encode");
         let default_line = String::from_utf8(default[0].clone()).unwrap();
         let full_line = String::from_utf8(full[0].clone()).unwrap();
         assert!(
@@ -5600,7 +5671,15 @@ mod tests {
         // byte-identical regardless of the text precision setting.
         let spec = parse_copy_spec("COPY fuzz_t TO STDOUT WITH (FORMAT binary)").unwrap();
         let default = encode_copy_out_rs(&spec, &defs, &rs, None).expect("default encode");
-        let full = encode_copy_out_rs_precision(&spec, &defs, &rs, None, 9).expect("full encode");
+        let full = encode_copy_out_rs_precision(
+            &spec,
+            &defs,
+            &rs,
+            None,
+            9,
+            crate::sql::tz::IntervalStyle::Postgres,
+        )
+        .expect("full encode");
         assert_eq!(default, full);
     }
 

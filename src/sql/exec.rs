@@ -3905,6 +3905,11 @@ fn column_data_variant_matches_def(
     values: &ColumnData,
     allow_raw_symbol: bool,
 ) -> bool {
+    if def.is_text_var_column() {
+        // Text-var columns travel as owned strings (issue #226);
+        // raw dictionary indexes are never valid for them.
+        return matches!(values, ColumnData::SymbolStr(_));
+    }
     if def.is_variable_numeric() {
         return matches!(values, ColumnData::NumericVar(_));
     }
@@ -4986,6 +4991,12 @@ fn gather_column(
             positions
                 .iter()
                 .map(|&p| var_decimal_at(offsets, blob, p))
+                .collect(),
+        ),
+        ColumnSlice::TextVar { offsets, blob, .. } => ColumnData::SymbolStr(
+            positions
+                .iter()
+                .map(|&p| text_var_at(offsets, blob, p))
                 .collect(),
         ),
         ColumnSlice::Uuid(v) => ColumnData::Uuid(
@@ -7267,6 +7278,10 @@ pub(crate) fn slice_value_at(
             Some(d) => Value::Numeric(d),
             None => Value::Null,
         },
+        ColumnSlice::TextVar { offsets, blob, .. } => match text_var_at(offsets, blob, idx) {
+            Some(s) => Value::Text(s),
+            None => Value::Null,
+        },
         ColumnSlice::Uuid(v) => match v.get(idx) {
             Some(u) if !u.is_null() => Value::Uuid(*u),
             _ => Value::Null,
@@ -7300,6 +7315,21 @@ fn prev_patch_values(
                     Value::Numeric(Decimal::from_var_blob(rec).map_err(|e| {
                         Error::CorruptColumnFile(format!("UPDATE patch for {:?}: {e}", def.name))
                     })?)
+                };
+                map.insert(row, v);
+            }
+            continue;
+        }
+        if def.is_text_var_column() {
+            for (row, rec) in patch.var_records() {
+                if row as usize >= prev.snapshot_end {
+                    continue;
+                }
+                let v = match crate::types::text_var_decode(rec).map_err(|e| {
+                    Error::CorruptColumnFile(format!("UPDATE patch for {:?}: {e}", def.name))
+                })? {
+                    Some(s) => Value::Text(s),
+                    None => Value::Null,
                 };
                 map.insert(row, v);
             }
@@ -7623,7 +7653,7 @@ fn successor_patches_standalone(
         let symbol_ids = intern_successor_symbols(engine, def, &values)?;
         let (width, cells) =
             crate::partition::patch_cells_from_values(def, &values, symbol_ids.as_deref())?;
-        let want = if def.is_variable_numeric() {
+        let want = if def.is_var_blob_storage() {
             0
         } else {
             def.width() as u32
@@ -7652,7 +7682,7 @@ fn successor_patches_standalone(
     let mut out = Vec::with_capacity(cols.len());
     for col_idx in cols {
         let def = &schema[col_idx];
-        let variable = def.is_variable_numeric();
+        let variable = def.is_var_blob_storage();
         let want = if variable { 0 } else { def.width() as u32 };
         let (mut positions, mut cells): (Vec<u32>, Vec<u8>) = (Vec::new(), Vec::new());
         if let Some(patches) = prev_by_col.get(&col_idx) {
@@ -9071,8 +9101,17 @@ fn intern_successor_symbols(
     def: &ColumnDef,
     values: &ColumnData,
 ) -> Result<Option<Vec<u32>>> {
-    let _ = def;
     match values {
+        ColumnData::SymbolStr(strings)
+            if def.is_text_var_column()
+                && matches!(engine.backend(), super::catalog::Backend::Disk { .. }) =>
+        {
+            // Declared TEXT/VARCHAR on a disk table (issue #226):
+            // patches carry the strings directly; the global
+            // dictionary is never touched. (In-memory tables keep
+            // the interned MemColumn::Symbol representation.)
+            Ok(None)
+        }
         ColumnData::SymbolStr(strings) => {
             let mut ids = Vec::with_capacity(strings.len());
             for s in strings {
@@ -19195,9 +19234,14 @@ pub(crate) fn returning_result_in(
     fresh: &SymSnapshot,
 ) -> Result<ResultSet> {
     // Resolve symbol strings first (owned storage), then borrow.
+    // Text-var columns (issue #226) are never in the dictionary:
+    // they materialise as owned text below.
     let mut symbol_ids: Vec<Vec<u32>> = Vec::new();
-    for col in returning_cols {
+    for (col, def) in returning_cols.iter().zip(schema.iter()) {
         if let ColumnData::SymbolStr(values) = col {
+            if def.is_text_var_column() {
+                continue;
+            }
             symbol_ids.push(
                 values
                     .iter()
@@ -19217,6 +19261,7 @@ pub(crate) fn returning_result_in(
             ColumnData::Long(v) => ChunkCol::Storage(ColumnSlice::Long(v)),
             ColumnData::Float(v) => ChunkCol::Storage(ColumnSlice::Float(v)),
             ColumnData::Symbol(v) => ChunkCol::Storage(ColumnSlice::Symbol(v)),
+            ColumnData::SymbolStr(v) if def.is_text_var_column() => ChunkCol::Text(v),
             ColumnData::SymbolStr(_) => ChunkCol::Storage(ColumnSlice::Symbol(
                 symbol_iter.next().expect("symbol ids built above"),
             )),
@@ -23537,7 +23582,7 @@ fn internal_err(what: &str) -> Error {
 /// within a single query's chunk-local tables, where keys come from the
 /// table data itself.
 #[derive(Default)]
-struct FxHasher {
+pub(crate) struct FxHasher {
     hash: u64,
 }
 
@@ -23598,9 +23643,9 @@ impl Hasher for FxHasher {
 }
 
 type FxBuild = BuildHasherDefault<FxHasher>;
-type FxHashMap<K, V> = HashMap<K, V, FxBuild>;
+pub(crate) type FxHashMap<K, V> = HashMap<K, V, FxBuild>;
 
-fn fx_map_with_capacity<K, V>(capacity: usize) -> FxHashMap<K, V> {
+pub(crate) fn fx_map_with_capacity<K, V>(capacity: usize) -> FxHashMap<K, V> {
     HashMap::with_capacity_and_hasher(capacity, FxBuild::default())
 }
 
@@ -27583,6 +27628,15 @@ enum KeyCol<'a> {
     F(F64Col<'a>),
     B(BoolCol<'a>),
     Text(&'a [Option<String>]),
+    /// Declared TEXT/VARCHAR storage slice (round 2, #226): group
+    /// identity by dictionary-reference target / resolved bytes.
+    /// Round 3 (#226): `dense` carries the partition dense ids when
+    /// available, grouping exactly like the symbol arm.
+    TextVar {
+        offsets: &'a [u64],
+        blob: &'a [u8],
+        dense: Option<crate::types::TextVarDense<'a>>,
+    },
     /// Fixed-tier numeric coefficients at the column scale
     /// (`NUMERIC8_NULL` / `NUMERIC16_NULL` are NULL). The scale is
     /// constant per vector, so the coefficient alone is an exact
@@ -27601,6 +27655,15 @@ fn key_col<'a>(v: &'a Vector<'a>) -> KeyCol<'a> {
         Vector::SymbolSlice(s) => KeyCol::Sym(s),
         Vector::TextVec(s) => KeyCol::Text(s),
         Vector::TextSlice(s) => KeyCol::Text(s),
+        Vector::TextVarSlice {
+            offsets,
+            blob,
+            dense,
+        } => KeyCol::TextVar {
+            offsets,
+            blob,
+            dense: *dense,
+        },
         Vector::Numeric8Slice { coeff, scale } => KeyCol::Num8(coeff, *scale),
         Vector::Numeric16Slice { coeff, scale } => KeyCol::Num16(coeff, *scale),
         Vector::NumericVec(s) => KeyCol::NumDec(s),
@@ -27651,7 +27714,7 @@ impl KeyCol<'_> {
                 _ => Some((0, true)),
             },
             KeyCol::Num16(..) | KeyCol::NumDec(_) => None,
-            KeyCol::Text(_) => None,
+            KeyCol::Text(_) | KeyCol::TextVar { .. } => None,
             KeyCol::Any(v) => match v.get_scalar(i, dict) {
                 ScalarRef::Null => Some((0, true)),
                 ScalarRef::Long(x) | ScalarRef::Timestamp(x) => Some((x as u64, false)),
@@ -27715,6 +27778,12 @@ impl KeyCol<'_> {
                 .get(i)
                 .and_then(|o| o.as_ref())
                 .map_or_else(|| "n".to_string(), |s| format!("t:{s}")),
+            KeyCol::TextVar { offsets, blob, .. } => {
+                match crate::sql::expr::text_var_scalar_at(offsets, blob, i) {
+                    Some(s) => format!("t:{s}"),
+                    None => "n".to_string(),
+                }
+            }
             // Exact numerics key by value, not representation: the
             // `Debug` form would split `1.0` from `1.00` into two
             // groups. Everything else keeps the Debug rendering.
@@ -27891,6 +27960,154 @@ fn compute_gids(
                                     gids[i] = gid;
                                 }
                             },
+                        }
+                    }
+                    return Ok(GidResult { gids, reps });
+                }
+                KeyCol::TextVar {
+                    offsets,
+                    blob,
+                    dense,
+                } => {
+                    // Round 3 (#226): dense ids group exactly like
+                    // the symbol arm above — `dense -> gid` slot
+                    // array (NULL in the extra slot), no hashing.
+                    // Cross-chunk/partition merging stays by string
+                    // through the representative rows, as before.
+                    if let Some(dense) = dense.as_ref().filter(|d| d.ids.len() >= len) {
+                        let dict_len = dense.dict.len();
+                        let mut slots = vec![u32::MAX; dict_len + 1];
+                        for i in 0..len {
+                            if !kept(mask, i) {
+                                continue;
+                            }
+                            let id = dense.ids[i];
+                            let slot = if id == crate::types::TEXT_DENSE_NULL {
+                                dict_len
+                            } else {
+                                id as usize
+                            };
+                            let gid = slots[slot];
+                            if gid == u32::MAX {
+                                let gid = next_gid(reps.len())?;
+                                slots[slot] = gid;
+                                reps.push(i);
+                                gids[i] = gid;
+                            } else {
+                                gids[i] = gid;
+                            }
+                        }
+                        return Ok(GidResult { gids, reps });
+                    }
+                    // Round 2 (#226) per-batch hash-cons over the
+                    // offset-pair: reference rows probe by target
+                    // offset (u32), literal rows by resolved bytes;
+                    // both maps register into each other so a value
+                    // occurring both ways lands in one group. Owned
+                    // strings are allocated once per distinct value.
+                    let mut by_bytes: FxHashMap<String, u32> =
+                        fx_map_with_capacity(len.clamp(16, 8192));
+                    let mut by_target: FxHashMap<u32, u32> = fx_map_with_capacity(256);
+                    // Dense target->gid table when the blob is small
+                    // enough to index directly (round 2, #226): the
+                    // common dictionary-mode chunk then probes by
+                    // plain array access instead of hashing per row.
+                    let mut dense: Option<Vec<u32>> = (!blob.is_empty() && blob.len() <= 4_194_304)
+                        .then(|| vec![u32::MAX; blob.len()]);
+                    let mut null_gid: Option<u32> = None;
+                    for i in 0..len {
+                        if !kept(mask, i) {
+                            continue;
+                        }
+                        let span_info = offsets.get(i).and_then(|&lo| {
+                            let hi = *offsets.get(i + 1)?;
+                            if lo == hi {
+                                None
+                            } else {
+                                blob.get(lo as usize..hi as usize).map(|s| (lo, s))
+                            }
+                        });
+                        let Some((lo, span)) = span_info else {
+                            match null_gid {
+                                Some(gid) => gids[i] = gid,
+                                None => {
+                                    let gid = next_gid(reps.len())?;
+                                    null_gid = Some(gid);
+                                    reps.push(i);
+                                    gids[i] = gid;
+                                }
+                            }
+                            continue;
+                        };
+                        if let Some((target, _)) = crate::types::text_var_ref_parts(span) {
+                            let hit = match &dense {
+                                Some(t) => {
+                                    t.get(target as usize).copied().filter(|&g| g != u32::MAX)
+                                }
+                                None => by_target.get(&target).copied(),
+                            };
+                            if let Some(gid) = hit {
+                                gids[i] = gid;
+                                continue;
+                            }
+                        }
+                        let bytes = match crate::types::text_var_resolved_bytes(span, blob) {
+                            Ok(Some(b)) => b,
+                            Ok(None) => {
+                                match null_gid {
+                                    Some(gid) => gids[i] = gid,
+                                    None => {
+                                        let gid = next_gid(reps.len())?;
+                                        null_gid = Some(gid);
+                                        reps.push(i);
+                                        gids[i] = gid;
+                                    }
+                                }
+                                continue;
+                            }
+                            Err(e) => return Err(e),
+                        };
+                        let s = std::str::from_utf8(bytes).map_err(|_| {
+                            Error::CorruptColumnFile("text-var group key is not UTF-8".into())
+                        })?;
+                        match by_bytes.get(s) {
+                            Some(&gid) => {
+                                gids[i] = gid;
+                                let reg_key = match crate::types::text_var_ref_parts(span) {
+                                    Some((target, _)) => target,
+                                    None => lo as u32,
+                                };
+                                match &mut dense {
+                                    Some(t) => {
+                                        if (reg_key as usize) < t.len() {
+                                            t[reg_key as usize] = gid;
+                                        }
+                                    }
+                                    None => {
+                                        by_target.insert(reg_key, gid);
+                                    }
+                                }
+                            }
+                            None => {
+                                let gid = next_gid(reps.len())?;
+                                by_bytes.insert(s.to_string(), gid);
+                                let reg_key = match crate::types::text_var_ref_parts(span) {
+                                    Some((target, _)) => target,
+                                    None => lo as u32,
+                                };
+                                match &mut dense {
+                                    Some(t) => {
+                                        if (reg_key as usize) < t.len() {
+                                            t[reg_key as usize] = gid;
+                                        }
+                                    }
+                                    None => {
+                                        by_target.insert(reg_key, gid);
+                                    }
+                                }
+                                reps.push(i);
+                                gids[i] = gid;
+                            }
                         }
                     }
                     return Ok(GidResult { gids, reps });
@@ -28184,6 +28401,28 @@ struct TypedChunk {
     metas: Vec<TypedGroupMeta>,
     accs: Vec<Acc>,
     dense_slots: Option<usize>,
+    /// Round 4 (#226): per-partition identity for a single
+    /// TEXT-dense key chunk. When present, `dense_present[i]` is
+    /// group `i`'s dense id in its source partition (`TEXT_DENSE_NULL`
+    /// for the NULL group) and `metas[i].rep` is a placeholder the
+    /// finalize merge must not hash: finalize folds groups of the
+    /// same partition by dense id (an array index) and resolves the
+    /// string once per distinct per partition from `dict`.
+    text_part: Option<TextPart>,
+    dense_present: Vec<u32>,
+}
+
+/// Round 4 (#226): partition identity + shared dictionary bytes for
+/// [`TypedChunk::text_part`]. `key` is the `Arc` allocation address
+/// of the partition's dense dictionary bytes: chunks of one
+/// partition share one dense cache, hence one key; distinct
+/// partitions never share it while both chunks are alive (finalize
+/// holds every chunk). `dict_len` is the dense dictionary length
+/// (slot `dict_len` = the NULL group).
+struct TextPart {
+    key: usize,
+    dict: std::sync::Arc<Vec<Box<[u8]>>>,
+    dict_len: usize,
 }
 
 /// Caps for the dense slot-indexed typed paths (perf-queries Q6):
@@ -28229,6 +28468,29 @@ fn sym_group_key_values(rep: &GroupKey, dict: &SymSnapshot) -> Vec<Value> {
                 .map_or(Value::Null, |s| Value::Text(s.to_string()))]
         }
         _ => vec![Value::Null],
+    }
+}
+
+/// Key values reconstructed from a `GroupKey::Vals` rep whose
+/// producer left `key_values` empty (round 3, #226: the
+/// single-TEXT-dense path). Only exactly-invertible Text/Null reps
+/// qualify; anything else returns `None` and the caller keeps the
+/// meta's (empty) key values, matching the pre-existing behaviour
+/// for every other producer.
+fn rep_key_values(rep: &GroupKey) -> Option<Vec<Value>> {
+    match rep {
+        GroupKey::Vals(vals) => {
+            let mut out = Vec::with_capacity(vals.len());
+            for v in vals {
+                out.push(match v {
+                    KeyVal::Text(s) => Value::Text(s.clone()),
+                    KeyVal::Null => Value::Null,
+                    _ => return None,
+                });
+            }
+            Some(out)
+        }
+        _ => None,
     }
 }
 
@@ -29549,6 +29811,8 @@ fn run_agg_chunk_typed(plan: &SelectPlan, chunk: &ChunkView<'_>) -> Result<Typed
             }],
             accs,
             dense_slots: None,
+            text_part: None,
+            dense_present: Vec::new(),
         });
     }
 
@@ -29740,6 +30004,10 @@ fn run_agg_chunk_typed(plan: &SelectPlan, chunk: &ChunkView<'_>) -> Result<Typed
     } else {
         reps.len()
     });
+    // Round 4 (#226): filled by the single-TEXT-dense branch below
+    // when the partition carries shared dictionary bytes.
+    let mut text_part: Option<TextPart> = None;
+    let mut dense_present: Vec<u32> = Vec::new();
     if dense_slots.is_some() || !present_slots.is_empty() {
         // Both the dense and the compact (sparse/clustered) variants
         // of the single-symbol path carry their groups as slots in
@@ -29756,7 +30024,77 @@ fn run_agg_chunk_typed(plan: &SelectPlan, chunk: &ChunkView<'_>) -> Result<Typed
             });
         }
     } else {
+        // Round 3 (#226): a single TEXT-dense key carries its string
+        // once per distinct per chunk — in `rep` only, with
+        // `key_values` empty (finalize reconstructs them per final
+        // group, mirroring the single-symbol placeholder). Saves the
+        // second owned String + the `Vec<Value>` per group per chunk.
+        let single_text_dense: Option<(&[u8], &crate::types::TextVarDense<'_>)> =
+            if keycols.len() == 1 {
+                match &keycols[0] {
+                    KeyCol::TextVar {
+                        blob,
+                        dense: Some(dense),
+                        ..
+                    } if dense.ids.len() >= len => Some((*blob, dense)),
+                    _ => None,
+                }
+            } else {
+                None
+            };
+        // Round 4 (#226): when shared dictionary bytes are present
+        // and valid UTF-8, carry partition identity + dense ids
+        // instead of one owned String per distinct per chunk; the
+        // finalize merge folds by dense id per partition and
+        // resolves each string once per distinct per partition.
+        let part_dense: Option<&crate::types::TextVarDense<'_>> =
+            single_text_dense.map(|(_, d)| d).filter(|d| {
+                d.dict_bytes
+                    .is_some_and(|v| v.iter().all(|b| std::str::from_utf8(b).is_ok()))
+            });
+        if let Some(dense) = part_dense {
+            let dict_arc = dense.dict_bytes.expect("checked above").clone();
+            text_part = Some(TextPart {
+                key: std::sync::Arc::as_ptr(&dict_arc) as usize,
+                dict: dict_arc,
+                dict_len: dense.dict.len(),
+            });
+        }
         for &rep_row in &reps {
+            if let Some(dense) = part_dense {
+                let id = dense
+                    .ids
+                    .get(rep_row)
+                    .copied()
+                    .unwrap_or(crate::types::TEXT_DENSE_NULL);
+                dense_present.push(id);
+                metas.push(TypedGroupMeta {
+                    // Placeholder: finalize uses `text_part` +
+                    // `dense_present`, never this rep, for these
+                    // chunks.
+                    rep: GroupKey::Vals(vec![KeyVal::Null]),
+                    key_values: Vec::new(),
+                });
+                continue;
+            }
+            if let Some((blob, dense)) = single_text_dense {
+                let id = dense
+                    .ids
+                    .get(rep_row)
+                    .copied()
+                    .unwrap_or(crate::types::TEXT_DENSE_NULL);
+                if id != crate::types::TEXT_DENSE_NULL {
+                    if let Some(bytes) = dense.bytes_at(blob, id) {
+                        if let Ok(s) = std::str::from_utf8(bytes) {
+                            metas.push(TypedGroupMeta {
+                                rep: GroupKey::Vals(vec![KeyVal::Text(s.to_string())]),
+                                key_values: Vec::new(),
+                            });
+                            continue;
+                        }
+                    }
+                }
+            }
             let key_values: Vec<Value> = if single_sym {
                 Vec::new()
             } else {
@@ -29785,6 +30123,8 @@ fn run_agg_chunk_typed(plan: &SelectPlan, chunk: &ChunkView<'_>) -> Result<Typed
         metas,
         accs,
         dense_slots,
+        text_part,
+        dense_present,
     })
 }
 
@@ -29892,6 +30232,11 @@ struct DirectChunk {
     cols: Vec<ResultColumn>,
     keys: Vec<DirectKey>,
     kept: usize,
+    /// Round 4 (#226): shared per-partition dictionary bytes for
+    /// `DirectKey::TextDense` cells (`part` indexes this vec,
+    /// chunk-local until `finalize_direct_chunks` remaps them onto
+    /// its global partition list).
+    dense_parts: Vec<std::sync::Arc<Vec<Box<[u8]>>>>,
 }
 
 /// One ORDER BY key cell of a [`DirectChunk`]: a materialised
@@ -29902,6 +30247,16 @@ struct DirectChunk {
 enum DirectKey {
     Val(Value),
     Sym(Option<u32>),
+    /// Round 4 (#226): plain TEXT column kept as (partition, dense
+    /// id); `None` = NULL row. Finalize builds one rank table per
+    /// partition over the dense ids present, so the row sort
+    /// compares u32 ranks and touches strings only where partitions
+    /// meet (identical ids in different partitions still need one
+    /// string compare to place them in the global rank order).
+    TextDense {
+        part: u32,
+        id: Option<u32>,
+    },
 }
 
 /// Lexicographic rank of each distinct symbol id present in one
@@ -30092,6 +30447,13 @@ fn vector_to_result_column(
         Vector::SymbolSlice(s) => symbol_slice_to_column(s, dict),
         Vector::TextVec(s) => ResultColumn::Text(s.clone()),
         Vector::TextSlice(s) => ResultColumn::Text(s.to_vec()),
+        Vector::TextVarSlice { offsets, blob, .. } => ResultColumn::Text(
+            (0..offsets.len().saturating_sub(1))
+                .map(|i| {
+                    crate::sql::expr::text_var_scalar_at(offsets, blob, i).map(|s| s.to_string())
+                })
+                .collect(),
+        ),
         Vector::UuidSlice(s) => {
             ResultColumn::Uuid(s.iter().map(|&u| (!u.is_null()).then_some(u)).collect())
         }
@@ -30271,6 +30633,7 @@ fn run_row_chunk_direct(plan: &SelectPlan, chunk: &ChunkView<'_>) -> Result<Dire
     }
     let conv_ms = t1.map_or(0.0, |t| t.elapsed().as_secs_f64() * 1e3);
     let mut keys: Vec<DirectKey> = Vec::new();
+    let mut dense_parts: Vec<std::sync::Arc<Vec<Box<[u8]>>>> = Vec::new();
     if !plan.order_by.is_empty() {
         let mut order_vectors = Vec::with_capacity(plan.order_by.len());
         for item in &plan.order_by {
@@ -30280,14 +30643,34 @@ fn run_row_chunk_direct(plan: &SelectPlan, chunk: &ChunkView<'_>) -> Result<Dire
         }
         keys.reserve(kept * order_vectors.len());
         let mut order_slots: Vec<Option<(u32, Value)>> = vec![None; order_vectors.len()];
+        // Round 4 (#226): per order-vector, the dense-parts index
+        // for a plain TEXT column carrying dense ids + shared
+        // dictionary bytes (else `None` -> materialised `Val`).
+        let mut order_parts: Vec<Option<u32>> = Vec::with_capacity(order_vectors.len());
+        for v in &order_vectors {
+            let p = match v {
+                Vector::TextVarSlice {
+                    dense: Some(dense), ..
+                } if dense.dict_bytes.is_some() => {
+                    let arc = dense.dict_bytes.expect("checked above").clone();
+                    let idx = dense_parts.len() as u32;
+                    dense_parts.push(arc);
+                    Some(idx)
+                }
+                _ => None,
+            };
+            order_parts.push(p);
+        }
         for (i, &keep) in mask.iter().enumerate() {
             if !keep {
                 continue;
             }
-            for (v, slot) in order_vectors.iter().zip(order_slots.iter_mut()) {
+            for (vi, (v, slot)) in order_vectors.iter().zip(order_slots.iter_mut()).enumerate() {
                 // Plain symbol columns keep raw ids (4 bytes/row, no
                 // string clone, no dictionary lock); finalize ranks
-                // them once per column. Everything else materialises
+                // them once per column. Plain TEXT columns with
+                // dense ids keep (part, dense id) the same way
+                // (round 4, #226). Everything else materialises
                 // as before.
                 match v {
                     Vector::SymbolSlice(s) => {
@@ -30297,6 +30680,15 @@ fn run_row_chunk_direct(plan: &SelectPlan, chunk: &ChunkView<'_>) -> Result<Dire
                         } else {
                             Some(x)
                         }));
+                    }
+                    Vector::TextVarSlice { dense, .. }
+                        if order_parts.get(vi).copied().flatten().is_some() =>
+                    {
+                        let part = order_parts[vi].expect("checked above");
+                        let id = dense
+                            .and_then(|d| d.ids.get(i).copied())
+                            .filter(|&x| x != crate::types::TEXT_DENSE_NULL);
+                        keys.push(DirectKey::TextDense { part, id });
                     }
                     _ => keys.push(DirectKey::Val(get_value_run_memo(v, i, chunk.dict, slot))),
                 }
@@ -30310,7 +30702,12 @@ fn run_row_chunk_direct(plan: &SelectPlan, chunk: &ChunkView<'_>) -> Result<Dire
             t0.map_or(0.0, |t| t.elapsed().as_secs_f64() * 1e3) - mask_ms - conv_ms
         );
     }
-    Ok(DirectChunk { cols, keys, kept })
+    Ok(DirectChunk {
+        cols,
+        keys,
+        kept,
+        dense_parts,
+    })
 }
 
 /// Append `src` columns onto `dst` (same projection), moving storage.
@@ -30745,7 +31142,19 @@ fn finalize_direct_chunks(
     crate::sql::mem_budget::charge((total as u64).saturating_mul(width).saturating_mul(32))?;
     let mut flat_keys: Vec<DirectKey> = Vec::with_capacity(total * nk);
     let mut all_cols: Vec<ResultColumn> = Vec::new();
-    for chunk in chunks {
+    // Round 4 (#226): remap chunk-local dense-part indices onto
+    // this global partition list as chunks are appended.
+    let mut global_parts: Vec<std::sync::Arc<Vec<Box<[u8]>>>> = Vec::new();
+    for mut chunk in chunks {
+        let base = global_parts.len() as u32;
+        if base > 0 {
+            for k in &mut chunk.keys {
+                if let DirectKey::TextDense { part, .. } = k {
+                    *part += base;
+                }
+            }
+        }
+        global_parts.extend(chunk.dense_parts);
         flat_keys.extend(chunk.keys);
         append_result_columns(&mut all_cols, chunk.cols)?;
     }
@@ -30762,27 +31171,49 @@ fn finalize_direct_chunks(
     // query) is materialised back to text values once, here.
     let mut col_sym: Vec<bool> = vec![false; nk];
     let mut sym_ranks: Vec<Option<SymRank>> = (0..nk).map(|_| None).collect();
+    // Round 4 (#226): TEXT-dense columns and their rank tables
+    // (per global partition, over the dense ids present).
+    let mut col_td: Vec<bool> = vec![false; nk];
+    let mut td_ranks: Vec<Option<Vec<Vec<u32>>>> = (0..nk).map(|_| None).collect();
     if total > 0 {
         for k in 0..nk {
-            let (mut has_sym, mut has_val) = (false, false);
+            let (mut has_sym, mut has_val, mut has_td) = (false, false, false);
             for row in 0..total {
                 match flat_keys[row * nk + k] {
                     DirectKey::Sym(_) => has_sym = true,
                     DirectKey::Val(_) => has_val = true,
+                    DirectKey::TextDense { .. } => has_td = true,
                 }
-                if has_sym && has_val {
+                if (has_sym || has_td) && has_val {
+                    break;
+                }
+                if has_sym && has_td {
                     break;
                 }
             }
-            if has_sym && has_val {
+            let mixed = (has_sym && has_val) || (has_td && (has_sym || has_val));
+            if mixed {
                 for row in 0..total {
                     let cell = &mut flat_keys[row * nk + k];
                     let old = std::mem::replace(cell, DirectKey::Val(Value::Null));
-                    if let DirectKey::Sym(id) = old {
-                        *cell = DirectKey::Val(match id.and_then(|i| dict.get_str(i)) {
-                            Some(s) => Value::Text(s.to_string()),
-                            None => Value::Null,
-                        });
+                    match old {
+                        DirectKey::Sym(id) => {
+                            *cell = DirectKey::Val(match id.and_then(|i| dict.get_str(i)) {
+                                Some(s) => Value::Text(s.to_string()),
+                                None => Value::Null,
+                            });
+                        }
+                        DirectKey::TextDense { part, id } => {
+                            let v = id.and_then(|i| {
+                                global_parts
+                                    .get(part as usize)
+                                    .and_then(|d| d.get(i as usize))
+                                    .and_then(|b| std::str::from_utf8(b).ok())
+                                    .map(|s| Value::Text(s.to_string()))
+                            });
+                            *cell = DirectKey::Val(v.unwrap_or(Value::Null));
+                        }
+                        other => *cell = other,
                     }
                 }
             } else if has_sym {
@@ -30790,12 +31221,87 @@ fn finalize_direct_chunks(
                 if total >= 4096 {
                     sym_ranks[k] = Some(SymRank::build(dict, &flat_keys, nk, k, total));
                 }
+            } else if has_td {
+                col_td[k] = true;
+                if total >= 4096 {
+                    // Global rank over (part, id) present, ordered
+                    // by string bytes; equal bytes in different
+                    // partitions share one rank.
+                    let mut distinct: Vec<(u32, u32)> = Vec::new();
+                    for row in 0..total {
+                        if let DirectKey::TextDense { part, id: Some(id) } = flat_keys[row * nk + k]
+                        {
+                            distinct.push((part, id));
+                        }
+                    }
+                    distinct.sort_unstable();
+                    distinct.dedup();
+                    let mut texts: Vec<(&[u8], u32, u32)> = distinct
+                        .iter()
+                        .filter_map(|&(p, id)| {
+                            let d = global_parts.get(p as usize)?;
+                            let b: &[u8] = d.get(id as usize)?;
+                            Some((b, p, id))
+                        })
+                        .collect();
+                    texts.sort_unstable_by(|a, b| a.0.cmp(b.0));
+                    let mut ranks: Vec<Vec<u32>> = global_parts
+                        .iter()
+                        .map(|d| vec![u32::MAX; d.len()])
+                        .collect();
+                    let mut rank: u32 = 0;
+                    let mut prev: Option<&[u8]> = None;
+                    for &(bytes, p, id) in &texts {
+                        if prev.is_some_and(|pb| pb != bytes) {
+                            rank += 1;
+                        }
+                        prev = Some(bytes);
+                        if let Some(slot) = ranks.get_mut(p as usize) {
+                            if (id as usize) < slot.len() {
+                                slot[id as usize] = rank;
+                            }
+                        }
+                    }
+                    td_ranks[k] = Some(ranks);
+                }
             }
         }
     }
     let cmp_rows = |a: usize, b: usize| -> std::cmp::Ordering {
         for (idx, item) in plan.order_by.iter().enumerate() {
-            let ord = if let Some(rank) = &sym_ranks[idx] {
+            let ord = if let Some(ranks) = &td_ranks[idx] {
+                let rank_of = |cell: &DirectKey| -> Option<u32> {
+                    match cell {
+                        DirectKey::TextDense { part, id: Some(id) } => ranks
+                            .get(*part as usize)
+                            .and_then(|v| v.get(*id as usize).copied())
+                            .filter(|&r| r != u32::MAX),
+                        _ => None,
+                    }
+                };
+                cmp_ordered_opt(
+                    rank_of(&flat_keys[a * nk + idx]),
+                    rank_of(&flat_keys[b * nk + idx]),
+                    item,
+                )
+            } else if col_td[idx] {
+                // Small result: borrowed byte compares via the
+                // shared dictionary bytes (no per-row String).
+                let bytes_of = |cell: &DirectKey| -> Option<&[u8]> {
+                    match cell {
+                        DirectKey::TextDense { part, id: Some(id) } => global_parts
+                            .get(*part as usize)
+                            .and_then(|d| d.get(*id as usize))
+                            .map(|b| &b[..]),
+                        _ => None,
+                    }
+                };
+                cmp_ordered_opt(
+                    bytes_of(&flat_keys[a * nk + idx]),
+                    bytes_of(&flat_keys[b * nk + idx]),
+                    item,
+                )
+            } else if let Some(rank) = &sym_ranks[idx] {
                 let ra = match &flat_keys[a * nk + idx] {
                     DirectKey::Sym(Some(id)) => rank.rank_of(*id),
                     _ => None,
@@ -30938,8 +31444,59 @@ fn cmp_direct_key(
     b: &DirectKey,
     item: &OrderItem,
     dict: &SymSnapshot,
+    dense_parts: &[std::sync::Arc<Vec<Box<[u8]>>>],
 ) -> std::cmp::Ordering {
+    let td_bytes = |cell: &DirectKey| -> Option<Value> {
+        match cell {
+            DirectKey::TextDense { part, id } => Some(
+                id.and_then(|i| {
+                    dense_parts
+                        .get(*part as usize)
+                        .and_then(|d| d.get(i as usize))
+                        .and_then(|b| std::str::from_utf8(b).ok())
+                        .map(|s| Value::Text(s.to_string()))
+                })
+                .unwrap_or(Value::Null),
+            ),
+            _ => None,
+        }
+    };
     match (a, b) {
+        (DirectKey::TextDense { .. }, DirectKey::TextDense { .. }) => {
+            let ba = match a {
+                DirectKey::TextDense { part, id: Some(id) } => dense_parts
+                    .get(*part as usize)
+                    .and_then(|d| d.get(*id as usize))
+                    .map(|x| &x[..]),
+                _ => None,
+            };
+            let bb = match b {
+                DirectKey::TextDense { part, id: Some(id) } => dense_parts
+                    .get(*part as usize)
+                    .and_then(|d| d.get(*id as usize))
+                    .map(|x| &x[..]),
+                _ => None,
+            };
+            cmp_ordered_opt(ba, bb, item)
+        }
+        (DirectKey::TextDense { .. }, DirectKey::Val(vb)) => {
+            compare_key(&td_bytes(a).expect("textdense"), vb, item, dict)
+        }
+        (DirectKey::Val(va), DirectKey::TextDense { .. }) => {
+            compare_key(va, &td_bytes(b).expect("textdense"), item, dict)
+        }
+        (DirectKey::TextDense { .. }, DirectKey::Sym(ib)) => {
+            let vb = ib
+                .and_then(|i| dict.get_str(i))
+                .map_or(Value::Null, |s| Value::Text(s.to_string()));
+            compare_key(&td_bytes(a).expect("textdense"), &vb, item, dict)
+        }
+        (DirectKey::Sym(ia), DirectKey::TextDense { .. }) => {
+            let va = ia
+                .and_then(|i| dict.get_str(i))
+                .map_or(Value::Null, |s| Value::Text(s.to_string()));
+            compare_key(&va, &td_bytes(b).expect("textdense"), item, dict)
+        }
         (DirectKey::Val(va), DirectKey::Val(vb)) => compare_key(va, vb, item, dict),
         (DirectKey::Sym(ia), DirectKey::Sym(ib)) => cmp_ordered_opt(
             ia.and_then(|i| dict.get_str(i)),
@@ -30999,6 +31556,7 @@ fn reduce_direct_chunk_topk(
                 &chunk.keys[b as usize * nk + idx],
                 item,
                 dict,
+                &chunk.dense_parts,
             );
             if ord != std::cmp::Ordering::Equal {
                 return ord;
@@ -31023,6 +31581,7 @@ fn reduce_direct_chunk_topk(
         cols,
         keys,
         kept: heap.len(),
+        dense_parts: chunk.dense_parts,
     })
 }
 
@@ -32794,6 +33353,9 @@ fn finalize_task_outputs(
                     let stride = plan.aggregates.len();
                     let mut tgroups: Vec<(Vec<Value>, Vec<Acc>)> = Vec::new();
                     let mut index: FxHashMap<GroupKey, usize> = fx_map_with_capacity(1024);
+                    // Round 4 (#226): per-partition dense-id ->
+                    // final group index, for TEXT-dense chunks.
+                    let mut part_maps: HashMap<usize, Vec<Option<usize>>> = HashMap::new();
                     for chunk in &chunks {
                         for (mi, meta) in chunk.metas.iter().enumerate() {
                             let base = if chunk.dense_slots.is_some() {
@@ -32809,6 +33371,79 @@ fn finalize_task_outputs(
                                 .ok_or_else(|| {
                                     internal_err("typed chunk accumulator segment out of range")
                                 })?;
+                            // Round 4 (#226): TEXT-dense chunks fold
+                            // by (partition, dense id) — an array
+                            // index, no string hashing per chunk.
+                            // The string is resolved once per
+                            // distinct per partition, on first sight.
+                            if let Some(tp) = chunk
+                                .text_part
+                                .as_ref()
+                                .filter(|_| chunk.dense_present.len() == chunk.metas.len())
+                            {
+                                let id = chunk.dense_present[mi];
+                                let slot = if id == crate::types::TEXT_DENSE_NULL {
+                                    tp.dict_len
+                                } else {
+                                    id as usize
+                                };
+                                let map = part_maps
+                                    .entry(tp.key)
+                                    .or_insert_with(|| vec![None; tp.dict_len + 1]);
+                                let mut created = false;
+                                let gi = match map.get(slot).copied().flatten() {
+                                    Some(g) => g,
+                                    None => {
+                                        let (rep_key, key_values) = if slot == tp.dict_len {
+                                            (GroupKey::Vals(vec![KeyVal::Null]), vec![Value::Null])
+                                        } else {
+                                            let bytes =
+                                                tp.dict.get(slot).map(|b| &b[..]).unwrap_or(&[]);
+                                            let s = std::str::from_utf8(bytes).map_err(|_| {
+                                                Error::CorruptColumnFile(
+                                                    "text-var group key is not UTF-8".into(),
+                                                )
+                                            })?;
+                                            (
+                                                GroupKey::Vals(vec![KeyVal::Text(s.to_string())]),
+                                                vec![Value::Text(s.to_string())],
+                                            )
+                                        };
+                                        match index.get(&rep_key) {
+                                            Some(&g) => {
+                                                if slot < map.len() {
+                                                    map[slot] = Some(g);
+                                                }
+                                                g
+                                            }
+                                            None => {
+                                                let g = tgroups.len();
+                                                index.insert(rep_key, g);
+                                                if slot < map.len() {
+                                                    map[slot] = Some(g);
+                                                }
+                                                tgroups.push((key_values, seg.to_vec()));
+                                                created = true;
+                                                g
+                                            }
+                                        }
+                                    }
+                                };
+                                if created {
+                                    continue;
+                                }
+                                let dst = tgroups.get_mut(gi).ok_or_else(|| {
+                                    internal_err("merged typed group index out of range")
+                                })?;
+                                for (def, (dacc, sacc)) in plan
+                                    .aggregates
+                                    .iter()
+                                    .zip(dst.1.iter_mut().zip(seg.iter().cloned()))
+                                {
+                                    merge_acc(dacc, sacc, def, dict_ref)?;
+                                }
+                                continue;
+                            }
                             match index.get(&meta.rep) {
                                 None => {
                                     index.insert(meta.rep.clone(), tgroups.len());
@@ -32816,6 +33451,11 @@ fn finalize_task_outputs(
                                         && matches!(meta.rep, GroupKey::Sym(_))
                                     {
                                         sym_group_key_values(&meta.rep, dict_ref)
+                                    } else if meta.key_values.is_empty() {
+                                        // Round 3 (#226): TEXT-dense
+                                        // reps carry the string.
+                                        rep_key_values(&meta.rep)
+                                            .unwrap_or_else(|| meta.key_values.clone())
                                     } else {
                                         meta.key_values.clone()
                                     };
@@ -40266,7 +40906,9 @@ fn parted_direct_agg(
         Some(ColumnSlice::Real(v)) => RunView::R(sub(v, range)),
         Some(ColumnSlice::Numeric8 { coeff, scale }) => RunView::Num8(sub(coeff, range), *scale),
         Some(ColumnSlice::Numeric16 { coeff, scale }) => RunView::Num16(sub(coeff, range), *scale),
-        Some(ColumnSlice::NumericVar { .. }) | Some(ColumnSlice::Uuid(_)) => RunView::None,
+        Some(ColumnSlice::NumericVar { .. })
+        | Some(ColumnSlice::TextVar { .. })
+        | Some(ColumnSlice::Uuid(_)) => RunView::None,
     };
     let run_len = range.end.saturating_sub(range.start);
     match def.func {
@@ -43325,7 +43967,9 @@ fn touch_slice_at(slice: &ColumnSlice<'_>, pos: usize) {
             std::mem::size_of::<i128>(),
         ),
         // No zero-copy stride: prefetch is a no-op for the var tier.
-        ColumnSlice::NumericVar { .. } => (0, std::ptr::NonNull::<u8>::dangling().as_ptr(), 1),
+        ColumnSlice::NumericVar { .. } | ColumnSlice::TextVar { .. } => {
+            (0, std::ptr::NonNull::<u8>::dangling().as_ptr(), 1)
+        }
         ColumnSlice::Uuid(v) => (v.len(), v.as_ptr().cast::<u8>(), 16),
     };
     if pos < len {
@@ -44986,6 +45630,17 @@ fn rename_output_columns(cols: &mut [CombinedColumn], aliases: &[String]) -> Res
     Ok(())
 }
 
+/// Decode one row of a text-var offset-pair slice (issue #226):
+/// `None` for an out-of-range row, a NULL span, or a corrupt record
+/// (mirrors [`var_decimal_at`]'s best-effort contract; strict
+/// validation lives in the partition mmap check and verify-data).
+pub(crate) fn text_var_at(offsets: &[u64], blob: &[u8], i: usize) -> Option<String> {
+    let lo = *offsets.get(i)?;
+    let hi = *offsets.get(i + 1)?;
+    let span = blob.get(lo as usize..hi as usize)?;
+    crate::types::text_var_decode_at(span, blob).ok().flatten()
+}
+
 /// Decode one row of a variable numeric offset-pair slice (design §5.4).
 pub(crate) fn var_decimal_at(offsets: &[u64], blob: &[u8], i: usize) -> Option<Decimal> {
     let lo = *offsets.get(i)?;
@@ -45015,6 +45670,7 @@ fn append_slice_rows(
         ColumnSlice::Numeric8 { coeff, .. } => coeff.len(),
         ColumnSlice::Numeric16 { coeff, .. } => coeff.len(),
         ColumnSlice::NumericVar { offsets, .. } => offsets.len().saturating_sub(1),
+        ColumnSlice::TextVar { offsets, .. } => offsets.len().saturating_sub(1),
         ColumnSlice::Uuid(v) => v.len(),
     };
     let keep_all = mask.is_none_or(|m| m.iter().all(|&k| k));
@@ -45140,6 +45796,14 @@ fn append_slice_rows(
                     if m.get(i).copied().unwrap_or(false) {
                         out.push(decode_symbol_text(x, dict));
                     }
+                }
+            }
+        }
+        (RelCol::Text(out), ColumnSlice::TextVar { offsets, blob, .. }) => {
+            let m = mask.unwrap_or(&[]);
+            for i in 0..offsets.len().saturating_sub(1) {
+                if keep_all || m.get(i).copied().unwrap_or(false) {
+                    out.push(text_var_at(offsets, blob, i));
                 }
             }
         }
@@ -45454,6 +46118,15 @@ fn materialize_table(
                         ColumnSlice::NumericVar { offsets, blob } => {
                             ChunkCol::Storage(ColumnSlice::NumericVar { offsets, blob })
                         }
+                        ColumnSlice::TextVar {
+                            offsets,
+                            blob,
+                            dense,
+                        } => ChunkCol::Storage(ColumnSlice::TextVar {
+                            offsets,
+                            blob,
+                            dense: *dense,
+                        }),
                         ColumnSlice::Uuid(v) => ChunkCol::Storage(ColumnSlice::Uuid(v)),
                     });
                 }
@@ -45879,7 +46552,10 @@ fn split_join_where(
         } else if cols.iter().all(|&c| c < lwidth) {
             left_preds.push(pred.clone());
         } else if cols.iter().all(|&c| c >= lwidth) {
-            if join_type == JoinType::Left || join_type == JoinType::Asof {
+            if join_type == JoinType::Left
+                || join_type == JoinType::Asof
+                || join_type == JoinType::Splice
+            {
                 post_preds.push(pred.clone());
             } else {
                 right_preds.push(remap_expr_columns(pred, &right_remap));
@@ -45937,6 +46613,21 @@ fn execute_source(
                 return Err(Error::Unsupported(
                     "WINDOW JOIN must be the outermost join in its SELECT".to_string(),
                 ));
+            }
+            if *join_type == JoinType::Splice {
+                return execute_splice_join(
+                    engine,
+                    left,
+                    right,
+                    on.as_ref(),
+                    *tolerance_ns,
+                    *strict,
+                    needed,
+                    preds,
+                    dict,
+                    now_ns,
+                    stats,
+                );
             }
             if *join_type == JoinType::Asof {
                 return execute_asof_join(
@@ -47299,6 +47990,12 @@ fn gather_probe_slice(slice: &ColumnSlice<'_>, positions: &[u32]) -> GatheredCol
                 .map(|&i| var_decimal_at(offsets, blob, i as usize))
                 .collect(),
         ),
+        ColumnSlice::TextVar { offsets, blob, .. } => GatheredCol::Text(
+            positions
+                .iter()
+                .map(|&i| text_var_at(offsets, blob, i as usize))
+                .collect(),
+        ),
         ColumnSlice::Uuid(v) => GatheredCol::Uuid(
             positions
                 .iter()
@@ -47414,6 +48111,11 @@ fn gather_probe_prefix(slice: &ColumnSlice<'_>, n: usize) -> GatheredCol {
                 .map(|i| var_decimal_at(offsets, blob, i))
                 .collect(),
         ),
+        ColumnSlice::TextVar { offsets, blob, .. } => GatheredCol::Text(
+            (0..n.min(offsets.len().saturating_sub(1)))
+                .map(|i| text_var_at(offsets, blob, i))
+                .collect(),
+        ),
         ColumnSlice::Uuid(v) => GatheredCol::Uuid(
             v[..n.min(v.len())]
                 .iter()
@@ -47519,6 +48221,17 @@ enum ProbeCol<'a> {
     RealF(&'a [f32]),
     /// UUID/GUID storage (hashed from the 16 raw bytes).
     Uuid(&'a [crate::uuid::Uuid]),
+    /// Declared TEXT storage (round 3, #226): probe by dense id when
+    /// the partition carries one (word = the precomputed hash of that
+    /// id's dictionary bytes, string = the dictionary slice — never
+    /// an owned `String` per row); otherwise hash the resolved span
+    /// bytes per row (still allocation-free).
+    TextVar {
+        offsets: &'a [u64],
+        blob: &'a [u8],
+        dense: Option<crate::types::TextVarDense<'a>>,
+        hash_by_id: Vec<u64>,
+    },
     None,
 }
 
@@ -47607,11 +48320,27 @@ impl ProbeCol<'_> {
                 }
                 stream_hash_raw(u.as_bytes())
             }
+            ProbeCol::TextVar {
+                offsets,
+                blob,
+                dense,
+                hash_by_id,
+            } => {
+                if let Some(dense) = dense {
+                    let id = *dense.ids.get(pos)?;
+                    if id == crate::types::TEXT_DENSE_NULL {
+                        return None;
+                    }
+                    return hash_by_id.get(id as usize).copied();
+                }
+                let bytes = crate::sql::expr::text_var_bytes_at(offsets, blob, pos)?;
+                stream_hash_raw(bytes)
+            }
             ProbeCol::None => return None,
         })
     }
 
-    fn str_at<'x>(&self, pos: usize, dict: &'x SymSnapshot) -> Option<&'x str> {
+    fn str_at<'s>(&'s self, pos: usize, dict: &'s SymSnapshot) -> Option<&'s str> {
         match self {
             ProbeCol::SS(v) => {
                 let x = *v.get(pos)?;
@@ -47620,6 +48349,22 @@ impl ProbeCol<'_> {
                 } else {
                     dict.get_str(x)
                 }
+            }
+            ProbeCol::TextVar {
+                offsets,
+                blob,
+                dense,
+                ..
+            } => {
+                if let Some(dense) = dense {
+                    let id = *dense.ids.get(pos)?;
+                    if id == crate::types::TEXT_DENSE_NULL {
+                        return None;
+                    }
+                    let bytes = dense.bytes_at(blob, id)?;
+                    return std::str::from_utf8(bytes).ok();
+                }
+                crate::sql::expr::text_var_scalar_at(offsets, blob, pos)
             }
             _ => None,
         }
@@ -47658,6 +48403,37 @@ fn probe_col_for<'a>(chunk: &ChunkView<'a>, leaf: usize, mode: KeyMode) -> Probe
         (ColumnSlice::Int(v), KeyMode::F64) => ProbeCol::IntF(v),
         (ColumnSlice::Real(v), KeyMode::F64) => ProbeCol::RealF(v),
         (ColumnSlice::Uuid(v), KeyMode::Uuid) => ProbeCol::Uuid(v),
+        (
+            ColumnSlice::TextVar {
+                offsets,
+                blob,
+                dense,
+            },
+            KeyMode::Str,
+        ) => {
+            // Round 3 (#226): one hash per distinct dictionary value
+            // per chunk (never per row, never an owned String); the
+            // probe then hashes/compares by dense id, translating to
+            // the build side's string hash only through this table.
+            let hash_by_id: Vec<u64> = dense
+                .map(|d| {
+                    d.dict
+                        .iter()
+                        .map(|&(t, len)| {
+                            let t = t as usize;
+                            blob.get(t + 1..t + 1 + len as usize)
+                                .map_or(0, stream_hash_raw)
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            ProbeCol::TextVar {
+                offsets,
+                blob,
+                dense: *dense,
+                hash_by_id,
+            }
+        }
         _ => ProbeCol::None,
     }
 }
@@ -47859,12 +48635,16 @@ fn stream_join_task(
                         }],
                         accs: plan.aggregates.iter().map(fresh_acc).collect(),
                         dense_slots: None,
+                        text_part: None,
+                        dense_present: Vec::new(),
                     })
                 } else {
                     TaskOutput::Typed(TypedChunk {
                         metas: Vec::new(),
                         accs: Vec::new(),
                         dense_slots: None,
+                        text_part: None,
+                        dense_present: Vec::new(),
                     })
                 }
             }
@@ -47924,7 +48704,12 @@ fn estimate_table_rows(engine: &crate::Engine, name: &str) -> Option<u64> {
         // schema per call, which measurably penalises every join.
         let root = engine.backend().root()?;
         let first = handle.schema().first()?;
-        let width = first.width() as u64;
+        // Round 3 (#226): a var-blob first column (declared TEXT)
+        // has width 0, which used to decline the whole estimate —
+        // and with it the streaming join — for TEXT-keyed tables.
+        // Its offsets file holds (rows + 1) u64 entries instead.
+        let is_var = first.is_var_blob_storage();
+        let width = if is_var { 8 } else { first.width() as u64 };
         if width == 0 {
             return None;
         }
@@ -47941,7 +48726,13 @@ fn estimate_table_rows(engine: &crate::Engine, name: &str) -> Option<u64> {
             }
             let path = storage.join(&first.name);
             match std::fs::metadata(&path) {
-                Ok(m) => total += m.len() / width,
+                Ok(m) => {
+                    total += if is_var {
+                        (m.len() / 8).saturating_sub(1)
+                    } else {
+                        m.len() / width
+                    }
+                }
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
                 Err(_) => return None,
             }
@@ -47959,6 +48750,7 @@ fn source_contains_asof(source: &SourcePlan) -> bool {
             ..
         } => {
             *join_type == JoinType::Asof
+                || *join_type == JoinType::Splice
                 || *join_type == JoinType::Window
                 || source_contains_asof(left)
                 || source_contains_asof(right)
@@ -48692,6 +49484,469 @@ fn execute_asof_join(
         cols,
     };
     filter_relation(&out, &post_preds, dict_ref, now_ns, stats.cancel_token())
+}
+
+/// Typed key component of one row for the SPLICE JOIN fast path
+/// (plain-column keys whose storage kinds match on both sides).
+/// NULL components become [`KeyVal::Null`]. Symbol ids ride as
+/// `Long` values: key position distinguishes them from genuine
+/// long keys, and both sides share the query dictionary snapshot.
+fn splice_fast_key_component(col: &RelCol, i: usize) -> KeyVal {
+    match col {
+        RelCol::Symbol(v) => match v.get(i).copied() {
+            Some(id) if id != SYMBOL_NULL => KeyVal::Long(id as i64),
+            _ => KeyVal::Null,
+        },
+        RelCol::Long(v) => match v.get(i).copied() {
+            Some(x) if x != LONG_NULL => KeyVal::Long(x),
+            _ => KeyVal::Null,
+        },
+        RelCol::Timestamp(v) => match v.get(i).copied() {
+            Some(x) if x != i64::MIN => KeyVal::Long(x),
+            _ => KeyVal::Null,
+        },
+        RelCol::Bool(v) => v
+            .get(i)
+            .copied()
+            .flatten()
+            .map(KeyVal::Bool)
+            .unwrap_or(KeyVal::Null),
+        RelCol::Float(v) => match v.get(i).copied() {
+            Some(x) if !rel_float_is_null(x) => KeyVal::Float(if x == 0.0 {
+                0.0f64.to_bits()
+            } else if x.is_nan() {
+                f64::NAN.to_bits()
+            } else {
+                x.to_bits()
+            }),
+            _ => KeyVal::Null,
+        },
+        RelCol::Text(v) => v
+            .get(i)
+            .and_then(|o| o.as_ref().cloned())
+            .map(KeyVal::Text)
+            .unwrap_or(KeyVal::Null),
+        RelCol::Numeric(v) => v
+            .get(i)
+            .and_then(|o| o.as_ref().cloned())
+            .map(|d| KeyVal::Numeric(d.canonical_key()))
+            .unwrap_or(KeyVal::Null),
+        RelCol::Uuid(v) => v
+            .get(i)
+            .and_then(|o| o.as_ref().copied())
+            .map(KeyVal::Uuid)
+            .unwrap_or(KeyVal::Null),
+    }
+}
+
+/// One timestamp cell for the SPLICE JOIN fast path (`i64::MIN` =
+/// NULL / absent, matching the storage sentinel).
+fn splice_fast_time(col: &RelCol, i: usize) -> i64 {
+    match col {
+        RelCol::Timestamp(v) => v.get(i).copied().unwrap_or(i64::MIN),
+        RelCol::Long(v) => v.get(i).copied().unwrap_or(i64::MIN),
+        _ => i64::MIN,
+    }
+}
+
+/// `SPLICE JOIN` (full as-of join): every row of both sides, each
+/// paired with the latest row of the other side at or before it
+/// (equal keys, greatest designated timestamp `<=` its own; the
+/// last such row in storage order wins ties), NULL-extended when
+/// there is none (including before the first counterpart and for
+/// rows with a NULL key or NULL time). A pair produced from both
+/// directions is emitted once. Output order without `ORDER BY`:
+/// left-anchored rows in left input order, then right-anchored
+/// rows whose pair was not already emitted, in right input order.
+///
+/// Implementation: one merge pass per key group over both inputs
+/// sorted by (time, storage order) — no per-row search. Both
+/// sides are materialised (column-pruned) with evaluated key/time
+/// vectors, mirroring the materialised ASOF path; plain-column
+/// symbol/timestamp keys take the typed fast path above. Pushed
+/// predicates are applied after the join only (pushing a left
+/// predicate below the splice would wrongly keep right-anchored
+/// rows whose left counterpart the predicate filtered out).
+#[allow(clippy::too_many_arguments)]
+fn execute_splice_join(
+    engine: &crate::Engine,
+    left: &SourcePlan,
+    right: &SourcePlan,
+    on: Option<&Expr>,
+    tolerance_ns: Option<i64>,
+    strict: bool,
+    needed: &std::collections::HashSet<usize>,
+    preds: &[Expr],
+    dict: &Arc<SymSnapshot>,
+    now_ns: i64,
+    stats: &mut ExecStats,
+) -> Result<Relation> {
+    let dict_ref: &SymSnapshot = dict.as_ref();
+    if strict {
+        return Err(Error::Unsupported(
+            "SPLICE JOIN does not take LT (strict) semantics".to_string(),
+        ));
+    }
+    let left_out = source_output_columns(engine, left)?;
+    let right_out = source_output_columns(engine, right)?;
+    let lwidth = left_out.len();
+    let rwidth = right_out.len();
+    let decomp = decompose_asof(on, lwidth, &left_out, &right_out, false)?;
+    if decomp.strict_op || decomp.following {
+        return Err(Error::Unsupported(
+            "SPLICE JOIN with a strict or following time comparison is not supported \
+             (use ASOF JOIN / LT JOIN)"
+                .to_string(),
+        ));
+    }
+    if !decomp.residuals.is_empty() {
+        return Err(Error::Unsupported(
+            "SPLICE JOIN supports only equality keys in ON (residual conditions \
+             are not supported)"
+                .to_string(),
+        ));
+    }
+
+    // Needed positions per side (+ key/time columns), as in ASOF.
+    let mut left_needed: std::collections::HashSet<usize> =
+        needed.iter().copied().filter(|&p| p < lwidth).collect();
+    let mut right_needed: std::collections::HashSet<usize> = needed
+        .iter()
+        .copied()
+        .filter(|&p| p >= lwidth)
+        .map(|p| p - lwidth)
+        .collect();
+    for (le, re) in &decomp.keys {
+        left_needed.extend(expr_column_set(le).into_iter().filter(|&c| c < lwidth));
+        right_needed.extend(
+            expr_column_set(re)
+                .into_iter()
+                .filter(|&c| c >= lwidth)
+                .map(|c| c - lwidth),
+        );
+    }
+    left_needed.extend(
+        expr_column_set(&decomp.left_time)
+            .into_iter()
+            .filter(|&c| c < lwidth),
+    );
+    right_needed.extend(
+        expr_column_set(&decomp.right_time)
+            .into_iter()
+            .filter(|&c| c >= lwidth)
+            .map(|c| c - lwidth),
+    );
+
+    let left_rel = execute_source(engine, left, &left_needed, &[], dict, now_ns, stats)?;
+    let right_rel = execute_source(engine, right, &right_needed, &[], dict, now_ns, stats)?;
+
+    let plain_col = |e: &Expr| match e {
+        Expr::Column { idx, .. } => Some(*idx),
+        _ => None,
+    };
+    let nkeys = decomp.keys.len();
+    // Fast path eligibility: plain time columns of timestamp/long
+    // storage kind, and plain key columns of matching storage kind
+    // on both sides.
+    let times_fast = match (
+        plain_col(&decomp.left_time),
+        plain_col(&decomp.right_time).and_then(|i| i.checked_sub(lwidth)),
+    ) {
+        (Some(li), Some(ri)) if li < left_rel.cols.len() && ri < right_rel.cols.len() => {
+            matches!(
+                (&left_rel.cols[li], &right_rel.cols[ri]),
+                (RelCol::Timestamp(_), RelCol::Timestamp(_))
+                    | (RelCol::Long(_), RelCol::Long(_))
+                    | (RelCol::Timestamp(_), RelCol::Long(_))
+                    | (RelCol::Long(_), RelCol::Timestamp(_))
+            )
+        }
+        _ => false,
+    };
+    let keys_fast = decomp.keys.iter().all(|(le, re)| {
+        match (
+            plain_col(le),
+            plain_col(re).and_then(|i| i.checked_sub(lwidth)),
+        ) {
+            (Some(li), Some(ri)) if li < left_rel.cols.len() && ri < right_rel.cols.len() => {
+                matches!(
+                    (&left_rel.cols[li], &right_rel.cols[ri]),
+                    (RelCol::Symbol(_), RelCol::Symbol(_))
+                        | (RelCol::Long(_), RelCol::Long(_))
+                        | (RelCol::Timestamp(_), RelCol::Timestamp(_))
+                        | (RelCol::Bool(_), RelCol::Bool(_))
+                        | (RelCol::Float(_), RelCol::Float(_))
+                        | (RelCol::Text(_), RelCol::Text(_))
+                        | (RelCol::Numeric(_), RelCol::Numeric(_))
+                        | (RelCol::Uuid(_), RelCol::Uuid(_))
+                )
+            }
+            _ => false,
+        }
+    });
+
+    let (left_comp, right_comp, left_times, right_times): (
+        Vec<KeyVal>,
+        Vec<KeyVal>,
+        Vec<i64>,
+        Vec<i64>,
+    ) = if times_fast && keys_fast {
+        let li_time = plain_col(&decomp.left_time).expect("fast time");
+        let ri_time = plain_col(&decomp.right_time)
+            .and_then(|i| i.checked_sub(lwidth))
+            .expect("fast time");
+        let left_times: Vec<i64> = (0..left_rel.len)
+            .map(|i| splice_fast_time(&left_rel.cols[li_time], i))
+            .collect();
+        let right_times: Vec<i64> = (0..right_rel.len)
+            .map(|i| splice_fast_time(&right_rel.cols[ri_time], i))
+            .collect();
+        let mut left_comp = vec![KeyVal::Null; left_rel.len * nkeys];
+        for (k, (le, _)) in decomp.keys.iter().enumerate() {
+            let li = plain_col(le).expect("fast key");
+            for i in 0..left_rel.len {
+                left_comp[i * nkeys + k] = splice_fast_key_component(&left_rel.cols[li], i);
+            }
+        }
+        let mut right_comp = vec![KeyVal::Null; right_rel.len * nkeys];
+        for (k, (_, re)) in decomp.keys.iter().enumerate() {
+            let ri = plain_col(re)
+                .and_then(|i| i.checked_sub(lwidth))
+                .expect("fast key");
+            for j in 0..right_rel.len {
+                right_comp[j * nkeys + k] = splice_fast_key_component(&right_rel.cols[ri], j);
+            }
+        }
+        (left_comp, right_comp, left_times, right_times)
+    } else {
+        // Generic path: evaluate key/time expressions per row.
+        let right_local = |e: &Expr| -> Expr {
+            let right_map: Vec<Option<usize>> = (0..lwidth + rwidth)
+                .map(|i| if i >= lwidth { Some(i - lwidth) } else { None })
+                .collect();
+            remap_expr_columns(e, &right_map)
+        };
+        let mut left_comp = vec![KeyVal::Null; left_rel.len * nkeys];
+        for (k, (le, _)) in decomp.keys.iter().enumerate() {
+            let vals = eval_over_relation(&left_rel, le, dict_ref, now_ns, stats.cancel_token())?;
+            for (i, v) in vals.iter().enumerate() {
+                left_comp[i * nkeys + k] = asof_key_val(v);
+            }
+        }
+        let mut right_comp = vec![KeyVal::Null; right_rel.len * nkeys];
+        for (k, (_, re)) in decomp.keys.iter().enumerate() {
+            let local = right_local(re);
+            let vals =
+                eval_over_relation(&right_rel, &local, dict_ref, now_ns, stats.cancel_token())?;
+            for (j, v) in vals.iter().enumerate() {
+                right_comp[j * nkeys + k] = asof_key_val(v);
+            }
+        }
+        let left_times: Vec<i64> = eval_over_relation(
+            &left_rel,
+            &decomp.left_time,
+            dict_ref,
+            now_ns,
+            stats.cancel_token(),
+        )?
+        .iter()
+        .map(|v| value_to_ts(v).unwrap_or(i64::MIN))
+        .collect();
+        let right_time_local = right_local(&decomp.right_time);
+        let right_times: Vec<i64> = eval_over_relation(
+            &right_rel,
+            &right_time_local,
+            dict_ref,
+            now_ns,
+            stats.cancel_token(),
+        )?
+        .iter()
+        .map(|v| value_to_ts(v).unwrap_or(i64::MIN))
+        .collect();
+        (left_comp, right_comp, left_times, right_times)
+    };
+
+    // Group matchable rows (non-NULL time, no NULL key component)
+    // by key. Unmatchable rows keep a NULL counterpart below.
+    #[derive(Default)]
+    struct SpliceGroup {
+        l: Vec<usize>,
+        r: Vec<usize>,
+    }
+    let mut groups: Vec<SpliceGroup>;
+    if nkeys <= 1 {
+        let mut map: HashMap<KeyVal, SpliceGroup> = HashMap::new();
+        for i in 0..left_rel.len {
+            if i & (CHUNK_ROWS - 1) == 0 {
+                stats.check_cancel()?;
+            }
+            if left_times[i] == i64::MIN {
+                continue;
+            }
+            let key = if nkeys == 1 {
+                left_comp[i].clone()
+            } else {
+                KeyVal::Bool(true)
+            };
+            if key == KeyVal::Null {
+                continue;
+            }
+            map.entry(key).or_default().l.push(i);
+        }
+        for j in 0..right_rel.len {
+            if j & (CHUNK_ROWS - 1) == 0 {
+                stats.check_cancel()?;
+            }
+            if right_times[j] == i64::MIN {
+                continue;
+            }
+            let key = if nkeys == 1 {
+                right_comp[j].clone()
+            } else {
+                KeyVal::Bool(true)
+            };
+            if key == KeyVal::Null {
+                continue;
+            }
+            map.entry(key).or_default().r.push(j);
+        }
+        groups = map.into_values().collect();
+    } else {
+        let mut map: HashMap<Vec<KeyVal>, SpliceGroup> = HashMap::new();
+        for i in 0..left_rel.len {
+            if i & (CHUNK_ROWS - 1) == 0 {
+                stats.check_cancel()?;
+            }
+            if left_times[i] == i64::MIN {
+                continue;
+            }
+            let key: Vec<KeyVal> = left_comp[i * nkeys..(i + 1) * nkeys].to_vec();
+            if key.contains(&KeyVal::Null) {
+                continue;
+            }
+            map.entry(key).or_default().l.push(i);
+        }
+        for j in 0..right_rel.len {
+            if j & (CHUNK_ROWS - 1) == 0 {
+                stats.check_cancel()?;
+            }
+            if right_times[j] == i64::MIN {
+                continue;
+            }
+            let key: Vec<KeyVal> = right_comp[j * nkeys..(j + 1) * nkeys].to_vec();
+            if key.contains(&KeyVal::Null) {
+                continue;
+            }
+            map.entry(key).or_default().r.push(j);
+        }
+        groups = map.into_values().collect();
+    }
+
+    // Sort each group by (time, storage order); ts-partitioned
+    // storage usually arrives sorted already, so check first.
+    for g in &mut groups {
+        stats.check_cancel()?;
+        if g.l.windows(2).any(|w| left_times[w[0]] > left_times[w[1]]) {
+            let lt = &left_times;
+            g.l.sort_by_key(|&i| lt[i]);
+        }
+        if g.r
+            .windows(2)
+            .any(|w| right_times[w[0]] > right_times[w[1]])
+        {
+            let rt = &right_times;
+            g.r.sort_by_key(|&j| rt[j]);
+        }
+    }
+
+    // Merge pass per group: at each distinct timestamp, every left
+    // row pairs with the latest right at-or-before it (the last
+    // right row at this timestamp when present, else the last
+    // right row before it) and vice versa, subject to TOLERANCE.
+    let mut l2r: Vec<Option<usize>> = vec![None; left_rel.len];
+    let mut r2l: Vec<Option<usize>> = vec![None; right_rel.len];
+    for g in &groups {
+        let (mut a, mut b) = (0usize, 0usize);
+        let mut last_l: Option<usize> = None;
+        let mut last_r: Option<usize> = None;
+        while a < g.l.len() || b < g.r.len() {
+            let t = match (a < g.l.len(), b < g.r.len()) {
+                (true, true) => left_times[g.l[a]].min(right_times[g.r[b]]),
+                (true, false) => left_times[g.l[a]],
+                (false, true) => right_times[g.r[b]],
+                (false, false) => break,
+            };
+            let a0 = a;
+            while a < g.l.len() && left_times[g.l[a]] == t {
+                a += 1;
+            }
+            let b0 = b;
+            while b < g.r.len() && right_times[g.r[b]] == t {
+                b += 1;
+            }
+            let within = |other_t: i64| match tolerance_ns {
+                None => true,
+                Some(tol) => t - other_t <= tol,
+            };
+            let cur_r = if b > b0 { Some(g.r[b - 1]) } else { None };
+            let r_for_left = match cur_r {
+                Some(rj) if within(right_times[rj]) => Some(rj),
+                _ => last_r.filter(|&rj| within(right_times[rj])),
+            };
+            let cur_l = if a > a0 { Some(g.l[a - 1]) } else { None };
+            let l_for_right = match cur_l {
+                Some(li) if within(left_times[li]) => Some(li),
+                _ => last_l.filter(|&li| within(left_times[li])),
+            };
+            for &li in &g.l[a0..a] {
+                l2r[li] = r_for_left;
+            }
+            for &rj in &g.r[b0..b] {
+                r2l[rj] = l_for_right;
+            }
+            if a > a0 {
+                last_l = Some(g.l[a - 1]);
+            }
+            if b > b0 {
+                last_r = Some(g.r[b - 1]);
+            }
+        }
+    }
+
+    // Emit left-anchored rows in left order, then right-anchored
+    // rows whose pair was not already emitted by the left side.
+    let mut left_assign: Vec<Option<usize>> = Vec::with_capacity(left_rel.len + right_rel.len);
+    let mut right_assign: Vec<Option<usize>> = Vec::with_capacity(left_rel.len + right_rel.len);
+    for (i, &r) in l2r.iter().enumerate() {
+        if i & (CHUNK_ROWS - 1) == 0 {
+            stats.check_cancel()?;
+        }
+        left_assign.push(Some(i));
+        right_assign.push(r);
+    }
+    for (j, &l) in r2l.iter().enumerate() {
+        if j & (CHUNK_ROWS - 1) == 0 {
+            stats.check_cancel()?;
+        }
+        let already = matches!(l, Some(i) if l2r.get(i).copied().flatten() == Some(j));
+        if !already {
+            left_assign.push(l);
+            right_assign.push(Some(j));
+        }
+    }
+    stats.materialised_join_rows += left_assign.len() as u64;
+
+    let mut cols: Vec<RelCol> = left_rel
+        .cols
+        .iter()
+        .map(|c| c.gather(&left_assign))
+        .collect();
+    cols.extend(right_rel.cols.iter().map(|c| c.gather(&right_assign)));
+    let out = Relation {
+        len: left_assign.len(),
+        cols,
+    };
+    filter_relation(&out, preds, dict_ref, now_ns, stats.cancel_token())
 }
 
 /// Typed right-side aggregate argument column for the WINDOW JOIN
@@ -52683,9 +53938,12 @@ fn try_execute_join_streaming(
             (None, Some(rn)) => (false, rn, left.as_ref()),
             (None, None) => return None,
         },
-        JoinType::Cross | JoinType::Asof | JoinType::Window | JoinType::Right | JoinType::Full => {
-            return None
-        }
+        JoinType::Cross
+        | JoinType::Asof
+        | JoinType::Splice
+        | JoinType::Window
+        | JoinType::Right
+        | JoinType::Full => return None,
     };
 
     let handle = engine.lookup_table(&probe_name).ok()?;
@@ -55714,6 +56972,8 @@ mod tests {
                 vec![Acc::SumLong(v, 1), Acc::SumLong(0, 0)]
             },
             dense_slots: Some(2),
+            text_part: None,
+            dense_present: Vec::new(),
         };
         let merged = merge_typed_dense_sym(
             std::slice::from_ref(&def),

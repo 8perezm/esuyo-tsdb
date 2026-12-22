@@ -1502,12 +1502,12 @@ fn wal_seal_body_pin_inner(
                 let surviving = continuous
                     && fin.is_some_and(|f| {
                         f.ty == def.ty
-                            && f.is_variable_numeric() == def.is_variable_numeric()
-                            && (def.is_variable_numeric() || f.width() == def.width())
+                            && f.is_var_blob_storage() == def.is_var_blob_storage()
+                            && (def.is_var_blob_storage() || f.width() == def.width())
                     });
                 if surviving {
                     let fin = fin.expect("surviving column");
-                    if def.is_variable_numeric() {
+                    if def.is_var_blob_storage() {
                         std::fs::copy(decoded.join(&fin.name), hybrid.join(&def.name)).ok()?;
                         let blob = crate::types::var_blob_file_name(&fin.name);
                         let blob_dst = crate::types::var_blob_file_name(&def.name);
@@ -1519,7 +1519,7 @@ fn wal_seal_body_pin_inner(
                         std::fs::copy(decoded.join(&fin.name), hybrid.join(&def.name)).ok()?;
                     }
                 } else {
-                    if def.is_variable_numeric() {
+                    if def.is_var_blob_storage() {
                         return None;
                     }
                     if assignment.is_none() {
@@ -2412,8 +2412,12 @@ impl crate::Engine {
                             // replicas drift apart. The merged append
                             // would visit column by column across
                             // entries, so assign them here first.
+                            let run_schema: Vec<crate::types::ColumnDef> = self
+                                .lookup_table(table)
+                                .map(|h| h.schema().to_vec())
+                                .unwrap_or_default();
                             for columns in &run {
-                                self.intern_record_symbols(columns)?;
+                                self.intern_record_symbols(columns, &run_schema)?;
                             }
                             publishes.extend(
                                 self.apply_append(table, *date, *start_row, &merged, record_seq)?
@@ -4425,7 +4429,17 @@ impl crate::Engine {
                         patch.positions.len()
                     )));
                 }
+                // Text-var patches carry strings directly (issue
+                // #226): interning them would pollute the dictionary
+                // and `patch_cells_from_values` ignores ids there.
                 let symbol_ids = match &patch.values {
+                    ColumnData::SymbolStr(strings)
+                        if def.is_text_var_column()
+                            && matches!(self.backend(), Backend::Disk { .. }) =>
+                    {
+                        let _ = strings;
+                        None
+                    }
                     ColumnData::SymbolStr(strings) => {
                         let mut ids = Vec::with_capacity(strings.len());
                         for s in strings {
@@ -4714,7 +4728,15 @@ impl crate::Engine {
                             patch.positions.len()
                         )));
                     }
+                    // Text-var patches: see the UpdateCommit arm.
                     let symbol_ids = match &patch.values {
+                        ColumnData::SymbolStr(strings)
+                            if def.is_text_var_column()
+                                && matches!(self.backend(), Backend::Disk { .. }) =>
+                        {
+                            let _ = strings;
+                            None
+                        }
                         ColumnData::SymbolStr(strings) => {
                             let mut ids = Vec::with_capacity(strings.len());
                             for s in strings {
@@ -5695,10 +5717,17 @@ impl crate::Engine {
     pub(crate) fn intern_record_symbols(
         &self,
         columns: &[ColumnData],
+        schema: &[crate::types::ColumnDef],
     ) -> Result<Vec<Option<Vec<u32>>>> {
         let mut out = Vec::with_capacity(columns.len());
-        for col in columns {
+        for (ci, col) in columns.iter().enumerate() {
+            // Declared TEXT/VARCHAR on a disk table (issue #226):
+            // never interned, on leader or follower. `None` here
+            // means "written as strings" (see `record_row_keys`).
+            let text_var = matches!(self.backend(), Backend::Disk { .. })
+                && schema.get(ci).is_some_and(|d| d.is_text_var_column());
             match col {
+                ColumnData::SymbolStr(_) if text_var => out.push(None),
                 ColumnData::SymbolStr(values) => {
                     let mut idxs = Vec::with_capacity(values.len());
                     for v in values {
@@ -5810,7 +5839,7 @@ impl crate::Engine {
         columns: &[ColumnData],
     ) -> Result<()> {
         let _ = current;
-        let interned = self.intern_record_symbols(columns)?;
+        let interned = self.intern_record_symbols(columns, handle.schema())?;
         let divergent = |detail: String| {
             Error::CorruptLog(format!(
                 "divergent overlapping Append to {table:?} partition {date} \
@@ -8084,6 +8113,9 @@ enum CellKey {
     /// Variable-tier numeric value, canonicalised to a value-key
     /// string (unbounded coefficients do not fit `i128`).
     NumericBig(Option<String>),
+    /// Text-var string value (issue #226; `None` = NULL). Compared
+    /// by exact string equality, like the numeric-big key.
+    Text(Option<String>),
     /// UUID raw bytes (`None` = the all-zero NULL sentinel).
     Uuid(Option<crate::uuid::Uuid>),
 }
@@ -8193,13 +8225,19 @@ fn record_row_keys(
                     .get(r)
                     .map(|&x| sym_cell_key(x))
                     .ok_or_else(|| missing_cell(ci, r))?,
-                ColumnData::SymbolStr(_) => {
-                    let idx = interned
-                        .get(ci)
-                        .and_then(|o| o.as_ref())
-                        .and_then(|v| v.get(r))
-                        .ok_or_else(|| missing_cell(ci, r))?;
-                    sym_cell_key(*idx)
+                ColumnData::SymbolStr(values) => {
+                    match interned.get(ci).and_then(|o| o.as_ref()) {
+                        // Interned SYMBOL column: compare dictionary ids.
+                        Some(idxs) => {
+                            let idx = idxs.get(r).ok_or_else(|| missing_cell(ci, r))?;
+                            sym_cell_key(*idx)
+                        }
+                        // Text-var column (issue #226): not interned;
+                        // compare the strings themselves.
+                        None => CellKey::Text(
+                            values.get(r).cloned().ok_or_else(|| missing_cell(ci, r))?,
+                        ),
+                    }
                 }
                 ColumnData::Uuid(v) => v
                     .get(r)
@@ -8278,6 +8316,15 @@ fn slice_cell_key(slice: &ColumnSlice<'_>, row: usize) -> Result<CellKey> {
                 )?)
             };
             Some(CellKey::NumericBig(d.map(|x| x.canonical_key())))
+        }
+        ColumnSlice::TextVar { offsets, blob, .. } => {
+            let (Some(&lo), Some(&hi)) = (offsets.get(row), offsets.get(row + 1)) else {
+                return Err(missing_cell(0, row));
+            };
+            let span = blob
+                .get(lo as usize..hi as usize)
+                .ok_or_else(|| missing_cell(0, row))?;
+            Some(CellKey::Text(crate::types::text_var_decode_at(span, blob)?))
         }
         ColumnSlice::Uuid(v) => v
             .get(row)

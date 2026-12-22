@@ -3819,3 +3819,175 @@ async fn wire_intervalstyle_all_paths_and_styles() {
     eprintln!("IV262_WIRE examined={examined} styles=4 sizes=small,large protos=simple,extended formats=text,binary");
     handle.shutdown().await;
 }
+
+/// #267: streaming `COPY ... TO STDOUT` (TEXT/CSV) must render
+/// INTERVAL cells in the session `intervalstyle`, byte-identical to
+/// the materialised twin (`ORDER BY` makes the shape
+/// non-streamable), for all four styles. BINARY COPY is style-free
+/// and must be byte-identical across styles. Also pins the
+/// suspended-portal semantics PostgreSQL defines: the style is
+/// re-read at each Execute, so rows fetched after an intervening
+/// `SET` render in the new style while already-fetched rows keep
+/// the old one (reviewer probe T6 against the PG 18.7 oracle).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn wire_copy_intervalstyle_streaming_and_suspended_portal() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let engine = Arc::new(Engine::open(dir.path()).expect("open disk engine"));
+    engine
+        .execute("CREATE TABLE ivt (x LONG)")
+        .expect("create ivt");
+    let mut values = String::from("INSERT INTO ivt VALUES ");
+    for i in 0..120 {
+        if i > 0 {
+            values.push(',');
+        }
+        values.push_str(&format!("({i})"));
+    }
+    engine.execute(&values).expect("seed 120 rows");
+
+    let (addr, handle) = start_server(Arc::clone(&engine), AuthMode::Trust, None).await;
+    let (mut stream, _msgs) = raw_connect(addr, "esuyo").await;
+
+    let valsql = "INTERVAL '1-2' AS va, \
+        INTERVAL '-1 year -2 mons -3 days -04:05:06.789012' AS vb, \
+        INTERVAL '1 year -2 mons 3 days 04:05:06' AS vc, \
+        INTERVAL '0' AS vd, \
+        CASE WHEN x <= 3 THEN INTERVAL '1-2' END AS vn";
+
+    async fn copy_bytes(stream: &mut TcpStream, sql: &str) -> Vec<u8> {
+        let msgs = raw_simple(stream, sql).await;
+        assert!(error_code(&msgs).is_none(), "copy failed: {msgs:?}");
+        let mut data = Vec::new();
+        for (kind, payload) in &msgs {
+            if *kind == b'd' {
+                data.extend_from_slice(payload);
+            }
+        }
+        data
+    }
+
+    let cases: [(&str, &str); 4] = [
+        ("postgres", "1 year 2 mons"),
+        ("postgres_verbose", "@ 1 year 2 mons"),
+        ("sql_standard", "1-2"),
+        ("iso_8601", "P1Y2M"),
+    ];
+    let mut examined = 0usize;
+    let mut binary_reference: Option<Vec<u8>> = None;
+    for (style, want) in cases {
+        let msgs = raw_simple(&mut stream, &format!("SET intervalstyle TO '{style}'")).await;
+        assert!(error_code(&msgs).is_none(), "SET {style}: {msgs:?}");
+        for fmt in ["TEXT", "CSV", "BINARY"] {
+            let streaming = copy_bytes(
+                &mut stream,
+                &format!("COPY (SELECT {valsql} FROM ivt) TO STDOUT WITH (FORMAT {fmt})"),
+            )
+            .await;
+            let materialised = copy_bytes(
+                &mut stream,
+                &format!(
+                    "COPY (SELECT {valsql} FROM ivt ORDER BY x) TO STDOUT WITH (FORMAT {fmt})"
+                ),
+            )
+            .await;
+            assert_eq!(
+                streaming,
+                materialised,
+                "style={style} fmt={fmt} streaming != materialised; \
+                 head_s={:.120} head_m={:.120}",
+                String::from_utf8_lossy(&streaming),
+                String::from_utf8_lossy(&materialised),
+            );
+            examined += 120;
+            if fmt == "BINARY" {
+                // Style-free: identical bytes under every style.
+                match &binary_reference {
+                    None => binary_reference = Some(streaming),
+                    Some(reference) => assert_eq!(
+                        &streaming, reference,
+                        "binary COPY must not depend on intervalstyle {style}"
+                    ),
+                }
+            } else {
+                // First field of the first row is the style's
+                // rendering of INTERVAL '1-2' (PG oracle values).
+                let first_line = String::from_utf8_lossy(&streaming)
+                    .lines()
+                    .next()
+                    .unwrap_or_default()
+                    .to_string();
+                let delim = if fmt == "CSV" { ',' } else { '\t' };
+                let first_field = first_line.split(delim).next().unwrap_or_default();
+                assert_eq!(first_field, want, "style={style} fmt={fmt} first field");
+            }
+        }
+    }
+
+    // Suspended portal (materialised shape, probe T6): fetch 2 of
+    // 5 under `postgres`, SET sql_standard, fetch the rest. PG
+    // renders the rest as `1-2`; already-fetched rows keep
+    // `1 year 2 mons`.
+    let msgs = raw_simple(&mut stream, "RESET intervalstyle").await;
+    assert!(error_code(&msgs).is_none(), "RESET: {msgs:?}");
+    let msgs = raw_simple(&mut stream, "BEGIN").await;
+    assert!(error_code(&msgs).is_none(), "BEGIN: {msgs:?}");
+    let mut wire = parse_msg(
+        "st267",
+        "SELECT INTERVAL '1-2' AS iv FROM ivt ORDER BY x LIMIT 5",
+        &[],
+    );
+    wire.extend(bind_msg("pt267", "st267", &[], &[], &[0]));
+    wire.extend(execute_msg("pt267", 2));
+    wire.extend(sync_msg());
+    stream.write_all(&wire).await.expect("write portal fetch 1");
+    let msgs = read_until_ready(&mut stream).await;
+    assert!(error_code(&msgs).is_none(), "first fetch: {msgs:?}");
+    assert_eq!(
+        count_kind(&msgs, b's'),
+        1,
+        "expected PortalSuspended: {msgs:?}"
+    );
+    let first: Vec<Vec<Option<String>>> = msgs
+        .iter()
+        .filter(|(k, _)| *k == b'D')
+        .map(|(_, p)| decode_text_row(p))
+        .collect();
+    assert_eq!(
+        first,
+        vec![
+            vec![Some("1 year 2 mons".to_string())],
+            vec![Some("1 year 2 mons".to_string())],
+        ],
+        "first fetch keeps postgres style"
+    );
+    examined += first.len();
+
+    let msgs = raw_simple(&mut stream, "SET intervalstyle TO 'sql_standard'").await;
+    assert!(error_code(&msgs).is_none(), "SET sql_standard: {msgs:?}");
+
+    let mut wire = execute_msg("pt267", 0);
+    wire.extend(sync_msg());
+    stream.write_all(&wire).await.expect("write portal fetch 2");
+    let msgs = read_until_ready(&mut stream).await;
+    assert!(error_code(&msgs).is_none(), "second fetch: {msgs:?}");
+    let rest: Vec<Vec<Option<String>>> = msgs
+        .iter()
+        .filter(|(k, _)| *k == b'D')
+        .map(|(_, p)| decode_text_row(p))
+        .collect();
+    assert_eq!(
+        rest,
+        vec![
+            vec![Some("1-2".to_string())],
+            vec![Some("1-2".to_string())],
+            vec![Some("1-2".to_string())],
+        ],
+        "suspended portal rest must re-read intervalstyle at Execute (#267)"
+    );
+    examined += rest.len();
+    let _ = raw_simple(&mut stream, "COMMIT").await;
+
+    assert!(examined > 0, "examined no rows");
+    eprintln!("IV267_WIRE examined={examined} styles=4 copy_formats=TEXT,CSV,BINARY suspended_portal=pg-oracle");
+    handle.shutdown().await;
+}
