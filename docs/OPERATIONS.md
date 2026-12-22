@@ -261,7 +261,7 @@ Before copying, both backup paths check every partition's column
 files against its `.checksums` sidecar (§7.3): each recorded file
 must reach its recorded (checkpointed) length with a matching
 prefix CRC32C, and (offline) every column of a partition must hold
-the same number of complete rows, as in §6.3 item 4 — this catches
+the same number of complete rows, as in §7.3 item 4 — this catches
 a truncated column even when no sidecar exists yet. Manifest CRCs
 alone are self-consistent — they are
 computed from whatever bytes were copied — so without this check a
