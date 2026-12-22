@@ -3735,8 +3735,14 @@ mod tests {
                     .expect("finalize must drain once A releases");
                 ev_tx.send(Ev::FinalizeDone).expect("finalize event");
                 open_rx.recv().expect("open signal");
-                guard.open_writer_fence();
+                // Send FenceOpen BEFORE waking writers: the wakeup in
+                // `open_writer_fence` can admit writer B (and let it
+                // log BAcquired) before this thread gets to send, so
+                // event order after the wakeup is not an invariant
+                // (#243 review F1). Announcing first makes the
+                // observed order deterministic.
                 ev_tx.send(Ev::FenceOpen).expect("fence-open event");
+                guard.open_writer_fence();
                 drop(guard);
             })
         };
@@ -3837,22 +3843,34 @@ mod tests {
 
         wait_for_move_wanted(&registry, date);
         b_tx.send(()).expect("start writer B");
-        let first = ev_rx
-            .recv_timeout(Duration::from_secs(10))
-            .expect("bounded wait must fail, not wedge");
-        match first {
-            Ev::FinalizeErr(msg) => {
-                assert!(msg.contains("timed out"), "err must say timed out: {msg}");
-                assert!(msg.contains("retry"), "err must be retryable: {msg}");
-            }
-            Ev::BAcquired => panic!("writer B acquired before the bounded failure"),
-        }
-        assert_eq!(
-            ev_rx
-                .recv_timeout(Duration::from_secs(10))
-                .expect("queued writer must be released after the failure"),
-            Ev::BAcquired
+        // B cannot be admitted yet: the mover's timeout path (which
+        // clears `move_wanted` and wakes B) has not run — it fires
+        // only at the 150 ms bound, and this checks immediately
+        // after B starts. (Invariant, not a timing hope.)
+        assert!(
+            ev_rx.try_recv().is_err(),
+            "writer B must stay queued while the bounded wait runs"
         );
+        // After the timeout path wakes B, B's acquisition event and
+        // the mover's error event race on the channel (the wakeup
+        // precedes the mover's send by construction), so accept
+        // either order and assert both events arrive (#243).
+        let mut saw_err = false;
+        let mut saw_b = false;
+        for _ in 0..2 {
+            match ev_rx
+                .recv_timeout(Duration::from_secs(10))
+                .expect("bounded wait must fail, not wedge")
+            {
+                Ev::FinalizeErr(msg) => {
+                    assert!(msg.contains("timed out"), "err must say timed out: {msg}");
+                    assert!(msg.contains("retry"), "err must be retryable: {msg}");
+                    saw_err = true;
+                }
+                Ev::BAcquired => saw_b = true,
+            }
+        }
+        assert!(saw_err && saw_b, "need both events (err={saw_err}, b={saw_b})");
         drop(held);
         mover.join().expect("mover thread");
         waiter.join().expect("writer B thread");
