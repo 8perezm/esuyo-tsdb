@@ -332,7 +332,7 @@ impl<'a> Interner<'a> {
             Interner::Db(db) => db.intern_symbol(symbol),
             Interner::Mem(mem) => mem.intern(symbol),
             Interner::StagedDb { db, state } => {
-                if symbol.contains('\n') || symbol.contains('\r') {
+                if symbol.contains('\0') {
                     return Err(Error::InvalidSymbol(symbol.to_string()));
                 }
                 if let Some(existing) = db.resolve_symbol(symbol) {
@@ -468,26 +468,77 @@ impl<'a> Interner<'a> {
     }
 }
 
-/// Parse an `.alter-symbols` marker (`base=<n>` line, then one
-/// symbol per line). A missing file parses as `None`.
+/// Parse an `.alter-symbols` marker. Current form: a `base=<n> v2`
+/// header line followed by length-prefixed entries (`u32` LE byte
+/// length + raw bytes, the same encoding as the v2 dictionary file),
+/// so staged symbols may contain newlines (issue #214). The legacy
+/// form (`base=<n>` line, then one symbol per line) is still read.
+/// A missing file parses as `None`.
 fn read_alter_symbols_marker(path: &Path) -> Result<Option<(usize, Vec<String>)>> {
-    let text = match fs::read_to_string(path) {
-        Ok(text) => text,
+    let bytes = match fs::read(path) {
+        Ok(bytes) => bytes,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(Error::Io(e)),
     };
-    let mut lines = text.lines();
-    let first = lines.next().unwrap_or_default();
-    let base: usize = first
-        .strip_prefix("base=")
-        .and_then(|v| v.trim().parse().ok())
-        .ok_or_else(|| {
+    let split = bytes
+        .iter()
+        .position(|&b| b == b'\n')
+        .unwrap_or(bytes.len());
+    let first = String::from_utf8_lossy(&bytes[..split]).into_owned();
+    let (base_text, v2) = match first.strip_prefix("base=") {
+        Some(rest) => {
+            let rest = rest.trim();
+            match rest.strip_suffix(" v2") {
+                Some(digits) => (digits.trim(), true),
+                None => (rest, false),
+            }
+        }
+        None => ("", false),
+    };
+    let base: usize = base_text.parse().map_err(|_| {
+        Error::CorruptLog(format!(
+            "bad staged ALTER symbols marker {}: first line {first:?}",
+            path.display()
+        ))
+    })?;
+    let body = &bytes[split.min(bytes.len())..];
+    let body = body.strip_prefix(b"\n").unwrap_or(body);
+    if !v2 {
+        let text = String::from_utf8(body.to_vec()).map_err(|e| {
             Error::CorruptLog(format!(
-                "bad staged ALTER symbols marker {}: first line {first:?}",
+                "bad staged ALTER symbols marker {}: {e}",
                 path.display()
             ))
         })?;
-    Ok(Some((base, lines.map(str::to_string).collect())))
+        return Ok(Some((base, text.lines().map(str::to_string).collect())));
+    }
+    let mut symbols = Vec::new();
+    let mut offset = 0usize;
+    while offset < body.len() {
+        if body.len() - offset < 4 {
+            return Err(Error::CorruptLog(format!(
+                "bad staged ALTER symbols marker {}: torn entry length",
+                path.display()
+            )));
+        }
+        let len = u32::from_le_bytes(body[offset..offset + 4].try_into().unwrap()) as usize;
+        offset += 4;
+        if len > body.len() - offset {
+            return Err(Error::CorruptLog(format!(
+                "bad staged ALTER symbols marker {}: torn entry payload",
+                path.display()
+            )));
+        }
+        let symbol = std::str::from_utf8(&body[offset..offset + len]).map_err(|e| {
+            Error::CorruptLog(format!(
+                "bad staged ALTER symbols marker {}: {e}",
+                path.display()
+            ))
+        })?;
+        symbols.push(symbol.to_string());
+        offset += len;
+    }
+    Ok(Some((base, symbols)))
 }
 
 /// Write the ctx's staged pending list as `<dir>/.alter-symbols`
@@ -496,13 +547,16 @@ fn write_alter_symbols_marker(dir: &Path, interner: &Interner) -> Result<()> {
     let Some((base, pending)) = interner.staged_snapshot() else {
         return Ok(());
     };
-    let mut text = format!("base={base}\n");
+    let mut bytes = format!("base={base} v2\n").into_bytes();
     for symbol in &pending {
-        text.push_str(symbol);
-        text.push('\n');
+        let len = u32::try_from(symbol.len()).map_err(|_| {
+            Error::InvalidSymbol("symbol dictionary exceeds u32 indexes".to_string())
+        })?;
+        bytes.extend_from_slice(&len.to_le_bytes());
+        bytes.extend_from_slice(symbol.as_bytes());
     }
     let mut f = File::create(dir.join(ALTER_SYMBOLS_FILE))?;
-    f.write_all(text.as_bytes())?;
+    f.write_all(&bytes)?;
     f.sync_all()?;
     Ok(())
 }
@@ -5770,6 +5824,7 @@ pub(crate) fn recover_alter_and_rename_journals(root: &Path, db: &Database) -> R
 
 /// One partition's on-disk schema state for the startup heal scan.
 struct HealPartState {
+    date: Date,
     parsed: Option<ParsedSchema>,
     marker_txid: Option<u64>,
 }
@@ -5777,7 +5832,7 @@ struct HealPartState {
 fn heal_partition_states(root: &Path, table: &str) -> Vec<HealPartState> {
     scan_partitions(root, table)
         .into_iter()
-        .map(|(_, part_root)| {
+        .map(|(date, part_root)| {
             let parsed = read_schema_file_full(&part_root.join(".schema")).ok();
             let marker_txid =
                 fs::read_to_string(resolve_storage_dir(&part_root).join(".alter-complete"))
@@ -5789,6 +5844,7 @@ fn heal_partition_states(root: &Path, table: &str) -> Vec<HealPartState> {
                         })
                     });
             HealPartState {
+                date,
                 parsed,
                 marker_txid,
             }
@@ -5801,6 +5857,45 @@ fn heal_versions(states: &[HealPartState]) -> std::collections::BTreeSet<u64> {
         .iter()
         .filter_map(|s| s.parsed.as_ref().map(|p| p.version))
         .collect()
+}
+
+/// #211: the loud refusal for a table whose partitions sit at mixed
+/// schema versions with no surviving WAL record to roll them forward.
+/// Names the table, every partition's version, why the heal cannot
+/// prove the roll-forward (`wal_detail`), and the operator action.
+/// This path only READS partition `.schema` files; it never deletes
+/// or rewrites data.
+fn mixed_schema_error(table: &str, states: &[HealPartState], wal_detail: &str) -> Error {
+    let versions: Vec<u64> = heal_versions(states).into_iter().collect();
+    let detail: Vec<String> = states
+        .iter()
+        .map(|s| match &s.parsed {
+            Some(p) => format!("{}@v{}", s.date, p.version),
+            None => format!("{}@v?", s.date),
+        })
+        .collect();
+    Error::CorruptLog(format!(
+        "table {table:?} has partitions at mixed schema versions {versions:?} ({}) \
+         with no WAL ALTER_TABLE record left to roll forward in the local WAL \
+         ({wal_detail}); refusing to open a half-broken tree — restore this data \
+         directory from an offline backup (#211/#205)",
+        detail.join(", ")
+    ))
+}
+
+/// Fail loudly if any table's partitions are at more than one schema
+/// version. A completed ALTER publishes every partition to the final
+/// version, so a uniform tree (fresh, or ALTER long checkpointed and
+/// its WAL truncated away) never trips this; only a tree whose heal
+/// cannot be proven does.
+fn fail_if_mixed_versions(root: &Path, tables: &[String], wal_detail: &str) -> Result<()> {
+    for table in tables {
+        let states = heal_partition_states(root, table);
+        if heal_versions(&states).len() > 1 {
+            return Err(mixed_schema_error(table, &states, wal_detail));
+        }
+    }
+    Ok(())
 }
 
 /// Startup roll-forward for a replicated ALTER (or table RENAME) that
@@ -5835,6 +5930,14 @@ fn heal_versions(states: &[HealPartState]) -> std::collections::BTreeSet<u64> {
 /// instead of letting the replay-time both-names branch delete the
 /// not-yet-renamed partitions and their rows.
 ///
+/// #211: a still-mixed table whose roll-forward cannot be proven —
+/// empty/absent WAL, WAL truncated before the ALTER record, or a WAL
+/// from another data directory — fails open loudly with `CorruptLog`
+/// naming the table, each partition's version, the missing record,
+/// and the restore-from-backup action. A completed ALTER publishes
+/// every partition to one version, so uniform trees (fresh, or ALTER
+/// long checkpointed with its WAL compacted away) never trip it.
+///
 /// The scan is gated on the cheap on-disk signals above: a clean
 /// tree (one version per table, no live marker, no split rename)
 /// pays only the per-partition `.schema`/marker reads every open
@@ -5847,12 +5950,11 @@ pub(crate) fn heal_interrupted_alter_from_wal(engine: &crate::Engine) -> Result<
     let Backend::Disk { db } = engine.backend() else {
         return Ok(());
     };
-    let Some(state) = engine.replication() else {
+    // A read-only open serves another process's live tree: the writer
+    // owns this heal/refusal, and a reader must not write anywhere.
+    if db.is_read_only() {
         return Ok(());
-    };
-    let Some(wal) = state.wal() else {
-        return Ok(());
-    };
+    }
     let root = db.root().to_path_buf();
     let tables = db.tables().unwrap_or_default();
 
@@ -5887,10 +5989,37 @@ pub(crate) fn heal_interrupted_alter_from_wal(engine: &crate::Engine) -> Result<
     if !any_mixed && !any_marker && !split_rename {
         return Ok(());
     }
+    // #211: from here on the roll-forward must be PROVEN from a WAL
+    // record. Every path that lacks one — no replication/WAL attached
+    // (pure standalone: the `.tx` journal heal in `Database::open`
+    // already ran, so anything still mixed has no proof), an
+    // empty/absent WAL, or a WAL truncated before (or belonging to
+    // another data directory than) the ALTER record — fails loudly
+    // instead of opening half-broken. Marker-only and split-rename
+    // gates without mixed versions keep their existing behaviour:
+    // an `.alter-complete` marker rides along in its generation
+    // forever, and a completed rename + name reuse legitimately
+    // leaves two tables sharing a name-derived `#table` id, so
+    // neither alone proves a broken tree.
+    let Some(state) = engine.replication() else {
+        return fail_if_mixed_versions(
+            &root,
+            &tables,
+            "standalone mode has no WAL and no surviving .tx ALTER journal \
+             healed this tree",
+        );
+    };
+    let Some(wal) = state.wal() else {
+        return fail_if_mixed_versions(&root, &tables, "no local WAL is attached");
+    };
     let first = wal.first_seq();
     let last = wal.last_seq();
     if last == 0 || last < first {
-        return Ok(());
+        return fail_if_mixed_versions(
+            &root,
+            &tables,
+            &format!("local WAL is empty/absent (first_seq={first}, last_seq={last})"),
+        );
     }
     let start = if any_mixed || split_rename {
         first
@@ -5898,7 +6027,11 @@ pub(crate) fn heal_interrupted_alter_from_wal(engine: &crate::Engine) -> Result<
         state.applied_seq().saturating_add(1).max(first)
     };
     if start > last {
-        return Ok(());
+        return fail_if_mixed_versions(
+            &root,
+            &tables,
+            "no unapplied WAL records remain after the applied seq",
+        );
     }
     // Collect the schema-change records in the scan range (descending
     // into statement Batches), in log order.
@@ -6061,20 +6194,21 @@ pub(crate) fn heal_interrupted_alter_from_wal(engine: &crate::Engine) -> Result<
             _ => {}
         }
     }
-    // Anything still mixed/split after the roll-forward has no
-    // surviving log record to heal from (compacted away): fail loudly
-    // at open rather than lose rows silently during replay.
-    for table in &tables {
-        let states = heal_partition_states(&root, table);
-        if heal_versions(&states).len() > 1 {
-            return Err(Error::CorruptLog(format!(
-                "table {table:?} has partitions at mixed schema versions {:?} \
-                 with no WAL ALTER_TABLE record left to roll forward (#205)",
-                heal_versions(&states)
-            )));
-        }
-    }
-    Ok(())
+    // Anything still mixed after the roll-forward has no usable
+    // surviving log record to heal from (compacted away, truncated
+    // before the ALTER record, or a WAL that belongs to another data
+    // directory): fail loudly at open rather than lose rows silently
+    // during replay (#205, wording/detail per #211).
+    fail_if_mixed_versions(
+        &root,
+        &tables,
+        &format!(
+            "scanned seq {start}..={last} and found no usable ALTER_TABLE record \
+             for this table at this version; the record may have been compacted \
+             away, truncated before the ALTER record, or this WAL may belong to \
+             another data directory"
+        ),
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -6728,13 +6862,15 @@ mod staged_symbol_tests {
         assert_eq!(staged.intern("NEW2").expect("staged"), 2);
         assert_eq!(staged.intern("NEW1").expect("dedup"), 1);
         assert_eq!(staged.intern("AAPL").expect("live resolve"), 0);
-        assert!(staged.intern("BAD\nSYM").is_err(), "newline rejected");
+        assert!(staged.intern("BAD\0SYM").is_err(), "NUL rejected");
         // Nothing reached the live dictionary or its file.
         assert_eq!(db.symbols(), ["AAPL"], "live dict untouched by staging");
         db.flush().expect("flush");
         assert_eq!(
-            fs::read_to_string(dir.path().join("sym")).expect("read sym"),
-            "AAPL\n",
+            crate::symbol::parse_sym_bytes(&fs::read(dir.path().join("sym")).expect("read sym"))
+                .expect("parse sym")
+                .symbols,
+            vec!["AAPL".to_string()],
             "sym file untouched by staging"
         );
 
@@ -6915,8 +7051,13 @@ mod staged_symbol_tests {
             }
             other => panic!("unexpected result: {other:?}"),
         }
-        let sym = fs::read_to_string(root.join("sym")).expect("read sym");
-        assert!(sym.contains("SADEF\n"), "standalone interns live: {sym:?}");
+        let sym = crate::symbol::parse_sym_bytes(&fs::read(root.join("sym")).expect("read sym"))
+            .expect("parse sym")
+            .symbols;
+        assert!(
+            sym.iter().any(|s| s == "SADEF"),
+            "standalone interns live: {sym:?}"
+        );
     }
 
     /// The staged flush must be durable in the `sym` FILE, not only
@@ -6936,8 +7077,10 @@ mod staged_symbol_tests {
         // No db.flush() here: flush_staged itself must have pushed
         // the buffered append to the OS (and fsynced it).
         assert_eq!(
-            fs::read_to_string(dir.path().join("sym")).expect("read sym"),
-            "A\nNEW1\n",
+            crate::symbol::parse_sym_bytes(&fs::read(dir.path().join("sym")).expect("read sym"))
+                .expect("parse sym")
+                .symbols,
+            vec!["A".to_string(), "NEW1".to_string()],
             "staged flush must leave the sym file durable"
         );
     }
@@ -6982,8 +7125,13 @@ mod staged_symbol_tests {
             db.resolve_symbol("HEALED"),
             Some(u32::try_from(base).unwrap())
         );
-        let sym = fs::read_to_string(root.join("sym")).expect("read sym");
-        assert!(sym.contains("HEALED\n"), "healed symbol durable: {sym:?}");
+        let sym = crate::symbol::parse_sym_bytes(&fs::read(root.join("sym")).expect("read sym"))
+            .expect("parse sym")
+            .symbols;
+        assert!(
+            sym.iter().any(|s| s == "HEALED"),
+            "healed symbol durable: {sym:?}"
+        );
         // Idempotent: a second heal resolves to the same id.
         flush_live_generation_alter_symbols(&engine, "t").expect("heal again");
         assert_eq!(
@@ -7047,9 +7195,11 @@ mod staged_symbol_tests {
             db.resolve_symbol("MARKER_B"),
             Some(u32::try_from(base + 1).unwrap())
         );
-        let sym = fs::read_to_string(root.join("sym")).expect("read sym");
+        let sym = crate::symbol::parse_sym_bytes(&fs::read(root.join("sym")).expect("read sym"))
+            .expect("parse sym")
+            .symbols;
         assert!(
-            sym.contains("MARKER_A\nMARKER_B\n"),
+            sym.windows(2).any(|w| w == ["MARKER_A", "MARKER_B"]),
             "both durable: {sym:?}"
         );
         // 100 further successive marker pairs (bases base+2+2k and

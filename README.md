@@ -229,9 +229,10 @@ NULL); `SMALLINT`/`INT2` (2 B), `INTEGER`/`INT`/`INT4` (4 B),
 `NUMERIC`/`DECIMAL(p,s)` (exact decimal: 8 B for `p ≤ 18`, 16 B for
 `19 ≤ p ≤ 38`, variable-length for `p > 38` or unconstrained);
 `TIMESTAMP` (8 B); and `SYMBOL`/`VARCHAR`/`TEXT`
-(4 B dictionary-encoded symbols surfaced as text). Because the shared
-dictionary is one symbol per line, values containing `\n` or `\r` are
-rejected (SQLSTATE `22023`), including quoted newlines in CSV. Writing a type's
+(4 B dictionary-encoded symbols surfaced as text). Values may contain
+any character except NUL — including `\n` and `\r`, so quoted embedded
+newlines in CSV load fine; a NUL byte is rejected (SQLSTATE `22023`),
+as in PostgreSQL. Writing a type's
 minimum value into a column is an overflow error (`22003`), not a
 silent NULL. Every legal PostgreSQL typmod is accepted:
 `1 ≤ p ≤ 1000` and `-1000 ≤ s ≤ 1000`; out-of-range typmods are
@@ -429,7 +430,7 @@ Offline admin subcommands that do not use the replication listener:
 ## On-disk layout
 
 ```text
-<root>/sym                          shared symbol dictionary, one symbol per line
+<root>/sym                          shared symbol dictionary (length-prefixed entries)
 <root>/<YYYY.MM.DD>/<table>/.schema schema: one `name:type` per line
 <root>/<YYYY.MM.DD>/<table>/<col>   flat fixed-width little-endian column file
 <root>/.lock                        data-directory writer lock (operation, not data)

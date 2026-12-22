@@ -77,6 +77,61 @@ fn pre_v2_data_dir_opens_and_keeps_writing() {
 }
 
 #[test]
+fn legacy_sym_file_migrates_and_accepts_multiline_values() {
+    // Disk format v5 (issue #214): a pre-v5 line-format dictionary opens
+    // with identical symbols, is migrated in place on writer open
+    // (indexes preserved), and then accepts multi-line values that the
+    // old format rejected.
+    use esuyo_tsdb::{ColumnData, SYMBOL_NULL};
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path().to_path_buf();
+    write_old_dir(&root);
+    let date = Date::new(2026, 12, 11).expect("date");
+
+    {
+        let db = Database::open(&root).expect("open old dir");
+        assert_eq!(db.symbol(0).as_deref(), Some("AAA"));
+        assert_eq!(db.symbol(1).as_deref(), Some("BBB"));
+        let table = db.table("t").expect("table t");
+        let mut table = table;
+        table
+            .append(
+                date,
+                Batch::new(vec![
+                    ColumnData::Timestamp(vec![1_700_000_002_000_000_000]),
+                    ColumnData::SymbolStr(vec![Some("line1\r\nline2".to_string())]),
+                    ColumnData::Float(vec![3.5]),
+                ]),
+            )
+            .expect("append multi-line value to migrated dir");
+        table.flush().expect("flush");
+        // The migrated dictionary indexes the new value at 2 and keeps
+        // the backslash-bearing legacy entries byte-identical.
+        assert_eq!(db.symbol(2).as_deref(), Some("line1\r\nline2"));
+        assert_eq!(db.symbol(SYMBOL_NULL), None);
+    }
+
+    // The file on disk is now the v2 length-prefixed format.
+    let bytes = fs::read(root.join("sym")).expect("read migrated sym");
+    assert!(
+        bytes.starts_with(b"\xffESUYO-SYM\x02\x00"),
+        "sym migrated to v2 magic"
+    );
+
+    // Reopen: identical data, multi-line value round-trips.
+    let db = Database::open(&root).expect("reopen migrated dir");
+    assert_eq!(db.symbol(0).as_deref(), Some("AAA"));
+    assert_eq!(db.symbol(2).as_deref(), Some("line1\r\nline2"));
+    let table = db.table("t").expect("table");
+    let part = table.partition(date).expect("partition");
+    assert_eq!(part.row_count().expect("row count"), 3);
+    assert_eq!(
+        part.symbol_column("sym").expect("sym col"),
+        &[0u32, 1u32, 2u32]
+    );
+}
+
+#[test]
 fn old_schema_text_variants_parse_without_typmod() {
     // Pure v1: no headers, no ids.
     let v1 = parse_schema_file_text("ts:timestamp\nsym:symbol\npx:float\n").expect("v1");
@@ -143,9 +198,11 @@ fn current_disk_format_marker_roundtrips() {
     assert_eq!(parsed.columns.len(), 2);
     assert_eq!(parsed.columns[1].ty, ColumnType::Float);
     // v3 adds the NULL boolean sentinel (BOOL_NULL = 2); v4 adds
-    // materialized views (kinds 34-36). An older binary refuses a
-    // directory written by this build (see the fence test below).
-    assert_eq!(DISK_FORMAT_VERSION, 4);
+    // materialized views (kinds 34-36); v5 length-prefixes the symbol
+    // dictionary so TEXT values may contain newlines (issue #214). An
+    // older binary refuses a directory written by this build (see the
+    // fence test below).
+    assert_eq!(DISK_FORMAT_VERSION, 5);
 }
 
 #[test]
@@ -167,8 +224,8 @@ fn materialized_view_format_bump_fences_older_binaries() {
         .expect("marker carries a numeric version");
     assert_eq!(token, DISK_FORMAT_VERSION, "{line}");
     assert!(
-        token >= 4,
-        "a v3 binary (max format 3) must refuse this marker: {line}"
+        token >= 5,
+        "a v4 binary (max format 4) must refuse this marker: {line}"
     );
 }
 
@@ -221,10 +278,13 @@ fn replication_protocol_covers_layout_record_kinds() {
     // demand v5 so a mixed-version session never starts (Raft uses the
     // same Challenge/Hello/Welcome handshake). v6 (snap1) replaces the
     // single-frame Raft snapshot transport with chunked streaming; a
-    // v5 peer cannot speak it, so the handshake must demand v6.
+    // v5 peer cannot speak it, so the handshake must demand v6. v7
+    // (disk format v5, issue #214) fences the length-prefixed symbol
+    // dictionary: a v6 peer cannot decode WAL records carrying
+    // multi-line symbols into its line-format dictionary.
     assert_eq!(
         esuyo_tsdb::repl::net::PROTO_VERSION,
-        6,
+        7,
         "bump PROTO_VERSION whenever a new WAL kind/tag is added or the wire transport changes incompatibly"
     );
 }

@@ -9727,11 +9727,11 @@ fn txt(s: &str) -> Value {
 }
 
 /// Session-derived strings (notably `pg_stat_activity.query`) can contain
-/// newlines — psql's meta-command SQL is multi-line. Catalog text columns
-/// are dictionary symbols, and the symbol arena rejects `\n`/`\r`, so a
-/// catalog refresh during one of those statements used to fail with
-/// `22023 invalid symbol`. Flatten line breaks to spaces: the statement
-/// text stays visible to clients, just whitespace-normalised.
+/// newlines — psql's meta-command SQL is multi-line. Flatten line breaks
+/// to spaces for catalog display: the statement text stays visible to
+/// clients, just whitespace-normalised. (Stored text columns have been
+/// able to hold newlines since disk format v5; this normalisation is a
+/// display choice for the catalog view, kept stable for clients.)
 fn session_txt(s: &str) -> Value {
     if s.contains('\n') || s.contains('\r') {
         txt(&s.replace(['\n', '\r'], " "))

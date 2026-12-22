@@ -179,7 +179,7 @@ schema-only `numeric` type marker, not column data. Symbol columns
 travel as **strings**, never dictionary indexes, so each node interns
 in its own order. Decoders
 validate everything (column lengths equal, bool ≤ 1, symbol strings
-without newlines, valid names/dates, exact buffer consumption) — corrupt
+without NUL bytes, valid names/dates, exact buffer consumption) — corrupt
 or garbage bytes become `Error::CorruptLog`, never a panic.
 
 ### Sync policies (`--wal-sync`)
@@ -259,8 +259,8 @@ declares a huge frame and stalls cannot pin a declared-length
 allocation before MAC verification. Handshake frames, read from peers that
 have not authenticated yet, are capped at 64 KiB
 (`MAX_HANDSHAKE_FRAME`). Sequence numbers start at 0 per direction
-and increase by exactly one per frame. `PROTO_VERSION = 6`. All multi-byte integers in payloads
-are LE. **Protocol v6 is a stop-all upgrade from v5** (v5 was itself a stop-all upgrade from v4, v4 from v3, v3 from v2, and v2 from
+and increase by exactly one per frame. `PROTO_VERSION = 7`. All multi-byte integers in payloads
+are LE. **Protocol v7 is a stop-all upgrade from v6** (v6 was itself a stop-all upgrade from v5, v5 was itself a stop-all upgrade from v4, v4 from v3, v3 from v2, and v2 from
 v1, where only the client was authenticated and frames relied on the
 WAL CRC). v6 replaces the single-frame Raft snapshot RPC (the whole
 package in one frame, capped at 256 MiB) with a chunked,
@@ -273,6 +273,9 @@ at the handshake. Likewise v2 followers silently skipped WAL record
 kinds 17–19 and numeric data tags 8–10 and were refused by v3. v4
 followers cannot decode the layout/overlay record kinds 20 (compress),
 21 (vacuum) and 22 (update), so v5 refuses them at the handshake too.
+v6 followers cannot hold multi-line symbol strings (disk format v5
+length-prefixes the dictionary, issue #214), so v7 refuses them at the
+handshake too.
 There is no rolling compatibility and no downgrade — a node refuses
 any peer advertising another protocol version with an error naming
 the expected version, and a secret-holding client refuses a server

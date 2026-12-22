@@ -135,10 +135,12 @@ async fn follower_matches_after_update_restart_and_catchup() {
     // before the apply publishes — checked here while the follower
     // engine is still alive, so a buffered-but-unflushed entry fails
     // deterministically instead of depending on shutdown/drop timing.
-    let sym_file = std::fs::read_to_string(rdir.path().join("sym")).expect("follower sym file");
+    let sym_file =
+        esuyo_tsdb::SymbolDictionary::open_read_only(rdir.path()).expect("follower sym file");
     assert!(
-        sym_file.lines().any(|l| l == "Z9"),
-        "follower dictionary file lacks Z9 after apply (unflushed intern): {sym_file:?}"
+        sym_file.symbols().iter().any(|l| l == "Z9"),
+        "follower dictionary file lacks Z9 after apply (unflushed intern): {:?}",
+        sym_file.symbols()
     );
 
     // Restart the follower from its own tree: WAL replay reproduces the

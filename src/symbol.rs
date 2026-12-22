@@ -1,9 +1,20 @@
-//! The shared symbol dictionary: `<root>/sym`, one UTF-8 symbol per line.
+//! The shared symbol dictionary: `<root>/sym`.
 //!
-//! The index of a symbol is its line number (0-based). The file is append-only:
-//! interning a new symbol appends one line, interning a known symbol returns the
-//! existing index without touching the file. Symbols containing `\n` or `\r`
-//! are rejected, since they cannot be represented in the line-delimited format.
+//! The index of a symbol is its position (0-based) in the file. The file is
+//! append-only: interning a new symbol appends one entry, interning a known
+//! symbol returns the existing index without touching the file.
+//!
+//! On-disk format v2 (disk format v5, issue #214): a magic header followed
+//! by length-prefixed entries (`u32` little-endian byte length + raw UTF-8
+//! bytes), so a symbol may contain any character except NUL — including
+//! `\n` and `\r`, like PostgreSQL `text`. The legacy format (one symbol per
+//! line) is still read (dual-read); a writer open migrates it in place
+//! crash-safely (write `sym.tmp`, fsync, rename over `sym`, fsync the
+//! directory), preserving indexes. The magic header starts with `0xFF`,
+//! which no valid legacy file can contain (legacy files are valid UTF-8),
+//! so the formats can never be confused and an older binary fails loudly
+//! (`read_to_string` rejects the header) instead of misreading a migrated
+//! dictionary.
 
 use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
@@ -115,9 +126,11 @@ impl SharedSymbols {
     }
 
     /// Intern `symbol`, returning its index (existing symbols keep
-    /// theirs). O(1) amortised per new symbol.
+    /// theirs). O(1) amortised per new symbol. Only NUL is rejected
+    /// (the PostgreSQL character-type rule); `\n`/`\r` are ordinary
+    /// symbol characters since disk format v5.
     pub fn intern(&self, symbol: &str) -> Result<u32> {
-        if symbol.contains('\n') || symbol.contains('\r') {
+        if symbol.contains('\0') {
             return Err(Error::InvalidSymbol(symbol.to_string()));
         }
         // Fast path (Phase 7b ingest): most interns are repeats hitting
@@ -220,6 +233,119 @@ impl Default for SharedSymbols {
     }
 }
 
+/// Magic header of the v2 (disk format v5) dictionary file: `0xFF` +
+/// `ESUYO-SYM` + version byte `0x02` + NUL padding. The leading `0xFF`
+/// cannot appear in a legacy (valid-UTF-8) dictionary file, so detection
+/// is unambiguous; see the module docs.
+pub(crate) const SYM_MAGIC: &[u8] = b"\xffESUYO-SYM\x02\x00";
+
+/// Staging name for the crash-safe legacy->v2 migration rename.
+const SYM_TMP_NAME: &str = "sym.tmp";
+
+/// Result of parsing a dictionary file in either format.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct ParsedSymFile {
+    /// Symbols in index order.
+    pub symbols: Vec<String>,
+    /// True when the file is the v2 length-prefixed format.
+    pub new_format: bool,
+    /// Byte length of the complete prefix: for v2, everything up to the
+    /// last complete entry (a torn tail beyond it is reported by
+    /// `bytes.len() - complete_len`); for the legacy format, the whole
+    /// file.
+    pub complete_len: usize,
+}
+
+fn invalid_sym_data(msg: &str) -> Error {
+    Error::Io(std::io::Error::new(
+        std::io::ErrorKind::InvalidData,
+        msg.to_string(),
+    ))
+}
+
+/// Parse dictionary file bytes in either format. The legacy line format
+/// is parsed exactly as the pre-v5 reader did (`str::lines()` semantics,
+/// including a torn final line). The v2 format stops at the first torn
+/// (incomplete length or payload) tail entry without error — callers
+/// decide whether to truncate it — but invalid UTF-8 or a NUL byte in a
+/// complete entry is an error, since interning can never produce either.
+pub(crate) fn parse_sym_bytes(bytes: &[u8]) -> Result<ParsedSymFile> {
+    if bytes.starts_with(SYM_MAGIC) {
+        let mut symbols = Vec::new();
+        let mut offset = SYM_MAGIC.len();
+        while offset < bytes.len() {
+            let remaining = &bytes[offset..];
+            if remaining.len() < 4 {
+                break;
+            }
+            let len = u32::from_le_bytes(remaining[..4].try_into().unwrap()) as usize;
+            if len > remaining.len() - 4 {
+                break;
+            }
+            let raw = &remaining[4..4 + len];
+            let symbol = std::str::from_utf8(raw)
+                .map_err(|_| invalid_sym_data("symbol dictionary entry is not valid UTF-8"))?;
+            if symbol.contains('\0') {
+                return Err(invalid_sym_data(
+                    "symbol dictionary entry contains a NUL byte",
+                ));
+            }
+            symbols.push(symbol.to_string());
+            offset += 4 + len;
+        }
+        return Ok(ParsedSymFile {
+            symbols,
+            new_format: true,
+            complete_len: offset,
+        });
+    }
+    let content = std::str::from_utf8(bytes)
+        .map_err(|_| invalid_sym_data("symbol dictionary `sym` is not valid UTF-8"))?;
+    Ok(ParsedSymFile {
+        symbols: content.lines().map(|l| l.to_string()).collect(),
+        new_format: false,
+        complete_len: bytes.len(),
+    })
+}
+
+/// Whether `bytes` carry the v2 magic header.
+pub(crate) fn sym_is_new_format(bytes: &[u8]) -> bool {
+    bytes.starts_with(SYM_MAGIC)
+}
+
+/// Write `symbols` as a complete v2 dictionary file to `sym.tmp` beside
+/// the dictionary, fsync it, rename it over `sym`, and fsync the
+/// directory. The rename is the single atomic commit point: before it
+/// the old file is untouched, after it the new file is complete.
+fn migrate_sym_file(root: &Path, symbols: &[String]) -> Result<()> {
+    let tmp_path = root.join(SYM_TMP_NAME);
+    let final_path = root.join("sym");
+    {
+        let mut tmp = OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&tmp_path)?;
+        tmp.write_all(SYM_MAGIC)?;
+        for symbol in symbols {
+            let len = u32::try_from(symbol.len())
+                .map_err(|_| Error::InvalidSymbol("symbol exceeds u32 length".to_string()))?;
+            tmp.write_all(&len.to_le_bytes())?;
+            tmp.write_all(symbol.as_bytes())?;
+        }
+        tmp.flush()?;
+        tmp.sync_all()?;
+    }
+    if let Err(e) = fs::rename(&tmp_path, &final_path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(Error::Io(e));
+    }
+    if !root.as_os_str().is_empty() {
+        crate::partition::sync_dir(root)?;
+    }
+    Ok(())
+}
+
 /// Append-only symbol dictionary backed by `<root>/sym`.
 #[derive(Debug)]
 pub struct SymbolDictionary {
@@ -276,10 +402,12 @@ pub struct SymRecoveryReport {
 }
 
 /// Recover the symbol dictionary file at `<root>/sym` from a torn final
-/// line: interning writes `<symbol>\n`, so a final line with no trailing
-/// newline is a torn write and is truncated away (the write that produced
-/// it is replayed from the WAL on a replicated node). A file that is clean
-/// (empty, or ending in `\n`) is left untouched.
+/// entry: in the v2 format a trailing incomplete length/payload is a torn
+/// append and is truncated away (the write that produced it is replayed
+/// from the WAL on a replicated node); in the legacy line format a final
+/// line with no trailing newline is treated the same way. A clean file
+/// (complete entries, or legacy lines ending in `\n`) is left untouched.
+/// Recovery never migrates formats; [`SymbolDictionary::open`] does that.
 pub fn recover_dictionary_file(root: &Path) -> Result<SymRecoveryReport> {
     let path = root.join("sym");
     if !path.exists() {
@@ -289,6 +417,21 @@ pub fn recover_dictionary_file(root: &Path) -> Result<SymRecoveryReport> {
         });
     }
     let bytes = fs::read(&path)?;
+    if sym_is_new_format(&bytes) {
+        // `parse_sym_bytes` stops at the torn tail; a corrupt complete
+        // entry (bad UTF-8 / NUL) cannot be a torn append, so surface it.
+        let parsed = parse_sym_bytes(&bytes)?;
+        let dropped = bytes.len() - parsed.complete_len;
+        if dropped > 0 {
+            let file = OpenOptions::new().write(true).open(&path)?;
+            file.set_len(parsed.complete_len as u64)?;
+            file.sync_all()?;
+        }
+        return Ok(SymRecoveryReport {
+            bytes_dropped: dropped,
+            symbols: parsed.symbols.len(),
+        });
+    }
     if bytes.is_empty() || bytes.last() == Some(&b'\n') {
         let symbols = bytes.iter().filter(|&&b| b == b'\n').count();
         return Ok(SymRecoveryReport {
@@ -314,19 +457,27 @@ pub fn recover_dictionary_file(root: &Path) -> Result<SymRecoveryReport> {
 impl SymbolDictionary {
     /// Open (or create) the dictionary stored in `<root>/sym`.
     ///
-    /// A torn final line (no trailing newline) is truncated first; see
-    /// [`recover_dictionary_file`].
+    /// A torn final entry is truncated first; see
+    /// [`recover_dictionary_file`]. A legacy line-format file is migrated
+    /// in place to the v2 format (crash-safe tmp+rename, indexes
+    /// preserved) before the append writer opens, so the writer only ever
+    /// appends v2 entries.
     pub fn open(root: &Path) -> Result<Self> {
         let _ = recover_dictionary_file(root)?;
+        // A stale staging file from a migration interrupted before its
+        // rename holds nothing the live `sym` needs; drop it so it is
+        // never carried into a backup/snapshot.
+        let _ = fs::remove_file(root.join(SYM_TMP_NAME));
         let path = root.join("sym");
         let mut symbols = Vec::new();
         if path.exists() {
-            let content = fs::read_to_string(&path)?;
-            for line in content.lines() {
-                symbols.push(line.to_string());
+            let parsed = parse_sym_bytes(&fs::read(&path)?)?;
+            symbols = parsed.symbols;
+            if !parsed.new_format {
+                migrate_sym_file(root, &symbols)?;
             }
         } else {
-            fs::write(&path, "")?;
+            fs::write(&path, SYM_MAGIC)?;
             // F-09: journal the new dictionary file's entry once,
             // at creation (per-append ordering already fsyncs the
             // dictionary before column writes that reference it).
@@ -356,10 +507,10 @@ impl SymbolDictionary {
         let path = root.join("sym");
         let mut symbols = Vec::new();
         if path.exists() {
-            let content = fs::read_to_string(&path)?;
-            for line in content.lines() {
-                symbols.push(line.to_string());
-            }
+            // Dual-read: a legacy file is parsed as lines and left
+            // untouched (never migrated); a v2 file stops at any torn
+            // tail entry.
+            symbols = parse_sym_bytes(&fs::read(&path)?)?.symbols;
         }
         let shared = Arc::new(SharedSymbols::from_list(&symbols));
         Ok(SymbolDictionary {
@@ -411,19 +562,23 @@ impl SymbolDictionary {
 
     /// Return the index for `symbol`, appending it to the dictionary if new.
     ///
-    /// Symbols containing `\n` or `\r` are rejected with [`Error::InvalidSymbol`].
-    /// The append is buffered; call [`SymbolDictionary::flush`] (or drop the
-    /// dictionary/database) to make it durable.
+    /// Only NUL is rejected ([`Error::InvalidSymbol`], the PostgreSQL
+    /// character-type rule); `\n`/`\r` are ordinary characters since disk
+    /// format v5. The append is buffered; call [`SymbolDictionary::flush`]
+    /// (or drop the dictionary/database) to make it durable.
     pub fn intern(&mut self, symbol: &str) -> Result<u32> {
-        if symbol.contains('\n') || symbol.contains('\r') {
+        if symbol.contains('\0') {
             return Err(Error::InvalidSymbol(symbol.to_string()));
         }
         if let Some(existing) = self.shared.resolve(symbol) {
             return Ok(existing);
         }
         if let Some(writer) = self.writer.as_mut() {
+            let len = u32::try_from(symbol.len()).map_err(|_| {
+                Error::InvalidSymbol("symbol dictionary exceeds u32 indexes".to_string())
+            })?;
+            writer.write_all(&len.to_le_bytes())?;
             writer.write_all(symbol.as_bytes())?;
-            writer.write_all(b"\n")?;
         }
         let idx = self.shared.intern(symbol)?;
         if idx as usize == self.symbols.len() {
@@ -469,21 +624,24 @@ impl SymbolDictionary {
     }
 
     /// Re-read the dictionary from `<root>/sym` (recovering a torn final
-    /// line), replacing the in-memory state and the shared arena, and
-    /// reopen the append writer. Used after a snapshot install swapped
-    /// the root directory's contents. Existing query snapshots keep
-    /// their own reference to the previous arena, as designed.
+    /// entry, and migrating a legacy-format file before appending resumes),
+    /// replacing the in-memory state and the shared arena, and reopen the
+    /// append writer. Used after a snapshot install swapped the root
+    /// directory's contents. Existing query snapshots keep their own
+    /// reference to the previous arena, as designed.
     pub fn reload_from_disk(&mut self) -> Result<()> {
         self.close_writer()?;
-        let _ = recover_dictionary_file(self.path.parent().unwrap_or(Path::new("")))?;
+        let root = self.path.parent().unwrap_or(Path::new(""));
+        let _ = recover_dictionary_file(root)?;
         let mut symbols = Vec::new();
         if self.path.exists() {
-            let content = fs::read_to_string(&self.path)?;
-            for line in content.lines() {
-                symbols.push(line.to_string());
+            let parsed = parse_sym_bytes(&fs::read(&self.path)?)?;
+            symbols = parsed.symbols;
+            if !parsed.new_format {
+                migrate_sym_file(root, &symbols)?;
             }
         } else {
-            fs::write(&self.path, "")?;
+            fs::write(&self.path, SYM_MAGIC)?;
         }
         self.symbols = symbols.clone();
         self.shared = Arc::new(SharedSymbols::from_list(&symbols));
@@ -520,17 +678,103 @@ mod tests {
             assert_eq!(dict.intern("MSFT").expect("intern"), 1);
             assert_eq!(dict.intern("AAPL").expect("dedup"), 0);
             assert_eq!(dict.len(), 2);
-            assert!(dict.intern("BAD\nSYM").is_err());
-            assert!(dict.intern("BAD\rSYM").is_err());
+            // Multi-line and CR-bearing symbols are ordinary values
+            // since disk format v5; only NUL is rejected (issue #214).
+            assert_eq!(dict.intern("line1\nline2").expect("newline"), 2);
+            assert_eq!(dict.intern("a\rb").expect("cr"), 3);
+            assert_eq!(dict.intern("line1\nline2").expect("dedup nl"), 2);
+            assert!(dict.intern("BAD\0SYM").is_err(), "NUL rejected");
             assert_eq!(dict.get(0), Some("AAPL"));
             assert_eq!(dict.get(SYMBOL_NULL), None);
             assert_eq!(dict.resolve("MSFT"), Some(1));
+            assert_eq!(dict.get(2), Some("line1\nline2"));
             dict.flush().expect("flush");
         }
         let dict = SymbolDictionary::open(root).expect("reopen");
-        assert_eq!(dict.symbols(), ["AAPL", "MSFT"]);
+        assert_eq!(dict.symbols(), ["AAPL", "MSFT", "line1\nline2", "a\rb"]);
         assert_eq!(dict.resolve("AAPL"), Some(0));
-        let on_disk = fs::read_to_string(root.join("sym")).expect("read sym");
-        assert_eq!(on_disk, "AAPL\nMSFT\n");
+        // On disk: v2 magic + length-prefixed entries.
+        let on_disk = fs::read(root.join("sym")).expect("read sym");
+        let parsed = parse_sym_bytes(&on_disk).expect("parse sym");
+        assert!(parsed.new_format);
+        assert_eq!(parsed.symbols, dict.symbols());
+        assert_eq!(parsed.complete_len, on_disk.len());
+    }
+
+    #[test]
+    fn legacy_line_file_migrates_preserving_indexes() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path();
+        // Backslash sequences that an escaping format would corrupt must
+        // survive the length-prefixed migration byte-identically.
+        fs::write(root.join("sym"), "AAPL\nC:\\new\tpath\n\nMSFT\n").expect("legacy sym");
+        {
+            let mut dict = SymbolDictionary::open(root).expect("open migrates");
+            assert_eq!(dict.symbols(), ["AAPL", "C:\\new\tpath", "", "MSFT"]);
+            assert_eq!(dict.resolve("C:\\new\tpath"), Some(1));
+            assert_eq!(dict.resolve(""), Some(2));
+            let on_disk = fs::read(root.join("sym")).expect("read migrated");
+            assert!(sym_is_new_format(&on_disk), "file migrated to v2");
+            assert_eq!(dict.intern("multi\nline").expect("intern"), 4);
+            dict.flush().expect("flush");
+        }
+        let dict = SymbolDictionary::open(root).expect("reopen");
+        assert_eq!(
+            dict.symbols(),
+            ["AAPL", "C:\\new\tpath", "", "MSFT", "multi\nline"]
+        );
+        assert!(!root.join(SYM_TMP_NAME).exists(), "no staging file left");
+    }
+
+    #[test]
+    fn legacy_read_only_open_does_not_migrate() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path();
+        fs::write(root.join("sym"), "AAPL\nMSFT\n").expect("legacy sym");
+        let dict = SymbolDictionary::open_read_only(root).expect("read-only open");
+        assert_eq!(dict.symbols(), ["AAPL", "MSFT"]);
+        assert_eq!(
+            fs::read_to_string(root.join("sym")).expect("legacy bytes intact"),
+            "AAPL\nMSFT\n"
+        );
+    }
+
+    #[test]
+    fn torn_v2_tail_is_truncated_on_writer_open() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path();
+        {
+            let mut dict = SymbolDictionary::open(root).expect("open");
+            dict.intern("AAPL").expect("intern");
+            dict.intern("MSFT").expect("intern");
+            dict.flush().expect("flush");
+        }
+        // Simulate a torn append: a length prefix claiming more payload
+        // than the file holds.
+        {
+            use std::io::Write as _;
+            let mut f = OpenOptions::new()
+                .append(true)
+                .open(root.join("sym"))
+                .expect("append torn");
+            f.write_all(&999u32.to_le_bytes()).expect("write torn len");
+            f.write_all(b"partial").expect("write torn payload");
+        }
+        let dict = SymbolDictionary::open(root).expect("reopen recovers");
+        assert_eq!(dict.symbols(), ["AAPL", "MSFT"]);
+        let on_disk = fs::read(root.join("sym")).expect("read sym");
+        let parsed = parse_sym_bytes(&on_disk).expect("parse recovered");
+        assert_eq!(parsed.complete_len, on_disk.len(), "torn tail truncated");
+    }
+
+    #[test]
+    fn empty_and_missing_files_open_as_empty_v2() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path();
+        fs::write(root.join("sym"), "").expect("empty legacy");
+        let dict = SymbolDictionary::open(root).expect("open empty legacy");
+        assert_eq!(dict.len(), 0);
+        let on_disk = fs::read(root.join("sym")).expect("read sym");
+        assert!(sym_is_new_format(&on_disk), "empty legacy migrated");
     }
 }

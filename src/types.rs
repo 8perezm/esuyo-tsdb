@@ -1204,9 +1204,9 @@ pub(crate) fn validate_schema(schema: &[ColumnDef]) -> Result<()> {
                 }
             }
             if let ColumnDefault::Symbol(s) = default {
-                if s.contains('\n') || s.contains('\r') {
+                if s.contains('\0') {
                     return Err(Error::InvalidSchemaFile(format!(
-                        "symbol default for column {:?} contains a newline",
+                        "symbol default for column {:?} contains a NUL byte",
                         column.name
                     )));
                 }
@@ -1432,7 +1432,15 @@ pub fn format_schema(schema: &[ColumnDef]) -> String {
 /// overlay / compression / boolean NULLs / materialized views they
 /// cannot see. A build that understands the marker refuses any
 /// version greater than [`DISK_FORMAT_VERSION`].
-pub const DISK_FORMAT_VERSION: u32 = 4;
+///
+/// v5 (issue #214) replaces the shared symbol dictionary file (`sym`)
+/// with a length-prefixed format so SYMBOL/VARCHAR/TEXT values may
+/// contain `\n`/`\r` (any character except NUL). Older directories are
+/// dual-read and migrated in place on the first writer open (indexes
+/// preserved); see `crate::symbol`. An older binary refuses a v5
+/// directory via this marker once a schema is rewritten, and via the
+/// dictionary's non-UTF-8 magic header even before that.
+pub const DISK_FORMAT_VERSION: u32 = 5;
 
 /// First token of the on-disk format marker line.
 pub const DISK_FORMAT_MARKER_PREFIX: &str = "ESUYO-FORMAT-";
@@ -1911,8 +1919,8 @@ mod tests {
         }
         // The marker bump is what makes an older binary refuse a directory
         // that can hold the new sentinel (old builds understand at most v2).
-        assert_eq!(DISK_FORMAT_VERSION, 4);
-        assert!(disk_format_marker_line().contains("FORMAT-4"));
+        assert_eq!(DISK_FORMAT_VERSION, 5);
+        assert!(disk_format_marker_line().contains("FORMAT-5"));
     }
 
     #[test]

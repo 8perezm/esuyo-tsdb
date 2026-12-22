@@ -60,7 +60,11 @@ use crate::LogRecord;
 /// v5 peer cannot receive or send a snapshot the new way, so the
 /// handshake refuses it in both directions instead of erroring
 /// mid-transfer. Peers on any other version are refused outright.
-pub const PROTO_VERSION: u32 = 6;
+/// v7 (disk format v5, issue #214) fences the length-prefixed symbol
+/// dictionary format: a v6 peer cannot decode WAL records carrying
+/// multi-line symbols into its line-format dictionary, so the handshake
+/// refuses mixed pairs in both directions before any frame is exchanged.
+pub const PROTO_VERSION: u32 = 7;
 
 /// Domain-separation labels for handshake proofs and session-key
 /// derivation. Every derived value binds the full transcript
