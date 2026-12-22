@@ -669,6 +669,13 @@ fn ident_name(input: &str, tok: &Tok) -> Option<String> {
 
 /// Nanoseconds for a unit suffix, if supported.
 fn unit_ns(unit: &str) -> Option<i64> {
+    // A bare uppercase `M` is a MONTH in the reference dialect
+    // (`SAMPLE BY 1M`), not a minute: calendar months have no fixed
+    // nanosecond width, so refuse it instead of silently bucketing by
+    // minute (sql-gap-219). Lowercase `m` stays minute.
+    if unit == "M" {
+        return None;
+    }
     let u = unit.to_ascii_lowercase();
     Some(match u.as_str() {
         "us" => 1_000i64,
