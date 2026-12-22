@@ -384,15 +384,7 @@ impl RxState {
 /// `seq || len || type || payload` under this direction's key.
 /// One `write_all` (Phase 7f Nagle lesson); the payload is copied
 /// exactly once into the wire buffer, as before.
-pub(crate) async fn write_secure_frame<W>(
-    w: &mut W,
-    tx: &mut TxState,
-    ty: u8,
-    payload: &[u8],
-) -> Result<()>
-where
-    W: tokio::io::AsyncWrite + Unpin + Send,
-{
+fn secure_frame_buf(tx: &TxState, ty: u8, payload: &[u8]) -> Result<(u64, Vec<u8>)> {
     let len = payload.len() + SECURE_FRAME_OVERHEAD;
     if len > MAX_FRAME {
         return Err(Error::Repl(format!(
@@ -407,8 +399,74 @@ where
     buf.push(ty);
     buf.extend_from_slice(payload);
     buf.extend_from_slice(&mac);
+    Ok((seq, buf))
+}
+
+pub(crate) async fn write_secure_frame<W>(
+    w: &mut W,
+    tx: &mut TxState,
+    ty: u8,
+    payload: &[u8],
+) -> Result<()>
+where
+    W: tokio::io::AsyncWrite + Unpin + Send,
+{
+    let (seq, buf) = secure_frame_buf(tx, ty, payload)?;
     w.write_all(&buf).await.map_err(Error::Io)?;
     w.flush().await.map_err(Error::Io)?;
+    tx.seq = seq.checked_add(1).ok_or_else(|| {
+        Error::Repl("replication frame sequence exhausted; closing connection".into())
+    })?;
+    Ok(())
+}
+
+/// Write one frame with a per-chunk *idle* deadline (#101 round 2):
+/// each 64 KiB slice must make progress within `idle`, but the whole
+/// frame may take arbitrarily longer than `idle` while the peer keeps
+/// reading (e.g. a 2 MB/s throttled link carrying a large
+/// AppendEntries batch). A peer that stops reading stalls a slice
+/// past `idle` and the write fails with an `io` TimedOut error; the
+/// caller drops the session, so the partially written frame's
+/// sequence state never matters. `idle == 0` is the plain
+/// [`write_secure_frame`].
+pub(crate) async fn write_secure_frame_with_idle_timeout<W>(
+    w: &mut W,
+    tx: &mut TxState,
+    ty: u8,
+    payload: &[u8],
+    idle: Duration,
+) -> Result<()>
+where
+    W: tokio::io::AsyncWrite + Unpin + Send,
+{
+    if idle.is_zero() {
+        return write_secure_frame(w, tx, ty, payload).await;
+    }
+    let (seq, buf) = secure_frame_buf(tx, ty, payload)?;
+    let total = buf.len();
+    for slice in buf.chunks(64 * 1024) {
+        tokio::time::timeout(idle, w.write_all(slice))
+            .await
+            .map_err(|_| {
+                Error::Io(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    format!(
+                        "timed out writing replication frame after {idle:?} \
+                         without progress ({total} bytes in flight)"
+                    ),
+                ))
+            })?
+            .map_err(Error::Io)?;
+    }
+    tokio::time::timeout(idle, w.flush())
+        .await
+        .map_err(|_| {
+            Error::Io(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                format!("timed out flushing replication frame after {idle:?} without progress"),
+            ))
+        })?
+        .map_err(Error::Io)?;
     tx.seq = seq.checked_add(1).ok_or_else(|| {
         Error::Repl("replication frame sequence exhausted; closing connection".into())
     })?;
@@ -1636,6 +1694,17 @@ impl ClientSession {
     /// Send one authenticated post-handshake frame.
     pub(crate) async fn send_frame(&mut self, ty: u8, payload: &[u8]) -> Result<()> {
         write_secure_frame(&mut self.write, &mut self.tx, ty, payload).await
+    }
+
+    /// [`Self::send_frame`] with a per-chunk idle deadline (see
+    /// [`write_secure_frame_with_idle_timeout`]).
+    pub(crate) async fn send_frame_with_idle_timeout(
+        &mut self,
+        ty: u8,
+        payload: &[u8],
+        idle: Duration,
+    ) -> Result<()> {
+        write_secure_frame_with_idle_timeout(&mut self.write, &mut self.tx, ty, payload, idle).await
     }
 
     /// Read one authenticated post-handshake frame. MAC/sequence
@@ -2890,6 +2959,94 @@ mod tests {
         let err = joined.expect_err("stalled body must time out");
         assert!(err.to_string().contains("timed out"), "{err}");
         drop(client);
+    }
+
+    #[tokio::test]
+    async fn secure_frame_idle_timeout_allows_progressing_slow_peer() {
+        // #101 round 2: a frame whose total transfer time exceeds the
+        // idle deadline must still complete while every chunk makes
+        // progress (throttled link, large batch). The old whole-frame
+        // timeout would kill it at `idle`.
+        use tokio::io::AsyncReadExt;
+        let (mut client, mut server) = tokio::io::duplex(64 * 1024);
+        let payload = vec![42u8; 512 * 1024];
+        let mut tx = TxState::new(key(7));
+        // Slow drain: 8 KiB every 10 ms (~0.8 MB/s effective once the
+        // duplex buffer is full), so the 512 KiB frame takes well
+        // over the 150 ms idle deadline in total.
+        let drain = tokio::spawn(async move {
+            let mut sink = Vec::new();
+            let mut chunk = [0u8; 8192];
+            loop {
+                match server.read(&mut chunk).await {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        sink.extend_from_slice(&chunk[..n]);
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                    Err(_) => break,
+                }
+            }
+            sink
+        });
+        let t0 = std::time::Instant::now();
+        let res = tokio::time::timeout(
+            Duration::from_secs(30),
+            write_secure_frame_with_idle_timeout(
+                &mut client,
+                &mut tx,
+                MSG_ENTRIES,
+                &payload,
+                Duration::from_millis(150),
+            ),
+        )
+        .await
+        .expect("writer must finish");
+        res.expect("progressing slow peer must not be timed out");
+        assert!(
+            t0.elapsed() > Duration::from_millis(150),
+            "test must actually span longer than the idle deadline (took {:?})",
+            t0.elapsed()
+        );
+        drop(client);
+        let wire = tokio::time::timeout(Duration::from_secs(10), drain)
+            .await
+            .expect("drain finishes on EOF")
+            .expect("drain join");
+        assert_eq!(wire.len(), payload.len() + SECURE_FRAME_OVERHEAD + 4);
+    }
+
+    #[tokio::test]
+    async fn secure_frame_idle_timeout_stalled_peer_times_out() {
+        // Negative control for the progressing case: a peer that
+        // never reads stalls a chunk past the idle deadline and the
+        // write fails TimedOut instead of pinning forever.
+        let (mut client, _server) = tokio::io::duplex(64 * 1024);
+        let payload = vec![7u8; 512 * 1024];
+        let mut tx = TxState::new(key(7));
+        let t0 = std::time::Instant::now();
+        let res = tokio::time::timeout(
+            Duration::from_secs(10),
+            write_secure_frame_with_idle_timeout(
+                &mut client,
+                &mut tx,
+                MSG_ENTRIES,
+                &payload,
+                Duration::from_millis(150),
+            ),
+        )
+        .await
+        .expect("stalled write must end at the idle deadline, not hang");
+        let err = res.expect_err("stalled peer must time out");
+        assert!(
+            matches!(&err, Error::Io(io) if io.kind() == std::io::ErrorKind::TimedOut),
+            "expected TimedOut io error, got {err:?}"
+        );
+        assert!(
+            t0.elapsed() < Duration::from_secs(5),
+            "took {:?}",
+            t0.elapsed()
+        );
     }
 
     #[tokio::test]

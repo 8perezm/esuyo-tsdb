@@ -400,6 +400,19 @@ pub struct FaultControl {
     snapshot_chunks_sent: AtomicU64,
     snapshot_chunk_crc_refusals: AtomicU64,
     snapshot_stream_attempt_failures: AtomicU64,
+    /// Per-target snapshot progress (#101 round 2 watchdog): chunks /
+    /// bytes sent to each follower and when the last one went out, so
+    /// the leader watchdog can treat an *advancing* snapshot transfer
+    /// to a lagging peer as progress for that peer (its `matched`
+    /// index does not move until the install lands).
+    snapshot_progress_to: Mutex<HashMap<u64, SnapshotProgressTo>>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct SnapshotProgressTo {
+    chunks: u64,
+    bytes: u64,
+    last_at: Instant,
 }
 
 impl FaultControl {
@@ -501,6 +514,33 @@ impl FaultControl {
 
     pub fn note_snapshot_chunk_sent(&self) {
         self.snapshot_chunks_sent.fetch_add(1, Ordering::SeqCst);
+    }
+
+    pub fn note_snapshot_chunk_sent_to(&self, target: u64, bytes: u64) {
+        self.snapshot_chunks_sent.fetch_add(1, Ordering::SeqCst);
+        let mut g = match self.snapshot_progress_to.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        let e = g.entry(target).or_insert(SnapshotProgressTo {
+            chunks: 0,
+            bytes: 0,
+            last_at: Instant::now(),
+        });
+        e.chunks = e.chunks.saturating_add(1);
+        e.bytes = e.bytes.saturating_add(bytes);
+        e.last_at = Instant::now();
+    }
+
+    /// Snapshot chunks sent to `target` so far (0 if none). The
+    /// watchdog samples this per peer: an increasing count is
+    /// transfer progress even while `matched` has not moved yet.
+    pub fn snapshot_chunks_sent_to(&self, target: u64) -> u64 {
+        let g = match self.snapshot_progress_to.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        g.get(&target).map(|p| p.chunks).unwrap_or(0)
     }
     pub fn snapshot_chunks_sent(&self) -> u64 {
         self.snapshot_chunks_sent.load(Ordering::SeqCst)
@@ -1855,6 +1895,32 @@ pub struct RaftSM {
     meta: Arc<RaftMetaFile>,
     faults: Arc<FaultControl>,
     cache: SnapshotCache,
+    /// Shared snapshot-settle cooldown (#101 round 2, review F3):
+    /// after a build fails on the settle bound, the next builds are
+    /// refused instantly (no barrier/write-lock acquisition at all)
+    /// until the cooldown expires, so repeated retries cannot starve
+    /// client writes behind a permanently unsettled seal.
+    snapshot_settle_cooldown: Arc<Mutex<SnapshotSettleCooldown>>,
+}
+
+#[derive(Debug, Default)]
+struct SnapshotSettleCooldown {
+    until: Option<Instant>,
+    consecutive_failures: u32,
+    last_skip_logged: Option<Instant>,
+}
+
+/// Backoff after a settle-bound snapshot-build failure: the settle
+/// bound itself for the first failure, doubling per consecutive
+/// failure, capped at 600 s.
+fn snapshot_settle_cooldown_duration(bound: Duration, consecutive_failures: u32) -> Duration {
+    let exp = consecutive_failures.saturating_sub(1).min(4);
+    let factor = 1u32 << exp;
+    bound
+        .checked_mul(factor)
+        .unwrap_or(Duration::from_secs(600))
+        .min(Duration::from_secs(600))
+        .max(bound.min(Duration::from_secs(600)))
 }
 
 impl RaftSM {
@@ -1870,6 +1936,7 @@ impl RaftSM {
             meta,
             faults,
             cache: Arc::new(RwLock::new(None)),
+            snapshot_settle_cooldown: Arc::new(Mutex::new(SnapshotSettleCooldown::default())),
         }
     }
 
@@ -2067,6 +2134,7 @@ impl RaftStateMachine<TypeConfig> for RaftSM {
             state: Arc::clone(&self.state),
             meta: Arc::clone(&self.meta),
             cache: Arc::clone(&self.cache),
+            snapshot_settle_cooldown: Arc::clone(&self.snapshot_settle_cooldown),
         }
     }
 
@@ -2177,6 +2245,7 @@ pub struct SnapshotBuilderImpl {
     state: Arc<ReplState>,
     meta: Arc<RaftMetaFile>,
     cache: SnapshotCache,
+    snapshot_settle_cooldown: Arc<Mutex<SnapshotSettleCooldown>>,
 }
 
 /// The `last_log_id` a locally built snapshot at WAL `seq` must claim.
@@ -2240,6 +2309,36 @@ impl RaftSnapshotBuilder<TypeConfig> for SnapshotBuilderImpl {
                 )
             })?
             .to_path_buf();
+        let settle_bound = raft_snapshot_settle_bound();
+        // Settle-bound cooldown (#101 round 2, F3): if a previous
+        // build armed a cooldown, *wait it out inside this build*
+        // instead of returning an error — measured live, a returned
+        // snapshot-build StorageError fail-stops the Raft core
+        // ("raft fatal: when Write Snapshot"), so one permanently
+        // unsettled seal would cascade leader fail-stops instead of
+        // merely deferring snapshots. Waiting here blocks only the
+        // snapshot-builder task: no barrier/write lock is held, so
+        // client writes keep flowing, and the build still never
+        // captures unsettled state (it retries until the settle
+        // genuinely completes).
+        {
+            let remaining = {
+                let g = match self.snapshot_settle_cooldown.lock() {
+                    Ok(g) => g,
+                    Err(p) => p.into_inner(),
+                };
+                g.until
+                    .map(|until| until.saturating_duration_since(Instant::now()))
+                    .filter(|d| !d.is_zero())
+            };
+            if let Some(remaining) = remaining {
+                eprintln!(
+                    "esuyo-server: raft snapshot build waiting out settle-bound \
+                     cooldown ({remaining:?} remaining); writes are not blocked (#101)"
+                );
+                tokio::time::sleep(remaining).await;
+            }
+        }
         // Retry transient vanish races (io NotFound) instead of
         // letting one failed snapshot build kill the Raft core:
         // publishers outside the snapshot locks (lazy index
@@ -2249,6 +2348,7 @@ impl RaftSnapshotBuilder<TypeConfig> for SnapshotBuilderImpl {
         // surfaces as a storage error. The failed attempt's
         // snapshot dir is always cleaned up.
         let mut attempt = 0u32;
+        let mut transient_attempts = 0u32;
         let (manifest, pkg_data) = loop {
             attempt += 1;
             let nonce = net::random_nonce().map_err(|e| {
@@ -2277,7 +2377,7 @@ impl RaftSnapshotBuilder<TypeConfig> for SnapshotBuilderImpl {
             let engine_retry = Arc::clone(&engine);
             let state_retry = Arc::clone(&state);
             let copy_opts = crate::repl::snapshot::SnapshotCopyOptions {
-                settle_bound: Some(raft_snapshot_settle_bound()),
+                settle_bound: Some(settle_bound),
                 ..Default::default()
             };
             let built: Result<(crate::repl::snapshot::SnapshotManifest, FileSnapshotData)> =
@@ -2302,6 +2402,14 @@ impl RaftSnapshotBuilder<TypeConfig> for SnapshotBuilderImpl {
             match built {
                 Ok(pair) => {
                     let _ = std::fs::remove_dir_all(&snap_dir);
+                    // Success clears the settle-bound cooldown.
+                    {
+                        let mut g = match self.snapshot_settle_cooldown.lock() {
+                            Ok(g) => g,
+                            Err(p) => p.into_inner(),
+                        };
+                        *g = SnapshotSettleCooldown::default();
+                    }
                     break pair;
                 }
                 Err(e) => {
@@ -2309,13 +2417,49 @@ impl RaftSnapshotBuilder<TypeConfig> for SnapshotBuilderImpl {
                     let _ = std::fs::remove_file(&pkg_path);
                     let transient =
                         matches!(&e, Error::Io(io) if io.kind() == std::io::ErrorKind::NotFound);
-                    if transient && attempt < 3 {
+                    if transient && transient_attempts < 3 {
+                        transient_attempts += 1;
                         eprintln!(
-                            "esuyo-server: raft snapshot build hit transient NotFound (attempt {attempt}/3), retrying: {e}"
+                            "esuyo-server: raft snapshot build hit transient NotFound (attempt {transient_attempts}/3), retrying: {e}"
                         );
                         continue;
                     }
+                    // A settle-bound failure must NOT surface as a
+                    // StorageError: measured live (#101 round 2), the
+                    // Raft core fail-stops on a snapshot-build error
+                    // ("raft fatal: when Write Snapshot"), so returning
+                    // it would cascade leader fail-stops for as long
+                    // as a seal stays unsettled. Instead: arm the
+                    // backoff, sleep it out *inside* this build (no
+                    // locks held — writes flow), and retry the build
+                    // from scratch. The snapshot is deferred, never
+                    // captured unsettled, and succeeds as soon as the
+                    // seal/vacuum worker settles.
+                    let settle_failed = e.to_string().contains("exceeded bound");
                     eprintln!("esuyo-server: raft snapshot build failed: {e}");
+                    if settle_failed {
+                        let cooldown = {
+                            let mut g = match self.snapshot_settle_cooldown.lock() {
+                                Ok(g) => g,
+                                Err(p) => p.into_inner(),
+                            };
+                            g.consecutive_failures = g.consecutive_failures.saturating_add(1);
+                            let cooldown = snapshot_settle_cooldown_duration(
+                                settle_bound,
+                                g.consecutive_failures,
+                            );
+                            g.until = Some(Instant::now() + cooldown);
+                            g.last_skip_logged = None;
+                            cooldown
+                        };
+                        eprintln!(
+                            "esuyo-server: raft snapshot build settle-bound \
+                             cooldown {cooldown:?} (attempt {attempt}); \
+                             retrying build inside the builder (#101)"
+                        );
+                        tokio::time::sleep(cooldown).await;
+                        continue;
+                    }
                     return Err(map_storage_err(
                         e,
                         openraft::ErrorSubject::Snapshot(None),
@@ -2792,10 +2936,19 @@ impl RaftNetworkImpl {
         // the session was never dropped and never redialed. On
         // expiry the session local drops with the error, so the
         // next call redials.
-        match tokio::time::timeout(ttl, session.send_frame(req_ty, payload)).await {
-            Ok(Ok(())) => {}
-            Ok(Err(e)) => return Err(self.unreachable(e.to_string())),
-            Err(_) => {
+        //
+        // The TTL is a per-chunk *idle* deadline (#101 round 2), not
+        // a whole-frame deadline: a large AppendEntries batch (or a
+        // 4 MiB snapshot chunk) on a throttled-but-progressing link
+        // legitimately takes longer than `ttl` end to end and must
+        // not be killed mid-frame; a peer that stops reading stalls
+        // a chunk past `ttl` and times out exactly as before.
+        match session
+            .send_frame_with_idle_timeout(req_ty, payload, ttl)
+            .await
+        {
+            Ok(()) => {}
+            Err(crate::Error::Io(io)) if io.kind() == std::io::ErrorKind::TimedOut => {
                 return Err(RPCError::Timeout(RaftTimeout {
                     action,
                     id: self.self_id,
@@ -2803,6 +2956,7 @@ impl RaftNetworkImpl {
                     timeout: ttl,
                 }));
             }
+            Err(e) => return Err(self.unreachable(e.to_string())),
         }
         let frame = tokio::time::timeout(ttl, session.recv_frame()).await;
         match frame {
@@ -2928,7 +3082,6 @@ impl RaftNetworkImpl {
                 let last = payload.len() - 1;
                 payload[last] ^= 0xFF;
             }
-            self.faults.note_snapshot_chunk_sent();
             let res: SnapRes = self
                 .roundtrip(
                     net::MSG_RAFT_SNAPSHOT_CHUNK_REQ,
@@ -2966,6 +3119,10 @@ impl RaftNetworkImpl {
                     )));
                 }
             };
+            // Delivered chunk: count it (and the per-peer progress the
+            // watchdog reads) only now that the follower accepted it.
+            self.faults
+                .note_snapshot_chunk_sent_to(self.target, buf.len() as u64);
             if resp.vote > vote {
                 // A higher vote means we are no longer leader; the
                 // replication layer handles the rest (Chunked does
@@ -4778,6 +4935,37 @@ fn leader_replication_stalled(
             || peers.iter().any(|(_, matched)| *matched < commit_index))
 }
 
+/// Per-peer watchdog (#251): peers that are owed replication
+/// (`matched < last_log_index`) and whose *own* matched index has
+/// not advanced for >=30 s, regardless of other peers committing.
+/// `last_advance` is the watcher's per-peer last-advance instant;
+/// a peer with no entry is not flagged (its timer starts on first
+/// sight). An advancing snapshot transfer resets the peer's timer
+/// in the watcher before this is called, so it never flags here.
+/// Returns `(peer_id, matched, stalled_for)` per stalled peer.
+fn stalled_peers(
+    is_leader: bool,
+    last_log_index: u64,
+    peers: &[(u64, u64)],
+    last_advance: &BTreeMap<u64, Instant>,
+    now: Instant,
+) -> Vec<(u64, u64, Duration)> {
+    if !is_leader {
+        return Vec::new();
+    }
+    peers
+        .iter()
+        .filter_map(|(id, matched)| {
+            if *matched >= last_log_index {
+                return None;
+            }
+            let since = last_advance.get(id)?;
+            let stalled_for = now.saturating_duration_since(*since);
+            (stalled_for >= Duration::from_secs(30)).then_some((*id, *matched, stalled_for))
+        })
+        .collect()
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn watcher_loop(
     raft: RaftHandle,
@@ -4808,6 +4996,13 @@ async fn watcher_loop(
     let mut last_progress_key: Option<ReplicationProgressKey> = None;
     let mut last_progress_at = std::time::Instant::now();
     let mut last_watchdog_log: Option<std::time::Instant> = None;
+    // Per-peer progress (#251): (matched, when that peer last
+    // advanced — by matched change or by an accepted snapshot chunk
+    // for a transfer still in flight). Keyed by peer id so one
+    // stalled follower is named even while the quorum commits.
+    let mut peer_progress: BTreeMap<u64, (u64, std::time::Instant)> = BTreeMap::new();
+    let mut peer_snapshot_chunks: BTreeMap<u64, u64> = BTreeMap::new();
+    let mut peer_watchdog_log: BTreeMap<u64, std::time::Instant> = BTreeMap::new();
     loop {
         iters.fetch_add(1, Ordering::Relaxed);
         let changed = tokio::time::timeout(Duration::from_millis(100), rx.changed()).await;
@@ -4903,17 +5098,81 @@ async fn watcher_loop(
             })
             .unwrap_or_default();
         let last_log_index = m.last_log_index.map(|i| i.saturating_add(1)).unwrap_or(0);
+        // Per-peer progress tracking (#251): refresh each peer's
+        // last-advance instant when its matched index moves or when
+        // a snapshot chunk for it was accepted (transfer advancing
+        // is progress even though matched has not moved yet), then
+        // flag any peer owed replication (`matched < last_log`)
+        // whose own timer has expired — independent of commit
+        // progress by the rest of the quorum.
+        let wd_now = std::time::Instant::now();
+        let current_peer_ids: BTreeSet<u64> = peers_status.iter().map(|(id, _)| *id).collect();
+        peer_progress.retain(|id, _| current_peer_ids.contains(id));
+        peer_snapshot_chunks.retain(|id, _| current_peer_ids.contains(id));
+        peer_watchdog_log.retain(|id, _| current_peer_ids.contains(id));
+        for (pid, matched) in &peers_status {
+            let chunks = runtime.faults.snapshot_chunks_sent_to(*pid);
+            let snapshot_advanced = peer_snapshot_chunks
+                .insert(*pid, chunks)
+                .is_some_and(|prev| chunks > prev);
+            match peer_progress.get_mut(pid) {
+                Some((m, t)) => {
+                    if *matched != *m || snapshot_advanced {
+                        *m = *matched;
+                        *t = wd_now;
+                    }
+                }
+                None => {
+                    peer_progress.insert(*pid, (*matched, wd_now));
+                }
+            }
+        }
+        let peer_last_advance: BTreeMap<u64, std::time::Instant> =
+            peer_progress.iter().map(|(id, (_, t))| (*id, *t)).collect();
+        let is_leader_now = matches!(m.state, openraft::ServerState::Leader);
+        let stalled = stalled_peers(
+            is_leader_now,
+            last_log_index,
+            &peers_status,
+            &peer_last_advance,
+            wd_now,
+        );
+        for (pid, matched, stalled_for) in &stalled {
+            if peer_watchdog_log
+                .get(pid)
+                .is_none_or(|t| t.elapsed() >= Duration::from_secs(60))
+            {
+                peer_watchdog_log.insert(*pid, wd_now);
+                eprintln!(
+                    "esuyo-server: raft leader {self_id} replication stalled: \
+                     peer {pid} made no progress for {stalled_for:?} \
+                     (matched_seq={matched} last_log_seq={last_log_index} \
+                     commit_seq={commit_index}) at term {}; peers={peers_status:?} \
+                     snapshot_chunks_to_peer={} snapshot={:?} purged={:?} \
+                     committed={:?}; bounded snapshot/settle and RPC-send paths \
+                     should retry the peer — if this repeats, capture /proc \
+                     threads (#101/#251)",
+                    m.current_term,
+                    runtime.faults.snapshot_chunks_sent_to(*pid),
+                    meta.snapshot().snapshot,
+                    meta.snapshot().purged,
+                    meta.snapshot().committed,
+                );
+            }
+        }
         let progress_key = (commit_index, last_log_index, peers_status.clone());
         if last_progress_key.as_ref() != Some(&progress_key) {
             last_progress_key = Some(progress_key);
             last_progress_at = std::time::Instant::now();
-        } else if leader_replication_stalled(
-            matches!(m.state, openraft::ServerState::Leader),
-            commit_index,
-            last_log_index,
-            &peers_status,
-            last_progress_at.elapsed(),
-        ) && last_watchdog_log.is_none_or(|t| t.elapsed() >= Duration::from_secs(60))
+        } else if stalled.is_empty()
+            && leader_replication_stalled(
+                matches!(m.state, openraft::ServerState::Leader),
+                commit_index,
+                last_log_index,
+                &peers_status,
+                last_progress_at.elapsed(),
+            )
+            && last_watchdog_log.is_none_or(|t| t.elapsed() >= Duration::from_secs(60))
         {
             last_watchdog_log = Some(std::time::Instant::now());
             eprintln!(
@@ -5823,6 +6082,92 @@ mod tests {
             &[(2, 6200), (3, 12)],
             long
         ));
+    }
+
+    /// #251: the per-peer watchdog flags the one frozen follower
+    /// while the other peer (and the quorum) keeps advancing; a
+    /// peer whose transfer is advancing (fresh last-advance) and a
+    /// caught-up peer are not flagged.
+    #[test]
+    fn stalled_peers_cases() {
+        let base = Instant::now();
+        let now = base + Duration::from_secs(31);
+        // Peer 2 advanced 1 s ago (its timer was reset by a matched
+        // move / snapshot chunk); peer 3 frozen for the full 31 s
+        // while last_log kept growing past it: only peer 3 flags.
+        let frozen: BTreeMap<u64, Instant> = [(2, base + Duration::from_secs(30)), (3, base)]
+            .into_iter()
+            .collect();
+        let got = stalled_peers(true, 6200, &[(2, 6190), (3, 12)], &frozen, now);
+        assert_eq!(got.len(), 1, "{got:?}");
+        assert_eq!(got[0].0, 3);
+        assert_eq!(got[0].1, 12);
+        assert!(got[0].2 >= Duration::from_secs(30));
+        // Snapshot transfer advancing to peer 3 resets its timer in
+        // the watcher, so the same frozen matched no longer flags.
+        let advancing: BTreeMap<u64, Instant> = [
+            (2, base + Duration::from_secs(30)),
+            (3, base + Duration::from_secs(29)),
+        ]
+        .into_iter()
+        .collect();
+        assert!(stalled_peers(true, 6200, &[(2, 6190), (3, 12)], &advancing, now).is_empty());
+        // Caught-up peer (matched == last_log) owes nothing, however
+        // long ago it last advanced (idle leader).
+        let idle: BTreeMap<u64, Instant> = [(2, base)].into_iter().collect();
+        assert!(stalled_peers(true, 6200, &[(2, 6200)], &idle, now).is_empty());
+        // Lagging but nothing owed beyond matched (no new entries):
+        // matched == last_log covered above; matched < last_log with
+        // a just-started timer does not flag yet.
+        let fresh: BTreeMap<u64, Instant> =
+            [(2, base + Duration::from_secs(30))].into_iter().collect();
+        assert!(stalled_peers(true, 6200, &[(2, 0)], &fresh, now).is_empty());
+        // Not leader: never.
+        assert!(stalled_peers(false, 6200, &[(2, 0)], &frozen, now).is_empty());
+        // Unknown peer (no timer entry): starts timing on first
+        // sight, never flagged.
+        assert!(stalled_peers(true, 6200, &[(9, 0)], &frozen, now).is_empty());
+    }
+
+    /// F3 cooldown backoff: bound, doubling per consecutive
+    /// settle-bound failure, capped at 600 s.
+    #[test]
+    fn snapshot_settle_cooldown_duration_cases() {
+        let b = Duration::from_secs(2);
+        assert_eq!(snapshot_settle_cooldown_duration(b, 0), b);
+        assert_eq!(
+            snapshot_settle_cooldown_duration(b, 1),
+            Duration::from_secs(2)
+        );
+        assert_eq!(
+            snapshot_settle_cooldown_duration(b, 2),
+            Duration::from_secs(4)
+        );
+        assert_eq!(
+            snapshot_settle_cooldown_duration(b, 3),
+            Duration::from_secs(8)
+        );
+        assert_eq!(
+            snapshot_settle_cooldown_duration(b, 4),
+            Duration::from_secs(16)
+        );
+        assert_eq!(
+            snapshot_settle_cooldown_duration(b, 5),
+            Duration::from_secs(32)
+        );
+        assert_eq!(
+            snapshot_settle_cooldown_duration(b, 99),
+            Duration::from_secs(32)
+        );
+        // Default-sized bound caps at 600 s.
+        assert_eq!(
+            snapshot_settle_cooldown_duration(Duration::from_secs(120), 99),
+            Duration::from_secs(600)
+        );
+        assert_eq!(
+            snapshot_settle_cooldown_duration(Duration::from_secs(600), 1),
+            Duration::from_secs(600)
+        );
     }
 
     fn set_persisted_applied_seq(root: &Path, wal_seq: u64) {

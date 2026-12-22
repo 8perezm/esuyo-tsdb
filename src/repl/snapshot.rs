@@ -412,14 +412,37 @@ pub fn create_snapshot_opts(
     // the locked settle then only covers jobs scheduled in the small
     // window between this drain and lock acquisition.  Correctness
     // is unchanged: the locked drain below is still authoritative.
+    // One shared settle budget for the whole build (#101 round 2,
+    // review F3): the pre-settle, the barrier drain and the locked
+    // settle draw from the same deadline, so one failed attempt
+    // holds the pipeline barrier + `repl_write_lock` only for the
+    // *residual* after the lock-free pre-settle — a permanently
+    // unsettled seal then burns its bound lock-free and fails the
+    // locked settle instantly, instead of reacquiring the write
+    // locks for a fresh full bound on every retry and starving
+    // client writes. `wait_all_settled_bounded(0)` still succeeds
+    // instantly when everything already settled, so the fast path
+    // is unchanged. No phase ever proceeds unsettled: expiry at
+    // the locked settle still fails the build.
+    let settle_deadline = copy_opts
+        .settle_bound
+        .map(|b| std::time::Instant::now() + b);
+    let settle_remaining = |deadline: Option<std::time::Instant>| -> Duration {
+        deadline
+            .map(|d| d.saturating_duration_since(std::time::Instant::now()))
+            .unwrap_or_default()
+    };
     let pre_settle_t0 = std::time::Instant::now();
     match copy_opts.settle_bound {
         Some(bound) => {
             // Best-effort only: proceeding unsettled here is safe
             // (the locked settle below is authoritative), while
             // waiting forever is not (#101).
-            if !crate::bg_seal::wait_all_settled_bounded(&root, bound)
-                || !crate::bg_vacuum::wait_all_settled_bounded(&root, bound)
+            if !crate::bg_seal::wait_all_settled_bounded(&root, settle_remaining(settle_deadline))
+                || !crate::bg_vacuum::wait_all_settled_bounded(
+                    &root,
+                    settle_remaining(settle_deadline),
+                )
             {
                 eprintln!(
                     "esuyo-server: snapshot pre-settle exceeded bound {bound:?}; \
@@ -438,18 +461,15 @@ pub fn create_snapshot_opts(
     // sit ahead of that point (its rows would be neither in the
     // files at their visible counts nor skipped by replay).
     let _barrier = match copy_opts.settle_bound {
-        Some(bound) => {
-            let t0 = std::time::Instant::now();
-            state.pipeline_barrier_begin_cancellable(&move || {
-                if t0.elapsed() > bound {
-                    Err(Error::Repl(format!(
-                        "snapshot pipeline-barrier drain exceeded bound {bound:?} (#101)"
-                    )))
-                } else {
-                    Ok(())
-                }
-            })?
-        }
+        Some(bound) => state.pipeline_barrier_begin_cancellable(&move || {
+            if settle_deadline.is_some_and(|d| std::time::Instant::now() >= d) {
+                Err(Error::Repl(format!(
+                    "snapshot pipeline-barrier drain exceeded bound {bound:?} (#101)"
+                )))
+            } else {
+                Ok(())
+            }
+        })?,
         None => state.pipeline_barrier_begin()?,
     };
     let _wlock = engine.repl_write_lock().lock();
@@ -468,8 +488,8 @@ pub fn create_snapshot_opts(
     // drain, so the worker cannot be blocked on it while we wait).
     let locked_settle_t0 = std::time::Instant::now();
     if let Some(bound) = copy_opts.settle_bound {
-        if !crate::bg_seal::wait_all_settled_bounded(&root, bound)
-            || !crate::bg_vacuum::wait_all_settled_bounded(&root, bound)
+        if !crate::bg_seal::wait_all_settled_bounded(&root, settle_remaining(settle_deadline))
+            || !crate::bg_vacuum::wait_all_settled_bounded(&root, settle_remaining(settle_deadline))
         {
             // Fail the build (the Raft core retries it later) rather
             // than wedge the core forever holding the barrier and
