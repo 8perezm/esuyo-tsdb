@@ -443,21 +443,24 @@ fn drop_trash_name(table: &str) -> String {
 /// path) so tests can prove a failed removal defers instead of
 /// failing the DROP. Root-scoped (like the catalog pause hooks)
 /// because the state is process-global and unit tests run in
-/// parallel threads of one binary.
+/// parallel threads of one binary. One entry per arming: several
+/// tests may have a fault armed for their own root at the same time
+/// (issue #263), and arming one root must never discard another
+/// root's still-pending fault.
 #[cfg(any(test, feature = "fault-inject"))]
-static DROP_TRASH_DELETE_FAULT_ROOT: Mutex<Option<PathBuf>> = Mutex::new(None);
+static DROP_TRASH_DELETE_FAULT_ROOTS: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
 
 #[cfg(any(test, feature = "fault-inject"))]
 #[allow(dead_code)]
 pub(crate) fn arm_drop_trash_delete_fault(root: &Path) {
-    *crate::lock(&DROP_TRASH_DELETE_FAULT_ROOT) = Some(root.to_path_buf());
+    crate::lock(&DROP_TRASH_DELETE_FAULT_ROOTS).push(root.to_path_buf());
 }
 
 #[cfg(any(test, feature = "fault-inject"))]
 fn consume_drop_trash_delete_fault(path: &Path) -> bool {
-    let mut slot = crate::lock(&DROP_TRASH_DELETE_FAULT_ROOT);
-    if slot.as_ref().is_some_and(|r| path.starts_with(r)) {
-        *slot = None;
+    let mut roots = crate::lock(&DROP_TRASH_DELETE_FAULT_ROOTS);
+    if let Some(pos) = roots.iter().position(|r| path.starts_with(r)) {
+        roots.remove(pos);
         return true;
     }
     false
@@ -1870,5 +1873,43 @@ mod tests {
             1
         );
         assert_eq!(db.tables().expect("tables"), vec!["t".to_string()]);
+    }
+
+    /// Issue #263: several tests arm the drop-trash deletion fault for
+    /// their own root and run in parallel threads of one test binary.
+    /// Arming a second root must not discard the first root's armed
+    /// fault: each root's fault fires once, independently, in any
+    /// order, and an unarmed root never fires.
+    #[test]
+    fn drop_trash_delete_faults_are_independent_per_root() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root_a = dir.path().join("db-a");
+        let root_b = dir.path().join("db-b");
+        let root_c = dir.path().join("db-c");
+        let trash_a = root_a.join("2026.12.11").join(".drop-trash-a");
+        let trash_b = root_b.join("2026.12.11").join(".drop-trash-b");
+        let trash_c = root_c.join("2026.12.11").join(".drop-trash-c");
+        arm_drop_trash_delete_fault(&root_a);
+        arm_drop_trash_delete_fault(&root_b);
+        assert!(
+            consume_drop_trash_delete_fault(&trash_a),
+            "first armed root still fires after a second root arms"
+        );
+        assert!(
+            !consume_drop_trash_delete_fault(&trash_a),
+            "fault under root a is one-shot"
+        );
+        assert!(
+            consume_drop_trash_delete_fault(&trash_b),
+            "second armed root fires independently"
+        );
+        assert!(
+            !consume_drop_trash_delete_fault(&trash_b),
+            "fault under root b is one-shot"
+        );
+        assert!(
+            !consume_drop_trash_delete_fault(&trash_c),
+            "unarmed root never fires"
+        );
     }
 }
