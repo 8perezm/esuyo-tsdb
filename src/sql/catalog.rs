@@ -1349,13 +1349,30 @@ impl MemTable {
             }
         }
         let (perm, offsets, num_symbols) = crate::cluster::compute_perm(&symbols, &timestamps)?;
-        let parted = crate::attributes::PartedIndex::new(offsets, rows, num_symbols)
-            .ok_or_else(|| Error::CorruptColumnFile("internal: parted offsets".into()))?;
+        let parted = Arc::new(
+            crate::attributes::PartedIndex::new(offsets, rows, num_symbols)
+                .ok_or_else(|| Error::CorruptColumnFile("internal: parted offsets".into()))?,
+        );
         {
             let mut partitions = self.write();
             let cols = partitions.get_mut(&date).expect("partition checked above");
             for col in cols.iter_mut() {
                 *col = col.permuted(&perm);
+            }
+            // Publish the parted index UNDER the same partitions
+            // write lock, atomically with the permuted columns:
+            // overlap verification holds one read guard across its
+            // index probe and its row reads and must never see
+            // permuted columns under the previous index (#224).
+            // Lock order partitions -> parted_cache, matching the
+            // verifier; standalone parted_cache users hold no
+            // partitions lock, so no cycle forms.
+            {
+                let mut cache = match self.parted_cache.write() {
+                    Ok(g) => g,
+                    Err(p) => p.into_inner(),
+                };
+                cache.insert((date, col_idx), Arc::clone(&parted));
             }
             // Recompute sorted/last_ts over the rewritten storage.
             if let Some(ts_idx) = schema.iter().position(|c| c.is_timestamp_column()) {
@@ -1393,13 +1410,6 @@ impl MemTable {
                 Err(p) => p.into_inner(),
             };
             cache.retain(|(d, _), _| *d != date);
-        }
-        {
-            let mut cache = match self.parted_cache.write() {
-                Ok(g) => g,
-                Err(p) => p.into_inner(),
-            };
-            cache.insert((date, col_idx), Arc::new(parted));
         }
         self.bump_rewrite_generation();
         Ok((rows, num_symbols))

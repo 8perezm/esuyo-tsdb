@@ -940,6 +940,107 @@ fn sealed_overlap_verification_across_reordering() {
     );
 }
 
+/// Regression (#224): a background seal publish landing BETWEEN
+/// the sealed probe and the stored-row reads of an overlapping
+/// replay must not false-diverge it. Deterministic, no sleeps for
+/// correctness: the bg seal is parked at fault point 3 (just
+/// before publish), the replay thread parks mid-verification
+/// after its probe (fault hook), the publish is then released and
+/// settles while the replay is parked, and only then does the
+/// replay resume. The two-snapshot verification this replaces
+/// fails here deterministically (pre-seal probe `None` against
+/// post-seal reordered rows -> CorruptLog); the single pinned
+/// snapshot verifies against the generation it probed, and a
+/// genuinely divergent record is still rejected after the publish.
+#[test]
+fn sealed_overlap_verify_publish_between_probe_and_read() {
+    let _serial = serial();
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path().to_path_buf();
+    let (engine, state) = repl_engine(&root, Role::Replica, "r-sealed-pause");
+    let date = Date::new(2026, 12, 11).expect("date");
+    engine
+        .apply_log_record(&LogRecord::new(
+            1,
+            1,
+            RecordKind::CreateTable {
+                name: "trades".to_string(),
+                schema: trades_schema(),
+                cluster_by: Some("sym".to_string()),
+                primary_key: Vec::new(),
+            },
+        ))
+        .expect("create clustered");
+    let body = [
+        (ts(2), "BBBB", 2.0),
+        (ts(1), "AAPL", 1.0),
+        (ts(4), "BBBB", 4.0),
+        (ts(3), "AAPL", 3.0),
+    ];
+    engine
+        .apply_log_record(&append_record(2, 0, &body))
+        .expect("append body");
+    // Park the background seal just before its publish, then apply
+    // the SealPartition record that schedules it. The worker must
+    // reach the park before the replay thread starts, so the
+    // publish cannot land early by timing.
+    esuyo_tsdb::bg_seal::set_pause_for_root(3, Some(&root));
+    engine
+        .apply_log_record(&LogRecord::new(
+            3,
+            1,
+            RecordKind::SealPartition {
+                table: "trades".to_string(),
+                date,
+                target_rows: None,
+                expected_epoch: None,
+            },
+        ))
+        .expect("seal");
+    assert!(
+        esuyo_tsdb::bg_seal::wait_pause(3, std::time::Duration::from_secs(30)),
+        "bg seal never reached the pre-publish pause"
+    );
+    // Replay the pre-seal Append on a second thread; park it right
+    // after its sealed probe (fault hook), with the publish still
+    // parked. Its snapshot/probe therefore see the unsealed order.
+    esuyo_tsdb::repl::apply::arm_overlap_verify_pause();
+    let engine2 = Arc::clone(&engine);
+    let replay = std::thread::spawn(move || engine2.apply_log_record(&append_record(4, 0, &body)));
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while !esuyo_tsdb::repl::apply::overlap_verify_pause_reached() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "replay never reached the mid-verify pause"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    // Land the publish while verification is parked mid-flight.
+    esuyo_tsdb::bg_seal::release_pause();
+    let part_root = root.join(date.to_string()).join("trades");
+    assert!(
+        esuyo_tsdb::bg_seal::wait_for_seal(&part_root, date, std::time::Duration::from_secs(30)),
+        "seal publish never settled"
+    );
+    esuyo_tsdb::repl::apply::release_overlap_verify_pause();
+    replay
+        .join()
+        .expect("replay thread")
+        .expect("legitimate replay across a mid-verify seal publish");
+    assert_eq!(count(&engine, "trades"), 4);
+    assert_eq!(state.applied_seq(), 4);
+
+    // The publish really landed and divergence is still loud: a
+    // row outside the sealed body multiset is rejected.
+    let err = engine.apply_log_record(&append_record(5, 0, &[(ts(1), "AAPL", 99.0)]));
+    assert!(
+        matches!(err, Err(Error::CorruptLog(_))),
+        "sealed divergent overlap must be CorruptLog, got {err:?}"
+    );
+    assert_eq!(state.applied_seq(), 4);
+    assert_eq!(count(&engine, "trades"), 4);
+}
+
 // ---------------------------------------------------------------------
 // Suspected: `.attrs` without the ts key must not default to sorted.
 // ---------------------------------------------------------------------
